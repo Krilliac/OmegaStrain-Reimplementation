@@ -172,6 +172,7 @@ target_include_directories(omega_frontend_triangle_kernel PUBLIC native/include)
 target_compile_features(omega_frontend_triangle_kernel PUBLIC cxx_std_23)
 
 add_library(omega_content STATIC
+    native/src/content/asset_reconnaissance.cpp
     native/src/content/game_data_service.cpp
     native/src/content/level_texture_store.cpp
     native/src/content/model_member_source.cpp
@@ -1494,6 +1495,32 @@ if(BUILD_TESTING)
     add_test(NAME omega_tbl_envelope_descriptor_tests
         COMMAND omega_tbl_envelope_descriptor_tests)
     set_tests_properties(omega_tbl_envelope_descriptor_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_asset_recon_tests
+        native/tests/asset_recon_tests.cpp
+    )
+    target_link_libraries(omega_asset_recon_tests PRIVATE omega_content)
+    if(MSVC)
+        target_compile_options(omega_asset_recon_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_asset_recon_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_asset_recon_tests
+        COMMAND omega_asset_recon_tests)
+    set_tests_properties(omega_asset_recon_tests PROPERTIES TIMEOUT 15)
 
     add_executable(omega_mpeg_program_stream_descriptor_tests
         native/tests/mpeg_program_stream_descriptor_tests.cpp
