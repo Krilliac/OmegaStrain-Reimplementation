@@ -2200,3 +2200,39 @@ camera/placement/visibility, or PCSX2 equivalence. The strongest remaining block
 loaded canonical geometry into a rendered frame is not this camera — it is the missing project-owned
 page-selection policy over `CanonicalLevelRenderPages` that ADR 0007 already names as future work, and
 which needs no additional owner-side observation to design.
+
+## Developer canonical level viewer, asset-recon vertical slice, provisional decoders, and bounded gameplay core (E-0131, E-0132, 2026-12-16)
+
+- **Canonical level viewer (`E-0131`):** Closes the ADR 0007 / E-0130 page-selection and app-wiring gap
+  behind the explicit developer-only CLI flag `--canonical-level-view` (requiring
+  `--developer-diagnostics`, failing closed under `RetailRequired`, `--probe-only`, `--capture-run`, or
+  missing loaded level content). `omega::runtime::CanonicalLevelViewerModel` composes
+  `BuildCanonicalLevelScene`, `BuildCanonicalLevelDiagnosticViewCamera`, and
+  `BuildCanonicalLevelRenderPages` across every source-order page of at most 63 meshes without silent
+  truncation, carries path-free accounting (`total_source_cells == renderable_cells + non_renderable_cells`),
+  and provides bounded diagnostic orbit/pan/zoom/wireframe camera control whose clip depth stays within
+  `[0.1, 0.9]`. `OmegaApp` uses transactional page switching (128-slot mesh pool capacity so a target
+  page uploads completely before releasing the prior page, rolling back with zero leaks on failure) and
+  non-colliding `DiagnosticPlay`-only hotkeys. Verified with synthetic 67-cell (65 renderable + 2 empty
+  -> 2 pages: 63 + 2) GPU tests, transactional tight-pool rollback, offscreen `CaptureFrameRgba8`
+  readback, `RetailRequired`/menu isolation, and zero-resident teardown.
+- **Asset-reconnaissance vertical slice & front-end artifact-set preflight (`E-0131`):** Adds
+  `omega::content::RunAssetReconnaissance` / `RunAssetReconnaissanceOnDirectory` registering all 18
+  tracked format families (excluding `.pss`/`.pf`/`.tm2` from suffix-wide canonical decoding), all 12
+  terminal outcomes, nested HOG traversal, directory cycle detection, post-loop iterator error checks,
+  independent `enumerated_nodes == SumOutcomeCounts() + directories_traversed + skipped_by_limit`
+  reconciliation, identity-free public JSON reports, opt-in private record sinks, and bounded observer
+  drop accounting. Adds `tools/validate_frontend_artifact_set.py` (with 71 tests) for independent
+  phase-v2/scene-v1/frontend-trace-v1 preflight validation without inventing an unsupported join.
+- **Bounded texture name lookup, provisional retail decoders, free-fly camera, and native simulation
+  core (`E-0132`):** Adds caller-policy-explicit lexical texture name lookup to `LevelTextureStore`,
+  provisional `omega::retail` `DecodeVumVisualGeometry` and `DecodePopGameObjects` adapters (synced into
+  `analysis/formats/DECODER-COVERAGE.md`), pure retail navigation reducer tests, bounded project
+  `FreeFlyCamera`, and the project-owned `omega_gameplay` simulation core (`character_controller`,
+  `objective_tracker`, `mission_data`, `mission_trigger`, `npc_ai`, `combat`), with `_GAMEPLAY_EDGES`
+  extended strictly to `omega_assets` while still rejecting `omega_retail_formats`, `omega_content`, and
+  `omega_archive`.
+- **Still unclaimed:** Retail camera, placement, visibility, lighting, material/texture binding, retail
+  gameplay/AI/combat/objective parity, live production app wiring of `FreeFlyCamera` or the new
+  `omega_gameplay` modules, and PCSX2 equivalence remain unclaimed and pending future integration.
+
