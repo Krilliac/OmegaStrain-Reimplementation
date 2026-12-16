@@ -8,7 +8,9 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -22,7 +24,9 @@ using omega::asset::ExportSpatialMeshToGlb;
 using omega::asset::ExportTexturedMeshToGlb;
 using omega::asset::Float3IR;
 using omega::asset::GlbImportLimits;
+using omega::asset::ImportedTexturedGlbModel;
 using omega::asset::ImportSpatialMeshFromGlb;
+using omega::asset::ImportTexturedModelFromGlb;
 using omega::asset::InterchangeExportErrorCode;
 using omega::asset::InterchangeExportErrorCodeName;
 using omega::asset::ModelIR;
@@ -31,6 +35,8 @@ using omega::asset::SpatialElementKind;
 using omega::asset::SpatialMeshIR;
 using omega::asset::SpatialTriangleIR;
 using omega::asset::TexturedMeshExportInput;
+using omega::asset::TextureSampleEncoding;
+using omega::asset::TextureTransferElementEncoding;
 using omega::asset::ValidateAndReadWavMonoPcm16;
 using omega::asset::ValidateGlbContainer;
 using omega::asset::ValidatePngContainer;
@@ -1122,6 +1128,566 @@ void TestGlbSpatialMeshImporter()
             "pretty-printed external GLB imports cleanly with exact vertices, triangles, and bounds");
     }
 }
+
+void TestMultiPrimitiveAndTexturedGlbImporter()
+{
+    auto read32_le = [](const std::vector<std::byte>& buf, const std::size_t off) {
+        return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off])) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 1U])) << 8U) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 2U])) << 16U) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 3U])) << 24U);
+    };
+    auto read32_be = [](const std::span<const std::byte> buf, const std::size_t off) {
+        return (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off])) << 24U) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 1U])) << 16U) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 2U])) << 8U) |
+               static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 3U]));
+    };
+    auto put32_le = [](std::vector<std::byte>& out, const std::uint32_t v) {
+        out.push_back(static_cast<std::byte>(v & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 16U) & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 24U) & 0xFFU));
+    };
+    auto put16_le = [](std::vector<std::byte>& out, const std::uint16_t v) {
+        out.push_back(static_cast<std::byte>(v & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+    };
+    auto put_f32_le = [&](std::vector<std::byte>& out, const float v) {
+        put32_le(out, std::bit_cast<std::uint32_t>(v));
+    };
+    auto put32_be = [](std::vector<std::byte>& out, const std::uint32_t v) {
+        out.push_back(static_cast<std::byte>((v >> 24U) & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 16U) & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+        out.push_back(static_cast<std::byte>(v & 0xFFU));
+    };
+    auto write32_be_at = [](std::vector<std::byte>& buf, const std::size_t off,
+                            const std::uint32_t v) {
+        buf[off + 0U] = static_cast<std::byte>((v >> 24U) & 0xFFU);
+        buf[off + 1U] = static_cast<std::byte>((v >> 16U) & 0xFFU);
+        buf[off + 2U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+        buf[off + 3U] = static_cast<std::byte>(v & 0xFFU);
+    };
+    auto crc32 = [](const std::span<const std::byte> data) {
+        std::uint32_t crc = 0xFFFFFFFFU;
+        for (const std::byte b : data)
+        {
+            crc ^= static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b));
+            for (unsigned bit = 0U; bit < 8U; ++bit)
+                crc = (crc >> 1U) ^ (0xEDB88320U & (0U - (crc & 1U)));
+        }
+        return ~crc;
+    };
+    auto assemble_glb = [&](const std::string_view json_raw,
+                            const std::vector<std::byte>& bin_raw) {
+        std::string json(json_raw);
+        while ((json.size() % 4U) != 0U)
+            json.push_back(' ');
+        std::vector<std::byte> bin = bin_raw;
+        while ((bin.size() % 4U) != 0U)
+            bin.push_back(std::byte{0});
+        const std::uint32_t total =
+            static_cast<std::uint32_t>(12U + 8U + json.size() + 8U + bin.size());
+        std::vector<std::byte> out;
+        out.reserve(total);
+        put32_le(out, 0x46546C67U);
+        put32_le(out, 2U);
+        put32_le(out, total);
+        put32_le(out, static_cast<std::uint32_t>(json.size()));
+        put32_le(out, 0x4E4F534AU);
+        for (const char ch : json)
+            out.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+        put32_le(out, static_cast<std::uint32_t>(bin.size()));
+        put32_le(out, 0x004E4942U);
+        out.insert(out.end(), bin.begin(), bin.end());
+        return out;
+    };
+
+    // 1. Multi-mesh & multi-primitive GLB (2 meshes, 3 primitives -> 10 vertices, 4 triangles).
+    //    Mesh 0 / Prim 0: 3 verts, 1 tri (UNSIGNED_SHORT), min x=-5
+    //    Mesh 0 / Prim 1: 4 verts, 2 tris (UNSIGNED_INT), max y=9
+    //    Mesh 1 / Prim 2: 3 verts, 1 tri (UNSIGNED_SHORT), min z=-4, max x=8, max z=7
+    {
+        std::vector<std::byte> bin;
+        // BV 0: Prim 0 positions (3 * 12 = 36 bytes, offset 0)
+        const std::array<Float3IR, 3> p0{
+            Float3IR{-5.0F, 0.0F, 0.0F},
+            Float3IR{-2.0F, 0.0F, 0.0F},
+            Float3IR{-3.0F, 2.0F, 1.0F},
+        };
+        for (const Float3IR& v : p0)
+        {
+            put_f32_le(bin, v.x);
+            put_f32_le(bin, v.y);
+            put_f32_le(bin, v.z);
+        }
+        // BV 1: Prim 0 U16 indices (3 * 2 = 6 bytes, offset 36, padded to 40)
+        put16_le(bin, 0U);
+        put16_le(bin, 1U);
+        put16_le(bin, 2U);
+        put16_le(bin, 0U); // pad to 4-byte boundary (offset 40)
+
+        // BV 2: Prim 1 positions (4 * 12 = 48 bytes, offset 40)
+        const std::array<Float3IR, 4> p1{
+            Float3IR{0.0F, 1.0F, 0.0F},
+            Float3IR{2.0F, 1.0F, 0.0F},
+            Float3IR{2.0F, 9.0F, 0.0F},
+            Float3IR{0.0F, 9.0F, 0.0F},
+        };
+        for (const Float3IR& v : p1)
+        {
+            put_f32_le(bin, v.x);
+            put_f32_le(bin, v.y);
+            put_f32_le(bin, v.z);
+        }
+        // BV 3: Prim 1 U32 indices (6 * 4 = 24 bytes, offset 88)
+        for (const std::uint32_t idx : std::array<std::uint32_t, 6>{0U, 1U, 2U, 0U, 2U, 3U})
+            put32_le(bin, idx);
+
+        // BV 4: Prim 2 positions (3 * 12 = 36 bytes, offset 112)
+        const std::array<Float3IR, 3> p2{
+            Float3IR{4.0F, -1.0F, -4.0F},
+            Float3IR{8.0F, -1.0F, 2.0F},
+            Float3IR{6.0F, 3.0F, 7.0F},
+        };
+        for (const Float3IR& v : p2)
+        {
+            put_f32_le(bin, v.x);
+            put_f32_le(bin, v.y);
+            put_f32_le(bin, v.z);
+        }
+        // BV 5: Prim 2 U16 indices (3 * 2 = 6 bytes, offset 148)
+        put16_le(bin, 2U);
+        put16_le(bin, 1U);
+        put16_le(bin, 0U);
+
+        // BV 6: Prim 0 UVs (3 * 8 = 24 bytes, offset 156 after 2-byte pad)
+        put16_le(bin, 0U);
+        for (std::size_t i = 0U; i < 3U; ++i)
+        {
+            put_f32_le(bin, static_cast<float>(i) * 0.25F);
+            put_f32_le(bin, 0.5F);
+        }
+
+        const std::size_t declared_bin_len = bin.size(); // 180
+        const std::string multi_json =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"meshes\":["
+            "{\"primitives\":["
+            "{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":6},\"indices\":1,\"mode\":4},"
+            "{\"attributes\":{\"POSITION\":2},\"indices\":3,\"mode\":4}]},"
+            "{\"primitives\":["
+            "{\"attributes\":{\"POSITION\":4},\"indices\":5}]}],"
+            "\"buffers\":[{\"byteLength\":" +
+            std::to_string(declared_bin_len) +
+            "}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6,\"target\":34963},"
+            "{\"buffer\":0,\"byteOffset\":40,\"byteLength\":48,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":88,\"byteLength\":24,\"target\":34963},"
+            "{\"buffer\":0,\"byteOffset\":112,\"byteLength\":36,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":148,\"byteLength\":6,\"target\":34963},"
+            "{\"buffer\":0,\"byteOffset\":156,\"byteLength\":24,\"target\":34962}],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},"
+            "{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+            "{\"bufferView\":3,\"componentType\":5125,\"count\":6,\"type\":\"SCALAR\"},"
+            "{\"bufferView\":4,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":5,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},"
+            "{\"bufferView\":6,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}]}";
+
+        const auto multi_glb = assemble_glb(multi_json, bin);
+
+        const auto spatial = ImportSpatialMeshFromGlb(multi_glb);
+        Check(spatial.has_value(), "multi-mesh multi-primitive GLB imports into SpatialMeshIR");
+        if (spatial)
+        {
+            Check(spatial->vertices.size() == 10U && spatial->triangles.size() == 4U &&
+                      spatial->leaf_triangle_references ==
+                          std::vector<std::uint32_t>{0U, 1U, 2U, 3U},
+                "multi-primitive GLB merges exact 10 vertices, 4 triangles, and leaf refs");
+            Check(spatial->triangles[0].vertex_indices == std::array<std::uint32_t, 3>{0U, 1U, 2U} &&
+                      spatial->triangles[1].vertex_indices ==
+                          std::array<std::uint32_t, 3>{3U, 4U, 5U} &&
+                      spatial->triangles[2].vertex_indices ==
+                          std::array<std::uint32_t, 3>{3U, 5U, 6U} &&
+                      spatial->triangles[3].vertex_indices ==
+                          std::array<std::uint32_t, 3>{9U, 8U, 7U},
+                "multi-primitive GLB offsets triangle indices accurately per primitive");
+            Check(spatial->leaves.size() == 1U && spatial->root.has_value() &&
+                      spatial->root->kind == SpatialElementKind::Leaf &&
+                      spatial->leaves[0].bounds.minimum == Float3IR{-5.0F, -1.0F, -4.0F} &&
+                      spatial->leaves[0].bounds.maximum == Float3IR{8.0F, 9.0F, 7.0F} &&
+                      spatial->leaves[0].triangle_reference_count == 4U,
+                "multi-primitive GLB computes exact overall AABB bounds across all meshes");
+        }
+
+        // ImportTexturedModelFromGlb on partial TEXCOORD_0 (only prim 0 has UVs) -> uvs empty.
+        const auto model = ImportTexturedModelFromGlb(multi_glb);
+        Check(model.has_value(), "multi-primitive GLB imports cleanly via ImportTexturedModelFromGlb");
+        if (model)
+        {
+            Check(model->mesh_count == 2U && model->primitive_count == 3U &&
+                      !model->has_texcoord_0 && model->uvs.empty() &&
+                      !model->has_embedded_texture && !model->embedded_texture.has_value() &&
+                      !model->material_catalog.has_value() &&
+                      spatial.has_value() && model->spatial_mesh == *spatial,
+                "multi-primitive ImportTexturedModelFromGlb reports counts and leaves partial UVs empty");
+        }
+
+        // Combined limit enforcement BEFORE allocation:
+        // Each primitive has <= 4 verts and <= 2 tris, but combined totals are 10 verts and 4 tris.
+        GlbImportLimits tight_verts{};
+        tight_verts.maximum_vertices = 9U;
+        const auto r_vsum = ImportSpatialMeshFromGlb(multi_glb, tight_verts);
+        Check(!r_vsum && r_vsum.error().code == InterchangeExportErrorCode::LimitExceeded,
+            "multi-primitive combined vertex sum exceeding maximum_vertices rejected");
+
+        GlbImportLimits tight_tris{};
+        tight_tris.maximum_triangles = 3U;
+        const auto r_tsum = ImportSpatialMeshFromGlb(multi_glb, tight_tris);
+        Check(!r_tsum && r_tsum.error().code == InterchangeExportErrorCode::LimitExceeded,
+            "multi-primitive combined triangle sum exceeding maximum_triangles rejected");
+
+        GlbImportLimits tight_prims{};
+        tight_prims.maximum_primitives = 2U;
+        const auto r_plim = ImportSpatialMeshFromGlb(multi_glb, tight_prims);
+        Check(!r_plim && r_plim.error().code == InterchangeExportErrorCode::LimitExceeded,
+            "multi-primitive count exceeding maximum_primitives rejected");
+
+        GlbImportLimits zero_prims{};
+        zero_prims.maximum_primitives = 0U;
+        const auto r_pzero = ImportTexturedModelFromGlb(multi_glb, zero_prims);
+        Check(!r_pzero && r_pzero.error().code == InterchangeExportErrorCode::LimitExceeded,
+            "zero maximum_primitives limit rejected");
+
+        // Reject non-TRIANGLES primitive mode (e.g. mode=5 TRIANGLE_STRIP on 2nd primitive).
+        std::string bad_mode_json = multi_json;
+        const std::size_t mode_pos = bad_mode_json.find("\"indices\":3,\"mode\":4");
+        Check(mode_pos != std::string::npos, "multi-primitive mode patch target found");
+        if (mode_pos != std::string::npos)
+            bad_mode_json.replace(mode_pos, 20U, "\"indices\":3,\"mode\":5");
+        const auto r_bad_mode = ImportSpatialMeshFromGlb(assemble_glb(bad_mode_json, bin));
+        Check(!r_bad_mode && r_bad_mode.error().code == InterchangeExportErrorCode::MalformedContainer,
+            "primitive with mode != 4 (TRIANGLE_STRIP) rejected");
+
+        std::string points_mode_json = multi_json;
+        const std::size_t mode0_pos = points_mode_json.find("\"indices\":1,\"mode\":4");
+        if (mode0_pos != std::string::npos)
+            points_mode_json.replace(mode0_pos, 20U, "\"indices\":1,\"mode\":0");
+        const auto r_points_mode = ImportTexturedModelFromGlb(assemble_glb(points_mode_json, bin));
+        Check(!r_points_mode &&
+                  r_points_mode.error().code == InterchangeExportErrorCode::MalformedContainer,
+            "primitive with mode=0 (POINTS) rejected");
+    }
+
+    // 2. Full round-trip ExportTexturedMeshToGlb (4x4 RGBA8 checkerboard + UVs) ->
+    //    ImportTexturedModelFromGlb verifying positions, UVs, decoded TextureStorageIR, and
+    //    clean-room MaterialCatalogIR.
+    {
+        const std::vector<Float3IR> positions{
+            Float3IR{.x = -1.0F, .y = 0.0F, .z = -0.0F},
+            Float3IR{.x = 3.0F, .y = 0.0F, .z = 0.0F},
+            Float3IR{.x = 3.0F, .y = 2.5F, .z = 1.5F},
+            Float3IR{.x = -1.0F, .y = 2.5F, .z = 1.5F},
+        };
+        const std::vector<std::array<float, 2>> uvs{
+            {0.0F, 0.0F},
+            {1.0F, 0.0F},
+            {1.0F, 1.0F},
+            {0.0F, 1.0F},
+        };
+        const std::vector<std::uint32_t> indices{0U, 1U, 2U, 0U, 2U, 3U};
+
+        constexpr std::uint32_t kTexW = 4U;
+        constexpr std::uint32_t kTexH = 4U;
+        std::vector<std::uint8_t> rgba(kTexW * kTexH * 4U);
+        for (std::uint32_t y = 0U; y < kTexH; ++y)
+        {
+            for (std::uint32_t x = 0U; x < kTexW; ++x)
+            {
+                const std::size_t off = (static_cast<std::size_t>(y) * kTexW + x) * 4U;
+                const bool light = ((x + y) % 2U) == 0U;
+                rgba[off + 0U] = light ? 230U : 45U;
+                rgba[off + 1U] = light ? 210U : 55U;
+                rgba[off + 2U] = light ? 240U : 75U;
+                rgba[off + 3U] = 255U;
+            }
+        }
+
+        const auto tex_glb = ExportTexturedMeshToGlb(TexturedMeshExportInput{
+            .positions = positions,
+            .uvs = uvs,
+            .indices = indices,
+            .rgba8_pixels = rgba,
+            .texture_width = kTexW,
+            .texture_height = kTexH,
+        });
+        Check(tex_glb.has_value(), "4x4 textured mesh exports to GLB for round-trip");
+        if (tex_glb)
+        {
+            const auto imported = ImportTexturedModelFromGlb(*tex_glb);
+            Check(imported.has_value(),
+                "4x4 textured GLB imports cleanly via ImportTexturedModelFromGlb");
+            if (imported)
+            {
+                const ImportedTexturedGlbModel& loaded = *imported;
+                Check(loaded.mesh_count == 1U && loaded.primitive_count == 1U &&
+                          loaded.has_texcoord_0 && loaded.has_embedded_texture,
+                    "4x4 textured import flags and counts match");
+                Check(imported->spatial_mesh.vertices.size() == 4U &&
+                          imported->spatial_mesh.vertices[0] == Float3IR{-1.0F, 0.0F, 0.0F} &&
+                          imported->spatial_mesh.vertices[2] == Float3IR{3.0F, 2.5F, 1.5F} &&
+                          imported->spatial_mesh.triangles.size() == 2U &&
+                          imported->spatial_mesh.leaves.size() == 1U &&
+                          imported->spatial_mesh.leaves[0].bounds.minimum ==
+                              Float3IR{-1.0F, 0.0F, 0.0F} &&
+                          imported->spatial_mesh.leaves[0].bounds.maximum ==
+                              Float3IR{3.0F, 2.5F, 1.5F},
+                    "4x4 textured import preserves exact vertex positions, triangles, and bounds");
+                Check(imported->uvs == uvs, "4x4 textured import preserves exact TEXCOORD_0 UVs");
+
+                Check(imported->material_catalog.has_value(),
+                    "4x4 textured import populates MaterialCatalogIR");
+                if (imported->material_catalog.has_value())
+                {
+                    const auto& cat = *imported->material_catalog;
+                    Check(cat.names == std::vector<std::string>{"mat_0", "tex_0"} &&
+                              cat.materials.size() == 1U && cat.materials[0].name_count == 2U &&
+                              cat.materials[0].name_indices ==
+                                  std::array<std::uint32_t, 3>{0U, 1U, 0U},
+                        "MaterialCatalogIR contains deterministic clean-room names mat_0 / tex_0");
+                }
+
+                Check(imported->embedded_texture.has_value(),
+                    "4x4 textured import decodes embedded PNG into TextureStorageIR");
+                if (imported->embedded_texture.has_value())
+                {
+                    const auto& tex = *imported->embedded_texture;
+                    Check(tex.width == kTexW && tex.height == kTexH &&
+                              tex.sample_encoding == TextureSampleEncoding::Packed32 &&
+                              tex.blocks.size() == 1U && !tex.blocks[0].palette.has_value() &&
+                              tex.blocks[0].planes.size() == 1U &&
+                              tex.blocks[0].planes[0].width == kTexW &&
+                              tex.blocks[0].planes[0].height == kTexH &&
+                              tex.blocks[0].planes[0].element_encoding ==
+                                  TextureTransferElementEncoding::Packed32 &&
+                              tex.blocks[0].planes[0].bytes.size() == rgba.size(),
+                        "decoded TextureStorageIR has Packed32 encoding, 1 block, 1 plane of 64 bytes");
+                    bool pixels_exact = tex.blocks[0].planes[0].bytes.size() == rgba.size();
+                    for (std::size_t i = 0U; pixels_exact && i < rgba.size(); ++i)
+                    {
+                        if (std::to_integer<std::uint8_t>(tex.blocks[0].planes[0].bytes[i]) !=
+                            rgba[i])
+                        {
+                            pixels_exact = false;
+                        }
+                    }
+                    Check(pixels_exact,
+                        "decoded TextureStorageIR RGBA8 pixel bytes match checkerboard bit-for-bit");
+                }
+            }
+
+            // Tight image dimension limit rejected.
+            GlbImportLimits tight_dim{};
+            tight_dim.maximum_image_dimension = 2U;
+            const auto r_dim = ImportTexturedModelFromGlb(*tex_glb, tight_dim);
+            Check(!r_dim && r_dim.error().code == InterchangeExportErrorCode::LimitExceeded,
+                "embedded PNG exceeding maximum_image_dimension rejected");
+
+            // Negative: 1-bit corruption in embedded PNG -> CRC32 ChecksumMismatch.
+            const std::uint32_t json_len = read32_le(*tex_glb, 12U);
+            const std::size_t bin_start = 20U + static_cast<std::size_t>(json_len) + 8U;
+            const std::size_t png_offset_in_bin =
+                positions.size() * 12U + uvs.size() * 8U + indices.size() * 4U;
+            const std::size_t png_abs = bin_start + png_offset_in_bin;
+            {
+                auto bad_crc_glb = *tex_glb;
+                bad_crc_glb[png_abs + 45U] ^= std::byte{0x01};
+                const auto r_crc = ImportTexturedModelFromGlb(bad_crc_glb);
+                Check(!r_crc && r_crc.error().code == InterchangeExportErrorCode::ChecksumMismatch,
+                    "corrupted embedded PNG chunk CRC32 fails ImportTexturedModelFromGlb");
+            }
+
+            // Negative: corrupted Adler-32 with recomputed valid IDAT CRC32 -> ChecksumMismatch.
+            {
+                auto bad_adler_glb = *tex_glb;
+                // Locate IDAT chunk inside embedded PNG (right after 8-byte sig + 25-byte IHDR = 33).
+                const std::size_t idat_off = png_abs + 33U;
+                const std::uint32_t idat_len =
+                    read32_be(std::span<const std::byte>(bad_adler_glb), idat_off);
+                // Flip 1 bit in the last byte of the IDAT payload (Adler-32 trailer).
+                bad_adler_glb[idat_off + 8U + static_cast<std::size_t>(idat_len) - 1U] ^=
+                    std::byte{0x01};
+                // Recompute IDAT chunk CRC32 so chunk framing passes and Adler-32 check fires!
+                const std::uint32_t new_crc = crc32(std::span<const std::byte>(
+                    bad_adler_glb.data() + idat_off + 4U, 4U + static_cast<std::size_t>(idat_len)));
+                write32_be_at(
+                    bad_adler_glb, idat_off + 8U + static_cast<std::size_t>(idat_len), new_crc);
+                const auto r_adler = ImportTexturedModelFromGlb(bad_adler_glb);
+                Check(!r_adler && r_adler.error().code == InterchangeExportErrorCode::ChecksumMismatch,
+                    "corrupted embedded PNG Adler-32 (valid chunk CRC) fails ImportTexturedModelFromGlb");
+            }
+        }
+
+        // Multi-block (>64 KiB) stored-block PNG inside GLB decodes bit-for-bit across blocks.
+        {
+            constexpr std::uint32_t kBigW = 128U;
+            constexpr std::uint32_t kBigH = 130U;
+            std::vector<std::uint8_t> big_rgba(kBigW * kBigH * 4U);
+            for (std::size_t i = 0U; i < big_rgba.size(); ++i)
+                big_rgba[i] = static_cast<std::uint8_t>((i * 29U + 7U) & 0xFFU);
+
+            const auto big_glb = ExportTexturedMeshToGlb(TexturedMeshExportInput{
+                .positions = positions,
+                .uvs = uvs,
+                .indices = indices,
+                .rgba8_pixels = big_rgba,
+                .texture_width = kBigW,
+                .texture_height = kBigH,
+            });
+            Check(big_glb.has_value(), "multi-block (>64 KiB) textured GLB exports cleanly");
+            if (big_glb)
+            {
+                const auto big_imp = ImportTexturedModelFromGlb(*big_glb);
+                Check(big_imp.has_value() && big_imp->embedded_texture.has_value() &&
+                          big_imp->embedded_texture->width == kBigW &&
+                          big_imp->embedded_texture->height == kBigH &&
+                          big_imp->embedded_texture->blocks.size() == 1U &&
+                          big_imp->embedded_texture->blocks[0].planes.size() == 1U &&
+                          big_imp->embedded_texture->blocks[0].planes[0].bytes.size() ==
+                              big_rgba.size(),
+                    "multi-block stored-block PNG inside GLB decodes with exact dimensions");
+                if (big_imp && big_imp->embedded_texture.has_value())
+                {
+                    const auto& decoded_bytes = big_imp->embedded_texture->blocks[0].planes[0].bytes;
+                    bool match = decoded_bytes.size() == big_rgba.size();
+                    for (std::size_t i = 0U; match && i < big_rgba.size(); ++i)
+                    {
+                        if (std::to_integer<std::uint8_t>(decoded_bytes[i]) != big_rgba[i])
+                            match = false;
+                    }
+                    Check(match,
+                        "multi-block stored-block PNG inside GLB decodes every pixel bit-for-bit");
+                }
+            }
+        }
+
+        // UV-only GLB (no embedded PNG or materials): uvs populated, catalog & texture nullopt.
+        {
+            const auto uv_only_glb = ExportTexturedMeshToGlb(TexturedMeshExportInput{
+                .positions = positions,
+                .uvs = uvs,
+                .indices = indices,
+            });
+            Check(uv_only_glb.has_value(), "UV-only GLB exports cleanly for textured importer");
+            if (uv_only_glb)
+            {
+                const auto imp = ImportTexturedModelFromGlb(*uv_only_glb);
+                Check(imp.has_value() && imp->has_texcoord_0 && imp->uvs == uvs &&
+                          !imp->has_embedded_texture && !imp->embedded_texture.has_value() &&
+                          !imp->material_catalog.has_value(),
+                    "UV-only GLB populates uvs without fabricating material_catalog or texture");
+            }
+        }
+    }
+
+    // 3. External image URI rejection & clean-room material naming (never leaks host paths).
+    {
+        std::vector<std::byte> bin;
+        for (const Float3IR& v : std::array<Float3IR, 3>{
+                 Float3IR{0.0F, 0.0F, 0.0F},
+                 Float3IR{1.0F, 0.0F, 0.0F},
+                 Float3IR{0.0F, 1.0F, 0.0F},
+             })
+        {
+            put_f32_le(bin, v.x);
+            put_f32_le(bin, v.y);
+            put_f32_le(bin, v.z);
+        }
+        put16_le(bin, 0U);
+        put16_le(bin, 1U);
+        put16_le(bin, 2U);
+        put16_le(bin, 0U); // align to 44
+
+        // External image URI rejected.
+        const std::string ext_img_uri_json =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"mode\":4}]}],"
+            "\"images\":[{\"uri\":\"file:///C:/secret/tex.png\"}],"
+            "\"buffers\":[{\"byteLength\":42}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6,\"target\":34963}],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]}";
+        const auto r_uri = ImportTexturedModelFromGlb(assemble_glb(ext_img_uri_json, bin));
+        Check(!r_uri && r_uri.error().code == InterchangeExportErrorCode::MalformedContainer,
+            "external image URI rejected by ImportTexturedModelFromGlb");
+
+        // Host path in glTF material name never leaks into MaterialCatalogIR.
+        const std::string leaky_mat_json =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":0,\"mode\":4}]}],"
+            "\"materials\":[{\"name\":\"C:/Users/canary_host_leak/secret.png\"}],"
+            "\"buffers\":[{\"byteLength\":42}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6,\"target\":34963}],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]}";
+        const auto r_mat = ImportTexturedModelFromGlb(assemble_glb(leaky_mat_json, bin));
+        Check(r_mat.has_value() && r_mat->material_catalog.has_value() &&
+                  r_mat->material_catalog->names == std::vector<std::string>{"mat_0"} &&
+                  r_mat->material_catalog->materials.size() == 1U &&
+                  r_mat->material_catalog->materials[0].name_count == 1U &&
+                  r_mat->material_catalog->materials[0].name_indices ==
+                      std::array<std::uint32_t, 3>{0U, 0U, 0U},
+            "glTF untrusted material name is replaced by clean-room mat_0 without leaking host paths");
+
+        // Unsupported image mimeType (image/jpeg) rejected with InvalidImage.
+        std::vector<std::byte> jpeg_bin = bin;
+        put32_be(jpeg_bin, 0xFFD8FFE0U);
+        const std::string jpeg_json =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"mode\":4}]}],"
+            "\"images\":[{\"bufferView\":2,\"mimeType\":\"image/jpeg\"}],"
+            "\"buffers\":[{\"byteLength\":48}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6,\"target\":34963},"
+            "{\"buffer\":0,\"byteOffset\":44,\"byteLength\":4}],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]}";
+        const auto r_jpeg = ImportTexturedModelFromGlb(assemble_glb(jpeg_json, jpeg_bin));
+        Check(!r_jpeg && r_jpeg.error().code == InterchangeExportErrorCode::InvalidImage,
+            "non-PNG embedded image mimeType rejected by ImportTexturedModelFromGlb");
+
+        // Out-of-bounds embedded image bufferView rejected with MalformedContainer.
+        const std::string oob_img_json =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"mode\":4}]}],"
+            "\"images\":[{\"bufferView\":2,\"mimeType\":\"image/png\"}],"
+            "\"buffers\":[{\"byteLength\":48}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6,\"target\":34963},"
+            "{\"buffer\":0,\"byteOffset\":44,\"byteLength\":64}],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]}";
+        const auto r_oob_img = ImportTexturedModelFromGlb(assemble_glb(oob_img_json, jpeg_bin));
+        Check(!r_oob_img &&
+                  r_oob_img.error().code == InterchangeExportErrorCode::MalformedContainer,
+            "out-of-bounds embedded image bufferView rejected by ImportTexturedModelFromGlb");
+    }
+}
 } // namespace
 
 int main()
@@ -1129,6 +1695,7 @@ int main()
     TestGlbExportersAndValidation();
     TestTexturedGlbExporterAndValidation();
     TestGlbSpatialMeshImporter();
+    TestMultiPrimitiveAndTexturedGlbImporter();
     TestWavExporterAndRoundTrip();
     TestPngExporterAndValidation();
 

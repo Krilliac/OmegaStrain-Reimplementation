@@ -1175,11 +1175,21 @@ string(JSON cg_bytes GET "${out_cg}" package_bytes)
 string(JSON cg_sha GET "${out_cg}" sha256)
 string(JSON cg_verts GET "${out_cg}" vertex_count)
 string(JSON cg_tris GET "${out_cg}" triangle_count)
+string(JSON cg_prims GET "${out_cg}" primitives)
+string(JSON cg_mats_cooked GET "${out_cg}" materials_cooked)
+string(JSON cg_texs_cooked GET "${out_cg}" textures_cooked)
 string(JSON cg_spatial GET "${out_cg}" chunk_counts spatial_mesh)
+string(JSON cg_matcat GET "${out_cg}" chunk_counts material_catalog)
+string(JSON cg_texstor GET "${out_cg}" chunk_counts texture_storage)
 if(NOT cg_ver STREQUAL "1" OR
    NOT cg_cmd STREQUAL "cook-glb" OR
-   NOT cg_chunks STREQUAL "1" OR
+   NOT cg_chunks STREQUAL "3" OR
    NOT cg_spatial STREQUAL "1" OR
+   NOT cg_matcat STREQUAL "1" OR
+   NOT cg_texstor STREQUAL "1" OR
+   NOT cg_prims STREQUAL "1" OR
+   NOT cg_mats_cooked STREQUAL "1" OR
+   NOT cg_texs_cooked STREQUAL "1" OR
    cg_verts LESS 3 OR
    cg_tris LESS 1)
     message(FATAL_ERROR "cook-glb manifest mismatch: ${out_cg}")
@@ -1218,11 +1228,19 @@ assert_no_canary("${out_cg_ver}" "cook-glb verify-package stdout")
 string(JSON cgv_sha GET "${out_cg_ver}" sha256)
 string(JSON cgv_bytes GET "${out_cg_ver}" package_bytes)
 string(JSON cgv_chunks GET "${out_cg_ver}" chunk_count)
-if(NOT cgv_sha STREQUAL "${cg_sha}" OR NOT cgv_bytes STREQUAL "${cg_bytes}" OR NOT cgv_chunks STREQUAL "1")
+string(JSON cgv_spatial GET "${out_cg_ver}" chunk_counts spatial_mesh)
+string(JSON cgv_matcat GET "${out_cg_ver}" chunk_counts material_catalog)
+string(JSON cgv_texstor GET "${out_cg_ver}" chunk_counts texture_storage)
+if(NOT cgv_sha STREQUAL "${cg_sha}" OR
+   NOT cgv_bytes STREQUAL "${cg_bytes}" OR
+   NOT cgv_chunks STREQUAL "3" OR
+   NOT cgv_spatial STREQUAL "1" OR
+   NOT cgv_matcat STREQUAL "1" OR
+   NOT cgv_texstor STREQUAL "1")
     message(FATAL_ERROR "verify-package on cook-glb output mismatch: ${out_cg_ver}")
 endif()
 
-# inspect-package on cook-glb output confirms canonical glb/mesh/<sanitized-stem> key.
+# inspect-package on cook-glb output confirms canonical SpatialMesh + MaterialCatalog + TextureStorage chunks.
 execute_process(
     COMMAND "${OMEGA_ASSETC_EXECUTABLE}" inspect-package "${glb_cooked_pkg}"
     RESULT_VARIABLE rc_cg_insp
@@ -1240,12 +1258,15 @@ file(WRITE "${verify_glb_inspect}" [=[
 import json, sys
 doc = json.loads(sys.argv[1])
 assert doc["command"] == "inspect-package"
-assert doc["chunk_count"] == 1
+assert doc["chunk_count"] == 3
 assert doc["dependency_graph_ok"] is True
-assert doc["chunk_counts"]["spatial_mesh"] == 1
-assert len(doc["chunks"]) == 1
-ch = doc["chunks"][0]
-assert ch["kind"] == "spatial_mesh" and ch["name"] == "glb/mesh/dcc_prop_mesh" and ch["payload_bytes"] > 0
+cc = doc["chunk_counts"]
+assert cc["spatial_mesh"] == 1 and cc["material_catalog"] == 1 and cc["texture_storage"] == 1
+assert len(doc["chunks"]) == 3
+by_kind = {ch["kind"]: ch for ch in doc["chunks"]}
+assert by_kind["spatial_mesh"]["name"] == "glb/mesh/dcc_prop_mesh" and by_kind["spatial_mesh"]["payload_bytes"] > 0
+assert by_kind["material_catalog"]["name"] == "glb/materials" and by_kind["material_catalog"]["payload_bytes"] > 0
+assert by_kind["texture_storage"]["name"] == "glb/texture_0" and by_kind["texture_storage"]["payload_bytes"] >= 16 * 16 * 4
 ]=])
 execute_process(
     COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_glb_inspect}" "${out_cg_insp}"
@@ -1257,7 +1278,7 @@ if(NOT rc_cgi_py STREQUAL "0")
     message(FATAL_ERROR "cook-glb inspect-package check failed: ${out_cgi_py}\n${err_cgi_py}\nRAW:\n${out_cg_insp}")
 endif()
 
-# export-package closes the loop back to a valid glTF 2.0 .glb.
+# export-package closes the loop back to a valid glTF 2.0 .glb (skipping MaterialCatalog + TextureStorage).
 execute_process(
     COMMAND "${OMEGA_ASSETC_EXECUTABLE}" export-package "${glb_cooked_pkg}" --out-dir "${glb_loop_export_dir}"
     RESULT_VARIABLE rc_cg_exp
@@ -1272,14 +1293,260 @@ endif()
 string(JSON cge_glb GET "${out_cg_exp}" exported_glb)
 string(JSON cge_wav GET "${out_cg_exp}" exported_wav)
 string(JSON cge_skip GET "${out_cg_exp}" skipped_chunks)
-if(NOT cge_glb STREQUAL "1" OR NOT cge_wav STREQUAL "0" OR NOT cge_skip STREQUAL "0")
+if(NOT cge_glb STREQUAL "1" OR NOT cge_wav STREQUAL "0" OR NOT cge_skip STREQUAL "2")
     message(FATAL_ERROR "export-package on cook-glb output mismatch: ${out_cg_exp}")
 endif()
 if(NOT EXISTS "${glb_loop_export_dir}/chunk_0000.glb")
     message(FATAL_ERROR "export-package on cook-glb output did not write chunk_0000.glb")
 endif()
 
-# cook-tree discovers and cooks .glb alongside .vag under --strict.
+# Re-cooking the untextured exported chunk_0000.glb emits 1 SpatialMesh chunk and 0 materials/textures.
+set(untex_glb_pkg "${OMEGA_TEST_WORK_ROOT}/canary_untex_glb.oocook")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-glb "${glb_loop_export_dir}/chunk_0000.glb" --output "${untex_glb_pkg}"
+    RESULT_VARIABLE rc_cg_untex
+    OUTPUT_VARIABLE out_cg_untex
+    ERROR_VARIABLE err_cg_untex
+    TIMEOUT 15
+)
+normalize_text(out_cg_untex "${out_cg_untex}")
+if(NOT rc_cg_untex STREQUAL "0" OR NOT err_cg_untex STREQUAL "")
+    message(FATAL_ERROR "cook-glb on untextured exported GLB failed (rc=${rc_cg_untex}): ${err_cg_untex}")
+endif()
+assert_no_canary("${out_cg_untex}" "untextured cook-glb stdout")
+string(JSON cgu_chunks GET "${out_cg_untex}" chunk_count)
+string(JSON cgu_prims GET "${out_cg_untex}" primitives)
+string(JSON cgu_mats GET "${out_cg_untex}" materials_cooked)
+string(JSON cgu_texs GET "${out_cg_untex}" textures_cooked)
+if(NOT cgu_chunks STREQUAL "1" OR NOT cgu_prims STREQUAL "1" OR NOT cgu_mats STREQUAL "0" OR NOT cgu_texs STREQUAL "0")
+    message(FATAL_ERROR "untextured cook-glb manifest mismatch: ${out_cg_untex}")
+endif()
+
+# Synthetic multi-primitive textured GLB (2 meshes, 3 primitives, 4x4 stored-block PNG + material):
+# verify cook-glb, verify-package, and inspect-package with zero canary leakage.
+set(multi_tex_glb "${OMEGA_TEST_WORK_ROOT}/multi_prim_textured.glb")
+set(multi_tex_pkg "${OMEGA_TEST_WORK_ROOT}/canary_multi_tex.oocook")
+set(make_multi_tex_glb "${OMEGA_TEST_WORK_ROOT}/make_multi_tex_glb.py")
+file(WRITE "${make_multi_tex_glb}" [=[
+import json, pathlib, struct, sys, zlib
+
+out_path = pathlib.Path(sys.argv[1])
+
+def png_chunk(tag: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+w, h = 4, 4
+ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+scanlines = bytearray()
+for y in range(h):
+    scanlines.append(0)  # filter type 0 (None)
+    for x in range(w):
+        shade = 220 if ((x + y) % 2 == 0) else 60
+        scanlines.extend((shade, shade, 240, 255))
+adler = zlib.adler32(scanlines) & 0xFFFFFFFF
+zlib_stream = (
+    b"\x78\x01"
+    + struct.pack("<BHH", 1, len(scanlines), (~len(scanlines)) & 0xFFFF)
+    + bytes(scanlines)
+    + struct.pack(">I", adler)
+)
+png_bytes = (
+    b"\x89PNG\r\n\x1a\n"
+    + png_chunk(b"IHDR", ihdr)
+    + png_chunk(b"IDAT", zlib_stream)
+    + png_chunk(b"IEND", b"")
+)
+
+bin_buf = bytearray()
+# Prim 0: 3 verts (36B at 0), 3 uvs (24B at 36), 3 u16 indices (6B at 60) + 2B pad -> 68
+bin_buf += struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+bin_buf += struct.pack("<6f", 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+bin_buf += struct.pack("<3H", 0, 1, 2) + b"\x00\x00"
+# Prim 1: 3 verts (36B at 68), 3 uvs (24B at 104), 3 u16 indices (6B at 128) + 2B pad -> 136
+bin_buf += struct.pack("<9f", 2.0, 0.0, 0.0, 3.0, 0.0, 0.0, 2.0, 1.0, 0.0)
+bin_buf += struct.pack("<6f", 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+bin_buf += struct.pack("<3H", 0, 1, 2) + b"\x00\x00"
+# Prim 2: 3 verts (36B at 136), 3 uvs (24B at 172), 3 u32 indices (12B at 196) -> 208
+bin_buf += struct.pack("<9f", 0.0, 2.0, 0.0, 1.0, 2.0, 1.0, 0.0, 3.0, 1.0)
+bin_buf += struct.pack("<6f", 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+bin_buf += struct.pack("<3I", 0, 1, 2)
+png_offset = len(bin_buf)
+assert png_offset == 208
+bin_buf += png_bytes
+unpadded_bin_len = len(bin_buf)
+while len(bin_buf) % 4 != 0:
+    bin_buf.append(0)
+
+gltf = {
+    "asset": {"version": "2.0"},
+    "meshes": [
+        {
+            "primitives": [
+                {"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0, "mode": 4},
+                {"attributes": {"POSITION": 3, "TEXCOORD_0": 4}, "indices": 5, "material": 0, "mode": 4},
+            ]
+        },
+        {
+            "primitives": [
+                {"attributes": {"POSITION": 6, "TEXCOORD_0": 7}, "indices": 8, "material": 0, "mode": 4},
+            ]
+        },
+    ],
+    "materials": [
+        {
+            "name": "canary_secret_material_path",
+            "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+        }
+    ],
+    "textures": [{"source": 0}],
+    "images": [{"bufferView": 9, "mimeType": "image/png"}],
+    "buffers": [{"byteLength": unpadded_bin_len}],
+    "bufferViews": [
+        {"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+        {"buffer": 0, "byteOffset": 36, "byteLength": 24, "target": 34962},
+        {"buffer": 0, "byteOffset": 60, "byteLength": 6, "target": 34963},
+        {"buffer": 0, "byteOffset": 68, "byteLength": 36, "target": 34962},
+        {"buffer": 0, "byteOffset": 104, "byteLength": 24, "target": 34962},
+        {"buffer": 0, "byteOffset": 128, "byteLength": 6, "target": 34963},
+        {"buffer": 0, "byteOffset": 136, "byteLength": 36, "target": 34962},
+        {"buffer": 0, "byteOffset": 172, "byteLength": 24, "target": 34962},
+        {"buffer": 0, "byteOffset": 196, "byteLength": 12, "target": 34963},
+        {"buffer": 0, "byteOffset": png_offset, "byteLength": len(png_bytes)},
+    ],
+    "accessors": [
+        {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+        {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"},
+        {"bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR"},
+        {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3"},
+        {"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC2"},
+        {"bufferView": 5, "componentType": 5123, "count": 3, "type": "SCALAR"},
+        {"bufferView": 6, "componentType": 5126, "count": 3, "type": "VEC3"},
+        {"bufferView": 7, "componentType": 5126, "count": 3, "type": "VEC2"},
+        {"bufferView": 8, "componentType": 5125, "count": 3, "type": "SCALAR"},
+    ],
+}
+json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+while len(json_bytes) % 4 != 0:
+    json_bytes += b" "
+total_len = 12 + 8 + len(json_bytes) + 8 + len(bin_buf)
+glb = (
+    struct.pack("<4sII", b"glTF", 2, total_len)
+    + struct.pack("<II", len(json_bytes), 0x4E4F534A)
+    + json_bytes
+    + struct.pack("<II", len(bin_buf), 0x004E4942)
+    + bytes(bin_buf)
+)
+out_path.write_bytes(glb)
+]=])
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${make_multi_tex_glb}" "${multi_tex_glb}"
+    RESULT_VARIABLE rc_mt_gen
+    OUTPUT_VARIABLE out_mt_gen
+    ERROR_VARIABLE err_mt_gen
+)
+if(NOT rc_mt_gen STREQUAL "0")
+    message(FATAL_ERROR "failed to synthesize multi-primitive textured GLB: ${out_mt_gen}\n${err_mt_gen}")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-glb "${multi_tex_glb}" --output "${multi_tex_pkg}"
+    RESULT_VARIABLE rc_mt_cook
+    OUTPUT_VARIABLE out_mt_cook
+    ERROR_VARIABLE err_mt_cook
+    TIMEOUT 15
+)
+normalize_text(out_mt_cook "${out_mt_cook}")
+normalize_text(err_mt_cook "${err_mt_cook}")
+if(NOT rc_mt_cook STREQUAL "0" OR NOT err_mt_cook STREQUAL "")
+    message(FATAL_ERROR "cook-glb on multi-primitive textured GLB failed (rc=${rc_mt_cook}): stdout=[${out_mt_cook}] stderr=[${err_mt_cook}]")
+endif()
+assert_no_canary("${out_mt_cook}" "multi-prim textured cook-glb stdout")
+assert_no_canary("${err_mt_cook}" "multi-prim textured cook-glb stderr")
+string(FIND "${out_mt_cook}" "multi_prim_textured" leak_mt_name)
+if(NOT leak_mt_name EQUAL -1)
+    message(FATAL_ERROR "multi-prim textured cook-glb stdout leaked input filename: ${out_mt_cook}")
+endif()
+
+string(JSON mt_chunks GET "${out_mt_cook}" chunk_count)
+string(JSON mt_verts GET "${out_mt_cook}" vertex_count)
+string(JSON mt_tris GET "${out_mt_cook}" triangle_count)
+string(JSON mt_prims GET "${out_mt_cook}" primitives)
+string(JSON mt_mats GET "${out_mt_cook}" materials_cooked)
+string(JSON mt_texs GET "${out_mt_cook}" textures_cooked)
+string(JSON mt_sha GET "${out_mt_cook}" sha256)
+string(JSON mt_bytes GET "${out_mt_cook}" package_bytes)
+string(JSON mt_sp GET "${out_mt_cook}" chunk_counts spatial_mesh)
+string(JSON mt_mc GET "${out_mt_cook}" chunk_counts material_catalog)
+string(JSON mt_tx GET "${out_mt_cook}" chunk_counts texture_storage)
+if(NOT mt_chunks STREQUAL "3" OR
+   NOT mt_verts STREQUAL "9" OR
+   NOT mt_tris STREQUAL "3" OR
+   NOT mt_prims STREQUAL "3" OR
+   NOT mt_mats STREQUAL "1" OR
+   NOT mt_texs STREQUAL "1" OR
+   NOT mt_sp STREQUAL "1" OR
+   NOT mt_mc STREQUAL "1" OR
+   NOT mt_tx STREQUAL "1")
+    message(FATAL_ERROR "multi-prim textured cook-glb manifest mismatch: ${out_mt_cook}")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" verify-package "${multi_tex_pkg}"
+    RESULT_VARIABLE rc_mt_ver
+    OUTPUT_VARIABLE out_mt_ver
+    ERROR_VARIABLE err_mt_ver
+    TIMEOUT 15
+)
+normalize_text(out_mt_ver "${out_mt_ver}")
+if(NOT rc_mt_ver STREQUAL "0" OR NOT err_mt_ver STREQUAL "")
+    message(FATAL_ERROR "verify-package on multi-prim textured GLB pkg failed (rc=${rc_mt_ver}): ${err_mt_ver}")
+endif()
+assert_no_canary("${out_mt_ver}" "multi-prim textured verify-package stdout")
+string(JSON mtv_sha GET "${out_mt_ver}" sha256)
+string(JSON mtv_bytes GET "${out_mt_ver}" package_bytes)
+string(JSON mtv_chunks GET "${out_mt_ver}" chunk_count)
+if(NOT mtv_sha STREQUAL "${mt_sha}" OR NOT mtv_bytes STREQUAL "${mt_bytes}" OR NOT mtv_chunks STREQUAL "3")
+    message(FATAL_ERROR "verify-package on multi-prim textured GLB pkg mismatch: ${out_mt_ver}")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" inspect-package "${multi_tex_pkg}"
+    RESULT_VARIABLE rc_mt_insp
+    OUTPUT_VARIABLE out_mt_insp
+    ERROR_VARIABLE err_mt_insp
+    TIMEOUT 15
+)
+normalize_text(out_mt_insp "${out_mt_insp}")
+if(NOT rc_mt_insp STREQUAL "0" OR NOT err_mt_insp STREQUAL "")
+    message(FATAL_ERROR "inspect-package on multi-prim textured GLB pkg failed (rc=${rc_mt_insp}): ${err_mt_insp}")
+endif()
+assert_no_canary("${out_mt_insp}" "multi-prim textured inspect-package stdout")
+set(verify_mt_inspect "${OMEGA_TEST_WORK_ROOT}/verify_mt_inspect.py")
+file(WRITE "${verify_mt_inspect}" [=[
+import json, sys
+doc = json.loads(sys.argv[1])
+assert doc["command"] == "inspect-package"
+assert doc["chunk_count"] == 3
+assert doc["dependency_graph_ok"] is True
+cc = doc["chunk_counts"]
+assert cc["spatial_mesh"] == 1 and cc["material_catalog"] == 1 and cc["texture_storage"] == 1
+by_kind = {ch["kind"]: ch for ch in doc["chunks"]}
+assert by_kind["spatial_mesh"]["name"] == "glb/mesh/multi_prim_textured" and by_kind["spatial_mesh"]["payload_bytes"] > 0
+assert by_kind["material_catalog"]["name"] == "glb/materials" and by_kind["material_catalog"]["payload_bytes"] > 0
+assert by_kind["texture_storage"]["name"] == "glb/texture_0" and by_kind["texture_storage"]["payload_bytes"] >= 64
+]=])
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_mt_inspect}" "${out_mt_insp}"
+    RESULT_VARIABLE rc_mti_py
+    OUTPUT_VARIABLE out_mti_py
+    ERROR_VARIABLE err_mti_py
+)
+if(NOT rc_mti_py STREQUAL "0")
+    message(FATAL_ERROR "multi-prim textured inspect-package check failed: ${out_mti_py}\n${err_mti_py}\nRAW:\n${out_mt_insp}")
+endif()
+
+# cook-tree discovers and cooks textured .glb (SpatialMesh + MaterialCatalog + TextureStorage) alongside .vag under --strict.
 set(glb_tree "${OMEGA_TEST_WORK_ROOT}/canary_glb_tree")
 file(MAKE_DIRECTORY "${glb_tree}")
 file(COPY_FILE "${sample_glb_out}" "${glb_tree}/canary_dcc_mesh.glb")
@@ -1300,10 +1567,18 @@ endif()
 assert_no_canary("${out_gt}" "cook-tree .glb stdout")
 string(JSON gt_chunks GET "${out_gt}" chunk_count)
 string(JSON gt_spatial GET "${out_gt}" chunk_counts spatial_mesh)
+string(JSON gt_matcat GET "${out_gt}" chunk_counts material_catalog)
+string(JSON gt_texstor GET "${out_gt}" chunk_counts texture_storage)
 string(JSON gt_pcm GET "${out_gt}" chunk_counts mono_pcm16)
 string(JSON gt_fail GET "${out_gt}" failed_files)
 string(JSON gt_unsup GET "${out_gt}" unsupported_files)
-if(NOT gt_chunks STREQUAL "2" OR NOT gt_spatial STREQUAL "1" OR NOT gt_pcm STREQUAL "1" OR NOT gt_fail STREQUAL "0" OR NOT gt_unsup STREQUAL "0")
+if(NOT gt_chunks STREQUAL "4" OR
+   NOT gt_spatial STREQUAL "1" OR
+   NOT gt_matcat STREQUAL "1" OR
+   NOT gt_texstor STREQUAL "1" OR
+   NOT gt_pcm STREQUAL "1" OR
+   NOT gt_fail STREQUAL "0" OR
+   NOT gt_unsup STREQUAL "0")
     message(FATAL_ERROR "cook-tree with .glb manifest mismatch: ${out_gt}")
 endif()
 

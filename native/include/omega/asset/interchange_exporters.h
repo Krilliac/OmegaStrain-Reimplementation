@@ -1,13 +1,16 @@
 #pragma once
 
 #include "omega/asset/audio_ir.h"
+#include "omega/asset/material_catalog_ir.h"
 #include "omega/asset/model_ir.h"
 #include "omega/asset/spatial_mesh_ir.h"
+#include "omega/asset/texture_storage_ir.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -36,6 +39,8 @@ inline constexpr std::uint64_t kGlbImportHardMaxBytes = 32ULL * 1024ULL * 1024UL
 inline constexpr std::uint32_t kGlbImportHardMaxVertices = 65'535U;
 inline constexpr std::uint32_t kGlbImportHardMaxTriangles = 131'072U;
 inline constexpr float kGlbImportHardMaxCoordinateAbs = 1.0e6F;
+inline constexpr std::uint32_t kGlbImportHardMaxPrimitives = 256U;
+inline constexpr std::uint32_t kGlbImportHardMaxTextureDimension = 4096U;
 
 struct GlbImportLimits final
 {
@@ -43,6 +48,8 @@ struct GlbImportLimits final
     std::uint32_t maximum_vertices = kGlbImportHardMaxVertices;
     std::uint32_t maximum_triangles = kGlbImportHardMaxTriangles;
     float maximum_coordinate_abs = kGlbImportHardMaxCoordinateAbs;
+    std::uint32_t maximum_primitives = kGlbImportHardMaxPrimitives;
+    std::uint32_t maximum_image_dimension = kGlbImportHardMaxTextureDimension;
 
     [[nodiscard]] bool operator==(const GlbImportLimits&) const = default;
 };
@@ -139,6 +146,23 @@ struct TexturedGlbContainerSummary final
     [[nodiscard]] bool operator==(const TexturedGlbContainerSummary&) const = default;
 };
 
+// Fully owned result of importing a multi-mesh/multi-primitive glTF 2.0 .glb
+// container with optional per-vertex TEXCOORD_0 UVs, clean-room deterministic
+// material catalog, and decoded embedded stored-block RGBA8 PNG texture.
+struct ImportedTexturedGlbModel final
+{
+    SpatialMeshIR spatial_mesh;
+    std::vector<std::array<float, 2>> uvs;
+    std::optional<MaterialCatalogIR> material_catalog;
+    std::optional<TextureStorageIR> embedded_texture;
+    std::uint32_t mesh_count = 0U;
+    std::uint32_t primitive_count = 0U;
+    bool has_texcoord_0 = false;
+    bool has_embedded_texture = false;
+
+    [[nodiscard]] bool operator==(const ImportedTexturedGlbModel&) const = default;
+};
+
 // [any thread; reentrant] Exports a canonical SpatialMeshIR into a self-contained glTF 2.0
 // binary (.glb) with finite POSITION bounds and flat triangle indices. Zero external URIs.
 // Rejects empty meshes, non-finite coordinates, out-of-range vertex indices, and budget
@@ -179,15 +203,30 @@ struct TexturedGlbContainerSummary final
 [[nodiscard]] InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
     std::span<const std::byte> glb_bytes, const ExportLimits& limits = {}) noexcept;
 
-// [any thread; reentrant] Imports a self-contained glTF 2.0 binary (.glb) into
-// a canonical SpatialMeshIR (vertices, triangles, single-leaf AABB bounds, and
-// leaf triangle references). Supports POSITION (VEC3 FLOAT), INDICES (SCALAR
-// UNSIGNED_SHORT or UNSIGNED_INT), and optional TEXCOORD_0 (VEC2 FLOAT,
-// validated for finiteness if present). Rejects external URIs, truncated or
-// unaligned chunks, byteStride on INDICES, non-finite or out-of-range
-// coordinates, out-of-range vertex indices, and oversized counts prior to
-// allocating mesh buffers.
+// [any thread; reentrant] Imports a self-contained glTF 2.0 binary (.glb) across
+// all meshes and primitives (meshes[*].primitives[*], bounded by
+// limits.maximum_primitives) into a single merged canonical SpatialMeshIR
+// (vertices, re-indexed triangles, single-leaf AABB bounds, and leaf triangle
+// references). Supports TRIANGLES mode (4), POSITION (VEC3 FLOAT), INDICES
+// (SCALAR UNSIGNED_SHORT or UNSIGNED_INT, count divisible by 3, no byteStride),
+// and optional TEXCOORD_0 (VEC2 FLOAT, validated for finiteness if present).
+// Rejects external URIs, truncated or unaligned chunks, non-triangle primitive
+// modes, byteStride on INDICES, non-finite or out-of-range coordinates,
+// out-of-range vertex indices, and oversized combined counts prior to allocating
+// merged mesh buffers.
 [[nodiscard]] InterchangeResult<SpatialMeshIR> ImportSpatialMeshFromGlb(
+    std::span<const std::byte> glb_bytes,
+    const GlbImportLimits& limits = {}) noexcept;
+
+// [any thread; reentrant] Imports a self-contained multi-mesh/multi-primitive
+// glTF 2.0 binary (.glb) into an owned ImportedTexturedGlbModel: merged
+// SpatialMeshIR, per-vertex TEXCOORD_0 UVs (when provided by every primitive),
+// clean-room deterministic MaterialCatalogIR (when materials or images are
+// declared, never host paths), and decoded embedded stored-block RGBA8 PNG
+// TextureStorageIR (Packed32, 1 block, 1 plane). Rejects external URIs,
+// out-of-bounds image bufferViews, corrupt PNG CRC-32/Adler-32/framing,
+// non-triangle primitive modes, and oversized budgets prior to allocation.
+[[nodiscard]] InterchangeResult<ImportedTexturedGlbModel> ImportTexturedModelFromGlb(
     std::span<const std::byte> glb_bytes,
     const GlbImportLimits& limits = {}) noexcept;
 

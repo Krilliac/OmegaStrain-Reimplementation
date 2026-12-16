@@ -7,8 +7,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -889,6 +891,1102 @@ private:
     }
     return false;
 }
+
+[[nodiscard]] InterchangeResult<TextureStorageIR> DecodeUncompressedRgba8Png(
+    const std::span<const std::byte> png_bytes,
+    const std::uint32_t max_dimension,
+    const std::uint64_t max_input_bytes) noexcept
+{
+    if (max_dimension == 0U || max_input_bytes == 0U)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+            "png decoder limits must be positive"));
+    }
+    const std::uint32_t clamped_dim =
+        std::min(max_dimension, kGlbImportHardMaxTextureDimension);
+    const std::uint64_t clamped_bytes = std::min(max_input_bytes, kGlbImportHardMaxBytes);
+    if (png_bytes.size() > clamped_bytes)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+            "png payload exceeds decoder byte budget"));
+    }
+    if (png_bytes.size() < 8U + 25U + 12U)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+            "png container is truncated"));
+    }
+    for (std::size_t i = 0U; i < kPngSignature.size(); ++i)
+    {
+        if (ByteAt(png_bytes, i) != kPngSignature[i])
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "png signature is invalid"));
+        }
+    }
+
+    try
+    {
+        std::size_t cursor = 8U;
+        bool seen_ihdr = false;
+        bool seen_idat = false;
+        bool idat_closed = false;
+        bool seen_iend = false;
+        std::uint32_t width = 0U;
+        std::uint32_t height = 0U;
+        std::uint64_t idat_payload_bytes = 0U;
+        std::vector<std::byte> combined_idat;
+
+        while (cursor < png_bytes.size())
+        {
+            if (seen_iend)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "png container has trailing bytes after IEND"));
+            }
+            if (png_bytes.size() - cursor < 12U)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "png chunk header is truncated"));
+            }
+            const std::uint32_t length = ReadBe32(png_bytes, cursor);
+            if (length > png_bytes.size() - cursor - 12U)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "png chunk payload exceeds container size"));
+            }
+            const std::string_view chunk_type(
+                reinterpret_cast<const char*>(png_bytes.data() + cursor + 4U), 4U);
+            const std::span<const std::byte> crc_span(
+                png_bytes.data() + cursor + 4U, 4U + static_cast<std::size_t>(length));
+            const std::uint32_t expected_crc =
+                ReadBe32(png_bytes, cursor + 8U + static_cast<std::size_t>(length));
+            if (ComputeCrc32(crc_span) != expected_crc)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::ChecksumMismatch,
+                    "png chunk CRC32 mismatch"));
+            }
+
+            const std::span<const std::byte> payload(
+                png_bytes.data() + cursor + 8U, static_cast<std::size_t>(length));
+
+            if (!seen_ihdr)
+            {
+                if (chunk_type != "IHDR" || payload.size() != 13U)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "png must begin with a 13-byte IHDR chunk"));
+                }
+                width = ReadBe32(payload, 0U);
+                height = ReadBe32(payload, 4U);
+                const std::uint8_t bit_depth = ByteAt(payload, 8U);
+                const std::uint8_t color_type = ByteAt(payload, 9U);
+                const std::uint8_t compression = ByteAt(payload, 10U);
+                const std::uint8_t filter = ByteAt(payload, 11U);
+                const std::uint8_t interlace = ByteAt(payload, 12U);
+                if (width == 0U || height == 0U)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidImage,
+                        "png dimensions must be positive"));
+                }
+                if (width > clamped_dim || height > clamped_dim)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                        "png dimensions exceed decoder budget"));
+                }
+                if (bit_depth != 8U || color_type != 6U || compression != 0U || filter != 0U ||
+                    interlace != 0U)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidImage,
+                        "png decoder requires 8-bit non-interlaced RGBA8 format"));
+                }
+                seen_ihdr = true;
+            }
+            else if (chunk_type == "IHDR")
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "png container contains duplicate IHDR chunk"));
+            }
+            else if (chunk_type == "IDAT")
+            {
+                if (idat_closed)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "png IDAT chunks must be consecutive"));
+                }
+                seen_idat = true;
+                std::uint64_t next_idat = 0U;
+                if (!CheckedAdd(idat_payload_bytes, payload.size(), next_idat) ||
+                    next_idat > clamped_bytes)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                        "png IDAT payload exceeds decoder budget"));
+                }
+                idat_payload_bytes = next_idat;
+                combined_idat.insert(combined_idat.end(), payload.begin(), payload.end());
+            }
+            else if (chunk_type == "IEND")
+            {
+                if (!payload.empty())
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "png IEND chunk must be empty"));
+                }
+                if (seen_idat)
+                    idat_closed = true;
+                seen_iend = true;
+            }
+            else
+            {
+                if (seen_idat)
+                    idat_closed = true;
+            }
+            cursor += 12U + static_cast<std::size_t>(length);
+        }
+
+        if (!seen_ihdr || !seen_iend || !seen_idat || combined_idat.size() < 6U)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "png container missing required IHDR, IDAT, or IEND chunks"));
+        }
+
+        const std::uint8_t cmf = ByteAt(combined_idat, 0U);
+        const std::uint8_t flg = ByteAt(combined_idat, 1U);
+        const std::uint8_t cinfo = static_cast<std::uint8_t>((cmf >> 4U) & 0x0FU);
+        if ((cmf & 0x0FU) != 8U || cinfo > 7U ||
+            ((static_cast<std::uint16_t>(cmf) << 8U) | flg) % 31U != 0U || (flg & 0x20U) != 0U)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "png zlib header is invalid"));
+        }
+
+        std::uint64_t row_bytes = 0U;
+        std::uint64_t expected_rgba_bytes = 0U;
+        std::uint64_t scanline_stride = 0U;
+        std::uint64_t expected_filtered = 0U;
+        if (!CheckedMul(width, 4U, row_bytes) ||
+            !CheckedMul(row_bytes, height, expected_rgba_bytes) ||
+            !CheckedAdd(row_bytes, 1U, scanline_stride) ||
+            !CheckedMul(scanline_stride, height, expected_filtered) ||
+            expected_rgba_bytes > std::numeric_limits<std::uint32_t>::max())
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::Overflow,
+                "png decoded byte size overflows"));
+        }
+
+        const std::size_t zdata_end = combined_idat.size() - 4U;
+        // Stored deflate blocks (BTYPE=00) never compress data, so raw filtered
+        // byte count cannot exceed the available deflate stream payload bytes.
+        if (expected_filtered > static_cast<std::uint64_t>(zdata_end - 2U))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "png stored deflate stream is smaller than IHDR scanline payload"));
+        }
+
+        std::vector<std::byte> pixels;
+        pixels.reserve(static_cast<std::size_t>(expected_rgba_bytes));
+
+        std::size_t zcursor = 2U;
+        std::uint64_t decoded_bytes = 0U;
+        std::uint64_t pos_in_scanline = 0U;
+        std::uint32_t adler_s1 = 1U;
+        std::uint32_t adler_s2 = 0U;
+        bool seen_final_block = false;
+
+        while (zcursor < zdata_end)
+        {
+            if (seen_final_block || zdata_end - zcursor < 5U)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "png stored deflate block framing is invalid"));
+            }
+            const std::uint8_t header = ByteAt(combined_idat, zcursor);
+            const std::uint8_t btype = static_cast<std::uint8_t>((header >> 1U) & 0x03U);
+            if (btype != 0U || (header & 0xF8U) != 0U)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidImage,
+                    "png decoder supports uncompressed stored deflate blocks only"));
+            }
+            seen_final_block = (header & 0x01U) != 0U;
+            const std::uint16_t len = ReadLe16(combined_idat, zcursor + 1U);
+            const std::uint16_t nlen = ReadLe16(combined_idat, zcursor + 3U);
+            if (static_cast<std::uint16_t>(len ^ nlen) != 0xFFFFU ||
+                static_cast<std::size_t>(len) > zdata_end - (zcursor + 5U))
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "png stored deflate block length complement mismatch"));
+            }
+            zcursor += 5U;
+            if (static_cast<std::uint64_t>(len) > expected_filtered - decoded_bytes)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "png stored deflate payload exceeds IHDR scanline bytes"));
+            }
+            for (std::size_t i = 0U; i < static_cast<std::size_t>(len); ++i)
+            {
+                const std::uint8_t value = ByteAt(combined_idat, zcursor + i);
+                adler_s1 = (adler_s1 + value) % kAdler32Modulus;
+                adler_s2 = (adler_s2 + adler_s1) % kAdler32Modulus;
+                if (pos_in_scanline == 0U)
+                {
+                    if (value > 4U)
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "png scanline filter byte is out of range"));
+                    }
+                    if (value != 0U)
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidImage,
+                            "png decoder supports filter type 0 scanlines only"));
+                    }
+                }
+                else
+                {
+                    pixels.push_back(static_cast<std::byte>(value));
+                }
+                ++pos_in_scanline;
+                if (pos_in_scanline == scanline_stride)
+                    pos_in_scanline = 0U;
+            }
+            decoded_bytes += len;
+            zcursor += len;
+        }
+
+        if (!seen_final_block || decoded_bytes != expected_filtered ||
+            pixels.size() != expected_rgba_bytes)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "png decoded scanline byte count does not match IHDR"));
+        }
+
+        const std::uint32_t stored_adler = ReadBe32(combined_idat, zdata_end);
+        const std::uint32_t computed_adler = (adler_s2 << 16U) | adler_s1;
+        if (stored_adler != computed_adler)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::ChecksumMismatch,
+                "png zlib Adler-32 checksum mismatch"));
+        }
+
+        TextureStoragePlaneIR plane{};
+        plane.width = width;
+        plane.height = height;
+        plane.element_encoding = TextureTransferElementEncoding::Packed32;
+        plane.bytes = std::move(pixels);
+
+        TextureStorageBlockIR block{};
+        block.planes.push_back(std::move(plane));
+
+        TextureStorageIR texture{};
+        texture.width = width;
+        texture.height = height;
+        texture.sample_encoding = TextureSampleEncoding::Packed32;
+        texture.blocks.push_back(std::move(block));
+        return texture;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::AllocationFailed,
+            "png decoder allocation failed"));
+    }
+    catch (const std::length_error&)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::Overflow,
+            "png decoder length overflow"));
+    }
+    catch (...)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+            "png decoder unexpected failure"));
+    }
+}
+
+[[nodiscard]] InterchangeResult<ImportedTexturedGlbModel> ImportGlbModelInternal(
+    const std::span<const std::byte> glb_bytes,
+    const GlbImportLimits& requested_limits,
+    const bool decode_materials_and_textures) noexcept
+{
+    if (!std::isfinite(requested_limits.maximum_coordinate_abs))
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+            "glb import maximum_coordinate_abs must be finite"));
+    }
+    if (requested_limits.maximum_glb_bytes == 0U || requested_limits.maximum_vertices == 0U ||
+        requested_limits.maximum_triangles == 0U || !(requested_limits.maximum_coordinate_abs > 0.0F) ||
+        requested_limits.maximum_primitives == 0U ||
+        requested_limits.maximum_image_dimension == 0U)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+            "glb import limits must be positive"));
+    }
+
+    const GlbImportLimits limits{
+        .maximum_glb_bytes = std::min(requested_limits.maximum_glb_bytes, kGlbImportHardMaxBytes),
+        .maximum_vertices = std::min(requested_limits.maximum_vertices, kGlbImportHardMaxVertices),
+        .maximum_triangles =
+            std::min(requested_limits.maximum_triangles, kGlbImportHardMaxTriangles),
+        .maximum_coordinate_abs =
+            std::min(requested_limits.maximum_coordinate_abs, kGlbImportHardMaxCoordinateAbs),
+        .maximum_primitives =
+            std::min(requested_limits.maximum_primitives, kGlbImportHardMaxPrimitives),
+        .maximum_image_dimension = std::min(
+            requested_limits.maximum_image_dimension, kGlbImportHardMaxTextureDimension),
+    };
+
+    if (glb_bytes.empty())
+    {
+        return std::unexpected(MakeError(
+            InterchangeExportErrorCode::EmptyInput, "glb importer input is empty"));
+    }
+    if (glb_bytes.size() > limits.maximum_glb_bytes)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+            "glb input exceeds importer byte budget"));
+    }
+
+    const auto base = ValidateGlbBinaryFraming(glb_bytes);
+    if (!base)
+        return std::unexpected(base.error());
+    if (base->bin_chunk_bytes == 0U)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+            "glb container requires a BIN chunk for mesh import"));
+    }
+
+    const std::string_view json_text(
+        reinterpret_cast<const char*>(glb_bytes.data() + 20U), base->json_chunk_bytes);
+    const std::span<const std::byte> bin_span(
+        glb_bytes.data() + 20U + static_cast<std::size_t>(base->json_chunk_bytes) + 8U,
+        static_cast<std::size_t>(base->bin_chunk_bytes));
+
+    try
+    {
+        JsonValue root;
+        BoundedJsonParser parser(json_text);
+        if (!parser.ParseRoot(root) || root.kind != JsonValue::Kind::Object)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "glb JSON chunk is malformed"));
+        }
+        if (ContainsUriKey(root))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "glb JSON must not contain external URI keys"));
+        }
+
+        const JsonValue* const asset_obj = FindObjectField(root, "asset");
+        std::string_view asset_version;
+        if (asset_obj == nullptr || !ReadRequiredString(*asset_obj, "version", asset_version) ||
+            asset_version != "2.0")
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "glb asset.version must be 2.0"));
+        }
+
+        const JsonValue* const buffers = FindObjectField(root, "buffers");
+        const JsonValue* const buffer_views = FindObjectField(root, "bufferViews");
+        const JsonValue* const accessors = FindObjectField(root, "accessors");
+        const JsonValue* const meshes = FindObjectField(root, "meshes");
+        const JsonValue* const images = FindObjectField(root, "images");
+        const JsonValue* const materials = FindObjectField(root, "materials");
+        const JsonValue* const textures = FindObjectField(root, "textures");
+        const JsonValue* const samplers = FindObjectField(root, "samplers");
+        if (buffers == nullptr || buffers->kind != JsonValue::Kind::Array ||
+            buffers->array_value.empty() || buffer_views == nullptr ||
+            buffer_views->kind != JsonValue::Kind::Array || accessors == nullptr ||
+            accessors->kind != JsonValue::Kind::Array || meshes == nullptr ||
+            meshes->kind != JsonValue::Kind::Array || meshes->array_value.empty() ||
+            (images != nullptr && images->kind != JsonValue::Kind::Array) ||
+            (materials != nullptr && materials->kind != JsonValue::Kind::Array) ||
+            (textures != nullptr && textures->kind != JsonValue::Kind::Array) ||
+            (samplers != nullptr && samplers->kind != JsonValue::Kind::Array))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "glb JSON missing or invalid top-level glTF tables"));
+        }
+
+        std::uint64_t declared_buffer_bytes = 0U;
+        if (!ReadRequiredUint(buffers->array_value[0], "byteLength", declared_buffer_bytes) ||
+            declared_buffer_bytes == 0U || declared_buffer_bytes > bin_span.size())
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "glb buffer byteLength exceeds BIN chunk"));
+        }
+
+        struct ImportBufferView final
+        {
+            std::uint64_t offset = 0U;
+            std::uint64_t length = 0U;
+            std::uint64_t stride = 0U;
+            bool has_stride = false;
+            bool has_target = false;
+        };
+        auto resolve_view = [&](const std::uint64_t view_idx, ImportBufferView& out_view) -> bool {
+            if (view_idx >= buffer_views->array_value.size())
+                return false;
+            const JsonValue& bv = buffer_views->array_value[static_cast<std::size_t>(view_idx)];
+            std::uint64_t buffer_idx = 0U;
+            std::uint64_t byte_offset = 0U;
+            std::uint64_t byte_length = 0U;
+            std::uint64_t byte_stride = 0U;
+            if (!ReadRequiredUint(bv, "buffer", buffer_idx) || buffer_idx != 0U ||
+                !ReadOptionalUint(bv, "byteOffset", 0U, byte_offset) ||
+                !ReadRequiredUint(bv, "byteLength", byte_length) || byte_length == 0U ||
+                !ReadOptionalUint(bv, "byteStride", 0U, byte_stride))
+            {
+                return false;
+            }
+            std::uint64_t end = 0U;
+            if (!CheckedAdd(byte_offset, byte_length, end) || end > declared_buffer_bytes)
+                return false;
+            out_view.offset = byte_offset;
+            out_view.length = byte_length;
+            out_view.stride = byte_stride;
+            out_view.has_stride = FindObjectField(bv, "byteStride") != nullptr;
+            out_view.has_target = FindObjectField(bv, "target") != nullptr;
+            return true;
+        };
+
+        struct ImportAccessor final
+        {
+            std::uint64_t data_offset = 0U;
+            std::uint64_t stride = 0U;
+            std::uint64_t count = 0U;
+            std::uint64_t component_type = 0U;
+        };
+        auto resolve_accessor = [&](const std::uint64_t acc_idx, const std::string_view want_type,
+                                    const bool allow_u16_or_u32,
+                                    const std::uint64_t want_component,
+                                    const std::uint64_t elem_bytes_if_fixed,
+                                    const bool allow_byte_stride,
+                                    const std::uint64_t max_allowed_count)
+            -> InterchangeResult<ImportAccessor> {
+            if (acc_idx >= accessors->array_value.size())
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "glb accessor index out of range"));
+            }
+            const JsonValue& acc = accessors->array_value[static_cast<std::size_t>(acc_idx)];
+            if (FindObjectField(acc, "sparse") != nullptr)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "glb sparse accessors are not supported"));
+            }
+            std::uint64_t bv_idx = 0U;
+            std::uint64_t acc_offset = 0U;
+            std::uint64_t comp_type = 0U;
+            std::uint64_t count = 0U;
+            std::string_view type_name;
+            if (!ReadRequiredUint(acc, "bufferView", bv_idx) ||
+                !ReadOptionalUint(acc, "byteOffset", 0U, acc_offset) ||
+                !ReadRequiredUint(acc, "componentType", comp_type) ||
+                !ReadRequiredUint(acc, "count", count) ||
+                !ReadRequiredString(acc, "type", type_name))
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "glb accessor missing required fields"));
+            }
+            if (type_name != want_type || count == 0U)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "glb accessor type or count is invalid"));
+            }
+
+            std::uint64_t elem_bytes = elem_bytes_if_fixed;
+            std::uint64_t align_bytes = 4U;
+            if (allow_u16_or_u32)
+            {
+                if (comp_type == kGltfComponentUnsignedShort)
+                {
+                    elem_bytes = 2U;
+                    align_bytes = 2U;
+                }
+                else if (comp_type == kGltfComponentUnsignedInt)
+                {
+                    elem_bytes = 4U;
+                    align_bytes = 4U;
+                }
+                else
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "glb index accessor must be UNSIGNED_SHORT or UNSIGNED_INT"));
+                }
+            }
+            else if (comp_type != want_component)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "glb attribute accessor componentType is unsupported"));
+            }
+
+            if (count > max_allowed_count)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                    "glb accessor element count exceeds importer budget"));
+            }
+
+            ImportBufferView view{};
+            if (!resolve_view(bv_idx, view))
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "glb accessor bufferView is invalid"));
+            }
+            if (view.has_stride)
+            {
+                if (!allow_byte_stride || view.stride < elem_bytes || view.stride > 252U ||
+                    (view.stride % 4U) != 0U)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "glb bufferView byteStride is invalid"));
+                }
+            }
+
+            const std::uint64_t effective_stride = view.has_stride ? view.stride : elem_bytes;
+            std::uint64_t step_bytes = 0U;
+            std::uint64_t needed_bytes = 0U;
+            std::uint64_t acc_end_in_view = 0U;
+            std::uint64_t abs_offset = 0U;
+            if (!CheckedMul(count - 1U, effective_stride, step_bytes) ||
+                !CheckedAdd(step_bytes, elem_bytes, needed_bytes) ||
+                !CheckedAdd(acc_offset, needed_bytes, acc_end_in_view) ||
+                acc_end_in_view > view.length ||
+                !CheckedAdd(view.offset, acc_offset, abs_offset) ||
+                (abs_offset % align_bytes) != 0U)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "glb accessor byte range or alignment is invalid"));
+            }
+
+            return ImportAccessor{
+                .data_offset = abs_offset,
+                .stride = effective_stride,
+                .count = count,
+                .component_type = comp_type,
+            };
+        };
+
+        struct ResolvedPrimitive final
+        {
+            ImportAccessor pos_acc{};
+            ImportAccessor idx_acc{};
+            std::optional<ImportAccessor> uv_acc;
+        };
+
+        const std::uint64_t max_indices = static_cast<std::uint64_t>(limits.maximum_triangles) * 3U;
+        std::vector<ResolvedPrimitive> resolved_primitives;
+        std::uint64_t total_vertices = 0U;
+        std::uint64_t total_triangles = 0U;
+        std::uint64_t primitive_count = 0U;
+
+        for (const JsonValue& mesh_entry : meshes->array_value)
+        {
+            if (mesh_entry.kind != JsonValue::Kind::Object)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "glb mesh entry must be a JSON object"));
+            }
+            const JsonValue* const primitives = FindObjectField(mesh_entry, "primitives");
+            if (primitives == nullptr || primitives->kind != JsonValue::Kind::Array ||
+                primitives->array_value.empty())
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "glb mesh missing primitives"));
+            }
+
+            for (const JsonValue& prim : primitives->array_value)
+            {
+                if (prim.kind != JsonValue::Kind::Object)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "glb primitive entry must be a JSON object"));
+                }
+                ++primitive_count;
+                if (primitive_count > limits.maximum_primitives)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                        "glb primitive count exceeds importer budget"));
+                }
+
+                std::uint64_t mode = 4U;
+                if (!ReadOptionalUint(prim, "mode", 4U, mode) || mode != 4U)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "glb primitive mode must be TRIANGLES (4)"));
+                }
+
+                if (FindObjectField(prim, "material") != nullptr)
+                {
+                    std::uint64_t mat_idx = 0U;
+                    if (!ReadRequiredUint(prim, "material", mat_idx) || materials == nullptr ||
+                        mat_idx >= materials->array_value.size())
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "glb primitive material index is out of bounds"));
+                    }
+                }
+
+                const JsonValue* const attributes = FindObjectField(prim, "attributes");
+                std::uint64_t pos_acc_idx = 0U;
+                std::uint64_t idx_acc_idx = 0U;
+                if (attributes == nullptr ||
+                    !ReadRequiredUint(*attributes, "POSITION", pos_acc_idx) ||
+                    !ReadRequiredUint(prim, "indices", idx_acc_idx))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "glb primitive must declare POSITION and indices"));
+                }
+
+                const auto pos_acc = resolve_accessor(pos_acc_idx, "VEC3",
+                    /*allow_u16_or_u32=*/false, kGltfComponentFloat, 12U,
+                    /*allow_byte_stride=*/true, limits.maximum_vertices);
+                if (!pos_acc)
+                    return std::unexpected(pos_acc.error());
+
+                const auto idx_acc = resolve_accessor(idx_acc_idx, "SCALAR",
+                    /*allow_u16_or_u32=*/true, 0U, 0U,
+                    /*allow_byte_stride=*/false, max_indices);
+                if (!idx_acc)
+                    return std::unexpected(idx_acc.error());
+                if ((idx_acc->count % 3U) != 0U)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                        "glb triangle index count must be a multiple of three"));
+                }
+
+                std::optional<ImportAccessor> uv_acc_opt;
+                if (FindObjectField(*attributes, "TEXCOORD_0") != nullptr)
+                {
+                    std::uint64_t uv_acc_idx = 0U;
+                    if (!ReadRequiredUint(*attributes, "TEXCOORD_0", uv_acc_idx))
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "glb TEXCOORD_0 attribute index is invalid"));
+                    }
+                    const auto uv_acc = resolve_accessor(uv_acc_idx, "VEC2",
+                        /*allow_u16_or_u32=*/false, kGltfComponentFloat, 8U,
+                        /*allow_byte_stride=*/true, limits.maximum_vertices);
+                    if (!uv_acc)
+                        return std::unexpected(uv_acc.error());
+                    if (uv_acc->count != pos_acc->count)
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::InvalidGeometry,
+                            "glb TEXCOORD_0 count must match POSITION count"));
+                    }
+                    uv_acc_opt = *uv_acc;
+                }
+
+                const std::uint64_t prim_tris = idx_acc->count / 3U;
+                std::uint64_t next_vertices = 0U;
+                std::uint64_t next_triangles = 0U;
+                if (!CheckedAdd(total_vertices, pos_acc->count, next_vertices) ||
+                    !CheckedAdd(total_triangles, prim_tris, next_triangles))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::Overflow,
+                        "glb combined vertex or triangle count overflows"));
+                }
+                if (next_vertices > limits.maximum_vertices ||
+                    next_triangles > limits.maximum_triangles)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                        "glb combined vertex or triangle count exceeds importer budget"));
+                }
+                total_vertices = next_vertices;
+                total_triangles = next_triangles;
+
+                resolved_primitives.push_back(ResolvedPrimitive{
+                    .pos_acc = *pos_acc,
+                    .idx_acc = *idx_acc,
+                    .uv_acc = uv_acc_opt,
+                });
+            }
+        }
+
+        if (resolved_primitives.empty() || total_vertices == 0U || total_triangles == 0U)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "glb container contains no importable triangle primitives"));
+        }
+
+        bool all_have_uvs = true;
+        for (const ResolvedPrimitive& rp : resolved_primitives)
+        {
+            if (!rp.uv_acc.has_value())
+            {
+                all_have_uvs = false;
+                break;
+            }
+        }
+
+        ImportedTexturedGlbModel out_model{};
+        out_model.mesh_count = static_cast<std::uint32_t>(meshes->array_value.size());
+        out_model.primitive_count = static_cast<std::uint32_t>(resolved_primitives.size());
+
+        const bool store_uvs = decode_materials_and_textures && all_have_uvs;
+        if (store_uvs)
+        {
+            out_model.uvs.reserve(static_cast<std::size_t>(total_vertices));
+            out_model.has_texcoord_0 = true;
+        }
+
+        SpatialMeshIR& mesh = out_model.spatial_mesh;
+        mesh.vertices.reserve(static_cast<std::size_t>(total_vertices));
+        mesh.triangles.reserve(static_cast<std::size_t>(total_triangles));
+        mesh.leaf_triangle_references.reserve(static_cast<std::size_t>(total_triangles));
+
+        Float3IR min_bound{
+            .x = std::numeric_limits<float>::infinity(),
+            .y = std::numeric_limits<float>::infinity(),
+            .z = std::numeric_limits<float>::infinity(),
+        };
+        Float3IR max_bound{
+            .x = -std::numeric_limits<float>::infinity(),
+            .y = -std::numeric_limits<float>::infinity(),
+            .z = -std::numeric_limits<float>::infinity(),
+        };
+
+        std::uint32_t running_triangle_index = 0U;
+        for (const ResolvedPrimitive& rp : resolved_primitives)
+        {
+            if (rp.uv_acc.has_value())
+            {
+                for (std::uint64_t i = 0U; i < rp.uv_acc->count; ++i)
+                {
+                    const std::size_t off =
+                        static_cast<std::size_t>(rp.uv_acc->data_offset + i * rp.uv_acc->stride);
+                    const float u = ReadF32Le(bin_span, off);
+                    const float v = ReadF32Le(bin_span, off + 4U);
+                    if (!std::isfinite(u) || !std::isfinite(v))
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                            "glb TEXCOORD_0 contains a non-finite UV coordinate"));
+                    }
+                    if (store_uvs)
+                    {
+                        out_model.uvs.push_back(std::array<float, 2>{
+                            CanonicalizeZero(u),
+                            CanonicalizeZero(v),
+                        });
+                    }
+                }
+            }
+
+            const std::uint32_t base_vertex = static_cast<std::uint32_t>(mesh.vertices.size());
+            for (std::uint64_t i = 0U; i < rp.pos_acc.count; ++i)
+            {
+                const std::size_t off =
+                    static_cast<std::size_t>(rp.pos_acc.data_offset + i * rp.pos_acc.stride);
+                const float x = ReadF32Le(bin_span, off);
+                const float y = ReadF32Le(bin_span, off + 4U);
+                const float z = ReadF32Le(bin_span, off + 8U);
+                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                        "glb POSITION contains a non-finite vertex coordinate"));
+                }
+                if (std::fabs(x) > limits.maximum_coordinate_abs ||
+                    std::fabs(y) > limits.maximum_coordinate_abs ||
+                    std::fabs(z) > limits.maximum_coordinate_abs)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                        "glb POSITION vertex exceeds maximum coordinate magnitude"));
+                }
+                const Float3IR vertex{
+                    .x = CanonicalizeZero(x),
+                    .y = CanonicalizeZero(y),
+                    .z = CanonicalizeZero(z),
+                };
+                min_bound.x = std::min(min_bound.x, vertex.x);
+                min_bound.y = std::min(min_bound.y, vertex.y);
+                min_bound.z = std::min(min_bound.z, vertex.z);
+                max_bound.x = std::max(max_bound.x, vertex.x);
+                max_bound.y = std::max(max_bound.y, vertex.y);
+                max_bound.z = std::max(max_bound.z, vertex.z);
+                mesh.vertices.push_back(vertex);
+            }
+
+            const std::uint64_t prim_tris = rp.idx_acc.count / 3U;
+            auto read_index = [&](const std::uint64_t idx_pos) noexcept -> std::uint32_t {
+                if (rp.idx_acc.component_type == kGltfComponentUnsignedShort)
+                {
+                    return static_cast<std::uint32_t>(ReadLe16(bin_span,
+                        static_cast<std::size_t>(rp.idx_acc.data_offset + idx_pos * 2U)));
+                }
+                return ReadLe32(
+                    bin_span, static_cast<std::size_t>(rp.idx_acc.data_offset + idx_pos * 4U));
+            };
+
+            for (std::uint64_t tri = 0U; tri < prim_tris; ++tri)
+            {
+                const std::uint32_t i0 = read_index(tri * 3U + 0U);
+                const std::uint32_t i1 = read_index(tri * 3U + 1U);
+                const std::uint32_t i2 = read_index(tri * 3U + 2U);
+                if (static_cast<std::uint64_t>(i0) >= rp.pos_acc.count ||
+                    static_cast<std::uint64_t>(i1) >= rp.pos_acc.count ||
+                    static_cast<std::uint64_t>(i2) >= rp.pos_acc.count)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                        "glb triangle vertex index is out of vertex range"));
+                }
+                mesh.triangles.push_back(SpatialTriangleIR{
+                    .vertex_indices = {base_vertex + i0, base_vertex + i1, base_vertex + i2},
+                });
+                mesh.leaf_triangle_references.push_back(running_triangle_index++);
+            }
+        }
+
+        mesh.leaves.push_back(SpatialLeafIR{
+            .bounds = Bounds3IR{.minimum = min_bound, .maximum = max_bound},
+            .first_triangle_reference = 0U,
+            .triangle_reference_count = static_cast<std::uint32_t>(total_triangles),
+        });
+        mesh.root = SpatialElementRefIR{
+            .kind = SpatialElementKind::Leaf,
+            .index = 0U,
+        };
+
+        if (!decode_materials_and_textures)
+            return out_model;
+
+        if (samplers != nullptr)
+        {
+            for (const JsonValue& samp_entry : samplers->array_value)
+            {
+                if (samp_entry.kind != JsonValue::Kind::Object)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "glb sampler entry must be a JSON object"));
+                }
+            }
+        }
+
+        std::vector<std::optional<std::uint64_t>> texture_sources;
+        if (textures != nullptr)
+        {
+            if (textures->array_value.size() > limits.maximum_primitives)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                    "glb texture count exceeds importer budget"));
+            }
+            texture_sources.reserve(textures->array_value.size());
+            for (const JsonValue& tex_entry : textures->array_value)
+            {
+                if (tex_entry.kind != JsonValue::Kind::Object)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "glb texture entry must be a JSON object"));
+                }
+                if (FindObjectField(tex_entry, "sampler") != nullptr)
+                {
+                    std::uint64_t sampler_idx = 0U;
+                    if (!ReadRequiredUint(tex_entry, "sampler", sampler_idx) ||
+                        samplers == nullptr || sampler_idx >= samplers->array_value.size())
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "glb texture sampler index is out of bounds"));
+                    }
+                }
+                std::optional<std::uint64_t> src_img;
+                if (FindObjectField(tex_entry, "source") != nullptr)
+                {
+                    std::uint64_t img_idx = 0U;
+                    if (!ReadRequiredUint(tex_entry, "source", img_idx) || images == nullptr ||
+                        img_idx >= images->array_value.size())
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "glb texture source image index is out of bounds"));
+                    }
+                    src_img = img_idx;
+                }
+                texture_sources.push_back(src_img);
+            }
+        }
+
+        auto validate_texture_info = [&](const JsonValue& parent,
+                                         const std::string_view field_name,
+                                         std::optional<std::uint64_t>* const out_tex_idx) -> bool {
+            const JsonValue* const info = FindObjectField(parent, field_name);
+            if (info == nullptr)
+                return true;
+            if (info->kind != JsonValue::Kind::Object)
+                return false;
+            std::uint64_t tex_idx = 0U;
+            if (!ReadRequiredUint(*info, "index", tex_idx) ||
+                tex_idx >= texture_sources.size())
+            {
+                return false;
+            }
+            if (out_tex_idx != nullptr)
+                *out_tex_idx = tex_idx;
+            return true;
+        };
+
+        std::vector<std::optional<std::uint64_t>> material_base_images;
+        std::optional<std::size_t> primary_image_index;
+        if (materials != nullptr)
+        {
+            if (materials->array_value.size() > limits.maximum_primitives)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                    "glb material count exceeds importer budget"));
+            }
+            material_base_images.reserve(materials->array_value.size());
+            for (const JsonValue& mat_entry : materials->array_value)
+            {
+                if (mat_entry.kind != JsonValue::Kind::Object)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "glb material entry must be a JSON object"));
+                }
+                std::optional<std::uint64_t> base_img;
+                const JsonValue* const pbr = FindObjectField(mat_entry, "pbrMetallicRoughness");
+                if (pbr != nullptr)
+                {
+                    if (pbr->kind != JsonValue::Kind::Object)
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "glb pbrMetallicRoughness must be a JSON object"));
+                    }
+                    std::optional<std::uint64_t> base_tex_idx;
+                    if (!validate_texture_info(*pbr, "baseColorTexture", &base_tex_idx) ||
+                        !validate_texture_info(*pbr, "metallicRoughnessTexture", nullptr))
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "glb material PBR texture reference is invalid"));
+                    }
+                    if (base_tex_idx.has_value())
+                    {
+                        base_img = texture_sources[static_cast<std::size_t>(*base_tex_idx)];
+                        if (base_img.has_value() && !primary_image_index.has_value())
+                            primary_image_index = static_cast<std::size_t>(*base_img);
+                    }
+                }
+                if (!validate_texture_info(mat_entry, "normalTexture", nullptr) ||
+                    !validate_texture_info(mat_entry, "occlusionTexture", nullptr) ||
+                    !validate_texture_info(mat_entry, "emissiveTexture", nullptr))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "glb material auxiliary texture reference is invalid"));
+                }
+                material_base_images.push_back(base_img);
+            }
+        }
+
+        const std::size_t img_count = images != nullptr ? images->array_value.size() : 0U;
+        if (img_count > limits.maximum_primitives)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                "glb image count exceeds importer budget"));
+        }
+        if (img_count > 0U)
+        {
+            const std::size_t chosen_img = primary_image_index.value_or(0U);
+            for (std::size_t img_idx = 0U; img_idx < img_count; ++img_idx)
+            {
+                const JsonValue& img = images->array_value[img_idx];
+                if (img.kind != JsonValue::Kind::Object)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "glb image entry must be a JSON object"));
+                }
+                std::string_view mime_type;
+                std::uint64_t img_bv_idx = 0U;
+                if (!ReadRequiredString(img, "mimeType", mime_type) ||
+                    !ReadRequiredUint(img, "bufferView", img_bv_idx))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "glb embedded image must declare mimeType and bufferView"));
+                }
+                if (mime_type != "image/png")
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidImage,
+                        "glb embedded image mimeType must be image/png"));
+                }
+                ImportBufferView img_view{};
+                if (!resolve_view(img_bv_idx, img_view) || img_view.has_target ||
+                    img_view.has_stride)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "glb embedded image bufferView is invalid"));
+                }
+                const std::span<const std::byte> png_slice = bin_span.subspan(
+                    static_cast<std::size_t>(img_view.offset),
+                    static_cast<std::size_t>(img_view.length));
+                auto decoded = DecodeUncompressedRgba8Png(
+                    png_slice, limits.maximum_image_dimension, limits.maximum_glb_bytes);
+                if (!decoded)
+                    return std::unexpected(std::move(decoded.error()));
+                if (img_idx == chosen_img)
+                {
+                    out_model.embedded_texture = std::move(*decoded);
+                    out_model.has_embedded_texture = true;
+                }
+            }
+        }
+
+        const std::size_t mat_count = material_base_images.size();
+        if (mat_count > 0U || img_count > 0U)
+        {
+            MaterialCatalogIR catalog{};
+            catalog.names.reserve(mat_count + img_count);
+            for (std::size_t m = 0U; m < mat_count; ++m)
+                catalog.names.push_back("mat_" + std::to_string(m));
+            for (std::size_t i = 0U; i < img_count; ++i)
+                catalog.names.push_back("tex_" + std::to_string(i));
+
+            if (mat_count > 0U)
+            {
+                catalog.materials.reserve(mat_count);
+                for (std::size_t m = 0U; m < mat_count; ++m)
+                {
+                    MaterialCatalogEntryIR entry{};
+                    entry.name_indices[0U] = static_cast<std::uint32_t>(m);
+                    entry.name_count = 1U;
+                    if (material_base_images[m].has_value())
+                    {
+                        entry.name_indices[1U] =
+                            static_cast<std::uint32_t>(mat_count + *material_base_images[m]);
+                        entry.name_count = 2U;
+                    }
+                    catalog.materials.push_back(entry);
+                }
+            }
+            else
+            {
+                catalog.materials.reserve(img_count);
+                for (std::size_t i = 0U; i < img_count; ++i)
+                {
+                    MaterialCatalogEntryIR entry{};
+                    entry.name_indices[0U] = static_cast<std::uint32_t>(i);
+                    entry.name_count = 1U;
+                    catalog.materials.push_back(entry);
+                }
+            }
+            out_model.material_catalog = std::move(catalog);
+        }
+
+        return out_model;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::AllocationFailed,
+            "glb importer allocation failed"));
+    }
+    catch (const std::length_error&)
+    {
+        return std::unexpected(MakeError(
+            InterchangeExportErrorCode::Overflow, "glb importer length overflow"));
+    }
+    catch (...)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+            "glb importer unexpected failure"));
+    }
+}
 } // namespace
 
 std::string_view InterchangeExportErrorCodeName(const InterchangeExportErrorCode code) noexcept
@@ -1692,432 +2790,19 @@ InterchangeResult<SpatialMeshIR> ImportSpatialMeshFromGlb(
     const std::span<const std::byte> glb_bytes,
     const GlbImportLimits& requested_limits) noexcept
 {
-    if (!std::isfinite(requested_limits.maximum_coordinate_abs))
-    {
-        return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
-            "glb import maximum_coordinate_abs must be finite"));
-    }
-    if (requested_limits.maximum_glb_bytes == 0U || requested_limits.maximum_vertices == 0U ||
-        requested_limits.maximum_triangles == 0U || !(requested_limits.maximum_coordinate_abs > 0.0F))
-    {
-        return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
-            "glb import limits must be positive"));
-    }
+    auto model = ImportGlbModelInternal(
+        glb_bytes, requested_limits, /*decode_materials_and_textures=*/false);
+    if (!model)
+        return std::unexpected(std::move(model.error()));
+    return std::move(model->spatial_mesh);
+}
 
-    const GlbImportLimits limits{
-        .maximum_glb_bytes = std::min(requested_limits.maximum_glb_bytes, kGlbImportHardMaxBytes),
-        .maximum_vertices = std::min(requested_limits.maximum_vertices, kGlbImportHardMaxVertices),
-        .maximum_triangles =
-            std::min(requested_limits.maximum_triangles, kGlbImportHardMaxTriangles),
-        .maximum_coordinate_abs =
-            std::min(requested_limits.maximum_coordinate_abs, kGlbImportHardMaxCoordinateAbs),
-    };
-
-    if (glb_bytes.empty())
-    {
-        return std::unexpected(MakeError(
-            InterchangeExportErrorCode::EmptyInput, "glb importer input is empty"));
-    }
-    if (glb_bytes.size() > limits.maximum_glb_bytes)
-    {
-        return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
-            "glb input exceeds importer byte budget"));
-    }
-
-    const auto base = ValidateGlbBinaryFraming(glb_bytes);
-    if (!base)
-        return std::unexpected(base.error());
-    if (base->bin_chunk_bytes == 0U)
-    {
-        return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-            "glb container requires a BIN chunk for spatial mesh import"));
-    }
-
-    const std::string_view json_text(
-        reinterpret_cast<const char*>(glb_bytes.data() + 20U), base->json_chunk_bytes);
-    const std::span<const std::byte> bin_span(
-        glb_bytes.data() + 20U + static_cast<std::size_t>(base->json_chunk_bytes) + 8U,
-        static_cast<std::size_t>(base->bin_chunk_bytes));
-
-    try
-    {
-        JsonValue root;
-        BoundedJsonParser parser(json_text);
-        if (!parser.ParseRoot(root) || root.kind != JsonValue::Kind::Object)
-        {
-            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                "glb JSON chunk is malformed"));
-        }
-        if (ContainsUriKey(root))
-        {
-            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                "glb JSON must not contain external URI keys"));
-        }
-
-        const JsonValue* const asset_obj = FindObjectField(root, "asset");
-        std::string_view asset_version;
-        if (asset_obj == nullptr || !ReadRequiredString(*asset_obj, "version", asset_version) ||
-            asset_version != "2.0")
-        {
-            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                "glb asset.version must be 2.0"));
-        }
-
-        const JsonValue* const buffers = FindObjectField(root, "buffers");
-        const JsonValue* const buffer_views = FindObjectField(root, "bufferViews");
-        const JsonValue* const accessors = FindObjectField(root, "accessors");
-        const JsonValue* const meshes = FindObjectField(root, "meshes");
-        const JsonValue* const images = FindObjectField(root, "images");
-        const JsonValue* const materials = FindObjectField(root, "materials");
-        const JsonValue* const textures = FindObjectField(root, "textures");
-        const JsonValue* const samplers = FindObjectField(root, "samplers");
-        if (buffers == nullptr || buffers->kind != JsonValue::Kind::Array ||
-            buffers->array_value.empty() || buffer_views == nullptr ||
-            buffer_views->kind != JsonValue::Kind::Array || accessors == nullptr ||
-            accessors->kind != JsonValue::Kind::Array || meshes == nullptr ||
-            meshes->kind != JsonValue::Kind::Array || meshes->array_value.empty() ||
-            (images != nullptr && images->kind != JsonValue::Kind::Array) ||
-            (materials != nullptr && materials->kind != JsonValue::Kind::Array) ||
-            (textures != nullptr && textures->kind != JsonValue::Kind::Array) ||
-            (samplers != nullptr && samplers->kind != JsonValue::Kind::Array))
-        {
-            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                "glb JSON missing or invalid top-level glTF tables"));
-        }
-
-        std::uint64_t declared_buffer_bytes = 0U;
-        if (!ReadRequiredUint(buffers->array_value[0], "byteLength", declared_buffer_bytes) ||
-            declared_buffer_bytes == 0U || declared_buffer_bytes > bin_span.size())
-        {
-            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                "glb buffer byteLength exceeds BIN chunk"));
-        }
-
-        struct ImportBufferView final
-        {
-            std::uint64_t offset = 0U;
-            std::uint64_t length = 0U;
-            std::uint64_t stride = 0U;
-            bool has_stride = false;
-        };
-        auto resolve_view = [&](const std::uint64_t view_idx, ImportBufferView& out_view) -> bool {
-            if (view_idx >= buffer_views->array_value.size())
-                return false;
-            const JsonValue& bv = buffer_views->array_value[static_cast<std::size_t>(view_idx)];
-            std::uint64_t buffer_idx = 0U;
-            std::uint64_t byte_offset = 0U;
-            std::uint64_t byte_length = 0U;
-            std::uint64_t byte_stride = 0U;
-            if (!ReadRequiredUint(bv, "buffer", buffer_idx) || buffer_idx != 0U ||
-                !ReadOptionalUint(bv, "byteOffset", 0U, byte_offset) ||
-                !ReadRequiredUint(bv, "byteLength", byte_length) || byte_length == 0U ||
-                !ReadOptionalUint(bv, "byteStride", 0U, byte_stride))
-            {
-                return false;
-            }
-            std::uint64_t end = 0U;
-            if (!CheckedAdd(byte_offset, byte_length, end) || end > declared_buffer_bytes)
-                return false;
-            out_view.offset = byte_offset;
-            out_view.length = byte_length;
-            out_view.stride = byte_stride;
-            out_view.has_stride = FindObjectField(bv, "byteStride") != nullptr;
-            return true;
-        };
-
-        struct ImportAccessor final
-        {
-            std::uint64_t data_offset = 0U;
-            std::uint64_t stride = 0U;
-            std::uint64_t count = 0U;
-            std::uint64_t component_type = 0U;
-        };
-        auto resolve_accessor = [&](const std::uint64_t acc_idx, const std::string_view want_type,
-                                    const bool allow_u16_or_u32,
-                                    const std::uint64_t want_component,
-                                    const std::uint64_t elem_bytes_if_fixed,
-                                    const bool allow_byte_stride,
-                                    const std::uint64_t max_allowed_count)
-            -> InterchangeResult<ImportAccessor> {
-            if (acc_idx >= accessors->array_value.size())
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                    "glb accessor index out of range"));
-            }
-            const JsonValue& acc = accessors->array_value[static_cast<std::size_t>(acc_idx)];
-            if (FindObjectField(acc, "sparse") != nullptr)
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                    "glb sparse accessors are not supported"));
-            }
-            std::uint64_t bv_idx = 0U;
-            std::uint64_t acc_offset = 0U;
-            std::uint64_t comp_type = 0U;
-            std::uint64_t count = 0U;
-            std::string_view type_name;
-            if (!ReadRequiredUint(acc, "bufferView", bv_idx) ||
-                !ReadOptionalUint(acc, "byteOffset", 0U, acc_offset) ||
-                !ReadRequiredUint(acc, "componentType", comp_type) ||
-                !ReadRequiredUint(acc, "count", count) ||
-                !ReadRequiredString(acc, "type", type_name))
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                    "glb accessor missing required fields"));
-            }
-            if (type_name != want_type || count == 0U)
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                    "glb accessor type or count is invalid"));
-            }
-
-            std::uint64_t elem_bytes = elem_bytes_if_fixed;
-            std::uint64_t align_bytes = 4U;
-            if (allow_u16_or_u32)
-            {
-                if (comp_type == kGltfComponentUnsignedShort)
-                {
-                    elem_bytes = 2U;
-                    align_bytes = 2U;
-                }
-                else if (comp_type == kGltfComponentUnsignedInt)
-                {
-                    elem_bytes = 4U;
-                    align_bytes = 4U;
-                }
-                else
-                {
-                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                        "glb index accessor must be UNSIGNED_SHORT or UNSIGNED_INT"));
-                }
-            }
-            else if (comp_type != want_component)
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                    "glb attribute accessor componentType is unsupported"));
-            }
-
-            if (count > max_allowed_count)
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
-                    "glb accessor element count exceeds importer budget"));
-            }
-
-            ImportBufferView view{};
-            if (!resolve_view(bv_idx, view))
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                    "glb accessor bufferView is invalid"));
-            }
-            if (view.has_stride)
-            {
-                if (!allow_byte_stride || view.stride < elem_bytes || view.stride > 252U ||
-                    (view.stride % 4U) != 0U)
-                {
-                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                        "glb bufferView byteStride is invalid"));
-                }
-            }
-
-            const std::uint64_t effective_stride = view.has_stride ? view.stride : elem_bytes;
-            std::uint64_t step_bytes = 0U;
-            std::uint64_t needed_bytes = 0U;
-            std::uint64_t acc_end_in_view = 0U;
-            std::uint64_t abs_offset = 0U;
-            if (!CheckedMul(count - 1U, effective_stride, step_bytes) ||
-                !CheckedAdd(step_bytes, elem_bytes, needed_bytes) ||
-                !CheckedAdd(acc_offset, needed_bytes, acc_end_in_view) ||
-                acc_end_in_view > view.length ||
-                !CheckedAdd(view.offset, acc_offset, abs_offset) ||
-                (abs_offset % align_bytes) != 0U)
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                    "glb accessor byte range or alignment is invalid"));
-            }
-
-            return ImportAccessor{
-                .data_offset = abs_offset,
-                .stride = effective_stride,
-                .count = count,
-                .component_type = comp_type,
-            };
-        };
-
-        const JsonValue* const primitives = FindObjectField(meshes->array_value[0], "primitives");
-        if (primitives == nullptr || primitives->kind != JsonValue::Kind::Array ||
-            primitives->array_value.empty())
-        {
-            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                "glb mesh missing primitives"));
-        }
-        const JsonValue& prim = primitives->array_value[0];
-        std::uint64_t mode = 4U;
-        if (!ReadOptionalUint(prim, "mode", 4U, mode) || mode != 4U)
-        {
-            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                "glb primitive mode must be TRIANGLES (4)"));
-        }
-
-        const JsonValue* const attributes = FindObjectField(prim, "attributes");
-        std::uint64_t pos_acc_idx = 0U;
-        std::uint64_t idx_acc_idx = 0U;
-        if (attributes == nullptr || !ReadRequiredUint(*attributes, "POSITION", pos_acc_idx) ||
-            !ReadRequiredUint(prim, "indices", idx_acc_idx))
-        {
-            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                "glb primitive must declare POSITION and indices"));
-        }
-
-        const auto pos_acc = resolve_accessor(pos_acc_idx, "VEC3", /*allow_u16_or_u32=*/false,
-            kGltfComponentFloat, 12U, /*allow_byte_stride=*/true, limits.maximum_vertices);
-        if (!pos_acc)
-            return std::unexpected(pos_acc.error());
-
-        const std::uint64_t max_indices = static_cast<std::uint64_t>(limits.maximum_triangles) * 3U;
-        const auto idx_acc = resolve_accessor(idx_acc_idx, "SCALAR", /*allow_u16_or_u32=*/true,
-            0U, 0U, /*allow_byte_stride=*/false, max_indices);
-        if (!idx_acc)
-            return std::unexpected(idx_acc.error());
-        if ((idx_acc->count % 3U) != 0U)
-        {
-            return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
-                "glb triangle index count must be a multiple of three"));
-        }
-
-        // Optional TEXCOORD_0: if declared, validate accessor layout, vertex count parity, and finiteness.
-        if (FindObjectField(*attributes, "TEXCOORD_0") != nullptr)
-        {
-            std::uint64_t uv_acc_idx = 0U;
-            if (!ReadRequiredUint(*attributes, "TEXCOORD_0", uv_acc_idx))
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                    "glb TEXCOORD_0 attribute index is invalid"));
-            }
-            const auto uv_acc = resolve_accessor(uv_acc_idx, "VEC2", /*allow_u16_or_u32=*/false,
-                kGltfComponentFloat, 8U, /*allow_byte_stride=*/true, limits.maximum_vertices);
-            if (!uv_acc)
-                return std::unexpected(uv_acc.error());
-            if (uv_acc->count != pos_acc->count)
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
-                    "glb TEXCOORD_0 count must match POSITION count"));
-            }
-            for (std::uint64_t i = 0U; i < uv_acc->count; ++i)
-            {
-                const std::size_t off =
-                    static_cast<std::size_t>(uv_acc->data_offset + i * uv_acc->stride);
-                const float u = ReadF32Le(bin_span, off);
-                const float v = ReadF32Le(bin_span, off + 4U);
-                if (!std::isfinite(u) || !std::isfinite(v))
-                {
-                    return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
-                        "glb TEXCOORD_0 contains a non-finite UV coordinate"));
-                }
-            }
-        }
-
-        const std::uint64_t vertex_count = pos_acc->count;
-        const std::uint64_t triangle_count = idx_acc->count / 3U;
-
-        SpatialMeshIR mesh{};
-        mesh.vertices.reserve(static_cast<std::size_t>(vertex_count));
-        Float3IR min_bound{
-            .x = std::numeric_limits<float>::infinity(),
-            .y = std::numeric_limits<float>::infinity(),
-            .z = std::numeric_limits<float>::infinity(),
-        };
-        Float3IR max_bound{
-            .x = -std::numeric_limits<float>::infinity(),
-            .y = -std::numeric_limits<float>::infinity(),
-            .z = -std::numeric_limits<float>::infinity(),
-        };
-
-        for (std::uint64_t i = 0U; i < vertex_count; ++i)
-        {
-            const std::size_t off =
-                static_cast<std::size_t>(pos_acc->data_offset + i * pos_acc->stride);
-            const float x = ReadF32Le(bin_span, off);
-            const float y = ReadF32Le(bin_span, off + 4U);
-            const float z = ReadF32Le(bin_span, off + 8U);
-            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
-                    "glb POSITION contains a non-finite vertex coordinate"));
-            }
-            if (std::fabs(x) > limits.maximum_coordinate_abs ||
-                std::fabs(y) > limits.maximum_coordinate_abs ||
-                std::fabs(z) > limits.maximum_coordinate_abs)
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
-                    "glb POSITION vertex exceeds maximum coordinate magnitude"));
-            }
-            const Float3IR vertex{
-                .x = CanonicalizeZero(x),
-                .y = CanonicalizeZero(y),
-                .z = CanonicalizeZero(z),
-            };
-            min_bound.x = std::min(min_bound.x, vertex.x);
-            min_bound.y = std::min(min_bound.y, vertex.y);
-            min_bound.z = std::min(min_bound.z, vertex.z);
-            max_bound.x = std::max(max_bound.x, vertex.x);
-            max_bound.y = std::max(max_bound.y, vertex.y);
-            max_bound.z = std::max(max_bound.z, vertex.z);
-            mesh.vertices.push_back(vertex);
-        }
-
-        mesh.triangles.reserve(static_cast<std::size_t>(triangle_count));
-        mesh.leaf_triangle_references.reserve(static_cast<std::size_t>(triangle_count));
-        auto read_index = [&](const std::uint64_t idx_pos) noexcept -> std::uint32_t {
-            if (idx_acc->component_type == kGltfComponentUnsignedShort)
-            {
-                return static_cast<std::uint32_t>(
-                    ReadLe16(bin_span, static_cast<std::size_t>(idx_acc->data_offset + idx_pos * 2U)));
-            }
-            return ReadLe32(bin_span, static_cast<std::size_t>(idx_acc->data_offset + idx_pos * 4U));
-        };
-
-        for (std::uint64_t tri = 0U; tri < triangle_count; ++tri)
-        {
-            const std::uint32_t i0 = read_index(tri * 3U + 0U);
-            const std::uint32_t i1 = read_index(tri * 3U + 1U);
-            const std::uint32_t i2 = read_index(tri * 3U + 2U);
-            if (static_cast<std::uint64_t>(i0) >= vertex_count ||
-                static_cast<std::uint64_t>(i1) >= vertex_count ||
-                static_cast<std::uint64_t>(i2) >= vertex_count)
-            {
-                return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
-                    "glb triangle vertex index is out of vertex range"));
-            }
-            mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {i0, i1, i2}});
-            mesh.leaf_triangle_references.push_back(static_cast<std::uint32_t>(tri));
-        }
-
-        mesh.leaves.push_back(SpatialLeafIR{
-            .bounds = Bounds3IR{.minimum = min_bound, .maximum = max_bound},
-            .first_triangle_reference = 0U,
-            .triangle_reference_count = static_cast<std::uint32_t>(triangle_count),
-        });
-        mesh.root = SpatialElementRefIR{
-            .kind = SpatialElementKind::Leaf,
-            .index = 0U,
-        };
-
-        return mesh;
-    }
-    catch (const std::bad_alloc&)
-    {
-        return std::unexpected(MakeError(InterchangeExportErrorCode::AllocationFailed,
-            "glb importer allocation failed"));
-    }
-    catch (const std::length_error&)
-    {
-        return std::unexpected(MakeError(
-            InterchangeExportErrorCode::Overflow, "glb importer length overflow"));
-    }
-    catch (...)
-    {
-        return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-            "glb importer unexpected failure"));
-    }
+InterchangeResult<ImportedTexturedGlbModel> ImportTexturedModelFromGlb(
+    const std::span<const std::byte> glb_bytes,
+    const GlbImportLimits& requested_limits) noexcept
+{
+    return ImportGlbModelInternal(
+        glb_bytes, requested_limits, /*decode_materials_and_textures=*/true);
 }
 
 InterchangeResult<std::vector<std::byte>> ExportMonoPcm16ToWav(

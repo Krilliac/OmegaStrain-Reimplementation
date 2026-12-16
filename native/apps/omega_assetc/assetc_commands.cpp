@@ -1217,7 +1217,7 @@ void PrintUsage(std::ostream& out)
     for (const DiscoveredFile& file : *files)
     {
         const std::string ext = PathToUtf8Generic(file.full_path.extension());
-        std::optional<asset::CookedChunkPayload> payload;
+        std::vector<std::pair<std::string, asset::CookedChunkPayload>> pending_chunks;
 
         if (IsGlbExtension(ext))
         {
@@ -1232,13 +1232,27 @@ void PrintUsage(std::ostream& out)
                 ++failed_files;
                 continue;
             }
-            auto imported_mesh = asset::ImportSpatialMeshFromGlb(*bytes, glb_limits);
-            if (!imported_mesh)
+            auto imported_model = asset::ImportTexturedModelFromGlb(*bytes, glb_limits);
+            if (!imported_model)
             {
                 ++failed_files;
                 continue;
             }
-            payload = std::move(*imported_mesh);
+            pending_chunks.emplace_back(
+                file.relative_posix,
+                asset::CookedChunkPayload{std::move(imported_model->spatial_mesh)});
+            if (imported_model->material_catalog.has_value())
+            {
+                pending_chunks.emplace_back(
+                    file.relative_posix + "/materials",
+                    asset::CookedChunkPayload{std::move(*imported_model->material_catalog)});
+            }
+            if (imported_model->embedded_texture.has_value())
+            {
+                pending_chunks.emplace_back(
+                    file.relative_posix + "/texture_0",
+                    asset::CookedChunkPayload{std::move(*imported_model->embedded_texture)});
+            }
         }
         else
         {
@@ -1284,6 +1298,7 @@ void PrintUsage(std::ostream& out)
                 continue;
             }
 
+            std::optional<asset::CookedChunkPayload> payload;
             if (auto* spatial = std::get_if<asset::SpatialMeshIR>(&imported->payload))
                 payload = std::move(*spatial);
             else if (auto* catalog = std::get_if<asset::MaterialCatalogIR>(&imported->payload))
@@ -1298,39 +1313,46 @@ void PrintUsage(std::ostream& out)
                 ++unsupported_files;
                 continue;
             }
+            pending_chunks.emplace_back(file.relative_posix, std::move(*payload));
         }
 
-        if (package.chunks.size() >= defaults.maximum_chunks)
+        for (auto& [raw_key, chunk_payload] : pending_chunks)
         {
-            err << "omega_assetc: "
-                << asset::CookedContainerErrorMessage(asset::CookedContainerErrorCode::BudgetExceeded)
-                << '\n';
-            return kExitValidationFailed;
-        }
+            if (package.chunks.size() >= defaults.maximum_chunks)
+            {
+                err << "omega_assetc: "
+                    << asset::CookedContainerErrorMessage(
+                           asset::CookedContainerErrorCode::BudgetExceeded)
+                    << '\n';
+                return kExitValidationFailed;
+            }
 
-        std::string key = MakeCanonicalAssetKey(file.relative_posix, used_keys);
-        const std::uint64_t payload_est = EstimatePayloadWireBytes(*payload);
-        const std::uint64_t dir_entry_bytes = SaturatingAdd(21ULL, key.size());
-        const std::uint64_t next_payload_bytes = SaturatingAdd(running_payload_bytes, payload_est);
-        const std::uint64_t next_package_bytes =
-            SaturatingAdd(running_package_bytes, SaturatingAdd(dir_entry_bytes, payload_est));
-        if (next_payload_bytes > defaults.maximum_payload_bytes ||
-            next_package_bytes > defaults.maximum_package_bytes)
-        {
-            err << "omega_assetc: "
-                << asset::CookedContainerErrorMessage(asset::CookedContainerErrorCode::BudgetExceeded)
-                << '\n';
-            return kExitValidationFailed;
-        }
+            std::string key = MakeCanonicalAssetKey(raw_key, used_keys);
+            const std::uint64_t payload_est = EstimatePayloadWireBytes(chunk_payload);
+            const std::uint64_t dir_entry_bytes = SaturatingAdd(21ULL, key.size());
+            const std::uint64_t next_payload_bytes =
+                SaturatingAdd(running_payload_bytes, payload_est);
+            const std::uint64_t next_package_bytes =
+                SaturatingAdd(running_package_bytes, SaturatingAdd(dir_entry_bytes, payload_est));
+            if (next_payload_bytes > defaults.maximum_payload_bytes ||
+                next_package_bytes > defaults.maximum_package_bytes)
+            {
+                err << "omega_assetc: "
+                    << asset::CookedContainerErrorMessage(
+                           asset::CookedContainerErrorCode::BudgetExceeded)
+                    << '\n';
+                return kExitValidationFailed;
+            }
 
-        running_payload_bytes = next_payload_bytes;
-        running_package_bytes = next_package_bytes;
-        used_keys.insert(key);
-        TallyChunkKind(*payload, kind_counts);
-        package.chunks.push_back(asset::CookedAssetChunk{
-            .key = std::move(key),
-            .payload = std::move(*payload),
-        });
+            running_payload_bytes = next_payload_bytes;
+            running_package_bytes = next_package_bytes;
+            used_keys.insert(key);
+            TallyChunkKind(chunk_payload, kind_counts);
+            package.chunks.push_back(asset::CookedAssetChunk{
+                .key = std::move(key),
+                .payload = std::move(chunk_payload),
+            });
+        }
         ++cooked_files;
     }
 
@@ -1452,7 +1474,7 @@ void PrintUsage(std::ostream& out)
         return kExitIoOrUnsafePath;
     }
 
-    auto imported = asset::ImportSpatialMeshFromGlb(*raw_bytes, glb_limits);
+    auto imported = asset::ImportTexturedModelFromGlb(*raw_bytes, glb_limits);
     if (!imported)
     {
         err << "omega_assetc: glb import failed ("
@@ -1460,14 +1482,35 @@ void PrintUsage(std::ostream& out)
         return kExitValidationFailed;
     }
 
-    const std::uint64_t vertex_count = static_cast<std::uint64_t>(imported->vertices.size());
-    const std::uint64_t triangle_count = static_cast<std::uint64_t>(imported->triangles.size());
+    const std::uint64_t vertex_count =
+        static_cast<std::uint64_t>(imported->spatial_mesh.vertices.size());
+    const std::uint64_t triangle_count =
+        static_cast<std::uint64_t>(imported->spatial_mesh.triangles.size());
+    const std::uint64_t primitive_count = static_cast<std::uint64_t>(imported->primitive_count);
+    const std::uint64_t materials_cooked = imported->material_catalog.has_value()
+        ? static_cast<std::uint64_t>(imported->material_catalog->materials.size())
+        : 0ULL;
+    const std::uint64_t textures_cooked = imported->embedded_texture.has_value() ? 1ULL : 0ULL;
 
     asset::CookedAssetPackage package{};
     package.chunks.push_back(asset::CookedAssetChunk{
         .key = MakeCanonicalGlbMeshKey(*glb_path),
-        .payload = std::move(*imported),
+        .payload = std::move(imported->spatial_mesh),
     });
+    if (imported->material_catalog.has_value())
+    {
+        package.chunks.push_back(asset::CookedAssetChunk{
+            .key = "glb/materials",
+            .payload = std::move(*imported->material_catalog),
+        });
+    }
+    if (imported->embedded_texture.has_value())
+    {
+        package.chunks.push_back(asset::CookedAssetChunk{
+            .key = "glb/texture_0",
+            .payload = std::move(*imported->embedded_texture),
+        });
+    }
 
     const asset::CookedContainerLimits container_limits{};
     const auto serialized = asset::SerializeCookedPackage(package, container_limits);
@@ -1502,7 +1545,10 @@ void PrintUsage(std::ostream& out)
          << ",\"chunk_counts\":";
     WriteChunkCountsJson(json, kind_counts);
     json << ",\"vertex_count\":" << vertex_count
-         << ",\"triangle_count\":" << triangle_count << "}\n";
+         << ",\"triangle_count\":" << triangle_count
+         << ",\"primitives\":" << primitive_count
+         << ",\"materials_cooked\":" << materials_cooked
+         << ",\"textures_cooked\":" << textures_cooked << "}\n";
     out << json.str();
     return kExitSuccess;
 }
