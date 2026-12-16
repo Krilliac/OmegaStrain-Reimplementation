@@ -806,7 +806,8 @@ int main(const int argc, char** argv)
                 std::move(cooked_sandbox_scene),
                 options->cooked_package_path,
                 options->mp_host_port,
-                options->mp_join_target);
+                options->mp_join_target,
+                options->input_profile_path);
         }
         return omega::app::OmegaApp::Create(std::move(*config), *settings,
             std::move(content), std::move(*native_persistence), debug_device,
@@ -817,7 +818,8 @@ int main(const int argc, char** argv)
             std::move(cooked_sandbox_scene),
             options->cooked_package_path,
             options->mp_host_port,
-            options->mp_join_target);
+            options->mp_join_target,
+            options->input_profile_path);
     }();
     if (!app)
     {
