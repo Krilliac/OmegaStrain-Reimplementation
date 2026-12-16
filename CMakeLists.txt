@@ -70,6 +70,7 @@ target_include_directories(omega_persistence PUBLIC native/include)
 target_compile_features(omega_persistence PUBLIC cxx_std_23)
 
 add_library(omega_profiles STATIC
+    native/src/profiles/campaign_progress.cpp
     native/src/profiles/character_catalog.cpp
     native/src/profiles/profile_catalog.cpp
 )
@@ -148,6 +149,7 @@ add_library(omega_gameplay STATIC
     native/src/gameplay/diagnostic_mission_lifecycle.cpp
     native/src/gameplay/diagnostic_proximity_trigger.cpp
     native/src/gameplay/diagnostic_target_fire.cpp
+    native/src/gameplay/inventory_loadout.cpp
     native/src/gameplay/mission_trigger.cpp
     native/src/gameplay/npc_ai.cpp
     native/src/gameplay/objective_tracker.cpp
@@ -2607,6 +2609,138 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_combat_tests COMMAND omega_combat_tests)
     set_tests_properties(omega_combat_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_inventory_loadout_tests
+        native/tests/inventory_loadout_tests.cpp
+    )
+    target_link_libraries(omega_inventory_loadout_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_inventory_loadout_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_inventory_loadout_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_inventory_loadout_tests COMMAND omega_inventory_loadout_tests)
+    set_tests_properties(omega_inventory_loadout_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_campaign_progress_tests
+        native/tests/campaign_progress_tests.cpp
+    )
+    target_link_libraries(omega_campaign_progress_tests PRIVATE omega_profiles)
+    if(MSVC)
+        target_compile_options(omega_campaign_progress_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_campaign_progress_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_campaign_progress_tests COMMAND omega_campaign_progress_tests)
+    set_tests_properties(omega_campaign_progress_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(omega_engine_proof_sample
+        native/tests/engine_proof_sample.cpp
+    )
+    target_link_libraries(omega_engine_proof_sample PRIVATE
+        omega_assets
+        omega_simulation
+        omega_gameplay
+        omega_persistence
+        omega_profiles
+    )
+    if(MSVC)
+        target_compile_options(omega_engine_proof_sample PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_engine_proof_sample PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_engine_proof_sample COMMAND omega_engine_proof_sample)
+    set_tests_properties(omega_engine_proof_sample PROPERTIES TIMEOUT 30)
+
+    # Walk direct + transitive CMake link libraries for omega_engine_proof_sample
+    # so omega_engine_proof_link_contract verifies retail independence mechanically.
+    set(_omega_proof_queue omega_engine_proof_sample)
+    set(_omega_proof_visited)
+    set(_omega_proof_link_graph)
+    while(_omega_proof_queue)
+        list(POP_FRONT _omega_proof_queue _cur)
+        list(FIND _omega_proof_visited "${_cur}" _seen_idx)
+        if(NOT _seen_idx EQUAL -1)
+            continue()
+        endif()
+        list(APPEND _omega_proof_visited "${_cur}")
+        if(TARGET "${_cur}")
+            get_target_property(_cur_type "${_cur}" TYPE)
+            if(NOT _cur_type STREQUAL "INTERFACE_LIBRARY")
+                get_target_property(_direct_libs "${_cur}" LINK_LIBRARIES)
+                if(_direct_libs)
+                    foreach(_lib IN LISTS _direct_libs)
+                        list(APPEND _omega_proof_link_graph "${_lib}")
+                        if(TARGET "${_lib}")
+                            list(APPEND _omega_proof_queue "${_lib}")
+                        endif()
+                    endforeach()
+                endif()
+            endif()
+            get_target_property(_iface_libs "${_cur}" INTERFACE_LINK_LIBRARIES)
+            if(_iface_libs)
+                foreach(_lib IN LISTS _iface_libs)
+                    list(APPEND _omega_proof_link_graph "${_lib}")
+                    if(TARGET "${_lib}")
+                        list(APPEND _omega_proof_queue "${_lib}")
+                    endif()
+                endforeach()
+            endif()
+        endif()
+    endwhile()
+    list(REMOVE_DUPLICATES _omega_proof_link_graph)
+    string(JOIN ";" _omega_proof_link_graph_arg ${_omega_proof_link_graph})
+
+    add_test(NAME omega_engine_proof_link_contract
+        COMMAND "${CMAKE_COMMAND}"
+            "-DOMEGA_PROOF_LINK_GRAPH=${_omega_proof_link_graph_arg}"
+            "-DOMEGA_PROOF_SOURCE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/native/tests/engine_proof_sample.cpp"
+            "-DOMEGA_PROOF_EXECUTABLE=$<TARGET_FILE:omega_engine_proof_sample>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_engine_proof_contract.cmake"
+    )
+    set_tests_properties(omega_engine_proof_link_contract PROPERTIES
+        TIMEOUT 30
+        LABELS "integration"
+    )
 
     add_executable(omega_diagnostic_mission_lifecycle_tests
         native/tests/diagnostic_mission_lifecycle_tests.cpp
