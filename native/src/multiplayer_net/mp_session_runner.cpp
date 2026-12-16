@@ -1,0 +1,645 @@
+#include "omega/multiplayer_net/mp_session_runner.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <new>
+#include <variant>
+
+namespace omega::multiplayer_net
+{
+namespace
+{
+[[nodiscard]] bool HasMagicPrefix(
+    const std::span<const std::byte> bytes,
+    const std::array<std::byte, 8U>& magic) noexcept
+{
+    if (bytes.size() < magic.size())
+        return false;
+    for (std::size_t i = 0U; i < magic.size(); ++i)
+    {
+        if (bytes[i] != magic[i])
+            return false;
+    }
+    return true;
+}
+} // namespace
+
+MpSessionRunner::~MpSessionRunner() noexcept
+{
+    if (running_)
+        Stop(current_time_ms_);
+}
+
+std::expected<void, MpSessionRunnerError> MpSessionRunner::StartHost(
+    const MpSessionRunnerHostConfig& config,
+    const std::uint64_t now_ms) noexcept
+{
+    if (running_)
+        return std::unexpected(MpSessionRunnerError::AlreadyRunning);
+    if (config.session_id == 0U ||
+        !config.bind_endpoint.IsValidBindAddress() ||
+        config.tick_rate_hz < omega::multiplayer::kMpMinTickRateHz ||
+        config.tick_rate_hz > omega::multiplayer::kMpMaxTickRateHz ||
+        config.min_players_to_auto_start == 0U ||
+        config.min_players_to_auto_start > omega::multiplayer::kMpMaxSquadSlots ||
+        !config.session_limits.IsValid())
+    {
+        return std::unexpected(MpSessionRunnerError::InvalidConfig);
+    }
+
+    MpUdpTransportOptions transport_opts{};
+    transport_opts.bind_endpoint = config.bind_endpoint;
+    transport_opts.auto_register_inbound_peers = true;
+    auto bound = MpUdpTransport::Bind(transport_opts);
+    if (!bound)
+        return std::unexpected(MpSessionRunnerError::TransportFailed);
+
+    omega::multiplayer::MpLobbyController candidate_controller(config.session_limits);
+    if (const auto hosted = candidate_controller.HostLobby(
+            config.session_id, config.lobby_name, config.host_player_name, now_ms);
+        !hosted)
+    {
+        return std::unexpected(MpSessionRunnerError::ControllerFailed);
+    }
+    if (config.auto_start_when_ready)
+    {
+        if (const auto ready = candidate_controller.SetReady(true, now_ms); !ready)
+            return std::unexpected(MpSessionRunnerError::ControllerFailed);
+    }
+
+    transport_ = std::move(*bound);
+    controller_ = std::move(candidate_controller);
+    running_ = true;
+    role_ = omega::multiplayer::MpSessionRole::Host;
+    current_time_ms_ = now_ms;
+    sub_ms_remainder_ = 0.0;
+    interpolation_delay_ms_ = config.interpolation_delay_ms;
+    host_match_seed_ = config.match_seed;
+    host_tick_rate_hz_ = config.tick_rate_hz;
+    host_auto_start_ = config.auto_start_when_ready;
+    host_min_players_to_auto_start_ = config.min_players_to_auto_start;
+    client_auto_ready_ = false;
+    client_ready_sent_ = false;
+    next_auto_peer_id_ = 1U;
+    slot_to_peer_id_.fill(std::nullopt);
+    for (auto& history : remote_poses_)
+        history.Clear();
+    stats_ = {};
+    return {};
+}
+
+std::expected<void, MpSessionRunnerError> MpSessionRunner::StartClient(
+    const MpSessionRunnerClientConfig& config,
+    const std::uint64_t now_ms) noexcept
+{
+    if (running_)
+        return std::unexpected(MpSessionRunnerError::AlreadyRunning);
+    if (!config.host_endpoint.IsValidSendTarget() ||
+        !config.bind_endpoint.IsValidBindAddress() ||
+        config.client_nonce == 0U ||
+        !config.session_limits.IsValid())
+    {
+        return std::unexpected(MpSessionRunnerError::InvalidConfig);
+    }
+
+    MpUdpTransportOptions transport_opts{};
+    transport_opts.bind_endpoint = config.bind_endpoint;
+    transport_opts.auto_register_inbound_peers = false;
+    auto bound = MpUdpTransport::Bind(transport_opts);
+    if (!bound)
+        return std::unexpected(MpSessionRunnerError::TransportFailed);
+
+    if (const auto reg = bound->RegisterPeer(
+            omega::multiplayer::kMpHostPeerId, config.host_endpoint);
+        !reg)
+    {
+        return std::unexpected(MpSessionRunnerError::TransportFailed);
+    }
+
+    omega::multiplayer::MpLobbyController candidate_controller(config.session_limits);
+    if (const auto joined = candidate_controller.JoinDirect(
+            config.player_name, config.client_nonce, now_ms);
+        !joined)
+    {
+        return std::unexpected(MpSessionRunnerError::ControllerFailed);
+    }
+
+    transport_ = std::move(*bound);
+    controller_ = std::move(candidate_controller);
+    running_ = true;
+    role_ = omega::multiplayer::MpSessionRole::Client;
+    current_time_ms_ = now_ms;
+    sub_ms_remainder_ = 0.0;
+    interpolation_delay_ms_ = config.interpolation_delay_ms;
+    client_auto_ready_ = config.auto_ready;
+    client_ready_sent_ = false;
+    next_auto_peer_id_ = 1U;
+    slot_to_peer_id_.fill(std::nullopt);
+    slot_to_peer_id_[0U] = omega::multiplayer::kMpHostPeerId;
+    for (auto& history : remote_poses_)
+        history.Clear();
+    stats_ = {};
+
+    // Dispatch initial Hello immediately so peers see the client without extra wait.
+    FlushOutboundLobbyDatagrams(now_ms);
+    return {};
+}
+
+void MpSessionRunner::Stop(const std::uint64_t now_ms) noexcept
+{
+    if (!running_)
+        return;
+
+    const std::uint64_t stop_ms = std::max(now_ms, current_time_ms_);
+    (void)controller_.LeaveLobby(stop_ms);
+    FlushOutboundLobbyDatagrams(stop_ms);
+
+    transport_.Close();
+    controller_.Reset();
+    running_ = false;
+    role_.reset();
+    slot_to_peer_id_.fill(std::nullopt);
+    for (auto& history : remote_poses_)
+        history.Clear();
+    client_ready_sent_ = false;
+}
+
+std::expected<void, MpSessionRunnerError> MpSessionRunner::Step(
+    const double dt_seconds,
+    const omega::multiplayer::SandboxActorPoseFrame& local_pose) noexcept
+{
+    if (!running_)
+        return std::unexpected(MpSessionRunnerError::NotRunning);
+    if (!std::isfinite(dt_seconds) || dt_seconds < 0.0 ||
+        dt_seconds > kMpSessionRunnerMaxStepDtSeconds)
+    {
+        return std::unexpected(MpSessionRunnerError::InvalidDeltaTime);
+    }
+
+    const double total_ms = dt_seconds * 1000.0 + sub_ms_remainder_;
+    const double whole_ms_double = std::floor(total_ms);
+    const std::uint64_t advance_ms =
+        (!std::isfinite(whole_ms_double) || whole_ms_double <= 0.0)
+            ? 0ULL
+            : static_cast<std::uint64_t>(whole_ms_double);
+    sub_ms_remainder_ = std::max(0.0, total_ms - whole_ms_double);
+
+    const std::uint64_t next_ms =
+        (advance_ms > std::numeric_limits<std::uint64_t>::max() - current_time_ms_)
+            ? std::numeric_limits<std::uint64_t>::max()
+            : (current_time_ms_ + advance_ms);
+    return StepAt(next_ms, local_pose);
+}
+
+std::expected<void, MpSessionRunnerError> MpSessionRunner::StepAt(
+    const std::uint64_t now_ms,
+    const omega::multiplayer::SandboxActorPoseFrame& local_pose) noexcept
+{
+    if (!running_)
+        return std::unexpected(MpSessionRunnerError::NotRunning);
+    if (now_ms < current_time_ms_)
+        return std::unexpected(MpSessionRunnerError::ClockRegression);
+    if (!omega::multiplayer::ValidateSandboxActorPoseFrame(local_pose).has_value())
+        return std::unexpected(MpSessionRunnerError::InvalidLocalPose);
+
+    current_time_ms_ = now_ms;
+
+    // 1. Drain bounded batch of inbound UDP datagrams (both OOMP0001 and OOPOSE01).
+    const std::size_t max_batch = transport_.options().max_receive_batch;
+    for (std::size_t i = 0U; i < max_batch; ++i)
+    {
+        auto received = transport_.TryReceive();
+        if (!received)
+        {
+            if (received.error() == MpUdpTransportError::PacketEmpty ||
+                received.error() == MpUdpTransportError::PacketTooLarge)
+            {
+                ++stats_.unknown_packets_dropped;
+                continue;
+            }
+            return std::unexpected(MpSessionRunnerError::TransportFailed);
+        }
+        if (!received->has_value())
+            break;
+
+        const MpUdpDatagram& datagram = **received;
+        if (HasMagicPrefix(datagram.bytes, omega::multiplayer::kMpProtocolMagic))
+        {
+            HandleInboundLobbyDatagram(datagram, now_ms);
+        }
+        else if (HasMagicPrefix(datagram.bytes, omega::multiplayer::kMpPoseProtocolMagic))
+        {
+            HandleInboundPoseDatagram(datagram, now_ms);
+        }
+        else
+        {
+            ++stats_.unknown_packets_dropped;
+        }
+    }
+
+    // 2. Drive automatic client readiness and host match start when configured.
+    const auto vm_before_step = controller_.ViewModel();
+    if (role_ == omega::multiplayer::MpSessionRole::Client &&
+        client_auto_ready_ && !client_ready_sent_ &&
+        vm_before_step.state == omega::multiplayer::MpSessionState::Lobby)
+    {
+        if (controller_.SetReady(true, now_ms).has_value())
+            client_ready_sent_ = true;
+    }
+    else if (role_ == omega::multiplayer::MpSessionRole::Host &&
+             host_auto_start_ &&
+             vm_before_step.state == omega::multiplayer::MpSessionState::Lobby &&
+             vm_before_step.connected_count >= host_min_players_to_auto_start_ &&
+             vm_before_step.can_start_match)
+    {
+        (void)controller_.StartMatch(host_match_seed_, host_tick_rate_hz_, now_ms);
+    }
+
+    // 3. Step lobby timers and flush outbound OOMP0001 datagrams.
+    FlushOutboundLobbyDatagrams(now_ms);
+
+    // 4. Clean up pose histories for any slots that disconnected or timed out.
+    ReconcileDisconnectedSlots();
+
+    // 5. Transmit local pose (client -> host) or broadcast pose batch (host -> clients).
+    BroadcastOrSendPoses(local_pose);
+
+    return {};
+}
+
+std::expected<void, MpSessionRunnerError> MpSessionRunner::RequestStartMatch(
+    const std::uint64_t now_ms) noexcept
+{
+    if (!running_)
+        return std::unexpected(MpSessionRunnerError::NotRunning);
+    if (now_ms < current_time_ms_)
+        return std::unexpected(MpSessionRunnerError::ClockRegression);
+    current_time_ms_ = now_ms;
+    const auto started = controller_.StartMatch(host_match_seed_, host_tick_rate_hz_, now_ms);
+    if (!started)
+        return std::unexpected(MpSessionRunnerError::ControllerFailed);
+    FlushOutboundLobbyDatagrams(now_ms);
+    return {};
+}
+
+std::vector<RemotePeerPoseSnapshot> MpSessionRunner::RemotePeerSnapshots() const noexcept
+{
+    try
+    {
+        std::vector<RemotePeerPoseSnapshot> snapshots;
+        const auto vm = controller_.ViewModel();
+        if (!vm.active)
+            return snapshots;
+        snapshots.reserve(omega::multiplayer::kMpMaxSquadSlots);
+        for (std::uint8_t slot = 0U; slot < omega::multiplayer::kMpMaxSquadSlots; ++slot)
+        {
+            if (slot == vm.local_slot)
+                continue;
+            const auto& slot_view = vm.slots[slot];
+            if (!slot_view.occupied)
+                continue;
+            const auto snap = FindRemotePeerSnapshot(slot);
+            if (snap.has_value())
+                snapshots.push_back(*snap);
+        }
+        return snapshots;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return {};
+    }
+}
+
+std::optional<RemotePeerPoseSnapshot> MpSessionRunner::FindRemotePeerSnapshot(
+    const std::uint8_t slot_index) const noexcept
+{
+    if (slot_index >= omega::multiplayer::kMpMaxSquadSlots)
+        return std::nullopt;
+    const auto vm = controller_.ViewModel();
+    if (!vm.active || slot_index == vm.local_slot)
+        return std::nullopt;
+    const auto& slot_view = vm.slots[slot_index];
+    if (!slot_view.occupied)
+        return std::nullopt;
+
+    RemotePeerPoseSnapshot snap{};
+    snap.slot_index = slot_index;
+    snap.occupied = true;
+    snap.player_name = slot_view.player_name;
+
+    const auto& history = remote_poses_[slot_index];
+    const auto latest = history.Latest();
+    if (latest.has_value())
+    {
+        snap.has_pose = true;
+        snap.latest_pose = *latest;
+        const auto interp =
+            history.SampleInterpolated(current_time_ms_, interpolation_delay_ms_);
+        snap.interpolated_pose = interp.has_value() ? *interp : *latest;
+        snap.last_pose_received_ms = history.LastReceivedMs();
+        snap.pose_frames_received = history.TotalAccepted();
+    }
+    return snap;
+}
+
+std::uint32_t MpSessionRunner::FindUnusedNonHostPeerId() const noexcept
+{
+    std::uint32_t candidate = next_auto_peer_id_;
+    for (std::size_t attempt = 0U; attempt <= kMpUdpMaxPeers + 1U; ++attempt)
+    {
+        if (candidate != omega::multiplayer::kMpHostPeerId &&
+            !transport_.FindPeerEndpoint(candidate).has_value())
+        {
+            return candidate;
+        }
+        candidate = (candidate == std::numeric_limits<std::uint32_t>::max())
+                        ? 1U
+                        : (candidate + 1U);
+    }
+    return 1U;
+}
+
+void MpSessionRunner::ClearPeerSlotBinding(const std::uint32_t peer_id) noexcept
+{
+    for (std::uint8_t slot = 0U; slot < omega::multiplayer::kMpMaxSquadSlots; ++slot)
+    {
+        if (slot_to_peer_id_[slot] == peer_id)
+        {
+            slot_to_peer_id_[slot].reset();
+            if (!remote_poses_[slot].Empty())
+                ++stats_.peers_disconnected_cleaned;
+            remote_poses_[slot].Clear();
+        }
+    }
+}
+
+void MpSessionRunner::HandleInboundLobbyDatagram(
+    const MpUdpDatagram& datagram,
+    const std::uint64_t now_ms) noexcept
+{
+    ++stats_.lobby_packets_received;
+    std::optional<std::uint32_t> peer_id = transport_.FindPeerId(datagram.sender);
+    bool auto_registered = false;
+
+    if (!peer_id)
+    {
+        if (role_ != omega::multiplayer::MpSessionRole::Host)
+        {
+            ++stats_.lobby_packets_rejected;
+            return;
+        }
+        const auto decoded = omega::multiplayer::DecodeMpPacket(datagram.bytes);
+        if (!decoded ||
+            omega::multiplayer::MessageTypeOf(decoded->payload) !=
+                omega::multiplayer::MpMessageType::Hello)
+        {
+            ++stats_.lobby_packets_rejected;
+            return;
+        }
+        const std::uint32_t candidate_id = FindUnusedNonHostPeerId();
+        next_auto_peer_id_ =
+            (candidate_id == std::numeric_limits<std::uint32_t>::max())
+                ? 1U
+                : (candidate_id + 1U);
+        if (!transport_.RegisterPeer(candidate_id, datagram.sender).has_value())
+        {
+            ++stats_.lobby_packets_rejected;
+            return;
+        }
+        peer_id = candidate_id;
+        auto_registered = true;
+    }
+
+    const auto delivered = controller_.ReceiveDatagram(*peer_id, datagram.bytes, now_ms);
+    if (!delivered)
+    {
+        ++stats_.lobby_packets_rejected;
+        if (auto_registered)
+            (void)transport_.UnregisterPeer(*peer_id);
+        return;
+    }
+
+    if (role_ == omega::multiplayer::MpSessionRole::Host &&
+        *peer_id != omega::multiplayer::kMpHostPeerId)
+    {
+        const auto decoded = omega::multiplayer::DecodeMpPacket(datagram.bytes);
+        if (decoded &&
+            omega::multiplayer::MessageTypeOf(decoded->payload) ==
+                omega::multiplayer::MpMessageType::Disconnect)
+        {
+            ClearPeerSlotBinding(*peer_id);
+            (void)transport_.UnregisterPeer(*peer_id);
+        }
+    }
+}
+
+void MpSessionRunner::HandleInboundPoseDatagram(
+    const MpUdpDatagram& datagram,
+    const std::uint64_t now_ms) noexcept
+{
+    const auto vm = controller_.ViewModel();
+    if (!vm.active || vm.session_id == 0U ||
+        vm.state != omega::multiplayer::MpSessionState::InMatch)
+    {
+        ++stats_.pose_packets_rejected;
+        return;
+    }
+
+    const auto peer_id = transport_.FindPeerId(datagram.sender);
+    if (!peer_id)
+    {
+        ++stats_.pose_packets_rejected;
+        return;
+    }
+
+    const auto decoded = omega::multiplayer::DecodeSandboxActorPoseBatchPacket(datagram.bytes);
+    if (!decoded || decoded->session_id != vm.session_id)
+    {
+        ++stats_.pose_packets_rejected;
+        return;
+    }
+
+    if (role_ == omega::multiplayer::MpSessionRole::Host)
+    {
+        // Clients transmit strictly single-pose packets authenticated to their own slot.
+        if (decoded->kind != omega::multiplayer::MpPosePacketKind::SinglePose ||
+            decoded->count != 1U)
+        {
+            ++stats_.pose_packets_rejected;
+            return;
+        }
+        const auto& frame = decoded->frames[0U];
+        if (frame.peer_slot == vm.local_slot ||
+            slot_to_peer_id_[frame.peer_slot] != *peer_id)
+        {
+            ++stats_.pose_packets_rejected;
+            return;
+        }
+        ++stats_.pose_packets_received;
+        if (!remote_poses_[frame.peer_slot].Push(frame, now_ms))
+            ++stats_.pose_frames_stale_or_dropped;
+        return;
+    }
+
+    // Client role: accept pose packets strictly from the host endpoint.
+    if (*peer_id != omega::multiplayer::kMpHostPeerId)
+    {
+        ++stats_.pose_packets_rejected;
+        return;
+    }
+
+    ++stats_.pose_packets_received;
+    for (std::uint8_t i = 0U; i < decoded->count; ++i)
+    {
+        const auto& frame = decoded->frames[i];
+        if (frame.peer_slot == vm.local_slot)
+            continue;
+        if (!vm.slots[frame.peer_slot].occupied)
+            continue;
+        if (!remote_poses_[frame.peer_slot].Push(frame, now_ms))
+            ++stats_.pose_frames_stale_or_dropped;
+    }
+}
+
+void MpSessionRunner::FlushOutboundLobbyDatagrams(const std::uint64_t now_ms) noexcept
+{
+    auto outbound = controller_.Step(now_ms);
+    if (!outbound)
+        return;
+
+    for (const auto& wire : *outbound)
+    {
+        if (role_ == omega::multiplayer::MpSessionRole::Host &&
+            wire.peer_id != omega::multiplayer::kMpHostPeerId)
+        {
+            const auto decoded = omega::multiplayer::DecodeMpPacket(wire.bytes);
+            if (decoded)
+            {
+                if (const auto* welcome =
+                        std::get_if<omega::multiplayer::MpWelcomeMessage>(&decoded->payload))
+                {
+                    if (welcome->assigned_slot < omega::multiplayer::kMpMaxSquadSlots)
+                        slot_to_peer_id_[welcome->assigned_slot] = wire.peer_id;
+                }
+            }
+        }
+
+        if (transport_.SendToPeer(wire.peer_id, wire.bytes).has_value())
+            ++stats_.lobby_packets_sent;
+
+        if (role_ == omega::multiplayer::MpSessionRole::Host &&
+            wire.peer_id != omega::multiplayer::kMpHostPeerId)
+        {
+            const auto decoded = omega::multiplayer::DecodeMpPacket(wire.bytes);
+            if (decoded)
+            {
+                const auto msg_type = omega::multiplayer::MessageTypeOf(decoded->payload);
+                if (msg_type == omega::multiplayer::MpMessageType::Reject ||
+                    msg_type == omega::multiplayer::MpMessageType::Disconnect)
+                {
+                    ClearPeerSlotBinding(wire.peer_id);
+                    (void)transport_.UnregisterPeer(wire.peer_id);
+                }
+            }
+        }
+    }
+}
+
+void MpSessionRunner::ReconcileDisconnectedSlots() noexcept
+{
+    const auto vm = controller_.ViewModel();
+    if (!vm.active)
+    {
+        for (std::uint8_t slot = 0U; slot < omega::multiplayer::kMpMaxSquadSlots; ++slot)
+        {
+            if (!remote_poses_[slot].Empty())
+                ++stats_.peers_disconnected_cleaned;
+            remote_poses_[slot].Clear();
+            slot_to_peer_id_[slot].reset();
+        }
+        return;
+    }
+
+    for (std::uint8_t slot = 0U; slot < omega::multiplayer::kMpMaxSquadSlots; ++slot)
+    {
+        if (slot == vm.local_slot)
+            continue;
+        if (!vm.slots[slot].occupied)
+        {
+            if (!remote_poses_[slot].Empty())
+                ++stats_.peers_disconnected_cleaned;
+            remote_poses_[slot].Clear();
+            if (role_ == omega::multiplayer::MpSessionRole::Host &&
+                slot_to_peer_id_[slot].has_value())
+            {
+                (void)transport_.UnregisterPeer(*slot_to_peer_id_[slot]);
+                slot_to_peer_id_[slot].reset();
+            }
+        }
+    }
+}
+
+void MpSessionRunner::BroadcastOrSendPoses(
+    const omega::multiplayer::SandboxActorPoseFrame& local_pose) noexcept
+{
+    const auto vm = controller_.ViewModel();
+    if (!vm.active || vm.session_id == 0U ||
+        vm.state != omega::multiplayer::MpSessionState::InMatch)
+    {
+        return;
+    }
+
+    omega::multiplayer::SandboxActorPoseFrame stamped_local = local_pose;
+    stamped_local.peer_slot = vm.local_slot;
+    stamped_local.yaw_radians =
+        omega::multiplayer::WrapSandboxYawRadians(stamped_local.yaw_radians);
+
+    if (role_ == omega::multiplayer::MpSessionRole::Client)
+    {
+        const auto encoded =
+            omega::multiplayer::EncodeSandboxActorPosePacket(vm.session_id, stamped_local);
+        if (encoded &&
+            transport_.SendToPeer(omega::multiplayer::kMpHostPeerId, *encoded).has_value())
+        {
+            ++stats_.pose_packets_sent;
+        }
+        return;
+    }
+
+    // Host role: collect host pose + every occupied remote slot's latest pose and
+    // broadcast one compact OOPOSE01 batch to every connected client peer.
+    std::array<omega::multiplayer::SandboxActorPoseFrame,
+        omega::multiplayer::kMpMaxSquadSlots>
+        batch{};
+    std::size_t batch_count = 0U;
+    batch[batch_count++] = stamped_local;
+
+    for (std::uint8_t slot = 0U; slot < omega::multiplayer::kMpMaxSquadSlots; ++slot)
+    {
+        if (slot == vm.local_slot || !vm.slots[slot].occupied)
+            continue;
+        const auto latest = remote_poses_[slot].Latest();
+        if (latest.has_value() && batch_count < omega::multiplayer::kMpMaxSquadSlots)
+            batch[batch_count++] = *latest;
+    }
+
+    const auto encoded = omega::multiplayer::EncodeSandboxActorPoseBatchPacket(
+        vm.session_id,
+        std::span<const omega::multiplayer::SandboxActorPoseFrame>(
+            batch.data(), batch_count));
+    if (!encoded)
+        return;
+
+    for (std::uint8_t slot = 0U; slot < omega::multiplayer::kMpMaxSquadSlots; ++slot)
+    {
+        if (slot == vm.local_slot || !slot_to_peer_id_[slot].has_value())
+            continue;
+        if (transport_.SendToPeer(*slot_to_peer_id_[slot], *encoded).has_value())
+            ++stats_.pose_packets_sent;
+    }
+}
+} // namespace omega::multiplayer_net

@@ -122,6 +122,7 @@ target_compile_features(omega_simulation PUBLIC cxx_std_23)
 add_library(omega_multiplayer STATIC
     native/src/multiplayer/mp_lobby_controller.cpp
     native/src/multiplayer/mp_protocol.cpp
+    native/src/multiplayer/mp_sandbox_sync.cpp
     native/src/multiplayer/mp_session.cpp
 )
 target_include_directories(omega_multiplayer PUBLIC native/include)
@@ -145,6 +146,7 @@ else()
 endif()
 
 add_library(omega_multiplayer_net STATIC
+    native/src/multiplayer_net/mp_session_runner.cpp
     native/src/multiplayer_net/mp_udp_transport.cpp
 )
 target_include_directories(omega_multiplayer_net PUBLIC native/include)
@@ -1079,6 +1081,57 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_mp_udp_transport_tests COMMAND omega_mp_udp_transport_tests)
     set_tests_properties(omega_mp_udp_transport_tests PROPERTIES TIMEOUT 15)
+
+    add_executable(omega_mp_sandbox_sync_tests
+        native/tests/mp_sandbox_sync_tests.cpp
+    )
+    target_link_libraries(omega_mp_sandbox_sync_tests PRIVATE omega_multiplayer)
+    if(MSVC)
+        target_compile_options(omega_mp_sandbox_sync_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mp_sandbox_sync_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+        )
+    endif()
+    add_test(NAME omega_mp_sandbox_sync_tests COMMAND omega_mp_sandbox_sync_tests)
+    set_tests_properties(omega_mp_sandbox_sync_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_mp_session_runner_tests
+        native/tests/mp_session_runner_tests.cpp
+    )
+    target_link_libraries(omega_mp_session_runner_tests PRIVATE omega_multiplayer_net)
+    if(WIN32)
+        target_link_libraries(omega_mp_session_runner_tests PRIVATE ws2_32)
+    endif()
+    if(MSVC)
+        target_compile_options(omega_mp_session_runner_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mp_session_runner_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+        )
+    endif()
+    add_test(NAME omega_mp_session_runner_tests COMMAND omega_mp_session_runner_tests)
+    set_tests_properties(omega_mp_session_runner_tests PROPERTIES TIMEOUT 15)
 
     # Independent, test-only C++ construction of the generated front-end phase
     # wire vector. It deliberately links no shipping OpenOmega target.
