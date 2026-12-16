@@ -20,8 +20,10 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -3963,6 +3965,938 @@ void TestLiveBriefingRoomAndInteractiveControlsEditor(
     std::error_code rm_ec;
     std::filesystem::remove_all(work_dir, rm_ec);
 }
+
+void AppendIsoU32(std::vector<std::byte>& bytes, const std::uint32_t value)
+{
+    for (unsigned shift = 0U; shift < 32U; shift += 8U)
+    {
+        bytes.push_back(
+            static_cast<std::byte>(static_cast<std::uint8_t>((value >> shift) & 0xFFU)));
+    }
+}
+
+void AppendIsoS16(std::vector<std::byte>& bytes, const std::int16_t value)
+{
+    const auto raw = static_cast<std::uint16_t>(value);
+    bytes.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(raw & 0xFFU)));
+    bytes.push_back(
+        static_cast<std::byte>(static_cast<std::uint8_t>((raw >> 8U) & 0xFFU)));
+}
+
+void AppendIsoF32(std::vector<std::byte>& bytes, const float value)
+{
+    AppendIsoU32(bytes, std::bit_cast<std::uint32_t>(value));
+}
+
+void AppendIsoText(std::vector<std::byte>& bytes, const std::string_view text)
+{
+    for (const char ch : text)
+    {
+        bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+    }
+}
+
+void WriteIsoF32(std::vector<std::byte>& bytes, const std::size_t offset,
+    const float value)
+{
+    WriteFixtureU32(bytes, offset, std::bit_cast<std::uint32_t>(value));
+}
+
+void WriteIsoText(std::vector<std::byte>& bytes, const std::size_t offset,
+    const std::string_view text)
+{
+    for (std::size_t i = 0U; i < text.size(); ++i)
+    {
+        bytes[offset + i] =
+            static_cast<std::byte>(static_cast<unsigned char>(text[i]));
+    }
+}
+
+[[nodiscard]] std::vector<std::byte> IsoBytes(const std::string_view text)
+{
+    std::vector<std::byte> out;
+    out.reserve(text.size());
+    AppendIsoText(out, text);
+    return out;
+}
+
+struct IsoHogMember
+{
+    std::string_view name;
+    std::vector<std::byte> payload;
+};
+
+[[nodiscard]] std::vector<std::byte> MakeIsoMultiMemberHog(
+    const std::span<const IsoHogMember> members,
+    const std::size_t trailing_zero_bytes = 0U)
+{
+    const std::size_t names_offset = 0x14U + 4U * (members.size() + 1U);
+    std::size_t names_end = names_offset;
+    std::size_t payload_bytes = 0U;
+    for (const auto& member : members)
+    {
+        names_end += member.name.size() + 1U;
+        payload_bytes += member.payload.size();
+    }
+    const std::size_t data_offset = (names_end + 15U) & ~std::size_t{15U};
+    std::vector<std::byte> bytes(data_offset, std::byte{0U});
+    WriteFixtureU32(bytes, 0x00U, 0x4052673DU);
+    WriteFixtureU32(bytes, 0x04U, static_cast<std::uint32_t>(members.size()));
+    WriteFixtureU32(bytes, 0x08U, 0x14U);
+    WriteFixtureU32(bytes, 0x0CU, static_cast<std::uint32_t>(names_offset));
+    WriteFixtureU32(bytes, 0x10U, static_cast<std::uint32_t>(data_offset));
+
+    std::size_t name_cursor = names_offset;
+    std::uint32_t payload_cursor = 0U;
+    for (std::size_t i = 0U; i < members.size(); ++i)
+    {
+        WriteFixtureU32(bytes, 0x14U + 4U * i, payload_cursor);
+        for (const char ch : members[i].name)
+        {
+            bytes[name_cursor++] =
+                static_cast<std::byte>(static_cast<unsigned char>(ch));
+        }
+        ++name_cursor;
+        payload_cursor += static_cast<std::uint32_t>(members[i].payload.size());
+    }
+    WriteFixtureU32(bytes, 0x14U + 4U * members.size(), payload_cursor);
+    bytes.reserve(data_offset + payload_bytes + trailing_zero_bytes);
+    for (const auto& member : members)
+        bytes.insert(bytes.end(), member.payload.begin(), member.payload.end());
+    bytes.resize(bytes.size() + trailing_zero_bytes, std::byte{0U});
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeIsoWalkableFloorCol(
+    const float half_extent, const float floor_z)
+{
+    std::vector<std::byte> bytes(208U, std::byte{0U});
+    bytes[0U] = std::byte{'C'};
+    bytes[1U] = std::byte{'O'};
+    bytes[2U] = std::byte{'L'};
+    bytes[3U] = std::byte{5U};
+    WriteFixtureU32(bytes, 4U, 0U);
+    WriteFixtureU32(bytes, 8U, 48U);
+    WriteFixtureU32(bytes, 12U, 1U);
+    WriteFixtureU32(bytes, 16U, 48U);
+    WriteFixtureU32(bytes, 20U, 2U);
+    WriteFixtureU32(bytes, 24U, 96U);
+    WriteFixtureU32(bytes, 28U, 4U);
+    WriteFixtureU32(bytes, 32U, 128U);
+    WriteFixtureU32(bytes, 36U, 192U);
+    WriteFixtureU32(bytes, 40U, 2U);
+    WriteFixtureU32(bytes, 44U, 208U);
+
+    // Leaf 0 bounds (exact vertex min/max).
+    WriteIsoF32(bytes, 48U, -half_extent);
+    WriteIsoF32(bytes, 52U, -half_extent);
+    WriteIsoF32(bytes, 56U, floor_z);
+    WriteIsoF32(bytes, 60U, 1.0F);
+    WriteIsoF32(bytes, 64U, half_extent);
+    WriteIsoF32(bytes, 68U, half_extent);
+    WriteIsoF32(bytes, 72U, floor_z);
+    WriteIsoF32(bytes, 76U, 1.0F);
+    WriteFixtureU32(bytes, 80U, 2U);
+    WriteFixtureU32(bytes, 84U, 192U);
+
+    // Triangle 0: (0, 1, 2) and Triangle 1: (0, 2, 3), +Z upward normals.
+    WriteFixtureU16(bytes, 100U, 0U);
+    WriteFixtureU16(bytes, 102U, 1U);
+    WriteFixtureU16(bytes, 104U, 2U);
+    WriteFixtureU16(bytes, 116U, 0U);
+    WriteFixtureU16(bytes, 118U, 2U);
+    WriteFixtureU16(bytes, 120U, 3U);
+
+    // 4 vertices at offsets 128, 144, 160, 176.
+    auto write_vtx = [&](const std::size_t off, const float x, const float y) {
+        WriteIsoF32(bytes, off, x);
+        WriteIsoF32(bytes, off + 4U, y);
+        WriteIsoF32(bytes, off + 8U, floor_z);
+        WriteIsoF32(bytes, off + 12U, 1.0F);
+    };
+    write_vtx(128U, -half_extent, -half_extent);
+    write_vtx(144U, half_extent, -half_extent);
+    write_vtx(160U, half_extent, half_extent);
+    write_vtx(176U, -half_extent, half_extent);
+
+    // Leaf triangle reference table at offset 192 (two u32s + 8 zero pad bytes).
+    WriteFixtureU32(bytes, 192U, 0U);
+    WriteFixtureU32(bytes, 196U, 1U);
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeIsoVumWithVisualGeometry(
+    const std::string_view first_name)
+{
+    constexpr std::uint32_t kNamesEnd = 132U;
+    constexpr std::uint32_t kMaterialsEnd = 316U;
+    constexpr std::uint32_t kPayloadA = 368U;
+    constexpr std::uint32_t kPayloadB = 384U;
+    constexpr std::uint32_t kFirstMaterial = kNamesEnd;
+    constexpr std::uint32_t kSecondMaterial = kNamesEnd + 92U;
+    constexpr std::uint32_t kMetadataT = kMaterialsEnd;
+    constexpr std::uint32_t kMetadataQ = kMaterialsEnd + 16U;
+    constexpr std::uint32_t kMetadataP = kMaterialsEnd + 32U;
+    constexpr std::uint8_t kVertexCount = 4U;
+
+    if (first_name.size() != 8U)
+        return {};
+
+    auto append_vif_code = [](std::vector<std::byte>& out,
+                              const std::uint8_t cmd, const std::uint8_t num) {
+        out.push_back(std::byte{0U});
+        out.push_back(std::byte{0U});
+        out.push_back(static_cast<std::byte>(num));
+        out.push_back(static_cast<std::byte>(cmd));
+    };
+    auto pad_to = [](std::vector<std::byte>& out, const std::size_t align) {
+        while ((out.size() % align) != 0U)
+            out.push_back(std::byte{0U});
+    };
+
+    std::vector<std::byte> vif_bytes;
+    append_vif_code(vif_bytes, 0x6CU, 2U);
+    AppendIsoF32(vif_bytes, -10.0F);
+    AppendIsoF32(vif_bytes, -2.0F);
+    AppendIsoF32(vif_bytes, -1.0F);
+    AppendIsoF32(vif_bytes, 1.0F);
+    AppendIsoF32(vif_bytes, 10.0F);
+    AppendIsoF32(vif_bytes, 2.0F);
+    AppendIsoF32(vif_bytes, 1.0F);
+    AppendIsoF32(vif_bytes, 1.0F);
+
+    append_vif_code(vif_bytes, 0x69U, kVertexCount);
+    constexpr std::array<std::int16_t, 4U> kPosSamples{0, 32767, -32768, 16384};
+    for (const std::int16_t sample : kPosSamples)
+    {
+        AppendIsoS16(vif_bytes, sample);
+        AppendIsoS16(vif_bytes, sample);
+        AppendIsoS16(vif_bytes, sample);
+    }
+    pad_to(vif_bytes, 4U);
+
+    append_vif_code(vif_bytes, 0x6AU, kVertexCount);
+    for (std::uint8_t i = 0U; i < kVertexCount; ++i)
+    {
+        vif_bytes.push_back(std::byte{255U});
+        vif_bytes.push_back(std::byte{128U});
+        vif_bytes.push_back(std::byte{64U});
+    }
+    pad_to(vif_bytes, 4U);
+
+    append_vif_code(vif_bytes, 0x65U, kVertexCount);
+    for (std::uint8_t i = 0U; i < kVertexCount; ++i)
+    {
+        AppendIsoS16(vif_bytes, static_cast<std::int16_t>(i == 0U ? 4096 : 2048));
+        AppendIsoS16(vif_bytes, static_cast<std::int16_t>(i == 0U ? 2048 : 1024));
+    }
+    pad_to(vif_bytes, 16U);
+
+    const std::uint32_t primary_end =
+        kPayloadB + static_cast<std::uint32_t>(vif_bytes.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0U});
+    WriteIsoText(bytes, 0U, "VUMS");
+    WriteFixtureU32(bytes, 4U, 2U);
+    WriteFixtureU32(bytes, 12U, 3U);
+    WriteFixtureU32(bytes, 16U, 1U);
+    WriteFixtureU32(bytes, 20U, 2U);
+    WriteFixtureU32(bytes, 24U, 2U);
+    WriteFixtureU32(bytes, 28U, 1U);
+    WriteFixtureU32(bytes, 80U, kNamesEnd);
+    WriteFixtureU32(bytes, 84U, kMaterialsEnd);
+    WriteFixtureU32(bytes, 88U, primary_end);
+    WriteFixtureU32(bytes, 92U, kPayloadA);
+    WriteFixtureU32(bytes, 96U, kPayloadB);
+    WriteIsoText(bytes, 112U, first_name);
+    WriteIsoText(bytes, 121U, "DETAIL.TDX");
+
+    auto write_mtrl = [&](const std::size_t off,
+                          const std::span<const std::uint32_t> name_indices) {
+        constexpr std::uint32_t kInactive = 0xFFFFFFFFU;
+        WriteIsoText(bytes, off, "MTRL");
+        WriteFixtureU32(bytes, off + 68U, kInactive);
+        WriteFixtureU32(bytes, off + 84U, kInactive);
+        for (std::size_t slot = 0U; slot < 3U; ++slot)
+        {
+            WriteFixtureU32(bytes, off + 56U + slot * 4U,
+                slot < name_indices.size() ? name_indices[slot] : kInactive);
+            WriteFixtureU32(bytes, off + 72U + slot * 4U, kInactive);
+        }
+        if (name_indices.size() == 1U)
+        {
+            WriteFixtureU32(bytes, off + 72U, 2U);
+        }
+        else
+        {
+            WriteFixtureU32(bytes, off + 72U, 2U);
+            WriteFixtureU32(bytes, off + 76U, 12U);
+            WriteFixtureU32(bytes, off + 80U, 14U);
+        }
+        WriteFixtureU32(bytes, off + 88U, static_cast<std::uint32_t>(name_indices.size()));
+    };
+    constexpr std::array<std::uint32_t, 1U> kMtrl0{0U};
+    constexpr std::array<std::uint32_t, 3U> kMtrl1{1U, 0U, 1U};
+    write_mtrl(kFirstMaterial, kMtrl0);
+    write_mtrl(kSecondMaterial, kMtrl1);
+
+    WriteFixtureU32(bytes, kMetadataT + 8U, kMetadataQ);
+    WriteFixtureU32(bytes, kMetadataQ + 4U, kPayloadA);
+    WriteFixtureU32(bytes, kPayloadA + 4U, kPayloadB + 16U);
+    WriteFixtureU32(bytes, kMetadataQ + 12U, primary_end - 16U);
+    WriteFixtureU32(bytes, kMetadataP, primary_end - 12U);
+    WriteFixtureU32(bytes, kMetadataP + 8U, primary_end - 8U);
+    WriteFixtureU32(bytes, kMetadataP + 12U, primary_end - 4U);
+    std::copy(vif_bytes.begin(), vif_bytes.end(),
+        bytes.begin() + static_cast<std::ptrdiff_t>(kPayloadB));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5U});
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeIsoPopWithObjects()
+{
+    std::vector<std::byte> bytes;
+    AppendIsoU32(bytes, 70U);
+    AppendIsoText(bytes, "TER:");
+    AppendIsoU32(bytes, 1U);
+    AppendIsoU32(bytes, 4U);
+    AppendIsoU32(bytes, 10U);
+    AppendIsoText(bytes, "CELLA.VUM");
+    bytes.push_back(std::byte{0U});
+    while ((bytes.size() % 4U) != 0U)
+        bytes.push_back(std::byte{0U});
+    AppendIsoText(bytes, "GOB:");
+
+    // Post-TER NPC: section with 1 valid spawn record.
+    AppendIsoText(bytes, "NPC:");
+    AppendIsoU32(bytes, 1U);
+    {
+        const std::size_t record_start = bytes.size();
+        AppendIsoU32(bytes, 12U);
+        AppendIsoU32(bytes, 0x1001U);
+        AppendIsoText(bytes, "guard_a.mdl");
+        bytes.push_back(std::byte{0U});
+        while (((bytes.size() - record_start) % 4U) != 0U)
+            bytes.push_back(std::byte{0U});
+        AppendIsoU32(bytes, 0xFFFFFF00U);
+        AppendIsoU32(bytes, 200U);
+        AppendIsoU32(bytes, 100U);
+        AppendIsoF32(bytes, 12.0F);
+        AppendIsoF32(bytes, 24.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 1.0F);
+    }
+
+    AppendIsoText(bytes, "WPN:");
+    AppendIsoU32(bytes, 0U);
+
+    // Post-TER NOD: section with 2 valid nav nodes.
+    AppendIsoText(bytes, "NOD:");
+    AppendIsoU32(bytes, 2U);
+    auto append_nod = [&](const std::uint32_t id, const float x, const float y,
+                          const std::uint32_t neighbor, const std::uint32_t weight) {
+        AppendIsoU32(bytes, 12U);
+        AppendIsoU32(bytes, id);
+        AppendIsoU32(bytes, 0U);
+        AppendIsoU32(bytes, 0U);
+        AppendIsoF32(bytes, x);
+        AppendIsoF32(bytes, y);
+        AppendIsoF32(bytes, 0.0F);
+        for (int i = 0; i < 6; ++i)
+            AppendIsoF32(bytes, 0.0F);
+        AppendIsoU32(bytes, 1U);
+        AppendIsoU32(bytes, neighbor);
+        AppendIsoU32(bytes, weight);
+    };
+    append_nod(100U, 1.0F, 2.0F, 1U, 50U);
+    append_nod(101U, 10.0F, 20.0F, 0U, 75U);
+
+    AppendIsoText(bytes, "GEN:");
+    AppendIsoU32(bytes, 0U);
+    AppendIsoText(bytes, "BOX:");
+    AppendIsoU32(bytes, 1U);
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeIsoDirect24Tdx8x8()
+{
+    constexpr std::uint16_t kWidth = 8U;
+    constexpr std::uint16_t kHeight = 8U;
+    constexpr std::uint32_t kDescriptorBytes = 128U;
+    constexpr std::uint32_t kPrimaryBase = 0x20U;
+    constexpr std::uint32_t kPrimaryStart = kPrimaryBase + kDescriptorBytes;
+    constexpr std::uint32_t kPayloadBytes = kWidth * kHeight * 3U;
+    constexpr std::uint32_t kStride = kPrimaryStart + kPayloadBytes;
+
+    std::vector<std::byte> bytes(64U, std::byte{0U});
+    WriteFixtureU16(bytes, 0x00U, 5U);
+    WriteFixtureU16(bytes, 0x02U, 0U);
+    WriteFixtureU16(bytes, 0x04U, kWidth);
+    WriteFixtureU16(bytes, 0x06U, kHeight);
+    WriteFixtureU16(bytes, 0x08U, 24U);
+    WriteFixtureU16(bytes, 0x0AU, 0x01U);
+    WriteFixtureU16(bytes, 0x0CU, 1U);
+    WriteFixtureU16(bytes, 0x0EU, 1U);
+    WriteFixtureU16(bytes, 0x22U, 1U);
+    WriteFixtureU16(bytes, 0x24U, 1U);
+    WriteFixtureU16(bytes, 0x26U, 0U);
+    WriteFixtureU16(bytes, 0x34U, static_cast<std::uint16_t>(kDescriptorBytes));
+    WriteFixtureU16(bytes, 0x36U, 0U);
+    WriteFixtureU32(bytes, 0x38U, kStride);
+
+    std::vector<std::byte> block(kStride, std::byte{0U});
+    WriteFixtureU32(block, 0x00U, 0x20U);
+    WriteFixtureU32(block, 0x18U, kPrimaryBase);
+    WriteFixtureU32(block, 0x1CU, kPrimaryBase);
+    constexpr std::size_t kObject = kPrimaryBase + 0x20U;
+    WriteFixtureU32(block, kObject + 0x04U, 0x01U << 24U);
+    WriteFixtureU32(block, kObject + 0x20U, kWidth);
+    WriteFixtureU32(block, kObject + 0x24U, kHeight);
+    WriteFixtureU32(block, kObject + 0x40U, kPayloadBytes / 4U);
+    WriteFixtureU32(block, kObject + 0x54U, 0U);
+    for (std::uint32_t y = 0U; y < kHeight; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kWidth; ++x)
+        {
+            const std::size_t off = kPrimaryStart + (y * kWidth + x) * 3U;
+            block[off + 0U] =
+                static_cast<std::byte>(static_cast<std::uint8_t>(220U - x * 16U));
+            block[off + 1U] =
+                static_cast<std::byte>(static_cast<std::uint8_t>(48U + y * 24U));
+            block[off + 2U] =
+                static_cast<std::byte>(static_cast<std::uint8_t>(32U + (x + y) * 12U));
+        }
+    }
+    bytes.insert(bytes.end(), block.begin(), block.end());
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeIsoSyntheticVag(
+    const std::uint8_t flags, const std::uint8_t nibble_byte,
+    const std::uint32_t frame_count = 4U)
+{
+    const std::uint32_t data_bytes = frame_count * 16U;
+    std::vector<std::byte> bytes(48U + static_cast<std::size_t>(data_bytes), std::byte{0U});
+    bytes[0U] = std::byte{'V'};
+    bytes[1U] = std::byte{'A'};
+    bytes[2U] = std::byte{'G'};
+    bytes[3U] = std::byte{'p'};
+    bytes[0x0CU] = static_cast<std::byte>(static_cast<std::uint8_t>((data_bytes >> 24U) & 0xFFU));
+    bytes[0x0DU] = static_cast<std::byte>(static_cast<std::uint8_t>((data_bytes >> 16U) & 0xFFU));
+    bytes[0x0EU] = static_cast<std::byte>(static_cast<std::uint8_t>((data_bytes >> 8U) & 0xFFU));
+    bytes[0x0FU] = static_cast<std::byte>(static_cast<std::uint8_t>(data_bytes & 0xFFU));
+    bytes[0x12U] = std::byte{0x56U};
+    bytes[0x13U] = std::byte{0x22U};
+    for (std::uint32_t f = 0U; f < frame_count; ++f)
+    {
+        const std::size_t base = 48U + static_cast<std::size_t>(f) * 16U;
+        bytes[base] = std::byte{0x04U};
+        bytes[base + 1U] = static_cast<std::byte>(flags);
+        for (std::size_t i = 0U; i < 14U; ++i)
+            bytes[base + 2U + i] = static_cast<std::byte>(nibble_byte);
+    }
+    return bytes;
+}
+
+struct SyntheticIsoFile
+{
+    std::string name;
+    std::vector<std::byte> payload;
+};
+
+struct SyntheticIsoDir
+{
+    std::string name;
+    std::vector<SyntheticIsoFile> files;
+    std::vector<SyntheticIsoDir> subdirs;
+};
+
+[[nodiscard]] std::vector<std::byte> BuildSyntheticIso9660Image(
+    const SyntheticIsoDir& root)
+{
+    constexpr std::size_t kSectorBytes = 2048U;
+    auto write_both_u16 = [](std::vector<std::byte>& img, const std::size_t off,
+                             const std::uint16_t val) {
+        img[off] = static_cast<std::byte>(static_cast<std::uint8_t>(val & 0xFFU));
+        img[off + 1U] = static_cast<std::byte>(static_cast<std::uint8_t>((val >> 8U) & 0xFFU));
+        img[off + 2U] = static_cast<std::byte>(static_cast<std::uint8_t>((val >> 8U) & 0xFFU));
+        img[off + 3U] = static_cast<std::byte>(static_cast<std::uint8_t>(val & 0xFFU));
+    };
+    auto write_both_u32 = [](std::vector<std::byte>& img, const std::size_t off,
+                             const std::uint32_t val) {
+        img[off] = static_cast<std::byte>(static_cast<std::uint8_t>(val & 0xFFU));
+        img[off + 1U] = static_cast<std::byte>(static_cast<std::uint8_t>((val >> 8U) & 0xFFU));
+        img[off + 2U] = static_cast<std::byte>(static_cast<std::uint8_t>((val >> 16U) & 0xFFU));
+        img[off + 3U] = static_cast<std::byte>(static_cast<std::uint8_t>((val >> 24U) & 0xFFU));
+        img[off + 4U] = static_cast<std::byte>(static_cast<std::uint8_t>((val >> 24U) & 0xFFU));
+        img[off + 5U] = static_cast<std::byte>(static_cast<std::uint8_t>((val >> 16U) & 0xFFU));
+        img[off + 6U] = static_cast<std::byte>(static_cast<std::uint8_t>((val >> 8U) & 0xFFU));
+        img[off + 7U] = static_cast<std::byte>(static_cast<std::uint8_t>(val & 0xFFU));
+    };
+    auto rec_len = [](const std::size_t id_len) noexcept -> std::size_t {
+        return 33U + id_len + ((id_len % 2U) == 0U ? 1U : 0U);
+    };
+    auto advance_cursor = [&](std::size_t& cursor, const std::size_t len) noexcept {
+        const std::size_t in_sec = cursor % kSectorBytes;
+        if (in_sec + len > kSectorBytes)
+            cursor += kSectorBytes - in_sec;
+    };
+    auto write_record = [&](std::vector<std::byte>& img, std::size_t& cursor,
+                            const std::uint32_t extent_sector,
+                            const std::uint32_t data_length,
+                            const bool is_dir,
+                            const std::span<const std::byte> id) {
+        const std::size_t len = rec_len(id.size());
+        advance_cursor(cursor, len);
+        const std::size_t start = cursor;
+        img[start] = static_cast<std::byte>(static_cast<std::uint8_t>(len));
+        write_both_u32(img, start + 2U, extent_sector);
+        write_both_u32(img, start + 10U, data_length);
+        img[start + 25U] = is_dir ? std::byte{0x02U} : std::byte{0U};
+        write_both_u16(img, start + 28U, 1U);
+        img[start + 32U] = static_cast<std::byte>(static_cast<std::uint8_t>(id.size()));
+        std::copy(id.begin(), id.end(),
+            img.begin() + static_cast<std::ptrdiff_t>(start + 33U));
+        cursor += len;
+    };
+
+    struct FlatDir
+    {
+        const SyntheticIsoDir* spec = nullptr;
+        std::size_t parent_index = 0U;
+        std::vector<std::size_t> child_dirs;
+        std::vector<std::size_t> child_files;
+        std::uint32_t extent_sector = 0U;
+        std::uint32_t data_length = 0U;
+    };
+    struct FlatFile
+    {
+        const SyntheticIsoFile* spec = nullptr;
+        std::uint32_t extent_sector = 0U;
+    };
+
+    std::vector<FlatDir> dirs;
+    std::vector<FlatFile> files;
+    const auto flatten = [&](const auto& self, const SyntheticIsoDir& dir,
+                             const std::size_t parent_index) -> std::size_t {
+        const std::size_t my_idx = dirs.size();
+        dirs.push_back(FlatDir{
+            .spec = &dir,
+            .parent_index = parent_index,
+            .child_dirs = {},
+            .child_files = {},
+            .extent_sector = 0U,
+            .data_length = 0U,
+        });
+        for (const auto& f : dir.files)
+        {
+            const std::size_t f_idx = files.size();
+            files.push_back(FlatFile{.spec = &f, .extent_sector = 0U});
+            dirs[my_idx].child_files.push_back(f_idx);
+        }
+        for (const auto& sub : dir.subdirs)
+        {
+            const std::size_t sub_idx = self(self, sub, my_idx);
+            dirs[my_idx].child_dirs.push_back(sub_idx);
+        }
+        return my_idx;
+    };
+    flatten(flatten, root, 0U);
+
+    std::uint32_t next_sector = 18U;
+    for (auto& d : dirs)
+    {
+        std::size_t cursor = rec_len(1U) + rec_len(1U);
+        for (const std::size_t f_idx : d.child_files)
+        {
+            const std::size_t r = rec_len(files[f_idx].spec->name.size() + 2U);
+            advance_cursor(cursor, r);
+            cursor += r;
+        }
+        for (const std::size_t c_idx : d.child_dirs)
+        {
+            const std::size_t r = rec_len(dirs[c_idx].spec->name.size());
+            advance_cursor(cursor, r);
+            cursor += r;
+        }
+        const std::size_t sectors =
+            std::max<std::size_t>(1U, (cursor + kSectorBytes - 1U) / kSectorBytes);
+        d.extent_sector = next_sector;
+        d.data_length = static_cast<std::uint32_t>(sectors * kSectorBytes);
+        next_sector += static_cast<std::uint32_t>(sectors);
+    }
+    for (auto& f : files)
+    {
+        const std::size_t sectors = std::max<std::size_t>(
+            1U, (f.spec->payload.size() + kSectorBytes - 1U) / kSectorBytes);
+        f.extent_sector = next_sector;
+        next_sector += static_cast<std::uint32_t>(sectors);
+    }
+
+    const std::uint32_t volume_sectors = next_sector;
+    std::vector<std::byte> image(
+        static_cast<std::size_t>(volume_sectors) * kSectorBytes, std::byte{0U});
+
+    constexpr std::array<std::byte, 5U> kSignature{
+        std::byte{'C'}, std::byte{'D'}, std::byte{'0'}, std::byte{'0'}, std::byte{'1'}};
+    const std::size_t primary = 16U * kSectorBytes;
+    image[primary] = std::byte{1U};
+    std::copy(kSignature.begin(), kSignature.end(),
+        image.begin() + static_cast<std::ptrdiff_t>(primary + 1U));
+    image[primary + 6U] = std::byte{1U};
+    write_both_u32(image, primary + 80U, volume_sectors);
+    write_both_u16(image, primary + 120U, 1U);
+    write_both_u16(image, primary + 124U, 1U);
+    write_both_u16(image, primary + 128U, static_cast<std::uint16_t>(kSectorBytes));
+    image[primary + 881U] = std::byte{1U};
+
+    constexpr std::array<std::byte, 1U> kCurrentDirId{std::byte{0U}};
+    constexpr std::array<std::byte, 1U> kParentDirId{std::byte{1U}};
+    std::size_t root_desc_cursor = primary + 156U;
+    write_record(image, root_desc_cursor, dirs[0U].extent_sector,
+        dirs[0U].data_length, true, kCurrentDirId);
+
+    const std::size_t terminator = 17U * kSectorBytes;
+    image[terminator] = std::byte{0xFFU};
+    std::copy(kSignature.begin(), kSignature.end(),
+        image.begin() + static_cast<std::ptrdiff_t>(terminator + 1U));
+    image[terminator + 6U] = std::byte{1U};
+
+    for (const auto& d : dirs)
+    {
+        std::size_t cursor = static_cast<std::size_t>(d.extent_sector) * kSectorBytes;
+        const auto& parent = dirs[d.parent_index];
+        write_record(image, cursor, d.extent_sector, d.data_length, true, kCurrentDirId);
+        write_record(image, cursor, parent.extent_sector, parent.data_length, true, kParentDirId);
+        for (const std::size_t f_idx : d.child_files)
+        {
+            const std::string iso_name = files[f_idx].spec->name + ";1";
+            write_record(image, cursor, files[f_idx].extent_sector,
+                static_cast<std::uint32_t>(files[f_idx].spec->payload.size()), false,
+                std::as_bytes(std::span<const char>{iso_name.data(), iso_name.size()}));
+        }
+        for (const std::size_t c_idx : d.child_dirs)
+        {
+            const std::string& sub_name = dirs[c_idx].spec->name;
+            write_record(image, cursor, dirs[c_idx].extent_sector,
+                dirs[c_idx].data_length, true,
+                std::as_bytes(std::span<const char>{sub_name.data(), sub_name.size()}));
+        }
+    }
+    for (const auto& f : files)
+    {
+        if (!f.spec->payload.empty())
+        {
+            const std::size_t off = static_cast<std::size_t>(f.extent_sector) * kSectorBytes;
+            std::copy(f.spec->payload.begin(), f.spec->payload.end(),
+                image.begin() + static_cast<std::ptrdiff_t>(off));
+        }
+    }
+    return image;
+}
+
+[[nodiscard]] omega::asset::TextureStorageIR MakeCookedPacked24Texture(
+    const std::uint32_t width, const std::uint32_t height,
+    const std::uint8_t base_r)
+{
+    std::vector<std::byte> raw(static_cast<std::size_t>(width) * height * 3U, std::byte{0U});
+    for (std::uint32_t y = 0U; y < height; ++y)
+    {
+        for (std::uint32_t x = 0U; x < width; ++x)
+        {
+            const std::size_t off = (static_cast<std::size_t>(y) * width + x) * 3U;
+            raw[off + 0U] = static_cast<std::byte>(
+                static_cast<std::uint8_t>((base_r + x * 12U) & 0xFFU));
+            raw[off + 1U] = static_cast<std::byte>(
+                static_cast<std::uint8_t>((40U + y * 16U) & 0xFFU));
+            raw[off + 2U] = static_cast<std::byte>(
+                static_cast<std::uint8_t>((64U + (x + y) * 8U) & 0xFFU));
+        }
+    }
+    omega::asset::TextureStoragePlaneIR plane{};
+    plane.width = width;
+    plane.height = height;
+    plane.element_encoding = omega::asset::TextureTransferElementEncoding::Packed24;
+    plane.bytes = std::move(raw);
+
+    omega::asset::TextureStorageBlockIR block{};
+    block.planes.push_back(std::move(plane));
+
+    omega::asset::TextureStorageIR storage{};
+    storage.width = width;
+    storage.height = height;
+    storage.sample_encoding = omega::asset::TextureSampleEncoding::Packed24;
+    storage.blocks.push_back(std::move(block));
+    return storage;
+}
+
+void TestSyntheticIsoAndCookedLevelLiveAssets(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 25. Wave 12-5 end-to-end live ISO9660 level asset loading (TDX texture,
+    //     VAG audio cues, provisional VUM visual mesh count & POP NPC/nav counts)
+    //     plus cooked cook-level package texture + hot-reload in --3d-sandbox.
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-w12-5-iso-sandbox-" + std::to_string(stamp));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(work_dir, dir_ec);
+    Check(!dir_ec, "W12-5 synthetic ISO sandbox temp directory creates cleanly");
+    if (dir_ec)
+        return;
+
+    // Part A: Synthetic ISO9660 .iso image mounted via StartContent(MINSK).
+    {
+        const std::vector<std::byte> col_floor = MakeIsoWalkableFloorCol(40.0F, 0.0F);
+        const std::vector<std::byte> vum_visual = MakeIsoVumWithVisualGeometry("WALL.TDX");
+        const std::array<IsoHogMember, 2U> cell_members{
+            IsoHogMember{.name = "CELLA.VUM", .payload = vum_visual},
+            IsoHogMember{.name = "FLOOR.COL", .payload = col_floor},
+        };
+        const std::vector<std::byte> cell_hog = MakeIsoMultiMemberHog(cell_members, 11U);
+        const std::array<IsoHogMember, 1U> data_members{
+            IsoHogMember{.name = "CELLA.HOG", .payload = cell_hog},
+        };
+        const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+        const std::vector<std::byte> pop_bytes = MakeIsoPopWithObjects();
+
+        const std::vector<std::byte> tdx_8x8 = MakeIsoDirect24Tdx8x8();
+        const std::array<IsoHogMember, 1U> tex_members{
+            IsoHogMember{.name = "WALL.TDX", .payload = tdx_8x8},
+        };
+        const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+        const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+
+        const std::array<IsoHogMember, 2U> sfx_members{
+            IsoHogMember{.name = "ALPHA_FIRE.VAG", .payload = MakeIsoSyntheticVag(0x00U, 0x31U)},
+            IsoHogMember{.name = "BETA_OBJ.VAG", .payload = MakeIsoSyntheticVag(0x02U, 0x52U)},
+        };
+        const std::vector<std::byte> sfx_hog = MakeIsoMultiMemberHog(sfx_members);
+
+        SyntheticIsoDir iso_root{
+            .name = "",
+            .files = {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = IsoBytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = IsoBytes("synthetic boot placeholder"),
+                },
+            },
+            .subdirs = {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs = {
+                        SyntheticIsoDir{
+                            .name = "MINSK",
+                            .files = {
+                                SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                                SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                                SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                                SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                                SyntheticIsoFile{.name = "SFX.HOG", .payload = sfx_hog},
+                            },
+                            .subdirs = {},
+                        },
+                    },
+                },
+            },
+        };
+
+        const std::filesystem::path iso_path = work_dir / "synthetic_minsk.iso";
+        const std::vector<std::byte> iso_bytes = BuildSyntheticIso9660Image(iso_root);
+        Check(WriteFixtureBytes(iso_path, iso_bytes),
+            "W12-5 synthetic ISO9660 image writes to temp directory");
+
+        omega::runtime::LaunchOptions start_opts{};
+        start_opts.data_root = iso_path;
+        start_opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(start_opts);
+        Check(started.has_value(),
+            "W12-5 StartContent mounts synthetic .iso directly for MINSK");
+        if (started)
+        {
+            const auto stage = omega::runtime::ClassifyContentStartupState(*started);
+            Check(stage.has_value() &&
+                      *stage == omega::runtime::ContentStartupStage::LevelContent,
+                "W12-5 StartContent reaches ContentStartupStage::LevelContent from .iso");
+
+            auto cfg = omega::runtime::ParseConfigText("");
+            Check(cfg.has_value(), "W12-5 ISO sandbox config parses");
+            if (cfg)
+            {
+                auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                    std::move(*started), false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+                Check(created.has_value(),
+                    "W12-5 OmegaApp --3d-sandbox boots live from synthetic ISO9660 image");
+                if (created)
+                {
+                    auto app = std::move(*created);
+                    const auto gpu_before = Access::HostGpuSnapshot(app);
+                    const auto snap = app.sandbox_3d_snapshot();
+                    Check(snap.has_value() &&
+                              snap->uses_loaded_level_geometry &&
+                              snap->level_mesh_count == 1U &&
+                              snap->player_state.grounded &&
+                              snap->environment_textured &&
+                              snap->uses_loaded_level_texture &&
+                              snap->loaded_level_texture_width == 8U &&
+                              snap->loaded_level_texture_height == 8U &&
+                              snap->uses_loaded_level_audio &&
+                              snap->loaded_level_audio_clip_count == 2U &&
+                              snap->provisional_visual_mesh_count >= 1U &&
+                              snap->provisional_pop_npc_spawn_count == 1U &&
+                              snap->provisional_pop_nav_node_count == 2U,
+                        "W12-5 ISO sandbox loads 8x8 TDX texture, 2 VAG audio clips, canonical COL floor, and provisional VUM/POP diagnostics");
+
+                    auto run2 = app.Run(2, -1,
+                        omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                    auto frame = Access::CaptureCurrentFrame(app);
+                    Check(run2.has_value() && run2->rendered_frames == 2 &&
+                              frame.has_value() && !frame->empty() &&
+                              CountNonClearPixels(*frame) > 0U,
+                        "W12-5 ISO sandbox renders 2 live frames with non-clear textured geometry");
+
+                    auto fired = app.StepSandbox3D({.fire_held = true}, 1.0F / 60.0F);
+                    const auto after_fire = app.sandbox_3d_snapshot();
+                    Check(fired.has_value() && after_fire.has_value() &&
+                              after_fire->player_shots_fired >= 1U &&
+                              after_fire->audio_voices_triggered > 0U &&
+                              after_fire->audio_mixed_frames > 0U &&
+                              after_fire->audio_nonzero_samples > 0U,
+                        "W12-5 firing in ISO sandbox triggers loaded VAG fire cue and mixes nonzero audio");
+
+                    Access::ReleaseDiagnosticScene(app);
+                    const auto gpu_after = Access::HostGpuSnapshot(app);
+                    Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                              gpu_after.textures.resident_slots + 2U ==
+                                  gpu_before.textures.resident_slots,
+                        "W12-5 ISO sandbox teardown releases all GPU meshes and both level+HUD textures cleanly");
+                }
+            }
+        }
+    }
+
+    // Part B: In-memory CookedAssetPackage (omega_assetc cook-level shape:
+    //         SpatialMeshIR + Packed24 8x8 TextureStorageIR + MonoPcm16IR)
+    //         via LoadCookedSandboxSceneFromPackage + CreateSandbox, plus live reload.
+    {
+        omega::asset::CookedAssetPackage cooked_pkg{};
+        cooked_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "levels/minsk/cell_0000",
+            .payload = omega::asset::SpatialMeshIR{
+                .vertices = {
+                    {.x = -40.0F, .y = -40.0F, .z = 0.0F},
+                    {.x = 40.0F, .y = -40.0F, .z = 0.0F},
+                    {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+                    {.x = -40.0F, .y = 40.0F, .z = 0.0F},
+                },
+                .triangles = {
+                    {.vertex_indices = {0U, 1U, 2U}},
+                    {.vertex_indices = {0U, 2U, 3U}},
+                },
+            },
+        });
+        cooked_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "textures/minsk/tex_0000",
+            .payload = MakeCookedPacked24Texture(8U, 8U, 180U),
+        });
+        omega::asset::MonoPcm16IR cooked_clip{};
+        cooked_clip.sample_rate_hz = 22050U;
+        cooked_clip.samples.assign(224U, static_cast<std::int16_t>(8000));
+        cooked_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "audio/minsk/clip_0000",
+            .payload = std::move(cooked_clip),
+        });
+
+        auto cooked_scene = omega::runtime::LoadCookedSandboxSceneFromPackage(cooked_pkg);
+        Check(cooked_scene.has_value(),
+            "W12-5 LoadCookedSandboxSceneFromPackage extracts cook-level package");
+        if (cooked_scene)
+        {
+            cooked_scene->staged_package = cooked_pkg;
+            const std::filesystem::path reload_path = work_dir / "minsk_cook_level.oocook";
+            auto cfg = omega::runtime::ParseConfigText("");
+            Check(cfg.has_value(), "W12-5 cooked-level sandbox config parses");
+            if (cfg)
+            {
+                auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                    omega::runtime::ContentStartupState{}, false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    false, std::nullopt, std::move(*cooked_scene), reload_path);
+                Check(created.has_value(),
+                    "W12-5 OmegaApp --3d-sandbox boots from in-memory cook-level package");
+                if (created)
+                {
+                    auto app = std::move(*created);
+                    const auto gpu_before = Access::HostGpuSnapshot(app);
+                    const auto snap = app.sandbox_3d_snapshot();
+                    Check(snap.has_value() &&
+                              snap->uses_cooked_package_geometry &&
+                              snap->uses_loaded_level_geometry &&
+                              snap->level_mesh_count == 1U &&
+                              snap->environment_textured &&
+                              snap->uses_loaded_level_texture &&
+                              snap->loaded_level_texture_width == 8U &&
+                              snap->loaded_level_texture_height == 8U &&
+                              snap->uses_cooked_audio_clip,
+                        "W12-5 cooked-level sandbox reports cooked geometry, 8x8 cooked texture, and cooked audio clip");
+
+                    auto run2 = app.Run(2, -1,
+                        omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                    auto fired = app.StepSandbox3D({.fire_held = true}, 1.0F / 60.0F);
+                    const auto after_fire = app.sandbox_3d_snapshot();
+                    Check(run2.has_value() && fired.has_value() && after_fire.has_value() &&
+                              after_fire->audio_voices_triggered > 0U &&
+                              after_fire->audio_mixed_frames > 0U &&
+                              after_fire->audio_nonzero_samples > 0U,
+                        "W12-5 cooked-level sandbox renders frames and plays cooked fire cue");
+
+                    // Reload with a 16x16 Packed24 texture to verify ReloadCookedSandboxPackage
+                    // also expands and uploads the updated cooked level texture.
+                    cooked_pkg.chunks[1U].payload = MakeCookedPacked24Texture(16U, 16U, 96U);
+                    const auto written =
+                        omega::asset::WriteCookedPackageAtomic(reload_path, cooked_pkg);
+                    Check(written.has_value(),
+                        "W12-5 updated cook-level package writes atomically for reload test");
+                    if (written)
+                    {
+                        const auto reloaded = app.ReloadCookedSandboxPackage();
+                        const auto snap_reloaded = app.sandbox_3d_snapshot();
+                        Check(reloaded.has_value() && snap_reloaded.has_value() &&
+                                  snap_reloaded->cooked_reload_count == 1U &&
+                                  snap_reloaded->uses_loaded_level_texture &&
+                                  snap_reloaded->loaded_level_texture_width == 16U &&
+                                  snap_reloaded->loaded_level_texture_height == 16U &&
+                                  snap_reloaded->uses_cooked_package_geometry &&
+                                  snap_reloaded->uses_cooked_audio_clip,
+                            "W12-5 ReloadCookedSandboxPackage reloads 16x16 cooked level texture cleanly");
+                    }
+
+                    Access::ReleaseDiagnosticScene(app);
+                    const auto gpu_after = Access::HostGpuSnapshot(app);
+                    Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                              gpu_after.textures.resident_slots + 2U ==
+                                  gpu_before.textures.resident_slots,
+                        "W12-5 cooked-level sandbox teardown releases all GPU meshes and textures cleanly");
+                }
+            }
+        }
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove_all(work_dir, rm_ec);
+}
 } // namespace
 
 int main()
@@ -4007,6 +4941,7 @@ int main()
     TestLiveF3TelemetryHudOverlay(settings);
     TestLiveBriefingRoomAndInteractiveControlsEditor(settings);
     TestRemoteThrowableDetonationDoesNotEcho(settings);
+    TestSyntheticIsoAndCookedLevelLiveAssets(settings);
 
     if (failures != 0)
     {

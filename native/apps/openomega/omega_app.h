@@ -206,6 +206,14 @@ struct Sandbox3DSnapshot
     std::uint32_t mp_coop_objective_syncs = 0U;
     std::uint32_t mp_remote_projectiles_spawned = 0U;
     std::uint32_t mp_remote_npc_hits_applied = 0U;
+    bool uses_loaded_level_texture = false;
+    std::uint32_t loaded_level_texture_width = 0U;
+    std::uint32_t loaded_level_texture_height = 0U;
+    bool uses_loaded_level_audio = false;
+    std::uint32_t loaded_level_audio_clip_count = 0U;
+    std::uint32_t provisional_visual_mesh_count = 0U;
+    std::uint32_t provisional_pop_npc_spawn_count = 0U;
+    std::uint32_t provisional_pop_nav_node_count = 0U;
     std::uint64_t completed_steps = 0U;
 };
 
@@ -841,6 +849,14 @@ private:
         std::uint32_t npc_shots_fired = 0U;
         bool uses_loaded_level_geometry = false;
         bool uses_cooked_package_geometry = false;
+        bool uses_loaded_level_texture = false;
+        std::uint32_t loaded_level_texture_width = 0U;
+        std::uint32_t loaded_level_texture_height = 0U;
+        bool uses_loaded_level_audio = false;
+        std::uint32_t loaded_level_audio_clip_count = 0U;
+        std::uint32_t provisional_visual_mesh_count = 0U;
+        std::uint32_t provisional_pop_npc_spawn_count = 0U;
+        std::uint32_t provisional_pop_nav_node_count = 0U;
         runtime::CookedGenerationId cooked_cache_generation = 0U;
         std::uint32_t cooked_reload_count = 0U;
         std::uint32_t campaign_progress_saves = 0U;
@@ -954,6 +970,18 @@ private:
         std::span<const std::uint32_t> triangle_indices,
         float uv_scale = 0.125F);
 
+    struct LoadedLevelSandboxAssets;
+
+    // [game/main thread; no concurrent use] Fail-soft extraction of optional
+    // expanded level/cooked environment texture, decoded level audio clips, and
+    // provisional VUM/POP diagnostic counts into heap-owned storage.
+    [[nodiscard]] static std::unique_ptr<LoadedLevelSandboxAssets>
+    BuildLoadedLevelSandboxAssets(
+        const runtime::ContentStartupState* content,
+        const runtime::CookedSandboxScene* cooked_scene,
+        runtime::LogService* log,
+        const asset::CookedAssetPackage* cooked_package = nullptr);
+
     // [game/main/render thread; no concurrent use] Builds the developer-only
     // project-authored --3d-sandbox presentation over loaded spatial geometry or
     // synthetic walkable arena geometry. Rolls back partial GPU uploads on failure.
@@ -962,7 +990,8 @@ private:
     BuildSandbox3DScenePresentation(
         SdlGpuHost& host, const asset::LevelSpatialIR* spatial,
         const runtime::CookedSandboxScene* cooked_scene,
-        runtime::LogService* log);
+        runtime::LogService* log,
+        const LoadedLevelSandboxAssets* loaded_assets = nullptr);
     // [game/main/render thread; no concurrent use] Takes ownership of one complete
     // content-startup state and builds every level-derived scene presentation from
     // it (canonical level viewer, 3D developer sandbox, or spatial diagnostic

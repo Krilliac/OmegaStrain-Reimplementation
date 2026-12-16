@@ -5,6 +5,7 @@
 #include "omega/asset/interchange_exporters.h"
 #include "omega/asset/project_scene_source.h"
 #include "omega/content/asset_reconnaissance.h"
+#include "omega/content/game_data_service.h"
 #include "omega/content/level_render_bridge.h"
 #include "omega/retail/pop_game_objects_decoder.h"
 #include "omega/retail/vum_visual_geometry_decoder.h"
@@ -1038,6 +1039,86 @@ int ValidateGlbFile(const std::filesystem::path& glb_path)
         << ",\"triangle_count\":" << imported->triangles.size();
     WriteBoundsJsonField(out, "bounds_min", "bounds_max", bounds);
     out << "}\n";
+    std::cout << out.str();
+    return 0;
+}
+
+int IsoListLevels(const std::filesystem::path& iso_path)
+{
+    if (!VerifyPathChain(iso_path, /*allow_missing_leaf=*/false,
+                         /*expect_directory_if_exists=*/false))
+    {
+        std::cerr << "iso-list-levels: input must be a plain regular ISO9660 file [unsafe_root]\n";
+        return 1;
+    }
+
+    const auto service = content::GameDataService::Open({.root = iso_path});
+    if (!service.has_value())
+    {
+        std::cerr << "iso-list-levels: unable to open ISO9660 game data ["
+                  << content::GameDataErrorCodeName(service.error().code) << "]\n";
+        return 2;
+    }
+
+    const auto levels = service->ListAvailableLevels();
+    if (!levels.has_value())
+    {
+        std::cerr << "iso-list-levels: unable to list available levels ["
+                  << content::GameDataErrorCodeName(levels.error().code) << "]\n";
+        return 2;
+    }
+
+    bool opening_movie_archive_present = false;
+    std::size_t opening_movie_member_count = 0U;
+    const auto movies = service->ListOpeningMovieMembers();
+    if (movies.has_value())
+    {
+        opening_movie_archive_present = true;
+        opening_movie_member_count = movies->size();
+    }
+    else if (movies.error().code == content::GameDataErrorCode::MissingRequiredFile)
+    {
+        opening_movie_archive_present = false;
+        opening_movie_member_count = 0U;
+    }
+    else
+    {
+        std::cerr << "iso-list-levels: unable to inspect opening movie archive ["
+                  << content::GameDataErrorCodeName(movies.error().code) << "]\n";
+        return 2;
+    }
+
+    const std::size_t available_level_count = levels->size();
+    std::size_t complete_level_count = 0U;
+    std::vector<std::string_view> known_retail_levels;
+    for (const content::AvailableLevelInfo& lvl : *levels)
+    {
+        if (lvl.is_complete())
+        {
+            ++complete_level_count;
+            if (lvl.is_known_retail_level)
+                known_retail_levels.push_back(lvl.level_code);
+        }
+    }
+    const std::size_t known_retail_level_count = known_retail_levels.size();
+
+    const std::string_view build_name = content::RetailBuildName(service->identity().build);
+    std::ostringstream out;
+    out << "{\"schema_version\":1,\"command\":\"iso-list-levels\",\"build\":\""
+        << EscapeJsonString(build_name) << "\""
+        << ",\"available_level_count\":" << available_level_count
+        << ",\"complete_level_count\":" << complete_level_count
+        << ",\"known_retail_level_count\":" << known_retail_level_count
+        << ",\"known_retail_levels\":[";
+    for (std::size_t i = 0U; i < known_retail_levels.size(); ++i)
+    {
+        if (i > 0U)
+            out << ',';
+        out << '"' << EscapeJsonString(known_retail_levels[i]) << '"';
+    }
+    out << "],\"opening_movie_archive_present\":"
+        << (opening_movie_archive_present ? "true" : "false")
+        << ",\"opening_movie_member_count\":" << opening_movie_member_count << "}\n";
     std::cout << out.str();
     return 0;
 }

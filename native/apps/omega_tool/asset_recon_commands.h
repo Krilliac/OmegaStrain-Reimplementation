@@ -61,4 +61,10 @@ namespace omega::tool
 // and `..` traversal, and prints ONLY a deterministic path-free aggregate JSON
 // summary on stdout.
 [[nodiscard]] int ValidateGlbFile(const std::filesystem::path& glb_path);
+
+// Validates an ISO9660 game-disc image via GameDataService::Open, enumerates
+// available level directories and optional opening-movie archive status, and
+// prints ONLY a deterministic identity-free JSON summary on stdout. Never
+// echoes arbitrary untrusted directory names or host paths.
+[[nodiscard]] int IsoListLevels(const std::filesystem::path& iso_path);
 } // namespace omega::tool

@@ -225,6 +225,127 @@ iso[hog_sec * iso_sec:hog_sec * iso_sec + len(pack_hog)] = pack_hog
 
 (root / "canary_disc_secret.iso").write_bytes(bytes(iso))
 (root / "canary_corrupt_secret.iso").write_bytes(b"NOT_AN_ISO9660_IMAGE")
+
+# 7. Valid synthetic NTSC-U game disc ISO9660 for iso-list-levels:
+#    SYSTEM.CNF, SCUS_972.64, ZMEDIA/ZMOVIES.HOG (1 member),
+#    GAMEDATA/MINSK/{DATA.POP,DATA.HOG,TEX.HOG,MAPTEX.HOG},
+#    GAMEDATA/CANARY123/DATA.POP (incomplete non-retail)
+def build_iso9660(tree):
+    dirs = []
+    files = []
+
+    def flatten(node, parent_idx, name):
+        idx = len(dirs)
+        node_files, node_subdirs = node
+        dirs.append({"name": name, "parent": parent_idx, "files": [], "subdirs": [], "sec": 0, "size": iso_sec})
+        for fname, fdata in node_files:
+            fidx = len(files)
+            files.append({"name": fname, "data": fdata, "sec": 0})
+            dirs[idx]["files"].append(fidx)
+        for sname, snode in node_subdirs:
+            sidx = flatten(snode, idx, sname)
+            dirs[idx]["subdirs"].append(sidx)
+        return idx
+
+    flatten(tree, 0, "")
+
+    def rec_len(ident_len):
+        return 33 + ident_len + (1 if ident_len % 2 == 0 else 0)
+
+    next_sec = 20
+    for d in dirs:
+        cur = rec_len(1) + rec_len(1)
+        for fidx in d["files"]:
+            rl = rec_len(len(files[fidx]["name"]) + 2)
+            if (cur % iso_sec) + rl > iso_sec:
+                cur = ((cur + iso_sec - 1) // iso_sec) * iso_sec
+            cur += rl
+        for sidx in d["subdirs"]:
+            rl = rec_len(len(dirs[sidx]["name"]))
+            if (cur % iso_sec) + rl > iso_sec:
+                cur = ((cur + iso_sec - 1) // iso_sec) * iso_sec
+            cur += rl
+        secs = max(1, (cur + iso_sec - 1) // iso_sec)
+        d["sec"] = next_sec
+        d["size"] = secs * iso_sec
+        next_sec += secs
+
+    for f in files:
+        secs = max(1, (len(f["data"]) + iso_sec - 1) // iso_sec)
+        f["sec"] = next_sec
+        next_sec += secs
+
+    total_secs = next_sec
+    img = bytearray(total_secs * iso_sec)
+    pvd_off = 16 * iso_sec
+    img[pvd_off] = 1
+    img[pvd_off + 1:pvd_off + 6] = b"CD001"
+    img[pvd_off + 6] = 1
+    write_both32(img, pvd_off + 80, total_secs)
+    write_both16(img, pvd_off + 120, 1)
+    write_both16(img, pvd_off + 124, 1)
+    write_both16(img, pvd_off + 128, iso_sec)
+    img[pvd_off + 881] = 1
+    write_dir_rec(img, pvd_off + 156, dirs[0]["sec"], dirs[0]["size"], True, b"\x00")
+
+    term_off = 17 * iso_sec
+    img[term_off] = 0xFF
+    img[term_off + 1:term_off + 6] = b"CD001"
+    img[term_off + 6] = 1
+
+    for d in dirs:
+        base = d["sec"] * iso_sec
+        cur = base
+        parent = dirs[d["parent"]]
+        cur = write_dir_rec(img, cur, d["sec"], d["size"], True, b"\x00")
+        cur = write_dir_rec(img, cur, parent["sec"], parent["size"], True, b"\x01")
+        for fidx in d["files"]:
+            ident = (files[fidx]["name"] + ";1").encode("ascii")
+            rl = rec_len(len(ident))
+            if ((cur - base) % iso_sec) + rl > iso_sec:
+                cur = base + (((cur - base) + iso_sec - 1) // iso_sec) * iso_sec
+            cur = write_dir_rec(img, cur, files[fidx]["sec"], len(files[fidx]["data"]), False, ident)
+        for sidx in d["subdirs"]:
+            ident = dirs[sidx]["name"].encode("ascii")
+            rl = rec_len(len(ident))
+            if ((cur - base) % iso_sec) + rl > iso_sec:
+                cur = base + (((cur - base) + iso_sec - 1) // iso_sec) * iso_sec
+            cur = write_dir_rec(img, cur, dirs[sidx]["sec"], dirs[sidx]["size"], True, ident)
+
+    for f in files:
+        off = f["sec"] * iso_sec
+        img[off:off + len(f["data"])] = f["data"]
+
+    return bytes(img)
+
+empty_pop = struct.pack("<I", 70) + b"TER:" + struct.pack("<I", 0) + b"GOB:"
+empty_hog = make_hog([])
+zmovies_hog = make_hog([("INTRO.PSS", b"intro-movie-payload")])
+game_iso = build_iso9660((
+    [
+        ("SYSTEM.CNF", b"BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+        ("SCUS_972.64", b"synthetic boot placeholder"),
+    ],
+    [
+        ("ZMEDIA", ([("ZMOVIES.HOG", zmovies_hog)], [])),
+        ("GAMEDATA", (
+            [],
+            [
+                ("MINSK", (
+                    [
+                        ("DATA.POP", empty_pop),
+                        ("DATA.HOG", empty_hog),
+                        ("TEX.HOG", empty_hog),
+                        ("MAPTEX.HOG", empty_hog),
+                    ],
+                    [],
+                )),
+                ("CANARY123", ([("DATA.POP", empty_pop)], [])),
+            ],
+        )),
+    ],
+))
+(root / "canary_game_disc_secret.iso").write_bytes(game_iso)
 ]=])
 
 execute_process(
@@ -244,7 +365,7 @@ function(normalize_text out_var raw_text)
 endfunction()
 
 function(assert_no_canary text context)
-    foreach(needle IN ITEMS "canary_" "CANARY_MODEL_SECRET" "SECRET_PAYLOAD_TEXT" "${OMEGA_TEST_WORK_ROOT}")
+    foreach(needle IN ITEMS "canary_" "CANARY123" "CANARY_MODEL_SECRET" "SECRET_PAYLOAD_TEXT" "${OMEGA_TEST_WORK_ROOT}")
         string(FIND "${text}" "${needle}" pos)
         if(NOT pos EQUAL -1)
             message(FATAL_ERROR "${context}: leaked private/canary token '${needle}' in output:\n${text}")
@@ -1218,6 +1339,109 @@ execute_process(
 )
 if(NOT rc_iso_flag STREQUAL "64" OR NOT out_iso_flag STREQUAL "")
     message(FATAL_ERROR "asset-recon-iso bad flag expected rc=64 and empty stdout (got rc=${rc_iso_flag})")
+endif()
+
+# ---------------------------------------------------------------------------
+# 10. iso-list-levels (valid NTSC-U disc ISO, corrupt ISO, directory,
+#     '..', ancestor junction, bad usage)
+# ---------------------------------------------------------------------------
+set(game_disc_iso "${OMEGA_TEST_WORK_ROOT}/canary_game_disc_secret.iso")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" iso-list-levels "${game_disc_iso}"
+    RESULT_VARIABLE rc_ill
+    OUTPUT_VARIABLE out_ill
+    ERROR_VARIABLE err_ill
+    TIMEOUT 15
+)
+normalize_text(out_ill "${out_ill}")
+normalize_text(err_ill "${err_ill}")
+if(NOT rc_ill STREQUAL "0" OR NOT err_ill STREQUAL "")
+    message(FATAL_ERROR "iso-list-levels failed (rc=${rc_ill}): stdout=[${out_ill}] stderr=[${err_ill}]")
+endif()
+assert_no_canary("${out_ill}" "iso-list-levels stdout")
+assert_no_canary("${err_ill}" "iso-list-levels stderr")
+
+string(JSON ill_ver GET "${out_ill}" schema_version)
+string(JSON ill_cmd GET "${out_ill}" command)
+string(JSON ill_build GET "${out_ill}" build)
+string(JSON ill_avail GET "${out_ill}" available_level_count)
+string(JSON ill_complete GET "${out_ill}" complete_level_count)
+string(JSON ill_known_cnt GET "${out_ill}" known_retail_level_count)
+string(JSON ill_known_len LENGTH "${out_ill}" known_retail_levels)
+string(JSON ill_known_0 GET "${out_ill}" known_retail_levels 0)
+string(JSON ill_mov_present GET "${out_ill}" opening_movie_archive_present)
+string(JSON ill_mov_cnt GET "${out_ill}" opening_movie_member_count)
+if(NOT ill_ver STREQUAL "1" OR
+   NOT ill_cmd STREQUAL "iso-list-levels" OR
+   NOT ill_build STREQUAL "NTSC-U SCUS-97264" OR
+   NOT ill_avail STREQUAL "2" OR
+   NOT ill_complete STREQUAL "1" OR
+   NOT ill_known_cnt STREQUAL "1" OR
+   NOT ill_known_len STREQUAL "1" OR
+   NOT ill_known_0 STREQUAL "MINSK" OR
+   (NOT ill_mov_present STREQUAL "ON" AND NOT ill_mov_present STREQUAL "true") OR
+   NOT ill_mov_cnt STREQUAL "1")
+    message(FATAL_ERROR "iso-list-levels JSON mismatch: ${out_ill}")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" iso-list-levels "${corrupt_iso}"
+    RESULT_VARIABLE rc_ill_bad
+    OUTPUT_VARIABLE out_ill_bad
+    ERROR_VARIABLE err_ill_bad
+    TIMEOUT 10
+)
+if(NOT rc_ill_bad STREQUAL "2" OR NOT out_ill_bad STREQUAL "")
+    message(FATAL_ERROR "iso-list-levels corrupt ISO expected rc=2 and empty stdout (got rc=${rc_ill_bad})")
+endif()
+assert_no_canary("${err_ill_bad}" "iso-list-levels corrupt ISO stderr")
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" iso-list-levels "${recon_root}"
+    RESULT_VARIABLE rc_ill_dir
+    OUTPUT_VARIABLE out_ill_dir
+    ERROR_VARIABLE err_ill_dir
+    TIMEOUT 10
+)
+if(NOT rc_ill_dir STREQUAL "1" OR NOT out_ill_dir STREQUAL "")
+    message(FATAL_ERROR "iso-list-levels directory expected rc=1 and empty stdout (got rc=${rc_ill_dir})")
+endif()
+assert_no_canary("${err_ill_dir}" "iso-list-levels directory stderr")
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" iso-list-levels "${OMEGA_TEST_WORK_ROOT}/canary_ooscene_glb_out/../canary_game_disc_secret.iso"
+    RESULT_VARIABLE rc_ill_dotdot
+    OUTPUT_VARIABLE out_ill_dotdot
+    ERROR_VARIABLE err_ill_dotdot
+    TIMEOUT 10
+)
+if(NOT rc_ill_dotdot STREQUAL "1" OR NOT out_ill_dotdot STREQUAL "")
+    message(FATAL_ERROR "iso-list-levels '..' path expected rc=1 and empty stdout (got rc=${rc_ill_dotdot})")
+endif()
+assert_no_canary("${err_ill_dotdot}" "iso-list-levels '..' stderr")
+
+file(COPY_FILE "${game_disc_iso}" "${junc_target}/nested_child/canary_game_junc.iso")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" iso-list-levels "${junc_dir}/nested_child/canary_game_junc.iso"
+    RESULT_VARIABLE rc_ill_junc
+    OUTPUT_VARIABLE out_ill_junc
+    ERROR_VARIABLE err_ill_junc
+    TIMEOUT 10
+)
+if(NOT rc_ill_junc STREQUAL "1" OR NOT out_ill_junc STREQUAL "")
+    message(FATAL_ERROR "iso-list-levels junction ancestor expected rc=1 and empty stdout (got rc=${rc_ill_junc})")
+endif()
+assert_no_canary("${err_ill_junc}" "iso-list-levels junction stderr")
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" iso-list-levels "${game_disc_iso}" --extra
+    RESULT_VARIABLE rc_ill_usage
+    OUTPUT_VARIABLE out_ill_usage
+    ERROR_VARIABLE err_ill_usage
+    TIMEOUT 10
+)
+if(NOT rc_ill_usage STREQUAL "64" OR NOT out_ill_usage STREQUAL "")
+    message(FATAL_ERROR "iso-list-levels extra arg expected rc=64 and empty stdout (got rc=${rc_ill_usage})")
 endif()
 
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

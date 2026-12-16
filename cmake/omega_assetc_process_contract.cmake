@@ -135,6 +135,176 @@ tbl_bytes = bytes([0xA5] * 128 + [0] * 16)
 (mixed_tree / "canary_passive_secret.tbl").write_bytes(tbl_bytes)
 (mixed_tree / "canary_unknown_secret.dat").write_bytes(b"SECRET_CANARY_BYTES")
 (mixed_tree / "canary_corrupt_secret.col").write_bytes(b"BAD_COL_PAYLOAD")
+
+def make_hog(members):
+    count = len(members)
+    offsets_off = 0x14
+    names_off = offsets_off + (count + 1) * 4
+    name_table = bytearray()
+    for name, _ in members:
+        name_table.extend(name.encode("ascii") + b"\x00")
+    while (names_off + len(name_table)) % 16 != 0:
+        name_table.append(0)
+    data_off = names_off + len(name_table)
+    hog = bytearray(struct.pack("<5I", 0x4052673D, count, offsets_off, names_off, data_off))
+    cursor = 0
+    hog.extend(struct.pack("<I", cursor))
+    for _, payload in members:
+        cursor += len(payload)
+        hog.extend(struct.pack("<I", cursor))
+    hog.extend(name_table)
+    for _, payload in members:
+        hog.extend(payload)
+    return bytes(hog)
+
+def make_synthetic_level_pop() -> bytes:
+    pop = bytearray()
+    pop.extend(struct.pack("<I", 70))
+    pop.extend(b"TER:")
+    pop.extend(struct.pack("<III", 1, 4, 10))
+    pop.extend(b"CELLA.VUM\x00")
+    while len(pop) % 4 != 0:
+        pop.append(0)
+    pop.extend(b"GOB:")
+    return bytes(pop)
+
+def build_iso9660(tree):
+    iso_sec = 2048
+    dirs = []
+    files = []
+
+    def flatten(node, parent_idx, name):
+        idx = len(dirs)
+        node_files, node_subdirs = node
+        dirs.append({"name": name, "parent": parent_idx, "files": [], "subdirs": [], "sec": 0, "size": iso_sec})
+        for fname, fdata in node_files:
+            fidx = len(files)
+            files.append({"name": fname, "data": fdata, "sec": 0})
+            dirs[idx]["files"].append(fidx)
+        for sname, snode in node_subdirs:
+            sidx = flatten(snode, idx, sname)
+            dirs[idx]["subdirs"].append(sidx)
+        return idx
+
+    flatten(tree, 0, "")
+
+    def rec_len(ident_len):
+        return 33 + ident_len + (1 if ident_len % 2 == 0 else 0)
+
+    next_sec = 20
+    for d in dirs:
+        cur = rec_len(1) + rec_len(1)
+        for fidx in d["files"]:
+            rl = rec_len(len(files[fidx]["name"]) + 2)
+            if (cur % iso_sec) + rl > iso_sec:
+                cur = ((cur + iso_sec - 1) // iso_sec) * iso_sec
+            cur += rl
+        for sidx in d["subdirs"]:
+            rl = rec_len(len(dirs[sidx]["name"]))
+            if (cur % iso_sec) + rl > iso_sec:
+                cur = ((cur + iso_sec - 1) // iso_sec) * iso_sec
+            cur += rl
+        secs = max(1, (cur + iso_sec - 1) // iso_sec)
+        d["sec"] = next_sec
+        d["size"] = secs * iso_sec
+        next_sec += secs
+
+    for f in files:
+        secs = max(1, (len(f["data"]) + iso_sec - 1) // iso_sec)
+        f["sec"] = next_sec
+        next_sec += secs
+
+    vol_secs = next_sec
+    iso = bytearray(vol_secs * iso_sec)
+
+    def write_both16(buf, off, val):
+        struct.pack_into("<H", buf, off, val)
+        struct.pack_into(">H", buf, off + 2, val)
+
+    def write_both32(buf, off, val):
+        struct.pack_into("<I", buf, off, val)
+        struct.pack_into(">I", buf, off + 4, val)
+
+    def write_dir_rec(buf, cursor, extent_sec, data_len, is_dir, ident):
+        rl = rec_len(len(ident))
+        buf[cursor] = rl
+        write_both32(buf, cursor + 2, extent_sec)
+        write_both32(buf, cursor + 10, data_len)
+        buf[cursor + 25] = 0x02 if is_dir else 0x00
+        write_both16(buf, cursor + 28, 1)
+        buf[cursor + 32] = len(ident)
+        buf[cursor + 33:cursor + 33 + len(ident)] = ident
+        return cursor + rl
+
+    pvd = 16 * iso_sec
+    iso[pvd] = 1
+    iso[pvd + 1:pvd + 6] = b"CD001"
+    iso[pvd + 6] = 1
+    write_both32(iso, pvd + 80, vol_secs)
+    write_both16(iso, pvd + 120, 1)
+    write_both16(iso, pvd + 124, 1)
+    write_both16(iso, pvd + 128, iso_sec)
+    iso[pvd + 881] = 1
+    write_dir_rec(iso, pvd + 156, dirs[0]["sec"], dirs[0]["size"], True, b"\x00")
+
+    term = 17 * iso_sec
+    iso[term] = 0xFF
+    iso[term + 1:term + 6] = b"CD001"
+    iso[term + 6] = 1
+
+    for d in dirs:
+        base = d["sec"] * iso_sec
+        cur = base
+        parent = dirs[d["parent"]]
+        cur = write_dir_rec(iso, cur, d["sec"], d["size"], True, b"\x00")
+        cur = write_dir_rec(iso, cur, parent["sec"], parent["size"], True, b"\x01")
+        for fidx in d["files"]:
+            ident = (files[fidx]["name"] + ";1").encode("ascii")
+            rl = rec_len(len(ident))
+            if ((cur - base) % iso_sec) + rl > iso_sec:
+                cur = base + (((cur - base) + iso_sec - 1) // iso_sec) * iso_sec
+            cur = write_dir_rec(iso, cur, files[fidx]["sec"], len(files[fidx]["data"]), False, ident)
+        for sidx in d["subdirs"]:
+            ident = dirs[sidx]["name"].encode("ascii")
+            rl = rec_len(len(ident))
+            if ((cur - base) % iso_sec) + rl > iso_sec:
+                cur = base + (((cur - base) + iso_sec - 1) // iso_sec) * iso_sec
+            cur = write_dir_rec(iso, cur, dirs[sidx]["sec"], dirs[sidx]["size"], True, ident)
+
+    for f in files:
+        off = f["sec"] * iso_sec
+        iso[off:off + len(f["data"])] = f["data"]
+
+    return bytes(iso)
+
+cell_hog = make_hog([
+    ("CELLA.VUM", vum_bytes),
+    ("ALPHA.COL", col_bytes),
+])
+level_iso_bytes = build_iso9660((
+    [
+        ("SYSTEM.CNF", b"BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+        ("SCUS_972.64", b"synthetic boot placeholder"),
+    ],
+    [
+        ("GAMEDATA", (
+            [],
+            [
+                ("MINSK", (
+                    [
+                        ("DATA.POP", make_synthetic_level_pop()),
+                        ("DATA.HOG", make_hog([("CELLA.HOG", cell_hog)])),
+                        ("TEX.HOG", make_hog([("BASE.TDX", tdx_bytes)])),
+                        ("MAPTEX.HOG", make_hog([])),
+                        ("SFX.HOG", make_hog([("SOUND.VAG", vag_bytes)])),
+                    ],
+                    [],
+                )),
+            ],
+        )),
+    ],
+))
+(root / "canary_level_disc_secret.iso").write_bytes(level_iso_bytes)
 ]=])
 
 execute_process(
@@ -1677,5 +1847,167 @@ if(WIN32)
     endif()
     assert_no_canary("${err_cg_case}" "cook-glb case-colliding stderr")
 endif()
+
+# ---------------------------------------------------------------------------
+# 11. cook-level from synthetic ISO9660 disc -> verify-package ->
+#     inspect-package -> export-package -> negative validation & usage tests
+# ---------------------------------------------------------------------------
+set(level_disc_iso "${OMEGA_TEST_WORK_ROOT}/canary_level_disc_secret.iso")
+set(level_pkg "${OMEGA_TEST_WORK_ROOT}/canary_level_minsk.oocook")
+set(level_export_dir "${OMEGA_TEST_WORK_ROOT}/canary_level_export")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_disc_iso}" --level MINSK --output "${level_pkg}"
+    RESULT_VARIABLE rc_cl
+    OUTPUT_VARIABLE out_cl
+    ERROR_VARIABLE err_cl
+    TIMEOUT 15
+)
+normalize_text(out_cl "${out_cl}")
+normalize_text(err_cl "${err_cl}")
+if(NOT rc_cl STREQUAL "0" OR NOT err_cl STREQUAL "")
+    message(FATAL_ERROR "cook-level failed (rc=${rc_cl}): stdout=[${out_cl}] stderr=[${err_cl}]")
+endif()
+assert_no_canary("${out_cl}" "cook-level stdout")
+assert_no_canary("${err_cl}" "cook-level stderr")
+
+string(JSON cl_ver GET "${out_cl}" schema_version)
+string(JSON cl_cmd GET "${out_cl}" command)
+string(JSON cl_chunks GET "${out_cl}" chunk_count)
+string(JSON cl_spatial GET "${out_cl}" chunk_kinds spatial_mesh)
+string(JSON cl_matcat GET "${out_cl}" chunk_kinds material_catalog)
+string(JSON cl_texstor GET "${out_cl}" chunk_kinds texture_storage)
+string(JSON cl_pcm GET "${out_cl}" chunk_kinds mono_pcm16)
+string(JSON cl_model GET "${out_cl}" chunk_kinds model)
+string(JSON cl_anim GET "${out_cl}" chunk_kinds animation_clip)
+string(JSON cl_manifest GET "${out_cl}" chunk_kinds scene_manifest)
+string(JSON cl_other GET "${out_cl}" chunk_kinds other)
+string(JSON cl_tex_avail GET "${out_cl}" textures_available)
+string(JSON cl_tex_cooked GET "${out_cl}" textures_cooked)
+string(JSON cl_audio_cooked GET "${out_cl}" audio_clips_cooked)
+string(JSON cl_audio_trunc GET "${out_cl}" audio_truncated)
+string(JSON cl_bytes GET "${out_cl}" package_bytes)
+string(JSON cl_sha GET "${out_cl}" package_sha256)
+if(NOT cl_ver STREQUAL "1" OR
+   NOT cl_cmd STREQUAL "cook-level" OR
+   NOT cl_chunks STREQUAL "4" OR
+   NOT cl_spatial STREQUAL "1" OR
+   NOT cl_matcat STREQUAL "1" OR
+   NOT cl_texstor STREQUAL "1" OR
+   NOT cl_pcm STREQUAL "1" OR
+   NOT cl_model STREQUAL "0" OR
+   NOT cl_anim STREQUAL "0" OR
+   NOT cl_manifest STREQUAL "0" OR
+   NOT cl_other STREQUAL "0" OR
+   NOT cl_tex_avail STREQUAL "1" OR
+   NOT cl_tex_cooked STREQUAL "1" OR
+   NOT cl_audio_cooked STREQUAL "1" OR
+   (NOT cl_audio_trunc STREQUAL "OFF" AND NOT cl_audio_trunc STREQUAL "false"))
+    message(FATAL_ERROR "cook-level manifest mismatch: ${out_cl}")
+endif()
+string(LENGTH "${cl_sha}" cl_sha_len)
+if(NOT cl_sha_len EQUAL 64)
+    message(FATAL_ERROR "cook-level expected 64-char sha256, got: ${cl_sha}")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" verify-package "${level_pkg}"
+    RESULT_VARIABLE rc_cl_ver
+    OUTPUT_VARIABLE out_cl_ver
+    ERROR_VARIABLE err_cl_ver
+    TIMEOUT 15
+)
+normalize_text(out_cl_ver "${out_cl_ver}")
+normalize_text(err_cl_ver "${err_cl_ver}")
+if(NOT rc_cl_ver STREQUAL "0" OR NOT err_cl_ver STREQUAL "")
+    message(FATAL_ERROR "verify-package on cook-level output failed (rc=${rc_cl_ver}): ${err_cl_ver}")
+endif()
+assert_no_canary("${out_cl_ver}" "cook-level verify-package stdout")
+string(JSON clv_valid GET "${out_cl_ver}" valid)
+string(JSON clv_chunks GET "${out_cl_ver}" chunk_count)
+string(JSON clv_bytes GET "${out_cl_ver}" package_bytes)
+string(JSON clv_sha GET "${out_cl_ver}" sha256)
+if((NOT clv_valid STREQUAL "ON" AND NOT clv_valid STREQUAL "true") OR
+   NOT clv_chunks STREQUAL "4" OR
+   NOT clv_bytes STREQUAL "${cl_bytes}" OR
+   NOT clv_sha STREQUAL "${cl_sha}")
+    message(FATAL_ERROR "verify-package on cook-level output mismatch: ${out_cl_ver}")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" inspect-package "${level_pkg}"
+    RESULT_VARIABLE rc_cl_insp
+    OUTPUT_VARIABLE out_cl_insp
+    ERROR_VARIABLE err_cl_insp
+    TIMEOUT 15
+)
+normalize_text(out_cl_insp "${out_cl_insp}")
+normalize_text(err_cl_insp "${err_cl_insp}")
+if(NOT rc_cl_insp STREQUAL "0" OR NOT err_cl_insp STREQUAL "")
+    message(FATAL_ERROR "inspect-package on cook-level output failed (rc=${rc_cl_insp}): ${err_cl_insp}")
+endif()
+assert_no_canary("${out_cl_insp}" "cook-level inspect-package stdout")
+string(JSON cli_chunks GET "${out_cl_insp}" chunk_count)
+string(JSON cli_dep_ok GET "${out_cl_insp}" dependency_graph_ok)
+if(NOT cli_chunks STREQUAL "4" OR (NOT cli_dep_ok STREQUAL "ON" AND NOT cli_dep_ok STREQUAL "true"))
+    message(FATAL_ERROR "inspect-package on cook-level output mismatch: ${out_cl_insp}")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" export-package "${level_pkg}" --out-dir "${level_export_dir}"
+    RESULT_VARIABLE rc_cl_exp
+    OUTPUT_VARIABLE out_cl_exp
+    ERROR_VARIABLE err_cl_exp
+    TIMEOUT 15
+)
+normalize_text(out_cl_exp "${out_cl_exp}")
+normalize_text(err_cl_exp "${err_cl_exp}")
+if(NOT rc_cl_exp STREQUAL "0" OR NOT err_cl_exp STREQUAL "")
+    message(FATAL_ERROR "export-package on cook-level output failed (rc=${rc_cl_exp}): ${err_cl_exp}")
+endif()
+assert_no_canary("${out_cl_exp}" "cook-level export-package stdout")
+string(JSON cle_glb GET "${out_cl_exp}" exported_glb)
+string(JSON cle_wav GET "${out_cl_exp}" exported_wav)
+if(NOT cle_glb STREQUAL "1" OR NOT cle_wav STREQUAL "1")
+    message(FATAL_ERROR "export-package on cook-level output mismatch: ${out_cl_exp}")
+endif()
+
+# Negative tests: missing level (rc=2), --max-textures 999 (rc=64), missing --level (rc=64)
+set(level_fail_pkg "${OMEGA_TEST_WORK_ROOT}/canary_level_fail.oocook")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_disc_iso}" --level MISSING --output "${level_fail_pkg}"
+    RESULT_VARIABLE rc_cl_miss
+    OUTPUT_VARIABLE out_cl_miss
+    ERROR_VARIABLE err_cl_miss
+    TIMEOUT 10
+)
+if(NOT rc_cl_miss STREQUAL "2" OR NOT out_cl_miss STREQUAL "" OR EXISTS "${level_fail_pkg}")
+    message(FATAL_ERROR "cook-level --level MISSING expected rc=2 and empty stdout (got rc=${rc_cl_miss})")
+endif()
+assert_no_canary("${err_cl_miss}" "cook-level MISSING stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_disc_iso}" --level MINSK --output "${level_fail_pkg}" --max-textures 999
+    RESULT_VARIABLE rc_cl_range
+    OUTPUT_VARIABLE out_cl_range
+    ERROR_VARIABLE err_cl_range
+    TIMEOUT 10
+)
+if(NOT rc_cl_range STREQUAL "64" OR NOT out_cl_range STREQUAL "")
+    message(FATAL_ERROR "cook-level --max-textures 999 expected rc=64 and empty stdout (got rc=${rc_cl_range})")
+endif()
+assert_no_canary("${err_cl_range}" "cook-level max-textures range stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_disc_iso}" --output "${level_fail_pkg}"
+    RESULT_VARIABLE rc_cl_nolevel
+    OUTPUT_VARIABLE out_cl_nolevel
+    ERROR_VARIABLE err_cl_nolevel
+    TIMEOUT 10
+)
+if(NOT rc_cl_nolevel STREQUAL "64" OR NOT out_cl_nolevel STREQUAL "")
+    message(FATAL_ERROR "cook-level missing --level expected rc=64 and empty stdout (got rc=${rc_cl_nolevel})")
+endif()
+assert_no_canary("${err_cl_nolevel}" "cook-level missing --level stderr")
 
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

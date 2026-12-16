@@ -5,6 +5,8 @@
 #include "omega/asset/interchange_exporters.h"
 #include "omega/asset/project_scene_source.h"
 #include "omega/content/asset_importer.h"
+#include "omega/content/game_data_service.h"
+#include "omega/content/level_texture_store.h"
 
 #include <algorithm>
 #include <array>
@@ -164,6 +166,34 @@ struct ChunkKindCounts final
     std::ostringstream oss;
     oss << "chunk_" << std::setw(4) << std::setfill('0') << index;
     return oss.str();
+}
+
+[[nodiscard]] std::string Format4Digits(const std::size_t index)
+{
+    std::ostringstream oss;
+    oss << std::setw(4) << std::setfill('0') << index;
+    return oss.str();
+}
+
+[[nodiscard]] bool ParseBoundedUint(
+    const std::string_view text,
+    const std::size_t max_value,
+    std::size_t& out) noexcept
+{
+    if (text.empty())
+        return false;
+    std::size_t value = 0U;
+    for (const char ch : text)
+    {
+        if (ch < '0' || ch > '9')
+            return false;
+        const auto digit = static_cast<std::size_t>(ch - '0');
+        if (value > (max_value - digit) / 10U)
+            return false;
+        value = value * 10U + digit;
+    }
+    out = value;
+    return true;
 }
 
 [[nodiscard]] std::string_view ChunkKindJsonName(const asset::CookedChunkKind kind) noexcept
@@ -1117,6 +1147,7 @@ void PrintUsage(std::ostream& out)
         << "  omega_assetc cook-tree <source-dir> --output <pkg.oocook> [--strict]\n"
         << "  omega_assetc cook-scene <scene.ooscene> --output <pkg.oocook> [--export-glb <out.glb>]\n"
         << "  omega_assetc cook-glb <model.glb> --output <pkg.oocook>\n"
+        << "  omega_assetc cook-level <data-root-or-iso> --level <CODE> --output <pkg.oocook> [--max-textures <N>] [--max-audio <N>]\n"
         << "  omega_assetc verify-package <pkg.oocook>\n"
         << "  omega_assetc inspect-package <pkg.oocook>\n"
         << "  omega_assetc export-package <pkg.oocook> --out-dir <dir>\n";
@@ -2102,6 +2133,279 @@ void PrintUsage(std::ostream& out)
     out << json.str();
     return kExitSuccess;
 }
+
+[[nodiscard]] int ExitCodeForGameDataOpenError(const content::GameDataErrorCode code) noexcept
+{
+    switch (code)
+    {
+    case content::GameDataErrorCode::MountFailed:
+    case content::GameDataErrorCode::ReadFailed:
+    case content::GameDataErrorCode::MissingRequiredFile:
+        return kExitIoOrUnsafePath;
+    case content::GameDataErrorCode::InvalidConfiguration:
+    case content::GameDataErrorCode::ForeignService:
+    case content::GameDataErrorCode::UnsupportedBuild:
+    case content::GameDataErrorCode::InvalidLevelCode:
+    case content::GameDataErrorCode::MalformedArchive:
+    case content::GameDataErrorCode::DecodeFailed:
+        return kExitValidationFailed;
+    }
+    return kExitValidationFailed;
+}
+
+[[nodiscard]] int RunCookLevel(
+    const std::span<const std::string_view> args,
+    std::ostream& out,
+    std::ostream& err)
+{
+    constexpr std::size_t kDefaultMaxTextures = 16U;
+    constexpr std::size_t kDefaultMaxAudio = 16U;
+    constexpr std::size_t kMaxCookLevelMediaLimit = 256U;
+
+    std::optional<std::filesystem::path> input_path;
+    std::optional<std::string> level_code;
+    std::optional<std::filesystem::path> output_path;
+    std::optional<std::size_t> max_textures;
+    std::optional<std::size_t> max_audio;
+
+    for (std::size_t i = 0U; i < args.size(); ++i)
+    {
+        const std::string_view arg = args[i];
+        if (arg == "--level")
+        {
+            if (level_code.has_value() || i + 1U >= args.size() || args[i + 1U].empty())
+            {
+                err << "omega_assetc: invalid or duplicate --level option\n";
+                return kExitUsageError;
+            }
+            level_code = std::string(args[++i]);
+        }
+        else if (arg == "--output")
+        {
+            if (output_path.has_value() || i + 1U >= args.size() || args[i + 1U].empty())
+            {
+                err << "omega_assetc: invalid or duplicate --output option\n";
+                return kExitUsageError;
+            }
+            output_path = std::filesystem::path(args[++i]);
+        }
+        else if (arg == "--max-textures")
+        {
+            if (max_textures.has_value() || i + 1U >= args.size())
+            {
+                err << "omega_assetc: invalid or duplicate --max-textures option\n";
+                return kExitUsageError;
+            }
+            std::size_t parsed = 0U;
+            if (!ParseBoundedUint(args[++i], kMaxCookLevelMediaLimit, parsed))
+            {
+                err << "omega_assetc: --max-textures must be an integer in 0..256\n";
+                return kExitUsageError;
+            }
+            max_textures = parsed;
+        }
+        else if (arg == "--max-audio")
+        {
+            if (max_audio.has_value() || i + 1U >= args.size())
+            {
+                err << "omega_assetc: invalid or duplicate --max-audio option\n";
+                return kExitUsageError;
+            }
+            std::size_t parsed = 0U;
+            if (!ParseBoundedUint(args[++i], kMaxCookLevelMediaLimit, parsed))
+            {
+                err << "omega_assetc: --max-audio must be an integer in 0..256\n";
+                return kExitUsageError;
+            }
+            max_audio = parsed;
+        }
+        else if (!arg.empty() && arg.front() == '-')
+        {
+            err << "omega_assetc: unknown option for cook-level\n";
+            return kExitUsageError;
+        }
+        else
+        {
+            if (input_path.has_value() || arg.empty())
+            {
+                err << "omega_assetc: unexpected positional argument for cook-level\n";
+                return kExitUsageError;
+            }
+            input_path = std::filesystem::path(arg);
+        }
+    }
+
+    if (!input_path.has_value() || !level_code.has_value() || !output_path.has_value())
+    {
+        err << "omega_assetc: cook-level requires <data-root-or-iso>, --level <CODE>, and --output <pkg.oocook>\n";
+        return kExitUsageError;
+    }
+
+    const bool input_safe =
+        VerifyPathChain(*input_path, /*allow_missing_leaf=*/false, /*expect_directory_if_exists=*/true) ||
+        VerifyPathChain(*input_path, /*allow_missing_leaf=*/false, /*expect_directory_if_exists=*/false);
+    if (!input_safe)
+    {
+        err << "omega_assetc: cook-level input is unsafe or unavailable\n";
+        return kExitIoOrUnsafePath;
+    }
+
+    if (!VerifyPathChain(
+            *output_path, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/false))
+    {
+        err << "omega_assetc: output package path is unsafe or non-regular\n";
+        return kExitIoOrUnsafePath;
+    }
+
+    if (PathsResolveIdentical(*input_path, *output_path))
+    {
+        err << "omega_assetc: cook-level input and --output paths must be distinct\n";
+        return kExitUsageError;
+    }
+
+    const std::size_t max_textures_limit = max_textures.value_or(kDefaultMaxTextures);
+    const std::size_t max_audio_limit = max_audio.value_or(kDefaultMaxAudio);
+
+    auto service = content::GameDataService::Open({.root = *input_path});
+    if (!service)
+    {
+        err << "omega_assetc: cook-level failed to open game data ("
+            << content::GameDataErrorCodeName(service.error().code) << ")\n";
+        return ExitCodeForGameDataOpenError(service.error().code);
+    }
+
+    auto manifest = service->LoadLevelManifest(*level_code);
+    if (!manifest)
+    {
+        err << "omega_assetc: cook-level failed to load level manifest ("
+            << content::GameDataErrorCodeName(manifest.error().code) << ")\n";
+        return kExitValidationFailed;
+    }
+
+    auto content = service->LoadLevelContent(*manifest);
+    if (!content)
+    {
+        err << "omega_assetc: cook-level failed to load level content ("
+            << content::GameDataErrorCodeName(content.error().code) << ")\n";
+        return kExitValidationFailed;
+    }
+
+    asset::CookedAssetPackage package{};
+    for (std::size_t i = 0U; i < content->spatial.terrain_cells.size(); ++i)
+    {
+        package.chunks.push_back(asset::CookedAssetChunk{
+            .key = "level/cell_" + Format4Digits(i) + "/spatial",
+            .payload = std::move(content->spatial.terrain_cells[i]),
+        });
+    }
+    for (std::size_t i = 0U; i < content->material_catalogs.terrain_cells.size(); ++i)
+    {
+        package.chunks.push_back(asset::CookedAssetChunk{
+            .key = "level/cell_" + Format4Digits(i) + "/materials",
+            .payload = std::move(content->material_catalogs.terrain_cells[i]),
+        });
+    }
+
+    std::size_t textures_available = 0U;
+    std::size_t textures_cooked = 0U;
+    {
+        auto tex_store = content::LevelTextureStore::Open(*service, *manifest);
+        if (!tex_store)
+        {
+            err << "omega_assetc: cook-level failed to open level texture store ("
+                << content::LevelTextureStoreErrorCodeName(tex_store.error().code) << ")\n";
+            return kExitValidationFailed;
+        }
+        textures_available = tex_store->size();
+        if (max_textures_limit > 0U)
+        {
+            const std::size_t tex_count = std::min(tex_store->size(), max_textures_limit);
+            for (std::size_t i = 0U; i < tex_count; ++i)
+            {
+                const auto handle = tex_store->HandleAt(i);
+                if (!handle)
+                    continue;
+                auto loaded = tex_store->Load(*service, *handle);
+                if (!loaded)
+                    continue;
+                package.chunks.push_back(asset::CookedAssetChunk{
+                    .key = "level/texture_" + Format4Digits(textures_cooked),
+                    .payload = std::move(loaded->storage),
+                });
+                ++textures_cooked;
+            }
+        }
+    }
+
+    std::size_t audio_clips_cooked = 0U;
+    bool audio_truncated = false;
+    if (max_audio_limit > 0U)
+    {
+        auto audio_catalog = service->LoadLevelAudioClips(*level_code, max_audio_limit);
+        if (!audio_catalog)
+        {
+            err << "omega_assetc: cook-level failed to load level audio clips ("
+                << content::GameDataErrorCodeName(audio_catalog.error().code) << ")\n";
+            return kExitValidationFailed;
+        }
+        audio_truncated = audio_catalog->truncated_by_max_clips;
+        for (content::LevelAudioClipEntry& clip : audio_catalog->clips)
+        {
+            package.chunks.push_back(asset::CookedAssetChunk{
+                .key = "level/audio_" + Format4Digits(audio_clips_cooked),
+                .payload = std::move(clip.pcm),
+            });
+            ++audio_clips_cooked;
+        }
+    }
+
+    const asset::CookedContainerLimits defaults{};
+    const auto serialized = asset::SerializeCookedPackage(package, defaults);
+    if (!serialized)
+    {
+        err << "omega_assetc: " << serialized.error().message << '\n';
+        return ExitCodeForContainerError(serialized.error().code);
+    }
+
+    const auto verified = asset::DeserializeCookedPackage(*serialized, defaults);
+    if (!verified)
+    {
+        err << "omega_assetc: cooked level package failed self-verification ("
+            << verified.error().message << ")\n";
+        return ExitCodeForContainerError(verified.error().code);
+    }
+
+    const auto written = WriteFileAtomic(*output_path, *serialized);
+    if (!written)
+    {
+        err << "omega_assetc: "
+            << asset::CookedContainerErrorMessage(
+                   written.error() == WriteFileError::UnsafePath
+                       ? asset::CookedContainerErrorCode::UnsafePath
+                       : asset::CookedContainerErrorCode::IoError)
+            << '\n';
+        return kExitIoOrUnsafePath;
+    }
+
+    ChunkKindCounts kind_counts{};
+    for (const asset::CookedAssetChunk& chunk : verified->chunks)
+        TallyChunkKind(chunk.payload, kind_counts);
+    const std::string sha256_hex = HexEncode(asset::ComputeCookedSha256(*serialized));
+
+    std::ostringstream json;
+    json << "{\"schema_version\":1,\"command\":\"cook-level\""
+         << ",\"chunk_count\":" << verified->chunks.size()
+         << ",\"chunk_kinds\":";
+    WriteChunkCountsJson(json, kind_counts);
+    json << ",\"textures_available\":" << textures_available
+         << ",\"textures_cooked\":" << textures_cooked
+         << ",\"audio_clips_cooked\":" << audio_clips_cooked
+         << ",\"audio_truncated\":" << (audio_truncated ? "true" : "false")
+         << ",\"package_bytes\":" << serialized->size()
+         << ",\"package_sha256\":\"" << sha256_hex << "\"}\n";
+    out << json.str();
+    return kExitSuccess;
+}
 } // namespace
 
 int RunAssetcCli(
@@ -2136,6 +2440,8 @@ int RunAssetcCli(
             return RunCookScene(rest, out, err);
         if (cmd == "cook-glb")
             return RunCookGlb(rest, out, err);
+        if (cmd == "cook-level")
+            return RunCookLevel(rest, out, err);
         if (cmd == "verify-package")
             return RunVerifyPackage(rest, out, err);
         if (cmd == "inspect-package")

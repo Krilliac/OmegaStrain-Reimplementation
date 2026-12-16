@@ -55,6 +55,7 @@ void PrintUsage()
               << "  omega_tool front-end-screen-survey <root>\n"
               << "  omega_tool asset-recon-tree <root> [--private-jsonl <path>]\n"
               << "  omega_tool asset-recon-iso <iso> [--private-jsonl <path>]\n"
+              << "  omega_tool iso-list-levels <iso>\n"
               << "  omega_tool vum-visual-inspect-file <path>\n"
               << "  omega_tool vum-visual-export-glb <path> --out-dir <dir>\n"
               << "  omega_tool pop-objects-inspect-file <path>\n"
@@ -468,6 +469,8 @@ int RunMain(const int argc, char** argv)
         return omega::tool::InspectOosceneFile(argv[2]);
     if (command == "validate-glb")
         return omega::tool::ValidateGlbFile(argv[2]);
+    if (command == "iso-list-levels")
+        return omega::tool::IsoListLevels(argv[2]);
     if (command == "hog-info")
         return HogInfo(argv[2]);
     if (command == "hog-verify-tree")

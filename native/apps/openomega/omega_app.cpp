@@ -5,6 +5,7 @@
 #include "run_replay_session.h"
 #include "screenshot_capture.h"
 
+#include "omega/content/level_render_bridge.h"
 #include "omega/gameplay/debug_locomotion.h"
 #include "omega/debug/subsystem_entry_break.h"
 #include "omega/frontend_presentation/retail_front_end_frame.h"
@@ -30,6 +31,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace omega::app
@@ -1964,6 +1966,52 @@ private:
     std::size_t* count_ = nullptr;
     bool active_ = true;
 };
+
+[[nodiscard]] std::optional<content::OwnedRgba8Texture>
+TryExpandTextureForSandbox(const asset::TextureStorageIR& storage)
+{
+    constexpr content::DiagnosticProjectionPolicy kSandboxTexturePolicy{
+        .block_index = 0U,
+        .plane_index = 0U,
+        .packed24_rgb_order = content::DiagnosticRgbOrder::Rgb,
+        .indexed_channel_order = content::DiagnosticChannelOrder::Rgba,
+        .indexed_alpha_scale = content::DiagnosticAlphaScale::Opaque255,
+        .indexed8_palette_order = content::DiagnosticPaletteOrder::Ps2Csm1BlockSwap,
+        .indexed4_nibble_order = content::DiagnosticNibbleOrder::LowNibbleFirst,
+    };
+    content::LevelRenderBridgeLimits limits{};
+    limits.max_texture_pixels = 512ULL * 512ULL;
+    limits.max_output_bytes = 4ULL * 1024ULL * 1024ULL;
+    auto expanded = content::ExpandTextureStorageToRgba8(
+        storage, kSandboxTexturePolicy, limits);
+    if (!expanded || expanded->width == 0U || expanded->height == 0U ||
+        expanded->rgba8_pixels.empty())
+    {
+        return std::nullopt;
+    }
+    return std::move(*expanded);
+}
+
+[[nodiscard]] std::string_view ExtractLevelCodeFromDataHogPath(
+    const std::string_view game_path) noexcept
+{
+    constexpr std::string_view kPrefix = "GAMEDATA/";
+    if (game_path.size() <= kPrefix.size())
+        return {};
+    for (std::size_t i = 0U; i < kPrefix.size(); ++i)
+    {
+        char ch = game_path[i];
+        if (ch >= 'a' && ch <= 'z')
+            ch = static_cast<char>(ch - ('a' - 'A'));
+        if (ch != kPrefix[i])
+            return {};
+    }
+    const std::string_view rest = game_path.substr(kPrefix.size());
+    const std::size_t slash = rest.find('/');
+    if (slash == std::string_view::npos || slash == 0U)
+        return {};
+    return rest.substr(0U, slash);
+}
 } // namespace
 
 std::expected<std::unique_ptr<OmegaApp::DiagnosticScenePresentation>, std::string>
@@ -2269,11 +2317,171 @@ OmegaApp::BuildSandboxBoxProjectedMesh(
     }
 }
 
+struct OmegaApp::LoadedLevelSandboxAssets
+{
+    std::optional<content::OwnedRgba8Texture> environment_texture;
+    std::vector<asset::MonoPcm16IR> audio_clips;
+    std::uint32_t provisional_visual_mesh_count = 0U;
+    std::uint32_t provisional_pop_npc_spawn_count = 0U;
+    std::uint32_t provisional_pop_nav_node_count = 0U;
+};
+
+std::unique_ptr<OmegaApp::LoadedLevelSandboxAssets>
+OmegaApp::BuildLoadedLevelSandboxAssets(
+    const runtime::ContentStartupState* const content,
+    const runtime::CookedSandboxScene* const cooked_scene,
+    runtime::LogService* const log,
+    const asset::CookedAssetPackage* const cooked_package)
+{
+    try
+    {
+        std::unique_ptr<LoadedLevelSandboxAssets> result{
+            new (std::nothrow) LoadedLevelSandboxAssets{}};
+        if (!result)
+            return nullptr;
+
+        // Case A: Live GameDataService level content (mounted ISO9660 or directory).
+        if (cooked_scene == nullptr && content != nullptr &&
+            content->game_data.has_value() && content->level_manifest.has_value())
+        {
+            if (content->level_texture_store.has_value() &&
+                content->level_texture_store->size() > 0U)
+            {
+                const std::size_t max_probe =
+                    std::min<std::size_t>(content->level_texture_store->size(), 8U);
+                for (std::size_t i = 0U; i < max_probe; ++i)
+                {
+                    auto handle = content->level_texture_store->HandleAt(i);
+                    if (!handle)
+                        continue;
+                    auto loaded = content->level_texture_store->Load(
+                        *content->game_data, *handle);
+                    if (!loaded)
+                        continue;
+                    if (auto expanded = TryExpandTextureForSandbox(loaded->storage))
+                    {
+                        result->environment_texture.emplace(std::move(*expanded));
+                        break;
+                    }
+                }
+            }
+
+            const std::string_view level_code = ExtractLevelCodeFromDataHogPath(
+                content->level_manifest->data_hog_source.game_path);
+            if (!level_code.empty())
+            {
+                if (auto audio = content->game_data->LoadLevelAudioClips(level_code, 8U))
+                {
+                    result->audio_clips.reserve(audio->clips.size());
+                    for (content::LevelAudioClipEntry& entry : audio->clips)
+                    {
+                        if (!entry.pcm.samples.empty())
+                            result->audio_clips.push_back(std::move(entry.pcm));
+                    }
+                }
+                if (auto pop = content->game_data->LoadLevelGameObjects(level_code))
+                {
+                    result->provisional_pop_npc_spawn_count =
+                        static_cast<std::uint32_t>(pop->npc_spawns.size());
+                    result->provisional_pop_nav_node_count =
+                        static_cast<std::uint32_t>(pop->nav_nodes.size());
+                }
+            }
+
+            if (auto visual =
+                    content->game_data->LoadLevelVisualGeometry(*content->level_manifest))
+            {
+                std::span<const asset::MaterialCatalogIR> catalogs{};
+                if (content->level_content.has_value() &&
+                    content->level_content->material_catalogs.terrain_cells.size() ==
+                        visual->terrain_cells.size())
+                {
+                    catalogs = content->level_content->material_catalogs.terrain_cells;
+                }
+                if (auto batch = content::BuildLevelVisualPreviewBatch(
+                        visual->terrain_cells, catalogs))
+                {
+                    result->provisional_visual_mesh_count =
+                        static_cast<std::uint32_t>(batch->accounting.meshes_emitted);
+                }
+            }
+
+            if (log != nullptr &&
+                (result->environment_texture.has_value() ||
+                 !result->audio_clips.empty() ||
+                 result->provisional_visual_mesh_count > 0U ||
+                 result->provisional_pop_npc_spawn_count > 0U ||
+                 result->provisional_pop_nav_node_count > 0U))
+            {
+                log->Info("sandbox_3d",
+                    "loaded live level sandbox assets: texture=" +
+                        (result->environment_texture
+                             ? (std::to_string(result->environment_texture->width) + "x" +
+                                std::to_string(result->environment_texture->height))
+                             : std::string("none")) +
+                        " audio_clips=" + std::to_string(result->audio_clips.size()) +
+                        " provisional_vum_meshes=" +
+                        std::to_string(result->provisional_visual_mesh_count) +
+                        " provisional_pop_npcs=" +
+                        std::to_string(result->provisional_pop_npc_spawn_count) +
+                        " provisional_pop_nav_nodes=" +
+                        std::to_string(result->provisional_pop_nav_node_count));
+            }
+            return result;
+        }
+
+        // Case B: Cooked level package (OOCOOK01 staged_package or reload package).
+        const asset::CookedAssetPackage* const effective_package =
+            cooked_package != nullptr
+                ? cooked_package
+                : ((cooked_scene != nullptr && cooked_scene->staged_package.has_value())
+                       ? &*cooked_scene->staged_package
+                       : nullptr);
+        if (cooked_scene != nullptr && effective_package != nullptr)
+        {
+            std::size_t texture_chunks_probed = 0U;
+            for (const asset::CookedAssetChunk& chunk : effective_package->chunks)
+            {
+                if (asset::CookedChunkKindOf(chunk.payload) !=
+                    asset::CookedChunkKind::TextureStorage)
+                {
+                    continue;
+                }
+                if (texture_chunks_probed >= 8U)
+                    break;
+                ++texture_chunks_probed;
+                if (const auto* const storage =
+                        std::get_if<asset::TextureStorageIR>(&chunk.payload))
+                {
+                    if (auto expanded = TryExpandTextureForSandbox(*storage))
+                    {
+                        result->environment_texture.emplace(std::move(*expanded));
+                        break;
+                    }
+                }
+            }
+            if (log != nullptr && result->environment_texture.has_value())
+            {
+                log->Info("sandbox_3d",
+                    "loaded cooked package environment texture: " +
+                        std::to_string(result->environment_texture->width) + "x" +
+                        std::to_string(result->environment_texture->height));
+            }
+        }
+        return result;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return nullptr;
+    }
+}
+
 std::expected<std::unique_ptr<OmegaApp::DiagnosticScenePresentation>, std::string>
 OmegaApp::BuildSandbox3DScenePresentation(
     SdlGpuHost& host, const asset::LevelSpatialIR* const spatial,
     const runtime::CookedSandboxScene* const cooked_scene,
-    runtime::LogService* const log)
+    runtime::LogService* const log,
+    const LoadedLevelSandboxAssets* const loaded_assets)
 {
     std::unique_ptr<DiagnosticScenePresentation> presentation{
         new (std::nothrow) DiagnosticScenePresentation{}};
@@ -2283,6 +2491,15 @@ OmegaApp::BuildSandbox3DScenePresentation(
             std::string{"3D sandbox presentation allocation failed"});
     }
     Sandbox3DState& sandbox = presentation->sandbox.emplace();
+    if (loaded_assets != nullptr)
+    {
+        sandbox.provisional_visual_mesh_count =
+            loaded_assets->provisional_visual_mesh_count;
+        sandbox.provisional_pop_npc_spawn_count =
+            loaded_assets->provisional_pop_npc_spawn_count;
+        sandbox.provisional_pop_nav_node_count =
+            loaded_assets->provisional_pop_nav_node_count;
+    }
     sandbox.player_params = gameplay::CharacterControllerParams{
         .radius = 2.0F,
         .up = {.x = 0.0F, .y = 0.0F, .z = 1.0F},
@@ -2411,6 +2628,56 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     "cooked audio clip exceeded mixer budget; using procedural fire cue");
             }
         }
+        else if (cooked_scene == nullptr && loaded_assets != nullptr &&
+                 !loaded_assets->audio_clips.empty())
+        {
+            auto try_load_level_clip =
+                [&](const asset::MonoPcm16IR& clip,
+                    const std::uint64_t reserve_samples)
+                    -> std::optional<runtime::AudioClipHandle> {
+                const std::uint64_t used_samples =
+                    sandbox.audio_mixer->TotalLoadedSamples();
+                const std::uint64_t max_samples =
+                    sandbox.audio_mixer->config().max_total_samples;
+                const std::uint64_t remaining_samples =
+                    used_samples <= max_samples ? (max_samples - used_samples) : 0ULL;
+                const auto clip_samples =
+                    static_cast<std::uint64_t>(clip.samples.size());
+                if (reserve_samples > remaining_samples ||
+                    clip_samples > remaining_samples - reserve_samples)
+                {
+                    return std::nullopt;
+                }
+                if (auto loaded_clip = sandbox.audio_mixer->LoadClip(clip))
+                    return *loaded_clip;
+                return std::nullopt;
+            };
+
+            if (auto loaded_level_fire =
+                    try_load_level_clip(loaded_assets->audio_clips[0U], 0ULL))
+            {
+                sandbox.fire_cue_clip = *loaded_level_fire;
+                sandbox.uses_loaded_level_audio = true;
+                ++sandbox.loaded_level_audio_clip_count;
+            }
+            if (loaded_assets->audio_clips.size() >= 2U)
+            {
+                const std::uint64_t fire_fallback_reserve =
+                    sandbox.fire_cue_clip.IsNull() ? 4800ULL : 0ULL;
+                if (auto loaded_level_objective = try_load_level_clip(
+                        loaded_assets->audio_clips[1U], fire_fallback_reserve))
+                {
+                    sandbox.objective_cue_clip = *loaded_level_objective;
+                    sandbox.uses_loaded_level_audio = true;
+                    ++sandbox.loaded_level_audio_clip_count;
+                }
+            }
+            if (!sandbox.uses_loaded_level_audio && log != nullptr)
+            {
+                log->Info("sandbox_3d",
+                    "loaded level audio clip exceeded mixer budget; using procedural fire cue");
+            }
+        }
         if (sandbox.fire_cue_clip.IsNull())
         {
             auto loaded_fire = sandbox.audio_mixer->LoadClip(
@@ -2476,6 +2743,47 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 }
             }
         }
+        else if (cooked_scene == nullptr && loaded_assets != nullptr &&
+                 !loaded_assets->audio_clips.empty())
+        {
+            auto try_load_rt_level_clip =
+                [&](const asset::MonoPcm16IR& clip,
+                    const std::uint64_t reserve_samples)
+                    -> std::optional<runtime::AudioClipHandle> {
+                const std::uint64_t used_samples =
+                    sandbox.realtime_audio_stream->TotalLoadedSamples();
+                const std::uint64_t max_samples =
+                    sandbox.realtime_audio_stream->config().max_total_samples;
+                const std::uint64_t remaining_samples =
+                    used_samples <= max_samples ? (max_samples - used_samples) : 0ULL;
+                const auto clip_samples =
+                    static_cast<std::uint64_t>(clip.samples.size());
+                if (reserve_samples > remaining_samples ||
+                    clip_samples > remaining_samples - reserve_samples)
+                {
+                    return std::nullopt;
+                }
+                if (auto loaded_rt = sandbox.realtime_audio_stream->LoadClip(clip))
+                    return *loaded_rt;
+                return std::nullopt;
+            };
+
+            if (auto loaded_rt_fire =
+                    try_load_rt_level_clip(loaded_assets->audio_clips[0U], 0ULL))
+            {
+                sandbox.rt_fire_cue_clip = *loaded_rt_fire;
+            }
+            if (loaded_assets->audio_clips.size() >= 2U)
+            {
+                const std::uint64_t rt_fire_fallback_reserve =
+                    sandbox.rt_fire_cue_clip.IsNull() ? 4800ULL : 0ULL;
+                if (auto loaded_rt_objective = try_load_rt_level_clip(
+                        loaded_assets->audio_clips[1U], rt_fire_fallback_reserve))
+                {
+                    sandbox.rt_objective_cue_clip = *loaded_rt_objective;
+                }
+            }
+        }
         if (sandbox.rt_fire_cue_clip.IsNull())
         {
             auto rt_fire = sandbox.realtime_audio_stream->LoadClip(
@@ -2496,22 +2804,51 @@ OmegaApp::BuildSandbox3DScenePresentation(
     SandboxTextureRollbackGuard hud_texture_rollback(
         host, sandbox.hud_texture_handle);
 
-    // Upload the bounded 16x16 RGBA8 project-authored dev-checker albedo texture
+    // Upload expanded level/cooked RGBA8 texture when available (failing soft to
+    // the 16x16 procedural checker if the texture pool rejects it), otherwise
+    // upload the bounded 16x16 RGBA8 project-authored dev-checker albedo texture
     // once for textured UV 3D environment rendering (fail-soft to flat if DXIL unavailable).
     {
-        const auto checker_pixels = BuildSandboxCheckerTexturePixels();
-        auto uploaded_checker = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
-            .width = kSandboxCheckerTextureSize,
-            .height = kSandboxCheckerTextureSize,
-            .pixels = checker_pixels,
-        });
-        if (!uploaded_checker)
+        if (loaded_assets != nullptr && loaded_assets->environment_texture.has_value())
         {
-            return std::unexpected(
-                "3D sandbox environment texture upload failed: " +
-                uploaded_checker.error());
+            const content::OwnedRgba8Texture& tex = *loaded_assets->environment_texture;
+            const auto pixel_bytes = std::as_bytes(std::span<const std::uint8_t>{
+                tex.rgba8_pixels.data(), tex.rgba8_pixels.size()});
+            auto uploaded_level_tex = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+                .width = tex.width,
+                .height = tex.height,
+                .pixels = pixel_bytes,
+            });
+            if (uploaded_level_tex)
+            {
+                sandbox.environment_texture_handle = *uploaded_level_tex;
+                sandbox.uses_loaded_level_texture = true;
+                sandbox.loaded_level_texture_width = tex.width;
+                sandbox.loaded_level_texture_height = tex.height;
+            }
+            else if (log != nullptr)
+            {
+                log->Info("sandbox_3d",
+                    "loaded level texture upload fell back to procedural checker: " +
+                        uploaded_level_tex.error());
+            }
         }
-        sandbox.environment_texture_handle = *uploaded_checker;
+        if (!sandbox.environment_texture_handle.valid())
+        {
+            const auto checker_pixels = BuildSandboxCheckerTexturePixels();
+            auto uploaded_checker = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+                .width = kSandboxCheckerTextureSize,
+                .height = kSandboxCheckerTextureSize,
+                .pixels = checker_pixels,
+            });
+            if (!uploaded_checker)
+            {
+                return std::unexpected(
+                    "3D sandbox environment texture upload failed: " +
+                    uploaded_checker.error());
+            }
+            sandbox.environment_texture_handle = *uploaded_checker;
+        }
     }
 
     constexpr std::size_t kSandboxDynamicMeshReserve =
@@ -5287,8 +5624,10 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
             content_->level_content ? &content_->level_content->spatial : nullptr;
         const runtime::CookedSandboxScene* const cooked_ptr =
             cooked_sandbox_scene ? &*cooked_sandbox_scene : nullptr;
-        auto created_sandbox =
-            BuildSandbox3DScenePresentation(*host_, spatial, cooked_ptr, log_.get());
+        auto loaded_assets = BuildLoadedLevelSandboxAssets(
+            content_.get(), cooked_ptr, log_.get());
+        auto created_sandbox = BuildSandbox3DScenePresentation(
+            *host_, spatial, cooked_ptr, log_.get(), loaded_assets.get());
         if (!created_sandbox)
         {
             log_->Error("startup", created_sandbox.error());
@@ -8930,6 +9269,14 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .mp_coop_objective_syncs = s.mp_coop_objective_syncs,
         .mp_remote_projectiles_spawned = s.mp_remote_projectiles_spawned,
         .mp_remote_npc_hits_applied = s.mp_remote_npc_hits_applied,
+        .uses_loaded_level_texture = s.uses_loaded_level_texture,
+        .loaded_level_texture_width = s.loaded_level_texture_width,
+        .loaded_level_texture_height = s.loaded_level_texture_height,
+        .uses_loaded_level_audio = s.uses_loaded_level_audio,
+        .loaded_level_audio_clip_count = s.loaded_level_audio_clip_count,
+        .provisional_visual_mesh_count = s.provisional_visual_mesh_count,
+        .provisional_pop_npc_spawn_count = s.provisional_pop_npc_spawn_count,
+        .provisional_pop_nav_node_count = s.provisional_pop_nav_node_count,
         .completed_steps = s.completed_steps,
     };
 }
@@ -11002,8 +11349,10 @@ OmegaApp::ReloadCookedSandboxPackage()
             "3D sandbox cooked package reload failed: " + staged.error());
     }
 
+    auto loaded_assets = BuildLoadedLevelSandboxAssets(
+        nullptr, &staged->scene, log_.get(), &staged->package);
     auto candidate = BuildSandbox3DScenePresentation(
-        *host_, nullptr, &staged->scene, log_.get());
+        *host_, nullptr, &staged->scene, log_.get(), loaded_assets.get());
     if (!candidate)
     {
         return std::unexpected(std::move(candidate.error()));
