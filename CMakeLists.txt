@@ -52,6 +52,7 @@ add_library(omega_core STATIC
     native/src/asset/interchange_exporters.cpp
     native/src/asset/model_ir_validate.cpp
     native/src/asset/pop_terrain_index.cpp
+    native/src/asset/project_scene_source.cpp
     native/src/vfs/virtual_file_system.cpp
 )
 
@@ -3901,6 +3902,33 @@ if(BUILD_TESTING)
         COMMAND omega_cooked_asset_container_tests
     )
     set_tests_properties(omega_cooked_asset_container_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_project_scene_source_tests
+        native/tests/project_scene_source_tests.cpp
+    )
+    target_link_libraries(omega_project_scene_source_tests PRIVATE omega_core)
+    if(MSVC)
+        target_compile_options(omega_project_scene_source_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_project_scene_source_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_project_scene_source_tests
+        COMMAND omega_project_scene_source_tests
+    )
+    set_tests_properties(omega_project_scene_source_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_frontend_tdx_decoder_tests
         native/tests/frontend_tdx_decoder_tests.cpp
