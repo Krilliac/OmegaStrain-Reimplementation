@@ -2368,6 +2368,41 @@ which needs no additional owner-side observation to design.
   (`menu`, `sandbox`, `training_courtyard.ooscene`, and `dockyard_infiltration.ooscene`, 4/4 OK), 577/577
   Python tests, and all 6 repository gates pass. Retail parity remains unclaimed.
 
+## Wave 7 Live AudioMixStream, MissionGraph Checkpoints, `OOPOSE01` UDP Replication, `OOSCENE1` v2, Cooked Animation & `omega_assetc` Inspect (E-0142, E-0143, 2026-12-16)
+
+- **Live Hardware Audio, `MissionGraph` `F6`/`F7` Checkpoints, `OOPOSE01` UDP Replication & `--mp-host`/`--mp-join` (`E-0142`):**
+  - Wires lock-free SPSC `AudioMixStream` live into `OmegaApp --3d-sandbox` via
+    `SdlAudioService::AttachRealtimeMixStream` (pushing real-time gunfire, reload, throwable toss/detonation,
+    and objective PCM cues with UAF-safe detach on teardown/re-adoption/reload/rollback), replaces the flat
+    sandbox objective tracker with multi-phase `MissionGraphRuntime` + transactional `F6`/`F7` checkpoints
+    (stopping active voices and restoring player/NPC animation state cleanly), adds a subtle dark-navy 3D
+    atmospheric clear color, and deduplicates `MissionOutcome` / `kMaxMissionObjectives` in `mission_graph.h`.
+  - Adds the platform-neutral `OOPOSE01` binary actor-pose codec (`omega_multiplayer`, CRC-32, shortest-arc
+    `±pi` yaw interpolation, zero-heap `SandboxPeerPoseHistory`) and live OS `127.0.0.1` UDP `MpSessionRunner`
+    (`omega_multiplayer_net`, verified with 1 host + 2 clients plus authenticated cross-slot anti-spoof proofs),
+    adds strict `--mp-host[=PORT]` and `--mp-join=HOST:PORT` launch options and contracts, and removes the
+    unused `Near()` helper in `animated_actor_mesh_tests.cpp` to clear Linux GCC `-Werror=unused-function`.
+- **Cooked Animation Chunks, `OOSCENE1` `cover`/`objective`/`patrol`, `research_facility.ooscene`, `omega_assetc inspect-package` & M10 Expansion (`E-0143`):**
+  - Adds `CookedAnimationClipIR` (`CookedChunkKind::AnimationClip = 6`) to `OOCOOK01` `CookedAssetContainer`
+    and `CookedAssetCache` (with pre-reserve DoS guards, double-precision unit-quaternion and monotonic
+    keyframe checks, and transactional hot-reload rollback), extends `OOSCENE1` `ProjectSceneSource`
+    backward-compatibly with `cover`, `objective`, and `patrol` directives plus a third original multi-wing
+    scene `samples/sdk6/research_facility.ooscene` (3 scenes verified in `omega_sdk6_cook_and_boot_contract`,
+    floor/wall seams verified flush in live D3D12 renders), adds `omega_assetc inspect-package` (explicit
+    `AnimationClip` accounting) and `cook-scene --export-glb` (validated textured GLB export + Windows
+    case-folded collision guard), expands M10 `omega_engine_proof_sample` across `SpatialBvh`,
+    `ModelIR`/`SkeletonIR`/`PoseIR`/`ClipIR`, `MissionGraphRuntime`, and `stealth_cover` (zero retail/SDL
+    links), and syncs `docs/02-Runtime-Architecture.md`, `docs/03-Milestones.md`, and
+    `docs/07-Engine-and-SDK-Roadmap.md`.
+- **Wave 7 verification:** Independent adversarial review returned `PASS` (0 blocking; 1 important and all 5
+  nits resolved cleanly). Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (1,024 objects,
+  0 errors/warnings), 157/157 Debug CTests, 7/7 Direct3D12 native GPU smoke executables, MSVC Release x64
+  shipping+SDK build (0 errors/warnings) + 6/6 Release process/portable package contracts
+  (`OpenOmega-0.1.0-windows-x86_64.zip`, 2,386,080 bytes), live Release `openomega.exe` visual smoke across
+  all 5 modes/scenes (`menu`, `sandbox`, `training_courtyard.ooscene`, `dockyard_infiltration.ooscene`, and
+  `research_facility.ooscene`, 5/5 OK), 577/577 Python tests, and all 6 repository gates pass. Retail parity
+  remains unclaimed.
+
 
 
 
