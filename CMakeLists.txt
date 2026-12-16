@@ -238,6 +238,7 @@ target_link_libraries(omega_frontend_presentation
 target_compile_features(omega_frontend_presentation PUBLIC cxx_std_23)
 
 add_library(omega_runtime STATIC
+    native/src/runtime/animated_actor_mesh.cpp
     native/src/runtime/animation_clip.cpp
     native/src/runtime/asset_service.cpp
     native/src/runtime/audio_mixer.cpp
@@ -1604,6 +1605,32 @@ if(BUILD_TESTING)
     add_test(NAME omega_tbl_envelope_descriptor_tests
         COMMAND omega_tbl_envelope_descriptor_tests)
     set_tests_properties(omega_tbl_envelope_descriptor_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_animated_actor_mesh_tests
+        native/tests/animated_actor_mesh_tests.cpp
+    )
+    target_link_libraries(omega_animated_actor_mesh_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_animated_actor_mesh_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_animated_actor_mesh_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_animated_actor_mesh_tests
+        COMMAND omega_animated_actor_mesh_tests)
+    set_tests_properties(omega_animated_actor_mesh_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_animation_clip_tests
         native/tests/animation_clip_tests.cpp
