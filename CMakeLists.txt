@@ -250,6 +250,7 @@ add_library(omega_runtime STATIC
     native/src/runtime/config_service.cpp
     native/src/runtime/content_startup.cpp
     native/src/runtime/content_startup_diagnostic.cpp
+    native/src/runtime/cooked_asset_cache.cpp
     native/src/runtime/frame_scheduler.cpp
     native/src/runtime/front_end_presentation_gate.cpp
     native/src/runtime/input_trace.cpp
@@ -1783,6 +1784,32 @@ if(BUILD_TESTING)
     add_test(NAME omega_audio_mixer_tests
         COMMAND omega_audio_mixer_tests)
     set_tests_properties(omega_audio_mixer_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_cooked_asset_cache_tests
+        native/tests/cooked_asset_cache_tests.cpp
+    )
+    target_link_libraries(omega_cooked_asset_cache_tests PRIVATE omega_runtime omega_core)
+    if(MSVC)
+        target_compile_options(omega_cooked_asset_cache_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_cooked_asset_cache_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_cooked_asset_cache_tests
+        COMMAND omega_cooked_asset_cache_tests)
+    set_tests_properties(omega_cooked_asset_cache_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_level_render_bridge_tests
         native/tests/level_render_bridge_tests.cpp
