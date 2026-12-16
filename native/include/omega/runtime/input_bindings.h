@@ -221,7 +221,7 @@ struct InputBindingError final
 };
 
 inline constexpr std::size_t kInputProfileMaximumTextBytes = 8192U;
-inline constexpr std::size_t kInputProfileMaximumFileBytes = 16384U;
+inline constexpr std::size_t kInputProfileMaximumFileBytes = kInputProfileMaximumTextBytes;
 inline constexpr std::size_t kInputProfileMaximumLineBytes = 128U;
 
 struct InputBindingProfile final
@@ -272,7 +272,7 @@ void ResetToDefaults(InputBindingProfile& profile) noexcept;
 [[nodiscard]] std::expected<void, InputBindingError> ValidateInputBindingProfile(
     const InputBindingProfile& profile) noexcept;
 
-// [any thread; reentrant] Single-read bounded (<= 16 KiB) loader rejecting ancestor/leaf symlinks,
+// [any thread; reentrant] Single-read bounded (<= 8 KiB) loader rejecting ancestor/leaf symlinks,
 // junctions, and `..` traversal, validating strict key=value schema and conflicts without echoing
 // raw paths in error diagnostics.
 [[nodiscard]] std::expected<InputBindingProfile, InputBindingError>

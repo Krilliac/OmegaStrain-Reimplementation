@@ -395,6 +395,32 @@ void TestFilePersistenceRoundTripAndSecurity()
                   bad_load.error().message.find("canary_") == std::string::npos,
             "loading malformed profile file fails with MalformedProfile");
 
+        Check(kInputProfileMaximumFileBytes == kInputProfileMaximumTextBytes &&
+                  kInputProfileMaximumFileBytes == 8192U,
+            "file load cap and text parse cap are unified at 8192 bytes");
+
+        const std::filesystem::path exact_limit_path = work_dir / "canary_exact_8k.cfg";
+        {
+            std::string padded = *SerializeInputBindingProfile(custom);
+            const std::string comment_line = "# padding comment line for exact 8 KiB boundary\n";
+            while (padded.size() + comment_line.size() <= kInputProfileMaximumFileBytes)
+                padded += comment_line;
+            if (padded.size() + 2U <= kInputProfileMaximumFileBytes)
+            {
+                const std::size_t rem = kInputProfileMaximumFileBytes - padded.size();
+                padded.push_back('#');
+                padded.append(rem - 2U, ' ');
+                padded.push_back('\n');
+            }
+            Check(padded.size() == kInputProfileMaximumFileBytes,
+                "constructed exact 8192-byte valid profile file");
+            std::ofstream out(exact_limit_path, std::ios::binary | std::ios::trunc);
+            out.write(padded.data(), static_cast<std::streamsize>(padded.size()));
+        }
+        const auto exact_load = LoadInputBindingProfileFromFile(exact_limit_path);
+        Check(exact_load.has_value() && *exact_load == custom,
+            "loading exact 8 KiB profile file succeeds");
+
         const std::filesystem::path oversized_path = work_dir / "canary_oversized.cfg";
         {
             std::ofstream out(oversized_path, std::ios::binary | std::ios::trunc);
@@ -404,7 +430,7 @@ void TestFilePersistenceRoundTripAndSecurity()
         const auto huge_load = LoadInputBindingProfileFromFile(oversized_path);
         Check(!huge_load && huge_load.error().code == InputBindingErrorCode::LimitExceeded &&
                   huge_load.error().message.find("canary_") == std::string::npos,
-            "loading >16 KiB file fails with LimitExceeded and no path echo");
+            "loading >8 KiB file fails with LimitExceeded and no path echo");
     }
 
     // 6. Ancestor directory symlink/junction rejected on both Load and Save.

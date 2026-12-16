@@ -798,6 +798,97 @@ private:
     out = field->string_value;
     return true;
 }
+[[nodiscard]] InterchangeResult<GlbContainerSummary> ValidateGlbBinaryFraming(
+    const std::span<const std::byte> glb_bytes) noexcept
+{
+    if (glb_bytes.size() < 20U)
+    {
+        return std::unexpected(MakeError(
+            InterchangeExportErrorCode::MalformedContainer, "glb container is truncated"));
+    }
+    const std::uint32_t magic = ReadLe32(glb_bytes, 0U);
+    const std::uint32_t version = ReadLe32(glb_bytes, 4U);
+    const std::uint32_t declared_length = ReadLe32(glb_bytes, 8U);
+    if (magic != kGlbMagic || version != kGlbVersion)
+    {
+        return std::unexpected(MakeError(
+            InterchangeExportErrorCode::MalformedContainer, "glb magic or version is invalid"));
+    }
+    if (declared_length != glb_bytes.size() || (declared_length % 4U) != 0U)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+            "glb declared length does not match container size"));
+    }
+
+    const std::uint32_t json_length = ReadLe32(glb_bytes, 12U);
+    const std::uint32_t json_type = ReadLe32(glb_bytes, 16U);
+    if (json_type != kGlbChunkJson || json_length == 0U || (json_length % 4U) != 0U ||
+        json_length > glb_bytes.size() - 20U)
+    {
+        return std::unexpected(MakeError(
+            InterchangeExportErrorCode::MalformedContainer, "glb JSON chunk header is invalid"));
+    }
+
+    const std::size_t cursor = 20U + static_cast<std::size_t>(json_length);
+    std::uint32_t bin_length = 0U;
+    if (cursor < glb_bytes.size())
+    {
+        if (glb_bytes.size() - cursor < 8U)
+        {
+            return std::unexpected(MakeError(
+                InterchangeExportErrorCode::MalformedContainer, "glb BIN chunk header truncated"));
+        }
+        bin_length = ReadLe32(glb_bytes, cursor);
+        const std::uint32_t bin_type = ReadLe32(glb_bytes, cursor + 4U);
+        if (bin_type != kGlbChunkBin || (bin_length % 4U) != 0U ||
+            bin_length != glb_bytes.size() - (cursor + 8U))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "glb BIN chunk length or type is invalid"));
+        }
+    }
+
+    return GlbContainerSummary{
+        .version = version,
+        .total_bytes = declared_length,
+        .json_chunk_bytes = json_length,
+        .bin_chunk_bytes = bin_length,
+    };
+}
+
+[[nodiscard]] bool HasJsonGltfVersion2Token(const std::string_view json_text) noexcept
+{
+    constexpr std::string_view kKey = "\"version\"";
+    constexpr std::string_view kVal = "\"2.0\"";
+    std::size_t search_pos = 0U;
+    while (search_pos < json_text.size())
+    {
+        const std::size_t found = json_text.find(kKey, search_pos);
+        if (found == std::string_view::npos)
+            return false;
+        std::size_t p = found + kKey.size();
+        while (p < json_text.size() &&
+               (json_text[p] == ' ' || json_text[p] == '\t' || json_text[p] == '\r' ||
+                   json_text[p] == '\n'))
+        {
+            ++p;
+        }
+        if (p < json_text.size() && json_text[p] == ':')
+        {
+            ++p;
+            while (p < json_text.size() &&
+                   (json_text[p] == ' ' || json_text[p] == '\t' || json_text[p] == '\r' ||
+                       json_text[p] == '\n'))
+            {
+                ++p;
+            }
+            if (json_text.substr(p).starts_with(kVal))
+                return true;
+        }
+        search_pos = found + kKey.size();
+    }
+    return false;
+}
 } // namespace
 
 std::string_view InterchangeExportErrorCodeName(const InterchangeExportErrorCode code) noexcept
@@ -1193,68 +1284,20 @@ InterchangeResult<std::vector<std::byte>> ExportTexturedMeshToGlb(
 InterchangeResult<GlbContainerSummary> ValidateGlbContainer(
     const std::span<const std::byte> glb_bytes) noexcept
 {
-    if (glb_bytes.size() < 20U)
-    {
-        return std::unexpected(MakeError(
-            InterchangeExportErrorCode::MalformedContainer, "glb container is truncated"));
-    }
-    const std::uint32_t magic = ReadLe32(glb_bytes, 0U);
-    const std::uint32_t version = ReadLe32(glb_bytes, 4U);
-    const std::uint32_t declared_length = ReadLe32(glb_bytes, 8U);
-    if (magic != kGlbMagic || version != kGlbVersion)
-    {
-        return std::unexpected(MakeError(
-            InterchangeExportErrorCode::MalformedContainer, "glb magic or version is invalid"));
-    }
-    if (declared_length != glb_bytes.size() || (declared_length % 4U) != 0U)
-    {
-        return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-            "glb declared length does not match container size"));
-    }
-
-    const std::uint32_t json_length = ReadLe32(glb_bytes, 12U);
-    const std::uint32_t json_type = ReadLe32(glb_bytes, 16U);
-    if (json_type != kGlbChunkJson || json_length == 0U || (json_length % 4U) != 0U ||
-        json_length > glb_bytes.size() - 20U)
-    {
-        return std::unexpected(MakeError(
-            InterchangeExportErrorCode::MalformedContainer, "glb JSON chunk header is invalid"));
-    }
+    const auto summary = ValidateGlbBinaryFraming(glb_bytes);
+    if (!summary)
+        return std::unexpected(summary.error());
 
     const std::string_view json_text(
-        reinterpret_cast<const char*>(glb_bytes.data() + 20U), json_length);
-    if (json_text.find("\"version\":\"2.0\"") == std::string_view::npos ||
+        reinterpret_cast<const char*>(glb_bytes.data() + 20U), summary->json_chunk_bytes);
+    if (!HasJsonGltfVersion2Token(json_text) ||
         json_text.find("\"uri\"") != std::string_view::npos)
     {
         return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
             "glb JSON chunk must declare version 2.0 with zero external URIs"));
     }
 
-    const std::size_t cursor = 20U + static_cast<std::size_t>(json_length);
-    std::uint32_t bin_length = 0U;
-    if (cursor < glb_bytes.size())
-    {
-        if (glb_bytes.size() - cursor < 8U)
-        {
-            return std::unexpected(MakeError(
-                InterchangeExportErrorCode::MalformedContainer, "glb BIN chunk header truncated"));
-        }
-        bin_length = ReadLe32(glb_bytes, cursor);
-        const std::uint32_t bin_type = ReadLe32(glb_bytes, cursor + 4U);
-        if (bin_type != kGlbChunkBin || (bin_length % 4U) != 0U ||
-            bin_length != glb_bytes.size() - (cursor + 8U))
-        {
-            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
-                "glb BIN chunk length or type is invalid"));
-        }
-    }
-
-    return GlbContainerSummary{
-        .version = version,
-        .total_bytes = declared_length,
-        .json_chunk_bytes = json_length,
-        .bin_chunk_bytes = bin_length,
-    };
+    return summary;
 }
 
 InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
@@ -1681,7 +1724,7 @@ InterchangeResult<SpatialMeshIR> ImportSpatialMeshFromGlb(
             "glb input exceeds importer byte budget"));
     }
 
-    const auto base = ValidateGlbContainer(glb_bytes);
+    const auto base = ValidateGlbBinaryFraming(glb_bytes);
     if (!base)
         return std::unexpected(base.error());
     if (base->bin_chunk_bytes == 0U)

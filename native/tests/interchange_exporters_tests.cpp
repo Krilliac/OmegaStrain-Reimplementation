@@ -1080,6 +1080,46 @@ void TestGlbSpatialMeshImporter()
         const auto zero_lim_res = ImportSpatialMeshFromGlb(u16_glb, zero_lim);
         Check(!zero_lim_res && zero_lim_res.error().code == InterchangeExportErrorCode::LimitExceeded,
             "importer rejects zero maximum_vertices limit");
+
+        // Pretty-printed external/Blender-style JSON with whitespace around "version" : "2.0"
+        // imports cleanly through both ValidateGlbContainer and ImportSpatialMeshFromGlb (NIT #2).
+        const std::string_view pretty_json =
+            "{\n"
+            "  \"asset\" : {\n"
+            "    \"version\" : \"2.0\",\n"
+            "    \"generator\" : \"External-Pretty-GLB\"\n"
+            "  },\n"
+            "  \"meshes\" : [\n"
+            "    {\n"
+            "      \"primitives\" : [\n"
+            "        {\n"
+            "          \"attributes\" : { \"POSITION\" : 0 },\n"
+            "          \"indices\" : 1,\n"
+            "          \"mode\" : 4\n"
+            "        }\n"
+            "      ]\n"
+            "    }\n"
+            "  ],\n"
+            "  \"buffers\" : [ { \"byteLength\" : 66 } ],\n"
+            "  \"bufferViews\" : [\n"
+            "    { \"buffer\" : 0, \"byteOffset\" : 0, \"byteLength\" : 60, \"byteStride\" : 20, \"target\" : 34962 },\n"
+            "    { \"buffer\" : 0, \"byteOffset\" : 60, \"byteLength\" : 6, \"target\" : 34963 }\n"
+            "  ],\n"
+            "  \"accessors\" : [\n"
+            "    { \"bufferView\" : 0, \"componentType\" : 5126, \"count\" : 3, \"type\" : \"VEC3\" },\n"
+            "    { \"bufferView\" : 1, \"componentType\" : 5123, \"count\" : 3, \"type\" : \"SCALAR\" }\n"
+            "  ]\n"
+            "}";
+        const auto pretty_glb = assemble_glb(pretty_json, bin);
+        Check(ValidateGlbContainer(pretty_glb).has_value(),
+            "pretty-printed GLB with whitespace around version: 2.0 passes ValidateGlbContainer");
+        const auto pretty_imported = ImportSpatialMeshFromGlb(pretty_glb);
+        Check(pretty_imported.has_value() && pretty_imported->vertices.size() == 3U &&
+                  pretty_imported->triangles.size() == 1U &&
+                  pretty_imported->leaves.size() == 1U &&
+                  pretty_imported->leaves[0].bounds.minimum == Float3IR{0.0F, 0.0F, 0.0F} &&
+                  pretty_imported->leaves[0].bounds.maximum == Float3IR{4.0F, 6.0F, 1.0F},
+            "pretty-printed external GLB imports cleanly with exact vertices, triangles, and bounds");
     }
 }
 } // namespace

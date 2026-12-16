@@ -788,7 +788,7 @@ std::expected<InputBindingProfile, InputBindingError> LoadInputBindingProfileFro
         if (reported_size > kInputProfileMaximumFileBytes)
         {
             return std::unexpected(MakeError(InputBindingErrorCode::LimitExceeded,
-                "input profile file exceeds maximum 16 KiB limit"));
+                "input profile file exceeds maximum 8 KiB limit"));
         }
 
         std::ifstream input(path, std::ios::binary);
@@ -798,7 +798,7 @@ std::expected<InputBindingProfile, InputBindingError> LoadInputBindingProfileFro
                 MakeError(InputBindingErrorCode::IoError, "unable to open input profile file"));
         }
 
-        // Single-read bounded buffer (+1 sentinel detects concurrent growth past 16 KiB).
+        // Single-read bounded buffer (+1 sentinel detects concurrent growth past 8 KiB).
         std::array<char, kInputProfileMaximumFileBytes + 1U> scratch{};
         std::size_t total_read = 0U;
         while (total_read < scratch.size())
@@ -820,7 +820,7 @@ std::expected<InputBindingProfile, InputBindingError> LoadInputBindingProfileFro
         if (total_read > kInputProfileMaximumFileBytes)
         {
             return std::unexpected(MakeError(InputBindingErrorCode::LimitExceeded,
-                "input profile file exceeds maximum 16 KiB limit"));
+                "input profile file exceeds maximum 8 KiB limit"));
         }
 
         const std::string_view text(scratch.data(), total_read);
