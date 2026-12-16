@@ -557,6 +557,141 @@ AnimationClipResult<AnimationClip> BuildDiagnosticWalkClip(const SkeletonIR& ske
     }
 }
 
+AnimationClipResult<AnimationClip> BuildDiagnosticCrouchClip(const SkeletonIR& skeleton) noexcept
+{
+    if (!ValidateDiagnosticHumanoidSkeleton(skeleton))
+    {
+        return std::unexpected(MakeClipError(AnimationClipErrorCode::InvalidSkeleton,
+            "crouch clip requires the 11-joint diagnostic humanoid skeleton"));
+    }
+    try
+    {
+        AnimationClip clip;
+        clip.name = "diagnostic_crouch";
+        clip.duration_seconds = 2.0F;
+
+        auto make_pose_track = [&](const DiagnosticHumanoidJoint j, const float angle_start,
+                                   const float angle_mid) {
+            const Float3IR base = kJointBindLocalOffsets[JointId(j)];
+            AnimationJointTrack track{.joint_index = JointId(j)};
+            track.keyframes = {
+                {.time_seconds = 0.0F,
+                    .transform = {.translation = base, .rotation = QuatAxisX(angle_start)}},
+                {.time_seconds = 1.0F,
+                    .transform = {.translation = base, .rotation = QuatAxisX(angle_mid)}},
+                {.time_seconds = 2.0F,
+                    .transform = {.translation = base, .rotation = QuatAxisX(angle_start)}},
+            };
+            clip.tracks.push_back(std::move(track));
+        };
+
+        // Lowered pelvis (~0.28 units below standing bind height) with subtle breathing settle.
+        {
+            const Float3IR p = kJointBindLocalOffsets[JointId(DiagnosticHumanoidJoint::Pelvis)];
+            AnimationJointTrack track{.joint_index = JointId(DiagnosticHumanoidJoint::Pelvis)};
+            track.keyframes = {
+                {.time_seconds = 0.0F, .transform = {.translation = {p.x, p.y, p.z - 0.28F}}},
+                {.time_seconds = 1.0F, .transform = {.translation = {p.x, p.y, p.z - 0.295F}}},
+                {.time_seconds = 2.0F, .transform = {.translation = {p.x, p.y, p.z - 0.28F}}},
+            };
+            clip.tracks.push_back(std::move(track));
+        }
+
+        // Forward crouch hunch on torso; counter-pitched head keeps gaze level toward -Y front.
+        make_pose_track(DiagnosticHumanoidJoint::Torso, 0.36F, 0.39F);
+        make_pose_track(DiagnosticHumanoidJoint::Head, -0.32F, -0.34F);
+
+        // Compact tucked arms for low silhouette.
+        make_pose_track(DiagnosticHumanoidJoint::ArmL, -0.45F, -0.48F);
+        make_pose_track(DiagnosticHumanoidJoint::ForearmL, -0.65F, -0.62F);
+        make_pose_track(DiagnosticHumanoidJoint::ArmR, -0.45F, -0.48F);
+        make_pose_track(DiagnosticHumanoidJoint::ForearmR, -0.65F, -0.62F);
+
+        // Bent knees: thighs pitch forward (-Y), shins fold back beneath pelvis near z=0.
+        make_pose_track(DiagnosticHumanoidJoint::ThighL, -0.85F, -0.88F);
+        make_pose_track(DiagnosticHumanoidJoint::ShinL, 1.45F, 1.49F);
+        make_pose_track(DiagnosticHumanoidJoint::ThighR, -0.85F, -0.88F);
+        make_pose_track(DiagnosticHumanoidJoint::ShinR, 1.45F, 1.49F);
+
+        if (const auto valid = ValidateAnimationClip(clip, skeleton); !valid)
+            return std::unexpected(valid.error());
+        return clip;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(MakeClipError(
+            AnimationClipErrorCode::AllocationFailed, "crouch clip allocation failed"));
+    }
+}
+
+AnimationClipResult<AnimationClip> BuildDiagnosticAimClip(const SkeletonIR& skeleton) noexcept
+{
+    if (!ValidateDiagnosticHumanoidSkeleton(skeleton))
+    {
+        return std::unexpected(MakeClipError(AnimationClipErrorCode::InvalidSkeleton,
+            "aim clip requires the 11-joint diagnostic humanoid skeleton"));
+    }
+    try
+    {
+        AnimationClip clip;
+        clip.name = "diagnostic_aim";
+        clip.duration_seconds = 2.0F;
+
+        auto make_pose_track = [&](const DiagnosticHumanoidJoint j, const float angle_start,
+                                   const float angle_mid) {
+            const Float3IR base = kJointBindLocalOffsets[JointId(j)];
+            AnimationJointTrack track{.joint_index = JointId(j)};
+            track.keyframes = {
+                {.time_seconds = 0.0F,
+                    .transform = {.translation = base, .rotation = QuatAxisX(angle_start)}},
+                {.time_seconds = 1.0F,
+                    .transform = {.translation = base, .rotation = QuatAxisX(angle_mid)}},
+                {.time_seconds = 2.0F,
+                    .transform = {.translation = base, .rotation = QuatAxisX(angle_start)}},
+            };
+            clip.tracks.push_back(std::move(track));
+        };
+
+        // Slight braced pelvis drop with controlled breathing stillness.
+        {
+            const Float3IR p = kJointBindLocalOffsets[JointId(DiagnosticHumanoidJoint::Pelvis)];
+            AnimationJointTrack track{.joint_index = JointId(DiagnosticHumanoidJoint::Pelvis)};
+            track.keyframes = {
+                {.time_seconds = 0.0F, .transform = {.translation = {p.x, p.y, p.z - 0.04F}}},
+                {.time_seconds = 1.0F, .transform = {.translation = {p.x, p.y, p.z - 0.05F}}},
+                {.time_seconds = 2.0F, .transform = {.translation = {p.x, p.y, p.z - 0.04F}}},
+            };
+            clip.tracks.push_back(std::move(track));
+        }
+
+        // Slight forward braced torso and steady sighting head.
+        make_pose_track(DiagnosticHumanoidJoint::Torso, 0.08F, 0.10F);
+        make_pose_track(DiagnosticHumanoidJoint::Head, -0.07F, -0.09F);
+
+        // Raised right arm/forearm aligned horizontally along -Y forward aim axis,
+        // supported by raised left arm/forearm.
+        make_pose_track(DiagnosticHumanoidJoint::ArmL, -1.00F, -1.02F);
+        make_pose_track(DiagnosticHumanoidJoint::ForearmL, -0.55F, -0.54F);
+        make_pose_track(DiagnosticHumanoidJoint::ArmR, -1.42F, -1.44F);
+        make_pose_track(DiagnosticHumanoidJoint::ForearmR, -0.15F, -0.14F);
+
+        // Athletic braced leg stance.
+        make_pose_track(DiagnosticHumanoidJoint::ThighL, -0.22F, -0.24F);
+        make_pose_track(DiagnosticHumanoidJoint::ShinL, 0.35F, 0.37F);
+        make_pose_track(DiagnosticHumanoidJoint::ThighR, -0.18F, -0.20F);
+        make_pose_track(DiagnosticHumanoidJoint::ShinR, 0.30F, 0.32F);
+
+        if (const auto valid = ValidateAnimationClip(clip, skeleton); !valid)
+            return std::unexpected(valid.error());
+        return clip;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(MakeClipError(
+            AnimationClipErrorCode::AllocationFailed, "aim clip allocation failed"));
+    }
+}
+
 AnimatedActorResult<SkinnedMeshFrame> EvaluateAnimatedActorMesh(
     const DiagnosticActorAsset& actor, const AnimationClip& clip, const float time_seconds,
     const bool looping) noexcept

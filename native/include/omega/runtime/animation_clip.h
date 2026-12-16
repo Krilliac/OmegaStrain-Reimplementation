@@ -1,5 +1,6 @@
 #pragma once
 
+#include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/geometry_ir.h"
 #include "omega/asset/model_ir.h"
 
@@ -155,4 +156,22 @@ using AnimationClipResult = std::expected<Value, AnimationClipError>;
 // on size mismatch, out-of-range/non-finite alpha, or non-finite/non-unit joint inputs.
 [[nodiscard]] AnimationClipResult<SkeletonTrsPose> BlendSkeletonPoses(
     const SkeletonTrsPose& pose_a, const SkeletonTrsPose& pose_b, float alpha) noexcept;
+
+// [any thread; reentrant] Converts a cooked OOCOOK01 CookedAnimationClipIR into a validated
+// runtime AnimationClip bound to `skeleton`. Fails closed on invalid skeleton, joint_count
+// mismatch against `skeleton.joints.size()`, out-of-bounds or duplicate tracks, empty or
+// non-strictly-increasing timestamps, non-finite values, non-unit quaternions, or ceiling
+// violations.
+[[nodiscard]] AnimationClipResult<AnimationClip> ConvertCookedAnimationClipToRuntime(
+    const asset::CookedAnimationClipIR& cooked, const asset::SkeletonIR& skeleton) noexcept;
+
+// [any thread; reentrant] Converts a runtime AnimationClip into a project-owned
+// CookedAnimationClipIR ready for deterministic OOCOOK01 serialization via SerializeCookedPackage.
+// When `joint_count` is 0, infers `max(track.joint_index) + 1` (or 0 if `clip.tracks` is empty);
+// when `joint_count` is non-zero, validates every track's `joint_index < joint_count`. Fails
+// closed on invalid duration, invalid/duplicate tracks, empty or non-strictly-increasing
+// timestamps, non-finite values, non-unit quaternions, or string/track/keyframe ceiling overflow.
+[[nodiscard]] AnimationClipResult<asset::CookedAnimationClipIR> ConvertRuntimeAnimationClipToCooked(
+    const AnimationClip& clip, std::string_view clip_name, bool looping,
+    std::uint32_t joint_count = 0U) noexcept;
 } // namespace omega::runtime

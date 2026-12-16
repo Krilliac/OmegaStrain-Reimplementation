@@ -1,22 +1,38 @@
 #include "omega/runtime/animated_actor_mesh.h"
 
+#include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/model_ir_validate.h"
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <variant>
 
 namespace
 {
+using omega::asset::CookedAnimationClipIR;
+using omega::asset::CookedAssetChunk;
+using omega::asset::CookedAssetPackage;
+using omega::asset::DeserializeCookedPackage;
 using omega::asset::Float3IR;
+using omega::asset::SerializeCookedPackage;
 using omega::asset::ValidateModelIR;
 using omega::runtime::AnimatedActorErrorCode;
 using omega::runtime::AnimatedActorErrorCodeName;
+using omega::runtime::AnimationClip;
+using omega::runtime::AnimationClipErrorCode;
+using omega::runtime::BuildDiagnosticAimClip;
+using omega::runtime::BuildDiagnosticCrouchClip;
 using omega::runtime::BuildDiagnosticHumanoidActor;
 using omega::runtime::BuildDiagnosticIdleClip;
 using omega::runtime::BuildDiagnosticWalkClip;
+using omega::runtime::ConvertCookedAnimationClipToRuntime;
+using omega::runtime::ConvertRuntimeAnimationClipToCooked;
 using omega::runtime::DiagnosticActorAsset;
 using omega::runtime::EvaluateAnimatedActorMesh;
 using omega::runtime::EvaluateBlendedAnimatedActorMesh;
@@ -180,11 +196,185 @@ void TestBuildActorAndClips()
             "error code diagnostic names are stable");
     }
 }
+
+void TestCrouchAimAndCookedPackageRoundTrip()
+{
+    const auto actor_res = BuildDiagnosticHumanoidActor();
+    Check(actor_res.has_value(), "BuildDiagnosticHumanoidActor succeeds for crouch/aim tests");
+    if (!actor_res)
+        return;
+    const DiagnosticActorAsset& actor = *actor_res;
+    const auto& skeleton = *actor.model.skeleton;
+
+    const auto idle_res = BuildDiagnosticIdleClip(skeleton);
+    const auto walk_res = BuildDiagnosticWalkClip(skeleton);
+    const auto crouch_res = BuildDiagnosticCrouchClip(skeleton);
+    const auto aim_res = BuildDiagnosticAimClip(skeleton);
+    Check(idle_res.has_value() && walk_res.has_value() && crouch_res.has_value() &&
+              aim_res.has_value(),
+        "BuildDiagnosticIdle/Walk/Crouch/AimClip all succeed");
+    if (!idle_res || !walk_res || !crouch_res || !aim_res)
+        return;
+
+    Check(ValidateAnimationClip(*crouch_res, skeleton).has_value() &&
+              ValidateAnimationClip(*aim_res, skeleton).has_value(),
+        "crouch and aim clips pass ValidateAnimationClip");
+    Check(crouch_res->tracks.size() == kDiagnosticHumanoidJointCount &&
+              aim_res->tracks.size() == kDiagnosticHumanoidJointCount,
+        "crouch and aim clips animate all 11 diagnostic humanoid joints");
+
+    const auto idle_t0 = EvaluateAnimatedActorMesh(actor, *idle_res, 0.0F, true);
+    const auto crouch_t0 = EvaluateAnimatedActorMesh(actor, *crouch_res, 0.0F, true);
+    const auto crouch_t1 = EvaluateAnimatedActorMesh(actor, *crouch_res, 1.0F, true);
+    const auto aim_t0 = EvaluateAnimatedActorMesh(actor, *aim_res, 0.0F, true);
+    const auto aim_t1 = EvaluateAnimatedActorMesh(actor, *aim_res, 1.0F, true);
+    Check(idle_t0.has_value() && crouch_t0.has_value() && crouch_t1.has_value() &&
+              aim_t0.has_value() && aim_t1.has_value(),
+        "evaluating idle, crouch, and aim frames succeeds");
+    if (!idle_t0 || !crouch_t0 || !crouch_t1 || !aim_t0 || !aim_t1)
+        return;
+
+    // Crouch vertical-height bounds: standing head top (~1.78) drops meaningfully (> 0.20 units)
+    // while feet remain anchored near ground (z ~ 0).
+    Check(crouch_t0->bounds_max.z < idle_t0->bounds_max.z - 0.20F &&
+              crouch_t1->bounds_max.z < idle_t0->bounds_max.z - 0.20F,
+        "crouch clip lowers actor bounds_max.z by more than 0.20 units relative to idle");
+    Check(crouch_t0->bounds_min.z > -0.20F && crouch_t0->bounds_min.z < 0.20F,
+        "crouch clip keeps lower bounds anchored near ground plane");
+    const float crouch_breath = MaxVertexDelta(*crouch_t0, *crouch_t1);
+    Check(crouch_breath > 0.005F && crouch_breath < 0.15F,
+        "crouch clip exhibits subtle breathing motion");
+
+    // Half-blend between idle and crouch sits strictly between crouch and standing height.
+    const auto crouch_blend =
+        EvaluateBlendedAnimatedActorMesh(actor, *idle_res, 0.0F, *crouch_res, 0.0F, 0.5F);
+    Check(crouch_blend.has_value() &&
+              crouch_blend->bounds_max.z > crouch_t0->bounds_max.z + 0.05F &&
+              crouch_blend->bounds_max.z < idle_t0->bounds_max.z - 0.05F,
+        "50% idle-to-crouch blend produces an intermediate vertical silhouette");
+
+    // Aim stance: ForearmR (limb box index 6, vertices [144..168)) lifts up toward shoulder height
+    // (+Z) and extends clearly forward along the -Y front axis.
+    constexpr std::size_t kForearmRStart = 6U * 24U;
+    constexpr std::size_t kForearmRCount = 24U;
+    float idle_forearm_r_y = 0.0F;
+    float idle_forearm_r_z = 0.0F;
+    float aim_forearm_r_y = 0.0F;
+    float aim_forearm_r_z = 0.0F;
+    for (std::size_t i = kForearmRStart; i < kForearmRStart + kForearmRCount; ++i)
+    {
+        idle_forearm_r_y += idle_t0->positions[i].y;
+        idle_forearm_r_z += idle_t0->positions[i].z;
+        aim_forearm_r_y += aim_t0->positions[i].y;
+        aim_forearm_r_z += aim_t0->positions[i].z;
+    }
+    idle_forearm_r_y /= static_cast<float>(kForearmRCount);
+    idle_forearm_r_z /= static_cast<float>(kForearmRCount);
+    aim_forearm_r_y /= static_cast<float>(kForearmRCount);
+    aim_forearm_r_z /= static_cast<float>(kForearmRCount);
+    Check(aim_forearm_r_z > idle_forearm_r_z + 0.25F,
+        "aim clip raises right forearm cleanly toward shoulder height (+Z)");
+    Check(aim_forearm_r_y < idle_forearm_r_y - 0.30F,
+        "aim clip extends right forearm forward along the -Y aim axis");
+    Check(aim_t0->bounds_min.y < idle_t0->bounds_min.y - 0.30F,
+        "aim clip extends forward actor AABB along -Y");
+    const float aim_sway = MaxVertexDelta(*aim_t0, *aim_t1);
+    Check(aim_sway > 0.003F && aim_sway < 0.10F,
+        "aim clip exhibits subtle breathing sway");
+
+    // Negative skeleton rejection for crouch and aim builders.
+    {
+        omega::asset::SkeletonIR empty_skel;
+        const auto bad_crouch = BuildDiagnosticCrouchClip(empty_skel);
+        const auto bad_aim = BuildDiagnosticAimClip(empty_skel);
+        Check(!bad_crouch && bad_crouch.error().code == AnimationClipErrorCode::InvalidSkeleton &&
+                  !bad_aim && bad_aim.error().code == AnimationClipErrorCode::InvalidSkeleton,
+            "crouch and aim builders reject non-humanoid skeleton");
+    }
+
+    // End-to-end round-trip: Runtime Clip -> ConvertRuntimeAnimationClipToCooked ->
+    // SerializeCookedPackage -> DeserializeCookedPackage -> ConvertCookedAnimationClipToRuntime ->
+    // EvaluateAnimatedActorMesh, asserting bit-identical SkinnedMeshFrame for all 4 clips.
+    const std::array<std::pair<std::string_view, const AnimationClip*>, 4U> clip_table{{
+        {"anim/diagnostic_idle", &*idle_res},
+        {"anim/diagnostic_walk", &*walk_res},
+        {"anim/diagnostic_crouch", &*crouch_res},
+        {"anim/diagnostic_aim", &*aim_res},
+    }};
+
+    CookedAssetPackage pkg;
+    for (const auto& [asset_key, clip_ptr] : clip_table)
+    {
+        const auto cooked = ConvertRuntimeAnimationClipToCooked(*clip_ptr, clip_ptr->name, true);
+        Check(cooked.has_value() && cooked->joint_count == kDiagnosticHumanoidJointCount,
+            "diagnostic clip converts to CookedAnimationClipIR with 11 joints");
+        if (!cooked)
+            return;
+        pkg.chunks.push_back(CookedAssetChunk{
+            .key = std::string(asset_key),
+            .payload = *cooked,
+        });
+    }
+
+    const auto serialized = SerializeCookedPackage(pkg);
+    Check(serialized.has_value(), "SerializeCookedPackage succeeds for all 4 diagnostic clips");
+    if (!serialized)
+        return;
+
+    const auto deserialized = DeserializeCookedPackage(*serialized);
+    Check(deserialized.has_value() && deserialized->chunks.size() == clip_table.size(),
+        "DeserializeCookedPackage restores all 4 diagnostic clips");
+    if (!deserialized)
+        return;
+
+    for (const auto& [asset_key, orig_clip] : clip_table)
+    {
+        const CookedAnimationClipIR* decoded_cooked = nullptr;
+        for (const CookedAssetChunk& chunk : deserialized->chunks)
+        {
+            if (chunk.key == asset_key)
+            {
+                decoded_cooked = std::get_if<CookedAnimationClipIR>(&chunk.payload);
+                break;
+            }
+        }
+        Check(decoded_cooked != nullptr, "found deserialized cooked animation chunk by key");
+        if (decoded_cooked == nullptr)
+            continue;
+
+        const auto rt_clip = ConvertCookedAnimationClipToRuntime(*decoded_cooked, skeleton);
+        Check(rt_clip.has_value(), "ConvertCookedAnimationClipToRuntime succeeds for actor clip");
+        if (!rt_clip)
+            continue;
+
+        for (const float sample_t : {0.0F, 0.25F, 0.75F, 1.35F})
+        {
+            const auto orig_frame = EvaluateAnimatedActorMesh(actor, *orig_clip, sample_t, true);
+            const auto rt_frame = EvaluateAnimatedActorMesh(actor, *rt_clip, sample_t, true);
+            Check(orig_frame.has_value() && rt_frame.has_value() && *orig_frame == *rt_frame,
+                "round-tripped cooked clip produces bit-identical SkinnedMeshFrame");
+        }
+    }
+
+    // Joint-count mismatch between cooked clip and diagnostic humanoid skeleton fails closed.
+    if (const auto* any_cooked =
+            std::get_if<CookedAnimationClipIR>(&deserialized->chunks[0].payload);
+        any_cooked != nullptr)
+    {
+        CookedAnimationClipIR mismatched = *any_cooked;
+        mismatched.tracks.pop_back();
+        mismatched.joint_count = kDiagnosticHumanoidJointCount - 1U;
+        const auto res = ConvertCookedAnimationClipToRuntime(mismatched, skeleton);
+        Check(!res && res.error().code == AnimationClipErrorCode::PoseSizeMismatch,
+            "cooked clip with 10 joints fails closed against 11-joint diagnostic skeleton");
+    }
+}
 } // namespace
 
 int main()
 {
     TestBuildActorAndClips();
+    TestCrouchAimAndCookedPackageRoundTrip();
 
     if (g_failures != 0)
     {

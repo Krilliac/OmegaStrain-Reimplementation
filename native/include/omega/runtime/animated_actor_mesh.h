@@ -98,6 +98,18 @@ using AnimatedActorResult = std::expected<Value, AnimatedActorError>;
 [[nodiscard]] AnimationClipResult<AnimationClip> BuildDiagnosticWalkClip(
     const asset::SkeletonIR& skeleton) noexcept;
 
+// [any thread; reentrant] Builds a validated looping procedural crouch clip (lowered pelvis,
+// forward-tilted torso, bent knees/shins with subtle breathing motion) matching the diagnostic
+// humanoid skeleton.
+[[nodiscard]] AnimationClipResult<AnimationClip> BuildDiagnosticCrouchClip(
+    const asset::SkeletonIR& skeleton) noexcept;
+
+// [any thread; reentrant] Builds a validated looping procedural tactical aim stance clip (raised
+// right arm/forearm along the forward aim axis, supporting left arm, slight braced stance and
+// subtle breathing sway) matching the diagnostic humanoid skeleton.
+[[nodiscard]] AnimationClipResult<AnimationClip> BuildDiagnosticAimClip(
+    const asset::SkeletonIR& skeleton) noexcept;
+
 // [any thread; reentrant] Evaluates a single animation clip onto `actor`, running
 // SampleAnimationClipPoseIR -> EvaluatePose -> ComposeSkinningMatrices -> SkinVertexPosition
 // and returning an owned, finite, bounds-checked SkinnedMeshFrame.

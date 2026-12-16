@@ -1,5 +1,6 @@
 #include "omega/runtime/animation_clip.h"
 
+#include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/model_ir.h"
 #include "omega/runtime/model_pose_evaluation.h"
 
@@ -8,15 +9,23 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace
 {
+using omega::asset::CookedAnimationClipIR;
+using omega::asset::CookedAssetChunk;
+using omega::asset::CookedAssetPackage;
+using omega::asset::CookedContainerLimits;
+using omega::asset::DeserializeCookedPackage;
 using omega::asset::Float3IR;
 using omega::asset::JointIR;
 using omega::asset::kIdentityMatrix4x4IR;
 using omega::asset::Matrix4x4IR;
+using omega::asset::SerializeCookedPackage;
 using omega::asset::SkeletonIR;
 using omega::asset::SkinInfluenceIR;
 using omega::runtime::AnimationClip;
@@ -26,6 +35,8 @@ using omega::runtime::AnimationJointTrack;
 using omega::runtime::AnimationKeyframe;
 using omega::runtime::BlendSkeletonPoses;
 using omega::runtime::ComposeSkinningMatrices;
+using omega::runtime::ConvertCookedAnimationClipToRuntime;
+using omega::runtime::ConvertRuntimeAnimationClipToCooked;
 using omega::runtime::EvaluatePose;
 using omega::runtime::JointTrsTransform;
 using omega::runtime::Quaternion;
@@ -372,6 +383,259 @@ void TestSampleBlendAndSkinningPipelineEndToEnd()
             "non-finite unanimated joint bind transform rejected fail-closed");
     }
 }
+
+void TestCookedAnimationClipRoundTripAndRejections()
+{
+    constexpr float kPi = 3.14159265358979323846F;
+    const SkeletonIR skel = MakeTwoJointSkeleton();
+
+    AnimationClip clip{
+        .name = "original_name",
+        .duration_seconds = 2.0F,
+        .tracks = {
+            AnimationJointTrack{
+                .joint_index = 0U,
+                .keyframes = {
+                    AnimationKeyframe{
+                        .time_seconds = 0.0F,
+                        .transform = {.translation = {0.0F, -0.5F, 1.0F},
+                            .rotation = QuatAxisZ(0.0F),
+                            .scale = {1.0F, 1.0F, 1.0F}},
+                    },
+                    AnimationKeyframe{
+                        .time_seconds = 2.0F,
+                        .transform = {.translation = {3.5F, 1.25F, 1.0F},
+                            .rotation = QuatAxisZ(kPi * 0.25F),
+                            .scale = {1.0F, 1.2F, 0.9F}},
+                    },
+                },
+            },
+            AnimationJointTrack{
+                .joint_index = 1U,
+                .keyframes = {
+                    AnimationKeyframe{
+                        .time_seconds = 0.0F,
+                        .transform = {.translation = {2.0F, 0.0F, 0.0F},
+                            .rotation = QuatAxisZ(0.0F)},
+                    },
+                    AnimationKeyframe{
+                        .time_seconds = 1.0F,
+                        .transform = {.translation = {2.0F, 0.25F, 0.0F},
+                            .rotation = QuatAxisZ(kPi * 0.5F)},
+                    },
+                    AnimationKeyframe{
+                        .time_seconds = 2.0F,
+                        .transform = {.translation = {2.0F, 0.0F, 0.0F},
+                            .rotation = QuatAxisZ(0.0F)},
+                    },
+                },
+            },
+        },
+    };
+
+    // 3-arg runtime -> cooked conversion infers joint_count = max(joint_index) + 1 = 2.
+    const auto cooked_res = ConvertRuntimeAnimationClipToCooked(clip, "cooked_bridge_clip", true);
+    Check(cooked_res.has_value(), "ConvertRuntimeAnimationClipToCooked succeeds");
+    if (!cooked_res)
+        return;
+
+    Check(cooked_res->clip_name == "cooked_bridge_clip" && cooked_res->looping &&
+              cooked_res->joint_count == 2U && cooked_res->duration_seconds == 2.0F &&
+              cooked_res->tracks.size() == 2U,
+        "converted CookedAnimationClipIR preserves metadata and joint count");
+
+    // Round-trip through OOCOOK01 binary package serialization & deserialization.
+    CookedAssetPackage pkg;
+    pkg.chunks.push_back(CookedAssetChunk{
+        .key = "anim/cooked_bridge",
+        .payload = *cooked_res,
+    });
+    const auto wire_bytes = SerializeCookedPackage(pkg);
+    Check(wire_bytes.has_value(), "SerializeCookedPackage accepts converted CookedAnimationClipIR");
+    if (!wire_bytes)
+        return;
+
+    const auto decoded_pkg = DeserializeCookedPackage(*wire_bytes);
+    Check(decoded_pkg.has_value() && decoded_pkg->chunks.size() == 1U,
+        "DeserializeCookedPackage restores cooked animation package");
+    if (!decoded_pkg || decoded_pkg->chunks.empty())
+        return;
+
+    const auto* decoded_cooked = std::get_if<CookedAnimationClipIR>(&decoded_pkg->chunks[0].payload);
+    Check(decoded_cooked != nullptr && *decoded_cooked == *cooked_res,
+        "deserialized CookedAnimationClipIR equals original converted IR");
+    if (decoded_cooked == nullptr)
+        return;
+
+    const auto runtime_res = ConvertCookedAnimationClipToRuntime(*decoded_cooked, skel);
+    Check(runtime_res.has_value(), "ConvertCookedAnimationClipToRuntime succeeds");
+    if (!runtime_res)
+        return;
+
+    Check(runtime_res->name == "cooked_bridge_clip" &&
+              runtime_res->duration_seconds == clip.duration_seconds &&
+              runtime_res->tracks == clip.tracks,
+        "cooked-to-runtime round-trip preserves clip tracks and keyframes identically");
+
+    const auto orig_pose = SampleAnimationClipPoseIR(clip, skel, 1.35F, true);
+    const auto rt_pose = SampleAnimationClipPoseIR(*runtime_res, skel, 1.35F, true);
+    Check(orig_pose.has_value() && rt_pose.has_value() && *orig_pose == *rt_pose,
+        "sampled PoseIR is bit-identical before and after OOCOOK01 round-trip");
+
+    // Sparse-track clip: inferred joint_count=1 mismatches 2-joint skeleton, while explicit
+    // joint_count=2 matches and round-trips cleanly.
+    {
+        AnimationClip sparse_clip = clip;
+        sparse_clip.tracks.pop_back(); // only joint 0 animated
+        const auto sparse_inferred =
+            ConvertRuntimeAnimationClipToCooked(sparse_clip, "sparse_inferred", false);
+        Check(sparse_inferred.has_value() && sparse_inferred->joint_count == 1U,
+            "sparse clip 3-arg conversion infers joint_count=1");
+        if (sparse_inferred)
+        {
+            const auto mismatch = ConvertCookedAnimationClipToRuntime(*sparse_inferred, skel);
+            Check(!mismatch && mismatch.error().code == AnimationClipErrorCode::PoseSizeMismatch,
+                "joint_count mismatch (1 vs 2) fails closed with PoseSizeMismatch");
+        }
+
+        const auto sparse_explicit =
+            ConvertRuntimeAnimationClipToCooked(sparse_clip, "sparse_explicit", false, 2U);
+        Check(sparse_explicit.has_value() && sparse_explicit->joint_count == 2U,
+            "sparse clip explicit joint_count=2 succeeds");
+        if (sparse_explicit)
+        {
+            const auto sparse_rt = ConvertCookedAnimationClipToRuntime(*sparse_explicit, skel);
+            Check(sparse_rt.has_value() && sparse_rt->tracks == sparse_clip.tracks,
+                "sparse clip with explicit joint_count=2 converts back cleanly");
+        }
+    }
+
+    // Negative cooked -> runtime rejections.
+    {
+        CookedAnimationClipIR bad = *decoded_cooked;
+        bad.joint_count = 3U;
+        const auto res = ConvertCookedAnimationClipToRuntime(bad, skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::PoseSizeMismatch,
+            "cooked clip with joint_count > skeleton rejected with PoseSizeMismatch");
+    }
+    {
+        SkeletonIR empty_skel;
+        const auto res = ConvertCookedAnimationClipToRuntime(*decoded_cooked, empty_skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::InvalidSkeleton,
+            "empty skeleton rejected by ConvertCookedAnimationClipToRuntime");
+    }
+    {
+        SkeletonIR cyclic_skel = skel;
+        cyclic_skel.joints[0].parent_index = 1U;
+        const auto res = ConvertCookedAnimationClipToRuntime(*decoded_cooked, cyclic_skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::InvalidSkeleton,
+            "invalid skeleton hierarchy rejected by ConvertCookedAnimationClipToRuntime");
+    }
+    {
+        CookedAnimationClipIR bad = *decoded_cooked;
+        bad.tracks[0].keyframes[0].rotation_xyzw = {0.0F, 0.0F, 0.0F, 0.0F};
+        const auto res = ConvertCookedAnimationClipToRuntime(bad, skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::NonUnitQuaternion,
+            "zero quaternion in cooked clip rejected");
+    }
+    {
+        CookedAnimationClipIR bad = *decoded_cooked;
+        bad.tracks[0].keyframes[0].rotation_xyzw = {0.0F, 0.0F, 0.0F, 1.5F};
+        const auto res = ConvertCookedAnimationClipToRuntime(bad, skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::NonUnitQuaternion,
+            "non-unit quaternion in cooked clip rejected");
+    }
+    {
+        CookedAnimationClipIR bad = *decoded_cooked;
+        bad.tracks[0].keyframes[0].translation[1] = std::numeric_limits<float>::quiet_NaN();
+        const auto res = ConvertCookedAnimationClipToRuntime(bad, skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::NonFiniteValue,
+            "NaN translation in cooked clip rejected");
+    }
+    {
+        CookedAnimationClipIR bad = *decoded_cooked;
+        bad.tracks[0].keyframes[1].time_seconds = bad.tracks[0].keyframes[0].time_seconds;
+        const auto res = ConvertCookedAnimationClipToRuntime(bad, skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::NonMonotonicTimestamp,
+            "duplicate timestamps in cooked clip rejected by runtime strict monotonicity");
+    }
+    {
+        CookedAnimationClipIR bad = *decoded_cooked;
+        bad.tracks[0].keyframes[1].time_seconds = 3.0F;
+        const auto res = ConvertCookedAnimationClipToRuntime(bad, skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::TimestampOutOfRange,
+            "timestamp beyond duration in cooked clip rejected");
+    }
+    {
+        CookedAnimationClipIR bad = *decoded_cooked;
+        bad.tracks.push_back(bad.tracks[0]);
+        const auto res = ConvertCookedAnimationClipToRuntime(bad, skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::DuplicateJointTrack,
+            "duplicate joint track in cooked clip rejected");
+    }
+    {
+        CookedAnimationClipIR bad = *decoded_cooked;
+        bad.tracks[1].joint_index = 2U;
+        const auto res = ConvertCookedAnimationClipToRuntime(bad, skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::InvalidTrack,
+            "out-of-range joint index in cooked clip rejected");
+    }
+    {
+        CookedAnimationClipIR bad = *decoded_cooked;
+        bad.tracks[0].keyframes.clear();
+        const auto res = ConvertCookedAnimationClipToRuntime(bad, skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::EmptyKeyframes,
+            "empty keyframes in cooked clip rejected");
+    }
+    {
+        CookedAnimationClipIR bad = *decoded_cooked;
+        bad.duration_seconds = -1.0F;
+        const auto res = ConvertCookedAnimationClipToRuntime(bad, skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::InvalidDuration,
+            "negative duration in cooked clip rejected");
+    }
+    {
+        CookedAnimationClipIR bad = *decoded_cooked;
+        bad.clip_name.assign(CookedContainerLimits{}.maximum_string_bytes + 1U, 'a');
+        const auto res = ConvertCookedAnimationClipToRuntime(bad, skel);
+        Check(!res && res.error().code == AnimationClipErrorCode::LimitExceeded,
+            "oversized clip_name in cooked clip rejected");
+    }
+
+    // Negative runtime -> cooked rejections.
+    {
+        const auto res = ConvertRuntimeAnimationClipToCooked(clip, "too_small_joints", true, 1U);
+        Check(!res && res.error().code == AnimationClipErrorCode::InvalidTrack,
+            "runtime track exceeding explicit joint_count rejected");
+    }
+    {
+        AnimationClip bad = clip;
+        bad.tracks.push_back(bad.tracks[0]);
+        const auto res = ConvertRuntimeAnimationClipToCooked(bad, "dup", true);
+        Check(!res && res.error().code == AnimationClipErrorCode::DuplicateJointTrack,
+            "duplicate joint track rejected by ConvertRuntimeAnimationClipToCooked");
+    }
+    {
+        AnimationClip bad = clip;
+        bad.tracks[0].keyframes[0].transform.rotation = {.x = 0.0F, .y = 0.0F, .z = 0.0F, .w = 3.0F};
+        const auto res = ConvertRuntimeAnimationClipToCooked(bad, "bad_quat", true);
+        Check(!res && res.error().code == AnimationClipErrorCode::NonUnitQuaternion,
+            "non-unit quaternion rejected by ConvertRuntimeAnimationClipToCooked");
+    }
+    {
+        AnimationClip bad = clip;
+        bad.tracks[0].keyframes[1].time_seconds = 0.0F;
+        const auto res = ConvertRuntimeAnimationClipToCooked(bad, "bad_time", true);
+        Check(!res && res.error().code == AnimationClipErrorCode::NonMonotonicTimestamp,
+            "non-monotonic timestamp rejected by ConvertRuntimeAnimationClipToCooked");
+    }
+    {
+        const std::string long_name(CookedContainerLimits{}.maximum_string_bytes + 1U, 'x');
+        const auto res = ConvertRuntimeAnimationClipToCooked(clip, long_name, true);
+        Check(!res && res.error().code == AnimationClipErrorCode::LimitExceeded,
+            "oversized clip_name rejected by ConvertRuntimeAnimationClipToCooked");
+    }
+}
 } // namespace
 
 int main()
@@ -379,6 +643,7 @@ int main()
     TestSlerpShortestArcAndSmallAngle();
     TestValidationRejections();
     TestSampleBlendAndSkinningPipelineEndToEnd();
+    TestCookedAnimationClipRoundTripAndRejections();
 
     if (g_failures != 0)
     {

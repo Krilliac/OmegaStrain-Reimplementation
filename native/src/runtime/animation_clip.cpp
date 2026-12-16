@@ -1,5 +1,7 @@
 #include "omega/runtime/animation_clip.h"
 
+#include "omega/asset/model_ir_validate.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -16,6 +18,11 @@ namespace omega::runtime
 namespace
 {
 constexpr float kSmallAngleCosThreshold = 0.9995F;
+
+[[nodiscard]] float CanonicalFloat(const float value) noexcept
+{
+    return value == 0.0F ? 0.0F : value;
+}
 
 [[nodiscard]] AnimationClipError MakeError(
     const AnimationClipErrorCode code, const std::string_view message) noexcept
@@ -520,6 +527,296 @@ AnimationClipResult<SkeletonTrsPose> BlendSkeletonPoses(
     {
         return std::unexpected(MakeError(AnimationClipErrorCode::AllocationFailed,
             "pose blending allocation failed"));
+    }
+}
+
+AnimationClipResult<AnimationClip> ConvertCookedAnimationClipToRuntime(
+    const asset::CookedAnimationClipIR& cooked, const asset::SkeletonIR& skeleton) noexcept
+{
+    if (skeleton.joints.empty() || skeleton.joints.size() > asset::kMaximumSkeletonJoints ||
+        !asset::ValidateSkeletonIR(skeleton).has_value())
+    {
+        return std::unexpected(MakeError(AnimationClipErrorCode::InvalidSkeleton,
+            "skeleton must be valid and have between 1 and kMaximumSkeletonJoints joints"));
+    }
+    if (cooked.joint_count != skeleton.joints.size())
+    {
+        return std::unexpected(MakeError(AnimationClipErrorCode::PoseSizeMismatch,
+            "cooked animation clip joint_count does not match skeleton joint count"));
+    }
+    constexpr std::uint32_t kMaxClipNameBytes = asset::CookedContainerLimits{}.maximum_string_bytes;
+    if (cooked.clip_name.size() > kMaxClipNameBytes)
+    {
+        return std::unexpected(MakeError(AnimationClipErrorCode::LimitExceeded,
+            "cooked animation clip name exceeds maximum string byte ceiling"));
+    }
+    if (!std::isfinite(cooked.duration_seconds) || cooked.duration_seconds < 0.0F ||
+        cooked.duration_seconds > kMaxAnimationDurationSeconds)
+    {
+        return std::unexpected(MakeError(AnimationClipErrorCode::InvalidDuration,
+            "cooked animation clip duration must be finite and within bounds"));
+    }
+    if (cooked.tracks.size() > kMaxAnimationTracks)
+    {
+        return std::unexpected(MakeError(AnimationClipErrorCode::LimitExceeded,
+            "cooked animation clip track count exceeds hard ceiling"));
+    }
+
+    std::array<bool, asset::kMaximumSkeletonJoints> seen_joint{};
+    for (const asset::CookedAnimationTrackIR& track : cooked.tracks)
+    {
+        if (track.joint_index >= skeleton.joints.size())
+        {
+            return std::unexpected(MakeError(AnimationClipErrorCode::InvalidTrack,
+                "cooked animation track joint index is out of skeleton range"));
+        }
+        if (seen_joint[track.joint_index])
+        {
+            return std::unexpected(MakeError(AnimationClipErrorCode::DuplicateJointTrack,
+                "cooked animation clip contains duplicate joint track"));
+        }
+        seen_joint[track.joint_index] = true;
+
+        if (track.keyframes.empty())
+        {
+            return std::unexpected(MakeError(AnimationClipErrorCode::EmptyKeyframes,
+                "cooked animation track must contain at least one keyframe"));
+        }
+        if (track.keyframes.size() > kMaxAnimationKeyframesPerTrack)
+        {
+            return std::unexpected(MakeError(AnimationClipErrorCode::LimitExceeded,
+                "cooked animation track keyframe count exceeds hard ceiling"));
+        }
+
+        float previous_time = -1.0F;
+        for (std::size_t key_idx = 0U; key_idx < track.keyframes.size(); ++key_idx)
+        {
+            const asset::CookedAnimationKeyframeIR& kf = track.keyframes[key_idx];
+            if (!std::isfinite(kf.time_seconds))
+            {
+                return std::unexpected(MakeError(AnimationClipErrorCode::NonFiniteValue,
+                    "cooked animation keyframe timestamp is not finite"));
+            }
+            if (kf.time_seconds < 0.0F || kf.time_seconds > cooked.duration_seconds)
+            {
+                return std::unexpected(MakeError(AnimationClipErrorCode::TimestampOutOfRange,
+                    "cooked animation keyframe timestamp is outside [0, duration_seconds]"));
+            }
+            if (key_idx > 0U && !(kf.time_seconds > previous_time))
+            {
+                return std::unexpected(MakeError(AnimationClipErrorCode::NonMonotonicTimestamp,
+                    "cooked animation keyframe timestamps must be strictly increasing"));
+            }
+            previous_time = kf.time_seconds;
+
+            const JointTrsTransform trs{
+                .translation = {kf.translation[0U], kf.translation[1U], kf.translation[2U]},
+                .rotation = {.x = kf.rotation_xyzw[0U],
+                    .y = kf.rotation_xyzw[1U],
+                    .z = kf.rotation_xyzw[2U],
+                    .w = kf.rotation_xyzw[3U]},
+                .scale = {kf.scale[0U], kf.scale[1U], kf.scale[2U]},
+            };
+            if (const auto ok = ValidateTrs(trs); !ok)
+                return std::unexpected(ok.error());
+        }
+    }
+
+    try
+    {
+        AnimationClip out;
+        out.name = cooked.clip_name;
+        out.duration_seconds = CanonicalFloat(cooked.duration_seconds);
+        out.tracks.reserve(cooked.tracks.size());
+
+        for (const asset::CookedAnimationTrackIR& cooked_track : cooked.tracks)
+        {
+            AnimationJointTrack track;
+            track.joint_index = cooked_track.joint_index;
+            track.keyframes.reserve(cooked_track.keyframes.size());
+            for (const asset::CookedAnimationKeyframeIR& kf : cooked_track.keyframes)
+            {
+                track.keyframes.push_back(AnimationKeyframe{
+                    .time_seconds = CanonicalFloat(kf.time_seconds),
+                    .transform =
+                        JointTrsTransform{
+                            .translation =
+                                {
+                                    CanonicalFloat(kf.translation[0U]),
+                                    CanonicalFloat(kf.translation[1U]),
+                                    CanonicalFloat(kf.translation[2U]),
+                                },
+                            .rotation =
+                                {
+                                    .x = CanonicalFloat(kf.rotation_xyzw[0U]),
+                                    .y = CanonicalFloat(kf.rotation_xyzw[1U]),
+                                    .z = CanonicalFloat(kf.rotation_xyzw[2U]),
+                                    .w = CanonicalFloat(kf.rotation_xyzw[3U]),
+                                },
+                            .scale =
+                                {
+                                    CanonicalFloat(kf.scale[0U]),
+                                    CanonicalFloat(kf.scale[1U]),
+                                    CanonicalFloat(kf.scale[2U]),
+                                },
+                        },
+                });
+            }
+            out.tracks.push_back(std::move(track));
+        }
+
+        if (const auto ok = ValidateAnimationClip(out, skeleton); !ok)
+            return std::unexpected(ok.error());
+        return out;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(MakeError(AnimationClipErrorCode::AllocationFailed,
+            "cooked-to-runtime animation clip conversion allocation failed"));
+    }
+}
+
+AnimationClipResult<asset::CookedAnimationClipIR> ConvertRuntimeAnimationClipToCooked(
+    const AnimationClip& clip, const std::string_view clip_name, const bool looping,
+    const std::uint32_t joint_count) noexcept
+{
+    constexpr std::uint32_t kMaxClipNameBytes = asset::CookedContainerLimits{}.maximum_string_bytes;
+    if (clip_name.size() > kMaxClipNameBytes)
+    {
+        return std::unexpected(MakeError(AnimationClipErrorCode::LimitExceeded,
+            "cooked animation clip name exceeds maximum string byte ceiling"));
+    }
+    if (!std::isfinite(clip.duration_seconds) || clip.duration_seconds < 0.0F ||
+        clip.duration_seconds > kMaxAnimationDurationSeconds)
+    {
+        return std::unexpected(MakeError(AnimationClipErrorCode::InvalidDuration,
+            "animation clip duration must be finite and within bounds"));
+    }
+    if (joint_count > kMaxAnimationTracks)
+    {
+        return std::unexpected(MakeError(AnimationClipErrorCode::LimitExceeded,
+            "requested cooked animation joint_count exceeds hard ceiling"));
+    }
+    if (clip.tracks.size() > kMaxAnimationTracks)
+    {
+        return std::unexpected(MakeError(AnimationClipErrorCode::LimitExceeded,
+            "animation clip track count exceeds hard ceiling"));
+    }
+
+    std::uint32_t resolved_joint_count = joint_count;
+    std::array<bool, asset::kMaximumSkeletonJoints> seen_joint{};
+    for (const AnimationJointTrack& track : clip.tracks)
+    {
+        if (joint_count > 0U)
+        {
+            if (track.joint_index >= joint_count)
+            {
+                return std::unexpected(MakeError(AnimationClipErrorCode::InvalidTrack,
+                    "animation track joint index exceeds requested joint_count"));
+            }
+        }
+        else
+        {
+            if (track.joint_index >= kMaxAnimationTracks)
+            {
+                return std::unexpected(MakeError(AnimationClipErrorCode::InvalidTrack,
+                    "animation track joint index exceeds hard skeleton ceiling"));
+            }
+            if (track.joint_index + 1U > resolved_joint_count)
+                resolved_joint_count = track.joint_index + 1U;
+        }
+
+        if (seen_joint[track.joint_index])
+        {
+            return std::unexpected(MakeError(AnimationClipErrorCode::DuplicateJointTrack,
+                "animation clip contains duplicate joint track"));
+        }
+        seen_joint[track.joint_index] = true;
+
+        if (track.keyframes.empty())
+        {
+            return std::unexpected(MakeError(AnimationClipErrorCode::EmptyKeyframes,
+                "animation track must contain at least one keyframe"));
+        }
+        if (track.keyframes.size() > kMaxAnimationKeyframesPerTrack)
+        {
+            return std::unexpected(MakeError(AnimationClipErrorCode::LimitExceeded,
+                "animation track keyframe count exceeds hard ceiling"));
+        }
+
+        float previous_time = -1.0F;
+        for (std::size_t key_idx = 0U; key_idx < track.keyframes.size(); ++key_idx)
+        {
+            const AnimationKeyframe& key = track.keyframes[key_idx];
+            if (!std::isfinite(key.time_seconds))
+            {
+                return std::unexpected(MakeError(AnimationClipErrorCode::NonFiniteValue,
+                    "animation keyframe timestamp is not finite"));
+            }
+            if (key.time_seconds < 0.0F || key.time_seconds > clip.duration_seconds)
+            {
+                return std::unexpected(MakeError(AnimationClipErrorCode::TimestampOutOfRange,
+                    "animation keyframe timestamp is outside [0, duration_seconds]"));
+            }
+            if (key_idx > 0U && !(key.time_seconds > previous_time))
+            {
+                return std::unexpected(MakeError(AnimationClipErrorCode::NonMonotonicTimestamp,
+                    "animation keyframe timestamps must be strictly increasing"));
+            }
+            previous_time = key.time_seconds;
+
+            if (const auto ok = ValidateTrs(key.transform); !ok)
+                return std::unexpected(ok.error());
+        }
+    }
+
+    try
+    {
+        asset::CookedAnimationClipIR out;
+        out.clip_name.assign(clip_name.data(), clip_name.size());
+        out.duration_seconds = CanonicalFloat(clip.duration_seconds);
+        out.looping = looping;
+        out.joint_count = resolved_joint_count;
+        out.tracks.reserve(clip.tracks.size());
+
+        for (const AnimationJointTrack& track : clip.tracks)
+        {
+            asset::CookedAnimationTrackIR cooked_track;
+            cooked_track.joint_index = track.joint_index;
+            cooked_track.keyframes.reserve(track.keyframes.size());
+            for (const AnimationKeyframe& key : track.keyframes)
+            {
+                cooked_track.keyframes.push_back(asset::CookedAnimationKeyframeIR{
+                    .time_seconds = CanonicalFloat(key.time_seconds),
+                    .translation =
+                        {
+                            CanonicalFloat(key.transform.translation.x),
+                            CanonicalFloat(key.transform.translation.y),
+                            CanonicalFloat(key.transform.translation.z),
+                        },
+                    .rotation_xyzw =
+                        {
+                            CanonicalFloat(key.transform.rotation.x),
+                            CanonicalFloat(key.transform.rotation.y),
+                            CanonicalFloat(key.transform.rotation.z),
+                            CanonicalFloat(key.transform.rotation.w),
+                        },
+                    .scale =
+                        {
+                            CanonicalFloat(key.transform.scale.x),
+                            CanonicalFloat(key.transform.scale.y),
+                            CanonicalFloat(key.transform.scale.z),
+                        },
+                });
+            }
+            out.tracks.push_back(std::move(cooked_track));
+        }
+        return out;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(MakeError(AnimationClipErrorCode::AllocationFailed,
+            "runtime-to-cooked animation clip conversion allocation failed"));
     }
 }
 } // namespace omega::runtime
