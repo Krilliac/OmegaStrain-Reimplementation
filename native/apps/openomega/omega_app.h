@@ -622,6 +622,8 @@ private:
             Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
             runtime::FreeFlyPose free_fly_pose{};
             float player_yaw = 0.0F;
+            float player_anim_time = 0.0F;
+            float player_walk_blend = 0.0F;
             gameplay::CharacterState player_state{};
             gameplay::HealthState player_health{};
             gameplay::WeaponState player_weapon{};

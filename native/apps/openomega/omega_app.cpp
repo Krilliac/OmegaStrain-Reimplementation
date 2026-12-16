@@ -4118,8 +4118,18 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
     {
         if (presentation->sandbox->realtime_audio_attached)
         {
-            if (audio_ != nullptr)
-                static_cast<void>(audio_->DetachRealtimeMixStream());
+            if (audio_ != nullptr && !audio_->DetachRealtimeMixStream() &&
+                log_ != nullptr)
+            {
+                try
+                {
+                    log_->Warning("shutdown",
+                        "3D sandbox real-time audio mix stream detach failed during teardown");
+                }
+                catch (...)
+                {
+                }
+            }
             presentation->sandbox->realtime_audio_attached = false;
         }
         if (presentation->sandbox->audio_mixer)
@@ -8864,6 +8874,8 @@ std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
         .camera_mode = sandbox.camera_mode,
         .free_fly_pose = sandbox.free_fly_pose,
         .player_yaw = sandbox.player_yaw,
+        .player_anim_time = sandbox.player_anim_time,
+        .player_walk_blend = sandbox.player_walk_blend,
         .player_state = sandbox.player_state,
         .player_health = sandbox.player_health,
         .player_weapon = sandbox.player_weapon,
@@ -8903,6 +8915,8 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
     sandbox.camera_mode = chk.camera_mode;
     sandbox.free_fly_pose = chk.free_fly_pose;
     sandbox.player_yaw = chk.player_yaw;
+    sandbox.player_anim_time = chk.player_anim_time;
+    sandbox.player_walk_blend = chk.player_walk_blend;
     sandbox.player_state = chk.player_state;
     sandbox.player_health = chk.player_health;
     sandbox.player_weapon = chk.player_weapon;
@@ -8911,6 +8925,10 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
     sandbox.trigger_count = chk.trigger_count;
     sandbox.npcs = chk.npcs;
     sandbox.npc_count = chk.npc_count;
+    if (sandbox.audio_mixer)
+        sandbox.audio_mixer->StopAll();
+    if (sandbox.realtime_audio_stream)
+        static_cast<void>(sandbox.realtime_audio_stream->TryEnqueueStopAll());
     sandbox.projectiles.Clear();
     sandbox.tracked_projectile_count = 0U;
     sandbox.player_skin_dirty = true;

@@ -2254,6 +2254,32 @@ void TestMissionGraphCheckpointsAndTacticalClearColor(
               after_recomplete->hud_text.find("OBJ 2/2") != std::string::npos,
         "restored MissionGraphRuntime advances cleanly back to Succeeded");
 
+    // Direct Capture -> move/fire -> Restore proves exact player_anim_time &
+    // player_walk_blend restoration and active audio voice stop on rewind.
+    Check(app.StepSandbox3D({.move_forward = 1.0F}, kDt).has_value(),
+        "pre-capture walk step establishes non-zero player_walk_blend");
+    Check(app.CaptureSandbox3DCheckpoint().has_value(),
+        "direct CaptureSandbox3DCheckpoint succeeds while walking");
+    const auto anim_saved = app.sandbox_3d_snapshot();
+    Check(anim_saved && anim_saved->player_walk_blend > 0.5F,
+        "captured checkpoint records active walking blend");
+    const float saved_anim_time = anim_saved ? anim_saved->player_anim_time : 0.0F;
+    const float saved_walk_blend = anim_saved ? anim_saved->player_walk_blend : 0.0F;
+    for (int i = 0; i < 10; ++i)
+        static_cast<void>(app.StepSandbox3D({.fire_held = (i == 9)}, kDt));
+    const auto anim_mutated = app.sandbox_3d_snapshot();
+    Check(anim_mutated && anim_mutated->player_anim_time > saved_anim_time + 0.1F &&
+              anim_mutated->player_walk_blend < 0.1F &&
+              anim_mutated->audio_active_voices >= 1U,
+        "post-capture idle+fire advances player_anim_time, drops walk_blend, and activates audio voice");
+    Check(app.RestoreSandbox3DCheckpoint().has_value(),
+        "direct RestoreSandbox3DCheckpoint succeeds");
+    const auto anim_restored = app.sandbox_3d_snapshot();
+    Check(anim_restored && anim_restored->player_anim_time == saved_anim_time &&
+              anim_restored->player_walk_blend == saved_walk_blend &&
+              anim_restored->audio_active_voices == 0U,
+        "RestoreSandbox3DCheckpoint restores exact player_anim_time/player_walk_blend and stops active audio voices");
+
     Access::ReleaseDiagnosticScene(app);
     const auto gpu_clean = Access::HostMeshSnapshot(app);
     const auto gpu_host_clean = Access::HostGpuSnapshot(app);
