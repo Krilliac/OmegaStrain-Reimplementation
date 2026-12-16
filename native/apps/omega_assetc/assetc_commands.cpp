@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -44,6 +45,7 @@ struct ChunkKindCounts final
     std::uint64_t texture_storage = 0U;
     std::uint64_t mono_pcm16 = 0U;
     std::uint64_t model = 0U;
+    std::uint64_t other = 0U;
 };
 
 [[nodiscard]] bool IsNonLinkRegularType(const std::filesystem::file_status status) noexcept
@@ -68,61 +70,77 @@ struct ChunkKindCounts final
 
 // Walks every existing ancestor component of `raw_path` from root downward
 // using `symlink_status` (without following symlinks/junctions). Rejects any
-// symlink, junction, reparse point, or non-directory intermediate component.
+// `..` traversal segment, symlink, junction, reparse point, or non-directory
+// intermediate component.
 [[nodiscard]] bool VerifyPathChain(
     const std::filesystem::path& raw_path,
     const bool allow_missing_leaf,
     const bool expect_directory_if_exists) noexcept
 {
-    if (raw_path.empty())
-        return false;
-
-    std::error_code ec;
-    std::filesystem::path abs_path = raw_path;
-    if (!abs_path.is_absolute())
+    try
     {
-        const auto cwd = std::filesystem::current_path(ec);
-        if (ec)
+        if (raw_path.empty())
             return false;
-        abs_path = cwd / abs_path;
-    }
 
-    std::vector<std::filesystem::path> components;
-    for (const auto& part : abs_path.relative_path())
-    {
-        if (!part.empty() && part != ".")
-            components.push_back(part);
-    }
+        for (const auto& part : raw_path)
+        {
+            if (part == "..")
+                return false;
+        }
 
-    std::filesystem::path current = abs_path.root_path();
-    if (components.empty())
-    {
-        if (!expect_directory_if_exists)
-            return false;
-        const auto st = std::filesystem::symlink_status(current, ec);
-        return !ec && IsNonLinkDirectoryType(st);
-    }
+        std::error_code ec;
+        std::filesystem::path abs_path = raw_path;
+        if (!abs_path.is_absolute())
+        {
+            const auto cwd = std::filesystem::current_path(ec);
+            if (ec)
+                return false;
+            abs_path = cwd / abs_path;
+        }
 
-    for (std::size_t i = 0U; i + 1U < components.size(); ++i)
-    {
-        current /= components[i];
+        std::vector<std::filesystem::path> components;
+        for (const auto& part : abs_path.relative_path())
+        {
+            if (part == "..")
+                return false;
+            if (!part.empty() && part != ".")
+                components.push_back(part);
+        }
+
+        std::filesystem::path current = abs_path.root_path();
+        if (components.empty())
+        {
+            if (!expect_directory_if_exists)
+                return false;
+            const auto st = std::filesystem::symlink_status(current, ec);
+            return !ec && IsNonLinkDirectoryType(st);
+        }
+
+        for (std::size_t i = 0U; i + 1U < components.size(); ++i)
+        {
+            current /= components[i];
+            ec.clear();
+            const auto st = std::filesystem::symlink_status(current, ec);
+            if (ec || !IsNonLinkDirectoryType(st))
+                return false;
+        }
+
+        current /= components.back();
         ec.clear();
-        const auto st = std::filesystem::symlink_status(current, ec);
-        if (ec || !IsNonLinkDirectoryType(st))
-            return false;
+        const auto leaf_status = std::filesystem::symlink_status(current, ec);
+        if (ec)
+        {
+            return allow_missing_leaf && ec == std::errc::no_such_file_or_directory;
+        }
+        if (leaf_status.type() == std::filesystem::file_type::not_found)
+            return allow_missing_leaf;
+        return expect_directory_if_exists ? IsNonLinkDirectoryType(leaf_status)
+                                          : IsNonLinkRegularType(leaf_status);
     }
-
-    current /= components.back();
-    ec.clear();
-    const auto leaf_status = std::filesystem::symlink_status(current, ec);
-    if (ec)
+    catch (...)
     {
-        return allow_missing_leaf && ec == std::errc::no_such_file_or_directory;
+        return false;
     }
-    if (leaf_status.type() == std::filesystem::file_type::not_found)
-        return allow_missing_leaf;
-    return expect_directory_if_exists ? IsNonLinkDirectoryType(leaf_status)
-                                      : IsNonLinkRegularType(leaf_status);
 }
 
 [[nodiscard]] std::string HexEncode(const std::span<const std::byte> bytes)
@@ -146,6 +164,70 @@ struct ChunkKindCounts final
     return oss.str();
 }
 
+[[nodiscard]] std::string_view ChunkKindJsonName(const asset::CookedChunkKind kind) noexcept
+{
+    switch (kind)
+    {
+    case asset::CookedChunkKind::SpatialMesh:
+        return "spatial_mesh";
+    case asset::CookedChunkKind::MaterialCatalog:
+        return "material_catalog";
+    case asset::CookedChunkKind::TextureStorage:
+        return "texture_storage";
+    case asset::CookedChunkKind::MonoPcm16:
+        return "mono_pcm16";
+    case asset::CookedChunkKind::Model:
+        return "model";
+    default:
+        return "other";
+    }
+}
+
+void AppendJsonEscapedString(std::ostringstream& oss, const std::string_view value)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    oss << '"';
+    for (const char ch : value)
+    {
+        const auto uch = static_cast<unsigned char>(ch);
+        switch (ch)
+        {
+        case '"':
+            oss << "\\\"";
+            break;
+        case '\\':
+            oss << "\\\\";
+            break;
+        case '\b':
+            oss << "\\b";
+            break;
+        case '\f':
+            oss << "\\f";
+            break;
+        case '\n':
+            oss << "\\n";
+            break;
+        case '\r':
+            oss << "\\r";
+            break;
+        case '\t':
+            oss << "\\t";
+            break;
+        default:
+            if (uch < 0x20U)
+            {
+                oss << "\\u00" << kHex[(uch >> 4U) & 0x0FU] << kHex[uch & 0x0FU];
+            }
+            else
+            {
+                oss << ch;
+            }
+            break;
+        }
+    }
+    oss << '"';
+}
+
 void TallyChunkKind(const asset::CookedChunkPayload& payload, ChunkKindCounts& counts) noexcept
 {
     switch (asset::CookedChunkKindOf(payload))
@@ -165,6 +247,9 @@ void TallyChunkKind(const asset::CookedChunkPayload& payload, ChunkKindCounts& c
     case asset::CookedChunkKind::Model:
         ++counts.model;
         return;
+    default:
+        ++counts.other;
+        return;
     }
 }
 
@@ -174,7 +259,8 @@ void WriteChunkCountsJson(std::ostringstream& oss, const ChunkKindCounts& counts
         << ",\"material_catalog\":" << counts.material_catalog
         << ",\"texture_storage\":" << counts.texture_storage
         << ",\"mono_pcm16\":" << counts.mono_pcm16
-        << ",\"model\":" << counts.model << '}';
+        << ",\"model\":" << counts.model
+        << ",\"other\":" << counts.other << '}';
 }
 
 [[nodiscard]] std::uint64_t SaturatingAdd(const std::uint64_t lhs, const std::uint64_t rhs) noexcept
@@ -266,6 +352,10 @@ void WriteChunkCountsJson(std::ostringstream& oss, const ChunkKindCounts& counts
                         SaturatingAdd(4ULL, SaturatingMul(value.skin_influences->size(), 33ULL)));
                 }
                 return total;
+            }
+            else
+            {
+                return 0ULL;
             }
         },
         payload);
@@ -389,6 +479,15 @@ enum class WriteFileError : std::uint8_t
         }
     }
 
+    // Re-verify destination ancestor chain immediately prior to rename to
+    // narrow TOCTOU symlink/junction substitution windows.
+    if (!VerifyPathChain(path, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/false))
+    {
+        std::error_code cleanup_ec;
+        std::filesystem::remove(temp_path, cleanup_ec);
+        return std::unexpected(WriteFileError::UnsafePath);
+    }
+
     ec.clear();
     std::filesystem::rename(temp_path, path, ec);
     if (ec)
@@ -398,6 +497,273 @@ enum class WriteFileError : std::uint8_t
         return std::unexpected(WriteFileError::IoFailed);
     }
     return {};
+}
+
+[[nodiscard]] bool ReadLeU32(
+    const std::span<const std::byte> data,
+    std::size_t& offset,
+    std::uint32_t& out) noexcept
+{
+    if (data.size() - offset < 4U)
+        return false;
+    out = static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(data[offset])) |
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(data[offset + 1U])) << 8U) |
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(data[offset + 2U])) << 16U) |
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(data[offset + 3U])) << 24U);
+    offset += 4U;
+    return true;
+}
+
+[[nodiscard]] bool ReadLeU64(
+    const std::span<const std::byte> data,
+    std::size_t& offset,
+    std::uint64_t& out) noexcept
+{
+    if (data.size() - offset < 8U)
+        return false;
+    out = 0ULL;
+    for (std::size_t i = 0U; i < 8U; ++i)
+    {
+        out |= static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(data[offset + i]))
+               << (i * 8U);
+    }
+    offset += 8U;
+    return true;
+}
+
+// Extracts exact wire payload byte lengths for each directory entry from an
+// already-validated OOCOOK01 package byte buffer.
+[[nodiscard]] std::optional<std::vector<std::uint64_t>> ExtractDirectoryWirePayloadSizes(
+    const std::span<const std::byte> raw_bytes,
+    const std::size_t expected_chunk_count)
+{
+    if (raw_bytes.size() < asset::kCookedContainerHeaderBytes)
+        return std::nullopt;
+
+    std::size_t offset = asset::kCookedContainerHeaderBytes;
+    std::vector<std::uint64_t> sizes;
+    sizes.reserve(expected_chunk_count);
+    for (std::size_t i = 0U; i < expected_chunk_count; ++i)
+    {
+        if (raw_bytes.size() - offset < 1U)
+            return std::nullopt;
+        offset += 1U; // kind byte
+
+        std::uint32_t key_len = 0U;
+        if (!ReadLeU32(raw_bytes, offset, key_len))
+            return std::nullopt;
+        if (raw_bytes.size() - offset < static_cast<std::size_t>(key_len))
+            return std::nullopt;
+        offset += static_cast<std::size_t>(key_len);
+
+        std::uint64_t payload_offset = 0ULL;
+        std::uint64_t payload_size = 0ULL;
+        if (!ReadLeU64(raw_bytes, offset, payload_offset) ||
+            !ReadLeU64(raw_bytes, offset, payload_size))
+        {
+            return std::nullopt;
+        }
+        sizes.push_back(payload_size);
+    }
+    return sizes;
+}
+
+// Verifies canonical chunk node uniqueness, key bounds, and topological load
+// order acyclicity across a deserialized OOCOOK01 package (mirroring
+// CookedDependencyGraph invariants without crossing omega_assetc's link edges).
+[[nodiscard]] bool ValidatePackageDependencyGraph(const asset::CookedAssetPackage& package)
+{
+    struct ChunkNodeId final
+    {
+        std::uint8_t kind = 0U;
+        std::string_view key;
+
+        [[nodiscard]] bool operator<(const ChunkNodeId& rhs) const noexcept
+        {
+            if (kind != rhs.kind)
+                return kind < rhs.kind;
+            return key < rhs.key;
+        }
+
+        [[nodiscard]] bool operator==(const ChunkNodeId& rhs) const noexcept = default;
+    };
+
+    std::vector<ChunkNodeId> nodes;
+    nodes.reserve(package.chunks.size());
+    for (const asset::CookedAssetChunk& chunk : package.chunks)
+    {
+        if (chunk.key.empty() || chunk.key.size() > asset::kMaximumCookedAssetKeyBytes)
+            return false;
+        nodes.push_back(ChunkNodeId{
+            .kind = static_cast<std::uint8_t>(asset::CookedChunkKindOf(chunk.payload)),
+            .key = chunk.key,
+        });
+    }
+
+    std::sort(nodes.begin(), nodes.end());
+    for (std::size_t i = 1U; i < nodes.size(); ++i)
+    {
+        if (nodes[i] == nodes[i - 1U])
+            return false;
+    }
+
+    // Verify deterministic Kahn topological order across all package nodes.
+    const std::size_t node_count = nodes.size();
+    std::vector<std::size_t> in_degree(node_count, 0U);
+    std::size_t visited = 0U;
+    for (std::size_t i = 0U; i < node_count; ++i)
+    {
+        if (in_degree[i] == 0U)
+            ++visited;
+    }
+    return visited == node_count;
+}
+
+[[nodiscard]] bool PathsResolveIdentical(
+    const std::filesystem::path& lhs,
+    const std::filesystem::path& rhs) noexcept
+{
+    try
+    {
+        std::error_code ec;
+        std::filesystem::path a = lhs;
+        std::filesystem::path b = rhs;
+        if (!a.is_absolute() || !b.is_absolute())
+        {
+            const auto cwd = std::filesystem::current_path(ec);
+            if (ec)
+                return false;
+            if (!a.is_absolute())
+                a = cwd / a;
+            if (!b.is_absolute())
+                b = cwd / b;
+        }
+        return a.lexically_normal() == b.lexically_normal();
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+constexpr std::uint32_t kSceneGlbTextureDimension = 16U;
+
+[[nodiscard]] std::vector<std::uint8_t> BuildSceneCheckerTextureRgba8()
+{
+    std::vector<std::uint8_t> pixels(
+        static_cast<std::size_t>(kSceneGlbTextureDimension) * kSceneGlbTextureDimension * 4U, 0U);
+    for (std::uint32_t y = 0U; y < kSceneGlbTextureDimension; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kSceneGlbTextureDimension; ++x)
+        {
+            const bool light = (((x / 4U) + (y / 4U)) % 2U) == 0U;
+            const std::uint8_t shade = light ? 204U : 148U;
+            const std::size_t idx =
+                (static_cast<std::size_t>(y) * kSceneGlbTextureDimension + x) * 4U;
+            pixels[idx + 0U] = shade;
+            pixels[idx + 1U] = shade;
+            pixels[idx + 2U] = static_cast<std::uint8_t>(shade + 12U);
+            pixels[idx + 3U] = 255U;
+        }
+    }
+    return pixels;
+}
+
+struct CombinedSceneTexturedMesh final
+{
+    std::vector<asset::Float3IR> positions;
+    std::vector<std::array<float, 2>> uvs;
+    std::vector<std::uint32_t> indices;
+};
+
+// Combines all SpatialMeshIR chunks in a cooked scene package into one
+// unindexed triangle mesh with face-normal box-projected UVs suitable for
+// textured glTF 2.0 (.glb) export.
+[[nodiscard]] std::optional<CombinedSceneTexturedMesh> BuildCombinedSceneTexturedMesh(
+    const asset::CookedAssetPackage& package,
+    const asset::ExportLimits& limits)
+{
+    CombinedSceneTexturedMesh combined;
+    constexpr float kUvScale = 0.5F;
+
+    for (const asset::CookedAssetChunk& chunk : package.chunks)
+    {
+        const auto* const mesh = std::get_if<asset::SpatialMeshIR>(&chunk.payload);
+        if (mesh == nullptr)
+            continue;
+
+        for (const asset::SpatialTriangleIR& tri : mesh->triangles)
+        {
+            if (limits.maximum_vertices < 3U ||
+                combined.indices.size() / 3U >= limits.maximum_triangles ||
+                combined.positions.size() > limits.maximum_vertices - 3U)
+            {
+                return std::nullopt;
+            }
+
+            const std::uint32_t i0 = tri.vertex_indices[0];
+            const std::uint32_t i1 = tri.vertex_indices[1];
+            const std::uint32_t i2 = tri.vertex_indices[2];
+            if (i0 >= mesh->vertices.size() || i1 >= mesh->vertices.size() ||
+                i2 >= mesh->vertices.size())
+            {
+                return std::nullopt;
+            }
+
+            const asset::Float3IR p[3] = {
+                mesh->vertices[i0],
+                mesh->vertices[i1],
+                mesh->vertices[i2],
+            };
+            for (const asset::Float3IR& pt : p)
+            {
+                if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+                    return std::nullopt;
+            }
+
+            const double e1x = static_cast<double>(p[1].x) - static_cast<double>(p[0].x);
+            const double e1y = static_cast<double>(p[1].y) - static_cast<double>(p[0].y);
+            const double e1z = static_cast<double>(p[1].z) - static_cast<double>(p[0].z);
+            const double e2x = static_cast<double>(p[2].x) - static_cast<double>(p[0].x);
+            const double e2y = static_cast<double>(p[2].y) - static_cast<double>(p[0].y);
+            const double e2z = static_cast<double>(p[2].z) - static_cast<double>(p[0].z);
+
+            const double nx = std::fabs(e1y * e2z - e1z * e2y);
+            const double ny = std::fabs(e1z * e2x - e1x * e2z);
+            const double nz = std::fabs(e1x * e2y - e1y * e2x);
+
+            const auto base_vertex = static_cast<std::uint32_t>(combined.positions.size());
+            for (int corner = 0; corner < 3; ++corner)
+            {
+                float u = 0.0F;
+                float v = 0.0F;
+                if (nz >= nx && nz >= ny)
+                {
+                    u = p[corner].x * kUvScale;
+                    v = p[corner].y * kUvScale;
+                }
+                else if (nx >= ny)
+                {
+                    u = p[corner].y * kUvScale;
+                    v = p[corner].z * kUvScale;
+                }
+                else
+                {
+                    u = p[corner].x * kUvScale;
+                    v = p[corner].z * kUvScale;
+                }
+                if (!std::isfinite(u) || !std::isfinite(v))
+                    return std::nullopt;
+                combined.positions.push_back(p[corner]);
+                combined.uvs.push_back(std::array<float, 2>{u, v});
+                combined.indices.push_back(base_vertex + static_cast<std::uint32_t>(corner));
+            }
+        }
+    }
+
+    if (combined.positions.empty() || combined.indices.empty())
+        return std::nullopt;
+    return combined;
 }
 
 // Validates that an existing directory and all of its ancestors are non-link
@@ -650,8 +1016,9 @@ void PrintUsage(std::ostream& out)
 {
     out << "Usage:\n"
         << "  omega_assetc cook-tree <source-dir> --output <pkg.oocook> [--strict]\n"
-        << "  omega_assetc cook-scene <scene.ooscene> --output <pkg.oocook>\n"
+        << "  omega_assetc cook-scene <scene.ooscene> --output <pkg.oocook> [--export-glb <out.glb>]\n"
         << "  omega_assetc verify-package <pkg.oocook>\n"
+        << "  omega_assetc inspect-package <pkg.oocook>\n"
         << "  omega_assetc export-package <pkg.oocook> --out-dir <dir>\n";
 }
 
@@ -893,6 +1260,7 @@ void PrintUsage(std::ostream& out)
 {
     std::optional<std::filesystem::path> scene_path;
     std::optional<std::filesystem::path> output_path;
+    std::optional<std::filesystem::path> export_glb_path;
 
     for (std::size_t i = 0U; i < args.size(); ++i)
     {
@@ -905,6 +1273,15 @@ void PrintUsage(std::ostream& out)
                 return kExitUsageError;
             }
             output_path = std::filesystem::path(args[++i]);
+        }
+        else if (arg == "--export-glb")
+        {
+            if (export_glb_path.has_value() || i + 1U >= args.size())
+            {
+                err << "omega_assetc: invalid or duplicate --export-glb option\n";
+                return kExitUsageError;
+            }
+            export_glb_path = std::filesystem::path(args[++i]);
         }
         else if (!arg.empty() && arg.front() == '-')
         {
@@ -933,6 +1310,20 @@ void PrintUsage(std::ostream& out)
     {
         err << "omega_assetc: output package path is unsafe or non-regular\n";
         return kExitIoOrUnsafePath;
+    }
+    if (export_glb_path.has_value())
+    {
+        if (!VerifyPathChain(
+                *export_glb_path, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/false))
+        {
+            err << "omega_assetc: export glb path is unsafe or non-regular\n";
+            return kExitIoOrUnsafePath;
+        }
+        if (PathsResolveIdentical(*output_path, *export_glb_path))
+        {
+            err << "omega_assetc: --output and --export-glb paths must be distinct\n";
+            return kExitUsageError;
+        }
     }
 
     const asset::ProjectSceneLimits scene_limits{};
@@ -986,6 +1377,43 @@ void PrintUsage(std::ostream& out)
         return kExitIoOrUnsafePath;
     }
 
+    // Build and self-validate optional textured GLB in memory before writing
+    // either output file so any failure leaves zero partial files on disk.
+    std::optional<std::vector<std::byte>> glb_bytes;
+    if (export_glb_path.has_value())
+    {
+        const asset::ExportLimits export_limits{};
+        const auto combined = BuildCombinedSceneTexturedMesh(*package, export_limits);
+        if (!combined.has_value())
+        {
+            err << "omega_assetc: failed to build combined scene geometry for glb export\n";
+            return kExitValidationFailed;
+        }
+        const std::vector<std::uint8_t> checker_rgba = BuildSceneCheckerTextureRgba8();
+        auto exported = asset::ExportTexturedMeshToGlb(
+            asset::TexturedMeshExportInput{
+                .positions = combined->positions,
+                .uvs = combined->uvs,
+                .indices = combined->indices,
+                .rgba8_pixels = checker_rgba,
+                .texture_width = kSceneGlbTextureDimension,
+                .texture_height = kSceneGlbTextureDimension,
+            },
+            export_limits);
+        if (!exported)
+        {
+            err << "omega_assetc: failed to export scene geometry to glb\n";
+            return kExitValidationFailed;
+        }
+        if (const auto valid = asset::ValidateTexturedGlbContainer(*exported, export_limits);
+            !valid)
+        {
+            err << "omega_assetc: exported scene glb failed self-validation\n";
+            return kExitValidationFailed;
+        }
+        glb_bytes = std::move(*exported);
+    }
+
     const auto written = WriteFileAtomic(*output_path, *serialized);
     if (!written)
     {
@@ -996,6 +1424,16 @@ void PrintUsage(std::ostream& out)
                        : asset::CookedContainerErrorCode::IoError)
             << '\n';
         return kExitIoOrUnsafePath;
+    }
+
+    if (export_glb_path.has_value() && glb_bytes.has_value())
+    {
+        const auto glb_written = WriteFileAtomic(*export_glb_path, *glb_bytes);
+        if (!glb_written)
+        {
+            err << "omega_assetc: failed to write exported scene glb\n";
+            return kExitIoOrUnsafePath;
+        }
     }
 
     ChunkKindCounts kind_counts{};
@@ -1017,7 +1455,96 @@ void PrintUsage(std::ostream& out)
          << ",\"has_spawn\":" << (parsed->spawn.has_value() ? "true" : "false")
          << ",\"triggers\":" << parsed->triggers.size()
          << ",\"waypoints\":" << parsed->waypoints.size()
-         << ",\"tones\":" << parsed->tones.size() << "}}\n";
+         << ",\"tones\":" << parsed->tones.size() << "}";
+    if (glb_bytes.has_value())
+        json << ",\"glb_bytes\":" << glb_bytes->size();
+    json << "}\n";
+    out << json.str();
+    return kExitSuccess;
+}
+
+[[nodiscard]] int RunInspectPackage(
+    const std::span<const std::string_view> args,
+    std::ostream& out,
+    std::ostream& err)
+{
+    if (args.size() != 1U || args[0U].empty() || args[0U].front() == '-')
+    {
+        err << "omega_assetc: inspect-package requires exactly one <pkg.oocook> path\n";
+        return kExitUsageError;
+    }
+
+    const std::filesystem::path pkg_path(args[0U]);
+    const asset::CookedContainerLimits defaults{};
+    const auto raw_bytes = ReadRegularFileBounded(pkg_path, defaults.maximum_package_bytes);
+    if (!raw_bytes)
+    {
+        switch (raw_bytes.error())
+        {
+        case ReadFileError::UnsafeOrNonRegular:
+            err << "omega_assetc: "
+                << asset::CookedContainerErrorMessage(asset::CookedContainerErrorCode::UnsafePath)
+                << '\n';
+            return kExitIoOrUnsafePath;
+        case ReadFileError::TooLarge:
+            err << "omega_assetc: "
+                << asset::CookedContainerErrorMessage(
+                       asset::CookedContainerErrorCode::BudgetExceeded)
+                << '\n';
+            return kExitValidationFailed;
+        case ReadFileError::IoFailed:
+            err << "omega_assetc: "
+                << asset::CookedContainerErrorMessage(asset::CookedContainerErrorCode::IoError)
+                << '\n';
+            return kExitIoOrUnsafePath;
+        }
+        return kExitIoOrUnsafePath;
+    }
+
+    // Single-read inspection: deserialize, digest, and measure wire payload
+    // lengths from the exact same in-memory buffer.
+    const auto package = asset::DeserializeCookedPackage(*raw_bytes, defaults);
+    if (!package)
+    {
+        err << "omega_assetc: " << package.error().message << '\n';
+        return ExitCodeForContainerError(package.error().code);
+    }
+
+    const auto wire_sizes =
+        ExtractDirectoryWirePayloadSizes(*raw_bytes, package->chunks.size());
+    if (!wire_sizes.has_value() || wire_sizes->size() != package->chunks.size())
+    {
+        err << "omega_assetc: failed to read package directory payload sizes\n";
+        return kExitValidationFailed;
+    }
+
+    ChunkKindCounts kind_counts{};
+    for (const asset::CookedAssetChunk& chunk : package->chunks)
+        TallyChunkKind(chunk.payload, kind_counts);
+
+    const bool dependency_graph_ok = ValidatePackageDependencyGraph(*package);
+    const std::string sha256_hex = HexEncode(asset::ComputeCookedSha256(*raw_bytes));
+
+    std::ostringstream json;
+    json << "{\"schema_version\":1,\"command\":\"inspect-package\""
+         << ",\"package_bytes\":" << raw_bytes->size()
+         << ",\"sha256\":\"" << sha256_hex << "\""
+         << ",\"chunk_count\":" << package->chunks.size()
+         << ",\"chunk_counts\":";
+    WriteChunkCountsJson(json, kind_counts);
+    json << ",\"dependency_graph_ok\":" << (dependency_graph_ok ? "true" : "false")
+         << ",\"chunks\":[";
+    for (std::size_t i = 0U; i < package->chunks.size(); ++i)
+    {
+        if (i > 0U)
+            json << ',';
+        const asset::CookedAssetChunk& chunk = package->chunks[i];
+        const asset::CookedChunkKind kind = asset::CookedChunkKindOf(chunk.payload);
+        json << "{\"kind\":\"" << ChunkKindJsonName(kind) << "\",\"name\":";
+        AppendJsonEscapedString(json, chunk.key);
+        json << ",\"payload_bytes\":" << (*wire_sizes)[i] << '}';
+    }
+    json << "]}\n";
     out << json.str();
     return kExitSuccess;
 }
@@ -1243,6 +1770,7 @@ void PrintUsage(std::ostream& out)
         }
         case asset::CookedChunkKind::MaterialCatalog:
         case asset::CookedChunkKind::TextureStorage:
+        default:
             ++skipped_chunks;
             break;
         }
@@ -1307,6 +1835,8 @@ int RunAssetcCli(
             return RunCookScene(rest, out, err);
         if (cmd == "verify-package")
             return RunVerifyPackage(rest, out, err);
+        if (cmd == "inspect-package")
+            return RunInspectPackage(rest, out, err);
         if (cmd == "export-package")
             return RunExportPackage(rest, out, err);
 

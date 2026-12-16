@@ -756,4 +756,233 @@ if(NOT rc_cs_junc_out STREQUAL "1" OR NOT out_cs_junc_out STREQUAL "")
 endif()
 assert_no_canary("${err_cs_junc_out}" "junction cook-scene output stderr")
 
+# ---------------------------------------------------------------------------
+# 7. inspect-package: valid package inventory + dependency_graph_ok, tampered
+#    package fail-closed, '..' traversal rejection, ancestor junction rejection
+# ---------------------------------------------------------------------------
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" inspect-package "${sample_pkg}"
+    RESULT_VARIABLE rc_insp
+    OUTPUT_VARIABLE out_insp
+    ERROR_VARIABLE err_insp
+    TIMEOUT 15
+)
+normalize_text(out_insp "${out_insp}")
+normalize_text(err_insp "${err_insp}")
+if(NOT rc_insp STREQUAL "0" OR NOT err_insp STREQUAL "")
+    message(FATAL_ERROR "inspect-package failed (rc=${rc_insp}): stdout=[${out_insp}] stderr=[${err_insp}]")
+endif()
+assert_no_canary("${out_insp}" "inspect-package stdout")
+assert_no_canary("${err_insp}" "inspect-package stderr")
+string(FIND "${out_insp}" "training_courtyard" leak_insp_name)
+if(NOT leak_insp_name EQUAL -1)
+    message(FATAL_ERROR "inspect-package stdout leaked source filename: ${out_insp}")
+endif()
+
+set(verify_inspect_script "${OMEGA_TEST_WORK_ROOT}/verify_inspect.py")
+file(WRITE "${verify_inspect_script}" [=[
+import json, sys
+doc = json.loads(sys.argv[1])
+expected_sha = sys.argv[2]
+expected_bytes = int(sys.argv[3])
+assert doc["schema_version"] == 1
+assert doc["command"] == "inspect-package"
+assert doc["package_bytes"] == expected_bytes
+assert doc["sha256"] == expected_sha
+assert doc["chunk_count"] == 13
+assert doc["dependency_graph_ok"] is True
+cc = doc["chunk_counts"]
+assert cc["spatial_mesh"] == 11 and cc["mono_pcm16"] == 2 and cc["other"] == 0
+chunks = doc["chunks"]
+assert isinstance(chunks, list) and len(chunks) == 13
+seen = set()
+total_payload = 0
+for ch in chunks:
+    assert ch["kind"] in ("spatial_mesh", "mono_pcm16"), f"unexpected kind {ch}"
+    assert isinstance(ch["name"], str) and len(ch["name"]) > 0
+    assert isinstance(ch["payload_bytes"], int) and ch["payload_bytes"] > 0
+    key = (ch["kind"], ch["name"])
+    assert key not in seen, f"duplicate chunk {key}"
+    seen.add(key)
+    total_payload += ch["payload_bytes"]
+assert total_payload < expected_bytes, f"payload sum {total_payload} >= package_bytes {expected_bytes}"
+]=])
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_inspect_script}" "${out_insp}" "${cs_sha}" "${cs_bytes}"
+    RESULT_VARIABLE rc_insp_py
+    OUTPUT_VARIABLE out_insp_py
+    ERROR_VARIABLE err_insp_py
+)
+if(NOT rc_insp_py STREQUAL "0")
+    message(FATAL_ERROR "inspect-package JSON verification failed: ${out_insp_py}\n${err_insp_py}\nRAW:\n${out_insp}")
+endif()
+
+# Tampered 1-bit flipped package fails closed with empty stdout.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" inspect-package "${corrupt_pkg}"
+    RESULT_VARIABLE rc_insp_bad
+    OUTPUT_VARIABLE out_insp_bad
+    ERROR_VARIABLE err_insp_bad
+    TIMEOUT 10
+)
+if(NOT rc_insp_bad STREQUAL "2" OR NOT out_insp_bad STREQUAL "")
+    message(FATAL_ERROR "inspect-package must reject tampered package with rc=2 and empty stdout (got rc=${rc_insp_bad})")
+endif()
+assert_no_canary("${err_insp_bad}" "tampered inspect-package stderr")
+
+# '..' traversal path fails closed with rc=1 and empty stdout.
+set(traversal_sub "${OMEGA_TEST_WORK_ROOT}/canary_sub_dir")
+file(MAKE_DIRECTORY "${traversal_sub}")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" inspect-package "${traversal_sub}/../canary_sample_scene.oocook"
+    RESULT_VARIABLE rc_insp_trav
+    OUTPUT_VARIABLE out_insp_trav
+    ERROR_VARIABLE err_insp_trav
+    TIMEOUT 10
+)
+if(NOT rc_insp_trav STREQUAL "1" OR NOT out_insp_trav STREQUAL "")
+    message(FATAL_ERROR "inspect-package must reject '..' traversal with rc=1 and empty stdout (got rc=${rc_insp_trav})")
+endif()
+assert_no_canary("${err_insp_trav}" "traversal inspect-package stderr")
+
+# Ancestor junction fails closed with rc=1 and empty stdout.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" inspect-package "${link_out_dir}/canary_nested_existing_child/canary_nested_pkg.oocook"
+    RESULT_VARIABLE rc_insp_junc
+    OUTPUT_VARIABLE out_insp_junc
+    ERROR_VARIABLE err_insp_junc
+    TIMEOUT 10
+)
+if(NOT rc_insp_junc STREQUAL "1" OR NOT out_insp_junc STREQUAL "")
+    message(FATAL_ERROR "inspect-package must reject <junction>/child with rc=1 and empty stdout (got rc=${rc_insp_junc})")
+endif()
+assert_no_canary("${err_insp_junc}" "junction inspect-package stderr")
+
+# ---------------------------------------------------------------------------
+# 8. cook-scene --export-glb: combined textured glTF 2.0 .glb export +
+#    validation, determinism, '..' traversal & junction fail-closed checks
+# ---------------------------------------------------------------------------
+set(sample_glb_pkg "${OMEGA_TEST_WORK_ROOT}/canary_scene_with_glb.oocook")
+set(sample_glb_out "${OMEGA_TEST_WORK_ROOT}/canary_scene_with_glb.glb")
+set(sample_glb_pkg_rep "${OMEGA_TEST_WORK_ROOT}/canary_scene_with_glb_rep.oocook")
+set(sample_glb_out_rep "${OMEGA_TEST_WORK_ROOT}/canary_scene_with_glb_rep.glb")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-scene "${sample_scene}" --output "${sample_glb_pkg}" --export-glb "${sample_glb_out}"
+    RESULT_VARIABLE rc_csg
+    OUTPUT_VARIABLE out_csg
+    ERROR_VARIABLE err_csg
+    TIMEOUT 15
+)
+normalize_text(out_csg "${out_csg}")
+normalize_text(err_csg "${err_csg}")
+if(NOT rc_csg STREQUAL "0" OR NOT err_csg STREQUAL "")
+    message(FATAL_ERROR "cook-scene --export-glb failed (rc=${rc_csg}): stdout=[${out_csg}] stderr=[${err_csg}]")
+endif()
+assert_no_canary("${out_csg}" "cook-scene --export-glb stdout")
+assert_no_canary("${err_csg}" "cook-scene --export-glb stderr")
+string(FIND "${out_csg}" "training_courtyard" leak_csg_name)
+if(NOT leak_csg_name EQUAL -1)
+    message(FATAL_ERROR "cook-scene --export-glb stdout leaked source filename: ${out_csg}")
+endif()
+
+set(verify_scene_glb_script "${OMEGA_TEST_WORK_ROOT}/verify_scene_glb.py")
+file(WRITE "${verify_scene_glb_script}" [=[
+import json, pathlib, struct, sys
+doc = json.loads(sys.argv[1])
+glb_path = pathlib.Path(sys.argv[2])
+expected_sha = sys.argv[3]
+expected_pkg_bytes = int(sys.argv[4])
+
+assert doc["schema_version"] == 1
+assert doc["command"] == "cook-scene"
+assert doc["sha256"] == expected_sha
+assert doc["package_bytes"] == expected_pkg_bytes
+assert isinstance(doc.get("glb_bytes"), int) and doc["glb_bytes"] > 100
+
+data = glb_path.read_bytes()
+assert len(data) == doc["glb_bytes"], f"glb_bytes mismatch: {len(data)} vs {doc['glb_bytes']}"
+magic, version, total_len = struct.unpack_from("<4sII", data, 0)
+assert magic == b"glTF" and version == 2 and total_len == len(data)
+
+json_len, json_type = struct.unpack_from("<II", data, 12)
+assert json_type == 0x4E4F534A
+gltf = json.loads(data[20:20 + json_len].decode("utf-8"))
+assert gltf["asset"]["version"] == "2.0"
+attrs = gltf["meshes"][0]["primitives"][0]["attributes"]
+assert "POSITION" in attrs and "TEXCOORD_0" in attrs
+assert len(gltf.get("images", [])) == 1 and gltf["images"][0]["mimeType"] == "image/png"
+assert len(gltf.get("materials", [])) == 1
+assert '"uri"' not in data[20:20 + json_len].decode("utf-8")
+
+bin_off = 20 + json_len
+bin_len, bin_type = struct.unpack_from("<II", data, bin_off)
+assert bin_type == 0x004E4942
+bin_payload = data[bin_off + 8:bin_off + 8 + bin_len]
+img_bv = gltf["bufferViews"][gltf["images"][0]["bufferView"]]
+png_off = img_bv.get("byteOffset", 0)
+png_bytes = bin_payload[png_off:png_off + img_bv["byteLength"]]
+assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n", "missing PNG signature in embedded GLB image"
+]=])
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_scene_glb_script}" "${out_csg}" "${sample_glb_out}" "${cs_sha}" "${cs_bytes}"
+    RESULT_VARIABLE rc_csg_py
+    OUTPUT_VARIABLE out_csg_py
+    ERROR_VARIABLE err_csg_py
+)
+if(NOT rc_csg_py STREQUAL "0")
+    message(FATAL_ERROR "cook-scene --export-glb validation failed: ${out_csg_py}\n${err_csg_py}")
+endif()
+
+# Repeat determinism check for cook-scene --export-glb.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-scene "${sample_scene}" --output "${sample_glb_pkg_rep}" --export-glb "${sample_glb_out_rep}"
+    RESULT_VARIABLE rc_csg_rep
+    OUTPUT_VARIABLE out_csg_rep
+    ERROR_VARIABLE err_csg_rep
+    TIMEOUT 15
+)
+normalize_text(out_csg_rep "${out_csg_rep}")
+if(NOT rc_csg_rep STREQUAL "0" OR NOT err_csg_rep STREQUAL "" OR NOT out_csg_rep STREQUAL out_csg)
+    message(FATAL_ERROR "repeat cook-scene --export-glb not deterministic")
+endif()
+file(SHA256 "${sample_glb_out}" glb_sha_1)
+file(SHA256 "${sample_glb_out_rep}" glb_sha_2)
+if(NOT glb_sha_1 STREQUAL glb_sha_2)
+    message(FATAL_ERROR "repeat cook-scene --export-glb produced non-identical GLB bytes")
+endif()
+
+# Reject '..' traversal on --export-glb without writing either .oocook or .glb.
+set(bad_glb_pkg "${OMEGA_TEST_WORK_ROOT}/canary_should_not_exist.oocook")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-scene "${sample_scene}" --output "${bad_glb_pkg}" --export-glb "${traversal_sub}/../canary_escape.glb"
+    RESULT_VARIABLE rc_glb_trav
+    OUTPUT_VARIABLE out_glb_trav
+    ERROR_VARIABLE err_glb_trav
+    TIMEOUT 10
+)
+if(NOT rc_glb_trav STREQUAL "1" OR NOT out_glb_trav STREQUAL "")
+    message(FATAL_ERROR "cook-scene --export-glb must reject '..' traversal with rc=1 (got rc=${rc_glb_trav})")
+endif()
+if(EXISTS "${bad_glb_pkg}" OR EXISTS "${OMEGA_TEST_WORK_ROOT}/canary_escape.glb")
+    message(FATAL_ERROR "failed cook-scene --export-glb traversal must not write any files")
+endif()
+assert_no_canary("${err_glb_trav}" "traversal cook-scene --export-glb stderr")
+
+# Reject ancestor junction on --export-glb without writing either .oocook or .glb.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-scene "${sample_scene}" --output "${bad_glb_pkg}" --export-glb "${link_out_dir}/canary_nested_existing_child/canary_junc.glb"
+    RESULT_VARIABLE rc_glb_junc
+    OUTPUT_VARIABLE out_glb_junc
+    ERROR_VARIABLE err_glb_junc
+    TIMEOUT 10
+)
+if(NOT rc_glb_junc STREQUAL "1" OR NOT out_glb_junc STREQUAL "")
+    message(FATAL_ERROR "cook-scene --export-glb must reject <junction>/child with rc=1 (got rc=${rc_glb_junc})")
+endif()
+if(EXISTS "${bad_glb_pkg}")
+    message(FATAL_ERROR "failed cook-scene --export-glb junction must not write .oocook")
+endif()
+assert_no_canary("${err_glb_junc}" "junction cook-scene --export-glb stderr")
+
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

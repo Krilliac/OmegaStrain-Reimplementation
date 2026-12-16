@@ -2,20 +2,29 @@
 //
 // Proves that OpenOmega's promoted engine libraries (omega_assets,
 // omega_simulation, omega_gameplay, omega_persistence, omega_profiles) compose
-// an end-to-end synthetic micro-scenario — spatial geometry, fixed-step
-// simulation, character controller, inventory loadout, NPC vision/AI, hitscan
-// combat, mission triggers/objectives, and durable OOCAMP01 campaign progress
-// persistence — with ZERO retail formats, content loaders, core wrappers,
-// frontend presentation, or SDL dependencies in its link graph.
+// an end-to-end synthetic micro-scenario — spatial geometry + SpatialBvh
+// broadphase/raycast, validated skeletal ModelIR/PoseIR/ClipIR & MonoPcm16IR
+// asset IRs, fixed-step simulation, character controller, inventory loadout,
+// stealth noise & zero-heap BallisticProjectilePool/splash physics, NPC
+// vision/AI, hitscan combat, MissionGraphRuntime objective DAG + transactional
+// checkpoints, legacy mission triggers/objectives, and durable OOCAMP01
+// campaign progress persistence — with ZERO retail formats, content loaders,
+// core wrappers, frontend presentation, runtime, or SDL dependencies in its
+// link graph.
 
+#include "omega/asset/audio_ir.h"
+#include "omega/asset/model_ir.h"
 #include "omega/asset/spatial_mesh_ir.h"
 #include "omega/gameplay/character_controller.h"
 #include "omega/gameplay/combat.h"
 #include "omega/gameplay/inventory_loadout.h"
 #include "omega/gameplay/mission_data.h"
+#include "omega/gameplay/mission_graph.h"
 #include "omega/gameplay/mission_trigger.h"
 #include "omega/gameplay/npc_ai.h"
 #include "omega/gameplay/objective_tracker.h"
+#include "omega/gameplay/spatial_bvh.h"
+#include "omega/gameplay/stealth_cover.h"
 #include "omega/persistence/save_database.h"
 #include "omega/profiles/campaign_progress.h"
 #include "omega/profiles/character_catalog.h"
@@ -38,7 +47,16 @@
 namespace
 {
 using omega::asset::Bounds3IR;
+using omega::asset::ClipIR;
+using omega::asset::ClipKeyframeIR;
 using omega::asset::Float3IR;
+using omega::asset::JointIR;
+using omega::asset::kIdentityMatrix4x4IR;
+using omega::asset::ModelIR;
+using omega::asset::MonoPcm16IR;
+using omega::asset::PoseIR;
+using omega::asset::SkeletonIR;
+using omega::asset::SkinInfluenceIR;
 using omega::asset::SpatialElementKind;
 using omega::asset::SpatialElementRefIR;
 using omega::asset::SpatialLeafIR;
@@ -46,20 +64,34 @@ using omega::asset::SpatialMeshIR;
 using omega::asset::SpatialTriangleIR;
 using omega::gameplay::ApplyDamageToHealth;
 using omega::gameplay::AdvanceObjectives;
+using omega::gameplay::BallisticProjectilePool;
+using omega::gameplay::BuildSpatialBvh;
 using omega::gameplay::CharacterControllerParams;
 using omega::gameplay::CharacterInput;
 using omega::gameplay::CharacterState;
 using omega::gameplay::CollisionTriangle;
+using omega::gameplay::CoverHeight;
+using omega::gameplay::CoverSegment;
+using omega::gameplay::DefaultNoiseRadius;
 using omega::gameplay::EquipItem;
+using omega::gameplay::EvaluateCoverSnap;
 using omega::gameplay::EvaluateMissionOutcome;
+using omega::gameplay::EvaluateNoiseStimulus;
 using omega::gameplay::FireActiveWeapon;
 using omega::gameplay::HealthState;
 using omega::gameplay::InitialObjectiveState;
 using omega::gameplay::InventoryItem;
 using omega::gameplay::InventoryItemSpec;
 using omega::gameplay::InventoryLoadout;
+using omega::gameplay::IsFireBlockedByCover;
 using omega::gameplay::LoadoutSlot;
+using omega::gameplay::MissionCheckpointSnapshot;
 using omega::gameplay::MissionData;
+using omega::gameplay::MissionGraphDefinition;
+using omega::gameplay::MissionGraphRuntime;
+using omega::gameplay::MissionObjectiveKind;
+using omega::gameplay::MissionObjectiveNode;
+using omega::gameplay::MissionObjectiveState;
 using omega::gameplay::MissionOutcome;
 using omega::gameplay::MissionTrigger;
 using omega::gameplay::NpcAwarenessParams;
@@ -72,8 +104,17 @@ using omega::gameplay::ObjectiveDef;
 using omega::gameplay::ObjectiveEvent;
 using omega::gameplay::ObjectiveKind;
 using omega::gameplay::PickupItem;
+using omega::gameplay::ProjectileDesc;
+using omega::gameplay::ProjectileEvent;
+using omega::gameplay::ProjectileEventKind;
+using omega::gameplay::ProjectileKind;
+using omega::gameplay::QuerySplashRadius;
 using omega::gameplay::ReloadActiveWeapon;
 using omega::gameplay::ResolveHitscan;
+using omega::gameplay::SpatialBvh;
+using omega::gameplay::SplashHit;
+using omega::gameplay::StealthNoiseEvent;
+using omega::gameplay::StealthNoiseKind;
 using omega::gameplay::StepCharacter;
 using omega::gameplay::StepMissionTriggers;
 using omega::gameplay::StepNpcAwarenessLoop;
@@ -178,10 +219,72 @@ std::vector<CollisionTriangle> ExtractCollisionTriangles(const SpatialMeshIR& me
 
 void RunRetailIndependentMicroScenario()
 {
-    // 1. Project-authored SpatialMeshIR -> collision triangles.
+    // 1. Project-authored SpatialMeshIR -> collision triangles + SpatialBvh.
     const SpatialMeshIR floor_mesh = BuildSyntheticFloorMesh();
     const std::vector<CollisionTriangle> collision = ExtractCollisionTriangles(floor_mesh);
     Check(collision.size() == 2U, "synthetic SpatialMeshIR produces 2 floor triangles");
+
+    auto bvh_res = BuildSpatialBvh(floor_mesh);
+    Check(bvh_res.has_value() && bvh_res->triangle_count() == 2U,
+          "SpatialBvh builds deterministically from synthetic SpatialMeshIR");
+    if (!bvh_res)
+        return;
+    const SpatialBvh floor_bvh = std::move(*bvh_res);
+    const auto floor_hit =
+        floor_bvh.Raycast(Float3IR{0.0F, 0.0F, 4.0F}, Float3IR{0.0F, 0.0F, -1.0F}, 10.0F);
+    Check(floor_hit.has_value() && floor_hit->distance > 3.99F && floor_hit->distance < 4.01F,
+          "SpatialBvh downward raycast hits synthetic floor at distance 4");
+    std::vector<std::uint32_t> overlap_indices;
+    floor_bvh.QueryAabb(Float3IR{-5.0F, -5.0F, -1.0F}, Float3IR{5.0F, 5.0F, 1.0F}, overlap_indices);
+    Check(!overlap_indices.empty(), "SpatialBvh AABB query reports overlapping floor triangles");
+
+    // 1b. Project-authored skeletal ModelIR/PoseIR/ClipIR and MonoPcm16IR asset IRs.
+    SkeletonIR actor_skeleton;
+    actor_skeleton.joints.push_back(JointIR{
+        .name = "root",
+        .parent_index = std::nullopt,
+        .local_bind_transform = kIdentityMatrix4x4IR,
+    });
+    actor_skeleton.joints.push_back(JointIR{
+        .name = "torso",
+        .parent_index = 0U,
+        .local_bind_transform = kIdentityMatrix4x4IR,
+    });
+
+    ModelIR actor_model;
+    actor_model.mesh.positions = {
+        Float3IR{0.0F, 0.0F, 0.0F},
+        Float3IR{0.5F, 0.0F, 0.0F},
+        Float3IR{0.0F, 0.0F, 1.8F},
+    };
+    actor_model.mesh.triangle_indices = {0U, 1U, 2U};
+    actor_model.skeleton = actor_skeleton;
+    actor_model.skin_influences = std::vector<SkinInfluenceIR>{
+        SkinInfluenceIR{.joint_indices = {0U, 0U, 0U, 0U}, .weights = {1.0F, 0.0F, 0.0F, 0.0F}, .used_influences = 1U},
+        SkinInfluenceIR{.joint_indices = {0U, 0U, 0U, 0U}, .weights = {1.0F, 0.0F, 0.0F, 0.0F}, .used_influences = 1U},
+        SkinInfluenceIR{.joint_indices = {1U, 0U, 0U, 0U}, .weights = {1.0F, 0.0F, 0.0F, 0.0F}, .used_influences = 1U},
+    };
+    const PoseIR bind_pose{.joint_local_transforms = {kIdentityMatrix4x4IR, kIdentityMatrix4x4IR}};
+    const ClipIR idle_clip{
+        .name = "proof_idle",
+        .keyframes =
+            {
+                ClipKeyframeIR{.sample_time = 0.0F, .pose = bind_pose},
+                ClipKeyframeIR{.sample_time = 1.0F, .pose = bind_pose},
+            },
+    };
+    Check(actor_model.skeleton.has_value() && actor_model.skeleton->joints.size() == 2U &&
+              actor_model.skin_influences.has_value() &&
+              actor_model.skin_influences->size() == actor_model.mesh.positions.size() &&
+              idle_clip.keyframes.size() == 2U,
+          "synthetic rigged ModelIR/SkeletonIR/PoseIR/ClipIR values compose cleanly");
+
+    const MonoPcm16IR synthetic_cue{
+        .sample_rate_hz = 22050U,
+        .samples = {0, 1200, 2400, 1200, 0, -1200, -2400, -1200},
+    };
+    Check(synthetic_cue.sample_rate_hz == 22050U && synthetic_cue.samples.size() == 8U,
+          "synthetic MonoPcm16IR cue carries valid PCM samples");
 
     // 2. Deterministic SimulationWorld with player and NPC entities.
     auto world_res = SimulationWorld::Create(SimulationWorldConfig{
@@ -259,6 +362,58 @@ void RunRetailIndependentMicroScenario()
         return;
     obj_state = act2->state;
 
+    // 4b. Deterministic multi-phase MissionGraphRuntime DAG + checkpoint verification.
+    MissionGraphDefinition graph_def{};
+    Check(graph_def
+              .AddNode(MissionObjectiveNode{
+                  .id = 10U,
+                  .kind = MissionObjectiveKind::ReachZone,
+                  .target_id = 1U,
+                  .prerequisite_ids = {},
+                  .prerequisite_count = 0U,
+                  .required = true,
+                  .time_limit_seconds = 0.0F,
+                  .checkpoint_bit = static_cast<std::uint8_t>(0U),
+              })
+              .has_value(),
+          "add phase-1 ReachZone node to MissionGraphDefinition");
+    Check(graph_def
+              .AddNode(MissionObjectiveNode{
+                  .id = 20U,
+                  .kind = MissionObjectiveKind::EliminateGroup,
+                  .target_id = 1U,
+                  .prerequisite_ids = {10U},
+                  .prerequisite_count = 1U,
+                  .required = true,
+                  .time_limit_seconds = 0.0F,
+                  .checkpoint_bit = static_cast<std::uint8_t>(1U),
+              })
+              .has_value(),
+          "add phase-2 EliminateGroup node to MissionGraphDefinition");
+    Check(graph_def
+              .AddNode(MissionObjectiveNode{
+                  .id = 30U,
+                  .kind = MissionObjectiveKind::OptionalBonus,
+                  .target_id = 1U,
+                  .prerequisite_ids = {10U},
+                  .prerequisite_count = 1U,
+                  .required = false,
+                  .time_limit_seconds = 0.0F,
+                  .checkpoint_bit = static_cast<std::uint8_t>(2U),
+              })
+              .has_value(),
+          "add phase-2 OptionalBonus node to MissionGraphDefinition");
+
+    auto graph_res = MissionGraphRuntime::Create(graph_def);
+    Check(graph_res.has_value(), "MissionGraphRuntime::Create succeeds");
+    if (!graph_res)
+        return;
+    MissionGraphRuntime mission_graph = std::move(*graph_res);
+    Check(mission_graph.ActivePhase() == 0U &&
+              mission_graph.StateOf(10U) == MissionObjectiveState::Active &&
+              mission_graph.StateOf(20U) == MissionObjectiveState::Locked,
+          "MissionGraphRuntime starts with root node active and dependent node locked");
+
     std::array<MissionTrigger, 1U> triggers{
         MissionTrigger{
             .objective_id = 10U,
@@ -315,6 +470,110 @@ void RunRetailIndependentMicroScenario()
     Check(npc_awareness.state == NpcState::Alerted || npc_awareness.state == NpcState::Chasing,
           "NPC vision and awareness escalated during micro-scenario");
 
+    // Advance MissionGraphRuntime through phase 1, verify checkpoint capture/restore
+    // round-trip and fail-closed tampered-snapshot rejection.
+    Check(mission_graph.Step(1.0F) == MissionOutcome::InProgress,
+          "MissionGraphRuntime steps elapsed time deterministically");
+    Check(mission_graph.NotifyZoneReached(1U) == 1U,
+          "MissionGraphRuntime completes ReachZone objective 10");
+    Check(mission_graph.StateOf(10U) == MissionObjectiveState::Completed &&
+              mission_graph.StateOf(20U) == MissionObjectiveState::Active &&
+              mission_graph.StateOf(30U) == MissionObjectiveState::Active &&
+              mission_graph.CheckpointMask() == 0x1U,
+          "MissionGraphRuntime unlocks phase-2 nodes and sets checkpoint bit 0");
+
+    const MissionCheckpointSnapshot phase1_checkpoint = mission_graph.CaptureCheckpoint();
+    MissionCheckpointSnapshot tampered_checkpoint = phase1_checkpoint;
+    tampered_checkpoint.topology_fingerprint ^= 0x1ULL;
+    Check(!mission_graph.RestoreCheckpoint(tampered_checkpoint).has_value(),
+          "MissionGraphRuntime rejects tampered checkpoint fail-closed");
+
+    Check(mission_graph.NotifyOptionalBonusCompleted(1U) == 1U,
+          "MissionGraphRuntime completes optional bonus objective 30");
+    Check(mission_graph.RestoreCheckpoint(phase1_checkpoint).has_value() &&
+              mission_graph.StateOf(30U) == MissionObjectiveState::Active &&
+              mission_graph.CheckpointMask() == 0x1U,
+          "MissionGraphRuntime restores phase-1 checkpoint deterministically");
+    Check(mission_graph.NotifyOptionalBonusCompleted(1U) == 1U,
+          "MissionGraphRuntime re-completes optional bonus after checkpoint restore");
+
+    // 5b. Stealth auditory noise, tactical cover snapping/occlusion, and zero-heap
+    // BallisticProjectilePool / splash query.
+    const std::array<CoverSegment, 1U> cover_segments{
+        CoverSegment{
+            .id = 7U,
+            .start = Float3IR{25.0F, -4.0F, 0.0F},
+            .end = Float3IR{25.0F, 4.0F, 0.0F},
+            .outward_normal = Float3IR{-1.0F, 0.0F, 0.0F},
+            .height = CoverHeight::LowCover,
+        },
+    };
+    const auto snapped =
+        EvaluateCoverSnap(Float3IR{23.8F, 0.0F, 0.0F}, 0.4F, cover_segments, 2.5F);
+    Check(snapped.has_value() && snapped->segment_id == 7U,
+          "EvaluateCoverSnap binds actor to low cover segment");
+    Check(IsFireBlockedByCover(npc_pos, Float3IR{24.0F, 0.0F, 0.0F}, cover_segments[0], true) &&
+              !IsFireBlockedByCover(npc_pos, Float3IR{24.0F, 0.0F, 0.0F}, cover_segments[0], false),
+          "LowCover blocks crouched incoming fire and exposes standing target");
+
+    const auto noise = EvaluateNoiseStimulus(
+        npc_pos,
+        StealthNoiseEvent{
+            .kind = StealthNoiseKind::UnsuppressedShot,
+            .position = Float3IR{45.0F, 0.0F, 4.0F},
+            .radius = DefaultNoiseRadius(StealthNoiseKind::UnsuppressedShot),
+            .intensity_scale = 1.0F,
+        });
+    Check(noise.triggers_investigation && noise.intensity > 0.25F,
+          "unsuppressed shot noise within hearing threshold triggers stealth investigation");
+    const auto distant_noise = EvaluateNoiseStimulus(
+        npc_pos,
+        StealthNoiseEvent{
+            .kind = StealthNoiseKind::Footstep,
+            .position = Float3IR{0.0F, 0.0F, 4.0F},
+            .radius = DefaultNoiseRadius(StealthNoiseKind::Footstep),
+            .intensity_scale = 1.0F,
+        });
+    Check(!distant_noise.triggers_investigation && distant_noise.intensity == 0.0F,
+          "distant footstep outside hearing radius does not trigger investigation");
+
+    BallisticProjectilePool projectiles;
+    const auto grenade = projectiles.Spawn(ProjectileDesc{
+        .kind = ProjectileKind::ArcingThrowable,
+        .position = Float3IR{55.0F, 0.0F, 2.0F},
+        .velocity = Float3IR{2.5F, 0.0F, 3.0F},
+        .gravity = 9.81F,
+        .max_lifetime_seconds = 3.0F,
+        .fuse_seconds = 0.5F,
+        .restitution = 0.4F,
+        .max_bounces = 2U,
+        .splash_radius = 12.0F,
+        .damage = 40.0F,
+        .owner_id = 1U,
+    });
+    Check(grenade.has_value(), "BallisticProjectilePool spawns arcing throwable");
+    std::optional<Float3IR> detonation_pos;
+    std::array<ProjectileEvent, 16U> proj_events{};
+    for (int step = 0; step < 30 && !detonation_pos.has_value(); ++step)
+    {
+        const std::size_t count = projectiles.StepProjectiles(0.05F, &floor_bvh, proj_events);
+        for (std::size_t i = 0U; i < count; ++i)
+        {
+            if (proj_events[i].kind == ProjectileEventKind::Detonated)
+                detonation_pos = proj_events[i].position;
+        }
+    }
+    Check(detonation_pos.has_value(), "arcing throwable detonates cleanly against SpatialBvh");
+    if (detonation_pos.has_value())
+    {
+        const std::array<Float3IR, 1U> splash_targets{npc_pos};
+        std::array<SplashHit, 4U> splash_hits{};
+        const std::size_t hit_count =
+            QuerySplashRadius(*detonation_pos, 12.0F, splash_targets, &floor_bvh, splash_hits);
+        Check(hit_count == 1U && splash_hits[0].damage_scale > 0.0F,
+              "QuerySplashRadius resolves detonation splash damage against NPC");
+    }
+
     // 6. Combat engagement using InventoryLoadout (fire -> reload -> fire) + ResolveHitscan.
     HealthState npc_health{.hitpoints = 100.0F, .alive = true};
     const std::array<Float3IR, 1U> targets{npc_pos};
@@ -350,7 +609,8 @@ void RunRetailIndependentMicroScenario()
     npc_health = ApplyDamageToHealth(npc_health, shot2->damage);
     Check(!npc_health.alive && npc_health.hitpoints == 0.0F, "NPC neutralized at 0 HP");
 
-    // Complete second primary objective and verify MissionOutcome::Succeeded.
+    // Complete second primary objective and verify MissionOutcome::Succeeded
+    // in both legacy ObjectiveTracker and MissionGraphRuntime.
     auto pass2 = AdvanceObjectives(
         mission, obj_state, ObjectiveEvent{.choice = ObjectiveChoice::Pass, .id = 20U});
     Check(pass2.has_value(), "pass objective 20 succeeds");
@@ -359,6 +619,13 @@ void RunRetailIndependentMicroScenario()
     obj_state = pass2->state;
     Check(EvaluateMissionOutcome(mission, obj_state) == MissionOutcome::Succeeded,
           "EvaluateMissionOutcome reaches Succeeded");
+
+    Check(mission_graph.NotifyGroupEliminated(1U) == 1U,
+          "MissionGraphRuntime completes EliminateGroup objective 20");
+    Check(mission_graph.Outcome() == MissionOutcome::Succeeded &&
+              mission_graph.CheckpointMask() == 0x7U,
+          "MissionGraphRuntime reaches Succeeded with checkpoint mask 0x7");
+    const std::uint32_t persisted_checkpoint_mask = mission_graph.CheckpointMask();
 
     // 7. Persist completed mission through SaveDatabase + CampaignProgressStore and reload.
     TempDir temp_dir("m10-engine-proof");
@@ -408,7 +675,7 @@ void RunRetailIndependentMicroScenario()
                             .status = MissionProgressStatus::Completed,
                             .best_score = 1'500U,
                             .best_time_milliseconds = 1'000U,
-                            .checkpoint_mask = 0x3U,
+                            .checkpoint_mask = persisted_checkpoint_mask,
                         },
                     },
                 .updated_unix_milliseconds = 3'000U,
@@ -431,7 +698,7 @@ void RunRetailIndependentMicroScenario()
                   (*loaded)->progress.missions.size() == 1U &&
                   (*loaded)->progress.missions[0].status == MissionProgressStatus::Completed &&
                   (*loaded)->progress.missions[0].best_score == 1'500U &&
-                  (*loaded)->progress.missions[0].checkpoint_mask == 0x3U,
+                  (*loaded)->progress.missions[0].checkpoint_mask == persisted_checkpoint_mask,
               "reopened proof SaveDatabase retains durable OOCAMP01 completion state");
     }
 }
