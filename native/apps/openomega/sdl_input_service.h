@@ -1,5 +1,7 @@
 #pragma once
 
+#include "omega/runtime/input_bindings.h"
+
 #include <expected>
 #include <memory>
 #include <string>
@@ -47,6 +49,16 @@ public:
     SdlInputService& operator=(SdlInputService&&) noexcept = delete;
     SdlInputService(const SdlInputService&) = delete;
     SdlInputService& operator=(const SdlInputService&) = delete;
+
+    // [main thread] Validates and activates a neutral input binding profile.
+    // Fails closed without modifying the active profile if any binding is
+    // invalid, if any two bound slots conflict, or if this service was moved from.
+    [[nodiscard]] bool SetBindingProfile(
+        const runtime::InputBindingProfile& profile) noexcept;
+
+    // [main thread] Returns the currently active validated input binding profile
+    // (initialized to DefaultInputBindingProfile()).
+    [[nodiscard]] const runtime::InputBindingProfile& BindingProfile() const noexcept;
 
     // [main thread] Owns the SDL event queue, translating neutral controls into the borrowed
     // tracker. OmegaApp owns frame closure and quit-action policy.

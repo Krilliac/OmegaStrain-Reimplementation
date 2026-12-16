@@ -1,6 +1,7 @@
 #include "sdl_input_service.h"
 #include "sdl_platform_service.h"
 
+#include "omega/runtime/input_bindings.h"
 #include "omega/runtime/input_tracker.h"
 #include "omega/runtime/log_service.h"
 
@@ -8,7 +9,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -68,12 +71,12 @@ constexpr std::uint16_t kGamepadCode =
 
 [[nodiscard]] bool PushMouseButton(const bool down,
     const SDL_WindowID window_id = 0U, const float x = 0.0F,
-    const float y = 0.0F)
+    const float y = 0.0F, const Uint8 button = SDL_BUTTON_LEFT)
 {
     SDL_Event event{};
     event.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
     event.button.windowID = window_id;
-    event.button.button = SDL_BUTTON_LEFT;
+    event.button.button = button;
     event.button.down = down;
     event.button.x = x;
     event.button.y = y;
@@ -102,14 +105,15 @@ constexpr std::uint16_t kGamepadCode =
     return PushEvent(event);
 }
 
-[[nodiscard]] bool SetVirtualButton(const SDL_JoystickID id, const bool down)
+[[nodiscard]] bool SetVirtualButton(const SDL_JoystickID id, const bool down,
+    const SDL_GamepadButton button = SDL_GAMEPAD_BUTTON_SOUTH)
 {
     SDL_Gamepad* gamepad = SDL_GetGamepadFromID(id);
     if (gamepad == nullptr)
         return false;
     SDL_Joystick* joystick = SDL_GetGamepadJoystick(gamepad);
     return joystick != nullptr &&
-           SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH, down);
+           SDL_SetJoystickVirtualButton(joystick, button, down);
 }
 
 [[nodiscard]] bool HasLogMessage(const omega::runtime::RingLogSink& sink,
@@ -535,6 +539,259 @@ int main()
             "primary removal is logged through the borrowed log service");
         Check(HasLogMessage(**ring, "opened primary SDL gamepad"),
             "event-driven secondary promotion is logged");
+    }
+
+    {
+        using omega::runtime::BindingSlot;
+        using omega::runtime::DefaultInputBindingProfile;
+        using omega::runtime::InputBindingProfile;
+        using omega::runtime::LogicalInputAction;
+        using omega::runtime::NeutralControlBinding;
+        using omega::runtime::NeutralControlDevice;
+        using omega::runtime::NeutralGamepadButton;
+        using omega::runtime::NeutralKeyCode;
+        using omega::runtime::NeutralMouseButton;
+        using omega::runtime::RebindAction;
+        using omega::runtime::RebindConflictPolicy;
+
+        constexpr std::uint32_t kLeftAction = 101U;
+        constexpr std::uint32_t kRightAction = 102U;
+        constexpr std::uint32_t kPrimaryFireAction = 103U;
+        constexpr std::uint32_t kSecondaryTargetAction = 104U;
+        constexpr std::uint32_t kConfirmAction = 105U;
+        constexpr std::array profile_bindings = {
+            InputBinding{.device = InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_A),
+                .action = kLeftAction},
+            InputBinding{.device = InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_D),
+                .action = kRightAction},
+            InputBinding{.device = InputDevice::MouseButton,
+                .code = static_cast<std::uint16_t>(SDL_BUTTON_LEFT),
+                .action = kPrimaryFireAction},
+            InputBinding{.device = InputDevice::MouseButton,
+                .code = static_cast<std::uint16_t>(SDL_BUTTON_RIGHT),
+                .action = kSecondaryTargetAction},
+            InputBinding{.device = InputDevice::GamepadButton,
+                .code = static_cast<std::uint16_t>(SDL_GAMEPAD_BUTTON_SOUTH),
+                .action = kConfirmAction},
+        };
+        auto profile_table = InputBindingTable::FromBindings(profile_bindings);
+        Check(profile_table.has_value(),
+            "the custom binding-profile test table initializes");
+        auto created_profile_tracker =
+            profile_table ? InputTracker::Create(std::move(*profile_table), 64U)
+                          : std::unexpected(std::string("missing table"));
+        Check(created_profile_tracker.has_value(),
+            "the custom binding-profile test tracker initializes");
+
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        auto created_profile_input = SdlInputService::Create(*platform, true);
+        Check(created_profile_input.has_value(),
+            "the binding-profile input service initializes with the remaining virtual gamepad");
+        if (created_profile_tracker && created_profile_input)
+        {
+            InputTracker profile_tracker = std::move(*created_profile_tracker);
+            SdlInputService profile_input = std::move(*created_profile_input);
+
+            Check(profile_input.BindingProfile() == DefaultInputBindingProfile(),
+                "SdlInputService initializes with DefaultInputBindingProfile");
+
+            InputBindingProfile custom_profile = DefaultInputBindingProfile();
+            Check(RebindAction(custom_profile, LogicalInputAction::MoveLeft,
+                      BindingSlot::Primary,
+                      NeutralControlBinding::Key(NeutralKeyCode::Q))
+                      .has_value(),
+                "custom profile rebinds MoveLeft primary to Q");
+            Check(RebindAction(custom_profile, LogicalInputAction::MoveRight,
+                      BindingSlot::Primary,
+                      NeutralControlBinding::Key(NeutralKeyCode::E))
+                      .has_value(),
+                "custom profile rebinds MoveRight primary to E");
+            Check(RebindAction(custom_profile, LogicalInputAction::PrimaryFire,
+                      BindingSlot::Primary,
+                      NeutralControlBinding::Mouse(NeutralMouseButton::Right),
+                      RebindConflictPolicy::SwapWithConflictingSlot)
+                      .has_value(),
+                "custom profile swaps PrimaryFire and SecondaryTarget mouse buttons");
+            Check(RebindAction(custom_profile, LogicalInputAction::Confirm,
+                      BindingSlot::Secondary,
+                      NeutralControlBinding::Gamepad(NeutralGamepadButton::West))
+                      .has_value(),
+                "custom profile rebinds Confirm secondary to Gamepad West");
+
+            Check(profile_input.SetBindingProfile(custom_profile),
+                "SetBindingProfile accepts a valid conflict-free custom profile");
+            Check(profile_input.BindingProfile() == custom_profile,
+                "BindingProfile reports the activated custom profile");
+
+            // Old default key A is no longer bound to MoveLeft and must not fire it.
+            Check(PushKey(true, false, SDL_SCANCODE_A) &&
+                      PushKey(false, false, SDL_SCANCODE_A),
+                "rebound-away default key A events enter the queue");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            const auto unbound_old_key = profile_tracker.EndFrame();
+            Check(!unbound_old_key.IsHeld(kLeftAction) &&
+                      !unbound_old_key.WasPressed(kLeftAction) &&
+                      unbound_old_key.accepted_event_count() == 0U,
+                "rebound-away default key A does not spuriously fire MoveLeft");
+
+            // Remapped opposite-direction keys Q and E can be held simultaneously.
+            Check(PushKey(true, false, SDL_SCANCODE_Q) &&
+                      PushKey(true, false, SDL_SCANCODE_E),
+                "remapped opposite-direction keys Q and E enter the queue");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            const auto remapped_keys_down = profile_tracker.EndFrame();
+            Check(remapped_keys_down.IsHeld(kLeftAction) &&
+                      remapped_keys_down.WasPressed(kLeftAction) &&
+                      remapped_keys_down.IsHeld(kRightAction) &&
+                      remapped_keys_down.WasPressed(kRightAction),
+                "remapped keyboard bindings route Q/E to MoveLeft/MoveRight simultaneously");
+
+            Check(PushKey(false, false, SDL_SCANCODE_Q),
+                "remapped key Q release enters the queue");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            const auto remapped_left_up = profile_tracker.EndFrame();
+            Check(!remapped_left_up.IsHeld(kLeftAction) &&
+                      remapped_left_up.WasReleased(kLeftAction) &&
+                      remapped_left_up.IsHeld(kRightAction),
+                "releasing remapped MoveLeft preserves simultaneous MoveRight");
+            Check(PushKey(false, false, SDL_SCANCODE_E),
+                "remapped key E release enters the queue");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            (void)profile_tracker.EndFrame();
+
+            // Remapped mouse buttons route Right -> PrimaryFire and Left -> SecondaryTarget.
+            Check(PushMouseButton(true, 0U, 0.0F, 0.0F, SDL_BUTTON_RIGHT),
+                "remapped right mouse button press enters the queue");
+            const auto remapped_mouse_pump =
+                profile_input.PumpEvents(profile_tracker, log);
+            Check(remapped_mouse_pump.keyboard_or_mouse_pressed,
+                "remapped mouse press preserves the modal-input signal");
+            const auto remapped_mouse_down = profile_tracker.EndFrame();
+            Check(remapped_mouse_down.IsHeld(kPrimaryFireAction) &&
+                      remapped_mouse_down.WasPressed(kPrimaryFireAction) &&
+                      !remapped_mouse_down.IsHeld(kSecondaryTargetAction),
+                "remapped right mouse button activates PrimaryFire");
+            Check(PushMouseButton(false, 0U, 0.0F, 0.0F, SDL_BUTTON_RIGHT) &&
+                      PushMouseButton(true, 0U, 0.0F, 0.0F, SDL_BUTTON_LEFT),
+                "remapped mouse release and swapped left press enter the queue");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            const auto swapped_left_down = profile_tracker.EndFrame();
+            Check(!swapped_left_down.IsHeld(kPrimaryFireAction) &&
+                      swapped_left_down.IsHeld(kSecondaryTargetAction) &&
+                      swapped_left_down.WasPressed(kSecondaryTargetAction),
+                "swapped left mouse button activates SecondaryTarget");
+            Check(PushMouseButton(false, 0U, 0.0F, 0.0F, SDL_BUTTON_LEFT),
+                "swapped left mouse button release enters the queue");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            (void)profile_tracker.EndFrame();
+
+            // Remapped gamepad binding routes West -> Confirm and suppresses old South.
+            Check(SetVirtualButton(secondary_id, true, SDL_GAMEPAD_BUTTON_SOUTH),
+                "old default gamepad South presses on the virtual gamepad");
+            SDL_UpdateJoysticks();
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            const auto suppressed_south = profile_tracker.EndFrame();
+            Check(!suppressed_south.IsHeld(kConfirmAction) &&
+                      suppressed_south.accepted_event_count() == 0U,
+                "rebound-away default gamepad South does not spuriously fire Confirm");
+            Check(SetVirtualButton(secondary_id, false, SDL_GAMEPAD_BUTTON_SOUTH),
+                "old default gamepad South releases on the virtual gamepad");
+            SDL_UpdateJoysticks();
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            (void)profile_tracker.EndFrame();
+
+            Check(SetVirtualButton(secondary_id, true, SDL_GAMEPAD_BUTTON_WEST),
+                "remapped gamepad West presses on the virtual gamepad");
+            SDL_UpdateJoysticks();
+            const auto remapped_pad_pump =
+                profile_input.PumpEvents(profile_tracker, log);
+            Check(!remapped_pad_pump.keyboard_or_mouse_pressed,
+                "remapped gamepad press does not set the keyboard/mouse modal signal");
+            const auto remapped_pad_down = profile_tracker.EndFrame();
+            Check(remapped_pad_down.IsHeld(kConfirmAction) &&
+                      remapped_pad_down.WasPressed(kConfirmAction),
+                "remapped gamepad West activates Confirm in InputTracker");
+            Check(SetVirtualButton(secondary_id, false, SDL_GAMEPAD_BUTTON_WEST),
+                "remapped gamepad West releases on the virtual gamepad");
+            SDL_UpdateJoysticks();
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            const auto remapped_pad_up = profile_tracker.EndFrame();
+            Check(!remapped_pad_up.IsHeld(kConfirmAction) &&
+                      remapped_pad_up.WasReleased(kConfirmAction),
+                "remapped gamepad West release reaches InputTracker");
+
+            // F12 remains strictly reserved for screenshots under custom profiles.
+            Check(PushKey(true, false, SDL_SCANCODE_F12) &&
+                      PushKey(false, false, SDL_SCANCODE_F12),
+                "reserved F12 events enter the queue while a custom profile is active");
+            const auto custom_f12_pump =
+                profile_input.PumpEvents(profile_tracker, log);
+            const auto custom_f12_frame = profile_tracker.EndFrame();
+            Check(custom_f12_pump.screenshot_requested &&
+                      !custom_f12_pump.keyboard_or_mouse_pressed &&
+                      custom_f12_frame.accepted_event_count() == 0U,
+                "F12 stays reserved for screenshots and never enters InputTracker under custom profiles");
+
+            // Conflicting and invalid profiles fail closed without mutating active bindings.
+            InputBindingProfile conflicting_profile = custom_profile;
+            conflicting_profile
+                .actions[static_cast<std::size_t>(LogicalInputAction::MoveBack)]
+                .primary = NeutralControlBinding::Key(NeutralKeyCode::Q);
+            Check(!profile_input.SetBindingProfile(conflicting_profile),
+                "SetBindingProfile rejects a profile with conflicting bound controls");
+            Check(profile_input.BindingProfile() == custom_profile,
+                "conflicting profile rejection leaves active bindings unchanged");
+
+            InputBindingProfile invalid_code_profile = custom_profile;
+            invalid_code_profile
+                .actions[static_cast<std::size_t>(LogicalInputAction::MoveBack)]
+                .primary = NeutralControlBinding{
+                .device = NeutralControlDevice::Keyboard,
+                .code = 9999U,
+            };
+            Check(!profile_input.SetBindingProfile(invalid_code_profile),
+                "SetBindingProfile rejects an invalid control code");
+            Check(profile_input.BindingProfile() == custom_profile,
+                "invalid control rejection leaves active bindings unchanged");
+
+            InputBindingProfile malformed_unbound_profile = custom_profile;
+            malformed_unbound_profile
+                .actions[static_cast<std::size_t>(LogicalInputAction::MoveBack)]
+                .secondary = NeutralControlBinding{
+                .device = NeutralControlDevice::Unbound,
+                .code = 1U,
+            };
+            Check(!profile_input.SetBindingProfile(malformed_unbound_profile),
+                "SetBindingProfile rejects an Unbound control with non-zero code");
+            Check(profile_input.BindingProfile() == custom_profile,
+                "malformed Unbound rejection leaves active bindings unchanged");
+
+            // Restoring DefaultInputBindingProfile restores direct default key A routing.
+            Check(profile_input.SetBindingProfile(DefaultInputBindingProfile()),
+                "SetBindingProfile accepts restoring DefaultInputBindingProfile");
+            Check(profile_input.BindingProfile() == DefaultInputBindingProfile(),
+                "BindingProfile matches DefaultInputBindingProfile after reset");
+            Check(PushKey(true, false, SDL_SCANCODE_A) &&
+                      PushKey(false, false, SDL_SCANCODE_A),
+                "restored default key A events enter the queue");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            const auto restored_default_key = profile_tracker.EndFrame();
+            Check(restored_default_key.WasPressed(kLeftAction) &&
+                      restored_default_key.WasReleased(kLeftAction),
+                "restoring default profile immediately restores default key A routing");
+
+            // Moved-from service fails closed on SetBindingProfile and exposes safe defaults.
+            SdlInputService moved_profile_input = std::move(profile_input);
+            Check(!profile_input.SetBindingProfile(DefaultInputBindingProfile()),
+                "moved-from SdlInputService fails closed on SetBindingProfile");
+            Check(profile_input.BindingProfile() == DefaultInputBindingProfile(),
+                "moved-from SdlInputService BindingProfile falls back safely to defaults");
+            Check(moved_profile_input.BindingProfile() ==
+                      DefaultInputBindingProfile(),
+                "move-constructed SdlInputService retains its active binding profile");
+        }
     }
 
     Check(SDL_GetGamepadFromID(secondary_id) == nullptr,
