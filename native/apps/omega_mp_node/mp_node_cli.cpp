@@ -66,7 +66,7 @@ constexpr std::uint32_t kPollWaitMs = 5U;
         if (ch < '0' || ch > '9')
             return false;
         const std::uint32_t digit = static_cast<std::uint32_t>(ch - '0');
-        if (value > (max_value - digit) / 10U)
+        if (digit > max_value || value > (max_value - digit) / 10U)
             return false;
         value = value * 10U + digit;
     }

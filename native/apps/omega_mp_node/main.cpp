@@ -23,4 +23,9 @@ int main(const int argc, char** const argv)
         std::cerr << "omega_mp_node failed: allocation_failed\n";
         return omega::mp_node::kExitRuntimeFailure;
     }
+    catch (...)
+    {
+        std::cerr << "omega_mp_node failed: unexpected_exception\n";
+        return omega::mp_node::kExitRuntimeFailure;
+    }
 }
