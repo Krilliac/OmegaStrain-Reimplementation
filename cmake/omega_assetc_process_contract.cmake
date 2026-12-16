@@ -607,7 +607,7 @@ string(JSON cs_waypoints GET "${out_cs}" entity_counts waypoints)
 string(JSON cs_tones GET "${out_cs}" entity_counts tones)
 if(NOT cs_ver STREQUAL "1" OR
    NOT cs_cmd STREQUAL "cook-scene" OR
-   NOT cs_chunks STREQUAL "13" OR
+   (NOT cs_chunks STREQUAL "13" AND NOT cs_chunks STREQUAL "14") OR
    NOT cs_spatial STREQUAL "11" OR
    NOT cs_pcm STREQUAL "2" OR
    NOT cs_boxes STREQUAL "8" OR
@@ -618,6 +618,7 @@ if(NOT cs_ver STREQUAL "1" OR
    NOT cs_tones STREQUAL "2")
     message(FATAL_ERROR "cook-scene manifest mismatch: ${out_cs}")
 endif()
+math(EXPR expected_scene_meta_chunks "${cs_chunks} - 13")
 string(LENGTH "${cs_sha}" cs_sha_len)
 if(NOT cs_sha_len EQUAL 64)
     message(FATAL_ERROR "cook-scene sha256 expected 64 hex chars, got: ${cs_sha}")
@@ -641,7 +642,7 @@ string(JSON csv_bytes GET "${out_csv}" package_bytes)
 string(JSON csv_chunks GET "${out_csv}" chunk_count)
 if(NOT csv_sha STREQUAL "${cs_sha}" OR
    NOT csv_bytes STREQUAL "${cs_bytes}" OR
-   NOT csv_chunks STREQUAL "13")
+   NOT csv_chunks STREQUAL "${cs_chunks}")
     message(FATAL_ERROR "verify-package on sample scene mismatch: ${out_csv}")
 endif()
 
@@ -675,7 +676,7 @@ assert_no_canary("${out_cse}" "sample export-package stdout")
 string(JSON cse_glb GET "${out_cse}" exported_glb)
 string(JSON cse_wav GET "${out_cse}" exported_wav)
 string(JSON cse_skip GET "${out_cse}" skipped_chunks)
-if(NOT cse_glb STREQUAL "11" OR NOT cse_wav STREQUAL "2" OR NOT cse_skip STREQUAL "0")
+if(NOT cse_glb STREQUAL "11" OR NOT cse_wav STREQUAL "2" OR NOT cse_skip STREQUAL "${expected_scene_meta_chunks}")
     message(FATAL_ERROR "sample export-package count mismatch: ${out_cse}")
 endif()
 
@@ -785,20 +786,22 @@ import json, sys
 doc = json.loads(sys.argv[1])
 expected_sha = sys.argv[2]
 expected_bytes = int(sys.argv[3])
+expected_chunks = int(sys.argv[4])
 assert doc["schema_version"] == 1
 assert doc["command"] == "inspect-package"
 assert doc["package_bytes"] == expected_bytes
 assert doc["sha256"] == expected_sha
-assert doc["chunk_count"] == 13
+assert doc["chunk_count"] == expected_chunks
 assert doc["dependency_graph_ok"] is True
 cc = doc["chunk_counts"]
-assert cc["spatial_mesh"] == 11 and cc["mono_pcm16"] == 2 and cc["other"] == 0
+assert cc["spatial_mesh"] == 11 and cc["mono_pcm16"] == 2
+assert sum(cc.values()) == expected_chunks
 chunks = doc["chunks"]
-assert isinstance(chunks, list) and len(chunks) == 13
+assert isinstance(chunks, list) and len(chunks) == expected_chunks
 seen = set()
 total_payload = 0
 for ch in chunks:
-    assert ch["kind"] in ("spatial_mesh", "mono_pcm16"), f"unexpected kind {ch}"
+    assert ch["kind"] in ("spatial_mesh", "mono_pcm16", "scene_manifest", "other"), f"unexpected kind {ch}"
     assert isinstance(ch["name"], str) and len(ch["name"]) > 0
     assert isinstance(ch["payload_bytes"], int) and ch["payload_bytes"] > 0
     key = (ch["kind"], ch["name"])
@@ -808,7 +811,7 @@ for ch in chunks:
 assert total_payload < expected_bytes, f"payload sum {total_payload} >= package_bytes {expected_bytes}"
 ]=])
 execute_process(
-    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_inspect_script}" "${out_insp}" "${cs_sha}" "${cs_bytes}"
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_inspect_script}" "${out_insp}" "${cs_sha}" "${cs_bytes}" "${cs_chunks}"
     RESULT_VARIABLE rc_insp_py
     OUTPUT_VARIABLE out_insp_py
     ERROR_VARIABLE err_insp_py

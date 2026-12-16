@@ -181,8 +181,9 @@ struct ChunkKindCounts final
         return "model";
     case asset::CookedChunkKind::AnimationClip:
         return "animation_clip";
+    default:
+        return "other";
     }
-    return "other";
 }
 
 void AppendJsonEscapedString(std::ostringstream& oss, const std::string_view value)
@@ -252,8 +253,10 @@ void TallyChunkKind(const asset::CookedChunkPayload& payload, ChunkKindCounts& c
     case asset::CookedChunkKind::AnimationClip:
         ++counts.animation_clip;
         return;
+    default:
+        ++counts.other;
+        return;
     }
-    ++counts.other;
 }
 
 void WriteChunkCountsJson(std::ostringstream& oss, const ChunkKindCounts& counts)
@@ -1797,6 +1800,7 @@ void PrintUsage(std::ostream& out)
         case asset::CookedChunkKind::MaterialCatalog:
         case asset::CookedChunkKind::TextureStorage:
         case asset::CookedChunkKind::AnimationClip:
+        default:
             ++skipped_chunks;
             break;
         }

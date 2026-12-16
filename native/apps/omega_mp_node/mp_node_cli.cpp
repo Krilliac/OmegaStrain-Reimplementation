@@ -1,6 +1,8 @@
 #include "mp_node_cli.h"
 
 #include "omega/multiplayer/mp_lobby_controller.h"
+#include "omega/multiplayer/mp_sandbox_sync.h"
+#include "omega/multiplayer_net/mp_session_runner.h"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace omega::mp_node
@@ -26,13 +29,19 @@ using omega::multiplayer::kMpHostPeerId;
 using omega::multiplayer::kMpMaxSquadSlots;
 using omega::multiplayer::kMpMaxTickRateHz;
 using omega::multiplayer::kMpMinTickRateHz;
+using omega::multiplayer::kSandboxPoseFlagMoving;
 using omega::multiplayer::MpLobbyController;
 using omega::multiplayer::MpLobbyPhase;
 using omega::multiplayer::MpLocalInputFrame;
 using omega::multiplayer::MpSanitizedName;
 using omega::multiplayer::MpSessionLimits;
 using omega::multiplayer::MpSessionState;
+using omega::multiplayer::SandboxActorPoseFrame;
+using omega::multiplayer::WrapSandboxYawRadians;
 using omega::multiplayer_net::MpIpv4Endpoint;
+using omega::multiplayer_net::MpSessionRunner;
+using omega::multiplayer_net::MpSessionRunnerClientConfig;
+using omega::multiplayer_net::MpSessionRunnerHostConfig;
 using omega::multiplayer_net::MpUdpTransport;
 using omega::multiplayer_net::MpUdpTransportOptions;
 
@@ -270,16 +279,345 @@ constexpr std::uint32_t kPollWaitMs = 5U;
     };
 }
 
+[[nodiscard]] SandboxActorPoseFrame BuildDeterministicPose(
+    const std::uint32_t tick, const std::uint8_t slot_index) noexcept
+{
+    const float t = static_cast<float>(tick);
+    const float lane = static_cast<float>(slot_index) * 3.0F;
+    return SandboxActorPoseFrame{
+        .peer_slot = slot_index,
+        .tick = tick,
+        .pos = {lane + t * 0.25F, static_cast<float>(slot_index) - t * 0.1F, 0.0F},
+        .yaw_radians = WrapSandboxYawRadians(t * 0.1F + lane * 0.2F),
+        .anim_phase = static_cast<float>(tick % 60U) / 60.0F,
+        .hp = 100.0F,
+        .flags = kSandboxPoseFlagMoving,
+        .objective_mask = (tick >= 2U) ? 1U : 0U,
+    };
+}
+
 void PrintUsage(std::ostream& out)
 {
     out << "Usage:\n"
         << "  omega_mp_node host --bind <ipv4> --port <0..65535> --name <host>"
-        << " --expected-clients <1..3> --ticks <1..10000>"
+        << " --expected-clients <1..3> [--ticks <1..10000>] [--sync-ticks <1..120>]"
         << " [--lobby-name <name>] [--session-id <u32>] [--match-seed <u32>]"
         << " [--tick-rate <1..240>] [--port-file <path>] [--timeout-ms <ms>]\n"
         << "  omega_mp_node join --host <ipv4> --port <1..65535> --name <client>"
-        << " --ticks <1..10000> [--bind <ipv4>] [--nonce <u32>]"
-        << " [--timeout-ms <ms>]\n";
+        << " [--ticks <1..10000>] [--sync-ticks <1..120>] [--bind <ipv4>]"
+        << " [--nonce <u32>] [--timeout-ms <ms>]\n";
+}
+
+[[nodiscard]] MpNodeRunSummary RunHostPoseSync(const MpNodeCommand& cmd)
+{
+    MpNodeRunSummary summary{};
+    summary.role = MpNodeRole::Host;
+    summary.pose_sync_mode = true;
+
+    const std::uint32_t target_sync_ticks = *cmd.sync_ticks;
+    const auto start = std::chrono::steady_clock::now();
+    std::uint64_t now_ms = 1U;
+
+    MpSessionLimits limits{};
+    limits.heartbeat_interval_ms = 500U;
+    limits.heartbeat_timeout_ms =
+        std::clamp<std::uint64_t>(cmd.timeout_ms, 1000U, 60000U);
+
+    MpSessionRunnerHostConfig cfg{};
+    cfg.bind_endpoint = cmd.bind_endpoint;
+    cfg.session_id = cmd.session_id;
+    cfg.lobby_name = cmd.lobby_name.view();
+    cfg.host_player_name = cmd.player_name.view();
+    cfg.match_seed = cmd.match_seed;
+    cfg.tick_rate_hz = cmd.tick_rate_hz;
+    cfg.auto_start_when_ready = true;
+    cfg.min_players_to_auto_start =
+        static_cast<std::uint8_t>(1U + cmd.expected_clients);
+    cfg.interpolation_delay_ms = 0U;
+    cfg.session_limits = limits;
+
+    MpSessionRunner runner;
+    if (!runner.StartHost(cfg, now_ms))
+    {
+        summary.error_category = "bind_failed";
+        return summary;
+    }
+    summary.bound_port = runner.bound_endpoint().port;
+
+    if (cmd.port_file.has_value())
+    {
+        if (!WritePortFileAtomic(*cmd.port_file, summary.bound_port))
+        {
+            runner.Stop(now_ms);
+            summary.error_category = "unsafe_port_file";
+            return summary;
+        }
+    }
+
+    std::uint32_t max_clients_seen = 0U;
+    std::uint32_t peak_remote_snapshots = 0U;
+    std::uint32_t host_pose_tick = 0U;
+    std::array<bool, kMpMaxSquadSlots> expected_remote_slots{};
+    std::array<std::uint64_t, kMpMaxSquadSlots> slot_peak_frames{};
+    bool match_started = false;
+
+    const auto deadline =
+        start + std::chrono::milliseconds(cmd.timeout_ms);
+
+    while (true)
+    {
+        now_ms = ElapsedMonotonicMs(start, now_ms);
+        const auto pre_vm = runner.ViewModel();
+        if (pre_vm.state == MpSessionState::InMatch)
+            ++host_pose_tick;
+
+        const SandboxActorPoseFrame local_pose =
+            BuildDeterministicPose(host_pose_tick, 0U);
+        if (!runner.StepAt(now_ms, local_pose))
+        {
+            summary.error_category = "session_step_failed";
+            break;
+        }
+
+        const auto vm = runner.ViewModel();
+        if (vm.connected_count > 1U)
+        {
+            const std::uint32_t remote_now =
+                static_cast<std::uint32_t>(vm.connected_count - 1U);
+            if (remote_now > max_clients_seen)
+                max_clients_seen = remote_now;
+        }
+
+        if (vm.state == MpSessionState::InMatch)
+        {
+            if (!match_started)
+            {
+                match_started = true;
+                for (std::uint8_t s = 1U; s < kMpMaxSquadSlots; ++s)
+                    expected_remote_slots[s] = vm.slots[s].occupied;
+            }
+
+            const auto snapshots = runner.RemotePeerSnapshots();
+            std::uint32_t active_with_pose = 0U;
+            for (const auto& snap : snapshots)
+            {
+                if (snap.has_pose)
+                {
+                    ++active_with_pose;
+                    if (snap.slot_index < kMpMaxSquadSlots &&
+                        snap.pose_frames_received > slot_peak_frames[snap.slot_index])
+                    {
+                        slot_peak_frames[snap.slot_index] = snap.pose_frames_received;
+                    }
+                }
+            }
+            if (active_with_pose > peak_remote_snapshots)
+                peak_remote_snapshots = active_with_pose;
+
+            std::uint64_t min_remote_frames = target_sync_ticks;
+            std::uint32_t expected_slot_count = 0U;
+            for (std::uint8_t s = 1U; s < kMpMaxSquadSlots; ++s)
+            {
+                if (expected_remote_slots[s])
+                {
+                    ++expected_slot_count;
+                    min_remote_frames =
+                        std::min(min_remote_frames, slot_peak_frames[s]);
+                }
+            }
+
+            const std::uint64_t required_packets =
+                static_cast<std::uint64_t>(cmd.expected_clients) *
+                static_cast<std::uint64_t>(target_sync_ticks);
+            if (vm.connected_count <= 1U)
+            {
+                if (host_pose_tick >= target_sync_ticks &&
+                    expected_slot_count >= cmd.expected_clients &&
+                    peak_remote_snapshots >= cmd.expected_clients &&
+                    min_remote_frames >= 1U &&
+                    runner.Stats().pose_packets_received >= required_packets)
+                {
+                    summary.sync_ticks = target_sync_ticks;
+                    summary.ticks_exchanged = target_sync_ticks;
+                    summary.ok = true;
+                }
+                else
+                {
+                    summary.error_category = "clients_disconnected_early";
+                }
+                break;
+            }
+        }
+
+        const auto now_tp = std::chrono::steady_clock::now();
+        if (now_tp >= deadline)
+        {
+            summary.error_category = "timeout";
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kPollWaitMs));
+    }
+
+    now_ms = ElapsedMonotonicMs(start, now_ms);
+    const auto stats = runner.Stats();
+    runner.Stop(now_ms);
+
+    summary.clients_joined = max_clients_seen;
+    summary.remote_pose_packets_received = stats.pose_packets_received;
+    summary.remote_peer_snapshots = peak_remote_snapshots;
+    summary.packets_sent = stats.lobby_packets_sent + stats.pose_packets_sent;
+    summary.packets_received =
+        stats.lobby_packets_received + stats.pose_packets_received;
+    summary.packets_rejected = stats.lobby_packets_rejected +
+                               stats.pose_packets_rejected +
+                               stats.unknown_packets_dropped;
+    return summary;
+}
+
+[[nodiscard]] MpNodeRunSummary RunJoinPoseSync(const MpNodeCommand& cmd)
+{
+    MpNodeRunSummary summary{};
+    summary.role = MpNodeRole::Join;
+    summary.pose_sync_mode = true;
+
+    const std::uint32_t target_sync_ticks = *cmd.sync_ticks;
+    const auto start = std::chrono::steady_clock::now();
+    std::uint64_t now_ms = 1U;
+
+    MpSessionLimits limits{};
+    limits.heartbeat_interval_ms = 500U;
+    limits.heartbeat_timeout_ms =
+        std::clamp<std::uint64_t>(cmd.timeout_ms, 1000U, 60000U);
+
+    MpSessionRunnerClientConfig cfg{};
+    cfg.host_endpoint = cmd.target_endpoint;
+    cfg.bind_endpoint = cmd.bind_endpoint;
+    cfg.player_name = cmd.player_name.view();
+    cfg.client_nonce = cmd.client_nonce;
+    cfg.auto_ready = true;
+    cfg.interpolation_delay_ms = 0U;
+    cfg.session_limits = limits;
+
+    MpSessionRunner runner;
+    if (!runner.StartClient(cfg, now_ms))
+    {
+        summary.error_category = "bind_failed";
+        return summary;
+    }
+    summary.bound_port = runner.bound_endpoint().port;
+
+    bool match_entered = false;
+    std::uint8_t local_slot = 0U;
+    std::uint32_t expected_remote_peers = 1U;
+    std::uint32_t local_pose_tick = 0U;
+    std::uint32_t peak_remote_snapshots = 0U;
+    std::uint64_t host_frames_received = 0U;
+
+    const auto deadline =
+        start + std::chrono::milliseconds(cmd.timeout_ms);
+
+    while (true)
+    {
+        now_ms = ElapsedMonotonicMs(start, now_ms);
+        const auto pre_vm = runner.ViewModel();
+        if (pre_vm.state == MpSessionState::InMatch)
+        {
+            if (!match_entered)
+            {
+                match_entered = true;
+                local_slot = pre_vm.local_slot;
+                expected_remote_peers =
+                    (pre_vm.connected_count > 1U)
+                        ? static_cast<std::uint32_t>(pre_vm.connected_count - 1U)
+                        : 1U;
+            }
+            ++local_pose_tick;
+        }
+
+        const SandboxActorPoseFrame local_pose =
+            BuildDeterministicPose(local_pose_tick, local_slot);
+        if (!runner.StepAt(now_ms, local_pose))
+        {
+            summary.error_category = "session_step_failed";
+            break;
+        }
+
+        const auto vm = runner.ViewModel();
+        if (vm.state == MpSessionState::Disconnected)
+        {
+            summary.error_category = vm.last_reject_reason.has_value()
+                                         ? "rejected_by_host"
+                                         : "disconnected_by_host";
+            break;
+        }
+
+        if (vm.state == MpSessionState::InMatch)
+        {
+            if (!match_entered)
+            {
+                match_entered = true;
+                local_slot = vm.local_slot;
+                expected_remote_peers =
+                    (vm.connected_count > 1U)
+                        ? static_cast<std::uint32_t>(vm.connected_count - 1U)
+                        : 1U;
+            }
+
+            const auto snapshots = runner.RemotePeerSnapshots();
+            std::uint32_t active_with_pose = 0U;
+            for (const auto& snap : snapshots)
+            {
+                if (snap.has_pose)
+                {
+                    ++active_with_pose;
+                    if (snap.slot_index == 0U &&
+                        snap.pose_frames_received > host_frames_received)
+                    {
+                        host_frames_received = snap.pose_frames_received;
+                    }
+                }
+            }
+            if (active_with_pose > peak_remote_snapshots)
+                peak_remote_snapshots = active_with_pose;
+
+            // Keep sending a small 3-tick cushion after reaching target_sync_ticks
+            // so the host receives and accounts for all client poses before our
+            // graceful Disconnect arrives.
+            if (local_pose_tick >= target_sync_ticks + 3U &&
+                peak_remote_snapshots >= expected_remote_peers &&
+                host_frames_received >= target_sync_ticks + 2U &&
+                runner.Stats().pose_packets_received >= target_sync_ticks)
+            {
+                summary.sync_ticks = target_sync_ticks;
+                summary.ticks_exchanged = target_sync_ticks;
+                summary.ok = true;
+                break;
+            }
+        }
+
+        const auto now_tp = std::chrono::steady_clock::now();
+        if (now_tp >= deadline)
+        {
+            summary.error_category = "timeout";
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kPollWaitMs));
+    }
+
+    now_ms = ElapsedMonotonicMs(start, now_ms);
+    const auto stats = runner.Stats();
+    runner.Stop(now_ms);
+
+    summary.clients_joined = match_entered ? 1U : 0U;
+    summary.remote_pose_packets_received = stats.pose_packets_received;
+    summary.remote_peer_snapshots = peak_remote_snapshots;
+    summary.packets_sent = stats.lobby_packets_sent + stats.pose_packets_sent;
+    summary.packets_received =
+        stats.lobby_packets_received + stats.pose_packets_received;
+    summary.packets_rejected = stats.lobby_packets_rejected +
+                               stats.pose_packets_rejected +
+                               stats.unknown_packets_dropped;
+    return summary;
 }
 
 [[nodiscard]] MpNodeRunSummary RunHost(const MpNodeCommand& cmd)
@@ -697,6 +1035,7 @@ std::expected<MpNodeCommand, std::string> ParseMpNodeArgs(
     bool seen_lobby_name = false;
     bool seen_expected_clients = false;
     bool seen_ticks = false;
+    bool seen_sync_ticks = false;
     bool seen_port_file = false;
     bool seen_timeout = false;
     bool seen_session_id = false;
@@ -803,6 +1142,22 @@ std::expected<MpNodeCommand, std::string> ParseMpNodeArgs(
             seen_ticks = true;
             cmd.ticks = ticks;
         }
+        else if (flag == "--sync-ticks")
+        {
+            if (seen_sync_ticks || !require_value(i, val))
+            {
+                return std::unexpected(
+                    std::string("invalid or duplicate --sync-ticks"));
+            }
+            std::uint32_t sync_ticks = 0U;
+            if (!ParseStrictU32(val, 1U, kMaxSyncTicks, sync_ticks))
+            {
+                return std::unexpected(
+                    std::string("--sync-ticks must be in 1..120"));
+            }
+            seen_sync_ticks = true;
+            cmd.sync_ticks = sync_ticks;
+        }
         else if (flag == "--port-file")
         {
             if (cmd.role != MpNodeRole::Host || seen_port_file ||
@@ -906,8 +1261,10 @@ std::expected<MpNodeCommand, std::string> ParseMpNodeArgs(
 
     if (!seen_name)
         return std::unexpected(std::string("--name is required"));
-    if (!seen_ticks)
-        return std::unexpected(std::string("--ticks is required"));
+    if (!seen_ticks && !seen_sync_ticks)
+        return std::unexpected(std::string("--ticks or --sync-ticks is required"));
+    if (seen_sync_ticks && !seen_ticks)
+        cmd.ticks = *cmd.sync_ticks;
 
     if (cmd.role == MpNodeRole::Host)
     {
@@ -947,8 +1304,15 @@ std::string FormatMpNodeSummaryJson(const MpNodeRunSummary& summary)
         << "\"ticks_exchanged\":" << summary.ticks_exchanged << ","
         << "\"packets_sent\":" << summary.packets_sent << ","
         << "\"packets_received\":" << summary.packets_received << ","
-        << "\"packets_rejected\":" << summary.packets_rejected << ","
-        << "\"ok\":" << (summary.ok ? "true" : "false");
+        << "\"packets_rejected\":" << summary.packets_rejected;
+    if (summary.pose_sync_mode)
+    {
+        oss << ",\"sync_ticks\":" << summary.sync_ticks
+            << ",\"remote_pose_packets_received\":"
+            << summary.remote_pose_packets_received
+            << ",\"remote_peer_snapshots\":" << summary.remote_peer_snapshots;
+    }
+    oss << ",\"ok\":" << (summary.ok ? "true" : "false");
     if (!summary.error_category.empty())
         oss << ",\"error\":\"" << summary.error_category << "\"";
     oss << "}\n";
@@ -972,8 +1336,17 @@ int RunMpNodeCli(const std::span<const std::string_view> args,
         return kExitOk;
     }
 
-    const MpNodeRunSummary summary =
-        (parsed->role == MpNodeRole::Host) ? RunHost(*parsed) : RunJoin(*parsed);
+    MpNodeRunSummary summary{};
+    if (parsed->sync_ticks.has_value())
+    {
+        summary = (parsed->role == MpNodeRole::Host) ? RunHostPoseSync(*parsed)
+                                                     : RunJoinPoseSync(*parsed);
+    }
+    else
+    {
+        summary = (parsed->role == MpNodeRole::Host) ? RunHost(*parsed)
+                                                     : RunJoin(*parsed);
+    }
     out << FormatMpNodeSummaryJson(summary);
     out.flush();
     if (!summary.ok)

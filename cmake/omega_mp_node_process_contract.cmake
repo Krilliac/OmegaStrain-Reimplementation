@@ -224,6 +224,10 @@ def test_bad_usage_returns_64(exe: str) -> None:
         ["join", "--host", "127.0.0.1", "--port", "0", "--name", "Cli", "--ticks", "1"],
         ["join", "--host", "127.0.0.1", "--port", "7777", "--ticks", "1"],
         ["join", "--host", "127.0.0.1", "--port", "7777", "--name", "Cli", "--ticks", "1", "--ticks", "2"],
+        ["host", "--name", "Host", "--expected-clients", "1", "--sync-ticks", "0"],
+        ["host", "--name", "Host", "--expected-clients", "1", "--sync-ticks", "121"],
+        ["host", "--name", "Host", "--expected-clients", "1", "--sync-ticks", "4294967297"],
+        ["join", "--host", "127.0.0.1", "--port", "7777", "--name", "Cli", "--sync-ticks", "5", "--sync-ticks", "6"],
     ]
     for args in bad_invocations:
         res = subprocess.run(
@@ -340,6 +344,96 @@ def test_unsafe_port_file_ancestor_link_rejected(exe: str, work: pathlib.Path) -
                 link_dir.unlink()
 
 
+def test_three_process_pose_sync_session(exe: str, work: pathlib.Path) -> None:
+    port_file = work / "canary_pose_sync_3p.port"
+    target_sync_ticks = 10
+    host_proc = subprocess.Popen(
+        [
+            exe,
+            "host",
+            "--bind", "127.0.0.1",
+            "--port", "0",
+            "--name", "PoseHost",
+            "--expected-clients", "2",
+            "--sync-ticks", str(target_sync_ticks),
+            "--port-file", str(port_file),
+            "--timeout-ms", "8000",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    clients: list[subprocess.Popen[str]] = []
+    try:
+        bound_port = wait_for_port_file(port_file, host_proc)
+        for idx, name in enumerate(("PoseClientOne", "PoseClientTwo"), start=1):
+            clients.append(
+                subprocess.Popen(
+                    [
+                        exe,
+                        "join",
+                        "--host", "127.0.0.1",
+                        "--port", str(bound_port),
+                        "--name", name,
+                        "--nonce", str(200 + idx),
+                        "--sync-ticks", str(target_sync_ticks),
+                        "--timeout-ms", "8000",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        client_results = [proc.communicate(timeout=10) for proc in clients]
+        host_out, host_err = host_proc.communicate(timeout=10)
+    except Exception:
+        if host_proc.poll() is None:
+            host_proc.kill()
+        for proc in clients:
+            if proc.poll() is None:
+                proc.kill()
+        raise
+
+    assert_true(
+        host_proc.returncode == 0,
+        f"pose-sync host rc={host_proc.returncode} out={host_out!r} err={host_err!r}",
+    )
+    assert_true("canary_pose_sync_3p" not in host_out, "pose-sync host stdout leaked port-file path")
+    host_json = parse_json_output(host_out, "pose-sync host")
+    assert_true(host_json["role"] == "host", f"pose-sync host role mismatch: {host_json}")
+    assert_true(host_json["ok"] is True, f"pose-sync host not ok: {host_json}")
+    assert_true(host_json["clients_joined"] == 2, f"pose-sync host clients_joined != 2: {host_json}")
+    assert_true(host_json["sync_ticks"] >= target_sync_ticks, f"pose-sync host sync_ticks: {host_json}")
+    assert_true(
+        host_json["remote_pose_packets_received"] >= 2 * target_sync_ticks,
+        f"pose-sync host remote_pose_packets_received too low: {host_json}",
+    )
+    assert_true(
+        host_json["remote_peer_snapshots"] == 2,
+        f"pose-sync host remote_peer_snapshots != 2: {host_json}",
+    )
+    assert_true(host_json["packets_rejected"] == 0, f"pose-sync host rejected != 0: {host_json}")
+
+    for idx, (proc, (c_out, c_err)) in enumerate(zip(clients, client_results), start=1):
+        assert_true(
+            proc.returncode == 0,
+            f"pose-sync client {idx} rc={proc.returncode} out={c_out!r} err={c_err!r}",
+        )
+        c_json = parse_json_output(c_out, f"pose-sync client {idx}")
+        assert_true(c_json["role"] == "join", f"pose-sync client {idx} role mismatch: {c_json}")
+        assert_true(c_json["ok"] is True, f"pose-sync client {idx} not ok: {c_json}")
+        assert_true(c_json["sync_ticks"] >= target_sync_ticks, f"pose-sync client {idx} sync_ticks: {c_json}")
+        assert_true(
+            c_json["remote_pose_packets_received"] >= target_sync_ticks,
+            f"pose-sync client {idx} remote_pose_packets_received too low: {c_json}",
+        )
+        assert_true(
+            c_json["remote_peer_snapshots"] == 2,
+            f"pose-sync client {idx} remote_peer_snapshots != 2: {c_json}",
+        )
+        assert_true(c_json["packets_rejected"] == 0, f"pose-sync client {idx} rejected != 0: {c_json}")
+
+
 def main() -> int:
     exe = sys.argv[1]
     work = pathlib.Path(sys.argv[2])
@@ -348,7 +442,8 @@ def main() -> int:
     test_bad_usage_returns_64(exe)
     test_timeouts_fail_closed(exe)
     test_unsafe_port_file_ancestor_link_rejected(exe, work)
-    print("omega_mp_node_process_contract: ALL 5 CONTRACTS PASSED")
+    test_three_process_pose_sync_session(exe, work)
+    print("omega_mp_node_process_contract: ALL 6 CONTRACTS PASSED")
     return 0
 
 

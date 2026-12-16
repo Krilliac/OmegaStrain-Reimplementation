@@ -25,6 +25,7 @@ inline constexpr int kExitRuntimeFailure = 1;
 inline constexpr int kExitUsage = 64;
 
 inline constexpr std::uint32_t kMaxTicks = 10000U;
+inline constexpr std::uint32_t kMaxSyncTicks = 120U;
 inline constexpr std::uint32_t kMinTimeoutMs = 50U;
 inline constexpr std::uint32_t kMaxTimeoutMs =
     omega::multiplayer_net::kMpUdpMaxWaitTimeoutMs;
@@ -52,6 +53,7 @@ struct MpNodeCommand final
     std::uint16_t tick_rate_hz = 60U;
     std::uint8_t expected_clients = 1U;
     std::uint32_t ticks = 1U;
+    std::optional<std::uint32_t> sync_ticks{};
     std::uint32_t timeout_ms = kDefaultTimeoutMs;
     std::optional<std::filesystem::path> port_file{};
 };
@@ -65,6 +67,10 @@ struct MpNodeRunSummary final
     std::uint64_t packets_sent = 0U;
     std::uint64_t packets_received = 0U;
     std::uint64_t packets_rejected = 0U;
+    bool pose_sync_mode = false;
+    std::uint32_t sync_ticks = 0U;
+    std::uint64_t remote_pose_packets_received = 0U;
+    std::uint32_t remote_peer_snapshots = 0U;
     bool ok = false;
     std::string_view error_category{};
 };
