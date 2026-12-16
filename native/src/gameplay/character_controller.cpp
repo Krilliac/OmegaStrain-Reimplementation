@@ -45,10 +45,16 @@ using asset::Float3IR;
 
 [[nodiscard]] Float3IR Normalized(const Float3IR& a, const Float3IR& fallback) noexcept
 {
-    const float length = Length(a);
-    if (!(length > 1.0e-8F))
+    if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(a.z))
         return fallback;
-    return Scale(a, 1.0F / length);
+    const float max_comp = std::max({std::abs(a.x), std::abs(a.y), std::abs(a.z)});
+    if (!(max_comp > 1.0e-8F))
+        return fallback;
+    const Float3IR scaled = Scale(a, 1.0F / max_comp);
+    const float scaled_len = Length(scaled);
+    if (!(scaled_len > 0.0F) || !std::isfinite(scaled_len))
+        return fallback;
+    return Scale(scaled, 1.0F / scaled_len);
 }
 
 [[nodiscard]] bool IsFinite(const Float3IR& a) noexcept

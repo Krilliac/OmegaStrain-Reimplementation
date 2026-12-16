@@ -133,9 +133,8 @@ void TestStationaryCharacterDoesNotDriftUpward()
     // over-constrained contact set, was extruded upward a little on every step:
     // the faces cannot all be satisfied, so the resolve never converged, ran its
     // whole iteration budget every step, and each fixed-order push cycle netted
-    // the small upward component the near-vertical faces share. On TORONTO3 a
-    // guard holding position climbed several units over ~100 frames with x and y
-    // unchanged, rising out of its own vision cone.
+    // the small upward component the near-vertical faces share (observed on
+    // over-constrained nook geometry and reproduced synthetically below).
     //
     // This pins NON-ACCUMULATION, not an exact z. Where the character settles is
     // a property of the geometry and is not asserted; what is asserted is that

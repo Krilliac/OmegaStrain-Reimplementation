@@ -129,6 +129,8 @@ std::expected<ObjectiveStep, ObjectiveError> AdvanceObjectives(
 bool IsObjectiveComplete(const MissionData& mission, const ObjectiveState& state,
     const std::uint16_t id) noexcept
 {
+    if (!IsMissionDataValid(mission) || state.count != mission.objectives.size())
+        return false;
     const auto found = FindObjectiveIndex(mission, id);
     if (!found)
         return false;

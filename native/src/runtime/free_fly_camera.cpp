@@ -169,8 +169,9 @@ std::optional<asset::Matrix4x4IR> LookAtViewMatrix(const asset::Float3IR& eye,
     if (!Finite(direction)) // the difference of two finite points overflowed
         return std::nullopt;
     const asset::Float3IR forward = Normalize(direction);
-    // Left-handed basis: right = world_up x forward, up = forward x right.
-    asset::Float3IR right = Cross(world_up, forward);
+    const asset::Float3IR unit_world_up = Normalize(world_up);
+    // Left-handed basis: right = unit_world_up x forward, up = forward x right.
+    asset::Float3IR right = Cross(unit_world_up, forward);
     if (!(Dot(right, right) > 0.0F))
     {
         // world_up parallel to forward: pick an arbitrary perpendicular axis.

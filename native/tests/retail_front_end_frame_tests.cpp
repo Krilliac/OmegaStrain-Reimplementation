@@ -201,7 +201,8 @@ static_assert(ResolveRetailStartScreenOverride("loadagent") == FrontEndScreenKey
 static_assert(!ResolveRetailStartScreenOverride("").has_value());
 static_assert(!ResolveRetailStartScreenOverride("title").has_value());
 static_assert(!ResolveRetailStartScreenOverride("CreateAgent").has_value());
-static_assert(!ResolveRetailStartScreenOverride("createagent ").has_value());} // namespace nav_test
+static_assert(!ResolveRetailStartScreenOverride("createagent ").has_value());
+} // namespace nav_test
 
 // Minimal test-only construction access, mirroring the pattern in
 // frontend_presentation_tests.cpp. Each test executable defines its own copy;

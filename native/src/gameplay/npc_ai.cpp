@@ -111,14 +111,28 @@ bool NpcSeesPlayer(const asset::Float3IR& npc_pos,
     if (!(dist2 > 0.0F))
         return true; // coincident: trivially seen
 
-    // One origin for BOTH remaining gates: the eye, `eye_height` along `up`
-    // from the NPC's centre. The cone used to be judged from the centre while
-    // the ray was traced from the eye, so the two disagreed by eye_height and
-    // the function could accept an angle it then tested along a different line.
+    // One origin for BOTH remaining gates: the eye, `eye_height` along normalized `up`
+    // from the NPC's centre.
+    if (!Finite(params.up) || !std::isfinite(params.eye_height))
+        return false;
+    const float up_max = std::max({std::abs(params.up.x), std::abs(params.up.y),
+        std::abs(params.up.z)});
+    asset::Float3IR unit_up{.x = 0.0F, .y = 0.0F, .z = 1.0F};
+    if (up_max > 0.0F)
+    {
+        const asset::Float3IR scaled{
+            .x = params.up.x / up_max, .y = params.up.y / up_max, .z = params.up.z / up_max};
+        const float scaled_len = std::sqrt(Dot(scaled, scaled));
+        if (scaled_len > 0.0F && std::isfinite(scaled_len))
+        {
+            unit_up = {.x = scaled.x / scaled_len, .y = scaled.y / scaled_len,
+                .z = scaled.z / scaled_len};
+        }
+    }
     const asset::Float3IR eye = Add(npc_pos,
-        asset::Float3IR{.x = params.up.x * params.eye_height,
-            .y = params.up.y * params.eye_height,
-            .z = params.up.z * params.eye_height});
+        asset::Float3IR{.x = unit_up.x * params.eye_height,
+            .y = unit_up.y * params.eye_height,
+            .z = unit_up.z * params.eye_height});
     if (!Finite(eye))
         return false; // non-finite up / eye_height: no usable sighting origin
 

@@ -93,17 +93,21 @@ int main()
         "find fails for an unknown id");
 
     // Unknown id is rejected.
-    Check(AdvanceObjectives(mission, state, {ObjectiveChoice::Add, 42U}).error() ==
-              ObjectiveError::UnknownObjective,
-        "add of an unknown objective is rejected");
+    {
+        const auto unknown = AdvanceObjectives(mission, state, {ObjectiveChoice::Add, 42U});
+        Check(!unknown.has_value() && unknown.error() == ObjectiveError::UnknownObjective,
+            "add of an unknown objective is rejected");
+    }
 
     // Pass/Fail on an inactive objective is an invalid transition.
-    Check(AdvanceObjectives(mission, state, {ObjectiveChoice::Pass, 1U}).error() ==
-              ObjectiveError::InvalidTransition,
-        "pass on an inactive objective is invalid");
-    Check(AdvanceObjectives(mission, state, {ObjectiveChoice::Fail, 1U}).error() ==
-              ObjectiveError::InvalidTransition,
-        "fail on an inactive objective is invalid");
+    {
+        const auto bad_pass = AdvanceObjectives(mission, state, {ObjectiveChoice::Pass, 1U});
+        Check(!bad_pass.has_value() && bad_pass.error() == ObjectiveError::InvalidTransition,
+            "pass on an inactive objective is invalid");
+        const auto bad_fail = AdvanceObjectives(mission, state, {ObjectiveChoice::Fail, 1U});
+        Check(!bad_fail.has_value() && bad_fail.error() == ObjectiveError::InvalidTransition,
+            "fail on an inactive objective is invalid");
+    }
 
     // Add: Inactive -> Active, emits hud/map/voice from the def.
     {
@@ -147,18 +151,21 @@ int main()
     Check(!IsObjectiveComplete(mission, state, 2U), "objective 2 is not complete");
 
     // Idempotent pass on a complete objective.
-    Check(AdvanceObjectives(mission, state, {ObjectiveChoice::Pass, 1U})->state == state,
-        "re-passing a complete objective is idempotent");
+    {
+        const auto repass = AdvanceObjectives(mission, state, {ObjectiveChoice::Pass, 1U});
+        Check(repass.has_value() && repass->state == state,
+            "re-passing a complete objective is idempotent");
+    }
 
     // Not complete while primary #2 is still inactive... activate + complete it.
     Check(!AreObjectivesComplete(mission, state),
-        "mission incomplete while a primary is inactive-but-not-all-done"),
+        "mission incomplete while a primary is still inactive");
     state = Apply(mission, state, ObjectiveChoice::Add, 2U);
     Check(!AreObjectivesComplete(mission, state),
         "mission incomplete while primary #2 is active");
     state = Apply(mission, state, ObjectiveChoice::Pass, 2U);
     Check(AreObjectivesComplete(mission, state),
-        "mission complete once every non-inactive primary is complete");
+        "mission complete once every primary objective is complete");
 
     // The optional objective's state does not affect primary completion.
     state = Apply(mission, state, ObjectiveChoice::Add, 9U);
@@ -197,18 +204,24 @@ int main()
         Check(removed.has_value() && removed->state.status[0] == ObjectiveStatus::Inactive &&
                   removed->hud_remove == "one_menu",
             "remove deactivates and emits removal");
-        Check(AdvanceObjectives(mission, removed->state, {ObjectiveChoice::Remove, 1U})->state ==
-                  removed->state,
-            "removing an inactive objective is idempotent");
+        if (removed.has_value())
+        {
+            const auto removed_again =
+                AdvanceObjectives(mission, removed->state, {ObjectiveChoice::Remove, 1U});
+            Check(removed_again.has_value() && removed_again->state == removed->state,
+                "removing an inactive objective is idempotent");
+        }
     }
 
     // State/mission mismatch is rejected.
     {
         ObjectiveState mismatched = state;
         mismatched.count = 99U;
-        Check(AdvanceObjectives(mission, mismatched, {ObjectiveChoice::Check, 1U}).error() ==
-                  ObjectiveError::StateMissionMismatch,
+        const auto res = AdvanceObjectives(mission, mismatched, {ObjectiveChoice::Check, 1U});
+        Check(!res.has_value() && res.error() == ObjectiveError::StateMissionMismatch,
             "a state/mission count mismatch is rejected");
+        Check(!IsObjectiveComplete(mission, mismatched, 1U),
+            "IsObjectiveComplete rejects a state/mission count mismatch");
     }
 
     // --- Mission outcome, derived from the objective set ---------------------

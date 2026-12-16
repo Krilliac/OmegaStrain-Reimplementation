@@ -10,9 +10,9 @@
 
 namespace omega::gameplay
 {
-// Project-owned objective bookkeeping for the native simulation. It models no retail script
-// host, objective semantics, scoring, or mission flow; every value is a synthetic or
-// project-authored definition driven deterministically.
+// Project-owned deterministic objective bookkeeping for the native simulation.
+// Every value is a synthetic or project-authored definition; this module makes
+// no retail script-host, scoring, or behavioral-parity claim.
 
 // Per-objective runtime status. Project-owned; deterministic.
 enum class ObjectiveStatus : std::uint8_t
@@ -23,8 +23,7 @@ enum class ObjectiveStatus : std::uint8_t
     Failed,
 };
 
-// The transitions a caller may request. Check is a pure query issued as an event only for
-// symmetry; it never mutates state.
+// Objective state-machine operations. Check is a pure query and never mutates state.
 enum class ObjectiveChoice : std::uint8_t
 {
     Add,
@@ -59,10 +58,10 @@ struct ObjectiveState
 struct ObjectiveStep
 {
     ObjectiveState state{};
-    std::string_view hud_add;      // objN_menu to show, or empty
-    std::string_view hud_remove;   // objN_menu to hide, or empty
-    std::string_view map_add;      // objN_map to add, or empty
-    std::string_view map_remove;   // objN_map to remove, or empty
+    std::string_view hud_add;      // HUD label key to show, or empty
+    std::string_view hud_remove;   // HUD label key to hide, or empty
+    std::string_view map_add;      // map marker label key to add, or empty
+    std::string_view map_remove;   // map marker label key to remove, or empty
     std::string_view voice_cue;    // voice cue to play, or empty
 
     [[nodiscard]] friend constexpr bool operator==(

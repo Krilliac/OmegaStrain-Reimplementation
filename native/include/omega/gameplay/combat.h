@@ -10,8 +10,8 @@ namespace omega::gameplay
 {
 // Project-owned combat mechanics for the native simulation: an alerted/chasing enemy with
 // clear line-of-sight aims up, then hitscan-fires at the player; a hit removes hitpoints; at
-// zero the actor dies. This is a project-designed model with project-chosen numbers; it asserts
-// no retail weapon behavior, statistics, or accuracy model. All pure value math -- no
+// zero the actor dies. This is a project-owned simulation model with project-chosen parameters;
+// it asserts no retail weapon behavior, statistics, or accuracy parity. All pure value math -- no
 // allocation, no retained global state; the caller owns the per-NPC WeaponState and the
 // player's hitpoints, and gates firing on the existing npc_ai awareness + NpcSeesPlayer
 // line-of-sight. A fired shot is assumed to hit; accuracy falloff is not modelled.

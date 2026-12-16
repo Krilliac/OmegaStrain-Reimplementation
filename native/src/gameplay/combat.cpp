@@ -141,8 +141,8 @@ HitscanResult ResolveHitscan(const asset::Float3IR& origin,
         if (!(along > 0.0F))
             continue;
         const float perp2 = Dot(to_centre, to_centre) - along * along;
-        if (perp2 > radius2)
-            continue; // the ray passes outside the sphere
+        if (!(perp2 <= radius2))
+            continue; // the ray passes outside the sphere (or arithmetic overflowed to NaN)
         const float half_chord = std::sqrt(std::max(0.0F, radius2 - perp2));
 
         // Nearest entry point strictly in front of the origin; if the origin is

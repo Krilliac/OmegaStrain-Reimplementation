@@ -9,8 +9,8 @@
 namespace omega::gameplay
 {
 // Project-owned simulation AI: a kinematic patrolling NPC with a vision cone + line-of-sight
-// awareness. This is a project-designed mechanic; it asserts no retail AI behavior, sensing
-// model, or tuning. All pure value math -- no allocation, no retained state; the caller owns the
+// awareness. This is a project-owned simulation mechanic; it asserts no retail AI behavior,
+// sensing parity, or tuning. All pure value math -- no allocation, no retained state; the caller owns the
 // NPC's CharacterState (moved via the shared character_controller) and awareness. Placement is
 // caller-owned: callers supply project-authored or synthetic positions. Pursuit and patrol
 // planning work in the world XY plane (+Z is up).
