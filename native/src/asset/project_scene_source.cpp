@@ -101,6 +101,30 @@ inline constexpr std::string_view kAudioKeyPrefix = "scene/audio/";
     return std::isfinite(value) && std::fabs(value) <= kProjectSceneMaxCoordinateAbs;
 }
 
+[[nodiscard]] constexpr bool IsValidCoverHeight(const SceneCoverHeight height) noexcept
+{
+    switch (height)
+    {
+    case SceneCoverHeight::Low:
+    case SceneCoverHeight::High:
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsValidObjectiveKind(const SceneObjectiveKind kind) noexcept
+{
+    switch (kind)
+    {
+    case SceneObjectiveKind::Reach:
+    case SceneObjectiveKind::Neutralize:
+    case SceneObjectiveKind::Survive:
+    case SceneObjectiveKind::Interact:
+        return true;
+    }
+    return false;
+}
+
 [[nodiscard]] std::expected<float, ProjectSceneError> ParseFiniteFloatToken(
     const std::string_view token, const std::uint32_t line_number) noexcept
 {
@@ -230,11 +254,158 @@ inline constexpr std::string_view kAudioKeyPrefix = "scene/audio/";
         while (pos < active.size() && active[pos] != ' ' && active[pos] != '\t')
             ++pos;
         tokens.push_back(active.substr(start, pos - start));
-        // No valid directive has more than 8 tokens (`box` has 8).
-        if (tokens.size() > 9U)
+        // Bound per-line token accumulation above the maximum valid patrol line
+        // (`patrol <npc_id> <speed>` + kProjectSceneMaxPatrolWaypoints triples)
+        // so oversized lines still trigger BudgetExceeded without unbounded growth.
+        if (tokens.size() > static_cast<std::size_t>(kProjectSceneMaxPatrolWaypoints) + 4U)
             break;
     }
     return tokens;
+}
+
+[[nodiscard]] std::expected<Float3IR, ProjectSceneError> ParseCoordinateTripleToken(
+    const std::string_view token, const std::uint32_t line_number) noexcept
+{
+    const std::size_t first_comma = token.find(',');
+    if (first_comma == std::string_view::npos)
+    {
+        return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidNumber, line_number,
+                                         "patrol waypoint must use x,y,z triple syntax"));
+    }
+    const std::size_t second_comma = token.find(',', first_comma + 1U);
+    if (second_comma == std::string_view::npos ||
+        token.find(',', second_comma + 1U) != std::string_view::npos)
+    {
+        return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidNumber, line_number,
+                                         "patrol waypoint must contain exactly three coordinates"));
+    }
+    const std::string_view x_tok = token.substr(0U, first_comma);
+    const std::string_view y_tok = token.substr(first_comma + 1U, second_comma - first_comma - 1U);
+    const std::string_view z_tok = token.substr(second_comma + 1U);
+    const auto x = ParseCoordinateToken(x_tok, line_number);
+    if (!x.has_value())
+        return std::unexpected(x.error());
+    const auto y = ParseCoordinateToken(y_tok, line_number);
+    if (!y.has_value())
+        return std::unexpected(y.error());
+    const auto z = ParseCoordinateToken(z_tok, line_number);
+    if (!z.has_value())
+        return std::unexpected(z.error());
+    return Float3IR{*x, *y, *z};
+}
+
+[[nodiscard]] std::expected<void, ProjectSceneError> ValidateSceneObjectivesForCompile(
+    const std::vector<SceneObjectiveSpec>& objectives)
+{
+    if (objectives.size() > static_cast<std::size_t>(kProjectSceneMaxObjectives))
+    {
+        return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded, 0U,
+                                         "scene objective count exceeds maximum budget"));
+    }
+
+    std::vector<std::string> objective_names;
+    objective_names.reserve(objectives.size());
+    for (const SceneObjectiveSpec& obj : objectives)
+    {
+        if (!IsValidCanonicalName(obj.id, kProjectSceneHardLimits.maximum_name_bytes))
+        {
+            return std::unexpected(
+                MakeError(ProjectSceneErrorCode::InvalidName, 0U, "invalid objective id"));
+        }
+        if (!InsertUniqueName(objective_names, obj.id))
+        {
+            return std::unexpected(
+                MakeError(ProjectSceneErrorCode::DuplicateName, 0U, "duplicate objective id"));
+        }
+        if (!IsValidObjectiveKind(obj.kind))
+        {
+            return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidDirectiveValue, 0U,
+                                             "invalid objective kind"));
+        }
+        if (obj.phase == 0U || obj.phase > kProjectSceneMaxObjectivePhase)
+        {
+            return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidBounds, 0U,
+                                             "objective phase outside supported range"));
+        }
+        if (!std::isfinite(obj.time_limit_seconds))
+        {
+            return std::unexpected(MakeError(ProjectSceneErrorCode::NonFiniteValue, 0U,
+                                             "objective time limit must be finite"));
+        }
+        if (obj.time_limit_seconds < 0.0F ||
+            obj.time_limit_seconds > kProjectSceneMaxObjectiveTimeLimitSeconds)
+        {
+            return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidBounds, 0U,
+                                             "objective time limit outside supported range"));
+        }
+        if (obj.kind == SceneObjectiveKind::Survive && !(obj.time_limit_seconds > 0.0F))
+        {
+            return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidBounds, 0U,
+                                             "survive objective requires a positive time limit"));
+        }
+        if (!obj.prerequisite_id.empty() &&
+            !IsValidCanonicalName(obj.prerequisite_id, kProjectSceneHardLimits.maximum_name_bytes))
+        {
+            return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidReference, 0U,
+                                             "invalid objective prerequisite id"));
+        }
+    }
+
+    // Resolve prerequisites, enforce !required -> required and phase invariants, and detect cycles.
+    auto find_objective_index = [&](const std::string_view id) -> std::size_t {
+        for (std::size_t i = 0U; i < objectives.size(); ++i)
+        {
+            if (objectives[i].id == id)
+                return i;
+        }
+        return objectives.size();
+    };
+
+    std::array<std::size_t, kProjectSceneMaxObjectives> prereq_indices{};
+    for (std::size_t i = 0U; i < objectives.size(); ++i)
+    {
+        const SceneObjectiveSpec& obj = objectives[i];
+        if (obj.prerequisite_id.empty())
+        {
+            prereq_indices[i] = objectives.size();
+            continue;
+        }
+        const std::size_t prereq_idx = find_objective_index(obj.prerequisite_id);
+        if (prereq_idx >= objectives.size() || prereq_idx == i)
+        {
+            return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidReference, 0U,
+                                             "objective prerequisite is unknown or self-referential"));
+        }
+        const SceneObjectiveSpec& prereq = objectives[prereq_idx];
+        if (obj.required && !prereq.required)
+        {
+            return std::unexpected(
+                MakeError(ProjectSceneErrorCode::InvalidReference, 0U,
+                          "required objective cannot depend on an optional prerequisite"));
+        }
+        if (prereq.phase > obj.phase)
+        {
+            return std::unexpected(
+                MakeError(ProjectSceneErrorCode::InvalidReference, 0U,
+                          "objective cannot depend on a later-phase prerequisite"));
+        }
+        prereq_indices[i] = prereq_idx;
+    }
+
+    for (std::size_t i = 0U; i < objectives.size(); ++i)
+    {
+        std::size_t curr = prereq_indices[i];
+        for (std::size_t steps = 0U; curr < objectives.size(); ++steps)
+        {
+            if (steps >= objectives.size() || curr == i)
+            {
+                return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidReference, 0U,
+                                                 "objective prerequisite graph contains a cycle"));
+            }
+            curr = prereq_indices[curr];
+        }
+    }
+    return {};
 }
 
 [[nodiscard]] constexpr float CanonicalZero(const float value) noexcept
@@ -433,6 +604,8 @@ std::expected<ProjectSceneSource, ProjectSceneError> ParseProjectSceneSource(
         std::vector<std::string> mesh_names;
         std::vector<std::string> trigger_names;
         std::vector<std::string> tone_names;
+        std::vector<std::string> objective_names;
+        std::vector<std::string> patrol_npc_ids;
 
         bool saw_header = false;
         std::uint32_t entity_count = 0U;
@@ -764,6 +937,257 @@ std::expected<ProjectSceneSource, ProjectSceneError> ParseProjectSceneSource(
                             .duration_ms = *duration_ms,
                         });
                     }
+                    else if (directive == "cover")
+                    {
+                        if (tokens.size() != 9U)
+                        {
+                            return std::unexpected(
+                                MakeError(ProjectSceneErrorCode::InvalidArgumentCount, line_number,
+                                          "cover directive requires 8 arguments"));
+                        }
+                        if (auto slot = consume_entity_slot(line_number); !slot)
+                            return std::unexpected(slot.error());
+                        if (!IsValidCanonicalName(tokens[1U], limits.maximum_name_bytes))
+                        {
+                            return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidName,
+                                                             line_number, "invalid cover id"));
+                        }
+                        if (!InsertUniqueName(mesh_names, tokens[1U]))
+                        {
+                            return std::unexpected(MakeError(ProjectSceneErrorCode::DuplicateName,
+                                                             line_number,
+                                                             "duplicate geometry entity name"));
+                        }
+                        std::array<float, 6U> coords{};
+                        for (std::size_t i = 0U; i < 6U; ++i)
+                        {
+                            const auto val = ParseCoordinateToken(tokens[i + 2U], line_number);
+                            if (!val.has_value())
+                                return std::unexpected(val.error());
+                            coords[i] = *val;
+                        }
+                        if (!(coords[0U] < coords[3U] && coords[1U] < coords[4U] &&
+                              coords[2U] < coords[5U]))
+                        {
+                            return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidBounds,
+                                                             line_number,
+                                                             "cover minimum must be strictly less than maximum"));
+                        }
+                        SceneCoverHeight height = SceneCoverHeight::Low;
+                        if (tokens[8U] == "low")
+                        {
+                            height = SceneCoverHeight::Low;
+                        }
+                        else if (tokens[8U] == "high")
+                        {
+                            height = SceneCoverHeight::High;
+                        }
+                        else
+                        {
+                            return std::unexpected(
+                                MakeError(ProjectSceneErrorCode::InvalidDirectiveValue, line_number,
+                                          "cover height must be low or high"));
+                        }
+                        scene.covers.push_back(SceneCoverSpec{
+                            .id = std::string(tokens[1U]),
+                            .minimum = Float3IR{coords[0U], coords[1U], coords[2U]},
+                            .maximum = Float3IR{coords[3U], coords[4U], coords[5U]},
+                            .height = height,
+                        });
+                    }
+                    else if (directive == "objective")
+                    {
+                        if (tokens.size() != 6U && tokens.size() != 7U)
+                        {
+                            return std::unexpected(
+                                MakeError(ProjectSceneErrorCode::InvalidArgumentCount, line_number,
+                                          "objective directive requires 5 or 6 arguments"));
+                        }
+                        if (scene.objectives.size() >=
+                            static_cast<std::size_t>(kProjectSceneMaxObjectives))
+                        {
+                            return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded,
+                                                             line_number,
+                                                             "scene objective count exceeds budget"));
+                        }
+                        if (auto slot = consume_entity_slot(line_number); !slot)
+                            return std::unexpected(slot.error());
+                        if (!IsValidCanonicalName(tokens[1U], limits.maximum_name_bytes))
+                        {
+                            return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidName,
+                                                             line_number, "invalid objective id"));
+                        }
+                        if (!InsertUniqueName(objective_names, tokens[1U]))
+                        {
+                            return std::unexpected(MakeError(ProjectSceneErrorCode::DuplicateName,
+                                                             line_number,
+                                                             "duplicate objective id"));
+                        }
+                        SceneObjectiveKind kind = SceneObjectiveKind::Reach;
+                        if (tokens[2U] == "reach")
+                            kind = SceneObjectiveKind::Reach;
+                        else if (tokens[2U] == "neutralize")
+                            kind = SceneObjectiveKind::Neutralize;
+                        else if (tokens[2U] == "survive")
+                            kind = SceneObjectiveKind::Survive;
+                        else if (tokens[2U] == "interact")
+                            kind = SceneObjectiveKind::Interact;
+                        else
+                        {
+                            return std::unexpected(
+                                MakeError(ProjectSceneErrorCode::InvalidDirectiveValue, line_number,
+                                          "objective kind must be reach, neutralize, survive, or interact"));
+                        }
+
+                        bool required = true;
+                        if (tokens[3U] == "1")
+                        {
+                            required = true;
+                        }
+                        else if (tokens[3U] == "0")
+                        {
+                            required = false;
+                        }
+                        else
+                        {
+                            return std::unexpected(
+                                MakeError(ProjectSceneErrorCode::InvalidDirectiveValue, line_number,
+                                          "objective required flag must be 0 or 1"));
+                        }
+
+                        const auto phase = ParseUint32Token(tokens[4U], line_number);
+                        if (!phase.has_value())
+                            return std::unexpected(phase.error());
+                        if (*phase == 0U || *phase > kProjectSceneMaxObjectivePhase)
+                        {
+                            return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidBounds,
+                                                             line_number,
+                                                             "objective phase outside supported range"));
+                        }
+
+                        std::string prereq_id;
+                        if (tokens[5U] != "-")
+                        {
+                            if (!IsValidCanonicalName(tokens[5U], limits.maximum_name_bytes))
+                            {
+                                return std::unexpected(
+                                    MakeError(ProjectSceneErrorCode::InvalidReference, line_number,
+                                              "invalid objective prerequisite id"));
+                            }
+                            const SceneObjectiveSpec* prereq_ptr = nullptr;
+                            for (const SceneObjectiveSpec& existing : scene.objectives)
+                            {
+                                if (existing.id == tokens[5U])
+                                {
+                                    prereq_ptr = &existing;
+                                    break;
+                                }
+                            }
+                            if (prereq_ptr == nullptr)
+                            {
+                                return std::unexpected(
+                                    MakeError(ProjectSceneErrorCode::InvalidReference, line_number,
+                                              "objective prerequisite is unknown or not yet declared"));
+                            }
+                            if (required && !prereq_ptr->required)
+                            {
+                                return std::unexpected(
+                                    MakeError(ProjectSceneErrorCode::InvalidReference, line_number,
+                                              "required objective cannot depend on an optional prerequisite"));
+                            }
+                            if (prereq_ptr->phase > *phase)
+                            {
+                                return std::unexpected(
+                                    MakeError(ProjectSceneErrorCode::InvalidReference, line_number,
+                                              "objective cannot depend on a later-phase prerequisite"));
+                            }
+                            prereq_id = std::string(tokens[5U]);
+                        }
+
+                        float time_limit_seconds = 0.0F;
+                        if (tokens.size() == 7U)
+                        {
+                            const auto parsed_limit =
+                                ParseFiniteFloatToken(tokens[6U], line_number);
+                            if (!parsed_limit.has_value())
+                                return std::unexpected(parsed_limit.error());
+                            if (*parsed_limit < 0.0F ||
+                                *parsed_limit > kProjectSceneMaxObjectiveTimeLimitSeconds)
+                            {
+                                return std::unexpected(
+                                    MakeError(ProjectSceneErrorCode::InvalidBounds, line_number,
+                                              "objective time limit outside supported range"));
+                            }
+                            time_limit_seconds = CanonicalZero(*parsed_limit);
+                        }
+                        if (kind == SceneObjectiveKind::Survive && !(time_limit_seconds > 0.0F))
+                        {
+                            return std::unexpected(
+                                MakeError(ProjectSceneErrorCode::InvalidBounds, line_number,
+                                          "survive objective requires a positive time limit"));
+                        }
+
+                        scene.objectives.push_back(SceneObjectiveSpec{
+                            .id = std::string(tokens[1U]),
+                            .kind = kind,
+                            .required = required,
+                            .phase = *phase,
+                            .prerequisite_id = std::move(prereq_id),
+                            .time_limit_seconds = time_limit_seconds,
+                        });
+                    }
+                    else if (directive == "patrol")
+                    {
+                        if (tokens.size() < 4U)
+                        {
+                            return std::unexpected(
+                                MakeError(ProjectSceneErrorCode::InvalidArgumentCount, line_number,
+                                          "patrol directive requires npc_id, speed, and at least one waypoint"));
+                        }
+                        const std::size_t waypoint_count = tokens.size() - 3U;
+                        if (waypoint_count > static_cast<std::size_t>(kProjectSceneMaxPatrolWaypoints))
+                        {
+                            return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded,
+                                                             line_number,
+                                                             "patrol waypoint count exceeds budget"));
+                        }
+                        if (auto slot = consume_entity_slot(line_number); !slot)
+                            return std::unexpected(slot.error());
+                        if (!IsValidCanonicalName(tokens[1U], limits.maximum_name_bytes))
+                        {
+                            return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidName,
+                                                             line_number, "invalid patrol npc_id"));
+                        }
+                        if (!InsertUniqueName(patrol_npc_ids, tokens[1U]))
+                        {
+                            return std::unexpected(MakeError(ProjectSceneErrorCode::DuplicateName,
+                                                             line_number,
+                                                             "duplicate patrol npc_id"));
+                        }
+                        const auto speed = ParseFiniteFloatToken(tokens[2U], line_number);
+                        if (!speed.has_value())
+                            return std::unexpected(speed.error());
+                        if (!(*speed > 0.0F) || *speed > kProjectSceneMaxPatrolSpeed)
+                        {
+                            return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidBounds,
+                                                             line_number,
+                                                             "patrol speed must be in (0, max_speed]"));
+                        }
+                        std::vector<Float3IR> route;
+                        route.reserve(waypoint_count);
+                        for (std::size_t i = 3U; i < tokens.size(); ++i)
+                        {
+                            const auto wp = ParseCoordinateTripleToken(tokens[i], line_number);
+                            if (!wp.has_value())
+                                return std::unexpected(wp.error());
+                            route.push_back(*wp);
+                        }
+                        scene.patrols.push_back(ScenePatrolSpec{
+                            .npc_id = std::string(tokens[1U]),
+                            .speed = *speed,
+                            .waypoints = std::move(route),
+                        });
+                    }
                     else
                     {
                         return std::unexpected(MakeError(ProjectSceneErrorCode::UnknownDirective,
@@ -808,6 +1232,7 @@ std::expected<CookedAssetPackage, ProjectSceneError> CompileProjectSceneToCooked
             static_cast<std::uint64_t>(scene.boxes.size()) +
             static_cast<std::uint64_t>(scene.floors.size()) +
             static_cast<std::uint64_t>(scene.ramps.size()) +
+            static_cast<std::uint64_t>(scene.covers.size()) +
             static_cast<std::uint64_t>(scene.tones.size());
         if (total_chunks > static_cast<std::uint64_t>(container_limits.maximum_chunks))
         {
@@ -831,6 +1256,7 @@ std::expected<CookedAssetPackage, ProjectSceneError> CompileProjectSceneToCooked
         std::vector<std::string> mesh_names;
         std::vector<std::string> trigger_names;
         std::vector<std::string> tone_names;
+        std::vector<std::string> patrol_npc_ids;
         std::uint64_t estimated_payload_bytes = 0U;
 
         auto charge_payload_bytes = [&](const std::uint64_t delta) -> bool {
@@ -882,6 +1308,51 @@ std::expected<CookedAssetPackage, ProjectSceneError> CompileProjectSceneToCooked
             {
                 return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidBounds, 0U,
                                                  "invalid trigger position or radius"));
+            }
+        }
+
+        if (const auto obj_ok = ValidateSceneObjectivesForCompile(scene.objectives); !obj_ok)
+            return std::unexpected(obj_ok.error());
+
+        for (const ScenePatrolSpec& patrol : scene.patrols)
+        {
+            if (!IsValidCanonicalName(patrol.npc_id, kProjectSceneHardLimits.maximum_name_bytes))
+            {
+                return std::unexpected(
+                    MakeError(ProjectSceneErrorCode::InvalidName, 0U, "invalid patrol npc_id"));
+            }
+            if (!InsertUniqueName(patrol_npc_ids, patrol.npc_id))
+            {
+                return std::unexpected(
+                    MakeError(ProjectSceneErrorCode::DuplicateName, 0U, "duplicate patrol npc_id"));
+            }
+            if (!std::isfinite(patrol.speed))
+            {
+                return std::unexpected(MakeError(ProjectSceneErrorCode::NonFiniteValue, 0U,
+                                                 "patrol speed must be finite"));
+            }
+            if (!(patrol.speed > 0.0F) || patrol.speed > kProjectSceneMaxPatrolSpeed)
+            {
+                return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidBounds, 0U,
+                                                 "patrol speed outside supported range"));
+            }
+            if (patrol.waypoints.empty())
+            {
+                return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidArgumentCount, 0U,
+                                                 "patrol requires at least one waypoint"));
+            }
+            if (patrol.waypoints.size() > static_cast<std::size_t>(kProjectSceneMaxPatrolWaypoints))
+            {
+                return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded, 0U,
+                                                 "patrol waypoint count exceeds budget"));
+            }
+            for (const Float3IR& wp : patrol.waypoints)
+            {
+                if (!IsValidCoordinate(wp.x) || !IsValidCoordinate(wp.y) || !IsValidCoordinate(wp.z))
+                {
+                    return std::unexpected(MakeError(ProjectSceneErrorCode::NonFiniteValue, 0U,
+                                                     "patrol waypoint coordinate is non-finite or out of bounds"));
+                }
             }
         }
 
@@ -1002,6 +1473,56 @@ std::expected<CookedAssetPackage, ProjectSceneError> CompileProjectSceneToCooked
             package.chunks.push_back(CookedAssetChunk{
                 .key = std::move(key),
                 .payload = BuildRampSpatialMesh(ramp),
+            });
+        }
+
+        for (const SceneCoverSpec& cover : scene.covers)
+        {
+            if (container_limits.maximum_elements_per_vector < 12U || !charge_payload_bytes(360ULL))
+            {
+                return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded, 0U,
+                                                 "compiled cover mesh exceeds container budget"));
+            }
+            if (!IsValidCoverHeight(cover.height))
+            {
+                return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidDirectiveValue, 0U,
+                                                 "invalid cover height classification"));
+            }
+            if (!IsValidCanonicalName(cover.id, max_mesh_name))
+            {
+                return std::unexpected(
+                    MakeError(ProjectSceneErrorCode::InvalidName, 0U, "invalid cover id"));
+            }
+            if (!InsertUniqueName(mesh_names, cover.id))
+            {
+                return std::unexpected(MakeError(ProjectSceneErrorCode::DuplicateName, 0U,
+                                                 "duplicate geometry entity name"));
+            }
+            if (!IsValidCoordinate(cover.minimum.x) || !IsValidCoordinate(cover.minimum.y) ||
+                !IsValidCoordinate(cover.minimum.z) || !IsValidCoordinate(cover.maximum.x) ||
+                !IsValidCoordinate(cover.maximum.y) || !IsValidCoordinate(cover.maximum.z))
+            {
+                return std::unexpected(MakeError(ProjectSceneErrorCode::NonFiniteValue, 0U,
+                                                 "cover coordinate is non-finite or out of bounds"));
+            }
+            if (!(cover.minimum.x < cover.maximum.x && cover.minimum.y < cover.maximum.y &&
+                  cover.minimum.z < cover.maximum.z))
+            {
+                return std::unexpected(MakeError(ProjectSceneErrorCode::InvalidBounds, 0U,
+                                                 "cover minimum must be strictly less than maximum"));
+            }
+            const ProjectSceneBox cover_box{
+                .name = cover.id,
+                .minimum = cover.minimum,
+                .maximum = cover.maximum,
+            };
+            std::string key;
+            key.reserve(kMeshKeyPrefix.size() + cover.id.size());
+            key.append(kMeshKeyPrefix);
+            key.append(cover.id);
+            package.chunks.push_back(CookedAssetChunk{
+                .key = std::move(key),
+                .payload = BuildBoxSpatialMesh(cover_box),
             });
         }
 

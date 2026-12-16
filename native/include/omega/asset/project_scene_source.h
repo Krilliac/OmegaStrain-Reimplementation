@@ -22,6 +22,11 @@ inline constexpr std::uint32_t kProjectSceneMinSampleRateHz = 4000U;
 inline constexpr std::uint32_t kProjectSceneMaxSampleRateHz = 192000U;
 inline constexpr std::uint32_t kProjectSceneMinToneDurationMs = 1U;
 inline constexpr std::uint32_t kProjectSceneMaxToneDurationMs = 10000U;
+inline constexpr float kProjectSceneMaxPatrolSpeed = 100.0F;
+inline constexpr float kProjectSceneMaxObjectiveTimeLimitSeconds = 86400.0F;
+inline constexpr std::uint32_t kProjectSceneMaxObjectives = 32U;
+inline constexpr std::uint32_t kProjectSceneMaxObjectivePhase = 32U;
+inline constexpr std::uint32_t kProjectSceneMaxPatrolWaypoints = 32U;
 
 enum class ProjectSceneErrorCode : std::uint8_t
 {
@@ -39,6 +44,8 @@ enum class ProjectSceneErrorCode : std::uint8_t
     DuplicateSpawn,
     BudgetExceeded,
     AllocationFailed,
+    InvalidDirectiveValue,
+    InvalidReference,
 };
 
 [[nodiscard]] constexpr std::string_view ProjectSceneErrorCodeName(
@@ -74,6 +81,10 @@ enum class ProjectSceneErrorCode : std::uint8_t
         return "budget_exceeded";
     case ProjectSceneErrorCode::AllocationFailed:
         return "allocation_failed";
+    case ProjectSceneErrorCode::InvalidDirectiveValue:
+        return "invalid_directive_value";
+    case ProjectSceneErrorCode::InvalidReference:
+        return "invalid_reference";
     }
     return "invalid_limits";
 }
@@ -163,6 +174,53 @@ struct ProjectSceneTone final
     [[nodiscard]] bool operator==(const ProjectSceneTone&) const noexcept = default;
 };
 
+enum class SceneCoverHeight : std::uint8_t
+{
+    Low = 0U,
+    High = 1U,
+};
+
+struct SceneCoverSpec final
+{
+    std::string id;
+    Float3IR minimum{};
+    Float3IR maximum{};
+    SceneCoverHeight height = SceneCoverHeight::Low;
+
+    [[nodiscard]] bool operator==(const SceneCoverSpec&) const noexcept = default;
+};
+
+enum class SceneObjectiveKind : std::uint8_t
+{
+    Reach = 0U,
+    Neutralize = 1U,
+    Survive = 2U,
+    Interact = 3U,
+};
+
+struct SceneObjectiveSpec final
+{
+    std::string id;
+    SceneObjectiveKind kind = SceneObjectiveKind::Reach;
+    bool required = true;
+    std::uint32_t phase = 1U;
+    // Empty when no prerequisite ("-" in OOSCENE1 source).
+    std::string prerequisite_id;
+    // 0.0F when untimed; strictly > 0.0F for Survive objectives.
+    float time_limit_seconds = 0.0F;
+
+    [[nodiscard]] bool operator==(const SceneObjectiveSpec&) const noexcept = default;
+};
+
+struct ScenePatrolSpec final
+{
+    std::string npc_id;
+    float speed = 0.0F;
+    std::vector<Float3IR> waypoints;
+
+    [[nodiscard]] bool operator==(const ScenePatrolSpec&) const noexcept = default;
+};
+
 struct ProjectSceneSource final
 {
     std::vector<ProjectSceneBox> boxes;
@@ -172,6 +230,9 @@ struct ProjectSceneSource final
     std::vector<ProjectSceneTrigger> triggers;
     std::vector<Float3IR> waypoints;
     std::vector<ProjectSceneTone> tones;
+    std::vector<SceneCoverSpec> covers;
+    std::vector<SceneObjectiveSpec> objectives;
+    std::vector<ScenePatrolSpec> patrols;
 
     [[nodiscard]] bool operator==(const ProjectSceneSource&) const noexcept = default;
 };

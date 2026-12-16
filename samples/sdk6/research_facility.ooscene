@@ -1,0 +1,63 @@
+OOSCENE1
+# Project-authored SDK-6 multi-wing tactical sample scene (100% original clean-room
+# geometry, cover walls, multi-phase mission objectives, patrol routes, triggers,
+# and procedural audio cues).
+# Compile with:
+#   omega_assetc cook-scene samples/sdk6/research_facility.ooscene --output research_facility.oocook
+
+# Two elevation tiers across three wings (Z-up meters): ground-level research atrium,
+# east security annex, and elevated north laboratory walkway.
+floor atrium_floor -24 -20 12 16 0
+floor security_wing_floor 12 -14 28 14 0
+floor upper_lab_walkway -18 10 22 16 3.5
+
+# Dual unobstructed access ramps connecting ground level (z=0) to upper walkway (z=3.5).
+ramp atrium_west_ramp -18 2 -13 10 0 3.5
+ramp security_east_ramp 16 2 21 10 0 3.5
+
+# Perimeter enclosure and atrium/security divider walls (wide doorway across y=[-6..4]).
+box wall_north -24 16 0 28 17 6.5
+box wall_south_atrium -24 -21 0 12 -20 4.5
+box wall_south_security 12 -15 0 28 -14 4.5
+box wall_west -25 -20 0 -24 16 6.5
+box wall_east 28 -14 0 29 16 6.5
+box divider_security_south 11.5 -20 0 12.5 -6 4.0
+box divider_security_north 11.5 4 0 12.5 10 4.0
+
+# Tactical low and high cover elements (generate cooked SpatialMeshIR + SceneCoverSpec).
+cover cover_atrium_desk_w -8 -11 0 -3 -9.5 1.1 low
+cover cover_atrium_desk_e 2 -11 0 7 -9.5 1.1 low
+cover cover_atrium_pillar -3 -2 0 1 2 3.2 high
+cover cover_security_barrier 16 -9 0 22 -8 1.2 low
+cover cover_security_bulkhead 22 -2 0 25 1 2.6 high
+cover cover_walkway_shield -6 10.5 3.5 4 11.2 4.6 low
+
+# Player spawn in south atrium staging vestibule.
+spawn -6 -16 0.1
+
+# Four progression triggers across atrium, security wing, and upper laboratory walkway.
+trigger atrium_entry -2 -7 1 3
+trigger security_override 20 -5 1 2.5
+trigger lab_data_terminal 0 13 4.5 2.5
+trigger roof_extract -14 13 4.5 3
+
+# Multi-phase objective DAG (required phases 1..3 plus optional phase-2 bonus).
+objective reach_atrium reach 1 1 -
+objective disable_security interact 1 1 reach_atrium 120
+objective bonus_intel interact 0 2 disable_security 90
+objective clear_wing neutralize 1 2 disable_security
+objective hold_uplink survive 1 3 clear_wing 25
+
+# Multi-waypoint NPC patrol routes for atrium, security annex, and upper walkway.
+patrol guard_atrium 2.4 -10,-6,0.1 6,-6,0.1 6,4,0.1 -10,4,0.1
+patrol guard_security 2.8 15,-10,0.1 25,-10,0.1 25,6,0.1 15,6,0.1
+patrol guard_walkway 2.2 -12,13,3.6 14,13,3.6
+
+# Legacy standalone waypoints verifying backward-compatible coexistence with patrol routes.
+waypoint -6 -4 0.1
+waypoint 18 -4 0.1
+
+# Three distinct procedural mono PCM16 audio cues.
+tone cue_access_granted 22050 620 160
+tone cue_security_alarm 22050 840 220
+tone cue_uplink_sync 22050 1040 260

@@ -480,6 +480,398 @@ void TestLimitsAndCompilerHardening()
                "Compiler enforces container_limits.maximum_payload_bytes on synthesized tones");
     }
 }
+
+void TestTacticalCoverObjectivesAndPatrolsRoundTrip()
+{
+    const std::string_view scene_text =
+        "OOSCENE1\n"
+        "floor atrium -10 -10 10 10 0\n"
+        "cover wall_low -4 -2 0 -1 -1.5 1.1 low\n"
+        "cover pillar_hi 2 1 0 4 3 3.0 high\n"
+        "spawn 0 -8 0.1\n"
+        "objective phase1_entry reach 1 1 -\n"
+        "objective phase1_console interact 1 1 phase1_entry 60.5\n"
+        "objective bonus_intel interact 0 2 phase1_console -0.0\n"
+        "objective phase2_clear neutralize 1 2 phase1_console\n"
+        "objective phase3_hold survive 1 3 phase2_clear 15.0\n"
+        "patrol guard_alpha 2.5 -5,-4,0.1 5,-4,0.1 5,4,-0.0\n"
+        "patrol guard_beta 1.75 0,6,0.1\n"
+        "tone cue_ping 22050 660 120\n";
+
+    std::string scene_crlf;
+    for (const char ch : scene_text)
+    {
+        if (ch == '\n')
+            scene_crlf.push_back('\r');
+        scene_crlf.push_back(ch);
+    }
+
+    const auto parsed_lf = ParseProjectSceneSource(scene_text);
+    const auto parsed_crlf = ParseProjectSceneSource(scene_crlf);
+    Expect(parsed_lf.has_value() && parsed_crlf.has_value(),
+           "Tactical OOSCENE1 with cover/objective/patrol parses cleanly in LF and CRLF");
+    if (!parsed_lf.has_value() || !parsed_crlf.has_value())
+        return;
+
+    Expect(*parsed_lf == *parsed_crlf, "Tactical LF and CRLF parses are identical");
+    Expect(parsed_lf->covers.size() == 2U, "Parsed 2 cover specs");
+    if (parsed_lf->covers.size() == 2U)
+    {
+        Expect(parsed_lf->covers[0U].id == "wall_low" &&
+                   parsed_lf->covers[0U].height == SceneCoverHeight::Low,
+               "First cover is low height with exact id");
+        Expect(parsed_lf->covers[1U].id == "pillar_hi" &&
+                   parsed_lf->covers[1U].height == SceneCoverHeight::High,
+               "Second cover is high height with exact id");
+    }
+
+    Expect(parsed_lf->objectives.size() == 5U, "Parsed 5 objective specs");
+    if (parsed_lf->objectives.size() == 5U)
+    {
+        Expect(parsed_lf->objectives[0U].id == "phase1_entry" &&
+                   parsed_lf->objectives[0U].kind == SceneObjectiveKind::Reach &&
+                   parsed_lf->objectives[0U].required && parsed_lf->objectives[0U].phase == 1U &&
+                   parsed_lf->objectives[0U].prerequisite_id.empty() &&
+                   parsed_lf->objectives[0U].time_limit_seconds == 0.0F,
+               "Root reach objective parsed accurately");
+        Expect(parsed_lf->objectives[1U].kind == SceneObjectiveKind::Interact &&
+                   parsed_lf->objectives[1U].prerequisite_id == "phase1_entry" &&
+                   parsed_lf->objectives[1U].time_limit_seconds == 60.5F,
+               "Timed interact objective parsed accurately");
+        Expect(!parsed_lf->objectives[2U].required &&
+                   parsed_lf->objectives[2U].phase == 2U &&
+                   !std::signbit(parsed_lf->objectives[2U].time_limit_seconds),
+               "Optional objective parsed accurately and canonicalizes -0.0");
+        Expect(parsed_lf->objectives[3U].kind == SceneObjectiveKind::Neutralize &&
+                   parsed_lf->objectives[3U].required,
+               "Neutralize objective parsed accurately");
+        Expect(parsed_lf->objectives[4U].kind == SceneObjectiveKind::Survive &&
+                   parsed_lf->objectives[4U].phase == 3U &&
+                   parsed_lf->objectives[4U].prerequisite_id == "phase2_clear" &&
+                   parsed_lf->objectives[4U].time_limit_seconds == 15.0F,
+               "Survive objective parsed accurately");
+    }
+
+    Expect(parsed_lf->patrols.size() == 2U, "Parsed 2 patrol specs");
+    if (parsed_lf->patrols.size() == 2U)
+    {
+        Expect(parsed_lf->patrols[0U].npc_id == "guard_alpha" &&
+                   parsed_lf->patrols[0U].speed == 2.5F &&
+                   parsed_lf->patrols[0U].waypoints.size() == 3U &&
+                   !std::signbit(parsed_lf->patrols[0U].waypoints[2U].z),
+               "Multi-waypoint patrol parsed with canonical zero");
+        Expect(parsed_lf->patrols[1U].npc_id == "guard_beta" &&
+                   parsed_lf->patrols[1U].speed == 1.75F &&
+                   parsed_lf->patrols[1U].waypoints.size() == 1U,
+               "Single-waypoint patrol parsed accurately");
+    }
+
+    const auto pkg = CompileProjectSceneToCookedPackage(*parsed_lf);
+    Expect(pkg.has_value(), "Tactical scene compiles cleanly to OOCOOK01 package");
+    if (!pkg.has_value())
+        return;
+
+    // 1 floor + 2 covers = 3 SpatialMeshIR chunks; 1 tone = 1 MonoPcm16IR chunk.
+    Expect(pkg->chunks.size() == 4U, "Compiled package contains floor, 2 cover meshes, and 1 tone");
+
+    const auto bytes = SerializeCookedPackage(*pkg);
+    Expect(bytes.has_value(), "Tactical cooked package serializes cleanly");
+    if (!bytes.has_value())
+        return;
+    const auto decoded = DeserializeCookedPackage(*bytes);
+    Expect(decoded.has_value() && *decoded == *pkg,
+           "Tactical cooked package round-trips identically through OOCOOK01");
+
+    bool saw_low_cover = false;
+    bool saw_high_cover = false;
+    for (const CookedAssetChunk& chunk : decoded->chunks)
+    {
+        if (chunk.key == "scene/mesh/wall_low" || chunk.key == "scene/mesh/pillar_hi")
+        {
+            const auto* mesh = std::get_if<SpatialMeshIR>(&chunk.payload);
+            Expect(mesh != nullptr && mesh->vertices.size() == 8U && mesh->triangles.size() == 12U,
+                   "Cover chunk compiles into 8-vertex, 12-triangle outward SpatialMeshIR");
+            if (mesh != nullptr)
+            {
+                const Float3IR center =
+                    chunk.key == "scene/mesh/wall_low"
+                        ? Float3IR{-2.5F, -1.75F, 0.55F}
+                        : Float3IR{3.0F, 2.0F, 1.5F};
+                for (const SpatialTriangleIR& tri : mesh->triangles)
+                {
+                    const Float3IR& v0 = mesh->vertices[tri.vertex_indices[0U]];
+                    const Float3IR& v1 = mesh->vertices[tri.vertex_indices[1U]];
+                    const Float3IR& v2 = mesh->vertices[tri.vertex_indices[2U]];
+                    const Float3IR normal = Cross(Sub(v1, v0), Sub(v2, v0));
+                    const Float3IR tri_center{
+                        (v0.x + v1.x + v2.x) / 3.0F,
+                        (v0.y + v1.y + v2.y) / 3.0F,
+                        (v0.z + v1.z + v2.z) / 3.0F,
+                    };
+                    Expect(Dot(normal, Sub(tri_center, center)) > 0.0F,
+                           "Cover mesh triangle faces strictly outward");
+                }
+            }
+            if (chunk.key == "scene/mesh/wall_low")
+                saw_low_cover = true;
+            else
+                saw_high_cover = true;
+        }
+    }
+    Expect(saw_low_cover && saw_high_cover, "Both low and high cover meshes emitted to OOCOOK01");
+}
+
+void TestTacticalDirectiveErrorsAndCompilerHardening()
+{
+    // 1. Cover errors
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\ncover c1 0 0 0 1 1 1\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidArgumentCount &&
+                   res.error().line_number == 2U,
+               "Cover missing height fails with InvalidArgumentCount at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\ncover c1 0 0 0 1 1 1 medium\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidDirectiveValue &&
+                   res.error().line_number == 2U,
+               "Cover with unknown height fails with InvalidDirectiveValue at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\ncover c1 2 0 0 1 1 1 low\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidBounds &&
+                   res.error().line_number == 2U,
+               "Inverted cover bounds fail with InvalidBounds at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\ncover c1 0 nan 0 1 1 1 high\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::NonFiniteValue &&
+                   res.error().line_number == 2U,
+               "NaN cover coordinate fails with NonFiniteValue at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource(
+            "OOSCENE1\nbox shared 0 0 0 1 1 1\ncover shared 2 0 0 3 1 1 low\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::DuplicateName &&
+                   res.error().line_number == 3U,
+               "Cover colliding with box mesh name fails with DuplicateName at line 3");
+    }
+
+    // 2. Objective errors
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\nobjective o1 reach 1 1\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidArgumentCount &&
+                   res.error().line_number == 2U,
+               "Objective missing prereq fails with InvalidArgumentCount at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\nobjective o1 escort 1 1 -\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidDirectiveValue &&
+                   res.error().line_number == 2U,
+               "Objective unknown kind fails with InvalidDirectiveValue at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\nobjective o1 reach 2 1 -\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidDirectiveValue &&
+                   res.error().line_number == 2U,
+               "Objective invalid required flag fails with InvalidDirectiveValue at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\nobjective o1 reach 1 0 -\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidBounds &&
+                   res.error().line_number == 2U,
+               "Objective phase 0 fails with InvalidBounds at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource(
+            "OOSCENE1\nobjective o1 reach 1 1 -\nobjective o1 interact 1 2 o1\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::DuplicateName &&
+                   res.error().line_number == 3U,
+               "Duplicate objective id fails with DuplicateName at line 3");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\nobjective o1 reach 1 1 missing_id\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidReference &&
+                   res.error().line_number == 2U,
+               "Unknown objective prereq fails with InvalidReference at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource(
+            "OOSCENE1\nobjective o2 interact 1 2 o1\nobjective o1 reach 1 1 -\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidReference &&
+                   res.error().line_number == 2U,
+               "Forward-missing objective prereq fails with InvalidReference at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\nobjective o1 reach 1 1 o1\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidReference &&
+                   res.error().line_number == 2U,
+               "Self-dependent objective fails with InvalidReference at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource(
+            "OOSCENE1\nobjective opt1 interact 0 1 -\nobjective req2 reach 1 2 opt1\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidReference &&
+                   res.error().line_number == 3U,
+               "Required objective depending on optional prerequisite rejected at line 3");
+    }
+    {
+        const auto res = ParseProjectSceneSource(
+            "OOSCENE1\nobjective p2 reach 1 2 -\nobjective p1 interact 1 1 p2\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidReference &&
+                   res.error().line_number == 3U,
+               "Phase-inverted objective prerequisite rejected at line 3");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\nobjective o1 reach 1 1 - nan\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::NonFiniteValue &&
+                   res.error().line_number == 2U,
+               "Non-finite objective time limit fails with NonFiniteValue at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\nobjective o1 reach 1 1 - -10.0\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidBounds &&
+                   res.error().line_number == 2U,
+               "Negative objective time limit fails with InvalidBounds at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\nobjective o1 survive 1 1 -\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidBounds &&
+                   res.error().line_number == 2U,
+               "Survive objective without positive time limit fails with InvalidBounds at line 2");
+    }
+    {
+        std::string many_objs = "OOSCENE1\n";
+        for (std::uint32_t i = 0U; i <= kProjectSceneMaxObjectives; ++i)
+        {
+            many_objs += "objective obj_";
+            many_objs += std::to_string(i);
+            many_objs += " reach 1 1 -\n";
+        }
+        const auto res = ParseProjectSceneSource(many_objs);
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::BudgetExceeded &&
+                   res.error().line_number == kProjectSceneMaxObjectives + 2U,
+               "33rd objective fails with BudgetExceeded at exact line");
+    }
+
+    // 3. Patrol errors
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\npatrol g1 2.0\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidArgumentCount &&
+                   res.error().line_number == 2U,
+               "Patrol with zero waypoints fails with InvalidArgumentCount at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource(
+            "OOSCENE1\npatrol g1 2.0 0,0,0\npatrol g1 3.0 1,1,0\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::DuplicateName &&
+                   res.error().line_number == 3U,
+               "Duplicate patrol npc_id fails with DuplicateName at line 3");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\npatrol g1 0.0 0,0,0\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidBounds &&
+                   res.error().line_number == 2U,
+               "Zero patrol speed fails with InvalidBounds at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\npatrol g1 nan 0,0,0\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::NonFiniteValue &&
+                   res.error().line_number == 2U,
+               "NaN patrol speed fails with NonFiniteValue at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\npatrol g1 101.0 0,0,0\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidBounds &&
+                   res.error().line_number == 2U,
+               "Patrol speed above ceiling fails with InvalidBounds at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\npatrol g1 2.0 1,2\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidNumber &&
+                   res.error().line_number == 2U,
+               "Malformed 2-element patrol waypoint fails with InvalidNumber at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\npatrol g1 2.0 1,2,3,4\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidNumber &&
+                   res.error().line_number == 2U,
+               "4-element patrol waypoint fails with InvalidNumber at line 2");
+    }
+    {
+        const auto res = ParseProjectSceneSource("OOSCENE1\npatrol g1 2.0 0,inf,0\n");
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::NonFiniteValue &&
+                   res.error().line_number == 2U,
+               "Non-finite patrol waypoint fails with NonFiniteValue at line 2");
+    }
+    {
+        std::string long_patrol = "OOSCENE1\npatrol g1 2.0";
+        for (std::uint32_t i = 0U; i <= kProjectSceneMaxPatrolWaypoints; ++i)
+        {
+            long_patrol += " ";
+            long_patrol += std::to_string(i);
+            long_patrol += ",0,0";
+        }
+        long_patrol += "\n";
+        const auto res = ParseProjectSceneSource(long_patrol);
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::BudgetExceeded &&
+                   res.error().line_number == 2U,
+               "Patrol exceeding 32 waypoints fails with BudgetExceeded at line 2");
+    }
+
+    // 4. Programmatic compiler hardening (cycles, enum bounds, empty patrol)
+    {
+        ProjectSceneSource cyclic{};
+        cyclic.objectives.push_back(SceneObjectiveSpec{
+            .id = "a", .kind = SceneObjectiveKind::Reach, .required = true, .phase = 1U,
+            .prerequisite_id = "b", .time_limit_seconds = 0.0F});
+        cyclic.objectives.push_back(SceneObjectiveSpec{
+            .id = "b", .kind = SceneObjectiveKind::Interact, .required = true, .phase = 1U,
+            .prerequisite_id = "a", .time_limit_seconds = 0.0F});
+        const auto res = CompileProjectSceneToCookedPackage(cyclic);
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidReference,
+               "Compiler rejects programmatic objective prerequisite cycle");
+    }
+    {
+        ProjectSceneSource bad_cover{};
+        bad_cover.covers.push_back(SceneCoverSpec{
+            .id = "c_bad",
+            .minimum = Float3IR{0.0F, 0.0F, 0.0F},
+            .maximum = Float3IR{1.0F, 1.0F, 1.0F},
+            .height = static_cast<SceneCoverHeight>(99U),
+        });
+        const auto res = CompileProjectSceneToCookedPackage(bad_cover);
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidDirectiveValue,
+               "Compiler rejects out-of-range SceneCoverHeight enum");
+    }
+    {
+        ProjectSceneSource bad_obj{};
+        bad_obj.objectives.push_back(SceneObjectiveSpec{
+            .id = "o_bad",
+            .kind = static_cast<SceneObjectiveKind>(99U),
+            .required = true,
+            .phase = 1U,
+        });
+        const auto res = CompileProjectSceneToCookedPackage(bad_obj);
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidDirectiveValue,
+               "Compiler rejects out-of-range SceneObjectiveKind enum");
+    }
+    {
+        ProjectSceneSource empty_patrol{};
+        empty_patrol.patrols.push_back(ScenePatrolSpec{
+            .npc_id = "guard_empty",
+            .speed = 2.0F,
+            .waypoints = {},
+        });
+        const auto res = CompileProjectSceneToCookedPackage(empty_patrol);
+        Expect(!res.has_value() && res.error().code == ProjectSceneErrorCode::InvalidArgumentCount,
+               "Compiler rejects programmatic patrol with zero waypoints");
+    }
+    Expect(ProjectSceneErrorCodeName(ProjectSceneErrorCode::InvalidDirectiveValue) ==
+               "invalid_directive_value" &&
+               ProjectSceneErrorCodeName(ProjectSceneErrorCode::InvalidReference) ==
+                   "invalid_reference",
+           "New ProjectSceneErrorCodeName tokens are stable");
+}
 } // namespace
 
 int main()
@@ -487,6 +879,8 @@ int main()
     TestFullMultiRoomSceneRoundTripAndDeterminism();
     TestParseErrorConditionsAndExactLineNumbers();
     TestLimitsAndCompilerHardening();
+    TestTacticalCoverObjectivesAndPatrolsRoundTrip();
+    TestTacticalDirectiveErrorsAndCompilerHardening();
 
     if (g_failures != 0)
     {
