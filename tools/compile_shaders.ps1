@@ -118,7 +118,10 @@ $stages = @(
 foreach ($stage in $stages) {
     $srcPath = Join-Path $shaderSourceDir $stage.src
     $headerPath = Join-Path $shaderHeaderDir $stage.header
-    $tmpPath = [System.IO.Path]::GetTempFileName() + '.dxil'
+    $tmpPath = [System.IO.Path]::Combine(
+        [System.IO.Path]::GetTempPath(),
+        "omega-shader-$([guid]::NewGuid().ToString('N')).dxil"
+    )
     try {
         & $dxc -T $stage.profile -E main $srcPath -Fo $tmpPath
         if ($LASTEXITCODE -ne 0) {

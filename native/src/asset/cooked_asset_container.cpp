@@ -98,6 +98,9 @@ class Sha256State final
 public:
     void Update(const std::span<const std::byte> input) noexcept
     {
+        if (input.empty())
+            return;
+
         std::size_t offset = 0U;
         total_bytes_ += static_cast<std::uint64_t>(input.size());
 
@@ -480,6 +483,20 @@ private:
     std::size_t offset_ = 0U;
 };
 
+[[nodiscard]] std::expected<void, CookedContainerError> CheckVectorReserve(
+    const std::uint32_t count, const std::uint32_t max_elements,
+    const ByteReader& reader, const std::uint64_t min_wire_bytes_per_element) noexcept
+{
+    if (count > max_elements)
+        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    if (static_cast<std::uint64_t>(count) >
+        static_cast<std::uint64_t>(reader.Remaining()) / min_wire_bytes_per_element)
+    {
+        return std::unexpected(Error(CookedContainerErrorCode::TruncatedInput));
+    }
+    return {};
+}
+
 // ============================================================================
 // Per-IR encoders & decoders
 // ============================================================================
@@ -613,8 +630,8 @@ private:
     auto vertex_count = reader.ReadU32();
     if (!vertex_count)
         return std::unexpected(vertex_count.error());
-    if (*vertex_count > limits.maximum_elements_per_vector)
-        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    if (auto ok = CheckVectorReserve(*vertex_count, limits.maximum_elements_per_vector, reader, 12ULL); !ok)
+        return std::unexpected(ok.error());
     mesh.vertices.reserve(*vertex_count);
     for (std::uint32_t i = 0U; i < *vertex_count; ++i)
     {
@@ -627,8 +644,8 @@ private:
     auto triangle_count = reader.ReadU32();
     if (!triangle_count)
         return std::unexpected(triangle_count.error());
-    if (*triangle_count > limits.maximum_elements_per_vector)
-        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    if (auto ok = CheckVectorReserve(*triangle_count, limits.maximum_elements_per_vector, reader, 12ULL); !ok)
+        return std::unexpected(ok.error());
     mesh.triangles.reserve(*triangle_count);
     for (std::uint32_t i = 0U; i < *triangle_count; ++i)
     {
@@ -648,8 +665,8 @@ private:
     auto leaf_ref_count = reader.ReadU32();
     if (!leaf_ref_count)
         return std::unexpected(leaf_ref_count.error());
-    if (*leaf_ref_count > limits.maximum_elements_per_vector)
-        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    if (auto ok = CheckVectorReserve(*leaf_ref_count, limits.maximum_elements_per_vector, reader, 4ULL); !ok)
+        return std::unexpected(ok.error());
     mesh.leaf_triangle_references.reserve(*leaf_ref_count);
     for (std::uint32_t i = 0U; i < *leaf_ref_count; ++i)
     {
@@ -664,8 +681,8 @@ private:
     auto node_count = reader.ReadU32();
     if (!node_count)
         return std::unexpected(node_count.error());
-    if (*node_count > limits.maximum_elements_per_vector)
-        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    if (auto ok = CheckVectorReserve(*node_count, limits.maximum_elements_per_vector, reader, 25ULL); !ok)
+        return std::unexpected(ok.error());
     mesh.nodes.reserve(*node_count);
     for (std::uint32_t i = 0U; i < *node_count; ++i)
     {
@@ -700,8 +717,8 @@ private:
     auto leaf_count = reader.ReadU32();
     if (!leaf_count)
         return std::unexpected(leaf_count.error());
-    if (*leaf_count > limits.maximum_elements_per_vector)
-        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    if (auto ok = CheckVectorReserve(*leaf_count, limits.maximum_elements_per_vector, reader, 32ULL); !ok)
+        return std::unexpected(ok.error());
     mesh.leaves.reserve(*leaf_count);
     for (std::uint32_t i = 0U; i < *leaf_count; ++i)
     {
@@ -815,8 +832,8 @@ private:
     auto name_count = reader.ReadU32();
     if (!name_count)
         return std::unexpected(name_count.error());
-    if (*name_count > limits.maximum_elements_per_vector)
-        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    if (auto ok = CheckVectorReserve(*name_count, limits.maximum_elements_per_vector, reader, 4ULL); !ok)
+        return std::unexpected(ok.error());
     catalog.names.reserve(*name_count);
     for (std::uint32_t i = 0U; i < *name_count; ++i)
     {
@@ -829,8 +846,8 @@ private:
     auto material_count = reader.ReadU32();
     if (!material_count)
         return std::unexpected(material_count.error());
-    if (*material_count > limits.maximum_elements_per_vector)
-        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    if (auto ok = CheckVectorReserve(*material_count, limits.maximum_elements_per_vector, reader, 13ULL); !ok)
+        return std::unexpected(ok.error());
     catalog.materials.reserve(*material_count);
     for (std::uint32_t i = 0U; i < *material_count; ++i)
     {
@@ -963,8 +980,8 @@ private:
     auto block_count = reader.ReadU32();
     if (!block_count)
         return std::unexpected(block_count.error());
-    if (*block_count > limits.maximum_elements_per_vector)
-        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    if (auto ok = CheckVectorReserve(*block_count, limits.maximum_elements_per_vector, reader, 5ULL); !ok)
+        return std::unexpected(ok.error());
     texture.blocks.reserve(*block_count);
     for (std::uint32_t b = 0U; b < *block_count; ++b)
     {
@@ -972,8 +989,8 @@ private:
         auto plane_count = reader.ReadU32();
         if (!plane_count)
             return std::unexpected(plane_count.error());
-        if (*plane_count > limits.maximum_elements_per_vector)
-            return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+        if (auto ok = CheckVectorReserve(*plane_count, limits.maximum_elements_per_vector, reader, 13ULL); !ok)
+            return std::unexpected(ok.error());
         block.planes.reserve(*plane_count);
         for (std::uint32_t p = 0U; p < *plane_count; ++p)
         {
@@ -1020,8 +1037,8 @@ private:
             auto entry_count = reader.ReadU32();
             if (!entry_count)
                 return std::unexpected(entry_count.error());
-            if (*entry_count > limits.maximum_elements_per_vector)
-                return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+            if (auto ok = CheckVectorReserve(*entry_count, limits.maximum_elements_per_vector, reader, 4ULL); !ok)
+                return std::unexpected(ok.error());
             palette.width = *pw;
             palette.height = *ph;
             palette.entries.reserve(*entry_count);
@@ -1083,8 +1100,8 @@ private:
     auto sample_count = reader.ReadU32();
     if (!sample_count)
         return std::unexpected(sample_count.error());
-    if (*sample_count > limits.maximum_elements_per_vector)
-        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    if (auto ok = CheckVectorReserve(*sample_count, limits.maximum_elements_per_vector, reader, 2ULL); !ok)
+        return std::unexpected(ok.error());
     audio.samples.reserve(*sample_count);
     for (std::uint32_t i = 0U; i < *sample_count; ++i)
     {
@@ -1097,8 +1114,8 @@ private:
     auto frame_count = reader.ReadU32();
     if (!frame_count)
         return std::unexpected(frame_count.error());
-    if (*frame_count > limits.maximum_elements_per_vector)
-        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    if (auto ok = CheckVectorReserve(*frame_count, limits.maximum_elements_per_vector, reader, 9ULL); !ok)
+        return std::unexpected(ok.error());
     audio.source_frames.reserve(*frame_count);
     for (std::uint32_t i = 0U; i < *frame_count; ++i)
     {
@@ -1194,6 +1211,8 @@ private:
 
     if (model.skin_influences.has_value())
     {
+        if (!model.skeleton.has_value())
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
         if (model.skin_influences->size() != model.mesh.positions.size())
             return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
         if (auto ok = writer.WriteU8(1U); !ok)
@@ -1210,15 +1229,20 @@ private:
                 return ok;
             for (std::size_t s = 0U; s < kMaximumSkinInfluencesPerVertex; ++s)
             {
+                if (!std::isfinite(skin.weights[s]))
+                    return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
                 if (s < skin.used_influences)
                 {
-                    if (model.skeleton.has_value() && skin.joint_indices[s] >= joint_count)
+                    if (skin.joint_indices[s] >= joint_count || skin.weights[s] < 0.0F)
                         return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
                 }
                 else
                 {
-                    if (skin.joint_indices[s] != 0U || skin.weights[s] != 0.0F)
+                    if (skin.joint_indices[s] != 0U || skin.weights[s] != 0.0F ||
+                        std::signbit(skin.weights[s]))
+                    {
                         return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+                    }
                 }
                 if (auto ok = writer.WriteU32(skin.joint_indices[s]); !ok)
                     return ok;
@@ -1242,8 +1266,8 @@ private:
     auto position_count = reader.ReadU32();
     if (!position_count)
         return std::unexpected(position_count.error());
-    if (*position_count > limits.maximum_elements_per_vector)
-        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    if (auto ok = CheckVectorReserve(*position_count, limits.maximum_elements_per_vector, reader, 12ULL); !ok)
+        return std::unexpected(ok.error());
     model.mesh.positions.reserve(*position_count);
     for (std::uint32_t i = 0U; i < *position_count; ++i)
     {
@@ -1260,6 +1284,11 @@ private:
         return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
     if (*index_count % 3U != 0U)
         return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+    if (static_cast<std::uint64_t>(*index_count) >
+        static_cast<std::uint64_t>(reader.Remaining()) / 4ULL)
+    {
+        return std::unexpected(Error(CookedContainerErrorCode::TruncatedInput));
+    }
     model.mesh.triangle_indices.reserve(*index_count);
     for (std::uint32_t i = 0U; i < *index_count; ++i)
     {
@@ -1282,9 +1311,10 @@ private:
         auto joint_count = reader.ReadU32();
         if (!joint_count)
             return std::unexpected(joint_count.error());
-        if (*joint_count > kMaximumSkeletonJoints ||
-            *joint_count > limits.maximum_elements_per_vector)
-            return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+        const std::uint32_t max_joints =
+            std::min<std::uint32_t>(kMaximumSkeletonJoints, limits.maximum_elements_per_vector);
+        if (auto ok = CheckVectorReserve(*joint_count, max_joints, reader, 69ULL); !ok)
+            return std::unexpected(ok.error());
         skeleton.joints.reserve(*joint_count);
         for (std::uint32_t j = 0U; j < *joint_count; ++j)
         {
@@ -1326,11 +1356,18 @@ private:
         return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
     if (*has_skin == 1U)
     {
+        if (!model.skeleton.has_value())
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
         auto influence_count = reader.ReadU32();
         if (!influence_count)
             return std::unexpected(influence_count.error());
         if (*influence_count != model.mesh.positions.size())
             return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (static_cast<std::uint64_t>(*influence_count) >
+            static_cast<std::uint64_t>(reader.Remaining()) / 33ULL)
+        {
+            return std::unexpected(Error(CookedContainerErrorCode::TruncatedInput));
+        }
         std::vector<SkinInfluenceIR> influences;
         influences.reserve(*influence_count);
         for (std::uint32_t i = 0U; i < *influence_count; ++i)
@@ -1352,14 +1389,13 @@ private:
                     return std::unexpected(weight.error());
                 if (s < skin.used_influences)
                 {
-                    if (model.skeleton.has_value() &&
-                        *joint_idx >= model.skeleton->joints.size())
+                    if (*joint_idx >= model.skeleton->joints.size() || *weight < 0.0F)
                     {
                         return std::unexpected(
                             Error(CookedContainerErrorCode::InvalidSemanticData));
                     }
                 }
-                else if (*joint_idx != 0U || *weight != 0.0F)
+                else if (*joint_idx != 0U || *weight != 0.0F || std::signbit(*weight))
                 {
                     return std::unexpected(
                         Error(CookedContainerErrorCode::InvalidSemanticData));
@@ -1651,6 +1687,11 @@ std::expected<CookedAssetPackage, CookedContainerError> DeserializeCookedPackage
             std::uint64_t offset = 0U;
             std::uint64_t size = 0U;
         };
+        if (static_cast<std::uint64_t>(*chunk_count) >
+            static_cast<std::uint64_t>(reader.Remaining()) / 22ULL)
+        {
+            return std::unexpected(Error(CookedContainerErrorCode::TruncatedInput));
+        }
         std::vector<DirectoryEntry> directory;
         directory.reserve(*chunk_count);
 
@@ -1741,73 +1782,80 @@ std::expected<void, CookedContainerError> WriteCookedPackageAtomic(
     const std::filesystem::path& path, const CookedAssetPackage& package,
     const CookedContainerLimits& limits)
 {
-    if (path.empty())
-        return std::unexpected(Error(CookedContainerErrorCode::UnsafePath));
-    const std::filesystem::path filename = path.filename();
-    if (filename.empty() || filename == "." || filename == "..")
-        return std::unexpected(Error(CookedContainerErrorCode::UnsafePath));
-
-    std::error_code ec;
-    const std::filesystem::path parent = path.parent_path();
-    if (!parent.empty())
+    try
     {
-        const auto parent_status = std::filesystem::symlink_status(parent, ec);
-        if (ec || !IsNonLinkDirectoryType(parent_status))
+        if (path.empty())
             return std::unexpected(Error(CookedContainerErrorCode::UnsafePath));
-    }
+        const std::filesystem::path filename = path.filename();
+        if (filename.empty() || filename == "." || filename == "..")
+            return std::unexpected(Error(CookedContainerErrorCode::UnsafePath));
 
-    const auto target_status = std::filesystem::symlink_status(path, ec);
-    if (!ec && target_status.type() != std::filesystem::file_type::not_found &&
-        !IsNonLinkRegularType(target_status))
-    {
-        return std::unexpected(Error(CookedContainerErrorCode::UnsafePath));
-    }
-    if (ec && ec != std::errc::no_such_file_or_directory)
-        return std::unexpected(Error(CookedContainerErrorCode::UnsafePath));
-
-    auto serialized = SerializeCookedPackage(package, limits);
-    if (!serialized)
-        return std::unexpected(serialized.error());
-
-    static std::atomic<std::uint64_t> temp_counter{0U};
-    const std::uint64_t stamp = static_cast<std::uint64_t>(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-    const std::uint64_t seq = temp_counter.fetch_add(1U, std::memory_order_relaxed);
-    std::filesystem::path temp_path = path;
-    temp_path += ".oocook.tmp." + std::to_string(stamp) + "." + std::to_string(seq);
-
-    ec.clear();
-    const auto temp_status = std::filesystem::symlink_status(temp_path, ec);
-    if (!ec && temp_status.type() != std::filesystem::file_type::not_found)
-        return std::unexpected(Error(CookedContainerErrorCode::UnsafePath));
-
-    {
-        std::ofstream output(temp_path, std::ios::binary | std::ios::trunc);
-        if (!output)
-            return std::unexpected(Error(CookedContainerErrorCode::IoError));
-        if (!serialized->empty())
+        std::error_code ec;
+        const std::filesystem::path parent = path.parent_path();
+        if (!parent.empty())
         {
-            output.write(reinterpret_cast<const char*>(serialized->data()),
-                static_cast<std::streamsize>(serialized->size()));
+            const auto parent_status = std::filesystem::symlink_status(parent, ec);
+            if (ec || !IsNonLinkDirectoryType(parent_status))
+                return std::unexpected(Error(CookedContainerErrorCode::UnsafePath));
         }
-        output.flush();
-        if (!output.good())
+
+        const auto target_status = std::filesystem::symlink_status(path, ec);
+        if (!ec && target_status.type() != std::filesystem::file_type::not_found &&
+            !IsNonLinkRegularType(target_status))
         {
-            output.close();
-            std::filesystem::remove(temp_path, ec);
+            return std::unexpected(Error(CookedContainerErrorCode::UnsafePath));
+        }
+        if (ec && ec != std::errc::no_such_file_or_directory)
+            return std::unexpected(Error(CookedContainerErrorCode::UnsafePath));
+
+        auto serialized = SerializeCookedPackage(package, limits);
+        if (!serialized)
+            return std::unexpected(serialized.error());
+
+        static std::atomic<std::uint64_t> temp_counter{0U};
+        const std::uint64_t stamp = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::uint64_t seq = temp_counter.fetch_add(1U, std::memory_order_relaxed);
+        std::filesystem::path temp_path = path;
+        temp_path += ".oocook.tmp." + std::to_string(stamp) + "." + std::to_string(seq);
+
+        ec.clear();
+        const auto temp_status = std::filesystem::symlink_status(temp_path, ec);
+        if (!ec && temp_status.type() != std::filesystem::file_type::not_found)
+            return std::unexpected(Error(CookedContainerErrorCode::UnsafePath));
+
+        {
+            std::ofstream output(temp_path, std::ios::binary | std::ios::trunc);
+            if (!output)
+                return std::unexpected(Error(CookedContainerErrorCode::IoError));
+            if (!serialized->empty())
+            {
+                output.write(reinterpret_cast<const char*>(serialized->data()),
+                    static_cast<std::streamsize>(serialized->size()));
+            }
+            output.flush();
+            if (!output.good())
+            {
+                output.close();
+                std::filesystem::remove(temp_path, ec);
+                return std::unexpected(Error(CookedContainerErrorCode::IoError));
+            }
+        }
+
+        ec.clear();
+        std::filesystem::rename(temp_path, path, ec);
+        if (ec)
+        {
+            std::error_code cleanup_ec;
+            std::filesystem::remove(temp_path, cleanup_ec);
             return std::unexpected(Error(CookedContainerErrorCode::IoError));
         }
+        return {};
     }
-
-    ec.clear();
-    std::filesystem::rename(temp_path, path, ec);
-    if (ec)
+    catch (const std::bad_alloc&)
     {
-        std::error_code cleanup_ec;
-        std::filesystem::remove(temp_path, cleanup_ec);
-        return std::unexpected(Error(CookedContainerErrorCode::IoError));
+        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
     }
-    return {};
 }
 
 std::expected<CookedAssetPackage, CookedContainerError> ReadCookedPackageFile(

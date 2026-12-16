@@ -1,4 +1,5 @@
 #include "omega/asset/cooked_asset_container.h"
+#include "omega/asset/model_ir_validate.h"
 
 #include <algorithm>
 #include <array>
@@ -995,6 +996,291 @@ void TestAtomicFileHelpers()
             trunc_read.error().code == CookedContainerErrorCode::TruncatedInput,
         "ReadCookedPackageFile rejects truncated file with TruncatedInput");
 }
+
+void AppendU32LE(std::vector<std::byte>& out, const std::uint32_t value)
+{
+    out.push_back(static_cast<std::byte>(value & 0xFFU));
+    out.push_back(static_cast<std::byte>((value >> 8U) & 0xFFU));
+    out.push_back(static_cast<std::byte>((value >> 16U) & 0xFFU));
+    out.push_back(static_cast<std::byte>((value >> 24U) & 0xFFU));
+}
+
+void AppendU64LE(std::vector<std::byte>& out, const std::uint64_t value)
+{
+    for (std::size_t i = 0U; i < 8U; ++i)
+        out.push_back(static_cast<std::byte>((value >> (i * 8U)) & 0xFFU));
+}
+
+[[nodiscard]] std::vector<std::byte> BuildSingleChunkWireContainer(
+    const CookedChunkKind kind,
+    const std::string_view key,
+    const std::span<const std::byte> payload)
+{
+    std::vector<std::byte> bytes;
+    bytes.reserve(kCookedContainerHeaderBytes + 21U + key.size() + payload.size());
+    bytes.insert(bytes.end(), kCookedContainerMagic.begin(), kCookedContainerMagic.end());
+    AppendU32LE(bytes, kCookedContainerFormatVersion);
+    AppendU32LE(bytes, 0U); // flags
+    AppendU32LE(bytes, 1U); // chunk_count
+    AppendU32LE(bytes, 0U); // reserved
+    bytes.resize(kCookedContainerHeaderBytes, std::byte{0U});
+
+    // Directory entry 0
+    bytes.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(kind)));
+    AppendU32LE(bytes, static_cast<std::uint32_t>(key.size()));
+    for (const char ch : key)
+        bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+    AppendU64LE(bytes, 0ULL); // payload_offset
+    AppendU64LE(bytes, static_cast<std::uint64_t>(payload.size()));
+
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+    RecomputeHeaderDigest(bytes);
+    return bytes;
+}
+
+void TestPreValidationReserveDosRejection()
+{
+    const CookedContainerLimits defaults{};
+    const std::uint32_t max_elems = defaults.maximum_elements_per_vector;
+
+    // 1. Header declares maximum_chunks = 4096 in a 56-byte valid-SHA256 container.
+    {
+        std::vector<std::byte> wire;
+        wire.insert(wire.end(), kCookedContainerMagic.begin(), kCookedContainerMagic.end());
+        AppendU32LE(wire, kCookedContainerFormatVersion);
+        AppendU32LE(wire, 0U);
+        AppendU32LE(wire, defaults.maximum_chunks);
+        AppendU32LE(wire, 0U);
+        wire.resize(kCookedContainerHeaderBytes, std::byte{0U});
+        RecomputeHeaderDigest(wire);
+
+        const auto res = DeserializeCookedPackage(wire);
+        Expect(
+            !res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+            "inflated chunk_count in 56-byte container rejected with TruncatedInput");
+    }
+
+    // 2. SpatialMeshIR tiny payload declaring node_count = 4,194,304 (436+ MiB reserve DoS).
+    {
+        std::vector<std::byte> payload;
+        AppendU32LE(payload, 0U);        // vertex_count = 0
+        AppendU32LE(payload, 0U);        // triangle_count = 0
+        AppendU32LE(payload, 0U);        // leaf_ref_count = 0
+        AppendU32LE(payload, max_elems); // node_count = 4,194,304
+        const auto wire = BuildSingleChunkWireContainer(
+            CookedChunkKind::SpatialMesh, "dos/spatial_nodes", payload);
+        const auto res = DeserializeCookedPackage(wire);
+        Expect(
+            !res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+            "inflated SpatialMeshIR node_count rejected before reserve with TruncatedInput");
+    }
+
+    // 3. TextureStorageIR tiny payload declaring block_count = 4,194,304.
+    {
+        std::vector<std::byte> payload;
+        AppendU32LE(payload, 1U); // width
+        AppendU32LE(payload, 1U); // height
+        payload.push_back(static_cast<std::byte>(TextureSampleEncoding::Indexed8));
+        AppendU32LE(payload, max_elems); // block_count = 4,194,304
+        const auto wire = BuildSingleChunkWireContainer(
+            CookedChunkKind::TextureStorage, "dos/tex_blocks", payload);
+        const auto res = DeserializeCookedPackage(wire);
+        Expect(
+            !res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+            "inflated TextureStorageIR block_count rejected before reserve with TruncatedInput");
+    }
+
+    // 4. MaterialCatalogIR tiny payload declaring name_count = 4,194,304.
+    {
+        std::vector<std::byte> payload;
+        AppendU32LE(payload, max_elems); // name_count
+        const auto wire = BuildSingleChunkWireContainer(
+            CookedChunkKind::MaterialCatalog, "dos/mat_names", payload);
+        const auto res = DeserializeCookedPackage(wire);
+        Expect(
+            !res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+            "inflated MaterialCatalogIR name_count rejected before reserve with TruncatedInput");
+    }
+
+    // 5. MonoPcm16IR tiny payload declaring sample_count = 4,194,304.
+    {
+        std::vector<std::byte> payload;
+        AppendU32LE(payload, 22050U);    // sample_rate_hz
+        AppendU32LE(payload, max_elems); // sample_count
+        const auto wire = BuildSingleChunkWireContainer(
+            CookedChunkKind::MonoPcm16, "dos/pcm_samples", payload);
+        const auto res = DeserializeCookedPackage(wire);
+        Expect(
+            !res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+            "inflated MonoPcm16IR sample_count rejected before reserve with TruncatedInput");
+    }
+
+    // 6. ModelIR tiny payload declaring position_count = 4,194,304.
+    {
+        std::vector<std::byte> payload;
+        AppendU32LE(payload, max_elems); // position_count
+        const auto wire = BuildSingleChunkWireContainer(
+            CookedChunkKind::Model, "dos/model_positions", payload);
+        const auto res = DeserializeCookedPackage(wire);
+        Expect(
+            !res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+            "inflated ModelIR position_count rejected before reserve with TruncatedInput");
+    }
+}
+
+void TestModelIrInvariantParity()
+{
+    // Confirm valid round-tripped ModelIR passes ValidateModelIR directly.
+    {
+        const ModelIR valid_model = MakeSampleSkinnedModel();
+        const auto bytes = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "model/valid", .payload = valid_model}}});
+        Expect(bytes.has_value(), "valid skinned ModelIR serializes");
+        if (bytes)
+        {
+            const auto decoded = DeserializeCookedPackage(*bytes);
+            Expect(decoded.has_value() && decoded->chunks.size() == 1U, "valid skinned ModelIR deserializes");
+            if (decoded && decoded->chunks.size() == 1U)
+            {
+                const auto* decoded_model = std::get_if<ModelIR>(&decoded->chunks[0U].payload);
+                Expect(decoded_model != nullptr, "decoded chunk holds ModelIR");
+                if (decoded_model != nullptr)
+                {
+                    const auto validated = ValidateModelIR(*decoded_model);
+                    Expect(validated.has_value(), "deserialized ModelIR passes ValidateModelIR");
+                }
+            }
+        }
+    }
+
+    // 1. Serialize & deserialize rejection: skin_influences present without skeleton.
+    {
+        ModelIR skin_no_skel = MakeSampleSkinnedModel();
+        skin_no_skel.skeleton = std::nullopt;
+        const auto ser_res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "bad/skin_no_skel", .payload = skin_no_skel}}});
+        Expect(
+            !ser_res.has_value() && ser_res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+            "EncodeModel rejects skin_influences without skeleton");
+
+        // Wire payload: 1 vertex, 0 indices, has_skeleton = 0, has_skin = 1, 1 influence (0 used).
+        std::vector<std::byte> payload;
+        AppendU32LE(payload, 1U); // position_count
+        AppendU32LE(payload, 0U);
+        AppendU32LE(payload, 0U);
+        AppendU32LE(payload, 0U);
+        AppendU32LE(payload, 0U); // index_count
+        payload.push_back(std::byte{0U}); // has_skeleton = 0
+        payload.push_back(std::byte{1U}); // has_skin = 1
+        AppendU32LE(payload, 1U); // influence_count
+        payload.push_back(std::byte{0U}); // used_influences = 0
+        for (std::size_t s = 0U; s < kMaximumSkinInfluencesPerVertex; ++s)
+        {
+            AppendU32LE(payload, 0U);
+            AppendU32LE(payload, 0U);
+        }
+        const auto wire = BuildSingleChunkWireContainer(
+            CookedChunkKind::Model, "wire/skin_no_skel", payload);
+        const auto de_res = DeserializeCookedPackage(wire);
+        Expect(
+            !de_res.has_value() && de_res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+            "DecodeModel rejects wire skin_influences without skeleton");
+    }
+
+    // 2. Serialize & deserialize rejection: negative active skin weight.
+    {
+        ModelIR neg_weight = MakeSampleSkinnedModel();
+        (*neg_weight.skin_influences)[0U].weights[0U] = -0.25F;
+        const auto ser_res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "bad/neg_weight", .payload = neg_weight}}});
+        Expect(
+            !ser_res.has_value() && ser_res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+            "EncodeModel rejects negative active skin weight");
+
+        // Build valid baseline and patch active weight 1.0F -> -0.25F in skin section.
+        ModelIR base_model{};
+        base_model.mesh.positions = {Float3IR{0.0F, 0.0F, 0.0F}};
+        SkeletonIR skel{};
+        skel.joints = {JointIR{.name = "root", .parent_index = std::nullopt, .local_bind_transform = kIdentityMatrix4x4IR}};
+        base_model.skeleton = skel;
+        base_model.skin_influences = std::vector<SkinInfluenceIR>{
+            SkinInfluenceIR{
+                .joint_indices = {0U, 0U, 0U, 0U},
+                .weights = {0.75F, 0.0F, 0.0F, 0.0F},
+                .used_influences = 1U,
+            },
+        };
+        const auto valid_wire = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "wire/neg_weight", .payload = base_model}}});
+        Expect(valid_wire.has_value(), "single-vertex skinned model serializes");
+        if (valid_wire)
+        {
+            auto mutated = *valid_wire;
+            const std::uint32_t target_bits = std::bit_cast<std::uint32_t>(0.75F);
+            const std::uint32_t neg_bits = std::bit_cast<std::uint32_t>(-0.25F);
+            bool patched = false;
+            for (std::size_t i = kCookedContainerHeaderBytes; i + 4U <= mutated.size(); ++i)
+            {
+                const std::uint32_t word =
+                    static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(mutated[i])) |
+                    (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(mutated[i + 1U])) << 8U) |
+                    (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(mutated[i + 2U])) << 16U) |
+                    (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(mutated[i + 3U])) << 24U);
+                if (word == target_bits)
+                {
+                    WriteU32LE(mutated, i, neg_bits);
+                    patched = true;
+                    break;
+                }
+            }
+            Expect(patched, "located active 0.75F weight slot in wire stream");
+            RecomputeHeaderDigest(mutated);
+            const auto de_res = DeserializeCookedPackage(mutated);
+            Expect(
+                !de_res.has_value() && de_res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+                "DecodeModel rejects wire negative active skin weight");
+        }
+    }
+
+    // 3. Serialize & deserialize rejection: -0.0F in unused skin weight slot.
+    {
+        ModelIR neg_zero_unused = MakeSampleSkinnedModel();
+        (*neg_zero_unused.skin_influences)[0U].weights[3U] = -0.0F;
+        const auto ser_res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "bad/neg_zero_unused", .payload = neg_zero_unused}}});
+        Expect(
+            !ser_res.has_value() && ser_res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+            "EncodeModel rejects -0.0F in unused skin weight slot");
+
+        // Build valid 1-vertex skinned model and patch the final 4 bytes (unused slot 3 weight) to -0.0F.
+        ModelIR base_model{};
+        base_model.mesh.positions = {Float3IR{0.0F, 0.0F, 0.0F}};
+        SkeletonIR skel{};
+        skel.joints = {JointIR{.name = "root", .parent_index = std::nullopt, .local_bind_transform = kIdentityMatrix4x4IR}};
+        base_model.skeleton = skel;
+        base_model.skin_influences = std::vector<SkinInfluenceIR>{
+            SkinInfluenceIR{
+                .joint_indices = {0U, 0U, 0U, 0U},
+                .weights = {1.0F, 0.0F, 0.0F, 0.0F},
+                .used_influences = 1U,
+            },
+        };
+        const auto valid_wire = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "wire/neg_zero_unused", .payload = base_model}}});
+        Expect(valid_wire.has_value(), "single-vertex skinned model serializes for -0.0F wire test");
+        if (valid_wire)
+        {
+            auto mutated = *valid_wire;
+            const std::uint32_t neg_zero_bits = std::bit_cast<std::uint32_t>(-0.0F);
+            WriteU32LE(mutated, mutated.size() - 4U, neg_zero_bits);
+            RecomputeHeaderDigest(mutated);
+            const auto de_res = DeserializeCookedPackage(mutated);
+            Expect(
+                !de_res.has_value() && de_res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+                "DecodeModel rejects wire -0.0F in unused skin weight slot");
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -1005,6 +1291,8 @@ int main()
     TestCorruptionAndHeaderRejections();
     TestValidationAndBudgetRejections();
     TestAtomicFileHelpers();
+    TestPreValidationReserveDosRejection();
+    TestModelIrInvariantParity();
 
     if (g_failures != 0)
     {
