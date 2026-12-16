@@ -1,6 +1,7 @@
 #include "launcher_config.h"
 
 #include "omega/runtime/config_service.h"
+#include "omega/runtime/crash_recovery_sentinel.h"
 
 #include <array>
 #include <chrono>
@@ -226,6 +227,72 @@ int main()
               canonical_text->find("input.gamepad_enabled = true\n") != std::string::npos,
           "atomic replacement emits canonical key, separator, value, and LF "
           "records");
+
+    // Crash-recovery sentinel launcher integration checks.
+    {
+        using omega::launcher::ClearLauncherCrashRecovery;
+        using omega::launcher::DefaultLauncherCrashSentinelPath;
+        using omega::launcher::InspectLauncherCrashRecovery;
+
+        const std::filesystem::path sentinel_path = DefaultLauncherCrashSentinelPath(config_path);
+        Check(sentinel_path == root / "openomega-session.sentinel",
+              "DefaultLauncherCrashSentinelPath resolves sibling openomega-session.sentinel");
+        Check(DefaultLauncherCrashSentinelPath({}).empty(),
+              "DefaultLauncherCrashSentinelPath returns empty path for empty config path");
+
+        const auto absent_recovery = InspectLauncherCrashRecovery(config_path);
+        Check(absent_recovery.has_value() && !absent_recovery->sentinel_present &&
+                  !absent_recovery->prior_unclean_exit &&
+                  absent_recovery->consecutive_unclean_starts == 0U &&
+                  !absent_recovery->recommend_safe_mode,
+              "InspectLauncherCrashRecovery reports clean absent state before any crash");
+
+        const auto active_session = omega::runtime::BeginCrashRecoverySession(sentinel_path);
+        Check(active_session.has_value() && std::filesystem::exists(sentinel_path, file_error) &&
+                  !file_error,
+              "active runtime session creates sibling launcher crash sentinel");
+
+        const auto detected_recovery = InspectLauncherCrashRecovery(config_path);
+        Check(detected_recovery.has_value() && detected_recovery->sentinel_present &&
+                  detected_recovery->prior_unclean_exit &&
+                  detected_recovery->consecutive_unclean_starts == 1U &&
+                  detected_recovery->recommend_safe_mode,
+              "InspectLauncherCrashRecovery detects active unclean crash sentinel");
+
+        const auto cleared_recovery = ClearLauncherCrashRecovery(config_path);
+        Check(cleared_recovery.has_value() &&
+                  !std::filesystem::exists(sentinel_path, file_error) && !file_error,
+              "ClearLauncherCrashRecovery removes the crash sentinel completely");
+
+        const auto post_clear = InspectLauncherCrashRecovery(config_path);
+        Check(post_clear.has_value() && !post_clear->sentinel_present &&
+                  !post_clear->prior_unclean_exit && !post_clear->recommend_safe_mode,
+              "InspectLauncherCrashRecovery reports clean state after clear");
+
+        Check(WriteTextFile(sentinel_path, "C:/" "Users/PrivateUser/SecretVault/raw-secret\n"),
+              "corrupt crash sentinel fixture with private canary bytes is written");
+        const auto corrupt_recovery = InspectLauncherCrashRecovery(config_path);
+        CheckSanitizedFailure(
+            corrupt_recovery,
+            "corrupt crash sentinel fails inspection without leaking host path or raw content");
+        Check(ClearLauncherCrashRecovery(config_path).has_value() &&
+                  !std::filesystem::exists(sentinel_path, file_error) && !file_error,
+              "ClearLauncherCrashRecovery removes corrupt crash sentinel");
+
+        const std::filesystem::path traversal_config = root / "sub" / ".." / "openomega.cfg";
+        CheckSanitizedFailure(
+            InspectLauncherCrashRecovery(traversal_config),
+            "InspectLauncherCrashRecovery rejects '..' traversal without leaking host path");
+        CheckSanitizedFailure(
+            ClearLauncherCrashRecovery(traversal_config),
+            "ClearLauncherCrashRecovery rejects '..' traversal without leaking host path");
+        CheckSanitizedFailure(
+            InspectLauncherCrashRecovery({}),
+            "InspectLauncherCrashRecovery rejects empty config path with sanitized diagnostic");
+        CheckSanitizedFailure(
+            ClearLauncherCrashRecovery({}),
+            "ClearLauncherCrashRecovery rejects empty config path with sanitized diagnostic");
+    }
 
     std::filesystem::remove_all(root, file_error);
     Check(!file_error, "the launcher config test directory is removed");

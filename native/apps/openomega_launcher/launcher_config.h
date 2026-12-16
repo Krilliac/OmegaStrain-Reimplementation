@@ -1,5 +1,7 @@
 #pragma once
 
+#include "omega/runtime/crash_recovery_sentinel.h"
+
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -32,4 +34,23 @@ struct LauncherPreferences
 // configuration path, selected data path, or raw setting value.
 [[nodiscard]] std::expected<void, std::string> SaveLauncherPreferencesAtomically(
     const std::filesystem::path& config_path, const LauncherPreferences& preferences);
+
+// [launcher UI thread; pure] Resolves the sibling crash-recovery sentinel path
+// (`openomega-session.sentinel`) next to `config_path`. Returns an empty path
+// if `config_path` is empty or does not name a regular file leaf.
+[[nodiscard]] std::filesystem::path DefaultLauncherCrashSentinelPath(
+    const std::filesystem::path& config_path);
+
+// [launcher UI thread] Inspects the sibling crash-recovery sentinel next to
+// `config_path`. Missing sentinels resolve cleanly with `sentinel_present == false`.
+// Returned error diagnostics are strictly sanitized and never include host paths
+// or sentinel file contents.
+[[nodiscard]] std::expected<runtime::CrashRecoveryInspection, std::string>
+InspectLauncherCrashRecovery(const std::filesystem::path& config_path);
+
+// [launcher UI thread] Clears the sibling crash-recovery sentinel next to
+// `config_path` via runtime::MarkCleanShutdown so clean resets leave zero
+// residual sentinel file. Returned error diagnostics never include host paths.
+[[nodiscard]] std::expected<void, std::string> ClearLauncherCrashRecovery(
+    const std::filesystem::path& config_path);
 } // namespace omega::launcher

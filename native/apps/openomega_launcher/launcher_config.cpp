@@ -489,4 +489,75 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
         return std::unexpected(std::move(temporary).error());
     return ReplaceConfigFile(*temporary, config_path);
 }
+
+std::filesystem::path DefaultLauncherCrashSentinelPath(const std::filesystem::path& config_path)
+{
+    if (config_path.empty())
+        return {};
+    const std::filesystem::path leaf = config_path.filename();
+    if (leaf.empty() || leaf == "." || leaf == "..")
+        return {};
+    const std::filesystem::path parent = config_path.parent_path();
+    if (parent.empty())
+        return std::filesystem::path("openomega-session.sentinel");
+    return parent / "openomega-session.sentinel";
+}
+
+std::expected<runtime::CrashRecoveryInspection, std::string> InspectLauncherCrashRecovery(
+    const std::filesystem::path& config_path)
+{
+    try
+    {
+        const std::filesystem::path sentinel_path = DefaultLauncherCrashSentinelPath(config_path);
+        if (sentinel_path.empty())
+        {
+            return std::unexpected(
+                std::string("launcher crash recovery: config path is unsafe or empty"));
+        }
+        auto inspected = runtime::InspectCrashRecoverySentinel(sentinel_path);
+        if (!inspected)
+        {
+            const std::string detail =
+                inspected.error().message.empty()
+                    ? std::string(runtime::CrashRecoveryErrorCodeName(inspected.error().code))
+                    : inspected.error().message;
+            return std::unexpected("launcher crash recovery: " + detail);
+        }
+        return *inspected;
+    }
+    catch (...)
+    {
+        return std::unexpected(
+            std::string("launcher crash recovery: unable to inspect crash recovery sentinel"));
+    }
+}
+
+std::expected<void, std::string> ClearLauncherCrashRecovery(
+    const std::filesystem::path& config_path)
+{
+    try
+    {
+        const std::filesystem::path sentinel_path = DefaultLauncherCrashSentinelPath(config_path);
+        if (sentinel_path.empty())
+        {
+            return std::unexpected(
+                std::string("launcher crash recovery: config path is unsafe or empty"));
+        }
+        auto cleared = runtime::MarkCleanShutdown(sentinel_path);
+        if (!cleared)
+        {
+            const std::string detail =
+                cleared.error().message.empty()
+                    ? std::string(runtime::CrashRecoveryErrorCodeName(cleared.error().code))
+                    : cleared.error().message;
+            return std::unexpected("launcher crash recovery: " + detail);
+        }
+        return {};
+    }
+    catch (...)
+    {
+        return std::unexpected(
+            std::string("launcher crash recovery: unable to clear crash recovery sentinel"));
+    }
+}
 } // namespace omega::launcher
