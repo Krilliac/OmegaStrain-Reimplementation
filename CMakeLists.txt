@@ -241,6 +241,7 @@ add_library(omega_runtime STATIC
     native/src/runtime/animated_actor_mesh.cpp
     native/src/runtime/animation_clip.cpp
     native/src/runtime/asset_service.cpp
+    native/src/runtime/audio_mix_stream.cpp
     native/src/runtime/audio_mixer.cpp
     native/src/runtime/cooked_sandbox_loader.cpp
     native/src/runtime/canonical_level_render_pages.cpp
@@ -1813,6 +1814,32 @@ if(BUILD_TESTING)
     add_test(NAME omega_audio_mixer_tests
         COMMAND omega_audio_mixer_tests)
     set_tests_properties(omega_audio_mixer_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_audio_mix_stream_tests
+        native/tests/audio_mix_stream_tests.cpp
+    )
+    target_link_libraries(omega_audio_mix_stream_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_audio_mix_stream_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_audio_mix_stream_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_audio_mix_stream_tests
+        COMMAND omega_audio_mix_stream_tests)
+    set_tests_properties(omega_audio_mix_stream_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_cooked_asset_cache_tests
         native/tests/cooked_asset_cache_tests.cpp

@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Turnkey visual game-launch smoke harness for OpenOmega.
+
+Launches a supplied ``openomega.exe`` in an isolated temporary ``LOCALAPPDATA``
+across selectable modes (``menu``, ``sandbox``, ``cooked-sandbox``), captures
+the ``--screenshot-frame=N --frames=M`` BMP output, verifies exit code 0 and
+non-blank/non-uniform pixel variance, converts BMP -> PNG via stdlib ``zlib``
+and ``struct`` into ``--out-dir``, and prints a clean JSON summary.
+
+Zero hardcoded user/drive paths; enforces ancestor-chain symlink/reparse-point
+checks on inputs and output directories.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Sequence
+
+SUPPORTED_MODES: tuple[str, ...] = ("menu", "sandbox", "cooked-sandbox")
+DEFAULT_FRAMES = 4
+DEFAULT_SCREENSHOT_FRAME = 3
+DEFAULT_TIMEOUT_SECONDS = 30.0
+MAX_TIMEOUT_SECONDS = 120.0
+MAX_BMP_BYTES = 64 * 1024 * 1024
+MAX_IMAGE_DIM = 8192
+FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+class SmokeHarnessError(Exception):
+    """Fail-closed error raised by path, subprocess, or image validation."""
+
+
+@dataclass(frozen=True)
+class FrameMetrics:
+    width: int
+    height: int
+    distinct_colors: int
+    luma_mean: float
+    luma_stddev: float
+    non_uniform_ok: bool
+
+
+@dataclass(frozen=True)
+class ModeSmokeResult:
+    mode: str
+    ok: bool
+    exit_code: int | None
+    width: int
+    height: int
+    distinct_colors: int
+    luma_stddev: float
+    non_uniform_ok: bool
+    png_name: str | None
+    png_bytes: int
+    errors: list[str]
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    return bool(file_attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def ensure_no_symlink_in_chain(path: Path, *, require_exists: bool) -> Path:
+    """Reject symlinks and Windows reparse points on path and every existing ancestor."""
+    raw = Path(os.path.abspath(str(path)))
+    # Walk from filesystem root down to leaf so junctions anywhere above fail closed.
+    parts = raw.parts
+    if not parts:
+        raise SmokeHarnessError("empty filesystem path")
+
+    cur = Path(parts[0])
+    if _is_reparse_or_symlink(cur):
+        raise SmokeHarnessError("symlink or reparse point rejected in path chain")
+    for part in parts[1:]:
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            raise SmokeHarnessError("symlink or reparse point rejected in path chain")
+
+    if require_exists and not raw.exists():
+        raise SmokeHarnessError("required path does not exist")
+    return raw
+
+
+def parse_bmp_to_rgba8(bmp_bytes: bytes) -> tuple[int, int, bytes]:
+    """Decode uncompressed 24-bit BGR or 32-bit BGRA BMP into top-down RGBA8 bytes."""
+    if len(bmp_bytes) < 54:
+        raise SmokeHarnessError("BMP file is truncated (< 54 bytes)")
+    if len(bmp_bytes) > MAX_BMP_BYTES:
+        raise SmokeHarnessError("BMP file exceeds bounded size ceiling")
+    if bmp_bytes[0:2] != b"BM":
+        raise SmokeHarnessError("invalid BMP signature (expected 'BM')")
+
+    pixel_offset = struct.unpack_from("<I", bmp_bytes, 10)[0]
+    dib_size = struct.unpack_from("<I", bmp_bytes, 14)[0]
+    if dib_size < 40 or 14 + dib_size > len(bmp_bytes):
+        raise SmokeHarnessError("unsupported or truncated BMP DIB header")
+
+    width, height_signed, planes, bpp, compression = struct.unpack_from(
+        "<iiHHI", bmp_bytes, 18
+    )
+    if planes != 1:
+        raise SmokeHarnessError("invalid BMP plane count")
+    if width <= 0 or width > MAX_IMAGE_DIM:
+        raise SmokeHarnessError("BMP width out of supported bounds")
+    if height_signed == 0 or abs(height_signed) > MAX_IMAGE_DIM:
+        raise SmokeHarnessError("BMP height out of supported bounds")
+    if bpp not in (24, 32):
+        raise SmokeHarnessError(f"unsupported BMP bit depth {bpp} (expected 24 or 32)")
+    if compression not in (0, 3):
+        raise SmokeHarnessError(f"unsupported BMP compression {compression}")
+
+    height = abs(height_signed)
+    top_down = height_signed < 0
+    bytes_per_pixel = bpp // 8
+    row_stride = ((width * bytes_per_pixel + 3) // 4) * 4
+    required_end = pixel_offset + row_stride * height
+    if pixel_offset < 14 + dib_size or required_end > len(bmp_bytes):
+        raise SmokeHarnessError("BMP pixel payload is truncated")
+
+    out = bytearray(width * height * 4)
+    for out_y in range(height):
+        src_y = out_y if top_down else (height - 1 - out_y)
+        src_row_start = pixel_offset + src_y * row_stride
+        dst_row_start = out_y * width * 4
+        if bytes_per_pixel == 3:
+            for x in range(width):
+                s = src_row_start + x * 3
+                d = dst_row_start + x * 4
+                out[d] = bmp_bytes[s + 2]      # R
+                out[d + 1] = bmp_bytes[s + 1]  # G
+                out[d + 2] = bmp_bytes[s]      # B
+                out[d + 3] = 255               # A
+        else:
+            for x in range(width):
+                s = src_row_start + x * 4
+                d = dst_row_start + x * 4
+                out[d] = bmp_bytes[s + 2]      # R
+                out[d + 1] = bmp_bytes[s + 1]  # G
+                out[d + 2] = bmp_bytes[s]      # B
+                out[d + 3] = 255               # Opaque framebuffer output
+
+    return width, height, bytes(out)
+
+
+def compute_frame_metrics(
+    width: int,
+    height: int,
+    rgba: bytes,
+    *,
+    min_distinct_colors: int = 2,
+    min_luma_stddev: float = 1.0,
+) -> FrameMetrics:
+    """Measure pixel diversity and luminance variance to detect blank/uniform frames."""
+    pixel_count = width * height
+    if pixel_count <= 0 or len(rgba) != pixel_count * 4:
+        raise SmokeHarnessError("invalid RGBA8 buffer dimensions")
+
+    seen: set[int] = set()
+    luma_sum = 0.0
+    luma_sq_sum = 0.0
+
+    # Sample every pixel for small frames; stride deterministically only for very large frames
+    # while keeping exact pixel coverage on standard 640x448 / 1280x720 captures.
+    mv = memoryview(rgba)
+    for offset in range(0, len(rgba), 4):
+        r = mv[offset]
+        g = mv[offset + 1]
+        b = mv[offset + 2]
+        if len(seen) < 256:
+            seen.add((r << 16) | (g << 8) | b)
+        luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        luma_sum += luma
+        luma_sq_sum += luma * luma
+
+    mean = luma_sum / pixel_count
+    variance = max(0.0, (luma_sq_sum / pixel_count) - (mean * mean))
+    stddev = math.sqrt(variance)
+    distinct = len(seen)
+    non_uniform_ok = distinct >= min_distinct_colors and stddev >= min_luma_stddev
+
+    return FrameMetrics(
+        width=width,
+        height=height,
+        distinct_colors=distinct,
+        luma_mean=round(mean, 4),
+        luma_stddev=round(stddev, 4),
+        non_uniform_ok=non_uniform_ok,
+    )
+
+
+def _png_chunk(chunk_type: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type)
+    crc = zlib.crc32(payload, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + chunk_type + payload + struct.pack(">I", crc)
+
+
+def encode_rgba8_to_png(width: int, height: int, rgba: bytes) -> bytes:
+    """Encode top-down RGBA8 pixels to a valid PNG using stdlib zlib/struct only."""
+    if width <= 0 or height <= 0 or width > MAX_IMAGE_DIM or height > MAX_IMAGE_DIM:
+        raise SmokeHarnessError("PNG dimensions out of bounds")
+    if len(rgba) != width * height * 4:
+        raise SmokeHarnessError("RGBA8 byte length does not match width * height * 4")
+
+    row_bytes = width * 4
+    raw_scanlines = bytearray((row_bytes + 1) * height)
+    mv = memoryview(rgba)
+    for y in range(height):
+        dst = y * (row_bytes + 1)
+        raw_scanlines[dst] = 0  # Filter type 0 (None)
+        raw_scanlines[dst + 1 : dst + 1 + row_bytes] = mv[y * row_bytes : (y + 1) * row_bytes]
+
+    compressed = zlib.compress(bytes(raw_scanlines), level=6)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", compressed)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def build_mode_args(
+    mode: str,
+    *,
+    frames: int,
+    screenshot_frame: int,
+    cooked_package: Path | None = None,
+) -> list[str]:
+    """Construct openomega CLI arguments for one smoke mode."""
+    if mode not in SUPPORTED_MODES:
+        raise SmokeHarnessError(f"unsupported smoke mode: {mode!r}")
+    if frames < 1 or screenshot_frame < 1 or screenshot_frame > frames:
+        raise SmokeHarnessError("require 1 <= screenshot_frame <= frames")
+
+    common = [f"--frames={frames}", f"--screenshot-frame={screenshot_frame}"]
+    if mode == "menu":
+        return common
+    if mode == "sandbox":
+        return [
+            "--developer-diagnostics",
+            "--3d-sandbox",
+            "--start-diagnostic-play",
+            *common,
+        ]
+    if mode == "cooked-sandbox":
+        if cooked_package is None:
+            raise SmokeHarnessError("cooked-sandbox mode requires --cooked-package")
+        safe_pkg = ensure_no_symlink_in_chain(cooked_package, require_exists=True)
+        if not safe_pkg.is_file():
+            raise SmokeHarnessError("--cooked-package must be a regular file")
+        return [
+            "--developer-diagnostics",
+            "--3d-sandbox",
+            "--start-diagnostic-play",
+            f"--cooked-package={safe_pkg}",
+            *common,
+        ]
+    raise SmokeHarnessError(f"unsupported smoke mode: {mode!r}")
+
+
+def _find_captured_bmp(localappdata_root: Path) -> Path:
+    screenshots_dir = localappdata_root / "OpenOmega" / "screenshots"
+    candidates: list[Path] = []
+    if screenshots_dir.is_dir():
+        ensure_no_symlink_in_chain(screenshots_dir, require_exists=True)
+        for entry in sorted(screenshots_dir.iterdir()):
+            if entry.name.lower().endswith(".bmp"):
+                candidates.append(entry)
+    if not candidates:
+        raise SmokeHarnessError("no screenshot BMP was written in isolated LOCALAPPDATA")
+    bmp_path = ensure_no_symlink_in_chain(candidates[0], require_exists=True)
+    if not bmp_path.is_file():
+        raise SmokeHarnessError("captured screenshot path is not a regular file")
+    return bmp_path
+
+
+def run_mode_smoke(
+    exe_path: Path,
+    mode: str,
+    out_dir: Path,
+    *,
+    frames: int = DEFAULT_FRAMES,
+    screenshot_frame: int = DEFAULT_SCREENSHOT_FRAME,
+    cooked_package: Path | None = None,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    min_distinct_colors: int = 2,
+    min_luma_stddev: float = 1.0,
+) -> ModeSmokeResult:
+    """Launch openomega in isolated LOCALAPPDATA, verify screenshot variance, and emit PNG."""
+    errors: list[str] = []
+    exit_code: int | None = None
+
+    try:
+        safe_exe = ensure_no_symlink_in_chain(exe_path, require_exists=True)
+        if not safe_exe.is_file():
+            raise SmokeHarnessError("--exe must point to a regular executable file")
+        safe_out_dir = ensure_no_symlink_in_chain(out_dir, require_exists=False)
+        safe_out_dir.mkdir(parents=True, exist_ok=True)
+        ensure_no_symlink_in_chain(safe_out_dir, require_exists=True)
+
+        if (
+            not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0.0
+            or timeout_seconds > MAX_TIMEOUT_SECONDS
+        ):
+            raise SmokeHarnessError(f"timeout must be in (0, {MAX_TIMEOUT_SECONDS}] seconds")
+
+        cli_args = build_mode_args(
+            mode,
+            frames=frames,
+            screenshot_frame=screenshot_frame,
+            cooked_package=cooked_package,
+        )
+
+        with tempfile.TemporaryDirectory(prefix=f"openomega-smoke-{mode}-") as tmp_dir:
+            tmp_root = ensure_no_symlink_in_chain(Path(tmp_dir), require_exists=True)
+            child_env = dict(os.environ)
+            child_env["LOCALAPPDATA"] = str(tmp_root)
+            child_env["XDG_DATA_HOME"] = str(tmp_root)
+            child_env["SDL_AUDIO_DRIVER"] = "dummy"
+            child_env["OPENOMEGA_DISABLE_STARTUP_DIALOG"] = "1"
+
+            proc = subprocess.run(
+                [str(safe_exe), *cli_args],
+                env=child_env,
+                cwd=str(safe_exe.parent),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            exit_code = proc.returncode
+            if exit_code != 0:
+                errors.append(f"executable exited with non-zero code {exit_code}")
+                return ModeSmokeResult(
+                    mode=mode,
+                    ok=False,
+                    exit_code=exit_code,
+                    width=0,
+                    height=0,
+                    distinct_colors=0,
+                    luma_stddev=0.0,
+                    non_uniform_ok=False,
+                    png_name=None,
+                    png_bytes=0,
+                    errors=errors,
+                )
+
+            bmp_path = _find_captured_bmp(tmp_root)
+            if bmp_path.stat().st_size > MAX_BMP_BYTES:
+                raise SmokeHarnessError("captured BMP exceeds bounded size ceiling")
+            bmp_bytes = bmp_path.read_bytes()
+            width, height, rgba = parse_bmp_to_rgba8(bmp_bytes)
+            metrics = compute_frame_metrics(
+                width,
+                height,
+                rgba,
+                min_distinct_colors=min_distinct_colors,
+                min_luma_stddev=min_luma_stddev,
+            )
+            png_bytes = encode_rgba8_to_png(width, height, rgba)
+
+            png_name = f"{mode}.png"
+            png_path = safe_out_dir / png_name
+            ensure_no_symlink_in_chain(png_path, require_exists=False)
+            png_path.write_bytes(png_bytes)
+
+            if not metrics.non_uniform_ok:
+                errors.append(
+                    f"captured frame failed non-uniform variance check "
+                    f"(distinct_colors={metrics.distinct_colors}, luma_stddev={metrics.luma_stddev})"
+                )
+
+            return ModeSmokeResult(
+                mode=mode,
+                ok=len(errors) == 0,
+                exit_code=exit_code,
+                width=metrics.width,
+                height=metrics.height,
+                distinct_colors=metrics.distinct_colors,
+                luma_stddev=metrics.luma_stddev,
+                non_uniform_ok=metrics.non_uniform_ok,
+                png_name=png_name,
+                png_bytes=len(png_bytes),
+                errors=errors,
+            )
+    except subprocess.TimeoutExpired:
+        errors.append(f"executable timed out after {timeout_seconds}s")
+    except (OSError, SmokeHarnessError) as exc:
+        errors.append(str(exc))
+
+    return ModeSmokeResult(
+        mode=mode,
+        ok=False,
+        exit_code=exit_code,
+        width=0,
+        height=0,
+        distinct_colors=0,
+        luma_stddev=0.0,
+        non_uniform_ok=False,
+        png_name=None,
+        png_bytes=0,
+        errors=errors,
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="launch_openomega_smoke.py",
+        description=(
+            "Launch openomega.exe across selectable smoke modes in isolated "
+            "LOCALAPPDATA, verify non-blank screenshots, and emit PNGs + JSON."
+        ),
+    )
+    parser.add_argument(
+        "--exe",
+        type=Path,
+        required=True,
+        help="Path to the built openomega executable.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Directory to write converted PNG screenshots into (no symlinks/reparse points).",
+    )
+    parser.add_argument(
+        "--mode",
+        action="append",
+        choices=SUPPORTED_MODES,
+        dest="modes",
+        help="Smoke mode to run (repeatable; defaults to menu and sandbox).",
+    )
+    parser.add_argument(
+        "--cooked-package",
+        type=Path,
+        default=None,
+        help="Path to an OOCOOK01 package (required when --mode cooked-sandbox is selected).",
+    )
+    parser.add_argument(
+        "--frames",
+        type=int,
+        default=DEFAULT_FRAMES,
+        help=f"Total frames to render per mode (default: {DEFAULT_FRAMES}).",
+    )
+    parser.add_argument(
+        "--screenshot-frame",
+        type=int,
+        default=DEFAULT_SCREENSHOT_FRAME,
+        help=f"1-based frame index to capture (default: {DEFAULT_SCREENSHOT_FRAME}).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help=f"Per-mode timeout in seconds (default: {DEFAULT_TIMEOUT_SECONDS}).",
+    )
+    parser.add_argument(
+        "--min-distinct-colors",
+        type=int,
+        default=2,
+        help="Minimum distinct RGB colors required for a non-blank frame (default: 2).",
+    )
+    parser.add_argument(
+        "--min-luma-stddev",
+        type=float,
+        default=1.0,
+        help="Minimum luminance standard deviation required (default: 1.0).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    modes = args.modes if args.modes else ["menu", "sandbox"]
+
+    results = [
+        run_mode_smoke(
+            args.exe,
+            mode,
+            args.out_dir,
+            frames=args.frames,
+            screenshot_frame=args.screenshot_frame,
+            cooked_package=args.cooked_package,
+            timeout_seconds=args.timeout,
+            min_distinct_colors=args.min_distinct_colors,
+            min_luma_stddev=args.min_luma_stddev,
+        )
+        for mode in modes
+    ]
+    overall_ok = all(r.ok for r in results)
+    summary = {
+        "ok": overall_ok,
+        "frames": args.frames,
+        "screenshot_frame": args.screenshot_frame,
+        "modes": [asdict(r) for r in results],
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0 if overall_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
