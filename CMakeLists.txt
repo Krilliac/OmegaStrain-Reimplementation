@@ -48,6 +48,7 @@ option(OMEGA_RUN_GPU_SMOKE_TEST
 
 add_library(omega_core STATIC
     native/src/archive/hog_archive.cpp
+    native/src/asset/cooked_asset_container.cpp
     native/src/asset/interchange_exporters.cpp
     native/src/asset/model_ir_validate.cpp
     native/src/asset/pop_terrain_index.cpp
@@ -3617,6 +3618,33 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_core_tests COMMAND omega_core_tests)
     set_tests_properties(omega_core_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(omega_cooked_asset_container_tests
+        native/tests/cooked_asset_container_tests.cpp
+    )
+    target_link_libraries(omega_cooked_asset_container_tests PRIVATE omega_core)
+    if(MSVC)
+        target_compile_options(omega_cooked_asset_container_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_cooked_asset_container_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_cooked_asset_container_tests
+        COMMAND omega_cooked_asset_container_tests
+    )
+    set_tests_properties(omega_cooked_asset_container_tests PROPERTIES TIMEOUT 5)
 
     add_executable(omega_frontend_tdx_decoder_tests
         native/tests/frontend_tdx_decoder_tests.cpp
