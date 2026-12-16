@@ -100,6 +100,26 @@ struct OmegaAppTestAccess final
         return app.native_persistence_ ? &app.native_persistence_->database() : nullptr;
     }
 
+    [[nodiscard]] static runtime::CookedGenerationId CookedCacheActiveGeneration(
+        const OmegaApp& app) noexcept
+    {
+        return app.cooked_asset_cache_ ? app.cooked_asset_cache_->ActiveGeneration() : 0U;
+    }
+
+    [[nodiscard]] static bool ReplaceCookedCacheWithTightBudget(
+        OmegaApp& app, const std::uint32_t max_total_chunks)
+    {
+        auto tight = runtime::CookedAssetCache::Create(runtime::CookedAssetCacheConfig{
+            .maximum_generations = 8U,
+            .maximum_total_chunks = max_total_chunks,
+            .maximum_total_bytes = 64ULL * 1024ULL * 1024ULL,
+        });
+        if (!tight)
+            return false;
+        app.cooked_asset_cache_.emplace(std::move(*tight));
+        return true;
+    }
+
     [[nodiscard]] static runtime::RenderMeshPoolSnapshot HostMeshSnapshot(
         const OmegaApp& app) noexcept
     {
@@ -1547,6 +1567,34 @@ void TestCookedPackageHotReloadAndCorruptPreservation(
                       Access::FirstResidentMeshHandle(app) == handle_v2,
                 "interactive F5 on corrupt package preserves live v2 scene without aborting");
 
+            // Regression for Wave 5 BLOCKING #1 (part A): container-valid OOCOOK01
+            // containing 0 renderable spatial meshes (audio-only) must fail closed
+            // WITHOUT advancing cooked_asset_cache_->ActiveGeneration() and without
+            // disturbing the live v2 scene or GPU residency.
+            {
+                omega::asset::CookedAssetPackage audio_only_pkg{};
+                omega::asset::MonoPcm16IR cue{};
+                cue.sample_rate_hz = 48000U;
+                cue.samples.assign(2400U, static_cast<std::int16_t>(3000));
+                audio_only_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+                    .key = "audio/only_cue",
+                    .payload = std::move(cue),
+                });
+                Check(omega::asset::WriteCookedPackageAtomic(pkg_path, audio_only_pkg).has_value(),
+                    "audio-only valid OOCOOK01 package writes atomically");
+                auto audio_only_reload = app.ReloadCookedSandboxPackage();
+                const auto snap_after_audio_only = app.sandbox_3d_snapshot();
+                Check(!audio_only_reload.has_value() && snap_after_audio_only &&
+                          Access::CookedCacheActiveGeneration(app) == 2U &&
+                          snap_after_audio_only->cooked_cache_generation == 2U &&
+                          snap_after_audio_only->cooked_reload_count == 1U &&
+                          Access::HostMeshSnapshot(app).resident_slots == 5U &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots ==
+                              gpu_host_v1.textures.resident_slots &&
+                          Access::FirstResidentMeshHandle(app) == handle_v2,
+                    "reloading container-valid 0-mesh OOCOOK01 fails closed without advancing CookedAssetCache generation or leaking GPU resources");
+            }
+
             // Write valid v3 package (floor z = 12.0F) and trigger live interactive F5 reload.
             omega::asset::CookedAssetPackage pkg_v3{};
             pkg_v3.chunks.push_back(omega::asset::CookedAssetChunk{
@@ -1569,6 +1617,29 @@ void TestCookedPackageHotReloadAndCorruptPreservation(
                       Access::HostGpuSnapshot(app).textures.resident_slots ==
                           gpu_host_v1.textures.resident_slots,
                 "interactive F5 hot-reloads valid v3 OOCOOK01 package (gen=3, floor z=12, 0 leaks)");
+
+            // Regression for Wave 5 BLOCKING #1 (part B): a valid 2-chunk package
+            // passes single-read staging and GPU BuildSandbox3DScenePresentation
+            // (uploading candidate meshes + textures), then fails PublishPackage
+            // under a 1-chunk cache budget -> candidate GPU presentation must roll
+            // back via ReleaseDiagnosticScenePresentation with 0 leaked meshes or
+            // textures and live v3 scene untouched!
+            {
+                const auto handle_v3 = Access::FirstResidentMeshHandle(app);
+                Check(omega::asset::WriteCookedPackageAtomic(pkg_path, pkg_v2).has_value(),
+                    "valid 2-chunk OOCOOK01 writes for PublishPackage rollback check");
+                Check(Access::ReplaceCookedCacheWithTightBudget(app, 1U),
+                    "tight 1-chunk CookedAssetCache configures cleanly");
+                auto budget_reload = app.ReloadCookedSandboxPackage();
+                Check(!budget_reload.has_value() &&
+                          Access::CookedCacheActiveGeneration(app) == 0U &&
+                          Access::HostMeshSnapshot(app).resident_slots == 4U &&
+                          Access::HostMeshSnapshot(app).reserved_slots == 0U &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots ==
+                              gpu_host_v1.textures.resident_slots &&
+                          Access::FirstResidentMeshHandle(app) == handle_v3,
+                    "PublishPackage rejection rolls back candidate GPU presentation with 0 leaked meshes/textures and preserves live v3 scene");
+            }
 
             Access::ReleaseDiagnosticScene(app);
             Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
@@ -1739,6 +1810,69 @@ void TestSandboxCampaignProgressNarrowDbFailSoft(
     std::error_code rm_error;
     std::filesystem::remove_all(save_dir, rm_error);
 }
+
+void TestSpatialBvhCloseWallCameraNeverPushesBehind(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 12. Regression for Wave 5 IMPORTANT #1: when a wall sits closer than
+    //     0.25 units behind the follow target (e.g. y = -0.10 while target is
+    //     at y = 0), ComputeClippedSandboxFollowEye MUST keep active_camera_eye
+    //     strictly in front of the wall (y > -0.10), never pushing behind it!
+    omega::runtime::CookedSandboxScene close_wall_scene{};
+    close_wall_scene.spatial.terrain_cells.push_back(omega::asset::SpatialMeshIR{
+        .vertices = {
+            {.x = -40.0F, .y = -40.0F, .z = 0.0F},
+            {.x = 40.0F, .y = -40.0F, .z = 0.0F},
+            {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+            {.x = -40.0F, .y = 40.0F, .z = 0.0F},
+        },
+        .triangles = {
+            {.vertex_indices = {0U, 1U, 2U}},
+            {.vertex_indices = {0U, 2U, 3U}},
+        },
+    });
+    // Vertical wall right behind target at y = -0.10 spanning z in [2.5, 16.0]
+    // (above player body at floor z=0..2 so player settles cleanly at (0,0,2.0),
+    // while camera ray from target z=3.0 toward y=-16 hits wall at y=-0.10,
+    // distance ~ 0.11 < 0.25!).
+    close_wall_scene.spatial.terrain_cells.push_back(omega::asset::SpatialMeshIR{
+        .vertices = {
+            {.x = -20.0F, .y = -0.10F, .z = 2.5F},
+            {.x = 20.0F, .y = -0.10F, .z = 2.5F},
+            {.x = 20.0F, .y = -0.10F, .z = 16.0F},
+            {.x = -20.0F, .y = -0.10F, .z = 16.0F},
+        },
+        .triangles = {
+            {.vertex_indices = {0U, 1U, 2U}},
+            {.vertex_indices = {0U, 2U, 3U}},
+        },
+    });
+    close_wall_scene.spatial_chunk_count = 2U;
+    close_wall_scene.total_package_chunks = 2U;
+
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "close-wall config parses");
+    if (!config)
+        return;
+    auto created = Access::CreateSandbox(std::move(*config), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        false, std::nullopt, std::move(close_wall_scene));
+    Check(created.has_value(), "close-wall cooked 3D sandbox creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto snap = app.sandbox_3d_snapshot();
+    Check(snap && snap->follow_camera_clipped &&
+              snap->active_camera_eye.y > -0.10F &&
+              snap->active_camera_eye.y < snap->player_state.position.y,
+        "close wall at y=-0.10 (< 0.25 units from target) keeps follow camera strictly in front of wall");
+    auto frame = Access::CaptureCurrentFrame(app);
+    Check(frame.has_value() && !frame->empty(),
+        "close-wall clipped follow camera renders a valid offscreen frame");
+    Access::ReleaseDiagnosticScene(app);
+}
 } // namespace
 
 int main()
@@ -1769,6 +1903,7 @@ int main()
     TestCookedPackageHotReloadAndCorruptPreservation(settings);
     TestSandboxCampaignProgressWideDb(settings);
     TestSandboxCampaignProgressNarrowDbFailSoft(settings);
+    TestSpatialBvhCloseWallCameraNeverPushesBehind(settings);
 
     if (failures != 0)
     {

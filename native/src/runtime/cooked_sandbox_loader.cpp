@@ -2,6 +2,7 @@
 
 #include "omega/asset/cooked_asset_container.h"
 
+#include <algorithm>
 #include <cmath>
 #include <new>
 #include <string>
@@ -31,18 +32,23 @@ namespace
     }
     return true;
 }
-} // namespace
 
-std::expected<CookedSandboxScene, std::string> LoadCookedSandboxSceneFromFile(
-    const std::filesystem::path& path, const CookedSandboxLoadLimits& limits)
+[[nodiscard]] bool IsValidLoadLimits(const CookedSandboxLoadLimits& limits) noexcept
 {
     const asset::CookedContainerLimits default_container_limits{};
-    if (limits.maximum_package_bytes == 0U ||
-        limits.maximum_package_bytes > default_container_limits.maximum_package_bytes ||
-        limits.maximum_spatial_chunks == 0U ||
-        limits.maximum_spatial_chunks > default_container_limits.maximum_chunks ||
-        limits.maximum_audio_clips == 0U ||
-        limits.maximum_audio_clips > default_container_limits.maximum_chunks)
+    return limits.maximum_package_bytes > 0U &&
+           limits.maximum_package_bytes <= default_container_limits.maximum_package_bytes &&
+           limits.maximum_spatial_chunks > 0U &&
+           limits.maximum_spatial_chunks <= default_container_limits.maximum_chunks &&
+           limits.maximum_audio_clips > 0U &&
+           limits.maximum_audio_clips <= default_container_limits.maximum_chunks;
+}
+} // namespace
+
+std::expected<CookedSandboxScene, std::string> LoadCookedSandboxSceneFromPackage(
+    const asset::CookedAssetPackage& package, const CookedSandboxLoadLimits& limits)
+{
+    if (!IsValidLoadLimits(limits))
     {
         return std::unexpected(
             std::string{"cooked sandbox load limits are invalid"});
@@ -50,27 +56,14 @@ std::expected<CookedSandboxScene, std::string> LoadCookedSandboxSceneFromFile(
 
     try
     {
-        asset::CookedContainerLimits container_limits = default_container_limits;
-        container_limits.maximum_package_bytes = limits.maximum_package_bytes;
-        container_limits.maximum_payload_bytes = limits.maximum_package_bytes;
-
-        auto loaded = asset::ReadCookedPackageFile(path, container_limits);
-        if (!loaded)
-        {
-            return std::unexpected(
-                "cooked package [" +
-                std::string(asset::CookedContainerErrorCodeName(loaded.error().code)) +
-                "]: " + std::string(loaded.error().message));
-        }
-
         CookedSandboxScene scene{};
         scene.total_package_chunks =
-            static_cast<std::uint32_t>(loaded->chunks.size());
+            static_cast<std::uint32_t>(package.chunks.size());
 
         bool has_renderable_spatial = false;
-        for (asset::CookedAssetChunk& chunk : loaded->chunks)
+        for (const asset::CookedAssetChunk& chunk : package.chunks)
         {
-            if (auto* const spatial_mesh =
+            if (const auto* const spatial_mesh =
                     std::get_if<asset::SpatialMeshIR>(&chunk.payload))
             {
                 if (scene.spatial_chunk_count >= limits.maximum_spatial_chunks)
@@ -80,10 +73,10 @@ std::expected<CookedSandboxScene, std::string> LoadCookedSandboxSceneFromFile(
                 }
                 if (IsRenderableSpatialMesh(*spatial_mesh))
                     has_renderable_spatial = true;
-                scene.spatial.terrain_cells.push_back(std::move(*spatial_mesh));
+                scene.spatial.terrain_cells.push_back(*spatial_mesh);
                 ++scene.spatial_chunk_count;
             }
-            else if (auto* const audio_clip =
+            else if (const auto* const audio_clip =
                          std::get_if<asset::MonoPcm16IR>(&chunk.payload))
             {
                 if (scene.audio_chunk_count < limits.maximum_audio_clips &&
@@ -91,7 +84,7 @@ std::expected<CookedSandboxScene, std::string> LoadCookedSandboxSceneFromFile(
                     audio_clip->sample_rate_hz <= 192000U &&
                     !audio_clip->samples.empty())
                 {
-                    scene.audio_clips.push_back(std::move(*audio_clip));
+                    scene.audio_clips.push_back(*audio_clip);
                     ++scene.audio_chunk_count;
                 }
             }
@@ -109,5 +102,62 @@ std::expected<CookedSandboxScene, std::string> LoadCookedSandboxSceneFromFile(
         return std::unexpected(
             std::string{"cooked sandbox scene allocation failed"});
     }
+}
+
+std::expected<StagedCookedSandboxLoad, std::string>
+LoadCookedSandboxSceneAndStagePackageFromFile(
+    const std::filesystem::path& path,
+    const asset::CookedContainerLimits& container_limits,
+    const CookedSandboxLoadLimits& limits)
+{
+    if (!IsValidLoadLimits(limits))
+    {
+        return std::unexpected(
+            std::string{"cooked sandbox load limits are invalid"});
+    }
+
+    try
+    {
+        asset::CookedContainerLimits effective_limits = container_limits;
+        effective_limits.maximum_package_bytes = std::min(
+            effective_limits.maximum_package_bytes, limits.maximum_package_bytes);
+        effective_limits.maximum_payload_bytes = std::min(
+            effective_limits.maximum_payload_bytes,
+            effective_limits.maximum_package_bytes);
+
+        auto loaded = asset::ReadCookedPackageFile(path, effective_limits);
+        if (!loaded)
+        {
+            return std::unexpected(
+                "cooked package [" +
+                std::string(asset::CookedContainerErrorCodeName(loaded.error().code)) +
+                "]: " + std::string(loaded.error().message));
+        }
+
+        auto scene = LoadCookedSandboxSceneFromPackage(*loaded, limits);
+        if (!scene)
+            return std::unexpected(std::move(scene.error()));
+
+        return StagedCookedSandboxLoad{
+            .scene = std::move(*scene),
+            .package = std::move(*loaded),
+        };
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string{"cooked sandbox scene allocation failed"});
+    }
+}
+
+std::expected<CookedSandboxScene, std::string> LoadCookedSandboxSceneFromFile(
+    const std::filesystem::path& path, const CookedSandboxLoadLimits& limits)
+{
+    auto staged = LoadCookedSandboxSceneAndStagePackageFromFile(
+        path, asset::CookedContainerLimits{}, limits);
+    if (!staged)
+        return std::unexpected(std::move(staged.error()));
+    staged->scene.staged_package.emplace(std::move(staged->package));
+    return std::move(staged->scene);
 }
 } // namespace omega::runtime

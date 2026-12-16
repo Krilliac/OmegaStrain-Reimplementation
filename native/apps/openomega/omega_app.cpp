@@ -289,6 +289,8 @@ void QuerySandboxRayOccluders(
         .y = std::max(origin.y, end.y) + kPad,
         .z = std::max(origin.z, end.z) + kPad,
     };
+    if (!IsFinitePoint(min_pt) || !IsFinitePoint(max_pt))
+        return;
     bvh.QueryAabb(min_pt, max_pt, index_scratch);
     const std::span<const gameplay::CollisionTriangle> tris = bvh.triangles();
     out_triangles.reserve(index_scratch.size());
@@ -524,8 +526,9 @@ void QuerySandboxRayOccluders(
     if (!hit || !std::isfinite(hit->distance) || !(hit->distance < static_cast<float>(dist)))
         return desired_eye;
 
-    const float wall_margin = std::min(0.75F, hit->distance * 0.5F);
-    const float pulled_dist = std::max(0.25F, hit->distance - wall_margin);
+    const float safe_margin = std::min(0.75F, hit->distance * 0.5F);
+    const float pulled_dist =
+        (hit->distance > 1e-4F) ? std::max(0.0F, hit->distance - safe_margin) : 1e-3F;
     if (out_clipped != nullptr)
         *out_clipped = true;
     return asset::Float3IR{
@@ -3844,7 +3847,8 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
             log_->Error("startup", created_sandbox.error());
             return std::unexpected(std::move(created_sandbox.error()));
         }
-        if (cooked_sandbox_path_ && cooked_ptr != nullptr)
+        if (cooked_sandbox_path_ && cooked_ptr != nullptr &&
+            cooked_sandbox_scene->staged_package.has_value())
         {
             if (!cooked_asset_cache_)
             {
@@ -3853,14 +3857,22 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
             }
             if (cooked_asset_cache_)
             {
-                if (auto published = cooked_asset_cache_->PublishFile(*cooked_sandbox_path_))
+                auto published = cooked_asset_cache_->PublishPackage(
+                    std::move(*cooked_sandbox_scene->staged_package));
+                if (published)
                 {
                     (*created_sandbox)->sandbox->cooked_cache_generation = *published;
                 }
                 else
                 {
-                    log_->Warning("sandbox_3d",
-                        "initial cooked asset cache publish skipped; F5 reload remains available");
+                    ReleaseDiagnosticScenePresentation(*created_sandbox);
+                    const std::string error =
+                        "3D sandbox initial cooked package cache publish [" +
+                        std::string(runtime::CookedCacheErrorCodeName(
+                            published.error().code)) +
+                        "]: " + std::string(published.error().message);
+                    log_->Error("startup", error);
+                    return std::unexpected(error);
                 }
             }
         }
@@ -7694,38 +7706,32 @@ OmegaApp::ReloadCookedSandboxPackage()
     // hot-reloads never hit maximum_generations.
     static_cast<void>(cooked_asset_cache_->RetireOldGenerations());
 
-    auto published = cooked_asset_cache_->PublishFile(*cooked_sandbox_path_);
+    // Single-read transactional staging: read and verify OOCOOK01 ONCE, extract
+    // CookedSandboxScene from that exact in-memory package, and build the full
+    // candidate GPU presentation BEFORE publishing into CookedAssetCache.
+    auto staged = runtime::LoadCookedSandboxSceneAndStagePackageFromFile(
+        *cooked_sandbox_path_, cooked_asset_cache_->config().container_limits);
+    if (!staged)
+    {
+        return std::unexpected(
+            "3D sandbox cooked package reload failed: " + staged.error());
+    }
+
+    auto candidate = BuildSandbox3DScenePresentation(
+        *host_, nullptr, &staged->scene, log_.get());
+    if (!candidate)
+    {
+        return std::unexpected(std::move(candidate.error()));
+    }
+
+    auto published = cooked_asset_cache_->PublishPackage(std::move(staged->package));
     if (!published)
     {
+        ReleaseDiagnosticScenePresentation(*candidate);
         return std::unexpected(
             "3D sandbox cooked package reload [" +
             std::string(runtime::CookedCacheErrorCodeName(published.error().code)) +
             "]: " + std::string(published.error().message));
-    }
-
-    auto loaded_scene =
-        runtime::LoadCookedSandboxSceneFromFile(*cooked_sandbox_path_);
-    if (!loaded_scene)
-    {
-        return std::unexpected(
-            "3D sandbox cooked package scene load failed: " + loaded_scene.error());
-    }
-    const auto active_snapshot = cooked_asset_cache_->ActiveSnapshot();
-    if (!active_snapshot ||
-        static_cast<std::size_t>(loaded_scene->total_package_chunks) !=
-            active_snapshot->ChunkCount())
-    {
-        return std::unexpected(
-            std::string{"3D sandbox cooked package changed during reload"});
-    }
-
-    // Build the entire replacement presentation BEFORE releasing the prior one
-    // so any GPU upload or geometry error preserves the live scene untouched.
-    auto candidate = BuildSandbox3DScenePresentation(
-        *host_, nullptr, &*loaded_scene, log_.get());
-    if (!candidate)
-    {
-        return std::unexpected(std::move(candidate.error()));
     }
 
     const std::uint32_t prior_reload_count =
