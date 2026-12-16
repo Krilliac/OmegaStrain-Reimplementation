@@ -8,6 +8,7 @@
 // remote actor poses. Strictly platform-neutral public header: ZERO OS socket
 // headers, ZERO SDL headers, ZERO retail DNAS/PS Rewired logic.
 
+#include "omega/multiplayer/mp_coop_events.h"
 #include "omega/multiplayer/mp_lobby_controller.h"
 #include "omega/multiplayer/mp_sandbox_sync.h"
 #include "omega/multiplayer_net/mp_udp_transport.h"
@@ -29,6 +30,9 @@ inline constexpr std::uint64_t kMpSessionRunnerMaxHelloRetryIntervalMs = 10000U;
 inline constexpr std::uint64_t kMpSessionRunnerDefaultHelloRetryIntervalMs = 100U;
 inline constexpr std::uint32_t kMpSessionRunnerMaxHelloAttempts = 600U;
 inline constexpr std::uint32_t kMpSessionRunnerDefaultHelloMaxAttempts = 50U;
+inline constexpr std::size_t kMpSessionRunnerMaxOutboundCoopEvents = 64U;
+inline constexpr std::size_t kMpSessionRunnerMaxInboundCoopEvents = 128U;
+inline constexpr std::size_t kMpSessionRunnerMaxRelayCoopEvents = 128U;
 
 enum class MpSessionRunnerError : std::uint8_t
 {
@@ -38,6 +42,8 @@ enum class MpSessionRunnerError : std::uint8_t
     InvalidDeltaTime,
     ClockRegression,
     InvalidLocalPose,
+    InvalidCoopEvent,
+    CoopEventQueueFull,
     TransportFailed,
     ControllerFailed,
     AllocationFailed,
@@ -60,6 +66,10 @@ enum class MpSessionRunnerError : std::uint8_t
         return "ClockRegression";
     case MpSessionRunnerError::InvalidLocalPose:
         return "InvalidLocalPose";
+    case MpSessionRunnerError::InvalidCoopEvent:
+        return "InvalidCoopEvent";
+    case MpSessionRunnerError::CoopEventQueueFull:
+        return "CoopEventQueueFull";
     case MpSessionRunnerError::TransportFailed:
         return "TransportFailed";
     case MpSessionRunnerError::ControllerFailed:
@@ -123,12 +133,17 @@ struct MpSessionRunnerStats final
     std::uint64_t unknown_packets_dropped = 0U;
     std::uint64_t peers_disconnected_cleaned = 0U;
     std::uint64_t hello_retries_sent = 0U;
+    std::uint64_t coop_event_packets_sent = 0U;
+    std::uint64_t coop_event_packets_received = 0U;
+    std::uint64_t coop_event_packets_rejected = 0U;
+    std::uint64_t coop_events_deduplicated = 0U;
 
     bool operator==(const MpSessionRunnerStats&) const noexcept = default;
 };
 
-// Coordinates one live UDP host or client session (OOMP0001 lobby + OOPOSE01
-// actor-pose replication) with bounded remote peer pose rings.
+// Coordinates one live UDP host or client session (OOMP0001 lobby, OOPOSE01
+// actor-pose replication, and OOCOOP01 gameplay event replication) with
+// bounded remote peer pose rings and event deduplication.
 class MpSessionRunner final
 {
 public:
@@ -168,6 +183,28 @@ public:
     [[nodiscard]] std::expected<void, MpSessionRunnerError> RequestStartMatch(
         std::uint64_t now_ms) noexcept;
 
+    // Validates and enqueues one local co-op gameplay event for OOCOOP01 batch
+    // transmission during Step()/StepAt(). Assigns local peer_slot and
+    // monotonic event_seq, updates shared objective/checkpoint masks on
+    // success, and returns the assigned event_seq.
+    [[nodiscard]] std::expected<std::uint32_t, MpSessionRunnerError>
+    QueueLocalCoopEvent(omega::multiplayer::CoopGameplayEvent event) noexcept;
+
+    // Moves out all validated, deduplicated remote co-op gameplay events
+    // received since the previous drain.
+    [[nodiscard]] std::vector<omega::multiplayer::CoopGameplayEvent>
+    DrainReceivedCoopEvents() noexcept;
+
+    [[nodiscard]] std::uint32_t shared_objective_mask() const noexcept
+    {
+        return shared_objective_mask_;
+    }
+
+    [[nodiscard]] std::uint32_t shared_checkpoint_mask() const noexcept
+    {
+        return shared_checkpoint_mask_;
+    }
+
     [[nodiscard]] bool IsRunning() const noexcept { return running_; }
     [[nodiscard]] std::optional<omega::multiplayer::MpSessionRole> role() const noexcept
     {
@@ -198,11 +235,14 @@ private:
     void HandleInboundPoseDatagram(
         const MpUdpDatagram& datagram,
         std::uint64_t now_ms) noexcept;
+    void HandleInboundCoopEventDatagram(const MpUdpDatagram& datagram) noexcept;
     void FlushOutboundLobbyDatagrams(std::uint64_t now_ms) noexcept;
     void StepClientHelloRetry(std::uint64_t now_ms) noexcept;
     void ReconcileDisconnectedSlots() noexcept;
     void BroadcastOrSendPoses(
         const omega::multiplayer::SandboxActorPoseFrame& local_pose) noexcept;
+    void FlushOutboundCoopEvents() noexcept;
+    void ResetCoopEventState() noexcept;
     void ClearPeerSlotBinding(std::uint32_t peer_id) noexcept;
     [[nodiscard]] std::uint32_t FindUnusedNonHostPeerId() const noexcept;
 
@@ -232,6 +272,13 @@ private:
     std::array<omega::multiplayer::SandboxPeerPoseHistory,
         omega::multiplayer::kMpMaxSquadSlots>
         remote_poses_{};
+    omega::multiplayer::CoopEventJournal coop_event_journal_{};
+    std::vector<omega::multiplayer::CoopGameplayEvent> outbound_coop_events_{};
+    std::vector<omega::multiplayer::CoopGameplayEvent> relay_coop_events_{};
+    std::vector<omega::multiplayer::CoopGameplayEvent> inbound_coop_events_{};
+    std::uint32_t next_local_coop_event_seq_ = 0U;
+    std::uint32_t shared_objective_mask_ = 0U;
+    std::uint32_t shared_checkpoint_mask_ = 0U;
     MpSessionRunnerStats stats_{};
 };
 } // namespace omega::multiplayer_net

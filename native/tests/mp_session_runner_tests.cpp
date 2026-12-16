@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <span>
 #include <string_view>
 #include <thread>
 #include <variant>
@@ -740,6 +741,555 @@ int main()
             exhausted_client.Stop(exhausted_client.current_time_ms() + 10U);
             Check(!exhausted_client.IsRunning(),
                   "exhausted client stops cleanly");
+        }
+    }
+
+    // 9. M7 OOCOOP01 co-op gameplay event replication:
+    //    - QueueLocalCoopEvent validation, slot gating, and 64-event queue cap
+    //    - Live 1 Host + 2 Clients UDP relay without echo back to originator
+    //    - Shared objective & checkpoint mask convergence across all 3 nodes
+    //    - Rogue/corrupt/spoofed/replayed OOCOOP01 defense & stats counters
+    {
+        // (a) Fail-closed QueueLocalCoopEvent when stopped.
+        {
+            MpSessionRunner stopped_runner;
+            const CoopGameplayEvent shot{
+                .peer_slot = 0U,
+                .event_seq = 0U,
+                .tick = 1U,
+                .kind = CoopEventKind::WeaponShot,
+                .flags = 0U,
+                .weapon_item_id = 101U,
+                .target_index = 0U,
+                .mask = 0U,
+                .vec_a = {1.0F, 2.0F, 3.0F},
+                .vec_b = {0.0F, 1.0F, 0.0F},
+                .scalar_a = 0.0F,
+                .scalar_b = 0.0F,
+            };
+            Check(stopped_runner.QueueLocalCoopEvent(shot).error() ==
+                      MpSessionRunnerError::NotRunning,
+                  "QueueLocalCoopEvent rejects when runner is stopped");
+        }
+
+        // (b) Live 1 Host + 2 Clients over real OS 127.0.0.1 UDP sockets.
+        MpSessionRunner coop_host;
+        MpSessionRunner coop_c1;
+        MpSessionRunner coop_c2;
+
+        MpSessionRunnerHostConfig ch_cfg{};
+        ch_cfg.bind_endpoint = MpIpv4Endpoint::Loopback(0U);
+        ch_cfg.session_id = 5150U;
+        ch_cfg.lobby_name = "CoopEventsLive";
+        ch_cfg.host_player_name = "HostLead";
+        ch_cfg.match_seed = 515U;
+        ch_cfg.tick_rate_hz = 60U;
+        ch_cfg.auto_start_when_ready = true;
+        ch_cfg.min_players_to_auto_start = 3U;
+
+        const auto ch_started = coop_host.StartHost(ch_cfg, 100U);
+        Check(ch_started.has_value(), "coop_host binds ephemeral 127.0.0.1 UDP port");
+
+        MpSessionRunnerClientConfig cc1_cfg{};
+        cc1_cfg.host_endpoint = coop_host.bound_endpoint();
+        cc1_cfg.player_name = "Striker1";
+        cc1_cfg.client_nonce = 601U;
+        cc1_cfg.auto_ready = true;
+
+        MpSessionRunnerClientConfig cc2_cfg{};
+        cc2_cfg.host_endpoint = coop_host.bound_endpoint();
+        cc2_cfg.player_name = "Striker2";
+        cc2_cfg.client_nonce = 602U;
+        cc2_cfg.auto_ready = true;
+
+        Check(coop_c1.StartClient(cc1_cfg, 100U).has_value(), "coop_c1 starts");
+        Check(coop_c2.StartClient(cc2_cfg, 100U).has_value(), "coop_c2 starts");
+
+        // Client still Connecting (no assigned slot yet) fails closed.
+        {
+            const CoopGameplayEvent early_ev{
+                .peer_slot = 0U,
+                .event_seq = 0U,
+                .tick = 1U,
+                .kind = CoopEventKind::CheckpointSynced,
+                .flags = 0U,
+                .weapon_item_id = 0U,
+                .target_index = 0U,
+                .mask = 0x01U,
+                .vec_a = {0.0F, 0.0F, 0.0F},
+                .vec_b = {0.0F, 0.0F, 0.0F},
+                .scalar_a = 0.0F,
+                .scalar_b = 0.0F,
+            };
+            Check(coop_c1.QueueLocalCoopEvent(early_ev).error() ==
+                      MpSessionRunnerError::ControllerFailed,
+                  "QueueLocalCoopEvent fails closed before client slot assignment");
+        }
+
+        // Pump handshake until all 3 enter InMatch.
+        std::uint32_t coop_tick = 1U;
+        bool coop_in_match = false;
+        for (int round = 0; round < 40; ++round)
+        {
+            ++coop_tick;
+            Check(coop_host.Step(0.02, MakePose(0U, coop_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "coop_host Step succeeds during handshake");
+            Check(coop_c1.Step(0.02, MakePose(1U, coop_tick, 2.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "coop_c1 Step succeeds during handshake");
+            Check(coop_c2.Step(0.02, MakePose(2U, coop_tick, -2.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "coop_c2 Step succeeds during handshake");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            if (coop_host.ViewModel().state == MpSessionState::InMatch &&
+                coop_c1.ViewModel().state == MpSessionState::InMatch &&
+                coop_c2.ViewModel().state == MpSessionState::InMatch &&
+                coop_host.ViewModel().connected_count == 3U)
+            {
+                coop_in_match = true;
+                break;
+            }
+        }
+        Check(coop_in_match, "coop_host + 2 clients enter InMatch for OOCOOP01 live test");
+
+        const std::uint8_t cc1_slot = coop_c1.ViewModel().local_slot;
+        const std::uint8_t cc2_slot = coop_c2.ViewModel().local_slot;
+        Check(cc1_slot != 0U && cc2_slot != 0U && cc1_slot != cc2_slot,
+              "coop clients receive distinct non-host squad slots");
+
+        // Invalid local event rejected without mutating masks or burning seq.
+        {
+            CoopGameplayEvent bad_ev{};
+            bad_ev.kind = CoopEventKind::ThrowableToss;
+            bad_ev.scalar_a = 99.0F; // > 60s max fuse
+            Check(coop_c1.QueueLocalCoopEvent(bad_ev).error() ==
+                      MpSessionRunnerError::InvalidCoopEvent,
+                  "QueueLocalCoopEvent rejects out-of-range fuse_seconds");
+
+            CoopGameplayEvent bad_obj{};
+            bad_obj.kind = CoopEventKind::ObjectiveCompleted;
+            bad_obj.flags = 0x01U; // invalid flag on ObjectiveCompleted
+            bad_obj.mask = 0x80U;
+            Check(coop_c1.QueueLocalCoopEvent(bad_obj).error() ==
+                      MpSessionRunnerError::InvalidCoopEvent &&
+                      coop_c1.shared_objective_mask() == 0U,
+                  "rejected ObjectiveCompleted does not mutate shared_objective_mask");
+        }
+
+        // Client 1 queues WeaponShot + ThrowableToss + NpcDamaged -> Host receives all 3
+        // AND relays them to Client 2 without echoing back to Client 1!
+        const CoopGameplayEvent c1_shot{
+            .peer_slot = 0U,
+            .event_seq = 0U,
+            .tick = coop_tick + 1U,
+            .kind = CoopEventKind::WeaponShot,
+            .flags = 0U,
+            .weapon_item_id = 404U,
+            .target_index = 0U,
+            .mask = 0U,
+            .vec_a = {3.5F, 1.25F, 1.5F},
+            .vec_b = {0.0F, 1.0F, 0.0F},
+            .scalar_a = 0.0F,
+            .scalar_b = 0.0F,
+        };
+        const CoopGameplayEvent c1_toss{
+            .peer_slot = 0U,
+            .event_seq = 0U,
+            .tick = coop_tick + 2U,
+            .kind = CoopEventKind::ThrowableToss,
+            .flags = 0U,
+            .weapon_item_id = 505U,
+            .target_index = 0U,
+            .mask = 0U,
+            .vec_a = {3.5F, 1.25F, 1.5F},
+            .vec_b = {5.0F, 4.0F, 6.0F},
+            .scalar_a = 2.75F,
+            .scalar_b = 0.0F,
+        };
+        const CoopGameplayEvent c1_dmg{
+            .peer_slot = 0U,
+            .event_seq = 0U,
+            .tick = coop_tick + 3U,
+            .kind = CoopEventKind::NpcDamaged,
+            .flags = kCoopEventFlagNeutralized,
+            .weapon_item_id = 404U,
+            .target_index = 12U,
+            .mask = 0U,
+            .vec_a = {0.0F, 0.0F, 0.0F},
+            .vec_b = {0.0F, 0.0F, 0.0F},
+            .scalar_a = 80.0F,
+            .scalar_b = 0.0F,
+        };
+
+        const auto seq1 = coop_c1.QueueLocalCoopEvent(c1_shot);
+        const auto seq2 = coop_c1.QueueLocalCoopEvent(c1_toss);
+        const auto seq3 = coop_c1.QueueLocalCoopEvent(c1_dmg);
+        Check(seq1.has_value() && *seq1 == 1U &&
+                  seq2.has_value() && *seq2 == 2U &&
+                  seq3.has_value() && *seq3 == 3U,
+              "Client 1 assigns monotonic event_seq 1, 2, 3 without burning on prior invalid calls");
+
+        std::vector<CoopGameplayEvent> host_received;
+        std::vector<CoopGameplayEvent> c1_received;
+        std::vector<CoopGameplayEvent> c2_received;
+        for (int round = 0; round < 10; ++round)
+        {
+            ++coop_tick;
+            Check(coop_c1.Step(0.02, MakePose(cc1_slot, coop_tick, 2.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "coop_c1 event Step succeeds");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            Check(coop_host.Step(0.02, MakePose(0U, coop_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "coop_host relay Step succeeds");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            Check(coop_c2.Step(0.02, MakePose(cc2_slot, coop_tick, -2.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "coop_c2 receive Step succeeds");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+
+            auto h_batch = coop_host.DrainReceivedCoopEvents();
+            host_received.insert(host_received.end(), h_batch.begin(), h_batch.end());
+            auto c1_batch = coop_c1.DrainReceivedCoopEvents();
+            c1_received.insert(c1_received.end(), c1_batch.begin(), c1_batch.end());
+            auto c2_batch = coop_c2.DrainReceivedCoopEvents();
+            c2_received.insert(c2_received.end(), c2_batch.begin(), c2_batch.end());
+            if (host_received.size() >= 3U && c2_received.size() >= 3U && round >= 2)
+                break;
+        }
+
+        Check(host_received.size() == 3U &&
+                  host_received[0U].peer_slot == cc1_slot &&
+                  host_received[0U].kind == CoopEventKind::WeaponShot &&
+                  host_received[0U].weapon_item_id == 404U &&
+                  host_received[1U].peer_slot == cc1_slot &&
+                  host_received[1U].kind == CoopEventKind::ThrowableToss &&
+                  NearlyEqual(host_received[1U].scalar_a, 2.75F) &&
+                  host_received[2U].peer_slot == cc1_slot &&
+                  host_received[2U].kind == CoopEventKind::NpcDamaged &&
+                  host_received[2U].target_index == 12U &&
+                  host_received[2U].flags == kCoopEventFlagNeutralized &&
+                  NearlyEqual(host_received[2U].scalar_a, 80.0F),
+              "Host received Client 1 WeaponShot + ThrowableToss + NpcDamaged accurately");
+        Check(c2_received.size() == 3U && c2_received == host_received,
+              "Client 2 received all 3 Client 1 events relayed through Host identically");
+        Check(c1_received.empty(),
+              "Host did NOT echo Client 1's events back to Client 1");
+
+        // Shared objective & checkpoint mask convergence:
+        // Host queues ObjectiveCompleted(mask=0x01) + CheckpointSynced(mask=0x10),
+        // Client 2 queues ObjectiveCompleted(mask=0x02) + CheckpointSynced(mask=0x20)
+        // -> Host, Client 1, and Client 2 ALL converge to 0x03 / 0x30!
+        CoopGameplayEvent host_obj{};
+        host_obj.tick = coop_tick + 1U;
+        host_obj.kind = CoopEventKind::ObjectiveCompleted;
+        host_obj.target_index = 1U;
+        host_obj.mask = 0x01U;
+
+        CoopGameplayEvent host_cp{};
+        host_cp.tick = coop_tick + 1U;
+        host_cp.kind = CoopEventKind::CheckpointSynced;
+        host_cp.mask = 0x10U;
+
+        CoopGameplayEvent c2_obj{};
+        c2_obj.tick = coop_tick + 1U;
+        c2_obj.kind = CoopEventKind::ObjectiveCompleted;
+        c2_obj.target_index = 2U;
+        c2_obj.mask = 0x02U;
+
+        CoopGameplayEvent c2_cp{};
+        c2_cp.tick = coop_tick + 1U;
+        c2_cp.kind = CoopEventKind::CheckpointSynced;
+        c2_cp.mask = 0x20U;
+
+        Check(coop_host.QueueLocalCoopEvent(host_obj).has_value() &&
+                  coop_host.QueueLocalCoopEvent(host_cp).has_value() &&
+                  coop_host.shared_objective_mask() == 0x01U &&
+                  coop_host.shared_checkpoint_mask() == 0x10U,
+              "Host queues ObjectiveCompleted(0x01) and CheckpointSynced(0x10)");
+        Check(coop_c2.QueueLocalCoopEvent(c2_obj).has_value() &&
+                  coop_c2.QueueLocalCoopEvent(c2_cp).has_value() &&
+                  coop_c2.shared_objective_mask() == 0x02U &&
+                  coop_c2.shared_checkpoint_mask() == 0x20U,
+              "Client 2 queues ObjectiveCompleted(0x02) and CheckpointSynced(0x20)");
+
+        bool masks_converged = false;
+        for (int round = 0; round < 15; ++round)
+        {
+            ++coop_tick;
+            Check(coop_c2.Step(0.02, MakePose(cc2_slot, coop_tick, -2.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "coop_c2 objective Step succeeds");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            Check(coop_host.Step(0.02, MakePose(0U, coop_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "coop_host objective Step succeeds");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            Check(coop_c1.Step(0.02, MakePose(cc1_slot, coop_tick, 2.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "coop_c1 objective Step succeeds");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+
+            if (coop_host.shared_objective_mask() == 0x03U &&
+                coop_c1.shared_objective_mask() == 0x03U &&
+                coop_c2.shared_objective_mask() == 0x03U &&
+                coop_host.shared_checkpoint_mask() == 0x30U &&
+                coop_c1.shared_checkpoint_mask() == 0x30U &&
+                coop_c2.shared_checkpoint_mask() == 0x30U)
+            {
+                masks_converged = true;
+                break;
+            }
+        }
+        Check(masks_converged,
+              "Host, Client 1, and Client 2 all converge to shared_objective_mask=0x03 and shared_checkpoint_mask=0x30");
+        Check(coop_host.Stats().coop_event_packets_sent >= 2U &&
+                  coop_host.Stats().coop_event_packets_received >= 2U &&
+                  coop_c1.Stats().coop_event_packets_sent >= 1U &&
+                  coop_c1.Stats().coop_event_packets_received >= 1U &&
+                  coop_c2.Stats().coop_event_packets_sent >= 1U &&
+                  coop_c2.Stats().coop_event_packets_received >= 2U,
+              "OOCOOP01 sent/received counters tracked across Host, Client 1, and Client 2");
+
+        // Drain objective/checkpoint events before queue-cap test.
+        (void)coop_host.DrainReceivedCoopEvents();
+        (void)coop_c1.DrainReceivedCoopEvents();
+        (void)coop_c2.DrainReceivedCoopEvents();
+
+        // Outbound queue cap (64 events) + batched flush (4 x 16 = 64).
+        {
+            const std::uint64_t sent_before = coop_c1.Stats().coop_event_packets_sent;
+            bool queued_64 = true;
+            for (std::size_t i = 0U; i < kMpSessionRunnerMaxOutboundCoopEvents; ++i)
+            {
+                CoopGameplayEvent burst_ev = c1_shot;
+                burst_ev.tick = coop_tick + static_cast<std::uint32_t>(i);
+                if (!coop_c1.QueueLocalCoopEvent(burst_ev).has_value())
+                    queued_64 = false;
+            }
+            Check(queued_64, "Client 1 queues full 64-event outbound burst");
+            Check(coop_c1.QueueLocalCoopEvent(c1_shot).error() ==
+                      MpSessionRunnerError::CoopEventQueueFull,
+                  "65th queued local coop event rejected with CoopEventQueueFull");
+
+            ++coop_tick;
+            Check(coop_c1.Step(0.02, MakePose(cc1_slot, coop_tick, 2.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "Client 1 flushes 64-event burst in 4 OOCOOP01 batches");
+            Check(coop_c1.Stats().coop_event_packets_sent == sent_before + 4U,
+                  "64 queued events flush in exact 4 packets of 16 events");
+            std::vector<CoopGameplayEvent> burst_received;
+            for (int round = 0; round < 10; ++round)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                ++coop_tick;
+                Check(coop_host.Step(0.02, MakePose(0U, coop_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                      "Host receives burst batches");
+                auto chunk = coop_host.DrainReceivedCoopEvents();
+                burst_received.insert(burst_received.end(), chunk.begin(), chunk.end());
+                if (burst_received.size() >= kMpSessionRunnerMaxOutboundCoopEvents)
+                    break;
+            }
+            Check(burst_received.size() == kMpSessionRunnerMaxOutboundCoopEvents,
+                  "Host accepted all 64 burst events across 4 OOCOOP01 packets");
+            // Drain any relayed burst events on Client 2 before negative tests.
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            Check(coop_c2.Step(0.02, MakePose(cc2_slot, coop_tick, -2.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "Client 2 drains relayed burst events cleanly");
+            (void)coop_c2.DrainReceivedCoopEvents();
+        }
+
+        // Unauthenticated rogue & corrupt OOCOOP01 datagrams rejected cleanly.
+        {
+            auto rogue = MpUdpTransport::Bind(
+                MpUdpTransportOptions{.bind_endpoint = MpIpv4Endpoint::Loopback(0U)});
+            Check(rogue.has_value(), "rogue socket binds for OOCOOP01 negative tests");
+            if (rogue)
+            {
+                const std::uint64_t host_rej_before =
+                    coop_host.Stats().coop_event_packets_rejected;
+                const std::uint64_t c1_rej_before =
+                    coop_c1.Stats().coop_event_packets_rejected;
+
+                CoopGameplayEvent forged = c1_shot;
+                forged.peer_slot = cc1_slot;
+                forged.event_seq = 999U;
+                const auto forged_wire = EncodeCoopEventBatchPacket(
+                    5150U, std::span<const CoopGameplayEvent>(&forged, 1U));
+                Check(forged_wire.has_value(), "forged OOCOOP01 wire encodes");
+                if (forged_wire)
+                {
+                    auto corrupt_wire = *forged_wire;
+                    corrupt_wire.back() ^= std::byte{0x01U};
+                    Check(rogue->SendTo(coop_host.bound_endpoint(), *forged_wire).has_value() &&
+                              rogue->SendTo(coop_host.bound_endpoint(), corrupt_wire).has_value(),
+                          "rogue sends unauthenticated and 1-bit corrupt OOCOOP01 to Host");
+
+                    CoopGameplayEvent spoof_host = host_obj;
+                    spoof_host.peer_slot = 0U;
+                    spoof_host.event_seq = 999U;
+                    spoof_host.mask = 0x40U;
+                    const auto spoof_host_wire = EncodeCoopEventBatchPacket(
+                        5150U, std::span<const CoopGameplayEvent>(&spoof_host, 1U));
+                    Check(spoof_host_wire.has_value() &&
+                              rogue->SendTo(coop_c1.bound_endpoint(), *spoof_host_wire).has_value(),
+                          "rogue sends spoofed Host OOCOOP01 to Client 1");
+
+                    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                    ++coop_tick;
+                    Check(coop_host.Step(0.02, MakePose(0U, coop_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value() &&
+                              coop_c1.Step(0.02, MakePose(cc1_slot, coop_tick, 2.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "Host and Client 1 survive rogue OOCOOP01 datagrams");
+                    Check(coop_host.Stats().coop_event_packets_rejected >= host_rej_before + 2U &&
+                              coop_host.DrainReceivedCoopEvents().empty(),
+                          "Host rejected rogue and corrupt OOCOOP01 datagrams");
+                    Check(coop_c1.Stats().coop_event_packets_rejected >= c1_rej_before + 1U &&
+                              coop_c1.shared_objective_mask() == 0x03U,
+                          "Client 1 rejected non-host OOCOOP01 and preserved shared_objective_mask");
+                }
+            }
+        }
+
+        coop_c2.Stop(coop_c2.current_time_ms() + 10U);
+        coop_c1.Stop(coop_c1.current_time_ms() + 10U);
+        coop_host.Stop(coop_host.current_time_ms() + 10U);
+        Check(coop_host.shared_objective_mask() == 0U &&
+                  coop_host.shared_checkpoint_mask() == 0U &&
+                  coop_host.DrainReceivedCoopEvents().empty(),
+              "Stop() clears shared objective/checkpoint masks and coop queues cleanly");
+
+        // (c) Authenticated replay, corrupt CRC, and cross-slot spoof test via raw UDP client.
+        {
+            MpSessionRunner replay_host;
+            MpSessionRunnerHostConfig rh_cfg{};
+            rh_cfg.bind_endpoint = MpIpv4Endpoint::Loopback(0U);
+            rh_cfg.session_id = 6262U;
+            rh_cfg.lobby_name = "CoopReplayTest";
+            rh_cfg.host_player_name = "ReplayHost";
+            rh_cfg.match_seed = 62U;
+            rh_cfg.tick_rate_hz = 60U;
+            rh_cfg.auto_start_when_ready = true;
+            rh_cfg.min_players_to_auto_start = 2U;
+
+            Check(replay_host.StartHost(rh_cfg, 100U).has_value(),
+                  "replay_host binds for authenticated OOCOOP01 replay/corrupt test");
+
+            auto raw_peer = MpUdpTransport::Bind(
+                MpUdpTransportOptions{.bind_endpoint = MpIpv4Endpoint::Loopback(0U)});
+            Check(raw_peer.has_value(), "raw_peer UDP socket binds");
+
+            if (raw_peer)
+            {
+                const auto pname = MpSanitizedName::From("ReplayPeer");
+                Check(pname.has_value(), "raw_peer name valid");
+                const auto hello_wire = EncodeMpPacket(MpPacket{
+                    .sequence = 1U,
+                    .payload = MpHelloMessage{.player_name = *pname, .client_nonce = 6201U},
+                });
+                Check(hello_wire.has_value() &&
+                          raw_peer->SendTo(replay_host.bound_endpoint(), *hello_wire).has_value(),
+                      "raw_peer sends OOMP0001 Hello");
+
+                std::uint8_t assigned_slot = 0U;
+                bool welcomed = false;
+                bool ready_sent = false;
+                bool in_match = false;
+                for (int round = 0; round < 40; ++round)
+                {
+                    Check(replay_host.Step(0.02, MakePose(0U, static_cast<std::uint32_t>(round + 1), 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "replay_host Step succeeds");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                    for (int r = 0; r < 8; ++r)
+                    {
+                        auto dgram = raw_peer->TryReceive();
+                        if (!dgram || !dgram->has_value())
+                            break;
+                        const auto pkt = DecodeMpPacket((*dgram)->bytes);
+                        if (pkt)
+                        {
+                            if (const auto* w = std::get_if<MpWelcomeMessage>(&pkt->payload))
+                            {
+                                assigned_slot = w->assigned_slot;
+                                welcomed = true;
+                            }
+                        }
+                    }
+                    if (welcomed && !ready_sent)
+                    {
+                        const auto ready_wire = EncodeMpPacket(MpPacket{
+                            .sequence = 2U,
+                            .payload = MpSetReadyMessage{
+                                .session_id = 6262U,
+                                .slot_index = assigned_slot,
+                                .ready = true,
+                            },
+                        });
+                        Check(ready_wire.has_value() &&
+                                  raw_peer->SendTo(replay_host.bound_endpoint(), *ready_wire).has_value(),
+                              "raw_peer sends SetReady");
+                        ready_sent = true;
+                    }
+                    if (replay_host.ViewModel().state == MpSessionState::InMatch)
+                    {
+                        in_match = true;
+                        break;
+                    }
+                }
+                Check(welcomed && in_match && assigned_slot != 0U,
+                      "raw_peer authenticated and entered InMatch");
+
+                // 1. Send valid event seq=1 -> accepted once.
+                const CoopGameplayEvent legit_ev{
+                    .peer_slot = assigned_slot,
+                    .event_seq = 1U,
+                    .tick = 10U,
+                    .kind = CoopEventKind::WeaponShot,
+                    .flags = 0U,
+                    .weapon_item_id = 77U,
+                    .target_index = 0U,
+                    .mask = 0U,
+                    .vec_a = {1.0F, 2.0F, 3.0F},
+                    .vec_b = {0.0F, 0.0F, 1.0F},
+                    .scalar_a = 0.0F,
+                    .scalar_b = 0.0F,
+                };
+                const auto legit_wire = EncodeCoopEventBatchPacket(
+                    6262U, std::span<const CoopGameplayEvent>(&legit_ev, 1U));
+                Check(legit_wire.has_value(), "raw_peer encodes valid OOCOOP01 seq=1");
+                if (legit_wire)
+                {
+                    Check(raw_peer->SendTo(replay_host.bound_endpoint(), *legit_wire).has_value(),
+                          "raw_peer sends valid OOCOOP01 seq=1");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                    Check(replay_host.Step(0.02, MakePose(0U, 50U, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "replay_host processes valid OOCOOP01 seq=1");
+                    const auto first_drain = replay_host.DrainReceivedCoopEvents();
+                    Check(first_drain.size() == 1U && first_drain[0U] == legit_ev &&
+                              replay_host.Stats().coop_event_packets_received == 1U &&
+                              replay_host.Stats().coop_events_deduplicated == 0U &&
+                              replay_host.Stats().coop_event_packets_rejected == 0U,
+                          "replay_host accepts initial valid OOCOOP01 seq=1 once");
+
+                    // 2. Replay exact same OOCOOP01 seq=1 + send 1-bit corrupt CRC + send cross-slot spoof.
+                    auto bad_crc_wire = *legit_wire;
+                    bad_crc_wire[16U] ^= std::byte{0x01U};
+
+                    CoopGameplayEvent spoof_host_ev = legit_ev;
+                    spoof_host_ev.peer_slot = 0U; // impersonates Host slot
+                    spoof_host_ev.event_seq = 2U;
+                    const auto spoof_wire = EncodeCoopEventBatchPacket(
+                        6262U, std::span<const CoopGameplayEvent>(&spoof_host_ev, 1U));
+
+                    Check(raw_peer->SendTo(replay_host.bound_endpoint(), *legit_wire).has_value() &&
+                              raw_peer->SendTo(replay_host.bound_endpoint(), bad_crc_wire).has_value() &&
+                              spoof_wire.has_value() &&
+                              raw_peer->SendTo(replay_host.bound_endpoint(), *spoof_wire).has_value(),
+                          "raw_peer sends replayed seq=1, corrupted CRC, and cross-slot spoof OOCOOP01");
+
+                    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                    Check(replay_host.Step(0.02, MakePose(0U, 51U, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "replay_host processes replay/corrupt/spoof OOCOOP01 batch");
+                    Check(replay_host.DrainReceivedCoopEvents().empty(),
+                          "replayed, corrupted, and spoofed OOCOOP01 produce 0 accepted events");
+                    Check(replay_host.Stats().coop_events_deduplicated == 1U,
+                          "replayed OOCOOP01 incremented coop_events_deduplicated");
+                    Check(replay_host.Stats().coop_event_packets_rejected == 2U,
+                          "corrupt CRC and cross-slot spoof incremented coop_event_packets_rejected");
+                }
+            }
+
+            replay_host.Stop(replay_host.current_time_ms() + 10U);
         }
     }
 

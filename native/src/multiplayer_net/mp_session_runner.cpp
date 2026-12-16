@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <span>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace omega::multiplayer_net
 {
@@ -26,6 +28,21 @@ namespace
             return false;
     }
     return true;
+}
+
+void SendCoopBatch(
+    MpUdpTransport& transport,
+    const std::uint32_t session_id,
+    const std::uint32_t peer_id,
+    const std::span<const omega::multiplayer::CoopGameplayEvent> batch,
+    std::uint64_t& packets_sent) noexcept
+{
+    if (batch.empty())
+        return;
+    const auto encoded =
+        omega::multiplayer::EncodeCoopEventBatchPacket(session_id, batch);
+    if (encoded && transport.SendToPeer(peer_id, *encoded).has_value())
+        ++packets_sent;
 }
 } // namespace
 
@@ -94,6 +111,7 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StartHost(
     slot_to_peer_id_.fill(std::nullopt);
     for (auto& history : remote_poses_)
         history.Clear();
+    ResetCoopEventState();
     stats_ = {};
     return {};
 }
@@ -187,6 +205,7 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StartClient(
     slot_to_peer_id_[0U] = omega::multiplayer::kMpHostPeerId;
     for (auto& history : remote_poses_)
         history.Clear();
+    ResetCoopEventState();
     stats_ = {};
 
     // Dispatch initial Hello immediately so peers see the client without extra wait.
@@ -216,6 +235,7 @@ void MpSessionRunner::Stop(const std::uint64_t now_ms) noexcept
     slot_to_peer_id_.fill(std::nullopt);
     for (auto& history : remote_poses_)
         history.Clear();
+    ResetCoopEventState();
     client_ready_sent_ = false;
     client_hello_retry_interval_ms_ = kMpSessionRunnerDefaultHelloRetryIntervalMs;
     client_hello_max_attempts_ = kMpSessionRunnerDefaultHelloMaxAttempts;
@@ -269,7 +289,7 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StepAt(
 
     current_time_ms_ = now_ms;
 
-    // 1. Drain bounded batch of inbound UDP datagrams (both OOMP0001 and OOPOSE01).
+    // 1. Drain bounded batch of inbound UDP datagrams (OOMP0001, OOPOSE01, OOCOOP01).
     const std::size_t max_batch = transport_.options().max_receive_batch;
     for (std::size_t i = 0U; i < max_batch; ++i)
     {
@@ -304,6 +324,10 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StepAt(
         else if (HasMagicPrefix(datagram.bytes, omega::multiplayer::kMpPoseProtocolMagic))
         {
             HandleInboundPoseDatagram(datagram, now_ms);
+        }
+        else if (HasMagicPrefix(datagram.bytes, omega::multiplayer::kMpCoopProtocolMagic))
+        {
+            HandleInboundCoopEventDatagram(datagram);
         }
         else
         {
@@ -342,6 +366,9 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StepAt(
     // 5. Transmit local pose (client -> host) or broadcast pose batch (host -> clients).
     BroadcastOrSendPoses(local_pose);
 
+    // 6. Flush pending local and relayed OOCOOP01 co-op event batches.
+    FlushOutboundCoopEvents();
+
     return {};
 }
 
@@ -358,6 +385,64 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::RequestStartMatch(
         return std::unexpected(MpSessionRunnerError::ControllerFailed);
     FlushOutboundLobbyDatagrams(now_ms);
     return {};
+}
+
+std::expected<std::uint32_t, MpSessionRunnerError>
+MpSessionRunner::QueueLocalCoopEvent(
+    omega::multiplayer::CoopGameplayEvent event) noexcept
+{
+    if (!running_)
+        return std::unexpected(MpSessionRunnerError::NotRunning);
+
+    const auto vm = controller_.ViewModel();
+    if (!vm.active || vm.session_id == 0U ||
+        vm.state == omega::multiplayer::MpSessionState::Connecting ||
+        vm.state == omega::multiplayer::MpSessionState::Disconnected ||
+        vm.local_slot >= omega::multiplayer::kMpMaxSquadSlots)
+    {
+        return std::unexpected(MpSessionRunnerError::ControllerFailed);
+    }
+
+    if (outbound_coop_events_.size() >= kMpSessionRunnerMaxOutboundCoopEvents)
+        return std::unexpected(MpSessionRunnerError::CoopEventQueueFull);
+
+    if (next_local_coop_event_seq_ == std::numeric_limits<std::uint32_t>::max())
+        return std::unexpected(MpSessionRunnerError::InvalidCoopEvent);
+
+    const std::uint32_t assigned_seq = next_local_coop_event_seq_ + 1U;
+    event.peer_slot =
+        (role_ == omega::multiplayer::MpSessionRole::Host)
+            ? static_cast<std::uint8_t>(0U)
+            : vm.local_slot;
+    event.event_seq = assigned_seq;
+
+    if (!omega::multiplayer::ValidateCoopGameplayEvent(event).has_value())
+        return std::unexpected(MpSessionRunnerError::InvalidCoopEvent);
+
+    try
+    {
+        outbound_coop_events_.push_back(event);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(MpSessionRunnerError::AllocationFailed);
+    }
+
+    next_local_coop_event_seq_ = assigned_seq;
+    if (event.kind == omega::multiplayer::CoopEventKind::ObjectiveCompleted)
+        shared_objective_mask_ |= event.mask;
+    else if (event.kind == omega::multiplayer::CoopEventKind::CheckpointSynced)
+        shared_checkpoint_mask_ |= event.mask;
+
+    return assigned_seq;
+}
+
+std::vector<omega::multiplayer::CoopGameplayEvent>
+MpSessionRunner::DrainReceivedCoopEvents() noexcept
+{
+    std::vector<omega::multiplayer::CoopGameplayEvent> drained;
+    drained.swap(inbound_coop_events_);
+    return drained;
 }
 
 std::vector<RemotePeerPoseSnapshot> MpSessionRunner::RemotePeerSnapshots() const noexcept
@@ -437,6 +522,17 @@ std::uint32_t MpSessionRunner::FindUnusedNonHostPeerId() const noexcept
     return 1U;
 }
 
+void MpSessionRunner::ResetCoopEventState() noexcept
+{
+    coop_event_journal_.Clear();
+    outbound_coop_events_.clear();
+    relay_coop_events_.clear();
+    inbound_coop_events_.clear();
+    next_local_coop_event_seq_ = 0U;
+    shared_objective_mask_ = 0U;
+    shared_checkpoint_mask_ = 0U;
+}
+
 void MpSessionRunner::ClearPeerSlotBinding(const std::uint32_t peer_id) noexcept
 {
     for (std::uint8_t slot = 0U; slot < omega::multiplayer::kMpMaxSquadSlots; ++slot)
@@ -447,6 +543,7 @@ void MpSessionRunner::ClearPeerSlotBinding(const std::uint32_t peer_id) noexcept
             if (!remote_poses_[slot].Empty())
                 ++stats_.peers_disconnected_cleaned;
             remote_poses_[slot].Clear();
+            coop_event_journal_.ClearSlot(slot);
         }
     }
 }
@@ -579,6 +676,99 @@ void MpSessionRunner::HandleInboundPoseDatagram(
     }
 }
 
+void MpSessionRunner::HandleInboundCoopEventDatagram(
+    const MpUdpDatagram& datagram) noexcept
+{
+    const auto vm = controller_.ViewModel();
+    if (!vm.active || vm.session_id == 0U ||
+        vm.state == omega::multiplayer::MpSessionState::Connecting ||
+        vm.state == omega::multiplayer::MpSessionState::Disconnected)
+    {
+        ++stats_.coop_event_packets_rejected;
+        return;
+    }
+
+    const auto peer_id = transport_.FindPeerId(datagram.sender);
+    if (!peer_id)
+    {
+        ++stats_.coop_event_packets_rejected;
+        return;
+    }
+
+    if (role_ == omega::multiplayer::MpSessionRole::Client &&
+        *peer_id != omega::multiplayer::kMpHostPeerId)
+    {
+        ++stats_.coop_event_packets_rejected;
+        return;
+    }
+
+    const auto decoded = omega::multiplayer::DecodeCoopEventBatchPacket(datagram.bytes);
+    if (!decoded || decoded->session_id != vm.session_id)
+    {
+        ++stats_.coop_event_packets_rejected;
+        return;
+    }
+
+    const auto events = decoded->EventsSpan();
+    if (role_ == omega::multiplayer::MpSessionRole::Host)
+    {
+        // Fail closed atomically if any event in the batch impersonates another
+        // peer's squad slot or the host's own slot.
+        for (const auto& ev : events)
+        {
+            if (ev.peer_slot == vm.local_slot ||
+                slot_to_peer_id_[ev.peer_slot] != *peer_id)
+            {
+                ++stats_.coop_event_packets_rejected;
+                return;
+            }
+        }
+    }
+
+    ++stats_.coop_event_packets_received;
+    for (const auto& ev : events)
+    {
+        if (role_ == omega::multiplayer::MpSessionRole::Client &&
+            ev.peer_slot == vm.local_slot)
+        {
+            ++stats_.coop_events_deduplicated;
+            continue;
+        }
+        if (!coop_event_journal_.TryAccept(ev))
+        {
+            ++stats_.coop_events_deduplicated;
+            continue;
+        }
+
+        if (ev.kind == omega::multiplayer::CoopEventKind::ObjectiveCompleted)
+            shared_objective_mask_ |= ev.mask;
+        else if (ev.kind == omega::multiplayer::CoopEventKind::CheckpointSynced)
+            shared_checkpoint_mask_ |= ev.mask;
+
+        if (inbound_coop_events_.size() < kMpSessionRunnerMaxInboundCoopEvents)
+        {
+            try
+            {
+                inbound_coop_events_.push_back(ev);
+            }
+            catch (const std::bad_alloc&)
+            {
+            }
+        }
+        if (role_ == omega::multiplayer::MpSessionRole::Host &&
+            relay_coop_events_.size() < kMpSessionRunnerMaxRelayCoopEvents)
+        {
+            try
+            {
+                relay_coop_events_.push_back(ev);
+            }
+            catch (const std::bad_alloc&)
+            {
+            }
+        }
+    }
+}
+
 void MpSessionRunner::FlushOutboundLobbyDatagrams(const std::uint64_t now_ms) noexcept
 {
     auto outbound = controller_.Step(now_ms);
@@ -674,6 +864,7 @@ void MpSessionRunner::ReconcileDisconnectedSlots() noexcept
             remote_poses_[slot].Clear();
             slot_to_peer_id_[slot].reset();
         }
+        coop_event_journal_.Clear();
         return;
     }
 
@@ -686,6 +877,7 @@ void MpSessionRunner::ReconcileDisconnectedSlots() noexcept
             if (!remote_poses_[slot].Empty())
                 ++stats_.peers_disconnected_cleaned;
             remote_poses_[slot].Clear();
+            coop_event_journal_.ClearSlot(slot);
             if (role_ == omega::multiplayer::MpSessionRole::Host &&
                 slot_to_peer_id_[slot].has_value())
             {
@@ -754,5 +946,97 @@ void MpSessionRunner::BroadcastOrSendPoses(
         if (transport_.SendToPeer(*slot_to_peer_id_[slot], *encoded).has_value())
             ++stats_.pose_packets_sent;
     }
+}
+
+void MpSessionRunner::FlushOutboundCoopEvents() noexcept
+{
+    const auto vm = controller_.ViewModel();
+    if (!vm.active || vm.session_id == 0U ||
+        vm.state == omega::multiplayer::MpSessionState::Connecting ||
+        vm.state == omega::multiplayer::MpSessionState::Disconnected)
+    {
+        return;
+    }
+
+    if (role_ == omega::multiplayer::MpSessionRole::Client)
+    {
+        if (outbound_coop_events_.empty())
+            return;
+
+        std::size_t offset = 0U;
+        while (offset < outbound_coop_events_.size())
+        {
+            const std::size_t chunk = std::min(
+                omega::multiplayer::kMpCoopMaxEventsPerPacket,
+                outbound_coop_events_.size() - offset);
+            SendCoopBatch(
+                transport_,
+                vm.session_id,
+                omega::multiplayer::kMpHostPeerId,
+                std::span<const omega::multiplayer::CoopGameplayEvent>(
+                    outbound_coop_events_.data() + offset, chunk),
+                stats_.coop_event_packets_sent);
+            offset += chunk;
+        }
+        outbound_coop_events_.clear();
+        return;
+    }
+
+    if (outbound_coop_events_.empty() && relay_coop_events_.empty())
+        return;
+
+    for (std::uint8_t dst_slot = 0U; dst_slot < omega::multiplayer::kMpMaxSquadSlots; ++dst_slot)
+    {
+        if (dst_slot == vm.local_slot || !slot_to_peer_id_[dst_slot].has_value())
+            continue;
+        const std::uint32_t dst_peer_id = *slot_to_peer_id_[dst_slot];
+
+        std::array<omega::multiplayer::CoopGameplayEvent,
+            omega::multiplayer::kMpCoopMaxEventsPerPacket>
+            batch{};
+        std::size_t batch_count = 0U;
+
+        const auto push_and_maybe_flush =
+            [&](const omega::multiplayer::CoopGameplayEvent& ev) noexcept
+        {
+            batch[batch_count++] = ev;
+            if (batch_count == omega::multiplayer::kMpCoopMaxEventsPerPacket)
+            {
+                SendCoopBatch(
+                    transport_,
+                    vm.session_id,
+                    dst_peer_id,
+                    std::span<const omega::multiplayer::CoopGameplayEvent>(
+                        batch.data(), batch_count),
+                    stats_.coop_event_packets_sent);
+                batch_count = 0U;
+            }
+        };
+
+        for (const auto& ev : outbound_coop_events_)
+        {
+            if (ev.peer_slot != dst_slot)
+                push_and_maybe_flush(ev);
+        }
+        for (const auto& ev : relay_coop_events_)
+        {
+            if (ev.peer_slot != dst_slot)
+                push_and_maybe_flush(ev);
+        }
+
+        if (batch_count > 0U)
+        {
+            SendCoopBatch(
+                transport_,
+                vm.session_id,
+                dst_peer_id,
+                std::span<const omega::multiplayer::CoopGameplayEvent>(
+                    batch.data(), batch_count),
+                stats_.coop_event_packets_sent);
+        }
+    }
+
+    outbound_coop_events_.clear();
+    relay_coop_events_.clear();
 }
 } // namespace omega::multiplayer_net
