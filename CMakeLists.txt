@@ -180,6 +180,7 @@ add_library(omega_content STATIC
     native/src/content/asset_importer.cpp
     native/src/content/asset_reconnaissance.cpp
     native/src/content/game_data_service.cpp
+    native/src/content/level_render_bridge.cpp
     native/src/content/level_texture_store.cpp
     native/src/content/model_member_source.cpp
     native/src/content/retail_level_table.cpp
@@ -207,6 +208,7 @@ target_compile_features(omega_frontend_presentation PUBLIC cxx_std_23)
 
 add_library(omega_runtime STATIC
     native/src/runtime/asset_service.cpp
+    native/src/runtime/audio_mixer.cpp
     native/src/runtime/canonical_level_render_pages.cpp
     native/src/runtime/canonical_level_scene.cpp
     native/src/runtime/canonical_level_scene_materials.cpp
@@ -1556,6 +1558,58 @@ if(BUILD_TESTING)
     add_test(NAME omega_asset_recon_tests
         COMMAND omega_asset_recon_tests)
     set_tests_properties(omega_asset_recon_tests PROPERTIES TIMEOUT 15)
+
+    add_executable(omega_audio_mixer_tests
+        native/tests/audio_mixer_tests.cpp
+    )
+    target_link_libraries(omega_audio_mixer_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_audio_mixer_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_audio_mixer_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_audio_mixer_tests
+        COMMAND omega_audio_mixer_tests)
+    set_tests_properties(omega_audio_mixer_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_level_render_bridge_tests
+        native/tests/level_render_bridge_tests.cpp
+    )
+    target_link_libraries(omega_level_render_bridge_tests PRIVATE omega_content)
+    if(MSVC)
+        target_compile_options(omega_level_render_bridge_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_level_render_bridge_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_level_render_bridge_tests
+        COMMAND omega_level_render_bridge_tests)
+    set_tests_properties(omega_level_render_bridge_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_mpeg_program_stream_descriptor_tests
         native/tests/mpeg_program_stream_descriptor_tests.cpp

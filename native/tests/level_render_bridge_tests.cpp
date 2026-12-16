@@ -1,0 +1,361 @@
+#include "omega/content/level_render_bridge.h"
+
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <string_view>
+#include <vector>
+
+namespace
+{
+using namespace omega::content;
+using namespace omega::asset;
+using namespace omega::retail;
+
+int g_failures = 0;
+
+void Check(const bool condition, const std::string_view message)
+{
+    if (!condition)
+    {
+        std::cerr << "FAILED: " << message << '\n';
+        ++g_failures;
+    }
+}
+
+VumVisualMeshIR MakeValidTriangleMesh(const float offset_x = 0.0F)
+{
+    VumVisualMeshIR mesh;
+    mesh.positions = {
+        Float3IR{offset_x + -1.0F, 0.0F, -2.0F},
+        Float3IR{offset_x + 3.0F, 2.0F, 0.0F},
+        Float3IR{offset_x + 1.0F, -1.0F, 4.0F},
+    };
+    mesh.uvs = {
+        std::array<float, 2>{0.0F, 0.0F},
+        std::array<float, 2>{1.0F, 0.0F},
+        std::array<float, 2>{0.5F, 1.0F},
+    };
+    mesh.colors = {
+        Float3IR{1.0F, 1.0F, 1.0F},
+        Float3IR{1.0F, 1.0F, 1.0F},
+        Float3IR{1.0F, 1.0F, 1.0F},
+    };
+    mesh.triangle_indices = {0U, 1U, 2U};
+    return mesh;
+}
+
+void TestLimitsValidation()
+{
+    {
+        LevelRenderBridgeLimits bad{};
+        bad.max_meshes = 0U;
+        Check(!ValidateLevelRenderBridgeLimits(bad), "zero max_meshes rejected");
+        bad.max_meshes = kLevelRenderBridgeHardLimits.max_meshes + 1U;
+        Check(!ValidateLevelRenderBridgeLimits(bad), "widened max_meshes rejected");
+    }
+    {
+        LevelRenderBridgeLimits bad{};
+        bad.max_vertices = kLevelRenderBridgeHardLimits.max_vertices + 1U;
+        Check(!ValidateLevelRenderBridgeLimits(bad), "widened max_vertices rejected");
+    }
+    {
+        LevelRenderBridgeLimits bad{};
+        bad.max_indices = kLevelRenderBridgeHardLimits.max_indices + 1U;
+        Check(!ValidateLevelRenderBridgeLimits(bad), "widened max_indices rejected");
+    }
+    {
+        LevelRenderBridgeLimits bad{};
+        bad.max_texture_pixels = kLevelRenderBridgeHardLimits.max_texture_pixels + 1U;
+        Check(!ValidateLevelRenderBridgeLimits(bad), "widened max_texture_pixels rejected");
+    }
+    {
+        LevelRenderBridgeLimits bad{};
+        bad.max_output_bytes = kLevelRenderBridgeHardLimits.max_output_bytes + 1U;
+        Check(!ValidateLevelRenderBridgeLimits(bad), "widened max_output_bytes rejected");
+    }
+}
+
+void TestBuildLevelRenderMeshes()
+{
+    static_assert(OwnedTexturedMeshGeometry::kProvisionalDiagnosticBridge);
+    static_assert(OwnedRgba8Texture::kProvisionalDiagnosticBridge);
+
+    VumVisualGeometryIR geom;
+    geom.meshes.push_back(MakeValidTriangleMesh(0.0F));
+    geom.meshes.push_back(MakeValidTriangleMesh(10.0F));
+
+    MaterialCatalogIR catalog;
+    catalog.names = {"MAT_ALPHA.TDX", "MAT_BETA.TDX"};
+
+    const auto built = BuildLevelRenderMeshes(geom, &catalog);
+    Check(built.has_value() && built->size() == 2U, "builds 2 valid owned textured meshes");
+    if (built && built->size() == 2U)
+    {
+        const auto& m0 = (*built)[0];
+        Check(m0.positions.size() == 3U && m0.uvs.size() == 3U && m0.indices.size() == 3U,
+              "mesh 0 preserves vertex, UV, and index counts");
+        Check(m0.bounds_min.x == -1.0F && m0.bounds_min.y == -1.0F && m0.bounds_min.z == -2.0F,
+              "mesh 0 exact bounds_min");
+        Check(m0.bounds_max.x == 3.0F && m0.bounds_max.y == 2.0F && m0.bounds_max.z == 4.0F,
+              "mesh 0 exact bounds_max");
+        Check(m0.material_name == "MAT_ALPHA.TDX" && !m0.texture_index.has_value(),
+              "material name retained without store lookup");
+        Check((*built)[1].material_name == "MAT_BETA.TDX", "second mesh material name retained");
+    }
+
+    // Fail-closed geometry & budget rejections:
+    {
+        VumVisualGeometryIR bad;
+        auto m = MakeValidTriangleMesh();
+        m.positions[1].y = std::numeric_limits<float>::quiet_NaN();
+        bad.meshes.push_back(std::move(m));
+        const auto res = BuildLevelRenderMeshes(bad);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::NonFiniteCoordinate,
+              "rejects NaN position");
+    }
+    {
+        VumVisualGeometryIR bad;
+        auto m = MakeValidTriangleMesh();
+        m.uvs[0][1] = std::numeric_limits<float>::infinity();
+        bad.meshes.push_back(std::move(m));
+        const auto res = BuildLevelRenderMeshes(bad);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::NonFiniteCoordinate,
+              "rejects Inf UV");
+    }
+    {
+        VumVisualGeometryIR bad;
+        auto m = MakeValidTriangleMesh();
+        m.triangle_indices[2] = 99U;
+        bad.meshes.push_back(std::move(m));
+        const auto res = BuildLevelRenderMeshes(bad);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::IndexOutOfRange,
+              "rejects out-of-range triangle index");
+    }
+    {
+        VumVisualGeometryIR bad;
+        auto m = MakeValidTriangleMesh();
+        m.uvs.pop_back();
+        bad.meshes.push_back(std::move(m));
+        const auto res = BuildLevelRenderMeshes(bad);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidGeometry,
+              "rejects position/UV count mismatch");
+    }
+    {
+        VumVisualGeometryIR bad;
+        auto m = MakeValidTriangleMesh();
+        m.triangle_indices.push_back(0U);
+        bad.meshes.push_back(std::move(m));
+        const auto res = BuildLevelRenderMeshes(bad);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidGeometry,
+              "rejects non-multiple-of-3 index count");
+    }
+    {
+        LevelRenderBridgeLimits tight{};
+        tight.max_meshes = 1U;
+        const auto res = BuildLevelRenderMeshes(geom, nullptr, nullptr, std::nullopt, tight);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "enforces max_meshes");
+    }
+    {
+        LevelRenderBridgeLimits tight{};
+        tight.max_vertices = 5U;
+        const auto res = BuildLevelRenderMeshes(geom, nullptr, nullptr, std::nullopt, tight);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "enforces max_vertices");
+    }
+    {
+        LevelRenderBridgeLimits tight{};
+        tight.max_indices = 3U;
+        const auto res = BuildLevelRenderMeshes(geom, nullptr, nullptr, std::nullopt, tight);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "enforces max_indices");
+    }
+    {
+        LevelRenderBridgeLimits tight{};
+        tight.max_output_bytes = 64U;
+        const auto res = BuildLevelRenderMeshes(geom, nullptr, nullptr, std::nullopt, tight);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "enforces max_output_bytes");
+    }
+}
+
+void TestExpandPacked24()
+{
+    TextureStorageIR storage;
+    storage.width = 2U;
+    storage.height = 1U;
+    storage.sample_encoding = TextureSampleEncoding::Packed24;
+    TextureStorageBlockIR block;
+    TextureStoragePlaneIR plane;
+    plane.width = 2U;
+    plane.height = 1U;
+    plane.element_encoding = TextureTransferElementEncoding::Packed24;
+    plane.bytes = {
+        std::byte{10}, std::byte{20}, std::byte{30},
+        std::byte{40}, std::byte{50}, std::byte{60},
+    };
+    block.planes.push_back(std::move(plane));
+    storage.blocks.push_back(std::move(block));
+
+    // Unassigned policy must fail closed.
+    DiagnosticProjectionPolicy missing{};
+    const auto bad_pol = ExpandTextureStorageToRgba8(storage, missing);
+    Check(!bad_pol && bad_pol.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+          "Packed24 rejects unassigned RGB order");
+
+    DiagnosticProjectionPolicy rgb_pol{};
+    rgb_pol.packed24_rgb_order = DiagnosticRgbOrder::Rgb;
+    const auto rgb = ExpandTextureStorageToRgba8(storage, rgb_pol);
+    Check(rgb.has_value() && rgb->width == 2U && rgb->height == 1U &&
+              rgb->rgba8_pixels == std::vector<std::uint8_t>({10, 20, 30, 255, 40, 50, 60, 255}),
+          "Packed24 RGB expands accurately");
+
+    DiagnosticProjectionPolicy bgr_pol{};
+    bgr_pol.packed24_rgb_order = DiagnosticRgbOrder::Bgr;
+    const auto bgr = ExpandTextureStorageToRgba8(storage, bgr_pol);
+    Check(bgr.has_value() &&
+              bgr->rgba8_pixels == std::vector<std::uint8_t>({30, 20, 10, 255, 60, 50, 40, 255}),
+          "Packed24 BGR swaps R and B accurately");
+}
+
+void TestExpandIndexed8()
+{
+    TextureStorageIR storage;
+    storage.width = 2U;
+    storage.height = 1U;
+    storage.sample_encoding = TextureSampleEncoding::Indexed8;
+
+    TextureStorageBlockIR block;
+    TextureStoragePlaneIR plane;
+    plane.width = 2U;
+    plane.height = 1U;
+    plane.element_encoding = TextureTransferElementEncoding::Packed8;
+    // Indices 8 and 16 test CSM1 block-1 <-> block-2 swap!
+    plane.bytes = {std::byte{8}, std::byte{16}};
+    block.planes.push_back(std::move(plane));
+
+    TexturePaletteStorageIR pal;
+    pal.width = 16U;
+    pal.height = 16U;
+    pal.entries.assign(256U, {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}});
+    pal.entries[8U] = {std::byte{11}, std::byte{22}, std::byte{33}, std::byte{0x40}};
+    pal.entries[16U] = {std::byte{44}, std::byte{55}, std::byte{66}, std::byte{0x80}};
+    block.palette = std::move(pal);
+    storage.blocks.push_back(std::move(block));
+
+    // Missing any axis fails closed.
+    DiagnosticProjectionPolicy pol{};
+    pol.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+    pol.indexed_alpha_scale = DiagnosticAlphaScale::Ps2GsDoubleClamped;
+    Check(!ExpandTextureStorageToRgba8(storage, pol),
+          "Indexed8 rejects unassigned palette_order");
+
+    // Linear + RGBA + Ps2GsDoubleClamped (0x40 -> 0x80, 0x80 -> 0xFF)
+    pol.indexed8_palette_order = DiagnosticPaletteOrder::Linear;
+    const auto lin = ExpandTextureStorageToRgba8(storage, pol);
+    Check(lin.has_value() &&
+              lin->rgba8_pixels == std::vector<std::uint8_t>({11, 22, 33, 128, 44, 55, 66, 255}),
+          "Indexed8 Linear RGBA Ps2GsDoubleClamped expands accurately");
+
+    // Ps2Csm1BlockSwap swaps 8 <-> 16, BGRA swaps R <-> B, Opaque255 sets alpha=255
+    pol.indexed8_palette_order = DiagnosticPaletteOrder::Ps2Csm1BlockSwap;
+    pol.indexed_channel_order = DiagnosticChannelOrder::Bgra;
+    pol.indexed_alpha_scale = DiagnosticAlphaScale::Opaque255;
+    const auto csm = ExpandTextureStorageToRgba8(storage, pol);
+    Check(csm.has_value() &&
+              csm->rgba8_pixels == std::vector<std::uint8_t>({66, 55, 44, 255, 33, 22, 11, 255}),
+          "Indexed8 CSM1 swap + BGRA + Opaque255 expands accurately");
+
+    // Wrong CLUT size rejected.
+    storage.blocks[0].palette->entries.pop_back();
+    const auto bad_clut = ExpandTextureStorageToRgba8(storage, pol);
+    Check(!bad_clut && bad_clut.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+          "Indexed8 rejects non-256 CLUT");
+}
+
+void TestExpandIndexed4AndLimits()
+{
+    TextureStorageIR storage;
+    storage.width = 2U;
+    storage.height = 1U;
+    storage.sample_encoding = TextureSampleEncoding::Indexed4;
+
+    TextureStorageBlockIR block;
+    TextureStoragePlaneIR plane;
+    plane.width = 2U;
+    plane.height = 1U;
+    plane.element_encoding = TextureTransferElementEncoding::Packed4;
+    // Low nibble = 1, High nibble = 2
+    plane.bytes = {std::byte{0x21}};
+    block.planes.push_back(std::move(plane));
+
+    TexturePaletteStorageIR pal;
+    pal.width = 16U;
+    pal.height = 1U;
+    pal.entries.assign(16U, {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}});
+    pal.entries[1U] = {std::byte{100}, std::byte{110}, std::byte{120}, std::byte{90}};
+    pal.entries[2U] = {std::byte{200}, std::byte{210}, std::byte{220}, std::byte{180}};
+    block.palette = std::move(pal);
+    storage.blocks.push_back(std::move(block));
+
+    DiagnosticProjectionPolicy pol{};
+    pol.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+    pol.indexed_alpha_scale = DiagnosticAlphaScale::Verbatim8Bit;
+    Check(!ExpandTextureStorageToRgba8(storage, pol),
+          "Indexed4 rejects unassigned nibble_order");
+
+    pol.indexed4_nibble_order = DiagnosticNibbleOrder::LowNibbleFirst;
+    const auto low = ExpandTextureStorageToRgba8(storage, pol);
+    Check(low.has_value() &&
+              low->rgba8_pixels ==
+                  std::vector<std::uint8_t>({100, 110, 120, 90, 200, 210, 220, 180}),
+          "Indexed4 LowNibbleFirst expands accurately");
+
+    pol.indexed4_nibble_order = DiagnosticNibbleOrder::HighNibbleFirst;
+    const auto high = ExpandTextureStorageToRgba8(storage, pol);
+    Check(high.has_value() &&
+              high->rgba8_pixels ==
+                  std::vector<std::uint8_t>({200, 210, 220, 180, 100, 110, 120, 90}),
+          "Indexed4 HighNibbleFirst expands accurately");
+
+    // Pixel and byte limits enforced.
+    LevelRenderBridgeLimits tight_px{};
+    tight_px.max_texture_pixels = 1U;
+    const auto px_lim = ExpandTextureStorageToRgba8(storage, pol, tight_px);
+    Check(!px_lim && px_lim.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+          "enforces max_texture_pixels");
+
+    LevelRenderBridgeLimits tight_bytes{};
+    tight_bytes.max_output_bytes = 4U;
+    const auto byte_lim = ExpandTextureStorageToRgba8(storage, pol, tight_bytes);
+    Check(!byte_lim && byte_lim.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+          "enforces max_output_bytes on texture expansion");
+
+    // Unsupported encoding fails closed.
+    storage.sample_encoding = TextureSampleEncoding::Packed32;
+    const auto unsup = ExpandTextureStorageToRgba8(storage, pol);
+    Check(!unsup && unsup.error().code == LevelRenderBridgeErrorCode::UnsupportedEncoding,
+          "rejects unsupported encoding combination");
+}
+} // namespace
+
+int main()
+{
+    TestLimitsValidation();
+    TestBuildLevelRenderMeshes();
+    TestExpandPacked24();
+    TestExpandIndexed8();
+    TestExpandIndexed4AndLimits();
+
+    if (g_failures == 0)
+    {
+        std::cout << "omega_level_render_bridge_tests: all checks passed\n";
+        return 0;
+    }
+    std::cerr << "omega_level_render_bridge_tests: " << g_failures << " failure(s)\n";
+    return 1;
+}

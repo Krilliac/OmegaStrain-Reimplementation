@@ -1,0 +1,206 @@
+#pragma once
+
+#include "omega/asset/geometry_ir.h"
+#include "omega/asset/material_catalog_ir.h"
+#include "omega/asset/texture_storage_ir.h"
+#include "omega/content/level_texture_store.h"
+#include "omega/retail/vum_visual_geometry_decoder.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace omega::content
+{
+// PROVISIONAL DIAGNOSTIC BRIDGE (M3).
+// Bridges provisional omega::retail::VumVisualGeometryIR, optional
+// MaterialCatalogIR/LevelTextureStore lexical lookups, and canonical
+// TextureStorageIR storage into owned, bounds-checked, NaN-free render-ready
+// buffers for project diagnostics and viewers.
+//
+// This bridge makes ZERO retail parity claims: material-to-mesh pairing,
+// lexical texture candidate matching, channel order, alpha scaling, nibble
+// order, and palette permutation remain explicit caller-chosen diagnostic
+// policies until independently proven.
+
+struct LevelRenderBridgeLimits final
+{
+    std::uint64_t max_meshes = 4096U;
+    std::uint64_t max_vertices = 262'144U;
+    std::uint64_t max_indices = 786'432U;
+    std::uint64_t max_texture_pixels = 1024ULL * 1024ULL;
+    std::uint64_t max_output_bytes = 64ULL * 1024ULL * 1024ULL;
+
+    [[nodiscard]] constexpr bool operator==(const LevelRenderBridgeLimits&) const noexcept = default;
+};
+
+inline constexpr LevelRenderBridgeLimits kLevelRenderBridgeHardLimits{
+    .max_meshes = 16'384U,
+    .max_vertices = 1'048'576U,
+    .max_indices = 3'145'728U,
+    .max_texture_pixels = 2048ULL * 2048ULL,
+    .max_output_bytes = 256ULL * 1024ULL * 1024ULL,
+};
+
+enum class LevelRenderBridgeErrorCode : std::uint8_t
+{
+    InvalidConfiguration = 0U,
+    InvalidPolicy,
+    InvalidGeometry,
+    NonFiniteCoordinate,
+    IndexOutOfRange,
+    MalformedStorage,
+    UnsupportedEncoding,
+    LimitExceeded,
+};
+
+[[nodiscard]] constexpr std::string_view LevelRenderBridgeErrorCodeName(
+    const LevelRenderBridgeErrorCode code) noexcept
+{
+    switch (code)
+    {
+    case LevelRenderBridgeErrorCode::InvalidConfiguration:
+        return "invalid_configuration";
+    case LevelRenderBridgeErrorCode::InvalidPolicy:
+        return "invalid_policy";
+    case LevelRenderBridgeErrorCode::InvalidGeometry:
+        return "invalid_geometry";
+    case LevelRenderBridgeErrorCode::NonFiniteCoordinate:
+        return "non_finite_coordinate";
+    case LevelRenderBridgeErrorCode::IndexOutOfRange:
+        return "index_out_of_range";
+    case LevelRenderBridgeErrorCode::MalformedStorage:
+        return "malformed_storage";
+    case LevelRenderBridgeErrorCode::UnsupportedEncoding:
+        return "unsupported_encoding";
+    case LevelRenderBridgeErrorCode::LimitExceeded:
+        return "limit_exceeded";
+    }
+    return "invalid_configuration";
+}
+
+struct LevelRenderBridgeError final
+{
+    LevelRenderBridgeErrorCode code = LevelRenderBridgeErrorCode::InvalidConfiguration;
+    std::string_view message;
+};
+
+// [any thread; pure] Validates caller limits remain non-zero and at or below
+// kLevelRenderBridgeHardLimits.
+[[nodiscard]] std::expected<void, LevelRenderBridgeError> ValidateLevelRenderBridgeLimits(
+    const LevelRenderBridgeLimits& limits) noexcept;
+
+// Fully owned, bounds-checked, NaN-free mesh ready for diagnostic rendering.
+// Retains no retail spans, offsets, or pointers.
+struct OwnedTexturedMeshGeometry final
+{
+    static constexpr bool kProvisionalDiagnosticBridge = true;
+
+    std::vector<asset::Float3IR> positions;
+    std::vector<std::array<float, 2>> uvs;
+    std::vector<std::uint32_t> indices;
+    asset::Float3IR bounds_min;
+    asset::Float3IR bounds_max;
+    // Optional lexical candidate name only; carries no proven retail binding.
+    std::string material_name;
+    // Optional matched index into the supplied LevelTextureStore under explicit
+    // caller policy; std::nullopt when unmatched, ambiguous, or no store supplied.
+    std::optional<std::size_t> texture_index;
+
+    [[nodiscard]] bool operator==(const OwnedTexturedMeshGeometry&) const = default;
+};
+
+// [any thread; reentrant] Validates and converts provisional VUM visual
+// geometry into owned, NaN-free render-ready meshes within limits. Zero partial
+// publication on failure. If optional_texture_store is non-null, lookup_policy
+// must be explicitly provided (fails closed with InvalidPolicy otherwise).
+[[nodiscard]] std::expected<std::vector<OwnedTexturedMeshGeometry>, LevelRenderBridgeError>
+BuildLevelRenderMeshes(
+    const retail::VumVisualGeometryIR& visual_geometry,
+    const asset::MaterialCatalogIR* optional_material_catalog = nullptr,
+    const LevelTextureStore* optional_texture_store = nullptr,
+    std::optional<LevelTextureNameCandidatePolicy> lookup_policy = std::nullopt,
+    LevelRenderBridgeLimits limits = {});
+
+// ============================================================================
+// EXPLICIT DIAGNOSTIC TEXTURE PROJECTION POLICY
+// Every unresolved format axis defaults to Unassigned and MUST be explicitly
+// named by the caller for the selected TextureStorageIR encoding.
+// ============================================================================
+enum class DiagnosticRgbOrder : std::uint8_t
+{
+    Unassigned = 0U,
+    Rgb,
+    Bgr,
+};
+
+enum class DiagnosticChannelOrder : std::uint8_t
+{
+    Unassigned = 0U,
+    Rgba,
+    Bgra,
+};
+
+enum class DiagnosticAlphaScale : std::uint8_t
+{
+    Unassigned = 0U,
+    Verbatim8Bit,
+    Ps2GsDoubleClamped,
+    Opaque255,
+};
+
+enum class DiagnosticNibbleOrder : std::uint8_t
+{
+    Unassigned = 0U,
+    LowNibbleFirst,
+    HighNibbleFirst,
+};
+
+enum class DiagnosticPaletteOrder : std::uint8_t
+{
+    Unassigned = 0U,
+    Linear,
+    Ps2Csm1BlockSwap,
+};
+
+struct DiagnosticProjectionPolicy final
+{
+    std::size_t block_index = 0U;
+    std::size_t plane_index = 0U;
+    // Required for Packed24:
+    DiagnosticRgbOrder packed24_rgb_order = DiagnosticRgbOrder::Unassigned;
+    // Required for Indexed8 (Packed8 + 256-CLUT) and Indexed4 (Packed4 + 16-CLUT):
+    DiagnosticChannelOrder indexed_channel_order = DiagnosticChannelOrder::Unassigned;
+    DiagnosticAlphaScale indexed_alpha_scale = DiagnosticAlphaScale::Unassigned;
+    // Required for Indexed8 (Packed8 + 256-CLUT):
+    DiagnosticPaletteOrder indexed8_palette_order = DiagnosticPaletteOrder::Unassigned;
+    // Required for Indexed4 (Packed4 + 16-CLUT):
+    DiagnosticNibbleOrder indexed4_nibble_order = DiagnosticNibbleOrder::Unassigned;
+};
+
+struct OwnedRgba8Texture final
+{
+    static constexpr bool kProvisionalDiagnosticBridge = true;
+
+    std::uint32_t width = 0U;
+    std::uint32_t height = 0U;
+    // Tightly packed row-major RGBA8 (4 bytes per pixel).
+    std::vector<std::uint8_t> rgba8_pixels;
+
+    [[nodiscard]] bool operator==(const OwnedRgba8Texture&) const = default;
+};
+
+// [any thread; reentrant] Expands a canonical TextureStorageIR entry (Packed24,
+// Indexed8/Packed8 + 256-CLUT, or Indexed4/Packed4 + 16-CLUT) into owned RGBA8
+// pixels strictly under the caller's explicit DiagnosticProjectionPolicy.
+[[nodiscard]] std::expected<OwnedRgba8Texture, LevelRenderBridgeError>
+ExpandTextureStorageToRgba8(const asset::TextureStorageIR& storage,
+                            const DiagnosticProjectionPolicy& policy,
+                            LevelRenderBridgeLimits limits = {});
+} // namespace omega::content
