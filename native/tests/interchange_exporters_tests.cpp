@@ -21,10 +21,13 @@ using omega::asset::ExportRgba8ToPng;
 using omega::asset::ExportSpatialMeshToGlb;
 using omega::asset::ExportTexturedMeshToGlb;
 using omega::asset::Float3IR;
+using omega::asset::GlbImportLimits;
+using omega::asset::ImportSpatialMeshFromGlb;
 using omega::asset::InterchangeExportErrorCode;
 using omega::asset::InterchangeExportErrorCodeName;
 using omega::asset::ModelIR;
 using omega::asset::MonoPcm16IR;
+using omega::asset::SpatialElementKind;
 using omega::asset::SpatialMeshIR;
 using omega::asset::SpatialTriangleIR;
 using omega::asset::TexturedMeshExportInput;
@@ -771,12 +774,321 @@ void TestTexturedGlbExporterAndValidation()
             "textured mesh exceeding maximum_output_bytes rejected");
     }
 }
+
+void TestGlbSpatialMeshImporter()
+{
+    auto read32_le = [](const std::vector<std::byte>& buf, const std::size_t off) {
+        return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off])) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 1U])) << 8U) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 2U])) << 16U) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 3U])) << 24U);
+    };
+    auto put32_le = [](std::vector<std::byte>& out, const std::uint32_t v) {
+        out.push_back(static_cast<std::byte>(v & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 16U) & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 24U) & 0xFFU));
+    };
+    auto put16_le = [](std::vector<std::byte>& out, const std::uint16_t v) {
+        out.push_back(static_cast<std::byte>(v & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+    };
+    auto put_f32_le = [&](std::vector<std::byte>& out, const float v) {
+        put32_le(out, std::bit_cast<std::uint32_t>(v));
+    };
+    auto assemble_glb = [&](const std::string_view json_raw,
+                            const std::vector<std::byte>& bin_raw) {
+        std::string json(json_raw);
+        while ((json.size() % 4U) != 0U)
+            json.push_back(' ');
+        std::vector<std::byte> bin = bin_raw;
+        while ((bin.size() % 4U) != 0U)
+            bin.push_back(std::byte{0});
+        const std::uint32_t total =
+            static_cast<std::uint32_t>(12U + 8U + json.size() + 8U + bin.size());
+        std::vector<std::byte> out;
+        out.reserve(total);
+        put32_le(out, 0x46546C67U);
+        put32_le(out, 2U);
+        put32_le(out, total);
+        put32_le(out, static_cast<std::uint32_t>(json.size()));
+        put32_le(out, 0x4E4F534AU);
+        for (const char ch : json)
+            out.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+        put32_le(out, static_cast<std::uint32_t>(bin.size()));
+        put32_le(out, 0x004E4942U);
+        out.insert(out.end(), bin.begin(), bin.end());
+        return out;
+    };
+
+    // 1. Round-trip flat ExportSpatialMeshToGlb -> ImportSpatialMeshFromGlb -> ExportSpatialMeshToGlb.
+    {
+        const SpatialMeshIR original = MakeUnitTriangleSpatialMesh();
+        const auto glb = ExportSpatialMeshToGlb(original);
+        Check(glb.has_value(), "flat spatial mesh exports for importer round-trip");
+        if (glb)
+        {
+            const auto imported = ImportSpatialMeshFromGlb(*glb);
+            Check(imported.has_value(), "flat GLB imports cleanly into SpatialMeshIR");
+            if (imported)
+            {
+                Check(imported->vertices.size() == 3U && imported->triangles.size() == 1U &&
+                          imported->vertices[0].x == -1.5F && imported->vertices[1].x == 2.5F &&
+                          imported->vertices[2].y == 3.0F && imported->vertices[2].z == 1.25F &&
+                          imported->triangles[0].vertex_indices == std::array<std::uint32_t, 3>{0U, 1U, 2U},
+                    "flat GLB import preserves exact vertices and triangle indices");
+                Check(imported->leaves.size() == 1U && imported->root.has_value() &&
+                          imported->root->kind == SpatialElementKind::Leaf &&
+                          imported->root->index == 0U &&
+                          imported->leaf_triangle_references.size() == 1U &&
+                          imported->leaf_triangle_references[0] == 0U &&
+                          imported->leaves[0].bounds.minimum == Float3IR{-1.5F, 0.0F, 0.0F} &&
+                          imported->leaves[0].bounds.maximum == Float3IR{2.5F, 3.0F, 1.25F},
+                    "flat GLB import populates exact AABB bounds and single-leaf topology");
+
+                const auto reexported = ExportSpatialMeshToGlb(*imported);
+                Check(reexported.has_value() && *reexported == *glb,
+                    "re-exporting imported flat SpatialMeshIR yields bit-identical GLB");
+            }
+        }
+    }
+
+    // 2. Round-trip textured (UV + embedded PNG) ExportTexturedMeshToGlb -> ImportSpatialMeshFromGlb.
+    {
+        const std::vector<Float3IR> positions{
+            Float3IR{.x = -2.0F, .y = 1.0F, .z = 0.0F},
+            Float3IR{.x = 3.0F, .y = 1.0F, .z = 0.0F},
+            Float3IR{.x = 3.0F, .y = 5.0F, .z = 2.0F},
+            Float3IR{.x = -2.0F, .y = 5.0F, .z = 2.0F},
+        };
+        const std::vector<std::array<float, 2>> uvs{
+            {0.0F, 0.0F},
+            {1.0F, 0.0F},
+            {1.0F, 1.0F},
+            {0.0F, 1.0F},
+        };
+        const std::vector<std::uint32_t> indices{0U, 1U, 2U, 0U, 2U, 3U};
+        const std::vector<std::uint8_t> rgba(4U * 4U * 4U, 200U);
+
+        const auto tex_glb = ExportTexturedMeshToGlb(TexturedMeshExportInput{
+            .positions = positions,
+            .uvs = uvs,
+            .indices = indices,
+            .rgba8_pixels = rgba,
+            .texture_width = 4U,
+            .texture_height = 4U,
+        });
+        Check(tex_glb.has_value(), "textured GLB exports for importer round-trip");
+        if (tex_glb)
+        {
+            const auto imported = ImportSpatialMeshFromGlb(*tex_glb);
+            Check(imported.has_value(), "textured GLB with embedded PNG imports into SpatialMeshIR");
+            if (imported)
+            {
+                Check(imported->vertices == positions && imported->triangles.size() == 2U &&
+                          imported->triangles[0].vertex_indices == std::array<std::uint32_t, 3>{0U, 1U, 2U} &&
+                          imported->triangles[1].vertex_indices == std::array<std::uint32_t, 3>{0U, 2U, 3U} &&
+                          imported->leaves.size() == 1U &&
+                          imported->leaves[0].bounds.minimum == Float3IR{-2.0F, 1.0F, 0.0F} &&
+                          imported->leaves[0].bounds.maximum == Float3IR{3.0F, 5.0F, 2.0F} &&
+                          imported->leaf_triangle_references.size() == 2U,
+                    "textured GLB import preserves exact vertices, triangles, and AABB bounds");
+            }
+
+            // Inject NaN into optional TEXCOORD_0 -> NonFiniteValue.
+            const std::uint32_t json_len = read32_le(*tex_glb, 12U);
+            const std::size_t bin_start = 20U + static_cast<std::size_t>(json_len) + 8U;
+            const std::uint32_t nan_bits =
+                std::bit_cast<std::uint32_t>(std::numeric_limits<float>::quiet_NaN());
+            auto bad_uv_glb = *tex_glb;
+            const std::size_t uv_off = bin_start + positions.size() * 12U;
+            bad_uv_glb[uv_off + 0U] = static_cast<std::byte>(nan_bits & 0xFFU);
+            bad_uv_glb[uv_off + 1U] = static_cast<std::byte>((nan_bits >> 8U) & 0xFFU);
+            bad_uv_glb[uv_off + 2U] = static_cast<std::byte>((nan_bits >> 16U) & 0xFFU);
+            bad_uv_glb[uv_off + 3U] = static_cast<std::byte>((nan_bits >> 24U) & 0xFFU);
+            const auto res_nan_uv = ImportSpatialMeshFromGlb(bad_uv_glb);
+            Check(!res_nan_uv && res_nan_uv.error().code == InterchangeExportErrorCode::NonFiniteValue,
+                "importer rejects NaN in optional TEXCOORD_0");
+
+            // Inject NaN into POSITION -> NonFiniteValue.
+            auto bad_pos_glb = *tex_glb;
+            bad_pos_glb[bin_start + 0U] = static_cast<std::byte>(nan_bits & 0xFFU);
+            bad_pos_glb[bin_start + 1U] = static_cast<std::byte>((nan_bits >> 8U) & 0xFFU);
+            bad_pos_glb[bin_start + 2U] = static_cast<std::byte>((nan_bits >> 16U) & 0xFFU);
+            bad_pos_glb[bin_start + 3U] = static_cast<std::byte>((nan_bits >> 24U) & 0xFFU);
+            const auto res_nan_pos = ImportSpatialMeshFromGlb(bad_pos_glb);
+            Check(!res_nan_pos && res_nan_pos.error().code == InterchangeExportErrorCode::NonFiniteValue,
+                "importer rejects NaN in POSITION");
+
+            // Inject OOB vertex index -> InvalidGeometry.
+            auto bad_idx_glb = *tex_glb;
+            const std::size_t idx_off = bin_start + positions.size() * 12U + uvs.size() * 8U;
+            bad_idx_glb[idx_off + 0U] = std::byte{77};
+            bad_idx_glb[idx_off + 1U] = std::byte{0};
+            bad_idx_glb[idx_off + 2U] = std::byte{0};
+            bad_idx_glb[idx_off + 3U] = std::byte{0};
+            const auto res_oob = ImportSpatialMeshFromGlb(bad_idx_glb);
+            Check(!res_oob && res_oob.error().code == InterchangeExportErrorCode::InvalidGeometry,
+                "importer rejects out-of-range UNSIGNED_INT triangle index");
+
+            // Truncated GLB -> MalformedContainer.
+            const std::vector<std::byte> truncated(tex_glb->begin(), tex_glb->end() - 4);
+            const auto res_trunc = ImportSpatialMeshFromGlb(truncated);
+            Check(!res_trunc && res_trunc.error().code == InterchangeExportErrorCode::MalformedContainer,
+                "importer rejects truncated GLB");
+
+            // Tight limits -> LimitExceeded.
+            GlbImportLimits tight_verts{};
+            tight_verts.maximum_vertices = 3U;
+            const auto res_vlim = ImportSpatialMeshFromGlb(*tex_glb, tight_verts);
+            Check(!res_vlim && res_vlim.error().code == InterchangeExportErrorCode::LimitExceeded,
+                "importer enforces maximum_vertices");
+
+            GlbImportLimits tight_tris{};
+            tight_tris.maximum_triangles = 1U;
+            const auto res_tlim = ImportSpatialMeshFromGlb(*tex_glb, tight_tris);
+            Check(!res_tlim && res_tlim.error().code == InterchangeExportErrorCode::LimitExceeded,
+                "importer enforces maximum_triangles");
+
+            GlbImportLimits tight_coord{};
+            tight_coord.maximum_coordinate_abs = 4.0F;
+            const auto res_clim = ImportSpatialMeshFromGlb(*tex_glb, tight_coord);
+            Check(!res_clim && res_clim.error().code == InterchangeExportErrorCode::LimitExceeded,
+                "importer enforces maximum_coordinate_abs");
+
+            GlbImportLimits tight_bytes{};
+            tight_bytes.maximum_glb_bytes = 64U;
+            const auto res_blim = ImportSpatialMeshFromGlb(*tex_glb, tight_bytes);
+            Check(!res_blim && res_blim.error().code == InterchangeExportErrorCode::LimitExceeded,
+                "importer enforces maximum_glb_bytes");
+        }
+    }
+
+    // 3. UNSIGNED_SHORT (5123) indices + interleaved byteStride=20 (POSITION + TEXCOORD_0).
+    {
+        std::vector<std::byte> bin;
+        // 3 interleaved vertices (20 bytes each = 60 bytes): float3 pos + float2 uv
+        const std::array<Float3IR, 3> vpos{
+            Float3IR{0.0F, 0.0F, 0.0F},
+            Float3IR{4.0F, 0.0F, 0.0F},
+            Float3IR{0.0F, 6.0F, 1.0F},
+        };
+        for (std::size_t i = 0U; i < 3U; ++i)
+        {
+            put_f32_le(bin, vpos[i].x);
+            put_f32_le(bin, vpos[i].y);
+            put_f32_le(bin, vpos[i].z);
+            put_f32_le(bin, static_cast<float>(i) * 0.5F);
+            put_f32_le(bin, 1.0F);
+        }
+        // 3 UNSIGNED_SHORT indices (6 bytes at offset 60)
+        put16_le(bin, 0U);
+        put16_le(bin, 1U);
+        put16_le(bin, 2U);
+
+        const std::string_view u16_json =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},"
+            "\"indices\":2,\"mode\":4}]}],"
+            "\"buffers\":[{\"byteLength\":66}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":60,\"byteStride\":20,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":6,\"target\":34963}],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"byteOffset\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},"
+            "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]}";
+        const auto u16_glb = assemble_glb(u16_json, bin);
+        const auto imported = ImportSpatialMeshFromGlb(u16_glb);
+        Check(imported.has_value(),
+            "UNSIGNED_SHORT + interleaved byteStride=20 GLB imports cleanly");
+        if (imported)
+        {
+            Check(imported->vertices.size() == 3U && imported->vertices[1].x == 4.0F &&
+                      imported->vertices[2].y == 6.0F && imported->vertices[2].z == 1.0F &&
+                      imported->triangles.size() == 1U &&
+                      imported->triangles[0].vertex_indices == std::array<std::uint32_t, 3>{0U, 1U, 2U} &&
+                      imported->leaves.size() == 1U &&
+                      imported->leaves[0].bounds.minimum == Float3IR{0.0F, 0.0F, 0.0F} &&
+                      imported->leaves[0].bounds.maximum == Float3IR{4.0F, 6.0F, 1.0F},
+                "UNSIGNED_SHORT + interleaved GLB decodes exact vertices, indices, and bounds");
+        }
+
+        // Reject byteStride on INDICES (ELEMENT_ARRAY_BUFFER).
+        const std::string_view bad_stride_json =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},"
+            "\"indices\":1,\"mode\":4}]}],"
+            "\"buffers\":[{\"byteLength\":66}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":60,\"byteStride\":20,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":6,\"byteStride\":4,\"target\":34963}],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]}";
+        const auto bad_stride_res = ImportSpatialMeshFromGlb(assemble_glb(bad_stride_json, bin));
+        Check(!bad_stride_res &&
+                  bad_stride_res.error().code == InterchangeExportErrorCode::MalformedContainer,
+            "importer rejects byteStride on INDICES");
+
+        // Reject oversized vertex count DoS (count=100000 in tiny 66-byte BIN) BEFORE reserve().
+        const std::string_view dos_json =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},"
+            "\"indices\":1,\"mode\":4}]}],"
+            "\"buffers\":[{\"byteLength\":66}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":60,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":6,\"target\":34963}],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":100000,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]}";
+        const auto dos_res = ImportSpatialMeshFromGlb(assemble_glb(dos_json, bin));
+        Check(!dos_res && dos_res.error().code == InterchangeExportErrorCode::LimitExceeded,
+            "importer rejects oversized vertex count DoS with LimitExceeded before reserve");
+
+        // Reject sparse accessor on POSITION.
+        const std::string_view sparse_json =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},"
+            "\"indices\":1,\"mode\":4}]}],"
+            "\"buffers\":[{\"byteLength\":66}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":60,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":6,\"target\":34963}],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"sparse\":{}},"
+            "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]}";
+        const auto sparse_res = ImportSpatialMeshFromGlb(assemble_glb(sparse_json, bin));
+        Check(!sparse_res &&
+                  sparse_res.error().code == InterchangeExportErrorCode::MalformedContainer,
+            "importer rejects unsupported sparse accessor");
+
+        // Reject empty input and invalid caller limits.
+        const auto empty_res = ImportSpatialMeshFromGlb({});
+        Check(!empty_res && empty_res.error().code == InterchangeExportErrorCode::EmptyInput,
+            "importer rejects empty input");
+
+        GlbImportLimits nan_lim{};
+        nan_lim.maximum_coordinate_abs = std::numeric_limits<float>::quiet_NaN();
+        const auto nan_lim_res = ImportSpatialMeshFromGlb(u16_glb, nan_lim);
+        Check(!nan_lim_res && nan_lim_res.error().code == InterchangeExportErrorCode::NonFiniteValue,
+            "importer rejects NaN maximum_coordinate_abs limit");
+
+        GlbImportLimits zero_lim{};
+        zero_lim.maximum_vertices = 0U;
+        const auto zero_lim_res = ImportSpatialMeshFromGlb(u16_glb, zero_lim);
+        Check(!zero_lim_res && zero_lim_res.error().code == InterchangeExportErrorCode::LimitExceeded,
+            "importer rejects zero maximum_vertices limit");
+    }
+}
 } // namespace
 
 int main()
 {
     TestGlbExportersAndValidation();
     TestTexturedGlbExporterAndValidation();
+    TestGlbSpatialMeshImporter();
     TestWavExporterAndRoundTrip();
     TestPngExporterAndValidation();
 

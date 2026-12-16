@@ -30,6 +30,23 @@ inline constexpr std::uint32_t kInterchangeHardMaxTriangles = 2'000'000U;
 inline constexpr std::uint32_t kInterchangeHardMaxAudioSamples = 64'000'000U;
 inline constexpr std::uint32_t kInterchangeHardMaxImageDimension = 8192U;
 
+// Fixed, unraiseable GLB importer safety ceilings. Caller GlbImportLimits may
+// tighten these values but can never widen them.
+inline constexpr std::uint64_t kGlbImportHardMaxBytes = 32ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint32_t kGlbImportHardMaxVertices = 65'535U;
+inline constexpr std::uint32_t kGlbImportHardMaxTriangles = 131'072U;
+inline constexpr float kGlbImportHardMaxCoordinateAbs = 1.0e6F;
+
+struct GlbImportLimits final
+{
+    std::uint64_t maximum_glb_bytes = kGlbImportHardMaxBytes;
+    std::uint32_t maximum_vertices = kGlbImportHardMaxVertices;
+    std::uint32_t maximum_triangles = kGlbImportHardMaxTriangles;
+    float maximum_coordinate_abs = kGlbImportHardMaxCoordinateAbs;
+
+    [[nodiscard]] bool operator==(const GlbImportLimits&) const = default;
+};
+
 struct ExportLimits final
 {
     std::uint64_t maximum_output_bytes = kInterchangeHardMaxOutputBytes;
@@ -161,6 +178,18 @@ struct TexturedGlbContainerSummary final
 // image/png bufferView is declared, verifies the slice passes ValidatePngContainer.
 [[nodiscard]] InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
     std::span<const std::byte> glb_bytes, const ExportLimits& limits = {}) noexcept;
+
+// [any thread; reentrant] Imports a self-contained glTF 2.0 binary (.glb) into
+// a canonical SpatialMeshIR (vertices, triangles, single-leaf AABB bounds, and
+// leaf triangle references). Supports POSITION (VEC3 FLOAT), INDICES (SCALAR
+// UNSIGNED_SHORT or UNSIGNED_INT), and optional TEXCOORD_0 (VEC2 FLOAT,
+// validated for finiteness if present). Rejects external URIs, truncated or
+// unaligned chunks, byteStride on INDICES, non-finite or out-of-range
+// coordinates, out-of-range vertex indices, and oversized counts prior to
+// allocating mesh buffers.
+[[nodiscard]] InterchangeResult<SpatialMeshIR> ImportSpatialMeshFromGlb(
+    std::span<const std::byte> glb_bytes,
+    const GlbImportLimits& limits = {}) noexcept;
 
 // [any thread; reentrant] Exports canonical MonoPcm16IR audio into a valid little-endian
 // RIFF/WAVE 16-bit mono PCM container. Rejects zero sample rate, empty sample buffer, and
