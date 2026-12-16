@@ -19,15 +19,14 @@
 #include "omega/gameplay/diagnostic_proximity_trigger.h"
 #include "omega/gameplay/diagnostic_target_fire.h"
 #include "omega/gameplay/inventory_loadout.h"
-#include "omega/gameplay/mission_data.h"
-#include "omega/gameplay/mission_trigger.h"
+#include "omega/gameplay/mission_graph.h"
 #include "omega/gameplay/npc_ai.h"
-#include "omega/gameplay/objective_tracker.h"
 #include "omega/gameplay/spatial_bvh.h"
 #include "omega/gameplay/stealth_cover.h"
 #include "omega/profiles/campaign_progress.h"
 #include "omega/runtime/animated_actor_mesh.h"
 #include "omega/runtime/asset_service.h"
+#include "omega/runtime/audio_mix_stream.h"
 #include "omega/runtime/audio_mixer.h"
 #include "omega/runtime/canonical_level_viewer.h"
 #include "omega/runtime/config_service.h"
@@ -113,8 +112,20 @@ struct Sandbox3DSnapshot
     std::uint16_t active_reserve_ammo = 0U;
     std::uint32_t blocked_empty_shots = 0U;
     std::uint32_t reload_count = 0U;
-    gameplay::ObjectiveState objectives{};
+    bool mission_graph_active = false;
+    std::array<gameplay::MissionObjectiveState, 3U> objective_states{};
+    std::uint32_t mission_graph_phase = 1U;
+    std::uint32_t mission_graph_total_phases = 2U;
+    std::uint32_t mission_graph_completed_required = 0U;
+    std::uint32_t mission_graph_total_required = 2U;
+    std::uint32_t mission_graph_checkpoint_mask = 0U;
+    bool mission_graph_bonus_completed = false;
     gameplay::MissionOutcome mission_outcome = gameplay::MissionOutcome::InProgress;
+    gameplay::MissionFailureReason mission_failure_reason =
+        gameplay::MissionFailureReason::None;
+    bool checkpoint_saved = false;
+    std::uint32_t checkpoint_capture_count = 0U;
+    std::uint32_t checkpoint_restore_count = 0U;
     std::uint32_t total_triggers = 0U;
     std::uint32_t fired_triggers = 0U;
     std::uint32_t npc_count = 0U;
@@ -141,6 +152,10 @@ struct Sandbox3DSnapshot
     std::uint64_t audio_mixed_frames = 0U;
     std::uint64_t audio_nonzero_samples = 0U;
     bool uses_cooked_audio_clip = false;
+    bool realtime_audio_attached = false;
+    std::uint64_t realtime_audio_enqueued = 0U;
+    std::uint64_t realtime_audio_commands_processed = 0U;
+    std::uint64_t realtime_audio_frames_pulled = 0U;
     runtime::CookedGenerationId cooked_cache_generation = 0U;
     std::uint32_t cooked_reload_count = 0U;
     std::uint32_t campaign_progress_saves = 0U;
@@ -258,6 +273,14 @@ public:
     ToggleSandbox3DCameraMode();
     [[nodiscard]] std::expected<void, std::string> StepSandbox3D(
         const Sandbox3DInput& input, float dt);
+    // [game/main/render thread; no concurrent use] Captures an in-memory
+    // transactional checkpoint (MissionGraphRuntime snapshot + player/NPC/
+    // trigger/loadout state) for the active --3d-sandbox session (F6).
+    [[nodiscard]] std::expected<void, std::string> CaptureSandbox3DCheckpoint();
+    // [game/main/render thread; no concurrent use] Fail-closed transactional
+    // restore of the last captured --3d-sandbox checkpoint (F7). Validates and
+    // restores MissionGraphRuntime before mutating any sandbox state.
+    [[nodiscard]] std::expected<void, std::string> RestoreSandbox3DCheckpoint();
     // [game/main/render thread; no concurrent use] Transactionally reloads the
     // active --cooked-package OOCOOK01 file through CookedAssetCache::PublishFile,
     // swapping the live 3D sandbox presentation only on full success and leaving
@@ -291,6 +314,8 @@ private:
     static constexpr std::uint32_t kSandboxSelectSidearmAction = 29U;
     static constexpr std::uint32_t kSandboxReloadCookedPackageAction = 30U;
     static constexpr std::uint32_t kSandboxThrowProjectileAction = 31U;
+    static constexpr std::uint32_t kSandboxCaptureCheckpointAction = 32U;
+    static constexpr std::uint32_t kSandboxRestoreCheckpointAction = 33U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -481,6 +506,7 @@ private:
         const std::optional<runtime::PointerPositionQ16>& pointer_position);
     [[nodiscard]] const runtime::RenderDrawList& CurrentFrontEndDrawList() const noexcept;
     [[nodiscard]] runtime::RenderMeshDrawList CurrentFrontEndMeshDrawList() const noexcept;
+    [[nodiscard]] runtime::RenderClearColorRgba8 CurrentRenderClearColor() const noexcept;
 
     using ProfileActiveDrawListMatrix =
         std::array<std::array<runtime::RenderDrawList, kFrontEndVisibleProfiles>,
@@ -572,8 +598,45 @@ private:
         std::uint64_t audio_nonzero_samples = 0U;
         bool uses_cooked_audio_clip = false;
 
-        gameplay::ObjectiveState objectives{};
-        std::array<gameplay::MissionTrigger, kMaximumSandboxTriggers> triggers{};
+        // Live lock-free SPSC hardware playback stream attached to SdlAudioService
+        // during --3d-sandbox play and detached cleanly before destruction/swap.
+        std::unique_ptr<runtime::AudioMixStream> realtime_audio_stream{};
+        runtime::AudioClipHandle rt_fire_cue_clip{};
+        runtime::AudioClipHandle rt_reload_cue_clip{};
+        runtime::AudioClipHandle rt_throw_cue_clip{};
+        runtime::AudioClipHandle rt_detonate_cue_clip{};
+        runtime::AudioClipHandle rt_objective_cue_clip{};
+        bool realtime_audio_attached = false;
+        std::uint64_t realtime_audio_enqueued = 0U;
+
+        struct ZoneTrigger
+        {
+            std::uint32_t zone_id = 0U;
+            asset::Float3IR position{};
+            float radius = 0.0F;
+            bool fired = false;
+        };
+        struct Checkpoint
+        {
+            gameplay::MissionCheckpointSnapshot mission_checkpoint{};
+            Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
+            runtime::FreeFlyPose free_fly_pose{};
+            float player_yaw = 0.0F;
+            gameplay::CharacterState player_state{};
+            gameplay::HealthState player_health{};
+            gameplay::WeaponState player_weapon{};
+            gameplay::InventoryLoadout loadout{};
+            std::array<ZoneTrigger, kMaximumSandboxTriggers> triggers{};
+            std::uint32_t trigger_count = 0U;
+            std::array<Sandbox3DNpcRuntime, kMaximumSandboxNpcs> npcs{};
+            std::uint32_t npc_count = 0U;
+        };
+
+        std::optional<gameplay::MissionGraphRuntime> mission_graph{};
+        std::optional<Checkpoint> saved_checkpoint{};
+        std::uint32_t checkpoint_capture_count = 0U;
+        std::uint32_t checkpoint_restore_count = 0U;
+        std::array<ZoneTrigger, kMaximumSandboxTriggers> triggers{};
         std::uint32_t trigger_count = 0U;
 
         std::array<Sandbox3DNpcRuntime, kMaximumSandboxNpcs> npcs{};
@@ -719,6 +782,9 @@ private:
     // sandbox objective progress when a confirmed profile+character exists and the
     // database supports kCampaignProgressKeyBytes. Never fails sandbox play.
     void TryPersistSandboxCampaignProgress() noexcept;
+    // [game/main thread; no concurrent use] Attaches the active sandbox's
+    // lock-free AudioMixStream to SdlAudioService (fail-soft if unavailable).
+    void AttachSandbox3DRealtimeAudio() noexcept;
     // [game/main/render thread; no concurrent use] Clears commands before releasing exact resident
     // generations in reverse upload order. The host remains the final cleanup authority.
     void ReleaseDiagnosticScenePresentation() noexcept;

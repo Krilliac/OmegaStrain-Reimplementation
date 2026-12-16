@@ -183,6 +183,18 @@ struct OmegaAppTestAccess final
         return app.AdoptLevelContent(std::move(content));
     }
 
+    [[nodiscard]] static AudioServiceSnapshot AudioSnapshot(
+        const OmegaApp& app) noexcept
+    {
+        return app.audio_ ? app.audio_->Snapshot() : AudioServiceSnapshot{};
+    }
+
+    [[nodiscard]] static runtime::RenderClearColorRgba8 ActiveClearColor(
+        const OmegaApp& app) noexcept
+    {
+        return app.CurrentRenderClearColor();
+    }
+
     [[nodiscard]] static std::expected<
         std::vector<runtime::RenderClearColorRgba8>, std::string>
     CaptureCurrentFrame(OmegaApp& app)
@@ -194,7 +206,7 @@ struct OmegaAppTestAccess final
             .completed_simulation_steps = 0U,
             .simulated_time = std::chrono::nanoseconds::zero(),
             .alive_entities = 1U,
-            .clear_color = runtime::kDefaultRenderClearColor,
+            .clear_color = app.CurrentRenderClearColor(),
             .draw_list = app.CurrentFrontEndDrawList(),
             .mesh_draw_list = app.CurrentFrontEndMeshDrawList(),
         };
@@ -450,13 +462,35 @@ BuildWalkableSyntheticLevelContent(const GeneratedSandboxContentTree& tree,
     return state;
 }
 
+constexpr omega::runtime::RenderClearColorRgba8 kExpectedTactical3DClearColor{
+    .red = 10U,
+    .green = 15U,
+    .blue = 26U,
+    .alpha = 255U,
+};
+
 [[nodiscard]] std::size_t CountNonClearPixels(
-    const std::span<const omega::runtime::RenderClearColorRgba8> pixels) noexcept
+    const std::span<const omega::runtime::RenderClearColorRgba8> pixels,
+    const omega::runtime::RenderClearColorRgba8 clear_color =
+        kExpectedTactical3DClearColor) noexcept
 {
     std::size_t count = 0U;
     for (const auto& pixel : pixels)
     {
-        if (pixel != omega::runtime::kDefaultRenderClearColor)
+        if (pixel != clear_color)
+            ++count;
+    }
+    return count;
+}
+
+[[nodiscard]] std::size_t CountExactPixels(
+    const std::span<const omega::runtime::RenderClearColorRgba8> pixels,
+    const omega::runtime::RenderClearColorRgba8 target_color) noexcept
+{
+    std::size_t count = 0U;
+    for (const auto& pixel : pixels)
+    {
+        if (pixel == target_color)
             ++count;
     }
     return count;
@@ -586,8 +620,18 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                           snap0->hud_text.find("SLOT 1") != std::string::npos &&
                           snap0->hud_text.find("CAM FOLLOW") != std::string::npos &&
                           snap0->hud_text.find("OBJ 0/2") != std::string::npos &&
+                          snap0->hud_text.find("PH 1/2") != std::string::npos &&
                           snap0->hud_text.find("HP 100") != std::string::npos &&
                           snap0->hud_text.find("NPC PATROL") != std::string::npos &&
+                          snap0->mission_graph_active &&
+                          snap0->objective_states[0U] ==
+                              omega::gameplay::MissionObjectiveState::Active &&
+                          snap0->objective_states[1U] ==
+                              omega::gameplay::MissionObjectiveState::Locked &&
+                          snap0->objective_states[2U] ==
+                              omega::gameplay::MissionObjectiveState::Active &&
+                          snap0->mission_graph_phase == 1U &&
+                          snap0->realtime_audio_attached &&
                           snap0->player_state.grounded &&
                           snap0->npc_count == 1U &&
                           snap0->alive_npc_count == 1U &&
@@ -690,13 +734,15 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                           after_move->player_state.position.y > start_y + 8.0F &&
                           after_move->player_state.grounded &&
                           after_move->fired_triggers == 1U &&
-                          after_move->objectives.status[0U] ==
-                              omega::gameplay::ObjectiveStatus::Complete &&
-                          after_move->objectives.status[1U] ==
-                              omega::gameplay::ObjectiveStatus::Active &&
+                          after_move->objective_states[0U] ==
+                              omega::gameplay::MissionObjectiveState::Completed &&
+                          after_move->objective_states[1U] ==
+                              omega::gameplay::MissionObjectiveState::Active &&
+                          after_move->mission_graph_phase == 2U &&
                           after_move->mission_outcome ==
                               omega::gameplay::MissionOutcome::InProgress &&
                           after_move->hud_text.find("OBJ 1/2") != std::string::npos &&
+                          after_move->hud_text.find("PH 2/2") != std::string::npos &&
                           after_move->hud_update_count >= 1U &&
                           after_move->actor_skin_uploads >= 1U &&
                           after_move->player_walk_blend > 0.5F &&
@@ -742,8 +788,8 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                           after_combat->audio_voices_triggered >= 4U &&
                           after_combat->audio_mixed_frames > 0U &&
                           after_combat->audio_nonzero_samples > 0U &&
-                          after_combat->objectives.status[1U] ==
-                              omega::gameplay::ObjectiveStatus::Complete &&
+                          after_combat->objective_states[1U] ==
+                              omega::gameplay::MissionObjectiveState::Completed &&
                           after_combat->mission_outcome ==
                               omega::gameplay::MissionOutcome::Succeeded &&
                           after_combat->hud_text.find("OBJ 2/2") != std::string::npos &&
@@ -1566,6 +1612,8 @@ void TestCookedPackageHotReloadAndCorruptPreservation(
                       gpu_v2.resident_slots == 6U && gpu_v2.reserved_slots == 0U &&
                       gpu_host_v2.textures.resident_slots ==
                           gpu_host_v1.textures.resident_slots &&
+                      snap_v2->realtime_audio_attached &&
+                      Access::AudioSnapshot(app).realtime_mix_attached &&
                       handle_v2.has_value() && handle_v2->valid(),
                 "ReloadCookedSandboxPackage swaps transactionally to v2 (gen=2, floor z=8, 2 env meshes, 0 leaked meshes/textures)");
 
@@ -1587,6 +1635,8 @@ void TestCookedPackageHotReloadAndCorruptPreservation(
                           snap_after_bad->level_mesh_count == 2U &&
                           std::fabs(snap_after_bad->player_state.position.z - 10.0F) < 0.25F &&
                           Access::HostMeshSnapshot(app).resident_slots == 6U &&
+                          snap_after_bad->realtime_audio_attached &&
+                          Access::AudioSnapshot(app).realtime_mix_attached &&
                           Access::FirstResidentMeshHandle(app) == handle_v2,
                     "corrupt cooked package reload fails closed preserving live v2 scene and GPU handles untouched");
             }
@@ -1836,8 +1886,8 @@ void TestSandboxCampaignProgressNarrowDbFailSoft(
             }
             const auto after_obj1 = app.sandbox_3d_snapshot();
             Check(all_steps_ok && after_obj1 &&
-                      after_obj1->objectives.status[0U] ==
-                          omega::gameplay::ObjectiveStatus::Complete &&
+                      after_obj1->objective_states[0U] ==
+                          omega::gameplay::MissionObjectiveState::Completed &&
                       after_obj1->campaign_progress_saves == 0U,
                 "narrow-key DB (96 < 103) fails soft with 0 campaign saves while sandbox play succeeds");
             Access::ReleaseDiagnosticScene(app);
@@ -2020,6 +2070,199 @@ void TestStealthAuditoryAlertAndThrowableBallistics(
                   gpu_host0.textures.resident_slots,
         "stealth/ballistics sandbox teardown leaves 0 resident meshes and releases both textures");
 }
+
+void TestLiveAudioMixStreamAttachEnqueueAndDetach(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 14. Wave 7 real-time AudioMixStream -> SdlAudioService attach, lock-free
+    //     SPSC cue enqueue across gunfire/reload/throw/detonation/objective,
+    //     hot-reload re-attach, and clean detach before teardown.
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "live-audio sandbox config parses");
+    if (!config)
+        return;
+    auto created = Access::CreateSandbox(std::move(*config), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+    Check(created.has_value(), "live-audio sandbox creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto audio0 = Access::AudioSnapshot(app);
+    const auto snap0 = app.sandbox_3d_snapshot();
+    Check(audio0.realtime_mix_attached && snap0 && snap0->realtime_audio_attached &&
+              snap0->realtime_audio_enqueued == 0U,
+        "3D sandbox attaches lock-free AudioMixStream to SdlAudioService on startup");
+
+    constexpr float kDt = 1.0F / 60.0F;
+    // Trigger gunfire cue -> reload cue -> throwable cue -> detonation + optional bonus cue.
+    Check(app.StepSandbox3D({.fire_held = true}, kDt).has_value(),
+        "live-audio gunfire step succeeds");
+    Check(app.StepSandbox3D({.reload_pressed = true}, kDt).has_value(),
+        "live-audio reload step succeeds");
+    Check(app.StepSandbox3D({.throw_pressed = true}, kDt).has_value(),
+        "live-audio throw step succeeds");
+    for (int i = 0; i < 100; ++i)
+    {
+        if (!app.StepSandbox3D({}, kDt))
+        {
+            Check(false, "live-audio detonation step succeeds");
+            break;
+        }
+    }
+    const auto after_cues = app.sandbox_3d_snapshot();
+    Check(after_cues && after_cues->realtime_audio_attached &&
+              after_cues->realtime_audio_enqueued >= 5U &&
+              after_cues->mission_graph_bonus_completed &&
+              (after_cues->mission_graph_checkpoint_mask & 4U) == 4U,
+        "gunfire, reload, throw, detonation, and optional bonus enqueue lock-free SPSC AudioMixStream cues");
+
+    // Clean teardown must detach the live stream from SdlAudioService BEFORE
+    // destroying AudioMixStream so no dangling pointer can ever be observed.
+    Access::ReleaseDiagnosticScene(app);
+    const auto audio_after_release = Access::AudioSnapshot(app);
+    Check(!audio_after_release.realtime_mix_attached,
+        "ReleaseDiagnosticScene detaches AudioMixStream cleanly from SdlAudioService");
+}
+
+void TestMissionGraphCheckpointsAndTacticalClearColor(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 15. Wave 7 MissionGraphRuntime multi-phase DAG, F6/F7 transactional
+    //     checkpoint save/restore, HUD PH/CHK display, and tactical dark-navy
+    //     clear color (10, 15, 26, 255) in DiagnosticPlay vs default in menus.
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "mission-graph checkpoint sandbox config parses");
+    if (!config)
+        return;
+    auto created = Access::CreateSandbox(std::move(*config), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+    Check(created.has_value(), "mission-graph checkpoint sandbox creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto gpu_host0 = Access::HostGpuSnapshot(app);
+
+    // Menus preserve default clear color; DiagnosticPlay activates tactical dark navy.
+    Access::SetFrontEndMode(app, omega::app::FrontEndMode::Title);
+    Check(Access::ActiveClearColor(app) == omega::runtime::kDefaultRenderClearColor,
+        "Title menu preserves default render clear color");
+
+    auto play_run = app.Run(1, -1,
+        omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+    Check(play_run.has_value() &&
+              Access::ActiveClearColor(app) == kExpectedTactical3DClearColor,
+        "3D sandbox DiagnosticPlay uses tactical dark-navy clear color (10, 15, 26, 255)");
+
+    auto navy_frame = Access::CaptureCurrentFrame(app);
+    Check(navy_frame.has_value() && !navy_frame->empty() &&
+              CountExactPixels(*navy_frame, kExpectedTactical3DClearColor) > 0U &&
+              CountNonClearPixels(*navy_frame, kExpectedTactical3DClearColor) > 0U,
+        "3D sandbox offscreen render shows tactical dark-navy sky pixels and lit 3D geometry");
+
+    // Fail-closed restore before any checkpoint is captured.
+    Check(!app.RestoreSandbox3DCheckpoint().has_value(),
+        "RestoreSandbox3DCheckpoint fails closed before any checkpoint is captured");
+
+    // Verify initial Phase 1 DAG state (Obj 1 Active, Obj 2 Locked, Obj 3 Optional Active).
+    const auto snap0 = app.sandbox_3d_snapshot();
+    Check(snap0 && snap0->mission_graph_active &&
+              snap0->mission_graph_phase == 1U &&
+              snap0->mission_graph_total_phases == 2U &&
+              snap0->objective_states[0U] ==
+                  omega::gameplay::MissionObjectiveState::Active &&
+              snap0->objective_states[1U] ==
+                  omega::gameplay::MissionObjectiveState::Locked &&
+              snap0->objective_states[2U] ==
+                  omega::gameplay::MissionObjectiveState::Active &&
+              !snap0->checkpoint_saved &&
+              snap0->hud_text.find("PH 1/2") != std::string::npos &&
+              snap0->hud_text.find("CHK") == std::string::npos,
+        "initial MissionGraphRuntime starts in Phase 1 with Obj 2 Locked and no CHK badge");
+
+    // Walk into Phase 1 trigger -> completes Obj 1, unlocks Obj 2, enters Phase 2.
+    constexpr float kDt = 1.0F / 60.0F;
+    for (int i = 0; i < 30; ++i)
+        static_cast<void>(app.StepSandbox3D({.move_forward = 1.0F}, kDt));
+    const auto phase2_snap = app.sandbox_3d_snapshot();
+    Check(phase2_snap && phase2_snap->mission_graph_phase == 2U &&
+              phase2_snap->objective_states[0U] ==
+                  omega::gameplay::MissionObjectiveState::Completed &&
+              phase2_snap->objective_states[1U] ==
+                  omega::gameplay::MissionObjectiveState::Active &&
+              phase2_snap->mission_graph_checkpoint_mask == 1U &&
+              phase2_snap->hud_text.find("PH 2/2") != std::string::npos,
+        "completing Phase 1 unlocks Phase 2 (EliminateGroup) and updates HUD to PH 2/2");
+
+    // Press interactive F6 hotkey to capture Phase 2 checkpoint.
+    Check(PushKey(SDL_SCANCODE_F6, true), "checkpoint capture F6 keydown enqueues");
+    Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+    auto f6_run = app.Run(1);
+    Check(PushKey(SDL_SCANCODE_F6, false), "checkpoint capture F6 keyup enqueues");
+    const auto after_f6 = app.sandbox_3d_snapshot();
+    Check(f6_run.has_value() && after_f6 && after_f6->checkpoint_saved &&
+              after_f6->checkpoint_capture_count == 1U &&
+              after_f6->hud_text.find("CHK") != std::string::npos,
+        "pressing F6 captures in-memory MissionGraphRuntime checkpoint and shows CHK badge on HUD");
+    const float saved_player_y = after_f6 ? after_f6->player_state.position.y : 0.0F;
+    const std::uint16_t saved_mag = after_f6 ? after_f6->active_magazine_ammo : 0U;
+
+    // Mutate state heavily: neutralize NPC (MissionOutcome::Succeeded), spend ammo, and move.
+    for (int i = 0; i < 45; ++i)
+        static_cast<void>(app.StepSandbox3D({.move_forward = 1.0F, .fire_held = true}, kDt));
+    const auto mutated = app.sandbox_3d_snapshot();
+    Check(mutated && mutated->alive_npc_count == 0U &&
+              mutated->mission_outcome == omega::gameplay::MissionOutcome::Succeeded &&
+              mutated->active_magazine_ammo < saved_mag &&
+              mutated->player_state.position.y > saved_player_y + 2.0F &&
+              mutated->mission_graph_checkpoint_mask == 3U,
+        "post-checkpoint combat completes Phase 2 (Succeeded), spends ammo, and moves player");
+
+    // Press interactive F7 hotkey to rewind transactionally back to the F6 checkpoint!
+    Check(PushKey(SDL_SCANCODE_F7, true), "checkpoint restore F7 keydown enqueues");
+    Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+    auto f7_run = app.Run(1);
+    Check(PushKey(SDL_SCANCODE_F7, false), "checkpoint restore F7 keyup enqueues");
+    const auto after_f7 = app.sandbox_3d_snapshot();
+    Check(f7_run.has_value() && after_f7 &&
+              after_f7->checkpoint_restore_count == 1U &&
+              after_f7->mission_outcome == omega::gameplay::MissionOutcome::InProgress &&
+              after_f7->objective_states[0U] ==
+                  omega::gameplay::MissionObjectiveState::Completed &&
+              after_f7->objective_states[1U] ==
+                  omega::gameplay::MissionObjectiveState::Active &&
+              after_f7->mission_graph_checkpoint_mask == 1U &&
+              after_f7->alive_npc_count == 1U &&
+              after_f7->active_magazine_ammo == saved_mag &&
+              std::abs(after_f7->player_state.position.y - saved_player_y) < 0.75F &&
+              after_f7->hud_text.find("OBJ 1/2") != std::string::npos &&
+              after_f7->hud_text.find("PH 2/2") != std::string::npos &&
+              after_f7->hud_text.find("CHK") != std::string::npos,
+        "pressing F7 restores MissionGraphRuntime, player position, ammo, NPC life, and HUD transactionally");
+
+    // Re-complete Phase 2 cleanly after restore to prove restored runtime stays live.
+    for (int i = 0; i < 45; ++i)
+        static_cast<void>(app.StepSandbox3D({.fire_held = true}, kDt));
+    const auto after_recomplete = app.sandbox_3d_snapshot();
+    Check(after_recomplete &&
+              after_recomplete->mission_outcome ==
+                  omega::gameplay::MissionOutcome::Succeeded &&
+              after_recomplete->mission_graph_checkpoint_mask == 3U &&
+              after_recomplete->hud_text.find("OBJ 2/2") != std::string::npos,
+        "restored MissionGraphRuntime advances cleanly back to Succeeded");
+
+    Access::ReleaseDiagnosticScene(app);
+    const auto gpu_clean = Access::HostMeshSnapshot(app);
+    const auto gpu_host_clean = Access::HostGpuSnapshot(app);
+    Check(!Access::AudioSnapshot(app).realtime_mix_attached &&
+              gpu_clean.resident_slots == 0U && gpu_clean.reserved_slots == 0U &&
+              gpu_host_clean.textures.resident_slots + 2U ==
+                  gpu_host0.textures.resident_slots,
+        "mission-graph checkpoint sandbox teardown detaches audio and leaks 0 GPU resources");
+}
 } // namespace
 
 int main()
@@ -2052,6 +2295,8 @@ int main()
     TestSandboxCampaignProgressNarrowDbFailSoft(settings);
     TestSpatialBvhCloseWallCameraNeverPushesBehind(settings);
     TestStealthAuditoryAlertAndThrowableBallistics(settings);
+    TestLiveAudioMixStreamAttachEnqueueAndDetach(settings);
+    TestMissionGraphCheckpointsAndTacticalClearColor(settings);
 
     if (failures != 0)
     {

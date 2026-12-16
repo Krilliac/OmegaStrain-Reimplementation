@@ -118,28 +118,69 @@ constexpr runtime::RenderMeshColorRgba8 kSandboxProjectileMeshColor{
     .alpha = 255U,
 };
 
-// Project-authored developer diagnostic mission for --3d-sandbox. Asserts no
-// retail objective schema, placement, or script-host semantics.
-constexpr std::array<gameplay::ObjectiveDef, 2U> kSandboxDiagnosticObjectives{{
-    gameplay::ObjectiveDef{
-        .id = 1U,
-        .menu_key = "sandbox_obj_reach_zone",
-        .map_key = "sandbox_marker_zone",
-        .voice_cue = "",
-        .kind = gameplay::ObjectiveKind::Primary,
-    },
-    gameplay::ObjectiveDef{
-        .id = 2U,
-        .menu_key = "sandbox_obj_neutralize_target",
-        .map_key = "sandbox_marker_target",
-        .voice_cue = "",
-        .kind = gameplay::ObjectiveKind::Primary,
-    },
-}};
-constexpr gameplay::MissionData kSandboxDiagnosticMission{
-    .label = "project-3d-sandbox",
-    .objectives = kSandboxDiagnosticObjectives,
+// Subtle tactical dark-navy atmospheric clear color (~(0.04, 0.06, 0.10, 1.0))
+// for developer 3D modes (--3d-sandbox and --canonical-level-view).
+constexpr runtime::RenderClearColorRgba8 kTactical3DClearColor{
+    .red = 10U,
+    .green = 15U,
+    .blue = 26U,
+    .alpha = 255U,
 };
+
+// Project-authored developer diagnostic mission DAG for --3d-sandbox. Asserts no
+// retail objective schema, placement, or script-host semantics.
+constexpr std::uint32_t kSandboxReachZoneObjectiveId = 1U;
+constexpr std::uint32_t kSandboxEliminateGroupObjectiveId = 2U;
+constexpr std::uint32_t kSandboxOptionalBonusObjectiveId = 3U;
+constexpr std::uint32_t kSandboxPrimaryZoneId = 1U;
+constexpr std::uint32_t kSandboxEnemyGroupId = 1U;
+constexpr std::uint32_t kSandboxBonusId = 1U;
+constexpr std::uint32_t kSandboxMissionTotalPhases = 2U;
+constexpr std::uint32_t kSandboxMissionRequiredCount = 2U;
+
+[[nodiscard]] gameplay::MissionGraphDefinition BuildSandboxMissionGraphDefinition() noexcept
+{
+    gameplay::MissionGraphDefinition def{};
+    static_cast<void>(def.AddNode(gameplay::MissionObjectiveNode{
+        .id = kSandboxReachZoneObjectiveId,
+        .kind = gameplay::MissionObjectiveKind::ReachZone,
+        .target_id = kSandboxPrimaryZoneId,
+        .prerequisite_ids = {},
+        .prerequisite_count = 0U,
+        .required = true,
+        .time_limit_seconds = 0.0F,
+        .checkpoint_bit = std::uint8_t{0U},
+    }));
+    static_cast<void>(def.AddNode(gameplay::MissionObjectiveNode{
+        .id = kSandboxEliminateGroupObjectiveId,
+        .kind = gameplay::MissionObjectiveKind::EliminateGroup,
+        .target_id = kSandboxEnemyGroupId,
+        .prerequisite_ids = {kSandboxReachZoneObjectiveId, 0U, 0U, 0U},
+        .prerequisite_count = 1U,
+        .required = true,
+        .time_limit_seconds = 0.0F,
+        .checkpoint_bit = std::uint8_t{1U},
+    }));
+    static_cast<void>(def.AddNode(gameplay::MissionObjectiveNode{
+        .id = kSandboxOptionalBonusObjectiveId,
+        .kind = gameplay::MissionObjectiveKind::OptionalBonus,
+        .target_id = kSandboxBonusId,
+        .prerequisite_ids = {},
+        .prerequisite_count = 0U,
+        .required = false,
+        .time_limit_seconds = 0.0F,
+        .checkpoint_bit = std::uint8_t{2U},
+    }));
+    return def;
+}
+
+[[nodiscard]] std::uint32_t SandboxMissionDisplayPhase(
+    const gameplay::MissionGraphRuntime& graph) noexcept
+{
+    const std::uint32_t next_phase =
+        static_cast<std::uint32_t>(graph.CompletedRequiredCount()) + 1U;
+    return std::min<std::uint32_t>(next_phase, kSandboxMissionTotalPhases);
+}
 constexpr double kSandboxTwoPi = 6.28318530717958647692;
 constexpr float kSandboxFreeFlyPitchLimit = 1.55F;
 
@@ -983,7 +1024,9 @@ BuildShadedHumanoidGeometry(
     const std::uint16_t mag, const std::uint16_t reserve,
     const gameplay::LoadoutSlot slot, const Sandbox3DCameraMode camera_mode,
     const std::size_t obj_done, const std::size_t obj_total,
-    const float player_hp, const std::string_view npc_label)
+    const std::uint32_t phase, const std::uint32_t total_phases,
+    const float player_hp, const std::string_view npc_label,
+    const bool checkpoint_saved)
 {
     int slot_num = 1;
     switch (slot)
@@ -1023,18 +1066,24 @@ BuildShadedHumanoidGeometry(
     line += std::to_string(mag);
     line += '/';
     line += std::to_string(reserve);
-    line += "  SLOT ";
+    line += " SLOT ";
     line += std::to_string(slot_num);
-    line += "  CAM ";
+    line += " CAM ";
     line += cam_label;
-    line += "  OBJ ";
+    line += " OBJ ";
     line += std::to_string(obj_done);
     line += '/';
     line += std::to_string(obj_total);
-    line += "  HP ";
+    line += " PH ";
+    line += std::to_string(phase);
+    line += '/';
+    line += std::to_string(total_phases);
+    line += " HP ";
     line += std::to_string(hp_int);
-    line += "  NPC ";
+    line += " NPC ";
     line += npc_label;
+    if (checkpoint_saved)
+        line += " CHK";
     return line;
 }
 
@@ -1791,6 +1840,71 @@ OmegaApp::BuildSandbox3DScenePresentation(
             }
             sandbox.fire_cue_clip = *loaded_fire;
         }
+
+        // Also initialize the lock-free SPSC AudioMixStream for live hardware
+        // playback via SdlAudioService::AttachRealtimeMixStream. Procedural cues
+        // are loaded before any cooked clip so oversized cooked audio never
+        // starves the stream budget or aborts startup.
+        auto created_stream = runtime::AudioMixStream::Create(runtime::AudioMixerConfig{
+            .output_sample_rate_hz = static_cast<std::uint32_t>(SdlAudioService::kSampleRate),
+            .max_clips = 16U,
+            .max_voices = 16U,
+            .max_total_samples = 1'000'000ULL,
+        });
+        if (!created_stream)
+        {
+            return std::unexpected(
+                std::string{"3D sandbox real-time audio mix stream initialization failed"});
+        }
+        sandbox.realtime_audio_stream = std::move(*created_stream);
+        auto rt_objective = sandbox.realtime_audio_stream->LoadClip(
+            BuildSandboxProceduralAudioClip(48000U, 7200U, 660.0F, 14000.0F));
+        auto rt_reload = sandbox.realtime_audio_stream->LoadClip(
+            BuildSandboxProceduralAudioClip(48000U, 3200U, 520.0F, 10000.0F));
+        auto rt_throw = sandbox.realtime_audio_stream->LoadClip(
+            BuildSandboxProceduralAudioClip(48000U, 2800U, 320.0F, 10000.0F));
+        auto rt_detonate = sandbox.realtime_audio_stream->LoadClip(
+            BuildSandboxProceduralAudioClip(48000U, 9600U, 140.0F, 18000.0F));
+        if (!rt_objective || !rt_reload || !rt_throw || !rt_detonate)
+        {
+            return std::unexpected(
+                std::string{"3D sandbox real-time procedural audio cue load failed"});
+        }
+        sandbox.rt_objective_cue_clip = *rt_objective;
+        sandbox.rt_reload_cue_clip = *rt_reload;
+        sandbox.rt_throw_cue_clip = *rt_throw;
+        sandbox.rt_detonate_cue_clip = *rt_detonate;
+
+        if (cooked_scene != nullptr && !cooked_scene->audio_clips.empty())
+        {
+            const asset::MonoPcm16IR& cooked_fire = cooked_scene->audio_clips.front();
+            const std::uint64_t used_samples =
+                sandbox.realtime_audio_stream->TotalLoadedSamples();
+            const std::uint64_t max_samples =
+                sandbox.realtime_audio_stream->config().max_total_samples;
+            const std::uint64_t remaining_samples =
+                used_samples <= max_samples ? (max_samples - used_samples) : 0ULL;
+            if (static_cast<std::uint64_t>(cooked_fire.samples.size()) <=
+                remaining_samples)
+            {
+                if (auto loaded_rt_cooked =
+                        sandbox.realtime_audio_stream->LoadClip(cooked_fire))
+                {
+                    sandbox.rt_fire_cue_clip = *loaded_rt_cooked;
+                }
+            }
+        }
+        if (sandbox.rt_fire_cue_clip.IsNull())
+        {
+            auto rt_fire = sandbox.realtime_audio_stream->LoadClip(
+                BuildSandboxProceduralAudioClip(48000U, 4800U, 440.0F, 12000.0F));
+            if (!rt_fire)
+            {
+                return std::unexpected(
+                    std::string{"3D sandbox real-time fire cue audio clip load failed"});
+            }
+            sandbox.rt_fire_cue_clip = *rt_fire;
+        }
     }
 
     DiagnosticSceneRollbackGuard rollback(
@@ -2084,35 +2198,29 @@ OmegaApp::BuildSandbox3DScenePresentation(
             sandbox.player_nearby_scratch, kSettleDt);
     }
 
-    // Initialize project-authored diagnostic mission objectives (both Active).
-    sandbox.objectives = gameplay::InitialObjectiveState(kSandboxDiagnosticMission);
-    for (const std::uint16_t objective_id : {std::uint16_t{1U}, std::uint16_t{2U}})
+    // Initialize project-authored multi-phase MissionGraphRuntime DAG:
+    // Phase 1 (ReachZone id=1) -> Phase 2 (EliminateGroup id=2), plus OptionalBonus (id=3).
     {
-        auto activated = gameplay::AdvanceObjectives(kSandboxDiagnosticMission,
-            sandbox.objectives,
-            gameplay::ObjectiveEvent{
-                .choice = gameplay::ObjectiveChoice::Add,
-                .id = objective_id,
-            });
-        if (!activated)
+        auto created_graph =
+            gameplay::MissionGraphRuntime::Create(BuildSandboxMissionGraphDefinition());
+        if (!created_graph)
         {
             return std::unexpected(
-                std::string{"3D sandbox mission objective initialization failed"});
+                std::string{"3D sandbox mission graph initialization failed"});
         }
-        sandbox.objectives = activated->state;
+        sandbox.mission_graph.emplace(std::move(*created_graph));
     }
 
-    // Place one project-authored objective trigger ahead of the player (+Y).
+    // Place one project-authored Phase 1 zone trigger ahead of the player (+Y).
     const asset::Float3IR settled_spawn = sandbox.player_state.position;
-    sandbox.triggers[0U] = gameplay::MissionTrigger{
-        .objective_id = 1U,
+    sandbox.triggers[0U] = Sandbox3DState::ZoneTrigger{
+        .zone_id = kSandboxPrimaryZoneId,
         .position = {
             .x = settled_spawn.x,
             .y = settled_spawn.y + 10.0F,
             .z = settled_spawn.z,
         },
         .radius = 4.0F,
-        .choice = gameplay::ObjectiveChoice::Pass,
         .fired = false,
     };
     sandbox.trigger_count = 1U;
@@ -2199,8 +2307,9 @@ OmegaApp::BuildSandbox3DScenePresentation(
         initial_item ? initial_item->magazine_ammo : std::uint16_t{0U},
         initial_item ? initial_item->reserve_ammo : std::uint16_t{0U},
         sandbox.loadout.active_slot, sandbox.camera_mode, 0U,
-        kSandboxDiagnosticObjectives.size(), sandbox.player_health.hitpoints,
-        SandboxNpcHudLabel(sandbox.npcs[0U].awareness.state));
+        kSandboxMissionRequiredCount, 1U, kSandboxMissionTotalPhases,
+        sandbox.player_health.hitpoints,
+        SandboxNpcHudLabel(sandbox.npcs[0U].awareness.state), false);
     RasterizeSandboxHudRgba8(sandbox.hud_last_text, sandbox.hud_pixels);
     auto uploaded_hud = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
         .width = kSandboxHudTextureWidth,
@@ -2917,6 +3026,16 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     .device = runtime::InputDevice::Keyboard,
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_G),
                     .action = kSandboxThrowProjectileAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_F6),
+                    .action = kSandboxCaptureCheckpointAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_F7),
+                    .action = kSandboxRestoreCheckpointAction,
                 },
             };
             for (const runtime::InputBinding& binding : sandbox_3d_bindings)
@@ -3997,6 +4116,12 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
     presentation->overlay_draw_list = {};
     if (presentation->sandbox)
     {
+        if (presentation->sandbox->realtime_audio_attached)
+        {
+            if (audio_ != nullptr)
+                static_cast<void>(audio_->DetachRealtimeMixStream());
+            presentation->sandbox->realtime_audio_attached = false;
+        }
         if (presentation->sandbox->audio_mixer)
             presentation->sandbox->audio_mixer->StopAll();
         presentation->sandbox->hud_draw_list = {};
@@ -4255,6 +4380,7 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
             }
         }
         diagnostic_scene_presentation_ = std::move(*created_sandbox);
+        AttachSandbox3DRealtimeAudio();
         // 3D sandbox uses its own project-authored 2D HUD strip (overlay_draw_list),
         // never the legacy 2D DiagnosticPlay magenta actor marker overlay.
         return {};
@@ -5447,6 +5573,24 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         "cooked sandbox package F5 reload failed; preserving live scene");
                 }
             }
+            if (input_snapshot.WasPressed(kSandboxCaptureCheckpointAction))
+            {
+                auto captured_chk = CaptureSandbox3DCheckpoint();
+                if (!captured_chk && log_ != nullptr)
+                {
+                    log_->Warning("sandbox_3d",
+                        "3D sandbox F6 checkpoint capture failed");
+                }
+            }
+            if (input_snapshot.WasPressed(kSandboxRestoreCheckpointAction))
+            {
+                auto restored_chk = RestoreSandbox3DCheckpoint();
+                if (!restored_chk && log_ != nullptr)
+                {
+                    log_->Warning("sandbox_3d",
+                        "3D sandbox F7 checkpoint restore failed; preserving live state");
+                }
+            }
             if (plan.simulation_steps == 0U)
             {
                 if (sandbox_frame_input.toggle_camera_mode)
@@ -5480,6 +5624,15 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     {
                         sb.loadout = reloaded->loadout;
                         ++sb.reload_count;
+                        if (sb.realtime_audio_stream && !sb.rt_reload_cue_clip.IsNull())
+                        {
+                            if (sb.realtime_audio_stream->TryEnqueuePlay(
+                                    sb.rt_reload_cue_clip,
+                                    runtime::AudioPlayParams{.gain = 0.7F, .pan = 0.0F}))
+                            {
+                                ++sb.realtime_audio_enqueued;
+                            }
+                        }
                     }
                     sandbox_frame_input.reload_pressed = false;
                 }
@@ -5746,7 +5899,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             .alive_entities = simulation_snapshot.alive_entities,
             .clear_color = movie_is_active
                 ? kOpeningMovieClearColor
-                : runtime::kDefaultRenderClearColor,
+                : CurrentRenderClearColor(),
             .draw_list = movie_is_active
                 ? opening_movie_draw_list_
                 : CurrentFrontEndDrawList(),
@@ -7189,6 +7342,17 @@ runtime::RenderMeshDrawList OmegaApp::CurrentFrontEndMeshDrawList() const noexce
         : runtime::RenderMeshDrawList{};
 }
 
+runtime::RenderClearColorRgba8 OmegaApp::CurrentRenderClearColor() const noexcept
+{
+    if (!RetailPreviewActive() &&
+        front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
+        (sandbox_3d_active() || canonical_level_viewer_active()))
+    {
+        return kTactical3DClearColor;
+    }
+    return runtime::kDefaultRenderClearColor;
+}
+
 std::string_view OmegaApp::driver_name() const noexcept
 {
     return host_->driver_name();
@@ -7551,6 +7715,42 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
     }
     const std::optional<gameplay::InventoryItem> active_item =
         gameplay::GetActiveItem(s.loadout);
+    std::array<gameplay::MissionObjectiveState, 3U> objective_states{
+        gameplay::MissionObjectiveState::Locked,
+        gameplay::MissionObjectiveState::Locked,
+        gameplay::MissionObjectiveState::Locked,
+    };
+    std::uint32_t mission_phase = 1U;
+    std::uint32_t completed_required = 0U;
+    std::uint32_t total_required = kSandboxMissionRequiredCount;
+    std::uint32_t checkpoint_mask = 0U;
+    bool bonus_completed = false;
+    gameplay::MissionOutcome mission_outcome = gameplay::MissionOutcome::InProgress;
+    gameplay::MissionFailureReason mission_failure_reason =
+        gameplay::MissionFailureReason::None;
+    if (s.mission_graph)
+    {
+        const gameplay::MissionGraphRuntime& graph = *s.mission_graph;
+        objective_states[0U] = graph.StateOf(kSandboxReachZoneObjectiveId)
+            .value_or(gameplay::MissionObjectiveState::Locked);
+        objective_states[1U] = graph.StateOf(kSandboxEliminateGroupObjectiveId)
+            .value_or(gameplay::MissionObjectiveState::Locked);
+        objective_states[2U] = graph.StateOf(kSandboxOptionalBonusObjectiveId)
+            .value_or(gameplay::MissionObjectiveState::Locked);
+        mission_phase = SandboxMissionDisplayPhase(graph);
+        completed_required = static_cast<std::uint32_t>(graph.CompletedRequiredCount());
+        total_required = static_cast<std::uint32_t>(graph.TotalRequiredCount());
+        checkpoint_mask = graph.CheckpointMask();
+        bonus_completed =
+            objective_states[2U] == gameplay::MissionObjectiveState::Completed;
+        mission_outcome = graph.Outcome();
+        mission_failure_reason = graph.FailureReason();
+    }
+    const AudioServiceSnapshot audio_snap =
+        audio_ != nullptr ? audio_->Snapshot() : AudioServiceSnapshot{};
+    const runtime::AudioMixStreamStats rt_stats =
+        s.realtime_audio_stream ? s.realtime_audio_stream->Stats()
+                                : runtime::AudioMixStreamStats{};
     return Sandbox3DSnapshot{
         .camera_mode = s.camera_mode,
         .free_fly_pose = s.free_fly_pose,
@@ -7564,9 +7764,19 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .active_reserve_ammo = active_item ? active_item->reserve_ammo : std::uint16_t{0U},
         .blocked_empty_shots = s.blocked_empty_shots,
         .reload_count = s.reload_count,
-        .objectives = s.objectives,
-        .mission_outcome =
-            gameplay::EvaluateMissionOutcome(kSandboxDiagnosticMission, s.objectives),
+        .mission_graph_active = s.mission_graph.has_value(),
+        .objective_states = objective_states,
+        .mission_graph_phase = mission_phase,
+        .mission_graph_total_phases = kSandboxMissionTotalPhases,
+        .mission_graph_completed_required = completed_required,
+        .mission_graph_total_required = total_required,
+        .mission_graph_checkpoint_mask = checkpoint_mask,
+        .mission_graph_bonus_completed = bonus_completed,
+        .mission_outcome = mission_outcome,
+        .mission_failure_reason = mission_failure_reason,
+        .checkpoint_saved = s.saved_checkpoint.has_value(),
+        .checkpoint_capture_count = s.checkpoint_capture_count,
+        .checkpoint_restore_count = s.checkpoint_restore_count,
         .total_triggers = s.trigger_count,
         .fired_triggers = fired_triggers,
         .npc_count = s.npc_count,
@@ -7593,6 +7803,11 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .audio_mixed_frames = s.audio_mixed_frames,
         .audio_nonzero_samples = s.audio_nonzero_samples,
         .uses_cooked_audio_clip = s.uses_cooked_audio_clip,
+        .realtime_audio_attached =
+            s.realtime_audio_attached && audio_snap.realtime_mix_attached,
+        .realtime_audio_enqueued = s.realtime_audio_enqueued,
+        .realtime_audio_commands_processed = rt_stats.commands_processed,
+        .realtime_audio_frames_pulled = audio_snap.realtime_mix_frames_pulled,
         .cooked_cache_generation = s.cooked_cache_generation,
         .cooked_reload_count = s.cooked_reload_count,
         .campaign_progress_saves = s.campaign_progress_saves,
@@ -7782,26 +7997,88 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                 " nearby=" + std::to_string(sandbox.player_nearby_scratch.size()));
     }
 
-    // Step project-authored world-space mission triggers.
-    bool objectives_progressed = false;
-    if (sandbox.trigger_count > 0U)
-    {
-        const gameplay::MissionTriggerResult trigger_result =
-            gameplay::StepMissionTriggers(kSandboxDiagnosticMission,
-                sandbox.objectives,
-                std::span<gameplay::MissionTrigger>{
-                    sandbox.triggers.data(), sandbox.trigger_count},
-                sandbox.player_state.position);
-        if (trigger_result.changed)
+    // Helper to enqueue a lock-free SPSC sound cue onto the live SDL audio stream.
+    auto enqueue_rt_cue = [&](const runtime::AudioClipHandle clip,
+                              const float gain, const float pan = 0.0F) noexcept {
+        if (sandbox.realtime_audio_stream && !clip.IsNull())
         {
-            sandbox.objectives = trigger_result.state;
+            if (sandbox.realtime_audio_stream->TryEnqueuePlay(
+                    clip, runtime::AudioPlayParams{.gain = gain, .pan = pan}))
+            {
+                ++sandbox.realtime_audio_enqueued;
+            }
+        }
+    };
+
+    // Advance MissionGraphRuntime timers deterministically on each fixed step.
+    if (sandbox.mission_graph)
+        static_cast<void>(sandbox.mission_graph->Step(safe_anim_dt));
+
+    bool objectives_progressed = false;
+    auto check_all_npcs_neutralized = [&]() {
+        if (!sandbox.mission_graph)
+            return;
+        bool any_alive = false;
+        for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
+        {
+            if (sandbox.npcs[i].health.alive)
+            {
+                any_alive = true;
+                break;
+            }
+        }
+        if (!any_alive &&
+            sandbox.mission_graph->NotifyGroupEliminated(kSandboxEnemyGroupId) > 0U)
+        {
             objectives_progressed = true;
             if (sandbox.audio_mixer && !sandbox.objective_cue_clip.IsNull())
             {
-                if (sandbox.audio_mixer->Play(sandbox.objective_cue_clip,
+                if (sandbox.audio_mixer->Play(
+                        sandbox.objective_cue_clip,
                         runtime::AudioPlayParams{.gain = 0.9F, .pan = 0.0F}))
                 {
                     ++sandbox.audio_voices_triggered;
+                }
+            }
+            enqueue_rt_cue(sandbox.rt_objective_cue_clip, 0.9F);
+        }
+    };
+
+    // Step project-authored world-space zone triggers driving MissionGraphRuntime.
+    if (sandbox.trigger_count > 0U && sandbox.mission_graph)
+    {
+        for (std::uint32_t i = 0U; i < sandbox.trigger_count; ++i)
+        {
+            Sandbox3DState::ZoneTrigger& trigger = sandbox.triggers[i];
+            if (trigger.fired || !std::isfinite(trigger.radius) || !(trigger.radius > 0.0F))
+                continue;
+            const double dx = static_cast<double>(sandbox.player_state.position.x) -
+                              static_cast<double>(trigger.position.x);
+            const double dy = static_cast<double>(sandbox.player_state.position.y) -
+                              static_cast<double>(trigger.position.y);
+            const double dz = static_cast<double>(sandbox.player_state.position.z) -
+                              static_cast<double>(trigger.position.z);
+            const double dist_sq = dx * dx + dy * dy + dz * dz;
+            const double r_sq =
+                static_cast<double>(trigger.radius) * static_cast<double>(trigger.radius);
+            if (std::isfinite(dist_sq) && dist_sq <= r_sq)
+            {
+                trigger.fired = true;
+                if (sandbox.mission_graph->NotifyZoneReached(trigger.zone_id) > 0U)
+                {
+                    objectives_progressed = true;
+                    if (sandbox.audio_mixer && !sandbox.objective_cue_clip.IsNull())
+                    {
+                        if (sandbox.audio_mixer->Play(sandbox.objective_cue_clip,
+                                runtime::AudioPlayParams{.gain = 0.9F, .pan = 0.0F}))
+                        {
+                            ++sandbox.audio_voices_triggered;
+                        }
+                    }
+                    enqueue_rt_cue(sandbox.rt_objective_cue_clip, 0.9F);
+                    // If all NPCs were already neutralized before Phase 1 completed,
+                    // immediately advance unlocked Phase 2 so play never soft-locks.
+                    check_all_npcs_neutralized();
                 }
             }
         }
@@ -7822,6 +8099,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         {
             sandbox.loadout = reloaded->loadout;
             ++sandbox.reload_count;
+            enqueue_rt_cue(sandbox.rt_reload_cue_clip, 0.7F);
         }
     }
 
@@ -7891,43 +8169,6 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     };
 
-    auto check_all_npcs_neutralized = [&]() {
-        bool any_alive = false;
-        for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
-        {
-            if (sandbox.npcs[i].health.alive)
-            {
-                any_alive = true;
-                break;
-            }
-        }
-        if (!any_alive &&
-            !gameplay::IsObjectiveComplete(
-                kSandboxDiagnosticMission, sandbox.objectives, 2U))
-        {
-            auto completed = gameplay::AdvanceObjectives(
-                kSandboxDiagnosticMission, sandbox.objectives,
-                gameplay::ObjectiveEvent{
-                    .choice = gameplay::ObjectiveChoice::Pass,
-                    .id = 2U,
-                });
-            if (completed)
-            {
-                sandbox.objectives = completed->state;
-                objectives_progressed = true;
-                if (sandbox.audio_mixer && !sandbox.objective_cue_clip.IsNull())
-                {
-                    if (sandbox.audio_mixer->Play(
-                            sandbox.objective_cue_clip,
-                            runtime::AudioPlayParams{.gain = 0.9F, .pan = 0.0F}))
-                    {
-                        ++sandbox.audio_voices_triggered;
-                    }
-                }
-            }
-        }
-    };
-
     // Step player hitscan weapon gated by InventoryLoadout magazine ammo.
     const gameplay::WeaponStep player_shot = gameplay::StepPlayerWeapon(
         sandbox.player_weapon, input.fire_held && sandbox.player_health.alive,
@@ -7953,6 +8194,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                     ++sandbox.audio_voices_triggered;
                 }
             }
+            enqueue_rt_cue(sandbox.rt_fire_cue_clip, 0.8F);
             apply_noise_stimulus(gameplay::StealthNoiseEvent{
                 .kind = gameplay::StealthNoiseKind::UnsuppressedShot,
                 .position = sandbox.player_state.position,
@@ -8022,6 +8264,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             }))
         {
             ++sandbox.projectiles_spawned;
+            enqueue_rt_cue(sandbox.rt_throw_cue_clip, 0.75F);
             if (sandbox.tracked_projectile_count <
                 Sandbox3DState::kMaxVisibleSandboxProjectiles)
             {
@@ -8075,6 +8318,13 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                     {
                         ++sandbox.audio_voices_triggered;
                     }
+                }
+                enqueue_rt_cue(sandbox.rt_detonate_cue_clip, 1.0F);
+                if (sandbox.mission_graph &&
+                    sandbox.mission_graph->NotifyOptionalBonusCompleted(kSandboxBonusId) > 0U)
+                {
+                    objectives_progressed = true;
+                    enqueue_rt_cue(sandbox.rt_objective_cue_clip, 0.85F);
                 }
                 if (sandbox.npc_count > 0U && ev.splash_radius > 0.0F)
                 {
@@ -8227,6 +8477,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             ++sandbox.npc_shots_fired;
             sandbox.player_health = gameplay::ApplyDamageToHealth(
                 sandbox.player_health, npc.weapon_params.damage);
+            if (!sandbox.player_health.alive && sandbox.mission_graph)
+                sandbox.mission_graph->NotifyPlayerDefeated();
         }
 
         if (log_npc_steps)
@@ -8530,12 +8782,15 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
     {
         const std::optional<gameplay::InventoryItem> active_item =
             gameplay::GetActiveItem(sandbox.loadout);
-        std::size_t completed_objectives = 0U;
-        for (std::size_t i = 0U; i < kSandboxDiagnosticObjectives.size(); ++i)
-        {
-            if (sandbox.objectives.status[i] == gameplay::ObjectiveStatus::Complete)
-                ++completed_objectives;
-        }
+        const std::size_t completed_objectives = sandbox.mission_graph
+            ? sandbox.mission_graph->CompletedRequiredCount()
+            : std::size_t{0U};
+        const std::size_t total_objectives = sandbox.mission_graph
+            ? sandbox.mission_graph->TotalRequiredCount()
+            : std::size_t{kSandboxMissionRequiredCount};
+        const std::uint32_t display_phase = sandbox.mission_graph
+            ? SandboxMissionDisplayPhase(*sandbox.mission_graph)
+            : 1U;
         std::string_view npc_label = "CLEAR";
         for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
         {
@@ -8549,8 +8804,9 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             active_item ? active_item->magazine_ammo : std::uint16_t{0U},
             active_item ? active_item->reserve_ammo : std::uint16_t{0U},
             sandbox.loadout.active_slot, sandbox.camera_mode,
-            completed_objectives, kSandboxDiagnosticObjectives.size(),
-            sandbox.player_health.hitpoints, npc_label);
+            completed_objectives, total_objectives, display_phase,
+            kSandboxMissionTotalPhases, sandbox.player_health.hitpoints,
+            npc_label, sandbox.saved_checkpoint.has_value());
         if (next_hud_text != sandbox.hud_last_text)
         {
             RasterizeSandboxHudRgba8(next_hud_text, sandbox.hud_pixels);
@@ -8578,6 +8834,88 @@ std::expected<void, std::string> OmegaApp::StepSandbox3D(
     auto stepped = StepSandbox3DSimulationOnly(input, dt);
     if (!stepped)
         return std::unexpected(std::move(stepped.error()));
+    return RefreshSandbox3DDrawList();
+}
+
+void OmegaApp::AttachSandbox3DRealtimeAudio() noexcept
+{
+    if (audio_ == nullptr || !diagnostic_scene_presentation_ ||
+        !diagnostic_scene_presentation_->sandbox)
+    {
+        return;
+    }
+    Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
+    if (!sandbox.realtime_audio_stream || sandbox.realtime_audio_attached)
+        return;
+    sandbox.realtime_audio_attached =
+        audio_->AttachRealtimeMixStream(sandbox.realtime_audio_stream.get());
+}
+
+std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
+{
+    if (!sandbox_3d_active())
+        return std::unexpected(std::string{"3D sandbox is not active"});
+    Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
+    if (!sandbox.mission_graph)
+        return std::unexpected(std::string{"3D sandbox mission graph is unavailable"});
+
+    sandbox.saved_checkpoint = Sandbox3DState::Checkpoint{
+        .mission_checkpoint = sandbox.mission_graph->CaptureCheckpoint(),
+        .camera_mode = sandbox.camera_mode,
+        .free_fly_pose = sandbox.free_fly_pose,
+        .player_yaw = sandbox.player_yaw,
+        .player_state = sandbox.player_state,
+        .player_health = sandbox.player_health,
+        .player_weapon = sandbox.player_weapon,
+        .loadout = sandbox.loadout,
+        .triggers = sandbox.triggers,
+        .trigger_count = sandbox.trigger_count,
+        .npcs = sandbox.npcs,
+        .npc_count = sandbox.npc_count,
+    };
+    ++sandbox.checkpoint_capture_count;
+    return RefreshSandbox3DDrawList();
+}
+
+std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
+{
+    if (!sandbox_3d_active())
+        return std::unexpected(std::string{"3D sandbox is not active"});
+    Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
+    if (!sandbox.mission_graph)
+        return std::unexpected(std::string{"3D sandbox mission graph is unavailable"});
+    if (!sandbox.saved_checkpoint)
+        return std::unexpected(std::string{"no 3D sandbox checkpoint has been captured"});
+
+    // Validate and restore MissionGraphRuntime transactionally BEFORE mutating
+    // any live sandbox entity state.
+    auto restored = sandbox.mission_graph->RestoreCheckpoint(
+        sandbox.saved_checkpoint->mission_checkpoint);
+    if (!restored)
+    {
+        return std::unexpected(
+            "3D sandbox checkpoint restore rejected [" +
+            std::string(gameplay::MissionGraphErrorCodeName(restored.error().code)) +
+            "]: " + std::string(restored.error().message));
+    }
+
+    const Sandbox3DState::Checkpoint& chk = *sandbox.saved_checkpoint;
+    sandbox.camera_mode = chk.camera_mode;
+    sandbox.free_fly_pose = chk.free_fly_pose;
+    sandbox.player_yaw = chk.player_yaw;
+    sandbox.player_state = chk.player_state;
+    sandbox.player_health = chk.player_health;
+    sandbox.player_weapon = chk.player_weapon;
+    sandbox.loadout = chk.loadout;
+    sandbox.triggers = chk.triggers;
+    sandbox.trigger_count = chk.trigger_count;
+    sandbox.npcs = chk.npcs;
+    sandbox.npc_count = chk.npc_count;
+    sandbox.projectiles.Clear();
+    sandbox.tracked_projectile_count = 0U;
+    sandbox.player_skin_dirty = true;
+    sandbox.npc_skin_dirty = true;
+    ++sandbox.checkpoint_restore_count;
     return RefreshSandbox3DDrawList();
 }
 
@@ -8648,6 +8986,7 @@ OmegaApp::ReloadCookedSandboxPackage()
         std::move(diagnostic_scene_presentation_);
     diagnostic_scene_presentation_ = std::move(*candidate);
     ReleaseDiagnosticScenePresentation(prior_presentation);
+    AttachSandbox3DRealtimeAudio();
     static_cast<void>(cooked_asset_cache_->RetireOldGenerations());
 
     if (log_ != nullptr)
@@ -8697,18 +9036,15 @@ void OmegaApp::TryPersistSandboxCampaignProgress() noexcept
                 ? std::optional<std::uint64_t>{(*existing)->revision}
                 : std::nullopt;
 
-        std::uint32_t checkpoint_mask = 0U;
-        std::uint32_t completed_count = 0U;
-        for (std::size_t i = 0U; i < kSandboxDiagnosticObjectives.size(); ++i)
-        {
-            if (sandbox.objectives.status[i] == gameplay::ObjectiveStatus::Complete)
-            {
-                checkpoint_mask |= (std::uint32_t{1U} << i);
-                ++completed_count;
-            }
-        }
-        const gameplay::MissionOutcome outcome =
-            gameplay::EvaluateMissionOutcome(kSandboxDiagnosticMission, sandbox.objectives);
+        const std::uint32_t checkpoint_mask = sandbox.mission_graph
+            ? sandbox.mission_graph->CheckpointMask()
+            : 0U;
+        const std::uint32_t completed_count = sandbox.mission_graph
+            ? static_cast<std::uint32_t>(sandbox.mission_graph->CompletedRequiredCount())
+            : 0U;
+        const gameplay::MissionOutcome outcome = sandbox.mission_graph
+            ? sandbox.mission_graph->Outcome()
+            : gameplay::MissionOutcome::InProgress;
         const profiles::MissionProgressStatus status =
             outcome == gameplay::MissionOutcome::Succeeded
                 ? profiles::MissionProgressStatus::Completed
