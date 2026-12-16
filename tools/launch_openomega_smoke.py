@@ -253,7 +253,7 @@ def build_mode_args(
 
     common = [f"--frames={frames}", f"--screenshot-frame={screenshot_frame}"]
     if mode == "menu":
-        return common
+        return ["--developer-diagnostics", *common]
     if mode == "sandbox":
         return [
             "--developer-diagnostics",

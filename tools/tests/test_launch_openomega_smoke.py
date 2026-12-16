@@ -288,6 +288,10 @@ dib = struct.pack("<IIIHHIIIIII", 40, w, h, 1, 24, 0, len(pixels), 2835, 2835, 0
             self.assertFalse(blank_summary["modes"][0]["non_uniform_ok"])
 
     def test_bitfields_bmp_rejected_and_lowercase_posix_screenshots_found(self) -> None:
+        self.assertIn(
+            "--developer-diagnostics",
+            smoke.build_mode_args("menu", frames=4, screenshot_frame=3),
+        )
         w, h = 4, 4
         rgba = bytes([10, 20, 30, 255] * (w * h))
         bmp = bytearray(make_synthetic_bmp(w, h, rgba, bpp=32, top_down=True))

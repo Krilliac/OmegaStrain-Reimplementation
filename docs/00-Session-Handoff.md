@@ -2306,5 +2306,34 @@ which needs no additional owner-side observation to design.
   `omega_assetc_process_contract`, `omega_tool_asset_recon_process_contract`), 569/569 Python tests, and all
   6 repository gates pass. Retail parity remains unclaimed.
 
+## Wave 5 Live Visual Fixes, BVH, Skinned Humanoid, Real UDP Transport, Lock-Free Audio & SDK-6 `OOSCENE1` Authoring (E-0138, E-0139, 2026-12-16)
+
+- **3D Visual Polish, `SpatialBvh`, HUD, Transactional `F5` Hot-Reload & Skinned Actors (`E-0138`):**
+  - Suppresses the legacy 2D magenta actor overlay in `--canonical-level-view` and `--3d-sandbox` (preserving
+    legacy 2D `DiagnosticPlay`), replaces planar UVs with face-normal box-projected UVs across vertical walls,
+    wires `SpatialBvh` collision broadphase + raycast floor spawn + close-wall-safe follow camera pullback,
+    renders an in-place updated project-authored 2D HUD strip (`AMMO`, `SLOT`, `CAM`, `OBJ`, `HP`, `NPC`),
+    adds single-read transactional `F5` `CookedAssetCache` hot-reload with GPU rollback, and adds fail-soft
+    `CampaignProgressStore` objective persistence.
+  - Adds reusable `BuildBoxProjectedMeshGeometry`, frustum-cull visibility accounting, and pure RGBA8 HUD
+    rendering to `CanonicalLevelViewer`; adds the rigged 11-joint project-authored `AnimatedActorMesh`
+    (`Idle`/`Walk` SLERP skinning + pose blending); and adds multi-cell `BuildLevelVisualPreviewBatch` to
+    `LevelRenderBridge`.
+- **M7 Real UDP Transport, Stealth/Cover/Ballistics, Lock-Free SPSC Audio & SDK-6 Authoring (`E-0139`):**
+  - Adds `omega_multiplayer_net` (`MpUdpTransport`, platform-neutral public header enforced in
+    `tools/check_native_dependencies.py`, 1,200-byte ceiling, peer-slot reclamation on rejected `Hello`s, live
+    `127.0.0.1` loopback tests driving `MpLobbyController`), `omega::gameplay::stealth_cover` (auditory
+    detection, directional cover snapping/occlusion, zero-heap 64-slot `BallisticProjectilePool` with swept
+    `SpatialBvh` bounces & LOS-occluded splash), lock-free SPSC `AudioMixStream` (20,000-command concurrent
+    stress + zero-allocation proof), SDK-6 `OOSCENE1` `ProjectSceneSource` + `omega_assetc cook-scene` +
+    original `samples/sdk6/training_courtyard.ooscene` sample, and `tools/launch_openomega_smoke.py`.
+- **Wave 5 verification:** All 2 blocking and 5 important review findings fixed and re-verified on
+  `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (0 errors/warnings), 151/151 Debug CTests, 6/6
+  Direct3D12 native GPU smokes, MSVC Release x64 build (0 errors/warnings) + 4/4 Release process/portable
+  package contracts, live Release `openomega.exe` visual smoke (`menu`, `sandbox`, `cooked-sandbox` booting
+  cooked `training_courtyard.ooscene` 3/3 OK), 575/575 Python tests, and all 6 repo gates pass. Retail parity
+  remains unclaimed.
+
+
 
 
