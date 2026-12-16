@@ -2511,7 +2511,41 @@ which needs no additional owner-side observation to design.
   `openomega_windows_portable_package_contract` and Release `omega_sdk_external_consumer_contract`), live
   Release `openomega.exe` D3D12 visual smokes across 5 modes/scenes (`menu`, `sandbox`, `training_courtyard`,
   textured `cook-glb` closed loop, and `research_facility`, **5/5 OK**), **577/577 Python tests**, and all 6
-  repository gates pass. Retail parity remains unclaimed.
+  repository gates pass (with PR #122 CI confirmed **4/4 GREEN** across Public-tree, Linux x86-64, Windows
+  x86-64, and Windows portable package). Retail parity remains unclaimed.
+
+## Wave 11 Live Co-op Event Replication, `F3` Telemetry HUD, Live Briefing/Controls & Crash-Recovery Wiring (E-0150, 2026-12-16)
+
+- **Live `OOCOOP01` Co-op Combat/Throwable/Objective Sync, `F3` Telemetry HUD & Live Controls/Briefing (`E-0150`):**
+  - Wires live `OOCOOP01` co-op event emission (`WeaponShot`, `ThrowableToss`, `NpcDamaged`,
+    `ObjectiveCompleted`, `CheckpointSynced`) and draining/application + fixed-point shared
+    `MissionGraphRuntime` objective convergence into `OmegaApp --3d-sandbox`, with strict `owner_id == 1U`
+    gating so remote throwable visual proxies never mutate local gameplay stats, trigger stealth noise, or
+    echo `ObjectiveCompleted` back over UDP.
+  - Wires `FrameTimeTracker` live into `OmegaApp::RunLoop` with `F3` HUD telemetry toggles in both
+    `--3d-sandbox` and `--canonical-level-view` formatted strictly within the 448-pixel HUD banner width (with
+    cached zero-allocation canonical-viewer rasterization), and wires live `BriefingRoomSession` +
+    transactional `InteractiveControlsEditor` (live `SdlInputService` rebind + host-path-free atomic
+    `input_bindings.cfg` save) while heap-boxing `AppTelemetryAndPanelState` and `OpeningMovieAudioScratchBuffer`
+    to preserve Debug stack headroom across `omega_app_capture_smoke` and `omega_app_opening_movie_smoke`.
+  - Adds `--coop-events` fail-closed 3-process `OOCOOP01` replication to `omega_mp_node` (`9/9` contracts
+    including host fail-closed verification when a peer omits `--coop-events`).
+  - Wires `CrashRecoverySentinel` live into `openomega/main.cpp` (strictly read-only `--frames=0` inspection
+    preserving zero-residual portable-package genesis; live `BeginCrashRecoverySession` safe-mode activation +
+    RAII `MarkCleanShutdown` cleanup on exit) and `openomega_launcher/launcher_window.cpp` via typed
+    `LauncherCrashRecoveryStatus` (zero prose parsing).
+- **Wave 11 verification:** Independent adversarial review caught and closed all 3 blocking, 3 important,
+  and 3 nit findings plus the Debug stack-overflow regression caught by `omega_app_capture_smoke`. Verified on
+  `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (1,038 objects, 0 errors/warnings), **162/162 Debug
+  CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror`
+  syntax check (3/3 pass), MSVC Release x64 shipping+SDK build (1,038 objects, 0 errors/warnings) + **7/7
+  Release contracts** (`openomega_windows_portable_package_contract`, Release
+  `omega_sdk_external_consumer_contract`, `omega_mp_node_process_contract` 9/9, `openomega_process_contract`
+  with headless cross-platform crash-recovery checks), live 2-process Release `openomega.exe --mp-host` +
+  `omega_mp_node.exe join --coop-events` D3D12 visual capture visually confirming `MP H:1`, emerald co-op ally,
+  and live mid-air remotely tossed orange projectile, live Release crash-recovery safe-mode activation +
+  zero-residual sentinel deletion verified, **577/577 Python tests**, and all 6 repository gates pass. Retail
+  parity remains unclaimed.
 
 
 

@@ -1446,20 +1446,20 @@ asset lookup/binding, rendering, audio, or behavior.
 - All offline levels and mission variants load and complete.
 - Front end, character/gear progression, saves, difficulty, cinematics, subtitles, and audio.
 - Compatibility database for known retail-data variants.
-- Wave 3–10 (`E-0135`, `E-0138`, `E-0147`, `E-0148`) progress: durable versioned `OOCAMP01`
+- Wave 3–11 (`E-0135`, `E-0138`, `E-0147`, `E-0148`, `E-0150`) progress: durable versioned `OOCAMP01`
   `omega::profiles::CampaignProgressStore` over `SaveDatabase` (`omega_campaign_progress_tests`,
   [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)), data-driven zero-heap
   `CampaignSummary` / `ComputeCampaignSummary` / `IsMissionUnlocked` / `FormatCampaignBriefLine`
   query helpers (zero retail mission IDs), `BriefingRoomSession` (prerequisite-gated scene roster
-  and campaign summary refresh) + `BuildProjectFrontEndBriefingSummaryImage`
-  (`omega_briefing_controls_panel_tests`, `omega_front_end_tests`), and fail-soft
-  objective/checkpoint persistence in `--3d-sandbox` (`E-0138`). Remaining gaps: live `OmegaApp`
-  wiring of `BriefingRoomSession` / `NativePersistence` multi-level campaign flow and retail
+  and campaign summary refresh) + `BuildProjectFrontEndBriefingSummaryImage` wired live into
+  `OmegaApp` (`omega_briefing_controls_panel_tests`, `omega_front_end_tests`,
+  `omega_3d_sandbox_app_tests`), and fail-soft objective/checkpoint persistence in `--3d-sandbox`
+  (`E-0138`). Remaining gaps: shipping non-diagnostic multi-level campaign flow and retail
   save/progression equivalence.
 
 ## M7: Multiplayer compatibility
 
-Status: in progress (clean-room protocol, lobby controller, real UDP transport, standalone multi-process UDP CLI with `OOPOSE01` pose sync, `OOCOOP01` co-op gameplay event replication, client `Hello` retry/backoff, and live `--3d-sandbox` `--mp-host`/`--mp-join`/`--mp-name` co-op implemented, `E-0135`, `E-0139`, `E-0141`, `E-0142`, `E-0144`, `E-0146`, `E-0148`).
+Status: in progress (clean-room protocol, lobby controller, real UDP transport, standalone multi-process UDP CLI with `OOPOSE01` pose sync and `--coop-events` `OOCOOP01` replication, client `Hello` retry/backoff, and live `--3d-sandbox` `--mp-host`/`--mp-join`/`--mp-name` co-op pose + combat/throwable/objective replication implemented, `E-0135`, `E-0139`, `E-0141`, `E-0142`, `E-0144`, `E-0146`, `E-0148`, `E-0150`).
 
 - `omega_multiplayer` (`OOMP0001` CRC-32 framing, `MpLobbySession`, `MpLobbyController`,
   `OOPOSE01` `SandboxActorPoseFrame` codec/interpolation, and `OOCOOP01` `CoopGameplayEvent` /
@@ -1470,43 +1470,47 @@ Status: in progress (clean-room protocol, lobby controller, real UDP transport, 
   reset, and shared objective/checkpoint mask convergence over real `127.0.0.1` UDP sockets,
   platform-neutral public headers, 1,200-byte ceiling; `omega_mp_udp_transport_tests`,
   `omega_mp_session_runner_tests`) power both the standalone multi-process CLI `omega_mp_node`
-  (with `--sync-ticks` 3-process 1 Host + 2 Clients `OOPOSE01` pose sync;
-  `omega_mp_node_process_contract`) and live `--3d-sandbox` `--mp-host[=PORT]` / `--mp-join=HOST:PORT`
-  / `--mp-name=NAME` co-op sessions inside `OmegaApp` (rendering connected peers as Band-4
-  Emerald-Green rigged humanoids mirroring crouch/fire stances with `MP H:<n>` / `MP C:<n>` HUD
-  status; `omega_3d_sandbox_app_tests`, `omega_core_tests`, `openomega_process_contract`). Lower
-  engine layers (`omega_sdl_backend`, `omega_runtime`, `omega_gameplay`, `omega_content`) remain
-  strictly isolated from multiplayer per `tools/check_native_dependencies.py` and
+  (with `--sync-ticks` and `--coop-events` 3-process 1 Host + 2 Clients `OOPOSE01` + `OOCOOP01`
+  sync; `omega_mp_node_process_contract` 9/9) and live `--3d-sandbox` `--mp-host[=PORT]` /
+  `--mp-join=HOST:PORT` / `--mp-name=NAME` co-op sessions inside `OmegaApp` (rendering connected
+  peers as Band-4 Emerald-Green rigged humanoids mirroring crouch/fire stances, replicating
+  `WeaponShot`, `ThrowableToss`, `NpcDamaged`, `ObjectiveCompleted`, and `CheckpointSynced` live
+  with `MP H:<n>` / `MP C:<n>` HUD status; `omega_3d_sandbox_app_tests`, `omega_core_tests`,
+  `openomega_process_contract`). Lower engine layers (`omega_sdl_backend`, `omega_runtime`,
+  `omega_gameplay`, `omega_content`) remain strictly isolated from multiplayer per
+  `tools/check_native_dependencies.py` and
   [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md).
-- Remaining gaps: live `--3d-sandbox` wiring of `OOCOOP01` combat/throwable/objective events,
-  shipping non-diagnostic multiplayer UI/lobby flow, and lawful PS Rewired/DNAS behavioral capture
-  documentation.
+- Remaining gaps: shipping non-diagnostic multiplayer UI/lobby flow and lawful PS Rewired/DNAS
+  behavioral capture documentation.
 - Document the original PS Rewired/DNAS-facing behavior from legal captures.
 - Provide a local/community replacement protocol where lawful and technically feasible.
 - Keep service credentials and packet captures containing personal data out of the repository.
 
 ## M8: Ship-quality runtime
 
-Status: in progress (`E-0134`, `E-0135`, `E-0148`, `E-0149`).
+Status: in progress (`E-0134`, `E-0135`, `E-0148`, `E-0149`, `E-0150`).
 
-- Wave 3–10 progress (`E-0134`, `E-0135`, `E-0139`, `E-0142`, `E-0144`, `E-0146`, `E-0148`,
-  `E-0149`): deterministic `omega::runtime::InputBindingProfile` remapper with bounded (`<= 8 KiB`)
-  file persistence (`LoadInputBindingProfileFromFile`, `SaveInputBindingProfileToFile`;
+- Wave 3–11 progress (`E-0134`, `E-0135`, `E-0139`, `E-0142`, `E-0144`, `E-0146`, `E-0148`..`E-0150`):
+  deterministic `omega::runtime::InputBindingProfile` remapper with bounded (`<= 8 KiB`) file
+  persistence (`LoadInputBindingProfileFromFile`, `SaveInputBindingProfileToFile`;
   `omega_input_bindings_tests`) wired live into `SdlInputService` (`SetBindingProfile`, zero-alloc
   remapping, mid-session held-key reset, `F12` reservation; `omega_sdl_input_tests`) and auto-loaded
   at startup from `input_bindings.cfg` / `--input-profile=PATH` in `OmegaApp`
-  (`omega_3d_sandbox_app_tests`, `openomega_process_contract`), `InteractiveControlsEditor` +
+  (`omega_3d_sandbox_app_tests`, `openomega_process_contract`), live `InteractiveControlsEditor`
+  wired into `OmegaApp` (transactional rebind + host-path-free save) +
   `BuildProjectFrontEndInteractiveControlsImage` (`omega_briefing_controls_panel_tests`,
-  `omega_front_end_tests`), zero-heap rolling `FrameTimeTracker` (`omega_frame_time_tracker_tests`),
-  C++23 `noreplace` atomic `CrashRecoverySentinel` + `ApplySafeModeDefaults` + launcher recovery
-  helpers (`omega_crash_recovery_sentinel_tests`, `omega_launcher_config_tests`), verified
-  `openomega_launcher` defect fixes, turnkey `tools/pcsx2_resymbol_bridge.py` (`preflight`,
+  `omega_front_end_tests`), zero-heap rolling `FrameTimeTracker` wired live into `OmegaApp` with
+  `F3` 448px HUD telemetry overlay (`omega_frame_time_tracker_tests`,
+  `omega_3d_sandbox_app_tests`, `omega_canonical_level_viewer_app_tests`), C++23 `noreplace` atomic
+  `CrashRecoverySentinel` + `ApplySafeModeDefaults` wired live into `openomega/main.cpp` (with
+  read-only `--frames=0` inspection and RAII zero-residual clean shutdown) and
+  `openomega_launcher/launcher_window.cpp` via typed `LauncherCrashRecoveryStatus`
+  (`omega_crash_recovery_sentinel_tests`, `omega_launcher_config_tests`,
+  `openomega_process_contract`), turnkey `tools/pcsx2_resymbol_bridge.py` (`preflight`,
   `probe-rsp`, `print-launch-plan`) backed by PCSX2-Omega + ReSymbol TCP loopback parity tests, and
   portable visual smoke harness `tools/launch_openomega_smoke.py` (verifying non-blank Direct3D12
   BMP->PNG captures across `menu`, `sandbox`, and `cooked-sandbox`).
-- Remaining gaps: live `OmegaApp`/`main.cpp`/`launcher_window.cpp` wiring of `FrameTimeTracker`
-  (`F3`), `CrashRecoverySentinel`, and `InteractiveControlsEditor`, accessibility, and clean-machine
-  release verification.
+- Remaining gaps: accessibility, full clean-machine release verification, and retail parity.
 - Performance budgets, crash recovery, accessibility, controller remapping, packaging,
   license notices, CI matrix, clean-machine install, and full regression suite.
 - No firmware, disc content, executable code, or extracted asset ships with the runtime.
