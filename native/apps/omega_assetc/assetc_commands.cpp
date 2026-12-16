@@ -1070,11 +1070,53 @@ enum class WalkTreeError : std::uint8_t
     return false;
 }
 
+[[nodiscard]] bool IsGlbExtension(const std::string_view ext) noexcept
+{
+    return ext.size() == 4U && ext[0U] == '.' &&
+           (ext[1U] == 'g' || ext[1U] == 'G') &&
+           (ext[2U] == 'l' || ext[2U] == 'L') &&
+           (ext[3U] == 'b' || ext[3U] == 'B');
+}
+
+[[nodiscard]] std::string MakeCanonicalGlbMeshKey(const std::filesystem::path& glb_path)
+{
+    const std::string raw_stem = PathToUtf8Generic(glb_path.stem());
+    std::string sanitized;
+    sanitized.reserve(raw_stem.size());
+    for (const char ch : raw_stem)
+    {
+        const auto uch = static_cast<unsigned char>(ch);
+        const bool is_alpha = (uch >= 'A' && uch <= 'Z') || (uch >= 'a' && uch <= 'z');
+        const bool is_digit = uch >= '0' && uch <= '9';
+        const bool is_punct = ch == '.' || ch == '_' || ch == '-';
+        if (is_alpha || is_digit || is_punct)
+            sanitized.push_back(ch);
+        else
+            sanitized.push_back('_');
+    }
+    if (sanitized.empty() || sanitized == "." || sanitized == "..")
+        sanitized = "mesh";
+
+    constexpr std::string_view kPrefix = "glb/mesh/";
+    constexpr std::size_t kMaxStemBytes = asset::kMaximumCookedAssetKeyBytes - kPrefix.size();
+    if (sanitized.size() > kMaxStemBytes)
+        sanitized.resize(kMaxStemBytes);
+    if (sanitized.empty() || sanitized == "." || sanitized == "..")
+        sanitized = "mesh";
+
+    std::string key;
+    key.reserve(kPrefix.size() + sanitized.size());
+    key.append(kPrefix);
+    key.append(sanitized);
+    return key;
+}
+
 void PrintUsage(std::ostream& out)
 {
     out << "Usage:\n"
         << "  omega_assetc cook-tree <source-dir> --output <pkg.oocook> [--strict]\n"
         << "  omega_assetc cook-scene <scene.ooscene> --output <pkg.oocook> [--export-glb <out.glb>]\n"
+        << "  omega_assetc cook-glb <model.glb> --output <pkg.oocook>\n"
         << "  omega_assetc verify-package <pkg.oocook>\n"
         << "  omega_assetc inspect-package <pkg.oocook>\n"
         << "  omega_assetc export-package <pkg.oocook> --out-dir <dir>\n";
@@ -1171,65 +1213,91 @@ void PrintUsage(std::ostream& out)
     std::uint64_t unsupported_files = 0U;
     std::uint64_t failed_files = 0U;
 
+    const asset::GlbImportLimits glb_limits{};
     for (const DiscoveredFile& file : *files)
     {
         const std::string ext = PathToUtf8Generic(file.full_path.extension());
-        const content::AssetFamily family = content::ClassifyAssetFamilyBySuffix(ext);
-        const content::AssetImportEligibility eligibility =
-            content::ClassifyAssetImportEligibility(family);
-
-        switch (eligibility)
-        {
-        case content::AssetImportEligibility::StructuralEnvelopeInspectionOnly:
-        case content::AssetImportEligibility::PassiveDescriptorInspectionOnly:
-            ++inspection_only_files;
-            continue;
-        case content::AssetImportEligibility::Unsupported:
-            ++unsupported_files;
-            continue;
-        case content::AssetImportEligibility::CanonicalImportable:
-            break;
-        }
-
-        if (!IsCookTreeEligibleFamily(family))
-        {
-            ++unsupported_files;
-            continue;
-        }
-
-        const auto bytes = ReadRegularFileBounded(file.full_path, kMaxSourceFileBytes);
-        if (!bytes)
-        {
-            if (bytes.error() == ReadFileError::UnsafeOrNonRegular)
-            {
-                err << "omega_assetc: unsafe or non-regular source file encountered\n";
-                return kExitIoOrUnsafePath;
-            }
-            ++failed_files;
-            continue;
-        }
-
-        auto imported = content::ImportAssetBytes(family, *bytes);
-        if (!imported)
-        {
-            ++failed_files;
-            continue;
-        }
-
         std::optional<asset::CookedChunkPayload> payload;
-        if (auto* spatial = std::get_if<asset::SpatialMeshIR>(&imported->payload))
-            payload = std::move(*spatial);
-        else if (auto* catalog = std::get_if<asset::MaterialCatalogIR>(&imported->payload))
-            payload = std::move(*catalog);
-        else if (auto* texture = std::get_if<asset::TextureStorageIR>(&imported->payload))
-            payload = std::move(*texture);
-        else if (auto* pcm = std::get_if<asset::MonoPcm16IR>(&imported->payload))
-            payload = std::move(*pcm);
 
-        if (!payload.has_value())
+        if (IsGlbExtension(ext))
         {
-            ++unsupported_files;
-            continue;
+            const auto bytes = ReadRegularFileBounded(file.full_path, glb_limits.maximum_glb_bytes);
+            if (!bytes)
+            {
+                if (bytes.error() == ReadFileError::UnsafeOrNonRegular)
+                {
+                    err << "omega_assetc: unsafe or non-regular source file encountered\n";
+                    return kExitIoOrUnsafePath;
+                }
+                ++failed_files;
+                continue;
+            }
+            auto imported_mesh = asset::ImportSpatialMeshFromGlb(*bytes, glb_limits);
+            if (!imported_mesh)
+            {
+                ++failed_files;
+                continue;
+            }
+            payload = std::move(*imported_mesh);
+        }
+        else
+        {
+            const content::AssetFamily family = content::ClassifyAssetFamilyBySuffix(ext);
+            const content::AssetImportEligibility eligibility =
+                content::ClassifyAssetImportEligibility(family);
+
+            switch (eligibility)
+            {
+            case content::AssetImportEligibility::StructuralEnvelopeInspectionOnly:
+            case content::AssetImportEligibility::PassiveDescriptorInspectionOnly:
+                ++inspection_only_files;
+                continue;
+            case content::AssetImportEligibility::Unsupported:
+                ++unsupported_files;
+                continue;
+            case content::AssetImportEligibility::CanonicalImportable:
+                break;
+            }
+
+            if (!IsCookTreeEligibleFamily(family))
+            {
+                ++unsupported_files;
+                continue;
+            }
+
+            const auto bytes = ReadRegularFileBounded(file.full_path, kMaxSourceFileBytes);
+            if (!bytes)
+            {
+                if (bytes.error() == ReadFileError::UnsafeOrNonRegular)
+                {
+                    err << "omega_assetc: unsafe or non-regular source file encountered\n";
+                    return kExitIoOrUnsafePath;
+                }
+                ++failed_files;
+                continue;
+            }
+
+            auto imported = content::ImportAssetBytes(family, *bytes);
+            if (!imported)
+            {
+                ++failed_files;
+                continue;
+            }
+
+            if (auto* spatial = std::get_if<asset::SpatialMeshIR>(&imported->payload))
+                payload = std::move(*spatial);
+            else if (auto* catalog = std::get_if<asset::MaterialCatalogIR>(&imported->payload))
+                payload = std::move(*catalog);
+            else if (auto* texture = std::get_if<asset::TextureStorageIR>(&imported->payload))
+                payload = std::move(*texture);
+            else if (auto* pcm = std::get_if<asset::MonoPcm16IR>(&imported->payload))
+                payload = std::move(*pcm);
+
+            if (!payload.has_value())
+            {
+                ++unsupported_files;
+                continue;
+            }
         }
 
         if (package.chunks.size() >= defaults.maximum_chunks)
@@ -1307,6 +1375,134 @@ void PrintUsage(std::ostream& out)
          << ",\"chunk_counts\":";
     WriteChunkCountsJson(json, kind_counts);
     json << "}\n";
+    out << json.str();
+    return kExitSuccess;
+}
+
+[[nodiscard]] int RunCookGlb(
+    const std::span<const std::string_view> args,
+    std::ostream& out,
+    std::ostream& err)
+{
+    std::optional<std::filesystem::path> glb_path;
+    std::optional<std::filesystem::path> output_path;
+
+    for (std::size_t i = 0U; i < args.size(); ++i)
+    {
+        const std::string_view arg = args[i];
+        if (arg == "--output")
+        {
+            if (output_path.has_value() || i + 1U >= args.size())
+            {
+                err << "omega_assetc: invalid or duplicate --output option\n";
+                return kExitUsageError;
+            }
+            output_path = std::filesystem::path(args[++i]);
+        }
+        else if (!arg.empty() && arg.front() == '-')
+        {
+            err << "omega_assetc: unknown option for cook-glb\n";
+            return kExitUsageError;
+        }
+        else
+        {
+            if (glb_path.has_value())
+            {
+                err << "omega_assetc: unexpected extra positional argument for cook-glb\n";
+                return kExitUsageError;
+            }
+            glb_path = std::filesystem::path(arg);
+        }
+    }
+
+    if (!glb_path.has_value() || !output_path.has_value())
+    {
+        err << "omega_assetc: cook-glb requires <model.glb> and --output <pkg.oocook>\n";
+        return kExitUsageError;
+    }
+
+    if (!VerifyPathChain(
+            *output_path, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/false))
+    {
+        err << "omega_assetc: output package path is unsafe or non-regular\n";
+        return kExitIoOrUnsafePath;
+    }
+    if (PathsResolveIdentical(*glb_path, *output_path))
+    {
+        err << "omega_assetc: input glb and --output paths must be distinct\n";
+        return kExitUsageError;
+    }
+
+    const asset::GlbImportLimits glb_limits{};
+    const auto raw_bytes = ReadRegularFileBounded(*glb_path, glb_limits.maximum_glb_bytes);
+    if (!raw_bytes)
+    {
+        switch (raw_bytes.error())
+        {
+        case ReadFileError::UnsafeOrNonRegular:
+            err << "omega_assetc: glb input path is missing or unsafe\n";
+            return kExitIoOrUnsafePath;
+        case ReadFileError::TooLarge:
+            err << "omega_assetc: glb input exceeds maximum byte budget\n";
+            return kExitValidationFailed;
+        case ReadFileError::IoFailed:
+            err << "omega_assetc: failed to read glb input file\n";
+            return kExitIoOrUnsafePath;
+        }
+        return kExitIoOrUnsafePath;
+    }
+
+    auto imported = asset::ImportSpatialMeshFromGlb(*raw_bytes, glb_limits);
+    if (!imported)
+    {
+        err << "omega_assetc: glb import failed ("
+            << asset::InterchangeExportErrorCodeName(imported.error().code) << ")\n";
+        return kExitValidationFailed;
+    }
+
+    const std::uint64_t vertex_count = static_cast<std::uint64_t>(imported->vertices.size());
+    const std::uint64_t triangle_count = static_cast<std::uint64_t>(imported->triangles.size());
+
+    asset::CookedAssetPackage package{};
+    package.chunks.push_back(asset::CookedAssetChunk{
+        .key = MakeCanonicalGlbMeshKey(*glb_path),
+        .payload = std::move(*imported),
+    });
+
+    const asset::CookedContainerLimits container_limits{};
+    const auto serialized = asset::SerializeCookedPackage(package, container_limits);
+    if (!serialized)
+    {
+        err << "omega_assetc: " << serialized.error().message << '\n';
+        return ExitCodeForContainerError(serialized.error().code);
+    }
+
+    const auto written = WriteFileAtomic(*output_path, *serialized);
+    if (!written)
+    {
+        err << "omega_assetc: "
+            << asset::CookedContainerErrorMessage(
+                   written.error() == WriteFileError::UnsafePath
+                       ? asset::CookedContainerErrorCode::UnsafePath
+                       : asset::CookedContainerErrorCode::IoError)
+            << '\n';
+        return kExitIoOrUnsafePath;
+    }
+
+    ChunkKindCounts kind_counts{};
+    for (const asset::CookedAssetChunk& chunk : package.chunks)
+        TallyChunkKind(chunk.payload, kind_counts);
+    const std::string sha256_hex = HexEncode(asset::ComputeCookedSha256(*serialized));
+
+    std::ostringstream json;
+    json << "{\"schema_version\":1,\"command\":\"cook-glb\""
+         << ",\"chunk_count\":" << package.chunks.size()
+         << ",\"package_bytes\":" << serialized->size()
+         << ",\"sha256\":\"" << sha256_hex << "\""
+         << ",\"chunk_counts\":";
+    WriteChunkCountsJson(json, kind_counts);
+    json << ",\"vertex_count\":" << vertex_count
+         << ",\"triangle_count\":" << triangle_count << "}\n";
     out << json.str();
     return kExitSuccess;
 }
@@ -1892,6 +2088,8 @@ int RunAssetcCli(
             return RunCookTree(rest, out, err);
         if (cmd == "cook-scene")
             return RunCookScene(rest, out, err);
+        if (cmd == "cook-glb")
+            return RunCookGlb(rest, out, err);
         if (cmd == "verify-package")
             return RunVerifyPackage(rest, out, err);
         if (cmd == "inspect-package")

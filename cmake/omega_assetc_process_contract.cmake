@@ -1137,4 +1137,270 @@ if(NOT anim_exp_glb STREQUAL "0" OR NOT anim_exp_wav STREQUAL "0" OR NOT anim_ex
     message(FATAL_ERROR "export-package AnimationClip summary mismatch: ${out_anim_exp}")
 endif()
 
+# ---------------------------------------------------------------------------
+# 10. cook-glb & cook-tree .glb closed-loop DCC pipeline:
+#     cook-scene --export-glb -> cook-glb -> verify-package -> inspect-package
+#     -> export-package + cook-tree with .glb + negative security/malformed tests
+# ---------------------------------------------------------------------------
+set(dcc_glb_in "${OMEGA_TEST_WORK_ROOT}/dcc_prop_mesh.glb")
+file(COPY_FILE "${sample_glb_out}" "${dcc_glb_in}")
+set(glb_cooked_pkg "${OMEGA_TEST_WORK_ROOT}/canary_glb_cooked.oocook")
+set(glb_cooked_pkg_rep "${OMEGA_TEST_WORK_ROOT}/canary_glb_cooked_rep.oocook")
+set(glb_loop_export_dir "${OMEGA_TEST_WORK_ROOT}/canary_glb_loop_export")
+
+# Cook the exported scene GLB back into an OOCOOK01 package.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-glb "${dcc_glb_in}" --output "${glb_cooked_pkg}"
+    RESULT_VARIABLE rc_cg
+    OUTPUT_VARIABLE out_cg
+    ERROR_VARIABLE err_cg
+    TIMEOUT 15
+)
+normalize_text(out_cg "${out_cg}")
+normalize_text(err_cg "${err_cg}")
+if(NOT rc_cg STREQUAL "0" OR NOT err_cg STREQUAL "")
+    message(FATAL_ERROR "cook-glb failed (rc=${rc_cg}): stdout=[${out_cg}] stderr=[${err_cg}]")
+endif()
+assert_no_canary("${out_cg}" "cook-glb stdout")
+assert_no_canary("${err_cg}" "cook-glb stderr")
+string(FIND "${out_cg}" "dcc_prop_mesh" leak_cg_name)
+if(NOT leak_cg_name EQUAL -1)
+    message(FATAL_ERROR "cook-glb stdout leaked input filename: ${out_cg}")
+endif()
+
+string(JSON cg_ver GET "${out_cg}" schema_version)
+string(JSON cg_cmd GET "${out_cg}" command)
+string(JSON cg_chunks GET "${out_cg}" chunk_count)
+string(JSON cg_bytes GET "${out_cg}" package_bytes)
+string(JSON cg_sha GET "${out_cg}" sha256)
+string(JSON cg_verts GET "${out_cg}" vertex_count)
+string(JSON cg_tris GET "${out_cg}" triangle_count)
+string(JSON cg_spatial GET "${out_cg}" chunk_counts spatial_mesh)
+if(NOT cg_ver STREQUAL "1" OR
+   NOT cg_cmd STREQUAL "cook-glb" OR
+   NOT cg_chunks STREQUAL "1" OR
+   NOT cg_spatial STREQUAL "1" OR
+   cg_verts LESS 3 OR
+   cg_tris LESS 1)
+    message(FATAL_ERROR "cook-glb manifest mismatch: ${out_cg}")
+endif()
+string(LENGTH "${cg_sha}" cg_sha_len)
+if(NOT cg_sha_len EQUAL 64)
+    message(FATAL_ERROR "cook-glb expected 64-char sha256, got: ${cg_sha}")
+endif()
+
+# Repeat cook-glb determinism check.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-glb "${dcc_glb_in}" --output "${glb_cooked_pkg_rep}"
+    RESULT_VARIABLE rc_cg_rep
+    OUTPUT_VARIABLE out_cg_rep
+    ERROR_VARIABLE err_cg_rep
+    TIMEOUT 15
+)
+normalize_text(out_cg_rep "${out_cg_rep}")
+if(NOT rc_cg_rep STREQUAL "0" OR NOT err_cg_rep STREQUAL "" OR NOT out_cg_rep STREQUAL out_cg)
+    message(FATAL_ERROR "repeat cook-glb not deterministic: [${out_cg_rep}] vs [${out_cg}]")
+endif()
+
+# verify-package on cook-glb output.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" verify-package "${glb_cooked_pkg}"
+    RESULT_VARIABLE rc_cg_ver
+    OUTPUT_VARIABLE out_cg_ver
+    ERROR_VARIABLE err_cg_ver
+    TIMEOUT 15
+)
+normalize_text(out_cg_ver "${out_cg_ver}")
+if(NOT rc_cg_ver STREQUAL "0" OR NOT err_cg_ver STREQUAL "")
+    message(FATAL_ERROR "verify-package on cook-glb output failed (rc=${rc_cg_ver}): ${err_cg_ver}")
+endif()
+assert_no_canary("${out_cg_ver}" "cook-glb verify-package stdout")
+string(JSON cgv_sha GET "${out_cg_ver}" sha256)
+string(JSON cgv_bytes GET "${out_cg_ver}" package_bytes)
+string(JSON cgv_chunks GET "${out_cg_ver}" chunk_count)
+if(NOT cgv_sha STREQUAL "${cg_sha}" OR NOT cgv_bytes STREQUAL "${cg_bytes}" OR NOT cgv_chunks STREQUAL "1")
+    message(FATAL_ERROR "verify-package on cook-glb output mismatch: ${out_cg_ver}")
+endif()
+
+# inspect-package on cook-glb output confirms canonical glb/mesh/<sanitized-stem> key.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" inspect-package "${glb_cooked_pkg}"
+    RESULT_VARIABLE rc_cg_insp
+    OUTPUT_VARIABLE out_cg_insp
+    ERROR_VARIABLE err_cg_insp
+    TIMEOUT 15
+)
+normalize_text(out_cg_insp "${out_cg_insp}")
+if(NOT rc_cg_insp STREQUAL "0" OR NOT err_cg_insp STREQUAL "")
+    message(FATAL_ERROR "inspect-package on cook-glb output failed (rc=${rc_cg_insp}): ${err_cg_insp}")
+endif()
+assert_no_canary("${out_cg_insp}" "cook-glb inspect-package stdout")
+set(verify_glb_inspect "${OMEGA_TEST_WORK_ROOT}/verify_glb_inspect.py")
+file(WRITE "${verify_glb_inspect}" [=[
+import json, sys
+doc = json.loads(sys.argv[1])
+assert doc["command"] == "inspect-package"
+assert doc["chunk_count"] == 1
+assert doc["dependency_graph_ok"] is True
+assert doc["chunk_counts"]["spatial_mesh"] == 1
+assert len(doc["chunks"]) == 1
+ch = doc["chunks"][0]
+assert ch["kind"] == "spatial_mesh" and ch["name"] == "glb/mesh/dcc_prop_mesh" and ch["payload_bytes"] > 0
+]=])
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_glb_inspect}" "${out_cg_insp}"
+    RESULT_VARIABLE rc_cgi_py
+    OUTPUT_VARIABLE out_cgi_py
+    ERROR_VARIABLE err_cgi_py
+)
+if(NOT rc_cgi_py STREQUAL "0")
+    message(FATAL_ERROR "cook-glb inspect-package check failed: ${out_cgi_py}\n${err_cgi_py}\nRAW:\n${out_cg_insp}")
+endif()
+
+# export-package closes the loop back to a valid glTF 2.0 .glb.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" export-package "${glb_cooked_pkg}" --out-dir "${glb_loop_export_dir}"
+    RESULT_VARIABLE rc_cg_exp
+    OUTPUT_VARIABLE out_cg_exp
+    ERROR_VARIABLE err_cg_exp
+    TIMEOUT 15
+)
+normalize_text(out_cg_exp "${out_cg_exp}")
+if(NOT rc_cg_exp STREQUAL "0" OR NOT err_cg_exp STREQUAL "")
+    message(FATAL_ERROR "export-package on cook-glb output failed (rc=${rc_cg_exp}): ${err_cg_exp}")
+endif()
+string(JSON cge_glb GET "${out_cg_exp}" exported_glb)
+string(JSON cge_wav GET "${out_cg_exp}" exported_wav)
+string(JSON cge_skip GET "${out_cg_exp}" skipped_chunks)
+if(NOT cge_glb STREQUAL "1" OR NOT cge_wav STREQUAL "0" OR NOT cge_skip STREQUAL "0")
+    message(FATAL_ERROR "export-package on cook-glb output mismatch: ${out_cg_exp}")
+endif()
+if(NOT EXISTS "${glb_loop_export_dir}/chunk_0000.glb")
+    message(FATAL_ERROR "export-package on cook-glb output did not write chunk_0000.glb")
+endif()
+
+# cook-tree discovers and cooks .glb alongside .vag under --strict.
+set(glb_tree "${OMEGA_TEST_WORK_ROOT}/canary_glb_tree")
+file(MAKE_DIRECTORY "${glb_tree}")
+file(COPY_FILE "${sample_glb_out}" "${glb_tree}/canary_dcc_mesh.glb")
+file(COPY_FILE "${strict_tree}/canary_audio_secret.vag" "${glb_tree}/canary_sound.vag")
+set(glb_tree_pkg "${OMEGA_TEST_WORK_ROOT}/canary_glb_tree_pkg.oocook")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-tree "${glb_tree}" --output "${glb_tree_pkg}" --strict
+    RESULT_VARIABLE rc_gt
+    OUTPUT_VARIABLE out_gt
+    ERROR_VARIABLE err_gt
+    TIMEOUT 15
+)
+normalize_text(out_gt "${out_gt}")
+normalize_text(err_gt "${err_gt}")
+if(NOT rc_gt STREQUAL "0" OR NOT err_gt STREQUAL "")
+    message(FATAL_ERROR "cook-tree with .glb --strict failed (rc=${rc_gt}): stdout=[${out_gt}] stderr=[${err_gt}]")
+endif()
+assert_no_canary("${out_gt}" "cook-tree .glb stdout")
+string(JSON gt_chunks GET "${out_gt}" chunk_count)
+string(JSON gt_spatial GET "${out_gt}" chunk_counts spatial_mesh)
+string(JSON gt_pcm GET "${out_gt}" chunk_counts mono_pcm16)
+string(JSON gt_fail GET "${out_gt}" failed_files)
+string(JSON gt_unsup GET "${out_gt}" unsupported_files)
+if(NOT gt_chunks STREQUAL "2" OR NOT gt_spatial STREQUAL "1" OR NOT gt_pcm STREQUAL "1" OR NOT gt_fail STREQUAL "0" OR NOT gt_unsup STREQUAL "0")
+    message(FATAL_ERROR "cook-tree with .glb manifest mismatch: ${out_gt}")
+endif()
+
+# Corrupt .glb inside cook-tree --strict fails closed (rc=2, no output).
+set(bad_glb_tree "${OMEGA_TEST_WORK_ROOT}/canary_bad_glb_tree")
+file(MAKE_DIRECTORY "${bad_glb_tree}")
+file(WRITE "${bad_glb_tree}/canary_corrupt.glb" "NOT_A_GLB_FILE")
+set(bad_glb_tree_pkg "${OMEGA_TEST_WORK_ROOT}/canary_bad_glb_tree.oocook")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-tree "${bad_glb_tree}" --output "${bad_glb_tree_pkg}" --strict
+    RESULT_VARIABLE rc_bgt
+    OUTPUT_VARIABLE out_bgt
+    ERROR_VARIABLE err_bgt
+    TIMEOUT 10
+)
+if(NOT rc_bgt STREQUAL "2" OR NOT out_bgt STREQUAL "" OR EXISTS "${bad_glb_tree_pkg}")
+    message(FATAL_ERROR "cook-tree --strict on corrupt .glb expected rc=2 and no output (got rc=${rc_bgt})")
+endif()
+assert_no_canary("${err_bgt}" "cook-tree corrupt .glb stderr")
+
+# cook-glb negative checks: malformed GLB (rc=2), '..' traversal (rc=1), junction (rc=1), colliding path (rc=64).
+set(corrupt_glb "${OMEGA_TEST_WORK_ROOT}/canary_corrupt_input.glb")
+set(corrupt_glb_out "${OMEGA_TEST_WORK_ROOT}/canary_corrupt_glb_out.oocook")
+file(WRITE "${corrupt_glb}" "CORRUPT_GLB_PAYLOAD")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-glb "${corrupt_glb}" --output "${corrupt_glb_out}"
+    RESULT_VARIABLE rc_cg_bad
+    OUTPUT_VARIABLE out_cg_bad
+    ERROR_VARIABLE err_cg_bad
+    TIMEOUT 10
+)
+if(NOT rc_cg_bad STREQUAL "2" OR NOT out_cg_bad STREQUAL "" OR EXISTS "${corrupt_glb_out}")
+    message(FATAL_ERROR "cook-glb on malformed GLB expected rc=2 and no output (got rc=${rc_cg_bad})")
+endif()
+assert_no_canary("${err_cg_bad}" "malformed cook-glb stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-glb "${traversal_sub}/../dcc_prop_mesh.glb" --output "${corrupt_glb_out}"
+    RESULT_VARIABLE rc_cg_trav_in
+    OUTPUT_VARIABLE out_cg_trav_in
+    ERROR_VARIABLE err_cg_trav_in
+    TIMEOUT 10
+)
+if(NOT rc_cg_trav_in STREQUAL "1" OR NOT out_cg_trav_in STREQUAL "" OR EXISTS "${corrupt_glb_out}")
+    message(FATAL_ERROR "cook-glb input '..' traversal expected rc=1 (got rc=${rc_cg_trav_in})")
+endif()
+assert_no_canary("${err_cg_trav_in}" "cook-glb traversal input stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-glb "${dcc_glb_in}" --output "${traversal_sub}/../canary_trav_glb.oocook"
+    RESULT_VARIABLE rc_cg_trav_out
+    OUTPUT_VARIABLE out_cg_trav_out
+    ERROR_VARIABLE err_cg_trav_out
+    TIMEOUT 10
+)
+if(NOT rc_cg_trav_out STREQUAL "1" OR NOT out_cg_trav_out STREQUAL "")
+    message(FATAL_ERROR "cook-glb output '..' traversal expected rc=1 (got rc=${rc_cg_trav_out})")
+endif()
+assert_no_canary("${err_cg_trav_out}" "cook-glb traversal output stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-glb "${dcc_glb_in}" --output "${link_out_dir}/canary_nested_existing_child/canary_junc_glb.oocook"
+    RESULT_VARIABLE rc_cg_junc
+    OUTPUT_VARIABLE out_cg_junc
+    ERROR_VARIABLE err_cg_junc
+    TIMEOUT 10
+)
+if(NOT rc_cg_junc STREQUAL "1" OR NOT out_cg_junc STREQUAL "")
+    message(FATAL_ERROR "cook-glb junction output expected rc=1 (got rc=${rc_cg_junc})")
+endif()
+assert_no_canary("${err_cg_junc}" "cook-glb junction output stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-glb "${dcc_glb_in}" --output "${dcc_glb_in}"
+    RESULT_VARIABLE rc_cg_same
+    OUTPUT_VARIABLE out_cg_same
+    ERROR_VARIABLE err_cg_same
+    TIMEOUT 10
+)
+if(NOT rc_cg_same STREQUAL "64" OR NOT out_cg_same STREQUAL "")
+    message(FATAL_ERROR "cook-glb colliding input/output expected rc=64 (got rc=${rc_cg_same})")
+endif()
+assert_no_canary("${err_cg_same}" "cook-glb colliding stderr")
+
+if(WIN32)
+    set(dcc_glb_in_upper "${OMEGA_TEST_WORK_ROOT}/DCC_PROP_MESH.GLB")
+    execute_process(
+        COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-glb "${dcc_glb_in}" --output "${dcc_glb_in_upper}"
+        RESULT_VARIABLE rc_cg_case
+        OUTPUT_VARIABLE out_cg_case
+        ERROR_VARIABLE err_cg_case
+        TIMEOUT 10
+    )
+    if(NOT rc_cg_case STREQUAL "64" OR NOT out_cg_case STREQUAL "")
+        message(FATAL_ERROR "cook-glb Windows case-colliding input/output expected rc=64 (got rc=${rc_cg_case})")
+    endif()
+    assert_no_canary("${err_cg_case}" "cook-glb case-colliding stderr")
+endif()
+
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

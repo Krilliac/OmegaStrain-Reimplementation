@@ -15,7 +15,7 @@ inline constexpr int kExitValidationFailed = 2;
 inline constexpr int kExitUsageError = 64;
 
 // [main thread] Dispatches `omega_assetc` CLI arguments (`cook-tree`,
-// `cook-scene` [with optional `--export-glb`], `verify-package`,
+// `cook-scene` [with optional `--export-glb`], `cook-glb`, `verify-package`,
 // `inspect-package`, `export-package`, or `--help`) and writes deterministic,
 // path-free JSON to `out` on success or static error text to `err` on failure.
 // Never prints any host input/output path or filename.
