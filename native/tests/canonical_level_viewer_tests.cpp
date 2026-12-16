@@ -555,5 +555,305 @@ int main()
               "out-of-range triangle indices are rejected");
     }
 
+    // 7. BuildBoxProjectedMeshGeometry: X/Y/Z-facing walls, shared corners,
+    //    degenerate fallback, and strict validation/budget rejections.
+    {
+        const std::vector<omega::asset::Float3IR> cube_like_positions{
+            // X-facing wall at x = 5.0 (indices 0,1,2)
+            {.x = 5.0F, .y = 1.0F, .z = 2.0F},
+            {.x = 5.0F, .y = 3.0F, .z = 2.0F},
+            {.x = 5.0F, .y = 1.0F, .z = 6.0F},
+            // Y-facing wall at y = -3.0 (indices 3,4,5)
+            {.x = 0.0F, .y = -3.0F, .z = 1.0F},
+            {.x = 4.0F, .y = -3.0F, .z = 1.0F},
+            {.x = 0.0F, .y = -3.0F, .z = 5.0F},
+            // Z-facing floor at z = 0.0 (indices 6,7,8)
+            {.x = 2.0F, .y = -4.0F, .z = 0.0F},
+            {.x = 8.0F, .y = -4.0F, .z = 0.0F},
+            {.x = 2.0F, .y = 4.0F, .z = 0.0F},
+        };
+        const std::vector<std::uint32_t> indices{
+            0U, 1U, 2U,
+            3U, 4U, 5U,
+            6U, 7U, 8U,
+        };
+        const auto built = omega::runtime::BuildBoxProjectedMeshGeometry(
+            cube_like_positions, indices, 0.5F);
+        Check(built.has_value(), "box-projected geometry builds cleanly for X/Y/Z faces");
+        if (built)
+        {
+            Check(built->positions.size() == 9U &&
+                      built->uvs.size() == 9U &&
+                      built->triangle_indices.size() == 9U,
+                  "box-projected geometry unindexes into exact 9 vertices and 9 indices");
+            for (std::uint32_t i = 0U; i < 9U; ++i)
+            {
+                Check(built->triangle_indices[i] == i,
+                      "box-projected indices are sequential");
+            }
+            // X-facing wall -> (y, z) * 0.5
+            Check(NearlyEqual(built->uvs[0U][0U], 0.5F) && NearlyEqual(built->uvs[0U][1U], 1.0F) &&
+                      NearlyEqual(built->uvs[1U][0U], 1.5F) && NearlyEqual(built->uvs[1U][1U], 1.0F) &&
+                      NearlyEqual(built->uvs[2U][0U], 0.5F) && NearlyEqual(built->uvs[2U][1U], 3.0F),
+                  "X-facing wall projects onto (y, z) without vertical stretching");
+            // Y-facing wall -> (x, z) * 0.5
+            Check(NearlyEqual(built->uvs[3U][0U], 0.0F) && NearlyEqual(built->uvs[3U][1U], 0.5F) &&
+                      NearlyEqual(built->uvs[4U][0U], 2.0F) && NearlyEqual(built->uvs[4U][1U], 0.5F) &&
+                      NearlyEqual(built->uvs[5U][0U], 0.0F) && NearlyEqual(built->uvs[5U][1U], 2.5F),
+                  "Y-facing wall projects onto (x, z) without vertical stretching");
+            // Z-facing floor -> (x, y) * 0.5
+            Check(NearlyEqual(built->uvs[6U][0U], 1.0F) && NearlyEqual(built->uvs[6U][1U], -2.0F) &&
+                      NearlyEqual(built->uvs[7U][0U], 4.0F) && NearlyEqual(built->uvs[7U][1U], -2.0F) &&
+                      NearlyEqual(built->uvs[8U][0U], 1.0F) && NearlyEqual(built->uvs[8U][1U], 2.0F),
+                  "Z-facing floor projects onto (x, y)");
+        }
+
+        // Shared corner vertex between vertical X-wall and horizontal Z-floor splits cleanly.
+        const std::vector<omega::asset::Float3IR> shared_corner{
+            {.x = 2.0F, .y = 3.0F, .z = 4.0F}, // shared corner index 0
+            {.x = 2.0F, .y = 5.0F, .z = 4.0F},
+            {.x = 2.0F, .y = 3.0F, .z = 8.0F},
+            {.x = 6.0F, .y = 3.0F, .z = 4.0F},
+        };
+        const std::vector<std::uint32_t> shared_indices{
+            0U, 1U, 2U, // X-facing wall
+            0U, 3U, 1U, // Z-facing floor
+        };
+        const auto shared_built = omega::runtime::BuildBoxProjectedMeshGeometry(
+            shared_corner, shared_indices, 1.0F);
+        Check(shared_built.has_value() && shared_built->positions.size() == 6U,
+              "shared-vertex faces unindex cleanly");
+        if (shared_built)
+        {
+            // Corner 0 in X-wall has UV (3, 4); corner 0 in Z-floor has UV (2, 3).
+            Check(NearlyEqual(shared_built->uvs[0U][0U], 3.0F) &&
+                      NearlyEqual(shared_built->uvs[0U][1U], 4.0F) &&
+                      NearlyEqual(shared_built->uvs[3U][0U], 2.0F) &&
+                      NearlyEqual(shared_built->uvs[3U][1U], 3.0F),
+                  "shared vertex receives distinct face-appropriate box UVs");
+        }
+
+        // Degenerate zero-area triangle falls back deterministically to (x, y).
+        const std::vector<omega::asset::Float3IR> degen_pos{
+            {.x = 1.0F, .y = 2.0F, .z = 3.0F},
+            {.x = 2.0F, .y = 4.0F, .z = 6.0F},
+            {.x = 3.0F, .y = 6.0F, .z = 9.0F},
+        };
+        const std::vector<std::uint32_t> degen_idx{0U, 1U, 2U};
+        const auto degen_built =
+            omega::runtime::BuildBoxProjectedMeshGeometry(degen_pos, degen_idx, 1.0F);
+        Check(degen_built.has_value() &&
+                  NearlyEqual(degen_built->uvs[0U][0U], 1.0F) &&
+                  NearlyEqual(degen_built->uvs[0U][1U], 2.0F) &&
+                  NearlyEqual(degen_built->uvs[2U][0U], 3.0F) &&
+                  NearlyEqual(degen_built->uvs[2U][1U], 6.0F),
+              "degenerate triangle falls back deterministically to finite (x, y) UVs");
+
+        // Empty index span succeeds with empty output.
+        const auto empty_built =
+            omega::runtime::BuildBoxProjectedMeshGeometry(degen_pos, {}, 1.0F);
+        Check(empty_built.has_value() && empty_built->positions.empty() &&
+                  empty_built->uvs.empty() && empty_built->triangle_indices.empty(),
+              "empty triangle_indices yields empty box-projected geometry");
+
+        // Rejections: uv_scale, incomplete triangles, bad index, NaN, UV overflow, limits.
+        Check(!omega::runtime::BuildBoxProjectedMeshGeometry(degen_pos, degen_idx, 0.0F),
+              "zero uv_scale is rejected");
+        Check(!omega::runtime::BuildBoxProjectedMeshGeometry(degen_pos, degen_idx, -1.0F),
+              "negative uv_scale is rejected");
+        Check(!omega::runtime::BuildBoxProjectedMeshGeometry(
+                  degen_pos, degen_idx, std::numeric_limits<float>::quiet_NaN()),
+              "NaN uv_scale is rejected");
+        const std::vector<std::uint32_t> incomplete_idx{0U, 1U};
+        Check(!omega::runtime::BuildBoxProjectedMeshGeometry(degen_pos, incomplete_idx, 1.0F),
+              "incomplete triangle index span is rejected");
+        const std::vector<std::uint32_t> oob_idx{0U, 1U, 99U};
+        Check(!omega::runtime::BuildBoxProjectedMeshGeometry(degen_pos, oob_idx, 1.0F),
+              "out-of-range triangle index is rejected");
+
+        std::vector<omega::asset::Float3IR> nan_pos = degen_pos;
+        nan_pos[1U].z = std::numeric_limits<float>::quiet_NaN();
+        Check(!omega::runtime::BuildBoxProjectedMeshGeometry(nan_pos, degen_idx, 1.0F),
+              "non-finite vertex position is rejected");
+
+        const std::vector<omega::asset::Float3IR> huge_pos{
+            {.x = 0.0F, .y = 1.0e30F, .z = 0.0F},
+            {.x = 0.0F, .y = 1.0e30F + 1.0e24F, .z = 0.0F},
+            {.x = 0.0F, .y = 1.0e30F, .z = 1.0e24F},
+        };
+        Check(!omega::runtime::BuildBoxProjectedMeshGeometry(huge_pos, degen_idx, 1.0e20F),
+              "overflowing UV coordinates are rejected");
+
+        omega::runtime::BoxProjectedMeshLimits tight_verts{};
+        tight_verts.maximum_output_vertices = 2U;
+        Check(!omega::runtime::BuildBoxProjectedMeshGeometry(
+                  degen_pos, degen_idx, 1.0F, tight_verts),
+              "exceeded maximum_output_vertices is rejected");
+
+        omega::runtime::BoxProjectedMeshLimits widened_verts{};
+        widened_verts.maximum_output_vertices =
+            omega::runtime::kMaximumBoxProjectedMeshVertices + 1U;
+        Check(!omega::runtime::BuildBoxProjectedMeshGeometry(
+                  degen_pos, degen_idx, 1.0F, widened_verts),
+              "widened box-projected mesh limits are rejected");
+    }
+
+    // 8. EvaluatePageFrustumVisibility: visibility counts change cleanly when
+    //    zooming/panning/orbiting meshes out of the Direct3D clip volume.
+    {
+        omega::asset::LevelSpatialIR spread_level;
+        for (const float cx : {-100.0F, -50.0F, 0.0F, 50.0F, 100.0F})
+        {
+            spread_level.terrain_cells.push_back(MakeTriangleCell(cx, 0.0F, 0.0F));
+        }
+        auto model = omega::runtime::BuildCanonicalLevelViewerModel(spread_level);
+        Check(model.has_value() && model->render_pages.pages.size() == 1U,
+              "5-cell spread level builds a single render page");
+        if (model && !model->render_pages.pages.empty())
+        {
+            const auto& page = model->render_pages.pages[0U];
+            const auto base_vis = omega::runtime::EvaluatePageFrustumVisibility(*model, page);
+            Check(base_vis.has_value() &&
+                      base_vis->total_page_meshes == 5U &&
+                      base_vis->possibly_visible_meshes == 5U &&
+                      base_vis->culled_meshes == 0U,
+                  "default framed camera sees all 5 spread cells");
+
+            // Zoom in 4x at center: outer cells (-100, +100) fall outside [-1, 1] and cull.
+            auto zoomed = *model;
+            zoomed.camera_control.zoom = 4.0F;
+            const auto zoomed_vis = omega::runtime::EvaluatePageFrustumVisibility(zoomed, page);
+            Check(zoomed_vis.has_value() &&
+                      zoomed_vis->total_page_meshes == 5U &&
+                      zoomed_vis->possibly_visible_meshes > 0U &&
+                      zoomed_vis->possibly_visible_meshes < 5U &&
+                      zoomed_vis->culled_meshes > 0U &&
+                      zoomed_vis->possibly_visible_meshes + zoomed_vis->culled_meshes == 5U,
+                  "zooming 4x culls outer meshes while retaining center meshes");
+
+            // Pan far off-screen: all 5 cells are culled cleanly.
+            auto panned = *model;
+            panned.camera_control.pan_x = 4.0F;
+            const auto panned_vis = omega::runtime::EvaluatePageFrustumVisibility(panned, page);
+            Check(panned_vis.has_value() &&
+                      panned_vis->total_page_meshes == 5U &&
+                      panned_vis->possibly_visible_meshes == 0U &&
+                      panned_vis->culled_meshes == 5U,
+                  "panning far off-screen culls all 5 meshes");
+
+            // Orbit + zoom + pan preserves exact accounting invariant.
+            auto orbited = *model;
+            orbited.camera_control.yaw_radians = 0.7F;
+            orbited.camera_control.pitch_radians = 0.4F;
+            orbited.camera_control.zoom = 3.0F;
+            orbited.camera_control.pan_y = 2.0F;
+            const auto orbited_vis = omega::runtime::EvaluatePageFrustumVisibility(orbited, page);
+            Check(orbited_vis.has_value() &&
+                      orbited_vis->total_page_meshes == 5U &&
+                      orbited_vis->possibly_visible_meshes + orbited_vis->culled_meshes == 5U,
+                  "orbited/panned frustum visibility preserves total == visible + culled");
+
+            // Reject corrupted mesh index and non-finite vertex in page.
+            auto bad_page = page;
+            bad_page.scene.mesh_instances[0U].render_mesh_index = 99U;
+            Check(!omega::runtime::EvaluatePageFrustumVisibility(*model, bad_page),
+                  "EvaluatePageFrustumVisibility rejects out-of-range render_mesh_index");
+
+            auto nan_page = page;
+            nan_page.scene.render_meshes[0U].positions[0U].x =
+                std::numeric_limits<float>::quiet_NaN();
+            Check(!omega::runtime::EvaluatePageFrustumVisibility(*model, nan_page),
+                  "EvaluatePageFrustumVisibility rejects non-finite mesh vertex");
+        }
+    }
+
+    // 9. RenderCanonicalLevelViewerHudRgba8: deterministic, non-blank, state-
+    //    sensitive RGBA8 banner, plus dimension and invalid-enum rejections.
+    {
+        omega::asset::LevelSpatialIR paged_level;
+        for (std::uint32_t i = 0U; i < 65U; ++i)
+            paged_level.terrain_cells.push_back(MakeTriangleCell(static_cast<float>(i) * 2.0F, 0.0F, 0.0F));
+        paged_level.terrain_cells.push_back(omega::asset::SpatialMeshIR{}); // 1 non-renderable
+
+        auto model = omega::runtime::BuildCanonicalLevelViewerModel(paged_level);
+        Check(model.has_value() && model->render_pages.pages.size() == 2U,
+              "66-cell level builds 2 pages for HUD test");
+        if (model)
+        {
+            const auto hud_a =
+                omega::runtime::RenderCanonicalLevelViewerHudRgba8(*model, 640U, 32U);
+            const auto hud_b =
+                omega::runtime::RenderCanonicalLevelViewerHudRgba8(*model, 640U, 32U);
+            Check(hud_a.has_value() && hud_b.has_value() && *hud_a == *hud_b,
+                  "HUD RGBA8 rendering is deterministic");
+            if (hud_a)
+            {
+                Check(hud_a->width == 640U && hud_a->height == 32U &&
+                          hud_a->rgba8.size() == 640U * 32U * 4U,
+                      "HUD RGBA8 buffer has exact width * height * 4 byte size");
+                std::size_t foreground_pixels = 0U;
+                std::size_t background_pixels = 0U;
+                for (std::size_t off = 0U; off < hud_a->rgba8.size(); off += 4U)
+                {
+                    if (hud_a->rgba8[off + 0U] == 236U &&
+                        hud_a->rgba8[off + 1U] == 246U &&
+                        hud_a->rgba8[off + 2U] == 255U &&
+                        hud_a->rgba8[off + 3U] == 255U)
+                    {
+                        ++foreground_pixels;
+                    }
+                    else if (hud_a->rgba8[off + 0U] == 16U &&
+                             hud_a->rgba8[off + 1U] == 22U &&
+                             hud_a->rgba8[off + 2U] == 32U &&
+                             hud_a->rgba8[off + 3U] == 224U)
+                    {
+                        ++background_pixels;
+                    }
+                }
+                Check(foreground_pixels > 100U && background_pixels > 1000U,
+                      "HUD RGBA8 buffer contains non-blank glyph foreground and background pixels");
+
+                // Switching active page changes rendered HUD pixels.
+                auto page2_model = *model;
+                Check(omega::runtime::SelectCanonicalLevelViewerPage(page2_model, 1U).has_value(),
+                      "select page 2 succeeds");
+                const auto hud_page2 =
+                    omega::runtime::RenderCanonicalLevelViewerHudRgba8(page2_model, 640U, 32U);
+                Check(hud_page2.has_value() && hud_page2->rgba8 != hud_a->rgba8,
+                      "switching active page changes HUD RGBA8 output");
+
+                // Toggling wireframe mode changes rendered HUD pixels.
+                auto wire_model = *model;
+                wire_model.camera_control.raster_mode = omega::runtime::RenderMeshRasterMode::Wireframe;
+                const auto hud_wire =
+                    omega::runtime::RenderCanonicalLevelViewerHudRgba8(wire_model, 640U, 32U);
+                Check(hud_wire.has_value() && hud_wire->rgba8 != hud_a->rgba8,
+                      "toggling wireframe mode changes HUD RGBA8 output");
+            }
+
+            // Compact 1x scale HUD renders cleanly without out-of-bounds writes.
+            const auto compact_hud =
+                omega::runtime::RenderCanonicalLevelViewerHudRgba8(*model, 120U, 14U);
+            Check(compact_hud.has_value() && compact_hud->rgba8.size() == 120U * 14U * 4U,
+                  "compact HUD clips glyphs safely within narrow dimensions");
+
+            // Reject invalid dimensions and corrupted raster mode.
+            Check(!omega::runtime::RenderCanonicalLevelViewerHudRgba8(*model, 15U, 32U),
+                  "HUD rejects width below minimum");
+            Check(!omega::runtime::RenderCanonicalLevelViewerHudRgba8(*model, 2049U, 32U),
+                  "HUD rejects width above maximum");
+            Check(!omega::runtime::RenderCanonicalLevelViewerHudRgba8(*model, 640U, 11U),
+                  "HUD rejects height below minimum");
+            Check(!omega::runtime::RenderCanonicalLevelViewerHudRgba8(*model, 640U, 257U),
+                  "HUD rejects height above maximum");
+
+            auto bad_mode = *model;
+            bad_mode.camera_control.raster_mode =
+                static_cast<omega::runtime::RenderMeshRasterMode>(99U);
+            Check(!omega::runtime::RenderCanonicalLevelViewerHudRgba8(bad_mode, 640U, 32U),
+                  "HUD rejects invalid RenderMeshRasterMode enum");
+        }
+    }
+
     return failures == 0 ? 0 : 1;
 }

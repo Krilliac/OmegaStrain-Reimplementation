@@ -11,7 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace omega::runtime
 {
@@ -21,6 +23,14 @@ inline constexpr float kCanonicalLevelViewerMinimumZoom = 0.25F;
 inline constexpr float kCanonicalLevelViewerMaximumZoom = 16.0F;
 inline constexpr float kCanonicalLevelViewerMinimumPan = -4.0F;
 inline constexpr float kCanonicalLevelViewerMaximumPan = 4.0F;
+inline constexpr std::uint64_t kMaximumBoxProjectedMeshVertices = 4ULL << 20U;
+inline constexpr std::uint32_t kCanonicalLevelViewerHudMinimumWidth = 16U;
+inline constexpr std::uint32_t kCanonicalLevelViewerHudMinimumHeight = 12U;
+inline constexpr std::uint32_t kCanonicalLevelViewerHudMaximumWidth = 2048U;
+inline constexpr std::uint32_t kCanonicalLevelViewerHudMaximumHeight = 256U;
+inline constexpr std::uint64_t kCanonicalLevelViewerHudMaximumBytes =
+    static_cast<std::uint64_t>(kCanonicalLevelViewerHudMaximumWidth) *
+    static_cast<std::uint64_t>(kCanonicalLevelViewerHudMaximumHeight) * 4ULL;
 
 // Tighten-only developer viewer composition budgets. These match the upstream
 // canonical scene, render-page, and diagnostic view-camera maxima and establish
@@ -169,4 +179,78 @@ BuildCanonicalLevelViewerPageScene(
 [[nodiscard]] std::expected<asset::SceneIR, std::string>
 BuildActiveCanonicalLevelViewerPageScene(
     const CanonicalLevelViewerModel& model);
+
+// Tighten-only safety ceilings for `BuildBoxProjectedMeshGeometry`.
+struct BoxProjectedMeshLimits
+{
+    std::uint64_t maximum_output_vertices = kMaximumBoxProjectedMeshVertices;
+    std::uint64_t maximum_output_bytes = 128ULL * 1024ULL * 1024ULL;
+};
+
+// Unindexed triangle geometry with deterministic face-normal dominant-axis
+// box-projected UVs (`|nx| -> (y, z)`, `|ny| -> (x, z)`, `|nz| -> (x, y)`),
+// ready for shaded/textured developer rendering.
+struct BoxProjectedMeshGeometry
+{
+    std::vector<asset::Float3IR> positions;
+    std::vector<std::array<float, 2>> uvs;
+    std::vector<std::uint32_t> triangle_indices;
+
+    bool operator==(const BoxProjectedMeshGeometry&) const = default;
+};
+
+// [any thread; reentrant] Expands indexed triangle geometry into unindexed
+// triangles with finite face-normal dominant-axis box-projected UVs and
+// sequential indices. Rejects non-finite or non-positive `uv_scale`, incomplete
+// triangles, out-of-range indices, non-finite coordinates, widened/zero limits,
+// and budget overflows; falls back to `(x, y)` projection for degenerate zero-
+// area triangles.
+[[nodiscard]] std::expected<BoxProjectedMeshGeometry, std::string>
+BuildBoxProjectedMeshGeometry(
+    std::span<const asset::Float3IR> positions,
+    std::span<const std::uint32_t> triangle_indices,
+    float uv_scale = 1.0F,
+    const BoxProjectedMeshLimits& limits = BoxProjectedMeshLimits{});
+
+// Conservative Direct3D clip-volume visibility counts for one render page under
+// the viewer's composed camera.
+struct CanonicalLevelPageFrustumVisibility
+{
+    std::uint64_t total_page_meshes = 0U;
+    std::uint64_t possibly_visible_meshes = 0U;
+    std::uint64_t culled_meshes = 0U;
+
+    friend constexpr bool operator==(
+        const CanonicalLevelPageFrustumVisibility&,
+        const CanonicalLevelPageFrustumVisibility&) noexcept = default;
+};
+
+// [any thread; reentrant] Evaluates conservative frustum visibility for every
+// mesh in `page` against `ComposeCanonicalLevelViewerCamera(model.base_view,
+// model.camera_control)` using `IsBoxPossiblyVisible`. Guarantees
+// `possibly_visible_meshes + culled_meshes == total_page_meshes`.
+[[nodiscard]] std::expected<CanonicalLevelPageFrustumVisibility, std::string>
+EvaluatePageFrustumVisibility(
+    const CanonicalLevelViewerModel& model,
+    const CanonicalLevelRenderPage& page);
+
+// Owned path-free RGBA8 diagnostic HUD banner rasterized in pure stdlib C++.
+struct CanonicalLevelViewerHudImage
+{
+    std::uint32_t width = 0U;
+    std::uint32_t height = 0U;
+    std::vector<std::uint8_t> rgba8;
+
+    bool operator==(const CanonicalLevelViewerHudImage&) const = default;
+};
+
+// [any thread; reentrant] Renders a deterministic, path-free diagnostic HUD
+// banner (`PAGE x/y  MESHES m  CELLS r/t  WIRE ON/OFF`) into an owned RGBA8
+// buffer using an embedded 5x7 ASCII glyph table. Enforces strict width/height
+// and byte ceilings and contains zero paths, coordinates, or retail text.
+[[nodiscard]] std::expected<CanonicalLevelViewerHudImage, std::string>
+RenderCanonicalLevelViewerHudRgba8(
+    const CanonicalLevelViewerModel& model,
+    std::uint32_t width,
+    std::uint32_t height);
 } // namespace omega::runtime
