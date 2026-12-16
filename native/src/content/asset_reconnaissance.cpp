@@ -40,6 +40,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -879,7 +880,7 @@ private:
                     .size_bucket = size_bucket,
                     .magic_prefix_class = magic_class,
                     .is_container = is_container,
-                    .diagnostic_token = diagnostic_token,
+                    .diagnostic_token = std::string(diagnostic_token),
                 });
             }
             else
@@ -899,16 +900,58 @@ private:
         });
     }
 
+    [[nodiscard]] std::uint64_t ProcessedBudgetNodes() const noexcept
+    {
+        if (report_.directories_traversed >
+            std::numeric_limits<std::uint64_t>::max() - report_.discovered_nodes)
+        {
+            return std::numeric_limits<std::uint64_t>::max();
+        }
+        return report_.discovered_nodes + report_.directories_traversed;
+    }
+
+    void AddEnumerated(const std::uint64_t count) noexcept
+    {
+        if (count <= std::numeric_limits<std::uint64_t>::max() - report_.enumerated_nodes)
+            report_.enumerated_nodes += count;
+        else
+            report_.enumerated_nodes = std::numeric_limits<std::uint64_t>::max();
+    }
+
+    void AddSkippedByLimit(const std::uint64_t count) noexcept
+    {
+        if (count <= std::numeric_limits<std::uint64_t>::max() - report_.skipped_by_limit)
+            report_.skipped_by_limit += count;
+        else
+            report_.skipped_by_limit = std::numeric_limits<std::uint64_t>::max();
+    }
+
     void FinalizeReport() noexcept
     {
-        report_.reconciled = (report_.SumOutcomeCounts() == report_.discovered_nodes) &&
-                             (report_.SumFamilyCounts() == report_.discovered_nodes);
+        report_.reconciled = report_.Reconciles();
     }
 
     void TraverseDirectory(const std::uint64_t directory_node_id,
                            const std::string_view parent_virtual_path,
                            const std::uint32_t depth)
     {
+        const bool is_root = (depth == 0U && parent_virtual_path.empty());
+        if (!visited_directories_.insert(directory_node_id).second)
+        {
+            if (is_root)
+                AddEnumerated(1U);
+            if (ProcessedBudgetNodes() >= limits_.max_nodes)
+            {
+                AddSkippedByLimit(1U);
+                MarkNodeLimitHit(depth);
+                return;
+            }
+            RecordTerminalNode(parent_virtual_path, depth, 0U, AssetFormatFamily::Unknown,
+                               AssetReconOutcome::IntegrityFailure, AssetReconSizeBucket::Empty0,
+                               AssetReconMagicPrefixClass::Empty, false, "directory_cycle");
+            return;
+        }
+
         std::expected<std::vector<AssetReconTreeEntry>, AssetReconSourceError> listed =
             std::unexpected(AssetReconSourceError{
                 AssetReconSourceErrorKind::InternalError, "list_not_called"});
@@ -918,8 +961,11 @@ private:
         }
         catch (const std::bad_alloc&)
         {
-            if (report_.discovered_nodes >= limits_.max_nodes)
+            if (is_root)
+                AddEnumerated(1U);
+            if (ProcessedBudgetNodes() >= limits_.max_nodes)
             {
+                AddSkippedByLimit(1U);
                 MarkNodeLimitHit(depth);
                 return;
             }
@@ -928,10 +974,13 @@ private:
                                AssetReconMagicPrefixClass::Empty, false, "bad_alloc");
             return;
         }
-        catch (const std::exception&)
+        catch (...)
         {
-            if (report_.discovered_nodes >= limits_.max_nodes)
+            if (is_root)
+                AddEnumerated(1U);
+            if (ProcessedBudgetNodes() >= limits_.max_nodes)
             {
+                AddSkippedByLimit(1U);
                 MarkNodeLimitHit(depth);
                 return;
             }
@@ -943,8 +992,11 @@ private:
 
         if (!listed.has_value())
         {
-            if (report_.discovered_nodes >= limits_.max_nodes)
+            if (is_root)
+                AddEnumerated(1U);
+            if (ProcessedBudgetNodes() >= limits_.max_nodes)
             {
+                AddSkippedByLimit(1U);
                 MarkNodeLimitHit(depth);
                 return;
             }
@@ -953,6 +1005,25 @@ private:
                                AssetReconSizeBucket::Empty0, AssetReconMagicPrefixClass::Empty,
                                false, listed.error().diagnostic_token);
             return;
+        }
+
+        // Child directory succeeded listing: account for it in directories_traversed
+        // and charge every enumerated child entry independently before processing.
+        if (!is_root)
+            ++report_.directories_traversed;
+        const std::uint64_t listed_count = static_cast<std::uint64_t>(listed->size());
+        AddEnumerated(listed_count);
+        if (listed_count == 0U)
+            return;
+
+        // Guard against unbounded reserve on custom sources returning huge vectors.
+        const std::uint64_t max_preparable = limits_.max_nodes + 1U;
+        if (listed_count > max_preparable)
+        {
+            const std::uint64_t dropped = listed_count - max_preparable;
+            listed->resize(static_cast<std::size_t>(max_preparable));
+            AddSkippedByLimit(dropped);
+            MarkNodeLimitHit(depth);
         }
 
         struct PreparedEntry final
@@ -992,13 +1063,15 @@ private:
                       return left.entry.node_id < right.entry.node_id;
                   });
 
-        for (const PreparedEntry& item : prepared)
+        for (std::size_t item_index = 0U; item_index < prepared.size(); ++item_index)
         {
-            if (report_.discovered_nodes >= limits_.max_nodes)
+            if (ProcessedBudgetNodes() >= limits_.max_nodes)
             {
+                AddSkippedByLimit(static_cast<std::uint64_t>(prepared.size() - item_index));
                 MarkNodeLimitHit(depth);
                 return;
             }
+            const PreparedEntry& item = prepared[item_index];
 
             const std::string display_path =
                 parent_virtual_path.empty()
@@ -1122,7 +1195,8 @@ private:
                 AssetReconSourceErrorKind::InternalError, "read_not_called"});
         try
         {
-            read_result = source_.ReadFile(entry.node_id, limits_.max_member_bytes);
+            const std::uint64_t read_cap = std::min(entry.byte_size, limits_.max_member_bytes);
+            read_result = source_.ReadFile(entry.node_id, read_cap);
         }
         catch (const std::bad_alloc&)
         {
@@ -1131,7 +1205,7 @@ private:
                                AssetReconMagicPrefixClass::Empty, is_container, "bad_alloc");
             return;
         }
-        catch (const std::exception&)
+        catch (...)
         {
             RecordTerminalNode(virtual_path, depth, entry.byte_size, family,
                                AssetReconOutcome::InternalFailure, size_bucket,
@@ -1190,7 +1264,7 @@ private:
         {
             dispatched = DispatchResult{AssetReconOutcome::InternalFailure, "bad_alloc"};
         }
-        catch (const std::exception&)
+        catch (...)
         {
             dispatched = DispatchResult{AssetReconOutcome::InternalFailure, "decoder_exception"};
         }
@@ -1229,7 +1303,7 @@ private:
                                "bad_alloc");
             return;
         }
-        catch (const std::exception&)
+        catch (...)
         {
             RecordTerminalNode(virtual_path, depth, byte_size, AssetFormatFamily::Hog,
                                AssetReconOutcome::InternalFailure, size_bucket, magic_class, true,
@@ -1319,13 +1393,16 @@ private:
                            AssetReconOutcome::CanonicalDecoded, size_bucket, magic_class, true,
                            "ok");
 
-        for (const PreparedHogMember& member : members)
+        AddEnumerated(static_cast<std::uint64_t>(members.size()));
+        for (std::size_t member_idx = 0U; member_idx < members.size(); ++member_idx)
         {
-            if (report_.discovered_nodes >= limits_.max_nodes)
+            if (ProcessedBudgetNodes() >= limits_.max_nodes)
             {
+                AddSkippedByLimit(static_cast<std::uint64_t>(members.size() - member_idx));
                 MarkNodeLimitHit(depth + 1U);
                 return;
             }
+            const PreparedHogMember& member = members[member_idx];
 
             const std::uint32_t child_depth = depth + 1U;
             const std::string_view suffix = ExtractSuffix(member.normalized_name);
@@ -1407,6 +1484,7 @@ private:
     AssetReconLimits limits_;
     AssetReconPrivateReport* private_report_ = nullptr;
     AssetReconObserver* observer_ = nullptr;
+    std::unordered_set<std::uint64_t> visited_directories_;
     AssetReconPublicReport report_{};
 };
 
@@ -1499,6 +1577,13 @@ public:
                 .is_symlink_or_reparse = is_symlink_or_special,
                 .node_id = child_id,
             });
+        }
+        // Standard directory_iterator resets to end on increment(ec) error, so check ec
+        // after the loop as well to avoid silently returning a partial listing.
+        if (ec)
+        {
+            return std::unexpected(AssetReconSourceError{
+                AssetReconSourceErrorKind::ReadError, "directory_iteration_failed"});
         }
         return entries;
     }
@@ -1724,7 +1809,10 @@ std::string SerializeAssetReconPublicReportJson(const AssetReconPublicReport& re
 {
     std::ostringstream out;
     out << "{\"schema_version\":" << report.schema_version
-        << ",\"discovered_nodes\":" << report.discovered_nodes << ",\"outcome_counts\":{";
+        << ",\"enumerated_nodes\":" << report.enumerated_nodes
+        << ",\"discovered_nodes\":" << report.discovered_nodes
+        << ",\"directories_traversed\":" << report.directories_traversed
+        << ",\"skipped_by_limit\":" << report.skipped_by_limit << ",\"outcome_counts\":{";
     for (std::size_t index = 0U; index < kAssetReconOutcomeCount; ++index)
     {
         if (index != 0U)
@@ -1818,8 +1906,21 @@ std::expected<AssetReconPublicReport, AssetReconConfigError> RunAssetReconnaissa
     if (!valid)
         return std::unexpected(valid.error());
 
-    ReconExecution execution(source, limits, private_report, observer);
-    return execution.Run();
+    try
+    {
+        ReconExecution execution(source, limits, private_report, observer);
+        return execution.Run();
+    }
+    catch (...)
+    {
+        if (private_report != nullptr)
+            private_report->Clear();
+        return std::unexpected(AssetReconConfigError{
+            .code = AssetReconConfigErrorCode::InternalFailure,
+            .field_name = "runtime",
+            .message = "asset reconnaissance aborted on internal failure",
+        });
+    }
 }
 
 std::expected<AssetReconPublicReport, AssetReconConfigError> RunAssetReconnaissanceOnDirectory(
@@ -1832,9 +1933,22 @@ std::expected<AssetReconPublicReport, AssetReconConfigError> RunAssetReconnaissa
     if (!valid)
         return std::unexpected(valid.error());
 
-    FilesystemTreeSource source(root_directory);
-    ReconExecution execution(source, limits, private_report, observer);
-    return execution.Run();
+    try
+    {
+        FilesystemTreeSource source(root_directory);
+        ReconExecution execution(source, limits, private_report, observer);
+        return execution.Run();
+    }
+    catch (...)
+    {
+        if (private_report != nullptr)
+            private_report->Clear();
+        return std::unexpected(AssetReconConfigError{
+            .code = AssetReconConfigErrorCode::InternalFailure,
+            .field_name = "runtime",
+            .message = "asset reconnaissance aborted on internal failure",
+        });
+    }
 }
 
 } // namespace omega::content

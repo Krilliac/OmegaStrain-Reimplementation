@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -353,177 +355,161 @@ struct RetainedBudget
 asset::DecodeResult<VumVisualGeometryIR> DecodeVumVisualGeometryBatches(
     const std::span<const std::byte> final_payload, const DecodeLimits requested_limits)
 {
-    const DecodeLimits limits = TightenToCeilings(requested_limits);
-    if (final_payload.size() > limits.maximum_input_bytes)
+    try
     {
-        return std::unexpected(Error(DecodeErrorCode::LimitExceeded,
-            "vum visual geometry input exceeds decoder byte limit"));
-    }
-
-    VumVisualGeometryIR out;
-    const std::size_t size = final_payload.size();
-    std::size_t pos = 0U;
-    BatchState batch;
-    std::uint64_t parsed_items = 0U;
-    RetainedBudget retained{
-        .items = 0U,
-        .output_bytes = sizeof(VumVisualGeometryIR),
-    };
-    if (retained.output_bytes > limits.maximum_output_bytes)
-    {
-        return std::unexpected(Error(DecodeErrorCode::LimitExceeded,
-            "vum visual geometry root exceeds decoder output limit"));
-    }
-
-    const auto flush = [&batch, &out, &retained, limits]() -> asset::DecodeResult<void> {
-        const auto shape = DescribeBatch(batch);
-        if (!shape)
-            return std::unexpected(shape.error());
-        if (!*shape)
+        const DecodeLimits limits = TightenToCeilings(requested_limits);
+        if (final_payload.size() > limits.maximum_input_bytes)
         {
+            return std::unexpected(Error(DecodeErrorCode::LimitExceeded,
+                "vum visual geometry input exceeds decoder byte limit"));
+        }
+
+        VumVisualGeometryIR out;
+        const std::size_t size = final_payload.size();
+        std::size_t pos = 0U;
+        BatchState batch;
+        std::uint64_t parsed_items = 0U;
+        RetainedBudget retained{
+            .items = 0U,
+            .output_bytes = sizeof(VumVisualGeometryIR),
+        };
+        if (retained.output_bytes > limits.maximum_output_bytes)
+        {
+            return std::unexpected(Error(DecodeErrorCode::LimitExceeded,
+                "vum visual geometry root exceeds decoder output limit"));
+        }
+
+        const auto flush = [&batch, &out, &retained, limits]() -> asset::DecodeResult<void> {
+            const auto shape = DescribeBatch(batch);
+            if (!shape)
+                return std::unexpected(shape.error());
+            if (!*shape)
+            {
+                batch = BatchState{};
+                return {};
+            }
+
+            const auto projected = ProjectRetainedBudget(retained, **shape, limits);
+            if (!projected)
+                return std::unexpected(projected.error());
+            out.meshes.push_back(FlushBatch(batch, **shape));
+            retained = *projected;
             batch = BatchState{};
             return {};
-        }
+        };
 
-        const auto projected = ProjectRetainedBudget(retained, **shape, limits);
-        if (!projected)
-            return std::unexpected(projected.error());
-        out.meshes.push_back(FlushBatch(batch, **shape));
-        retained = *projected;
-        batch = BatchState{};
-        return {};
-    };
-
-    // VIF stream walk. Framing commands are consumed only where their inline size is fixed.
-    // Non-fill STCYCL preserves source-vector sizing; fill mode and packed V4_5 fail closed before
-    // any unsupported payload can desynchronize the walk.
-    while (pos <= size && size - pos >= 4U)
-    {
-        const std::uint8_t immediate_low = std::to_integer<std::uint8_t>(final_payload[pos]);
-        const std::uint8_t immediate_high = std::to_integer<std::uint8_t>(final_payload[pos + 1U]);
-        const std::uint8_t num = std::to_integer<std::uint8_t>(final_payload[pos + 2U]);
-        const std::uint8_t cmd =
-            std::to_integer<std::uint8_t>(final_payload[pos + 3U]) & 0x7FU; // drop interrupt bit
-        pos += 4U;
-
-        if (cmd == 0x00U)
-            continue; // NOP
-        if (cmd == 0x01U)
+        // VIF stream walk. Framing commands are consumed only where their inline size is fixed.
+        // Non-fill STCYCL preserves source-vector sizing; fill mode and packed V4_5 fail closed
+        // before any unsupported payload can desynchronize the walk. Note: the UNPACK USN flag
+        // (immediate bit 14) is not modeled in this provisional hypothesis; V3-16 and V2-16 are
+        // always decoded as signed 16-bit lanes.
+        while (pos <= size && size - pos >= 4U)
         {
-            // STCYCL stores zero as 256. Skip mode (WL <= CL) consumes every source vector, which
-            // preserves this stream-order decoder's byte sizing. Fill mode consumes fewer source
-            // vectors than NUM and requires VU destination semantics we do not model, so reject it
-            // before interpreting any following UNPACK payload under a false size.
-            const std::uint32_t cycle_length = immediate_low == 0U ? 256U : immediate_low;
-            const std::uint32_t write_length = immediate_high == 0U ? 256U : immediate_high;
-            if (write_length > cycle_length)
+            const std::uint8_t immediate_low = std::to_integer<std::uint8_t>(final_payload[pos]);
+            const std::uint8_t immediate_high =
+                std::to_integer<std::uint8_t>(final_payload[pos + 1U]);
+            const std::uint8_t num = std::to_integer<std::uint8_t>(final_payload[pos + 2U]);
+            const std::uint8_t cmd =
+                std::to_integer<std::uint8_t>(final_payload[pos + 3U]) & 0x7FU; // drop interrupt bit
+            pos += 4U;
+
+            if (cmd == 0x00U)
+                continue; // NOP
+            if (cmd == 0x01U)
             {
-                return std::unexpected(Error(DecodeErrorCode::UnsupportedVariant,
-                    "vum visual geometry does not support fill-mode STCYCL"));
-            }
-            continue;
-        }
-        if (cmd == 0x02U || cmd == 0x03U || cmd == 0x04U || cmd == 0x05U || cmd == 0x06U ||
-            cmd == 0x07U)
-            continue; // OFFSET/BASE/ITOP/STMOD/MSKPATH3/MARK -- immediate only
-        if (cmd >= 0x10U && cmd <= 0x17U)
-            continue; // FLUSH family / MSCAL / MSCNT -- no inline data we consume
-        if (cmd == 0x20U)
-        {
-            if (size - pos < 4U)
-                break;
-            pos += 4U; // STMASK: mask word follows
-            continue;
-        }
-        if (cmd == 0x30U || cmd == 0x31U)
-        {
-            if (size - pos < 16U)
-                break;
-            pos += 16U; // STROW / STCOL: four 32-bit words follow
-            continue;
-        }
-        if (cmd >= 0x60U)
-        {
-            // UNPACK. cmd = 0b011 m vn vl.
-            const std::uint8_t vn = static_cast<std::uint8_t>((cmd >> 2U) & 0x3U);
-            const std::uint8_t vl = static_cast<std::uint8_t>(cmd & 0x3U);
-            // VL=3 is the packed V4_5 form (two bytes per vector), not four components of two
-            // bytes each. Its packed attribute semantics are not modelled, so reject it before
-            // using the generic size rule and potentially treating payload bytes as VIF code words.
-            if (vl == 3U)
-            {
-                return std::unexpected(Error(DecodeErrorCode::UnsupportedVariant,
-                    "vum visual geometry does not support packed V4_5"));
-            }
-            const std::uint32_t unpack_count = num == 0U ? 256U : num;
-            const std::uint32_t components = static_cast<std::uint32_t>(vn) + 1U;
-            const std::uint32_t element_bytes = VlBytes(vl);
-            const std::uint32_t data_bytes =
-                AlignUp4(unpack_count * components * element_bytes);
-            if (data_bytes > size - pos)
-                break; // truncated -- stop, keep coherent batches
-            const std::size_t data = pos;
-
-            if (vn == 3U && vl == 0U) // V4-32 -> anchors, start of a batch
-            {
-                if (batch.has_anchors || !batch.raw_positions.empty())
+                const std::uint32_t cycle_length = immediate_low == 0U ? 256U : immediate_low;
+                const std::uint32_t write_length = immediate_high == 0U ? 256U : immediate_high;
+                if (write_length > cycle_length)
                 {
-                    const auto flush_result = flush();
-                    if (!flush_result)
-                        return std::unexpected(flush_result.error());
+                    return std::unexpected(Error(DecodeErrorCode::UnsupportedVariant,
+                        "vum visual geometry does not support fill-mode STCYCL"));
                 }
-                std::array<Float3IR, 2> anchors{};
-                std::uint32_t found = 0U;
-                for (std::uint32_t vertex = 0U; vertex < unpack_count && found < 2U; ++vertex)
+                continue;
+            }
+            if (cmd == 0x02U || cmd == 0x03U || cmd == 0x04U || cmd == 0x05U || cmd == 0x06U ||
+                cmd == 0x07U)
+                continue; // OFFSET/BASE/ITOP/STMOD/MSKPATH3/MARK -- immediate only
+            if (cmd == 0x10U || cmd == 0x11U || cmd == 0x13U || cmd == 0x14U || cmd == 0x15U ||
+                cmd == 0x17U)
+                continue; // FLUSHE/FLUSH/FLUSHA/MSCAL/MSCALF/MSCNT -- no inline data we consume
+            if (cmd == 0x20U)
+            {
+                if (size - pos < 4U)
                 {
-                    const std::size_t voff = data + static_cast<std::size_t>(vertex) * 16U;
-                    const Float3IR v{.x = ReadF32(final_payload, voff),
-                                     .y = ReadF32(final_payload, voff + 4U),
-                                     .z = ReadF32(final_payload, voff + 8U)};
-                    if (v.x != 0.0F || v.y != 0.0F || v.z != 0.0F)
+                    batch = BatchState{};
+                    break;
+                }
+                pos += 4U; // STMASK: mask word follows
+                continue;
+            }
+            if (cmd == 0x30U || cmd == 0x31U)
+            {
+                if (size - pos < 16U)
+                {
+                    batch = BatchState{};
+                    break;
+                }
+                pos += 16U; // STROW / STCOL: four 32-bit words follow
+                continue;
+            }
+            if (cmd >= 0x60U)
+            {
+                // UNPACK. cmd = 0b011 m vn vl.
+                const std::uint8_t vn = static_cast<std::uint8_t>((cmd >> 2U) & 0x3U);
+                const std::uint8_t vl = static_cast<std::uint8_t>(cmd & 0x3U);
+                if (vl == 3U)
+                {
+                    return std::unexpected(Error(DecodeErrorCode::UnsupportedVariant,
+                        "vum visual geometry does not support packed V4_5"));
+                }
+                const std::uint32_t unpack_count = num == 0U ? 256U : num;
+                const std::uint32_t components = static_cast<std::uint32_t>(vn) + 1U;
+                const std::uint32_t element_bytes = VlBytes(vl);
+                const std::uint32_t data_bytes =
+                    AlignUp4(unpack_count * components * element_bytes);
+                if (data_bytes > size - pos)
+                {
+                    // Truncated UNPACK: discard the incomplete in-progress batch and retain only
+                    // previously completed batches.
+                    batch = BatchState{};
+                    break;
+                }
+                const std::size_t data = pos;
+
+                if (vn == 3U && vl == 0U) // V4-32 -> anchors, start of a batch
+                {
+                    if (batch.has_anchors || !batch.raw_positions.empty())
                     {
-                        if (!IsBoundedCoordinate(v.x) || !IsBoundedCoordinate(v.y) ||
-                            !IsBoundedCoordinate(v.z))
+                        const auto flush_result = flush();
+                        if (!flush_result)
+                            return std::unexpected(flush_result.error());
+                    }
+                    std::array<Float3IR, 2> anchors{};
+                    std::uint32_t found = 0U;
+                    for (std::uint32_t vertex = 0U; vertex < unpack_count && found < 2U; ++vertex)
+                    {
+                        const std::size_t voff = data + static_cast<std::size_t>(vertex) * 16U;
+                        const Float3IR v{.x = ReadF32(final_payload, voff),
+                                         .y = ReadF32(final_payload, voff + 4U),
+                                         .z = ReadF32(final_payload, voff + 8U)};
+                        if (v.x != 0.0F || v.y != 0.0F || v.z != 0.0F)
                         {
-                            return std::unexpected(Error(DecodeErrorCode::Malformed,
-                                "vum visual geometry anchor coordinate is not finite and bounded"));
+                            if (!IsBoundedCoordinate(v.x) || !IsBoundedCoordinate(v.y) ||
+                                !IsBoundedCoordinate(v.z))
+                            {
+                                return std::unexpected(Error(DecodeErrorCode::Malformed,
+                                    "vum visual geometry anchor coordinate is not finite and bounded"));
+                            }
+                            anchors[found++] = v;
                         }
-                        anchors[found++] = v;
+                    }
+                    if (found >= 2U)
+                    {
+                        batch.anchors = anchors;
+                        batch.has_anchors = true;
                     }
                 }
-                if (found >= 2U)
-                {
-                    batch.anchors = anchors;
-                    batch.has_anchors = true;
-                }
-            }
-            else if (vn == 2U && vl == 1U) // V3-16 -> positions
-            {
-                std::uint64_t next_parsed_items = parsed_items;
-                auto item_result = Accumulate(
-                    next_parsed_items, unpack_count, limits.maximum_items,
-                    "vum visual geometry parsed item count overflows",
-                    "vum visual geometry parsed items exceed decoder limit");
-                if (!item_result)
-                    return std::unexpected(item_result.error());
-                const auto scratch_result = CheckBatchScratchBudget(
-                    unpack_count, batch.colors.size(), batch.uvs.size(), limits);
-                if (!scratch_result)
-                    return std::unexpected(scratch_result.error());
-                parsed_items = next_parsed_items;
-                batch.raw_positions = decltype(batch.raw_positions){};
-                batch.raw_positions.reserve(unpack_count);
-                for (std::uint32_t vertex = 0U; vertex < unpack_count; ++vertex)
-                {
-                    const std::size_t voff = data + static_cast<std::size_t>(vertex) * 6U;
-                    batch.raw_positions.push_back(std::array<std::int16_t, 3>{
-                        ReadS16(final_payload, voff), ReadS16(final_payload, voff + 2U),
-                        ReadS16(final_payload, voff + 4U)});
-                }
-            }
-            else if (vn == 2U && vl == 2U) // V3-8 -> colors (keep the first block per batch)
-            {
-                if (batch.colors.empty())
+                else if (vn == 2U && vl == 1U) // V3-16 -> positions
                 {
                     std::uint64_t next_parsed_items = parsed_items;
                     auto item_result = Accumulate(
@@ -533,70 +519,122 @@ asset::DecodeResult<VumVisualGeometryIR> DecodeVumVisualGeometryBatches(
                     if (!item_result)
                         return std::unexpected(item_result.error());
                     const auto scratch_result = CheckBatchScratchBudget(
-                        batch.raw_positions.size(), unpack_count, batch.uvs.size(), limits);
+                        unpack_count, batch.colors.size(), batch.uvs.size(), limits);
                     if (!scratch_result)
                         return std::unexpected(scratch_result.error());
                     parsed_items = next_parsed_items;
-                    batch.colors.reserve(unpack_count);
+                    batch.raw_positions = decltype(batch.raw_positions){};
+                    batch.raw_positions.reserve(unpack_count);
                     for (std::uint32_t vertex = 0U; vertex < unpack_count; ++vertex)
                     {
-                        const std::size_t voff = data + static_cast<std::size_t>(vertex) * 3U;
-                        batch.colors.push_back(std::array<std::uint8_t, 3>{
-                            std::to_integer<std::uint8_t>(final_payload[voff]),
-                            std::to_integer<std::uint8_t>(final_payload[voff + 1U]),
-                            std::to_integer<std::uint8_t>(final_payload[voff + 2U])});
+                        const std::size_t voff = data + static_cast<std::size_t>(vertex) * 6U;
+                        batch.raw_positions.push_back(std::array<std::int16_t, 3>{
+                            ReadS16(final_payload, voff), ReadS16(final_payload, voff + 2U),
+                            ReadS16(final_payload, voff + 4U)});
                     }
                 }
-            }
-            else if (vn == 1U && vl == 1U) // V2-16 -> UVs
-            {
-                std::uint64_t next_parsed_items = parsed_items;
-                auto item_result = Accumulate(
-                    next_parsed_items, unpack_count, limits.maximum_items,
-                    "vum visual geometry parsed item count overflows",
-                    "vum visual geometry parsed items exceed decoder limit");
-                if (!item_result)
-                    return std::unexpected(item_result.error());
-                const auto scratch_result = CheckBatchScratchBudget(
-                    batch.raw_positions.size(), batch.colors.size(), unpack_count, limits);
-                if (!scratch_result)
-                    return std::unexpected(scratch_result.error());
-                parsed_items = next_parsed_items;
-                batch.uvs = decltype(batch.uvs){};
-                batch.uvs.reserve(unpack_count);
-                for (std::uint32_t vertex = 0U; vertex < unpack_count; ++vertex)
+                else if (vn == 2U && vl == 2U) // V3-8 -> colors (keep the first block per batch)
                 {
-                    const std::size_t voff = data + static_cast<std::size_t>(vertex) * 4U;
-                    batch.uvs.push_back(std::array<std::int16_t, 2>{
-                        ReadS16(final_payload, voff), ReadS16(final_payload, voff + 2U)});
+                    if (batch.colors.empty())
+                    {
+                        std::uint64_t next_parsed_items = parsed_items;
+                        auto item_result = Accumulate(
+                            next_parsed_items, unpack_count, limits.maximum_items,
+                            "vum visual geometry parsed item count overflows",
+                            "vum visual geometry parsed items exceed decoder limit");
+                        if (!item_result)
+                            return std::unexpected(item_result.error());
+                        const auto scratch_result = CheckBatchScratchBudget(
+                            batch.raw_positions.size(), unpack_count, batch.uvs.size(), limits);
+                        if (!scratch_result)
+                            return std::unexpected(scratch_result.error());
+                        parsed_items = next_parsed_items;
+                        batch.colors.reserve(unpack_count);
+                        for (std::uint32_t vertex = 0U; vertex < unpack_count; ++vertex)
+                        {
+                            const std::size_t voff = data + static_cast<std::size_t>(vertex) * 3U;
+                            batch.colors.push_back(std::array<std::uint8_t, 3>{
+                                std::to_integer<std::uint8_t>(final_payload[voff]),
+                                std::to_integer<std::uint8_t>(final_payload[voff + 1U]),
+                                std::to_integer<std::uint8_t>(final_payload[voff + 2U])});
+                        }
+                    }
                 }
+                else if (vn == 1U && vl == 1U) // V2-16 -> UVs
+                {
+                    std::uint64_t next_parsed_items = parsed_items;
+                    auto item_result = Accumulate(
+                        next_parsed_items, unpack_count, limits.maximum_items,
+                        "vum visual geometry parsed item count overflows",
+                        "vum visual geometry parsed items exceed decoder limit");
+                    if (!item_result)
+                        return std::unexpected(item_result.error());
+                    const auto scratch_result = CheckBatchScratchBudget(
+                        batch.raw_positions.size(), batch.colors.size(), unpack_count, limits);
+                    if (!scratch_result)
+                        return std::unexpected(scratch_result.error());
+                    parsed_items = next_parsed_items;
+                    batch.uvs = decltype(batch.uvs){};
+                    batch.uvs.reserve(unpack_count);
+                    for (std::uint32_t vertex = 0U; vertex < unpack_count; ++vertex)
+                    {
+                        const std::size_t voff = data + static_cast<std::size_t>(vertex) * 4U;
+                        batch.uvs.push_back(std::array<std::int16_t, 2>{
+                            ReadS16(final_payload, voff), ReadS16(final_payload, voff + 2U)});
+                    }
+                }
+                // Other UNPACK shapes are skipped by data size (walk stays synced).
+                pos += data_bytes;
+                continue;
             }
-            // Other UNPACK shapes are skipped by data size (walk stays synced).
-            pos += data_bytes;
-            continue;
+            // Unknown or undefined VIF command: discard any partial batch and stop, keeping
+            // previously flushed coherent batches.
+            batch = BatchState{};
+            break;
         }
-        // Unknown VIF command: cannot know its data size -> stop, keep coherent batches.
-        break;
+        const auto flush_result = flush();
+        if (!flush_result)
+            return std::unexpected(flush_result.error());
+        return out;
     }
-    const auto flush_result = flush();
-    if (!flush_result)
-        return std::unexpected(flush_result.error());
-    return out;
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            DecodeError{.code = DecodeErrorCode::LimitExceeded, .message = {}});
+    }
+    catch (const std::length_error&)
+    {
+        return std::unexpected(
+            DecodeError{.code = DecodeErrorCode::Overflow, .message = {}});
+    }
 }
 
 asset::DecodeResult<VumVisualGeometryIR> DecodeVumVisualGeometry(
     const std::span<const std::byte> vum_bytes, const DecodeLimits requested_limits)
 {
-    const DecodeLimits limits = TightenToCeilings(requested_limits);
-    const auto layout = detail::ValidateVumPayloadLayout(vum_bytes, limits);
-    if (!layout)
-        return std::unexpected(layout.error());
-    if (layout->final_payload_begin > layout->primary_end ||
-        layout->primary_end > vum_bytes.size())
-        return std::unexpected(Error("vum final payload region is out of range"));
-    const std::span<const std::byte> final_payload = vum_bytes.subspan(
-        layout->final_payload_begin,
-        static_cast<std::size_t>(layout->primary_end - layout->final_payload_begin));
-    return DecodeVumVisualGeometryBatches(final_payload, limits);
+    try
+    {
+        const DecodeLimits limits = TightenToCeilings(requested_limits);
+        const auto layout = detail::ValidateVumPayloadLayout(vum_bytes, limits);
+        if (!layout)
+            return std::unexpected(layout.error());
+        if (layout->final_payload_begin > layout->primary_end ||
+            layout->primary_end > vum_bytes.size())
+            return std::unexpected(Error("vum final payload region is out of range"));
+        const std::span<const std::byte> final_payload = vum_bytes.subspan(
+            layout->final_payload_begin,
+            static_cast<std::size_t>(layout->primary_end - layout->final_payload_begin));
+        return DecodeVumVisualGeometryBatches(final_payload, limits);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            DecodeError{.code = DecodeErrorCode::LimitExceeded, .message = {}});
+    }
+    catch (const std::length_error&)
+    {
+        return std::unexpected(
+            DecodeError{.code = DecodeErrorCode::Overflow, .message = {}});
+    }
 }
 } // namespace omega::retail

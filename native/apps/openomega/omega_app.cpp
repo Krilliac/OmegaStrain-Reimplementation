@@ -413,6 +413,13 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
 
     asset::SceneIR diagnostic_scene;
     std::optional<runtime::CanonicalLevelViewerModel> canonical_level_viewer_model;
+    if (canonical_level_view && !content_owner->level_content)
+    {
+        const std::string error =
+            "canonical level viewer requires loaded level content";
+        log->Error("startup", error);
+        return std::unexpected(error);
+    }
     if (content_owner->level_content)
     {
         if (canonical_level_view)

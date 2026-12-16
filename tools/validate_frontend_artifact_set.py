@@ -8,7 +8,12 @@ validates all three artifacts independently, compares only the one consistency
 value actually shared by phase and scene, and always reports that a capture,
 frame, and draw join is unavailable under the current contracts.
 
-If phase and scene disagree on that runtime configuration digest the set is\nrejected (exit 1, fixed diagnostic, no output written); it is never reported\nas validated.  The CLI exits 2 on success because the contracts cannot join the\nartifacts, so exit 0 is unreachable by design.\n\nInput digests are consistency guards, not authentication or immutability proof.
+If phase and scene disagree on that runtime configuration digest the set is
+rejected (exit 1, fixed diagnostic, no output written); it is never reported
+as validated.  The CLI exits 2 on validation success because the contracts
+cannot join the artifacts (exit 0 is used only for ``-h``/``--help``).
+
+Input digests are consistency guards, not authentication or immutability proof.
 Detailed values are emitted only through an explicitly selected ignored private
 output.  The public report contains fixed categorical values only.
 """
@@ -95,7 +100,11 @@ def _load_sibling(module_name: str, filename: str) -> ModuleType:
         raise _fail("an artifact validator is unavailable")
     module = importlib.util.module_from_spec(specification)
     sys.modules[qualified_name] = module
-    specification.loader.exec_module(module)
+    try:
+        specification.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(qualified_name, None)
+        raise
     return module
 
 
@@ -208,12 +217,18 @@ def _walk_no_reparse(path: Path) -> os.stat_result:
     if not parts:
         raise _fail("a selected path is invalid")
     current = Path(parts[0])
-    result = os.lstat(current)
+    try:
+        result = os.lstat(current)
+    except OSError:
+        raise _fail("a selected path cannot be inspected") from None
     if stat.S_ISLNK(result.st_mode) or _is_reparse(result):
         raise _fail("a selected path traverses a link or reparse point")
     for component in parts[1:]:
         current /= component
-        result = os.lstat(current)
+        try:
+            result = os.lstat(current)
+        except OSError:
+            raise _fail("a selected path cannot be inspected") from None
         if stat.S_ISLNK(result.st_mode) or _is_reparse(result):
             raise _fail("a selected path traverses a link or reparse point")
     return result
@@ -271,30 +286,39 @@ def _read_owned_snapshot(
 ) -> OwnedSnapshot:
     expected = _validate_expected_sha256(expected_sha256)
     selected = _admit_private_input(path, private_input_root)
-    before_path = os.lstat(selected)
+    try:
+        before_path = os.lstat(selected)
+    except OSError:
+        raise _fail("a selected artifact cannot be inspected") from None
     if before_path.st_size > maximum_bytes:
         raise _fail("a selected artifact exceeds its caller byte capacity")
 
-    with open(selected, "rb") as stream:
-        opened = _stream_signature(stream)
-        if _stat_signature(before_path) != opened or not stat.S_ISREG(opened[2]):
-            raise _fail("a selected artifact changed before its consistency read")
-        remaining = before_path.st_size
-        output = bytearray()
-        digest = hashlib.sha256()
-        while remaining:
-            chunk = stream.read(min(_READ_CHUNK_BYTES, remaining))
-            if not chunk:
-                raise _fail("a selected artifact changed during its consistency read")
-            output.extend(chunk)
-            digest.update(chunk)
-            remaining -= len(chunk)
-        if stream.read(1):
-            raise _fail("a selected artifact grew during its consistency read")
-        after_handle = _stream_signature(stream)
+    try:
+        with open(selected, "rb") as stream:
+            opened = _stream_signature(stream)
+            if _stat_signature(before_path) != opened or not stat.S_ISREG(opened[2]):
+                raise _fail("a selected artifact changed before its consistency read")
+            remaining = before_path.st_size
+            output = bytearray()
+            digest = hashlib.sha256()
+            while remaining:
+                chunk = stream.read(min(_READ_CHUNK_BYTES, remaining))
+                if not chunk:
+                    raise _fail("a selected artifact changed during its consistency read")
+                output.extend(chunk)
+                digest.update(chunk)
+                remaining -= len(chunk)
+            if stream.read(1):
+                raise _fail("a selected artifact grew during its consistency read")
+            after_handle = _stream_signature(stream)
+    except OSError:
+        raise _fail("a selected artifact could not be read safely") from None
 
-    after_path = os.lstat(selected)
     _walk_no_reparse(selected)
+    try:
+        after_path = os.lstat(selected)
+    except OSError:
+        raise _fail("a selected artifact changed during its consistency read") from None
     if (
         _stat_signature(before_path) != after_handle
         or _stat_signature(before_path) != _stat_signature(after_path)
@@ -688,7 +712,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         # left in place rather than deleted by pathname, which would race a
         # replacement (same policy as the sibling assemblers).
         if private_output is not None and private_payload is not None:
+            _require_safe_output_parent(private_output)
             _write_new_file(private_output, private_payload)
+        _require_safe_output_parent(public_output)
         _write_new_file(public_output, public_payload)
     except RuntimeConfigurationMismatchError:
         _write_ascii_line(

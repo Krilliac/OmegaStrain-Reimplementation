@@ -596,7 +596,7 @@ class UnsafePathTests(ArtifactSetCase):
         }.items():
             with self.subTest(name=name):
                 changed = dict(inputs, phase=value)
-                with self.assertRaises((ValueError, OSError)):
+                with self.assertRaises(validator.ArtifactSetValidationError):
                     validator.validate_artifact_set_paths(**self.path_kwargs(changed))
 
     def test_private_root_must_be_an_existing_directory(self) -> None:
@@ -606,7 +606,7 @@ class UnsafePathTests(ArtifactSetCase):
         with self.assertRaises(validator.ArtifactSetValidationError):
             validator.validate_artifact_set_paths(**kwargs)
         kwargs["private_input_root"] = str(self.scratch / "missing")
-        with self.assertRaises((validator.ArtifactSetValidationError, OSError)):
+        with self.assertRaises(validator.ArtifactSetValidationError):
             validator.validate_artifact_set_paths(**kwargs)
 
     def test_input_through_a_directory_link_is_rejected(self) -> None:

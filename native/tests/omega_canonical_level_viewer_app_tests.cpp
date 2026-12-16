@@ -543,6 +543,15 @@ int main()
                           snap_back0.reserved_slots == 0U,
                       "StepCanonicalLevelPage(+1) wraps 1->0 and restores 64 resident meshes");
 
+                // Capture fresh page-0 baseline after 0->1->0 wrap-back and record first mesh
+                // handle to prove orbit/zoom updates draw transforms without re-uploading meshes.
+                auto frame_after_wrap0 = Access::CaptureCurrentFrame(app);
+                const auto handle_before_orbit =
+                    Access::FirstResidentEnvironmentMeshHandle(app);
+                Check(frame_after_wrap0 && !frame_after_wrap0->empty() &&
+                          handle_before_orbit.has_value() && handle_before_orbit->valid(),
+                      "fresh page-0 baseline captured after wrap-back with valid mesh handle");
+
                 // Camera orbit + zoom + wireframe updates: allocation-free, zero re-uploads,
                 // visible change in offscreen CaptureFrameRgba8.
                 auto orbited = app.ApplyCanonicalLevelViewerCameraDelta(
@@ -554,14 +563,15 @@ int main()
                 const auto snap_after_orbit = Access::HostMeshSnapshot(app);
                 Check(orbited.has_value() &&
                           snap_after_orbit.resident_slots == 64U &&
-                          snap_after_orbit.reserved_slots == 0U,
+                          snap_after_orbit.reserved_slots == 0U &&
+                          Access::FirstResidentEnvironmentMeshHandle(app) == handle_before_orbit,
                       "camera orbit/zoom updates draw list without re-uploading meshes");
 
                 auto frame_orbited = Access::CaptureCurrentFrame(app);
                 Check(frame_orbited && !frame_orbited->empty() &&
                           CountNonClearPixels(*frame_orbited) > 0U &&
-                          frame_page0 && *frame_orbited != *frame_page0,
-                      "offscreen capture after camera orbit/zoom differs from default framing");
+                          frame_after_wrap0 && *frame_orbited != *frame_after_wrap0,
+                      "offscreen capture after camera orbit/zoom differs from fresh page-0 framing");
 
                 // Toggle wireframe raster mode.
                 auto wire = app.ApplyCanonicalLevelViewerCameraDelta(
@@ -663,6 +673,21 @@ int main()
                           snap_clean.free_slots == 65U,
                       "tight-pool teardown returns all 65 slots to free");
             }
+        }
+    }
+
+    // 4. Canonical level viewer without loaded level content fails closed instead of silently no-oping.
+    {
+        auto config = omega::runtime::ParseConfigText("");
+        Check(config.has_value(), "no-level canonical viewer config parses");
+        if (config)
+        {
+            auto rejected = Access::CreateCanonicalViewer(
+                std::move(*config), settings, omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {});
+            Check(!rejected.has_value() &&
+                      rejected.error().find("requires loaded level content") != std::string::npos,
+                  "canonical level viewer fails closed when no level content is loaded");
         }
     }
 

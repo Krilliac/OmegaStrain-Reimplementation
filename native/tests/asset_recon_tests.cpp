@@ -816,9 +816,59 @@ void TestWidenedLimitsAndEveryTightenableBudget()
         auto limits = DefaultAssetReconLimits();
         limits.max_nodes = 2U;
         const auto report = RunAssetReconnaissance(source, limits);
-        Check(report.has_value() && report->reconciled && report->discovered_nodes == 2U &&
+        Check(report.has_value() && report->reconciled && report->Reconciles() &&
+                  report->enumerated_nodes == 3U && report->discovered_nodes == 2U &&
+                  report->directories_traversed == 0U && report->skipped_by_limit == 1U &&
                   report->node_limit_hit && report->truncated,
-              "max_nodes ceiling bounds discovery and reconciles");
+              "max_nodes ceiling bounds discovery and independently reconciles skipped entries");
+
+        // Verify Reconciles() fails closed if counts are tampered/mismatched (non-tautological).
+        if (report.has_value())
+        {
+            AssetReconPublicReport forged = *report;
+            forged.skipped_by_limit = 0U;
+            Check(!forged.Reconciles(),
+                  "Reconciles() rejects reports with unaccounted enumerated entries");
+        }
+    }
+
+    // 2a-bis. Directory cycle detection via custom tree source fails closed with IntegrityFailure.
+    {
+        class CyclicTreeSource final : public AssetReconTreeSource
+        {
+        public:
+            std::expected<std::vector<AssetReconTreeEntry>, AssetReconSourceError>
+            ListChildren(const std::uint64_t directory_node_id) const override
+            {
+                if (directory_node_id == 0U)
+                {
+                    return std::vector<AssetReconTreeEntry>{
+                        AssetReconTreeEntry{
+                            .name = "loop_back",
+                            .kind = AssetReconNodeKind::Directory,
+                            .byte_size = 0U,
+                            .is_symlink_or_reparse = false,
+                            .node_id = 0U, // points directly back to root!
+                        },
+                    };
+                }
+                return std::vector<AssetReconTreeEntry>{};
+            }
+
+            std::expected<std::vector<std::byte>, AssetReconSourceError> ReadFile(
+                std::uint64_t, std::uint64_t) const override
+            {
+                return std::unexpected(AssetReconSourceError{
+                    AssetReconSourceErrorKind::ReadError, "unused"});
+            }
+        };
+
+        CyclicTreeSource cyclic;
+        const auto report = RunAssetReconnaissance(cyclic, DefaultAssetReconLimits());
+        Check(report.has_value() && report->reconciled && report->enumerated_nodes == 1U &&
+                  report->discovered_nodes == 1U && report->directories_traversed == 0U &&
+                  report->OutcomeCount(AssetReconOutcome::IntegrityFailure) == 1U,
+              "directory cycle is detected and recorded as reconciled IntegrityFailure");
     }
 
     // 2b. max_depth (directory + HOG nesting)

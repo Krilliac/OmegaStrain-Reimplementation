@@ -95,8 +95,8 @@ void AppendVifCode(std::vector<std::byte>& bytes, const std::uint8_t cmd,
     AppendVifCodeWithImmediate(bytes, cmd, num, 0U);
 }
 
-// Emit one geometry batch as the level format encodes it, exercising the framing codes the decoder
-// must skip to stay byte-synced (STMOD/STMASK/STROW between the anchors and the positions).
+// Emit one geometry batch as this decoder's provisional hypothesis expects, exercising the framing
+// codes the decoder must skip to stay byte-synced (STMOD/STMASK/STROW between anchors/positions).
 void AppendBatch(std::vector<std::byte>& bytes,
                  const float ax, const float ay, const float az, const float bx,
                  const float by, const float bz, const std::uint16_t count,
@@ -346,6 +346,42 @@ int main()
         limits.maximum_output_bytes = sizeof(omega::retail::VumVisualGeometryIR) - 1U;
         CheckLimitError(omega::retail::DecodeVumVisualGeometryBatches(empty, limits),
                         "empty payload rejects one byte below its retained root");
+
+        // Truncated second batch discards the incomplete batch while retaining the coherent first.
+        std::vector<std::byte> truncated;
+        AppendBatch(truncated, 0.0F, 0.0F, 0.0F, 4.0F, 4.0F, 4.0F, 3U, false);
+        const std::size_t after_first = truncated.size();
+        AppendBatch(truncated, 10.0F, 10.0F, 10.0F, 14.0F, 14.0F, 14.0F, 4U, false);
+        truncated.resize(after_first + 40U); // cuts mid-UNPACK of second batch
+        const auto trunc_decoded = omega::retail::DecodeVumVisualGeometryBatches(truncated);
+        Check(trunc_decoded.has_value() && trunc_decoded->meshes.size() == 1U,
+              "truncated trailing batch is discarded while retaining earlier coherent batch");
+
+        // Undefined VIF opcode (0x12) stops cleanly and discards an incomplete trailing batch.
+        std::vector<std::byte> unknown_cmd;
+        AppendBatch(unknown_cmd, 0.0F, 0.0F, 0.0F, 4.0F, 4.0F, 4.0F, 3U, false);
+        AppendVifCode(unknown_cmd, 0x6CU, 2U); // partial second batch anchors
+        for (int i = 0; i < 8; ++i)
+            AppendF32(unknown_cmd, static_cast<float>(i + 1));
+        AppendVifCode(unknown_cmd, 0x12U, 0U); // undefined opcode
+        const auto unknown_decoded = omega::retail::DecodeVumVisualGeometryBatches(unknown_cmd);
+        Check(unknown_decoded.has_value() && unknown_decoded->meshes.size() == 1U,
+              "undefined VIF opcode 0x12 stops walk and drops incomplete trailing batch");
+
+        // Unanchored batch exercises parsed-item limit independently of retained-item count.
+        std::vector<std::byte> unanchored;
+        AppendVifCode(unanchored, 0x69U, 4U); // V3-16, 4 positions, no anchors => 0 retained items
+        for (int i = 0; i < 12; ++i)
+            AppendS16(unanchored, static_cast<std::int16_t>(i));
+        auto parsed_limit = omega::asset::DecodeLimits{};
+        parsed_limit.maximum_items = 3U;
+        CheckLimitError(omega::retail::DecodeVumVisualGeometryBatches(unanchored, parsed_limit),
+                        "parsed-items budget rejects unanchored V3-16 before flush");
+
+        // Top-level DecodeVumVisualGeometry wrapper rejects malformed container cleanly.
+        const auto bad_vum = omega::retail::DecodeVumVisualGeometry(empty);
+        Check(!bad_vum.has_value(),
+              "DecodeVumVisualGeometry wrapper rejects empty non-VUM input cleanly");
     }
 
     // Every caller budget accepts its exact single-batch footprint and rejects one below it.

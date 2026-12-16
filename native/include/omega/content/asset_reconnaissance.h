@@ -150,6 +150,7 @@ enum class AssetReconConfigErrorCode : std::uint8_t
 {
     LimitExceedsHardCeiling = 0U,
     ZeroRequiredLimit,
+    InternalFailure,
 };
 
 struct AssetReconConfigError final
@@ -317,7 +318,12 @@ struct AssetReconUnknownCohortSummary final
 struct AssetReconPublicReport final
 {
     std::uint32_t schema_version = kAssetReconPublicReportSchemaVersion;
+    // Independent enumeration tally across directory listings and validated
+    // HOG member tables (plus any root listing failure).
+    std::uint64_t enumerated_nodes = 0U;
     std::uint64_t discovered_nodes = 0U;
+    std::uint64_t directories_traversed = 0U;
+    std::uint64_t skipped_by_limit = 0U;
     std::array<std::uint64_t, kAssetReconOutcomeCount> outcome_counts{};
     std::array<std::uint64_t, kAssetReconFormatFamilyCount> family_counts{};
     AssetReconUnknownCohortSummary unknown_cohort{};
@@ -363,6 +369,22 @@ struct AssetReconPublicReport final
         return total;
     }
 
+    // Independent conservation check: every enumerated node must be accounted
+    // for as exactly one terminal outcome, one traversed child directory, or
+    // one limit-skipped entry, and terminal outcomes must match family totals.
+    [[nodiscard]] constexpr bool Reconciles() const noexcept
+    {
+        const std::uint64_t outcomes = SumOutcomeCounts();
+        if (outcomes != discovered_nodes || SumFamilyCounts() != discovered_nodes)
+            return false;
+        if (directories_traversed > std::numeric_limits<std::uint64_t>::max() - outcomes)
+            return false;
+        const std::uint64_t outcomes_and_dirs = outcomes + directories_traversed;
+        if (skipped_by_limit > std::numeric_limits<std::uint64_t>::max() - outcomes_and_dirs)
+            return false;
+        return enumerated_nodes == outcomes_and_dirs + skipped_by_limit;
+    }
+
     [[nodiscard]] constexpr bool operator==(const AssetReconPublicReport&) const noexcept = default;
 };
 
@@ -388,7 +410,7 @@ struct AssetReconPrivateRecord final
     AssetReconSizeBucket size_bucket = AssetReconSizeBucket::Empty0;
     AssetReconMagicPrefixClass magic_prefix_class = AssetReconMagicPrefixClass::Empty;
     bool is_container = false;
-    std::string_view diagnostic_token;
+    std::string diagnostic_token;
 
     [[nodiscard]] bool operator==(const AssetReconPrivateRecord&) const noexcept = default;
 };
