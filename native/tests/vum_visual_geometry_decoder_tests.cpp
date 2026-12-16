@@ -348,22 +348,23 @@ int main()
                         "empty payload rejects one byte below its retained root");
 
         // Truncated second batch discards the incomplete batch while retaining the coherent first.
+        // Batch 2 includes complete anchors + positions followed by a truncated V3-16 replacement
+        // so resetting `batch` before `break` is actively exercised.
         std::vector<std::byte> truncated;
-        AppendBatch(truncated, 0.0F, 0.0F, 0.0F, 4.0F, 4.0F, 4.0F, 3U, false);
-        const std::size_t after_first = truncated.size();
+        AppendBatch(truncated, 1.0F, 1.0F, 1.0F, 4.0F, 4.0F, 4.0F, 3U, false);
         AppendBatch(truncated, 10.0F, 10.0F, 10.0F, 14.0F, 14.0F, 14.0F, 4U, false);
-        truncated.resize(after_first + 40U); // cuts mid-UNPACK of second batch
+        AppendVifCode(truncated, 0x69U, 8U); // V3-16 claiming 8 vertices (48 bytes), truncated to 8
+        for (int i = 0; i < 4; ++i)
+            AppendS16(truncated, static_cast<std::int16_t>(i));
         const auto trunc_decoded = omega::retail::DecodeVumVisualGeometryBatches(truncated);
         Check(trunc_decoded.has_value() && trunc_decoded->meshes.size() == 1U,
               "truncated trailing batch is discarded while retaining earlier coherent batch");
 
         // Undefined VIF opcode (0x12) stops cleanly and discards an incomplete trailing batch.
         std::vector<std::byte> unknown_cmd;
-        AppendBatch(unknown_cmd, 0.0F, 0.0F, 0.0F, 4.0F, 4.0F, 4.0F, 3U, false);
-        AppendVifCode(unknown_cmd, 0x6CU, 2U); // partial second batch anchors
-        for (int i = 0; i < 8; ++i)
-            AppendF32(unknown_cmd, static_cast<float>(i + 1));
-        AppendVifCode(unknown_cmd, 0x12U, 0U); // undefined opcode
+        AppendBatch(unknown_cmd, 1.0F, 1.0F, 1.0F, 4.0F, 4.0F, 4.0F, 3U, false);
+        AppendBatch(unknown_cmd, 10.0F, 10.0F, 10.0F, 14.0F, 14.0F, 14.0F, 4U, false);
+        AppendVifCode(unknown_cmd, 0x12U, 0U); // undefined opcode before next batch starts
         const auto unknown_decoded = omega::retail::DecodeVumVisualGeometryBatches(unknown_cmd);
         Check(unknown_decoded.has_value() && unknown_decoded->meshes.size() == 1U,
               "undefined VIF opcode 0x12 stops walk and drops incomplete trailing batch");
