@@ -710,7 +710,17 @@ BuildCanonicalViewerSurfaceTexturePixels() noexcept
 }
 
 constexpr std::uint32_t kSandboxHudTextureWidth = 448U;
-constexpr std::uint32_t kSandboxHudTextureHeight = 16U;
+constexpr std::uint32_t kSandboxHudBarHeight = 16U;
+// Rows 0..15 hold the 448x16 2D HUD strip (cropped via source.bottom = 32768);
+// rows 16..31 hold a 4-band directional Lambertian albedo ramp (0.55 + 0.45*t)
+// sampled by the rigged 11-joint player/NPC humanoid meshes so they render with
+// sculpted 3D form rather than flat silhouettes, with zero extra GPU textures.
+constexpr std::uint32_t kSandboxHudAtlasHeight = 32U;
+constexpr std::uint32_t kSandboxActorPaletteBands = 4U;
+constexpr std::uint32_t kSandboxActorBandWidth =
+    kSandboxHudTextureWidth / kSandboxActorPaletteBands; // 112 px per band
+constexpr std::uint32_t kSandboxActorBandMargin = 4U;
+constexpr std::uint32_t kCanonicalViewerHudTextureHeight = 16U;
 
 [[nodiscard]] std::array<std::uint8_t, 7U> SandboxHudGlyph5x7(const char ch) noexcept
 {
@@ -765,13 +775,13 @@ void RasterizeSandboxHudRgba8(
 {
     constexpr std::size_t kExpectedBytes =
         static_cast<std::size_t>(kSandboxHudTextureWidth) *
-        static_cast<std::size_t>(kSandboxHudTextureHeight) * 4U;
+        static_cast<std::size_t>(kSandboxHudAtlasHeight) * 4U;
     if (pixels.size() != kExpectedBytes)
         return;
 
-    for (std::uint32_t y = 0U; y < kSandboxHudTextureHeight; ++y)
+    for (std::uint32_t y = 0U; y < kSandboxHudBarHeight; ++y)
     {
-        const bool accent_row = (y + 1U == kSandboxHudTextureHeight);
+        const bool accent_row = (y + 1U == kSandboxHudBarHeight);
         for (std::uint32_t x = 0U; x < kSandboxHudTextureWidth; ++x)
         {
             const std::size_t idx =
@@ -796,7 +806,7 @@ void RasterizeSandboxHudRgba8(
         {
             const std::uint8_t bits = rows[gy];
             const std::uint32_t py = kStartY + gy;
-            if (py >= kSandboxHudTextureHeight)
+            if (py >= kSandboxHudBarHeight)
                 continue;
             for (std::uint32_t gx = 0U; gx < 5U; ++gx)
             {
@@ -812,6 +822,144 @@ void RasterizeSandboxHudRgba8(
             }
         }
         cursor_x += kAdvanceX;
+    }
+
+    // Rows 16..31: 4-band directional Lambertian albedo ramp (0.55 + 0.45 * t):
+    //   band 0 = Player cyan, band 1 = NPC patrol amber,
+    //   band 2 = NPC alerted crimson, band 3 = NPC neutralized slate.
+    constexpr std::array<runtime::RenderMeshColorRgba8, kSandboxActorPaletteBands>
+        kActorBandBaseColors{{
+            kSandboxPlayerMeshColor,
+            kSandboxNpcPatrolColor,
+            kSandboxNpcAlertedColor,
+            kSandboxNpcNeutralizedColor,
+        }};
+    constexpr double kRampSpan = static_cast<double>(
+        kSandboxActorBandWidth - 2U * kSandboxActorBandMargin - 1U);
+    for (std::uint32_t y = kSandboxHudBarHeight; y < kSandboxHudAtlasHeight; ++y)
+    {
+        for (std::uint32_t band = 0U; band < kSandboxActorPaletteBands; ++band)
+        {
+            const runtime::RenderMeshColorRgba8 base = kActorBandBaseColors[band];
+            const std::uint32_t x0 = band * kSandboxActorBandWidth;
+            for (std::uint32_t lx = 0U; lx < kSandboxActorBandWidth; ++lx)
+            {
+                const std::uint32_t clamped_lx = std::clamp(
+                    lx, kSandboxActorBandMargin,
+                    kSandboxActorBandWidth - kSandboxActorBandMargin - 1U);
+                const double t = static_cast<double>(clamped_lx - kSandboxActorBandMargin) /
+                                 kRampSpan;
+                const double shade = 0.55 + 0.45 * std::clamp(t, 0.0, 1.0);
+                const auto scale_channel = [shade](const std::uint8_t ch) noexcept -> std::byte {
+                    const double scaled =
+                        std::clamp(static_cast<double>(ch) * shade + 0.5, 0.0, 255.0);
+                    return static_cast<std::byte>(static_cast<std::uint8_t>(scaled));
+                };
+                const std::size_t idx =
+                    (static_cast<std::size_t>(y) * kSandboxHudTextureWidth + (x0 + lx)) * 4U;
+                pixels[idx + 0U] = scale_channel(base.red);
+                pixels[idx + 1U] = scale_channel(base.green);
+                pixels[idx + 2U] = scale_channel(base.blue);
+                pixels[idx + 3U] = std::byte{255U};
+            }
+        }
+    }
+}
+
+struct ShadedHumanoidGeometry
+{
+    std::vector<asset::Float3IR> positions;
+    std::vector<std::array<float, 2>> uvs;
+    std::vector<std::uint32_t> indices;
+};
+
+// Unindexes a SkinnedMeshFrame per triangle and maps each triangle's face-normal
+// directional Lambertian term `clamp(dot(face_normal, sun_dir), 0, 1)` into the
+// corresponding actor palette band (0.55 + 0.45 * ndotl) inside the HUD/actor atlas.
+[[nodiscard]] std::expected<ShadedHumanoidGeometry, std::string>
+BuildShadedHumanoidGeometry(
+    const runtime::SkinnedMeshFrame& frame, const std::uint32_t palette_band)
+{
+    if (frame.positions.empty() || frame.indices.size() < 3U ||
+        (frame.indices.size() % 3U) != 0U)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox shaded humanoid frame is empty or misaligned"});
+    }
+    const std::uint32_t clamped_band =
+        std::min(palette_band, kSandboxActorPaletteBands - 1U);
+    constexpr double kSunLen = 1.0295630140987000; // sqrt(0.4^2 + 0.9^2 + 0.3^2)
+    constexpr double kSunX = 0.4 / kSunLen;
+    constexpr double kSunY = 0.9 / kSunLen;
+    constexpr double kSunZ = 0.3 / kSunLen;
+    constexpr float kBandCenterV =
+        (static_cast<float>(kSandboxHudBarHeight) +
+            0.5F * static_cast<float>(kSandboxHudAtlasHeight - kSandboxHudBarHeight)) /
+        static_cast<float>(kSandboxHudAtlasHeight);
+    constexpr float kRampSpanPx = static_cast<float>(
+        kSandboxActorBandWidth - 2U * kSandboxActorBandMargin - 1U);
+    const float band_start_px =
+        static_cast<float>(clamped_band * kSandboxActorBandWidth + kSandboxActorBandMargin);
+
+    try
+    {
+        ShadedHumanoidGeometry out;
+        out.positions.reserve(frame.indices.size());
+        out.uvs.reserve(frame.indices.size());
+        out.indices.reserve(frame.indices.size());
+        for (std::size_t i = 0U; i < frame.indices.size(); i += 3U)
+        {
+            const std::uint32_t i0 = frame.indices[i + 0U];
+            const std::uint32_t i1 = frame.indices[i + 1U];
+            const std::uint32_t i2 = frame.indices[i + 2U];
+            if (i0 >= frame.positions.size() || i1 >= frame.positions.size() ||
+                i2 >= frame.positions.size())
+            {
+                return std::unexpected(
+                    std::string{"3D sandbox shaded humanoid triangle index out of range"});
+            }
+            const asset::Float3IR& p0 = frame.positions[i0];
+            const asset::Float3IR& p1 = frame.positions[i1];
+            const asset::Float3IR& p2 = frame.positions[i2];
+            const double e1x = static_cast<double>(p1.x) - static_cast<double>(p0.x);
+            const double e1y = static_cast<double>(p1.y) - static_cast<double>(p0.y);
+            const double e1z = static_cast<double>(p1.z) - static_cast<double>(p0.z);
+            const double e2x = static_cast<double>(p2.x) - static_cast<double>(p0.x);
+            const double e2y = static_cast<double>(p2.y) - static_cast<double>(p0.y);
+            const double e2z = static_cast<double>(p2.z) - static_cast<double>(p0.z);
+            const double nx = e1y * e2z - e1z * e2y;
+            const double ny = e1z * e2x - e1x * e2z;
+            const double nz = e1x * e2y - e1y * e2x;
+            const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+            double ndotl = kSunZ; // +Z fallback on degenerate triangle
+            if (std::isfinite(len) && len > 1e-12)
+            {
+                ndotl = (nx * kSunX + ny * kSunY + nz * kSunZ) / len;
+            }
+            const float t = std::isfinite(ndotl)
+                ? static_cast<float>(std::clamp(ndotl, 0.0, 1.0))
+                : 0.5F;
+            const float u =
+                (band_start_px + t * kRampSpanPx + 0.5F) /
+                static_cast<float>(kSandboxHudTextureWidth);
+            const std::array<float, 2> uv{u, kBandCenterV};
+            const std::uint32_t base = static_cast<std::uint32_t>(out.positions.size());
+            out.positions.push_back(p0);
+            out.positions.push_back(p1);
+            out.positions.push_back(p2);
+            out.uvs.push_back(uv);
+            out.uvs.push_back(uv);
+            out.uvs.push_back(uv);
+            out.indices.push_back(base + 0U);
+            out.indices.push_back(base + 1U);
+            out.indices.push_back(base + 2U);
+        }
+        return out;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox shaded humanoid allocation failed"});
     }
 }
 
@@ -1862,10 +2010,18 @@ OmegaApp::BuildSandbox3DScenePresentation(
     sandbox.player_skinned_sample_vertex = initial_skin->positions[std::min(
         kSandboxSkinnedSampleVertexIndex, initial_skin->positions.size() - 1U)];
 
+    auto shaded_player = BuildShadedHumanoidGeometry(*initial_skin, 0U);
+    auto shaded_npc = BuildShadedHumanoidGeometry(*initial_skin, 1U);
+    if (!shaded_player || !shaded_npc)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox shaded humanoid geometry build failed"});
+    }
+
     auto uploaded_player = host.UploadRenderMesh(runtime::RenderMeshUploadView{
-        .positions = initial_skin->positions,
-        .triangle_indices = initial_skin->indices,
-        .uvs = initial_skin->uvs,
+        .positions = shaded_player->positions,
+        .triangle_indices = shaded_player->indices,
+        .uvs = shaded_player->uvs,
     });
     if (!uploaded_player)
     {
@@ -1878,9 +2034,9 @@ OmegaApp::BuildSandbox3DScenePresentation(
     sandbox.player_mesh_handle = *uploaded_player;
 
     auto uploaded_npc = host.UploadRenderMesh(runtime::RenderMeshUploadView{
-        .positions = initial_skin->positions,
-        .triangle_indices = initial_skin->indices,
-        .uvs = initial_skin->uvs,
+        .positions = shaded_npc->positions,
+        .triangle_indices = shaded_npc->indices,
+        .uvs = shaded_npc->uvs,
     });
     if (!uploaded_npc)
     {
@@ -2022,13 +2178,14 @@ OmegaApp::BuildSandbox3DScenePresentation(
         sandbox.player_state.position, sandbox.player_params.radius);
     sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(follow_eye, follow_target);
 
-    // Upload the compact project-authored 2D HUD strip texture once; later frames
-    // update it in-place via UpdateRgba8Texture when HUD text changes.
+    // Upload the compact project-authored 2D HUD + 4-band actor Lambertian palette
+    // atlas once (rows 0..15 = HUD strip, rows 16..31 = shaded actor albedo ramp);
+    // later frames update it in-place via UpdateRgba8Texture when HUD text changes.
     try
     {
         sandbox.hud_pixels.assign(
             static_cast<std::size_t>(kSandboxHudTextureWidth) *
-                static_cast<std::size_t>(kSandboxHudTextureHeight) * 4U,
+                static_cast<std::size_t>(kSandboxHudAtlasHeight) * 4U,
             std::byte{0U});
     }
     catch (const std::bad_alloc&)
@@ -2047,7 +2204,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
     RasterizeSandboxHudRgba8(sandbox.hud_last_text, sandbox.hud_pixels);
     auto uploaded_hud = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
         .width = kSandboxHudTextureWidth,
-        .height = kSandboxHudTextureHeight,
+        .height = kSandboxHudAtlasHeight,
         .pixels = sandbox.hud_pixels,
     });
     if (!uploaded_hud)
@@ -2063,7 +2220,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 .left = 0U,
                 .top = 0U,
                 .right = runtime::kNormalizedRenderExtent,
-                .bottom = runtime::kNormalizedRenderExtent,
+                .bottom = runtime::kNormalizedRenderExtent / 2U,
             },
             .destination = {
                 .left = 0U,
@@ -2136,6 +2293,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
         .object_to_clip = *player_clip,
         .color = kSandboxPlayerMeshColor,
         .raster_mode = runtime::RenderMeshRasterMode::Fill,
+        .texture = sandbox.hud_texture_handle,
     };
     for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
     {
@@ -2159,6 +2317,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
             .object_to_clip = *npc_clip,
             .color = kSandboxNpcPatrolColor,
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
+            .texture = sandbox.hud_texture_handle,
         };
     }
     for (std::uint32_t i = 0U; i < sandbox.trigger_count; ++i)
@@ -3804,7 +3963,7 @@ void OmegaApp::RefreshCanonicalLevelViewerHud() noexcept
     {
         auto rendered_hud = runtime::RenderCanonicalLevelViewerHudRgba8(
             *canonical_level_viewer_model_, kSandboxHudTextureWidth,
-            kSandboxHudTextureHeight);
+            kCanonicalViewerHudTextureHeight);
         if (!rendered_hud)
             return;
         const std::span<const std::byte> pixel_bytes =
@@ -4160,7 +4319,7 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
 
         auto rendered_hud = runtime::RenderCanonicalLevelViewerHudRgba8(
             *next_canonical_viewer, kSandboxHudTextureWidth,
-            kSandboxHudTextureHeight);
+            kCanonicalViewerHudTextureHeight);
         if (!rendered_hud)
         {
             const std::string error =
@@ -7826,6 +7985,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                 ++sandbox.player_hits_landed;
                 sandbox.npcs[hit.target].health = gameplay::ApplyDamageToHealth(
                     sandbox.npcs[hit.target].health, ammo_fire->damage);
+                sandbox.npc_skin_dirty = true;
                 check_all_npcs_neutralized();
             }
         }
@@ -7943,7 +8103,10 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                         }
                     }
                     if (damaged_any)
+                    {
+                        sandbox.npc_skin_dirty = true;
                         check_all_npcs_neutralized();
+                    }
                 }
                 break;
             }
@@ -8049,8 +8212,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                 ? static_cast<float>(std::clamp(ndist / ndenom, 0.0, 1.0))
                 : 0.0F;
             npc.anim_time = std::fmod(npc.anim_time + safe_anim_dt, 1000.0F);
-            if (i == 0U)
-                sandbox.npc_skin_dirty = true;
+            sandbox.npc_skin_dirty = true;
         }
 
         const bool engaging =
@@ -8180,6 +8342,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                                         runtime::RenderMeshHandle& handle_ref,
                                         const float anim_time,
                                         const float walk_blend,
+                                        const std::uint32_t palette_band,
                                         const bool update_actor_handle,
                                         asset::Float3IR* const out_sample) {
             auto frame = runtime::EvaluateBlendedAnimatedActorMesh(
@@ -8187,10 +8350,13 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 sandbox.humanoid_walk_clip, anim_time, walk_blend, true, true);
             if (!frame || frame->positions.empty() || frame->indices.empty())
                 return;
+            auto shaded = BuildShadedHumanoidGeometry(*frame, palette_band);
+            if (!shaded)
+                return;
             auto uploaded = host_->UploadRenderMesh(runtime::RenderMeshUploadView{
-                .positions = frame->positions,
-                .triangle_indices = frame->indices,
-                .uvs = frame->uvs,
+                .positions = shaded->positions,
+                .triangle_indices = shaded->indices,
+                .uvs = shaded->uvs,
             });
             if (!uploaded)
                 return;
@@ -8214,16 +8380,33 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         {
             replace_skinned_mesh(sandbox.player_mesh_slot_index,
                 sandbox.player_mesh_handle, sandbox.player_anim_time,
-                sandbox.player_walk_blend, true,
+                sandbox.player_walk_blend, 0U, true,
                 &sandbox.player_skinned_sample_vertex);
             sandbox.player_skin_dirty = false;
         }
-        if (sandbox.npc_skin_dirty && sandbox.npc_count > 0U &&
-            sandbox.npcs[0U].health.alive)
+        if (sandbox.npc_skin_dirty && sandbox.npc_count > 0U)
         {
+            // Select the first living NPC (falling back to index 0 only if all
+            // are neutralized) so neutralizing NPC 0 never freezes living NPC 1.
+            std::uint32_t active_npc_index = 0U;
+            for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
+            {
+                if (sandbox.npcs[i].health.alive)
+                {
+                    active_npc_index = i;
+                    break;
+                }
+            }
+            const Sandbox3DNpcRuntime& anim_npc = sandbox.npcs[active_npc_index];
+            const std::uint32_t npc_band = !anim_npc.health.alive
+                ? 3U
+                : ((anim_npc.awareness.state == gameplay::NpcState::Alerted ||
+                       anim_npc.awareness.state == gameplay::NpcState::Chasing)
+                          ? 2U
+                          : 1U);
             replace_skinned_mesh(sandbox.npc_mesh_slot_index,
-                sandbox.npc_mesh_handle, sandbox.npcs[0U].anim_time,
-                sandbox.npcs[0U].walk_blend, false, nullptr);
+                sandbox.npc_mesh_handle, anim_npc.anim_time,
+                anim_npc.walk_blend, npc_band, false, nullptr);
             sandbox.npc_skin_dirty = false;
         }
     }
@@ -8247,6 +8430,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         .object_to_clip = *player_clip,
         .color = kSandboxPlayerMeshColor,
         .raster_mode = runtime::RenderMeshRasterMode::Fill,
+        .texture = sandbox.hud_texture_handle,
     };
 
     for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
@@ -8280,6 +8464,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             .object_to_clip = *npc_clip,
             .color = color,
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
+            .texture = sandbox.hud_texture_handle,
         };
     }
 
@@ -8373,7 +8558,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 sandbox.hud_texture_handle,
                 runtime::Rgba8TextureUploadView{
                     .width = kSandboxHudTextureWidth,
-                    .height = kSandboxHudTextureHeight,
+                    .height = kSandboxHudAtlasHeight,
                     .pixels = sandbox.hud_pixels,
                 });
             if (updated_hud)

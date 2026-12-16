@@ -88,6 +88,33 @@ struct OmegaAppTestAccess final
         return app.diagnostic_scene_presentation_->sandbox->hud_texture_handle;
     }
 
+    [[nodiscard]] static runtime::RenderMeshHandle SandboxNpcMeshHandle(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+            return {};
+        return app.diagnostic_scene_presentation_->sandbox->npc_mesh_handle;
+    }
+
+    static bool AddSecondLivingNpcAndNeutralizeFirst(OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return false;
+        }
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        if (sb.npc_count != 1U)
+            return false;
+        sb.npcs[1U] = sb.npcs[0U];
+        sb.npcs[1U].character.position.x += 6.0F;
+        sb.npcs[1U].health = gameplay::HealthState{.hitpoints = 24.0F, .alive = true};
+        sb.npcs[0U].health = gameplay::HealthState{.hitpoints = 0.0F, .alive = false};
+        sb.npc_count = 2U;
+        return true;
+    }
+
     [[nodiscard]] static std::expected<void, std::string> ApplyCommand(
         OmegaApp& app, const FrontEndCommand command)
     {
@@ -571,9 +598,9 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                           snap0->skinned_actors_active &&
                           gpu0.resident_slots == 6U &&
                           gpu0.reserved_slots == 0U &&
-                          gpu0.resident_uvs == 600U &&
+                          gpu0.resident_uvs == 864U &&
                           handle0.has_value() && handle0->valid(),
-                    "initial synthetic 3D sandbox starts grounded in ThirdPersonFollow with SpatialBvh, 11-joint skinned humanoids (600 UVs), live HUD strip, Primary loadout, and conflict-free input profile");
+                    "initial synthetic 3D sandbox starts grounded in ThirdPersonFollow with SpatialBvh, Lambertian-shaded 11-joint skinned humanoids (864 UVs), live HUD strip, Primary loadout, and conflict-free input profile");
 
                 // Menu isolation: menus emit no 3D meshes and 'C' in Title does not toggle camera.
                 for (const auto mode : {
@@ -608,8 +635,12 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                 Check(initial_draw_list.size() == 5U &&
                           initial_draw_list.commands()[0U].texture.valid() &&
                           initial_draw_list.commands()[1U].texture.valid() &&
-                          !initial_draw_list.commands()[2U].texture.valid(),
-                    "initial 3D sandbox binds valid albedo texture on UV environment meshes and flat color on dynamic diagnostic meshes");
+                          initial_draw_list.commands()[2U].texture ==
+                              Access::SandboxHudTexture(app) &&
+                          initial_draw_list.commands()[3U].texture ==
+                              Access::SandboxHudTexture(app) &&
+                          !initial_draw_list.commands()[4U].texture.valid(),
+                    "initial 3D sandbox binds checker albedo on UV environment, Lambertian palette atlas on skinned player/NPC humanoids, and flat color on trigger beacon");
                 Check(initial_overlay.size() == 1U &&
                           initial_overlay.commands()[0U].texture == Access::SandboxHudTexture(app) &&
                           initial_overlay.commands()[0U].texture !=
@@ -1960,6 +1991,26 @@ void TestStealthAuditoryAlertAndThrowableBallistics(
               after_detonate->active_projectile_count == 0U &&
               after_detonate->projectile_splash_hits >= 1U,
         "throwable bounces off SpatialBvh floor, detonates on fuse expiry, and lands splash hit via QuerySplashRadius");
+
+    // (c) Regression for Wave 6 NIT #4: neutralizing NPC 0 while NPC 1 remains
+    //     alive must continue animating shared npc_mesh_handle from living NPC 1
+    //     without freezing or leaking GPU slots.
+    {
+        Check(Access::AddSecondLivingNpcAndNeutralizeFirst(app),
+            "second living NPC attaches while NPC 0 is neutralized");
+        const auto npc_handle_before = Access::SandboxNpcMeshHandle(app);
+        const std::uint64_t uploads_before = app.sandbox_3d_snapshot()->actor_skin_uploads;
+        Check(app.StepSandbox3D({}, kDt).has_value(),
+            "sandbox steps cleanly with NPC 0 neutralized and NPC 1 alive");
+        const auto after_npc1_step = app.sandbox_3d_snapshot();
+        Check(after_npc1_step &&
+                  after_npc1_step->npc_count == 2U &&
+                  after_npc1_step->alive_npc_count == 1U &&
+                  Access::SandboxNpcMeshHandle(app) != npc_handle_before &&
+                  after_npc1_step->actor_skin_uploads >= uploads_before + 2U &&
+                  Access::HostMeshSnapshot(app).resident_slots == 6U,
+            "neutralizing NPC 0 continues animating shared npc_mesh_handle from living NPC 1 with 0 leaks");
+    }
 
     Access::ReleaseDiagnosticScene(app);
     const auto gpu_clean = Access::HostMeshSnapshot(app);
