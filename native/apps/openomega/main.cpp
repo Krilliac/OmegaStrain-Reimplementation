@@ -731,13 +731,19 @@ int main(const int argc, char** argv)
     if (options->mp_host_port)
     {
         std::cout << "OpenOmega multiplayer sandbox: mode=host port="
-                  << *options->mp_host_port << '\n';
+                  << *options->mp_host_port;
+        if (options->mp_player_name)
+            std::cout << " name=" << *options->mp_player_name;
+        std::cout << '\n';
     }
     else if (options->mp_join_target)
     {
         std::cout << "OpenOmega multiplayer sandbox: mode=join host="
                   << options->mp_join_target->CanonicalHost()
-                  << " port=" << options->mp_join_target->port << '\n';
+                  << " port=" << options->mp_join_target->port;
+        if (options->mp_player_name)
+            std::cout << " name=" << *options->mp_player_name;
+        std::cout << '\n';
     }
 
     if (options->frame_limit == 0)

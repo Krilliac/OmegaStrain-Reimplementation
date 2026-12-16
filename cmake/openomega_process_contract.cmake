@@ -204,12 +204,12 @@ endfunction()
 
 string(CONCAT openomega_usage
     "usage: openomega [-h|--help]\n"
-    "       openomega [--config=PATH] [--set=KEY=VALUE ...] "
+    "       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] "
     "[--frames=N [--capture-run [--replay-capture]]] "
     "[--screenshot-frame=N] "
     "[--data-root=PATH [--level=CODE]] [--probe-only] "
     "[--opening-movie=PATH | --opening-movie-member=NAME] "
-    "[--developer-diagnostics [--start-diagnostic-play] [--canonical-level-view | --3d-sandbox [--cooked-package=PATH] [--mp-host[=PORT] | --mp-join=HOST:PORT]]]\n"
+    "[--developer-diagnostics [--start-diagnostic-play] [--canonical-level-view | --3d-sandbox [--cooked-package=PATH] [--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]\n"
 )
 # E-0089's empty-profile startup exercises the bounded front-end model without entering the frame
 # loop; stdout remains the established process contract and no profile is implicitly created.
@@ -704,6 +704,49 @@ run_openomega_case(mp_join_rejects_bad_ipv4_without_leak FALSE ""
 run_openomega_case(mp_host_and_mp_join_mutually_exclusive FALSE ""
     "--mp-host and --mp-join are mutually exclusive\n${openomega_usage}"
     --developer-diagnostics --3d-sandbox --mp-host --mp-join=127.0.0.1:27960
+)
+string(CONCAT mp_host_named_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega multiplayer sandbox: mode=host port=28123 name=Agent_01\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(mp_host_with_name_zero_frames TRUE
+    "${mp_host_named_zero_frame_stdout}" ""
+    "--config=${explicit_empty_config}"
+    "--input-profile=${private_missing_data_root}/bindings.cfg"
+    --developer-diagnostics --3d-sandbox --mp-host=28123 --mp-name=Agent_01 --frames=0
+)
+string(CONCAT mp_join_named_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega multiplayer sandbox: mode=join host=127.0.0.1 port=28123 name=Bravo-02\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(mp_join_with_name_zero_frames TRUE
+    "${mp_join_named_zero_frame_stdout}" ""
+    "--config=${explicit_empty_config}"
+    --developer-diagnostics --3d-sandbox --mp-join=127.0.0.1:28123 --mp-name=Bravo-02 --frames=0
+)
+run_openomega_case(input_profile_zero_frames_keeps_non_mp_stdout_unchanged TRUE
+    "${zero_frame_stdout}" ""
+    "--config=${explicit_empty_config}"
+    "--input-profile=${private_missing_data_root}/bindings.cfg"
+    --frames=0
+)
+run_openomega_case(mp_name_requires_mp_host_or_join FALSE ""
+    "--mp-name requires --mp-host or --mp-join\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --mp-name=Agent_01
+)
+run_openomega_case(mp_name_rejects_bad_chars_without_leak FALSE ""
+    "--mp-name requires 1..24 characters from [A-Za-z0-9_-]\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --mp-host "--mp-name=PrivateUser.Secret!"
+)
+run_openomega_case(input_profile_rejects_empty FALSE ""
+    "--input-profile requires a valid path\n${openomega_usage}"
+    --input-profile=
+)
+run_openomega_case(input_profile_excludes_probe_only FALSE ""
+    "--probe-only cannot be combined with --input-profile\n${openomega_usage}"
+    --probe-only "--input-profile=${private_missing_data_root}/bindings.cfg"
 )
 
 directory_manifest("${native_save_directory}" native_save_after_contract)

@@ -22,9 +22,11 @@ constexpr std::string_view kOpeningMoviePrefix = "--opening-movie=";
 constexpr std::string_view kOpeningMovieMemberPrefix = "--opening-movie-member=";
 constexpr std::string_view kCookedPackagePrefix = "--cooked-package=";
 constexpr std::string_view kConfigPrefix = "--config=";
+constexpr std::string_view kInputProfilePrefix = "--input-profile=";
 constexpr std::string_view kSetPrefix = "--set=";
 constexpr std::string_view kMpHostPrefix = "--mp-host=";
 constexpr std::string_view kMpJoinPrefix = "--mp-join=";
+constexpr std::string_view kMpNamePrefix = "--mp-name=";
 constexpr std::size_t kMaximumDiagnosticOptionNameBytes = 64U;
 static_assert(kMaximumRunCaptureSessionFrames <=
               static_cast<std::size_t>(std::numeric_limits<int>::max()));
@@ -167,6 +169,40 @@ static_assert(kMaximumRunCaptureSessionFrames <=
 
     return target;
 }
+
+[[nodiscard]] bool IsValidLaunchInputProfilePath(
+    const std::string_view value) noexcept
+{
+    if (value.empty() || value.size() > kMaxLaunchInputProfilePathBytes)
+        return false;
+    for (const char ch : value)
+    {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20U || byte == 0x7FU)
+            return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsValidLaunchMpPlayerName(
+    const std::string_view value) noexcept
+{
+    if (value.empty() || value.size() > kMaxLaunchMpPlayerNameBytes)
+        return false;
+    for (const char ch : value)
+    {
+        const auto byte = static_cast<unsigned char>(ch);
+        const bool upper = byte >= static_cast<unsigned char>('A') &&
+                           byte <= static_cast<unsigned char>('Z');
+        const bool lower = byte >= static_cast<unsigned char>('a') &&
+                           byte <= static_cast<unsigned char>('z');
+        const bool digit = byte >= static_cast<unsigned char>('0') &&
+                           byte <= static_cast<unsigned char>('9');
+        if (!upper && !lower && !digit && ch != '_' && ch != '-')
+            return false;
+    }
+    return true;
+}
 } // namespace
 
 std::string LaunchMpJoinTarget::CanonicalHost() const
@@ -189,6 +225,7 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     bool saw_opening_movie_member = false;
     bool saw_cooked_package = false;
     bool saw_config = false;
+    bool saw_input_profile = false;
     bool saw_capture_run = false;
     bool saw_replay_capture = false;
     bool saw_probe_only = false;
@@ -197,6 +234,7 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     bool saw_sandbox_3d = false;
     bool saw_mp_host = false;
     bool saw_mp_join = false;
+    bool saw_mp_name = false;
     bool saw_developer_diagnostics = false;
     bool saw_help = false;
 
@@ -309,6 +347,18 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
             if (value.empty())
                 return std::unexpected("--config requires a path");
             result.config_path = std::filesystem::path(value);
+            continue;
+        }
+        if (argument.starts_with(kInputProfilePrefix))
+        {
+            if (saw_input_profile)
+                return std::unexpected("--input-profile may be specified only once");
+            saw_input_profile = true;
+            const std::string_view value =
+                argument.substr(kInputProfilePrefix.size());
+            if (!IsValidLaunchInputProfilePath(value))
+                return std::unexpected("--input-profile requires a valid path");
+            result.input_profile_path = std::filesystem::path(value);
             continue;
         }
         if (argument.starts_with(kSetPrefix))
@@ -427,6 +477,20 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
             result.mp_join_target = *parsed_target;
             continue;
         }
+        if (argument.starts_with(kMpNamePrefix))
+        {
+            if (saw_mp_name)
+                return std::unexpected("--mp-name may be specified only once");
+            saw_mp_name = true;
+            const std::string_view value = argument.substr(kMpNamePrefix.size());
+            if (!IsValidLaunchMpPlayerName(value))
+            {
+                return std::unexpected(
+                    "--mp-name requires 1..24 characters from [A-Za-z0-9_-]");
+            }
+            result.mp_player_name = std::string(value);
+            continue;
+        }
         if (argument == "--capture-run")
         {
             if (saw_capture_run)
@@ -484,6 +548,12 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.probe_only && result.mp_join_target)
         return std::unexpected(
             "--probe-only cannot be combined with --mp-join");
+    if (result.probe_only && result.mp_player_name)
+        return std::unexpected(
+            "--probe-only cannot be combined with --mp-name");
+    if (result.probe_only && result.input_profile_path)
+        return std::unexpected(
+            "--probe-only cannot be combined with --input-profile");
     if (result.probe_only && saw_developer_diagnostics)
         return std::unexpected(
             "--probe-only cannot be combined with --developer-diagnostics");
@@ -530,12 +600,18 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.mp_join_target && result.capture_run)
         return std::unexpected(
             "--mp-join cannot be combined with --capture-run");
+    if (result.mp_player_name && result.capture_run)
+        return std::unexpected(
+            "--mp-name cannot be combined with --capture-run");
     if (result.mp_host_port && result.canonical_level_view)
         return std::unexpected(
             "--mp-host cannot be combined with --canonical-level-view");
     if (result.mp_join_target && result.canonical_level_view)
         return std::unexpected(
             "--mp-join cannot be combined with --canonical-level-view");
+    if (result.mp_player_name && result.canonical_level_view)
+        return std::unexpected(
+            "--mp-name cannot be combined with --canonical-level-view");
     if (result.cooked_package_path && result.level_code)
         return std::unexpected(
             "--cooked-package cannot be combined with --level");
@@ -584,6 +660,9 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.mp_join_target && !result.sandbox_3d)
         return std::unexpected(
             "--mp-join requires --3d-sandbox");
+    if (result.mp_player_name && !result.mp_host_port && !result.mp_join_target)
+        return std::unexpected(
+            "--mp-name requires --mp-host or --mp-join");
     if (result.start_diagnostic_play && saw_frames && result.frame_limit == 0)
         return std::unexpected(
             "--start-diagnostic-play cannot be combined with --frames=0");
@@ -593,13 +672,13 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
 std::string_view LaunchUsage() noexcept
 {
     return "usage: openomega [-h|--help]\n"
-           "       openomega [--config=PATH] [--set=KEY=VALUE ...] "
+           "       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] "
            "[--frames=N [--capture-run [--replay-capture]]] "
            "[--screenshot-frame=N] "
            "[--data-root=PATH [--level=CODE]] [--probe-only] "
            "[--opening-movie=PATH | --opening-movie-member=NAME] "
            "[--developer-diagnostics [--start-diagnostic-play] "
            "[--canonical-level-view | --3d-sandbox [--cooked-package=PATH] "
-           "[--mp-host[=PORT] | --mp-join=HOST:PORT]]]\n";
+           "[--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]\n";
 }
 } // namespace omega::runtime

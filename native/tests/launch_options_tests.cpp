@@ -59,6 +59,7 @@ int LaunchOptionsFailureCount()
               !defaults->opening_movie_member &&
               !defaults->cooked_package_path &&
               !defaults->config_path &&
+              !defaults->input_profile_path &&
               defaults->config_overrides.empty() && !defaults->capture_run &&
               !defaults->replay_capture && !defaults->probe_only &&
               !defaults->start_diagnostic_play &&
@@ -66,6 +67,7 @@ int LaunchOptionsFailureCount()
               !defaults->sandbox_3d &&
               !defaults->mp_host_port &&
               !defaults->mp_join_target &&
+              !defaults->mp_player_name &&
               defaults->front_end_presentation_mode ==
                   omega::runtime::FrontEndPresentationMode::RetailRequired &&
               !defaults->show_help,
@@ -416,6 +418,104 @@ int LaunchOptionsFailureCount()
                          "--help"}),
         "--help cannot be combined with other options",
         "standalone help cannot mask --mp-host");
+
+    // --input-profile=PATH tests
+    auto with_input_profile =
+        Parse({"--input-profile=D:/Synthetic/input_bindings.cfg"});
+    Check(with_input_profile && with_input_profile->input_profile_path &&
+              with_input_profile->input_profile_path->generic_string() ==
+                  "D:/Synthetic/input_bindings.cfg",
+        "--input-profile preserves valid path without filesystem access");
+    auto sandbox_with_input_profile = Parse({"--developer-diagnostics",
+        "--3d-sandbox", "--input-profile=D:/Synthetic/custom.cfg",
+        "--mp-host=28123", "--mp-name=Agent_01-X"});
+    Check(sandbox_with_input_profile &&
+              sandbox_with_input_profile->input_profile_path &&
+              sandbox_with_input_profile->mp_host_port == 28123U &&
+              sandbox_with_input_profile->mp_player_name == "Agent_01-X",
+        "--input-profile and --mp-name compose with --mp-host");
+    auto join_with_mp_name = Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--mp-join=127.0.0.1:27960", "--mp-name=Bravo24CharsMaxName_1234"});
+    Check(join_with_mp_name && join_with_mp_name->mp_join_target &&
+              join_with_mp_name->mp_player_name == "Bravo24CharsMaxName_1234",
+        "--mp-name accepts exact 24-character sanitized name with --mp-join");
+    CheckError(Parse({"--input-profile"}),
+        "unknown option: --input-profile",
+        "bare --input-profile without value is rejected");
+    CheckError(Parse({"--input-profile=a.cfg", "--input-profile=b.cfg"}),
+        "--input-profile may be specified only once",
+        "duplicate --input-profile is rejected");
+    CheckSanitizedError(Parse({"--input-profile="}),
+        "--input-profile requires a valid path", {},
+        "empty --input-profile is rejected");
+    CheckSanitizedError(
+        Parse({"--input-profile=C:/Private/secret\n.cfg"}),
+        "--input-profile requires a valid path", {"C:/Private/secret"},
+        "--input-profile rejects newline control char without echoing path");
+    CheckSanitizedError(
+        Parse({"--input-profile=C:/Private/secret\x7f.cfg"}),
+        "--input-profile requires a valid path", {"C:/Private/secret"},
+        "--input-profile rejects DEL control char without echoing path");
+    {
+        const std::string oversized_input_profile =
+            "--input-profile=" +
+            std::string(omega::runtime::kMaxLaunchInputProfilePathBytes + 1U, 'a');
+        const std::array oversized_args{std::string_view(oversized_input_profile)};
+        CheckSanitizedError(omega::runtime::ParseLaunchOptions(oversized_args),
+            "--input-profile requires a valid path", {"aaaaaaaa"},
+            "--input-profile rejects paths above 4096-byte ceiling without echo");
+    }
+    CheckError(Parse({"--probe-only", "--input-profile=custom.cfg"}),
+        "--probe-only cannot be combined with --input-profile",
+        "--probe-only rejects --input-profile");
+
+    // --mp-name=NAME tests
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                         "--mp-name"}),
+        "unknown option: --mp-name",
+        "bare --mp-name without value is rejected");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                         "--mp-name=Alpha", "--mp-name=Bravo"}),
+        "--mp-name may be specified only once",
+        "duplicate --mp-name is rejected");
+    constexpr std::string_view mp_name_error =
+        "--mp-name requires 1..24 characters from [A-Za-z0-9_-]";
+    const std::array<std::string_view, 8U> invalid_mp_name_args = {
+        "--mp-name=",
+        "--mp-name=TwentyFiveCharactersLong1",
+        "--mp-name=Bad Space",
+        "--mp-name=Bad.Dot",
+        "--mp-name=Bad/Slash",
+        "--mp-name=PrivateSecret!",
+        "--mp-name=Ctrl\nName",
+        "--mp-name=Del\x7fName",
+    };
+    for (const std::string_view bad_name : invalid_mp_name_args)
+    {
+        CheckSanitizedError(
+            Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                bad_name}),
+            mp_name_error, {"PrivateSecret", "TwentyFiveCharactersLong1"},
+            "invalid --mp-name is rejected without echoing value");
+    }
+    CheckError(Parse({"--mp-name=Alpha"}),
+        "--mp-name requires --mp-host or --mp-join",
+        "--mp-name alone requires --mp-host or --mp-join");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--mp-name=Alpha"}),
+        "--mp-name requires --mp-host or --mp-join",
+        "--mp-name in 3d-sandbox still requires --mp-host or --mp-join");
+    CheckError(Parse({"--probe-only", "--mp-name=Alpha"}),
+        "--probe-only cannot be combined with --mp-name",
+        "--probe-only rejects --mp-name");
+    CheckError(Parse({"--developer-diagnostics", "--capture-run", "--frames=1",
+                         "--mp-name=Alpha"}),
+        "--mp-name cannot be combined with --capture-run",
+        "--capture-run rejects --mp-name");
+    CheckError(Parse({"--developer-diagnostics", "--canonical-level-view",
+                         "--mp-name=Alpha"}),
+        "--mp-name cannot be combined with --canonical-level-view",
+        "--canonical-level-view rejects --mp-name");
 
     auto content = Parse({"--data-root=D:/Owned Game", "--level=minsk", "--probe-only"});
     Check(content && content->frame_limit == -1 && content->data_root &&
@@ -807,14 +907,14 @@ int LaunchOptionsFailureCount()
 
     const std::string_view usage = omega::runtime::LaunchUsage();
     Check(usage == "usage: openomega [-h|--help]\n"
-                   "       openomega [--config=PATH] [--set=KEY=VALUE ...] "
+                   "       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] "
                    "[--frames=N [--capture-run [--replay-capture]]] "
                    "[--screenshot-frame=N] "
                    "[--data-root=PATH [--level=CODE]] [--probe-only] "
                    "[--opening-movie=PATH | --opening-movie-member=NAME] "
                    "[--developer-diagnostics [--start-diagnostic-play] "
                    "[--canonical-level-view | --3d-sandbox [--cooked-package=PATH] "
-                   "[--mp-host[=PORT] | --mp-join=HOST:PORT]]]\n",
-        "usage documents standalone help plus nested diagnostic, replay, level, and multiplayer dependencies");
+                   "[--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]\n",
+        "usage documents standalone help plus nested diagnostic, replay, level, input profile, and multiplayer dependencies");
     return failures;
 }
