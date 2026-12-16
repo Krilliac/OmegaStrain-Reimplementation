@@ -291,6 +291,32 @@ constexpr std::array<Float3IR, kDiagnosticHumanoidJointCount> kJointBindLocalOff
             "skinned mesh frame allocation failed"));
     }
 }
+
+[[nodiscard]] bool IsValidBlendWeight(const float weight) noexcept
+{
+    return std::isfinite(weight) && weight >= 0.0F && weight <= 1.0F;
+}
+
+[[nodiscard]] AnimatedActorResult<SkinnedMeshFrame> EvaluateValidatedActorPose(
+    const DiagnosticActorAsset& actor, const SkeletonTrsPose& pose) noexcept
+{
+    if (pose.joint_transforms.size() != actor.model.skeleton->joints.size())
+    {
+        return std::unexpected(MakeActorError(AnimatedActorErrorCode::PoseEvaluationFailed,
+            "skeleton TRS pose joint count does not match actor skeleton"));
+    }
+    const auto local_pose = ToPoseIR(pose);
+    if (!local_pose)
+    {
+        const AnimatedActorErrorCode code =
+            local_pose.error().code == AnimationClipErrorCode::AllocationFailed
+                ? AnimatedActorErrorCode::AllocationFailed
+                : AnimatedActorErrorCode::PoseEvaluationFailed;
+        return std::unexpected(
+            MakeActorError(code, "failed to convert TRS pose into PoseIR"));
+    }
+    return SkinPoseIntoFrame(actor, *local_pose);
+}
 } // namespace
 
 std::string_view AnimatedActorErrorCodeName(const AnimatedActorErrorCode code) noexcept
@@ -735,12 +761,86 @@ AnimatedActorResult<SkinnedMeshFrame> EvaluateBlendedAnimatedActorMesh(
         return std::unexpected(MakeActorError(AnimatedActorErrorCode::AnimationFailed,
             "failed to blend sampled actor poses"));
     }
-    const auto local_pose = ToPoseIR(*blended);
-    if (!local_pose)
+    return EvaluateValidatedActorPose(actor, *blended);
+}
+
+AnimatedActorResult<SkinnedMeshFrame> EvaluateAnimatedActorPose(
+    const DiagnosticActorAsset& actor, const SkeletonTrsPose& pose) noexcept
+{
+    if (const auto valid = ValidateActorAsset(actor); !valid)
+        return std::unexpected(valid.error());
+    return EvaluateValidatedActorPose(actor, pose);
+}
+
+AnimatedActorResult<SkinnedMeshFrame> EvaluateTacticalActorMesh(
+    const DiagnosticActorAsset& actor, const AnimationClip& idle_clip,
+    const AnimationClip& walk_clip, const AnimationClip& crouch_clip,
+    const AnimationClip& aim_clip, const float anim_time, const float walk_blend,
+    const float crouch_blend, const float aim_blend) noexcept
+{
+    if (const auto valid = ValidateActorAsset(actor); !valid)
+        return std::unexpected(valid.error());
+
+    if (!std::isfinite(anim_time) || !IsValidBlendWeight(walk_blend) ||
+        !IsValidBlendWeight(crouch_blend) || !IsValidBlendWeight(aim_blend))
     {
-        return std::unexpected(MakeActorError(AnimatedActorErrorCode::PoseEvaluationFailed,
-            "failed to convert blended TRS pose into PoseIR"));
+        return std::unexpected(MakeActorError(AnimatedActorErrorCode::AnimationFailed,
+            "tactical evaluation requires finite anim_time and blend weights in [0, 1]"));
     }
-    return SkinPoseIntoFrame(actor, *local_pose);
+
+    const SkeletonIR& skeleton = *actor.model.skeleton;
+    const auto idle_pose = SampleAnimationClip(idle_clip, skeleton, anim_time, true);
+    if (!idle_pose)
+    {
+        return std::unexpected(MakeActorError(AnimatedActorErrorCode::AnimationFailed,
+            "failed to sample idle clip for tactical actor evaluation"));
+    }
+    const auto walk_pose = SampleAnimationClip(walk_clip, skeleton, anim_time, true);
+    if (!walk_pose)
+    {
+        return std::unexpected(MakeActorError(AnimatedActorErrorCode::AnimationFailed,
+            "failed to sample walk clip for tactical actor evaluation"));
+    }
+
+    auto current_pose = BlendSkeletonPoses(*idle_pose, *walk_pose, walk_blend);
+    if (!current_pose)
+    {
+        return std::unexpected(MakeActorError(AnimatedActorErrorCode::AnimationFailed,
+            "failed to blend idle and walk poses for tactical actor evaluation"));
+    }
+
+    if (crouch_blend > 0.0F)
+    {
+        const auto crouch_pose = SampleAnimationClip(crouch_clip, skeleton, anim_time, true);
+        if (!crouch_pose)
+        {
+            return std::unexpected(MakeActorError(AnimatedActorErrorCode::AnimationFailed,
+                "failed to sample crouch clip for tactical actor evaluation"));
+        }
+        current_pose = BlendSkeletonPoses(*current_pose, *crouch_pose, crouch_blend);
+        if (!current_pose)
+        {
+            return std::unexpected(MakeActorError(AnimatedActorErrorCode::AnimationFailed,
+                "failed to blend crouch pose for tactical actor evaluation"));
+        }
+    }
+
+    if (aim_blend > 0.0F)
+    {
+        const auto aim_pose = SampleAnimationClip(aim_clip, skeleton, anim_time, true);
+        if (!aim_pose)
+        {
+            return std::unexpected(MakeActorError(AnimatedActorErrorCode::AnimationFailed,
+                "failed to sample aim clip for tactical actor evaluation"));
+        }
+        current_pose = BlendSkeletonPoses(*current_pose, *aim_pose, aim_blend);
+        if (!current_pose)
+        {
+            return std::unexpected(MakeActorError(AnimatedActorErrorCode::AnimationFailed,
+                "failed to blend aim pose for tactical actor evaluation"));
+        }
+    }
+
+    return EvaluateValidatedActorPose(actor, *current_pose);
 }
 } // namespace omega::runtime

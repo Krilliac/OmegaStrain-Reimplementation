@@ -9,6 +9,8 @@
 #include "omega/content/level_texture_store.h"
 #include "omega/persistence/save_database.h"
 #include "omega/profiles/campaign_progress.h"
+#include "omega/runtime/animated_actor_mesh.h"
+#include "omega/runtime/animation_clip.h"
 #include "omega/runtime/config_service.h"
 #include "omega/runtime/content_startup.h"
 #include "omega/runtime/cooked_sandbox_loader.h"
@@ -2955,6 +2957,343 @@ void TestWave9RegressionsTriggerReentryCrossFloorCoverAndSurviveNeutralize(
         }
     }
 }
+
+void TestTacticalCrouchAimBlendingAndCheckpoints(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 19. Wave 10 M4 live tactical crouch/aim animation blending and F6/F7
+    //     checkpoint blend preservation in --3d-sandbox.
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "tactical blending sandbox config parses");
+    if (!config)
+        return;
+
+    auto created = Access::CreateSandbox(std::move(*config), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+    Check(created.has_value(), "tactical blending 3D sandbox creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto vertex_dist = [](const omega::asset::Float3IR& a,
+                                const omega::asset::Float3IR& b) noexcept -> float {
+        const float dx = a.x - b.x;
+        const float dy = a.y - b.y;
+        const float dz = a.z - b.z;
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+
+    // Place player right beside the synthetic arena cover block ([-22..-14, 8..12, 0..12]).
+    Access::SetSandboxPlayerPosition(
+        app, omega::asset::Float3IR{.x = -18.0F, .y = 6.0F, .z = 2.0F});
+    constexpr float kDt = 1.0F / 60.0F;
+    Check(app.StepSandbox3D({}, kDt).has_value(), "tactical idle baseline step succeeds");
+    const auto idle_snap = app.sandbox_3d_snapshot();
+    Check(idle_snap && !idle_snap->player_in_cover &&
+              idle_snap->player_crouch_blend == 0.0F &&
+              idle_snap->player_aim_blend == 0.0F &&
+              !idle_snap->uses_cooked_animation_clips &&
+              idle_snap->cooked_animation_clip_count == 0U,
+        "standing idle baseline starts with zero crouch/aim blend and procedural clips");
+    if (!idle_snap)
+        return;
+
+    // (a) Snap into cover -> crouch_blend ramps > 0 on first step and reaches 1.0,
+    //     measurably shifting player_skinned_sample_vertex; leaving cover returns to 0.
+    Check(app.StepSandbox3D({.toggle_cover_pressed = true}, kDt).has_value(),
+        "tactical cover snap step succeeds");
+    const auto cover_first = app.sandbox_3d_snapshot();
+    Check(cover_first && cover_first->player_in_cover &&
+              cover_first->player_crouch_blend > 0.0F &&
+              cover_first->player_crouch_blend < 1.0F,
+        "snapping into cover ramps player_crouch_blend smoothly above 0 on first step");
+
+    for (int i = 0; i < 10; ++i)
+        static_cast<void>(app.StepSandbox3D({}, kDt));
+    const auto cover_full = app.sandbox_3d_snapshot();
+    Check(cover_full && cover_full->player_in_cover &&
+              cover_full->player_crouch_blend == 1.0F &&
+              vertex_dist(cover_full->player_skinned_sample_vertex,
+                  idle_snap->player_skinned_sample_vertex) > 0.05F,
+        "holding cover reaches player_crouch_blend == 1.0 and measurably shifts skinned sample vertex");
+
+    Check(app.StepSandbox3D({.toggle_cover_pressed = true}, kDt).has_value(),
+        "tactical cover exit step succeeds");
+    for (int i = 0; i < 10; ++i)
+        static_cast<void>(app.StepSandbox3D({}, kDt));
+    const auto cover_cleared = app.sandbox_3d_snapshot();
+    Check(cover_cleared && !cover_cleared->player_in_cover &&
+              cover_cleared->player_crouch_blend == 0.0F &&
+              vertex_dist(cover_cleared->player_skinned_sample_vertex,
+                  idle_snap->player_skinned_sample_vertex) < 1e-3F,
+        "leaving cover smoothly blends player_crouch_blend back to 0 and restores standing pose");
+
+    // (b) Hold fire -> aim_blend ramps > 0 and reaches 1.0, shifting skinned sample vertex.
+    Check(app.StepSandbox3D({.fire_held = true}, kDt).has_value(),
+        "tactical fire-aim first step succeeds");
+    const auto aim_first = app.sandbox_3d_snapshot();
+    Check(aim_first && aim_first->player_aim_blend > 0.0F &&
+              aim_first->player_aim_blend < 1.0F,
+        "holding fire ramps player_aim_blend smoothly above 0 on first step");
+
+    for (int i = 0; i < 10; ++i)
+        static_cast<void>(app.StepSandbox3D({.fire_held = true}, kDt));
+    const auto aim_full = app.sandbox_3d_snapshot();
+    Check(aim_full && aim_full->player_aim_blend == 1.0F &&
+              vertex_dist(aim_full->player_skinned_sample_vertex,
+                  idle_snap->player_skinned_sample_vertex) > 0.02F,
+        "holding fire reaches player_aim_blend == 1.0 and measurably shifts skinned sample vertex");
+
+    // Release fire back to zero, then build a combined intermediate crouch+aim pose and
+    // verify F6/F7 checkpoint capture/restore preserves both blend weights and skinned pose.
+    for (int i = 0; i < 10; ++i)
+        static_cast<void>(app.StepSandbox3D({}, kDt));
+    Check(app.StepSandbox3D({.toggle_cover_pressed = true}, kDt).has_value(),
+        "re-entering cover for checkpoint test succeeds");
+    for (int i = 0; i < 3; ++i)
+        static_cast<void>(app.StepSandbox3D({}, kDt));
+    for (int i = 0; i < 2; ++i)
+        static_cast<void>(app.StepSandbox3D({.fire_held = true}, kDt));
+
+    const auto pre_chk = app.sandbox_3d_snapshot();
+    Check(pre_chk && pre_chk->player_in_cover &&
+              pre_chk->player_crouch_blend > 0.5F &&
+              pre_chk->player_aim_blend > 0.1F &&
+              pre_chk->player_aim_blend < 1.0F,
+        "pre-checkpoint state has non-zero crouch and intermediate aim blend weights");
+    Check(app.CaptureSandbox3DCheckpoint().has_value(),
+        "F6 CaptureSandbox3DCheckpoint succeeds with active crouch+aim blends");
+
+    // Exit cover and release fire until both blends return to 0.
+    static_cast<void>(app.StepSandbox3D({.toggle_cover_pressed = true}, kDt));
+    for (int i = 0; i < 12; ++i)
+        static_cast<void>(app.StepSandbox3D({}, kDt));
+    const auto cleared_before_restore = app.sandbox_3d_snapshot();
+    Check(cleared_before_restore && !cleared_before_restore->player_in_cover &&
+              cleared_before_restore->player_crouch_blend == 0.0F &&
+              cleared_before_restore->player_aim_blend == 0.0F,
+        "live crouch and aim blends clear to 0 before F7 checkpoint restore");
+
+    Check(app.RestoreSandbox3DCheckpoint().has_value(),
+        "F7 RestoreSandbox3DCheckpoint succeeds");
+    const auto restored = app.sandbox_3d_snapshot();
+    Check(restored && pre_chk && restored->player_in_cover &&
+              std::fabs(restored->player_crouch_blend - pre_chk->player_crouch_blend) < 1e-5F &&
+              std::fabs(restored->player_aim_blend - pre_chk->player_aim_blend) < 1e-5F &&
+              vertex_dist(restored->player_skinned_sample_vertex,
+                  pre_chk->player_skinned_sample_vertex) < 1e-4F,
+        "F7 checkpoint restore preserves player_crouch_blend, player_aim_blend, and skinned sample vertex");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "tactical blending sandbox teardown leaves 0 resident meshes");
+}
+
+void TestCookedAnimationClipsBootHotReloadAndFallback(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 20. Wave 10 cooked AnimationClip boot, fail-soft skeleton-mismatch fallback,
+    //     F5 ReloadCookedSandboxPackage hot-reload of updated clips, and corrupt-file
+    //     rollback preserving live cooked clips untouched.
+    const auto actor_res = omega::runtime::BuildDiagnosticHumanoidActor();
+    Check(actor_res.has_value() && actor_res->model.skeleton.has_value(),
+        "diagnostic humanoid actor builds for cooked animation test");
+    if (!actor_res || !actor_res->model.skeleton)
+        return;
+    const omega::asset::SkeletonIR& skeleton = *actor_res->model.skeleton;
+
+    auto base_idle = omega::runtime::BuildDiagnosticIdleClip(skeleton);
+    auto base_walk = omega::runtime::BuildDiagnosticWalkClip(skeleton);
+    auto base_crouch = omega::runtime::BuildDiagnosticCrouchClip(skeleton);
+    Check(base_idle.has_value() && base_walk.has_value() && base_crouch.has_value(),
+        "procedural humanoid clips build for cooked override test");
+    if (!base_idle || !base_walk || !base_crouch)
+        return;
+
+    const auto proc_frame = omega::runtime::EvaluateAnimatedActorMesh(
+        *actor_res, *base_idle, 0.0F, true);
+    Check(proc_frame.has_value() && proc_frame->positions.size() > 200U,
+        "procedural idle reference frame evaluates cleanly");
+    if (!proc_frame || proc_frame->positions.size() <= 200U)
+        return;
+    const float proc_sample_z = proc_frame->positions[200U].z;
+
+    auto shift_pelvis_z = [](omega::runtime::AnimationClip clip,
+                             const float delta_z) -> omega::runtime::AnimationClip {
+        for (omega::runtime::AnimationJointTrack& track : clip.tracks)
+        {
+            if (track.joint_index == 0U)
+            {
+                for (omega::runtime::AnimationKeyframe& key : track.keyframes)
+                    key.transform.translation.z += delta_z;
+            }
+        }
+        return clip;
+    };
+
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path anim_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-cooked-anim-sandbox-" + std::to_string(stamp));
+    std::error_code dir_error;
+    std::filesystem::create_directories(anim_dir, dir_error);
+    const std::filesystem::path pkg_path = anim_dir / "tactical_anim.oocook";
+
+    const auto make_floor = []() -> omega::asset::SpatialMeshIR {
+        return omega::asset::SpatialMeshIR{
+            .vertices = {
+                {.x = -40.0F, .y = -40.0F, .z = 0.0F},
+                {.x = 40.0F, .y = -40.0F, .z = 0.0F},
+                {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+                {.x = -40.0F, .y = 40.0F, .z = 0.0F},
+            },
+            .triangles = {
+                {.vertex_indices = {0U, 1U, 2U}},
+                {.vertex_indices = {0U, 2U, 3U}},
+            },
+        };
+    };
+
+    // v1 package: valid 11-joint "idle" (+0.50 Z) + valid 11-joint "crouch" (-0.20 Z)
+    //             + mismatched 10-joint "aim" (must fail soft to procedural fallback!).
+    const auto v1_idle_cooked = omega::runtime::ConvertRuntimeAnimationClipToCooked(
+        shift_pelvis_z(*base_idle, 0.50F), "idle", true,
+        omega::runtime::kDiagnosticHumanoidJointCount);
+    const auto v1_crouch_cooked = omega::runtime::ConvertRuntimeAnimationClipToCooked(
+        shift_pelvis_z(*base_crouch, -0.20F), "crouch", true,
+        omega::runtime::kDiagnosticHumanoidJointCount);
+    auto v1_bad_aim_cooked = omega::runtime::ConvertRuntimeAnimationClipToCooked(
+        *base_idle, "aim", true, omega::runtime::kDiagnosticHumanoidJointCount);
+    Check(v1_idle_cooked.has_value() && v1_crouch_cooked.has_value() &&
+              v1_bad_aim_cooked.has_value(),
+        "v1 cooked animation clips convert cleanly");
+    if (v1_idle_cooked && v1_crouch_cooked && v1_bad_aim_cooked)
+    {
+        v1_bad_aim_cooked->tracks.pop_back();
+        v1_bad_aim_cooked->joint_count = omega::runtime::kDiagnosticHumanoidJointCount - 1U;
+
+        omega::asset::CookedAssetPackage pkg_v1{};
+        pkg_v1.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "levels/anim_floor",
+            .payload = make_floor(),
+        });
+        pkg_v1.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "anim/idle",
+            .payload = *v1_idle_cooked,
+        });
+        pkg_v1.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "anim/crouch",
+            .payload = *v1_crouch_cooked,
+        });
+        pkg_v1.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "anim/aim_mismatched",
+            .payload = *v1_bad_aim_cooked,
+        });
+
+        const auto wrote_v1 = omega::asset::WriteCookedPackageAtomic(pkg_path, pkg_v1);
+        auto loaded_v1 = omega::runtime::LoadCookedSandboxSceneFromFile(pkg_path);
+        auto config = omega::runtime::ParseConfigText("");
+        Check(!dir_error && wrote_v1.has_value() && loaded_v1.has_value() && config.has_value(),
+            "v1 cooked animation package writes and loads");
+        if (wrote_v1 && loaded_v1 && config)
+        {
+            auto created = Access::CreateSandbox(std::move(*config), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                false, std::nullopt, std::move(*loaded_v1), pkg_path);
+            Check(created.has_value(), "3D sandbox boots with cooked animation package v1");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_host0 = Access::HostGpuSnapshot(app);
+                const auto snap_v1 = app.sandbox_3d_snapshot();
+                Check(snap_v1 && snap_v1->uses_cooked_animation_clips &&
+                          snap_v1->cooked_animation_clip_count == 2U &&
+                          std::fabs((snap_v1->player_skinned_sample_vertex.z - proc_sample_z) -
+                                    0.50F) < 0.02F,
+                    "booting with cooked idle/crouch (+ mismatched 10-joint aim) loads 2 overrides, fails soft on mismatch, and drives skinned pose with cooked idle");
+
+                // v2 package: updated "idle" (+1.10 Z), "crouch", and "walk" (3 overrides).
+                const auto v2_idle_cooked = omega::runtime::ConvertRuntimeAnimationClipToCooked(
+                    shift_pelvis_z(*base_idle, 1.10F), "idle", true,
+                    omega::runtime::kDiagnosticHumanoidJointCount);
+                const auto v2_walk_cooked = omega::runtime::ConvertRuntimeAnimationClipToCooked(
+                    *base_walk, "walk", true,
+                    omega::runtime::kDiagnosticHumanoidJointCount);
+                Check(v2_idle_cooked.has_value() && v2_walk_cooked.has_value(),
+                    "v2 cooked animation clips convert cleanly");
+                if (v2_idle_cooked && v2_walk_cooked)
+                {
+                    omega::asset::CookedAssetPackage pkg_v2{};
+                    pkg_v2.chunks.push_back(omega::asset::CookedAssetChunk{
+                        .key = "levels/anim_floor",
+                        .payload = make_floor(),
+                    });
+                    pkg_v2.chunks.push_back(omega::asset::CookedAssetChunk{
+                        .key = "anim/idle",
+                        .payload = *v2_idle_cooked,
+                    });
+                    pkg_v2.chunks.push_back(omega::asset::CookedAssetChunk{
+                        .key = "anim/crouch",
+                        .payload = *v1_crouch_cooked,
+                    });
+                    pkg_v2.chunks.push_back(omega::asset::CookedAssetChunk{
+                        .key = "anim/walk",
+                        .payload = *v2_walk_cooked,
+                    });
+                    Check(omega::asset::WriteCookedPackageAtomic(pkg_path, pkg_v2).has_value(),
+                        "v2 cooked animation package writes atomically");
+
+                    const auto reloaded_v2 = app.ReloadCookedSandboxPackage();
+                    const auto snap_v2 = app.sandbox_3d_snapshot();
+                    Check(reloaded_v2.has_value() && *reloaded_v2 == 2U && snap_v2 &&
+                              snap_v2->uses_cooked_animation_clips &&
+                              snap_v2->cooked_animation_clip_count == 3U &&
+                              std::fabs((snap_v2->player_skinned_sample_vertex.z - proc_sample_z) -
+                                        1.10F) < 0.02F &&
+                              Access::HostMeshSnapshot(app).resident_slots == 5U &&
+                              Access::HostGpuSnapshot(app).textures.resident_slots ==
+                                  gpu_host0.textures.resident_slots,
+                        "F5 ReloadCookedSandboxPackage hot-reloads updated cooked animation clips (count=3, new idle Z=+1.10) with zero GPU leaks");
+
+                    // Corrupt package on disk -> reload fails closed and preserves v2 live clips.
+                    auto serialized_v2 = omega::asset::SerializeCookedPackage(pkg_v2);
+                    Check(serialized_v2.has_value() && serialized_v2->size() > 64U,
+                        "v2 cooked animation package serializes for corruption check");
+                    if (serialized_v2 && serialized_v2->size() > 64U)
+                    {
+                        (*serialized_v2)[serialized_v2->size() - 1U] ^= std::byte{0x01U};
+                        Check(WriteFixtureBytes(pkg_path, *serialized_v2),
+                            "corrupted animation package writes over reload path");
+                        const auto bad_reload = app.ReloadCookedSandboxPackage();
+                        const auto step_after_bad = app.StepSandbox3D({}, 1.0F / 60.0F);
+                        const auto snap_after_bad = app.sandbox_3d_snapshot();
+                        Check(!bad_reload.has_value() && step_after_bad.has_value() &&
+                                  snap_after_bad &&
+                                  snap_after_bad->cooked_cache_generation == 2U &&
+                                  snap_after_bad->uses_cooked_animation_clips &&
+                                  snap_after_bad->cooked_animation_clip_count == 3U &&
+                                  std::fabs((snap_after_bad->player_skinned_sample_vertex.z -
+                                             proc_sample_z) -
+                                            1.10F) < 0.02F,
+                            "corrupt package reload fails closed and preserves prior v2 cooked animation clips untouched");
+                    }
+                }
+
+                Access::ReleaseDiagnosticScene(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots + 2U ==
+                              gpu_host0.textures.resident_slots,
+                    "cooked animation sandbox teardown leaves 0 resident meshes and releases both textures");
+            }
+        }
+    }
+
+    std::error_code rm_error;
+    std::filesystem::remove_all(anim_dir, rm_error);
+}
 } // namespace
 
 int main()
@@ -2993,6 +3332,8 @@ int main()
     TestResearchFacilityManifestCoverAndCheckpoints(settings);
     TestInputProfileFileAutoLoadAndFailSoft(settings);
     TestWave9RegressionsTriggerReentryCrossFloorCoverAndSurviveNeutralize(settings);
+    TestTacticalCrouchAimBlendingAndCheckpoints(settings);
+    TestCookedAnimationClipsBootHotReloadAndFallback(settings);
 
     if (failures != 0)
     {

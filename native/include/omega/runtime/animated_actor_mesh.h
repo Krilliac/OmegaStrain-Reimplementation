@@ -124,4 +124,22 @@ using AnimatedActorResult = std::expected<Value, AnimatedActorError>;
     const DiagnosticActorAsset& actor, const AnimationClip& clip_a, float time_a,
     const AnimationClip& clip_b, float time_b, float blend_alpha, bool looping_a = true,
     bool looping_b = true) noexcept;
+
+// [any thread; reentrant] Evaluates a pre-blended local TRS pose onto `actor`, validating actor
+// invariants and exact joint count against `actor.model.skeleton->joints.size()`, converting
+// `pose` via ToPoseIR, and running EvaluatePose -> ComposeSkinningMatrices -> SkinVertexPosition
+// into an owned, finite, bounds-checked SkinnedMeshFrame.
+[[nodiscard]] AnimatedActorResult<SkinnedMeshFrame> EvaluateAnimatedActorPose(
+    const DiagnosticActorAsset& actor, const SkeletonTrsPose& pose) noexcept;
+
+// [any thread; reentrant] Evaluates a multi-layer tactical pose onto `actor`: validates finite
+// `anim_time` and all blend weights in [0, 1], samples looping Idle and Walk clips, blends
+// locomotion via BlendSkeletonPoses(idle, walk, walk_blend), optionally blends Crouch when
+// `crouch_blend > 0`, optionally blends Aim when `aim_blend > 0`, and evaluates via
+// EvaluateAnimatedActorPose into an owned, finite, bounds-checked SkinnedMeshFrame.
+[[nodiscard]] AnimatedActorResult<SkinnedMeshFrame> EvaluateTacticalActorMesh(
+    const DiagnosticActorAsset& actor, const AnimationClip& idle_clip,
+    const AnimationClip& walk_clip, const AnimationClip& crouch_clip,
+    const AnimationClip& aim_clip, float anim_time, float walk_blend,
+    float crouch_blend, float aim_blend) noexcept;
 } // namespace omega::runtime

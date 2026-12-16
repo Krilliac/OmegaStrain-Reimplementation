@@ -2459,8 +2459,9 @@ OmegaApp::BuildSandbox3DScenePresentation(
     }
     sandbox.floor_cover_scratch.reserve(sandbox.cover_segments.size());
 
-    // Build the rigged 11-joint project-authored diagnostic humanoid + idle/walk clips
-    // and upload skinned actor meshes for player and NPC (plus trigger & projectile markers).
+    // Build the rigged 11-joint project-authored diagnostic humanoid + procedural
+    // idle/walk/crouch/aim clips and upload skinned actor meshes for player and NPC
+    // (plus trigger & projectile markers).
     auto built_actor = runtime::BuildDiagnosticHumanoidActor();
     if (!built_actor || !built_actor->model.skeleton.has_value())
     {
@@ -2469,13 +2470,16 @@ OmegaApp::BuildSandbox3DScenePresentation(
     }
     auto built_idle = runtime::BuildDiagnosticIdleClip(*built_actor->model.skeleton);
     auto built_walk = runtime::BuildDiagnosticWalkClip(*built_actor->model.skeleton);
-    if (!built_idle || !built_walk)
+    auto built_crouch = runtime::BuildDiagnosticCrouchClip(*built_actor->model.skeleton);
+    auto built_aim = runtime::BuildDiagnosticAimClip(*built_actor->model.skeleton);
+    if (!built_idle || !built_walk || !built_crouch || !built_aim)
     {
         return std::unexpected(
             std::string{"3D sandbox diagnostic humanoid clip creation failed"});
     }
-    auto initial_skin = runtime::EvaluateBlendedAnimatedActorMesh(
-        *built_actor, *built_idle, 0.0F, *built_walk, 0.0F, 0.0F, true, true);
+    auto initial_skin = runtime::EvaluateTacticalActorMesh(
+        *built_actor, *built_idle, *built_walk, *built_crouch, *built_aim,
+        0.0F, 0.0F, 0.0F, 0.0F);
     if (!initial_skin || initial_skin->positions.empty() || initial_skin->indices.empty())
     {
         return std::unexpected(
@@ -2484,6 +2488,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
     sandbox.humanoid_actor = std::move(*built_actor);
     sandbox.humanoid_idle_clip = std::move(*built_idle);
     sandbox.humanoid_walk_clip = std::move(*built_walk);
+    sandbox.humanoid_crouch_clip = std::move(*built_crouch);
+    sandbox.humanoid_aim_clip = std::move(*built_aim);
     sandbox.skinned_actors_active = true;
     sandbox.player_skinned_sample_vertex = initial_skin->positions[std::min(
         kSandboxSkinnedSampleVertexIndex, initial_skin->positions.size() - 1U)];
@@ -4949,7 +4955,7 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
             log_->Error("startup", created_sandbox.error());
             return std::unexpected(std::move(created_sandbox.error()));
         }
-        if (cooked_sandbox_path_ && cooked_ptr != nullptr &&
+        if (cooked_ptr != nullptr &&
             cooked_sandbox_scene->staged_package.has_value())
         {
             if (!cooked_asset_cache_)
@@ -4964,6 +4970,7 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
                 if (published)
                 {
                     (*created_sandbox)->sandbox->cooked_cache_generation = *published;
+                    ApplyCookedSandboxAnimationClips(*(*created_sandbox)->sandbox);
                 }
                 else
                 {
@@ -4990,8 +4997,10 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
         }
         AttachSandbox3DRealtimeAudio();
         StartSandbox3DMultiplayerSession();
-        if (diagnostic_scene_presentation_->sandbox->mp_session &&
-            diagnostic_scene_presentation_->sandbox->mp_session->IsRunning())
+        if ((diagnostic_scene_presentation_->sandbox->mp_session &&
+                diagnostic_scene_presentation_->sandbox->mp_session->IsRunning()) ||
+            diagnostic_scene_presentation_->sandbox->player_skin_dirty ||
+            diagnostic_scene_presentation_->sandbox->npc_skin_dirty)
         {
             static_cast<void>(RefreshSandbox3DDrawList());
         }
@@ -8487,6 +8496,10 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .skinned_actors_active = s.skinned_actors_active,
         .player_anim_time = s.player_anim_time,
         .player_walk_blend = s.player_walk_blend,
+        .player_crouch_blend = s.player_crouch_blend,
+        .player_aim_blend = s.player_aim_blend,
+        .uses_cooked_animation_clips = s.uses_cooked_animation_clips,
+        .cooked_animation_clip_count = s.cooked_animation_clip_count,
         .player_skinned_sample_vertex = s.player_skinned_sample_vertex,
         .actor_skin_uploads = s.actor_skin_uploads,
         .stealth_noise_alerts_triggered = s.stealth_noise_alerts_triggered,
@@ -8770,6 +8783,31 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                 sandbox.active_cover_segment_index.reset();
             }
         }
+    }
+
+    // Smoothly ramp tactical crouch and aim animation blends toward live cover/fire state.
+    if (sandbox.skinned_actors_active)
+    {
+        const float blend_step = std::min(1.0F, safe_anim_dt * 8.0F);
+        const float crouch_target =
+            (sandbox.player_in_cover && sandbox.player_health.alive) ? 1.0F : 0.0F;
+        const float aim_target =
+            (input.fire_held && sandbox.player_health.alive) ? 1.0F : 0.0F;
+        auto ramp_blend = [&](float& value, const float target) noexcept {
+            const float current = std::clamp(SanitizeFiniteOrZero(value), 0.0F, 1.0F);
+            float next = current;
+            if (current < target)
+                next = std::min(target, current + blend_step);
+            else if (current > target)
+                next = std::max(target, current - blend_step);
+            if (next != value)
+            {
+                value = next;
+                sandbox.player_skin_dirty = true;
+            }
+        };
+        ramp_blend(sandbox.player_crouch_blend, crouch_target);
+        ramp_blend(sandbox.player_aim_blend, aim_target);
     }
 
     bool objectives_progressed = false;
@@ -9482,12 +9520,16 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                                         runtime::RenderMeshHandle& handle_ref,
                                         const float anim_time,
                                         const float walk_blend,
+                                        const float crouch_blend,
+                                        const float aim_blend,
                                         const std::uint32_t palette_band,
                                         const bool update_actor_handle,
                                         asset::Float3IR* const out_sample) {
-            auto frame = runtime::EvaluateBlendedAnimatedActorMesh(
-                sandbox.humanoid_actor, sandbox.humanoid_idle_clip, anim_time,
-                sandbox.humanoid_walk_clip, anim_time, walk_blend, true, true);
+            auto frame = runtime::EvaluateTacticalActorMesh(
+                sandbox.humanoid_actor, sandbox.humanoid_idle_clip,
+                sandbox.humanoid_walk_clip, sandbox.humanoid_crouch_clip,
+                sandbox.humanoid_aim_clip, anim_time, walk_blend,
+                crouch_blend, aim_blend);
             if (!frame || frame->positions.empty() || frame->indices.empty())
                 return;
             auto shaded = BuildShadedHumanoidGeometry(*frame, palette_band);
@@ -9520,7 +9562,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         {
             replace_skinned_mesh(sandbox.player_mesh_slot_index,
                 sandbox.player_mesh_handle, sandbox.player_anim_time,
-                sandbox.player_walk_blend, 0U, true,
+                sandbox.player_walk_blend, sandbox.player_crouch_blend,
+                sandbox.player_aim_blend, 0U, true,
                 &sandbox.player_skinned_sample_vertex);
             sandbox.player_skin_dirty = false;
         }
@@ -9553,7 +9596,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                           : 1U);
             replace_skinned_mesh(sandbox.npc_mesh_slot_index,
                 sandbox.npc_mesh_handle, anim_npc.anim_time,
-                anim_npc.walk_blend, npc_band, false, nullptr);
+                anim_npc.walk_blend, 0.0F, 0.0F, npc_band, false, nullptr);
 
             // When both living and neutralized NPCs coexist, maintain a distinct
             // Band 3 (slate) neutralized mesh so living (amber/crimson) and
@@ -9562,9 +9605,10 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             {
                 if (!sandbox.npc_neutralized_mesh_handle.valid())
                 {
-                    auto neut_frame = runtime::EvaluateBlendedAnimatedActorMesh(
-                        sandbox.humanoid_actor, sandbox.humanoid_idle_clip, 0.0F,
-                        sandbox.humanoid_walk_clip, 0.0F, 0.0F, true, true);
+                    auto neut_frame = runtime::EvaluateTacticalActorMesh(
+                        sandbox.humanoid_actor, sandbox.humanoid_idle_clip,
+                        sandbox.humanoid_walk_clip, sandbox.humanoid_crouch_clip,
+                        sandbox.humanoid_aim_clip, 0.0F, 0.0F, 0.0F, 0.0F);
                     if (neut_frame && !neut_frame->positions.empty() &&
                         !neut_frame->indices.empty())
                     {
@@ -9626,15 +9670,20 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             }
             const bool peer_moving =
                 (peer_pose.flags & multiplayer::kSandboxPoseFlagMoving) != 0U;
+            const bool peer_crouching =
+                (peer_pose.flags & multiplayer::kSandboxPoseFlagCrouching) != 0U;
+            const bool peer_firing =
+                (peer_pose.flags & multiplayer::kSandboxPoseFlagFiring) != 0U;
             const bool peer_down =
                 (peer_pose.flags & multiplayer::kSandboxPoseFlagNeutralized) != 0U;
             const std::uint32_t peer_band = peer_down ? 3U : 4U;
-            auto peer_frame = runtime::EvaluateBlendedAnimatedActorMesh(
+            auto peer_frame = runtime::EvaluateTacticalActorMesh(
                 sandbox.humanoid_actor, sandbox.humanoid_idle_clip,
-                peer_anim_phase,
-                sandbox.humanoid_walk_clip,
-                peer_anim_phase,
-                peer_moving ? 1.0F : 0.0F, true, true);
+                sandbox.humanoid_walk_clip, sandbox.humanoid_crouch_clip,
+                sandbox.humanoid_aim_clip, peer_anim_phase,
+                peer_moving ? 1.0F : 0.0F,
+                peer_crouching ? 1.0F : 0.0F,
+                peer_firing ? 1.0F : 0.0F);
             if (!peer_frame || peer_frame->positions.empty() ||
                 peer_frame->indices.empty())
             {
@@ -10025,6 +10074,63 @@ void OmegaApp::StartSandbox3DMultiplayerSession() noexcept
     }
 }
 
+void OmegaApp::ApplyCookedSandboxAnimationClips(Sandbox3DState& sandbox) noexcept
+{
+    sandbox.uses_cooked_animation_clips = false;
+    sandbox.cooked_animation_clip_count = 0U;
+    if (!cooked_asset_cache_ || !sandbox.humanoid_actor.model.skeleton.has_value())
+        return;
+    const std::shared_ptr<const runtime::CookedAssetSnapshot> snapshot =
+        cooked_asset_cache_->ActiveSnapshot();
+    if (!snapshot)
+        return;
+
+    const asset::SkeletonIR& skeleton = *sandbox.humanoid_actor.model.skeleton;
+    std::uint32_t loaded_count = 0U;
+
+    auto try_override = [&](const std::string_view clip_name,
+                            runtime::AnimationClip& target_clip) noexcept {
+        const std::shared_ptr<const asset::CookedAnimationClipIR> cooked =
+            snapshot->FindAnimationClipByName(clip_name);
+        if (!cooked)
+            return;
+        auto converted = runtime::ConvertCookedAnimationClipToRuntime(*cooked, skeleton);
+        if (!converted)
+        {
+            if (log_ != nullptr)
+            {
+                try
+                {
+                    log_->Warning("sandbox_3d",
+                        "cooked animation clip override rejected [" +
+                            std::string(runtime::AnimationClipErrorCodeName(
+                                converted.error().code)) +
+                            "]; keeping procedural fallback");
+                }
+                catch (...)
+                {
+                }
+            }
+            return;
+        }
+        target_clip = std::move(*converted);
+        ++loaded_count;
+    };
+
+    try_override("idle", sandbox.humanoid_idle_clip);
+    try_override("walk", sandbox.humanoid_walk_clip);
+    try_override("crouch", sandbox.humanoid_crouch_clip);
+    try_override("aim", sandbox.humanoid_aim_clip);
+
+    sandbox.cooked_animation_clip_count = loaded_count;
+    sandbox.uses_cooked_animation_clips = (loaded_count > 0U);
+    if (sandbox.uses_cooked_animation_clips)
+    {
+        sandbox.player_skin_dirty = true;
+        sandbox.npc_skin_dirty = true;
+    }
+}
+
 std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
 {
     if (!sandbox_3d_active())
@@ -10040,6 +10146,8 @@ std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
         .player_yaw = sandbox.player_yaw,
         .player_anim_time = sandbox.player_anim_time,
         .player_walk_blend = sandbox.player_walk_blend,
+        .player_crouch_blend = sandbox.player_crouch_blend,
+        .player_aim_blend = sandbox.player_aim_blend,
         .player_state = sandbox.player_state,
         .player_health = sandbox.player_health,
         .player_weapon = sandbox.player_weapon,
@@ -10084,6 +10192,8 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
     sandbox.player_yaw = chk.player_yaw;
     sandbox.player_anim_time = chk.player_anim_time;
     sandbox.player_walk_blend = chk.player_walk_blend;
+    sandbox.player_crouch_blend = chk.player_crouch_blend;
+    sandbox.player_aim_blend = chk.player_aim_blend;
     sandbox.player_state = chk.player_state;
     sandbox.player_health = chk.player_health;
     sandbox.player_weapon = chk.player_weapon;
@@ -10169,6 +10279,7 @@ OmegaApp::ReloadCookedSandboxPackage()
     (*candidate)->sandbox->cooked_cache_generation = *published;
     (*candidate)->sandbox->cooked_reload_count = prior_reload_count + 1U;
     (*candidate)->sandbox->campaign_progress_saves = prior_campaign_saves;
+    ApplyCookedSandboxAnimationClips(*(*candidate)->sandbox);
 
     std::unique_ptr<DiagnosticScenePresentation> prior_presentation =
         std::move(diagnostic_scene_presentation_);
@@ -10185,8 +10296,10 @@ OmegaApp::ReloadCookedSandboxPackage()
     }
     AttachSandbox3DRealtimeAudio();
     StartSandbox3DMultiplayerSession();
-    if (diagnostic_scene_presentation_->sandbox->mp_session &&
-        diagnostic_scene_presentation_->sandbox->mp_session->IsRunning())
+    if ((diagnostic_scene_presentation_->sandbox->mp_session &&
+            diagnostic_scene_presentation_->sandbox->mp_session->IsRunning()) ||
+        diagnostic_scene_presentation_->sandbox->player_skin_dirty ||
+        diagnostic_scene_presentation_->sandbox->npc_skin_dirty)
     {
         static_cast<void>(RefreshSandbox3DDrawList());
     }

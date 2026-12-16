@@ -173,6 +173,10 @@ struct Sandbox3DSnapshot
     bool skinned_actors_active = false;
     float player_anim_time = 0.0F;
     float player_walk_blend = 0.0F;
+    float player_crouch_blend = 0.0F;
+    float player_aim_blend = 0.0F;
+    bool uses_cooked_animation_clips = false;
+    std::uint32_t cooked_animation_clip_count = 0U;
     asset::Float3IR player_skinned_sample_vertex{};
     std::uint64_t actor_skin_uploads = 0U;
     std::uint32_t stealth_noise_alerts_triggered = 0U;
@@ -668,6 +672,8 @@ private:
             float player_yaw = 0.0F;
             float player_anim_time = 0.0F;
             float player_walk_blend = 0.0F;
+            float player_crouch_blend = 0.0F;
+            float player_aim_blend = 0.0F;
             gameplay::CharacterState player_state{};
             gameplay::HealthState player_health{};
             gameplay::WeaponState player_weapon{};
@@ -766,9 +772,15 @@ private:
         runtime::DiagnosticActorAsset humanoid_actor{};
         runtime::AnimationClip humanoid_idle_clip{};
         runtime::AnimationClip humanoid_walk_clip{};
+        runtime::AnimationClip humanoid_crouch_clip{};
+        runtime::AnimationClip humanoid_aim_clip{};
         bool skinned_actors_active = false;
         float player_anim_time = 0.0F;
         float player_walk_blend = 0.0F;
+        float player_crouch_blend = 0.0F;
+        float player_aim_blend = 0.0F;
+        bool uses_cooked_animation_clips = false;
+        std::uint32_t cooked_animation_clip_count = 0U;
         asset::Float3IR player_skinned_sample_vertex{};
         bool player_skin_dirty = false;
         bool npc_skin_dirty = false;
@@ -875,6 +887,11 @@ private:
     // when --mp-host or --mp-join was configured for --3d-sandbox (fail-soft on
     // socket/bind failure so local sandbox play continues cleanly).
     void StartSandbox3DMultiplayerSession() noexcept;
+    // [game/main thread; no concurrent use] Applies optional cooked AnimationClip
+    // overrides ("idle", "walk", "crouch", "aim") from the active CookedAssetCache
+    // snapshot onto `sandbox`, failing soft to procedural clips on missing or
+    // skeleton-mismatched chunks and marking actor skins dirty when overrides apply.
+    void ApplyCookedSandboxAnimationClips(Sandbox3DState& sandbox) noexcept;
     // [game/main/render thread; no concurrent use] Clears commands before releasing exact resident
     // generations in reverse upload order. The host remains the final cleanup authority.
     void ReleaseDiagnosticScenePresentation() noexcept;

@@ -35,8 +35,12 @@ using omega::runtime::ConvertCookedAnimationClipToRuntime;
 using omega::runtime::ConvertRuntimeAnimationClipToCooked;
 using omega::runtime::DiagnosticActorAsset;
 using omega::runtime::EvaluateAnimatedActorMesh;
+using omega::runtime::EvaluateAnimatedActorPose;
 using omega::runtime::EvaluateBlendedAnimatedActorMesh;
+using omega::runtime::EvaluateTacticalActorMesh;
 using omega::runtime::kDiagnosticHumanoidJointCount;
+using omega::runtime::SampleAnimationClip;
+using omega::runtime::SkeletonTrsPose;
 using omega::runtime::SkinnedMeshFrame;
 using omega::runtime::ValidateAnimationClip;
 
@@ -369,12 +373,155 @@ void TestCrouchAimAndCookedPackageRoundTrip()
             "cooked clip with 10 joints fails closed against 11-joint diagnostic skeleton");
     }
 }
+
+void TestEvaluatePoseAndTacticalActorMesh()
+{
+    const auto actor_res = BuildDiagnosticHumanoidActor();
+    Check(actor_res.has_value(), "BuildDiagnosticHumanoidActor succeeds for tactical pose tests");
+    if (!actor_res)
+        return;
+    const DiagnosticActorAsset& actor = *actor_res;
+    const auto& skeleton = *actor.model.skeleton;
+
+    const auto idle_res = BuildDiagnosticIdleClip(skeleton);
+    const auto walk_res = BuildDiagnosticWalkClip(skeleton);
+    const auto crouch_res = BuildDiagnosticCrouchClip(skeleton);
+    const auto aim_res = BuildDiagnosticAimClip(skeleton);
+    Check(idle_res.has_value() && walk_res.has_value() && crouch_res.has_value() &&
+              aim_res.has_value(),
+        "tactical pose tests build idle, walk, crouch, and aim clips");
+    if (!idle_res || !walk_res || !crouch_res || !aim_res)
+        return;
+
+    // EvaluateAnimatedActorPose reproduces single-clip evaluation and computes valid bounds.
+    constexpr float kSampleTime = 0.25F;
+    const auto sampled_walk = SampleAnimationClip(*walk_res, skeleton, kSampleTime, true);
+    const auto direct_walk = EvaluateAnimatedActorMesh(actor, *walk_res, kSampleTime, true);
+    Check(sampled_walk.has_value() && direct_walk.has_value(),
+        "sampling and direct evaluation of walk clip succeed");
+    if (sampled_walk && direct_walk)
+    {
+        const auto pose_frame = EvaluateAnimatedActorPose(actor, *sampled_walk);
+        Check(pose_frame.has_value() && MaxVertexDelta(*pose_frame, *direct_walk) < 1e-4F,
+            "EvaluateAnimatedActorPose matches EvaluateAnimatedActorMesh for sampled TRS pose");
+
+        // Fail-closed rejections for EvaluateAnimatedActorPose.
+        SkeletonTrsPose wrong_size = *sampled_walk;
+        wrong_size.joint_transforms.pop_back();
+        const auto bad_size = EvaluateAnimatedActorPose(actor, wrong_size);
+        Check(!bad_size && bad_size.error().code == AnimatedActorErrorCode::PoseEvaluationFailed,
+            "EvaluateAnimatedActorPose rejects joint-count mismatch fail-closed");
+
+        SkeletonTrsPose non_finite = *sampled_walk;
+        non_finite.joint_transforms[0U].translation.z = std::numeric_limits<float>::quiet_NaN();
+        const auto bad_finite = EvaluateAnimatedActorPose(actor, non_finite);
+        Check(!bad_finite &&
+                  bad_finite.error().code == AnimatedActorErrorCode::PoseEvaluationFailed,
+            "EvaluateAnimatedActorPose rejects non-finite joint translation fail-closed");
+
+        SkeletonTrsPose non_unit = *sampled_walk;
+        non_unit.joint_transforms[0U].rotation = {0.0F, 0.0F, 0.0F, 0.0F};
+        const auto bad_quat = EvaluateAnimatedActorPose(actor, non_unit);
+        Check(!bad_quat && bad_quat.error().code == AnimatedActorErrorCode::PoseEvaluationFailed,
+            "EvaluateAnimatedActorPose rejects zero/non-unit quaternion fail-closed");
+
+        DiagnosticActorAsset corrupt = actor;
+        corrupt.inverse_bind_transforms.pop_back();
+        const auto bad_actor = EvaluateAnimatedActorPose(corrupt, *sampled_walk);
+        Check(!bad_actor && bad_actor.error().code == AnimatedActorErrorCode::InvalidActor,
+            "EvaluateAnimatedActorPose rejects corrupt actor asset fail-closed");
+    }
+
+    // EvaluateTacticalActorMesh produces distinct vertex positions for pure idle, walk, crouch,
+    // aim, and crouch+aim stances, and matches individual clips at pure endpoints.
+    const auto pure_idle = EvaluateTacticalActorMesh(
+        actor, *idle_res, *walk_res, *crouch_res, *aim_res, kSampleTime, 0.0F, 0.0F, 0.0F);
+    const auto pure_walk = EvaluateTacticalActorMesh(
+        actor, *idle_res, *walk_res, *crouch_res, *aim_res, kSampleTime, 1.0F, 0.0F, 0.0F);
+    const auto pure_crouch = EvaluateTacticalActorMesh(
+        actor, *idle_res, *walk_res, *crouch_res, *aim_res, kSampleTime, 0.0F, 1.0F, 0.0F);
+    const auto pure_aim = EvaluateTacticalActorMesh(
+        actor, *idle_res, *walk_res, *crouch_res, *aim_res, kSampleTime, 0.0F, 0.0F, 1.0F);
+    const auto crouch_aim = EvaluateTacticalActorMesh(
+        actor, *idle_res, *walk_res, *crouch_res, *aim_res, kSampleTime, 0.0F, 1.0F, 0.5F);
+    Check(pure_idle.has_value() && pure_walk.has_value() && pure_crouch.has_value() &&
+              pure_aim.has_value() && crouch_aim.has_value(),
+        "EvaluateTacticalActorMesh succeeds across idle, walk, crouch, aim, and crouch+aim");
+
+    if (pure_idle && pure_walk && pure_crouch && pure_aim && crouch_aim)
+    {
+        const auto ref_idle = EvaluateAnimatedActorMesh(actor, *idle_res, kSampleTime, true);
+        const auto ref_crouch = EvaluateAnimatedActorMesh(actor, *crouch_res, kSampleTime, true);
+        const auto ref_aim = EvaluateAnimatedActorMesh(actor, *aim_res, kSampleTime, true);
+        Check(ref_idle && MaxVertexDelta(*pure_idle, *ref_idle) < 1e-4F,
+            "tactical (0,0,0) matches pure idle clip");
+        Check(direct_walk && MaxVertexDelta(*pure_walk, *direct_walk) < 1e-4F,
+            "tactical (1,0,0) matches pure walk clip");
+        Check(ref_crouch && MaxVertexDelta(*pure_crouch, *ref_crouch) < 1e-4F,
+            "tactical (0,1,0) matches pure crouch clip");
+        Check(ref_aim && MaxVertexDelta(*pure_aim, *ref_aim) < 1e-4F,
+            "tactical (0,0,1) matches pure aim clip");
+
+        // All 10 pairs among the 5 tactical poses must be clearly distinct.
+        const std::array<const SkinnedMeshFrame*, 5U> stances{
+            &*pure_idle, &*pure_walk, &*pure_crouch, &*pure_aim, &*crouch_aim};
+        bool all_distinct = true;
+        for (std::size_t i = 0U; i < stances.size(); ++i)
+        {
+            for (std::size_t j = i + 1U; j < stances.size(); ++j)
+            {
+                if (!(MaxVertexDelta(*stances[i], *stances[j]) > 0.05F))
+                    all_distinct = false;
+            }
+        }
+        Check(all_distinct,
+            "pure idle, walk, crouch, aim, and crouch+aim all produce distinct vertex positions");
+        Check(crouch_aim->bounds_max.z > pure_crouch->bounds_max.z + 0.05F &&
+                  crouch_aim->bounds_max.z < pure_aim->bounds_max.z - 0.05F,
+            "crouch+aim vertical silhouette sits strictly between pure crouch and pure aim");
+    }
+
+    // Fail-closed rejections: NaN/inf anim_time and NaN/out-of-range blend weights.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const auto expect_anim_fail = [&](const float t, const float wb, const float cb, const float ab,
+                                      const std::string_view label) {
+        const auto res = EvaluateTacticalActorMesh(
+            actor, *idle_res, *walk_res, *crouch_res, *aim_res, t, wb, cb, ab);
+        Check(!res && res.error().code == AnimatedActorErrorCode::AnimationFailed, label);
+    };
+    expect_anim_fail(nan, 0.0F, 0.0F, 0.0F, "EvaluateTacticalActorMesh rejects NaN anim_time");
+    expect_anim_fail(inf, 0.0F, 0.0F, 0.0F, "EvaluateTacticalActorMesh rejects +inf anim_time");
+    expect_anim_fail(0.0F, nan, 0.0F, 0.0F, "EvaluateTacticalActorMesh rejects NaN walk_blend");
+    expect_anim_fail(0.0F, 0.0F, nan, 0.0F, "EvaluateTacticalActorMesh rejects NaN crouch_blend");
+    expect_anim_fail(0.0F, 0.0F, 0.0F, nan, "EvaluateTacticalActorMesh rejects NaN aim_blend");
+    expect_anim_fail(
+        0.0F, -0.01F, 0.0F, 0.0F, "EvaluateTacticalActorMesh rejects negative walk_blend");
+    expect_anim_fail(
+        0.0F, 0.0F, -0.01F, 0.0F, "EvaluateTacticalActorMesh rejects negative crouch_blend");
+    expect_anim_fail(
+        0.0F, 0.0F, 0.0F, -0.01F, "EvaluateTacticalActorMesh rejects negative aim_blend");
+    expect_anim_fail(
+        0.0F, 1.01F, 0.0F, 0.0F, "EvaluateTacticalActorMesh rejects >1 walk_blend");
+    expect_anim_fail(
+        0.0F, 0.0F, 1.01F, 0.0F, "EvaluateTacticalActorMesh rejects >1 crouch_blend");
+    expect_anim_fail(
+        0.0F, 0.0F, 0.0F, 1.01F, "EvaluateTacticalActorMesh rejects >1 aim_blend");
+
+    DiagnosticActorAsset corrupt = actor;
+    corrupt.uvs.pop_back();
+    const auto bad_actor = EvaluateTacticalActorMesh(
+        corrupt, *idle_res, *walk_res, *crouch_res, *aim_res, 0.0F, 0.0F, 0.0F, 0.0F);
+    Check(!bad_actor && bad_actor.error().code == AnimatedActorErrorCode::InvalidActor,
+        "EvaluateTacticalActorMesh rejects corrupt actor asset fail-closed");
+}
 } // namespace
 
 int main()
 {
     TestBuildActorAndClips();
     TestCrouchAimAndCookedPackageRoundTrip();
+    TestEvaluatePoseAndTacticalActorMesh();
 
     if (g_failures != 0)
     {
