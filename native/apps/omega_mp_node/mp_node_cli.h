@@ -54,6 +54,7 @@ struct MpNodeCommand final
     std::uint8_t expected_clients = 1U;
     std::uint32_t ticks = 1U;
     std::optional<std::uint32_t> sync_ticks{};
+    bool coop_events = false;
     std::uint32_t timeout_ms = kDefaultTimeoutMs;
     std::optional<std::filesystem::path> port_file{};
 };
@@ -71,6 +72,10 @@ struct MpNodeRunSummary final
     std::uint32_t sync_ticks = 0U;
     std::uint64_t remote_pose_packets_received = 0U;
     std::uint32_t remote_peer_snapshots = 0U;
+    bool coop_events_mode = false;
+    std::uint64_t coop_events_sent = 0U;
+    std::uint64_t coop_events_received = 0U;
+    std::uint32_t shared_objective_mask = 0U;
     bool ok = false;
     std::string_view error_category{};
 };

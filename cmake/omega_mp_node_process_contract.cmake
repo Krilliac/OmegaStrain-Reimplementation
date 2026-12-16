@@ -436,6 +436,178 @@ def test_three_process_pose_sync_session(exe: str, work: pathlib.Path) -> None:
         assert_true(c_json["packets_rejected"] == 0, f"pose-sync client {idx} rejected != 0: {c_json}")
 
 
+def test_coop_events_requires_sync_ticks_returns_64(exe: str) -> None:
+    bad_coop_invocations = [
+        (["host", "--coop-events"], "--coop-events requires --sync-ticks"),
+        (
+            ["host", "--name", "Host", "--expected-clients", "1", "--coop-events"],
+            "--coop-events requires --sync-ticks",
+        ),
+        (
+            ["host", "--name", "Host", "--expected-clients", "1", "--ticks", "5", "--coop-events"],
+            "--coop-events requires --sync-ticks",
+        ),
+        (["join", "--coop-events"], "--coop-events requires --sync-ticks"),
+        (
+            ["join", "--host", "127.0.0.1", "--port", "7777", "--name", "Cli", "--ticks", "5", "--coop-events"],
+            "--coop-events requires --sync-ticks",
+        ),
+        (
+            [
+                "host",
+                "--name", "Host",
+                "--expected-clients", "1",
+                "--sync-ticks", "5",
+                "--coop-events",
+                "--coop-events",
+            ],
+            "duplicate --coop-events",
+        ),
+    ]
+    for args, expected_err in bad_coop_invocations:
+        res = subprocess.run(
+            [exe, *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert_true(
+            res.returncode == 64,
+            f"expected rc=64 for {args}, got rc={res.returncode} out={res.stdout!r} err={res.stderr!r}",
+        )
+        assert_true(
+            res.stdout == "",
+            f"expected empty stdout on coop-events usage error for {args}, got {res.stdout!r}",
+        )
+        assert_true(
+            expected_err in res.stderr,
+            f"expected {expected_err!r} in stderr for {args}, got {res.stderr!r}",
+        )
+
+
+def test_three_process_coop_events_sync_session(exe: str, work: pathlib.Path) -> None:
+    port_file = work / "canary_coop_events_3p.port"
+    target_sync_ticks = 20
+    host_proc = subprocess.Popen(
+        [
+            exe,
+            "host",
+            "--bind", "127.0.0.1",
+            "--port", "0",
+            "--name", "CoopHost",
+            "--expected-clients", "2",
+            "--sync-ticks", str(target_sync_ticks),
+            "--coop-events",
+            "--port-file", str(port_file),
+            "--timeout-ms", "8000",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    clients: list[subprocess.Popen[str]] = []
+    try:
+        bound_port = wait_for_port_file(port_file, host_proc)
+        for idx, name in enumerate(("CoopClientOne", "CoopClientTwo"), start=1):
+            clients.append(
+                subprocess.Popen(
+                    [
+                        exe,
+                        "join",
+                        "--host", "127.0.0.1",
+                        "--port", str(bound_port),
+                        "--name", name,
+                        "--nonce", str(300 + idx),
+                        "--sync-ticks", str(target_sync_ticks),
+                        "--coop-events",
+                        "--timeout-ms", "8000",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        client_results = [proc.communicate(timeout=10) for proc in clients]
+        host_out, host_err = host_proc.communicate(timeout=10)
+    except Exception:
+        if host_proc.poll() is None:
+            host_proc.kill()
+        for proc in clients:
+            if proc.poll() is None:
+                proc.kill()
+        raise
+
+    forbidden_tokens = (
+        "canary_coop_events_3p",
+        str(work),
+        "CoopHost",
+        "CoopClientOne",
+        "CoopClientTwo",
+    )
+
+    assert_true(
+        host_proc.returncode == 0,
+        f"coop-events host rc={host_proc.returncode} out={host_out!r} err={host_err!r}",
+    )
+    for token in forbidden_tokens:
+        assert_true(
+            token not in host_out,
+            f"coop-events host stdout leaked {token!r}: {host_out!r}",
+        )
+    host_json = parse_json_output(host_out, "coop-events host")
+    assert_true(host_json["role"] == "host", f"coop-events host role mismatch: {host_json}")
+    assert_true(host_json["ok"] is True, f"coop-events host not ok: {host_json}")
+    assert_true(host_json["clients_joined"] == 2, f"coop-events host clients_joined != 2: {host_json}")
+    assert_true(host_json["sync_ticks"] >= target_sync_ticks, f"coop-events host sync_ticks: {host_json}")
+    assert_true(
+        host_json["remote_pose_packets_received"] >= 2 * target_sync_ticks,
+        f"coop-events host remote_pose_packets_received too low: {host_json}",
+    )
+    assert_true(
+        host_json["remote_peer_snapshots"] == 2,
+        f"coop-events host remote_peer_snapshots != 2: {host_json}",
+    )
+    assert_true(host_json["coop_events_mode"] is True, f"coop-events host mode false: {host_json}")
+    assert_true(host_json["coop_events_sent"] >= 3, f"coop-events host sent < 3: {host_json}")
+    assert_true(host_json["coop_events_received"] >= 4, f"coop-events host received < 4: {host_json}")
+    assert_true(
+        host_json["shared_objective_mask"] == 7,
+        f"coop-events host shared_objective_mask != 7: {host_json}",
+    )
+    assert_true(host_json["packets_rejected"] == 0, f"coop-events host rejected != 0: {host_json}")
+
+    for idx, (proc, (c_out, c_err)) in enumerate(zip(clients, client_results), start=1):
+        assert_true(
+            proc.returncode == 0,
+            f"coop-events client {idx} rc={proc.returncode} out={c_out!r} err={c_err!r}",
+        )
+        for token in forbidden_tokens:
+            assert_true(
+                token not in c_out,
+                f"coop-events client {idx} stdout leaked {token!r}: {c_out!r}",
+            )
+        c_json = parse_json_output(c_out, f"coop-events client {idx}")
+        assert_true(c_json["role"] == "join", f"coop-events client {idx} role mismatch: {c_json}")
+        assert_true(c_json["ok"] is True, f"coop-events client {idx} not ok: {c_json}")
+        assert_true(c_json["sync_ticks"] >= target_sync_ticks, f"coop-events client {idx} sync_ticks: {c_json}")
+        assert_true(
+            c_json["remote_pose_packets_received"] >= target_sync_ticks,
+            f"coop-events client {idx} remote_pose_packets_received too low: {c_json}",
+        )
+        assert_true(
+            c_json["remote_peer_snapshots"] == 2,
+            f"coop-events client {idx} remote_peer_snapshots != 2: {c_json}",
+        )
+        assert_true(c_json["coop_events_mode"] is True, f"coop-events client {idx} mode false: {c_json}")
+        assert_true(c_json["coop_events_sent"] >= 3, f"coop-events client {idx} sent < 3: {c_json}")
+        assert_true(c_json["coop_events_received"] >= 4, f"coop-events client {idx} received < 4: {c_json}")
+        assert_true(
+            c_json["shared_objective_mask"] == 7,
+            f"coop-events client {idx} shared_objective_mask != 7: {c_json}",
+        )
+        assert_true(c_json["packets_rejected"] == 0, f"coop-events client {idx} rejected != 0: {c_json}")
+
+
 def main() -> int:
     exe = sys.argv[1]
     work = pathlib.Path(sys.argv[2])
@@ -445,7 +617,9 @@ def main() -> int:
     test_timeouts_fail_closed(exe)
     test_unsafe_port_file_ancestor_link_rejected(exe, work)
     test_three_process_pose_sync_session(exe, work)
-    print("omega_mp_node_process_contract: ALL 6 CONTRACTS PASSED")
+    test_coop_events_requires_sync_ticks_returns_64(exe)
+    test_three_process_coop_events_sync_session(exe, work)
+    print("omega_mp_node_process_contract: ALL 8 CONTRACTS PASSED")
     return 0
 
 

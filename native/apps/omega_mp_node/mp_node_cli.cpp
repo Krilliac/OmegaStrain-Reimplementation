@@ -1,5 +1,6 @@
 #include "mp_node_cli.h"
 
+#include "omega/multiplayer/mp_coop_events.h"
 #include "omega/multiplayer/mp_lobby_controller.h"
 #include "omega/multiplayer/mp_sandbox_sync.h"
 #include "omega/multiplayer_net/mp_session_runner.h"
@@ -25,6 +26,8 @@ namespace omega::mp_node
 {
 namespace
 {
+using omega::multiplayer::CoopEventKind;
+using omega::multiplayer::CoopGameplayEvent;
 using omega::multiplayer::kMpHostPeerId;
 using omega::multiplayer::kMpMaxSquadSlots;
 using omega::multiplayer::kMpMaxTickRateHz;
@@ -32,6 +35,7 @@ using omega::multiplayer::kMpMinTickRateHz;
 using omega::multiplayer::kSandboxPoseFlagMoving;
 using omega::multiplayer::MpLobbyController;
 using omega::multiplayer::MpLobbyPhase;
+using omega::multiplayer::MpLobbyViewModel;
 using omega::multiplayer::MpLocalInputFrame;
 using omega::multiplayer::MpSanitizedName;
 using omega::multiplayer::MpSessionLimits;
@@ -296,16 +300,98 @@ constexpr std::uint32_t kPollWaitMs = 5U;
     };
 }
 
+[[nodiscard]] std::uint32_t ComputeOccupiedSlotMask(
+    const MpLobbyViewModel& vm) noexcept
+{
+    std::uint32_t mask = 0U;
+    for (std::uint8_t s = 0U; s < kMpMaxSquadSlots; ++s)
+    {
+        if (vm.slots[s].occupied)
+            mask |= (std::uint32_t{1U} << static_cast<std::uint32_t>(s));
+    }
+    return mask;
+}
+
+[[nodiscard]] bool QueueScheduledCoopEventsForTick(
+    MpSessionRunner& runner, const std::uint32_t in_match_tick,
+    const std::uint8_t local_slot, std::uint64_t& coop_events_sent) noexcept
+{
+    if (local_slot >= kMpMaxSquadSlots)
+        return false;
+
+    const float lane = static_cast<float>(local_slot) * 3.0F;
+    if (in_match_tick == 1U)
+    {
+        const CoopGameplayEvent shot{
+            .peer_slot = local_slot,
+            .event_seq = 0U,
+            .tick = in_match_tick,
+            .kind = CoopEventKind::WeaponShot,
+            .flags = 0U,
+            .weapon_item_id = 1U,
+            .target_index = 0U,
+            .mask = 0U,
+            .vec_a = {lane, 0.0F, 1.4F},
+            .vec_b = {1.0F, 0.0F, 0.0F},
+            .scalar_a = 0.0F,
+            .scalar_b = 0.0F,
+        };
+        if (!runner.QueueLocalCoopEvent(shot).has_value())
+            return false;
+        ++coop_events_sent;
+
+        const CoopGameplayEvent toss{
+            .peer_slot = local_slot,
+            .event_seq = 0U,
+            .tick = in_match_tick,
+            .kind = CoopEventKind::ThrowableToss,
+            .flags = 0U,
+            .weapon_item_id = 0U,
+            .target_index = 0U,
+            .mask = 0U,
+            .vec_a = {lane, 0.5F, 1.5F},
+            .vec_b = {4.0F, 0.0F, 3.0F},
+            .scalar_a = 2.0F,
+            .scalar_b = 0.0F,
+        };
+        if (!runner.QueueLocalCoopEvent(toss).has_value())
+            return false;
+        ++coop_events_sent;
+    }
+    else if (in_match_tick == 2U)
+    {
+        const CoopGameplayEvent objective{
+            .peer_slot = local_slot,
+            .event_seq = 0U,
+            .tick = in_match_tick,
+            .kind = CoopEventKind::ObjectiveCompleted,
+            .flags = 0U,
+            .weapon_item_id = 0U,
+            .target_index = static_cast<std::uint32_t>(local_slot),
+            .mask = std::uint32_t{1U} << static_cast<std::uint32_t>(local_slot),
+            .vec_a = {0.0F, 0.0F, 0.0F},
+            .vec_b = {0.0F, 0.0F, 0.0F},
+            .scalar_a = 0.0F,
+            .scalar_b = 0.0F,
+        };
+        if (!runner.QueueLocalCoopEvent(objective).has_value())
+            return false;
+        ++coop_events_sent;
+    }
+    return true;
+}
+
 void PrintUsage(std::ostream& out)
 {
     out << "Usage:\n"
         << "  omega_mp_node host --bind <ipv4> --port <0..65535> --name <host>"
-        << " --expected-clients <1..3> [--ticks <1..10000>] [--sync-ticks <1..120>]"
+        << " --expected-clients <1..3> [--ticks <1..10000>]"
+        << " [--sync-ticks <1..120> [--coop-events]]"
         << " [--lobby-name <name>] [--session-id <u32>] [--match-seed <u32>]"
         << " [--tick-rate <1..240>] [--port-file <path>] [--timeout-ms <ms>]\n"
         << "  omega_mp_node join --host <ipv4> --port <1..65535> --name <client>"
-        << " [--ticks <1..10000>] [--sync-ticks <1..120>] [--bind <ipv4>]"
-        << " [--nonce <u32>] [--timeout-ms <ms>]\n";
+        << " [--ticks <1..10000>] [--sync-ticks <1..120> [--coop-events]]"
+        << " [--bind <ipv4>] [--nonce <u32>] [--timeout-ms <ms>]\n";
 }
 
 [[nodiscard]] MpNodeRunSummary RunHostPoseSync(const MpNodeCommand& cmd)
@@ -313,6 +399,7 @@ void PrintUsage(std::ostream& out)
     MpNodeRunSummary summary{};
     summary.role = MpNodeRole::Host;
     summary.pose_sync_mode = true;
+    summary.coop_events_mode = cmd.coop_events;
 
     const std::uint32_t target_sync_ticks = *cmd.sync_ticks;
     const auto start = std::chrono::steady_clock::now();
@@ -357,6 +444,8 @@ void PrintUsage(std::ostream& out)
     std::uint32_t max_clients_seen = 0U;
     std::uint32_t peak_remote_snapshots = 0U;
     std::uint32_t host_pose_tick = 0U;
+    std::uint64_t coop_events_sent = 0U;
+    std::uint64_t coop_events_received = 0U;
     std::array<bool, kMpMaxSquadSlots> expected_remote_slots{};
     std::array<std::uint64_t, kMpMaxSquadSlots> slot_peak_frames{};
     bool match_started = false;
@@ -369,7 +458,16 @@ void PrintUsage(std::ostream& out)
         now_ms = ElapsedMonotonicMs(start, now_ms);
         const auto pre_vm = runner.ViewModel();
         if (pre_vm.state == MpSessionState::InMatch)
+        {
             ++host_pose_tick;
+            if (cmd.coop_events &&
+                !QueueScheduledCoopEventsForTick(
+                    runner, host_pose_tick, 0U, coop_events_sent))
+            {
+                summary.error_category = "coop_event_queue_failed";
+                break;
+            }
+        }
 
         const SandboxActorPoseFrame local_pose =
             BuildDeterministicPose(host_pose_tick, 0U);
@@ -377,6 +475,12 @@ void PrintUsage(std::ostream& out)
         {
             summary.error_category = "session_step_failed";
             break;
+        }
+
+        if (cmd.coop_events)
+        {
+            const auto drained = runner.DrainReceivedCoopEvents();
+            coop_events_received += drained.size();
         }
 
         const auto vm = runner.ViewModel();
@@ -458,6 +562,15 @@ void PrintUsage(std::ostream& out)
         std::this_thread::sleep_for(std::chrono::milliseconds(kPollWaitMs));
     }
 
+    if (cmd.coop_events)
+    {
+        const auto drained = runner.DrainReceivedCoopEvents();
+        coop_events_received += drained.size();
+        summary.coop_events_sent = coop_events_sent;
+        summary.coop_events_received = coop_events_received;
+        summary.shared_objective_mask = runner.shared_objective_mask();
+    }
+
     now_ms = ElapsedMonotonicMs(start, now_ms);
     const auto stats = runner.Stats();
     runner.Stop(now_ms);
@@ -465,11 +578,14 @@ void PrintUsage(std::ostream& out)
     summary.clients_joined = max_clients_seen;
     summary.remote_pose_packets_received = stats.pose_packets_received;
     summary.remote_peer_snapshots = peak_remote_snapshots;
-    summary.packets_sent = stats.lobby_packets_sent + stats.pose_packets_sent;
-    summary.packets_received =
-        stats.lobby_packets_received + stats.pose_packets_received;
+    summary.packets_sent = stats.lobby_packets_sent + stats.pose_packets_sent +
+                           stats.coop_event_packets_sent;
+    summary.packets_received = stats.lobby_packets_received +
+                               stats.pose_packets_received +
+                               stats.coop_event_packets_received;
     summary.packets_rejected = stats.lobby_packets_rejected +
                                stats.pose_packets_rejected +
+                               stats.coop_event_packets_rejected +
                                stats.unknown_packets_dropped;
     return summary;
 }
@@ -479,6 +595,7 @@ void PrintUsage(std::ostream& out)
     MpNodeRunSummary summary{};
     summary.role = MpNodeRole::Join;
     summary.pose_sync_mode = true;
+    summary.coop_events_mode = cmd.coop_events;
 
     const std::uint32_t target_sync_ticks = *cmd.sync_ticks;
     const auto start = std::chrono::steady_clock::now();
@@ -509,9 +626,12 @@ void PrintUsage(std::ostream& out)
     bool match_entered = false;
     std::uint8_t local_slot = 0U;
     std::uint32_t expected_remote_peers = 1U;
+    std::uint32_t expected_objective_mask = 0U;
     std::uint32_t local_pose_tick = 0U;
     std::uint32_t peak_remote_snapshots = 0U;
     std::uint64_t host_frames_received = 0U;
+    std::uint64_t coop_events_sent = 0U;
+    std::uint64_t coop_events_received = 0U;
 
     const auto deadline =
         start + std::chrono::milliseconds(cmd.timeout_ms);
@@ -530,8 +650,16 @@ void PrintUsage(std::ostream& out)
                     (pre_vm.connected_count > 1U)
                         ? static_cast<std::uint32_t>(pre_vm.connected_count - 1U)
                         : 1U;
+                expected_objective_mask |= ComputeOccupiedSlotMask(pre_vm);
             }
             ++local_pose_tick;
+            if (cmd.coop_events &&
+                !QueueScheduledCoopEventsForTick(
+                    runner, local_pose_tick, local_slot, coop_events_sent))
+            {
+                summary.error_category = "coop_event_queue_failed";
+                break;
+            }
         }
 
         const SandboxActorPoseFrame local_pose =
@@ -540,6 +668,12 @@ void PrintUsage(std::ostream& out)
         {
             summary.error_category = "session_step_failed";
             break;
+        }
+
+        if (cmd.coop_events)
+        {
+            const auto drained = runner.DrainReceivedCoopEvents();
+            coop_events_received += drained.size();
         }
 
         const auto vm = runner.ViewModel();
@@ -562,6 +696,7 @@ void PrintUsage(std::ostream& out)
                         ? static_cast<std::uint32_t>(vm.connected_count - 1U)
                         : 1U;
             }
+            expected_objective_mask |= ComputeOccupiedSlotMask(vm);
 
             const auto snapshots = runner.RemotePeerSnapshots();
             std::uint32_t active_with_pose = 0U;
@@ -580,13 +715,23 @@ void PrintUsage(std::ostream& out)
             if (active_with_pose > peak_remote_snapshots)
                 peak_remote_snapshots = active_with_pose;
 
+            const bool coop_ready =
+                !cmd.coop_events ||
+                (coop_events_sent >= 3U &&
+                 expected_objective_mask != 0U &&
+                 (runner.shared_objective_mask() & expected_objective_mask) ==
+                     expected_objective_mask &&
+                 coop_events_received >=
+                     static_cast<std::uint64_t>(expected_remote_peers) * 2U);
+
             // Keep sending a small 3-tick cushion after reaching target_sync_ticks
             // so the host receives and accounts for all client poses before our
             // graceful Disconnect arrives.
             if (local_pose_tick >= target_sync_ticks + 3U &&
                 peak_remote_snapshots >= expected_remote_peers &&
                 host_frames_received >= target_sync_ticks + 2U &&
-                runner.Stats().pose_packets_received >= target_sync_ticks)
+                runner.Stats().pose_packets_received >= target_sync_ticks &&
+                coop_ready)
             {
                 summary.sync_ticks = target_sync_ticks;
                 summary.ticks_exchanged = target_sync_ticks;
@@ -604,6 +749,15 @@ void PrintUsage(std::ostream& out)
         std::this_thread::sleep_for(std::chrono::milliseconds(kPollWaitMs));
     }
 
+    if (cmd.coop_events)
+    {
+        const auto drained = runner.DrainReceivedCoopEvents();
+        coop_events_received += drained.size();
+        summary.coop_events_sent = coop_events_sent;
+        summary.coop_events_received = coop_events_received;
+        summary.shared_objective_mask = runner.shared_objective_mask();
+    }
+
     now_ms = ElapsedMonotonicMs(start, now_ms);
     const auto stats = runner.Stats();
     runner.Stop(now_ms);
@@ -611,11 +765,14 @@ void PrintUsage(std::ostream& out)
     summary.clients_joined = match_entered ? 1U : 0U;
     summary.remote_pose_packets_received = stats.pose_packets_received;
     summary.remote_peer_snapshots = peak_remote_snapshots;
-    summary.packets_sent = stats.lobby_packets_sent + stats.pose_packets_sent;
-    summary.packets_received =
-        stats.lobby_packets_received + stats.pose_packets_received;
+    summary.packets_sent = stats.lobby_packets_sent + stats.pose_packets_sent +
+                           stats.coop_event_packets_sent;
+    summary.packets_received = stats.lobby_packets_received +
+                               stats.pose_packets_received +
+                               stats.coop_event_packets_received;
     summary.packets_rejected = stats.lobby_packets_rejected +
                                stats.pose_packets_rejected +
+                               stats.coop_event_packets_rejected +
                                stats.unknown_packets_dropped;
     return summary;
 }
@@ -1036,6 +1193,7 @@ std::expected<MpNodeCommand, std::string> ParseMpNodeArgs(
     bool seen_expected_clients = false;
     bool seen_ticks = false;
     bool seen_sync_ticks = false;
+    bool seen_coop_events = false;
     bool seen_port_file = false;
     bool seen_timeout = false;
     bool seen_session_id = false;
@@ -1055,12 +1213,24 @@ std::expected<MpNodeCommand, std::string> ParseMpNodeArgs(
         return true;
     };
 
-    for (std::size_t i = 1U; i < args.size(); i += 2U)
+    for (std::size_t i = 1U; i < args.size();)
     {
         const std::string_view flag = args[i];
         std::string_view val{};
 
-        if (flag == "--bind")
+        if (flag == "--coop-events")
+        {
+            if (seen_coop_events)
+            {
+                return std::unexpected(
+                    std::string("duplicate --coop-events"));
+            }
+            seen_coop_events = true;
+            cmd.coop_events = true;
+            ++i;
+            continue;
+        }
+        else if (flag == "--bind")
         {
             if (seen_bind || !require_value(i, val))
                 return std::unexpected(std::string("invalid or duplicate --bind"));
@@ -1257,8 +1427,14 @@ std::expected<MpNodeCommand, std::string> ParseMpNodeArgs(
         {
             return std::unexpected(std::string("unknown option"));
         }
+        i += 2U;
     }
 
+    if (seen_coop_events && !seen_sync_ticks)
+    {
+        return std::unexpected(
+            std::string("--coop-events requires --sync-ticks"));
+    }
     if (!seen_name)
         return std::unexpected(std::string("--name is required"));
     if (seen_ticks && seen_sync_ticks)
@@ -1317,6 +1493,11 @@ std::string FormatMpNodeSummaryJson(const MpNodeRunSummary& summary)
             << summary.remote_pose_packets_received
             << ",\"remote_peer_snapshots\":" << summary.remote_peer_snapshots;
     }
+    oss << ",\"coop_events_mode\":"
+        << (summary.coop_events_mode ? "true" : "false")
+        << ",\"coop_events_sent\":" << summary.coop_events_sent
+        << ",\"coop_events_received\":" << summary.coop_events_received
+        << ",\"shared_objective_mask\":" << summary.shared_objective_mask;
     oss << ",\"ok\":" << (summary.ok ? "true" : "false");
     if (!summary.error_category.empty())
         oss << ",\"error\":\"" << summary.error_category << "\"";
