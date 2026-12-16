@@ -365,6 +365,12 @@ MODULE_RULES = (
         platform_neutral=True,
     ),
     ModuleRule(
+        "native/src/multiplayer/",
+        "omega_multiplayer",
+        _MULTIPLAYER_EDGES,
+        platform_neutral=True,
+    ),
+    ModuleRule(
         "native/include/omega/persistence/",
         "omega_persistence",
         _PERSISTENCE_EDGES,

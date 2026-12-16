@@ -115,6 +115,30 @@ add_library(omega_simulation STATIC
 target_include_directories(omega_simulation PUBLIC native/include)
 target_compile_features(omega_simulation PUBLIC cxx_std_23)
 
+add_library(omega_multiplayer STATIC
+    native/src/multiplayer/mp_protocol.cpp
+    native/src/multiplayer/mp_session.cpp
+)
+target_include_directories(omega_multiplayer PUBLIC native/include)
+target_compile_features(omega_multiplayer PUBLIC cxx_std_23)
+if(MSVC)
+    target_compile_options(omega_multiplayer PRIVATE
+        /W4
+        /WX
+        /permissive-
+        /Zc:__cplusplus
+        /Zc:preprocessor
+        /utf-8
+    )
+else()
+    target_compile_options(omega_multiplayer PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+    )
+endif()
+
 add_library(omega_gameplay STATIC
     native/src/gameplay/character_controller.cpp
     native/src/gameplay/combat.cpp
@@ -896,6 +920,30 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_mp_menu_tests COMMAND omega_mp_menu_tests)
     set_tests_properties(omega_mp_menu_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_mp_protocol_session_tests
+        native/tests/mp_protocol_session_tests.cpp
+    )
+    target_link_libraries(omega_mp_protocol_session_tests PRIVATE omega_multiplayer)
+    if(MSVC)
+        target_compile_options(omega_mp_protocol_session_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mp_protocol_session_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+        )
+    endif()
+    add_test(NAME omega_mp_protocol_session_tests COMMAND omega_mp_protocol_session_tests)
+    set_tests_properties(omega_mp_protocol_session_tests PROPERTIES TIMEOUT 10)
 
     # Independent, test-only C++ construction of the generated front-end phase
     # wire vector. It deliberately links no shipping OpenOmega target.

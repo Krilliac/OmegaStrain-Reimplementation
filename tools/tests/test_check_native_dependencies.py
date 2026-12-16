@@ -439,24 +439,30 @@ class NativeDependencyGateTests(unittest.TestCase):
                     "#include <array>\n"
                     "#include <string_view>\n"
                 ),
+                "native/src/multiplayer/mp_protocol.cpp": (
+                    '#include "omega/multiplayer/mp_menu.h"\n'
+                    "#include <cstdint>\n"
+                ),
                 "native/tests/mp_menu_tests.cpp": (
                     '#include "omega/multiplayer/mp_menu.h"\n'
                 ),
             }
         )
-        self.assertEqual(checked, 2)
+        self.assertEqual(checked, 3)
         self.assertEqual(errors, [])
 
-        rule = gate.module_rule(
-            Path("native/include/omega/multiplayer/mp_menu.h")
-        )
-        self.assertIsNotNone(rule)
-        self.assertEqual(rule.name, "omega_multiplayer")
-        self.assertEqual(
-            rule.allowed_omega_modules,
-            frozenset({"omega_multiplayer"}),
-        )
-        self.assertTrue(rule.platform_neutral)
+        for candidate in (
+            Path("native/include/omega/multiplayer/mp_menu.h"),
+            Path("native/src/multiplayer/mp_protocol.cpp"),
+        ):
+            rule = gate.module_rule(candidate)
+            self.assertIsNotNone(rule)
+            self.assertEqual(rule.name, "omega_multiplayer")
+            self.assertEqual(
+                rule.allowed_omega_modules,
+                frozenset({"omega_multiplayer"}),
+            )
+            self.assertTrue(rule.platform_neutral)
 
     def test_multiplayer_header_rejects_cross_layer_and_external_dependencies(
         self,
