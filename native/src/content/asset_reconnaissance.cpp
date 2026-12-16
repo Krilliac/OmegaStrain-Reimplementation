@@ -1660,12 +1660,27 @@ private:
     mutable std::vector<std::filesystem::path> paths_;
 };
 
+[[nodiscard]] bool IsVfsIntegrityError(const std::string_view message) noexcept
+{
+    return message.find("changed after it was mounted") != std::string_view::npos ||
+           message.find("changed while") != std::string_view::npos ||
+           message.find("changed after it was indexed") != std::string_view::npos ||
+           message.find("no longer resolves within its root") != std::string_view::npos ||
+           message.find("no longer valid") != std::string_view::npos;
+}
+
 class VfsTreeSource final : public AssetReconTreeSource
 {
 public:
-    explicit VfsTreeSource(const vfs::VirtualFileSystem& files) : files_(files)
+    VfsTreeSource(const vfs::VirtualFileSystem& files, const AssetReconLimits& limits)
+        : files_(files), limits_(limits)
     {
         Initialize();
+    }
+
+    [[nodiscard]] bool source_node_limit_exceeded() const noexcept
+    {
+        return source_node_limit_exceeded_;
     }
 
     [[nodiscard]] std::expected<std::vector<AssetReconTreeEntry>, AssetReconSourceError>
@@ -1698,6 +1713,11 @@ public:
             files_.Read(nodes_[static_cast<std::size_t>(file_node_id)].game_path, max_bytes);
         if (!read.has_value())
         {
+            if (IsVfsIntegrityError(read.error()))
+            {
+                return std::unexpected(AssetReconSourceError{
+                    AssetReconSourceErrorKind::IntegrityError, "vfs_integrity_failure"});
+            }
             return std::unexpected(AssetReconSourceError{
                 AssetReconSourceErrorKind::ReadError, "vfs_read_failed"});
         }
@@ -1705,9 +1725,12 @@ public:
     }
 
 private:
+    static constexpr std::size_t kNoDirMap = std::numeric_limits<std::size_t>::max();
+
     struct TreeNode final
     {
         AssetReconNodeKind kind = AssetReconNodeKind::Directory;
+        std::size_t dir_map_index = kNoDirMap;
         std::vector<AssetReconTreeEntry> children;
         std::string game_path;
     };
@@ -1718,12 +1741,16 @@ private:
         root_error_ = AssetReconSourceError{kind, diagnostic_token};
         nodes_.resize(1U);
         nodes_[0U].children.clear();
+        nodes_[0U].dir_map_index = kNoDirMap;
     }
 
     void Initialize()
     {
+        std::vector<std::unordered_map<std::string, std::uint64_t>> dir_child_maps;
+        dir_child_maps.emplace_back();
         nodes_.push_back(TreeNode{
             .kind = AssetReconNodeKind::Directory,
+            .dir_map_index = 0U,
             .children = {},
             .game_path = {},
         });
@@ -1737,13 +1764,32 @@ private:
         const auto entries = files_.ListFileEntries({}, kAssetReconHardLimits.max_nodes);
         if (!entries.has_value())
         {
+            if (entries.error().find("VFS listing exceeds caller's entry limit") !=
+                std::string::npos)
+            {
+                source_node_limit_exceeded_ = true;
+                return;
+            }
+            if (IsVfsIntegrityError(entries.error()))
+            {
+                FailRoot(AssetReconSourceErrorKind::IntegrityError, "vfs_integrity_failure");
+                return;
+            }
             FailRoot(AssetReconSourceErrorKind::ReadError, "vfs_list_failed");
             return;
         }
 
-        std::unordered_map<std::uint64_t, std::unordered_map<std::string, std::uint64_t>> child_maps;
+        // Keep at most min(limits.max_nodes, hard.max_nodes) + 1 non-root nodes so
+        // ReconExecution detects node_limit_hit and reconciles without unbounded memory.
+        const std::uint64_t max_non_root_nodes =
+            std::min<std::uint64_t>(limits_.max_nodes, kAssetReconHardLimits.max_nodes) + 1U;
+        const std::uint64_t max_total_nodes = max_non_root_nodes + 1U;
+
+        bool node_cap_reached = false;
         for (const vfs::VfsFileEntry& entry : *entries)
         {
+            if (node_cap_reached)
+                break;
             if (entry.game_path.empty())
             {
                 FailRoot(AssetReconSourceErrorKind::IntegrityError, "vfs_invalid_path");
@@ -1751,6 +1797,8 @@ private:
             }
 
             std::uint64_t current_dir_id = 0U;
+            std::uint32_t current_depth = 0U;
+            std::size_t current_virtual_path_len = 0U;
             std::size_t pos = 0U;
             while (true)
             {
@@ -1763,12 +1811,27 @@ private:
                     return;
                 }
 
+                const std::size_t current_map_index =
+                    nodes_[static_cast<std::size_t>(current_dir_id)].dir_map_index;
+                if (current_map_index == kNoDirMap)
+                    break;
+
                 const std::string segment_key(segment);
-                auto& current_map = child_maps[current_dir_id];
                 if (slash != std::string::npos)
                 {
-                    const auto existing = current_map.find(segment_key);
-                    if (existing != current_map.end())
+                    const ValidatedPath segment_check =
+                        ValidateAndNormalizePath(segment, limits_.max_string_bytes, false);
+                    const std::size_t child_virtual_path_len =
+                        current_virtual_path_len == 0U
+                            ? segment.size()
+                            : (current_virtual_path_len + 1U + segment.size());
+                    const bool can_descend =
+                        current_depth < limits_.max_depth &&
+                        segment_check.status == PathValidationStatus::Valid &&
+                        child_virtual_path_len <= static_cast<std::size_t>(limits_.max_string_bytes);
+
+                    const auto existing = dir_child_maps[current_map_index].find(segment_key);
+                    if (existing != dir_child_maps[current_map_index].end())
                     {
                         const std::uint64_t existing_id = existing->second;
                         if (nodes_[static_cast<std::size_t>(existing_id)].kind !=
@@ -1778,12 +1841,21 @@ private:
                                      "vfs_path_collision");
                             return;
                         }
+                        if (!can_descend)
+                            break;
                         current_dir_id = existing_id;
+                        ++current_depth;
+                        current_virtual_path_len = child_virtual_path_len;
                     }
                     else
                     {
+                        if (static_cast<std::uint64_t>(nodes_.size()) >= max_total_nodes)
+                        {
+                            node_cap_reached = true;
+                            break;
+                        }
                         const auto new_dir_id = static_cast<std::uint64_t>(nodes_.size());
-                        current_map.emplace(segment_key, new_dir_id);
+                        dir_child_maps[current_map_index].emplace(segment_key, new_dir_id);
                         nodes_[static_cast<std::size_t>(current_dir_id)].children.push_back(
                             AssetReconTreeEntry{
                                 .name = segment_key,
@@ -1792,25 +1864,47 @@ private:
                                 .is_symlink_or_reparse = false,
                                 .node_id = new_dir_id,
                             });
+                        std::size_t new_dir_map_index = kNoDirMap;
+                        if (can_descend)
+                        {
+                            new_dir_map_index = dir_child_maps.size();
+                            dir_child_maps.emplace_back();
+                        }
                         nodes_.push_back(TreeNode{
                             .kind = AssetReconNodeKind::Directory,
+                            .dir_map_index = new_dir_map_index,
                             .children = {},
                             .game_path = {},
                         });
+                        if (static_cast<std::uint64_t>(nodes_.size()) >= max_total_nodes)
+                        {
+                            node_cap_reached = true;
+                            break;
+                        }
+                        if (!can_descend)
+                            break;
                         current_dir_id = new_dir_id;
+                        ++current_depth;
+                        current_virtual_path_len = child_virtual_path_len;
                     }
                     pos = slash + 1U;
                     continue;
                 }
 
-                if (current_map.contains(segment_key))
+                if (dir_child_maps[current_map_index].contains(segment_key))
                 {
                     FailRoot(AssetReconSourceErrorKind::IntegrityError, "vfs_path_collision");
                     return;
                 }
 
+                if (static_cast<std::uint64_t>(nodes_.size()) >= max_total_nodes)
+                {
+                    node_cap_reached = true;
+                    break;
+                }
+
                 const auto new_file_id = static_cast<std::uint64_t>(nodes_.size());
-                current_map.emplace(segment_key, new_file_id);
+                dir_child_maps[current_map_index].emplace(segment_key, new_file_id);
                 nodes_[static_cast<std::size_t>(current_dir_id)].children.push_back(
                     AssetReconTreeEntry{
                         .name = segment_key,
@@ -1821,9 +1915,12 @@ private:
                     });
                 nodes_.push_back(TreeNode{
                     .kind = AssetReconNodeKind::File,
+                    .dir_map_index = kNoDirMap,
                     .children = {},
                     .game_path = entry.game_path,
                 });
+                if (static_cast<std::uint64_t>(nodes_.size()) >= max_total_nodes)
+                    node_cap_reached = true;
                 break;
             }
         }
@@ -1843,8 +1940,10 @@ private:
     }
 
     const vfs::VirtualFileSystem& files_;
+    AssetReconLimits limits_;
     std::vector<TreeNode> nodes_;
     std::optional<AssetReconSourceError> root_error_;
+    bool source_node_limit_exceeded_ = false;
 };
 } // namespace
 
@@ -2089,6 +2188,9 @@ std::expected<AssetReconPublicReport, AssetReconConfigError> RunAssetReconnaissa
     AssetReconPrivateReport* const private_report,
     AssetReconObserver* const observer)
 {
+    if (private_report != nullptr)
+        private_report->Clear();
+
     const auto valid = ValidateAssetReconLimits(limits);
     if (!valid)
         return std::unexpected(valid.error());
@@ -2116,6 +2218,9 @@ std::expected<AssetReconPublicReport, AssetReconConfigError> RunAssetReconnaissa
     AssetReconPrivateReport* const private_report,
     AssetReconObserver* const observer)
 {
+    if (private_report != nullptr)
+        private_report->Clear();
+
     const auto valid = ValidateAssetReconLimits(limits);
     if (!valid)
         return std::unexpected(valid.error());
@@ -2162,7 +2267,53 @@ std::expected<AssetReconPublicReport, AssetReconConfigError> RunAssetReconnaissa
 
     try
     {
-        VfsTreeSource source(files);
+        VfsTreeSource source(files, limits);
+        if (source.source_node_limit_exceeded())
+        {
+            AssetReconPublicReport report{};
+            report.enumerated_nodes = 1U;
+            report.skipped_by_limit = 1U;
+            report.truncated = true;
+            report.node_limit_hit = true;
+            report.reconciled = report.Reconciles();
+            if (observer != nullptr)
+            {
+                auto emit = [&](const AssetReconObserverEvent& event) noexcept {
+                    if (report.observer_emitted_events >= limits.max_observer_events)
+                    {
+                        ++report.observer_dropped_events;
+                        report.observer_event_limit_hit = true;
+                        return;
+                    }
+                    if (observer->OnEvent(event))
+                        ++report.observer_emitted_events;
+                    else
+                        ++report.observer_dropped_events;
+                };
+                emit(AssetReconObserverEvent{
+                    .kind = AssetReconObserverEventKind::RunStarted,
+                    .depth = 0U,
+                    .byte_size = 0U,
+                    .family = AssetFormatFamily::Unknown,
+                    .outcome = AssetReconOutcome::CanonicalDecoded,
+                });
+                emit(AssetReconObserverEvent{
+                    .kind = AssetReconObserverEventKind::LimitTriggered,
+                    .depth = 0U,
+                    .byte_size = 0U,
+                    .family = AssetFormatFamily::Unknown,
+                    .outcome = AssetReconOutcome::LimitExceeded,
+                });
+                emit(AssetReconObserverEvent{
+                    .kind = AssetReconObserverEventKind::RunCompleted,
+                    .depth = 0U,
+                    .byte_size = 0U,
+                    .family = AssetFormatFamily::Unknown,
+                    .outcome = AssetReconOutcome::CanonicalDecoded,
+                });
+            }
+            return report;
+        }
         ReconExecution execution(source, limits, private_report, observer);
         return execution.Run();
     }

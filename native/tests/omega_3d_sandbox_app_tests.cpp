@@ -69,6 +69,38 @@ struct OmegaAppTestAccess final
             std::move(mp_player_name));
     }
 
+    [[nodiscard]] static std::expected<OmegaApp, std::string>
+    CreateSandboxWithTextureConfig(
+        runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
+        runtime::ContentStartupState content, const bool debug_device,
+        const runtime::RenderTexturePoolConfig texture_config,
+        const runtime::FrontEndPresentationMode presentation_mode =
+            runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        std::optional<runtime::CookedSandboxScene> cooked_scene = std::nullopt,
+        std::optional<std::filesystem::path> cooked_path = std::nullopt)
+    {
+        return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
+            std::move(content), nullptr, debug_device, texture_config,
+            std::nullopt, presentation_mode, false, std::nullopt, true,
+            std::move(cooked_scene), std::move(cooked_path));
+    }
+
+    [[nodiscard]] static std::pair<std::uint32_t, std::uint32_t>
+    SandboxAudioClipCounts(const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return {0U, 0U};
+        }
+        const auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        const std::uint32_t mixer_clips =
+            sb.audio_mixer ? sb.audio_mixer->LoadedClipCount() : 0U;
+        const std::uint32_t rt_clips =
+            sb.realtime_audio_stream ? sb.realtime_audio_stream->LoadedClipCount() : 0U;
+        return {mixer_clips, rt_clips};
+    }
+
     static void SetSandboxPlayerPosition(
         OmegaApp& app, const asset::Float3IR& pos) noexcept
     {
@@ -4633,6 +4665,122 @@ struct SyntheticIsoDir
     return storage;
 }
 
+[[nodiscard]] std::vector<std::byte> MakeIsoIndexed8Tdx16x16()
+{
+    constexpr std::uint16_t kWidth = 16U;
+    constexpr std::uint16_t kHeight = 16U;
+    constexpr std::uint32_t kDescriptorBytes = 128U;
+    constexpr std::uint32_t kPrimaryBase = 0xA0U;
+    constexpr std::uint32_t kSecondaryBase = 0x20U;
+    constexpr std::uint32_t kPaletteTarget = kSecondaryBase + kDescriptorBytes + 128U;
+    constexpr std::uint32_t kPrimaryStart = kPrimaryBase + kDescriptorBytes + 0x400U;
+    constexpr std::uint32_t kPrimaryBytes = static_cast<std::uint32_t>(kWidth) * kHeight;
+    constexpr std::uint32_t kStride = kPrimaryStart + kPrimaryBytes;
+
+    std::vector<std::byte> bytes(64U, std::byte{0U});
+    WriteFixtureU16(bytes, 0x00U, 5U);
+    WriteFixtureU16(bytes, 0x02U, 1U);
+    WriteFixtureU16(bytes, 0x04U, kWidth);
+    WriteFixtureU16(bytes, 0x06U, kHeight);
+    WriteFixtureU16(bytes, 0x08U, 8U);
+    WriteFixtureU16(bytes, 0x0AU, 0x13U);
+    WriteFixtureU16(bytes, 0x0CU, 2U);
+    WriteFixtureU16(bytes, 0x0EU, 1U);
+    WriteFixtureU16(bytes, 0x10U, 16U);
+    WriteFixtureU16(bytes, 0x12U, 16U);
+    WriteFixtureU16(bytes, 0x14U, 32U);
+    WriteFixtureU16(bytes, 0x18U, 1U);
+    WriteFixtureU16(bytes, 0x1AU, 4U);
+    WriteFixtureU16(bytes, 0x22U, 1U);
+    WriteFixtureU16(bytes, 0x24U, 1U);
+    WriteFixtureU16(bytes, 0x26U, 1U);
+    WriteFixtureU16(bytes, 0x34U, static_cast<std::uint16_t>(kDescriptorBytes));
+    WriteFixtureU16(bytes, 0x36U, 128U);
+    WriteFixtureU32(bytes, 0x38U, kStride);
+
+    std::vector<std::byte> block(kStride, std::byte{0U});
+    WriteFixtureU32(block, 0x00U, 0x20U);
+    WriteFixtureU32(block, 0x14U, 0x20U);
+    WriteFixtureU32(block, 0x18U, kPrimaryBase);
+    WriteFixtureU32(block, 0x1CU, kSecondaryBase);
+
+    constexpr std::size_t kPrimaryObj = kPrimaryBase + 0x20U;
+    WriteFixtureU32(block, kPrimaryObj + 0x04U, 0x13U << 24U);
+    WriteFixtureU32(block, kPrimaryObj + 0x20U, kWidth);
+    WriteFixtureU32(block, kPrimaryObj + 0x24U, kHeight);
+    WriteFixtureU32(block, kPrimaryObj + 0x40U, kPrimaryBytes / 4U);
+    WriteFixtureU32(block, kPrimaryObj + 0x54U, 0U);
+
+    constexpr std::size_t kPaletteObj = kSecondaryBase + 0x20U;
+    WriteFixtureU32(block, kPaletteObj + 0x04U, 0U);
+    WriteFixtureU32(block, kPaletteObj + 0x20U, 16U);
+    WriteFixtureU32(block, kPaletteObj + 0x24U, 16U);
+    WriteFixtureU32(block, kPaletteObj + 0x40U, 256U);
+    WriteFixtureU32(block, kPaletteObj + 0x54U, 0U);
+
+    for (std::uint32_t entry = 0U; entry < 256U; ++entry)
+    {
+        const std::size_t off = kPaletteTarget + static_cast<std::size_t>(entry) * 4U;
+        block[off + 0U] = static_cast<std::byte>(static_cast<std::uint8_t>(entry & 0xFFU));
+        block[off + 1U] = static_cast<std::byte>(static_cast<std::uint8_t>((0x40U + (entry >> 1U)) & 0xFFU));
+        block[off + 2U] = static_cast<std::byte>(static_cast<std::uint8_t>((entry ^ 0x31U) & 0xFFU));
+        block[off + 3U] = static_cast<std::byte>(0x80U);
+    }
+    for (std::uint32_t i = 0U; i < kPrimaryBytes; ++i)
+    {
+        block[kPrimaryStart + i] =
+            static_cast<std::byte>(static_cast<std::uint8_t>((0x31U + i) & 0xFFU));
+    }
+
+    bytes.insert(bytes.end(), block.begin(), block.end());
+    return bytes;
+}
+
+[[nodiscard]] omega::asset::TextureStorageIR MakeCookedIndexed8Texture(
+    const std::uint32_t width, const std::uint32_t height)
+{
+    std::vector<std::byte> indices(static_cast<std::size_t>(width) * height, std::byte{0U});
+    for (std::uint32_t y = 0U; y < height; ++y)
+    {
+        for (std::uint32_t x = 0U; x < width; ++x)
+        {
+            indices[static_cast<std::size_t>(y) * width + x] =
+                static_cast<std::byte>(static_cast<std::uint8_t>(((x * 7U) + (y * 13U)) & 0xFFU));
+        }
+    }
+
+    omega::asset::TextureStoragePlaneIR plane{};
+    plane.width = width;
+    plane.height = height;
+    plane.element_encoding = omega::asset::TextureTransferElementEncoding::Packed8;
+    plane.bytes = std::move(indices);
+
+    omega::asset::TexturePaletteStorageIR palette{};
+    palette.width = 16U;
+    palette.height = 16U;
+    palette.entries.resize(256U);
+    for (std::uint32_t i = 0U; i < 256U; ++i)
+    {
+        palette.entries[i] = std::array<std::byte, 4U>{
+            static_cast<std::byte>(static_cast<std::uint8_t>(i)),
+            static_cast<std::byte>(static_cast<std::uint8_t>(255U - i)),
+            static_cast<std::byte>(static_cast<std::uint8_t>((i * 3U) & 0xFFU)),
+            std::byte{0x80U},
+        };
+    }
+
+    omega::asset::TextureStorageBlockIR block{};
+    block.planes.push_back(std::move(plane));
+    block.palette = std::move(palette);
+
+    omega::asset::TextureStorageIR storage{};
+    storage.width = width;
+    storage.height = height;
+    storage.sample_encoding = omega::asset::TextureSampleEncoding::Indexed8;
+    storage.blocks.push_back(std::move(block));
+    return storage;
+}
+
 void TestSyntheticIsoAndCookedLevelLiveAssets(
     const omega::runtime::RuntimeSettings& settings)
 {
@@ -4744,6 +4892,7 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                     auto app = std::move(*created);
                     const auto gpu_before = Access::HostGpuSnapshot(app);
                     const auto snap = app.sandbox_3d_snapshot();
+                    const auto clip_counts = Access::SandboxAudioClipCounts(app);
                     Check(snap.has_value() &&
                               snap->uses_loaded_level_geometry &&
                               snap->level_mesh_count == 1U &&
@@ -4754,10 +4903,12 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                               snap->loaded_level_texture_height == 8U &&
                               snap->uses_loaded_level_audio &&
                               snap->loaded_level_audio_clip_count == 2U &&
+                              clip_counts.first == 2U &&
+                              clip_counts.second == 5U &&
                               snap->provisional_visual_mesh_count >= 1U &&
                               snap->provisional_pop_npc_spawn_count == 1U &&
                               snap->provisional_pop_nav_node_count == 2U,
-                        "W12-5 ISO sandbox loads 8x8 TDX texture, 2 VAG audio clips, canonical COL floor, and provisional VUM/POP diagnostics");
+                        "W12-5 ISO sandbox loads 8x8 TDX texture, 2 VAG audio clips (zero leaked clip slots), canonical COL floor, and provisional VUM/POP diagnostics");
 
                     auto run2 = app.Run(2, -1,
                         omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
@@ -4789,7 +4940,10 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
 
     // Part B: In-memory CookedAssetPackage (omega_assetc cook-level shape:
     //         SpatialMeshIR + Packed24 8x8 TextureStorageIR + MonoPcm16IR)
-    //         via LoadCookedSandboxSceneFromPackage + CreateSandbox, plus live reload.
+    //         via LoadCookedSandboxSceneFromPackage + CreateSandbox, plus live reloads
+    //         (Packed24 16x16 and Indexed8 16x8 with 256-entry CLUT).
+    std::uint64_t measured_startup_texture_bytes = 0ULL;
+    std::uint64_t measured_sandbox_hud_texture_bytes = 0ULL;
     {
         omega::asset::CookedAssetPackage cooked_pkg{};
         cooked_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
@@ -4841,6 +4995,7 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                     auto app = std::move(*created);
                     const auto gpu_before = Access::HostGpuSnapshot(app);
                     const auto snap = app.sandbox_3d_snapshot();
+                    const auto cooked_clip_counts = Access::SandboxAudioClipCounts(app);
                     Check(snap.has_value() &&
                               snap->uses_cooked_package_geometry &&
                               snap->uses_loaded_level_geometry &&
@@ -4849,8 +5004,10 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                               snap->uses_loaded_level_texture &&
                               snap->loaded_level_texture_width == 8U &&
                               snap->loaded_level_texture_height == 8U &&
-                              snap->uses_cooked_audio_clip,
-                        "W12-5 cooked-level sandbox reports cooked geometry, 8x8 cooked texture, and cooked audio clip");
+                              snap->uses_cooked_audio_clip &&
+                              cooked_clip_counts.first == 2U &&
+                              cooked_clip_counts.second == 5U,
+                        "W12-5 cooked-level sandbox reports cooked geometry, 8x8 cooked texture, and cooked audio clip (zero leaked clip slots)");
 
                     auto run2 = app.Run(2, -1,
                         omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
@@ -4862,8 +5019,7 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                               after_fire->audio_nonzero_samples > 0U,
                         "W12-5 cooked-level sandbox renders frames and plays cooked fire cue");
 
-                    // Reload with a 16x16 Packed24 texture to verify ReloadCookedSandboxPackage
-                    // also expands and uploads the updated cooked level texture.
+                    // Reload 1: 16x16 Packed24 texture.
                     cooked_pkg.chunks[1U].payload = MakeCookedPacked24Texture(16U, 16U, 96U);
                     const auto written =
                         omega::asset::WriteCookedPackageAtomic(reload_path, cooked_pkg);
@@ -4883,13 +5039,221 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                             "W12-5 ReloadCookedSandboxPackage reloads 16x16 cooked level texture cleanly");
                     }
 
+                    // Reload 2: 16x8 Indexed8 + 256-entry CLUT texture.
+                    cooked_pkg.chunks[1U].payload = MakeCookedIndexed8Texture(16U, 8U);
+                    const auto written_idx8 =
+                        omega::asset::WriteCookedPackageAtomic(reload_path, cooked_pkg);
+                    Check(written_idx8.has_value(),
+                        "W12-5 Indexed8 cook-level package writes atomically for reload test");
+                    if (written_idx8)
+                    {
+                        const auto reloaded_idx8 = app.ReloadCookedSandboxPackage();
+                        const auto snap_idx8 = app.sandbox_3d_snapshot();
+                        auto run_idx8 = app.Run(1);
+                        auto frame_idx8 = Access::CaptureCurrentFrame(app);
+                        Check(reloaded_idx8.has_value() && snap_idx8.has_value() &&
+                                  snap_idx8->cooked_reload_count == 2U &&
+                                  snap_idx8->environment_textured &&
+                                  snap_idx8->uses_loaded_level_texture &&
+                                  snap_idx8->loaded_level_texture_width == 16U &&
+                                  snap_idx8->loaded_level_texture_height == 8U &&
+                                  run_idx8.has_value() && frame_idx8.has_value() &&
+                                  CountNonClearPixels(*frame_idx8) > 0U,
+                            "W12-5 ReloadCookedSandboxPackage expands and renders 16x8 Indexed8 palette texture cleanly");
+                    }
+
                     Access::ReleaseDiagnosticScene(app);
                     const auto gpu_after = Access::HostGpuSnapshot(app);
                     Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
                               gpu_after.textures.resident_slots + 2U ==
                                   gpu_before.textures.resident_slots,
                         "W12-5 cooked-level sandbox teardown releases all GPU meshes and textures cleanly");
+                    measured_startup_texture_bytes = gpu_after.textures.resident_logical_bytes;
+                    constexpr std::uint64_t kInitial8x8Bytes = 8ULL * 8ULL * 4ULL;
+                    if (gpu_before.textures.resident_logical_bytes >=
+                        measured_startup_texture_bytes + kInitial8x8Bytes)
+                    {
+                        measured_sandbox_hud_texture_bytes =
+                            gpu_before.textures.resident_logical_bytes -
+                            measured_startup_texture_bytes - kInitial8x8Bytes;
+                    }
                 }
+            }
+        }
+    }
+
+    // Part C: Compact Indexed8 binary .TDX (16x16, 256-entry CLUT) mounted from a
+    //         synthetic ISO9660 disc through LevelTextureStore -> ExpandTextureStorageToRgba8.
+    {
+        const std::vector<std::byte> col_floor = MakeIsoWalkableFloorCol(40.0F, 0.0F);
+        const std::vector<std::byte> vum_visual = MakeIsoVumWithVisualGeometry("IDX8.TDX");
+        const std::array<IsoHogMember, 2U> cell_members{
+            IsoHogMember{.name = "CELLA.VUM", .payload = vum_visual},
+            IsoHogMember{.name = "FLOOR.COL", .payload = col_floor},
+        };
+        const std::vector<std::byte> cell_hog = MakeIsoMultiMemberHog(cell_members, 11U);
+        const std::array<IsoHogMember, 1U> data_members{
+            IsoHogMember{.name = "CELLA.HOG", .payload = cell_hog},
+        };
+        const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+        const std::vector<std::byte> pop_bytes = MakeIsoPopWithObjects();
+        const std::vector<std::byte> tdx_indexed8 = MakeIsoIndexed8Tdx16x16();
+        const std::array<IsoHogMember, 1U> tex_members{
+            IsoHogMember{.name = "IDX8.TDX", .payload = tdx_indexed8},
+        };
+        const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+        const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+
+        SyntheticIsoDir iso_root{
+            .name = "",
+            .files = {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = IsoBytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = IsoBytes("synthetic boot placeholder"),
+                },
+            },
+            .subdirs = {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs = {
+                        SyntheticIsoDir{
+                            .name = "MINSK",
+                            .files = {
+                                SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                                SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                                SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                                SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                            },
+                            .subdirs = {},
+                        },
+                    },
+                },
+            },
+        };
+
+        const std::filesystem::path idx8_iso_path = work_dir / "synthetic_minsk_indexed8.iso";
+        Check(WriteFixtureBytes(idx8_iso_path, BuildSyntheticIso9660Image(iso_root)),
+            "W12-5 synthetic Indexed8 ISO9660 image writes to temp directory");
+
+        omega::runtime::LaunchOptions start_opts{};
+        start_opts.data_root = idx8_iso_path;
+        start_opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(start_opts);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(started.has_value() && cfg.has_value(),
+            "W12-5 Indexed8 ISO StartContent and config initialize cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(),
+                "W12-5 OmegaApp --3d-sandbox boots from Indexed8 .TDX ISO9660 image");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto snap = app.sandbox_3d_snapshot();
+                auto run1 = app.Run(1, -1,
+                    omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                auto frame = Access::CaptureCurrentFrame(app);
+                Check(snap.has_value() &&
+                          snap->uses_loaded_level_geometry &&
+                          snap->environment_textured &&
+                          snap->uses_loaded_level_texture &&
+                          snap->loaded_level_texture_width == 16U &&
+                          snap->loaded_level_texture_height == 16U &&
+                          run1.has_value() && frame.has_value() &&
+                          CountNonClearPixels(*frame) > 0U,
+                    "W12-5 Indexed8 .TDX ISO sandbox expands 16x16 palette texture and renders non-clear frame");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 2U ==
+                              gpu_before.textures.resident_slots,
+                    "W12-5 Indexed8 .TDX ISO sandbox teardown releases all GPU meshes and textures cleanly");
+            }
+        }
+    }
+
+    // Part D: Tight RenderTexturePoolConfig fail-soft fallback-to-checker when the
+    //         loaded 256x256 texture (262,144 RGBA8 bytes) exceeds the pool byte budget,
+    //         while the 16x16 procedural checker (1,024 bytes) and sandbox HUD still fit.
+    Check(measured_sandbox_hud_texture_bytes > 0ULL,
+        "W12-5 measured sandbox HUD logical texture bytes for tight-pool test");
+    if (measured_sandbox_hud_texture_bytes > 0ULL)
+    {
+        omega::asset::CookedAssetPackage tight_pkg{};
+        tight_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "levels/minsk/cell_0000",
+            .payload = omega::asset::SpatialMeshIR{
+                .vertices = {
+                    {.x = -40.0F, .y = -40.0F, .z = 0.0F},
+                    {.x = 40.0F, .y = -40.0F, .z = 0.0F},
+                    {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+                    {.x = -40.0F, .y = 40.0F, .z = 0.0F},
+                },
+                .triangles = {
+                    {.vertex_indices = {0U, 1U, 2U}},
+                    {.vertex_indices = {0U, 2U, 3U}},
+                },
+            },
+        });
+        tight_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "textures/minsk/tex_large",
+            .payload = MakeCookedIndexed8Texture(256U, 256U),
+        });
+
+        auto tight_scene = omega::runtime::LoadCookedSandboxSceneFromPackage(tight_pkg);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(tight_scene.has_value() && cfg.has_value(),
+            "W12-5 tight-texture-pool cooked scene and config initialize cleanly");
+        if (tight_scene && cfg)
+        {
+            tight_scene->staged_package = tight_pkg;
+            omega::runtime::RenderTexturePoolConfig tight_tex_cfg{};
+            constexpr std::uint64_t kChecker16x16Bytes = 16ULL * 16ULL * 4ULL;
+            tight_tex_cfg.maximum_resident_logical_bytes =
+                measured_startup_texture_bytes + measured_sandbox_hud_texture_bytes +
+                kChecker16x16Bytes + 1024ULL;
+
+            auto created = Access::CreateSandboxWithTextureConfig(std::move(*cfg), settings,
+                omega::runtime::ContentStartupState{}, false, tight_tex_cfg,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                std::move(*tight_scene));
+            Check(created.has_value(),
+                "W12-5 tight RenderTexturePoolConfig fails soft to procedural checker instead of aborting boot");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto snap = app.sandbox_3d_snapshot();
+                auto run1 = app.Run(1, -1,
+                    omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                auto frame = Access::CaptureCurrentFrame(app);
+                Check(snap.has_value() &&
+                          snap->uses_cooked_package_geometry &&
+                          !snap->uses_loaded_level_texture &&
+                          snap->loaded_level_texture_width == 0U &&
+                          snap->loaded_level_texture_height == 0U &&
+                          snap->environment_textured &&
+                          run1.has_value() && frame.has_value() &&
+                          CountNonClearPixels(*frame) > 0U,
+                    "W12-5 tight RenderTexturePoolConfig reports uses_loaded_level_texture=false, environment_textured=true, and renders checker fallback");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 2U ==
+                              gpu_before.textures.resident_slots,
+                    "W12-5 tight RenderTexturePoolConfig teardown releases all GPU meshes and both checker+HUD textures cleanly");
             }
         }
     }

@@ -340,6 +340,15 @@ game_iso = build_iso9660((
                     ],
                     [],
                 )),
+                ("CANARYFULL", (
+                    [
+                        ("DATA.POP", empty_pop),
+                        ("DATA.HOG", empty_hog),
+                        ("TEX.HOG", empty_hog),
+                        ("MAPTEX.HOG", empty_hog),
+                    ],
+                    [],
+                )),
                 ("CANARY123", ([("DATA.POP", empty_pop)], [])),
             ],
         )),
@@ -365,7 +374,7 @@ function(normalize_text out_var raw_text)
 endfunction()
 
 function(assert_no_canary text context)
-    foreach(needle IN ITEMS "canary_" "CANARY123" "CANARY_MODEL_SECRET" "SECRET_PAYLOAD_TEXT" "${OMEGA_TEST_WORK_ROOT}")
+    foreach(needle IN ITEMS "canary_" "CANARY123" "CANARYFULL" "CANARY_MODEL_SECRET" "SECRET_PAYLOAD_TEXT" "${OMEGA_TEST_WORK_ROOT}")
         string(FIND "${text}" "${needle}" pos)
         if(NOT pos EQUAL -1)
             message(FATAL_ERROR "${context}: leaked private/canary token '${needle}' in output:\n${text}")
@@ -1341,6 +1350,93 @@ if(NOT rc_iso_flag STREQUAL "64" OR NOT out_iso_flag STREQUAL "")
     message(FATAL_ERROR "asset-recon-iso bad flag expected rc=64 and empty stdout (got rc=${rc_iso_flag})")
 endif()
 
+# Same-file collision on --private-jsonl must fail with rc=64, empty stdout, and leave ISO untouched.
+file(SHA256 "${disc_iso}" disc_iso_sha_before)
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso "${disc_iso}" --private-jsonl "${disc_iso}"
+    RESULT_VARIABLE rc_iso_same
+    OUTPUT_VARIABLE out_iso_same
+    ERROR_VARIABLE err_iso_same
+    TIMEOUT 10
+)
+if(NOT rc_iso_same STREQUAL "64" OR NOT out_iso_same STREQUAL "")
+    message(FATAL_ERROR "asset-recon-iso same-file --private-jsonl collision expected rc=64 and empty stdout (got rc=${rc_iso_same})")
+endif()
+assert_no_canary("${err_iso_same}" "asset-recon-iso same-file collision stderr")
+file(SHA256 "${disc_iso}" disc_iso_sha_after)
+if(NOT disc_iso_sha_after STREQUAL "${disc_iso_sha_before}")
+    message(FATAL_ERROR "asset-recon-iso same-file --private-jsonl collision modified input ISO!")
+endif()
+
+if(WIN32)
+    set(disc_iso_upper "${OMEGA_TEST_WORK_ROOT}/CANARY_DISC_SECRET.ISO")
+    execute_process(
+        COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso "${disc_iso}" --private-jsonl "${disc_iso_upper}"
+        RESULT_VARIABLE rc_iso_same_case
+        OUTPUT_VARIABLE out_iso_same_case
+        ERROR_VARIABLE err_iso_same_case
+        TIMEOUT 10
+    )
+    if(NOT rc_iso_same_case STREQUAL "64" OR NOT out_iso_same_case STREQUAL "")
+        message(FATAL_ERROR "asset-recon-iso Windows case-folded --private-jsonl collision expected rc=64 (got rc=${rc_iso_same_case})")
+    endif()
+    assert_no_canary("${err_iso_same_case}" "asset-recon-iso case-folded collision stderr")
+    file(SHA256 "${disc_iso}" disc_iso_sha_after_case)
+    if(NOT disc_iso_sha_after_case STREQUAL "${disc_iso_sha_before}")
+        message(FATAL_ERROR "asset-recon-iso case-folded --private-jsonl collision modified input ISO!")
+    endif()
+endif()
+
+# --private-jsonl negative checks: '..' traversal (rc=1), empty path "" (rc=64), junction ancestor (rc=1), empty <iso> "" (rc=64).
+set(iso_priv_dotdot_target "${OMEGA_TEST_WORK_ROOT}/canary_priv_dotdot.jsonl")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso "${disc_iso}" --private-jsonl "${OMEGA_TEST_WORK_ROOT}/canary_ooscene_glb_out/../canary_priv_dotdot.jsonl"
+    RESULT_VARIABLE rc_iso_priv_dotdot
+    OUTPUT_VARIABLE out_iso_priv_dotdot
+    ERROR_VARIABLE err_iso_priv_dotdot
+    TIMEOUT 10
+)
+if(NOT rc_iso_priv_dotdot STREQUAL "1" OR NOT out_iso_priv_dotdot STREQUAL "" OR EXISTS "${iso_priv_dotdot_target}")
+    message(FATAL_ERROR "asset-recon-iso --private-jsonl '..' expected rc=1, empty stdout, and no file created (got rc=${rc_iso_priv_dotdot})")
+endif()
+assert_no_canary("${err_iso_priv_dotdot}" "asset-recon-iso --private-jsonl '..' stderr")
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso "${disc_iso}" --private-jsonl ""
+    RESULT_VARIABLE rc_iso_priv_empty
+    OUTPUT_VARIABLE out_iso_priv_empty
+    ERROR_VARIABLE err_iso_priv_empty
+    TIMEOUT 10
+)
+if(NOT rc_iso_priv_empty STREQUAL "64" OR NOT out_iso_priv_empty STREQUAL "")
+    message(FATAL_ERROR "asset-recon-iso --private-jsonl '' expected rc=64 and empty stdout (got rc=${rc_iso_priv_empty})")
+endif()
+assert_no_canary("${err_iso_priv_empty}" "asset-recon-iso --private-jsonl empty stderr")
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso "${disc_iso}" --private-jsonl "${junc_dir}/nested_child/canary_junc_priv.jsonl"
+    RESULT_VARIABLE rc_iso_priv_junc
+    OUTPUT_VARIABLE out_iso_priv_junc
+    ERROR_VARIABLE err_iso_priv_junc
+    TIMEOUT 10
+)
+if(NOT rc_iso_priv_junc STREQUAL "1" OR NOT out_iso_priv_junc STREQUAL "" OR EXISTS "${junc_target}/nested_child/canary_junc_priv.jsonl")
+    message(FATAL_ERROR "asset-recon-iso --private-jsonl junction ancestor expected rc=1 and no file created (got rc=${rc_iso_priv_junc})")
+endif()
+assert_no_canary("${err_iso_priv_junc}" "asset-recon-iso --private-jsonl junction stderr")
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso ""
+    RESULT_VARIABLE rc_iso_empty
+    OUTPUT_VARIABLE out_iso_empty
+    ERROR_VARIABLE err_iso_empty
+    TIMEOUT 10
+)
+if(NOT rc_iso_empty STREQUAL "64" OR NOT out_iso_empty STREQUAL "")
+    message(FATAL_ERROR "asset-recon-iso empty <iso> expected rc=64 and empty stdout (got rc=${rc_iso_empty})")
+endif()
+assert_no_canary("${err_iso_empty}" "asset-recon-iso empty iso stderr")
+
 # ---------------------------------------------------------------------------
 # 10. iso-list-levels (valid NTSC-U disc ISO, corrupt ISO, directory,
 #     '..', ancestor junction, bad usage)
@@ -1374,8 +1470,8 @@ string(JSON ill_mov_cnt GET "${out_ill}" opening_movie_member_count)
 if(NOT ill_ver STREQUAL "1" OR
    NOT ill_cmd STREQUAL "iso-list-levels" OR
    NOT ill_build STREQUAL "NTSC-U SCUS-97264" OR
-   NOT ill_avail STREQUAL "2" OR
-   NOT ill_complete STREQUAL "1" OR
+   NOT ill_avail STREQUAL "3" OR
+   NOT ill_complete STREQUAL "2" OR
    NOT ill_known_cnt STREQUAL "1" OR
    NOT ill_known_len STREQUAL "1" OR
    NOT ill_known_0 STREQUAL "MINSK" OR
@@ -1443,5 +1539,17 @@ execute_process(
 if(NOT rc_ill_usage STREQUAL "64" OR NOT out_ill_usage STREQUAL "")
     message(FATAL_ERROR "iso-list-levels extra arg expected rc=64 and empty stdout (got rc=${rc_ill_usage})")
 endif()
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" iso-list-levels ""
+    RESULT_VARIABLE rc_ill_empty
+    OUTPUT_VARIABLE out_ill_empty
+    ERROR_VARIABLE err_ill_empty
+    TIMEOUT 10
+)
+if(NOT rc_ill_empty STREQUAL "64" OR NOT out_ill_empty STREQUAL "")
+    message(FATAL_ERROR "iso-list-levels empty <iso> expected rc=64 and empty stdout (got rc=${rc_ill_empty})")
+endif()
+assert_no_canary("${err_ill_empty}" "iso-list-levels empty iso stderr")
 
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

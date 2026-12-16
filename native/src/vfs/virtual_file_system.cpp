@@ -883,7 +883,10 @@ public:
             return std::unexpected(read.error());
         auto after = QueryIso9660ImageIdentity(image_path_);
         if (!after || !SameIso9660ImageIdentity(identity_, *after))
+        {
+            std::ranges::fill(output, std::byte{0});
             return std::unexpected("ISO9660 image changed while a file was being read");
+        }
         return {};
     }
 
@@ -1021,7 +1024,10 @@ public:
             return read;
         const auto after_size = std::filesystem::file_size(archive_path_, error);
         if (error || after_size != archive_size_)
+        {
+            std::ranges::fill(output, std::byte{0});
             return std::unexpected("HOG backing file changed while a member was being read");
+        }
         return {};
     }
 
@@ -1498,11 +1504,22 @@ std::expected<std::vector<std::string>, std::string> VirtualFileSystem::ListFile
     auto entries = ListFileEntries(prefix, maximum_entries);
     if (!entries)
         return std::unexpected(entries.error());
-    std::vector<std::string> paths;
-    paths.reserve(entries->size());
-    for (auto& entry : *entries)
-        paths.push_back(std::move(entry.game_path));
-    return paths;
+    try
+    {
+        std::vector<std::string> paths;
+        paths.reserve(entries->size());
+        for (auto& entry : *entries)
+            paths.push_back(std::move(entry.game_path));
+        return paths;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected("VFS listing allocation exceeded process capacity");
+    }
+    catch (const std::length_error&)
+    {
+        return std::unexpected("VFS listing allocation exceeded container capacity");
+    }
 }
 
 bool VirtualFileSystem::Contains(const std::string_view game_path) const

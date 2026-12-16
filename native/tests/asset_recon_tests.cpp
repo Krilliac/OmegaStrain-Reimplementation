@@ -1427,6 +1427,224 @@ void TestIsoAndVfsReconnaissance()
                   truncated_res->node_limit_hit && truncated_res->skipped_by_limit > 0U &&
                   truncated_res->discovered_nodes + truncated_res->directories_traversed <= 2U,
               "RunAssetReconnaissanceOnVfs enforces tight max_nodes and reconciles");
+
+        // Moved-from VFS fails closed and clears private_report.
+        omega::vfs::VirtualFileSystem moved_dest = std::move(unfrozen_vfs);
+        AssetReconPrivateReport moved_priv;
+        moved_priv.records.push_back(AssetReconPrivateRecord{
+            .owner_private_virtual_path = "stale_moved",
+        });
+        const auto moved_res =
+            RunAssetReconnaissanceOnVfs(unfrozen_vfs, DefaultAssetReconLimits(), &moved_priv);
+        Check(!moved_res.has_value() &&
+                  moved_res.error().code == AssetReconConfigErrorCode::InternalFailure &&
+                  moved_res.error().field_name == "vfs" && moved_priv.records.empty(),
+              "RunAssetReconnaissanceOnVfs rejects moved-from VFS and clears private_report");
+
+        // Invalid limits clear private_report across all four reconnaissance entry points.
+        AssetReconLimits invalid_limits = DefaultAssetReconLimits();
+        invalid_limits.max_nodes = kAssetReconHardLimits.max_nodes + 1U;
+        {
+            AssetReconPrivateReport stale;
+            stale.records.push_back(AssetReconPrivateRecord{.owner_private_virtual_path = "s1"});
+            SyntheticTreeSource dummy_source;
+            const auto r1 = RunAssetReconnaissance(dummy_source, invalid_limits, &stale);
+            Check(!r1.has_value() &&
+                      r1.error().code == AssetReconConfigErrorCode::LimitExceedsHardCeiling &&
+                      stale.records.empty(),
+                  "RunAssetReconnaissance clears private_report on invalid limits");
+
+            stale.records.push_back(AssetReconPrivateRecord{.owner_private_virtual_path = "s2"});
+            const auto r2 =
+                RunAssetReconnaissanceOnDirectory(root / "dir_mount", invalid_limits, &stale);
+            Check(!r2.has_value() &&
+                      r2.error().code == AssetReconConfigErrorCode::LimitExceedsHardCeiling &&
+                      stale.records.empty(),
+                  "RunAssetReconnaissanceOnDirectory clears private_report on invalid limits");
+
+            stale.records.push_back(AssetReconPrivateRecord{.owner_private_virtual_path = "s3"});
+            const auto r3 = RunAssetReconnaissanceOnVfs(moved_dest, invalid_limits, &stale);
+            Check(!r3.has_value() &&
+                      r3.error().code == AssetReconConfigErrorCode::LimitExceedsHardCeiling &&
+                      stale.records.empty(),
+                  "RunAssetReconnaissanceOnVfs clears private_report on invalid limits");
+
+            stale.records.push_back(AssetReconPrivateRecord{.owner_private_virtual_path = "s4"});
+            const auto r4 = RunAssetReconnaissanceOnIso(iso_path, invalid_limits, &stale);
+            Check(!r4.has_value() &&
+                      r4.error().code == AssetReconConfigErrorCode::LimitExceedsHardCeiling &&
+                      stale.records.empty(),
+                  "RunAssetReconnaissanceOnIso clears private_report on invalid limits");
+        }
+    }
+
+    // 2b. Deep VFS paths exceeding limits.max_depth match FilesystemTreeSource semantics.
+    {
+        const std::filesystem::path deep_root = root / "deep_tree";
+        std::filesystem::create_directories(deep_root / "A" / "B" / "C" / "D", ec);
+        Check(!ec, "deep VFS test directory created");
+        Check(write_file(deep_root / "ROOT.VAG", MakeSyntheticVag()), "wrote ROOT.VAG");
+        Check(write_file(deep_root / "A" / "TOP.VAG", MakeSyntheticVag()), "wrote A/TOP.VAG");
+        Check(write_file(deep_root / "A" / "B" / "C" / "D" / "DEEP.VAG", MakeSyntheticVag()),
+              "wrote A/B/C/D/DEEP.VAG");
+
+        omega::vfs::VirtualFileSystem deep_vfs;
+        Check(deep_vfs.MountDirectory(deep_root).has_value(), "deep directory mounts into VFS");
+        deep_vfs.Freeze();
+
+        for (const std::uint32_t cap : {0U, 1U, 2U})
+        {
+            AssetReconLimits depth_limits = DefaultAssetReconLimits();
+            depth_limits.max_depth = cap;
+            const auto vfs_report = RunAssetReconnaissanceOnVfs(deep_vfs, depth_limits);
+            const auto fs_report = RunAssetReconnaissanceOnDirectory(deep_root, depth_limits);
+            Check(vfs_report.has_value() && fs_report.has_value(),
+                  "deep path reconnaissance succeeds on VFS and filesystem");
+            if (vfs_report && fs_report)
+            {
+                Check(vfs_report->reconciled && vfs_report->Reconciles() &&
+                          vfs_report->depth_limit_hit && vfs_report->truncated,
+                      "VFS deep paths exceeding max_depth set depth_limit_hit, truncated, and reconciled");
+                Check(*vfs_report == *fs_report,
+                      "VFS max_depth enforcement matches FilesystemTreeSource bit-for-bit");
+            }
+        }
+    }
+
+    // 2c. VFS path collision (file A/B vs file A/B/C across two mounts) -> IntegrityFailure.
+    {
+        const std::filesystem::path mount_file_root = root / "collision_mount_a";
+        const std::filesystem::path mount_dir_root = root / "collision_mount_b";
+        std::filesystem::create_directories(mount_file_root / "A", ec);
+        std::filesystem::create_directories(mount_dir_root / "A" / "B", ec);
+        Check(!ec, "collision mount directories created");
+        Check(write_file(mount_file_root / "A" / "B", MakeSyntheticVag()),
+              "wrote collision file A/B");
+        Check(write_file(mount_dir_root / "A" / "B" / "C", MakeSyntheticVag()),
+              "wrote collision file A/B/C");
+
+        omega::vfs::VirtualFileSystem collision_vfs;
+        Check(collision_vfs.MountDirectory(mount_file_root).has_value() &&
+                  collision_vfs.MountDirectory(mount_dir_root).has_value(),
+              "colliding directory mounts mount cleanly before tree build");
+        collision_vfs.Freeze();
+
+        AssetReconPrivateReport collision_priv;
+        const auto collision_report =
+            RunAssetReconnaissanceOnVfs(collision_vfs, DefaultAssetReconLimits(), &collision_priv);
+        Check(collision_report.has_value() && collision_report->reconciled &&
+                  collision_report->Reconciles() && collision_report->discovered_nodes == 1U &&
+                  collision_report->OutcomeCount(AssetReconOutcome::IntegrityFailure) == 1U &&
+                  collision_priv.records.size() == 1U &&
+                  collision_priv.records[0].diagnostic_token == "vfs_path_collision",
+              "VFS file-vs-directory collision maps to reconciled IntegrityFailure (vfs_path_collision)");
+    }
+
+    // 2d. ISO mutation after mount maps to IntegrityFailure (both Initialize and ReadFile).
+    {
+        // Case 1: Mutate before RunAssetReconnaissanceOnVfs (caught during VfsTreeSource::Initialize).
+        const std::filesystem::path init_mut_iso = root / "canary_init_mutate_secret.iso";
+        Check(write_file(init_mut_iso, MakeSyntheticIso9660()), "wrote init-mutation ISO");
+        omega::vfs::VirtualFileSystem init_mut_vfs;
+        Check(init_mut_vfs.MountIso9660(init_mut_iso).has_value(), "init-mutation ISO mounted");
+        init_mut_vfs.Freeze();
+
+        const auto orig_time = std::filesystem::last_write_time(init_mut_iso, ec);
+        Check(!ec, "read init-mutation ISO timestamp");
+        {
+            std::fstream mut_stream(init_mut_iso, std::ios::binary | std::ios::in | std::ios::out);
+            mut_stream.seekp(static_cast<std::streamoff>(23U * 2048U));
+            mut_stream.put('Z');
+            Check(static_cast<bool>(mut_stream), "mutated init-mutation ISO payload");
+        }
+        std::filesystem::last_write_time(init_mut_iso, orig_time + std::chrono::seconds(5), ec);
+        Check(!ec, "bumped init-mutation ISO timestamp");
+
+        AssetReconPrivateReport init_mut_priv;
+        const auto init_mut_report =
+            RunAssetReconnaissanceOnVfs(init_mut_vfs, DefaultAssetReconLimits(), &init_mut_priv);
+        Check(init_mut_report.has_value() && init_mut_report->reconciled &&
+                  init_mut_report->Reconciles() && init_mut_report->discovered_nodes == 1U &&
+                  init_mut_report->OutcomeCount(AssetReconOutcome::IntegrityFailure) == 1U &&
+                  init_mut_report->OutcomeCount(AssetReconOutcome::ReadFailed) == 0U &&
+                  init_mut_priv.records.size() == 1U &&
+                  init_mut_priv.records[0].diagnostic_token == "vfs_integrity_failure",
+              "ISO mutation before listing maps to reconciled IntegrityFailure (vfs_integrity_failure)");
+        if (init_mut_report)
+        {
+            const std::string json = SerializeAssetReconPublicReportJson(*init_mut_report);
+            Check(json.find("canary_init_mutate_secret") == std::string::npos,
+                  "init-mutation public JSON leaks zero host path");
+        }
+
+        // Case 2: Mutate on RunStarted observer event (after Initialize succeeded, before ReadFile).
+        const std::filesystem::path read_mut_iso = root / "canary_read_mutate_secret.iso";
+        Check(write_file(read_mut_iso, MakeSyntheticIso9660()), "wrote read-mutation ISO");
+        omega::vfs::VirtualFileSystem read_mut_vfs;
+        Check(read_mut_vfs.MountIso9660(read_mut_iso).has_value(), "read-mutation ISO mounted");
+        read_mut_vfs.Freeze();
+
+        class MutateOnStartObserver final : public AssetReconObserver
+        {
+        public:
+            explicit MutateOnStartObserver(std::filesystem::path path) : path_(std::move(path)) {}
+
+            bool OnEvent(const AssetReconObserverEvent& event) noexcept override
+            {
+                if (!mutated_ && event.kind == AssetReconObserverEventKind::RunStarted)
+                {
+                    mutated_ = true;
+                    try
+                    {
+                        std::error_code obs_ec;
+                        const auto ts = std::filesystem::last_write_time(path_, obs_ec);
+                        if (!obs_ec)
+                        {
+                            std::fstream stream(path_,
+                                                std::ios::binary | std::ios::in | std::ios::out);
+                            stream.seekp(static_cast<std::streamoff>(23U * 2048U));
+                            stream.put('Q');
+                            stream.close();
+                            std::filesystem::last_write_time(
+                                path_, ts + std::chrono::seconds(5), obs_ec);
+                            mutation_ok_ = !obs_ec;
+                        }
+                    }
+                    catch (...)
+                    {
+                        mutation_ok_ = false;
+                    }
+                }
+                return true;
+            }
+
+            [[nodiscard]] bool mutation_ok() const noexcept { return mutation_ok_; }
+
+        private:
+            std::filesystem::path path_;
+            bool mutated_ = false;
+            bool mutation_ok_ = false;
+        };
+
+        MutateOnStartObserver mutating_observer(read_mut_iso);
+        AssetReconPrivateReport read_mut_priv;
+        const auto read_mut_report = RunAssetReconnaissanceOnVfs(
+            read_mut_vfs, DefaultAssetReconLimits(), &read_mut_priv, &mutating_observer);
+        Check(mutating_observer.mutation_ok(), "RunStarted observer mutated ISO before ReadFile");
+        Check(read_mut_report.has_value() && read_mut_report->reconciled &&
+                  read_mut_report->Reconciles() && read_mut_report->discovered_nodes == 2U &&
+                  read_mut_report->OutcomeCount(AssetReconOutcome::IntegrityFailure) == 2U &&
+                  read_mut_report->OutcomeCount(AssetReconOutcome::ReadFailed) == 0U &&
+                  read_mut_priv.records.size() == 2U &&
+                  read_mut_priv.records[0].diagnostic_token == "vfs_integrity_failure" &&
+                  read_mut_priv.records[1].diagnostic_token == "vfs_integrity_failure",
+              "ISO mutation before ReadFile maps to reconciled IntegrityFailure (vfs_integrity_failure)");
+        if (read_mut_report)
+        {
+            const std::string json = SerializeAssetReconPublicReportJson(*read_mut_report);
+            Check(json.find("canary_read_mutate_secret") == std::string::npos,
+                  "read-mutation public JSON leaks zero host path");
+        }
     }
 
     // 3. Fail-closed checks on corrupt ISO, directory, missing file, and optional symlink.

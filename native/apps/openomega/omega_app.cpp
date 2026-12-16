@@ -2391,15 +2391,8 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
             if (auto visual =
                     content->game_data->LoadLevelVisualGeometry(*content->level_manifest))
             {
-                std::span<const asset::MaterialCatalogIR> catalogs{};
-                if (content->level_content.has_value() &&
-                    content->level_content->material_catalogs.terrain_cells.size() ==
-                        visual->terrain_cells.size())
-                {
-                    catalogs = content->level_content->material_catalogs.terrain_cells;
-                }
                 if (auto batch = content::BuildLevelVisualPreviewBatch(
-                        visual->terrain_cells, catalogs))
+                        visual->terrain_cells, {}))
                 {
                     result->provisional_visual_mesh_count =
                         static_cast<std::uint32_t>(batch->accounting.meshes_emitted);
@@ -2579,8 +2572,16 @@ OmegaApp::BuildSandbox3DScenePresentation(
     sandbox.input_profile_conflict_free =
         runtime::DetectConflicts(sandbox.input_profile).empty();
 
-    // Initialize bounded native AudioMixer and load procedural (or cooked) cue clips.
+    // Initialize both the bounded diagnostic AudioMixer and the lock-free SPSC
+    // AudioMixStream together so fixed procedural cues, shared sample budgets,
+    // and atomic dual-bank commits never leak clip slots/samples or diverge.
     {
+        constexpr std::size_t kProceduralFireSamples = 4800U;
+        constexpr std::size_t kProceduralObjectiveSamples = 7200U;
+        constexpr std::size_t kProceduralReloadSamples = 3200U;
+        constexpr std::size_t kProceduralThrowSamples = 2800U;
+        constexpr std::size_t kProceduralDetonateSamples = 9600U;
+
         auto created_mixer = runtime::AudioMixer::Create(runtime::AudioMixerConfig{
             .output_sample_rate_hz = 48000U,
             .max_clips = 16U,
@@ -2593,107 +2594,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 std::string{"3D sandbox audio mixer initialization failed"});
         }
         sandbox.audio_mixer.emplace(std::move(*created_mixer));
-        // Load the bounded procedural objective cue FIRST so an oversized cooked
-        // audio clip can never starve the mixer budget or abort --cooked-package boot.
-        auto loaded_objective = sandbox.audio_mixer->LoadClip(
-            BuildSandboxProceduralAudioClip(48000U, 7200U, 660.0F, 14000.0F));
-        if (!loaded_objective)
-        {
-            return std::unexpected(
-                std::string{"3D sandbox objective cue audio clip load failed"});
-        }
-        sandbox.objective_cue_clip = *loaded_objective;
 
-        if (cooked_scene != nullptr && !cooked_scene->audio_clips.empty())
-        {
-            const asset::MonoPcm16IR& cooked_fire = cooked_scene->audio_clips.front();
-            const std::uint64_t used_samples =
-                sandbox.audio_mixer->TotalLoadedSamples();
-            const std::uint64_t max_samples =
-                sandbox.audio_mixer->config().max_total_samples;
-            const std::uint64_t remaining_samples =
-                used_samples <= max_samples ? (max_samples - used_samples) : 0ULL;
-            if (static_cast<std::uint64_t>(cooked_fire.samples.size()) <=
-                remaining_samples)
-            {
-                if (auto loaded_cooked = sandbox.audio_mixer->LoadClip(cooked_fire))
-                {
-                    sandbox.fire_cue_clip = *loaded_cooked;
-                    sandbox.uses_cooked_audio_clip = true;
-                }
-            }
-            if (!sandbox.uses_cooked_audio_clip && log != nullptr)
-            {
-                log->Info("sandbox_3d",
-                    "cooked audio clip exceeded mixer budget; using procedural fire cue");
-            }
-        }
-        else if (cooked_scene == nullptr && loaded_assets != nullptr &&
-                 !loaded_assets->audio_clips.empty())
-        {
-            auto try_load_level_clip =
-                [&](const asset::MonoPcm16IR& clip,
-                    const std::uint64_t reserve_samples)
-                    -> std::optional<runtime::AudioClipHandle> {
-                const std::uint64_t used_samples =
-                    sandbox.audio_mixer->TotalLoadedSamples();
-                const std::uint64_t max_samples =
-                    sandbox.audio_mixer->config().max_total_samples;
-                const std::uint64_t remaining_samples =
-                    used_samples <= max_samples ? (max_samples - used_samples) : 0ULL;
-                const auto clip_samples =
-                    static_cast<std::uint64_t>(clip.samples.size());
-                if (reserve_samples > remaining_samples ||
-                    clip_samples > remaining_samples - reserve_samples)
-                {
-                    return std::nullopt;
-                }
-                if (auto loaded_clip = sandbox.audio_mixer->LoadClip(clip))
-                    return *loaded_clip;
-                return std::nullopt;
-            };
-
-            if (auto loaded_level_fire =
-                    try_load_level_clip(loaded_assets->audio_clips[0U], 0ULL))
-            {
-                sandbox.fire_cue_clip = *loaded_level_fire;
-                sandbox.uses_loaded_level_audio = true;
-                ++sandbox.loaded_level_audio_clip_count;
-            }
-            if (loaded_assets->audio_clips.size() >= 2U)
-            {
-                const std::uint64_t fire_fallback_reserve =
-                    sandbox.fire_cue_clip.IsNull() ? 4800ULL : 0ULL;
-                if (auto loaded_level_objective = try_load_level_clip(
-                        loaded_assets->audio_clips[1U], fire_fallback_reserve))
-                {
-                    sandbox.objective_cue_clip = *loaded_level_objective;
-                    sandbox.uses_loaded_level_audio = true;
-                    ++sandbox.loaded_level_audio_clip_count;
-                }
-            }
-            if (!sandbox.uses_loaded_level_audio && log != nullptr)
-            {
-                log->Info("sandbox_3d",
-                    "loaded level audio clip exceeded mixer budget; using procedural fire cue");
-            }
-        }
-        if (sandbox.fire_cue_clip.IsNull())
-        {
-            auto loaded_fire = sandbox.audio_mixer->LoadClip(
-                BuildSandboxProceduralAudioClip(48000U, 4800U, 440.0F, 12000.0F));
-            if (!loaded_fire)
-            {
-                return std::unexpected(
-                    std::string{"3D sandbox fire cue audio clip load failed"});
-            }
-            sandbox.fire_cue_clip = *loaded_fire;
-        }
-
-        // Also initialize the lock-free SPSC AudioMixStream for live hardware
-        // playback via SdlAudioService::AttachRealtimeMixStream. Procedural cues
-        // are loaded before any cooked clip so oversized cooked audio never
-        // starves the stream budget or aborts startup.
         auto created_stream = runtime::AudioMixStream::Create(runtime::AudioMixerConfig{
             .output_sample_rate_hz = static_cast<std::uint32_t>(SdlAudioService::kSampleRate),
             .max_clips = 16U,
@@ -2706,93 +2607,153 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 std::string{"3D sandbox real-time audio mix stream initialization failed"});
         }
         sandbox.realtime_audio_stream = std::move(*created_stream);
-        auto rt_objective = sandbox.realtime_audio_stream->LoadClip(
-            BuildSandboxProceduralAudioClip(48000U, 7200U, 660.0F, 14000.0F));
+
+        // Load fixed real-time procedural cues upfront so their sample cost is
+        // already reflected in the shared remaining sample budget.
         auto rt_reload = sandbox.realtime_audio_stream->LoadClip(
-            BuildSandboxProceduralAudioClip(48000U, 3200U, 520.0F, 10000.0F));
+            BuildSandboxProceduralAudioClip(48000U, kProceduralReloadSamples, 520.0F, 10000.0F));
         auto rt_throw = sandbox.realtime_audio_stream->LoadClip(
-            BuildSandboxProceduralAudioClip(48000U, 2800U, 320.0F, 10000.0F));
+            BuildSandboxProceduralAudioClip(48000U, kProceduralThrowSamples, 320.0F, 10000.0F));
         auto rt_detonate = sandbox.realtime_audio_stream->LoadClip(
-            BuildSandboxProceduralAudioClip(48000U, 9600U, 140.0F, 18000.0F));
-        if (!rt_objective || !rt_reload || !rt_throw || !rt_detonate)
+            BuildSandboxProceduralAudioClip(48000U, kProceduralDetonateSamples, 140.0F, 18000.0F));
+        if (!rt_reload || !rt_throw || !rt_detonate)
         {
             return std::unexpected(
                 std::string{"3D sandbox real-time procedural audio cue load failed"});
         }
-        sandbox.rt_objective_cue_clip = *rt_objective;
         sandbox.rt_reload_cue_clip = *rt_reload;
         sandbox.rt_throw_cue_clip = *rt_throw;
         sandbox.rt_detonate_cue_clip = *rt_detonate;
 
+        auto try_load_into_both =
+            [&](const asset::MonoPcm16IR& clip,
+                const std::uint64_t fallback_reserve)
+                -> std::optional<std::pair<runtime::AudioClipHandle, runtime::AudioClipHandle>> {
+            const std::uint64_t mixer_used = sandbox.audio_mixer->TotalLoadedSamples();
+            const std::uint64_t mixer_max = sandbox.audio_mixer->config().max_total_samples;
+            const std::uint64_t mixer_remaining =
+                mixer_used <= mixer_max ? (mixer_max - mixer_used) : 0ULL;
+
+            const std::uint64_t rt_used = sandbox.realtime_audio_stream->TotalLoadedSamples();
+            const std::uint64_t rt_max =
+                sandbox.realtime_audio_stream->config().max_total_samples;
+            const std::uint64_t rt_remaining =
+                rt_used <= rt_max ? (rt_max - rt_used) : 0ULL;
+
+            const std::uint64_t shared_remaining = std::min(mixer_remaining, rt_remaining);
+            const auto clip_samples = static_cast<std::uint64_t>(clip.samples.size());
+            if (clip_samples == 0ULL ||
+                fallback_reserve > shared_remaining ||
+                clip_samples > shared_remaining - fallback_reserve)
+            {
+                return std::nullopt;
+            }
+
+            auto loaded_mixer = sandbox.audio_mixer->LoadClip(clip);
+            if (!loaded_mixer)
+                return std::nullopt;
+            auto loaded_rt = sandbox.realtime_audio_stream->LoadClip(clip);
+            if (!loaded_rt)
+            {
+                (void)sandbox.audio_mixer->UnloadClip(*loaded_mixer);
+                return std::nullopt;
+            }
+            return std::pair<runtime::AudioClipHandle, runtime::AudioClipHandle>{
+                *loaded_mixer, *loaded_rt};
+        };
+
         if (cooked_scene != nullptr && !cooked_scene->audio_clips.empty())
         {
             const asset::MonoPcm16IR& cooked_fire = cooked_scene->audio_clips.front();
-            const std::uint64_t used_samples =
-                sandbox.realtime_audio_stream->TotalLoadedSamples();
-            const std::uint64_t max_samples =
-                sandbox.realtime_audio_stream->config().max_total_samples;
-            const std::uint64_t remaining_samples =
-                used_samples <= max_samples ? (max_samples - used_samples) : 0ULL;
-            if (static_cast<std::uint64_t>(cooked_fire.samples.size()) <=
-                remaining_samples)
+            if (auto loaded_cooked = try_load_into_both(
+                    cooked_fire, static_cast<std::uint64_t>(kProceduralObjectiveSamples)))
             {
-                if (auto loaded_rt_cooked =
-                        sandbox.realtime_audio_stream->LoadClip(cooked_fire))
-                {
-                    sandbox.rt_fire_cue_clip = *loaded_rt_cooked;
-                }
+                sandbox.fire_cue_clip = loaded_cooked->first;
+                sandbox.rt_fire_cue_clip = loaded_cooked->second;
+                sandbox.uses_cooked_audio_clip = true;
+            }
+            else if (log != nullptr)
+            {
+                log->Info("sandbox_3d",
+                    "cooked audio clip exceeded mixer budget; using procedural fire cue");
             }
         }
         else if (cooked_scene == nullptr && loaded_assets != nullptr &&
                  !loaded_assets->audio_clips.empty())
         {
-            auto try_load_rt_level_clip =
-                [&](const asset::MonoPcm16IR& clip,
-                    const std::uint64_t reserve_samples)
-                    -> std::optional<runtime::AudioClipHandle> {
-                const std::uint64_t used_samples =
-                    sandbox.realtime_audio_stream->TotalLoadedSamples();
-                const std::uint64_t max_samples =
-                    sandbox.realtime_audio_stream->config().max_total_samples;
-                const std::uint64_t remaining_samples =
-                    used_samples <= max_samples ? (max_samples - used_samples) : 0ULL;
-                const auto clip_samples =
-                    static_cast<std::uint64_t>(clip.samples.size());
-                if (reserve_samples > remaining_samples ||
-                    clip_samples > remaining_samples - reserve_samples)
-                {
-                    return std::nullopt;
-                }
-                if (auto loaded_rt = sandbox.realtime_audio_stream->LoadClip(clip))
-                    return *loaded_rt;
-                return std::nullopt;
-            };
-
-            if (auto loaded_rt_fire =
-                    try_load_rt_level_clip(loaded_assets->audio_clips[0U], 0ULL))
+            for (const asset::MonoPcm16IR& clip : loaded_assets->audio_clips)
             {
-                sandbox.rt_fire_cue_clip = *loaded_rt_fire;
+                if (!sandbox.fire_cue_clip.IsNull() && !sandbox.objective_cue_clip.IsNull())
+                    break;
+                if (sandbox.fire_cue_clip.IsNull())
+                {
+                    if (auto loaded = try_load_into_both(
+                            clip, static_cast<std::uint64_t>(kProceduralObjectiveSamples)))
+                    {
+                        sandbox.fire_cue_clip = loaded->first;
+                        sandbox.rt_fire_cue_clip = loaded->second;
+                        sandbox.uses_loaded_level_audio = true;
+                        ++sandbox.loaded_level_audio_clip_count;
+                    }
+                }
+                else if (sandbox.objective_cue_clip.IsNull())
+                {
+                    if (auto loaded = try_load_into_both(clip, 0ULL))
+                    {
+                        sandbox.objective_cue_clip = loaded->first;
+                        sandbox.rt_objective_cue_clip = loaded->second;
+                        sandbox.uses_loaded_level_audio = true;
+                        ++sandbox.loaded_level_audio_clip_count;
+                    }
+                }
             }
-            if (loaded_assets->audio_clips.size() >= 2U)
+            if (!sandbox.uses_loaded_level_audio && log != nullptr)
             {
-                const std::uint64_t rt_fire_fallback_reserve =
-                    sandbox.rt_fire_cue_clip.IsNull() ? 4800ULL : 0ULL;
-                if (auto loaded_rt_objective = try_load_rt_level_clip(
-                        loaded_assets->audio_clips[1U], rt_fire_fallback_reserve))
-                {
-                    sandbox.rt_objective_cue_clip = *loaded_rt_objective;
-                }
+                log->Info("sandbox_3d",
+                    "loaded level audio clip exceeded mixer budget; using procedural cues");
             }
         }
-        if (sandbox.rt_fire_cue_clip.IsNull())
+
+        // Load procedural fallbacks for any cue not populated above. Reserved
+        // headroom guarantees these never starve or fail due to oversized inputs.
+        if (sandbox.objective_cue_clip.IsNull())
         {
-            auto rt_fire = sandbox.realtime_audio_stream->LoadClip(
-                BuildSandboxProceduralAudioClip(48000U, 4800U, 440.0F, 12000.0F));
+            const asset::MonoPcm16IR proc_objective = BuildSandboxProceduralAudioClip(
+                48000U, kProceduralObjectiveSamples, 660.0F, 14000.0F);
+            auto loaded_objective = sandbox.audio_mixer->LoadClip(proc_objective);
+            if (!loaded_objective)
+            {
+                return std::unexpected(
+                    std::string{"3D sandbox objective cue audio clip load failed"});
+            }
+            auto rt_objective = sandbox.realtime_audio_stream->LoadClip(proc_objective);
+            if (!rt_objective)
+            {
+                (void)sandbox.audio_mixer->UnloadClip(*loaded_objective);
+                return std::unexpected(
+                    std::string{"3D sandbox real-time objective cue audio clip load failed"});
+            }
+            sandbox.objective_cue_clip = *loaded_objective;
+            sandbox.rt_objective_cue_clip = *rt_objective;
+        }
+        if (sandbox.fire_cue_clip.IsNull())
+        {
+            const asset::MonoPcm16IR proc_fire = BuildSandboxProceduralAudioClip(
+                48000U, kProceduralFireSamples, 440.0F, 12000.0F);
+            auto loaded_fire = sandbox.audio_mixer->LoadClip(proc_fire);
+            if (!loaded_fire)
+            {
+                return std::unexpected(
+                    std::string{"3D sandbox fire cue audio clip load failed"});
+            }
+            auto rt_fire = sandbox.realtime_audio_stream->LoadClip(proc_fire);
             if (!rt_fire)
             {
+                (void)sandbox.audio_mixer->UnloadClip(*loaded_fire);
                 return std::unexpected(
                     std::string{"3D sandbox real-time fire cue audio clip load failed"});
             }
+            sandbox.fire_cue_clip = *loaded_fire;
             sandbox.rt_fire_cue_clip = *rt_fire;
         }
     }

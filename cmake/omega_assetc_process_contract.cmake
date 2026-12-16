@@ -281,10 +281,18 @@ cell_hog = make_hog([
     ("CELLA.VUM", vum_bytes),
     ("ALPHA.COL", col_bytes),
 ])
+system_cnf_bytes = b"BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"
+boot_elf_bytes = b"synthetic boot placeholder"
+level_pop_bytes = make_synthetic_level_pop()
+level_data_hog = make_hog([("CELLA.HOG", cell_hog)])
+level_tex_hog = make_hog([("BASE.TDX", tdx_bytes)])
+level_maptex_hog = make_hog([])
+level_sfx_hog = make_hog([("SOUND.VAG", vag_bytes)])
+
 level_iso_bytes = build_iso9660((
     [
-        ("SYSTEM.CNF", b"BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
-        ("SCUS_972.64", b"synthetic boot placeholder"),
+        ("SYSTEM.CNF", system_cnf_bytes),
+        ("SCUS_972.64", boot_elf_bytes),
     ],
     [
         ("GAMEDATA", (
@@ -292,11 +300,11 @@ level_iso_bytes = build_iso9660((
             [
                 ("MINSK", (
                     [
-                        ("DATA.POP", make_synthetic_level_pop()),
-                        ("DATA.HOG", make_hog([("CELLA.HOG", cell_hog)])),
-                        ("TEX.HOG", make_hog([("BASE.TDX", tdx_bytes)])),
-                        ("MAPTEX.HOG", make_hog([])),
-                        ("SFX.HOG", make_hog([("SOUND.VAG", vag_bytes)])),
+                        ("DATA.POP", level_pop_bytes),
+                        ("DATA.HOG", level_data_hog),
+                        ("TEX.HOG", level_tex_hog),
+                        ("MAPTEX.HOG", level_maptex_hog),
+                        ("SFX.HOG", level_sfx_hog),
                     ],
                     [],
                 )),
@@ -305,6 +313,42 @@ level_iso_bytes = build_iso9660((
     ],
 ))
 (root / "canary_level_disc_secret.iso").write_bytes(level_iso_bytes)
+
+bad_tdx_iso_bytes = build_iso9660((
+    [
+        ("SYSTEM.CNF", system_cnf_bytes),
+        ("SCUS_972.64", boot_elf_bytes),
+    ],
+    [
+        ("GAMEDATA", (
+            [],
+            [
+                ("MINSK", (
+                    [
+                        ("DATA.POP", level_pop_bytes),
+                        ("DATA.HOG", level_data_hog),
+                        ("TEX.HOG", make_hog([("BADTEX.TDX", b"CORRUPT_TDX_CANARY_PAYLOAD")])),
+                        ("MAPTEX.HOG", level_maptex_hog),
+                        ("SFX.HOG", level_sfx_hog),
+                    ],
+                    [],
+                )),
+            ],
+        )),
+    ],
+))
+(root / "canary_bad_tdx_secret.iso").write_bytes(bad_tdx_iso_bytes)
+
+level_dir_root = root / "canary_level_dir_secret"
+level_dir_minsk = level_dir_root / "GAMEDATA" / "MINSK"
+level_dir_minsk.mkdir(parents=True, exist_ok=True)
+(level_dir_root / "SYSTEM.CNF").write_bytes(system_cnf_bytes)
+(level_dir_root / "SCUS_972.64").write_bytes(boot_elf_bytes)
+(level_dir_minsk / "DATA.POP").write_bytes(level_pop_bytes)
+(level_dir_minsk / "DATA.HOG").write_bytes(level_data_hog)
+(level_dir_minsk / "TEX.HOG").write_bytes(level_tex_hog)
+(level_dir_minsk / "MAPTEX.HOG").write_bytes(level_maptex_hog)
+(level_dir_minsk / "SFX.HOG").write_bytes(level_sfx_hog)
 ]=])
 
 execute_process(
@@ -1874,20 +1918,20 @@ assert_no_canary("${err_cl}" "cook-level stderr")
 string(JSON cl_ver GET "${out_cl}" schema_version)
 string(JSON cl_cmd GET "${out_cl}" command)
 string(JSON cl_chunks GET "${out_cl}" chunk_count)
-string(JSON cl_spatial GET "${out_cl}" chunk_kinds spatial_mesh)
-string(JSON cl_matcat GET "${out_cl}" chunk_kinds material_catalog)
-string(JSON cl_texstor GET "${out_cl}" chunk_kinds texture_storage)
-string(JSON cl_pcm GET "${out_cl}" chunk_kinds mono_pcm16)
-string(JSON cl_model GET "${out_cl}" chunk_kinds model)
-string(JSON cl_anim GET "${out_cl}" chunk_kinds animation_clip)
-string(JSON cl_manifest GET "${out_cl}" chunk_kinds scene_manifest)
-string(JSON cl_other GET "${out_cl}" chunk_kinds other)
+string(JSON cl_spatial GET "${out_cl}" chunk_counts spatial_mesh)
+string(JSON cl_matcat GET "${out_cl}" chunk_counts material_catalog)
+string(JSON cl_texstor GET "${out_cl}" chunk_counts texture_storage)
+string(JSON cl_pcm GET "${out_cl}" chunk_counts mono_pcm16)
+string(JSON cl_model GET "${out_cl}" chunk_counts model)
+string(JSON cl_anim GET "${out_cl}" chunk_counts animation_clip)
+string(JSON cl_manifest GET "${out_cl}" chunk_counts scene_manifest)
+string(JSON cl_other GET "${out_cl}" chunk_counts other)
 string(JSON cl_tex_avail GET "${out_cl}" textures_available)
 string(JSON cl_tex_cooked GET "${out_cl}" textures_cooked)
 string(JSON cl_audio_cooked GET "${out_cl}" audio_clips_cooked)
 string(JSON cl_audio_trunc GET "${out_cl}" audio_truncated)
 string(JSON cl_bytes GET "${out_cl}" package_bytes)
-string(JSON cl_sha GET "${out_cl}" package_sha256)
+string(JSON cl_sha GET "${out_cl}" sha256)
 if(NOT cl_ver STREQUAL "1" OR
    NOT cl_cmd STREQUAL "cook-level" OR
    NOT cl_chunks STREQUAL "4" OR
@@ -1909,6 +1953,12 @@ string(LENGTH "${cl_sha}" cl_sha_len)
 if(NOT cl_sha_len EQUAL 64)
     message(FATAL_ERROR "cook-level expected 64-char sha256, got: ${cl_sha}")
 endif()
+foreach(retail_tok IN ITEMS "MINSK" "CELLA" "ALPHA" "BASE" "SOUND")
+    string(FIND "${out_cl}" "${retail_tok}" cl_tok_pos)
+    if(NOT cl_tok_pos EQUAL -1)
+        message(FATAL_ERROR "cook-level stdout leaked retail/member token '${retail_tok}': ${out_cl}")
+    endif()
+endforeach()
 
 execute_process(
     COMMAND "${OMEGA_ASSETC_EXECUTABLE}" verify-package "${level_pkg}"
@@ -1947,10 +1997,54 @@ if(NOT rc_cl_insp STREQUAL "0" OR NOT err_cl_insp STREQUAL "")
     message(FATAL_ERROR "inspect-package on cook-level output failed (rc=${rc_cl_insp}): ${err_cl_insp}")
 endif()
 assert_no_canary("${out_cl_insp}" "cook-level inspect-package stdout")
-string(JSON cli_chunks GET "${out_cl_insp}" chunk_count)
-string(JSON cli_dep_ok GET "${out_cl_insp}" dependency_graph_ok)
-if(NOT cli_chunks STREQUAL "4" OR (NOT cli_dep_ok STREQUAL "ON" AND NOT cli_dep_ok STREQUAL "true"))
-    message(FATAL_ERROR "inspect-package on cook-level output mismatch: ${out_cl_insp}")
+set(verify_level_inspect "${OMEGA_TEST_WORK_ROOT}/verify_level_inspect.py")
+file(WRITE "${verify_level_inspect}" [=[
+import json, sys
+
+raw = sys.argv[1]
+expected_sha = sys.argv[2]
+expected_bytes = int(sys.argv[3])
+
+upper_raw = raw.upper()
+for forbidden in ("MINSK", "CELLA", "ALPHA", "BASE", "SOUND"):
+    assert forbidden not in upper_raw, f"cook-level inspect-package leaked token {forbidden!r}: {raw}"
+
+doc = json.loads(raw)
+assert doc["schema_version"] == 1
+assert doc["command"] == "inspect-package"
+assert doc["package_bytes"] == expected_bytes
+assert doc["sha256"] == expected_sha
+assert doc["chunk_count"] == 4
+assert doc["dependency_graph_ok"] is True
+
+cc = doc["chunk_counts"]
+assert cc["spatial_mesh"] == 1
+assert cc["material_catalog"] == 1
+assert cc["texture_storage"] == 1
+assert cc["mono_pcm16"] == 1
+assert cc["model"] == 0 and cc["animation_clip"] == 0 and cc["scene_manifest"] == 0 and cc["other"] == 0
+
+chunks = doc["chunks"]
+assert isinstance(chunks, list) and len(chunks) == 4
+actual_pairs = {(ch["kind"], ch["name"]) for ch in chunks}
+expected_pairs = {
+    ("spatial_mesh", "level/cell_0000/spatial"),
+    ("material_catalog", "level/cell_0000/materials"),
+    ("texture_storage", "level/texture_0000"),
+    ("mono_pcm16", "level/audio_0000"),
+}
+assert actual_pairs == expected_pairs, f"unexpected chunk names: {actual_pairs} != {expected_pairs}"
+for ch in chunks:
+    assert isinstance(ch["payload_bytes"], int) and ch["payload_bytes"] > 0, f"bad payload_bytes: {ch}"
+]=])
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_level_inspect}" "${out_cl_insp}" "${cl_sha}" "${cl_bytes}"
+    RESULT_VARIABLE rc_cli_py
+    OUTPUT_VARIABLE out_cli_py
+    ERROR_VARIABLE err_cli_py
+)
+if(NOT rc_cli_py STREQUAL "0")
+    message(FATAL_ERROR "cook-level inspect-package verification failed: ${out_cli_py}\n${err_cli_py}\nRAW:\n${out_cl_insp}")
 endif()
 
 execute_process(
@@ -1972,7 +2066,9 @@ if(NOT cle_glb STREQUAL "1" OR NOT cle_wav STREQUAL "1")
     message(FATAL_ERROR "export-package on cook-level output mismatch: ${out_cl_exp}")
 endif()
 
-# Negative tests: missing level (rc=2), --max-textures 999 (rc=64), missing --level (rc=64)
+# Negative tests:
+# 1. Missing level (rc=2), malformed .TDX inside TEX.HOG (rc=2, no .oocook written),
+#    --max-textures 999 (rc=64), --max-audio 999 (rc=64), missing --level (rc=64).
 set(level_fail_pkg "${OMEGA_TEST_WORK_ROOT}/canary_level_fail.oocook")
 execute_process(
     COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_disc_iso}" --level MISSING --output "${level_fail_pkg}"
@@ -1986,6 +2082,26 @@ if(NOT rc_cl_miss STREQUAL "2" OR NOT out_cl_miss STREQUAL "" OR EXISTS "${level
 endif()
 assert_no_canary("${err_cl_miss}" "cook-level MISSING stderr")
 
+set(bad_tdx_iso "${OMEGA_TEST_WORK_ROOT}/canary_bad_tdx_secret.iso")
+set(bad_tdx_pkg "${OMEGA_TEST_WORK_ROOT}/canary_bad_tdx_out.oocook")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${bad_tdx_iso}" --level MINSK --output "${bad_tdx_pkg}"
+    RESULT_VARIABLE rc_cl_badtdx
+    OUTPUT_VARIABLE out_cl_badtdx
+    ERROR_VARIABLE err_cl_badtdx
+    TIMEOUT 15
+)
+if(NOT rc_cl_badtdx STREQUAL "2" OR NOT out_cl_badtdx STREQUAL "" OR EXISTS "${bad_tdx_pkg}")
+    message(FATAL_ERROR "cook-level malformed .TDX expected rc=2, empty stdout, and no output file (got rc=${rc_cl_badtdx}, stderr=[${err_cl_badtdx}])")
+endif()
+assert_no_canary("${err_cl_badtdx}" "cook-level malformed TDX stderr")
+foreach(bad_tok IN ITEMS "BADTEX" "CORRUPT_TDX" "MINSK")
+    string(FIND "${err_cl_badtdx}" "${bad_tok}" bad_tok_pos)
+    if(NOT bad_tok_pos EQUAL -1)
+        message(FATAL_ERROR "cook-level malformed TDX stderr leaked '${bad_tok}': ${err_cl_badtdx}")
+    endif()
+endforeach()
+
 execute_process(
     COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_disc_iso}" --level MINSK --output "${level_fail_pkg}" --max-textures 999
     RESULT_VARIABLE rc_cl_range
@@ -1993,10 +2109,22 @@ execute_process(
     ERROR_VARIABLE err_cl_range
     TIMEOUT 10
 )
-if(NOT rc_cl_range STREQUAL "64" OR NOT out_cl_range STREQUAL "")
+if(NOT rc_cl_range STREQUAL "64" OR NOT out_cl_range STREQUAL "" OR EXISTS "${level_fail_pkg}")
     message(FATAL_ERROR "cook-level --max-textures 999 expected rc=64 and empty stdout (got rc=${rc_cl_range})")
 endif()
 assert_no_canary("${err_cl_range}" "cook-level max-textures range stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_disc_iso}" --level MINSK --output "${level_fail_pkg}" --max-audio 999
+    RESULT_VARIABLE rc_cl_audrange
+    OUTPUT_VARIABLE out_cl_audrange
+    ERROR_VARIABLE err_cl_audrange
+    TIMEOUT 10
+)
+if(NOT rc_cl_audrange STREQUAL "64" OR NOT out_cl_audrange STREQUAL "" OR EXISTS "${level_fail_pkg}")
+    message(FATAL_ERROR "cook-level --max-audio 999 expected rc=64 and empty stdout (got rc=${rc_cl_audrange})")
+endif()
+assert_no_canary("${err_cl_audrange}" "cook-level max-audio range stderr")
 
 execute_process(
     COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_disc_iso}" --output "${level_fail_pkg}"
@@ -2005,9 +2133,168 @@ execute_process(
     ERROR_VARIABLE err_cl_nolevel
     TIMEOUT 10
 )
-if(NOT rc_cl_nolevel STREQUAL "64" OR NOT out_cl_nolevel STREQUAL "")
+if(NOT rc_cl_nolevel STREQUAL "64" OR NOT out_cl_nolevel STREQUAL "" OR EXISTS "${level_fail_pkg}")
     message(FATAL_ERROR "cook-level missing --level expected rc=64 and empty stdout (got rc=${rc_cl_nolevel})")
 endif()
 assert_no_canary("${err_cl_nolevel}" "cook-level missing --level stderr")
+
+# 2. Same-file overwrite protection (--output pointing at input ISO -> rc=64, ISO bytes untouched).
+file(SHA256 "${level_disc_iso}" level_iso_sha_before)
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_disc_iso}" --level MINSK --output "${level_disc_iso}"
+    RESULT_VARIABLE rc_cl_same
+    OUTPUT_VARIABLE out_cl_same
+    ERROR_VARIABLE err_cl_same
+    TIMEOUT 10
+)
+if(NOT rc_cl_same STREQUAL "64" OR NOT out_cl_same STREQUAL "")
+    message(FATAL_ERROR "cook-level same-file overwrite expected rc=64 and empty stdout (got rc=${rc_cl_same})")
+endif()
+assert_no_canary("${err_cl_same}" "cook-level same-file overwrite stderr")
+file(SHA256 "${level_disc_iso}" level_iso_sha_after)
+if(NOT level_iso_sha_after STREQUAL "${level_iso_sha_before}")
+    message(FATAL_ERROR "cook-level same-file collision modified input ISO bytes!")
+endif()
+
+if(WIN32)
+    set(level_disc_iso_upper "${OMEGA_TEST_WORK_ROOT}/CANARY_LEVEL_DISC_SECRET.ISO")
+    execute_process(
+        COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_disc_iso}" --level MINSK --output "${level_disc_iso_upper}"
+        RESULT_VARIABLE rc_cl_same_case
+        OUTPUT_VARIABLE out_cl_same_case
+        ERROR_VARIABLE err_cl_same_case
+        TIMEOUT 10
+    )
+    if(NOT rc_cl_same_case STREQUAL "64" OR NOT out_cl_same_case STREQUAL "")
+        message(FATAL_ERROR "cook-level Windows case-folded same-file overwrite expected rc=64 (got rc=${rc_cl_same_case})")
+    endif()
+    assert_no_canary("${err_cl_same_case}" "cook-level case-folded same-file overwrite stderr")
+    file(SHA256 "${level_disc_iso}" level_iso_sha_after_case)
+    if(NOT level_iso_sha_after_case STREQUAL "${level_iso_sha_before}")
+        message(FATAL_ERROR "cook-level case-folded collision modified input ISO bytes!")
+    endif()
+endif()
+
+# 3. Directory <data-root>: reject --output inside or identical to <data-root> (rc=64),
+#    while still allowing sibling output sharing a string prefix (<dir>_out.oocook).
+set(level_dir_root "${OMEGA_TEST_WORK_ROOT}/canary_level_dir_secret")
+set(level_dir_nested_out "${level_dir_root}/nested.oocook")
+set(level_dir_deep_out "${level_dir_root}/GAMEDATA/MINSK/nested.oocook")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_dir_root}" --level MINSK --output "${level_dir_nested_out}"
+    RESULT_VARIABLE rc_cl_dir_nested
+    OUTPUT_VARIABLE out_cl_dir_nested
+    ERROR_VARIABLE err_cl_dir_nested
+    TIMEOUT 10
+)
+if(NOT rc_cl_dir_nested STREQUAL "64" OR NOT out_cl_dir_nested STREQUAL "" OR EXISTS "${level_dir_nested_out}")
+    message(FATAL_ERROR "cook-level --output inside <data-root> expected rc=64, empty stdout, and no file written (got rc=${rc_cl_dir_nested})")
+endif()
+assert_no_canary("${err_cl_dir_nested}" "cook-level nested dir output stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_dir_root}" --level MINSK --output "${level_dir_deep_out}"
+    RESULT_VARIABLE rc_cl_dir_deep
+    OUTPUT_VARIABLE out_cl_dir_deep
+    ERROR_VARIABLE err_cl_dir_deep
+    TIMEOUT 10
+)
+if(NOT rc_cl_dir_deep STREQUAL "64" OR NOT out_cl_dir_deep STREQUAL "" OR EXISTS "${level_dir_deep_out}")
+    message(FATAL_ERROR "cook-level --output deep inside <data-root> expected rc=64 and no file written (got rc=${rc_cl_dir_deep})")
+endif()
+assert_no_canary("${err_cl_dir_deep}" "cook-level deep nested dir output stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_dir_root}" --level MINSK --output "${level_dir_root}"
+    RESULT_VARIABLE rc_cl_dir_same
+    OUTPUT_VARIABLE out_cl_dir_same
+    ERROR_VARIABLE err_cl_dir_same
+    TIMEOUT 10
+)
+if(NOT rc_cl_dir_same STREQUAL "64" OR NOT out_cl_dir_same STREQUAL "")
+    message(FATAL_ERROR "cook-level --output identical to <data-root> dir expected rc=64 (got rc=${rc_cl_dir_same})")
+endif()
+assert_no_canary("${err_cl_dir_same}" "cook-level identical dir output stderr")
+
+if(WIN32)
+    set(level_dir_case_out "${OMEGA_TEST_WORK_ROOT}/CANARY_LEVEL_DIR_SECRET/case_nested.oocook")
+    execute_process(
+        COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_dir_root}" --level MINSK --output "${level_dir_case_out}"
+        RESULT_VARIABLE rc_cl_dir_case
+        OUTPUT_VARIABLE out_cl_dir_case
+        ERROR_VARIABLE err_cl_dir_case
+        TIMEOUT 10
+    )
+    if(NOT rc_cl_dir_case STREQUAL "64" OR NOT out_cl_dir_case STREQUAL "" OR EXISTS "${level_dir_root}/case_nested.oocook")
+        message(FATAL_ERROR "cook-level Windows case-folded --output inside <data-root> expected rc=64 (got rc=${rc_cl_dir_case})")
+    endif()
+    assert_no_canary("${err_cl_dir_case}" "cook-level case-folded dir output stderr")
+endif()
+
+set(level_dir_sibling_out "${OMEGA_TEST_WORK_ROOT}/canary_level_dir_secret_out.oocook")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_dir_root}" --level MINSK --output "${level_dir_sibling_out}"
+    RESULT_VARIABLE rc_cl_dir_sib
+    OUTPUT_VARIABLE out_cl_dir_sib
+    ERROR_VARIABLE err_cl_dir_sib
+    TIMEOUT 15
+)
+normalize_text(out_cl_dir_sib "${out_cl_dir_sib}")
+normalize_text(err_cl_dir_sib "${err_cl_dir_sib}")
+if(NOT rc_cl_dir_sib STREQUAL "0" OR NOT err_cl_dir_sib STREQUAL "" OR NOT EXISTS "${level_dir_sibling_out}")
+    message(FATAL_ERROR "cook-level directory <data-root> to sibling <dir>_out.oocook failed (rc=${rc_cl_dir_sib}): stderr=[${err_cl_dir_sib}]")
+endif()
+assert_no_canary("${out_cl_dir_sib}" "cook-level directory sibling stdout")
+
+# 4. '..' traversal and junction/symlink rejection on cook-level input and --output (rc=1).
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${traversal_sub}/../canary_level_disc_secret.iso" --level MINSK --output "${level_fail_pkg}"
+    RESULT_VARIABLE rc_cl_trav_in
+    OUTPUT_VARIABLE out_cl_trav_in
+    ERROR_VARIABLE err_cl_trav_in
+    TIMEOUT 10
+)
+if(NOT rc_cl_trav_in STREQUAL "1" OR NOT out_cl_trav_in STREQUAL "" OR EXISTS "${level_fail_pkg}")
+    message(FATAL_ERROR "cook-level input '..' traversal expected rc=1 and no output (got rc=${rc_cl_trav_in})")
+endif()
+assert_no_canary("${err_cl_trav_in}" "cook-level traversal input stderr")
+
+set(level_trav_out_target "${OMEGA_TEST_WORK_ROOT}/canary_level_trav_out.oocook")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_disc_iso}" --level MINSK --output "${traversal_sub}/../canary_level_trav_out.oocook"
+    RESULT_VARIABLE rc_cl_trav_out
+    OUTPUT_VARIABLE out_cl_trav_out
+    ERROR_VARIABLE err_cl_trav_out
+    TIMEOUT 10
+)
+if(NOT rc_cl_trav_out STREQUAL "1" OR NOT out_cl_trav_out STREQUAL "" OR EXISTS "${level_trav_out_target}")
+    message(FATAL_ERROR "cook-level output '..' traversal expected rc=1 and no output (got rc=${rc_cl_trav_out})")
+endif()
+assert_no_canary("${err_cl_trav_out}" "cook-level traversal output stderr")
+
+file(COPY_FILE "${level_disc_iso}" "${nested_child_target}/canary_junc_level.iso")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${link_out_dir}/canary_nested_existing_child/canary_junc_level.iso" --level MINSK --output "${level_fail_pkg}"
+    RESULT_VARIABLE rc_cl_junc_in
+    OUTPUT_VARIABLE out_cl_junc_in
+    ERROR_VARIABLE err_cl_junc_in
+    TIMEOUT 10
+)
+if(NOT rc_cl_junc_in STREQUAL "1" OR NOT out_cl_junc_in STREQUAL "" OR EXISTS "${level_fail_pkg}")
+    message(FATAL_ERROR "cook-level junction input expected rc=1 and no output (got rc=${rc_cl_junc_in})")
+endif()
+assert_no_canary("${err_cl_junc_in}" "cook-level junction input stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-level "${level_disc_iso}" --level MINSK --output "${link_out_dir}/canary_nested_existing_child/canary_junc_level_out.oocook"
+    RESULT_VARIABLE rc_cl_junc_out
+    OUTPUT_VARIABLE out_cl_junc_out
+    ERROR_VARIABLE err_cl_junc_out
+    TIMEOUT 10
+)
+if(NOT rc_cl_junc_out STREQUAL "1" OR NOT out_cl_junc_out STREQUAL "" OR EXISTS "${nested_child_target}/canary_junc_level_out.oocook")
+    message(FATAL_ERROR "cook-level junction output expected rc=1 and no output (got rc=${rc_cl_junc_out})")
+endif()
+assert_no_canary("${err_cl_junc_out}" "cook-level junction output stderr")
 
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

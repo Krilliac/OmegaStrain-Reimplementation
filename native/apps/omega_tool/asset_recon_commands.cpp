@@ -38,7 +38,67 @@ namespace
 {
 constexpr std::uint64_t kMaxInspectFileBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t kMaxBatchExportGlbBytes = 128ULL * 1024ULL * 1024ULL;
+constexpr std::size_t kMaxPrivateJsonlBytes = 128ULL * 1024ULL * 1024ULL;
 constexpr std::uint32_t kCheckerTextureDimension = 16U;
+
+[[nodiscard]] std::string PathToUtf8Generic(const std::filesystem::path& path)
+{
+    const std::u8string u8 = path.generic_u8string();
+    std::string out;
+    out.reserve(u8.size());
+    for (const char8_t ch : u8)
+        out.push_back(static_cast<char>(ch));
+    return out;
+}
+
+[[nodiscard]] bool PathsResolveSameFile(
+    const std::filesystem::path& lhs,
+    const std::filesystem::path& rhs) noexcept
+{
+    try
+    {
+        if (lhs.empty() || rhs.empty())
+            return false;
+        std::error_code ec;
+        std::filesystem::path a = lhs;
+        std::filesystem::path b = rhs;
+        if (!a.is_absolute() || !b.is_absolute())
+        {
+            const auto cwd = std::filesystem::current_path(ec);
+            if (ec)
+                return false;
+            if (!a.is_absolute())
+                a = cwd / a;
+            if (!b.is_absolute())
+                b = cwd / b;
+        }
+        std::string norm_a = PathToUtf8Generic(a.lexically_normal());
+        std::string norm_b = PathToUtf8Generic(b.lexically_normal());
+#ifdef _WIN32
+        auto fold_ascii = [](std::string& s) noexcept
+        {
+            for (char& ch : s)
+            {
+                if (ch >= 'A' && ch <= 'Z')
+                    ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        };
+        fold_ascii(norm_a);
+        fold_ascii(norm_b);
+#endif
+        if (norm_a == norm_b)
+            return true;
+
+        ec.clear();
+        if (std::filesystem::equivalent(a, b, ec) && !ec)
+            return true;
+        return false;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
 
 [[nodiscard]] bool IsNonLinkRegularType(const std::filesystem::file_status status) noexcept
 {
@@ -61,6 +121,12 @@ constexpr std::uint32_t kCheckerTextureDimension = 16U;
     {
         if (raw_path.empty())
             return false;
+
+        for (const auto& part : raw_path)
+        {
+            if (part == "..")
+                return false;
+        }
 
         std::error_code ec;
         std::filesystem::path abs_path = raw_path;
@@ -438,38 +504,37 @@ enum class FileReadFailure : std::uint8_t
 [[nodiscard]] bool WritePrivateJsonl(const std::filesystem::path& path,
                                      const content::AssetReconPrivateReport& private_report)
 {
-    std::error_code ec;
-    const std::filesystem::file_status existing = std::filesystem::symlink_status(path, ec);
-    if (!ec)
+    try
     {
-        if (std::filesystem::is_symlink(existing) ||
-            existing.type() != std::filesystem::file_type::regular)
+        std::string payload;
+        for (const content::AssetReconPrivateRecord& rec : private_report.records)
         {
-            return false;
+            std::ostringstream line;
+            line << "{\"owner_private_non_public\":true,\"virtual_path\":\""
+                 << EscapeJsonString(rec.owner_private_virtual_path) << "\",\"depth\":"
+                 << rec.depth << ",\"byte_size\":" << rec.byte_size << ",\"family\":\""
+                 << content::AssetFormatFamilyName(rec.family) << "\",\"outcome\":\""
+                 << content::AssetReconOutcomeName(rec.outcome) << "\",\"size_bucket\":\""
+                 << content::AssetReconSizeBucketName(rec.size_bucket)
+                 << "\",\"magic_prefix_class\":\""
+                 << content::AssetReconMagicPrefixClassName(rec.magic_prefix_class)
+                 << "\",\"is_container\":" << (rec.is_container ? "true" : "false")
+                 << ",\"diagnostic_token\":\"" << EscapeJsonString(rec.diagnostic_token)
+                 << "\"}\n";
+            const std::string line_str = line.str();
+            if (line_str.size() > kMaxPrivateJsonlBytes - payload.size())
+                return false;
+            payload.append(line_str);
         }
+
+        const auto bytes = std::as_bytes(
+            std::span<const char>{payload.data(), payload.size()});
+        return WriteFileAtomic(path, bytes).has_value();
     }
-
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out)
-        return false;
-
-    for (const content::AssetReconPrivateRecord& rec : private_report.records)
+    catch (...)
     {
-        out << "{\"owner_private_non_public\":true,\"virtual_path\":\""
-            << EscapeJsonString(rec.owner_private_virtual_path) << "\",\"depth\":" << rec.depth
-            << ",\"byte_size\":" << rec.byte_size << ",\"family\":\""
-            << content::AssetFormatFamilyName(rec.family) << "\",\"outcome\":\""
-            << content::AssetReconOutcomeName(rec.outcome) << "\",\"size_bucket\":\""
-            << content::AssetReconSizeBucketName(rec.size_bucket)
-            << "\",\"magic_prefix_class\":\""
-            << content::AssetReconMagicPrefixClassName(rec.magic_prefix_class)
-            << "\",\"is_container\":" << (rec.is_container ? "true" : "false")
-            << ",\"diagnostic_token\":\"" << EscapeJsonString(rec.diagnostic_token) << "\"}\n";
-        if (!out.good())
-            return false;
+        return false;
     }
-    out.flush();
-    return out.good();
 }
 } // namespace
 
@@ -497,10 +562,8 @@ int AssetReconTree(const std::filesystem::path& root,
             std::cerr << "asset-recon-tree: private JSONL path must be non-empty [invalid_args]\n";
             return 64;
         }
-        const std::filesystem::file_status sink_status =
-            std::filesystem::symlink_status(*private_jsonl_path, ec);
-        if (!ec && (std::filesystem::is_symlink(sink_status) ||
-                    sink_status.type() == std::filesystem::file_type::directory))
+        if (!VerifyPathChain(*private_jsonl_path, /*allow_missing_leaf=*/true,
+                             /*expect_directory_if_exists=*/false))
         {
             std::cerr << "asset-recon-tree: private JSONL path is unsafe [unsafe_output]\n";
             return 1;
@@ -541,6 +604,16 @@ int AssetReconTree(const std::filesystem::path& root,
 int AssetReconIso(const std::filesystem::path& iso_path,
                   const std::optional<std::filesystem::path>& private_jsonl_path)
 {
+    if (iso_path.empty())
+    {
+        std::cerr << "asset-recon-iso: ISO9660 path must be non-empty [invalid_args]\n";
+        return 64;
+    }
+    if (private_jsonl_path.has_value() && private_jsonl_path->empty())
+    {
+        std::cerr << "asset-recon-iso: private JSONL path must be non-empty [invalid_args]\n";
+        return 64;
+    }
     if (!VerifyPathChain(iso_path, /*allow_missing_leaf=*/false,
                          /*expect_directory_if_exists=*/false))
     {
@@ -550,16 +623,16 @@ int AssetReconIso(const std::filesystem::path& iso_path,
 
     if (private_jsonl_path.has_value())
     {
-        if (private_jsonl_path->empty())
-        {
-            std::cerr << "asset-recon-iso: private JSONL path must be non-empty [invalid_args]\n";
-            return 64;
-        }
         if (!VerifyPathChain(*private_jsonl_path, /*allow_missing_leaf=*/true,
                              /*expect_directory_if_exists=*/false))
         {
             std::cerr << "asset-recon-iso: private JSONL path is unsafe [unsafe_output]\n";
             return 1;
+        }
+        if (PathsResolveSameFile(iso_path, *private_jsonl_path))
+        {
+            std::cerr << "asset-recon-iso: private JSONL path must not collide with input ISO [invalid_args]\n";
+            return 64;
         }
     }
 
@@ -1045,6 +1118,11 @@ int ValidateGlbFile(const std::filesystem::path& glb_path)
 
 int IsoListLevels(const std::filesystem::path& iso_path)
 {
+    if (iso_path.empty())
+    {
+        std::cerr << "iso-list-levels: ISO9660 path must be non-empty [invalid_args]\n";
+        return 64;
+    }
     if (!VerifyPathChain(iso_path, /*allow_missing_leaf=*/false,
                          /*expect_directory_if_exists=*/false))
     {

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -752,6 +753,19 @@ void RunVirtualFileSystemTests()
         "prefix enumeration rejects traversal prefixes");
     Check(!enum_iso_vfs.ListFileEntries({}, 5U),
         "VFS enumeration enforces caller maximum_entries limit fail-closed");
+    const auto exact_count_entries = enum_iso_vfs.ListFileEntries({}, 6U);
+    const auto exact_count_files = enum_iso_vfs.ListFiles({}, 6U);
+    Check(exact_count_entries && exact_count_entries->size() == 6U &&
+              exact_count_files && exact_count_files->size() == 6U,
+        "VFS enumeration succeeds when maximum_entries equals exact match count");
+    const auto zero_limit_empty_entries = enum_iso_vfs.ListFileEntries("NO_SUCH_PREFIX", 0U);
+    const auto zero_limit_empty_files = enum_iso_vfs.ListFiles("NO_SUCH_PREFIX", 0U);
+    Check(zero_limit_empty_entries && zero_limit_empty_entries->empty() &&
+              zero_limit_empty_files && zero_limit_empty_files->empty(),
+        "maximum_entries == 0 succeeds with empty result when zero entries match");
+    Check(!enum_iso_vfs.ListFileEntries({}, 0U) &&
+              !enum_iso_vfs.ListFiles("GAMEDATA/MINSK", 0U),
+        "maximum_entries == 0 fails closed when at least one entry matches");
 
     {
         std::array<std::byte, 5> level_tail{};
@@ -771,6 +785,23 @@ void RunVirtualFileSystemTests()
         Check(enum_iso_vfs.ReadRange("GAMEDATA/MINSK/DATA.POP", 11U, std::span<std::byte>{})
                   .has_value(),
             "ReadRange allows empty zero-byte slice at EOF");
+        Check(!enum_iso_vfs.ReadRange("GAMEDATA/MINSK/DATA.POP", 12U, std::span<std::byte>{}),
+            "ReadRange rejects empty slice with offset > file_size on ISO9660 mount");
+        Check(!enum_iso_vfs.ReadRange("OPENING_MOVIE_ARCHIVE/TEST.SO", 5U, std::span<std::byte>{}),
+            "ReadRange rejects empty slice with offset > file_size on ISO-backed HOG mount");
+    }
+
+    {
+        omega::vfs::VirtualFileSystem moved_dest = std::move(enum_iso_vfs);
+        (void)moved_dest;
+        Check(!enum_iso_vfs.frozen(), "moved-from VFS reports unfrozen");
+        Check(!enum_iso_vfs.ListFileEntries(),
+            "moved-from VFS fails closed on ListFileEntries");
+        Check(!enum_iso_vfs.ListFiles(),
+            "moved-from VFS fails closed on ListFiles");
+        std::array<std::byte, 1> moved_slice{};
+        Check(!enum_iso_vfs.ReadRange("SYSTEM.CNF", 0U, moved_slice),
+            "moved-from VFS fails closed on ReadRange");
     }
 
     const auto truncation_path = root / "truncation.iso";
@@ -851,6 +882,43 @@ void RunVirtualFileSystemTests()
         }
         Check(system_cnf_count == 1U && system_cnf_size == 3U,
             "newer mount overrides older mount size and deduplicates paths in ListFileEntries");
+        Check(layered_entries->size() == 3U,
+            "layered directory + HOG VFS exposes 3 deduplicated entries across 4 mount records");
+    }
+
+    // Shadowed older-mount entries must not consume caller's maximum_entries allowance.
+    const auto exact_shadowed = vfs.ListFileEntries({}, 3U);
+    Check(exact_shadowed && exact_shadowed->size() == 3U,
+        "maximum_entries counts deduplicated paths and ignores shadowed older-mount entries");
+    Check(!vfs.ListFileEntries({}, 2U),
+        "maximum_entries rejects when deduplicated entries exceed caller limit");
+
+    // ReadRange on DirectoryMount and direct HogMount (valid slices, EOF, and offset > size).
+    {
+        std::array<std::byte, 2> dir_slice{};
+        const auto dir_range = vfs.ReadRange("SYSTEM.CNF", 1U, dir_slice);
+        Check(dir_range.has_value() && dir_slice[0] == std::byte{'E'} &&
+                  dir_slice[1] == std::byte{'W'},
+            "ReadRange reads bounded sub-slice from winning DirectoryMount");
+        Check(vfs.ReadRange("SYSTEM.CNF", 3U, std::span<std::byte>{}).has_value(),
+            "ReadRange allows empty slice at exact EOF on DirectoryMount");
+        Check(!vfs.ReadRange("SYSTEM.CNF", 4U, std::span<std::byte>{}),
+            "ReadRange rejects empty slice with offset > file_size on DirectoryMount");
+        Check(!vfs.ReadRange("SYSTEM.CNF", 2U, dir_slice),
+            "ReadRange rejects slice extending past EOF on DirectoryMount");
+
+        std::array<std::byte, 2> hog_slice{};
+        const auto hog_range = vfs.ReadRange("GAMEDATA/MINSK/SCRIPTS/TEST.SO", 1U, hog_slice);
+        Check(hog_range.has_value() && hog_slice[0] == std::byte{'M'} &&
+                  hog_slice[1] == std::byte{'E'},
+            "ReadRange reads bounded sub-slice from direct HogMount");
+        Check(vfs.ReadRange("GAMEDATA/MINSK/SCRIPTS/TEST.SO", 4U, std::span<std::byte>{})
+                  .has_value(),
+            "ReadRange allows empty slice at exact EOF on direct HogMount");
+        Check(!vfs.ReadRange("GAMEDATA/MINSK/SCRIPTS/TEST.SO", 5U, std::span<std::byte>{}),
+            "ReadRange rejects empty slice with offset > file_size on direct HogMount");
+        Check(!vfs.ReadRange("GAMEDATA/MINSK/SCRIPTS/TEST.SO", 3U, hog_slice),
+            "ReadRange rejects slice extending past EOF on direct HogMount");
     }
 
     std::filesystem::remove_all(root, error);

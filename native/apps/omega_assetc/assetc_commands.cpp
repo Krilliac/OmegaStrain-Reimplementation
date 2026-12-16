@@ -188,7 +188,7 @@ struct ChunkKindCounts final
         if (ch < '0' || ch > '9')
             return false;
         const auto digit = static_cast<std::size_t>(ch - '0');
-        if (value > (max_value - digit) / 10U)
+        if (digit > max_value || value > (max_value - digit) / 10U)
             return false;
         value = value * 10U + digit;
     }
@@ -731,6 +731,79 @@ enum class WriteFileError : std::uint8_t
     catch (...)
     {
         return false;
+    }
+}
+
+// Returns true when `candidate` is identical to or a descendant of `ancestor_dir`,
+// using normalized absolute component-prefix comparison (ASCII case-folded on _WIN32)
+// so sibling paths that merely share a string prefix remain allowed.
+[[nodiscard]] bool PathIsEqualOrDescendantOf(
+    const std::filesystem::path& candidate,
+    const std::filesystem::path& ancestor_dir) noexcept
+{
+    try
+    {
+        std::error_code ec;
+        std::filesystem::path anc = ancestor_dir;
+        std::filesystem::path cand = candidate;
+        if (!anc.is_absolute() || !cand.is_absolute())
+        {
+            const auto cwd = std::filesystem::current_path(ec);
+            if (ec)
+                return true;
+            if (!anc.is_absolute())
+                anc = cwd / anc;
+            if (!cand.is_absolute())
+                cand = cwd / cand;
+        }
+        anc = anc.lexically_normal();
+        cand = cand.lexically_normal();
+
+        auto normalize_seg = [](std::string seg) noexcept -> std::string
+        {
+#ifdef _WIN32
+            for (char& ch : seg)
+            {
+                if (ch >= 'A' && ch <= 'Z')
+                    ch = static_cast<char>(ch - 'A' + 'a');
+            }
+#endif
+            return seg;
+        };
+
+        const std::string anc_root = normalize_seg(PathToUtf8Generic(anc.root_path()));
+        const std::string cand_root = normalize_seg(PathToUtf8Generic(cand.root_path()));
+        if (anc_root != cand_root)
+            return false;
+
+        std::vector<std::string> anc_parts;
+        for (const auto& part : anc.relative_path())
+        {
+            std::string seg = normalize_seg(PathToUtf8Generic(part));
+            if (!seg.empty() && seg != ".")
+                anc_parts.push_back(std::move(seg));
+        }
+
+        std::vector<std::string> cand_parts;
+        for (const auto& part : cand.relative_path())
+        {
+            std::string seg = normalize_seg(PathToUtf8Generic(part));
+            if (!seg.empty() && seg != ".")
+                cand_parts.push_back(std::move(seg));
+        }
+
+        if (cand_parts.size() < anc_parts.size())
+            return false;
+        for (std::size_t i = 0U; i < anc_parts.size(); ++i)
+        {
+            if (cand_parts[i] != anc_parts[i])
+                return false;
+        }
+        return true;
+    }
+    catch (...)
+    {
+        return true;
     }
 }
 
@@ -2153,6 +2226,14 @@ void PrintUsage(std::ostream& out)
     return kExitValidationFailed;
 }
 
+[[nodiscard]] int ExitCodeForTextureStoreError(
+    const content::LevelTextureStoreErrorCode code) noexcept
+{
+    return code == content::LevelTextureStoreErrorCode::ReadFailed
+        ? kExitIoOrUnsafePath
+        : kExitValidationFailed;
+}
+
 [[nodiscard]] int RunCookLevel(
     const std::span<const std::string_view> args,
     std::ostream& out,
@@ -2241,18 +2322,28 @@ void PrintUsage(std::ostream& out)
         return kExitUsageError;
     }
 
-    const bool input_safe =
-        VerifyPathChain(*input_path, /*allow_missing_leaf=*/false, /*expect_directory_if_exists=*/true) ||
-        VerifyPathChain(*input_path, /*allow_missing_leaf=*/false, /*expect_directory_if_exists=*/false);
-    if (!input_safe)
+    const bool input_is_dir = VerifyPathChain(
+        *input_path, /*allow_missing_leaf=*/false, /*expect_directory_if_exists=*/true);
+    const bool input_is_file = !input_is_dir && VerifyPathChain(
+        *input_path, /*allow_missing_leaf=*/false, /*expect_directory_if_exists=*/false);
+    if (!input_is_dir && !input_is_file)
     {
         err << "omega_assetc: cook-level input is unsafe or unavailable\n";
         return kExitIoOrUnsafePath;
     }
 
-    if (!VerifyPathChain(
-            *output_path, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/false))
+    const bool output_safe_file = VerifyPathChain(
+        *output_path, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/false);
+    if (!output_safe_file)
     {
+        if (input_is_dir &&
+            VerifyPathChain(
+                *output_path, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/true) &&
+            PathIsEqualOrDescendantOf(*output_path, *input_path))
+        {
+            err << "omega_assetc: cook-level --output must not be inside or identical to the input directory\n";
+            return kExitUsageError;
+        }
         err << "omega_assetc: output package path is unsafe or non-regular\n";
         return kExitIoOrUnsafePath;
     }
@@ -2260,6 +2351,11 @@ void PrintUsage(std::ostream& out)
     if (PathsResolveIdentical(*input_path, *output_path))
     {
         err << "omega_assetc: cook-level input and --output paths must be distinct\n";
+        return kExitUsageError;
+    }
+    if (input_is_dir && PathIsEqualOrDescendantOf(*output_path, *input_path))
+    {
+        err << "omega_assetc: cook-level --output must not be inside or identical to the input directory\n";
         return kExitUsageError;
     }
 
@@ -2314,7 +2410,7 @@ void PrintUsage(std::ostream& out)
         {
             err << "omega_assetc: cook-level failed to open level texture store ("
                 << content::LevelTextureStoreErrorCodeName(tex_store.error().code) << ")\n";
-            return kExitValidationFailed;
+            return ExitCodeForTextureStoreError(tex_store.error().code);
         }
         textures_available = tex_store->size();
         if (max_textures_limit > 0U)
@@ -2324,10 +2420,18 @@ void PrintUsage(std::ostream& out)
             {
                 const auto handle = tex_store->HandleAt(i);
                 if (!handle)
-                    continue;
+                {
+                    err << "omega_assetc: cook-level failed to resolve level texture handle ("
+                        << content::LevelTextureStoreErrorCodeName(handle.error().code) << ")\n";
+                    return ExitCodeForTextureStoreError(handle.error().code);
+                }
                 auto loaded = tex_store->Load(*service, *handle);
                 if (!loaded)
-                    continue;
+                {
+                    err << "omega_assetc: cook-level failed to load level texture ("
+                        << content::LevelTextureStoreErrorCodeName(loaded.error().code) << ")\n";
+                    return ExitCodeForTextureStoreError(loaded.error().code);
+                }
                 package.chunks.push_back(asset::CookedAssetChunk{
                     .key = "level/texture_" + Format4Digits(textures_cooked),
                     .payload = std::move(loaded->storage),
@@ -2395,14 +2499,14 @@ void PrintUsage(std::ostream& out)
     std::ostringstream json;
     json << "{\"schema_version\":1,\"command\":\"cook-level\""
          << ",\"chunk_count\":" << verified->chunks.size()
-         << ",\"chunk_kinds\":";
+         << ",\"chunk_counts\":";
     WriteChunkCountsJson(json, kind_counts);
     json << ",\"textures_available\":" << textures_available
          << ",\"textures_cooked\":" << textures_cooked
          << ",\"audio_clips_cooked\":" << audio_clips_cooked
          << ",\"audio_truncated\":" << (audio_truncated ? "true" : "false")
          << ",\"package_bytes\":" << serialized->size()
-         << ",\"package_sha256\":\"" << sha256_hex << "\"}\n";
+         << ",\"sha256\":\"" << sha256_hex << "\"}\n";
     out << json.str();
     return kExitSuccess;
 }

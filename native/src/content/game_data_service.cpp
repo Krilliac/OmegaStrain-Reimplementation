@@ -1,6 +1,7 @@
 #include "omega/content/game_data_service.h"
 
 #include "omega/archive/hog_archive.h"
+#include "omega/asset/pop_terrain_index.h"
 #include "omega/asset/source_locator.h"
 #include "omega/content/retail_level_table.h"
 #include "omega/debug/subsystem_entry_break.h"
@@ -47,6 +48,9 @@ constexpr std::uint64_t kFrontEndMaximumAggregateScratchBytes = 128ULL * 1024ULL
 constexpr std::uint64_t kFrontEndMaximumAggregateItems = 64ULL * 1024ULL * 1024ULL;
 constexpr std::uint32_t kFrontEndMaximumNestingDepth = 16U;
 constexpr std::size_t kFrontEndMaximumVisualScopes = 20U;
+// Matches vag_adpcm_decoder.cpp fixed ceiling: header (48) + max data (4 MiB) + max tail (2032).
+constexpr std::uint64_t kMaximumVagPreflightBytes =
+    48U + 4ULL * 1024ULL * 1024ULL + 2032U;
 
 struct FrontEndRoute final
 {
@@ -779,12 +783,13 @@ using SortedArchiveEntries = std::vector<std::pair<std::string, const archive::H
     return directory;
 }
 
-[[nodiscard]] asset::DecodeResult<SortedArchiveEntries> BuildSortedArchiveEntries(
-    const archive::HogArchive& archive, const asset::DecodeLimits limits)
+[[nodiscard]] asset::DecodeResult<SortedArchiveEntries> BuildSortedHogEntries(
+    const std::span<const archive::HogEntry> archive_entries,
+    const asset::DecodeLimits limits)
 {
     SortedArchiveEntries entries;
-    entries.reserve(archive.entries().size());
-    for (const auto& entry : archive.entries())
+    entries.reserve(archive_entries.size());
+    for (const auto& entry : archive_entries)
     {
         auto normalized = NormalizeArchiveName(entry.name, limits);
         if (!normalized)
@@ -3153,7 +3158,70 @@ GameDataService::LoadLevelGameObjects(const std::string_view level_code) const
             "unable to read level DATA.POP"));
     }
 
-    auto objects = retail::DecodePopGameObjects(*pop_bytes, impl_->config.decode_limits);
+    const asset::DecodeLimits limits = impl_->config.decode_limits;
+    if (pop_bytes->size() > limits.maximum_input_bytes)
+    {
+        return std::unexpected(DecodeFailure("unable to decode level game objects",
+            AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "POP input exceeds decoder byte limit")));
+    }
+
+    asset::PopTerrainParseLimits pop_limits{};
+    pop_limits.maximum_records = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(limits.maximum_items, pop_limits.maximum_records));
+    pop_limits.maximum_name_bytes = std::min<std::size_t>(
+        limits.maximum_string_bytes, pop_limits.maximum_name_bytes);
+    pop_limits.maximum_owned_name_bytes = static_cast<std::size_t>(
+        std::min<std::uint64_t>({limits.maximum_scratch_bytes,
+            pop_limits.maximum_owned_name_bytes,
+            std::numeric_limits<std::size_t>::max()}));
+    auto terrain = asset::PopTerrainIndex::Parse(*pop_bytes, pop_limits);
+    if (!terrain)
+    {
+        asset::DecodeErrorCode code = asset::DecodeErrorCode::Malformed;
+        switch (terrain.error().code)
+        {
+        case asset::PopTerrainParseErrorCode::Truncated:
+            code = asset::DecodeErrorCode::Truncated;
+            break;
+        case asset::PopTerrainParseErrorCode::Malformed:
+            code = asset::DecodeErrorCode::Malformed;
+            break;
+        case asset::PopTerrainParseErrorCode::Overflow:
+            code = asset::DecodeErrorCode::Overflow;
+            break;
+        case asset::PopTerrainParseErrorCode::LimitExceeded:
+            code = asset::DecodeErrorCode::LimitExceeded;
+            break;
+        }
+        return std::unexpected(DecodeFailure("unable to decode level game objects",
+            asset::DecodeError{
+                .code = code,
+                .byte_offset = terrain.error().byte_offset,
+                .message = std::move(terrain.error().message),
+            }));
+    }
+
+    const std::size_t next_offset = terrain->next_section_offset();
+    if (next_offset > pop_bytes->size() || next_offset > limits.maximum_input_bytes)
+    {
+        return std::unexpected(DecodeFailure("unable to decode level game objects",
+            AssetError(asset::DecodeErrorCode::Malformed,
+                "POP terrain section offset extends past input")));
+    }
+
+    asset::DecodeLimits remaining_limits = limits;
+    remaining_limits.maximum_input_bytes = limits.maximum_input_bytes - next_offset;
+    if (terrain->records().size() > remaining_limits.maximum_items)
+    {
+        return std::unexpected(DecodeFailure("unable to decode level game objects",
+            AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "POP terrain records exceed the shared item limit")));
+    }
+    remaining_limits.maximum_items -= terrain->records().size();
+
+    auto objects = retail::DecodePopGameObjects(
+        std::span<const std::byte>(*pop_bytes).subspan(next_offset), remaining_limits);
     if (!objects)
     {
         return std::unexpected(DecodeFailure(
@@ -3406,9 +3474,242 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
         return {};
     };
 
+    const auto consume_items = [&](const std::uint64_t items,
+                                   const std::string_view description)
+        -> std::expected<void, GameDataError> {
+        std::uint64_t next_items = 0U;
+        if (!Add(total_items, items, next_items))
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio clips",
+                AssetError(asset::DecodeErrorCode::Overflow,
+                    std::string(description) + " item count overflows")));
+        }
+        if (next_items > limits.maximum_items)
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio clips",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    std::string(description) + " exceeds the shared item limit")));
+        }
+        total_items = next_items;
+        return {};
+    };
+
+    const auto preflight_span_hog_items = [&](const std::span<const std::byte> bytes,
+                                              const std::string_view description)
+        -> std::expected<void, GameDataError> {
+        if (bytes.size() < 0x14U + sizeof(std::uint32_t))
+            return {};
+        return consume_items(ReadU32(bytes, 4U), description);
+    };
+
+    const auto preflight_vfs_hog_header = [&](const std::string_view game_path,
+                                              const std::uint64_t offset,
+                                              const std::uint64_t size,
+                                              const std::uint64_t max_directory_bytes,
+                                              const std::string_view description)
+        -> std::expected<void, GameDataError> {
+        if (size < 0x14U + sizeof(std::uint32_t))
+            return {};
+        std::array<std::byte, 0x14U> header{};
+        if (!impl_->files.ReadRange(game_path, offset, header))
+        {
+            return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                "unable to read level audio archive"));
+        }
+        const std::uint32_t data_offset = ReadU32(header, 0x10U);
+        if (data_offset <= size && data_offset > max_directory_bytes)
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio archive",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    std::string(description) + " exceeds the configured byte limit")));
+        }
+        return consume_items(ReadU32(header, 4U), description);
+    };
+
+    const auto probe_top_level_hog_for_vag = [&](const vfs::VfsFileEntry& entry)
+        -> std::expected<bool, GameDataError> {
+        if (limits.maximum_nesting_depth < 1U)
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio archive",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    "level audio archive exceeds the nesting-depth limit")));
+        }
+        auto header_ok = preflight_vfs_hog_header(entry.game_path, 0U, entry.byte_size,
+            impl_->config.maximum_data_hog_bytes, "level audio archive directory");
+        if (!header_ok)
+            return std::unexpected(header_ok.error());
+
+        struct VfsReadContext
+        {
+            const vfs::VirtualFileSystem* files = nullptr;
+            std::string_view game_path;
+            bool read_failed = false;
+        };
+        VfsReadContext context{
+            .files = &impl_->files,
+            .game_path = entry.game_path,
+            .read_failed = false,
+        };
+        const archive::HogReadSource read_source{
+            .size = entry.byte_size,
+            .context = &context,
+            .read_exact = [](void* raw_context, const std::uint64_t offset,
+                             const std::span<std::byte> output)
+                -> std::expected<void, std::string> {
+                auto* ctx = static_cast<VfsReadContext*>(raw_context);
+                if (ctx == nullptr || ctx->files == nullptr)
+                    return std::unexpected("audio archive read context is unavailable");
+                auto read = ctx->files->ReadRange(ctx->game_path, offset, output);
+                if (!read)
+                    ctx->read_failed = true;
+                return read;
+            },
+        };
+
+        auto hog_index = archive::HogIndex::Open(read_source);
+        if (!hog_index)
+        {
+            if (context.read_failed)
+            {
+                return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                    "unable to read level audio archive"));
+            }
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                "invalid level audio archive: " + hog_index.error()));
+        }
+        auto sorted_entries = BuildSortedHogEntries(hog_index->entries(), limits);
+        if (!sorted_entries)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to index level audio archive", sorted_entries.error()));
+        }
+
+        for (const auto& [entry_name, hog_entry] : *sorted_entries)
+        {
+            if (entry_name.ends_with(".VAG"))
+                return true;
+            if (!entry_name.ends_with(".HOG"))
+                continue;
+
+            if (limits.maximum_nesting_depth < 2U)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to load nested level audio archive",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded,
+                        "nested level audio archive exceeds the nesting-depth limit")));
+            }
+            if (hog_entry->size > impl_->config.maximum_nested_hog_bytes)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to load nested level audio archive",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded,
+                        "nested level audio archive exceeds the configured nested-HOG byte limit")));
+            }
+            auto nested_header_ok = preflight_vfs_hog_header(entry.game_path, hog_entry->offset,
+                hog_entry->size, impl_->config.maximum_nested_hog_bytes,
+                "nested level audio archive directory");
+            if (!nested_header_ok)
+                return std::unexpected(nested_header_ok.error());
+
+            context.read_failed = false;
+            auto nested_index = archive::HogIndex::OpenRange(read_source,
+                archive::HogFileRange{.offset = hog_entry->offset, .size = hog_entry->size},
+                impl_->config.maximum_nested_hog_bytes);
+            if (!nested_index)
+            {
+                if (context.read_failed)
+                {
+                    return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                        "unable to read nested level audio archive"));
+                }
+                return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                    "invalid nested level audio archive: " + nested_index.error()));
+            }
+            auto nested_entries = BuildSortedHogEntries(nested_index->entries(), limits);
+            if (!nested_entries)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to index nested level audio archive", nested_entries.error()));
+            }
+            for (const auto& [nested_name, nested_entry] : *nested_entries)
+            {
+                (void)nested_entry;
+                if (nested_name.ends_with(".VAG"))
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    const auto probe_span_nested_hog_for_vag = [&](const std::span<const std::byte> nested_bytes)
+        -> std::expected<bool, GameDataError> {
+        if (limits.maximum_nesting_depth < 2U)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load nested level audio archive",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    "nested level audio archive exceeds the nesting-depth limit")));
+        }
+        auto nested_size = ValidateNestedArchiveSize(nested_bytes,
+            impl_->config.maximum_nested_hog_bytes, "nested level audio archive");
+        if (!nested_size)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load nested level audio archive", nested_size.error()));
+        }
+        auto nested_items = preflight_span_hog_items(
+            nested_bytes, "nested level audio archive directory");
+        if (!nested_items)
+            return std::unexpected(nested_items.error());
+
+        struct SpanReadContext
+        {
+            std::span<const std::byte> bytes;
+        };
+        SpanReadContext context{.bytes = nested_bytes};
+        const archive::HogReadSource read_source{
+            .size = nested_bytes.size(),
+            .context = &context,
+            .read_exact = [](void* raw_context, const std::uint64_t offset,
+                             const std::span<std::byte> output)
+                -> std::expected<void, std::string> {
+                const auto* ctx = static_cast<const SpanReadContext*>(raw_context);
+                if (ctx == nullptr || offset > ctx->bytes.size() ||
+                    output.size() > ctx->bytes.size() - offset)
+                    return std::unexpected("nested archive range extends past span");
+                std::ranges::copy(
+                    ctx->bytes.subspan(static_cast<std::size_t>(offset), output.size()),
+                    output.begin());
+                return {};
+            },
+        };
+        auto nested_index = archive::HogIndex::OpenRange(read_source,
+            archive::HogFileRange{.offset = 0U, .size = nested_bytes.size()},
+            impl_->config.maximum_nested_hog_bytes);
+        if (!nested_index)
+        {
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                "invalid nested level audio archive: " + nested_index.error()));
+        }
+        auto nested_entries = BuildSortedHogEntries(nested_index->entries(), limits);
+        if (!nested_entries)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to index nested level audio archive", nested_entries.error()));
+        }
+        for (const auto& [nested_name, nested_entry] : *nested_entries)
+        {
+            (void)nested_entry;
+            if (nested_name.ends_with(".VAG"))
+                return true;
+        }
+        return false;
+    };
+
     LevelAudioCatalogIR result;
     const auto decode_vag_clip = [&](const std::span<const std::byte> vag_bytes,
-                                     std::string member_name)
+                                     std::string member_name,
+                                     const std::uint32_t container_depth)
         -> std::expected<void, GameDataError> {
         if (member_name.size() > limits.maximum_string_bytes)
         {
@@ -3424,6 +3725,9 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
         child_limits.maximum_input_bytes = remaining_input;
         child_limits.maximum_output_bytes = remaining_output;
         child_limits.maximum_items = remaining_items;
+        child_limits.maximum_nesting_depth = container_depth > limits.maximum_nesting_depth
+            ? 0U
+            : limits.maximum_nesting_depth - container_depth;
 
         auto pcm = retail::DecodeVagAdpcm(vag_bytes, child_limits);
         if (!pcm)
@@ -3437,20 +3741,15 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
             return std::unexpected(input_ok.error());
 
         std::uint64_t clip_items = 0U;
-        std::uint64_t next_items = 0U;
-        if (!Add(1U, pcm->source_frames.size(), clip_items) ||
-            !Add(total_items, clip_items, next_items))
+        if (!Add(1U, pcm->source_frames.size(), clip_items))
         {
             return std::unexpected(DecodeFailure("unable to commit level audio clip",
                 AssetError(asset::DecodeErrorCode::Overflow,
                     "level audio clip item count overflows")));
         }
-        if (next_items > limits.maximum_items)
-        {
-            return std::unexpected(DecodeFailure("unable to commit level audio clip",
-                AssetError(asset::DecodeErrorCode::LimitExceeded,
-                    "level audio clips exceed the shared item limit")));
-        }
+        auto items_ok = consume_items(clip_items, "level audio clip");
+        if (!items_ok)
+            return std::unexpected(items_ok.error());
 
         std::uint64_t sample_bytes = 0U;
         std::uint64_t frame_bytes = 0U;
@@ -3475,7 +3774,6 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
                     "level audio clips exceed the shared output limit")));
         }
 
-        total_items = next_items;
         total_output_bytes = next_output;
         result.clips.push_back(LevelAudioClipEntry{
             .normalized_member_name = std::move(member_name),
@@ -3489,6 +3787,9 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
         if (!entry.game_path.starts_with(level_prefix) ||
             entry.game_path.size() <= level_prefix.size())
             continue;
+        auto entry_item_ok = consume_items(1U, "level audio directory entry");
+        if (!entry_item_ok)
+            return std::unexpected(entry_item_ok.error());
         const std::string relative_path = entry.game_path.substr(level_prefix.size());
 
         if (relative_path.ends_with(".VAG"))
@@ -3500,27 +3801,53 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
             }
             const std::uint64_t remaining_input =
                 limits.maximum_input_bytes - total_input_bytes;
-            if (entry.byte_size > remaining_input)
+            const std::uint64_t vag_read_cap = std::min({
+                impl_->config.maximum_data_hog_bytes,
+                remaining_input,
+                kMaximumVagPreflightBytes,
+            });
+            if (entry.byte_size > vag_read_cap)
             {
                 return std::unexpected(DecodeFailure("unable to load level audio clip",
                     AssetError(asset::DecodeErrorCode::LimitExceeded,
-                        "level audio clip exceeds the shared input limit")));
+                        "level audio clip exceeds the input limit")));
             }
-            auto vag_bytes = impl_->files.Read(entry.game_path, remaining_input);
+            auto vag_bytes = impl_->files.Read(entry.game_path, vag_read_cap);
             if (!vag_bytes)
             {
                 return std::unexpected(Error(GameDataErrorCode::ReadFailed,
                     "unable to read level audio clip"));
             }
-            auto decoded = decode_vag_clip(*vag_bytes, relative_path);
+            auto decoded = decode_vag_clip(*vag_bytes, relative_path, 0U);
             if (!decoded)
                 return std::unexpected(decoded.error());
             continue;
         }
 
         if (!relative_path.ends_with(".HOG") ||
-            relative_path == "TEX.HOG" || relative_path == "MAPTEX.HOG")
+            relative_path == "TEX.HOG" || relative_path == "MAPTEX.HOG" ||
+            relative_path == "NPCTEX.HOG")
             continue;
+
+        if (result.clips.size() == max_clips)
+        {
+            auto has_more = probe_top_level_hog_for_vag(entry);
+            if (!has_more)
+                return std::unexpected(has_more.error());
+            if (*has_more)
+            {
+                result.truncated_by_max_clips = true;
+                return result;
+            }
+            continue;
+        }
+
+        if (limits.maximum_nesting_depth < 1U)
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio archive",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    "level audio archive exceeds the nesting-depth limit")));
+        }
 
         if (entry.byte_size > impl_->config.maximum_data_hog_bytes)
         {
@@ -3544,6 +3871,9 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
         auto hog_input = consume_input(hog_bytes->size(), "level audio archive");
         if (!hog_input)
             return std::unexpected(hog_input.error());
+        auto hog_items = preflight_span_hog_items(*hog_bytes, "level audio archive directory");
+        if (!hog_items)
+            return std::unexpected(hog_items.error());
 
         auto hog = archive::HogArchive::FromBytes(std::move(*hog_bytes));
         if (!hog)
@@ -3551,7 +3881,7 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
             return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
                 "invalid level audio archive: " + hog.error()));
         }
-        auto sorted_entries = BuildSortedArchiveEntries(*hog, limits);
+        auto sorted_entries = BuildSortedHogEntries(hog->entries(), limits);
         if (!sorted_entries)
         {
             return std::unexpected(DecodeFailure(
@@ -3568,7 +3898,7 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
                     return result;
                 }
                 auto decoded = decode_vag_clip(
-                    hog->payload(*hog_entry), relative_path + "/" + entry_name);
+                    hog->payload(*hog_entry), relative_path + "/" + entry_name, 1U);
                 if (!decoded)
                     return std::unexpected(decoded.error());
                 continue;
@@ -3577,6 +3907,26 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
                 continue;
 
             const auto nested_bytes = hog->payload(*hog_entry);
+            if (result.clips.size() == max_clips)
+            {
+                auto has_more = probe_span_nested_hog_for_vag(nested_bytes);
+                if (!has_more)
+                    return std::unexpected(has_more.error());
+                if (*has_more)
+                {
+                    result.truncated_by_max_clips = true;
+                    return result;
+                }
+                continue;
+            }
+
+            if (limits.maximum_nesting_depth < 2U)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to load nested level audio archive",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded,
+                        "nested level audio archive exceeds the nesting-depth limit")));
+            }
             auto nested_size = ValidateNestedArchiveSize(nested_bytes,
                 impl_->config.maximum_nested_hog_bytes, "nested level audio archive");
             if (!nested_size)
@@ -3588,6 +3938,10 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
                 nested_bytes.size(), "nested level audio archive");
             if (!nested_input)
                 return std::unexpected(nested_input.error());
+            auto nested_items = preflight_span_hog_items(
+                nested_bytes, "nested level audio archive directory");
+            if (!nested_items)
+                return std::unexpected(nested_items.error());
 
             auto nested_hog = archive::HogArchive::FromSpan(
                 nested_bytes, impl_->config.maximum_nested_hog_bytes);
@@ -3596,7 +3950,7 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
                 return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
                     "invalid nested level audio archive: " + nested_hog.error()));
             }
-            auto nested_entries = BuildSortedArchiveEntries(*nested_hog, limits);
+            auto nested_entries = BuildSortedHogEntries(nested_hog->entries(), limits);
             if (!nested_entries)
             {
                 return std::unexpected(DecodeFailure(
@@ -3613,7 +3967,7 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
                     return result;
                 }
                 auto decoded = decode_vag_clip(nested_hog->payload(*nested_entry),
-                    relative_path + "/" + entry_name + "/" + nested_name);
+                    relative_path + "/" + entry_name + "/" + nested_name, 2U);
                 if (!decoded)
                     return std::unexpected(decoded.error());
             }
