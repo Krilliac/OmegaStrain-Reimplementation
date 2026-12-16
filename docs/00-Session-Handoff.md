@@ -2583,6 +2583,30 @@ which needs no additional owner-side observation to design.
   `.TDX` rendering via both direct `--data-root=<iso> --level=MINSK` and `--cooked-package=<oocook>`, **577/577
   Python tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
 
+## Wave 13 PS2 GS `PSMCT32` TDX Unswizzling, All-Cell Batching, Multi-Texture ISO Streaming & VUM Diagnostics (E-0152, 2026-12-16)
+
+- **PS2 GS `PSMCT32` TDX Unswizzling, Reconciled Diagnostic VUM Loader & Full-Level Multi-Texture Streaming (`E-0152`):**
+  - Extends `DiagnosticProjectionPolicy` and `LevelRenderBridge::ExpandTextureStorageToRgba8` to support
+    `Packed32+Packed32`, `Indexed8+Packed32` (`PSMT8` via `PSMCT32`), and `Indexed4+Packed32` (`PSMT4` via
+    `PSMCT32`) using bounded GS page scratch (`<= min(4 MiB, max_output_bytes)`), strict half-zero header
+    checks, and explicit caller-named swizzle/channel/alpha policies (`omega_level_render_bridge_tests`).
+  - Adds provisional `GameDataService::LoadLevelVisualGeometryDiagnostic` returning exact cell accounting
+    (`decoded + unsupported_variant + malformed + limit_skipped == total_manifest_cells`, classifying corrupt
+    `Overflow` under `malformed_cells` while failing closed on container corruption; `omega_core_tests`).
+  - Wires up to 8 real ISO/cooked `.TDX` textures per level into `OmegaApp --3d-sandbox` (pre-uploading the
+    mandatory `448x64` HUD texture before optional level textures so tight GPU byte budgets fail soft cleanly
+    and `F5` multi-texture reloads leak zero slots), batches static terrain cells in world space when
+    non-empty cell count exceeds 40 (preserving 1:1 uploads for `<= 40` cells while rendering all non-empty
+    cells of large multi-cell levels with zero dropped geometry), and performs linear `O(1-cell)` per-cell
+    VUM bridge validation (`omega_3d_sandbox_app_tests`).
+- **Wave 13 verification:** Independent adversarial review caught and closed all 3 blocking, 2 important,
+  and 5 nit findings. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0
+  errors/warnings), **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2
+  -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers` syntax checks (6/6 modified C++ units
+  pass), MSVC Release x64 shipping+SDK build (0 errors/warnings) + **9/9 Release shipping/integration/package
+  contracts**, **577/577 Python tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
+
+
 
 
 
