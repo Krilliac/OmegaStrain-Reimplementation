@@ -300,6 +300,7 @@ omega_runtime -> omega_assets + omega_content       (public)
               -> Threads                            (private)
 omega_multiplayer -> (self-contained static library; not app-wired)
 omega_multiplayer_net -> omega_multiplayer           (+ OS sockets privately; platform-neutral public header; not app-wired)
+omega_mp_node -> omega_multiplayer_net + omega_multiplayer (standalone UDP CLI; platform-neutral; not app-wired)
 omega_assetc -> omega_content + omega_core           (standalone CLI; ZERO SDL/frontend/openomega links)
 omega_app_core -> omega_profiles + omega_runtime + omega_simulation + omega_gameplay
 omega_sdl_backend -> SDL3                           (public)
@@ -320,7 +321,9 @@ backends and retail decoders remain architectural leaves. Core and simulation ne
 Windows, GPU API, or proprietary-format implementation headers.
 
 `omega_multiplayer` is a self-contained static library (`mp_menu`, `mp_protocol` with `OOMP0001`
-CRC-32 binary framing, and transactional `MpLobbySession`), deliberately kept outside `openomega`'s
+CRC-32 binary framing, transactional `MpLobbySession`, and `MpLobbyController`), paired with the
+platform-neutral UDP transport leaf `omega_multiplayer_net` (`MpUdpTransport`) and the standalone
+multi-process host/join CLI `omega_mp_node`. All three are deliberately kept outside `openomega`'s
 dependency graph by `tools/check_native_dependencies.py` until an explicit transport and composition
 contract is reviewed (see [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)). This
 layer makes no claim about a retail multiplayer menu, PS Rewired/DNAS behavior, server discovery, or
@@ -360,10 +363,16 @@ direction:
   contracts, not promoted SDK APIs, even though Windows SDK types remain hidden;
 - `omega_simulation`: platform-neutral deterministic world state and fixed-step execution;
 - `omega_gameplay`: project-owned gameplay systems (`character_controller`, `combat`, `npc_ai`,
-  `mission_data`, `mission_trigger`, `objective_tracker`, `inventory_loadout`, plus diagnostic
-  reducers) over `omega_simulation` and `omega_assets`;
+  `spatial_bvh`, `stealth_cover`, `mission_data`, `mission_trigger`, `objective_tracker`,
+  `mission_graph`, `inventory_loadout`, plus diagnostic reducers) over `omega_simulation` and
+  `omega_assets`;
 - `omega_multiplayer`: self-contained static library providing project-owned menu state,
-  `OOMP0001` CRC-32 binary framing, and transactional `MpLobbySession`, not app-wired;
+  `OOMP0001` CRC-32 binary framing, transactional `MpLobbySession`, and `MpLobbyController`, not
+  app-wired;
+- `omega_multiplayer_net`: OS non-blocking IPv4 UDP transport leaf (`MpUdpTransport`) over
+  `omega_multiplayer` with platform-neutral public headers, not app-wired;
+- `omega_mp_node`: standalone multi-process UDP host/join CLI over `omega_multiplayer_net` and
+  `omega_multiplayer`, kept outside `openomega`'s dependency graph;
 - `omega_retail_formats`: stateless retail adapters and passive descriptors over `omega_assets` and
   `omega_core`;
 - `omega_content`: the non-hot-reloadable data-root service and retail-to-canonical startup
@@ -2671,11 +2680,6 @@ Waves 1–3 extended the architecture with the following verified, clean-room bo
     a complete synthetic micro-scenario end-to-end with zero retail, content, core, frontend,
     runtime, launcher, SDL, or `openomega` app-host edges.
 
-Remaining architectural gaps: shipping `OmegaApp` wiring for `AudioMixStream` / `AudioMixer`
-into the SDL audio callback, `InputBindingProfile` remapping in `SdlInputService`, live
-`openomega` transport composition for `omega_multiplayer_net`, and evidence-backed retail
-visual, audio, gameplay, save, and PCSX2 parity.
-
 ## Wave 5 Live 3D Visual Polish, UDP Transport, Lock-Free SPSC Audio & SDK-6 Authoring (`E-0138`, `E-0139`)
 
 - **Live `--3d-sandbox` & `CanonicalLevelViewer` upgrades (`E-0138`):**
@@ -2705,3 +2709,51 @@ visual, audio, gameplay, save, and PCSX2 parity.
     clean-room original scenes (`samples/sdk6/training_courtyard.ooscene` and
     `samples/sdk6/dockyard_infiltration.ooscene`), `omega_sdk6_cook_and_boot_contract`, and the
     portable visual verification harness `tools/launch_openomega_smoke.py`.
+
+## Wave 6 Live Subsystem Wiring, Mission Graph, Standalone UDP CLI & Textured glTF 2.0 Export
+
+- **Real-time SDL audio pull-callback wiring:**
+  - `SdlAudioService` adds opt-in creator-thread-synchronized `AttachRealtimeMixStream` and
+    `DetachRealtimeMixStream` (guarded by `SDL_LockAudioStream` / `SDL_UnlockAudioStream` on
+    attach/detach so `ProvidePlayback` pulls stereo float frames via
+    `AudioMixStream::ProcessAndMixStereoFloat` into a fixed stack scratch buffer with zero locks,
+    zero heap allocations, and zero I/O while preserving opening-movie playback behavior; verified
+    by `omega_sdl_audio_mix_stream_tests` under `SDL_AUDIO_DRIVER=dummy`).
+- **Live `--3d-sandbox` rigged humanoids, stealth/ballistics, and shaded `--canonical-level-view` HUD:**
+  - `OmegaApp --3d-sandbox` replaces static player and NPC boxes with the rigged 11-joint
+    project-authored diagnostic humanoid (`BuildDiagnosticHumanoidActor`, `Idle`/`Walk` SLERP pose
+    blending via `EvaluateBlendedAnimatedActorMesh`, transactional upload-before-release GPU mesh
+    updates), wires `stealth_cover` auditory detection (`StealthNoiseEvent` + `SpatialBvh` acoustic
+    occlusion -> `EvaluateNoiseStimulus`), and binds `'G'` throwables to the zero-heap
+    `BallisticProjectilePool` with swept `SpatialBvh` bounces, live 3D in-flight markers, and
+    `QuerySplashRadius` detonation damage (`omega_3d_sandbox_app_tests`).
+  - `OmegaApp --canonical-level-view` adds Lambertian-shaded Fill mode via
+    `CanonicalLevelViewer::BuildBoxProjectedMeshGeometry` and a neutral 16x16 architectural texture
+    (cleared cleanly in Wireframe mode), an in-place updated 448x16
+    `RenderCanonicalLevelViewerHudRgba8` 2D HUD banner, and `EvaluatePageFrustumVisibility` logging
+    (`omega_canonical_level_viewer_app_tests`).
+- **M5/SDK-6 deterministic `MissionGraph` runtime:**
+  - `omega_gameplay` adds bounded `MissionGraphDefinition`, `MissionGraphRuntime`, and
+    `MissionCheckpointSnapshot` (`mission_graph.{h,cpp}`, `omega_mission_graph_tests`) for
+    project-authored objective DAG evaluation, prerequisite/failure gating, and deterministic
+    checkpoint capture/restore.
+- **Standalone M7 multi-process UDP CLI:**
+  - `omega_mp_node` (`native/apps/omega_mp_node/`, `omega_mp_node_process_contract`) exercises
+    `omega_multiplayer_net` (`MpUdpTransport`) and `omega_multiplayer` (`MpLobbyController` /
+    `MpLobbySession`) across independent host/join OS processes over IPv4 loopback while remaining
+    isolated outside `openomega` (`tools/check_native_dependencies.py`).
+- **Textured glTF 2.0 `.glb` export and `omega_tool` export CLIs:**
+  - `omega_core` (`interchange_exporters.{h,cpp}`, `omega_interchange_exporters_tests`) adds
+    `ExportTexturedMeshToGlb` (`POSITION` VEC3, `TEXCOORD_0` VEC2, `INDICES` SCALAR, and optional
+    embedded PNG inside the BIN chunk wired to glTF 2.0 samplers/images/textures/materials) and
+    `ValidateTexturedGlbContainer` (bounded JSON, zero-URI, finite float/index, and embedded PNG
+    checks).
+  - `omega_tool` adds `export-ooscene-glb` and `vum-visual-export-glb` with symlink/junction
+    checks, atomic staged writes, and identity-free JSON summaries
+    (`omega_tool_asset_recon_process_contract`).
+
+Remaining architectural gaps: dispatching live `OmegaApp` gameplay audio cues into
+`SdlAudioService`'s attached `AudioMixStream`, wiring `InputBindingProfile` remapping in
+`SdlInputService`, composing `MissionGraphRuntime` and `InventoryLoadout` into live `OmegaApp`
+gameplay, live `openomega` app-host transport composition for `omega_multiplayer_net`, and
+evidence-backed retail visual, audio, gameplay, save, and PCSX2 parity.

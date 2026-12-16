@@ -31,7 +31,7 @@ box container_mid_east 6 -4 0 12 -1 2.8
 
 # Elevated cover on the gantry catwalk and watchtower parapet.
 box gantry_rail_crate -4 12 3.5 2 13.5 4.8
-box watchtower_parapet 10 14 6.5 22 15 7.7
+box watchtower_parapet 15 14 6.5 22 15 7.7
 
 # Player spawn on open south staging apron.
 spawn 0 -19 0.1
