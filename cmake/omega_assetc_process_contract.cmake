@@ -985,4 +985,146 @@ if(EXISTS "${bad_glb_pkg}")
 endif()
 assert_no_canary("${err_glb_junc}" "junction cook-scene --export-glb stderr")
 
+# Reject identical --output and --export-glb paths (and case-folded collision on Windows).
+set(collide_pkg "${OMEGA_TEST_WORK_ROOT}/canary_Collide_Out.oocook")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-scene "${sample_scene}" --output "${collide_pkg}" --export-glb "${collide_pkg}"
+    RESULT_VARIABLE rc_glb_same
+    OUTPUT_VARIABLE out_glb_same
+    ERROR_VARIABLE err_glb_same
+    TIMEOUT 10
+)
+if(NOT rc_glb_same STREQUAL "64" OR NOT out_glb_same STREQUAL "")
+    message(FATAL_ERROR "cook-scene must reject identical --output and --export-glb with rc=64 (got rc=${rc_glb_same})")
+endif()
+if(EXISTS "${collide_pkg}")
+    message(FATAL_ERROR "rejected colliding --output/--export-glb must not create output file")
+endif()
+assert_no_canary("${err_glb_same}" "colliding cook-scene stderr")
+
+if(WIN32)
+    set(collide_pkg_lower "${OMEGA_TEST_WORK_ROOT}/canary_collide_out.oocook")
+    execute_process(
+        COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-scene "${sample_scene}" --output "${collide_pkg}" --export-glb "${collide_pkg_lower}"
+        RESULT_VARIABLE rc_glb_case
+        OUTPUT_VARIABLE out_glb_case
+        ERROR_VARIABLE err_glb_case
+        TIMEOUT 10
+    )
+    if(NOT rc_glb_case STREQUAL "64" OR NOT out_glb_case STREQUAL "")
+        message(FATAL_ERROR "cook-scene on Windows must reject case-colliding --output/--export-glb with rc=64 (got rc=${rc_glb_case})")
+    endif()
+    if(EXISTS "${collide_pkg}" OR EXISTS "${collide_pkg_lower}")
+        message(FATAL_ERROR "rejected case-colliding --output/--export-glb must not create output file")
+    endif()
+    assert_no_canary("${err_glb_case}" "case-colliding cook-scene stderr")
+endif()
+
+# ---------------------------------------------------------------------------
+# 9. AnimationClip (CookedChunkKind=6) inspect-package, verify-package, and
+#    export-package explicit chunk handling
+# ---------------------------------------------------------------------------
+set(anim_pkg "${OMEGA_TEST_WORK_ROOT}/canary_anim_clip.oocook")
+set(anim_export_dir "${OMEGA_TEST_WORK_ROOT}/canary_anim_export")
+set(make_anim_pkg_script "${OMEGA_TEST_WORK_ROOT}/make_anim_pkg.py")
+file(WRITE "${make_anim_pkg_script}" [=[
+import hashlib, pathlib, struct, sys
+
+out_path = pathlib.Path(sys.argv[1])
+clip_name = b"idle"
+key = b"anim/idle_clip"
+
+payload = bytearray()
+payload += struct.pack("<I", len(clip_name)) + clip_name
+payload += struct.pack("<fBII", 1.0, 1, 2, 1)
+payload += struct.pack("<II", 0, 2)
+payload += struct.pack("<f3f4f3f", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+payload += struct.pack("<f3f4f3f", 1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+
+directory = struct.pack("<BI", 6, len(key)) + key + struct.pack("<QQ", 0, len(payload))
+body = bytes(directory) + bytes(payload)
+header_prefix = b"OOCOOK01" + struct.pack("<IIII", 1, 0, 1, 0)
+digest = hashlib.sha256(header_prefix + body).digest()
+out_path.write_bytes(header_prefix + digest + body)
+]=])
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${make_anim_pkg_script}" "${anim_pkg}"
+    RESULT_VARIABLE rc_anim_gen
+)
+if(NOT rc_anim_gen STREQUAL "0")
+    message(FATAL_ERROR "failed to synthesize AnimationClip OOCOOK01 fixture")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" inspect-package "${anim_pkg}"
+    RESULT_VARIABLE rc_anim_insp
+    OUTPUT_VARIABLE out_anim_insp
+    ERROR_VARIABLE err_anim_insp
+    TIMEOUT 10
+)
+normalize_text(out_anim_insp "${out_anim_insp}")
+normalize_text(err_anim_insp "${err_anim_insp}")
+if(NOT rc_anim_insp STREQUAL "0" OR NOT err_anim_insp STREQUAL "")
+    message(FATAL_ERROR "inspect-package on AnimationClip package failed (rc=${rc_anim_insp}): stdout=[${out_anim_insp}] stderr=[${err_anim_insp}]")
+endif()
+assert_no_canary("${out_anim_insp}" "AnimationClip inspect-package stdout")
+
+set(verify_anim_script "${OMEGA_TEST_WORK_ROOT}/verify_anim_inspect.py")
+file(WRITE "${verify_anim_script}" [=[
+import json, sys
+doc = json.loads(sys.argv[1])
+assert doc["command"] == "inspect-package"
+assert doc["chunk_count"] == 1
+assert doc["dependency_graph_ok"] is True
+cc = doc["chunk_counts"]
+assert cc["animation_clip"] == 1 and cc["other"] == 0 and cc["spatial_mesh"] == 0
+assert len(doc["chunks"]) == 1
+ch = doc["chunks"][0]
+assert ch["kind"] == "animation_clip" and ch["name"] == "anim/idle_clip" and ch["payload_bytes"] == 117
+]=])
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_anim_script}" "${out_anim_insp}"
+    RESULT_VARIABLE rc_anim_py
+    OUTPUT_VARIABLE out_anim_py
+    ERROR_VARIABLE err_anim_py
+)
+if(NOT rc_anim_py STREQUAL "0")
+    message(FATAL_ERROR "AnimationClip inspect-package verification failed: ${out_anim_py}\n${err_anim_py}\nRAW:\n${out_anim_insp}")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" verify-package "${anim_pkg}"
+    RESULT_VARIABLE rc_anim_ver
+    OUTPUT_VARIABLE out_anim_ver
+    ERROR_VARIABLE err_anim_ver
+    TIMEOUT 10
+)
+normalize_text(out_anim_ver "${out_anim_ver}")
+if(NOT rc_anim_ver STREQUAL "0" OR NOT err_anim_ver STREQUAL "")
+    message(FATAL_ERROR "verify-package on AnimationClip package failed (rc=${rc_anim_ver}): ${err_anim_ver}")
+endif()
+string(JSON anim_ver_cnt GET "${out_anim_ver}" chunk_counts animation_clip)
+string(JSON anim_ver_other GET "${out_anim_ver}" chunk_counts other)
+if(NOT anim_ver_cnt STREQUAL "1" OR NOT anim_ver_other STREQUAL "0")
+    message(FATAL_ERROR "verify-package AnimationClip count mismatch: ${out_anim_ver}")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" export-package "${anim_pkg}" --out-dir "${anim_export_dir}"
+    RESULT_VARIABLE rc_anim_exp
+    OUTPUT_VARIABLE out_anim_exp
+    ERROR_VARIABLE err_anim_exp
+    TIMEOUT 10
+)
+normalize_text(out_anim_exp "${out_anim_exp}")
+if(NOT rc_anim_exp STREQUAL "0" OR NOT err_anim_exp STREQUAL "")
+    message(FATAL_ERROR "export-package on AnimationClip package failed (rc=${rc_anim_exp}): ${err_anim_exp}")
+endif()
+string(JSON anim_exp_glb GET "${out_anim_exp}" exported_glb)
+string(JSON anim_exp_wav GET "${out_anim_exp}" exported_wav)
+string(JSON anim_exp_skip GET "${out_anim_exp}" skipped_chunks)
+if(NOT anim_exp_glb STREQUAL "0" OR NOT anim_exp_wav STREQUAL "0" OR NOT anim_exp_skip STREQUAL "1")
+    message(FATAL_ERROR "export-package AnimationClip summary mismatch: ${out_anim_exp}")
+endif()
+
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

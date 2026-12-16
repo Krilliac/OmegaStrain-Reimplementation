@@ -2710,39 +2710,40 @@ Waves 1–3 extended the architecture with the following verified, clean-room bo
     `samples/sdk6/dockyard_infiltration.ooscene`), `omega_sdk6_cook_and_boot_contract`, and the
     portable visual verification harness `tools/launch_openomega_smoke.py`.
 
-## Wave 6 Live Subsystem Wiring, Mission Graph, Standalone UDP CLI & Textured glTF 2.0 Export
+## Wave 6 Live Subsystem Wiring, Mission Graph, Standalone UDP CLI & Textured glTF 2.0 Export (`E-0140`, `E-0141`)
 
-- **Real-time SDL audio pull-callback wiring:**
+- **Real-time SDL audio pull-callback wiring (`E-0140`):**
   - `SdlAudioService` adds opt-in creator-thread-synchronized `AttachRealtimeMixStream` and
     `DetachRealtimeMixStream` (guarded by `SDL_LockAudioStream` / `SDL_UnlockAudioStream` on
     attach/detach so `ProvidePlayback` pulls stereo float frames via
     `AudioMixStream::ProcessAndMixStereoFloat` into a fixed stack scratch buffer with zero locks,
     zero heap allocations, and zero I/O while preserving opening-movie playback behavior; verified
     by `omega_sdl_audio_mix_stream_tests` under `SDL_AUDIO_DRIVER=dummy`).
-- **Live `--3d-sandbox` rigged humanoids, stealth/ballistics, and shaded `--canonical-level-view` HUD:**
+- **Live `--3d-sandbox` rigged humanoids, stealth/ballistics, and shaded `--canonical-level-view` HUD (`E-0140`):**
   - `OmegaApp --3d-sandbox` replaces static player and NPC boxes with the rigged 11-joint
     project-authored diagnostic humanoid (`BuildDiagnosticHumanoidActor`, `Idle`/`Walk` SLERP pose
     blending via `EvaluateBlendedAnimatedActorMesh`, transactional upload-before-release GPU mesh
-    updates), wires `stealth_cover` auditory detection (`StealthNoiseEvent` + `SpatialBvh` acoustic
-    occlusion -> `EvaluateNoiseStimulus`), and binds `'G'` throwables to the zero-heap
-    `BallisticProjectilePool` with swept `SpatialBvh` bounces, live 3D in-flight markers, and
-    `QuerySplashRadius` detonation damage (`omega_3d_sandbox_app_tests`).
+    updates, and directional Lambertian shading via a 448x32 combined HUD/palette atlas), wires
+    `stealth_cover` auditory detection (`StealthNoiseEvent` + `SpatialBvh` acoustic occlusion ->
+    `EvaluateNoiseStimulus`), and binds `'G'` throwables to the zero-heap `BallisticProjectilePool`
+    with swept `SpatialBvh` bounces, live 3D in-flight markers, and `QuerySplashRadius` detonation
+    damage (`omega_3d_sandbox_app_tests`).
   - `OmegaApp --canonical-level-view` adds Lambertian-shaded Fill mode via
     `CanonicalLevelViewer::BuildBoxProjectedMeshGeometry` and a neutral 16x16 architectural texture
     (cleared cleanly in Wireframe mode), an in-place updated 448x16
     `RenderCanonicalLevelViewerHudRgba8` 2D HUD banner, and `EvaluatePageFrustumVisibility` logging
     (`omega_canonical_level_viewer_app_tests`).
-- **M5/SDK-6 deterministic `MissionGraph` runtime:**
+- **M5/SDK-6 deterministic `MissionGraph` runtime (`E-0140`):**
   - `omega_gameplay` adds bounded `MissionGraphDefinition`, `MissionGraphRuntime`, and
     `MissionCheckpointSnapshot` (`mission_graph.{h,cpp}`, `omega_mission_graph_tests`) for
     project-authored objective DAG evaluation, prerequisite/failure gating, and deterministic
     checkpoint capture/restore.
-- **Standalone M7 multi-process UDP CLI:**
+- **Standalone M7 multi-process UDP CLI (`E-0141`):**
   - `omega_mp_node` (`native/apps/omega_mp_node/`, `omega_mp_node_process_contract`) exercises
     `omega_multiplayer_net` (`MpUdpTransport`) and `omega_multiplayer` (`MpLobbyController` /
     `MpLobbySession`) across independent host/join OS processes over IPv4 loopback while remaining
     isolated outside `openomega` (`tools/check_native_dependencies.py`).
-- **Textured glTF 2.0 `.glb` export and `omega_tool` export CLIs:**
+- **Textured glTF 2.0 `.glb` export and `omega_tool` export CLIs (`E-0141`):**
   - `omega_core` (`interchange_exporters.{h,cpp}`, `omega_interchange_exporters_tests`) adds
     `ExportTexturedMeshToGlb` (`POSITION` VEC3, `TEXCOORD_0` VEC2, `INDICES` SCALAR, and optional
     embedded PNG inside the BIN chunk wired to glTF 2.0 samplers/images/textures/materials) and
@@ -2752,8 +2753,51 @@ Waves 1–3 extended the architecture with the following verified, clean-room bo
     checks, atomic staged writes, and identity-free JSON summaries
     (`omega_tool_asset_recon_process_contract`).
 
-Remaining architectural gaps: dispatching live `OmegaApp` gameplay audio cues into
-`SdlAudioService`'s attached `AudioMixStream`, wiring `InputBindingProfile` remapping in
-`SdlInputService`, composing `MissionGraphRuntime` and `InventoryLoadout` into live `OmegaApp`
-gameplay, live `openomega` app-host transport composition for `omega_multiplayer_net`, and
-evidence-backed retail visual, audio, gameplay, save, and PCSX2 parity.
+## Wave 7 Live Audio & Mission-Graph Checkpoints, Pose Replication, Cooked Animations & Authoring
+
+- **Live `--3d-sandbox` real-time audio, `MissionGraphRuntime` checkpoints, and tactical clear color:**
+  - `OmegaApp --3d-sandbox` owns a 48 kHz `omega::runtime::AudioMixStream` attached to
+    `SdlAudioService` via `AttachRealtimeMixStream` / `DetachRealtimeMixStream` (failing soft if no
+    audio device is present and detaching strictly before destruction, re-adoption, hot-reload, or
+    rollback) and pushes lock-free SPSC play commands on gunfire, reload (`R`), throwable toss
+    (`G`), detonation, and objective completion using procedural and cooked mono PCM cues.
+  - `OmegaApp --3d-sandbox` drives `omega::gameplay::MissionGraphRuntime` (multi-phase DAG with
+    required objectives plus optional bonus), binds `F6` (`CaptureCheckpoint`) and `F7`
+    (transactional fail-closed `RestoreCheckpoint`) with `PH`/`CHK` HUD indicators and
+    `CampaignProgressStore` checkpoint-mask persistence, and sets a dark-navy 3D atmospheric clear
+    color `(0.04, 0.06, 0.10, 1.0)` in `--3d-sandbox` and `--canonical-level-view`
+    (`omega_3d_sandbox_app_tests`, `omega_canonical_level_viewer_app_tests`).
+- **M7 actor-pose replication and sandbox launch options:**
+  - `omega_multiplayer` adds the platform-neutral `OOPOSE01` CRC-32 binary codec
+    (`SandboxActorPoseFrame`, shortest-arc `±π` `InterpolateSandboxActorPose`, zero-heap
+    `SandboxPeerPoseHistory`; `mp_sandbox_sync.{h,cpp}`, `omega_mp_sandbox_sync_tests`).
+  - `omega_multiplayer_net` adds `MpSessionRunner` (platform-neutral public header
+    `mp_session_runner.h`; `omega_mp_session_runner_tests`) multiplexing `OOMP0001` lobby traffic
+    and slot-authenticated `OOPOSE01` actor poses over real `127.0.0.1` UDP sockets while remaining
+    outside `openomega`'s dependency graph.
+  - `LaunchOptions` adds strict, sanitized `--mp-host[=PORT]` and `--mp-join=HOST:PORT` options
+    gated behind `--developer-diagnostics --3d-sandbox` (`launch_options.{h,cpp}`,
+    `omega_core_tests`, `openomega_process_contract`, `openomega_windows_package_contract`).
+- **SDK-2/3/6 cooked animation chunks, `OOSCENE1` directives, `omega_assetc` inspection, and M10 proof:**
+  - `OOCOOK01` (`cooked_asset_container.{h,cpp}`) and `CookedAssetCache` (`cooked_asset_cache.{h,cpp}`)
+    add binary skeletal animation chunks (`CookedChunkKind::AnimationClip = 6`,
+    `CookedAnimationClipIR` with pre-reserve bounds, unit-quaternion, and monotonic keyframe checks,
+    plus immutable hot-reload & rollback; `omega_cooked_asset_container_tests`,
+    `omega_cooked_asset_cache_tests`).
+  - `OOSCENE1` (`project_scene_source.{h,cpp}`, `omega_project_scene_source_tests`) adds `cover`,
+    `objective`, and `patrol` directives plus a 3rd original multi-wing scene
+    `samples/sdk6/research_facility.ooscene` validated in `omega_sdk6_cook_and_boot_contract`.
+  - `omega_assetc` adds single-read `inspect-package` (deterministic path-free JSON chunk inventory
+    with explicit `AnimationClip` accounting and node-uniqueness checks) and `cook-scene --export-glb`
+    (combined box-projected textured `.glb` export + self-validation + atomic write;
+    `omega_assetc_process_contract`).
+  - M10 `omega_engine_proof_sample` expands its retail-independent proof to also exercise
+    `SpatialBvh`, `MissionGraphRuntime` + checkpoints, `stealth_cover` (cover snapping/occlusion,
+    noise stimulus, `BallisticProjectilePool`, `QuerySplashRadius`), and `omega_assets` skeletal
+    `ModelIR`/`PoseIR`/`ClipIR` + `MonoPcm16IR` strictly within `{omega_assets, omega_simulation,
+    omega_gameplay, omega_persistence, omega_profiles}` (`omega_engine_proof_link_contract`).
+
+Remaining architectural gaps: wiring `InputBindingProfile` remapping in `SdlInputService`,
+shipping non-diagnostic `OmegaApp` runtime wiring for `InventoryLoadout` and `omega_multiplayer_net`
+(`MpSessionRunner` behind `--mp-host`/`--mp-join`), and evidence-backed retail visual, audio,
+gameplay, save, and PCSX2 parity.

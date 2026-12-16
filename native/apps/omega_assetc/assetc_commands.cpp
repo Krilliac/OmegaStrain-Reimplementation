@@ -45,6 +45,7 @@ struct ChunkKindCounts final
     std::uint64_t texture_storage = 0U;
     std::uint64_t mono_pcm16 = 0U;
     std::uint64_t model = 0U;
+    std::uint64_t animation_clip = 0U;
     std::uint64_t other = 0U;
 };
 
@@ -178,9 +179,10 @@ struct ChunkKindCounts final
         return "mono_pcm16";
     case asset::CookedChunkKind::Model:
         return "model";
-    default:
-        return "other";
+    case asset::CookedChunkKind::AnimationClip:
+        return "animation_clip";
     }
+    return "other";
 }
 
 void AppendJsonEscapedString(std::ostringstream& oss, const std::string_view value)
@@ -247,10 +249,11 @@ void TallyChunkKind(const asset::CookedChunkPayload& payload, ChunkKindCounts& c
     case asset::CookedChunkKind::Model:
         ++counts.model;
         return;
-    default:
-        ++counts.other;
+    case asset::CookedChunkKind::AnimationClip:
+        ++counts.animation_clip;
         return;
     }
+    ++counts.other;
 }
 
 void WriteChunkCountsJson(std::ostringstream& oss, const ChunkKindCounts& counts)
@@ -260,6 +263,7 @@ void WriteChunkCountsJson(std::ostringstream& oss, const ChunkKindCounts& counts
         << ",\"texture_storage\":" << counts.texture_storage
         << ",\"mono_pcm16\":" << counts.mono_pcm16
         << ",\"model\":" << counts.model
+        << ",\"animation_clip\":" << counts.animation_clip
         << ",\"other\":" << counts.other << '}';
 }
 
@@ -350,6 +354,17 @@ void WriteChunkCountsJson(std::ostringstream& oss, const ChunkKindCounts& counts
                     total = SaturatingAdd(
                         total,
                         SaturatingAdd(4ULL, SaturatingMul(value.skin_influences->size(), 33ULL)));
+                }
+                return total;
+            }
+            else if constexpr (std::is_same_v<T, asset::CookedAnimationClipIR>)
+            {
+                std::uint64_t total = SaturatingAdd(17ULL, value.clip_name.size());
+                for (const asset::CookedAnimationTrackIR& track : value.tracks)
+                {
+                    total = SaturatingAdd(
+                        total,
+                        SaturatingAdd(8ULL, SaturatingMul(track.keyframes.size(), 44ULL)));
                 }
                 return total;
             }
@@ -568,9 +583,10 @@ enum class WriteFileError : std::uint8_t
     return sizes;
 }
 
-// Verifies canonical chunk node uniqueness, key bounds, and topological load
-// order acyclicity across a deserialized OOCOOK01 package (mirroring
-// CookedDependencyGraph invariants without crossing omega_assetc's link edges).
+// Validates canonical non-empty bounded chunk keys and strict (kind, key)
+// node uniqueness across a deserialized OOCOOK01 package (mirroring
+// CookedDependencyGraph node registration invariants without crossing
+// omega_assetc's link edges into omega_runtime).
 [[nodiscard]] bool ValidatePackageDependencyGraph(const asset::CookedAssetPackage& package)
 {
     struct ChunkNodeId final
@@ -606,17 +622,7 @@ enum class WriteFileError : std::uint8_t
         if (nodes[i] == nodes[i - 1U])
             return false;
     }
-
-    // Verify deterministic Kahn topological order across all package nodes.
-    const std::size_t node_count = nodes.size();
-    std::vector<std::size_t> in_degree(node_count, 0U);
-    std::size_t visited = 0U;
-    for (std::size_t i = 0U; i < node_count; ++i)
-    {
-        if (in_degree[i] == 0U)
-            ++visited;
-    }
-    return visited == node_count;
+    return true;
 }
 
 [[nodiscard]] bool PathsResolveIdentical(
@@ -638,7 +644,27 @@ enum class WriteFileError : std::uint8_t
             if (!b.is_absolute())
                 b = cwd / b;
         }
-        return a.lexically_normal() == b.lexically_normal();
+        std::string norm_a = PathToUtf8Generic(a.lexically_normal());
+        std::string norm_b = PathToUtf8Generic(b.lexically_normal());
+#ifdef _WIN32
+        auto fold_ascii = [](std::string& s) noexcept
+        {
+            for (char& ch : s)
+            {
+                if (ch >= 'A' && ch <= 'Z')
+                    ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        };
+        fold_ascii(norm_a);
+        fold_ascii(norm_b);
+#endif
+        if (norm_a == norm_b)
+            return true;
+
+        ec.clear();
+        if (std::filesystem::equivalent(a, b, ec) && !ec)
+            return true;
+        return false;
     }
     catch (...)
     {
@@ -1770,7 +1796,7 @@ void PrintUsage(std::ostream& out)
         }
         case asset::CookedChunkKind::MaterialCatalog:
         case asset::CookedChunkKind::TextureStorage:
-        default:
+        case asset::CookedChunkKind::AnimationClip:
             ++skipped_chunks;
             break;
         }
