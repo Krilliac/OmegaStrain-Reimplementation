@@ -2547,6 +2547,43 @@ which needs no additional owner-side observation to design.
   zero-residual sentinel deletion verified, **577/577 Python tests**, and all 6 repository gates pass. Retail
   parity remains unclaimed.
 
+## Wave 12 End-to-End ISO9660 Game Asset Loading, Inspection, Cooking & Live Runtime Streaming (E-0151, 2026-12-16)
+
+- **VFS ISO/HOG Enumeration & Streaming, `GameDataService` ISO Loaders, ISO Recon/CLI & Live `OmegaApp` ISO Asset Loading (`E-0151`):**
+  - Adds frozen `VirtualFileSystem::ListFileEntries`, `ListFiles`, and `ReadRange` uniformly across directory,
+    ISO9660, HOG, and ISO-backed `MountedHogMount` layers with segment-boundary prefix matching, top-mount
+    override deduplication, ISO/HOG identity revalidation, post-read mutation buffer zeroing, and OOM containment.
+  - Adds five thread-safe `GameDataService` ISO/directory loaders: `ListAvailableLevels`,
+    `ListOpeningMovieMembers` (non-materializing over ISO-backed `ZMEDIA/ZMOVIES.HOG`), provisional
+    `LoadLevelGameObjects` (gated by `PopTerrainIndex::Parse`), provisional `LoadLevelVisualGeometry` (under
+    shared `LevelDecodeBudget`), and canonical `LoadLevelAudioClips` (direct-`.VAG` preflight ceiling,
+    `maximum_nesting_depth` + HOG-directory `maximum_items` accounting, `TEX`/`MAPTEX`/`NPCTEX.HOG` skip, and
+    `ReadRange`-backed `HogIndex` truncation probing past `max_clips`).
+  - Adds `RunAssetReconnaissanceOnVfs` and `RunAssetReconnaissanceOnIso` with depth/node-bounded
+    `VfsTreeSource`, integrity-failure classification, and reconciled node-limit truncation; adds
+    `omega_tool asset-recon-iso <iso> [--private-jsonl <path>]` (same-file collision guard + atomic JSONL commit)
+    and identity-free `omega_tool iso-list-levels <iso>` (allowlist-filtered strictly to tracked public
+    `RetailLevelCodes()`).
+  - Adds `omega_assetc cook-level <data-root-or-iso> --level <CODE> --output <pkg.oocook> [--max-textures N] [--max-audio N]`
+    producing deterministic, synthetic-key `OOCOOK01` packages (`SpatialMesh`, `MaterialCatalog`,
+    `TextureStorage`, `MonoPcm16`) with fail-closed `.TDX` validation and directory-descendant overwrite
+    protection.
+  - Wires fail-soft live ISO/cooked `.TDX` texture expansion (`ExpandTextureStorageToRgba8` under explicit
+    caller-named `DiagnosticProjectionPolicy` for `Packed24`/`Indexed8`/`Indexed4` with tight-pool checker
+    fallback), shared-budget zero-leak `AudioMixer` + `AudioMixStream` `.VAG` loading, and provisional VUM/POP
+    diagnostics into `OmegaApp --3d-sandbox` (including `F5` live reload).
+- **Wave 12 verification:** Two independent adversarial reviews caught and closed all 6 blocking, 8 important,
+  and 7 nit findings. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0
+  errors/warnings), **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes** (including synthetic ISO9660
+  `Packed24` + `Indexed8` `.TDX`, `.VAG` audio, VUM/POP diagnostics, tight-pool fallback, and cooked `F5` reload
+  in `omega_3d_sandbox_app_tests`), GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers`
+  syntax checks (11/11 modified C++ units pass), MSVC Release x64 build (0 errors/warnings) + **9/9 Release
+  shipping/integration/package contracts**, live Release CLI (`iso-list-levels`, `asset-recon-iso`, `cook-level`)
+  + live Release `openomega.exe` Direct3D12 visual capture confirming identical 32x32 teal/gold synthetic ISO
+  `.TDX` rendering via both direct `--data-root=<iso> --level=MINSK` and `--cooked-package=<oocook>`, **577/577
+  Python tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
+
+
 
 
 

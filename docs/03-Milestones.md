@@ -58,7 +58,17 @@ of their constants remains unrecorded. They are nonsemantic offline scaffolding,
 Other scene decoders remain incomplete.
 
 - Native HOG parser validated against all 273 top-level archives and 6,677 nested spans.
-- Virtual filesystem with physical-directory and HOG mounts.
+- Virtual filesystem with physical-directory, read-only ISO9660 (ADR 0009), and HOG / ISO-backed
+  `MountedHogMount` layers, plus frozen `ListFileEntries`, `ListFiles`, and bounded `ReadRange`
+  streaming (`E-0151`).
+- Direct ISO9660 and directory `GameDataService` level/media discovery & decoding
+  (`ListAvailableLevels`, non-materializing `ListOpeningMovieMembers`, provisional
+  `LoadLevelGameObjects` gated by `PopTerrainIndex::Parse`, provisional `LoadLevelVisualGeometry`,
+  and bounded canonical `LoadLevelAudioClips`), bounded ISO/VFS `AssetReconnaissance`
+  (`RunAssetReconnaissanceOnVfs`, `RunAssetReconnaissanceOnIso`), `omega_tool asset-recon-iso` and
+  `iso-list-levels`, `omega_assetc cook-level`, and fail-soft live ISO/cooked `.TDX` texture +
+  `.VAG` audio + provisional VUM/POP streaming into `--3d-sandbox` (`E-0151`, verified on synthetic
+  ISO9660 fixtures; retail parity remains unclaimed).
 - Owned level-manifest, spatial-mesh, and texture-storage IR plus bounded COL/VUM/TDX structural
   descriptors. The VUM render-payload descriptor remains retail-only and is not canonical IR.
 - Native aggregate validation: 18/18 level manifests, 7,036/7,036 semantic COL meshes, and all
@@ -1531,11 +1541,12 @@ implementation details. Optional SDK-7 exporters are independent and do not gate
   `CookedChunkKind::SceneManifest` chunks) + `CookedAssetCache` (with `FindAnimationClip`,
   `FindAnimationClipByName`, `FindSceneManifest`, `CookedSandboxScene::scene_manifest`,
   `CookedAnimationClipIR` <-> `AnimationClip` runtime bridge, and transactional hot-reload
-  rollback) + standalone `omega_assetc` CLI (`cook-tree` including `.glb`,
-  `cook-scene [--export-glb]`, textured `cook-glb` emitting `SpatialMesh` + `MaterialCatalog` +
-  `TextureStorage`, `verify-package`, `inspect-package`, `export-package`;
-  `omega_assetc_process_contract`), SDK-4 read-only `omega_tool` inspection, validation, and GLB
-  export CLIs (`inspect-ooscene`, `validate-glb`, `export-ooscene-glb`, `vum-visual-export-glb`;
+  rollback) + standalone `omega_assetc` CLI (`cook-tree` including `.glb`, `cook-level` from
+  `.iso` or data-root (`E-0151`), `cook-scene [--export-glb]`, textured `cook-glb` emitting
+  `SpatialMesh` + `MaterialCatalog` + `TextureStorage`, `verify-package`, `inspect-package`,
+  `export-package`; `omega_assetc_process_contract`), SDK-4 read-only `omega_tool` inspection,
+  validation, and GLB export CLIs (`asset-recon-iso`, `iso-list-levels`, `inspect-ooscene`,
+  `validate-glb`, `export-ooscene-glb`, `vum-visual-export-glb`;
   `omega_tool_asset_recon_process_contract`), SDK-6 `OOSCENE1` (`ProjectSceneSource` with `cover`,
   `objective`, and `patrol` directives emitting `scene/manifest` consumed live by `--3d-sandbox`),
   deterministic `MissionGraphRuntime` objective DAG/checkpoints (`omega_mission_graph_tests`),
