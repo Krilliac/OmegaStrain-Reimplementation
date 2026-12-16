@@ -179,6 +179,7 @@ add_library(omega_gameplay STATIC
     native/src/gameplay/diagnostic_proximity_trigger.cpp
     native/src/gameplay/diagnostic_target_fire.cpp
     native/src/gameplay/inventory_loadout.cpp
+    native/src/gameplay/mission_graph.cpp
     native/src/gameplay/mission_trigger.cpp
     native/src/gameplay/npc_ai.cpp
     native/src/gameplay/objective_tracker.cpp
@@ -1765,6 +1766,32 @@ if(BUILD_TESTING)
     add_test(NAME omega_stealth_cover_tests
         COMMAND omega_stealth_cover_tests)
     set_tests_properties(omega_stealth_cover_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_mission_graph_tests
+        native/tests/mission_graph_tests.cpp
+    )
+    target_link_libraries(omega_mission_graph_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_mission_graph_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mission_graph_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_mission_graph_tests
+        COMMAND omega_mission_graph_tests)
+    set_tests_properties(omega_mission_graph_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_interchange_exporters_tests
         native/tests/interchange_exporters_tests.cpp
