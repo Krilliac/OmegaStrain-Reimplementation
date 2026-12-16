@@ -749,6 +749,114 @@ run_openomega_case(input_profile_excludes_probe_only FALSE ""
     --probe-only "--input-profile=${private_missing_data_root}/bindings.cfg"
 )
 
+# Cross-platform headless crash-recovery sentinel contract on --frames=0.
+# Verifies read-only inspection against the platform default runtime config
+# directory (LOCALAPPDATA/OpenOmega on Windows, Application Support/OpenOmega
+# on macOS, XDG_CONFIG_HOME/openomega on Linux) with zero file mutation and
+# zero host-path leakage.
+set(crash_recovery_profile_root
+    "$ENV{OPENOMEGA_TEST_PROFILE_ROOT}/crash-recovery-sentinel")
+file(REMOVE_RECURSE "${crash_recovery_profile_root}")
+file(MAKE_DIRECTORY
+    "${crash_recovery_profile_root}/local-app-data"
+    "${crash_recovery_profile_root}/xdg-config-home"
+    "${crash_recovery_profile_root}/xdg-data-home"
+    "${crash_recovery_profile_root}/synthetic-home"
+)
+if(WIN32)
+    set(crash_recovery_config_directory
+        "${crash_recovery_profile_root}/local-app-data/OpenOmega")
+elseif(APPLE)
+    set(crash_recovery_config_directory
+        "${crash_recovery_profile_root}/synthetic-home/Library/Application Support/OpenOmega")
+else()
+    set(crash_recovery_config_directory
+        "${crash_recovery_profile_root}/xdg-config-home/openomega")
+endif()
+file(MAKE_DIRECTORY "${crash_recovery_config_directory}")
+set(crash_recovery_sentinel_path
+    "${crash_recovery_config_directory}/openomega-session.sentinel")
+list(APPEND openomega_forbidden_diagnostic_fragments
+    "crash-recovery-sentinel"
+    "openomega-session.sentinel"
+    "${crash_recovery_profile_root}"
+    "${crash_recovery_sentinel_path}"
+)
+
+directory_manifest("${process_working_directory}" crash_recovery_working_tree_before)
+directory_manifest("${empty_data_root}" crash_recovery_empty_data_before)
+set(saved_crash_profile_root "$ENV{OPENOMEGA_TEST_PROFILE_ROOT}")
+set(saved_crash_local_app_data "$ENV{LOCALAPPDATA}")
+set(saved_crash_xdg_config_home "$ENV{XDG_CONFIG_HOME}")
+set(saved_crash_xdg_data_home "$ENV{XDG_DATA_HOME}")
+set(saved_crash_home "$ENV{HOME}")
+set(ENV{OPENOMEGA_TEST_PROFILE_ROOT} "${crash_recovery_profile_root}")
+set(ENV{LOCALAPPDATA} "${crash_recovery_profile_root}/local-app-data")
+set(ENV{XDG_CONFIG_HOME} "${crash_recovery_profile_root}/xdg-config-home")
+set(ENV{XDG_DATA_HOME} "${crash_recovery_profile_root}/xdg-data-home")
+set(ENV{HOME} "${crash_recovery_profile_root}/synthetic-home")
+
+file(WRITE "${crash_recovery_sentinel_path}"
+    "schema=OOCRASH1\nstate=active\nconsecutive_unclean=2\n")
+file(SHA256 "${crash_recovery_sentinel_path}" active_sentinel_hash_before)
+string(CONCAT crash_recovery_active_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega crash recovery: prior unclean exit detected; "
+    "safe mode recommended (prior_unclean_starts=2)\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(crash_recovery_active_sentinel_zero_frames TRUE
+    "${crash_recovery_active_zero_frame_stdout}" ""
+    --frames=0
+)
+if(NOT EXISTS "${crash_recovery_sentinel_path}" OR
+   IS_DIRECTORY "${crash_recovery_sentinel_path}" OR
+   IS_SYMLINK "${crash_recovery_sentinel_path}")
+    message(FATAL_ERROR
+        "crash_recovery_active_sentinel_zero_frames: sentinel file was removed or altered")
+endif()
+file(SHA256 "${crash_recovery_sentinel_path}" active_sentinel_hash_after)
+if(NOT active_sentinel_hash_before STREQUAL active_sentinel_hash_after)
+    message(FATAL_ERROR
+        "crash_recovery_active_sentinel_zero_frames: --frames=0 modified active sentinel bytes")
+endif()
+
+file(WRITE "${crash_recovery_sentinel_path}" "CORRUPT_SENTINEL")
+file(SHA256 "${crash_recovery_sentinel_path}" corrupt_sentinel_hash_before)
+string(CONCAT crash_recovery_corrupt_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega crash recovery: prior unclean exit detected; "
+    "safe mode recommended (prior_unclean_starts=1)\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(crash_recovery_corrupt_sentinel_zero_frames TRUE
+    "${crash_recovery_corrupt_zero_frame_stdout}" ""
+    --frames=0
+)
+if(NOT EXISTS "${crash_recovery_sentinel_path}" OR
+   IS_DIRECTORY "${crash_recovery_sentinel_path}" OR
+   IS_SYMLINK "${crash_recovery_sentinel_path}")
+    message(FATAL_ERROR
+        "crash_recovery_corrupt_sentinel_zero_frames: sentinel file was removed or altered")
+endif()
+file(SHA256 "${crash_recovery_sentinel_path}" corrupt_sentinel_hash_after)
+if(NOT corrupt_sentinel_hash_before STREQUAL corrupt_sentinel_hash_after)
+    message(FATAL_ERROR
+        "crash_recovery_corrupt_sentinel_zero_frames: --frames=0 modified corrupt sentinel bytes")
+endif()
+
+set(ENV{OPENOMEGA_TEST_PROFILE_ROOT} "${saved_crash_profile_root}")
+set(ENV{LOCALAPPDATA} "${saved_crash_local_app_data}")
+set(ENV{XDG_CONFIG_HOME} "${saved_crash_xdg_config_home}")
+set(ENV{XDG_DATA_HOME} "${saved_crash_xdg_data_home}")
+set(ENV{HOME} "${saved_crash_home}")
+directory_manifest("${process_working_directory}" crash_recovery_working_tree_after)
+directory_manifest("${empty_data_root}" crash_recovery_empty_data_after)
+require_same_manifest("crash-recovery process working tree"
+    "${crash_recovery_working_tree_before}" "${crash_recovery_working_tree_after}")
+require_same_manifest("crash-recovery unrelated empty data root"
+    "${crash_recovery_empty_data_before}" "${crash_recovery_empty_data_after}")
+
 directory_manifest("${native_save_directory}" native_save_after_contract)
 require_same_manifest("process contract native-save stability"
     "${native_save_after_first_startup}" "${native_save_after_contract}")

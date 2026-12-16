@@ -7,6 +7,7 @@
 #include "omega/runtime/content_startup.h"
 #include "omega/runtime/content_startup_diagnostic.h"
 #include "omega/runtime/cooked_sandbox_loader.h"
+#include "omega/runtime/crash_recovery_sentinel.h"
 #include "omega/runtime/launch_options.h"
 #include "omega/runtime/runtime_config_discovery.h"
 #include "omega/runtime/runtime_settings.h"
@@ -111,6 +112,68 @@ CaptureDefaultNativeSavePath()
             "native persistence default path: unable to resolve native-save path");
     }
 }
+
+// [game/main thread, startup] Resolves the sibling crash-recovery sentinel path
+// next to the platform default runtime configuration file, matching the
+// launcher's DefaultLauncherCrashSentinelPath layout. Falls back to the
+// native-save parent directory only if the default config path is unavailable.
+[[nodiscard]] std::optional<std::filesystem::path> ResolveCrashSentinelPath(
+    const std::optional<std::filesystem::path>& default_runtime_config_path,
+    const std::filesystem::path& native_save_parent) noexcept
+{
+    try
+    {
+        if (default_runtime_config_path && !default_runtime_config_path->empty())
+        {
+            const std::filesystem::path parent =
+                default_runtime_config_path->parent_path();
+            if (!parent.empty())
+                return parent / "openomega-session.sentinel";
+        }
+        else
+        {
+            auto discovered = CaptureDefaultRuntimeConfigPath();
+            if (discovered && *discovered && !(*discovered)->empty())
+            {
+                const std::filesystem::path parent = (*discovered)->parent_path();
+                if (!parent.empty())
+                    return parent / "openomega-session.sentinel";
+            }
+        }
+        if (!native_save_parent.empty())
+            return native_save_parent / "openomega-session.sentinel";
+    }
+    catch (...)
+    {
+    }
+    return std::nullopt;
+}
+
+// [game/main thread, startup-to-shutdown] Non-copyable, non-movable RAII guard
+// owning the active session's crash-recovery sentinel path. Any normal return
+// path from main() clears the sentinel via MarkCleanShutdown; an abnormal crash
+// or abort skips unwinding and leaves the active sentinel on disk.
+class CrashRecoveryScopeGuard final
+{
+public:
+    explicit CrashRecoveryScopeGuard(std::filesystem::path sentinel_path) noexcept
+        : sentinel_path_(std::move(sentinel_path))
+    {
+    }
+
+    CrashRecoveryScopeGuard(const CrashRecoveryScopeGuard&) = delete;
+    CrashRecoveryScopeGuard& operator=(const CrashRecoveryScopeGuard&) = delete;
+    CrashRecoveryScopeGuard(CrashRecoveryScopeGuard&&) = delete;
+    CrashRecoveryScopeGuard& operator=(CrashRecoveryScopeGuard&&) = delete;
+
+    ~CrashRecoveryScopeGuard() noexcept
+    {
+        static_cast<void>(omega::runtime::MarkCleanShutdown(sentinel_path_));
+    }
+
+private:
+    std::filesystem::path sentinel_path_;
+};
 
 void PresentStartupFailureDialogAfterStderr(
     const omega::app::StartupFailureStage stage,
@@ -692,6 +755,7 @@ int main(const int argc, char** argv)
         PrintNativePersistencePathError(native_save_path.error());
         return EXIT_FAILURE;
     }
+    const std::filesystem::path native_save_parent = native_save_path->parent_path();
     auto native_persistence =
         omega::app::NativePersistence::Bootstrap(std::move(*native_save_path));
     if (!native_persistence)
@@ -746,10 +810,57 @@ int main(const int argc, char** argv)
         std::cout << '\n';
     }
 
+    std::optional<std::filesystem::path> crash_sentinel_path =
+        ResolveCrashSentinelPath(default_profile_path, native_save_parent);
+
     if (options->frame_limit == 0)
     {
+        if (crash_sentinel_path)
+        {
+            const auto inspection =
+                omega::runtime::InspectCrashRecoverySentinel(*crash_sentinel_path);
+            if (inspection)
+            {
+                if (inspection->recommend_safe_mode)
+                {
+                    std::cout << "OpenOmega crash recovery: prior unclean exit detected; "
+                                 "safe mode recommended (prior_unclean_starts="
+                              << static_cast<unsigned int>(
+                                     inspection->consecutive_unclean_starts)
+                              << ")\n";
+                }
+            }
+            else if (inspection.error().code ==
+                         omega::runtime::CrashRecoveryErrorCode::MalformedSentinel ||
+                     inspection.error().code ==
+                         omega::runtime::CrashRecoveryErrorCode::LimitExceeded)
+            {
+                std::cout << "OpenOmega crash recovery: prior unclean exit detected; "
+                             "safe mode recommended (prior_unclean_starts=1)\n";
+            }
+        }
         std::cout << "OpenOmega native shell: rendered_frames=0\n";
         return EXIT_SUCCESS;
+    }
+
+    std::optional<CrashRecoveryScopeGuard> crash_recovery_guard;
+    if (crash_sentinel_path)
+    {
+        const auto session =
+            omega::runtime::BeginCrashRecoverySession(*crash_sentinel_path);
+        if (session)
+        {
+            crash_recovery_guard.emplace(std::move(*crash_sentinel_path));
+            if (session->prior_unclean_exit)
+            {
+                *settings = omega::runtime::ApplySafeModeDefaults(*settings);
+                std::cout << "OpenOmega crash recovery: safe mode enabled "
+                             "(prior_unclean_starts="
+                          << static_cast<unsigned int>(
+                                 session->consecutive_unclean_starts)
+                          << ")\n";
+            }
+        }
     }
 
 #if defined(OMEGA_GPU_DEBUG)

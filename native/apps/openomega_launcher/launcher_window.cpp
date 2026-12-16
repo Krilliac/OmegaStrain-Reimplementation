@@ -63,6 +63,7 @@ enum class StatusTone : std::uint8_t
 {
     Neutral,
     Busy,
+    Warning,
     Valid,
     Error,
 };
@@ -1008,6 +1009,7 @@ class LauncherWindow final
         switch (status_tone_)
         {
         case StatusTone::Busy:
+        case StatusTone::Warning:
             color = AmberColor();
             break;
         case StatusTone::Valid:
@@ -1389,6 +1391,7 @@ class LauncherWindow final
                     L"Ready / " +
                     Utf8ToVisibleWide(content::RetailBuildName(service->identity().build)) +
                     L" data verified.";
+                ApplyCrashRecoveryStatusBannerIfApplicable();
             }
         }
         catch (...)
@@ -1397,6 +1400,65 @@ class LauncherWindow final
             status_text_ = L"Validation could not be completed.";
         }
         ::InvalidateRect(window_, nullptr, FALSE);
+    }
+
+    [[nodiscard]] static bool IsMalformedOrOversizedRecoveryDiagnostic(
+        const std::string_view diagnostic) noexcept
+    {
+        return diagnostic.find("unsafe") == std::string_view::npos &&
+               diagnostic.find("unable to") == std::string_view::npos &&
+               diagnostic.find("failed") == std::string_view::npos &&
+               diagnostic.find("could not be verified") == std::string_view::npos;
+    }
+
+    void RefreshCrashRecoveryState()
+    {
+        prior_unclean_exit_detected_ = false;
+        prior_unclean_starts_ = 0U;
+        if (!configuration_path_)
+        {
+            return;
+        }
+
+        const auto inspection = InspectLauncherCrashRecovery(*configuration_path_);
+        if (inspection)
+        {
+            if (inspection->prior_unclean_exit || inspection->recommend_safe_mode)
+            {
+                prior_unclean_exit_detected_ = true;
+                prior_unclean_starts_ = inspection->consecutive_unclean_starts > 0U
+                                            ? inspection->consecutive_unclean_starts
+                                            : std::uint8_t{1U};
+            }
+            return;
+        }
+
+        if (IsMalformedOrOversizedRecoveryDiagnostic(inspection.error()))
+        {
+            prior_unclean_exit_detected_ = true;
+            prior_unclean_starts_ = 1U;
+        }
+    }
+
+    void ApplyCrashRecoveryStatusBannerIfApplicable()
+    {
+        if (!prior_unclean_exit_detected_ || status_tone_ == StatusTone::Error)
+        {
+            return;
+        }
+        status_tone_ = StatusTone::Warning;
+        if (prior_unclean_starts_ > 1U)
+        {
+            status_text_ =
+                L"Previous sessions ended unexpectedly (" +
+                std::to_wstring(static_cast<unsigned int>(prior_unclean_starts_)) +
+                L"x). Safe defaults will apply on next launch.";
+        }
+        else
+        {
+            status_text_ = L"Previous session ended unexpectedly. "
+                           L"Safe defaults will be applied automatically on the next launch.";
+        }
     }
 
     void LoadRememberedPreferences()
@@ -1416,13 +1478,15 @@ class LauncherWindow final
             return;
         }
         preferences_ = std::move(*loaded);
-        if (!preferences_.data_source)
+        if (preferences_.data_source)
         {
-            return;
+            const SourceKind kind = IsIsoPath(*preferences_.data_source)
+                                        ? SourceKind::OwnedIso
+                                        : SourceKind::ExtractedFolder;
+            ValidateDataSource(*preferences_.data_source, kind);
         }
-        const SourceKind kind = IsIsoPath(*preferences_.data_source) ? SourceKind::OwnedIso
-                                                                     : SourceKind::ExtractedFolder;
-        ValidateDataSource(*preferences_.data_source, kind);
+        RefreshCrashRecoveryState();
+        ApplyCrashRecoveryStatusBannerIfApplicable();
     }
 
     void SaveAndLaunch(const bool developer_diagnostics)
@@ -1574,10 +1638,12 @@ class LauncherWindow final
 
         if (exit_code == 0U)
         {
+            RefreshCrashRecoveryState();
             ::DestroyWindow(window_);
             return;
         }
 
+        RefreshCrashRecoveryState();
         std::wstring summary;
         if (run_log_path_)
         {
@@ -1617,6 +1683,8 @@ class LauncherWindow final
     LauncherPreferences preferences_{};
     SourceKind source_kind_ = SourceKind::None;
     bool valid_source_ = false;
+    bool prior_unclean_exit_detected_ = false;
+    std::uint8_t prior_unclean_starts_ = 0U;
     bool mouse_tracking_ = false;
     FocusTarget focused_target_ = FocusTarget::ExtractedFolder;
     FocusTarget hovered_target_ = FocusTarget::None;
