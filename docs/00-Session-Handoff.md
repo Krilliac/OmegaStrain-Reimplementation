@@ -2606,6 +2606,36 @@ which needs no additional owner-side observation to design.
   pass), MSVC Release x64 shipping+SDK build (0 errors/warnings) + **9/9 Release shipping/integration/package
   contracts**, **577/577 Python tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
 
+## Wave 14 Provisional VUM Visual Geometry, Material-Matched 36-Texture Rendering & Raw-ISO Audio Cue Gating (E-0153, 2026-12-16)
+
+- **Provisional VUM Visual Decoder, Material-to-Texture Bridge, Dialogue Audio Gate & Material-Batched World Rendering (`E-0153`):**
+  - Extends `DecodeVumVisualGeometryBatches` and `DecodeVumVisualGeometry` (provisional/experimental) with
+    leading 16-byte DMA-END sentinel skipping (`{0x70000000, 0, 0, 0}`), deferred `MSCL` (`0x4C43534D`) batch
+    flushes, exact empty-AABB sentinel skipping (`+FLT_MAX`/`-FLT_MAX` while still failing closed on NaN/Inf or
+    non-sentinel out-of-range anchors), `STMOD`/`STROW`/`USN` tracking for unsigned `V3-16` fixed-point
+    positions (header origin + `STROW 0x47000000` or AABB-min fallback with degenerate strip-stitch filtering),
+    unsigned `V2-16` UVs, PS2 GS `V3-8` color blocks, orphan pre-anchor attribute clearing, peak scratch
+    accounting for resident `T`-span tables, and provisional `T`-record `Q/P` span `material_index` recovery
+    (preserving span boundaries with `std::nullopt` on out-of-range indices; `omega_vum_visual_geometry_decoder_tests`).
+  - Updates `LevelRenderBridge::BuildLevelRenderMeshes` and `BuildLevelVisualPreviewBatch` to resolve
+    provisional `VumVisualMeshIR::material_index` -> `MaterialCatalogIR::materials[idx].name_indices[0]` ->
+    `LevelTextureStore` with `O(M+T)` per-call lookup caching while keeping `FindHandleByNameCandidate`
+    authoritative (`omega_level_render_bridge_tests`), and widens `GameDataService::LoadLevelVisualGeometryDiagnostic`
+    whole-level cumulative item budget to 8M only when caller leaves `decode_limits.maximum_items` at default
+    (`omega_core_tests`).
+  - Updates `OmegaApp --3d-sandbox` to gate raw-ISO `.VAG` trigger cues at `<= 0.45s` (blocking multi-second
+    dialogue lines from weapon/objective triggers), replace plain sine fallbacks with crisp synthesized gunshot,
+    chime, and detonation SFX, raise live ISO texture residency to 36 textures (capping cooked-package hot-reload
+    residency at 28 for double-buffered `F5` headroom within the 64-slot pool), prefer `>= 32x32` non-flat
+    fallback textures, and render frequency-ranked material-matched `VUM` visual batches with real per-vertex UVs
+    alongside canonical `.COL` `SpatialBvh` collision (`omega_3d_sandbox_app_tests`).
+- **Wave 14 verification:** Independent adversarial review caught and closed 1 blocking, 4 important, and 5 nit
+  findings. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings),
+  **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra
+  -Wpedantic -Werror` syntax checks clean on modified decoder, bridge, and `GameDataService` units, MSVC Release
+  x64 shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package contracts**, **577/577 Python
+  tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
+
 
 
 

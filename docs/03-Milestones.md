@@ -68,9 +68,12 @@ Other scene decoders remain incomplete.
   `LoadLevelAudioClips`), bounded ISO/VFS `AssetReconnaissance` (`RunAssetReconnaissanceOnVfs`,
   `RunAssetReconnaissanceOnIso`), `omega_tool asset-recon-iso` and `iso-list-levels`,
   `omega_assetc cook-level`, PS2 GS `PSMCT32` `Indexed8`/`Indexed4` + `Packed32` diagnostic TDX
-  expansion (`E-0152`), and fail-soft live ISO/cooked multi-texture `.TDX` + all-cell static
-  batching + `.VAG` audio + provisional VUM/POP streaming into `--3d-sandbox` (`E-0151`, `E-0152`,
-  verified on synthetic ISO9660 fixtures; retail parity remains unclaimed).
+  expansion (`E-0152`), provisional `VUM` visual geometry decoding (`MSCL`, `USN=1`, `T`-record
+  `material_index`) + cached `LevelRenderBridge` material-to-texture binding (`E-0153`), and
+  fail-soft live ISO/cooked multi-texture `.TDX` (up to 36 live ISO / 28 cooked textures) +
+  material-batched `VUM` world rendering & all-cell static `.COL` fallback + short-cue-gated `.VAG`
+  audio (`<= 0.45s`) & synthesized gunshot/chime/detonation SFX into `--3d-sandbox` (`E-0151`,
+  `E-0152`, `E-0153`, verified on synthetic ISO9660 fixtures; retail parity remains unclaimed).
 - Owned level-manifest, spatial-mesh, and texture-storage IR plus bounded COL/VUM/TDX structural
   descriptors. The VUM render-payload descriptor remains retail-only and is not canonical IR.
 - Native aggregate validation: 18/18 level manifests, 7,036/7,036 semantic COL meshes, and all
