@@ -747,6 +747,7 @@ MpUdpTransport::PumpController(
         ++result.inbound_received;
 
         std::optional<std::uint32_t> peer_id = FindPeerId(datagram.sender);
+        bool auto_registered = false;
         if (!peer_id)
         {
             if (!options_.auto_register_inbound_peers)
@@ -792,14 +793,35 @@ MpUdpTransport::PumpController(
                 continue;
             }
             peer_id = *assigned;
+            auto_registered = true;
         }
 
         const auto delivered =
             controller.ReceiveDatagram(*peer_id, datagram.bytes, now_ms);
         if (delivered)
+        {
             ++result.inbound_accepted;
+            // Reclaim host-side peer slot immediately when a connected peer
+            // sends a valid graceful Disconnect accepted by the session.
+            if (options_.auto_register_inbound_peers &&
+                *peer_id != omega::multiplayer::kMpHostPeerId)
+            {
+                const auto decoded =
+                    omega::multiplayer::DecodeMpPacket(datagram.bytes);
+                if (decoded &&
+                    omega::multiplayer::MessageTypeOf(decoded->payload) ==
+                        omega::multiplayer::MpMessageType::Disconnect)
+                {
+                    (void)UnregisterPeer(*peer_id);
+                }
+            }
+        }
         else
+        {
             ++result.inbound_rejected;
+            if (auto_registered)
+                (void)UnregisterPeer(*peer_id);
+        }
     }
     if (drained_events == options_.max_receive_batch)
         result.receive_batch_limit_hit = true;
@@ -823,6 +845,24 @@ MpUdpTransport::PumpController(
             ++result.outbound_sent;
         else
             ++result.outbound_send_failed;
+
+        // Reclaim host-side peer slot after transmitting a terminal Reject or
+        // Disconnect so unauthenticated rejected Hellos and evicted/shutdown
+        // peers cannot exhaust the bounded peer table.
+        if (wire.peer_id != omega::multiplayer::kMpHostPeerId)
+        {
+            const auto decoded = omega::multiplayer::DecodeMpPacket(wire.bytes);
+            if (decoded)
+            {
+                const auto msg_type =
+                    omega::multiplayer::MessageTypeOf(decoded->payload);
+                if (msg_type == omega::multiplayer::MpMessageType::Reject ||
+                    msg_type == omega::multiplayer::MpMessageType::Disconnect)
+                {
+                    (void)UnregisterPeer(wire.peer_id);
+                }
+            }
+        }
     }
 
     return result;

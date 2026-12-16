@@ -374,8 +374,7 @@ MODULE_RULES = (
         "native/include/omega/multiplayer_net/",
         "omega_multiplayer_net",
         _MULTIPLAYER_NET_EDGES,
-        platform_neutral=False,
-        forbidden_external_prefixes=_FORBIDDEN_SDL_EXTERNAL_PREFIXES,
+        platform_neutral=True,
     ),
     ModuleRule(
         "native/src/multiplayer_net/",

@@ -760,6 +760,8 @@ void TestFullHostAndTwoClientsLifecycleOverRealLoopbackUdp()
     });
     Check(c2_left,
         "Client 2 graceful LeaveLobby propagated to Host and Client 1");
+    Check(host_net->PeerCount() == 1U,
+        "Host reclaimed peer-table slot after Client 2 graceful Disconnect");
 
     // 7. Host shuts down cleanly -> Client 1 receives HostShutdown.
     Check(host_ctrl.LeaveLobby(now_ms).has_value(), "Host LeaveLobby succeeds");
@@ -771,6 +773,8 @@ void TestFullHostAndTwoClientsLifecycleOverRealLoopbackUdp()
     });
     Check(host_shutdown,
         "Host shutdown delivered HostShutdown to Client 1 over UDP");
+    Check(host_net->PeerCount() == 0U,
+        "Host reclaimed remaining peer-table slot after HostShutdown");
 
     // 8. Non-vacuous transport byte/datagram counters.
     Check(host_net->stats().datagrams_sent > 0U &&
@@ -840,6 +844,269 @@ void TestClosedPeerPortDoesNotPoisonHostReceive()
     Check(host->stats().receive_errors == 0U,
         "Closed peer did not increment Host receive_errors");
 }
+
+void TestRejectedHellosCannotExhaustHostPeerTable()
+{
+    auto host_net = MpUdpTransport::Bind(MpUdpTransportOptions{
+        .bind_endpoint = MpIpv4Endpoint::Loopback(0U),
+        .max_peers = kMpUdpMaxPeers,
+        .max_receive_batch = 64U,
+        .auto_register_inbound_peers = true,
+    });
+    Check(host_net.has_value(), "DoS regression Host binds loopback");
+    if (!host_net)
+        return;
+
+    MpLobbyController host_ctrl;
+    std::uint64_t now_ms = 20000U;
+    Check(host_ctrl.HostLobby(0x7777U, "HardenedLobby", "HostAlpha", now_ms)
+              .has_value(),
+        "DoS regression HostLobby succeeds");
+
+    const MpIpv4Endpoint host_ep = host_net->bound_endpoint();
+    std::array<PeerNode, 1U> host_only{{{&*host_net, &host_ctrl}}};
+
+    // Wave A: 20 out-of-window sequence Hellos (seq = 2000 > max_sequence_jump
+    // 1024) from 20 distinct ephemeral OS UDP ports.
+    const auto oow_name = MpSanitizedName::From("SeqFlooder");
+    Check(oow_name.has_value(), "SeqFlooder name valid");
+    if (!oow_name)
+        return;
+    const auto oow_hello = EncodeMpPacket(MpPacket{
+        .sequence = 2000U,
+        .payload = MpHelloMessage{
+            .player_name = *oow_name,
+            .client_nonce = 0xAA01U,
+        },
+    });
+    Check(oow_hello.has_value(), "EncodeMpPacket builds out-of-window Hello");
+    if (!oow_hello)
+        return;
+
+    const std::uint64_t initial_rejected =
+        host_ctrl.ViewModel().stats.packets_rejected;
+    for (int i = 0; i < 20; ++i)
+    {
+        RawTestUdpSender attacker;
+        Check(attacker.IsValid(), "Wave A attacker socket valid");
+        Check(attacker.SendRaw(host_ep, *oow_hello),
+            "Wave A attacker sends out-of-window Hello");
+        const std::uint64_t expected_rejected =
+            initial_rejected + static_cast<std::uint64_t>(i + 1);
+        const bool rejected = PumpNodesUntil(host_only, now_ms, [&]() {
+            return host_ctrl.ViewModel().stats.packets_rejected >=
+                   expected_rejected;
+        });
+        Check(rejected, "Host rejected out-of-window Hello");
+    }
+    Check(host_net->PeerCount() == 0U,
+        "20 out-of-window Hellos leaked 0 peer-table slots");
+
+    // Wave B: 20 DuplicateName Hellos (valid seq=1) from 20 distinct ephemeral
+    // UDP ports -> Host must deliver Reject AND immediately reclaim every slot.
+    const auto dup_name = MpSanitizedName::From("HostAlpha");
+    Check(dup_name.has_value(), "HostAlpha name valid");
+    if (!dup_name)
+        return;
+    const auto dup_hello = EncodeMpPacket(MpPacket{
+        .sequence = 1U,
+        .payload = MpHelloMessage{
+            .player_name = *dup_name,
+            .client_nonce = 0xBB01U,
+        },
+    });
+    Check(dup_hello.has_value(), "EncodeMpPacket builds DuplicateName Hello");
+    if (!dup_hello)
+        return;
+
+    for (int i = 0; i < 20; ++i)
+    {
+        auto attacker = MpUdpTransport::Bind();
+        Check(attacker.has_value(), "Wave B attacker binds loopback");
+        if (!attacker)
+            return;
+        Check(attacker->SendTo(host_ep, *dup_hello).has_value(),
+            "Wave B attacker sends DuplicateName Hello");
+        const std::uint64_t prev_sent = host_net->stats().datagrams_sent;
+        const bool sent_reject = PumpNodesUntil(host_only, now_ms, [&]() {
+            return host_net->stats().datagrams_sent > prev_sent;
+        });
+        Check(sent_reject, "Host sent Reject for DuplicateName Hello");
+        Check(host_net->PeerCount() == 0U,
+            "Host reclaimed peer-table slot right after DuplicateName Reject");
+
+        if (i == 0 || i == 19)
+        {
+            const auto ready = attacker->WaitReadable(500U);
+            Check(ready.has_value() && *ready,
+                "Wave B attacker received Reject datagram");
+            const auto rx = attacker->TryReceive();
+            Check(rx.has_value() && rx->has_value(),
+                "Wave B attacker TryReceive succeeded");
+            if (rx && rx->has_value())
+            {
+                const auto decoded = DecodeMpPacket((*rx)->bytes);
+                Check(decoded.has_value() &&
+                          MessageTypeOf(decoded->payload) ==
+                              MpMessageType::Reject &&
+                          std::get<MpRejectMessage>(decoded->payload).reason ==
+                              MpRejectReason::DuplicateName,
+                    "Wave B attacker decoded exact Reject(DuplicateName)");
+            }
+        }
+    }
+
+    // Wave C: Fill all 3 client squad slots -> send 20 LobbyFull Hellos from
+    // distinct ephemeral ports -> 1 client leaves -> legitimate client joins!
+    auto c1_net = MpUdpTransport::Bind(MpUdpTransportOptions{
+        .bind_endpoint = MpIpv4Endpoint::Loopback(0U),
+        .max_peers = 4U,
+        .max_receive_batch = 64U,
+        .auto_register_inbound_peers = false,
+    });
+    auto c2_net = MpUdpTransport::Bind(MpUdpTransportOptions{
+        .bind_endpoint = MpIpv4Endpoint::Loopback(0U),
+        .max_peers = 4U,
+        .max_receive_batch = 64U,
+        .auto_register_inbound_peers = false,
+    });
+    auto c3_net = MpUdpTransport::Bind(MpUdpTransportOptions{
+        .bind_endpoint = MpIpv4Endpoint::Loopback(0U),
+        .max_peers = 4U,
+        .max_receive_batch = 64U,
+        .auto_register_inbound_peers = false,
+    });
+    Check(c1_net.has_value() && c2_net.has_value() && c3_net.has_value(),
+        "3 squad clients bind loopback");
+    if (!c1_net || !c2_net || !c3_net)
+        return;
+
+    Check(c1_net->RegisterPeer(kMpHostPeerId, host_ep).has_value() &&
+              c2_net->RegisterPeer(kMpHostPeerId, host_ep).has_value() &&
+              c3_net->RegisterPeer(kMpHostPeerId, host_ep).has_value(),
+        "3 squad clients register Host endpoint");
+
+    MpLobbyController c1_ctrl;
+    MpLobbyController c2_ctrl;
+    MpLobbyController c3_ctrl;
+    Check(c1_ctrl.JoinDirect("SquadOne", 0x3001U, now_ms).has_value() &&
+              c2_ctrl.JoinDirect("SquadTwo", 0x3002U, now_ms).has_value() &&
+              c3_ctrl.JoinDirect("SquadThree", 0x3003U, now_ms).has_value(),
+        "3 squad clients call JoinDirect");
+
+    std::array<PeerNode, 4U> squad_nodes{{
+        {&*host_net, &host_ctrl},
+        {&*c1_net, &c1_ctrl},
+        {&*c2_net, &c2_ctrl},
+        {&*c3_net, &c3_ctrl},
+    }};
+    const bool squad_full = PumpNodesUntil(squad_nodes, now_ms, [&]() {
+        return host_ctrl.ViewModel().connected_count == 4U &&
+               c1_ctrl.ViewModel().state == MpSessionState::Lobby &&
+               c2_ctrl.ViewModel().state == MpSessionState::Lobby &&
+               c3_ctrl.ViewModel().state == MpSessionState::Lobby;
+    });
+    Check(squad_full, "4-player squad filled over real UDP");
+    Check(host_net->PeerCount() == 3U, "Host holds exactly 3 active peers");
+
+    const auto overflow_name = MpSanitizedName::From("ExtraPeer");
+    Check(overflow_name.has_value(), "ExtraPeer name valid");
+    if (!overflow_name)
+        return;
+    const auto full_hello = EncodeMpPacket(MpPacket{
+        .sequence = 1U,
+        .payload = MpHelloMessage{
+            .player_name = *overflow_name,
+            .client_nonce = 0xCC01U,
+        },
+    });
+    Check(full_hello.has_value(), "EncodeMpPacket builds LobbyFull Hello");
+    if (!full_hello)
+        return;
+
+    for (int i = 0; i < 20; ++i)
+    {
+        auto extra = MpUdpTransport::Bind();
+        Check(extra.has_value(), "Wave C extra sender binds loopback");
+        if (!extra)
+            return;
+        Check(extra->SendTo(host_ep, *full_hello).has_value(),
+            "Wave C extra sends Hello to full lobby");
+        const std::uint64_t prev_sent = host_net->stats().datagrams_sent;
+        const bool sent_reject = PumpNodesUntil(host_only, now_ms, [&]() {
+            return host_net->stats().datagrams_sent > prev_sent;
+        });
+        Check(sent_reject, "Host sent Reject(LobbyFull)");
+        Check(host_net->PeerCount() == 3U,
+            "LobbyFull Reject reclaimed peer-table slot immediately");
+
+        if (i == 0)
+        {
+            const auto ready = extra->WaitReadable(500U);
+            Check(ready.has_value() && *ready,
+                "Wave C extra received LobbyFull Reject");
+            const auto rx = extra->TryReceive();
+            if (rx && rx->has_value())
+            {
+                const auto decoded = DecodeMpPacket((*rx)->bytes);
+                Check(decoded.has_value() &&
+                          MessageTypeOf(decoded->payload) ==
+                              MpMessageType::Reject &&
+                          std::get<MpRejectMessage>(decoded->payload).reason ==
+                              MpRejectReason::LobbyFull,
+                    "Wave C extra decoded exact Reject(LobbyFull)");
+            }
+            else
+            {
+                Check(false, "Wave C extra failed to receive LobbyFull Reject");
+            }
+        }
+    }
+
+    // Slot 3 leaves cleanly -> slot reclaimed -> legitimate client joins!
+    Check(c3_ctrl.LeaveLobby(now_ms).has_value(), "SquadThree leaves lobby");
+    const bool c3_left = PumpNodesUntil(squad_nodes, now_ms, [&]() {
+        return host_ctrl.ViewModel().connected_count == 3U &&
+               host_net->PeerCount() == 2U;
+    });
+    Check(c3_left, "Host evicted SquadThree and reclaimed its UDP peer slot");
+
+    auto legit_net = MpUdpTransport::Bind(MpUdpTransportOptions{
+        .bind_endpoint = MpIpv4Endpoint::Loopback(0U),
+        .max_peers = 4U,
+        .max_receive_batch = 64U,
+        .auto_register_inbound_peers = false,
+    });
+    Check(legit_net.has_value(), "LegitSurvivor binds loopback");
+    if (!legit_net)
+        return;
+    Check(legit_net->RegisterPeer(kMpHostPeerId, host_ep).has_value(),
+        "LegitSurvivor registers Host endpoint");
+
+    MpLobbyController legit_ctrl;
+    Check(legit_ctrl.JoinDirect("LegitSurvivor", 0x4004U, now_ms).has_value(),
+        "LegitSurvivor calls JoinDirect");
+
+    std::array<PeerNode, 4U> post_attack_nodes{{
+        {&*host_net, &host_ctrl},
+        {&*c1_net, &c1_ctrl},
+        {&*c2_net, &c2_ctrl},
+        {&*legit_net, &legit_ctrl},
+    }};
+    const bool legit_joined = PumpNodesUntil(post_attack_nodes, now_ms, [&]() {
+        const auto lv = legit_ctrl.ViewModel();
+        return lv.state == MpSessionState::Lobby &&
+               lv.connected_count == 4U &&
+               lv.session_id == 0x7777U &&
+               host_ctrl.ViewModel().connected_count == 4U;
+    });
+    Check(legit_joined,
+        "LegitSurvivor joins cleanly after 60 rejected Hellos from distinct ports");
+    Check(host_net->PeerCount() == 3U,
+        "Host peer table holds exactly the 3 active admitted clients");
+    Check(host_net->stats().peer_table_full_drops == 0U,
+        "Zero PeerTableFull drops occurred during sequential rejected-Hello flood");
+}
 } // namespace
 
 int main()
@@ -849,6 +1116,7 @@ int main()
     TestOversizedEmptyAndMalformedRawUdpDatagrams();
     TestFullHostAndTwoClientsLifecycleOverRealLoopbackUdp();
     TestClosedPeerPortDoesNotPoisonHostReceive();
+    TestRejectedHellosCannotExhaustHostPeerTable();
 
     if (g_failures != 0)
     {

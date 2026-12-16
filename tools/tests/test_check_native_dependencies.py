@@ -531,18 +531,40 @@ class NativeDependencyGateTests(unittest.TestCase):
         self.assertEqual(checked, 3)
         self.assertEqual(errors, [])
 
-        for candidate in (
-            Path("native/include/omega/multiplayer_net/mp_udp_transport.h"),
-            Path("native/src/multiplayer_net/mp_udp_transport.cpp"),
+        header_rule = gate.module_rule(
+            Path("native/include/omega/multiplayer_net/mp_udp_transport.h")
+        )
+        source_rule = gate.module_rule(
+            Path("native/src/multiplayer_net/mp_udp_transport.cpp")
+        )
+        self.assertIsNotNone(header_rule)
+        self.assertIsNotNone(source_rule)
+        self.assertEqual(header_rule.name, "omega_multiplayer_net")
+        self.assertEqual(source_rule.name, "omega_multiplayer_net")
+        self.assertEqual(
+            header_rule.allowed_omega_modules,
+            frozenset({"omega_multiplayer_net", "omega_multiplayer"}),
+        )
+        self.assertEqual(
+            source_rule.allowed_omega_modules,
+            frozenset({"omega_multiplayer_net", "omega_multiplayer"}),
+        )
+        self.assertTrue(header_rule.platform_neutral)
+        self.assertFalse(source_rule.platform_neutral)
+
+        for header in (
+            "winsock2.h",
+            "ws2tcpip.h",
+            "sys/socket.h",
+            "windows.h",
+            "SDL3/SDL.h",
         ):
-            rule = gate.module_rule(candidate)
-            self.assertIsNotNone(rule)
-            self.assertEqual(rule.name, "omega_multiplayer_net")
-            self.assertEqual(
-                rule.allowed_omega_modules,
-                frozenset({"omega_multiplayer_net", "omega_multiplayer"}),
-            )
-            self.assertFalse(rule.platform_neutral)
+            with self.subTest(net_header_external=header):
+                self.assert_rejected(
+                    "native/include/omega/multiplayer_net/mp_udp_transport.h",
+                    f"#include <{header}>\n",
+                    "omega_multiplayer_net includes unapproved external header",
+                )
 
     def test_multiplayer_stays_pure_and_multiplayer_net_rejects_sdl_app_retail_and_content(
         self,
