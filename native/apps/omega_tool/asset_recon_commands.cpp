@@ -890,4 +890,61 @@ int VumVisualExportGlb(
     std::cout << out.str();
     return 0;
 }
+
+int InspectOosceneFile(const std::filesystem::path& scene_path)
+{
+    if (scene_path.empty())
+    {
+        std::cerr << "inspect-ooscene: scene path must be non-empty [invalid_args]\n";
+        return 64;
+    }
+
+    const asset::ProjectSceneLimits scene_limits{};
+    const auto raw_bytes = ReadRegularFileBounded(scene_path, scene_limits.maximum_source_bytes);
+    if (!raw_bytes.has_value())
+    {
+        std::cerr << "inspect-ooscene: unable to read input ["
+                  << FileReadFailureToken(raw_bytes.error()) << "]\n";
+        return 1;
+    }
+
+    const std::string_view source_text(
+        raw_bytes->empty() ? "" : reinterpret_cast<const char*>(raw_bytes->data()),
+        raw_bytes->size());
+
+    const auto parsed = asset::ParseProjectSceneSource(source_text, scene_limits);
+    if (!parsed.has_value())
+    {
+        std::cerr << "inspect-ooscene: parse failed at line " << parsed.error().line_number
+                  << " [" << asset::ProjectSceneErrorCodeName(parsed.error().code) << "]\n";
+        return 2;
+    }
+
+    std::uint32_t max_phase = 0U;
+    std::uint64_t required_objectives = 0U;
+    for (const asset::SceneObjectiveSpec& objective : parsed->objectives)
+    {
+        if (objective.phase > max_phase)
+            max_phase = objective.phase;
+        if (objective.required)
+            ++required_objectives;
+    }
+
+    std::ostringstream out;
+    out << "{\"schema_version\":1,\"command\":\"inspect-ooscene\""
+        << ",\"boxes\":" << parsed->boxes.size()
+        << ",\"floors\":" << parsed->floors.size()
+        << ",\"ramps\":" << parsed->ramps.size()
+        << ",\"covers\":" << parsed->covers.size()
+        << ",\"objectives\":" << parsed->objectives.size()
+        << ",\"patrols\":" << parsed->patrols.size()
+        << ",\"triggers\":" << parsed->triggers.size()
+        << ",\"waypoints\":" << parsed->waypoints.size()
+        << ",\"tones\":" << parsed->tones.size()
+        << ",\"has_spawn\":" << (parsed->spawn.has_value() ? "true" : "false")
+        << ",\"max_phase\":" << max_phase
+        << ",\"required_objectives\":" << required_objectives << "}\n";
+    std::cout << out.str();
+    return 0;
+}
 } // namespace omega::tool

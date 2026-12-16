@@ -40,4 +40,10 @@ namespace omega::tool
 [[nodiscard]] int VumVisualExportGlb(
     const std::filesystem::path& vum_path,
     const std::filesystem::path& out_dir);
+
+// Bounded single-read inspection of a project-authored OOSCENE1 source file
+// via ParseProjectSceneSource. Rejects ancestor/leaf symlinks, junctions, and
+// `..` traversal, and prints ONLY a deterministic path-free aggregate JSON
+// summary on stdout.
+[[nodiscard]] int InspectOosceneFile(const std::filesystem::path& scene_path);
 } // namespace omega::tool

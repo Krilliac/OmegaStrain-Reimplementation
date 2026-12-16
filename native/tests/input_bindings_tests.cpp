@@ -1,6 +1,9 @@
 #include "omega/runtime/input_bindings.h"
 
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -14,9 +17,11 @@ using omega::runtime::InputBindingErrorCode;
 using omega::runtime::InputBindingErrorCodeName;
 using omega::runtime::InputBindingProfile;
 using omega::runtime::IsValidControlBinding;
+using omega::runtime::kInputProfileMaximumFileBytes;
 using omega::runtime::kInputProfileMaximumLineBytes;
 using omega::runtime::kInputProfileMaximumTextBytes;
 using omega::runtime::kLogicalInputActionCount;
+using omega::runtime::LoadInputBindingProfileFromFile;
 using omega::runtime::LogicalInputAction;
 using omega::runtime::LogicalInputActionName;
 using omega::runtime::NeutralControlBinding;
@@ -28,7 +33,9 @@ using omega::runtime::ParseInputBindingProfile;
 using omega::runtime::RebindAction;
 using omega::runtime::RebindConflictPolicy;
 using omega::runtime::ResetToDefaults;
+using omega::runtime::SaveInputBindingProfileToFile;
 using omega::runtime::SerializeInputBindingProfile;
+using omega::runtime::ValidateInputBindingProfile;
 
 int g_failures = 0;
 
@@ -255,7 +262,193 @@ void TestSerializeAndParseRoundTripAndErrors()
         const auto res = SerializeInputBindingProfile(conflicted);
         Check(!res && res.error().code == InputBindingErrorCode::BindingConflict,
             "serializer rejects manually conflicted profile");
+        const auto valid = ValidateInputBindingProfile(conflicted);
+        Check(!valid && valid.error().code == InputBindingErrorCode::BindingConflict,
+            "ValidateInputBindingProfile rejects conflicted profile");
     }
+    Check(ValidateInputBindingProfile(DefaultInputBindingProfile()).has_value(),
+        "ValidateInputBindingProfile accepts default profile");
+    Check(InputBindingErrorCodeName(InputBindingErrorCode::UnsafePath) == "unsafe-path" &&
+              InputBindingErrorCodeName(InputBindingErrorCode::IoError) == "io-error",
+        "file I/O error code names are stable");
+}
+
+void TestFilePersistenceRoundTripAndSecurity()
+{
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega_input_bindings_io_test_" + std::to_string(stamp));
+    std::error_code ec;
+    std::filesystem::remove_all(work_dir, ec);
+    std::filesystem::create_directories(work_dir, ec);
+    Check(!ec, "created temporary input bindings test directory");
+    if (ec)
+        return;
+
+    const std::filesystem::path profile_path = work_dir / "canary_secret_bindings.cfg";
+
+    // 1. Valid save + load round-trip and atomic overwrite.
+    InputBindingProfile custom = DefaultInputBindingProfile();
+    Check(RebindAction(custom, LogicalInputAction::PrimaryFire, BindingSlot::Primary,
+              NeutralControlBinding::Mouse(NeutralMouseButton::Middle))
+              .has_value(),
+        "rebind PrimaryFire for file round-trip");
+    Check(RebindAction(custom, LogicalInputAction::Confirm, BindingSlot::Secondary,
+              NeutralControlBinding::Gamepad(NeutralGamepadButton::West))
+              .has_value(),
+        "rebind Confirm secondary for file round-trip");
+
+    const auto saved = SaveInputBindingProfileToFile(profile_path, custom);
+    Check(saved.has_value(), "SaveInputBindingProfileToFile writes custom profile");
+    const auto loaded = LoadInputBindingProfileFromFile(profile_path);
+    Check(loaded.has_value() && *loaded == custom,
+        "LoadInputBindingProfileFromFile round-trips custom profile identically");
+
+    // Atomic overwrite leaves zero sibling temp files.
+    Check(RebindAction(custom, LogicalInputAction::ToggleWireframe, BindingSlot::Secondary,
+              NeutralControlBinding::Unbound())
+              .has_value(),
+        "rebind ToggleWireframe for atomic overwrite");
+    const auto overwritten = SaveInputBindingProfileToFile(profile_path, custom);
+    Check(overwritten.has_value(), "SaveInputBindingProfileToFile overwrites existing profile");
+    const auto reloaded = LoadInputBindingProfileFromFile(profile_path);
+    Check(reloaded.has_value() && *reloaded == custom,
+        "reloaded overwritten profile matches updated bindings");
+    std::size_t file_count = 0U;
+    for (const auto& entry : std::filesystem::directory_iterator(work_dir, ec))
+    {
+        (void)entry;
+        ++file_count;
+    }
+    Check(!ec && file_count == 1U, "atomic save leaves zero lingering temp files");
+
+    // 2. Saving invalid/conflicted profile fails closed without touching filesystem.
+    {
+        InputBindingProfile conflicted = DefaultInputBindingProfile();
+        conflicted.actions[0].primary = conflicted.actions[1].primary;
+        const std::filesystem::path invalid_out = work_dir / "canary_should_not_exist.cfg";
+        const auto res = SaveInputBindingProfileToFile(invalid_out, conflicted);
+        Check(!res && res.error().code == InputBindingErrorCode::BindingConflict &&
+                  res.error().message.find("canary_") == std::string::npos,
+            "saving conflicted profile fails closed without echoing path");
+        Check(!std::filesystem::exists(invalid_out, ec),
+            "saving conflicted profile does not create output file");
+    }
+
+    // 3. Parent traversal (`..`) rejected on both Save and Load without leaking path.
+    {
+        const std::filesystem::path sub_dir = work_dir / "sub";
+        std::filesystem::create_directory(sub_dir, ec);
+        const std::filesystem::path dotdot_path = sub_dir / ".." / "canary_secret_bindings.cfg";
+        const auto load_res = LoadInputBindingProfileFromFile(dotdot_path);
+        Check(!load_res && load_res.error().code == InputBindingErrorCode::UnsafePath &&
+                  load_res.error().message.find("canary_") == std::string::npos,
+            "LoadInputBindingProfileFromFile rejects '..' traversal without path leak");
+
+        const std::filesystem::path dotdot_out = sub_dir / ".." / "canary_dotdot_out.cfg";
+        const auto save_res = SaveInputBindingProfileToFile(dotdot_out, custom);
+        Check(!save_res && save_res.error().code == InputBindingErrorCode::UnsafePath &&
+                  save_res.error().message.find("canary_") == std::string::npos,
+            "SaveInputBindingProfileToFile rejects '..' traversal without path leak");
+        Check(!std::filesystem::exists(work_dir / "canary_dotdot_out.cfg", ec),
+            "rejected '..' save creates no file");
+    }
+
+    // 4. Directory path and missing file rejected fail-closed without path leak.
+    {
+        const auto dir_load = LoadInputBindingProfileFromFile(work_dir);
+        Check(!dir_load && dir_load.error().code == InputBindingErrorCode::UnsafePath &&
+                  dir_load.error().message.find("omega_input_bindings") == std::string::npos,
+            "loading a directory fails with UnsafePath and no path echo");
+        const auto dir_save = SaveInputBindingProfileToFile(work_dir, custom);
+        Check(!dir_save && dir_save.error().code == InputBindingErrorCode::UnsafePath,
+            "saving onto a directory fails with UnsafePath");
+
+        const std::filesystem::path missing_path = work_dir / "canary_missing_file.cfg";
+        const auto missing_load = LoadInputBindingProfileFromFile(missing_path);
+        Check(!missing_load && missing_load.error().code == InputBindingErrorCode::IoError &&
+                  missing_load.error().message.find("canary_") == std::string::npos,
+            "loading missing file fails with IoError and no path echo");
+    }
+
+    // 5. Corrupt & oversized (>16 KiB) files rejected cleanly.
+    {
+        const std::filesystem::path corrupt_path = work_dir / "canary_corrupt.cfg";
+        {
+            std::ofstream out(corrupt_path, std::ios::binary | std::ios::trunc);
+            out << "move_forward.primary=key:S\n"; // conflicts with MoveBack.primary
+        }
+        const auto conflict_load = LoadInputBindingProfileFromFile(corrupt_path);
+        Check(!conflict_load &&
+                  conflict_load.error().code == InputBindingErrorCode::BindingConflict &&
+                  conflict_load.error().message.find("canary_") == std::string::npos,
+            "loading conflicting profile file fails with BindingConflict");
+
+        const std::filesystem::path malformed_path = work_dir / "canary_malformed.cfg";
+        {
+            std::ofstream out(malformed_path, std::ios::binary | std::ios::trunc);
+            out << "not_valid_syntax\n";
+        }
+        const auto bad_load = LoadInputBindingProfileFromFile(malformed_path);
+        Check(!bad_load && bad_load.error().code == InputBindingErrorCode::MalformedProfile &&
+                  bad_load.error().message.find("canary_") == std::string::npos,
+            "loading malformed profile file fails with MalformedProfile");
+
+        const std::filesystem::path oversized_path = work_dir / "canary_oversized.cfg";
+        {
+            std::ofstream out(oversized_path, std::ios::binary | std::ios::trunc);
+            const std::string huge(kInputProfileMaximumFileBytes + 1U, '#');
+            out.write(huge.data(), static_cast<std::streamsize>(huge.size()));
+        }
+        const auto huge_load = LoadInputBindingProfileFromFile(oversized_path);
+        Check(!huge_load && huge_load.error().code == InputBindingErrorCode::LimitExceeded &&
+                  huge_load.error().message.find("canary_") == std::string::npos,
+            "loading >16 KiB file fails with LimitExceeded and no path echo");
+    }
+
+    // 6. Ancestor directory symlink/junction rejected on both Load and Save.
+    {
+        const std::filesystem::path real_target = work_dir / "real_link_target";
+        const std::filesystem::path link_dir = work_dir / "link_ancestor";
+        std::filesystem::create_directory(real_target, ec);
+        const auto seeded = SaveInputBindingProfileToFile(real_target / "seeded.cfg", custom);
+        Check(seeded.has_value(), "seeded valid profile inside link target");
+
+        bool link_created = false;
+#if defined(_WIN32)
+        const std::string cmd = "cmd /c mklink /J \"" + link_dir.string() + "\" \"" +
+                                real_target.string() + "\" >nul 2>&1";
+        link_created = (std::system(cmd.c_str()) == 0);
+#else
+        std::filesystem::create_directory_symlink(real_target, link_dir, ec);
+        link_created = !ec;
+#endif
+        Check(link_created, "created test directory junction/symlink");
+        if (link_created)
+        {
+            const auto link_load =
+                LoadInputBindingProfileFromFile(link_dir / "seeded.cfg");
+            Check(!link_load && link_load.error().code == InputBindingErrorCode::UnsafePath,
+                "LoadInputBindingProfileFromFile rejects ancestor junction/symlink");
+
+            const auto link_save =
+                SaveInputBindingProfileToFile(link_dir / "canary_via_link.cfg", custom);
+            Check(!link_save && link_save.error().code == InputBindingErrorCode::UnsafePath,
+                "SaveInputBindingProfileToFile rejects ancestor junction/symlink");
+            Check(!std::filesystem::exists(real_target / "canary_via_link.cfg", ec),
+                "SaveInputBindingProfileToFile did not write through junction/symlink");
+
+#if defined(_WIN32)
+            const std::string rm_cmd = "cmd /c rmdir \"" + link_dir.string() + "\" >nul 2>&1";
+            (void)std::system(rm_cmd.c_str());
+#else
+            std::filesystem::remove(link_dir, ec);
+#endif
+        }
+    }
+
+    std::filesystem::remove_all(work_dir, ec);
 }
 } // namespace
 
@@ -264,6 +457,7 @@ int main()
     TestDefaultProfileAndNames();
     TestRebindConflictPoliciesAndReset();
     TestSerializeAndParseRoundTripAndErrors();
+    TestFilePersistenceRoundTripAndSecurity();
 
     if (g_failures != 0)
     {

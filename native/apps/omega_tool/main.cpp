@@ -57,7 +57,8 @@ void PrintUsage()
               << "  omega_tool vum-visual-inspect-file <path>\n"
               << "  omega_tool vum-visual-export-glb <path> --out-dir <dir>\n"
               << "  omega_tool pop-objects-inspect-file <path>\n"
-              << "  omega_tool export-ooscene-glb <scene.ooscene> --out-dir <dir>\n";
+              << "  omega_tool export-ooscene-glb <scene.ooscene> --out-dir <dir>\n"
+              << "  omega_tool inspect-ooscene <scene.ooscene>\n";
 }
 
 [[nodiscard]] std::optional<std::uint64_t> CheckedAdd(
@@ -452,6 +453,8 @@ int RunMain(const int argc, char** argv)
         return omega::tool::VumVisualInspectFile(argv[2]);
     if (command == "pop-objects-inspect-file")
         return omega::tool::PopObjectsInspectFile(argv[2]);
+    if (command == "inspect-ooscene")
+        return omega::tool::InspectOosceneFile(argv[2]);
     if (command == "hog-info")
         return HogInfo(argv[2]);
     if (command == "hog-verify-tree")

@@ -482,9 +482,11 @@ string(JSON oo_meshes GET "${out_ooscene}" exported_meshes)
 string(JSON oo_skip GET "${out_ooscene}" skipped_chunks)
 string(JSON oo_tw GET "${out_ooscene}" texture_width)
 string(JSON oo_th GET "${out_ooscene}" texture_height)
+# training_courtyard has 11 SpatialMesh + 2 MonoPcm16 (+ 1 optional SceneManifest
+# metadata chunk when compiled with SceneManifest support), so skipped_chunks is 2 or 3.
 if(NOT oo_schema STREQUAL "omega_ooscene_glb_export_v1" OR
    NOT oo_meshes STREQUAL "11" OR
-   NOT oo_skip STREQUAL "2" OR
+   (NOT oo_skip STREQUAL "2" AND NOT oo_skip STREQUAL "3") OR
    NOT oo_tw STREQUAL "16" OR
    NOT oo_th STREQUAL "16")
     message(FATAL_ERROR "export-ooscene-glb JSON mismatch: ${out_ooscene}")
@@ -699,5 +701,134 @@ if(EXISTS "${dotdot_vum_out}")
     message(FATAL_ERROR "vum-visual-export-glb must not create output directory when '..' input path is rejected")
 endif()
 assert_no_canary("${err_dotdot_vum}" "vum-visual-export-glb dotdot input stderr")
+
+# ---------------------------------------------------------------------------
+# 7. inspect-ooscene on research_facility.ooscene, training_courtyard.ooscene,
+#    malformed scene, '..' traversal, junction ancestor, and bad usage
+# ---------------------------------------------------------------------------
+set(research_scene "${OMEGA_REPO_ROOT}/samples/sdk6/research_facility.ooscene")
+if(NOT EXISTS "${research_scene}")
+    message(FATAL_ERROR "missing SDK-6 sample scene: ${research_scene}")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" inspect-ooscene "${research_scene}"
+    RESULT_VARIABLE rc_insp_rf
+    OUTPUT_VARIABLE out_insp_rf
+    ERROR_VARIABLE err_insp_rf
+    TIMEOUT 10
+)
+normalize_text(out_insp_rf "${out_insp_rf}")
+normalize_text(err_insp_rf "${err_insp_rf}")
+if(NOT rc_insp_rf STREQUAL "0" OR NOT err_insp_rf STREQUAL "")
+    message(FATAL_ERROR "inspect-ooscene research_facility failed (rc=${rc_insp_rf}): stdout=[${out_insp_rf}] stderr=[${err_insp_rf}]")
+endif()
+assert_no_canary("${out_insp_rf}" "inspect-ooscene research_facility stdout")
+string(FIND "${out_insp_rf}" "research_facility" leak_rf_name)
+if(NOT leak_rf_name EQUAL -1)
+    message(FATAL_ERROR "inspect-ooscene stdout leaked source filename: ${out_insp_rf}")
+endif()
+
+string(JSON rf_ver GET "${out_insp_rf}" schema_version)
+string(JSON rf_cmd GET "${out_insp_rf}" command)
+string(JSON rf_boxes GET "${out_insp_rf}" boxes)
+string(JSON rf_floors GET "${out_insp_rf}" floors)
+string(JSON rf_ramps GET "${out_insp_rf}" ramps)
+string(JSON rf_covers GET "${out_insp_rf}" covers)
+string(JSON rf_objectives GET "${out_insp_rf}" objectives)
+string(JSON rf_patrols GET "${out_insp_rf}" patrols)
+string(JSON rf_triggers GET "${out_insp_rf}" triggers)
+string(JSON rf_waypoints GET "${out_insp_rf}" waypoints)
+string(JSON rf_tones GET "${out_insp_rf}" tones)
+string(JSON rf_has_spawn GET "${out_insp_rf}" has_spawn)
+string(JSON rf_max_phase GET "${out_insp_rf}" max_phase)
+string(JSON rf_req_obj GET "${out_insp_rf}" required_objectives)
+if(NOT rf_ver STREQUAL "1" OR
+   NOT rf_cmd STREQUAL "inspect-ooscene" OR
+   NOT rf_boxes STREQUAL "7" OR
+   NOT rf_floors STREQUAL "3" OR
+   NOT rf_ramps STREQUAL "2" OR
+   NOT rf_covers STREQUAL "6" OR
+   NOT rf_objectives STREQUAL "5" OR
+   NOT rf_patrols STREQUAL "3" OR
+   NOT rf_triggers STREQUAL "4" OR
+   NOT rf_waypoints STREQUAL "2" OR
+   NOT rf_tones STREQUAL "3" OR
+   (NOT rf_has_spawn STREQUAL "ON" AND NOT rf_has_spawn STREQUAL "true") OR
+   NOT rf_max_phase STREQUAL "3" OR
+   NOT rf_req_obj STREQUAL "4")
+    message(FATAL_ERROR "inspect-ooscene research_facility JSON mismatch: ${out_insp_rf}")
+endif()
+
+# Verify training_courtyard.ooscene (zero objectives -> max_phase=0, required_objectives=0).
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" inspect-ooscene "${sample_scene}"
+    RESULT_VARIABLE rc_insp_tc
+    OUTPUT_VARIABLE out_insp_tc
+    ERROR_VARIABLE err_insp_tc
+    TIMEOUT 10
+)
+normalize_text(out_insp_tc "${out_insp_tc}")
+normalize_text(err_insp_tc "${err_insp_tc}")
+if(NOT rc_insp_tc STREQUAL "0" OR NOT err_insp_tc STREQUAL "")
+    message(FATAL_ERROR "inspect-ooscene training_courtyard failed (rc=${rc_insp_tc})")
+endif()
+string(JSON tc_obj GET "${out_insp_tc}" objectives)
+string(JSON tc_max_phase GET "${out_insp_tc}" max_phase)
+string(JSON tc_req GET "${out_insp_tc}" required_objectives)
+if(NOT tc_obj STREQUAL "0" OR NOT tc_max_phase STREQUAL "0" OR NOT tc_req STREQUAL "0")
+    message(FATAL_ERROR "inspect-ooscene training_courtyard objective counts mismatch: ${out_insp_tc}")
+endif()
+
+# Malformed scene returns rc=2, empty stdout, zero canary leak.
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" inspect-ooscene "${bad_ooscene}"
+    RESULT_VARIABLE rc_insp_bad
+    OUTPUT_VARIABLE out_insp_bad
+    ERROR_VARIABLE err_insp_bad
+    TIMEOUT 10
+)
+if(NOT rc_insp_bad STREQUAL "2" OR NOT out_insp_bad STREQUAL "")
+    message(FATAL_ERROR "inspect-ooscene malformed expected rc=2 and empty stdout (got rc=${rc_insp_bad})")
+endif()
+assert_no_canary("${err_insp_bad}" "inspect-ooscene malformed stderr")
+
+# '..' traversal returns rc=1, empty stdout, zero canary leak.
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" inspect-ooscene "${OMEGA_TEST_WORK_ROOT}/canary_ooscene_glb_out/../canary_bad_scene.ooscene"
+    RESULT_VARIABLE rc_insp_dotdot
+    OUTPUT_VARIABLE out_insp_dotdot
+    ERROR_VARIABLE err_insp_dotdot
+    TIMEOUT 10
+)
+if(NOT rc_insp_dotdot STREQUAL "1" OR NOT out_insp_dotdot STREQUAL "")
+    message(FATAL_ERROR "inspect-ooscene must reject '..' path with rc=1 (got rc=${rc_insp_dotdot})")
+endif()
+assert_no_canary("${err_insp_dotdot}" "inspect-ooscene dotdot stderr")
+
+# Ancestor junction/symlink returns rc=1, empty stdout, zero canary leak.
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" inspect-ooscene "${junc_dir}/nested_child/canary_scene.ooscene"
+    RESULT_VARIABLE rc_insp_junc
+    OUTPUT_VARIABLE out_insp_junc
+    ERROR_VARIABLE err_insp_junc
+    TIMEOUT 10
+)
+if(NOT rc_insp_junc STREQUAL "1" OR NOT out_insp_junc STREQUAL "")
+    message(FATAL_ERROR "inspect-ooscene must reject ancestor junction with rc=1 (got rc=${rc_insp_junc})")
+endif()
+assert_no_canary("${err_insp_junc}" "inspect-ooscene junction stderr")
+
+# Extra argument returns rc=64 with empty stdout.
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" inspect-ooscene "${research_scene}" --extra
+    RESULT_VARIABLE rc_insp_usage
+    OUTPUT_VARIABLE out_insp_usage
+    ERROR_VARIABLE err_insp_usage
+    TIMEOUT 10
+)
+if(NOT rc_insp_usage STREQUAL "64" OR NOT out_insp_usage STREQUAL "")
+    message(FATAL_ERROR "inspect-ooscene extra arg expected rc=64 and empty stdout (got rc=${rc_insp_usage})")
+endif()
 
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

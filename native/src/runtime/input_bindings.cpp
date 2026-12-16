@@ -1,11 +1,17 @@
 #include "omega/runtime/input_bindings.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -323,6 +329,10 @@ std::string_view InputBindingErrorCodeName(const InputBindingErrorCode code) noe
         return "invalid-token";
     case InputBindingErrorCode::NonAsciiInput:
         return "non-ascii-input";
+    case InputBindingErrorCode::UnsafePath:
+        return "unsafe-path";
+    case InputBindingErrorCode::IoError:
+        return "io-error";
     }
     return "unknown";
 }
@@ -495,13 +505,12 @@ std::expected<void, InputBindingError> RebindAction(InputBindingProfile& profile
 std::expected<std::string, InputBindingError> SerializeInputBindingProfile(
     const InputBindingProfile& profile) noexcept
 {
+    const auto valid = ValidateInputBindingProfile(profile);
+    if (!valid)
+        return std::unexpected(valid.error());
+
     try
     {
-        if (!DetectConflicts(profile).empty())
-        {
-            return std::unexpected(MakeError(InputBindingErrorCode::BindingConflict,
-                "input profile contains conflicting control bindings"));
-        }
         std::string out;
         out.reserve(1024U);
         for (std::size_t index = 0U; index < kLogicalInputActionCount; ++index)
@@ -625,12 +634,32 @@ std::expected<InputBindingProfile, InputBindingError> ParseInputBindingProfile(
         SlotRef(profile, *action, slot) = *control;
     }
 
+    const auto valid = ValidateInputBindingProfile(profile);
+    if (!valid)
+        return std::unexpected(valid.error());
+
+    return profile;
+}
+
+std::expected<void, InputBindingError> ValidateInputBindingProfile(
+    const InputBindingProfile& profile) noexcept
+{
+    for (std::size_t index = 0U; index < kLogicalInputActionCount; ++index)
+    {
+        if (!IsValidControlBinding(profile.actions[index].primary) ||
+            !IsValidControlBinding(profile.actions[index].secondary))
+        {
+            return std::unexpected(MakeError(InputBindingErrorCode::InvalidControl,
+                "input profile contains an invalid control binding"));
+        }
+    }
+
     try
     {
         if (!DetectConflicts(profile).empty())
         {
             return std::unexpected(MakeError(InputBindingErrorCode::BindingConflict,
-                "parsed input profile contains conflicting control bindings"));
+                "input profile contains conflicting control bindings"));
         }
     }
     catch (...)
@@ -639,6 +668,254 @@ std::expected<InputBindingProfile, InputBindingError> ParseInputBindingProfile(
             InputBindingErrorCode::LimitExceeded, "conflict detection allocation failed"));
     }
 
-    return profile;
+    return {};
+}
+
+namespace
+{
+enum class PathChainCheck : std::uint8_t
+{
+    Ok = 0U,
+    NotFound,
+    Unsafe,
+};
+
+[[nodiscard]] bool IsNonLinkDirectory(const std::filesystem::file_status st) noexcept
+{
+    return st.type() == std::filesystem::file_type::directory;
+}
+
+[[nodiscard]] bool IsNonLinkRegular(const std::filesystem::file_status st) noexcept
+{
+    return st.type() == std::filesystem::file_type::regular;
+}
+
+// Walks every component from root downward using symlink_status without
+// following symlinks or NTFS junctions, and strictly rejects `..` traversal.
+[[nodiscard]] PathChainCheck VerifyInputProfilePathChain(
+    const std::filesystem::path& raw_path, const bool allow_missing_leaf) noexcept
+{
+    try
+    {
+        if (raw_path.empty())
+            return PathChainCheck::Unsafe;
+        const std::filesystem::path filename = raw_path.filename();
+        if (filename.empty() || filename == "." || filename == "..")
+            return PathChainCheck::Unsafe;
+
+        for (const auto& part : raw_path)
+        {
+            if (part == "..")
+                return PathChainCheck::Unsafe;
+        }
+
+        std::error_code ec;
+        std::filesystem::path abs_path = raw_path;
+        if (!abs_path.is_absolute())
+        {
+            const auto cwd = std::filesystem::current_path(ec);
+            if (ec)
+                return PathChainCheck::Unsafe;
+            abs_path = cwd / abs_path;
+        }
+
+        std::vector<std::filesystem::path> components;
+        for (const auto& part : abs_path.relative_path())
+        {
+            if (part == "..")
+                return PathChainCheck::Unsafe;
+            if (!part.empty() && part != ".")
+                components.push_back(part);
+        }
+        if (components.empty())
+            return PathChainCheck::Unsafe;
+
+        std::filesystem::path current = abs_path.root_path();
+        for (std::size_t i = 0U; i + 1U < components.size(); ++i)
+        {
+            current /= components[i];
+            ec.clear();
+            const auto st = std::filesystem::symlink_status(current, ec);
+            if (ec || !IsNonLinkDirectory(st))
+                return PathChainCheck::Unsafe;
+        }
+
+        current /= components.back();
+        ec.clear();
+        const auto leaf_status = std::filesystem::symlink_status(current, ec);
+        if (ec)
+        {
+            if (ec == std::errc::no_such_file_or_directory)
+                return allow_missing_leaf ? PathChainCheck::Ok : PathChainCheck::NotFound;
+            return PathChainCheck::Unsafe;
+        }
+        if (leaf_status.type() == std::filesystem::file_type::not_found)
+            return allow_missing_leaf ? PathChainCheck::Ok : PathChainCheck::NotFound;
+        return IsNonLinkRegular(leaf_status) ? PathChainCheck::Ok : PathChainCheck::Unsafe;
+    }
+    catch (...)
+    {
+        return PathChainCheck::Unsafe;
+    }
+}
+} // namespace
+
+std::expected<InputBindingProfile, InputBindingError> LoadInputBindingProfileFromFile(
+    const std::filesystem::path& path) noexcept
+{
+    const PathChainCheck path_check =
+        VerifyInputProfilePathChain(path, /*allow_missing_leaf=*/false);
+    if (path_check == PathChainCheck::NotFound)
+    {
+        return std::unexpected(
+            MakeError(InputBindingErrorCode::IoError, "input profile file does not exist"));
+    }
+    if (path_check != PathChainCheck::Ok)
+    {
+        return std::unexpected(MakeError(InputBindingErrorCode::UnsafePath,
+            "input profile path is unsafe or traverses a symbolic link"));
+    }
+
+    try
+    {
+        std::error_code ec;
+        const std::uintmax_t reported_size = std::filesystem::file_size(path, ec);
+        if (ec)
+        {
+            return std::unexpected(
+                MakeError(InputBindingErrorCode::IoError, "unable to inspect input profile size"));
+        }
+        if (reported_size > kInputProfileMaximumFileBytes)
+        {
+            return std::unexpected(MakeError(InputBindingErrorCode::LimitExceeded,
+                "input profile file exceeds maximum 16 KiB limit"));
+        }
+
+        std::ifstream input(path, std::ios::binary);
+        if (!input)
+        {
+            return std::unexpected(
+                MakeError(InputBindingErrorCode::IoError, "unable to open input profile file"));
+        }
+
+        // Single-read bounded buffer (+1 sentinel detects concurrent growth past 16 KiB).
+        std::array<char, kInputProfileMaximumFileBytes + 1U> scratch{};
+        std::size_t total_read = 0U;
+        while (total_read < scratch.size())
+        {
+            input.read(scratch.data() + total_read,
+                static_cast<std::streamsize>(scratch.size() - total_read));
+            const std::streamsize got = input.gcount();
+            if (got <= 0)
+                break;
+            total_read += static_cast<std::size_t>(got);
+            if (input.eof())
+                break;
+        }
+        if (input.bad())
+        {
+            return std::unexpected(
+                MakeError(InputBindingErrorCode::IoError, "failed reading input profile file"));
+        }
+        if (total_read > kInputProfileMaximumFileBytes)
+        {
+            return std::unexpected(MakeError(InputBindingErrorCode::LimitExceeded,
+                "input profile file exceeds maximum 16 KiB limit"));
+        }
+
+        const std::string_view text(scratch.data(), total_read);
+        auto parsed = ParseInputBindingProfile(text);
+        if (!parsed)
+            return std::unexpected(parsed.error());
+        const auto valid = ValidateInputBindingProfile(*parsed);
+        if (!valid)
+            return std::unexpected(valid.error());
+        return parsed;
+    }
+    catch (...)
+    {
+        return std::unexpected(MakeError(
+            InputBindingErrorCode::LimitExceeded, "input profile load allocation failed"));
+    }
+}
+
+std::expected<void, InputBindingError> SaveInputBindingProfileToFile(
+    const std::filesystem::path& path, const InputBindingProfile& profile) noexcept
+{
+    const auto serialized = SerializeInputBindingProfile(profile);
+    if (!serialized)
+        return std::unexpected(serialized.error());
+
+    if (VerifyInputProfilePathChain(path, /*allow_missing_leaf=*/true) != PathChainCheck::Ok)
+    {
+        return std::unexpected(MakeError(InputBindingErrorCode::UnsafePath,
+            "input profile output path is unsafe or traverses a symbolic link"));
+    }
+
+    try
+    {
+        static std::atomic<std::uint64_t> temp_counter{0U};
+        const std::uint64_t stamp = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::uint64_t seq = temp_counter.fetch_add(1U, std::memory_order_relaxed);
+        std::filesystem::path temp_path = path;
+        temp_path += ".bindings.tmp." + std::to_string(stamp) + "." + std::to_string(seq);
+
+        std::error_code ec;
+        const auto temp_st = std::filesystem::symlink_status(temp_path, ec);
+        if (!ec && temp_st.type() != std::filesystem::file_type::not_found)
+        {
+            return std::unexpected(MakeError(InputBindingErrorCode::UnsafePath,
+                "input profile temporary path already exists"));
+        }
+
+        {
+            std::ofstream output(temp_path, std::ios::binary | std::ios::trunc);
+            if (!output)
+            {
+                return std::unexpected(MakeError(InputBindingErrorCode::IoError,
+                    "unable to open temporary input profile file"));
+            }
+            if (!serialized->empty())
+            {
+                output.write(serialized->data(),
+                    static_cast<std::streamsize>(serialized->size()));
+            }
+            output.flush();
+            if (!output.good())
+            {
+                output.close();
+                std::error_code rm_ec;
+                std::filesystem::remove(temp_path, rm_ec);
+                return std::unexpected(MakeError(InputBindingErrorCode::IoError,
+                    "failed writing temporary input profile file"));
+            }
+        }
+
+        if (VerifyInputProfilePathChain(path, /*allow_missing_leaf=*/true) != PathChainCheck::Ok)
+        {
+            std::error_code rm_ec;
+            std::filesystem::remove(temp_path, rm_ec);
+            return std::unexpected(MakeError(InputBindingErrorCode::UnsafePath,
+                "input profile output path changed before atomic commit"));
+        }
+
+        ec.clear();
+        std::filesystem::rename(temp_path, path, ec);
+        if (ec)
+        {
+            std::error_code rm_ec;
+            std::filesystem::remove(temp_path, rm_ec);
+            return std::unexpected(MakeError(InputBindingErrorCode::IoError,
+                "failed committing input profile file"));
+        }
+
+        return {};
+    }
+    catch (...)
+    {
+        return std::unexpected(MakeError(
+            InputBindingErrorCode::LimitExceeded, "input profile save allocation failed"));
+    }
 }
 } // namespace omega::runtime

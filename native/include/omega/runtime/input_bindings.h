@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -207,6 +208,8 @@ enum class InputBindingErrorCode : std::uint8_t
     DuplicateKey,
     InvalidToken,
     NonAsciiInput,
+    UnsafePath,
+    IoError,
 };
 
 struct InputBindingError final
@@ -218,6 +221,7 @@ struct InputBindingError final
 };
 
 inline constexpr std::size_t kInputProfileMaximumTextBytes = 8192U;
+inline constexpr std::size_t kInputProfileMaximumFileBytes = 16384U;
 inline constexpr std::size_t kInputProfileMaximumLineBytes = 128U;
 
 struct InputBindingProfile final
@@ -262,4 +266,20 @@ void ResetToDefaults(InputBindingProfile& profile) noexcept;
 // malformed lines, and resulting binding conflicts.
 [[nodiscard]] std::expected<InputBindingProfile, InputBindingError> ParseInputBindingProfile(
     std::string_view text) noexcept;
+
+// [any thread; reentrant] Validates that every slot in `profile` holds a valid control binding
+// and that no two bound slots share the same physical control.
+[[nodiscard]] std::expected<void, InputBindingError> ValidateInputBindingProfile(
+    const InputBindingProfile& profile) noexcept;
+
+// [any thread; reentrant] Single-read bounded (<= 16 KiB) loader rejecting ancestor/leaf symlinks,
+// junctions, and `..` traversal, validating strict key=value schema and conflicts without echoing
+// raw paths in error diagnostics.
+[[nodiscard]] std::expected<InputBindingProfile, InputBindingError>
+LoadInputBindingProfileFromFile(const std::filesystem::path& path) noexcept;
+
+// [any thread; reentrant] Validates `profile`, serializes deterministically, and atomically writes
+// to `path` via a sibling temp file + pre-rename ancestor symlink/junction/`..` verification.
+[[nodiscard]] std::expected<void, InputBindingError> SaveInputBindingProfileToFile(
+    const std::filesystem::path& path, const InputBindingProfile& profile) noexcept;
 } // namespace omega::runtime
