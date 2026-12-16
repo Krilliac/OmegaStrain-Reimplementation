@@ -87,7 +87,15 @@ struct OmegaAppTestAccess final
     [[nodiscard]] static std::string_view CanonicalViewerHudLastText(
         const OmegaApp& app) noexcept
     {
-        return app.canonical_viewer_hud_last_text_;
+        return app.telemetry_and_panel_state_
+            ? std::string_view{
+                  app.telemetry_and_panel_state_->canonical_viewer_hud_last_text}
+            : std::string_view{};
+    }
+
+    static void RefreshCanonicalViewerHud(OmegaApp& app) noexcept
+    {
+        app.RefreshCanonicalLevelViewerHud();
     }
 
     [[nodiscard]] static runtime::RenderMeshDrawList ActiveMeshDrawList(
@@ -426,6 +434,15 @@ BuildPagedCanonicalLevelContent(const GeneratedCanonicalViewerTree& tree)
     event.key.down = down;
     event.key.repeat = false;
     return SDL_PushEvent(&event);
+}
+
+[[nodiscard]] std::uint32_t MeasureHudTextWidthPx(
+    const std::string_view text) noexcept
+{
+    std::uint32_t width = 4U;
+    for (const char ch : text)
+        width += (ch == ' ') ? 4U : 6U;
+    return width;
 }
 } // namespace
 
@@ -797,19 +814,28 @@ int main()
                           ft.avg_ms > 0.0 && ft.fps_avg > 0.0,
                       "canonical level viewer records rendered frame times into FrameTimeTracker");
 
-                // Toggle telemetry HUD ON -> updates canonical HUD banner in-place with FT + FPS.
+                // Toggle telemetry HUD ON -> updates canonical HUD banner in-place with compact F3 FT/AVG/P99/FPS <= 448px.
                 const std::uint64_t updates_before_toggle =
                     Access::CanonicalViewerHudUpdateCount(app);
-                Check(app.ToggleTelemetryHud() && app.telemetry_hud_enabled() &&
-                          Access::CanonicalViewerHudUpdateCount(app) ==
-                              updates_before_toggle + 1U &&
-                          Access::CanonicalViewerHudLastText(app).find("PAGE ") !=
-                              std::string_view::npos &&
-                          Access::CanonicalViewerHudLastText(app).find("FT ") !=
-                              std::string_view::npos &&
-                          Access::CanonicalViewerHudLastText(app).find("FPS") !=
-                              std::string_view::npos,
-                      "ToggleTelemetryHud updates canonical viewer HUD banner with FT/FPS summary");
+                const bool toggled_on = app.ToggleTelemetryHud();
+                const std::string_view banner_on =
+                    Access::CanonicalViewerHudLastText(app);
+                const std::uint64_t updates_after_toggle =
+                    Access::CanonicalViewerHudUpdateCount(app);
+                Check(toggled_on && app.telemetry_hud_enabled() &&
+                          updates_after_toggle == updates_before_toggle + 1U &&
+                          banner_on.find("F3 P1/2 M63 ") == 0U &&
+                          banner_on.find("FT ") != std::string_view::npos &&
+                          banner_on.find("AVG ") != std::string_view::npos &&
+                          banner_on.find("P99 ") != std::string_view::npos &&
+                          banner_on.find("FPS") != std::string_view::npos &&
+                          MeasureHudTextWidthPx(banner_on) <= 448U,
+                      "ToggleTelemetryHud updates canonical viewer HUD banner with compact F3 FT/AVG/P99/FPS strictly <= 448px");
+
+                // Unchanged telemetry banner must hit canonical_viewer_hud_last_text cache without redundant GPU upload.
+                Access::RefreshCanonicalViewerHud(app);
+                Check(Access::CanonicalViewerHudUpdateCount(app) == updates_after_toggle,
+                      "unchanged canonical viewer F3 telemetry banner hits text cache without redundant GPU re-upload");
 
                 // Interactive F3 in DiagnosticPlay toggles telemetry HUD off cleanly.
                 Check(PushKey(SDL_SCANCODE_F3, true), "DiagnosticPlay F3 off keydown enqueues");

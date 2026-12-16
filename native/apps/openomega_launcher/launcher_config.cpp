@@ -503,6 +503,69 @@ std::filesystem::path DefaultLauncherCrashSentinelPath(const std::filesystem::pa
     return parent / "openomega-session.sentinel";
 }
 
+LauncherCrashRecoveryReport InspectLauncherCrashRecoveryStatus(
+    const std::filesystem::path& config_path) noexcept
+{
+    try
+    {
+        const std::filesystem::path sentinel_path = DefaultLauncherCrashSentinelPath(config_path);
+        if (sentinel_path.empty())
+        {
+            return LauncherCrashRecoveryReport{
+                .status = LauncherCrashRecoveryStatus::Unavailable,
+                .consecutive_unclean_starts = 0U,
+            };
+        }
+
+        const auto inspected = runtime::InspectCrashRecoverySentinel(sentinel_path);
+        if (!inspected)
+        {
+            switch (inspected.error().code)
+            {
+            case runtime::CrashRecoveryErrorCode::MalformedSentinel:
+            case runtime::CrashRecoveryErrorCode::LimitExceeded:
+                return LauncherCrashRecoveryReport{
+                    .status = LauncherCrashRecoveryStatus::MalformedSentinel,
+                    .consecutive_unclean_starts = 1U,
+                };
+            case runtime::CrashRecoveryErrorCode::UnsafePath:
+            case runtime::CrashRecoveryErrorCode::IoError:
+                return LauncherCrashRecoveryReport{
+                    .status = LauncherCrashRecoveryStatus::Unavailable,
+                    .consecutive_unclean_starts = 0U,
+                };
+            }
+            return LauncherCrashRecoveryReport{
+                .status = LauncherCrashRecoveryStatus::Unavailable,
+                .consecutive_unclean_starts = 0U,
+            };
+        }
+
+        if (inspected->recommend_safe_mode)
+        {
+            return LauncherCrashRecoveryReport{
+                .status = LauncherCrashRecoveryStatus::SafeModeRecommended,
+                .consecutive_unclean_starts =
+                    inspected->consecutive_unclean_starts > 0U
+                        ? inspected->consecutive_unclean_starts
+                        : std::uint8_t{1U},
+            };
+        }
+
+        return LauncherCrashRecoveryReport{
+            .status = LauncherCrashRecoveryStatus::Clean,
+            .consecutive_unclean_starts = 0U,
+        };
+    }
+    catch (...)
+    {
+        return LauncherCrashRecoveryReport{
+            .status = LauncherCrashRecoveryStatus::Unavailable,
+            .consecutive_unclean_starts = 0U,
+        };
+    }
+}
+
 std::expected<runtime::CrashRecoveryInspection, std::string> InspectLauncherCrashRecovery(
     const std::filesystem::path& config_path)
 {

@@ -1372,13 +1372,14 @@ void RasterizeSandboxHudRgba8(
     }
 }
 
-[[nodiscard]] std::vector<std::byte> RasterizeCanonicalViewerHudBannerRgba8(
+void RasterizeCanonicalViewerHudBannerRgba8(
     const std::string_view text, const std::uint32_t width,
-    const std::uint32_t height)
+    const std::uint32_t height, std::vector<std::byte>& pixels) noexcept
 {
-    const std::size_t total_bytes =
+    const std::size_t expected_bytes =
         static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U;
-    std::vector<std::byte> pixels(total_bytes, std::byte{0U});
+    if (pixels.size() != expected_bytes)
+        return;
     for (std::uint32_t y = 0U; y < height; ++y)
     {
         const bool top_row = (y == 0U);
@@ -1442,7 +1443,6 @@ void RasterizeSandboxHudRgba8(
         }
         cursor_x += 6U;
     }
-    return pixels;
 }
 
 struct ShadedHumanoidGeometry
@@ -1624,6 +1624,39 @@ BuildShadedHumanoidGeometry(
     line += std::to_string(hp_int);
     line += " NPC ";
     line += npc_label;
+    if (in_cover)
+        line += " CVR";
+    if (checkpoint_saved)
+        line += " CHK";
+    if (mp_active)
+    {
+        line += mp_is_host ? " MP H:" : " MP C:";
+        line += std::to_string(mp_peer_count);
+    }
+    return line;
+}
+
+[[nodiscard]] std::string FormatSandboxTelemetryHudLine(
+    const std::string_view telemetry_summary,
+    const std::size_t obj_done, const std::size_t obj_total,
+    const float player_hp, const bool checkpoint_saved,
+    const bool mp_active = false, const bool mp_is_host = false,
+    const std::size_t mp_peer_count = 0U, const bool in_cover = false)
+{
+    const double hp_double =
+        std::isfinite(player_hp) ? std::clamp(static_cast<double>(player_hp), 0.0, 999.0) : 0.0;
+    const int hp_int = static_cast<int>(hp_double + 0.5);
+
+    std::string line;
+    line.reserve(80U);
+    line += "F3 ";
+    line += telemetry_summary;
+    line += " OBJ ";
+    line += std::to_string(obj_done);
+    line += '/';
+    line += std::to_string(obj_total);
+    line += " HP ";
+    line += std::to_string(hp_int);
     if (in_cover)
         line += " CVR";
     if (checkpoint_saved)
@@ -4588,9 +4621,15 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         }
     }
 
-    BriefingRoomSession briefing_room_session{};
-    InteractiveControlsEditor controls_editor{};
-    static_cast<void>(controls_editor.LoadFromProfile(sdl_input->BindingProfile()));
+    auto opening_movie_audio_scratch =
+        std::make_unique<OpeningMovieAudioScratch>();
+    auto telemetry_and_panel_state =
+        std::make_unique<AppTelemetryAndPanelState>();
+    static_cast<void>(
+        telemetry_and_panel_state->controls_editor.LoadFromProfile(
+            sdl_input->BindingProfile()));
+    telemetry_and_panel_state->resolved_input_profile_path =
+        std::move(resolved_input_profile_path);
 
     OmegaApp app(std::move(native_persistence), std::move(config_owner), nullptr,
         std::move(stderr_sink), std::move(ring_sink), std::move(log), std::move(jobs),
@@ -4609,8 +4648,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         front_end_startup_model, presentation_mode, canonical_level_view,
         std::nullopt, sandbox_3d, std::move(cooked_sandbox_path),
         mp_host_port, mp_join_target, input_profile_loaded_from_file,
-        std::move(mp_player_name), std::move(briefing_room_session),
-        std::move(controls_editor), std::move(resolved_input_profile_path));
+        std::move(mp_player_name), std::move(opening_movie_audio_scratch),
+        std::move(telemetry_and_panel_state));
 
     auto adopted = app.AdoptLevelContent(
         std::move(content_owner), std::move(diagnostic_scene_overlay_draw_list),
@@ -4663,9 +4702,8 @@ OmegaApp::OmegaApp(
     const std::optional<runtime::LaunchMpJoinTarget> mp_join_target,
     const bool input_profile_loaded_from_file,
     std::optional<std::string> mp_player_name,
-    BriefingRoomSession briefing_room_session,
-    InteractiveControlsEditor controls_editor,
-    std::optional<std::filesystem::path> resolved_input_profile_path) noexcept
+    std::unique_ptr<OpeningMovieAudioScratch> opening_movie_audio_scratch,
+    std::unique_ptr<AppTelemetryAndPanelState> telemetry_and_panel_state) noexcept
     : native_persistence_(std::move(native_persistence)), config_(std::move(config)), content_(std::move(content)),
       stderr_sink_(std::move(stderr_sink)), ring_sink_(std::move(ring_sink)), log_(std::move(log)),
       jobs_(std::move(jobs)), assets_(std::move(assets)), frame_scheduler_(std::move(frame_scheduler)),
@@ -4674,7 +4712,9 @@ OmegaApp::OmegaApp(
       host_(std::move(host)), opening_movie_player_(std::move(opening_movie_player)),
       opening_movie_texture_(opening_movie_texture),
       opening_movie_draw_list_(std::move(opening_movie_draw_list)),
-      boot_sequence_state_(boot_sequence_state), diagnostic_texture_(diagnostic_texture),
+      boot_sequence_state_(boot_sequence_state),
+      opening_movie_audio_scratch_(std::move(opening_movie_audio_scratch)),
+      diagnostic_texture_(diagnostic_texture),
       diagnostic_actor_marker_texture_(diagnostic_actor_marker_texture),
       diagnostic_actor_draw_list_(std::move(diagnostic_actor_draw_list)),
       diagnostic_scene_presentation_(std::move(diagnostic_scene_presentation)),
@@ -4711,12 +4751,13 @@ OmegaApp::OmegaApp(
       mp_join_target_(mp_join_target),
       mp_player_name_(std::move(mp_player_name)),
       input_profile_loaded_from_file_(input_profile_loaded_from_file),
-      briefing_room_session_(std::move(briefing_room_session)),
-      controls_editor_(std::move(controls_editor)),
-      resolved_input_profile_path_(std::move(resolved_input_profile_path))
+      telemetry_and_panel_state_(std::move(telemetry_and_panel_state))
 {
-    static_assert(std::is_nothrow_move_constructible_v<BriefingRoomSession>);
-    static_assert(std::is_nothrow_move_constructible_v<InteractiveControlsEditor>);
+    static_assert(sizeof(OpeningMovieAudioScratchBuffer) ==
+                  sizeof(std::unique_ptr<OpeningMovieAudioScratch>));
+    static_assert(std::is_nothrow_move_constructible_v<OpeningMovieAudioScratchBuffer>);
+    static_assert(std::is_nothrow_move_constructible_v<
+        std::unique_ptr<AppTelemetryAndPanelState>>);
 }
 
 OmegaApp::~OmegaApp() noexcept
@@ -4891,29 +4932,37 @@ void OmegaApp::RefreshCanonicalLevelViewerHud() noexcept
     }
     try
     {
-        if (telemetry_hud_enabled_)
+        const bool telemetry_enabled =
+            telemetry_and_panel_state_ != nullptr &&
+            telemetry_and_panel_state_->telemetry_hud_enabled;
+        if (telemetry_enabled)
         {
             const runtime::CanonicalLevelViewerAccounting accounting =
                 runtime::DescribeCanonicalLevelViewer(*canonical_level_viewer_model_);
             const std::uint64_t display_page =
                 accounting.page_count == 0U ? 0U : (accounting.active_page_index + 1U);
-            const char* const wire_text =
-                canonical_level_viewer_model_->camera_control.raster_mode ==
-                        runtime::RenderMeshRasterMode::Wireframe
-                    ? "ON"
-                    : "OFF";
-            std::string banner =
-                "PAGE " + std::to_string(display_page) + "/" +
-                std::to_string(accounting.page_count) +
-                " MESHES " + std::to_string(accounting.active_page_mesh_count) +
-                " CELLS " + std::to_string(accounting.renderable_cells) + "/" +
-                std::to_string(accounting.total_source_cells) +
-                " WIRE " + wire_text + " | " +
-                frame_time_tracker_.FormatHudSummary();
-            const std::vector<std::byte> pixels =
-                RasterizeCanonicalViewerHudBannerRgba8(
-                    banner, kSandboxHudTextureWidth,
-                    kCanonicalViewerHudTextureHeight);
+            std::string banner;
+            banner.reserve(72U);
+            banner += "F3 P";
+            banner += std::to_string(display_page);
+            banner += '/';
+            banner += std::to_string(accounting.page_count);
+            banner += " M";
+            banner += std::to_string(accounting.active_page_mesh_count);
+            banner += ' ';
+            banner += telemetry_and_panel_state_->frame_time_tracker.FormatHudSummary();
+            if (banner == telemetry_and_panel_state_->canonical_viewer_hud_last_text)
+                return;
+
+            constexpr std::size_t kExpectedBytes =
+                static_cast<std::size_t>(kSandboxHudTextureWidth) *
+                static_cast<std::size_t>(kCanonicalViewerHudTextureHeight) * 4U;
+            auto& pixels = telemetry_and_panel_state_->canonical_viewer_hud_pixels;
+            if (pixels.size() != kExpectedBytes)
+                pixels.resize(kExpectedBytes);
+            RasterizeCanonicalViewerHudBannerRgba8(
+                banner, kSandboxHudTextureWidth,
+                kCanonicalViewerHudTextureHeight, pixels);
             auto updated = host_->UpdateRgba8Texture(
                 canonical_viewer_hud_texture_,
                 runtime::Rgba8TextureUploadView{
@@ -4923,7 +4972,8 @@ void OmegaApp::RefreshCanonicalLevelViewerHud() noexcept
                 });
             if (updated)
             {
-                canonical_viewer_hud_last_text_ = std::move(banner);
+                telemetry_and_panel_state_->canonical_viewer_hud_last_text =
+                    std::move(banner);
                 ++canonical_viewer_hud_update_count_;
             }
             return;
@@ -4945,7 +4995,8 @@ void OmegaApp::RefreshCanonicalLevelViewerHud() noexcept
             });
         if (updated)
         {
-            canonical_viewer_hud_last_text_.clear();
+            if (telemetry_and_panel_state_ != nullptr)
+                telemetry_and_panel_state_->canonical_viewer_hud_last_text.clear();
             ++canonical_viewer_hud_update_count_;
         }
     }
@@ -5428,6 +5479,19 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
         canonical_viewer_hud_texture_ = viewer_hud_texture;
         canonical_viewer_hud_draw_list_ = std::move(viewer_hud_draw_list);
         canonical_viewer_hud_update_count_ = 0U;
+        if (telemetry_and_panel_state_ != nullptr)
+        {
+            telemetry_and_panel_state_->canonical_viewer_hud_last_text.clear();
+            constexpr std::size_t kCanonicalHudBytes =
+                static_cast<std::size_t>(kSandboxHudTextureWidth) *
+                static_cast<std::size_t>(kCanonicalViewerHudTextureHeight) * 4U;
+            if (telemetry_and_panel_state_->canonical_viewer_hud_pixels.size() !=
+                kCanonicalHudBytes)
+            {
+                telemetry_and_panel_state_->canonical_viewer_hud_pixels.assign(
+                    kCanonicalHudBytes, std::byte{0U});
+            }
+        }
         diagnostic_scene_presentation_->overlay_draw_list =
             canonical_viewer_hud_draw_list_;
         if (!next_canonical_viewer->render_pages.pages.empty())
@@ -6163,11 +6227,25 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                     audio_->OpeningMovieAvailableFrames();
                                 if (available_frames >= kOpeningMovieAudioRefillFrames)
                                 {
+                                    const std::size_t requested_samples =
+                                        static_cast<std::size_t>(
+                                            available_frames *
+                                            SdlAudioService::kChannelCount);
+                                    if (!opening_movie_audio_scratch_.valid() ||
+                                        requested_samples >
+                                            opening_movie_audio_scratch_.size())
+                                    {
+                                        log_->Warning("opening_movie",
+                                            "opening movie audio scratch buffer is unavailable "
+                                            "for refill");
+                                        source_failed = true;
+                                    }
+                                    else
+                                    {
                                     const auto output = std::span<std::int16_t>(
-                                        opening_movie_audio_scratch_)
-                                                            .first(static_cast<std::size_t>(
-                                                                available_frames *
-                                                                SdlAudioService::kChannelCount));
+                                        opening_movie_audio_scratch_.data(),
+                                        opening_movie_audio_scratch_.size())
+                                                            .first(requested_samples);
                                     auto decoded =
                                         opening_movie_player_->ReadAudioFrames(output);
                                     if (!decoded)
@@ -6237,6 +6315,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                                 opening_movie_audio_clock_ = clock_start->state;
                                             }
                                         }
+                                    }
                                     }
                                 }
                             }
@@ -6789,7 +6868,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             {
                 static_cast<void>(ToggleTelemetryHud());
             }
-            else if (telemetry_hud_enabled_)
+            else if (telemetry_and_panel_state_ != nullptr &&
+                     telemetry_and_panel_state_->telemetry_hud_enabled)
             {
                 RefreshCanonicalLevelViewerHud();
             }
@@ -6885,8 +6965,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             ? std::min<std::uint64_t>(
                   static_cast<std::uint64_t>(elapsed.count()), 10'000'000'000ULL)
             : 16'666'667ULL;
-        static_cast<void>(
-            frame_time_tracker_.RecordFrameNanoseconds(recorded_frame_ns));
+        if (telemetry_and_panel_state_ != nullptr)
+        {
+            static_cast<void>(
+                telemetry_and_panel_state_->frame_time_tracker.RecordFrameNanoseconds(
+                    recorded_frame_ns));
+        }
         if (movie_is_active)
             opening_movie_skip_armed_ = true;
 
@@ -7978,7 +8062,11 @@ std::expected<void, std::string> OmegaApp::ApplyFrontEndCommand(
     active_character_id_.reset();
     try
     {
-        briefing_room_session_.UpdateCampaignProgress(profiles::CampaignProgressState{});
+        if (telemetry_and_panel_state_ != nullptr)
+        {
+            telemetry_and_panel_state_->briefing_room_session.UpdateCampaignProgress(
+                profiles::CampaignProgressState{});
+        }
     }
     catch (...)
     {
@@ -8792,8 +8880,11 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .hud_active = s.hud_texture_handle.valid() && !s.hud_draw_list.empty(),
         .hud_update_count = s.hud_update_count,
         .hud_text = s.hud_last_text,
-        .telemetry_hud_enabled = telemetry_hud_enabled_,
-        .telemetry_hud_summary = frame_time_tracker_.FormatHudSummary(),
+        .telemetry_hud_enabled = telemetry_and_panel_state_ != nullptr &&
+                                 telemetry_and_panel_state_->telemetry_hud_enabled,
+        .telemetry_hud_summary = telemetry_and_panel_state_ != nullptr
+            ? telemetry_and_panel_state_->frame_time_tracker.FormatHudSummary()
+            : std::string{},
         .input_profile_conflict_free = s.input_profile_conflict_free,
         .input_profile_loaded_from_file = input_profile_loaded_from_file_,
         .audio_active_voices = s.audio_mixer ? s.audio_mixer->ActiveVoiceCount() : 0U,
@@ -9469,36 +9560,46 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         for (std::size_t e = 0U; e < event_count; ++e)
         {
             const gameplay::ProjectileEvent& ev = proj_events[e];
+            const bool is_local_projectile = (ev.owner_id == 1U);
             switch (ev.kind)
             {
             case gameplay::ProjectileEventKind::Bounce:
-                ++sandbox.projectile_bounces;
-                apply_noise_stimulus(gameplay::StealthNoiseEvent{
-                    .kind = gameplay::StealthNoiseKind::Impact,
-                    .position = ev.position,
-                    .radius = gameplay::DefaultNoiseRadius(
-                        gameplay::StealthNoiseKind::Impact),
-                    .intensity_scale = 1.0F,
-                });
+                if (is_local_projectile)
+                {
+                    ++sandbox.projectile_bounces;
+                    apply_noise_stimulus(gameplay::StealthNoiseEvent{
+                        .kind = gameplay::StealthNoiseKind::Impact,
+                        .position = ev.position,
+                        .radius = gameplay::DefaultNoiseRadius(
+                            gameplay::StealthNoiseKind::Impact),
+                        .intensity_scale = 1.0F,
+                    });
+                }
                 break;
             case gameplay::ProjectileEventKind::Impact:
-                apply_noise_stimulus(gameplay::StealthNoiseEvent{
-                    .kind = gameplay::StealthNoiseKind::Impact,
-                    .position = ev.position,
-                    .radius = gameplay::DefaultNoiseRadius(
-                        gameplay::StealthNoiseKind::Impact),
-                    .intensity_scale = 1.0F,
-                });
+                if (is_local_projectile)
+                {
+                    apply_noise_stimulus(gameplay::StealthNoiseEvent{
+                        .kind = gameplay::StealthNoiseKind::Impact,
+                        .position = ev.position,
+                        .radius = gameplay::DefaultNoiseRadius(
+                            gameplay::StealthNoiseKind::Impact),
+                        .intensity_scale = 1.0F,
+                    });
+                }
                 break;
             case gameplay::ProjectileEventKind::Detonated:
             {
-                ++sandbox.projectile_detonations;
-                apply_noise_stimulus(gameplay::StealthNoiseEvent{
-                    .kind = gameplay::StealthNoiseKind::Distraction,
-                    .position = ev.position,
-                    .radius = 28.0F,
-                    .intensity_scale = 1.0F,
-                });
+                if (is_local_projectile)
+                {
+                    ++sandbox.projectile_detonations;
+                    apply_noise_stimulus(gameplay::StealthNoiseEvent{
+                        .kind = gameplay::StealthNoiseKind::Distraction,
+                        .position = ev.position,
+                        .radius = 28.0F,
+                        .intensity_scale = 1.0F,
+                    });
+                }
                 if (sandbox.audio_mixer && !sandbox.fire_cue_clip.IsNull())
                 {
                     if (sandbox.audio_mixer->Play(sandbox.fire_cue_clip,
@@ -9508,13 +9609,13 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                     }
                 }
                 enqueue_rt_cue(sandbox.rt_detonate_cue_clip, 1.0F);
-                if (sandbox.mission_graph &&
+                if (is_local_projectile && sandbox.mission_graph &&
                     sandbox.mission_graph->NotifyOptionalBonusCompleted(kSandboxBonusId) > 0U)
                 {
                     objectives_progressed = true;
                     enqueue_rt_cue(sandbox.rt_objective_cue_clip, 0.85F);
                 }
-                if (sandbox.npc_count > 0U && ev.splash_radius > 0.0F)
+                if (is_local_projectile && sandbox.npc_count > 0U && ev.splash_radius > 0.0F)
                 {
                     std::array<asset::Float3IR, Sandbox3DState::kMaximumSandboxNpcs>
                         npc_positions{};
@@ -9962,7 +10063,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             }
 
             // Authoritative shared objective mask synchronization (fixed-point loop
-            // up to 16 iterations so prerequisites unlock downstream phases cleanly).
+            // bounded by active graph node count <= kMaxMissionObjectives so
+            // prerequisites unlock downstream phases cleanly for full 32-node DAGs).
             const std::uint32_t shared_mask =
                 sandbox.mp_session->shared_objective_mask() |
                 sandbox.mp_session->shared_checkpoint_mask();
@@ -9970,13 +10072,16 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             bool synced_any_objective = false;
             if (sandbox.mission_graph && shared_mask != 0U)
             {
-                const std::size_t node_count = std::min(
+                const std::size_t max_sync_iterations = std::min(
                     sandbox.mission_graph->NodeCount(),
+                    gameplay::kMaxMissionObjectives);
+                const std::size_t node_count = std::min(
+                    max_sync_iterations,
                     sandbox.mission_graph_definition.node_count);
-                for (std::size_t iter = 0U; iter < 16U; ++iter)
+                for (std::size_t iter = 0U; iter < max_sync_iterations; ++iter)
                 {
                     bool progressed_this_iter = false;
-                    for (std::size_t idx = 0U; idx < node_count && idx < 32U; ++idx)
+                    for (std::size_t idx = 0U; idx < node_count; ++idx)
                     {
                         const gameplay::MissionObjectiveNode& node =
                             sandbox.mission_graph_definition.nodes[idx];
@@ -10490,43 +10595,55 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
     if (host_ != nullptr && sandbox.hud_texture_handle.valid() &&
         !sandbox.hud_pixels.empty())
     {
-        const std::optional<gameplay::InventoryItem> active_item =
-            gameplay::GetActiveItem(sandbox.loadout);
         const std::size_t completed_objectives = sandbox.mission_graph
             ? sandbox.mission_graph->CompletedRequiredCount()
             : std::size_t{0U};
         const std::size_t total_objectives = sandbox.mission_graph
             ? sandbox.mission_graph->TotalRequiredCount()
             : std::size_t{kSandboxMissionRequiredCount};
-        const std::uint32_t display_phase = sandbox.mission_graph
-            ? SandboxMissionDisplayPhase(*sandbox.mission_graph,
-                  sandbox.mission_total_phases, sandbox.mission_node_phases,
-                  sandbox.mission_node_required)
-            : 1U;
-        std::string_view npc_label = "CLEAR";
-        for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
-        {
-            if (sandbox.npcs[i].health.alive)
-            {
-                npc_label = SandboxNpcHudLabel(sandbox.npcs[i].awareness.state);
-                break;
-            }
-        }
         const bool mp_active =
             sandbox.mp_session != nullptr && sandbox.mp_session->IsRunning();
-        std::string next_hud_text = FormatSandboxHudLine(
-            active_item ? active_item->magazine_ammo : std::uint16_t{0U},
-            active_item ? active_item->reserve_ammo : std::uint16_t{0U},
-            sandbox.loadout.active_slot, sandbox.camera_mode,
-            completed_objectives, total_objectives, display_phase,
-            sandbox.mission_total_phases, sandbox.player_health.hitpoints,
-            npc_label, sandbox.saved_checkpoint.has_value(),
-            mp_active, sandbox.mp_host_mode, sandbox.mp_remote_peer_count,
-            sandbox.player_in_cover);
-        if (telemetry_hud_enabled_)
+        const bool telemetry_enabled =
+            telemetry_and_panel_state_ != nullptr &&
+            telemetry_and_panel_state_->telemetry_hud_enabled;
+        std::string next_hud_text;
+        if (telemetry_enabled)
         {
-            next_hud_text += " | ";
-            next_hud_text += frame_time_tracker_.FormatHudSummary();
+            next_hud_text = FormatSandboxTelemetryHudLine(
+                telemetry_and_panel_state_->frame_time_tracker.FormatHudSummary(),
+                completed_objectives, total_objectives,
+                sandbox.player_health.hitpoints,
+                sandbox.saved_checkpoint.has_value(),
+                mp_active, sandbox.mp_host_mode,
+                sandbox.mp_remote_peer_count, sandbox.player_in_cover);
+        }
+        else
+        {
+            const std::optional<gameplay::InventoryItem> active_item =
+                gameplay::GetActiveItem(sandbox.loadout);
+            const std::uint32_t display_phase = sandbox.mission_graph
+                ? SandboxMissionDisplayPhase(*sandbox.mission_graph,
+                      sandbox.mission_total_phases, sandbox.mission_node_phases,
+                      sandbox.mission_node_required)
+                : 1U;
+            std::string_view npc_label = "CLEAR";
+            for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
+            {
+                if (sandbox.npcs[i].health.alive)
+                {
+                    npc_label = SandboxNpcHudLabel(sandbox.npcs[i].awareness.state);
+                    break;
+                }
+            }
+            next_hud_text = FormatSandboxHudLine(
+                active_item ? active_item->magazine_ammo : std::uint16_t{0U},
+                active_item ? active_item->reserve_ammo : std::uint16_t{0U},
+                sandbox.loadout.active_slot, sandbox.camera_mode,
+                completed_objectives, total_objectives, display_phase,
+                sandbox.mission_total_phases, sandbox.player_health.hitpoints,
+                npc_label, sandbox.saved_checkpoint.has_value(),
+                mp_active, sandbox.mp_host_mode, sandbox.mp_remote_peer_count,
+                sandbox.player_in_cover);
         }
         if (next_hud_text != sandbox.hud_last_text)
         {
@@ -10994,9 +11111,12 @@ bool OmegaApp::QueueCoopEventIfInMatch(
 
 void OmegaApp::SetTelemetryHudEnabled(const bool enabled) noexcept
 {
-    if (telemetry_hud_enabled_ == enabled)
+    if (telemetry_and_panel_state_ == nullptr ||
+        telemetry_and_panel_state_->telemetry_hud_enabled == enabled)
+    {
         return;
-    telemetry_hud_enabled_ = enabled;
+    }
+    telemetry_and_panel_state_->telemetry_hud_enabled = enabled;
     if (sandbox_3d_active())
     {
         try
@@ -11015,70 +11135,91 @@ void OmegaApp::SetTelemetryHudEnabled(const bool enabled) noexcept
 
 bool OmegaApp::ToggleTelemetryHud() noexcept
 {
-    SetTelemetryHudEnabled(!telemetry_hud_enabled_);
-    return telemetry_hud_enabled_;
+    if (telemetry_and_panel_state_ == nullptr)
+        return false;
+    SetTelemetryHudEnabled(!telemetry_and_panel_state_->telemetry_hud_enabled);
+    return telemetry_and_panel_state_->telemetry_hud_enabled;
 }
 
 bool OmegaApp::telemetry_hud_enabled() const noexcept
 {
-    return telemetry_hud_enabled_;
+    return telemetry_and_panel_state_ != nullptr &&
+           telemetry_and_panel_state_->telemetry_hud_enabled;
 }
 
 runtime::FrameTimeSnapshot OmegaApp::frame_time_snapshot() const noexcept
 {
-    return frame_time_tracker_.Snapshot();
+    return telemetry_and_panel_state_ != nullptr
+        ? telemetry_and_panel_state_->frame_time_tracker.Snapshot()
+        : runtime::FrameTimeSnapshot{};
 }
 
 const BriefingRoomSession& OmegaApp::briefing_room_session() const noexcept
 {
-    return briefing_room_session_;
+    if (telemetry_and_panel_state_ == nullptr)
+    {
+        static const BriefingRoomSession kMovedFromFallback{};
+        return kMovedFromFallback;
+    }
+    return telemetry_and_panel_state_->briefing_room_session;
 }
 
 const InteractiveControlsEditor& OmegaApp::controls_editor() const noexcept
 {
-    return controls_editor_;
+    if (telemetry_and_panel_state_ == nullptr)
+    {
+        static const InteractiveControlsEditor kMovedFromFallback{};
+        return kMovedFromFallback;
+    }
+    return telemetry_and_panel_state_->controls_editor;
 }
 
 void OmegaApp::SelectNextBriefingScene() noexcept
 {
-    briefing_room_session_.SelectNextScene();
+    if (telemetry_and_panel_state_ != nullptr)
+        telemetry_and_panel_state_->briefing_room_session.SelectNextScene();
 }
 
 void OmegaApp::SelectPreviousBriefingScene() noexcept
 {
-    briefing_room_session_.SelectPreviousScene();
+    if (telemetry_and_panel_state_ != nullptr)
+        telemetry_and_panel_state_->briefing_room_session.SelectPreviousScene();
 }
 
 void OmegaApp::SelectNextControlsAction() noexcept
 {
-    controls_editor_.SelectNextAction();
+    if (telemetry_and_panel_state_ != nullptr)
+        telemetry_and_panel_state_->controls_editor.SelectNextAction();
 }
 
 void OmegaApp::SelectPreviousControlsAction() noexcept
 {
-    controls_editor_.SelectPreviousAction();
+    if (telemetry_and_panel_state_ != nullptr)
+        telemetry_and_panel_state_->controls_editor.SelectPreviousAction();
 }
 
 std::expected<void, std::string> OmegaApp::CycleActiveControlsBinding()
 {
-    if (sdl_input_ == nullptr)
+    if (sdl_input_ == nullptr || telemetry_and_panel_state_ == nullptr)
     {
         return std::unexpected(
             std::string{"SDL input service is unavailable"});
     }
-    InteractiveControlsEditor candidate = controls_editor_;
+    InteractiveControlsEditor candidate =
+        telemetry_and_panel_state_->controls_editor;
     candidate.CycleSelectedPrimaryBinding();
     if (!sdl_input_->SetBindingProfile(candidate.profile()))
     {
         return std::unexpected(
             std::string{"failed to apply updated input binding profile"});
     }
-    controls_editor_ = std::move(candidate);
+    telemetry_and_panel_state_->controls_editor = std::move(candidate);
     if (diagnostic_scene_presentation_ &&
         diagnostic_scene_presentation_->sandbox)
     {
         Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
-        sandbox.input_profile = controls_editor_.profile();
+        sandbox.input_profile =
+            telemetry_and_panel_state_->controls_editor.profile();
         sandbox.input_profile_conflict_free =
             runtime::DetectConflicts(sandbox.input_profile).empty();
     }
@@ -11088,15 +11229,22 @@ std::expected<void, std::string> OmegaApp::CycleActiveControlsBinding()
 std::expected<void, std::string> OmegaApp::SaveActiveControlsProfile(
     std::optional<std::filesystem::path> explicit_path)
 {
+    if (telemetry_and_panel_state_ == nullptr)
+    {
+        return std::unexpected(
+            std::string{"input binding profile state is unavailable"});
+    }
     const std::optional<std::filesystem::path> target_path =
-        explicit_path.has_value() ? std::move(explicit_path)
-                                  : resolved_input_profile_path_;
+        explicit_path.has_value()
+            ? std::move(explicit_path)
+            : telemetry_and_panel_state_->resolved_input_profile_path;
     if (!target_path.has_value() || target_path->empty())
     {
         return std::unexpected(
             std::string{"input binding profile save path is unavailable"});
     }
-    const auto saved = controls_editor_.SaveToFile(*target_path);
+    const auto saved =
+        telemetry_and_panel_state_->controls_editor.SaveToFile(*target_path);
     if (!saved)
     {
         return std::unexpected(
@@ -11104,13 +11252,13 @@ std::expected<void, std::string> OmegaApp::SaveActiveControlsProfile(
             std::string(runtime::InputBindingErrorCodeName(saved.error().code)) +
             "]");
     }
-    resolved_input_profile_path_ = *target_path;
+    telemetry_and_panel_state_->resolved_input_profile_path = *target_path;
     return {};
 }
 
 void OmegaApp::TryRefreshBriefingRoomFromPersistence() noexcept
 {
-    if (native_persistence_ == nullptr ||
+    if (native_persistence_ == nullptr || telemetry_and_panel_state_ == nullptr ||
         !ActiveProfileIsConfirmed() || !ActiveCharacterIsConfirmed() ||
         !active_profile_id_.has_value() || !active_character_id_.has_value())
     {
@@ -11126,8 +11274,9 @@ void OmegaApp::TryRefreshBriefingRoomFromPersistence() noexcept
     try
     {
         profiles::CampaignProgressStore store(native_persistence_->database());
-        static_cast<void>(briefing_room_session_.RefreshFromStore(
-            store, *active_profile_id_, *active_character_id_));
+        static_cast<void>(
+            telemetry_and_panel_state_->briefing_room_session.RefreshFromStore(
+                store, *active_profile_id_, *active_character_id_));
     }
     catch (...)
     {

@@ -1402,15 +1402,6 @@ class LauncherWindow final
         ::InvalidateRect(window_, nullptr, FALSE);
     }
 
-    [[nodiscard]] static bool IsMalformedOrOversizedRecoveryDiagnostic(
-        const std::string_view diagnostic) noexcept
-    {
-        return diagnostic.find("unsafe") == std::string_view::npos &&
-               diagnostic.find("unable to") == std::string_view::npos &&
-               diagnostic.find("failed") == std::string_view::npos &&
-               diagnostic.find("could not be verified") == std::string_view::npos;
-    }
-
     void RefreshCrashRecoveryState()
     {
         prior_unclean_exit_detected_ = false;
@@ -1420,23 +1411,14 @@ class LauncherWindow final
             return;
         }
 
-        const auto inspection = InspectLauncherCrashRecovery(*configuration_path_);
-        if (inspection)
-        {
-            if (inspection->prior_unclean_exit || inspection->recommend_safe_mode)
-            {
-                prior_unclean_exit_detected_ = true;
-                prior_unclean_starts_ = inspection->consecutive_unclean_starts > 0U
-                                            ? inspection->consecutive_unclean_starts
-                                            : std::uint8_t{1U};
-            }
-            return;
-        }
-
-        if (IsMalformedOrOversizedRecoveryDiagnostic(inspection.error()))
+        const LauncherCrashRecoveryReport report =
+            InspectLauncherCrashRecoveryStatus(*configuration_path_);
+        if (report.NeedsSafeModeNotice())
         {
             prior_unclean_exit_detected_ = true;
-            prior_unclean_starts_ = 1U;
+            prior_unclean_starts_ = report.consecutive_unclean_starts > 0U
+                                        ? report.consecutive_unclean_starts
+                                        : std::uint8_t{1U};
         }
     }
 
@@ -1470,6 +1452,8 @@ class LauncherWindow final
             return;
         }
 
+        RefreshCrashRecoveryState();
+
         auto loaded = LoadLauncherPreferences(*configuration_path_);
         if (!loaded)
         {
@@ -1485,7 +1469,6 @@ class LauncherWindow final
                                         : SourceKind::ExtractedFolder;
             ValidateDataSource(*preferences_.data_source, kind);
         }
-        RefreshCrashRecoveryState();
         ApplyCrashRecoveryStatusBannerIfApplicable();
     }
 

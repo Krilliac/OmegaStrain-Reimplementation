@@ -444,11 +444,25 @@ void PrintUsage(std::ostream& out)
     std::uint32_t max_clients_seen = 0U;
     std::uint32_t peak_remote_snapshots = 0U;
     std::uint32_t host_pose_tick = 0U;
+    std::uint32_t expected_objective_mask = 0U;
+    std::uint32_t expected_slot_count = 0U;
     std::uint64_t coop_events_sent = 0U;
     std::uint64_t coop_events_received = 0U;
     std::array<bool, kMpMaxSquadSlots> expected_remote_slots{};
     std::array<std::uint64_t, kMpMaxSquadSlots> slot_peak_frames{};
     bool match_started = false;
+
+    const auto is_coop_ready = [&]() noexcept -> bool {
+        if (!cmd.coop_events)
+            return true;
+        return coop_events_sent >= 3U &&
+               expected_slot_count >= cmd.expected_clients &&
+               expected_objective_mask != 0U &&
+               (runner.shared_objective_mask() & expected_objective_mask) ==
+                   expected_objective_mask &&
+               coop_events_received >=
+                   static_cast<std::uint64_t>(expected_slot_count) * 2U;
+    };
 
     const auto deadline =
         start + std::chrono::milliseconds(cmd.timeout_ms);
@@ -459,6 +473,7 @@ void PrintUsage(std::ostream& out)
         const auto pre_vm = runner.ViewModel();
         if (pre_vm.state == MpSessionState::InMatch)
         {
+            expected_objective_mask |= ComputeOccupiedSlotMask(pre_vm);
             ++host_pose_tick;
             if (cmd.coop_events &&
                 !QueueScheduledCoopEventsForTick(
@@ -500,6 +515,7 @@ void PrintUsage(std::ostream& out)
                 for (std::uint8_t s = 1U; s < kMpMaxSquadSlots; ++s)
                     expected_remote_slots[s] = vm.slots[s].occupied;
             }
+            expected_objective_mask |= ComputeOccupiedSlotMask(vm);
 
             const auto snapshots = runner.RemotePeerSnapshots();
             std::uint32_t active_with_pose = 0U;
@@ -519,7 +535,7 @@ void PrintUsage(std::ostream& out)
                 peak_remote_snapshots = active_with_pose;
 
             std::uint64_t min_remote_frames = target_sync_ticks;
-            std::uint32_t expected_slot_count = 0U;
+            expected_slot_count = 0U;
             for (std::uint8_t s = 1U; s < kMpMaxSquadSlots; ++s)
             {
                 if (expected_remote_slots[s])
@@ -533,30 +549,58 @@ void PrintUsage(std::ostream& out)
             const std::uint64_t required_packets =
                 static_cast<std::uint64_t>(cmd.expected_clients) *
                 static_cast<std::uint64_t>(target_sync_ticks);
+            const bool pose_sync_ready =
+                host_pose_tick >= target_sync_ticks &&
+                expected_slot_count >= cmd.expected_clients &&
+                peak_remote_snapshots >= cmd.expected_clients &&
+                min_remote_frames >= 1U &&
+                runner.Stats().pose_packets_received >= required_packets;
+
             if (vm.connected_count <= 1U)
             {
-                if (host_pose_tick >= target_sync_ticks &&
-                    expected_slot_count >= cmd.expected_clients &&
-                    peak_remote_snapshots >= cmd.expected_clients &&
-                    min_remote_frames >= 1U &&
-                    runner.Stats().pose_packets_received >= required_packets)
+                if (cmd.coop_events)
                 {
-                    summary.sync_ticks = target_sync_ticks;
-                    summary.ticks_exchanged = target_sync_ticks;
-                    summary.ok = true;
+                    const auto drained = runner.DrainReceivedCoopEvents();
+                    coop_events_received += drained.size();
+                }
+
+                if (pose_sync_ready)
+                {
+                    if (is_coop_ready())
+                    {
+                        summary.sync_ticks = target_sync_ticks;
+                        summary.ticks_exchanged = target_sync_ticks;
+                        summary.ok = true;
+                        break;
+                    }
+                    // Pose sync completed, but co-op convergence has not yet
+                    // satisfied all invariants; keep polling until the
+                    // deadline before failing closed as coop_events_incomplete.
                 }
                 else
                 {
                     summary.error_category = "clients_disconnected_early";
+                    break;
                 }
-                break;
             }
         }
 
         const auto now_tp = std::chrono::steady_clock::now();
         if (now_tp >= deadline)
         {
-            summary.error_category = "timeout";
+            if (cmd.coop_events)
+            {
+                const auto drained = runner.DrainReceivedCoopEvents();
+                coop_events_received += drained.size();
+            }
+            if (cmd.coop_events && match_started && !is_coop_ready())
+            {
+                summary.error_category = "coop_events_incomplete";
+            }
+            else
+            {
+                summary.error_category = "timeout";
+            }
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(kPollWaitMs));

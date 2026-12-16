@@ -608,6 +608,100 @@ def test_three_process_coop_events_sync_session(exe: str, work: pathlib.Path) ->
         assert_true(c_json["packets_rejected"] == 0, f"coop-events client {idx} rejected != 0: {c_json}")
 
 
+def test_host_coop_events_fails_closed_without_client_coop_events(
+    exe: str, work: pathlib.Path
+) -> None:
+    port_file = work / "canary_coop_events_mismatch.port"
+    target_sync_ticks = 10
+    host_proc = subprocess.Popen(
+        [
+            exe,
+            "host",
+            "--bind", "127.0.0.1",
+            "--port", "0",
+            "--name", "CoopMismatchHost",
+            "--expected-clients", "1",
+            "--sync-ticks", str(target_sync_ticks),
+            "--coop-events",
+            "--port-file", str(port_file),
+            "--timeout-ms", "1500",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    join_proc: subprocess.Popen[str] | None = None
+    try:
+        bound_port = wait_for_port_file(port_file, host_proc)
+        join_proc = subprocess.Popen(
+            [
+                exe,
+                "join",
+                "--host", "127.0.0.1",
+                "--port", str(bound_port),
+                "--name", "PoseOnlyClient",
+                "--nonce", "401",
+                "--sync-ticks", str(target_sync_ticks),
+                "--timeout-ms", "1500",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        join_out, join_err = join_proc.communicate(timeout=10)
+        host_out, host_err = host_proc.communicate(timeout=10)
+    except Exception:
+        if host_proc.poll() is None:
+            host_proc.kill()
+        if join_proc is not None and join_proc.poll() is None:
+            join_proc.kill()
+        raise
+
+    forbidden_tokens = (
+        "canary_coop_events_mismatch",
+        str(work),
+        "CoopMismatchHost",
+        "PoseOnlyClient",
+    )
+
+    assert_true(
+        host_proc.returncode == 1,
+        f"coop-mismatch host expected rc=1, got rc={host_proc.returncode} out={host_out!r} err={host_err!r}",
+    )
+    for token in forbidden_tokens:
+        assert_true(
+            token not in host_out,
+            f"coop-mismatch host stdout leaked {token!r}: {host_out!r}",
+        )
+    host_json = parse_json_output(host_out, "coop-mismatch host")
+    assert_true(host_json["role"] == "host", f"coop-mismatch host role mismatch: {host_json}")
+    assert_true(host_json["ok"] is False, f"coop-mismatch host failed open: {host_json}")
+    assert_true(
+        host_json.get("error") == "coop_events_incomplete",
+        f"coop-mismatch host error != coop_events_incomplete: {host_json}",
+    )
+    assert_true(host_json["coop_events_mode"] is True, f"coop-mismatch host mode false: {host_json}")
+    assert_true(host_json["coop_events_sent"] >= 3, f"coop-mismatch host sent < 3: {host_json}")
+    assert_true(host_json["coop_events_received"] == 0, f"coop-mismatch host received != 0: {host_json}")
+    assert_true(
+        host_json["shared_objective_mask"] == 1,
+        f"coop-mismatch host shared_objective_mask != 1: {host_json}",
+    )
+    assert_true(
+        "coop_events_incomplete" in host_err,
+        f"coop-mismatch host stderr missing coop_events_incomplete: {host_err!r}",
+    )
+
+    assert_true(
+        join_proc.returncode == 0,
+        f"coop-mismatch client expected rc=0, got rc={join_proc.returncode} out={join_out!r} err={join_err!r}",
+    )
+    join_json = parse_json_output(join_out, "coop-mismatch client")
+    assert_true(join_json["role"] == "join", f"coop-mismatch client role mismatch: {join_json}")
+    assert_true(join_json["ok"] is True, f"coop-mismatch client not ok: {join_json}")
+    assert_true(join_json["coop_events_mode"] is False, f"coop-mismatch client mode true: {join_json}")
+
+
 def main() -> int:
     exe = sys.argv[1]
     work = pathlib.Path(sys.argv[2])
@@ -619,7 +713,8 @@ def main() -> int:
     test_three_process_pose_sync_session(exe, work)
     test_coop_events_requires_sync_ticks_returns_64(exe)
     test_three_process_coop_events_sync_session(exe, work)
-    print("omega_mp_node_process_contract: ALL 8 CONTRACTS PASSED")
+    test_host_coop_events_fails_closed_without_client_coop_events(exe, work)
+    print("omega_mp_node_process_contract: ALL 9 CONTRACTS PASSED")
     return 0
 
 

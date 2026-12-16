@@ -63,6 +63,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace omega::app
@@ -860,6 +861,72 @@ private:
         std::optional<Sandbox3DState> sandbox;
     };
 
+    using OpeningMovieAudioScratch = std::array<std::int16_t,
+        static_cast<std::size_t>(SdlAudioService::kOpeningMovieQueueCapacityFrames) *
+            SdlAudioService::kChannelCount>;
+
+    // Heap-owned fixed producer scratch for one complete native audio-ring refill.
+    // Wraps std::unique_ptr<OpeningMovieAudioScratch> (pointer-sized inline) so the
+    // 16 KB PCM buffer stays out of OmegaApp value/expected stack storage while
+    // keeping zero-allocation playback and range accessors (begin/end/data/size).
+    struct OpeningMovieAudioScratchBuffer final
+    {
+        std::unique_ptr<OpeningMovieAudioScratch> storage;
+
+        OpeningMovieAudioScratchBuffer() noexcept = default;
+        explicit OpeningMovieAudioScratchBuffer(
+            std::unique_ptr<OpeningMovieAudioScratch> allocated) noexcept
+            : storage(std::move(allocated))
+        {
+        }
+        OpeningMovieAudioScratchBuffer(OpeningMovieAudioScratchBuffer&&) noexcept = default;
+        OpeningMovieAudioScratchBuffer& operator=(
+            OpeningMovieAudioScratchBuffer&&) noexcept = default;
+        OpeningMovieAudioScratchBuffer(const OpeningMovieAudioScratchBuffer&) = delete;
+        OpeningMovieAudioScratchBuffer& operator=(
+            const OpeningMovieAudioScratchBuffer&) = delete;
+        ~OpeningMovieAudioScratchBuffer() noexcept = default;
+
+        [[nodiscard]] bool valid() const noexcept { return storage != nullptr; }
+        [[nodiscard]] std::int16_t* data() noexcept
+        {
+            return storage ? storage->data() : nullptr;
+        }
+        [[nodiscard]] const std::int16_t* data() const noexcept
+        {
+            return storage ? storage->data() : nullptr;
+        }
+        [[nodiscard]] std::size_t size() const noexcept
+        {
+            return storage ? storage->size() : 0U;
+        }
+        [[nodiscard]] std::int16_t* begin() noexcept { return data(); }
+        [[nodiscard]] std::int16_t* end() noexcept
+        {
+            return storage ? (storage->data() + storage->size()) : nullptr;
+        }
+        [[nodiscard]] const std::int16_t* begin() const noexcept { return data(); }
+        [[nodiscard]] const std::int16_t* end() const noexcept
+        {
+            return storage ? (storage->data() + storage->size()) : nullptr;
+        }
+    };
+
+    // Heap-owned telemetry, canonical-viewer HUD scratch, briefing-room session,
+    // and interactive-controls editor state. Indirection keeps FrameTimeTracker
+    // and panel models out of OmegaApp value/expected stack storage; allocated
+    // once at startup before Run.
+    struct AppTelemetryAndPanelState final
+    {
+        runtime::FrameTimeTracker frame_time_tracker{};
+        bool telemetry_hud_enabled = false;
+        std::string canonical_viewer_hud_last_text{};
+        std::vector<std::byte> canonical_viewer_hud_pixels{};
+        BriefingRoomSession briefing_room_session{};
+        InteractiveControlsEditor controls_editor{};
+        std::optional<std::filesystem::path> resolved_input_profile_path{};
+    };
+
     // [game/main/render thread, startup] Validates the complete scene-to-command projection before
     // publishing any app-owned presentation. Every successfully uploaded prefix is released if a
     // later upload or draw-list validation fails.
@@ -1006,9 +1073,8 @@ private:
         std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
         bool input_profile_loaded_from_file = false,
         std::optional<std::string> mp_player_name = std::nullopt,
-        BriefingRoomSession briefing_room_session = BriefingRoomSession{},
-        InteractiveControlsEditor controls_editor = InteractiveControlsEditor{},
-        std::optional<std::filesystem::path> resolved_input_profile_path = std::nullopt) noexcept;
+        std::unique_ptr<OpeningMovieAudioScratch> opening_movie_audio_scratch = nullptr,
+        std::unique_ptr<AppTelemetryAndPanelState> telemetry_and_panel_state = nullptr) noexcept;
 
     // Declaration order is ownership order; destruction is the required reverse order.
     std::unique_ptr<NativePersistence> native_persistence_;
@@ -1038,12 +1104,9 @@ private:
     // the host successfully. A later fresh keyboard/mouse press (or the
     // opt-in gamepad primary action) may then complete the modal boot sequence.
     bool opening_movie_skip_armed_ = false;
-    // Fixed producer scratch for one complete native audio-ring refill. It owns only decoded PCM
-    // and is never accessed by the SDL callback.
-    std::array<std::int16_t,
-        static_cast<std::size_t>(SdlAudioService::kOpeningMovieQueueCapacityFrames) *
-            SdlAudioService::kChannelCount>
-        opening_movie_audio_scratch_{};
+    // Heap-owned fixed producer scratch for one complete native audio-ring refill. It owns only
+    // decoded PCM, is allocated once before Run, and is never accessed by the SDL callback.
+    OpeningMovieAudioScratchBuffer opening_movie_audio_scratch_;
     OpeningMovieAudioClockState opening_movie_audio_clock_{};
     // Non-owning generation-scoped identity. The host remains the backend-resource owner and a
     // default-moved-from app cannot release this copied value because its host_ is null.
@@ -1172,11 +1235,6 @@ private:
     std::optional<runtime::LaunchMpJoinTarget> mp_join_target_;
     std::optional<std::string> mp_player_name_;
     bool input_profile_loaded_from_file_ = false;
-    runtime::FrameTimeTracker frame_time_tracker_{};
-    bool telemetry_hud_enabled_ = false;
-    std::string canonical_viewer_hud_last_text_{};
-    BriefingRoomSession briefing_room_session_{};
-    InteractiveControlsEditor controls_editor_{};
-    std::optional<std::filesystem::path> resolved_input_profile_path_;
+    std::unique_ptr<AppTelemetryAndPanelState> telemetry_and_panel_state_;
 };
 } // namespace omega::app

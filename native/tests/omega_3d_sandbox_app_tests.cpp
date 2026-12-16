@@ -625,6 +625,15 @@ constexpr omega::runtime::RenderClearColorRgba8 kExpectedTactical3DClearColor{
     event.key.repeat = false;
     return SDL_PushEvent(&event);
 }
+
+[[nodiscard]] std::uint32_t MeasureHudTextWidthPx(
+    const std::string_view text) noexcept
+{
+    std::uint32_t width = 4U;
+    for (const char ch : text)
+        width += (ch == ' ') ? 4U : 6U;
+    return width;
+}
 using Access = omega::app::detail::OmegaAppTestAccess;
 
 void TestCliFlagGating()
@@ -3515,67 +3524,289 @@ void TestLiveF3TelemetryHudOverlay(
     const omega::runtime::RuntimeSettings& settings)
 {
     // 22. Wave 11 live M8 FrameTimeTracker and F3 HUD telemetry overlay in --3d-sandbox.
-    auto config = omega::runtime::ParseConfigText("");
-    Check(config.has_value(), "telemetry HUD sandbox config parses");
-    if (!config)
+    {
+        auto config = omega::runtime::ParseConfigText("");
+        Check(config.has_value(), "telemetry HUD sandbox config parses");
+        if (!config)
+            return;
+
+        auto created = Access::CreateSandbox(std::move(*config), settings,
+            omega::runtime::ContentStartupState{}, false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+        Check(created.has_value(), "telemetry HUD 3D sandbox creates cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        const auto snap0 = app.sandbox_3d_snapshot();
+        Check(!app.telemetry_hud_enabled() &&
+                  app.frame_time_snapshot().total_frames_recorded == 0U &&
+                  snap0 && !snap0->telemetry_hud_enabled &&
+                  snap0->hud_text.find("AMMO ") == 0U &&
+                  snap0->hud_text.find("FT ") == std::string::npos,
+            "telemetry HUD starts disabled with zero frames recorded and clean default HUD line");
+
+        // Run 3 live DiagnosticPlay frames to populate FrameTimeTracker.
+        auto run3 = app.Run(3, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+        const auto ft3 = app.frame_time_snapshot();
+        Check(run3.has_value() && run3->rendered_frames == 3 &&
+                  ft3.total_frames_recorded >= 3U && ft3.sample_count >= 3U &&
+                  ft3.avg_ms > 0.0 && ft3.fps_avg > 0.0,
+            "running 3 live sandbox frames records >= 3 samples in FrameTimeTracker");
+
+        // Toggle telemetry HUD ON programmatically -> compact F3 line fits <= 448px.
+        Check(app.ToggleTelemetryHud() && app.telemetry_hud_enabled(),
+            "ToggleTelemetryHud enables telemetry overlay");
+        const auto snap_on = app.sandbox_3d_snapshot();
+        Check(snap_on && snap_on->telemetry_hud_enabled &&
+                  snap_on->telemetry_hud_summary.find("FT ") != std::string::npos &&
+                  snap_on->telemetry_hud_summary.find("AVG ") != std::string::npos &&
+                  snap_on->telemetry_hud_summary.find("P99 ") != std::string::npos &&
+                  snap_on->telemetry_hud_summary.find("FPS") != std::string::npos &&
+                  snap_on->hud_text.find("F3 ") == 0U &&
+                  snap_on->hud_text.find("FT ") != std::string::npos &&
+                  snap_on->hud_text.find("AVG ") != std::string::npos &&
+                  snap_on->hud_text.find("P99 ") != std::string::npos &&
+                  snap_on->hud_text.find("FPS") != std::string::npos &&
+                  snap_on->hud_text.find(snap_on->telemetry_hud_summary) != std::string::npos &&
+                  MeasureHudTextWidthPx(snap_on->hud_text) <= 448U,
+            "enabled telemetry HUD exposes compact F3 FT/AVG/P99/FPS line strictly <= 448px");
+
+        // Interactive F3 key toggles telemetry HUD OFF and back ON in DiagnosticPlay.
+        Check(PushKey(SDL_SCANCODE_F3, true), "F3 telemetry off keydown enqueues");
+        auto f3_off_run = app.Run(1);
+        Check(PushKey(SDL_SCANCODE_F3, false), "F3 telemetry off keyup enqueues");
+        const auto snap_f3_off = app.sandbox_3d_snapshot();
+        Check(f3_off_run.has_value() && !app.telemetry_hud_enabled() &&
+                  snap_f3_off && !snap_f3_off->telemetry_hud_enabled &&
+                  snap_f3_off->hud_text.find("AMMO ") == 0U &&
+                  snap_f3_off->hud_text.find("FT ") == std::string::npos,
+            "interactive F3 toggles telemetry HUD off cleanly and restores default HUD line");
+
+        Check(PushKey(SDL_SCANCODE_F3, true), "F3 telemetry on keydown enqueues");
+        auto f3_on_run = app.Run(1);
+        Check(PushKey(SDL_SCANCODE_F3, false), "F3 telemetry on keyup enqueues");
+        const auto snap_f3_on = app.sandbox_3d_snapshot();
+        Check(f3_on_run.has_value() && app.telemetry_hud_enabled() &&
+                  snap_f3_on && snap_f3_on->telemetry_hud_enabled &&
+                  snap_f3_on->hud_text.find("F3 ") == 0U &&
+                  snap_f3_on->hud_text.find("FT ") != std::string::npos &&
+                  snap_f3_on->hud_text.find("AVG ") != std::string::npos &&
+                  snap_f3_on->hud_text.find("P99 ") != std::string::npos &&
+                  snap_f3_on->hud_text.find("FPS") != std::string::npos &&
+                  MeasureHudTextWidthPx(snap_f3_on->hud_text) <= 448U &&
+                  app.frame_time_snapshot().total_frames_recorded >= 5U,
+            "interactive F3 toggles telemetry HUD back on strictly <= 448px with updated frame count");
+
+        Access::ReleaseDiagnosticScene(app);
+        Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "telemetry HUD sandbox teardown leaves 0 resident meshes");
+    }
+
+    // Verify worst-case simultaneous HUD badges (CVR + CHK + MP host) with F3 enabled
+    // remain completely untruncated inside the 448px HUD strip.
+    {
+        const auto scene_path = LocateResearchFacilityScene();
+        Check(scene_path.has_value(),
+            "full-badge telemetry HUD locates research_facility.ooscene");
+        if (!scene_path)
+            return;
+
+        std::ifstream in(*scene_path, std::ios::binary);
+        const std::string scene_text(
+            (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        auto parsed = omega::asset::ParseProjectSceneSource(scene_text);
+        Check(parsed.has_value(),
+            "full-badge telemetry HUD parses research_facility.ooscene");
+        if (!parsed)
+            return;
+        auto compiled = omega::asset::CompileProjectSceneToCookedPackage(*parsed);
+        Check(compiled.has_value(),
+            "full-badge telemetry HUD compiles research_facility package");
+        if (!compiled)
+            return;
+        auto cooked_scene = omega::runtime::LoadCookedSandboxSceneFromPackage(*compiled);
+        Check(cooked_scene.has_value(),
+            "full-badge telemetry HUD loads CookedSandboxScene");
+        if (!cooked_scene)
+            return;
+        auto full_cfg = omega::runtime::ParseConfigText("");
+        Check(full_cfg.has_value(), "full-badge telemetry HUD config parses");
+        if (!full_cfg)
+            return;
+
+        auto created_full = Access::CreateSandbox(std::move(*full_cfg), settings,
+            omega::runtime::ContentStartupState{}, false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            false, std::nullopt, std::move(*cooked_scene), std::nullopt, nullptr,
+            std::uint16_t{0U}, std::nullopt, std::nullopt, std::string{"HudHost"});
+        Check(created_full.has_value(),
+            "full-badge telemetry HUD sandbox creates cleanly");
+        if (!created_full)
+            return;
+
+        auto full_app = std::move(*created_full);
+        auto full_run = full_app.Run(3, -1,
+            omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+        constexpr float kDt = 1.0F / 60.0F;
+        for (int i = 0; i < 12; ++i)
+            static_cast<void>(full_app.StepSandbox3D({.move_forward = 1.0F}, kDt));
+        static_cast<void>(
+            full_app.StepSandbox3D({.toggle_cover_pressed = true}, kDt));
+        const auto chk = full_app.CaptureSandbox3DCheckpoint();
+        Check(full_run.has_value() && chk.has_value() &&
+                  full_app.ToggleTelemetryHud(),
+            "full-badge sandbox activates cover, checkpoint, MP host, and F3 telemetry HUD");
+
+        const auto snap_full = full_app.sandbox_3d_snapshot();
+        Check(snap_full && snap_full->telemetry_hud_enabled &&
+                  snap_full->player_in_cover && snap_full->checkpoint_saved &&
+                  snap_full->mp_session_active &&
+                  snap_full->hud_text.find("F3 ") == 0U &&
+                  snap_full->hud_text.find("FT ") != std::string::npos &&
+                  snap_full->hud_text.find("AVG ") != std::string::npos &&
+                  snap_full->hud_text.find("P99 ") != std::string::npos &&
+                  snap_full->hud_text.find("FPS") != std::string::npos &&
+                  snap_full->hud_text.find("CVR") != std::string::npos &&
+                  snap_full->hud_text.find("CHK") != std::string::npos &&
+                  snap_full->hud_text.find("MP H:0") != std::string::npos &&
+                  MeasureHudTextWidthPx(snap_full->hud_text) <= 448U,
+            "full-badge F3 telemetry HUD (CVR + CHK + MP H:0) displays FT/AVG/P99/FPS strictly <= 448px");
+
+        Access::ReleaseDiagnosticScene(full_app);
+        Check(Access::HostMeshSnapshot(full_app).resident_slots == 0U,
+            "full-badge telemetry HUD teardown leaves 0 resident meshes");
+    }
+}
+
+void TestRemoteThrowableDetonationDoesNotEcho(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 24. Wave 11 regression: a remote ThrowableToss visual proxy detonating while
+    //     the mission is InProgress must play its audio cue without mutating local
+    //     bounce/detonation/stealth counters, completing the optional bonus, or
+    //     echoing ObjectiveCompleted back over UDP.
+    auto host_cfg = omega::runtime::ParseConfigText("");
+    auto client_cfg = omega::runtime::ParseConfigText("");
+    Check(host_cfg.has_value() && client_cfg.has_value(),
+        "remote-throwable regression sandbox configs parse");
+    if (!host_cfg || !client_cfg)
         return;
 
-    auto created = Access::CreateSandbox(std::move(*config), settings,
+    auto created_host = Access::CreateSandbox(std::move(*host_cfg), settings,
         omega::runtime::ContentStartupState{}, false,
-        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
-    Check(created.has_value(), "telemetry HUD 3D sandbox creates cleanly");
-    if (!created)
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+        std::uint16_t{0U}, std::nullopt, std::nullopt, std::string{"HostThrower"});
+    Check(created_host.has_value(), "remote-throwable host OmegaApp creates cleanly");
+    if (!created_host)
         return;
 
-    auto app = std::move(*created);
-    const auto snap0 = app.sandbox_3d_snapshot();
-    Check(!app.telemetry_hud_enabled() &&
-              app.frame_time_snapshot().total_frames_recorded == 0U &&
-              snap0 && !snap0->telemetry_hud_enabled &&
-              snap0->hud_text.find("FT ") == std::string::npos,
-        "telemetry HUD starts disabled with zero frames recorded and clean default HUD line");
+    auto host_app = std::move(*created_host);
+    const auto host_snap0 = host_app.sandbox_3d_snapshot();
+    Check(host_snap0 && host_snap0->mp_session_active && host_snap0->mp_is_host &&
+              host_snap0->mp_bound_port != 0U,
+        "remote-throwable host binds an ephemeral loopback UDP port");
+    if (!host_snap0 || host_snap0->mp_bound_port == 0U)
+        return;
 
-    // Run 3 live DiagnosticPlay frames to populate FrameTimeTracker.
-    auto run3 = app.Run(3, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
-    const auto ft3 = app.frame_time_snapshot();
-    Check(run3.has_value() && run3->rendered_frames == 3 &&
-              ft3.total_frames_recorded >= 3U && ft3.sample_count >= 3U &&
-              ft3.avg_ms > 0.0 && ft3.fps_avg > 0.0,
-        "running 3 live sandbox frames records >= 3 samples in FrameTimeTracker");
+    const omega::runtime::LaunchMpJoinTarget join_target{
+        .ipv4_octets = {127U, 0U, 0U, 1U},
+        .port = host_snap0->mp_bound_port,
+    };
+    auto created_client = Access::CreateSandbox(std::move(*client_cfg), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+        std::nullopt, join_target, std::nullopt, std::string{"ClientReceiver"});
+    Check(created_client.has_value(), "remote-throwable client OmegaApp creates cleanly");
+    if (!created_client)
+        return;
 
-    // Toggle telemetry HUD ON programmatically -> HUD string appends FT ... FPS immediately.
-    Check(app.ToggleTelemetryHud() && app.telemetry_hud_enabled(),
-        "ToggleTelemetryHud enables telemetry overlay");
-    const auto snap_on = app.sandbox_3d_snapshot();
-    Check(snap_on && snap_on->telemetry_hud_enabled &&
-              snap_on->telemetry_hud_summary.find("FT ") != std::string::npos &&
-              snap_on->telemetry_hud_summary.find("FPS") != std::string::npos &&
-              snap_on->hud_text.find(snap_on->telemetry_hud_summary) != std::string::npos,
-        "enabled telemetry HUD exposes FT/FPS summary and appends it to sandbox hud_text");
+    auto client_app = std::move(*created_client);
+    constexpr float kDt = 1.0F / 60.0F;
+    auto pump_pair = [&](const omega::app::Sandbox3DInput& host_in,
+                         const omega::app::Sandbox3DInput& client_in) {
+        static_cast<void>(host_app.StepSandbox3D(host_in, kDt));
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        static_cast<void>(client_app.StepSandbox3D(client_in, kDt));
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    };
 
-    // Interactive F3 key toggles telemetry HUD OFF and back ON in DiagnosticPlay.
-    Check(PushKey(SDL_SCANCODE_F3, true), "F3 telemetry off keydown enqueues");
-    auto f3_off_run = app.Run(1);
-    Check(PushKey(SDL_SCANCODE_F3, false), "F3 telemetry off keyup enqueues");
-    const auto snap_f3_off = app.sandbox_3d_snapshot();
-    Check(f3_off_run.has_value() && !app.telemetry_hud_enabled() &&
-              snap_f3_off && !snap_f3_off->telemetry_hud_enabled &&
-              snap_f3_off->hud_text.find("FT ") == std::string::npos,
-        "interactive F3 toggles telemetry HUD off cleanly");
+    bool both_in_match = false;
+    for (int step = 0; step < 40; ++step)
+    {
+        pump_pair({}, {});
+        const auto hs = host_app.sandbox_3d_snapshot();
+        const auto cs = client_app.sandbox_3d_snapshot();
+        if (hs && cs && hs->mp_remote_peers_with_pose == 1U &&
+            cs->mp_remote_peers_with_pose == 1U)
+        {
+            both_in_match = true;
+            break;
+        }
+    }
+    Check(both_in_match, "remote-throwable host and client reach InMatch");
 
-    Check(PushKey(SDL_SCANCODE_F3, true), "F3 telemetry on keydown enqueues");
-    auto f3_on_run = app.Run(1);
-    Check(PushKey(SDL_SCANCODE_F3, false), "F3 telemetry on keyup enqueues");
-    const auto snap_f3_on = app.sandbox_3d_snapshot();
-    Check(f3_on_run.has_value() && app.telemetry_hud_enabled() &&
-              snap_f3_on && snap_f3_on->telemetry_hud_enabled &&
-              snap_f3_on->hud_text.find("FT ") != std::string::npos &&
-              app.frame_time_snapshot().total_frames_recorded >= 5U,
-        "interactive F3 toggles telemetry HUD back on with updated frame count");
+    if (both_in_match)
+    {
+        // Host tosses one throwable; pump just until client spawns the visual proxy
+        // (well before the 1.25s = 75-frame fuse expires on the host).
+        pump_pair({.throw_pressed = true}, {});
+        bool remote_spawned = false;
+        for (int step = 0; step < 20; ++step)
+        {
+            const auto cs = client_app.sandbox_3d_snapshot();
+            if (cs && cs->mp_remote_projectiles_spawned >= 1U)
+            {
+                remote_spawned = true;
+                break;
+            }
+            pump_pair({}, {});
+        }
+        Check(remote_spawned,
+            "receiving peer spawns remote ThrowableToss visual proxy");
 
-    Access::ReleaseDiagnosticScene(app);
-    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
-        "telemetry HUD sandbox teardown leaves 0 resident meshes");
+        if (remote_spawned)
+        {
+            const auto client_before = client_app.sandbox_3d_snapshot();
+            const std::uint32_t audio_voices_before =
+                client_before ? client_before->audio_voices_triggered : 0U;
+
+            // Step ONLY the receiving peer for 90 frames (1.5s > 1.25s fuse,
+            // < 5.0s heartbeat timeout) so the remote visual proxy bounces and
+            // detonates locally while the mission remains InProgress and the host
+            // has not published any ObjectiveCompleted event.
+            for (int step = 0; step < 90; ++step)
+            {
+                static_cast<void>(client_app.StepSandbox3D({}, kDt));
+            }
+
+            const auto client_after = client_app.sandbox_3d_snapshot();
+            Check(client_after &&
+                      client_after->mission_outcome ==
+                          omega::gameplay::MissionOutcome::InProgress &&
+                      client_after->mp_remote_projectiles_spawned >= 1U &&
+                      client_after->active_projectile_count == 0U &&
+                      client_after->projectile_bounces == 0U &&
+                      client_after->projectile_detonations == 0U &&
+                      client_after->stealth_noise_alerts_triggered == 0U &&
+                      client_after->mp_coop_events_sent == 0U &&
+                      !client_after->mission_graph_bonus_completed &&
+                      client_after->audio_voices_triggered > audio_voices_before,
+                "remote ThrowableToss visual proxy detonates with audio cue but zero local bounce/detonation/stealth/bonus mutations or ObjectiveCompleted echo");
+        }
+    }
+
+    Access::ReleaseDiagnosticScene(client_app);
+    Access::ReleaseDiagnosticScene(host_app);
+    Check(Access::HostMeshSnapshot(client_app).resident_slots == 0U &&
+              Access::HostMeshSnapshot(host_app).resident_slots == 0U,
+        "remote-throwable regression teardown releases all GPU meshes cleanly");
+
+    // Release SDL GPU/audio/input clients on both peers before either SdlPlatformService calls SDL_Quit().
+    Access::ReleaseSdlServicesBeforePeerQuit(client_app);
+    Access::ReleaseSdlServicesBeforePeerQuit(host_app);
 }
 
 void TestLiveBriefingRoomAndInteractiveControlsEditor(
@@ -3775,6 +4006,7 @@ int main()
     TestLiveTwoInstanceCoopEventsAndMissionConvergence(settings);
     TestLiveF3TelemetryHudOverlay(settings);
     TestLiveBriefingRoomAndInteractiveControlsEditor(settings);
+    TestRemoteThrowableDetonationDoesNotEcho(settings);
 
     if (failures != 0)
     {

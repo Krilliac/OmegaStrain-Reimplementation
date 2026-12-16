@@ -2,6 +2,7 @@
 
 #include "omega/runtime/crash_recovery_sentinel.h"
 
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -9,6 +10,30 @@
 
 namespace omega::launcher
 {
+// Typed launcher-facing crash-recovery classification so UI hosts never need
+// to parse error prose or include runtime headers directly.
+enum class LauncherCrashRecoveryStatus : std::uint8_t
+{
+    Clean = 0U,
+    SafeModeRecommended,
+    MalformedSentinel,
+    Unavailable,
+};
+
+// Owned, trivially copyable value summary of sibling sentinel inspection.
+// Carries no filesystem handles, host paths, or raw sentinel contents.
+struct LauncherCrashRecoveryReport final
+{
+    LauncherCrashRecoveryStatus status = LauncherCrashRecoveryStatus::Clean;
+    std::uint8_t consecutive_unclean_starts = 0U;
+
+    [[nodiscard]] constexpr bool NeedsSafeModeNotice() const noexcept
+    {
+        return status == LauncherCrashRecoveryStatus::SafeModeRecommended ||
+               status == LauncherCrashRecoveryStatus::MalformedSentinel;
+    }
+};
+
 // User choices owned by the prelaunch application. The game continues to
 // consume these values through the project-owned runtime configuration grammar.
 struct LauncherPreferences
@@ -40,6 +65,12 @@ struct LauncherPreferences
 // if `config_path` is empty or does not name a regular file leaf.
 [[nodiscard]] std::filesystem::path DefaultLauncherCrashSentinelPath(
     const std::filesystem::path& config_path);
+
+// [launcher UI thread] Inspects the sibling crash-recovery sentinel next to
+// `config_path` and classifies the result into a typed status without exposing
+// host paths or sentinel file contents.
+[[nodiscard]] LauncherCrashRecoveryReport InspectLauncherCrashRecoveryStatus(
+    const std::filesystem::path& config_path) noexcept;
 
 // [launcher UI thread] Inspects the sibling crash-recovery sentinel next to
 // `config_path`. Missing sentinels resolve cleanly with `sentinel_present == false`.

@@ -855,7 +855,7 @@ int main(const int argc, char** argv)
             {
                 *settings = omega::runtime::ApplySafeModeDefaults(*settings);
                 std::cout << "OpenOmega crash recovery: safe mode enabled "
-                             "(prior_unclean_starts="
+                             "(consecutive_unclean_starts="
                           << static_cast<unsigned int>(
                                  session->consecutive_unclean_starts)
                           << ")\n";
