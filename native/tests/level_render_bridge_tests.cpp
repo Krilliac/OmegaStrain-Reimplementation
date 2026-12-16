@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -535,7 +536,8 @@ void TestOutOfRangeEnumsAndTextureStoreLookup()
     if (service)
     {
         LevelManifestIR manifest;
-        manifest.texture_sources.push_back(SourceLocator{.game_path = "gamedata/synth/tex.hog"});
+        manifest.texture_sources.push_back(
+            SourceLocator{.game_path = "gamedata/synth/tex.hog", .hog_entries = {}});
         const auto store = LevelTextureStore::Open(*service, manifest);
         Check(store.has_value() && store->size() == 2U, "opened synthetic LevelTextureStore");
         if (store)
@@ -655,6 +657,206 @@ void TestOutOfRangeEnumsAndTextureStoreLookup()
                     cells, cats, &*store, static_cast<LevelTextureNameCandidatePolicy>(99U));
                 Check(!bad_pol && bad_pol.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
                     "multi-cell preview batch rejects out-of-range lookup_policy enum");
+            }
+        }
+    }
+
+    std::filesystem::remove_all(root, ec);
+}
+
+void TestMaterialIndexResolutionAndCache()
+{
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("omega-level-render-bridge-matidx-" + std::to_string(stamp));
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root / "GAMEDATA" / "SYNTH", ec);
+    Check(!ec, "created synthetic matidx store root");
+    if (ec)
+        return;
+
+    auto write_text = [](const std::filesystem::path& p, const std::string_view s) {
+        std::ofstream f(p, std::ios::binary);
+        f.write(s.data(), static_cast<std::streamsize>(s.size()));
+        return f.good();
+    };
+    auto write_bytes = [](const std::filesystem::path& p, const std::vector<std::byte>& b) {
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        return f.good();
+    };
+
+    const bool wrote_root =
+        write_text(root / "SYSTEM.CNF",
+                   "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n") &&
+        write_text(root / "SCUS_972.64", "synthetic") &&
+        write_bytes(root / "GAMEDATA" / "SYNTH" / "TEX.HOG",
+                    MakeSyntheticHog({
+                        {"ALPHA.TDX", {std::byte{1}}},
+                        {"BETA.TDX", {std::byte{2}}},
+                        {"DUP.TDX", {std::byte{3}}},
+                    })) &&
+        write_bytes(root / "GAMEDATA" / "SYNTH" / "MAPTEX.HOG",
+                    MakeSyntheticHog({
+                        {"DUP.TDX", {std::byte{4}}},
+                    }));
+    Check(wrote_root, "wrote synthetic matidx GameDataService root");
+
+    const auto service = GameDataService::Open({.root = root});
+    Check(service.has_value(), "opened synthetic matidx GameDataService");
+    if (service)
+    {
+        LevelManifestIR manifest;
+        manifest.texture_sources.push_back(
+            SourceLocator{.game_path = "gamedata/synth/tex.hog", .hog_entries = {}});
+        manifest.texture_sources.push_back(
+            SourceLocator{.game_path = "gamedata/synth/maptex.hog", .hog_entries = {}});
+        const auto store = LevelTextureStore::Open(*service, manifest);
+        Check(store.has_value() && store->size() == 4U,
+              "opened synthetic matidx LevelTextureStore with 4 locators");
+        if (store)
+        {
+            // Determine exact store indices for ALPHA.TDX and BETA.TDX (sorted by SourceLocator).
+            std::optional<std::size_t> alpha_idx;
+            std::optional<std::size_t> beta_idx;
+            for (std::size_t i = 0U; i < store->size(); ++i)
+            {
+                const auto name = store->TerminalMemberNameAt(i);
+                if (name && *name == "ALPHA.TDX")
+                    alpha_idx = i;
+                if (name && *name == "BETA.TDX")
+                    beta_idx = i;
+            }
+            Check(alpha_idx.has_value() && beta_idx.has_value(),
+                  "located ALPHA.TDX and BETA.TDX store indices");
+
+            // Catalog where positional names[mesh_index] intentionally disagrees with
+            // materials[material_index].name_indices[0].
+            MaterialCatalogIR catalog;
+            catalog.names = {
+                "UNRELATED_LONG_NAME_PLACEHOLDER.TDX",
+                "BETA",
+                "ALPHA.TDX",
+                "DUP.TDX",
+            };
+            catalog.materials = {
+                MaterialCatalogEntryIR{.name_indices = {2U, 0U, 0U}, .name_count = 1U}, // -> ALPHA.TDX
+                MaterialCatalogEntryIR{.name_indices = {1U, 2U, 0U}, .name_count = 2U}, // -> BETA
+                MaterialCatalogEntryIR{.name_indices = {0U, 0U, 0U}, .name_count = 0U}, // empty
+                MaterialCatalogEntryIR{.name_indices = {99U, 0U, 0U}, .name_count = 1U}, // oob name
+                MaterialCatalogEntryIR{.name_indices = {3U, 0U, 0U}, .name_count = 1U}, // ambiguous DUP
+            };
+
+            VumVisualGeometryIR geom;
+            auto m0 = MakeValidTriangleMesh(0.0F);
+            m0.material_index = 1U; // -> BETA (extension elision)
+            auto m1 = MakeValidTriangleMesh(1.0F);
+            m1.material_index = 0U; // -> ALPHA.TDX
+            auto m2 = MakeValidTriangleMesh(2.0F);
+            m2.material_index = 99U; // out-of-range: must NOT fall back to names[2] ("ALPHA.TDX")!
+            auto m3 = MakeValidTriangleMesh(3.0F);
+            m3.material_index = 2U; // name_count == 0 -> unmatched
+            auto m4 = MakeValidTriangleMesh(4.0F);
+            m4.material_index = 3U; // oob name_indices[0] -> unmatched
+            auto m5 = MakeValidTriangleMesh(5.0F);
+            m5.material_index = 1U; // repeat BETA -> cache hit
+            auto m6 = MakeValidTriangleMesh(6.0F);
+            m6.material_index = 4U; // ambiguous DUP.TDX -> unmatched
+            auto m7 = MakeValidTriangleMesh(7.0F);
+            m7.material_index = 4U; // repeat ambiguous DUP.TDX -> cached unmatched
+            geom.meshes = {m0, m1, m2, m3, m4, m5, m6, m7};
+
+            constexpr auto kPolicy =
+                LevelTextureNameCandidatePolicy::NormalizedExactThenOneTerminalExtensionElision;
+            const auto built = BuildLevelRenderMeshes(geom, &catalog, &*store, kPolicy);
+            Check(built.has_value() && built->size() == 8U,
+                  "BuildLevelRenderMeshes resolves material_index candidates cleanly");
+            if (built && built->size() == 8U)
+            {
+                Check((*built)[0].material_name == "BETA" &&
+                          (*built)[0].texture_index == beta_idx,
+                      "mesh 0 material_index=1 resolves BETA via materials[1].name_indices[0]");
+                Check((*built)[1].material_name == "ALPHA.TDX" &&
+                          (*built)[1].texture_index == alpha_idx,
+                      "mesh 1 material_index=0 resolves ALPHA.TDX via materials[0].name_indices[0]");
+                Check((*built)[2].material_name.empty() &&
+                          !(*built)[2].texture_index.has_value(),
+                      "mesh 2 out-of-range material_index fails soft without misbinding names[2]");
+                Check((*built)[3].material_name.empty() &&
+                          !(*built)[3].texture_index.has_value(),
+                      "mesh 3 zero name_count material fails soft to unmatched");
+                Check((*built)[4].material_name.empty() &&
+                          !(*built)[4].texture_index.has_value(),
+                      "mesh 4 out-of-range name_indices[0] fails soft to unmatched");
+                Check((*built)[5].material_name == "BETA" &&
+                          (*built)[5].texture_index == beta_idx,
+                      "mesh 5 repeated material_index hits cache with exact store index");
+                Check((*built)[6].material_name == "DUP.TDX" &&
+                          !(*built)[6].texture_index.has_value() &&
+                          (*built)[7].material_name == "DUP.TDX" &&
+                          !(*built)[7].texture_index.has_value(),
+                      "ambiguous DUP.TDX across two HOG sources stays unmatched on miss and cache hit");
+            }
+
+            // BuildLevelVisualPreviewBatch with material_index + legacy nullopt cell.
+            VumVisualGeometryIR legacy_cell;
+            legacy_cell.meshes.push_back(MakeValidTriangleMesh(10.0F)); // material_index == nullopt
+            MaterialCatalogIR legacy_cat;
+            legacy_cat.names = {"ALPHA.TDX"};
+
+            const std::array<VumVisualGeometryIR, 2U> cells{geom, legacy_cell};
+            const std::array<MaterialCatalogIR, 2U> cats{catalog, legacy_cat};
+            const auto preview =
+                BuildLevelVisualPreviewBatch(cells, cats, &*store, kPolicy);
+            Check(preview.has_value() && preview->meshes.size() == 9U,
+                  "BuildLevelVisualPreviewBatch resolves material_index and legacy fallback cells");
+            if (preview && preview->meshes.size() == 9U)
+            {
+                Check(preview->accounting.cells_processed == 2U &&
+                          preview->accounting.meshes_emitted == 9U &&
+                          preview->accounting.matched_texture_meshes == 4U &&
+                          preview->accounting.untextured_meshes == 5U &&
+                          preview->accounting.skipped_empty_cells == 0U,
+                      "preview batch accounting matches 4 matched + 5 untextured meshes");
+                Check(preview->meshes[0].texture_index == beta_idx &&
+                          preview->meshes[1].texture_index == alpha_idx &&
+                          preview->meshes[2].material_name.empty() &&
+                          !preview->meshes[2].texture_index.has_value() &&
+                          preview->meshes[5].texture_index == beta_idx &&
+                          preview->meshes[8].material_name == "ALPHA.TDX" &&
+                          preview->meshes[8].texture_index == alpha_idx,
+                      "preview batch preserves material_index bindings and legacy positional fallback");
+            }
+
+            // Preflight max_output_bytes in BuildLevelVisualPreviewBatch accounts the resolved
+            // material_index name length ("BETA" = 4B), NOT names[0] (35B).
+            {
+                VumVisualGeometryIR single_cell;
+                single_cell.meshes.push_back(m0); // 3 verts, 3 indices, material_index=1 -> "BETA" (4B)
+                const std::uint64_t exact_bytes =
+                    sizeof(OwnedTexturedMeshGeometry) +
+                    3U * sizeof(Float3IR) +
+                    3U * sizeof(std::array<float, 2>) +
+                    3U * sizeof(std::uint32_t) +
+                    std::string_view("BETA").size();
+                LevelRenderBridgeLimits exact_limits{};
+                exact_limits.max_output_bytes = exact_bytes;
+                const std::array<VumVisualGeometryIR, 1U> one_cell{single_cell};
+                const std::array<MaterialCatalogIR, 1U> one_cat{catalog};
+                const auto ok_exact = BuildLevelVisualPreviewBatch(
+                    one_cell, one_cat, &*store, kPolicy, exact_limits);
+                Check(ok_exact.has_value() && ok_exact->meshes.size() == 1U,
+                      "preview batch preflight accounts resolved material_index name bytes exactly");
+
+                LevelRenderBridgeLimits one_below = exact_limits;
+                one_below.max_output_bytes = exact_bytes - 1U;
+                const auto fail_below = BuildLevelVisualPreviewBatch(
+                    one_cell, one_cat, &*store, kPolicy, one_below);
+                Check(!fail_below &&
+                          fail_below.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+                      "preview batch preflight rejects one byte below resolved material_index name");
             }
         }
     }
@@ -1490,6 +1692,7 @@ int main()
     TestExpandIndexed8();
     TestExpandIndexed4AndLimits();
     TestOutOfRangeEnumsAndTextureStoreLookup();
+    TestMaterialIndexResolutionAndCache();
     TestExpandPacked32();
     TestExpandIndexed8Packed32RoundTrip();
     TestExpandIndexed4Packed32RoundTrip();

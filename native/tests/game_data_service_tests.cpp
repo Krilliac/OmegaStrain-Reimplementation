@@ -2753,6 +2753,37 @@ void RunRichIsoLoaderTests(const std::int64_t nonce)
                         }
                     }
                 }
+
+                // Caller-tightened maximum_items (< standalone default) remains enforced rather
+                // than being widened by the whole-level diagnostic default item allowance.
+                {
+                    auto tight_items_cfg =
+                        omega::content::GameDataServiceConfig{.root = diag_iso_path};
+                    tight_items_cfg.decode_limits.maximum_items = 30U;
+                    auto tight_items_svc =
+                        omega::content::GameDataService::Open(std::move(tight_items_cfg));
+                    Check(tight_items_svc.has_value(),
+                        "tight maximum_items diagnostic ISO service opens");
+                    if (tight_items_svc)
+                    {
+                        auto tight_items_res =
+                            tight_items_svc->LoadLevelVisualGeometryDiagnostic(*manifest);
+                        Check(tight_items_res.has_value(),
+                            "tight maximum_items diagnostic call succeeds with partial cells");
+                        if (tight_items_res)
+                        {
+                            check_reconciled(*tight_items_res,
+                                "tight maximum_items report reconciles to total_manifest_cells");
+                            Check(tight_items_res->decoded_cells == 1U &&
+                                      tight_items_res->unsupported_variant_cells == 1U &&
+                                      tight_items_res->limit_skipped_cells == 1U &&
+                                      tight_items_res->truncated_by_budget &&
+                                      tight_items_res->decoded_cell_indices ==
+                                          std::vector<std::uint32_t>{0U},
+                                "caller-tightened maximum_items retains cell 0 and skips cell 2");
+                        }
+                    }
+                }
             }
 
             // Malformed / truncated VUM payloads are counted under malformed_cells.

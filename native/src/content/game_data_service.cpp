@@ -3465,7 +3465,15 @@ GameDataService::LoadLevelVisualGeometryDiagnostic(
                 "level terrain cell count exceeds diagnostic counter range")));
     }
 
-    const asset::DecodeLimits limits = impl_->config.decode_limits;
+    asset::DecodeLimits limits = impl_->config.decode_limits;
+    // Whole-level diagnostic visual-geometry scans aggregate hundreds of independently bounded
+    // cells. When the caller did not explicitly tighten maximum_items below the standalone
+    // DecodeLimits default, widen only the cumulative diagnostic item budget while keeping all
+    // byte/scratch/caller-tightened limits intact; per-cell DecodeVumVisualGeometry still clamps
+    // each individual cell to the standalone 1M ceiling.
+    constexpr std::uint64_t kDiagnosticVisualMaximumItems = 8ULL * 1024ULL * 1024ULL;
+    if (limits.maximum_items == asset::DecodeLimits{}.maximum_items)
+        limits.maximum_items = kDiagnosticVisualMaximumItems;
     auto budget_result = LevelDecodeBudget::CreateVisualGeometry(manifest, limits);
     if (!budget_result)
     {

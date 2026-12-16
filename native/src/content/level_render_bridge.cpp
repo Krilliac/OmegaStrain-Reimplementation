@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -50,15 +51,38 @@ namespace
     return true;
 }
 
-[[nodiscard]] std::string StripOneTerminalExtension(const std::string_view normalized)
+[[nodiscard]] std::string_view StripOneTerminalExtension(
+    const std::string_view normalized) noexcept
 {
     const std::size_t slash = normalized.rfind('/');
     const std::size_t leaf_start = slash == std::string_view::npos ? 0U : slash + 1U;
     const std::string_view leaf = normalized.substr(leaf_start);
     const std::size_t dot = leaf.rfind('.');
     if (dot == std::string_view::npos || dot == 0U || dot + 1U == leaf.size())
-        return std::string(normalized);
-    return std::string(normalized.substr(0U, leaf_start + dot));
+        return normalized;
+    return normalized.substr(0U, leaf_start + dot);
+}
+
+[[nodiscard]] std::string_view ResolveCatalogCandidateName(
+    const asset::MaterialCatalogIR* const catalog,
+    const retail::VumVisualMeshIR& src,
+    const std::size_t mesh_index) noexcept
+{
+    if (catalog == nullptr)
+        return {};
+    if (src.material_index.has_value())
+    {
+        if (*src.material_index < catalog->materials.size())
+        {
+            const asset::MaterialCatalogEntryIR& mat = catalog->materials[*src.material_index];
+            if (mat.name_count > 0U && mat.name_indices[0] < catalog->names.size())
+                return catalog->names[mat.name_indices[0]];
+        }
+        return {};
+    }
+    if (mesh_index < catalog->names.size())
+        return catalog->names[mesh_index];
+    return {};
 }
 
 [[nodiscard]] constexpr bool IsValidRgbOrder(const DiagnosticRgbOrder value) noexcept
@@ -139,60 +163,103 @@ namespace
     return false;
 }
 
-[[nodiscard]] std::expected<std::optional<std::size_t>, LevelRenderBridgeError>
-ResolveTextureStoreIndex(const LevelTextureStore& store,
-                         const std::string_view candidate_name,
-                         const LevelTextureNameCandidatePolicy policy)
+// Per-call lookup helper for LevelTextureStore index resolution. Keeps
+// LevelTextureStore::FindHandleByNameCandidate as the sole authority for
+// uniqueness, ambiguity, normalization limits, and policy errors while caching
+// resolved candidate names and indexing store terminal names once per bridge call.
+class TextureStoreLookupIndex final
 {
-    if (!IsValidLookupPolicy(policy))
+public:
+    TextureStoreLookupIndex(const LevelTextureStore& store,
+                            const LevelTextureNameCandidatePolicy policy)
+        : store_(store), policy_(policy)
     {
-        return std::unexpected(LevelRenderBridgeError{
-            .code = LevelRenderBridgeErrorCode::InvalidPolicy,
-            .message = "unsupported texture store lookup policy",
-        });
-    }
-    if (candidate_name.empty())
-        return std::optional<std::size_t>{std::nullopt};
+        const std::size_t count = store_.size();
+        exact_index_.reserve(count);
+        const bool build_elided =
+            policy_ ==
+            LevelTextureNameCandidatePolicy::NormalizedExactThenOneTerminalExtensionElision;
+        if (build_elided)
+            elided_index_.reserve(count);
 
-    // Delegate uniqueness/ambiguity enforcement to LevelTextureStore first.
-    const auto handle = store.FindHandleByNameCandidate(candidate_name, policy);
-    if (!handle.has_value())
+        for (std::size_t index = 0U; index < count; ++index)
+        {
+            const auto member_name = store_.TerminalMemberNameAt(index);
+            if (!member_name.has_value())
+                continue;
+            // Store terminal member views stay valid for the lifetime of this synchronous call.
+            exact_index_.emplace(*member_name, index);
+            if (build_elided)
+                elided_index_.emplace(StripOneTerminalExtension(*member_name), index);
+        }
+    }
+
+    [[nodiscard]] std::expected<std::optional<std::size_t>, LevelRenderBridgeError> Resolve(
+        const std::string& candidate_name)
     {
-        if (handle.error().code == LevelTextureStoreErrorCode::InvalidConfiguration)
+        if (!IsValidLookupPolicy(policy_))
         {
             return std::unexpected(LevelRenderBridgeError{
                 .code = LevelRenderBridgeErrorCode::InvalidPolicy,
-                .message = "texture store rejected lookup policy configuration",
+                .message = "unsupported texture store lookup policy",
             });
         }
-        return std::optional<std::size_t>{std::nullopt};
-    }
+        if (candidate_name.empty())
+            return std::optional<std::size_t>{std::nullopt};
 
-    const auto normalized_query = vfs::NormalizeGamePath(candidate_name);
-    if (!normalized_query.has_value())
-        return std::optional<std::size_t>{std::nullopt};
+        if (const auto cached = cache_.find(candidate_name); cached != cache_.end())
+            return cached->second;
 
-    const std::size_t count = store.size();
-    for (std::size_t index = 0U; index < count; ++index)
-    {
-        const auto member_name = store.TerminalMemberNameAt(index);
-        if (member_name.has_value() && *member_name == *normalized_query)
-            return std::optional<std::size_t>{index};
-    }
-
-    if (policy == LevelTextureNameCandidatePolicy::NormalizedExactThenOneTerminalExtensionElision)
-    {
-        const std::string query_stem = StripOneTerminalExtension(*normalized_query);
-        for (std::size_t index = 0U; index < count; ++index)
+        // Delegate uniqueness/ambiguity/policy enforcement to LevelTextureStore first.
+        const auto handle = store_.FindHandleByNameCandidate(candidate_name, policy_);
+        if (!handle.has_value())
         {
-            const auto member_name = store.TerminalMemberNameAt(index);
-            if (member_name.has_value() && StripOneTerminalExtension(*member_name) == query_stem)
-                return std::optional<std::size_t>{index};
+            if (handle.error().code == LevelTextureStoreErrorCode::InvalidConfiguration)
+            {
+                return std::unexpected(LevelRenderBridgeError{
+                    .code = LevelRenderBridgeErrorCode::InvalidPolicy,
+                    .message = "texture store rejected lookup policy configuration",
+                });
+            }
+            cache_.emplace(candidate_name, std::nullopt);
+            return std::optional<std::size_t>{std::nullopt};
         }
+
+        const auto normalized_query = vfs::NormalizeGamePath(candidate_name);
+        if (!normalized_query.has_value())
+        {
+            cache_.emplace(candidate_name, std::nullopt);
+            return std::optional<std::size_t>{std::nullopt};
+        }
+
+        std::optional<std::size_t> resolved;
+        if (const auto exact_it = exact_index_.find(*normalized_query);
+            exact_it != exact_index_.end())
+        {
+            resolved = exact_it->second;
+        }
+        else if (policy_ ==
+                 LevelTextureNameCandidatePolicy::NormalizedExactThenOneTerminalExtensionElision)
+        {
+            const std::string_view query_stem = StripOneTerminalExtension(*normalized_query);
+            if (const auto elided_it = elided_index_.find(query_stem);
+                elided_it != elided_index_.end())
+            {
+                resolved = elided_it->second;
+            }
+        }
+
+        cache_.emplace(candidate_name, resolved);
+        return resolved;
     }
 
-    return std::optional<std::size_t>{std::nullopt};
-}
+private:
+    const LevelTextureStore& store_;
+    LevelTextureNameCandidatePolicy policy_;
+    std::unordered_map<std::string_view, std::size_t> exact_index_;
+    std::unordered_map<std::string_view, std::size_t> elided_index_;
+    std::unordered_map<std::string, std::optional<std::size_t>> cache_;
+};
 
 [[nodiscard]] std::uint8_t ScaleDiagnosticAlpha(const std::uint8_t raw_alpha,
                                                 const DiagnosticAlphaScale policy) noexcept
@@ -519,12 +586,12 @@ BuildLevelRenderMeshes(
                 .message = "mesh byte accounting overflow",
             });
         }
-        if (optional_material_catalog != nullptr &&
-            mesh_index < optional_material_catalog->names.size())
+        const std::string_view candidate_name =
+            ResolveCatalogCandidateName(optional_material_catalog, src, mesh_index);
+        if (!candidate_name.empty())
         {
             if (!CheckedAddU64(mesh_bytes,
-                               static_cast<std::uint64_t>(
-                                   optional_material_catalog->names[mesh_index].size()),
+                               static_cast<std::uint64_t>(candidate_name.size()),
                                mesh_bytes))
             {
                 return std::unexpected(LevelRenderBridgeError{
@@ -576,6 +643,13 @@ BuildLevelRenderMeshes(
 
     try
     {
+        std::optional<TextureStoreLookupIndex> texture_lookup;
+        if (optional_texture_store != nullptr && lookup_policy.has_value() &&
+            !visual_geometry.meshes.empty())
+        {
+            texture_lookup.emplace(*optional_texture_store, *lookup_policy);
+        }
+
         std::vector<OwnedTexturedMeshGeometry> result;
         result.reserve(visual_geometry.meshes.size());
 
@@ -601,14 +675,14 @@ BuildLevelRenderMeshes(
             mesh.bounds_min = bmin;
             mesh.bounds_max = bmax;
 
-            if (optional_material_catalog != nullptr &&
-                mesh_index < optional_material_catalog->names.size())
+            const std::string_view candidate_name =
+                ResolveCatalogCandidateName(optional_material_catalog, src, mesh_index);
+            if (!candidate_name.empty())
             {
-                mesh.material_name = optional_material_catalog->names[mesh_index];
-                if (optional_texture_store != nullptr && lookup_policy.has_value())
+                mesh.material_name.assign(candidate_name);
+                if (texture_lookup.has_value())
                 {
-                    const auto resolved = ResolveTextureStoreIndex(
-                        *optional_texture_store, mesh.material_name, *lookup_policy);
+                    const auto resolved = texture_lookup->Resolve(mesh.material_name);
                     if (!resolved.has_value())
                         return std::unexpected(resolved.error());
                     mesh.texture_index = *resolved;
@@ -746,10 +820,12 @@ std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualP
                     .message = "cumulative mesh byte calculation overflow",
                 });
             }
-            if (catalog != nullptr && mesh_index < catalog->names.size())
+            const std::string_view candidate_name =
+                ResolveCatalogCandidateName(catalog, src, mesh_index);
+            if (!candidate_name.empty())
             {
-                if (!CheckedAddU64(mesh_bytes,
-                        static_cast<std::uint64_t>(catalog->names[mesh_index].size()), mesh_bytes))
+                if (!CheckedAddU64(
+                        mesh_bytes, static_cast<std::uint64_t>(candidate_name.size()), mesh_bytes))
                 {
                     return std::unexpected(LevelRenderBridgeError{
                         .code = LevelRenderBridgeErrorCode::LimitExceeded,
@@ -801,6 +877,12 @@ std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualP
 
     try
     {
+        std::optional<TextureStoreLookupIndex> texture_lookup;
+        if (optional_texture_store != nullptr && lookup_policy.has_value() && total_meshes > 0U)
+        {
+            texture_lookup.emplace(*optional_texture_store, *lookup_policy);
+        }
+
         LevelVisualPreviewBatch batch;
         batch.meshes.reserve(static_cast<std::size_t>(total_meshes));
         batch.accounting.cells_processed = static_cast<std::uint64_t>(cell_geometries.size());
@@ -836,13 +918,14 @@ std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualP
                 mesh.bounds_min = bmin;
                 mesh.bounds_max = bmax;
 
-                if (catalog != nullptr && mesh_index < catalog->names.size())
+                const std::string_view candidate_name =
+                    ResolveCatalogCandidateName(catalog, src, mesh_index);
+                if (!candidate_name.empty())
                 {
-                    mesh.material_name = catalog->names[mesh_index];
-                    if (optional_texture_store != nullptr && lookup_policy.has_value())
+                    mesh.material_name.assign(candidate_name);
+                    if (texture_lookup.has_value())
                     {
-                        const auto resolved = ResolveTextureStoreIndex(
-                            *optional_texture_store, mesh.material_name, *lookup_policy);
+                        const auto resolved = texture_lookup->Resolve(mesh.material_name);
                         if (!resolved.has_value())
                             return std::unexpected(resolved.error());
                         mesh.texture_index = *resolved;

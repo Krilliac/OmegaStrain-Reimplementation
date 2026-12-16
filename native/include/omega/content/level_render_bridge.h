@@ -118,8 +118,12 @@ struct OwnedTexturedMeshGeometry final
 
 // [any thread; reentrant] Validates and converts provisional VUM visual
 // geometry into owned, NaN-free render-ready meshes within limits. Zero partial
-// publication on failure. If optional_texture_store is non-null, lookup_policy
-// must be explicitly provided (fails closed with InvalidPolicy otherwise).
+// publication on failure. When optional_material_catalog is supplied, meshes
+// carrying a provisional material_index resolve catalog->materials[idx].name_indices[0]
+// (failing soft to unmatched if out of range), while meshes without material_index
+// fall back to positional catalog->names[mesh_index] (zero proven retail binding
+// semantics). If optional_texture_store is non-null, lookup_policy must be
+// explicitly provided (fails closed with InvalidPolicy otherwise).
 [[nodiscard]] std::expected<std::vector<OwnedTexturedMeshGeometry>, LevelRenderBridgeError>
 BuildLevelRenderMeshes(
     const retail::VumVisualGeometryIR& visual_geometry,
@@ -155,8 +159,10 @@ struct LevelVisualPreviewBatch final
 // parallel MaterialCatalogIR entries (empty or matching cell_geometries.size())
 // under one cumulative mesh/vertex/index/output-byte budget. Zero partial
 // publication on failure. Empty cells are skipped and counted in
-// `skipped_empty_cells`. If optional_texture_store is non-null, lookup_policy
-// must be explicitly provided and valid.
+// `skipped_empty_cells`. Per-mesh lexical candidate resolution follows the same
+// provisional material_index-then-positional policy as BuildLevelRenderMeshes
+// (zero proven retail binding semantics). If optional_texture_store is non-null,
+// lookup_policy must be explicitly provided and valid.
 [[nodiscard]] std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError>
 BuildLevelVisualPreviewBatch(
     std::span<const retail::VumVisualGeometryIR> cell_geometries,

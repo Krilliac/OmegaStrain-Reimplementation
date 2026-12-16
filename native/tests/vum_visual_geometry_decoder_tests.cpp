@@ -1,5 +1,6 @@
 #include "omega/retail/vum_visual_geometry_decoder.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -161,6 +163,117 @@ void AppendBatch(std::vector<std::byte>& bytes,
         AppendS16(bytes, static_cast<std::int16_t>(index == 0U ? 4096 : 2994));
         AppendS16(bytes, static_cast<std::int16_t>(index == 0U ? 2048 : 3837));
     }
+}
+
+void AppendU16(std::vector<std::byte>& bytes, const std::uint16_t value)
+{
+    bytes.push_back(static_cast<std::byte>(value & 0xFFU));
+    bytes.push_back(static_cast<std::byte>((value >> 8U) & 0xFFU));
+}
+
+void WriteU32At(std::vector<std::byte>& bytes, const std::size_t offset, const std::uint32_t value)
+{
+    for (unsigned shift = 0U; shift < 32U; shift += 8U)
+        bytes[offset + shift / 8U] = static_cast<std::byte>((value >> shift) & 0xFFU);
+}
+
+void WriteF32At(std::vector<std::byte>& bytes, const std::size_t offset, const float value)
+{
+    WriteU32At(bytes, offset, std::bit_cast<std::uint32_t>(value));
+}
+
+void WriteTextAt(std::vector<std::byte>& bytes, const std::size_t offset,
+                 const std::string_view text)
+{
+    for (std::size_t index = 0U; index < text.size(); ++index)
+        bytes[offset + index] = static_cast<std::byte>(static_cast<unsigned char>(text[index]));
+}
+
+void Pad16(std::vector<std::byte>& bytes)
+{
+    while ((bytes.size() % 16U) != 0U)
+        bytes.push_back(std::byte{0});
+}
+
+// Build a valid full synthetic VUM container with 3 materials, 2 T records targeting 2 Q/P pairs
+// (pair 0 compact 16B middle span covering [16, span1_rel), pair 1 grouped 256B middle span
+// covering [span1_rel, primary_end - final_payload_begin)), optional header origin at [32..48),
+// and the supplied final_payload (which must start with a 16B prefix and be 16B-aligned).
+std::vector<std::byte> BuildSyntheticTwoSpanVum(
+    std::vector<std::byte> final_payload, const std::uint32_t span1_rel,
+    const std::uint32_t mat_idx_0, const std::uint32_t mat_idx_1,
+    const std::optional<std::array<float, 4>> header_origin_xyzw)
+{
+    Pad16(final_payload);
+    constexpr std::uint32_t kNamesEnd = 148U;
+    constexpr std::uint32_t kMaterialCount = 3U;
+    constexpr std::uint32_t kMaterialsEnd = kNamesEnd + kMaterialCount * 92U; // 424
+    constexpr std::uint32_t kMetadataT0 = kMaterialsEnd;                      // 424
+    constexpr std::uint32_t kMetadataT1 = kMaterialsEnd + 16U;                // 440
+    constexpr std::uint32_t kMetadataQ0 = kMaterialsEnd + 32U;                // 456
+    constexpr std::uint32_t kMetadataP0 = kMaterialsEnd + 48U;                // 472
+    constexpr std::uint32_t kMetadataQ1 = kMaterialsEnd + 64U;                // 488
+    constexpr std::uint32_t kMetadataP1 = kMaterialsEnd + 80U;                // 504
+    constexpr std::uint32_t kMiddlePayloadBegin = 528U; // 8-byte zero alignment suffix after 520
+    constexpr std::uint32_t kQ0Mid = kMiddlePayloadBegin;
+    constexpr std::uint32_t kQ1Mid = kMiddlePayloadBegin + 16U;               // 544 (grouped 256B)
+    constexpr std::uint32_t kFinalPayloadBegin = kQ1Mid + 256U;               // 800
+    const std::uint32_t primary_end =
+        kFinalPayloadBegin + static_cast<std::uint32_t>(final_payload.size());
+
+    std::vector<std::byte> vum(primary_end, std::byte{0});
+    WriteTextAt(vum, 0U, "VUMS");
+    WriteU32At(vum, 4U, 2U);
+    WriteU32At(vum, 12U, 5U); // paired_count_word = 2 * 2 + 1
+    WriteU32At(vum, 16U, 2U); // target_count = 2
+    WriteU32At(vum, 20U, 3U); // name_count = 3
+    WriteU32At(vum, 24U, kMaterialCount);
+    WriteU32At(vum, 28U, 1U);
+    if (header_origin_xyzw.has_value())
+    {
+        WriteF32At(vum, 32U, (*header_origin_xyzw)[0]);
+        WriteF32At(vum, 36U, (*header_origin_xyzw)[1]);
+        WriteF32At(vum, 40U, (*header_origin_xyzw)[2]);
+        WriteF32At(vum, 44U, (*header_origin_xyzw)[3]);
+    }
+    WriteU32At(vum, 80U, kNamesEnd);
+    WriteU32At(vum, 84U, kMaterialsEnd);
+    WriteU32At(vum, 88U, primary_end);
+    WriteU32At(vum, 92U, kMiddlePayloadBegin);
+    WriteU32At(vum, 96U, kFinalPayloadBegin);
+
+    WriteTextAt(vum, 112U, "MAT0.TDX");
+    WriteTextAt(vum, 121U, "MAT1.TDX");
+    WriteTextAt(vum, 130U, "MAT2.TDX");
+    for (std::uint32_t m = 0U; m < kMaterialCount; ++m)
+        WriteTextAt(vum, kNamesEnd + m * 92U, "MTRL");
+
+    // T records target Q0 and Q1 with caller-chosen material indices.
+    WriteU32At(vum, kMetadataT0 + 8U, kMetadataQ0);
+    WriteU32At(vum, kMetadataT0 + 12U, mat_idx_0);
+    WriteU32At(vum, kMetadataT1 + 8U, kMetadataQ1);
+    WriteU32At(vum, kMetadataT1 + 12U, mat_idx_1);
+
+    // Pair 0 (compact 16B middle span): first_ref at kQ0Mid + 4U == kFinalPayloadBegin + 16U.
+    WriteU32At(vum, kMetadataQ0 + 4U, kQ0Mid);
+    WriteU32At(vum, kQ0Mid + 4U, kFinalPayloadBegin + 16U);
+    WriteU32At(vum, kMetadataQ0 + 12U, kFinalPayloadBegin + 20U);
+    WriteU32At(vum, kMetadataP0 + 0U, kFinalPayloadBegin + 24U);
+    WriteU32At(vum, kMetadataP0 + 8U, kFinalPayloadBegin + 28U);
+    WriteU32At(vum, kMetadataP0 + 12U, kFinalPayloadBegin + 32U);
+
+    // Pair 1 (grouped 256B middle span): first_ref at kQ1Mid + 0x74U == kFinalPayloadBegin + span1_rel.
+    WriteU32At(vum, kMetadataQ1 + 4U, kQ1Mid);
+    WriteU32At(vum, kQ1Mid + 0x74U, kFinalPayloadBegin + span1_rel);
+    WriteU32At(vum, kMetadataQ1 + 12U, kFinalPayloadBegin + span1_rel + 4U);
+    WriteU32At(vum, kMetadataP1 + 0U, kFinalPayloadBegin + span1_rel + 8U);
+    WriteU32At(vum, kQ1Mid + 0xF4U, kFinalPayloadBegin + span1_rel + 16U);
+    WriteU32At(vum, kMetadataP1 + 8U, primary_end - 8U);
+    WriteU32At(vum, kMetadataP1 + 12U, primary_end - 4U);
+
+    std::copy(final_payload.begin(), final_payload.end(),
+              vum.begin() + static_cast<std::ptrdiff_t>(kFinalPayloadBegin));
+    return vum;
 }
 
 [[nodiscard]] constexpr std::uint64_t TriangleIndexCount(const std::uint64_t vertex_count)
@@ -504,6 +617,429 @@ int main()
         limits.maximum_items = std::numeric_limits<std::uint64_t>::max();
         CheckLimitError(omega::retail::DecodeVumVisualGeometryBatches(oversized, limits),
                         "a caller limit above the fixed input ceiling is clamped");
+    }
+
+    // Leading 16-byte DMA-END sentinel {0x70000000, 0, 0, 0} is skipped cleanly.
+    {
+        std::vector<std::byte> sentinel_only;
+        AppendU32(sentinel_only, 0x70000000U);
+        AppendU32(sentinel_only, 0U);
+        AppendU32(sentinel_only, 0U);
+        AppendU32(sentinel_only, 0U);
+        const auto empty_res = omega::retail::DecodeVumVisualGeometryBatches(sentinel_only);
+        Check(empty_res.has_value() && empty_res->meshes.empty(),
+              "standalone leading 16-byte DMA-END sentinel decodes cleanly to zero meshes");
+
+        std::vector<std::byte> prefixed = sentinel_only;
+        AppendBatch(prefixed, -10.0F, -20.0F, -2.0F, -6.0F, -16.0F, 2.0F, 4U, false);
+        const auto decoded = omega::retail::DecodeVumVisualGeometryBatches(prefixed);
+        Check(decoded.has_value() && decoded->meshes.size() == 1U &&
+                  !decoded->meshes[0].material_index.has_value() &&
+                  Near(decoded->meshes[0].positions[0].x, -8.0F),
+              "leading 16-byte DMA-END sentinel is skipped before VIF batch decode");
+    }
+
+    // Deferred MSCL (0x4C43534D) flushes coherent batches and preserves stream sync.
+    {
+        std::vector<std::byte> stream;
+        AppendBatch(stream, -10.0F, -20.0F, -2.0F, -6.0F, -16.0F, 2.0F, 4U, false);
+        AppendU32(stream, 0x4C43534DU);
+        AppendU32(stream, 0x4C43534DU); // repeated MSCL must not emit an empty mesh
+        AppendBatch(stream, 2.0F, 2.0F, 2.0F, 6.0F, 6.0F, 6.0F, 3U, false);
+        AppendU32(stream, 0x4C43534DU);
+        const auto decoded = omega::retail::DecodeVumVisualGeometryBatches(stream);
+        Check(decoded.has_value() && decoded->meshes.size() == 2U,
+              "deferred MSCL flushes coherent batches across a multi-batch stream");
+        if (decoded && decoded->meshes.size() == 2U)
+        {
+            Check(decoded->meshes[0].positions.size() == 4U &&
+                      decoded->meshes[0].triangle_indices.size() == 6U &&
+                      decoded->meshes[1].positions.size() == 3U &&
+                      decoded->meshes[1].triangle_indices.size() == 3U,
+                  "MSCL-delimited batches retain exact vertex and triangle counts");
+        }
+    }
+
+    // Empty-AABB sentinel (+FLT_MAX, -FLT_MAX) skips the sentinel batch while keeping byte sync,
+    // resetting on either MSCL or a subsequent V4-32; partial/swapped sentinels still fail closed.
+    {
+        const auto append_empty_aabb_batch = [](std::vector<std::byte>& s) {
+            AppendVifCode(s, 0x6CU, 2U);
+            AppendU32(s, 0x7F7FFFFFU);
+            AppendU32(s, 0x7F7FFFFFU);
+            AppendU32(s, 0x7F7FFFFFU);
+            AppendF32(s, 1.0F);
+            AppendU32(s, 0xFF7FFFFFU);
+            AppendU32(s, 0xFF7FFFFFU);
+            AppendU32(s, 0xFF7FFFFFU);
+            AppendF32(s, 1.0F);
+            // Payload blocks that must be skipped without accumulating vertices/colors/UVs.
+            AppendVifCode(s, 0x69U, 3U);
+            for (int i = 0; i < 9; ++i)
+                AppendS16(s, static_cast<std::int16_t>(i * 100));
+            Pad4(s);
+            AppendVifCode(s, 0x6AU, 3U);
+            for (int i = 0; i < 9; ++i)
+                AppendU8(s, 128U);
+            Pad4(s);
+            AppendVifCode(s, 0x65U, 3U);
+            for (int i = 0; i < 6; ++i)
+                AppendS16(s, 1024);
+        };
+
+        std::vector<std::byte> stream;
+        AppendBatch(stream, -10.0F, -20.0F, -2.0F, -6.0F, -16.0F, 2.0F, 4U, false);
+        append_empty_aabb_batch(stream);
+        AppendU32(stream, 0x4C43534DU); // reset via MSCL
+        append_empty_aabb_batch(stream); // reset directly via next V4-32
+        AppendBatch(stream, 2.0F, 2.0F, 2.0F, 6.0F, 6.0F, 6.0F, 3U, false);
+
+        const auto decoded = omega::retail::DecodeVumVisualGeometryBatches(stream);
+        Check(decoded.has_value() && decoded->meshes.size() == 2U,
+              "empty-AABB (+FLT_MAX, -FLT_MAX) sentinel batches are skipped without losing sync");
+        if (decoded && decoded->meshes.size() == 2U)
+        {
+            Check(Near(decoded->meshes[0].positions[0].x, -8.0F) &&
+                      Near(decoded->meshes[1].positions[0].x, 4.0F),
+                  "batches surrounding empty-AABB sentinels decode accurately");
+        }
+
+        // Swapped (-FLT_MAX, +FLT_MAX) and partial (+FLT_MAX on X only) must still fail Malformed.
+        std::vector<std::byte> swapped;
+        AppendVifCode(swapped, 0x6CU, 2U);
+        AppendU32(swapped, 0xFF7FFFFFU);
+        AppendU32(swapped, 0xFF7FFFFFU);
+        AppendU32(swapped, 0xFF7FFFFFU);
+        AppendF32(swapped, 1.0F);
+        AppendU32(swapped, 0x7F7FFFFFU);
+        AppendU32(swapped, 0x7F7FFFFFU);
+        AppendU32(swapped, 0x7F7FFFFFU);
+        AppendF32(swapped, 1.0F);
+        CheckError(omega::retail::DecodeVumVisualGeometryBatches(swapped),
+                   omega::asset::DecodeErrorCode::Malformed,
+                   "swapped (-FLT_MAX, +FLT_MAX) anchors still fail closed with Malformed");
+
+        std::vector<std::byte> partial;
+        AppendVifCode(partial, 0x6CU, 2U);
+        AppendU32(partial, 0x7F7FFFFFU);
+        AppendF32(partial, 0.0F);
+        AppendF32(partial, 0.0F);
+        AppendF32(partial, 1.0F);
+        AppendU32(partial, 0xFF7FFFFFU);
+        AppendU32(partial, 0xFF7FFFFFU);
+        AppendU32(partial, 0xFF7FFFFFU);
+        AppendF32(partial, 1.0F);
+        CheckError(omega::retail::DecodeVumVisualGeometryBatches(partial),
+                   omega::asset::DecodeErrorCode::Malformed,
+                   "partial +FLT_MAX anchor still fails closed with Malformed");
+    }
+
+    // USN=1 unsigned positions and UVs (raw final-payload fallback without header origin),
+    // second V3-8 PS2 GS color block replacement (STMOD=0, STROW.w=0x80), and degenerate
+    // strip-stitch triangle filtering.
+    {
+        std::vector<std::byte> stream;
+        // Anchors: a0=(10, 20, 30), a1=(20, 30, 40).
+        AppendVifCode(stream, 0x6CU, 2U);
+        AppendF32(stream, 10.0F);
+        AppendF32(stream, 20.0F);
+        AppendF32(stream, 30.0F);
+        AppendF32(stream, 1.0F);
+        AppendF32(stream, 20.0F);
+        AppendF32(stream, 30.0F);
+        AppendF32(stream, 40.0F);
+        AppendF32(stream, 1.0F);
+
+        // STMOD=1 + STROW=0x47000000 for V3-16 USN=1 (values > 32767 exercise unsigned u16).
+        AppendVifCodeWithImmediate(stream, 0x05U, 0U, 1U); // STMOD = 1
+        AppendVifCode(stream, 0x30U, 0U);
+        AppendU32(stream, 0x47000000U);
+        AppendU32(stream, 0x47000000U);
+        AppendU32(stream, 0x47000000U);
+        AppendU32(stream, 0U);
+
+        // 6-vertex strip: A, B, C, C, D, E -> i=0 (A,B,C) kept, i=1 (B,C,C) skipped,
+        // i=2 (C,C,D) skipped, i=3 (C,D,E) kept with odd winding (4, 3, 5).
+        const std::array<std::array<std::uint16_t, 3>, 6> verts{{
+            {40000U, 40000U, 40000U}, // A (min on all axes)
+            {40256U, 40000U, 40000U}, // B (+1, 0, 0)
+            {40000U, 40512U, 40000U}, // C (0, +2, 0)
+            {40000U, 40512U, 40000U}, // C duplicate stitch vertex
+            {40256U, 40512U, 40000U}, // D (+1, +2, 0)
+            {40000U, 40512U, 40768U}, // E (0, +2, +3)
+        }};
+        AppendVifCodeWithImmediate(stream, 0x69U, 6U, 0x4000U); // V3-16, USN=1
+        for (const auto& v : verts)
+        {
+            AppendU16(stream, v[0]);
+            AppendU16(stream, v[1]);
+            AppendU16(stream, v[2]);
+        }
+        Pad4(stream);
+
+        // First V3-8 block (under STMOD=1, STROW.w=0): normals-like stream, NOT PS2 GS colors.
+        AppendVifCode(stream, 0x6AU, 6U);
+        for (int i = 0; i < 6; ++i)
+        {
+            AppendU8(stream, 10U);
+            AppendU8(stream, 20U);
+            AppendU8(stream, 30U);
+        }
+        Pad4(stream);
+
+        // Second V3-8 block under STMOD=0, STROW.w=0x80: replaces colors with PS2 GS /128 clamp.
+        AppendVifCodeWithImmediate(stream, 0x05U, 0U, 0U); // STMOD = 0
+        AppendVifCode(stream, 0x30U, 0U);
+        AppendU32(stream, 0U);
+        AppendU32(stream, 0U);
+        AppendU32(stream, 0U);
+        AppendU32(stream, 0x80U);
+        AppendVifCode(stream, 0x6AU, 6U);
+        for (int i = 0; i < 6; ++i)
+        {
+            AppendU8(stream, 128U); // -> 1.0
+            AppendU8(stream, 64U);  // -> 0.5
+            AppendU8(stream, 255U); // -> min(1.0, 255/128) == 1.0
+        }
+        Pad4(stream);
+
+        // Third V3-8 block must NOT overwrite the already captured PS2 GS color block.
+        AppendVifCode(stream, 0x6AU, 6U);
+        for (int i = 0; i < 6; ++i)
+        {
+            AppendU8(stream, 0U);
+            AppendU8(stream, 0U);
+            AppendU8(stream, 0U);
+        }
+        Pad4(stream);
+
+        // STMOD=1 + STROW=0x45000000 for V2-16 USN=1 (0xA000 = 40960 -> +10.0F unsigned).
+        AppendVifCodeWithImmediate(stream, 0x05U, 0U, 1U); // STMOD = 1
+        AppendVifCode(stream, 0x30U, 0U);
+        AppendU32(stream, 0x45000000U);
+        AppendU32(stream, 0x45000000U);
+        AppendU32(stream, 0U);
+        AppendU32(stream, 0U);
+        AppendVifCodeWithImmediate(stream, 0x65U, 6U, 0x4000U); // V2-16, USN=1
+        for (int i = 0; i < 6; ++i)
+        {
+            AppendU16(stream, 40960U); // 10.0F
+            AppendU16(stream, 2048U);  // 0.5F
+        }
+
+        const auto decoded = omega::retail::DecodeVumVisualGeometryBatches(stream);
+        Check(decoded.has_value() && decoded->meshes.size() == 1U,
+              "USN=1 batch with PS2 GS colors and strip stitch decodes cleanly");
+        if (decoded && decoded->meshes.size() == 1U)
+        {
+            const auto& mesh = decoded->meshes[0];
+            Check(mesh.positions.size() == 6U &&
+                      Near(mesh.positions[0].x, 10.0F, 1e-4F) &&
+                      Near(mesh.positions[0].y, 20.0F, 1e-4F) &&
+                      Near(mesh.positions[0].z, 30.0F, 1e-4F) &&
+                      Near(mesh.positions[1].x, 11.0F, 1e-4F) &&
+                      Near(mesh.positions[2].y, 22.0F, 1e-4F) &&
+                      Near(mesh.positions[5].z, 33.0F, 1e-4F),
+                  "USN=1 fallback positions reconstruct via min(a0,a1) + (u16 - u16_min)/256");
+            Check(mesh.uvs.size() == 6U &&
+                      Near(mesh.uvs[0][0], 10.0F, 1e-4F) &&
+                      Near(mesh.uvs[0][1], 0.5F, 1e-4F),
+                  "USN=1 V2-16 UVs with STMOD=1 & STROW=0x45000000 decode unsigned / 4096");
+            Check(mesh.colors.size() == 6U &&
+                      Near(mesh.colors[0].x, 1.0F, 1e-4F) &&
+                      Near(mesh.colors[0].y, 0.5F, 1e-4F) &&
+                      Near(mesh.colors[0].z, 1.0F, 1e-4F),
+                  "second V3-8 block under STMOD=0 & STROW.w=0x80 replaces colors with /128 clamp");
+            const std::vector<std::uint32_t> expected_indices{0U, 1U, 2U, 4U, 3U, 5U};
+            Check(mesh.triangle_indices == expected_indices,
+                  "USN=1 strip skips degenerate stitch triangles while preserving strip winding");
+        }
+
+        // All-degenerate USN=1 batch emits zero meshes (never an empty-indices mesh).
+        std::vector<std::byte> all_degen;
+        AppendVifCode(all_degen, 0x6CU, 2U);
+        AppendF32(all_degen, 1.0F);
+        AppendF32(all_degen, 1.0F);
+        AppendF32(all_degen, 1.0F);
+        AppendF32(all_degen, 1.0F);
+        AppendF32(all_degen, 2.0F);
+        AppendF32(all_degen, 2.0F);
+        AppendF32(all_degen, 2.0F);
+        AppendF32(all_degen, 1.0F);
+        AppendVifCodeWithImmediate(all_degen, 0x69U, 4U, 0x4000U); // USN=1, all identical
+        for (int i = 0; i < 4; ++i)
+        {
+            AppendU16(all_degen, 100U);
+            AppendU16(all_degen, 200U);
+            AppendU16(all_degen, 300U);
+        }
+        Pad4(all_degen);
+        AppendVifCode(all_degen, 0x65U, 4U);
+        for (int i = 0; i < 8; ++i)
+            AppendS16(all_degen, 0);
+        const auto degen_res = omega::retail::DecodeVumVisualGeometryBatches(all_degen);
+        Check(degen_res.has_value() && degen_res->meshes.empty(),
+              "all-degenerate USN=1 batch emits zero meshes rather than empty indices");
+    }
+
+    // Full VUM container: header_origin + STROW-add USN=1 positions, compact + grouped Q/P spans,
+    // and T-record -> material_index propagation across multiple batches.
+    {
+        std::vector<std::byte> payload;
+        // Leading 16-byte DMA-END sentinel at [0..16).
+        AppendU32(payload, 0x70000000U);
+        AppendU32(payload, 0U);
+        AppendU32(payload, 0U);
+        AppendU32(payload, 0U);
+
+        // Batch 0 at offset 16 (inside T0 -> Q0 compact span, material_index = 2):
+        // USN=1 with STMOD=1, STROW=0x47000000 -> uses header_origin (-32668, -32818, -32743, 1.0).
+        AppendVifCode(payload, 0x6CU, 2U);
+        AppendF32(payload, 100.0F);
+        AppendF32(payload, -50.0F);
+        AppendF32(payload, 25.0F);
+        AppendF32(payload, 1.0F);
+        AppendF32(payload, 110.0F);
+        AppendF32(payload, -40.0F);
+        AppendF32(payload, 35.0F);
+        AppendF32(payload, 1.0F);
+        AppendVifCodeWithImmediate(payload, 0x05U, 0U, 1U); // STMOD = 1
+        AppendVifCode(payload, 0x30U, 0U);
+        AppendU32(payload, 0x47000000U);
+        AppendU32(payload, 0x47000000U);
+        AppendU32(payload, 0x47000000U);
+        AppendU32(payload, 0U);
+        AppendVifCodeWithImmediate(payload, 0x69U, 3U, 0x4000U); // V3-16, USN=1
+        AppendU16(payload, 256U);  // +1.0 -> 101.0
+        AppendU16(payload, 512U);  // +2.0 -> -48.0
+        AppendU16(payload, 768U);  // +3.0 -> 28.0
+        AppendU16(payload, 512U);  // +2.0 -> 102.0
+        AppendU16(payload, 512U);
+        AppendU16(payload, 768U);
+        AppendU16(payload, 256U);
+        AppendU16(payload, 1024U); // +4.0 -> -46.0
+        AppendU16(payload, 768U);
+        Pad4(payload);
+        AppendVifCode(payload, 0x65U, 3U);
+        for (int i = 0; i < 6; ++i)
+            AppendS16(payload, 2048);
+        AppendU32(payload, 0x4C43534DU); // MSCL flush
+
+        // Batch 1 still inside T0 -> Q0 span (before span1_rel), must also get material_index = 2.
+        AppendBatch(payload, 1.0F, 1.0F, 1.0F, 5.0F, 5.0F, 5.0F, 3U, false);
+        AppendU32(payload, 0x4C43534DU);
+        Pad16(payload);
+
+        // Batch 2 starts at span1_rel (inside T1 -> Q1 grouped 256B span, material_index = 0).
+        const auto span1_rel = static_cast<std::uint32_t>(payload.size());
+        AppendBatch(payload, -4.0F, -4.0F, -4.0F, 4.0F, 4.0F, 4.0F, 4U, false);
+        AppendU32(payload, 0x4C43534DU);
+        Pad16(payload);
+
+        const std::array<float, 4> origin{-32768.0F + 100.0F, -32768.0F - 50.0F,
+                                          -32768.0F + 25.0F, 1.0F};
+        const auto vum = BuildSyntheticTwoSpanVum(payload, span1_rel, 2U, 0U, origin);
+        const auto decoded = omega::retail::DecodeVumVisualGeometry(vum);
+        Check(decoded.has_value() && decoded->meshes.size() == 3U,
+              "full VUM container decodes 3 batches across compact and grouped Q/P spans");
+        if (decoded && decoded->meshes.size() == 3U)
+        {
+            const auto& m0 = decoded->meshes[0];
+            const auto& m1 = decoded->meshes[1];
+            const auto& m2 = decoded->meshes[2];
+            Check(m0.positions.size() == 3U &&
+                      Near(m0.positions[0].x, 101.0F, 1e-3F) &&
+                      Near(m0.positions[0].y, -48.0F, 1e-3F) &&
+                      Near(m0.positions[0].z, 28.0F, 1e-3F) &&
+                      Near(m0.positions[1].x, 102.0F, 1e-3F) &&
+                      Near(m0.positions[2].y, -46.0F, 1e-3F),
+                  "USN=1 + STROW 0x47000000 with VUM header origin reconstructs world positions");
+            Check(m0.material_index == std::optional<std::uint32_t>{2U} &&
+                      m1.material_index == std::optional<std::uint32_t>{2U} &&
+                      m2.material_index == std::optional<std::uint32_t>{0U},
+                  "T-record Q/P span partitioning assigns exact provisional material indices");
+        }
+
+        // When header_origin w != 1.0F, USN=1 falls back to min(a0,a1) + (u16 - u16_min)/256.
+        const std::array<float, 4> inactive_origin{-32768.0F + 100.0F, -32768.0F - 50.0F,
+                                                   -32768.0F + 25.0F, 0.0F};
+        const auto vum_no_origin =
+            BuildSyntheticTwoSpanVum(payload, span1_rel, 2U, 0U, inactive_origin);
+        const auto decoded_no_origin = omega::retail::DecodeVumVisualGeometry(vum_no_origin);
+        Check(decoded_no_origin.has_value() && decoded_no_origin->meshes.size() == 3U,
+              "full VUM with header_origin.w != 1.0F decodes via AABB fallback");
+        if (decoded_no_origin && decoded_no_origin->meshes.size() == 3U)
+        {
+            const auto& m0 = decoded_no_origin->meshes[0];
+            Check(Near(m0.positions[0].x, 100.0F, 1e-3F) &&
+                      Near(m0.positions[0].y, -50.0F, 1e-3F) &&
+                      Near(m0.positions[0].z, 25.0F, 1e-3F) &&
+                      Near(m0.positions[1].x, 101.0F, 1e-3F) &&
+                      Near(m0.positions[2].y, -48.0F, 1e-3F),
+                  "header_origin.w != 1.0F uses min(a0,a1) + (u16 - u16_min)/256");
+        }
+
+        // Out-of-range T-record material_index (>= material_count) fails soft to std::nullopt
+        // both on the first span and on subsequent spans (never inheriting the prior span's
+        // material_index).
+        const auto vum_oob_mat = BuildSyntheticTwoSpanVum(payload, span1_rel, 99U, 1U, origin);
+        const auto decoded_oob = omega::retail::DecodeVumVisualGeometry(vum_oob_mat);
+        Check(decoded_oob.has_value() && decoded_oob->meshes.size() == 3U &&
+                  !decoded_oob->meshes[0].material_index.has_value() &&
+                  !decoded_oob->meshes[1].material_index.has_value() &&
+                  decoded_oob->meshes[2].material_index == std::optional<std::uint32_t>{1U},
+              "out-of-range first T-record material index yields nullopt without affecting valid spans");
+
+        const auto vum_oob_second = BuildSyntheticTwoSpanVum(payload, span1_rel, 1U, 99U, origin);
+        const auto decoded_oob_second = omega::retail::DecodeVumVisualGeometry(vum_oob_second);
+        Check(decoded_oob_second.has_value() && decoded_oob_second->meshes.size() == 3U &&
+                  decoded_oob_second->meshes[0].material_index == std::optional<std::uint32_t>{1U} &&
+                  decoded_oob_second->meshes[1].material_index == std::optional<std::uint32_t>{1U} &&
+                  !decoded_oob_second->meshes[2].material_index.has_value(),
+              "out-of-range non-first T-record preserves span boundary and yields nullopt instead of inheriting prior material");
+
+        // Orphan pre-anchor V3-8 (PS2 GS color block) + V2-16 packets must be discarded when the
+        // next V4-32 batch starts so stale colors/UVs never leak or block the real color block.
+        {
+            std::vector<std::byte> orphan_stream;
+            // Stray PS2 GS color block + stray UVs before any V4-32 anchor.
+            AppendVifCodeWithImmediate(orphan_stream, 0x05U, 0U, 0U);
+            AppendVifCode(orphan_stream, 0x30U, 0U);
+            AppendU32(orphan_stream, 0U);
+            AppendU32(orphan_stream, 0U);
+            AppendU32(orphan_stream, 0U);
+            AppendU32(orphan_stream, 0x80U);
+            AppendVifCode(orphan_stream, 0x6AU, 3U);
+            for (int k = 0; k < 3; ++k)
+            {
+                AppendU8(orphan_stream, 10U);
+                AppendU8(orphan_stream, 20U);
+                AppendU8(orphan_stream, 30U);
+            }
+            Pad4(orphan_stream);
+            AppendVifCode(orphan_stream, 0x65U, 3U);
+            for (int k = 0; k < 3; ++k)
+            {
+                AppendS16(orphan_stream, 100);
+                AppendS16(orphan_stream, 200);
+            }
+            // Followed by a valid framed batch (non-zero anchors, resets STROW) with (255, 128, 0) colors.
+            AppendBatch(orphan_stream, -2.0F, -2.0F, -2.0F, 4.0F, 4.0F, 4.0F, 3U, true);
+            const auto decoded_orphan = omega::retail::DecodeVumVisualGeometryBatches(orphan_stream);
+            Check(decoded_orphan.has_value() && decoded_orphan->meshes.size() == 1U &&
+                      decoded_orphan->meshes[0].colors.size() == 3U &&
+                      Near(decoded_orphan->meshes[0].colors[0].x, 1.0F) &&
+                      Near(decoded_orphan->meshes[0].colors[0].y, 0.502F) &&
+                      Near(decoded_orphan->meshes[0].colors[0].z, 0.0F),
+                  "orphan pre-anchor V3-8/V2-16 packets are cleared on next V4-32 batch start");
+        }
+
+        // Malformed full VUM failure keeps CheckError invariant (no byte_offset disclosed).
+        auto bad_magic = vum;
+        bad_magic[0] = std::byte{'X'};
+        CheckError(omega::retail::DecodeVumVisualGeometry(bad_magic),
+                   omega::asset::DecodeErrorCode::Malformed,
+                   "DecodeVumVisualGeometry rejects malformed VUM without disclosing byte_offset");
     }
 
     if (failures != 0)
