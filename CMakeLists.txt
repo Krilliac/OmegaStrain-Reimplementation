@@ -67,17 +67,27 @@ add_library(omega_persistence STATIC
     native/src/persistence/native_save_path.cpp
     native/src/persistence/save_database.cpp
 )
-target_include_directories(omega_persistence PUBLIC native/include)
+target_include_directories(omega_persistence
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+        $<INSTALL_INTERFACE:include>
+)
 target_compile_features(omega_persistence PUBLIC cxx_std_23)
+add_library(OpenOmega::omega_persistence ALIAS omega_persistence)
 
 add_library(omega_profiles STATIC
     native/src/profiles/campaign_progress.cpp
     native/src/profiles/character_catalog.cpp
     native/src/profiles/profile_catalog.cpp
 )
-target_include_directories(omega_profiles PUBLIC native/include)
+target_include_directories(omega_profiles
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+        $<INSTALL_INTERFACE:include>
+)
 target_link_libraries(omega_profiles PUBLIC omega_persistence)
 target_compile_features(omega_profiles PUBLIC cxx_std_23)
+add_library(OpenOmega::omega_profiles ALIAS omega_profiles)
 
 add_library(omega_ps2_compat STATIC
     native/src/compat/ps2_memory_card_export.cpp
@@ -88,8 +98,13 @@ target_include_directories(omega_ps2_compat PUBLIC native/include)
 target_compile_features(omega_ps2_compat PUBLIC cxx_std_23)
 
 add_library(omega_assets INTERFACE)
-target_include_directories(omega_assets INTERFACE native/include)
+target_include_directories(omega_assets
+    INTERFACE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+        $<INSTALL_INTERFACE:include>
+)
 target_compile_features(omega_assets INTERFACE cxx_std_23)
+add_library(OpenOmega::omega_assets ALIAS omega_assets)
 
 add_library(omega_frontend STATIC
     native/src/frontend/compositor_math.cpp
@@ -116,8 +131,13 @@ add_library(omega_simulation STATIC
     native/src/simulation/entity_registry.cpp
     native/src/simulation/simulation_world.cpp
 )
-target_include_directories(omega_simulation PUBLIC native/include)
+target_include_directories(omega_simulation
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+        $<INSTALL_INTERFACE:include>
+)
 target_compile_features(omega_simulation PUBLIC cxx_std_23)
+add_library(OpenOmega::omega_simulation ALIAS omega_simulation)
 
 add_library(omega_multiplayer STATIC
     native/src/multiplayer/mp_lobby_controller.cpp
@@ -188,9 +208,14 @@ add_library(omega_gameplay STATIC
     native/src/gameplay/spatial_bvh.cpp
     native/src/gameplay/stealth_cover.cpp
 )
-target_include_directories(omega_gameplay PUBLIC native/include)
+target_include_directories(omega_gameplay
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+        $<INSTALL_INTERFACE:include>
+)
 target_link_libraries(omega_gameplay PUBLIC omega_simulation omega_assets)
 target_compile_features(omega_gameplay PUBLIC cxx_std_23)
+add_library(OpenOmega::omega_gameplay ALIAS omega_gameplay)
 
 add_library(omega_retail_formats STATIC
     native/src/retail/col_spatial_mesh_decoder.cpp
@@ -784,6 +809,82 @@ if(OMEGA_BUILD_RUNTIME)
         )
     endif()
 endif()
+
+# M10 External-Consumer SDK CMake Package & Install Contract (SDK-8).
+# Every SDK install rule carries COMPONENT OpenOmegaSDK EXCLUDE_FROM_ALL so
+# default `cmake --install` and CPack Windows portable packaging never include
+# SDK libraries, headers, or CMake config files and keep the Release-only guard.
+include(CMakePackageConfigHelpers)
+
+configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/OpenOmegaSDKConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/sdk-cmake/OpenOmegaSDKConfig.cmake"
+    INSTALL_DESTINATION lib/cmake/OpenOmegaSDK
+)
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/sdk-cmake/OpenOmegaSDKConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion
+)
+
+install(
+    TARGETS
+        omega_assets
+        omega_simulation
+        omega_gameplay
+        omega_persistence
+        omega_profiles
+    EXPORT OpenOmegaSDKTargets
+    ARCHIVE
+        DESTINATION lib
+        COMPONENT OpenOmegaSDK
+        EXCLUDE_FROM_ALL
+    LIBRARY
+        DESTINATION lib
+        COMPONENT OpenOmegaSDK
+        EXCLUDE_FROM_ALL
+    RUNTIME
+        DESTINATION bin
+        COMPONENT OpenOmegaSDK
+        EXCLUDE_FROM_ALL
+)
+install(
+    EXPORT OpenOmegaSDKTargets
+    FILE OpenOmegaSDKTargets.cmake
+    NAMESPACE OpenOmega::
+    DESTINATION lib/cmake/OpenOmegaSDK
+    COMPONENT OpenOmegaSDK
+    EXCLUDE_FROM_ALL
+)
+install(
+    FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/sdk-cmake/OpenOmegaSDKConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/sdk-cmake/OpenOmegaSDKConfigVersion.cmake"
+    DESTINATION lib/cmake/OpenOmegaSDK
+    COMPONENT OpenOmegaSDK
+    EXCLUDE_FROM_ALL
+)
+# Install only the five promoted header subtrees (excluding pop_terrain_index.h,
+# which is classified under omega_core in tools/check_native_dependencies.py).
+install(
+    DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/"
+    DESTINATION include/omega/asset
+    COMPONENT OpenOmegaSDK
+    EXCLUDE_FROM_ALL
+    FILES_MATCHING
+    PATTERN "pop_terrain_index.h" EXCLUDE
+    PATTERN "*.h"
+)
+foreach(_omega_sdk_header_subdir IN ITEMS simulation gameplay persistence profiles)
+    install(
+        DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/${_omega_sdk_header_subdir}/"
+        DESTINATION "include/omega/${_omega_sdk_header_subdir}"
+        COMPONENT OpenOmegaSDK
+        EXCLUDE_FROM_ALL
+        FILES_MATCHING
+        PATTERN "*.h"
+    )
+endforeach()
 
 # Keep the hook opt-in at the target and configuration boundary.  The header
 # repeats these guards defensively, so Release, clang-cl, and non-Windows builds
@@ -3110,6 +3211,25 @@ if(BUILD_TESTING)
     )
     set_tests_properties(omega_engine_proof_link_contract PROPERTIES
         TIMEOUT 30
+        LABELS "integration"
+    )
+
+    get_property(_omega_sdk_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    add_test(NAME omega_sdk_external_consumer_contract
+        COMMAND "${CMAKE_COMMAND}"
+            "-DOMEGA_BUILD_DIR=${CMAKE_BINARY_DIR}"
+            "-DOMEGA_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
+            "-DOMEGA_CONFIG=$<CONFIG>"
+            "-DOMEGA_CMAKE_GENERATOR=${CMAKE_GENERATOR}"
+            "-DOMEGA_CMAKE_GENERATOR_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+            "-DOMEGA_IS_MULTI_CONFIG=$<BOOL:${_omega_sdk_is_multi_config}>"
+            "-DOMEGA_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+            "-DOMEGA_CXX_COMPILER_ID=${CMAKE_CXX_COMPILER_ID}"
+            "-DOMEGA_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_sdk_external_consumer_contract.cmake"
+    )
+    set_tests_properties(omega_sdk_external_consumer_contract PROPERTIES
+        TIMEOUT 120
         LABELS "integration"
     )
 

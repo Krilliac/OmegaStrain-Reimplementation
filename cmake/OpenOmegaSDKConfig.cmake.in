@@ -1,0 +1,14 @@
+# OpenOmegaSDK CMake package configuration
+#
+# Exports the promoted retail-independent engine targets:
+#   OpenOmega::omega_assets
+#   OpenOmega::omega_simulation
+#   OpenOmega::omega_gameplay
+#   OpenOmega::omega_persistence
+#   OpenOmega::omega_profiles
+
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/OpenOmegaSDKTargets.cmake")
+
+check_required_components(OpenOmegaSDK)
