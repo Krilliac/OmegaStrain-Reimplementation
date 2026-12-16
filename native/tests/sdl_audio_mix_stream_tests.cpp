@@ -163,8 +163,9 @@ int main()
     Check(stream_stats.commands_processed >= 1U && stream_stats.commands_rejected == 0U,
           "SDL audio callback drained SPSC PlayClip command cleanly");
     Check(live_snap.realtime_mix_frames_pulled >= 1'024U &&
-              live_snap.realtime_mix_non_silent_callbacks >= 2U,
-          "SDL audio callback pulled non-silent mixed stereo frames");
+              live_snap.realtime_mix_non_silent_callbacks >= 2U &&
+              live_snap.realtime_mix_non_silent_callbacks <= live_snap.callback_count,
+          "SDL audio callback pulled non-silent mixed stereo frames counted once per callback");
     Check(live_snap.realtime_mix_last_peak_abs > 0.1F &&
               live_snap.realtime_mix_last_peak_abs <= 1.0F,
           "mixed audio peak amplitude is non-silent and strictly bounded in (0.1, 1.0]");
@@ -212,30 +213,42 @@ int main()
     Check(!audio.Snapshot().realtime_mix_attached,
           "Snapshot reports realtime_mix_attached == false after detach");
     const std::uint64_t frames_after_detach = audio.Snapshot().realtime_mix_frames_pulled;
+    const std::uint64_t callbacks_after_detach = audio.Snapshot().callback_count;
     mix_stream.reset();
 
     std::this_thread::sleep_for(std::chrono::milliseconds{40});
     const auto post_detach = audio.Snapshot();
     Check(post_detach.realtime_mix_frames_pulled == frames_after_detach &&
+              post_detach.callback_count == callbacks_after_detach &&
               post_detach.callback_failures == 0U,
-          "callback stops referencing detached AudioMixStream immediately with zero failures");
+          "pause-before-clear detach stops callbacks immediately with zero dangling access");
 
-    // 8. Idempotent detach + re-attach + moved-from rejection.
+    // 8. Idempotent detach + live swap between two streams + moved-from rejection.
     Check(audio.DetachRealtimeMixStream(), "repeated DetachRealtimeMixStream is idempotent");
 
     auto stream2_res = omega::runtime::AudioMixStream::Create(
         omega::runtime::AudioMixerConfig{.output_sample_rate_hz = 48'000U});
-    Check(stream2_res.has_value(), "second AudioMixStream creates cleanly");
-    if (stream2_res)
+    auto stream3_res = omega::runtime::AudioMixStream::Create(
+        omega::runtime::AudioMixerConfig{.output_sample_rate_hz = 48'000U});
+    Check(stream2_res.has_value() && stream3_res.has_value(),
+          "replacement AudioMixStream instances create cleanly");
+    if (stream2_res && stream3_res)
     {
         Check(audio.AttachRealtimeMixStream(stream2_res->get()),
               "re-attaching a fresh AudioMixStream succeeds");
+        Check(audio.AttachRealtimeMixStream(stream3_res->get()),
+              "swapping to a third AudioMixStream atomically succeeds");
+        stream2_res->reset();
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        Check(audio.Snapshot().callback_failures == 0U &&
+                  audio.Snapshot().realtime_mix_attached,
+              "destroying replaced stream immediately after atomic swap is safe");
         Check(audio.DetachRealtimeMixStream(),
-              "detaching second AudioMixStream succeeds");
+              "detaching third AudioMixStream succeeds");
     }
 
     omega::app::SdlAudioService moved = std::move(audio);
-    Check(!audio.AttachRealtimeMixStream(stream2_res ? stream2_res->get() : nullptr) &&
+    Check(!audio.AttachRealtimeMixStream(stream3_res ? stream3_res->get() : nullptr) &&
               !audio.DetachRealtimeMixStream(),
           "moved-from SdlAudioService rejects attach and detach");
 
