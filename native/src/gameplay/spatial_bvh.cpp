@@ -54,15 +54,6 @@ using asset::Float3IR;
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
-[[nodiscard]] Float3IR Cross(const Float3IR& a, const Float3IR& b) noexcept
-{
-    return Float3IR{
-        .x = a.y * b.z - a.z * b.y,
-        .y = a.z * b.x - a.x * b.z,
-        .z = a.x * b.y - a.y * b.x,
-    };
-}
-
 [[nodiscard]] SpatialBvhAabb EmptyAabb() noexcept
 {
     constexpr float kInf = std::numeric_limits<float>::infinity();
@@ -97,12 +88,51 @@ void ExpandAabb(SpatialBvhAabb& box, const SpatialBvhAabb& other) noexcept
     return box;
 }
 
+struct Vec3D final
+{
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+};
+
+[[nodiscard]] Vec3D SubD(const Float3IR& a, const Float3IR& b) noexcept
+{
+    return Vec3D{
+        .x = static_cast<double>(a.x) - static_cast<double>(b.x),
+        .y = static_cast<double>(a.y) - static_cast<double>(b.y),
+        .z = static_cast<double>(a.z) - static_cast<double>(b.z),
+    };
+}
+
+[[nodiscard]] Vec3D CrossD(const Vec3D& a, const Vec3D& b) noexcept
+{
+    return Vec3D{
+        .x = a.y * b.z - a.z * b.y,
+        .y = a.z * b.x - a.x * b.z,
+        .z = a.x * b.y - a.y * b.x,
+    };
+}
+
+[[nodiscard]] double DotD(const Vec3D& a, const Vec3D& b) noexcept
+{
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
 [[nodiscard]] Float3IR TriangleCentroid(const CollisionTriangle& t) noexcept
 {
     return Float3IR{
-        .x = (t.a.x + t.b.x + t.c.x) * (1.0F / 3.0F),
-        .y = (t.a.y + t.b.y + t.c.y) * (1.0F / 3.0F),
-        .z = (t.a.z + t.b.z + t.c.z) * (1.0F / 3.0F),
+        .x = static_cast<float>((static_cast<double>(t.a.x) +
+                                    static_cast<double>(t.b.x) +
+                                    static_cast<double>(t.c.x)) /
+                                3.0),
+        .y = static_cast<float>((static_cast<double>(t.a.y) +
+                                    static_cast<double>(t.b.y) +
+                                    static_cast<double>(t.c.y)) /
+                                3.0),
+        .z = static_cast<float>((static_cast<double>(t.a.z) +
+                                    static_cast<double>(t.b.z) +
+                                    static_cast<double>(t.c.z)) /
+                                3.0),
     };
 }
 
@@ -156,39 +186,48 @@ void ExpandAabb(SpatialBvhAabb& box, const SpatialBvhAabb& other) noexcept
     const Float3IR& origin, const Float3IR& dir, const CollisionTriangle& tri,
     const float max_t) noexcept
 {
-    const Float3IR e1 = Sub(tri.b, tri.a);
-    const Float3IR e2 = Sub(tri.c, tri.a);
-    const Float3IR cross_e = Cross(e1, e2);
-    const float area2_sq = Dot(cross_e, cross_e);
-    if (!(area2_sq > 1.0e-20F) || !std::isfinite(area2_sq))
+    const Vec3D e1 = SubD(tri.b, tri.a);
+    const Vec3D e2 = SubD(tri.c, tri.a);
+    const Vec3D cross_e = CrossD(e1, e2);
+    const double area2_sq = DotD(cross_e, cross_e);
+    if (!(area2_sq > 1.0e-20) || !std::isfinite(area2_sq))
         return std::nullopt; // degenerate zero-area triangle
 
-    const Float3IR pvec = Cross(dir, e2);
-    const float det = Dot(e1, pvec);
-    const float det_eps = 1.0e-7F * std::sqrt(area2_sq);
+    const Vec3D dir_d{
+        .x = static_cast<double>(dir.x),
+        .y = static_cast<double>(dir.y),
+        .z = static_cast<double>(dir.z),
+    };
+    const Vec3D pvec = CrossD(dir_d, e2);
+    const double det = DotD(e1, pvec);
+    const double area2 = std::sqrt(area2_sq);
+    const double det_eps = 1.0e-7 * area2;
     if (!std::isfinite(det) || std::fabs(det) <= det_eps)
         return std::nullopt; // ray parallel to triangle plane
 
-    const float inv_det = 1.0F / det;
-    const Float3IR tvec = Sub(origin, tri.a);
-    const float u = Dot(tvec, pvec) * inv_det;
-    if (!std::isfinite(u) || u < -1.0e-6F || u > 1.0F + 1.0e-6F)
+    const double inv_det = 1.0 / det;
+    const Vec3D tvec = SubD(origin, tri.a);
+    const double u = DotD(tvec, pvec) * inv_det;
+    if (!std::isfinite(u) || u < -1.0e-6 || u > 1.0 + 1.0e-6)
         return std::nullopt;
 
-    const Float3IR qvec = Cross(tvec, e1);
-    const float v = Dot(dir, qvec) * inv_det;
-    if (!std::isfinite(v) || v < -1.0e-6F || u + v > 1.0F + 1.0e-6F)
+    const Vec3D qvec = CrossD(tvec, e1);
+    const double v = DotD(dir_d, qvec) * inv_det;
+    if (!std::isfinite(v) || v < -1.0e-6 || u + v > 1.0 + 1.0e-6)
         return std::nullopt;
 
-    const float t = Dot(e2, qvec) * inv_det;
-    if (!std::isfinite(t) || t < 0.0F || t > max_t)
+    const double t_d = DotD(e2, qvec) * inv_det;
+    if (!std::isfinite(t_d) || t_d < 0.0 || t_d > static_cast<double>(max_t))
+        return std::nullopt;
+    const float t = static_cast<float>(t_d);
+    if (!std::isfinite(t))
         return std::nullopt;
 
-    const float inv_norm = 1.0F / std::sqrt(area2_sq);
+    const double inv_norm = 1.0 / area2;
     Float3IR normal{
-        .x = cross_e.x * inv_norm,
-        .y = cross_e.y * inv_norm,
-        .z = cross_e.z * inv_norm,
+        .x = static_cast<float>(cross_e.x * inv_norm),
+        .y = static_cast<float>(cross_e.y * inv_norm),
+        .z = static_cast<float>(cross_e.z * inv_norm),
     };
     if (Dot(normal, dir) > 0.0F)
     {

@@ -34,6 +34,7 @@ std::expected<void, MpSessionError> MpLobbyController::HostLobby(
     session_ = std::move(*created);
     connection_target_ = MpTextField{};
     last_error_code_.reset();
+    stats_ = MpLobbyStats{};
     return {};
 }
 
@@ -57,7 +58,9 @@ std::expected<void, MpSessionError> MpLobbyController::JoinDirect(
     }
 
     session_ = std::move(*created);
+    connection_target_ = MpTextField{};
     last_error_code_.reset();
+    stats_ = MpLobbyStats{};
     return {};
 }
 
@@ -192,11 +195,13 @@ MpLobbyController::Step(const std::uint64_t now_ms) noexcept
     }
     stats_.peers_timed_out = session_->evicted_timeout_count();
 
-    auto pending = session_->DrainOutbound();
     try
     {
+        // Reserve before DrainOutbound() so a bad_alloc cannot discard drained
+        // datagrams out of the session queue.
         std::vector<MpWireDatagram> wire_out;
-        wire_out.reserve(pending.size());
+        wire_out.reserve(session_->OutboundCount());
+        auto pending = session_->DrainOutbound();
         for (auto& datagram : pending)
         {
             wire_out.push_back(MpWireDatagram{
@@ -225,22 +230,18 @@ std::expected<void, MpSessionError> MpLobbyController::ReceiveDatagram(
         return std::unexpected(MpSessionError::InvalidState);
     }
 
-    // Preflight wire framing & CRC-32 so protocol/corruption errors are
-    // tracked separately from session-state rejections.
-    if (const auto decoded = DecodeMpPacket(wire_bytes); !decoded)
-    {
-        ++stats_.packets_rejected;
-        ++stats_.packets_corrupted;
-        last_error_code_ = MpSessionError::ProtocolError;
-        return std::unexpected(MpSessionError::ProtocolError);
-    }
-
+    // Forward directly to IngestWirePacket (single CRC-32 decode, preserving
+    // Disconnected and ClockRegression precedence over ProtocolError).
     const auto res = session_->IngestWirePacket(peer_id, wire_bytes, now_ms);
     if (!res)
     {
         ++stats_.packets_rejected;
-        if (res.error() == MpSessionError::StaleOrOutOfWindowSequence ||
-            res.error() == MpSessionError::StaleSimulationTick)
+        if (res.error() == MpSessionError::ProtocolError)
+        {
+            ++stats_.packets_corrupted;
+        }
+        else if (res.error() == MpSessionError::StaleOrOutOfWindowSequence ||
+                 res.error() == MpSessionError::StaleSimulationTick)
         {
             ++stats_.packets_duplicate_or_reordered;
         }

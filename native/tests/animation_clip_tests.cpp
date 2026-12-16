@@ -348,6 +348,29 @@ void TestSampleBlendAndSkinningPipelineEndToEnd()
     Check(!SampleAnimationClip(clip_a, skel, std::numeric_limits<float>::infinity(), true)
                .has_value(),
         "infinite sample time rejected");
+
+    // Tiny negative looping time that rounds to duration in float must wrap to
+    // 0.0 (first keyframe), not end keyframe (duration).
+    {
+        const auto tiny_neg = SampleAnimationClip(clip_a, skel, -1.0e-20F, true);
+        const auto at_zero = SampleAnimationClip(clip_a, skel, 0.0F, true);
+        Check(tiny_neg.has_value() && at_zero.has_value() &&
+                  Near(tiny_neg->joint_transforms[0].translation.x,
+                      at_zero->joint_transforms[0].translation.x),
+            "tiny negative looping time wraps cleanly to 0.0 instead of duration");
+    }
+
+    // Non-finite local_bind_transform on an unanimated joint fails closed.
+    {
+        auto bad_skel = skel;
+        bad_skel.joints[1].local_bind_transform.row_major[0] =
+            std::numeric_limits<float>::quiet_NaN();
+        AnimationClip single_track_clip = clip_a;
+        single_track_clip.tracks.pop_back();
+        const auto res = SampleAnimationClipPoseIR(single_track_clip, bad_skel, 0.5F, false);
+        Check(!res && res.error().code == AnimationClipErrorCode::InvalidSkeleton,
+            "non-finite unanimated joint bind transform rejected fail-closed");
+    }
 }
 } // namespace
 

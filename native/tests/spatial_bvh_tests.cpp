@@ -321,6 +321,47 @@ void TestEdgeCasesSpatialMeshAndValidation()
         Check(SpatialBvhErrorCodeName(SpatialBvhErrorCode::InvalidIndex) == "invalid-index",
             "error code diagnostic names are stable");
     }
+
+    // Large-coordinate triangle (~1e12 wide) and huge-offset centroid (~1.5e38)
+    // must not overflow float cross-product / centroid accumulation.
+    {
+        constexpr float kBig = 1.0e12F;
+        const std::array<CollisionTriangle, 1U> wide_tri{{
+            CollisionTriangle{
+                .a = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F},
+                .b = Float3IR{.x = kBig, .y = 0.0F, .z = 0.0F},
+                .c = Float3IR{.x = 0.0F, .y = kBig, .z = 0.0F},
+            },
+        }};
+        const auto bvh = BuildSpatialBvh(wide_tri);
+        Check(bvh.has_value(), "wide 1e12 triangle builds BVH cleanly");
+        if (bvh)
+        {
+            const auto hit = bvh->Raycast(
+                Float3IR{.x = 1.0e11F, .y = 1.0e11F, .z = 10.0F},
+                Float3IR{.x = 0.0F, .y = 0.0F, .z = -1.0F}, 100.0F);
+            Check(hit.has_value() && hit->triangle_index == 0U &&
+                      Near(hit->distance, 10.0F) && Near(hit->normal.z, 1.0F),
+                "raycast hits 1e12-wide triangle without float area2_sq overflow");
+        }
+
+        constexpr float kHuge = 1.5e38F;
+        const std::array<CollisionTriangle, 2U> far_tris{{
+            CollisionTriangle{
+                .a = Float3IR{.x = kHuge, .y = 0.0F, .z = 0.0F},
+                .b = Float3IR{.x = kHuge, .y = 1.0e37F, .z = 0.0F},
+                .c = Float3IR{.x = kHuge, .y = 0.0F, .z = 1.0e37F},
+            },
+            CollisionTriangle{
+                .a = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F},
+                .b = Float3IR{.x = 1.0F, .y = 0.0F, .z = 0.0F},
+                .c = Float3IR{.x = 0.0F, .y = 1.0F, .z = 0.0F},
+            },
+        }};
+        const auto far_bvh = BuildSpatialBvh(far_tris);
+        Check(far_bvh.has_value(),
+            "1.5e38-offset triangle builds BVH without float centroid overflow");
+    }
 }
 } // namespace
 

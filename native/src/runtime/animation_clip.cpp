@@ -148,7 +148,10 @@ constexpr float kSmallAngleCosThreshold = 0.9995F;
     double wrapped = t - std::floor(t / d) * d;
     if (wrapped < 0.0 || wrapped >= d)
         wrapped = 0.0;
-    return static_cast<float>(wrapped);
+    float result = static_cast<float>(wrapped);
+    if (!std::isfinite(result) || result < 0.0F || result >= duration_seconds)
+        result = 0.0F;
+    return result;
 }
 } // namespace
 
@@ -448,7 +451,18 @@ AnimationClipResult<asset::PoseIR> SampleAnimationClipPoseIR(const AnimationClip
         asset::PoseIR out;
         out.joint_local_transforms.reserve(skeleton.joints.size());
         for (const asset::JointIR& joint : skeleton.joints)
+        {
+            for (const float entry : joint.local_bind_transform.row_major)
+            {
+                if (!std::isfinite(entry))
+                {
+                    return std::unexpected(MakeError(
+                        AnimationClipErrorCode::InvalidSkeleton,
+                        "skeleton joint local_bind_transform contains non-finite value"));
+                }
+            }
             out.joint_local_transforms.push_back(joint.local_bind_transform);
+        }
 
         for (const AnimationJointTrack& track : clip.tracks)
         {

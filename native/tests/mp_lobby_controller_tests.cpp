@@ -457,12 +457,61 @@ void TestFourPlayerLifecycleOverFaultyPacketBus()
               host.ViewModel().stats.packets_received > 0U,
         "host stats recorded non-zero sent and received packets");
 }
+
+void TestReceivePrecedenceAndCleanSessionReentry()
+{
+    MpLobbyController ctrl;
+    Check(ctrl.HostLobby(10U, "RoomOne", "HostOne", 500U).has_value(),
+        "initial HostLobby succeeds");
+
+    // 1. ClockRegression takes precedence over ProtocolError on malformed bytes.
+    const std::array<std::byte, 4U> junk{};
+    const auto clock_err = ctrl.ReceiveDatagram(101U, junk, 499U);
+    Check(!clock_err && clock_err.error() == MpSessionError::ClockRegression,
+        "ClockRegression takes precedence over ProtocolError on malformed bytes");
+    Check(ctrl.ViewModel().stats.packets_corrupted == 0U &&
+              ctrl.ViewModel().stats.packets_rejected == 1U,
+        "ClockRegression is not misclassified as packets_corrupted");
+
+    // 2. Disconnected state takes precedence over ProtocolError on malformed bytes.
+    Check(ctrl.LeaveLobby(500U).has_value(), "LeaveLobby disconnects host");
+    const auto disc_err = ctrl.ReceiveDatagram(101U, junk, 500U);
+    Check(!disc_err && disc_err.error() == MpSessionError::InvalidState,
+        "Disconnected state takes precedence over ProtocolError");
+    Check(ctrl.ViewModel().stats.packets_corrupted == 0U &&
+              ctrl.ViewModel().stats.packets_rejected == 2U,
+        "Disconnected rejection is not misclassified as packets_corrupted");
+
+    // 3. Re-entering JoinDirect clears prior stats and connection_target_.
+    MpMenuState client_menu{};
+    client_menu = StepMpMenu(client_menu, MpMenuInput{.down = true}).state;
+    client_menu = StepMpMenu(client_menu, MpMenuInput{.primary = true}).state;
+    client_menu = StepMpMenu(client_menu, MpMenuInput{.primary = true}).state;
+    TypeText(client_menu, "127.0.0.1:9999");
+    client_menu = StepMpMenu(client_menu, MpMenuInput{.primary = true}).state;
+    client_menu = StepMpMenu(client_menu, MpMenuInput{.down = true}).state;
+    const MpMenuStep connect_step =
+        StepMpMenu(client_menu, MpMenuInput{.primary = true});
+    Check(ctrl.ApplyMenuAction(connect_step.action, "PlayerA", 1U, 600U)
+              .has_value(),
+        "ApplyMenuAction Connect succeeds after prior session");
+    Check(ctrl.connection_target() == "127.0.0.1:9999",
+        "connection_target populated by Connect");
+    Check(ctrl.ViewModel().stats == MpLobbyStats{},
+        "re-entering session resets prior stats counters cleanly");
+
+    Check(ctrl.JoinDirect("PlayerB", 2U, 700U).has_value(),
+        "direct JoinDirect succeeds");
+    Check(ctrl.connection_target().empty(),
+        "JoinDirect clears stale connection_target_");
+}
 } // namespace
 
 int main()
 {
     TestMenuActionBridgeAndInvalidInputs();
     TestFourPlayerLifecycleOverFaultyPacketBus();
+    TestReceivePrecedenceAndCleanSessionReentry();
 
     if (g_failures != 0)
     {
