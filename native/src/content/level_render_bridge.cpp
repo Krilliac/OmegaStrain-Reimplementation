@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -59,29 +60,123 @@ namespace
     return std::string(normalized.substr(0U, leaf_start + dot));
 }
 
-[[nodiscard]] std::optional<std::size_t> ResolveTextureStoreIndex(
-    const LevelTextureStore& store,
-    const std::string_view candidate_name,
-    const LevelTextureNameCandidatePolicy policy)
+[[nodiscard]] constexpr bool IsValidRgbOrder(const DiagnosticRgbOrder value) noexcept
 {
+    switch (value)
+    {
+    case DiagnosticRgbOrder::Rgb:
+    case DiagnosticRgbOrder::Bgr:
+        return true;
+    case DiagnosticRgbOrder::Unassigned:
+        return false;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsValidChannelOrder(const DiagnosticChannelOrder value) noexcept
+{
+    switch (value)
+    {
+    case DiagnosticChannelOrder::Rgba:
+    case DiagnosticChannelOrder::Bgra:
+        return true;
+    case DiagnosticChannelOrder::Unassigned:
+        return false;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsValidAlphaScale(const DiagnosticAlphaScale value) noexcept
+{
+    switch (value)
+    {
+    case DiagnosticAlphaScale::Verbatim8Bit:
+    case DiagnosticAlphaScale::Ps2GsDoubleClamped:
+    case DiagnosticAlphaScale::Opaque255:
+        return true;
+    case DiagnosticAlphaScale::Unassigned:
+        return false;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsValidPaletteOrder(const DiagnosticPaletteOrder value) noexcept
+{
+    switch (value)
+    {
+    case DiagnosticPaletteOrder::Linear:
+    case DiagnosticPaletteOrder::Ps2Csm1BlockSwap:
+        return true;
+    case DiagnosticPaletteOrder::Unassigned:
+        return false;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsValidNibbleOrder(const DiagnosticNibbleOrder value) noexcept
+{
+    switch (value)
+    {
+    case DiagnosticNibbleOrder::LowNibbleFirst:
+    case DiagnosticNibbleOrder::HighNibbleFirst:
+        return true;
+    case DiagnosticNibbleOrder::Unassigned:
+        return false;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsValidLookupPolicy(
+    const LevelTextureNameCandidatePolicy value) noexcept
+{
+    switch (value)
+    {
+    case LevelTextureNameCandidatePolicy::NormalizedExactTerminalMember:
+    case LevelTextureNameCandidatePolicy::NormalizedExactThenOneTerminalExtensionElision:
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] std::expected<std::optional<std::size_t>, LevelRenderBridgeError>
+ResolveTextureStoreIndex(const LevelTextureStore& store,
+                         const std::string_view candidate_name,
+                         const LevelTextureNameCandidatePolicy policy)
+{
+    if (!IsValidLookupPolicy(policy))
+    {
+        return std::unexpected(LevelRenderBridgeError{
+            .code = LevelRenderBridgeErrorCode::InvalidPolicy,
+            .message = "unsupported texture store lookup policy",
+        });
+    }
     if (candidate_name.empty())
-        return std::nullopt;
+        return std::optional<std::size_t>{std::nullopt};
 
     // Delegate uniqueness/ambiguity enforcement to LevelTextureStore first.
     const auto handle = store.FindHandleByNameCandidate(candidate_name, policy);
     if (!handle.has_value())
-        return std::nullopt;
+    {
+        if (handle.error().code == LevelTextureStoreErrorCode::InvalidConfiguration)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::InvalidPolicy,
+                .message = "texture store rejected lookup policy configuration",
+            });
+        }
+        return std::optional<std::size_t>{std::nullopt};
+    }
 
     const auto normalized_query = vfs::NormalizeGamePath(candidate_name);
     if (!normalized_query.has_value())
-        return std::nullopt;
+        return std::optional<std::size_t>{std::nullopt};
 
     const std::size_t count = store.size();
     for (std::size_t index = 0U; index < count; ++index)
     {
         const auto member_name = store.TerminalMemberNameAt(index);
         if (member_name.has_value() && *member_name == *normalized_query)
-            return index;
+            return std::optional<std::size_t>{index};
     }
 
     if (policy == LevelTextureNameCandidatePolicy::NormalizedExactThenOneTerminalExtensionElision)
@@ -91,11 +186,11 @@ namespace
         {
             const auto member_name = store.TerminalMemberNameAt(index);
             if (member_name.has_value() && StripOneTerminalExtension(*member_name) == query_stem)
-                return index;
+                return std::optional<std::size_t>{index};
         }
     }
 
-    return std::nullopt;
+    return std::optional<std::size_t>{std::nullopt};
 }
 
 [[nodiscard]] std::uint8_t ScaleDiagnosticAlpha(const std::uint8_t raw_alpha,
@@ -212,11 +307,12 @@ BuildLevelRenderMeshes(
     if (!valid_limits.has_value())
         return std::unexpected(valid_limits.error());
 
-    if (optional_texture_store != nullptr && !lookup_policy.has_value())
+    if (optional_texture_store != nullptr &&
+        (!lookup_policy.has_value() || !IsValidLookupPolicy(*lookup_policy)))
     {
         return std::unexpected(LevelRenderBridgeError{
             .code = LevelRenderBridgeErrorCode::InvalidPolicy,
-            .message = "texture store lookup requires an explicit LevelTextureNameCandidatePolicy",
+            .message = "texture store lookup requires a valid explicit LevelTextureNameCandidatePolicy",
         });
     }
 
@@ -356,46 +452,59 @@ BuildLevelRenderMeshes(
         }
     }
 
-    std::vector<OwnedTexturedMeshGeometry> result;
-    result.reserve(visual_geometry.meshes.size());
-
-    for (std::size_t mesh_index = 0U; mesh_index < visual_geometry.meshes.size(); ++mesh_index)
+    try
     {
-        const retail::VumVisualMeshIR& src = visual_geometry.meshes[mesh_index];
-        OwnedTexturedMeshGeometry mesh;
-        mesh.positions = src.positions;
-        mesh.uvs = src.uvs;
-        mesh.indices = src.triangle_indices;
+        std::vector<OwnedTexturedMeshGeometry> result;
+        result.reserve(visual_geometry.meshes.size());
 
-        asset::Float3IR bmin = src.positions.front();
-        asset::Float3IR bmax = src.positions.front();
-        for (const asset::Float3IR& pt : src.positions)
+        for (std::size_t mesh_index = 0U; mesh_index < visual_geometry.meshes.size(); ++mesh_index)
         {
-            bmin.x = std::min(bmin.x, pt.x);
-            bmin.y = std::min(bmin.y, pt.y);
-            bmin.z = std::min(bmin.z, pt.z);
-            bmax.x = std::max(bmax.x, pt.x);
-            bmax.y = std::max(bmax.y, pt.y);
-            bmax.z = std::max(bmax.z, pt.z);
-        }
-        mesh.bounds_min = bmin;
-        mesh.bounds_max = bmax;
+            const retail::VumVisualMeshIR& src = visual_geometry.meshes[mesh_index];
+            OwnedTexturedMeshGeometry mesh;
+            mesh.positions = src.positions;
+            mesh.uvs = src.uvs;
+            mesh.indices = src.triangle_indices;
 
-        if (optional_material_catalog != nullptr &&
-            mesh_index < optional_material_catalog->names.size())
-        {
-            mesh.material_name = optional_material_catalog->names[mesh_index];
-            if (optional_texture_store != nullptr && lookup_policy.has_value())
+            asset::Float3IR bmin = src.positions.front();
+            asset::Float3IR bmax = src.positions.front();
+            for (const asset::Float3IR& pt : src.positions)
             {
-                mesh.texture_index = ResolveTextureStoreIndex(
-                    *optional_texture_store, mesh.material_name, *lookup_policy);
+                bmin.x = std::min(bmin.x, pt.x);
+                bmin.y = std::min(bmin.y, pt.y);
+                bmin.z = std::min(bmin.z, pt.z);
+                bmax.x = std::max(bmax.x, pt.x);
+                bmax.y = std::max(bmax.y, pt.y);
+                bmax.z = std::max(bmax.z, pt.z);
             }
+            mesh.bounds_min = bmin;
+            mesh.bounds_max = bmax;
+
+            if (optional_material_catalog != nullptr &&
+                mesh_index < optional_material_catalog->names.size())
+            {
+                mesh.material_name = optional_material_catalog->names[mesh_index];
+                if (optional_texture_store != nullptr && lookup_policy.has_value())
+                {
+                    const auto resolved = ResolveTextureStoreIndex(
+                        *optional_texture_store, mesh.material_name, *lookup_policy);
+                    if (!resolved.has_value())
+                        return std::unexpected(resolved.error());
+                    mesh.texture_index = *resolved;
+                }
+            }
+
+            result.push_back(std::move(mesh));
         }
 
-        result.push_back(std::move(mesh));
+        return result;
     }
-
-    return result;
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(LevelRenderBridgeError{
+            .code = LevelRenderBridgeErrorCode::LimitExceeded,
+            .message = "allocation failed while constructing owned level render meshes",
+        });
+    }
 }
 
 std::expected<OwnedRgba8Texture, LevelRenderBridgeError> ExpandTextureStorageToRgba8(
@@ -454,11 +563,11 @@ std::expected<OwnedRgba8Texture, LevelRenderBridgeError> ExpandTextureStorageToR
     if (storage.sample_encoding == asset::TextureSampleEncoding::Packed24 &&
         plane.element_encoding == asset::TextureTransferElementEncoding::Packed24)
     {
-        if (policy.packed24_rgb_order == DiagnosticRgbOrder::Unassigned)
+        if (!IsValidRgbOrder(policy.packed24_rgb_order))
         {
             return std::unexpected(LevelRenderBridgeError{
                 .code = LevelRenderBridgeErrorCode::InvalidPolicy,
-                .message = "Packed24 expansion requires an explicit packed24_rgb_order",
+                .message = "Packed24 expansion requires a valid explicit packed24_rgb_order",
             });
         }
         std::uint64_t expected_source_bytes = 0U;
@@ -471,37 +580,48 @@ std::expected<OwnedRgba8Texture, LevelRenderBridgeError> ExpandTextureStorageToR
             });
         }
 
-        OwnedRgba8Texture texture{
-            .width = plane.width,
-            .height = plane.height,
-            .rgba8_pixels = std::vector<std::uint8_t>(static_cast<std::size_t>(output_bytes)),
-        };
-        const bool is_bgr = policy.packed24_rgb_order == DiagnosticRgbOrder::Bgr;
-        for (std::size_t pixel = 0U; pixel < static_cast<std::size_t>(pixel_count); ++pixel)
+        try
         {
-            const std::size_t src_off = pixel * 3U;
-            const std::size_t dst_off = pixel * 4U;
-            const auto c0 = std::to_integer<std::uint8_t>(plane.bytes[src_off]);
-            const auto c1 = std::to_integer<std::uint8_t>(plane.bytes[src_off + 1U]);
-            const auto c2 = std::to_integer<std::uint8_t>(plane.bytes[src_off + 2U]);
-            texture.rgba8_pixels[dst_off + 0U] = is_bgr ? c2 : c0;
-            texture.rgba8_pixels[dst_off + 1U] = c1;
-            texture.rgba8_pixels[dst_off + 2U] = is_bgr ? c0 : c2;
-            texture.rgba8_pixels[dst_off + 3U] = 255U;
+            OwnedRgba8Texture texture{
+                .width = plane.width,
+                .height = plane.height,
+                .rgba8_pixels =
+                    std::vector<std::uint8_t>(static_cast<std::size_t>(output_bytes)),
+            };
+            const bool is_bgr = policy.packed24_rgb_order == DiagnosticRgbOrder::Bgr;
+            for (std::size_t pixel = 0U; pixel < static_cast<std::size_t>(pixel_count); ++pixel)
+            {
+                const std::size_t src_off = pixel * 3U;
+                const std::size_t dst_off = pixel * 4U;
+                const auto c0 = std::to_integer<std::uint8_t>(plane.bytes[src_off]);
+                const auto c1 = std::to_integer<std::uint8_t>(plane.bytes[src_off + 1U]);
+                const auto c2 = std::to_integer<std::uint8_t>(plane.bytes[src_off + 2U]);
+                texture.rgba8_pixels[dst_off + 0U] = is_bgr ? c2 : c0;
+                texture.rgba8_pixels[dst_off + 1U] = c1;
+                texture.rgba8_pixels[dst_off + 2U] = is_bgr ? c0 : c2;
+                texture.rgba8_pixels[dst_off + 3U] = 255U;
+            }
+            return texture;
         }
-        return texture;
+        catch (const std::bad_alloc&)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "allocation failed while expanding Packed24 texture",
+            });
+        }
     }
 
     if (storage.sample_encoding == asset::TextureSampleEncoding::Indexed8 &&
         plane.element_encoding == asset::TextureTransferElementEncoding::Packed8)
     {
-        if (policy.indexed_channel_order == DiagnosticChannelOrder::Unassigned ||
-            policy.indexed_alpha_scale == DiagnosticAlphaScale::Unassigned ||
-            policy.indexed8_palette_order == DiagnosticPaletteOrder::Unassigned)
+        if (!IsValidChannelOrder(policy.indexed_channel_order) ||
+            !IsValidAlphaScale(policy.indexed_alpha_scale) ||
+            !IsValidPaletteOrder(policy.indexed8_palette_order))
         {
             return std::unexpected(LevelRenderBridgeError{
                 .code = LevelRenderBridgeErrorCode::InvalidPolicy,
-                .message = "Indexed8 expansion requires explicit channel, alpha, and palette policies",
+                .message = "Indexed8 expansion requires valid explicit channel, alpha, and palette policies",
             });
         }
         if (!block.palette.has_value() || block.palette->entries.size() != 256U)
@@ -519,34 +639,45 @@ std::expected<OwnedRgba8Texture, LevelRenderBridgeError> ExpandTextureStorageToR
             });
         }
 
-        OwnedRgba8Texture texture{
-            .width = plane.width,
-            .height = plane.height,
-            .rgba8_pixels = std::vector<std::uint8_t>(static_cast<std::size_t>(output_bytes)),
-        };
-        const auto& palette_entries = block.palette->entries;
-        for (std::size_t pixel = 0U; pixel < static_cast<std::size_t>(pixel_count); ++pixel)
+        try
         {
-            const auto raw_idx = std::to_integer<std::uint8_t>(plane.bytes[pixel]);
-            const std::size_t palette_idx =
-                RemapPaletteIndex8(raw_idx, policy.indexed8_palette_order);
-            WritePaletteTexelRgba8(palette_entries[palette_idx], policy.indexed_channel_order,
-                                   policy.indexed_alpha_scale,
-                                   &texture.rgba8_pixels[pixel * 4U]);
+            OwnedRgba8Texture texture{
+                .width = plane.width,
+                .height = plane.height,
+                .rgba8_pixels =
+                    std::vector<std::uint8_t>(static_cast<std::size_t>(output_bytes)),
+            };
+            const auto& palette_entries = block.palette->entries;
+            for (std::size_t pixel = 0U; pixel < static_cast<std::size_t>(pixel_count); ++pixel)
+            {
+                const auto raw_idx = std::to_integer<std::uint8_t>(plane.bytes[pixel]);
+                const std::size_t palette_idx =
+                    RemapPaletteIndex8(raw_idx, policy.indexed8_palette_order);
+                WritePaletteTexelRgba8(palette_entries[palette_idx], policy.indexed_channel_order,
+                                       policy.indexed_alpha_scale,
+                                       &texture.rgba8_pixels[pixel * 4U]);
+            }
+            return texture;
         }
-        return texture;
+        catch (const std::bad_alloc&)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "allocation failed while expanding Indexed8 texture",
+            });
+        }
     }
 
     if (storage.sample_encoding == asset::TextureSampleEncoding::Indexed4 &&
         plane.element_encoding == asset::TextureTransferElementEncoding::Packed4)
     {
-        if (policy.indexed_channel_order == DiagnosticChannelOrder::Unassigned ||
-            policy.indexed_alpha_scale == DiagnosticAlphaScale::Unassigned ||
-            policy.indexed4_nibble_order == DiagnosticNibbleOrder::Unassigned)
+        if (!IsValidChannelOrder(policy.indexed_channel_order) ||
+            !IsValidAlphaScale(policy.indexed_alpha_scale) ||
+            !IsValidNibbleOrder(policy.indexed4_nibble_order))
         {
             return std::unexpected(LevelRenderBridgeError{
                 .code = LevelRenderBridgeErrorCode::InvalidPolicy,
-                .message = "Indexed4 expansion requires explicit channel, alpha, and nibble policies",
+                .message = "Indexed4 expansion requires valid explicit channel, alpha, and nibble policies",
             });
         }
         if (!block.palette.has_value() || block.palette->entries.size() != 16U)
@@ -564,30 +695,41 @@ std::expected<OwnedRgba8Texture, LevelRenderBridgeError> ExpandTextureStorageToR
             });
         }
 
-        OwnedRgba8Texture texture{
-            .width = plane.width,
-            .height = plane.height,
-            .rgba8_pixels = std::vector<std::uint8_t>(static_cast<std::size_t>(output_bytes)),
-        };
-        const auto& palette_entries = block.palette->entries;
-        const bool high_first =
-            policy.indexed4_nibble_order == DiagnosticNibbleOrder::HighNibbleFirst;
-        const std::size_t packed_count = static_cast<std::size_t>(pixel_count / 2U);
-        for (std::size_t byte_idx = 0U; byte_idx < packed_count; ++byte_idx)
+        try
         {
-            const auto packed = std::to_integer<std::uint8_t>(plane.bytes[byte_idx]);
-            const std::size_t idx_first =
-                static_cast<std::size_t>(high_first ? ((packed >> 4U) & 0x0FU) : (packed & 0x0FU));
-            const std::size_t idx_second =
-                static_cast<std::size_t>(high_first ? (packed & 0x0FU) : ((packed >> 4U) & 0x0FU));
-            WritePaletteTexelRgba8(palette_entries[idx_first], policy.indexed_channel_order,
-                                   policy.indexed_alpha_scale,
-                                   &texture.rgba8_pixels[(byte_idx * 2U) * 4U]);
-            WritePaletteTexelRgba8(palette_entries[idx_second], policy.indexed_channel_order,
-                                   policy.indexed_alpha_scale,
-                                   &texture.rgba8_pixels[(byte_idx * 2U + 1U) * 4U]);
+            OwnedRgba8Texture texture{
+                .width = plane.width,
+                .height = plane.height,
+                .rgba8_pixels =
+                    std::vector<std::uint8_t>(static_cast<std::size_t>(output_bytes)),
+            };
+            const auto& palette_entries = block.palette->entries;
+            const bool high_first =
+                policy.indexed4_nibble_order == DiagnosticNibbleOrder::HighNibbleFirst;
+            const std::size_t packed_count = static_cast<std::size_t>(pixel_count / 2U);
+            for (std::size_t byte_idx = 0U; byte_idx < packed_count; ++byte_idx)
+            {
+                const auto packed = std::to_integer<std::uint8_t>(plane.bytes[byte_idx]);
+                const std::size_t idx_first = static_cast<std::size_t>(
+                    high_first ? ((packed >> 4U) & 0x0FU) : (packed & 0x0FU));
+                const std::size_t idx_second = static_cast<std::size_t>(
+                    high_first ? (packed & 0x0FU) : ((packed >> 4U) & 0x0FU));
+                WritePaletteTexelRgba8(palette_entries[idx_first], policy.indexed_channel_order,
+                                       policy.indexed_alpha_scale,
+                                       &texture.rgba8_pixels[(byte_idx * 2U) * 4U]);
+                WritePaletteTexelRgba8(palette_entries[idx_second], policy.indexed_channel_order,
+                                       policy.indexed_alpha_scale,
+                                       &texture.rgba8_pixels[(byte_idx * 2U + 1U) * 4U]);
+            }
+            return texture;
         }
-        return texture;
+        catch (const std::bad_alloc&)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "allocation failed while expanding Indexed4 texture",
+            });
+        }
     }
 
     return std::unexpected(LevelRenderBridgeError{

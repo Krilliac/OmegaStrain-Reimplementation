@@ -45,6 +45,8 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -107,14 +109,92 @@ def _decompress_zstd(
 
     exe = shutil.which("zstd")
     if exe:
-        proc = subprocess.run([exe, "-d", "-c"], input=raw, capture_output=True, timeout=60)
-        if proc.returncode != 0:
-            raise RuntimeError(f"zstd CLI failed: {proc.stderr[:200]!r}")
-        if len(proc.stdout) > max_output_bytes:
+        timeout_seconds = 60.0
+        deadline = time.monotonic() + timeout_seconds
+        proc = subprocess.Popen(
+            [exe, "-d", "-c"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+
+        def _feed_stdin() -> None:
+            try:
+                proc.stdin.write(raw)
+                proc.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        stderr_chunks: list[bytes] = []
+
+        def _drain_stderr() -> None:
+            collected = 0
+            try:
+                while True:
+                    part = proc.stderr.read(4096)
+                    if not part:
+                        break
+                    if collected < 4096:
+                        stderr_chunks.append(part[: 4096 - collected])
+                        collected += len(part)
+            except OSError:
+                pass
+
+        stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stdin_thread.start()
+        stderr_thread.start()
+
+        out = bytearray()
+        overrun = False
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise RuntimeError("zstd CLI timed out")
+                remaining = max_output_bytes + 1 - len(out)
+                chunk = proc.stdout.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                out += chunk
+                if len(out) > max_output_bytes:
+                    overrun = True
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    break
+            if not overrun:
+                remaining_wait = max(0.1, deadline - time.monotonic())
+                try:
+                    proc.wait(timeout=remaining_wait)
+                except subprocess.TimeoutExpired as exc:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise RuntimeError("zstd CLI timed out") from exc
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            stdin_thread.join(timeout=1.0)
+            stderr_thread.join(timeout=1.0)
+
+        if overrun:
             raise ValueError(
                 f"decompressed dump exceeds safety limit ({max_output_bytes} bytes)"
             )
-        return proc.stdout, "zstd-cli"
+        if proc.returncode != 0:
+            err_preview = b"".join(stderr_chunks)[:200]
+            raise RuntimeError(f"zstd CLI failed: {err_preview!r}")
+        return bytes(out), "zstd-cli"
 
     raise RuntimeError(
         "no zstd decompressor available: install the 'zstandard' Python module "
@@ -959,7 +1039,7 @@ def inspect(path: Path, include_vertices: bool, max_vertices: int,
         sm.packet_index = pkt.index
         if pkt.kind == PACKET_TRANSFER:
             packet_counts["transfer"] += 1
-            name = TRANSFER_PATH_NAMES.get(pkt.path or 4, "?")
+            name = TRANSFER_PATH_NAMES.get(4 if pkt.path is None else pkt.path, "?")
             transfer_bytes_by_path[name] = transfer_bytes_by_path.get(name, 0) + pkt.length
             process_transfer(sm, container.data, pkt.offset, pkt.length, stats)
         elif pkt.kind == PACKET_VSYNC:

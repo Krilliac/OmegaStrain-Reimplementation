@@ -111,8 +111,8 @@ public:
     [[nodiscard]] static std::expected<AudioMixer, AudioMixerError> Create(
         AudioMixerConfig config = {});
 
-    AudioMixer(AudioMixer&&) noexcept = default;
-    AudioMixer& operator=(AudioMixer&&) noexcept = default;
+    AudioMixer(AudioMixer&& other) noexcept;
+    AudioMixer& operator=(AudioMixer&& other) noexcept;
     AudioMixer(const AudioMixer&) = delete;
     AudioMixer& operator=(const AudioMixer&) = delete;
     ~AudioMixer() = default;

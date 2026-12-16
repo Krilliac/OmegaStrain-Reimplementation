@@ -99,8 +99,10 @@ def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes:
     info = os.lstat(path)
     if stat.S_ISLNK(info.st_mode) or _stat_is_reparse(info) or not stat.S_ISREG(info.st_mode):
         raise AnalysisError("unsafe_input")
-    if info.st_size == 0 or info.st_size > max_bytes:
+    if info.st_size == 0:
         return b""
+    if info.st_size > max_bytes:
+        raise AnalysisError("payload_limit")
     with path.open("rb") as handle:
         data = handle.read(max_bytes + 1)
     if len(data) > max_bytes:

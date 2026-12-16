@@ -283,6 +283,45 @@ void TestResamplingPanSaturationAndZeroAllocationMix()
     Check(mixer.MixStereoFloat({}) == 0U && mixer.MixStereoPcm16({}) == 0U,
           "empty output buffers return 0 safely");
 }
+
+void TestMoveSemantics()
+{
+    AudioMixerConfig cfg{};
+    cfg.max_clips = 4U;
+    cfg.max_voices = 4U;
+    cfg.max_total_samples = 1000U;
+
+    AudioMixer src = *AudioMixer::Create(cfg);
+    const auto clip = *src.LoadClip(MakeConstantClip(48000U, 64U, 16384));
+    const auto voice = *src.Play(clip, AudioPlayParams{.gain = 0.75F, .pan = 0.0F, .looping = true});
+    Check(src.SetMasterGain(0.5F).has_value(), "sets source master gain");
+
+    // Move-construct
+    AudioMixer moved_ctor(std::move(src));
+    Check(src.LoadedClipCount() == 0U && src.TotalLoadedSamples() == 0U &&
+              src.ActiveVoiceCount() == 0U && !src.HasClip(clip) && !src.IsVoiceActive(voice),
+          "moved-from AudioMixer after move-construction resets all counters and invalidates handles");
+    Check(moved_ctor.LoadedClipCount() == 1U && moved_ctor.TotalLoadedSamples() == 64U &&
+              moved_ctor.ActiveVoiceCount() == 1U && moved_ctor.HasClip(clip) &&
+              moved_ctor.IsVoiceActive(voice) && std::fabs(moved_ctor.MasterGain() - 0.5F) < 1e-6F,
+          "move-constructed AudioMixer preserves clips, voices, handles, and master gain");
+
+    // Move-assign
+    AudioMixer moved_assign = *AudioMixer::Create(cfg);
+    moved_assign = std::move(moved_ctor);
+    Check(moved_ctor.LoadedClipCount() == 0U && moved_ctor.TotalLoadedSamples() == 0U &&
+              moved_ctor.ActiveVoiceCount() == 0U && !moved_ctor.HasClip(clip) &&
+              !moved_ctor.IsVoiceActive(voice),
+          "moved-from AudioMixer after move-assignment resets all counters");
+    Check(moved_assign.LoadedClipCount() == 1U && moved_assign.TotalLoadedSamples() == 64U &&
+              moved_assign.ActiveVoiceCount() == 1U && moved_assign.HasClip(clip) &&
+              moved_assign.IsVoiceActive(voice),
+          "move-assigned AudioMixer preserves active state");
+
+    std::array<float, 8U> out{};
+    Check(moved_assign.MixStereoFloat(out) == 4U && std::fabs(out[0]) > 0.1F,
+          "moved AudioMixer continues mixing live voices");
+}
 } // namespace
 
 int main()
@@ -291,6 +330,7 @@ int main()
     TestClipBankBudgetsAndStaleHandles();
     TestVoiceControlsNanRejectionAndPoolExhaustion();
     TestResamplingPanSaturationAndZeroAllocationMix();
+    TestMoveSemantics();
 
     if (g_failures == 0)
     {

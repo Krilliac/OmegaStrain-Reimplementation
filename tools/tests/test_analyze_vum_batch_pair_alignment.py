@@ -202,6 +202,13 @@ class AnalyzeVumBatchPairAlignmentTests(unittest.TestCase):
                     avbpa.scan_disc(bad_root)
             self.assertEqual(ctx_rep.exception.category, "unsafe_input")
 
+            # Oversized loose .vum reports payload_limit consistently
+            big_vum = bad_root / "oversized.vum"
+            big_vum.write_bytes(b"0123456789ABCDEF")
+            with self.assertRaises(avbpa.AnalysisError) as ctx_lim:
+                avbpa._read_regular_file_bounded(big_vum, max_bytes=8)
+            self.assertEqual(ctx_lim.exception.category, "payload_limit")
+
     def test_cli_main_and_output_file(self) -> None:
         vum_bytes = _make_vum_with_aligned_batch()
         with tempfile.TemporaryDirectory() as tmp:

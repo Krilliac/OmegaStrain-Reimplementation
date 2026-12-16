@@ -1,11 +1,16 @@
+#include "omega/content/game_data_service.h"
 #include "omega/content/level_render_bridge.h"
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -341,6 +346,248 @@ void TestExpandIndexed4AndLimits()
     Check(!unsup && unsup.error().code == LevelRenderBridgeErrorCode::UnsupportedEncoding,
           "rejects unsupported encoding combination");
 }
+
+void AppendLe32(std::vector<std::byte>& out, const std::uint32_t value)
+{
+    for (unsigned shift = 0U; shift < 32U; shift += 8U)
+        out.push_back(static_cast<std::byte>((value >> shift) & 0xFFU));
+}
+
+std::vector<std::byte> MakeSyntheticHog(
+    const std::vector<std::pair<std::string, std::vector<std::byte>>>& members)
+{
+    const auto count = static_cast<std::uint32_t>(members.size());
+    constexpr std::uint32_t kOffsetsOffset = 0x14U;
+    const std::uint32_t names_offset = kOffsetsOffset + (count + 1U) * 4U;
+
+    std::vector<std::byte> name_table;
+    for (const auto& [name, payload] : members)
+    {
+        (void)payload;
+        for (const char ch : name)
+            name_table.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+        name_table.push_back(std::byte{0});
+    }
+    while ((names_offset + name_table.size()) % 16U != 0U)
+        name_table.push_back(std::byte{0});
+
+    const auto data_offset = static_cast<std::uint32_t>(names_offset + name_table.size());
+    std::vector<std::byte> out;
+    AppendLe32(out, 0x4052673DU);
+    AppendLe32(out, count);
+    AppendLe32(out, kOffsetsOffset);
+    AppendLe32(out, names_offset);
+    AppendLe32(out, data_offset);
+    std::uint32_t cursor = 0U;
+    AppendLe32(out, cursor);
+    for (const auto& [name, payload] : members)
+    {
+        (void)name;
+        cursor += static_cast<std::uint32_t>(payload.size());
+        AppendLe32(out, cursor);
+    }
+    out.insert(out.end(), name_table.begin(), name_table.end());
+    for (const auto& [name, payload] : members)
+    {
+        (void)name;
+        out.insert(out.end(), payload.begin(), payload.end());
+    }
+    return out;
+}
+
+void TestOutOfRangeEnumsAndTextureStoreLookup()
+{
+    // 1. Out-of-range enum values rejected for Packed24, Indexed8, Indexed4.
+    {
+        TextureStorageIR p24;
+        p24.width = 1U;
+        p24.height = 1U;
+        p24.sample_encoding = TextureSampleEncoding::Packed24;
+        TextureStorageBlockIR blk;
+        TextureStoragePlaneIR pl;
+        pl.width = 1U;
+        pl.height = 1U;
+        pl.element_encoding = TextureTransferElementEncoding::Packed24;
+        pl.bytes = {std::byte{1}, std::byte{2}, std::byte{3}};
+        blk.planes.push_back(std::move(pl));
+        p24.blocks.push_back(std::move(blk));
+
+        DiagnosticProjectionPolicy bad{};
+        bad.packed24_rgb_order = static_cast<DiagnosticRgbOrder>(99U);
+        const auto res = ExpandTextureStorageToRgba8(p24, bad);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Packed24 rejects out-of-range rgb_order enum");
+    }
+
+    {
+        TextureStorageIR idx8;
+        idx8.width = 1U;
+        idx8.height = 1U;
+        idx8.sample_encoding = TextureSampleEncoding::Indexed8;
+        TextureStorageBlockIR blk;
+        TextureStoragePlaneIR pl;
+        pl.width = 1U;
+        pl.height = 1U;
+        pl.element_encoding = TextureTransferElementEncoding::Packed8;
+        pl.bytes = {std::byte{0}};
+        blk.planes.push_back(std::move(pl));
+        TexturePaletteStorageIR pal;
+        pal.width = 16U;
+        pal.height = 16U;
+        pal.entries.assign(256U, {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}});
+        blk.palette = std::move(pal);
+        idx8.blocks.push_back(std::move(blk));
+
+        DiagnosticProjectionPolicy bad_ch{};
+        bad_ch.indexed_channel_order = static_cast<DiagnosticChannelOrder>(99U);
+        bad_ch.indexed_alpha_scale = DiagnosticAlphaScale::Verbatim8Bit;
+        bad_ch.indexed8_palette_order = DiagnosticPaletteOrder::Linear;
+        Check(!ExpandTextureStorageToRgba8(idx8, bad_ch) &&
+                  ExpandTextureStorageToRgba8(idx8, bad_ch).error().code ==
+                      LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Indexed8 rejects out-of-range channel_order enum");
+
+        DiagnosticProjectionPolicy bad_a{};
+        bad_a.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+        bad_a.indexed_alpha_scale = static_cast<DiagnosticAlphaScale>(99U);
+        bad_a.indexed8_palette_order = DiagnosticPaletteOrder::Linear;
+        Check(!ExpandTextureStorageToRgba8(idx8, bad_a) &&
+                  ExpandTextureStorageToRgba8(idx8, bad_a).error().code ==
+                      LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Indexed8 rejects out-of-range alpha_scale enum");
+
+        DiagnosticProjectionPolicy bad_p{};
+        bad_p.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+        bad_p.indexed_alpha_scale = DiagnosticAlphaScale::Verbatim8Bit;
+        bad_p.indexed8_palette_order = static_cast<DiagnosticPaletteOrder>(99U);
+        Check(!ExpandTextureStorageToRgba8(idx8, bad_p) &&
+                  ExpandTextureStorageToRgba8(idx8, bad_p).error().code ==
+                      LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Indexed8 rejects out-of-range palette_order enum");
+    }
+
+    {
+        TextureStorageIR idx4;
+        idx4.width = 2U;
+        idx4.height = 1U;
+        idx4.sample_encoding = TextureSampleEncoding::Indexed4;
+        TextureStorageBlockIR blk;
+        TextureStoragePlaneIR pl;
+        pl.width = 2U;
+        pl.height = 1U;
+        pl.element_encoding = TextureTransferElementEncoding::Packed4;
+        pl.bytes = {std::byte{0x10}};
+        blk.planes.push_back(std::move(pl));
+        TexturePaletteStorageIR pal;
+        pal.width = 16U;
+        pal.height = 1U;
+        pal.entries.assign(16U, {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}});
+        blk.palette = std::move(pal);
+        idx4.blocks.push_back(std::move(blk));
+
+        DiagnosticProjectionPolicy bad_nib{};
+        bad_nib.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+        bad_nib.indexed_alpha_scale = DiagnosticAlphaScale::Verbatim8Bit;
+        bad_nib.indexed4_nibble_order = static_cast<DiagnosticNibbleOrder>(99U);
+        Check(!ExpandTextureStorageToRgba8(idx4, bad_nib) &&
+                  ExpandTextureStorageToRgba8(idx4, bad_nib).error().code ==
+                      LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Indexed4 rejects out-of-range nibble_order enum");
+    }
+
+    // 2. Real non-null LevelTextureStore lookup (valid matches + missing/invalid policy).
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("omega-level-render-bridge-store-" + std::to_string(stamp));
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root / "GAMEDATA" / "SYNTH", ec);
+    Check(!ec, "created synthetic store root");
+    if (ec)
+        return;
+
+    auto write_text = [](const std::filesystem::path& p, const std::string_view s) {
+        std::ofstream f(p, std::ios::binary);
+        f.write(s.data(), static_cast<std::streamsize>(s.size()));
+        return f.good();
+    };
+    auto write_bytes = [](const std::filesystem::path& p, const std::vector<std::byte>& b) {
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        return f.good();
+    };
+
+    const bool wrote_root =
+        write_text(root / "SYSTEM.CNF",
+                   "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n") &&
+        write_text(root / "SCUS_972.64", "synthetic") &&
+        write_bytes(root / "GAMEDATA" / "SYNTH" / "TEX.HOG",
+                    MakeSyntheticHog({
+                        {"ALPHA.TDX", {std::byte{1}}},
+                        {"BETA.TDX", {std::byte{2}}},
+                    }));
+    Check(wrote_root, "wrote synthetic GameDataService root");
+
+    const auto service = GameDataService::Open({.root = root});
+    Check(service.has_value(), "opened synthetic GameDataService");
+    if (service)
+    {
+        LevelManifestIR manifest;
+        manifest.texture_sources.push_back(SourceLocator{.game_path = "gamedata/synth/tex.hog"});
+        const auto store = LevelTextureStore::Open(*service, manifest);
+        Check(store.has_value() && store->size() == 2U, "opened synthetic LevelTextureStore");
+        if (store)
+        {
+            VumVisualGeometryIR geom;
+            geom.meshes.push_back(MakeValidTriangleMesh(0.0F));
+            geom.meshes.push_back(MakeValidTriangleMesh(5.0F));
+            MaterialCatalogIR catalog;
+            catalog.names = {"ALPHA.TDX", "BETA"};
+
+            // Missing policy fails closed.
+            const auto missing_pol =
+                BuildLevelRenderMeshes(geom, &catalog, &*store, std::nullopt);
+            Check(!missing_pol &&
+                      missing_pol.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+                  "non-null LevelTextureStore rejects missing lookup_policy");
+
+            // Corrupted enum fails closed.
+            const auto invalid_pol = BuildLevelRenderMeshes(
+                geom, &catalog, &*store, static_cast<LevelTextureNameCandidatePolicy>(99U));
+            Check(!invalid_pol &&
+                      invalid_pol.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+                  "non-null LevelTextureStore rejects out-of-range lookup_policy enum");
+
+            // Exact policy matches ALPHA.TDX (index 0) and leaves stem-only BETA unmatched.
+            const auto exact = BuildLevelRenderMeshes(
+                geom, &catalog, &*store,
+                LevelTextureNameCandidatePolicy::NormalizedExactTerminalMember);
+            Check(exact.has_value() && exact->size() == 2U, "exact store lookup succeeds");
+            if (exact && exact->size() == 2U)
+            {
+                Check((*exact)[0].texture_index == std::optional<std::size_t>{0U},
+                      "exact policy matches ALPHA.TDX to index 0");
+                Check(!(*exact)[1].texture_index.has_value(),
+                      "exact policy does not match extensionless BETA");
+            }
+
+            // Extension-elision policy matches BOTH ALPHA.TDX (0) and BETA (1).
+            const auto elided = BuildLevelRenderMeshes(
+                geom, &catalog, &*store,
+                LevelTextureNameCandidatePolicy::NormalizedExactThenOneTerminalExtensionElision);
+            Check(elided.has_value() && elided->size() == 2U, "elided store lookup succeeds");
+            if (elided && elided->size() == 2U)
+            {
+                Check((*elided)[0].texture_index == std::optional<std::size_t>{0U} &&
+                          (*elided)[1].texture_index == std::optional<std::size_t>{1U},
+                      "extension-elision policy matches both ALPHA.TDX and BETA");
+            }
+        }
+    }
+
+    std::filesystem::remove_all(root, ec);
+}
 } // namespace
 
 int main()
@@ -350,6 +597,7 @@ int main()
     TestExpandPacked24();
     TestExpandIndexed8();
     TestExpandIndexed4AndLimits();
+    TestOutOfRangeEnumsAndTextureStoreLookup();
 
     if (g_failures == 0)
     {

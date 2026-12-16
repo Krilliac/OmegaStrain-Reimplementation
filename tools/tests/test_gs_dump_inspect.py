@@ -317,6 +317,45 @@ class GsDumpInspectTests(unittest.TestCase):
             parsed2 = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertIn("vertices", parsed2["draws"][0])
 
+    def test_transfer_path_zero_reports_path1old(self) -> None:
+        gif = _build_triangle_gif()
+        packets = _packet_transfer(0, gif) + _packet_vsync(0)
+        dump_bytes = _build_new_style_dump(packets)
+        with tempfile.TemporaryDirectory() as tmp:
+            dump_path = Path(tmp) / "path0.gs"
+            dump_path.write_bytes(dump_bytes)
+            result = gdi.inspect(dump_path, include_vertices=False, max_vertices=0, max_draws=0)
+        by_path = result["container"]["transfer_bytes_by_path"]
+        self.assertEqual(by_path.get("Path1Old"), len(gif))
+        self.assertNotIn("Dummy", by_path)
+
+    def test_zstd_cli_fallback_streams_and_kills_on_overrun(self) -> None:
+        class _FakeProc:
+            def __init__(self, payload: bytes) -> None:
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(payload)
+                self.stderr = io.BytesIO(b"")
+                self.returncode = 0
+                self.killed = False
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = -9
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                return self.returncode
+
+        fake_proc = _FakeProc(b"A" * 4096)
+        with (
+            mock.patch.dict("sys.modules", {"zstandard": None}),
+            mock.patch("tools.gs_dump_inspect.shutil.which", return_value="fake-zstd"),
+            mock.patch("tools.gs_dump_inspect.subprocess.Popen", return_value=fake_proc),
+        ):
+            with self.assertRaises(ValueError):
+                gdi._decompress_zstd(b"compressed", max_output_bytes=512)
+        self.assertTrue(fake_proc.killed)
+
 
 if __name__ == "__main__":
     unittest.main()

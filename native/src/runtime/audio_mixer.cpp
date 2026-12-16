@@ -61,6 +61,35 @@ AudioMixer::AudioMixer(const AudioMixerConfig config)
 {
 }
 
+AudioMixer::AudioMixer(AudioMixer&& other) noexcept
+    : config_(other.config_),
+      clips_(std::move(other.clips_)),
+      voices_(std::move(other.voices_)),
+      loaded_clip_count_(std::exchange(other.loaded_clip_count_, 0U)),
+      total_loaded_samples_(std::exchange(other.total_loaded_samples_, 0U)),
+      active_voice_count_(std::exchange(other.active_voice_count_, 0U)),
+      master_gain_(std::exchange(other.master_gain_, 1.0F))
+{
+    other.clips_.clear();
+    other.voices_.clear();
+}
+
+AudioMixer& AudioMixer::operator=(AudioMixer&& other) noexcept
+{
+    if (this == &other)
+        return *this;
+    config_ = other.config_;
+    clips_ = std::move(other.clips_);
+    voices_ = std::move(other.voices_);
+    loaded_clip_count_ = std::exchange(other.loaded_clip_count_, 0U);
+    total_loaded_samples_ = std::exchange(other.total_loaded_samples_, 0U);
+    active_voice_count_ = std::exchange(other.active_voice_count_, 0U);
+    master_gain_ = std::exchange(other.master_gain_, 1.0F);
+    other.clips_.clear();
+    other.voices_.clear();
+    return *this;
+}
+
 std::expected<AudioMixer, AudioMixerError> AudioMixer::Create(const AudioMixerConfig config)
 {
     if (config.output_sample_rate_hz < kAudioMixerMinSampleRateHz ||
