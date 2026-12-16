@@ -3969,6 +3969,25 @@ if(BUILD_TESTING)
             TIMEOUT 5
         )
 
+        add_executable(omega_sdl_audio_mix_stream_tests
+            native/tests/sdl_audio_mix_stream_tests.cpp
+        )
+        target_link_libraries(omega_sdl_audio_mix_stream_tests PRIVATE
+            omega_sdl_backend
+            omega_runtime
+            Threads::Threads
+        )
+        if(MSVC)
+            target_compile_options(omega_sdl_audio_mix_stream_tests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+        else()
+            target_compile_options(omega_sdl_audio_mix_stream_tests PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+        endif()
+        add_test(NAME omega_sdl_audio_mix_stream_tests COMMAND omega_sdl_audio_mix_stream_tests)
+        set_tests_properties(omega_sdl_audio_mix_stream_tests PROPERTIES
+            ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+            TIMEOUT 15
+        )
+
         add_executable(omega_sdl_input_tests
             native/tests/sdl_input_service_tests.cpp
         )

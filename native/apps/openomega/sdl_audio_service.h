@@ -7,6 +7,11 @@
 #include <string>
 #include <string_view>
 
+namespace omega::runtime
+{
+class AudioMixStream;
+} // namespace omega::runtime
+
 namespace omega::app
 {
 class SdlPlatformService;
@@ -24,9 +29,13 @@ struct AudioServiceSnapshot
     std::uint64_t opening_movie_discard_count = 0;
     std::uint64_t opening_movie_control_failures = 0;
     std::uint64_t opening_movie_session_generation = 0;
+    std::uint64_t realtime_mix_frames_pulled = 0;
+    std::uint64_t realtime_mix_non_silent_callbacks = 0;
+    float realtime_mix_last_peak_abs = 0.0F;
     bool opening_movie_active = false;
     bool opening_movie_session_running = false;
     bool opening_movie_device_resumed = false;
+    bool realtime_mix_attached = false;
 };
 
 // Non-hot-reloadable playback-device owner. The game thread observes atomics only; SDL invokes the
@@ -69,6 +78,16 @@ public:
     // lock, clears SDL's conversion backlog, zeroes the fixed PCM ring, and resets session state.
     // Used on skip, completion, or presentation failure. No path/media data is retained or reported.
     [[nodiscard]] bool DiscardOpeningMovieAudio() noexcept;
+    // [creating main/game thread] Attaches an opt-in lock-free SPSC AudioMixStream as a real-time
+    // pull source for the SDL playback callback. Synchronizes strictly at the attach boundary via
+    // SDL's stream lock and never locks or allocates inside the audio callback. Rejects null,
+    // mismatched sample rate (!= kSampleRate), or wrong-thread calls. Caller must keep `stream`
+    // alive until DetachRealtimeMixStream() returns true (or this SdlAudioService is destroyed).
+    [[nodiscard]] bool AttachRealtimeMixStream(runtime::AudioMixStream* stream) noexcept;
+    // [creating main/game thread] Synchronizes with SDL's stream lock to detach any attached
+    // AudioMixStream so the callback can never observe a dangling pointer, then pauses the device
+    // if no opening-movie session is active. Idempotent when no stream is attached.
+    [[nodiscard]] bool DetachRealtimeMixStream() noexcept;
     // [main/game thread; immutable after Create()]
     [[nodiscard]] std::string_view driver_name() const noexcept;
 
