@@ -247,6 +247,7 @@ add_library(omega_runtime STATIC
     native/src/runtime/frame_scheduler.cpp
     native/src/runtime/front_end_presentation_gate.cpp
     native/src/runtime/input_trace.cpp
+    native/src/runtime/input_bindings.cpp
     native/src/runtime/input_tracker.cpp
     native/src/runtime/job_service.cpp
     native/src/runtime/launch_options.cpp
@@ -1581,6 +1582,32 @@ if(BUILD_TESTING)
     add_test(NAME omega_interchange_exporters_tests
         COMMAND omega_interchange_exporters_tests)
     set_tests_properties(omega_interchange_exporters_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_input_bindings_tests
+        native/tests/input_bindings_tests.cpp
+    )
+    target_link_libraries(omega_input_bindings_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_input_bindings_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_input_bindings_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_input_bindings_tests
+        COMMAND omega_input_bindings_tests)
+    set_tests_properties(omega_input_bindings_tests PROPERTIES TIMEOUT 5)
 
     add_executable(omega_asset_importer_tests
         native/tests/asset_importer_tests.cpp
