@@ -82,8 +82,6 @@ struct MpSessionRunnerHostConfig final
     std::uint8_t min_players_to_auto_start = 2U;
     std::uint64_t interpolation_delay_ms = kMpSessionRunnerDefaultInterpDelayMs;
     omega::multiplayer::MpSessionLimits session_limits{};
-    std::uint64_t hello_retry_interval_ms = kMpSessionRunnerDefaultHelloRetryIntervalMs;
-    std::uint32_t hello_max_attempts = kMpSessionRunnerDefaultHelloMaxAttempts;
 };
 
 struct MpSessionRunnerClientConfig final
