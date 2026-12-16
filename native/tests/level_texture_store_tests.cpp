@@ -28,6 +28,7 @@ using omega::asset::LevelManifestIR;
 using omega::asset::SourceLocator;
 using omega::content::GameDataService;
 using omega::content::LevelTextureHandle;
+using omega::content::LevelTextureNameCandidatePolicy;
 using omega::content::LevelTextureOperationUsage;
 using omega::content::LevelTextureStore;
 using omega::content::LevelTextureStoreConfig;
@@ -971,6 +972,175 @@ void CheckHandleAndStorageOwnership()
     }
 }
 
+// Purely synthetic coverage for the project lexical policy. These tests assert no retail naming
+// or material-binding behavior.
+void CheckNameCandidateLookup()
+{
+    constexpr auto exact_policy = LevelTextureNameCandidatePolicy::NormalizedExactTerminalMember;
+    constexpr auto elision_policy =
+        LevelTextureNameCandidatePolicy::NormalizedExactThenOneTerminalExtensionElision;
+
+    TempTree tree("name-candidates");
+    const auto exact_tdx = MakeDirect24Tdx(0x81);
+    const auto layered_tdx = MakeDirect24Tdx(0x82);
+    const auto slash_tdx = MakeDirect24Tdx(0x83);
+    const auto hidden_tdx = MakeDirect24Tdx(0x84);
+    const auto shared_tdx = MakeDirect24Tdx(0x85);
+    const auto hog = MakeHog({
+        HogMember{.name = "Exact.TDX", .payload = exact_tdx},
+        HogMember{.name = "Layered.A.TDX", .payload = layered_tdx},
+        HogMember{.name = "Folder/Slash.TDX", .payload = slash_tdx},
+        HogMember{.name = ".Hidden.TDX", .payload = hidden_tdx},
+        HogMember{.name = "notes.bin", .payload = {std::byte{0x01}}},
+    });
+    const auto first_shared_hog =
+        MakeHog({HogMember{.name = "Shared.TDX", .payload = shared_tdx}});
+    const auto second_shared_hog =
+        MakeHog({HogMember{.name = "shared.tdx", .payload = shared_tdx}});
+    const auto nameless_hog =
+        MakeHog({HogMember{.name = "notes.bin", .payload = {std::byte{0x02}}}});
+    Check(tree.ready() && tree.WriteGameFile("TEX.HOG", hog) &&
+              tree.WriteGameFile("AMB_ONE.HOG", first_shared_hog) &&
+              tree.WriteGameFile("AMB_TWO.HOG", second_shared_hog) &&
+              tree.WriteGameFile("NONAME.HOG", nameless_hog),
+        "name-candidate fixtures are written");
+
+    auto service_open = OpenService(tree);
+    Check(service_open.has_value(), "name-candidate service opens");
+    if (!service_open)
+        return;
+    GameDataService service = std::move(*service_open);
+    auto store_open = OpenStore(service, MakeManifest({DirectSource("GAMEDATA/TEST/TEX.HOG")}));
+    Check(store_open.has_value(), "name-candidate store opens");
+    if (!store_open)
+        return;
+    LevelTextureStore store = std::move(*store_open);
+    Check(store.size() == 4U, "only synthetic TDX members become name-addressable");
+
+    const auto resolved_seed = [&store, &service](const std::string_view name,
+                                   const LevelTextureNameCandidatePolicy policy)
+        -> std::optional<std::uint8_t>
+    {
+        auto handle = store.FindHandleByNameCandidate(name, policy);
+        if (!handle)
+            return std::nullopt;
+        auto loaded = store.Load(service, *handle);
+        if (!loaded)
+            return std::nullopt;
+        return FirstStorageByte(loaded->storage);
+    };
+
+    Check(resolved_seed("Exact.TDX", exact_policy) == std::uint8_t{0x81},
+        "an exact terminal member resolves under exact policy");
+    Check(resolved_seed("exact.tdx", exact_policy) == std::uint8_t{0x81},
+        "exact lookup uses existing bounded name normalization");
+    Check(resolved_seed("folder\\slash.tdx", exact_policy) == std::uint8_t{0x83},
+        "separator and case normalization preserve directory components");
+    Check(resolved_seed("Exact.TDX", elision_policy) == std::uint8_t{0x81},
+        "exact equality takes precedence under the elision policy");
+
+    auto missing = store.FindHandleByNameCandidate("MISSING.TDX", exact_policy);
+    CheckError(missing, LevelTextureStoreErrorCode::NameNotFound,
+        "an unmatched name reports the documented not-found result");
+    if (!missing)
+        Check(Sanitized(missing.error(), tree.root()),
+            "not-found diagnostics disclose no queried or source name");
+    CheckError(store.FindHandleByNameCandidate("NOTES.BIN", elision_policy),
+        LevelTextureStoreErrorCode::NameNotFound,
+        "a non-TDX member is not included in lookup candidates");
+
+    CheckError(store.FindHandleByNameCandidate("EXACT", exact_policy),
+        LevelTextureStoreErrorCode::NameNotFound,
+        "exact policy never removes an extension");
+    Check(resolved_seed("EXACT", elision_policy) == std::uint8_t{0x81},
+        "elision policy removes one extension from the stored final component");
+    Check(resolved_seed("Exact.MATERIAL", elision_policy) == std::uint8_t{0x81},
+        "elision policy independently removes one query extension");
+    Check(resolved_seed("Layered.A.B", elision_policy) == std::uint8_t{0x82},
+        "elision removes no more than one extension from either side");
+    CheckError(store.FindHandleByNameCandidate("LAYERED", elision_policy),
+        LevelTextureStoreErrorCode::NameNotFound,
+        "elision does not remove a second stored extension");
+    CheckError(store.FindHandleByNameCandidate("EXACT.", elision_policy),
+        LevelTextureStoreErrorCode::NameNotFound,
+        "a trailing dot is not a syntactic extension");
+    Check(resolved_seed(".HIDDEN", elision_policy) == std::uint8_t{0x84},
+        "a leading dot is not a query extension");
+    Check(resolved_seed("folder/slash.material", elision_policy) == std::uint8_t{0x83},
+        "extension elision leaves directory components intact");
+
+    CheckError(store.TerminalMemberNameAt(store.size()),
+        LevelTextureStoreErrorCode::InvalidHandle,
+        "an out-of-range terminal member name is rejected");
+    for (std::size_t index = 0; index < store.size(); ++index)
+    {
+        auto name = store.TerminalMemberNameAt(index);
+        auto indexed = store.HandleAt(index);
+        Check(name && indexed, "each handle index exposes its normalized terminal member name");
+        if (!name || !indexed)
+            continue;
+        auto named = store.FindHandleByNameCandidate(*name, exact_policy);
+        Check(named.has_value(), "a store-owned terminal name resolves back to one handle");
+        if (!named)
+            continue;
+        auto indexed_load = store.Load(service, *indexed);
+        auto named_load = store.Load(service, *named);
+        Check(indexed_load && named_load && indexed_load->storage == named_load->storage &&
+                  SameUsage(indexed_load->usage, named_load->usage),
+            "lookup agrees with index access without changing load usage");
+    }
+
+    CheckError(store.FindHandleByNameCandidate("", exact_policy),
+        LevelTextureStoreErrorCode::InvalidReference, "an empty query is rejected");
+    CheckError(store.FindHandleByNameCandidate("../ESCAPE.TDX", elision_policy),
+        LevelTextureStoreErrorCode::InvalidReference,
+        "a relative query component is rejected before lookup");
+    CheckError(store.FindHandleByNameCandidate(std::string(4097U, 'N'), exact_policy),
+        LevelTextureStoreErrorCode::LimitExceeded,
+        "a query above the configured string bound is rejected");
+    CheckError(store.FindHandleByNameCandidate(
+                   "EXACT.TDX", static_cast<LevelTextureNameCandidatePolicy>(0xFFU)),
+        LevelTextureStoreErrorCode::InvalidConfiguration,
+        "an unrecognized project policy is rejected");
+
+    auto ambiguous_store = OpenStore(service,
+        MakeManifest({DirectSource("GAMEDATA/TEST/AMB_ONE.HOG"),
+            DirectSource("GAMEDATA/TEST/AMB_TWO.HOG")}));
+    Check(ambiguous_store && ambiguous_store->size() == 2U,
+        "two sources can contribute the same normalized terminal name");
+    if (ambiguous_store)
+    {
+        auto ambiguous =
+            ambiguous_store->FindHandleByNameCandidate("SHARED.TDX", exact_policy);
+        CheckError(ambiguous, LevelTextureStoreErrorCode::DuplicateReference,
+            "an exact ambiguity is reported instead of order-resolved");
+        if (!ambiguous)
+            Check(Sanitized(ambiguous.error(), tree.root()),
+                "ambiguous diagnostics disclose no candidate or source name");
+        CheckError(ambiguous_store->FindHandleByNameCandidate("SHARED", elision_policy),
+            LevelTextureStoreErrorCode::DuplicateReference,
+            "an elided ambiguity is reported instead of order-resolved");
+    }
+
+    auto nameless_store =
+        OpenStore(service, MakeManifest({DirectSource("GAMEDATA/TEST/NONAME.HOG")}));
+    Check(nameless_store && nameless_store->size() == 0U,
+        "a source with no TDX member yields an empty store");
+    if (nameless_store)
+        CheckError(nameless_store->FindHandleByNameCandidate("EXACT.TDX", elision_policy),
+            LevelTextureStoreErrorCode::NameNotFound,
+            "an empty store has no lexical candidate");
+
+    LevelTextureStore moved = std::move(store);
+    Check(moved.TerminalMemberNameAt(0U).has_value(),
+        "move construction preserves stored terminal names");
+    CheckError(store.TerminalMemberNameAt(0U), LevelTextureStoreErrorCode::InvalidHandle,
+        "a moved-from store exposes no terminal name");
+    CheckError(store.FindHandleByNameCandidate("EXACT.TDX", exact_policy),
+        LevelTextureStoreErrorCode::InvalidHandle,
+        "a moved-from store resolves no name candidate");
+}
+
 void CheckServiceIdentityBeforeIo()
 {
     const auto tdx = MakeDirect24Tdx(0x51);
@@ -1201,6 +1371,7 @@ int main()
     CheckEmptyInvalidAndFailureSurfaces();
     CheckOpenAndLoadBudgets();
     CheckHandleAndStorageOwnership();
+    CheckNameCandidateLookup();
     CheckServiceIdentityBeforeIo();
     CheckMutableFilesAndSanitizedDecodeErrors();
     CheckConcurrentLoads();
@@ -1222,7 +1393,9 @@ int main()
               omega::content::LevelTextureStoreErrorCodeName(
                   LevelTextureStoreErrorCode::ForeignService) == "foreign-service" &&
               omega::content::LevelTextureStoreErrorCodeName(
-                  LevelTextureStoreErrorCode::InvalidHandle) == "invalid-handle",
+                  LevelTextureStoreErrorCode::InvalidHandle) == "invalid-handle" &&
+              omega::content::LevelTextureStoreErrorCodeName(
+                  LevelTextureStoreErrorCode::NameNotFound) == "name-not-found",
           "every public store error code has a stable diagnostic name");
 
     if (failures == 0)
