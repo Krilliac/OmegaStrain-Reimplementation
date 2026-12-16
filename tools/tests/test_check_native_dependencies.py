@@ -642,6 +642,74 @@ class NativeDependencyGateTests(unittest.TestCase):
             "unclassified project include",
         )
 
+    def test_omega_mp_node_is_platform_neutral_and_depends_only_on_multiplayer_stack(
+        self,
+    ) -> None:
+        checked, errors = self.check_sources(
+            {
+                "native/apps/omega_mp_node/mp_node_cli.h": (
+                    "#pragma once\n"
+                    '#include "omega/multiplayer/mp_protocol.h"\n'
+                    '#include "omega/multiplayer_net/mp_udp_transport.h"\n'
+                    "#include <expected>\n"
+                ),
+                "native/apps/omega_mp_node/mp_node_cli.cpp": (
+                    '#include "mp_node_cli.h"\n'
+                    '#include "omega/multiplayer/mp_lobby_controller.h"\n'
+                    "#include <chrono>\n"
+                ),
+                "native/apps/omega_mp_node/main.cpp": (
+                    '#include "mp_node_cli.h"\n'
+                    "#include <iostream>\n"
+                ),
+            }
+        )
+        self.assertEqual(checked, 3)
+        self.assertEqual(errors, [])
+
+        rule = gate.module_rule(Path("native/apps/omega_mp_node/main.cpp"))
+        self.assertIsNotNone(rule)
+        self.assertEqual(rule.name, "omega_mp_node")
+        self.assertEqual(
+            rule.allowed_omega_modules,
+            frozenset(
+                {"omega_mp_node", "omega_multiplayer_net", "omega_multiplayer"}
+            ),
+        )
+        self.assertTrue(rule.platform_neutral)
+
+        forbidden_cases = (
+            ("#include <SDL3/SDL.h>\n", "omega_mp_node includes unapproved external header"),
+            ("#include <winsock2.h>\n", "omega_mp_node includes unapproved external header"),
+            ("#include <sys/socket.h>\n", "omega_mp_node includes unapproved external header"),
+            ("#include <windows.h>\n", "omega_mp_node includes unapproved external header"),
+            ('#include "omega_app.h"\n', "omega_mp_node includes unresolved local header"),
+            ('#include "sdl_platform_service.h"\n', "omega_mp_node includes unresolved local header"),
+            (
+                '#include "omega/retail/pop_level_manifest_decoder.h"\n',
+                "omega_mp_node includes forbidden dependency",
+            ),
+            (
+                '#include "omega/content/game_data_service.h"\n',
+                "omega_mp_node includes forbidden dependency",
+            ),
+            (
+                '#include "omega/runtime/frame_scheduler.h"\n',
+                "omega_mp_node includes forbidden dependency",
+            ),
+            (
+                '#include "pcsx2/GS/GS.h"\n',
+                "omega_mp_node includes forbidden PCSX2 header",
+            ),
+        )
+        for source, expected in forbidden_cases:
+            with self.subTest(mp_node_source=source):
+                self.assert_rejected(
+                    "native/apps/omega_mp_node/mp_node_cli.cpp",
+                    source,
+                    expected,
+                )
+
     def test_persistence_header_and_source_form_standalone_layer(self) -> None:
         checked, errors = self.check_sources(
             {

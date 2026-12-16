@@ -541,6 +541,33 @@ else()
     target_compile_options(omega_assetc PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
 endif()
 
+add_executable(omega_mp_node
+    native/apps/omega_mp_node/mp_node_cli.cpp
+    native/apps/omega_mp_node/main.cpp
+)
+target_link_libraries(omega_mp_node PRIVATE
+    omega_multiplayer_net
+    omega_multiplayer
+)
+target_compile_features(omega_mp_node PRIVATE cxx_std_23)
+if(MSVC)
+    target_compile_options(omega_mp_node PRIVATE
+        /W4
+        /WX
+        /permissive-
+        /Zc:__cplusplus
+        /Zc:preprocessor
+        /utf-8
+    )
+else()
+    target_compile_options(omega_mp_node PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+    )
+endif()
+
 if(OMEGA_BUILD_RUNTIME)
     if(WIN32 AND MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
         if(NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -4289,6 +4316,17 @@ if(BUILD_TESTING)
         TIMEOUT 30
         LABELS "integration"
         RUN_SERIAL TRUE
+    )
+
+    add_test(NAME omega_mp_node_process_contract
+        COMMAND "${CMAKE_COMMAND}"
+            "-DOMEGA_MP_NODE_EXECUTABLE=$<TARGET_FILE:omega_mp_node>"
+            "-DOMEGA_TEST_WORK_ROOT=${CMAKE_CURRENT_BINARY_DIR}/omega-mp-node-process-contract"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_mp_node_process_contract.cmake"
+    )
+    set_tests_properties(omega_mp_node_process_contract PROPERTIES
+        TIMEOUT 20
+        LABELS "integration"
     )
 
     add_executable(omega_frontend_presentation_tests

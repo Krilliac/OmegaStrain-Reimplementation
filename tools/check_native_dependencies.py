@@ -264,6 +264,9 @@ _GAMEPLAY_EDGES = frozenset(
 )
 _MULTIPLAYER_EDGES = frozenset({"omega_multiplayer"})
 _MULTIPLAYER_NET_EDGES = frozenset({"omega_multiplayer_net", "omega_multiplayer"})
+_MP_NODE_EDGES = frozenset(
+    {"omega_mp_node", "omega_multiplayer_net", "omega_multiplayer"}
+)
 _FORBIDDEN_SDL_EXTERNAL_PREFIXES = ("sdl/", "sdl2/", "sdl3/", "sdl.h", "sdl_")
 _PERSISTENCE_EDGES = frozenset({"omega_persistence"})
 _PROFILES_EDGES = frozenset({"omega_profiles", "omega_persistence"})
@@ -330,6 +333,12 @@ MODULE_RULES = (
         "native/apps/omega_assetc/",
         "omega_assetc",
         _ASSETC_EDGES,
+        platform_neutral=True,
+    ),
+    ModuleRule(
+        "native/apps/omega_mp_node/",
+        "omega_mp_node",
+        _MP_NODE_EDGES,
         platform_neutral=True,
     ),
     ModuleRule("native/apps/openomega/sdl_", "omega_sdl_backend", _SDL_EDGES),
