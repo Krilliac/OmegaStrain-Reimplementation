@@ -599,6 +599,8 @@ string(JSON cs_bytes GET "${out_cs}" package_bytes)
 string(JSON cs_sha GET "${out_cs}" sha256)
 string(JSON cs_spatial GET "${out_cs}" chunk_counts spatial_mesh)
 string(JSON cs_pcm GET "${out_cs}" chunk_counts mono_pcm16)
+string(JSON cs_manifest GET "${out_cs}" chunk_counts scene_manifest)
+string(JSON cs_other GET "${out_cs}" chunk_counts other)
 string(JSON cs_boxes GET "${out_cs}" entity_counts boxes)
 string(JSON cs_floors GET "${out_cs}" entity_counts floors)
 string(JSON cs_ramps GET "${out_cs}" entity_counts ramps)
@@ -607,9 +609,11 @@ string(JSON cs_waypoints GET "${out_cs}" entity_counts waypoints)
 string(JSON cs_tones GET "${out_cs}" entity_counts tones)
 if(NOT cs_ver STREQUAL "1" OR
    NOT cs_cmd STREQUAL "cook-scene" OR
-   (NOT cs_chunks STREQUAL "13" AND NOT cs_chunks STREQUAL "14") OR
+   NOT cs_chunks STREQUAL "14" OR
    NOT cs_spatial STREQUAL "11" OR
    NOT cs_pcm STREQUAL "2" OR
+   NOT cs_manifest STREQUAL "1" OR
+   NOT cs_other STREQUAL "0" OR
    NOT cs_boxes STREQUAL "8" OR
    NOT cs_floors STREQUAL "2" OR
    NOT cs_ramps STREQUAL "1" OR
@@ -618,7 +622,6 @@ if(NOT cs_ver STREQUAL "1" OR
    NOT cs_tones STREQUAL "2")
     message(FATAL_ERROR "cook-scene manifest mismatch: ${out_cs}")
 endif()
-math(EXPR expected_scene_meta_chunks "${cs_chunks} - 13")
 string(LENGTH "${cs_sha}" cs_sha_len)
 if(NOT cs_sha_len EQUAL 64)
     message(FATAL_ERROR "cook-scene sha256 expected 64 hex chars, got: ${cs_sha}")
@@ -676,7 +679,7 @@ assert_no_canary("${out_cse}" "sample export-package stdout")
 string(JSON cse_glb GET "${out_cse}" exported_glb)
 string(JSON cse_wav GET "${out_cse}" exported_wav)
 string(JSON cse_skip GET "${out_cse}" skipped_chunks)
-if(NOT cse_glb STREQUAL "11" OR NOT cse_wav STREQUAL "2" OR NOT cse_skip STREQUAL "${expected_scene_meta_chunks}")
+if(NOT cse_glb STREQUAL "11" OR NOT cse_wav STREQUAL "2" OR NOT cse_skip STREQUAL "1")
     message(FATAL_ERROR "sample export-package count mismatch: ${out_cse}")
 endif()
 
@@ -791,23 +794,27 @@ assert doc["schema_version"] == 1
 assert doc["command"] == "inspect-package"
 assert doc["package_bytes"] == expected_bytes
 assert doc["sha256"] == expected_sha
-assert doc["chunk_count"] == expected_chunks
+assert doc["chunk_count"] == expected_chunks == 14
 assert doc["dependency_graph_ok"] is True
 cc = doc["chunk_counts"]
-assert cc["spatial_mesh"] == 11 and cc["mono_pcm16"] == 2
+assert cc["spatial_mesh"] == 11 and cc["mono_pcm16"] == 2 and cc["scene_manifest"] == 1 and cc["other"] == 0
 assert sum(cc.values()) == expected_chunks
 chunks = doc["chunks"]
 assert isinstance(chunks, list) and len(chunks) == expected_chunks
 seen = set()
+manifest_chunks = []
 total_payload = 0
 for ch in chunks:
-    assert ch["kind"] in ("spatial_mesh", "mono_pcm16", "scene_manifest", "other"), f"unexpected kind {ch}"
+    assert ch["kind"] in ("spatial_mesh", "mono_pcm16", "scene_manifest"), f"unexpected kind {ch}"
     assert isinstance(ch["name"], str) and len(ch["name"]) > 0
     assert isinstance(ch["payload_bytes"], int) and ch["payload_bytes"] > 0
+    if ch["kind"] == "scene_manifest":
+        manifest_chunks.append(ch)
     key = (ch["kind"], ch["name"])
     assert key not in seen, f"duplicate chunk {key}"
     seen.add(key)
     total_payload += ch["payload_bytes"]
+assert len(manifest_chunks) == 1 and manifest_chunks[0]["name"] == "scene/manifest", f"unexpected manifest chunk: {manifest_chunks}"
 assert total_payload < expected_bytes, f"payload sum {total_payload} >= package_bytes {expected_bytes}"
 ]=])
 execute_process(

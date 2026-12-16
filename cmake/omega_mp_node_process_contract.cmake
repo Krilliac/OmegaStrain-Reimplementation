@@ -228,6 +228,8 @@ def test_bad_usage_returns_64(exe: str) -> None:
         ["host", "--name", "Host", "--expected-clients", "1", "--sync-ticks", "121"],
         ["host", "--name", "Host", "--expected-clients", "1", "--sync-ticks", "4294967297"],
         ["join", "--host", "127.0.0.1", "--port", "7777", "--name", "Cli", "--sync-ticks", "5", "--sync-ticks", "6"],
+        ["host", "--name", "Host", "--expected-clients", "1", "--ticks", "5", "--sync-ticks", "5"],
+        ["join", "--host", "127.0.0.1", "--port", "7777", "--name", "Cli", "--ticks", "5", "--sync-ticks", "5"],
     ]
     for args in bad_invocations:
         res = subprocess.run(

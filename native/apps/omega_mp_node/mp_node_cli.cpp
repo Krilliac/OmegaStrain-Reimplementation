@@ -287,7 +287,7 @@ constexpr std::uint32_t kPollWaitMs = 5U;
     return SandboxActorPoseFrame{
         .peer_slot = slot_index,
         .tick = tick,
-        .pos = {lane + t * 0.25F, static_cast<float>(slot_index) - t * 0.1F, 0.0F},
+        .pos = {lane + t * 0.25F, static_cast<float>(slot_index) - t * 0.1F, 0.9F},
         .yaw_radians = WrapSandboxYawRadians(t * 0.1F + lane * 0.2F),
         .anim_phase = static_cast<float>(tick % 60U) / 60.0F,
         .hp = 100.0F,
@@ -1261,9 +1261,14 @@ std::expected<MpNodeCommand, std::string> ParseMpNodeArgs(
 
     if (!seen_name)
         return std::unexpected(std::string("--name is required"));
+    if (seen_ticks && seen_sync_ticks)
+    {
+        return std::unexpected(
+            std::string("--ticks and --sync-ticks are mutually exclusive"));
+    }
     if (!seen_ticks && !seen_sync_ticks)
         return std::unexpected(std::string("--ticks or --sync-ticks is required"));
-    if (seen_sync_ticks && !seen_ticks)
+    if (seen_sync_ticks)
         cmd.ticks = *cmd.sync_ticks;
 
     if (cmd.role == MpNodeRole::Host)

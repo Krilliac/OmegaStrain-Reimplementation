@@ -298,11 +298,11 @@ omega_content -> omega_assets                       (public)
               -> omega_core + omega_retail_formats  (private)
 omega_runtime -> omega_assets + omega_content       (public)
               -> Threads                            (private)
-omega_multiplayer -> (self-contained static library; not app-wired)
-omega_multiplayer_net -> omega_multiplayer           (+ OS sockets privately; platform-neutral public header; not app-wired)
-omega_mp_node -> omega_multiplayer_net + omega_multiplayer (standalone UDP CLI; platform-neutral; not app-wired)
+omega_multiplayer -> (self-contained static library)
+omega_multiplayer_net -> omega_multiplayer           (+ OS sockets privately; platform-neutral public headers)
+omega_mp_node -> omega_multiplayer_net + omega_multiplayer (standalone UDP CLI; platform-neutral)
 omega_assetc -> omega_content + omega_core           (standalone CLI; ZERO SDL/frontend/openomega links)
-omega_app_core -> omega_profiles + omega_runtime + omega_simulation + omega_gameplay
+omega_app_core -> omega_profiles + omega_runtime + omega_simulation + omega_gameplay + omega_multiplayer_net
 omega_sdl_backend -> SDL3                           (public)
                   -> omega_runtime                  (private)
 omega_native_persistence -> omega_profiles
@@ -321,13 +321,15 @@ backends and retail decoders remain architectural leaves. Core and simulation ne
 Windows, GPU API, or proprietary-format implementation headers.
 
 `omega_multiplayer` is a self-contained static library (`mp_menu`, `mp_protocol` with `OOMP0001`
-CRC-32 binary framing, transactional `MpLobbySession`, and `MpLobbyController`), paired with the
-platform-neutral UDP transport leaf `omega_multiplayer_net` (`MpUdpTransport`) and the standalone
-multi-process host/join CLI `omega_mp_node`. All three are deliberately kept outside `openomega`'s
-dependency graph by `tools/check_native_dependencies.py` until an explicit transport and composition
-contract is reviewed (see [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)). This
-layer makes no claim about a retail multiplayer menu, PS Rewired/DNAS behavior, server discovery, or
-shipping netcode.
+CRC-32 binary framing, transactional `MpLobbySession`, `MpLobbyController`, and `OOPOSE01`
+`mp_sandbox_sync` actor-pose replication), paired with the platform-neutral UDP transport leaf
+`omega_multiplayer_net` (`MpUdpTransport`, `MpSessionRunner`) and the standalone multi-process
+host/join CLI `omega_mp_node`. `omega_app_core` consumes `omega_multiplayer_net` strictly for
+opt-in developer `--3d-sandbox` `--mp-host`/`--mp-join` co-op sessions (enforced by
+`tools/check_native_dependencies.py`, which continues to keep `omega_sdl_backend`, `omega_runtime`,
+`omega_gameplay`, `omega_content`, and launcher targets strictly free of multiplayer edges; see
+[`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)). This layer makes no claim
+about a retail multiplayer menu, PS Rewired/DNAS behavior, server discovery, or shipping netcode.
 
 `omega_persistence` and `omega_profiles` are separate bottom-level native service layers. Persistence
 may use host filesystem APIs in its private implementation, but both public interfaces are
@@ -2753,9 +2755,9 @@ Waves 1–3 extended the architecture with the following verified, clean-room bo
     checks, atomic staged writes, and identity-free JSON summaries
     (`omega_tool_asset_recon_process_contract`).
 
-## Wave 7 Live Audio & Mission-Graph Checkpoints, Pose Replication, Cooked Animations & Authoring
+## Wave 7 Live Audio & Mission-Graph Checkpoints, Pose Replication, Cooked Animations & Authoring (`E-0142`, `E-0143`)
 
-- **Live `--3d-sandbox` real-time audio, `MissionGraphRuntime` checkpoints, and tactical clear color:**
+- **Live `--3d-sandbox` real-time audio, `MissionGraphRuntime` checkpoints, and tactical clear color (`E-0142`):**
   - `OmegaApp --3d-sandbox` owns a 48 kHz `omega::runtime::AudioMixStream` attached to
     `SdlAudioService` via `AttachRealtimeMixStream` / `DetachRealtimeMixStream` (failing soft if no
     audio device is present and detaching strictly before destruction, re-adoption, hot-reload, or
@@ -2763,22 +2765,22 @@ Waves 1–3 extended the architecture with the following verified, clean-room bo
     (`G`), detonation, and objective completion using procedural and cooked mono PCM cues.
   - `OmegaApp --3d-sandbox` drives `omega::gameplay::MissionGraphRuntime` (multi-phase DAG with
     required objectives plus optional bonus), binds `F6` (`CaptureCheckpoint`) and `F7`
-    (transactional fail-closed `RestoreCheckpoint`) with `PH`/`CHK` HUD indicators and
-    `CampaignProgressStore` checkpoint-mask persistence, and sets a dark-navy 3D atmospheric clear
-    color `(0.04, 0.06, 0.10, 1.0)` in `--3d-sandbox` and `--canonical-level-view`
+    (transactional fail-closed `RestoreCheckpoint` stopping active audio voices and restoring
+    player/NPC animation state) with `PH`/`CHK` HUD indicators and `CampaignProgressStore`
+    checkpoint-mask persistence, and sets a dark-navy 3D atmospheric clear color
+    `(0.04, 0.06, 0.10, 1.0)` in `--3d-sandbox` and `--canonical-level-view`
     (`omega_3d_sandbox_app_tests`, `omega_canonical_level_viewer_app_tests`).
-- **M7 actor-pose replication and sandbox launch options:**
+- **M7 actor-pose replication and sandbox launch options (`E-0142`):**
   - `omega_multiplayer` adds the platform-neutral `OOPOSE01` CRC-32 binary codec
     (`SandboxActorPoseFrame`, shortest-arc `±π` `InterpolateSandboxActorPose`, zero-heap
     `SandboxPeerPoseHistory`; `mp_sandbox_sync.{h,cpp}`, `omega_mp_sandbox_sync_tests`).
   - `omega_multiplayer_net` adds `MpSessionRunner` (platform-neutral public header
     `mp_session_runner.h`; `omega_mp_session_runner_tests`) multiplexing `OOMP0001` lobby traffic
-    and slot-authenticated `OOPOSE01` actor poses over real `127.0.0.1` UDP sockets while remaining
-    outside `openomega`'s dependency graph.
+    and slot-authenticated `OOPOSE01` actor poses over real `127.0.0.1` UDP sockets.
   - `LaunchOptions` adds strict, sanitized `--mp-host[=PORT]` and `--mp-join=HOST:PORT` options
     gated behind `--developer-diagnostics --3d-sandbox` (`launch_options.{h,cpp}`,
     `omega_core_tests`, `openomega_process_contract`, `openomega_windows_package_contract`).
-- **SDK-2/3/6 cooked animation chunks, `OOSCENE1` directives, `omega_assetc` inspection, and M10 proof:**
+- **SDK-2/3/6 cooked animation chunks, `OOSCENE1` directives, `omega_assetc` inspection, and M10 proof (`E-0143`):**
   - `OOCOOK01` (`cooked_asset_container.{h,cpp}`) and `CookedAssetCache` (`cooked_asset_cache.{h,cpp}`)
     add binary skeletal animation chunks (`CookedChunkKind::AnimationClip = 6`,
     `CookedAnimationClipIR` with pre-reserve bounds, unit-quaternion, and monotonic keyframe checks,
@@ -2797,7 +2799,44 @@ Waves 1–3 extended the architecture with the following verified, clean-room bo
     `ModelIR`/`PoseIR`/`ClipIR` + `MonoPcm16IR` strictly within `{omega_assets, omega_simulation,
     omega_gameplay, omega_persistence, omega_profiles}` (`omega_engine_proof_link_contract`).
 
-Remaining architectural gaps: wiring `InputBindingProfile` remapping in `SdlInputService`,
-shipping non-diagnostic `OmegaApp` runtime wiring for `InventoryLoadout` and `omega_multiplayer_net`
-(`MpSessionRunner` behind `--mp-host`/`--mp-join`), and evidence-backed retail visual, audio,
-gameplay, save, and PCSX2 parity.
+## Wave 8 Live Co-op UDP Sandbox, Input Binding Wiring & Persistence, glTF Importer & Cooked Scene Manifests
+
+- **Live co-op UDP multiplayer in `--3d-sandbox` and `omega_mp_node --sync-ticks`:**
+  - `tools/check_native_dependencies.py` permits `omega_multiplayer` and `omega_multiplayer_net`
+    strictly on `_APP_CORE_EDGES`; `omega_app_core` links `omega_multiplayer_net` and forwards
+    `--mp-host` / `--mp-join` from `main.cpp` into `OmegaApp::Create` (`omega_app.{h,cpp}`).
+  - `OmegaApp --3d-sandbox` owns a `std::unique_ptr<MpSessionRunner>` (started fail-soft on
+    `AdoptLevelContent` / `ReloadCookedSandboxPackage` after stopping any prior session, stopped
+    cleanly on teardown/rollback/destructor), publishes local `SandboxActorPoseFrame` updates per
+    step, renders up to 3 connected co-op peers in D3D12 as Band-4 Emerald-Green 11-joint rigged
+    humanoids via a 448x64 HUD/actor palette atlas (alongside distinct living vs neutralized NPC
+    shading and `MP H:<n>` / `MP C:<n>` HUD status; `omega_3d_sandbox_app_tests`).
+  - `omega_mp_node` adds `--sync-ticks <1..120>` (mutually exclusive with `--ticks`, standing pose
+    `Z = 0.9` aligned to `OmegaApp`'s capsule center) driving `MpSessionRunner` across live
+    3-process Host + 2 Clients `127.0.0.1` UDP loopback (`omega_mp_node_process_contract`).
+- **Live `SdlInputService` remapping and `InputBindingProfile` file persistence:**
+  - `SdlInputService` (`sdl_input_service.{h,cpp}`, `omega_sdl_input_tests`) stores a validated
+    `omega::runtime::InputBindingProfile`, routes keyboard/mouse/gamepad events with zero heap
+    allocations per event, preserves `F12` screenshot reservation, and resets held controls cleanly
+    across mid-session `SetBindingProfile` changes.
+  - `omega/runtime/input_bindings.{h,cpp}` (`omega_input_bindings_tests`) adds bounded,
+    symlink/traversal-safe `LoadInputBindingProfileFromFile` and atomic
+    `SaveInputBindingProfileToFile` with zero path echoing on error.
+- **SDK-1/2/3/4/6 glTF 2.0 `.glb` importer, `CookedSceneManifestIR`, and `omega_tool inspect-ooscene`:**
+  - `omega_core` (`interchange_exporters.{h,cpp}`, `omega_interchange_exporters_tests`) adds bounded
+    `ImportSpatialMeshFromGlb` (`GlbImportLimits`, pre-reserve checks, `UNSIGNED_SHORT`/`UNSIGNED_INT`
+    indices, zero external URIs, exact single-leaf AABB `SpatialMeshIR` round-trip).
+  - `OOCOOK01`, `OOSCENE1`, `CookedAssetCache`, and `CookedSandboxScene` add binary
+    `CookedChunkKind::SceneManifest = 7` (`CookedSceneManifestIR`: spawn, triggers, covers, DAG
+    objectives, patrols, waypoints; `omega_cooked_asset_container_tests`,
+    `omega_project_scene_source_tests`, `omega_cooked_asset_cache_tests`), explicitly accounted in
+    `omega_assetc` (`chunk_counts.scene_manifest`, `inspect-package`, `export-package`;
+    `omega_assetc_process_contract`).
+  - `omega_tool` adds single-read path-free `inspect-ooscene <scene.ooscene>`
+    (`omega_tool_asset_recon_process_contract`).
+
+Remaining architectural gaps: shipping non-diagnostic `OmegaApp` composition outside
+`--developer-diagnostics --3d-sandbox` (including `InventoryLoadout`, `InputBindingProfile`
+startup file loading, and non-diagnostic multiplayer/cooked boot), full combat/objective co-op
+replication, interactive Workbench GUI, and evidence-backed retail visual, audio, gameplay, save,
+and PCSX2 parity.

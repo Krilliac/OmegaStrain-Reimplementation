@@ -1344,21 +1344,22 @@ implementation.
 
 - Skeletons, animation, player movement, camera, collision, weapons, and basic AI.
 - Deterministic capture/replay for input and simulation state.
-- Wave 2–7 (`E-0132`, `E-0133`, `E-0138`, `E-0139`, `E-0140`, plus Wave 7) progress: project-owned
-  `FreeFlyCamera`, `CharacterController`, `SpatialBvh`, `NpcAi`, `Combat`, `stealth_cover`
-  (auditory detection, cover snapping, 64-slot `BallisticProjectilePool`), `MissionTrigger`,
-  `ObjectiveTracker`, `AnimatedActorMesh` (11-joint rigged humanoid with `Idle`/`Walk` SLERP
-  skinning and directional Lambertian 3D shading), `AudioMixer`, lock-free SPSC `AudioMixStream`
-  (`omega_audio_mix_stream_tests`), and opt-in real-time `SdlAudioService` pull-callback attachment
-  (`AttachRealtimeMixStream` / `DetachRealtimeMixStream`, `omega_sdl_audio_mix_stream_tests`)
-  implemented; `OmegaApp --3d-sandbox` wires live 11-joint skinned player/NPC humanoids, live
-  `AudioMixStream` -> `SdlAudioService` hardware audio cues (gunfire, reload, throw, detonation,
-  objective), `stealth_cover` auditory noise alerts, `'G'` `BallisticProjectilePool` throwables
-  with splash detonation, `SpatialBvh` collision/spawn/wall-safe camera pullback, box-projected
-  UVs, dark-navy atmospheric clear color, 448x32 HUD/palette atlas, and `F5` transactional
-  `CookedAssetCache` hot-reload (`omega_3d_sandbox_app_tests`). Remaining gaps: wiring
-  `InputBindingProfile` remapping into `SdlInputService`, shipping non-diagnostic actor/audio
-  composition, and evidence-backed retail actor/camera/AI/combat/audio parity.
+- Wave 2–8 (`E-0132`, `E-0133`, `E-0138`, `E-0139`, `E-0140`, `E-0142`, plus Wave 8) progress:
+  project-owned `FreeFlyCamera`, `CharacterController`, `SpatialBvh`, `NpcAi`, `Combat`,
+  `stealth_cover` (auditory detection, cover snapping, 64-slot `BallisticProjectilePool`),
+  `MissionTrigger`, `ObjectiveTracker`, `AnimatedActorMesh` (11-joint rigged humanoid with
+  `Idle`/`Walk` SLERP skinning and directional Lambertian 3D shading), `AudioMixer`, lock-free SPSC
+  `AudioMixStream` (`omega_audio_mix_stream_tests`), opt-in real-time `SdlAudioService`
+  pull-callback attachment (`omega_sdl_audio_mix_stream_tests`), and live `SdlInputService`
+  `InputBindingProfile` remapping (`omega_sdl_input_tests`) implemented; `OmegaApp --3d-sandbox`
+  wires live 11-joint skinned player, per-state living/neutralized NPC, and Emerald co-op peer
+  humanoids, live `AudioMixStream` -> `SdlAudioService` hardware audio cues (gunfire, reload,
+  throw, detonation, objective), `stealth_cover` auditory noise alerts, `'G'`
+  `BallisticProjectilePool` throwables with splash detonation, `SpatialBvh` collision/spawn/wall-safe
+  camera pullback, box-projected UVs, dark-navy atmospheric clear color, 448x64 HUD/palette atlas,
+  and `F5` transactional `CookedAssetCache` hot-reload (`omega_3d_sandbox_app_tests`). Remaining
+  gaps: shipping non-diagnostic actor/audio/input-profile composition and evidence-backed retail
+  actor/camera/AI/combat/audio parity.
 
 ## M5: First mission loop
 
@@ -1379,7 +1380,7 @@ parity claim.
 - Independently rewritten native mission behavior required by MINSK.
 - Objectives, triggers, combat, inventory, checkpoints, failure, and completion.
 - Golden scenario comparisons at named checkpoints.
-- Wave 3–7 (`E-0135`, `E-0140`, plus Wave 7) progress: zero-heap bounded
+- Wave 3–7 (`E-0135`, `E-0140`, `E-0142`, `E-0143`) progress: zero-heap bounded
   `omega::gameplay::InventoryLoadout` (`omega_inventory_loadout_tests`), deterministic
   `omega::gameplay::MissionGraphRuntime` objective DAG and `MissionCheckpointSnapshot` checkpoint
   runtime (`mission_graph.{h,cpp}`, `omega_mission_graph_tests`) wired live into `--3d-sandbox`
@@ -1448,24 +1449,23 @@ asset lookup/binding, rendering, audio, or behavior.
 
 ## M7: Multiplayer compatibility
 
-Status: in progress (clean-room protocol, lobby controller, real UDP transport, standalone multi-process UDP CLI, actor-pose replication, and sandbox launch options implemented, `E-0135`, `E-0139`, `E-0141`, plus Wave 7).
+Status: in progress (clean-room protocol, lobby controller, real UDP transport, standalone multi-process UDP CLI with `OOPOSE01` pose sync, actor-pose replication, and live `--3d-sandbox` `--mp-host`/`--mp-join` co-op implemented, `E-0135`, `E-0139`, `E-0141`, `E-0142`, plus Wave 8).
 
-- `omega_multiplayer` compiles as a self-contained static library providing `OOMP0001` CRC-32
-  binary framing (`mp_protocol`), transactional replay-safe `MpLobbySession` (`mp_session`),
-  `MpLobbyController`, and `OOPOSE01` CRC-32 actor-pose replication (`SandboxActorPoseFrame`,
-  shortest-arc `±π` `InterpolateSandboxActorPose`, zero-heap `SandboxPeerPoseHistory`;
-  `omega_mp_sandbox_sync_tests`), paired with `omega_multiplayer_net` (`MpUdpTransport` and
-  multi-peer `MpSessionRunner` over real `127.0.0.1` UDP sockets, platform-neutral public headers,
-  1,200-byte ceiling, peer-slot reclamation; `omega_mp_udp_transport_tests`,
-  `omega_mp_session_runner_tests`) and the standalone multi-process host/join CLI `omega_mp_node`
-  (`native/apps/omega_mp_node/`, `omega_mp_node_process_contract`; all three remain outside
-  `openomega`'s dependency graph per `tools/check_native_dependencies.py` and
-  [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)). `LaunchOptions` adds
-  strict `--mp-host[=PORT]` and `--mp-join=HOST:PORT` sandbox CLI flags (`omega_core_tests`,
-  `openomega_process_contract`).
-- Remaining gaps: `openomega` app-host runtime composition wiring `MpSessionRunner` to live
-  `--3d-sandbox` peers, full combat/objective replication, and lawful PS Rewired/DNAS behavioral
-  capture documentation.
+- `omega_multiplayer` (`OOMP0001` CRC-32 framing, `MpLobbySession`, `MpLobbyController`, and
+  `OOPOSE01` `SandboxActorPoseFrame` codec/interpolation; `omega_mp_sandbox_sync_tests`) and
+  `omega_multiplayer_net` (`MpUdpTransport`, multi-peer `MpSessionRunner` over real `127.0.0.1`
+  UDP sockets, platform-neutral public headers, 1,200-byte ceiling; `omega_mp_udp_transport_tests`,
+  `omega_mp_session_runner_tests`) now power both the standalone multi-process CLI `omega_mp_node`
+  (with `--sync-ticks` 3-process 1 Host + 2 Clients `OOPOSE01` pose sync;
+  `omega_mp_node_process_contract`) and live `--3d-sandbox` `--mp-host[=PORT]` / `--mp-join=HOST:PORT`
+  co-op sessions inside `OmegaApp` (rendering connected peers as Band-4 Emerald-Green rigged
+  humanoids with `MP H:<n>` / `MP C:<n>` HUD status; `omega_3d_sandbox_app_tests`,
+  `omega_core_tests`, `openomega_process_contract`). Lower engine layers (`omega_sdl_backend`,
+  `omega_runtime`, `omega_gameplay`, `omega_content`) remain strictly isolated from multiplayer per
+  `tools/check_native_dependencies.py` and
+  [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md).
+- Remaining gaps: full combat/objective/projectile co-op state replication, shipping non-diagnostic
+  multiplayer UI/lobby flow, and lawful PS Rewired/DNAS behavioral capture documentation.
 - Document the original PS Rewired/DNAS-facing behavior from legal captures.
 - Provide a local/community replacement protocol where lawful and technically feasible.
 - Keep service credentials and packet captures containing personal data out of the repository.
@@ -1474,14 +1474,18 @@ Status: in progress (clean-room protocol, lobby controller, real UDP transport, 
 
 Status: in progress (`E-0134`, `E-0135`).
 
-- Wave 3–5 progress (`E-0134`, `E-0135`, `E-0139`): standalone deterministic
-  `omega::runtime::InputBindingProfile` remapper (`omega_input_bindings_tests`), verified
-  `openomega_launcher` defect fixes, turnkey `tools/pcsx2_resymbol_bridge.py` (`preflight`,
-  `probe-rsp`, `print-launch-plan`) backed by PCSX2-Omega + ReSymbol TCP loopback parity tests,
-  and portable visual smoke harness `tools/launch_openomega_smoke.py` (verifying non-blank
-  Direct3D12 BMP->PNG captures across `menu`, `sandbox`, and `cooked-sandbox`).
-- Remaining gaps: wiring `InputBindingProfile` into `SdlInputService`, performance/crash-recovery
-  gates, accessibility, full CI matrix, and clean-machine release verification.
+- Wave 3–8 progress (`E-0134`, `E-0135`, `E-0139`, `E-0142`, plus Wave 8): deterministic
+  `omega::runtime::InputBindingProfile` remapper with bounded file persistence
+  (`LoadInputBindingProfileFromFile`, `SaveInputBindingProfileToFile`; `omega_input_bindings_tests`)
+  wired live into `SdlInputService` (`SetBindingProfile`, zero-alloc remapping, mid-session held-key
+  reset, `F12` reservation; `omega_sdl_input_tests`), verified `openomega_launcher` defect fixes,
+  turnkey `tools/pcsx2_resymbol_bridge.py` (`preflight`, `probe-rsp`, `print-launch-plan`) backed
+  by PCSX2-Omega + ReSymbol TCP loopback parity tests, and portable visual smoke harness
+  `tools/launch_openomega_smoke.py` (verifying non-blank Direct3D12 BMP->PNG captures across `menu`,
+  `sandbox`, and `cooked-sandbox`).
+- Remaining gaps: startup profile-file wiring into `OmegaApp` / controls UI,
+  performance/crash-recovery gates, accessibility, full CI matrix, and clean-machine release
+  verification.
 - Performance budgets, crash recovery, accessibility, controller remapping, packaging,
   license notices, CI matrix, clean-machine install, and full regression suite.
 - No firmware, disc content, executable code, or extracted asset ships with the runtime.
@@ -1494,23 +1498,25 @@ This milestone culminates the required SDK-0 through SDK-6 stages in
 [`07-Engine-and-SDK-Roadmap.md`](07-Engine-and-SDK-Roadmap.md); that roadmap owns the staged
 implementation details. Optional SDK-7 exporters are independent and do not gate M9 or M10.
 
-- Wave 3–7 (`E-0134`, `E-0138`, `E-0139`, `E-0140`, `E-0141`, plus Wave 7) progress: SDK-1
-  `AssetImporter` (`omega_asset_importer_tests`), SDK-2/3 `OOCOOK01` `CookedAssetContainer`
-  (including binary `CookedChunkKind::AnimationClip` / `CookedAnimationClipIR` chunks) +
-  `CookedAssetCache` (with `FindAnimationClip` / `FindAnimationClipByName` and transactional
-  hot-reload rollback) + standalone `omega_assetc` CLI (`cook-tree`, `cook-scene [--export-glb]`,
-  `verify-package`, `inspect-package`, `export-package`; `omega_assetc_process_contract`), SDK-4
-  read-only `omega_tool` inspection and GLB export CLIs (`export-ooscene-glb`,
+- Wave 3–8 (`E-0134`, `E-0138`..`E-0143`, plus Wave 8) progress: SDK-1 `AssetImporter`
+  (`omega_asset_importer_tests`) and bounded glTF 2.0 `.glb` -> `SpatialMeshIR` importer
+  (`ImportSpatialMeshFromGlb`, `omega_interchange_exporters_tests`), SDK-2/3 `OOCOOK01`
+  `CookedAssetContainer` (including binary `CookedChunkKind::AnimationClip` and
+  `CookedChunkKind::SceneManifest` chunks) + `CookedAssetCache` (with `FindAnimationClip`,
+  `FindSceneManifest`, `CookedSandboxScene::scene_manifest`, and transactional hot-reload rollback)
+  + standalone `omega_assetc` CLI (`cook-tree`, `cook-scene [--export-glb]`, `verify-package`,
+  `inspect-package`, `export-package`; `omega_assetc_process_contract`), SDK-4 read-only
+  `omega_tool` inspection and GLB export CLIs (`inspect-ooscene`, `export-ooscene-glb`,
   `vum-visual-export-glb`; `omega_tool_asset_recon_process_contract`), SDK-6 `OOSCENE1`
-  (`ProjectSceneSource` with `cover`, `objective`, and `patrol` directives), deterministic
-  `MissionGraphRuntime` objective DAG/checkpoints (`omega_mission_graph_tests`), three original
-  authored scenes (`samples/sdk6/training_courtyard.ooscene`,
-  `samples/sdk6/dockyard_infiltration.ooscene`, `samples/sdk6/research_facility.ooscene`),
-  `omega_sdk6_cook_and_boot_contract`, and optional SDK-7 textured glTF 2.0 `.glb` + WAV + PNG
-  interchange exporters and validators (`ExportTexturedMeshToGlb`, `ValidateTexturedGlbContainer`,
-  `omega_interchange_exporters_tests`).
-- Remaining gaps: full DCC/glTF source import, shipping non-diagnostic cooked runtime boot
-  outside `--developer-diagnostics --3d-sandbox`, and visual editor Workbench GUI.
+  (`ProjectSceneSource` with `cover`, `objective`, and `patrol` directives emitting
+  `scene/manifest`), deterministic `MissionGraphRuntime` objective DAG/checkpoints
+  (`omega_mission_graph_tests`), three original authored scenes
+  (`samples/sdk6/training_courtyard.ooscene`, `samples/sdk6/dockyard_infiltration.ooscene`,
+  `samples/sdk6/research_facility.ooscene`), `omega_sdk6_cook_and_boot_contract`, and optional
+  SDK-7 textured glTF 2.0 `.glb` + WAV + PNG interchange exporters and validators
+  (`ExportTexturedMeshToGlb`, `ValidateTexturedGlbContainer`, `omega_interchange_exporters_tests`).
+- Remaining gaps: full multi-mesh/material/skeletal glTF DCC import, shipping non-diagnostic cooked
+  runtime boot outside `--developer-diagnostics --3d-sandbox`, and visual editor Workbench GUI.
 
 Exit regression: a completely project-owned sample is validated, cooked, packaged, and run through
 the same promoted semantic/runtime contracts used by compatibility content.

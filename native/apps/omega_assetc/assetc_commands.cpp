@@ -46,6 +46,7 @@ struct ChunkKindCounts final
     std::uint64_t mono_pcm16 = 0U;
     std::uint64_t model = 0U;
     std::uint64_t animation_clip = 0U;
+    std::uint64_t scene_manifest = 0U;
     std::uint64_t other = 0U;
 };
 
@@ -181,9 +182,10 @@ struct ChunkKindCounts final
         return "model";
     case asset::CookedChunkKind::AnimationClip:
         return "animation_clip";
-    default:
-        return "other";
+    case asset::CookedChunkKind::SceneManifest:
+        return "scene_manifest";
     }
+    return "other";
 }
 
 void AppendJsonEscapedString(std::ostringstream& oss, const std::string_view value)
@@ -253,10 +255,11 @@ void TallyChunkKind(const asset::CookedChunkPayload& payload, ChunkKindCounts& c
     case asset::CookedChunkKind::AnimationClip:
         ++counts.animation_clip;
         return;
-    default:
-        ++counts.other;
+    case asset::CookedChunkKind::SceneManifest:
+        ++counts.scene_manifest;
         return;
     }
+    ++counts.other;
 }
 
 void WriteChunkCountsJson(std::ostringstream& oss, const ChunkKindCounts& counts)
@@ -267,6 +270,7 @@ void WriteChunkCountsJson(std::ostringstream& oss, const ChunkKindCounts& counts
         << ",\"mono_pcm16\":" << counts.mono_pcm16
         << ",\"model\":" << counts.model
         << ",\"animation_clip\":" << counts.animation_clip
+        << ",\"scene_manifest\":" << counts.scene_manifest
         << ",\"other\":" << counts.other << '}';
 }
 
@@ -369,6 +373,31 @@ void WriteChunkCountsJson(std::ostringstream& oss, const ChunkKindCounts& counts
                         total,
                         SaturatingAdd(8ULL, SaturatingMul(track.keyframes.size(), 44ULL)));
                 }
+                return total;
+            }
+            else if constexpr (std::is_same_v<T, asset::CookedSceneManifestIR>)
+            {
+                std::uint64_t total = value.has_spawn ? 33ULL : 21ULL;
+                for (const asset::CookedSceneTriggerIR& trig : value.triggers)
+                    total = SaturatingAdd(total, SaturatingAdd(20ULL, trig.name.size()));
+                for (const asset::CookedSceneCoverIR& cov : value.covers)
+                    total = SaturatingAdd(total, SaturatingAdd(29ULL, cov.id.size()));
+                for (const asset::CookedSceneObjectiveIR& obj : value.objectives)
+                {
+                    total = SaturatingAdd(
+                        total,
+                        SaturatingAdd(
+                            18ULL, SaturatingAdd(obj.id.size(), obj.prerequisite_id.size())));
+                }
+                for (const asset::CookedScenePatrolIR& patrol : value.patrols)
+                {
+                    total = SaturatingAdd(
+                        total,
+                        SaturatingAdd(
+                            SaturatingAdd(12ULL, patrol.npc_id.size()),
+                            SaturatingMul(patrol.waypoints.size(), 12ULL)));
+                }
+                total = SaturatingAdd(total, SaturatingMul(value.waypoints.size(), 12ULL));
                 return total;
             }
             else
@@ -1800,7 +1829,7 @@ void PrintUsage(std::ostream& out)
         case asset::CookedChunkKind::MaterialCatalog:
         case asset::CookedChunkKind::TextureStorage:
         case asset::CookedChunkKind::AnimationClip:
-        default:
+        case asset::CookedChunkKind::SceneManifest:
             ++skipped_chunks;
             break;
         }
