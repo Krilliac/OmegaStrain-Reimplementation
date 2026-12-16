@@ -782,6 +782,55 @@ int main()
                       restored_default_key.WasReleased(kLeftAction),
                 "restoring default profile immediately restores default key A routing");
 
+            // Mid-session SetBindingProfile clears held controls on the next PumpEvents
+            // so rebound-away keys can never remain stuck held.
+            Check(PushKey(true, false, SDL_SCANCODE_A),
+                "default key A presses before mid-session rebind");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            const auto held_before_rebind = profile_tracker.EndFrame();
+            Check(held_before_rebind.IsHeld(kLeftAction),
+                "MoveLeft is held before mid-session SetBindingProfile");
+
+            Check(profile_input.SetBindingProfile(custom_profile),
+                "mid-session SetBindingProfile switches to custom profile while key A is held");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            const auto cleared_after_rebind = profile_tracker.EndFrame();
+            Check(!cleared_after_rebind.IsHeld(kLeftAction) &&
+                      cleared_after_rebind.WasReleased(kLeftAction),
+                "mid-session SetBindingProfile clears held controls immediately on next PumpEvents");
+
+            Check(PushKey(false, false, SDL_SCANCODE_A),
+                "physical release of rebound-away key A enters the queue after reset");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            const auto late_old_release = profile_tracker.EndFrame();
+            Check(!late_old_release.IsHeld(kLeftAction) &&
+                      !late_old_release.WasReleased(kLeftAction) &&
+                      late_old_release.accepted_event_count() == 0U,
+                "delayed physical release of rebound-away key A produces no duplicate release");
+
+            // Re-applying the identical active profile is a no-op and preserves held controls.
+            Check(PushKey(true, false, SDL_SCANCODE_Q),
+                "remapped key Q presses before identical-profile SetBindingProfile");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            const auto held_before_noop_rebind = profile_tracker.EndFrame();
+            Check(held_before_noop_rebind.IsHeld(kLeftAction),
+                "remapped MoveLeft is held before identical-profile SetBindingProfile");
+            Check(profile_input.SetBindingProfile(custom_profile),
+                "re-applying identical active profile succeeds");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            const auto held_after_noop_rebind = profile_tracker.EndFrame();
+            Check(held_after_noop_rebind.IsHeld(kLeftAction) &&
+                      !held_after_noop_rebind.WasReleased(kLeftAction),
+                "re-applying identical active profile does not spuriously reset held controls");
+            Check(PushKey(false, false, SDL_SCANCODE_Q),
+                "remapped key Q releases cleanly");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            (void)profile_tracker.EndFrame();
+            Check(profile_input.SetBindingProfile(DefaultInputBindingProfile()),
+                "restoring DefaultInputBindingProfile before move check succeeds");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            (void)profile_tracker.EndFrame();
+
             // Moved-from service fails closed on SetBindingProfile and exposes safe defaults.
             SdlInputService moved_profile_input = std::move(profile_input);
             Check(!profile_input.SetBindingProfile(DefaultInputBindingProfile()),

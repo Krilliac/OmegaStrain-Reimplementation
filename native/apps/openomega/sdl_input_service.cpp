@@ -598,6 +598,7 @@ struct SdlInputService::Impl
     SDL_JoystickID gamepad_id = 0;
     runtime::InputBindingProfile binding_profile = DefaultProfile();
     bool uses_default_profile = true;
+    bool pending_control_reset = false;
 };
 
 std::expected<SdlInputService, std::string> SdlInputService::Create(
@@ -634,8 +635,12 @@ bool SdlInputService::SetBindingProfile(
 {
     if (!impl_ || !IsValidBindingProfile(profile))
         return false;
-    impl_->binding_profile = profile;
-    impl_->uses_default_profile = (profile == DefaultProfile());
+    if (profile != impl_->binding_profile)
+    {
+        impl_->binding_profile = profile;
+        impl_->uses_default_profile = (profile == DefaultProfile());
+        impl_->pending_control_reset = true;
+    }
     return true;
 }
 
@@ -653,6 +658,11 @@ InputPumpResult SdlInputService::PumpEvents(
     InputPumpResult result;
     if (!impl_)
         return result;
+    if (impl_->pending_control_reset)
+    {
+        input.ResetAllControls();
+        impl_->pending_control_reset = false;
+    }
     SDL_Event event{};
     while (SDL_PollEvent(&event))
     {
