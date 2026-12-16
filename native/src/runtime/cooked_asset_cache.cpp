@@ -153,7 +153,7 @@ namespace
 [[nodiscard]] bool IsValidContainerLimits(const asset::CookedContainerLimits& limits) noexcept
 {
     const asset::CookedContainerLimits defaults{};
-    return limits.maximum_package_bytes > 0U &&
+    return limits.maximum_package_bytes >= asset::kCookedContainerHeaderBytes &&
            limits.maximum_package_bytes <= defaults.maximum_package_bytes &&
            limits.maximum_chunks > 0U && limits.maximum_chunks <= defaults.maximum_chunks &&
            limits.maximum_string_bytes > 0U &&
@@ -161,7 +161,8 @@ namespace
            limits.maximum_elements_per_vector > 0U &&
            limits.maximum_elements_per_vector <= defaults.maximum_elements_per_vector &&
            limits.maximum_payload_bytes > 0U &&
-           limits.maximum_payload_bytes <= defaults.maximum_payload_bytes;
+           limits.maximum_payload_bytes <= defaults.maximum_payload_bytes &&
+           limits.maximum_payload_bytes <= limits.maximum_package_bytes;
 }
 
 [[nodiscard]] std::expected<std::uint64_t, CookedCacheError> ValidateAndMeasureChunk(
@@ -451,14 +452,6 @@ namespace
 
     if (const auto* model = std::get_if<asset::ModelIR>(&chunk.payload))
     {
-        const auto valid_model = asset::ValidateModelIR(*model);
-        if (!valid_model.has_value())
-        {
-            return std::unexpected(CookedCacheError{
-                .code = CookedCacheErrorCode::InvalidSemanticData,
-                .message = "model IR failed semantic invariant validation",
-            });
-        }
         if (!add_vec_bytes(model->mesh.positions.size(), sizeof(asset::Float3IR)) ||
             !add_vec_bytes(model->mesh.triangle_indices.size(), sizeof(std::uint32_t)))
         {
@@ -469,7 +462,8 @@ namespace
         }
         if (model->skeleton.has_value())
         {
-            if (!add_vec_bytes(model->skeleton->joints.size(), sizeof(asset::JointIR)))
+            if (model->skeleton->joints.size() > asset::kMaximumSkeletonJoints ||
+                !add_vec_bytes(model->skeleton->joints.size(), sizeof(asset::JointIR)))
             {
                 return std::unexpected(CookedCacheError{
                     .code = CookedCacheErrorCode::BudgetExceeded,
@@ -498,6 +492,28 @@ namespace
                     .message = "model skin influences exceed budget",
                 });
             }
+        }
+
+        asset::DecodeLimits model_limits{};
+        model_limits.maximum_items =
+            3ULL * static_cast<std::uint64_t>(limits.maximum_elements_per_vector) +
+            static_cast<std::uint64_t>(asset::kMaximumSkeletonJoints) + 2ULL;
+        model_limits.maximum_string_bytes = limits.maximum_string_bytes;
+        model_limits.maximum_output_bytes = kCookedCacheHardMaxTotalBytes;
+
+        const auto valid_model = asset::ValidateModelIR(*model, model_limits);
+        if (!valid_model.has_value())
+        {
+            const bool is_budget_error =
+                valid_model.error().code == asset::DecodeErrorCode::LimitExceeded ||
+                valid_model.error().code == asset::DecodeErrorCode::Overflow;
+            return std::unexpected(CookedCacheError{
+                .code = is_budget_error ? CookedCacheErrorCode::BudgetExceeded
+                                        : CookedCacheErrorCode::InvalidSemanticData,
+                .message = is_budget_error
+                               ? "model IR exceeds safety budget"
+                               : "model IR failed semantic invariant validation",
+            });
         }
         return total_bytes;
     }
@@ -868,7 +884,10 @@ std::expected<CookedGenerationId, CookedCacheError> CookedAssetCache::PublishPac
     {
         return std::unexpected(CookedCacheError{
             .code = CookedCacheErrorCode::BudgetExceeded,
-            .message = "maximum retained generations budget exceeded; retire old generations first",
+            .message =
+                config_.maximum_generations == 1U
+                    ? "single-generation cache does not permit publishing a second generation"
+                    : "maximum retained generations budget exceeded; retire old generations first",
         });
     }
 

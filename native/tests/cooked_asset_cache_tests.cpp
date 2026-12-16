@@ -451,6 +451,30 @@ void TestCacheConfigAndEmptyState()
         Expect(!res.has_value() && res.error().code == CookedCacheErrorCode::InvalidConfiguration,
                "Cache rejects widened container_limits");
     }
+    {
+        CookedAssetCacheConfig bad{};
+        bad.container_limits.maximum_package_bytes = kCookedContainerHeaderBytes - 1U;
+        bad.container_limits.maximum_payload_bytes = kCookedContainerHeaderBytes - 1U;
+        const auto res = CookedAssetCache::Create(bad);
+        Expect(!res.has_value() && res.error().code == CookedCacheErrorCode::InvalidConfiguration,
+               "Cache rejects maximum_package_bytes below kCookedContainerHeaderBytes");
+    }
+    {
+        CookedAssetCacheConfig bad{};
+        bad.container_limits.maximum_package_bytes = 1024U;
+        bad.container_limits.maximum_payload_bytes = 2048U;
+        const auto res = CookedAssetCache::Create(bad);
+        Expect(!res.has_value() && res.error().code == CookedCacheErrorCode::InvalidConfiguration,
+               "Cache rejects maximum_payload_bytes exceeding maximum_package_bytes");
+    }
+    {
+        CookedAssetCacheConfig exact_min{};
+        exact_min.container_limits.maximum_package_bytes = kCookedContainerHeaderBytes;
+        exact_min.container_limits.maximum_payload_bytes = kCookedContainerHeaderBytes;
+        const auto res = CookedAssetCache::Create(exact_min);
+        Expect(res.has_value(),
+               "Cache accepts exact kCookedContainerHeaderBytes lower bound");
+    }
 
     auto cache_res = CookedAssetCache::Create();
     Expect(cache_res.has_value(), "Default CookedAssetCache::Create succeeds");
@@ -746,6 +770,52 @@ void TestTransactionalFailurePreservesLiveGeneration()
                "Exceeding maximum_total_bytes fails with BudgetExceeded");
         Expect(tight_cache.ActiveGeneration() == 0U && tight_cache.ActiveSnapshot() == nullptr,
                "Empty cache stays empty on byte budget failure");
+    }
+
+    // 12. Single-generation cache (maximum_generations == 1) distinguishes error message
+    {
+        CookedAssetCacheConfig single_gen{};
+        single_gen.maximum_generations = 1U;
+        auto single_cache = *CookedAssetCache::Create(single_gen);
+        CookedAssetPackage p1{};
+        p1.chunks = {CookedAssetChunk{.key = "audio/only", .payload = MakeSampleMonoPcm16()}};
+        Expect(single_cache.PublishPackage(p1).has_value(), "Single-generation cache publishes gen 1");
+        Expect(single_cache.RetireOldGenerations() == 0U, "Single-generation retire drops nothing");
+        const auto second = single_cache.PublishPackage(p1);
+        Expect(!second.has_value() && second.error().code == CookedCacheErrorCode::BudgetExceeded,
+               "Single-generation cache rejects second publish with BudgetExceeded");
+        Expect(second.error().message.find("retire old generations") == std::string_view::npos,
+               "Single-generation cache error does not falsely advise retiring old generations");
+    }
+
+    // 13. ModelIR exceeding string/element budget reports BudgetExceeded (not InvalidSemanticData)
+    {
+        CookedAssetCacheConfig tight_model{};
+        tight_model.container_limits.maximum_string_bytes = 16U;
+        auto model_cache = *CookedAssetCache::Create(tight_model);
+        ModelIR long_joint_model = MakeSampleModel("joint_name_exceeding_sixteen_bytes");
+        CookedAssetPackage pkg{};
+        pkg.chunks = {CookedAssetChunk{.key = "models/long", .payload = std::move(long_joint_model)}};
+        const auto res = model_cache.PublishPackage(std::move(pkg));
+        Expect(!res.has_value() && res.error().code == CookedCacheErrorCode::BudgetExceeded,
+               "ModelIR exceeding maximum_string_bytes reports BudgetExceeded");
+    }
+    {
+        // Valid ModelIR exceeding DecodeLimits default 1<<20 item cap (positions + indices > 1,048,576)
+        // must succeed when within OOCOOK01 container_limits (4M per vector) and cache byte budget.
+        constexpr std::size_t kVertexCount = 524289U;
+        ModelIR large_model{};
+        large_model.mesh.positions.assign(kVertexCount, Float3IR{0.0F, 1.0F, 0.0F});
+        large_model.mesh.triangle_indices.assign(524292U, 0U);
+        CookedAssetPackage pkg{};
+        pkg.chunks = {CookedAssetChunk{.key = "models/large", .payload = std::move(large_model)}};
+        auto large_cache = *CookedAssetCache::Create();
+        const auto gen = large_cache.PublishPackage(std::move(pkg));
+        Expect(gen.has_value() && *gen == 1U,
+               "Valid ModelIR exceeding DecodeLimits default 1<<20 items succeeds within OOCOOK01 ceilings");
+        const auto found = large_cache.FindModel("models/large");
+        Expect(found != nullptr && found->mesh.positions.size() == kVertexCount,
+               "Large ModelIR lookup succeeds after publish");
     }
 }
 

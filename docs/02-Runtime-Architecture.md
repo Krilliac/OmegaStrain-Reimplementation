@@ -2652,9 +2652,9 @@ Waves 1–3 extended the architecture with the following verified, clean-room bo
   - `omega_content` adds clean-room `AssetReconnaissance` (18-family capability registry),
     unified SDK-1 `AssetImporter` (`ImportAssetBytes` across all 8 canonical semantic decoders),
     and policy-explicit provisional `LevelRenderBridge`.
-  - `omega_assets` adds SDK-2/3 deterministic `OOCOOK01` `CookedAssetContainer` (FIPS 180-4
-    SHA-256, `ValidateModelIR` parity, sibling-temp atomic writes) and SDK-7 GLB/WAV/PNG
-    interchange exporters (`interchange_exporters`).
+  - `omega_core` (public headers under `native/include/omega/asset/`) adds SDK-2/3 deterministic
+    `OOCOOK01` `CookedAssetContainer` (FIPS 180-4 SHA-256, `ValidateModelIR` parity, sibling-temp
+    atomic writes) and SDK-7 GLB/WAV/PNG interchange exporters (`interchange_exporters`).
   - `omega_runtime` adds fixed-capacity, zero-allocation-on-mix `AudioMixer` (linear resampling,
     VAG clip bank) and `InputBindingProfile` remapper (both standalone library modules, not yet
     wired into `OmegaApp` audio/input loops).

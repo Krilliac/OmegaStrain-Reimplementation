@@ -57,14 +57,15 @@ order, reload boundary, compatibility impact, and executable regressions for eac
 ### 2. SDK-2/3 Cooked Asset Container (`OOCOOK01`)
 
 - **Location:** `native/include/omega/asset/cooked_asset_container.h`,
-  `native/src/asset/cooked_asset_container.cpp` (`omega_assets` / `omega_content` consumer).
+  `native/src/asset/cooked_asset_container.cpp` (compiled into `omega_core`; public headers under
+  `native/include/omega/asset/`).
 - **Contract:** Deterministic, self-contained binary container with magic `OOCOOK01` (v1),
   per-chunk typed records (`SpatialMeshIR`, `MaterialCatalogIR`, `TextureStorageIR`,
   `MonoPcm16IR`, `ModelIR`), FIPS 180-4 SHA-256 payload digest verification, pre-validation
   remaining-byte bounds before every `reserve()`, full `ValidateModelIR` parity on decode,
   sibling-temp atomic file writes (`WriteCookedPackageAtomic`), and symlink/reparse rejection.
 - **Callers:** Asset compilers, runtime cooked loaders, interchange exporters, and tests.
-- **Sole owner:** Caller owns in-memory `CookedPackage` / decoded IR values and output file
+- **Sole owner:** Caller owns in-memory `CookedAssetPackage` / decoded IR values and output file
   lifecycle; container codecs own no background threads or file locks beyond a single call.
 - **Borrowed dependencies:** Input spans or filesystem paths borrowed only for the duration of
   encode/decode/read/write.
