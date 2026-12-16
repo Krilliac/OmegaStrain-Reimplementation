@@ -299,6 +299,8 @@ omega_content -> omega_assets                       (public)
 omega_runtime -> omega_assets + omega_content       (public)
               -> Threads                            (private)
 omega_multiplayer -> (self-contained static library; not app-wired)
+omega_multiplayer_net -> omega_multiplayer           (+ OS sockets privately; platform-neutral public header; not app-wired)
+omega_assetc -> omega_content + omega_core           (standalone CLI; ZERO SDL/frontend/openomega links)
 omega_app_core -> omega_profiles + omega_runtime + omega_simulation + omega_gameplay
 omega_sdl_backend -> SDL3                           (public)
                   -> omega_runtime                  (private)
@@ -2669,7 +2671,37 @@ Waves 1–3 extended the architecture with the following verified, clean-room bo
     a complete synthetic micro-scenario end-to-end with zero retail, content, core, frontend,
     runtime, launcher, SDL, or `openomega` app-host edges.
 
-Remaining architectural gaps: shipping `OmegaApp` wiring for `AudioMixer`, `InputBindingProfile`,
-`InventoryLoadout`, `CampaignProgressStore`, and cooked-package runtime loading; standalone
-`omega_assetc` CLI packaging; live transport for `omega_multiplayer`; and evidence-backed retail
+Remaining architectural gaps: shipping `OmegaApp` wiring for `AudioMixStream` / `AudioMixer`
+into the SDL audio callback, `InputBindingProfile` remapping in `SdlInputService`, live
+`openomega` transport composition for `omega_multiplayer_net`, and evidence-backed retail
 visual, audio, gameplay, save, and PCSX2 parity.
+
+## Wave 5 Live 3D Visual Polish, UDP Transport, Lock-Free SPSC Audio & SDK-6 Authoring (`E-0138`, `E-0139`)
+
+- **Live `--3d-sandbox` & `CanonicalLevelViewer` upgrades (`E-0138`):**
+  - `OmegaApp` suppresses the legacy 2D magenta actor overlay in 3D modes (preserving legacy 2D
+    `DiagnosticPlay`), projects face-normal box-projected UVs across vertical surfaces, integrates
+    `omega::gameplay::SpatialBvh` for collision broadphase, raycast floor spawn, and close-wall-safe
+    follow-camera pullback, renders an in-place updated project-authored 2D HUD strip (`AMMO`,
+    `SLOT`, `CAM`, `OBJ`, `HP`, `NPC`), supports single-read transactional `F5` `CookedAssetCache`
+    hot-reload with GPU presentation rollback, and adds fail-soft `CampaignProgressStore`
+    objective persistence.
+  - `CanonicalLevelViewer` gains reusable `BuildBoxProjectedMeshGeometry`, frustum-cull visibility
+    accounting, and pure RGBA8 HUD rendering; `omega_runtime` adds rigged 11-joint
+    `AnimatedActorMesh` (`Idle`/`Walk` SLERP skinning + pose blending); `LevelRenderBridge` adds
+    multi-cell `BuildLevelVisualPreviewBatch`.
+- **UDP transport, stealth/ballistics, lock-free audio, and SDK-6 authoring (`E-0139`):**
+  - `omega_multiplayer_net` (`MpUdpTransport`, platform-neutral public header enforced by
+    `tools/check_native_dependencies.py`, 1,200-byte datagram ceiling, peer-slot reclamation on
+    rejected `Hello`s) drives `MpLobbyController` over live `127.0.0.1` loopback while remaining
+    isolated outside `openomega`.
+  - `omega::gameplay::stealth_cover` adds auditory noise evaluation, directional cover snapping/occlusion,
+    and zero-heap 64-slot `BallisticProjectilePool` with swept `SpatialBvh` bounces and LOS-occluded
+    splash queries.
+  - `omega::runtime::AudioMixStream` pairs `AudioMixer` with a fixed 256-slot power-of-2 lock-free
+    SPSC `AudioMixCommandQueue` (verified allocation-free via global `operator new` trap and
+    20,000-command concurrent stress test).
+  - SDK-6 authoring lands `OOSCENE1` (`ProjectSceneSource`), `omega_assetc cook-scene`, two
+    clean-room original scenes (`samples/sdk6/training_courtyard.ooscene` and
+    `samples/sdk6/dockyard_infiltration.ooscene`), `omega_sdk6_cook_and_boot_contract`, and the
+    portable visual verification harness `tools/launch_openomega_smoke.py`.

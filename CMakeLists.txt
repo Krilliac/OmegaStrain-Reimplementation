@@ -4236,6 +4236,34 @@ if(BUILD_TESTING)
         LABELS "integration"
     )
 
+    if(OMEGA_RUN_GPU_SMOKE_TEST)
+        add_test(NAME omega_sdk6_cook_and_boot_contract
+            COMMAND "${CMAKE_COMMAND}"
+                "-DOMEGA_ASSETC_EXECUTABLE=$<TARGET_FILE:omega_assetc>"
+                "-DOMEGA_TRAINING_SCENE=${CMAKE_CURRENT_SOURCE_DIR}/samples/sdk6/training_courtyard.ooscene"
+                "-DOMEGA_DOCKYARD_SCENE=${CMAKE_CURRENT_SOURCE_DIR}/samples/sdk6/dockyard_infiltration.ooscene"
+                "-DOMEGA_TEST_WORK_ROOT=${CMAKE_CURRENT_BINARY_DIR}/omega-sdk6-cook-and-boot-contract"
+                "-DOMEGA_BOOT_OPENOMEGA=ON"
+                "-DOPENOMEGA_EXECUTABLE=$<TARGET_FILE:openomega>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_sdk6_cook_and_boot_contract.cmake"
+        )
+    else()
+        add_test(NAME omega_sdk6_cook_and_boot_contract
+            COMMAND "${CMAKE_COMMAND}"
+                "-DOMEGA_ASSETC_EXECUTABLE=$<TARGET_FILE:omega_assetc>"
+                "-DOMEGA_TRAINING_SCENE=${CMAKE_CURRENT_SOURCE_DIR}/samples/sdk6/training_courtyard.ooscene"
+                "-DOMEGA_DOCKYARD_SCENE=${CMAKE_CURRENT_SOURCE_DIR}/samples/sdk6/dockyard_infiltration.ooscene"
+                "-DOMEGA_TEST_WORK_ROOT=${CMAKE_CURRENT_BINARY_DIR}/omega-sdk6-cook-and-boot-contract"
+                "-DOMEGA_BOOT_OPENOMEGA=OFF"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_sdk6_cook_and_boot_contract.cmake"
+        )
+    endif()
+    set_tests_properties(omega_sdk6_cook_and_boot_contract PROPERTIES
+        TIMEOUT 30
+        LABELS "integration"
+        RUN_SERIAL TRUE
+    )
+
     add_executable(omega_frontend_presentation_tests
         native/tests/frontend_presentation_tests.cpp
     )

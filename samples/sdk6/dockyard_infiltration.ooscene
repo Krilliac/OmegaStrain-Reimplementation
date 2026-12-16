@@ -1,0 +1,55 @@
+OOSCENE1
+# Project-authored SDK-6 multi-elevation sample scene (100% original clean-room
+# geometry, triggers, patrol routes, and procedural audio cues).
+# Compile with:
+#   omega_assetc cook-scene samples/sdk6/dockyard_infiltration.ooscene --output dockyard_infiltration.oocook
+
+# Three elevation tiers (Z-up meters): lower dock apron, gantry catwalk, and
+# upper watchtower terrace.
+floor dock_apron -28 -24 28 24 0
+floor gantry_catwalk -22 8 22 14 3.5
+floor watchtower_terrace 10 14 22 22 6.5
+
+# Dual lower access ramps (z=0 -> z=3.5) and upper watchtower ramp (z=3.5 -> z=6.5).
+ramp ramp_west -18 0 -13 8 0 3.5
+ramp ramp_east 13 0 18 8 0 3.5
+ramp watchtower_ramp 10 8 15 14 3.5 6.5
+
+# Perimeter seawall and enclosure bulkheads.
+box seawall_north -28 23 0 28 24 4.5
+box seawall_south -28 -24 0 28 -23 3.5
+box bulkhead_east 27 -23 0 28 23 4.5
+box bulkhead_west -28 -23 0 -27 23 4.5
+
+# Container cover blocks distributed across the lower dock apron.
+box container_sw_outer -20 -15 0 -14 -11 2.6
+box container_sw_inner -9 -14 0 -4 -10 2.4
+box container_se_outer 14 -15 0 20 -11 2.6
+box container_se_inner 4 -14 0 9 -10 2.4
+box container_mid_west -14 -4 0 -8 -1 2.8
+box container_mid_east 6 -4 0 12 -1 2.8
+
+# Elevated cover on the gantry catwalk and watchtower parapet.
+box gantry_rail_crate -4 12 3.5 2 13.5 4.8
+box watchtower_parapet 10 14 6.5 22 15 7.7
+
+# Player spawn on open south staging apron.
+spawn 0 -19 0.1
+
+# Three progression triggers across the three elevation tiers.
+trigger dock_staging 0 -7 1 3
+trigger gantry_console -10 11 4.5 3
+trigger watchtower_uplink 16 18 7.5 3
+
+# Six patrol waypoints covering the lower container lanes and upper gantry.
+waypoint -16 -7 0.1
+waypoint 0 -7 0.1
+waypoint 16 -7 0.1
+waypoint 16 4 0.1
+waypoint -16 11 3.6
+waypoint 4 11 3.6
+
+# Three distinct procedural mono PCM16 audio cues.
+tone cue_dock_entry 22050 520 150
+tone cue_gantry_alert 22050 740 200
+tone cue_uplink_complete 22050 980 280

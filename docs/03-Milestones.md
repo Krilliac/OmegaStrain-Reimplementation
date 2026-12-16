@@ -1339,12 +1339,15 @@ implementation.
 
 - Skeletons, animation, player movement, camera, collision, weapons, and basic AI.
 - Deterministic capture/replay for input and simulation state.
-- Wave 2–3 (`E-0132`, `E-0133`) progress: project-owned `FreeFlyCamera`, `CharacterController`,
-  `NpcAi`, `Combat`, `MissionTrigger`, and `ObjectiveTracker` implemented in `omega_runtime` /
-  `omega_gameplay` and wired into developer-only `OmegaApp --3d-sandbox` (`omega_3d_sandbox_app_tests`),
-  plus zero-allocation-on-mix `omega::runtime::AudioMixer` (`omega_audio_mixer_tests`). Remaining
-  gaps: runtime animation playback, BVH broadphase, shipping `AudioMixer` host hookup, and retail
-  actor/camera/AI/combat parity.
+- Wave 2–5 (`E-0132`, `E-0133`, `E-0138`, `E-0139`) progress: project-owned `FreeFlyCamera`,
+  `CharacterController`, `SpatialBvh`, `NpcAi`, `Combat`, `stealth_cover` (auditory detection,
+  cover snapping, 64-slot `BallisticProjectilePool`), `MissionTrigger`, `ObjectiveTracker`,
+  `AnimatedActorMesh` (11-joint rigged humanoid with `Idle`/`Walk` SLERP skinning),
+  `AudioMixer`, and lock-free SPSC `AudioMixStream` (`omega_audio_mix_stream_tests`) implemented;
+  `OmegaApp --3d-sandbox` integrates `SpatialBvh` collision/spawn/wall-safe camera pullback,
+  box-projected UVs, 2D HUD strip, and `F5` transactional `CookedAssetCache` hot-reload. Remaining
+  gaps: SDL audio-callback wiring for `AudioMixStream`, live humanoid/stealth/ballistics hookup
+  in `--3d-sandbox`, and retail actor/camera/AI/combat parity.
 
 ## M5: First mission loop
 
@@ -1428,14 +1431,16 @@ asset lookup/binding, rendering, audio, or behavior.
 
 ## M7: Multiplayer compatibility
 
-Status: in progress (clean-room protocol and lobby core implemented, `E-0135`).
+Status: in progress (clean-room protocol, lobby controller, and real UDP transport implemented, `E-0135`, `E-0139`).
 
-- `omega_multiplayer` now compiles as a self-contained static library providing `OOMP0001` CRC-32
-  binary framing (`mp_protocol`) and transactional replay-safe `MpLobbySession` (`mp_session`),
-  verified by `omega_mp_menu_tests` and `omega_mp_protocol_session_tests` (not yet wired into
-  `openomega`; see [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)).
-- Remaining gaps: real transport/socket layer, app composition, and lawful PS Rewired/DNAS
-  behavioral capture documentation.
+- `omega_multiplayer` compiles as a self-contained static library providing `OOMP0001` CRC-32
+  binary framing (`mp_protocol`), transactional replay-safe `MpLobbySession` (`mp_session`), and
+  `MpLobbyController`, paired with `omega_multiplayer_net` (`MpUdpTransport`, platform-neutral
+  public header, 1,200-byte ceiling, peer-slot reclamation, live `127.0.0.1` loopback tests;
+  still outside `openomega`'s dependency graph; see
+  [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)).
+- Remaining gaps: multi-process/host runtime wiring, gameplay replication, and lawful PS
+  Rewired/DNAS behavioral capture documentation.
 - Document the original PS Rewired/DNAS-facing behavior from legal captures.
 - Provide a local/community replacement protocol where lawful and technically feasible.
 - Keep service credentials and packet captures containing personal data out of the repository.
@@ -1444,10 +1449,12 @@ Status: in progress (clean-room protocol and lobby core implemented, `E-0135`).
 
 Status: in progress (`E-0134`, `E-0135`).
 
-- Wave 3 progress: standalone deterministic `omega::runtime::InputBindingProfile` remapper
-  (`omega_input_bindings_tests`), verified `openomega_launcher` defect fixes, and turnkey
-  `tools/pcsx2_resymbol_bridge.py` (`preflight`, `probe-rsp`, `print-launch-plan`) backed by
-  PCSX2-Omega + ReSymbol TCP loopback parity tests.
+- Wave 3–5 progress (`E-0134`, `E-0135`, `E-0139`): standalone deterministic
+  `omega::runtime::InputBindingProfile` remapper (`omega_input_bindings_tests`), verified
+  `openomega_launcher` defect fixes, turnkey `tools/pcsx2_resymbol_bridge.py` (`preflight`,
+  `probe-rsp`, `print-launch-plan`) backed by PCSX2-Omega + ReSymbol TCP loopback parity tests,
+  and portable visual smoke harness `tools/launch_openomega_smoke.py` (verifying non-blank
+  Direct3D12 BMP->PNG captures across `menu`, `sandbox`, and `cooked-sandbox`).
 - Remaining gaps: wiring `InputBindingProfile` into `SdlInputService`, performance/crash-recovery
   gates, accessibility, full CI matrix, and clean-machine release verification.
 - Performance budgets, crash recovery, accessibility, controller remapping, packaging,
@@ -1462,12 +1469,16 @@ This milestone culminates the required SDK-0 through SDK-6 stages in
 [`07-Engine-and-SDK-Roadmap.md`](07-Engine-and-SDK-Roadmap.md); that roadmap owns the staged
 implementation details. Optional SDK-7 exporters are independent and do not gate M9 or M10.
 
-- Wave 3 progress: SDK-1 `AssetImporter` (`omega_asset_importer_tests`), SDK-2/3 `OOCOOK01`
-  `CookedAssetContainer` (`omega_cooked_asset_container_tests`), SDK-4 read-only `omega_tool`
-  inspection CLIs (`omega_tool_asset_recon_process_contract`), and optional SDK-7 GLB/WAV/PNG
-  interchange exporters (`omega_interchange_exporters_tests`).
-- Remaining gaps: standalone `omega_assetc` CLI compiler, runtime cooked-package loader in
-  `AssetService` / `OmegaApp`, and SDK-6 authoring/hot-reload workflow.
+- Wave 3–5 progress (`E-0134`, `E-0138`, `E-0139`): SDK-1 `AssetImporter`
+  (`omega_asset_importer_tests`), SDK-2/3 `OOCOOK01` `CookedAssetContainer` + `CookedAssetCache`
+  + standalone `omega_assetc` CLI (`cook-tree`, `cook-scene`, `verify-package`, `export-package`;
+  `omega_assetc_process_contract`), SDK-4 read-only `omega_tool` inspection CLIs
+  (`omega_tool_asset_recon_process_contract`), SDK-6 `OOSCENE1` (`ProjectSceneSource`), two
+  original authored scenes (`samples/sdk6/training_courtyard.ooscene`,
+  `samples/sdk6/dockyard_infiltration.ooscene`), `omega_sdk6_cook_and_boot_contract`, and
+  optional SDK-7 GLB/WAV/PNG interchange exporters (`omega_interchange_exporters_tests`).
+- Remaining gaps: full DCC/glTF source import, shipping non-diagnostic cooked runtime boot
+  outside `--developer-diagnostics --3d-sandbox`, and visual editor Workbench GUI.
 
 Exit regression: a completely project-owned sample is validated, cooked, packaged, and run through
 the same promoted semantic/runtime contracts used by compatibility content.
