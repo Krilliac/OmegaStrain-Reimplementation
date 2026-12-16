@@ -6,6 +6,7 @@
 #include "omega/persistence/native_save_path.h"
 #include "omega/runtime/content_startup.h"
 #include "omega/runtime/content_startup_diagnostic.h"
+#include "omega/runtime/cooked_sandbox_loader.h"
 #include "omega/runtime/launch_options.h"
 #include "omega/runtime/runtime_config_discovery.h"
 #include "omega/runtime/runtime_settings.h"
@@ -607,53 +608,77 @@ int main(const int argc, char** argv)
         return EXIT_FAILURE;
     }
 
-    auto content_profile = omega::runtime::ResolveContentLaunchProfile(*options, *config);
-    if (!content_profile)
+    std::optional<omega::runtime::CookedSandboxScene> cooked_sandbox_scene;
+    std::optional<omega::runtime::ContentStartupState> content_storage;
+    if (options->cooked_package_path)
     {
-        PrintContentLaunchProfileError(content_profile.error());
-        return EXIT_FAILURE;
-    }
-    options->data_root.reset();
-    options->level_code.reset();
-    if (content_profile->has_value())
-    {
-        options->data_root = (*content_profile)->data_root;
-        options->level_code = (*content_profile)->level_code;
-        if (!options->opening_movie_path && !options->opening_movie_member)
+        auto loaded_cooked = omega::runtime::LoadCookedSandboxSceneFromFile(
+            *options->cooked_package_path);
+        if (!loaded_cooked)
         {
-            options->opening_movie_member =
-                (*content_profile)->opening_movie_member;
+            PrintApplicationStartupError(
+                "cooked sandbox package: " + loaded_cooked.error());
+            return EXIT_FAILURE;
+        }
+        std::cout << "OpenOmega cooked sandbox: spatial_meshes="
+                  << loaded_cooked->spatial_chunk_count
+                  << " audio_clips=" << loaded_cooked->audio_chunk_count
+                  << " chunks=" << loaded_cooked->total_package_chunks << '\n';
+        cooked_sandbox_scene.emplace(std::move(*loaded_cooked));
+        content_storage.emplace();
+    }
+    else
+    {
+        auto content_profile = omega::runtime::ResolveContentLaunchProfile(*options, *config);
+        if (!content_profile)
+        {
+            PrintContentLaunchProfileError(content_profile.error());
+            return EXIT_FAILURE;
+        }
+        options->data_root.reset();
+        options->level_code.reset();
+        if (content_profile->has_value())
+        {
+            options->data_root = (*content_profile)->data_root;
+            options->level_code = (*content_profile)->level_code;
+            if (!options->opening_movie_path && !options->opening_movie_member)
+            {
+                options->opening_movie_member =
+                    (*content_profile)->opening_movie_member;
+            }
+        }
+
+        auto startup = omega::runtime::StartContent(*options);
+        if (!startup)
+        {
+            PrintContentError(startup.error());
+            return EXIT_FAILURE;
+        }
+        content_storage.emplace(std::move(*startup));
+        const omega::runtime::ContentStartupState& content = *content_storage;
+        if (content.game_data)
+        {
+            std::cout << "OpenOmega content: build="
+                      << omega::content::RetailBuildName(content.game_data->identity().build)
+                      << " executable=" << content.game_data->identity().boot_executable << '\n';
+
+            if (content.level_manifest && content.level_content)
+            {
+                std::cout << "OpenOmega level: code=" << *options->level_code
+                           << " terrain_cells=" << content.level_manifest->terrain_cells.size()
+                           << " spatial_meshes="
+                           << content.level_content->spatial.terrain_cells.size()
+                           << " view="
+                           << (options->canonical_level_view
+                                   ? "developer-canonical-level-viewer"
+                                   : (options->sandbox_3d
+                                             ? "developer-3d-sandbox"
+                                             : "synthetic-spatial-wireframe"))
+                           << '\n';
+            }
         }
     }
-
-    auto startup = omega::runtime::StartContent(*options);
-    if (!startup)
-    {
-        PrintContentError(startup.error());
-        return EXIT_FAILURE;
-    }
-    auto content = std::move(*startup);
-    if (content.game_data)
-    {
-        std::cout << "OpenOmega content: build="
-                  << omega::content::RetailBuildName(content.game_data->identity().build)
-                  << " executable=" << content.game_data->identity().boot_executable << '\n';
-
-        if (content.level_manifest && content.level_content)
-        {
-            std::cout << "OpenOmega level: code=" << *options->level_code
-                       << " terrain_cells=" << content.level_manifest->terrain_cells.size()
-                       << " spatial_meshes="
-                       << content.level_content->spatial.terrain_cells.size()
-                       << " view="
-                       << (options->canonical_level_view
-                               ? "developer-canonical-level-viewer"
-                               : (options->sandbox_3d
-                                         ? "developer-3d-sandbox"
-                                         : "synthetic-spatial-wireframe"))
-                       << '\n';
-        }
-    }
+    omega::runtime::ContentStartupState& content = *content_storage;
 
     if (options->probe_only)
     {
@@ -760,14 +785,16 @@ int main(const int argc, char** argv)
                 options->front_end_presentation_mode,
                 std::move(*opening_movie_source),
                 options->canonical_level_view,
-                options->sandbox_3d);
+                options->sandbox_3d,
+                std::move(cooked_sandbox_scene));
         }
         return omega::app::OmegaApp::Create(std::move(*config), *settings,
             std::move(content), std::move(*native_persistence), debug_device,
             options->front_end_presentation_mode,
             std::move(options->opening_movie_path),
             options->canonical_level_view,
-            options->sandbox_3d);
+            options->sandbox_3d,
+            std::move(cooked_sandbox_scene));
     }();
     if (!app)
     {

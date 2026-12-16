@@ -18,17 +18,21 @@
 #include "omega/gameplay/diagnostic_mission_lifecycle.h"
 #include "omega/gameplay/diagnostic_proximity_trigger.h"
 #include "omega/gameplay/diagnostic_target_fire.h"
+#include "omega/gameplay/inventory_loadout.h"
 #include "omega/gameplay/mission_data.h"
 #include "omega/gameplay/mission_trigger.h"
 #include "omega/gameplay/npc_ai.h"
 #include "omega/gameplay/objective_tracker.h"
 #include "omega/runtime/asset_service.h"
+#include "omega/runtime/audio_mixer.h"
 #include "omega/runtime/canonical_level_viewer.h"
 #include "omega/runtime/config_service.h"
 #include "omega/runtime/content_startup.h"
+#include "omega/runtime/cooked_sandbox_loader.h"
 #include "omega/runtime/frame_scheduler.h"
 #include "omega/runtime/free_fly_camera.h"
 #include "omega/runtime/front_end_presentation_gate.h"
+#include "omega/runtime/input_bindings.h"
 #include "omega/runtime/input_tracker.h"
 #include "omega/runtime/job_service.h"
 #include "omega/runtime/log_service.h"
@@ -84,6 +88,8 @@ struct Sandbox3DInput
     float pitch_delta = 0.0F;
     bool fire_held = false;
     bool toggle_camera_mode = false;
+    bool reload_pressed = false;
+    std::optional<gameplay::LoadoutSlot> select_slot{};
 };
 
 // Owned diagnostic snapshot of the project-authored --3d-sandbox simulation.
@@ -95,6 +101,12 @@ struct Sandbox3DSnapshot
     gameplay::CharacterState player_state{};
     gameplay::HealthState player_health{};
     gameplay::WeaponState player_weapon{};
+    gameplay::LoadoutSlot active_loadout_slot = gameplay::LoadoutSlot::Primary;
+    std::uint16_t active_weapon_item_id = 0U;
+    std::uint16_t active_magazine_ammo = 0U;
+    std::uint16_t active_reserve_ammo = 0U;
+    std::uint32_t blocked_empty_shots = 0U;
+    std::uint32_t reload_count = 0U;
     gameplay::ObjectiveState objectives{};
     gameplay::MissionOutcome mission_outcome = gameplay::MissionOutcome::InProgress;
     std::uint32_t total_triggers = 0U;
@@ -108,6 +120,14 @@ struct Sandbox3DSnapshot
     std::uint32_t level_mesh_count = 0U;
     std::size_t collision_triangle_count = 0U;
     bool uses_loaded_level_geometry = false;
+    bool uses_cooked_package_geometry = false;
+    bool environment_textured = false;
+    bool input_profile_conflict_free = false;
+    std::uint32_t audio_active_voices = 0U;
+    std::uint32_t audio_voices_triggered = 0U;
+    std::uint64_t audio_mixed_frames = 0U;
+    std::uint64_t audio_nonzero_samples = 0U;
+    bool uses_cooked_audio_clip = false;
     std::uint64_t completed_steps = 0U;
 };
 
@@ -122,13 +142,15 @@ public:
         runtime::ContentStartupState content, NativePersistence native_persistence,
         bool debug_device, runtime::FrontEndPresentationMode presentation_mode,
         std::optional<std::filesystem::path> opening_movie_path = std::nullopt,
-        bool canonical_level_view = false, bool sandbox_3d = false);
+        bool canonical_level_view = false, bool sandbox_3d = false,
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string> Create(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, NativePersistence native_persistence,
         bool debug_device, runtime::FrontEndPresentationMode presentation_mode,
         asset::OpeningMovieSource opening_movie_source,
-        bool canonical_level_view = false, bool sandbox_3d = false);
+        bool canonical_level_view = false, bool sandbox_3d = false,
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt);
 
     // [game/main thread, after all worker clients have stopped]
     ~OmegaApp() noexcept;
@@ -229,6 +251,9 @@ private:
     static constexpr std::uint32_t kSandboxYawRightAction = 24U;
     static constexpr std::uint32_t kSandboxPitchUpAction = 25U;
     static constexpr std::uint32_t kSandboxPitchDownAction = 26U;
+    static constexpr std::uint32_t kSandboxReloadAction = 27U;
+    static constexpr std::uint32_t kSandboxSelectPrimaryAction = 28U;
+    static constexpr std::uint32_t kSandboxSelectSidearmAction = 29U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -243,7 +268,8 @@ private:
             runtime::FrontEndPresentationMode::DeveloperDiagnostics,
         bool canonical_level_view = false,
         std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
-        bool sandbox_3d = false);
+        bool sandbox_3d = false,
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string>
     CreateWithTextureConfigAndOpeningMoviePlayback(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
@@ -257,7 +283,8 @@ private:
             runtime::FrontEndPresentationMode::DeveloperDiagnostics,
         bool canonical_level_view = false,
         std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
-        bool sandbox_3d = false);
+        bool sandbox_3d = false,
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt);
 
     struct RunLoopResult
     {
@@ -487,6 +514,21 @@ private:
         gameplay::HealthState player_health{};
         gameplay::WeaponParams player_weapon_params{};
         gameplay::WeaponState player_weapon{};
+        gameplay::InventoryLoadout loadout{};
+        std::uint32_t blocked_empty_shots = 0U;
+        std::uint32_t reload_count = 0U;
+
+        runtime::InputBindingProfile input_profile{};
+        bool input_profile_conflict_free = false;
+
+        std::optional<runtime::AudioMixer> audio_mixer{};
+        runtime::AudioClipHandle fire_cue_clip{};
+        runtime::AudioClipHandle objective_cue_clip{};
+        std::array<std::int16_t, 2048U> audio_mix_scratch{};
+        std::uint32_t audio_voices_triggered = 0U;
+        std::uint64_t audio_mixed_frames = 0U;
+        std::uint64_t audio_nonzero_samples = 0U;
+        bool uses_cooked_audio_clip = false;
 
         gameplay::ObjectiveState objectives{};
         std::array<gameplay::MissionTrigger, kMaximumSandboxTriggers> triggers{};
@@ -512,6 +554,7 @@ private:
             environment_colors{};
         std::size_t environment_mesh_count = 0U;
 
+        runtime::RenderTextureHandle environment_texture_handle{};
         runtime::RenderMeshHandle player_mesh_handle{};
         runtime::RenderMeshHandle npc_mesh_handle{};
         runtime::RenderMeshHandle trigger_mesh_handle{};
@@ -520,6 +563,7 @@ private:
         std::uint32_t player_hits_landed = 0U;
         std::uint32_t npc_shots_fired = 0U;
         bool uses_loaded_level_geometry = false;
+        bool uses_cooked_package_geometry = false;
         std::uint64_t completed_steps = 0U;
     };
 
@@ -553,6 +597,7 @@ private:
         std::string>
     BuildSandbox3DScenePresentation(
         SdlGpuHost& host, const asset::LevelSpatialIR* spatial,
+        const runtime::CookedSandboxScene* cooked_scene,
         runtime::LogService* log);
     // [game/main/render thread; no concurrent use] Takes ownership of one complete
     // content-startup state and builds every level-derived scene presentation from
@@ -562,7 +607,8 @@ private:
     // initial adoption; subsequent re-adoptions rebuild AssetService cleanly.
     [[nodiscard]] std::expected<void, std::string> AdoptLevelContent(
         std::unique_ptr<runtime::ContentStartupState> content,
-        runtime::RenderDrawList scene_overlay_draw_list = {});
+        runtime::RenderDrawList scene_overlay_draw_list = {},
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt);
     // [game/main/render thread; no concurrent use] Advances one fixed step of the
     // project-authored --3d-sandbox simulation (camera, locomotion, triggers,
     // objectives, NPC AI, combat) without allocating per step on the hot path.

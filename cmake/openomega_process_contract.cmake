@@ -209,7 +209,7 @@ string(CONCAT openomega_usage
     "[--screenshot-frame=N] "
     "[--data-root=PATH [--level=CODE]] [--probe-only] "
     "[--opening-movie=PATH | --opening-movie-member=NAME] "
-    "[--developer-diagnostics [--start-diagnostic-play] [--canonical-level-view | --3d-sandbox]]\n"
+    "[--developer-diagnostics [--start-diagnostic-play] [--canonical-level-view | --3d-sandbox [--cooked-package=PATH]]]\n"
 )
 # E-0089's empty-profile startup exercises the bounded front-end model without entering the frame
 # loop; stdout remains the established process contract and no profile is implicitly created.
@@ -628,6 +628,19 @@ run_openomega_case(sandbox_3d_excludes_probe_only FALSE ""
 run_openomega_case(sandbox_3d_excludes_capture_run FALSE ""
     "--3d-sandbox cannot be combined with --capture-run\n${openomega_usage}"
     --developer-diagnostics --3d-sandbox --capture-run --frames=1
+)
+run_openomega_case(cooked_package_requires_developer_diagnostics FALSE ""
+    "--cooked-package requires --developer-diagnostics\n${openomega_usage}"
+    "--cooked-package=${private_missing_data_root}/secret.oocook"
+)
+run_openomega_case(cooked_package_requires_sandbox_3d FALSE ""
+    "--cooked-package requires --3d-sandbox\n${openomega_usage}"
+    --developer-diagnostics "--cooked-package=${private_missing_data_root}/secret.oocook"
+)
+run_openomega_case(cooked_package_excludes_data_root FALSE ""
+    "--cooked-package cannot be combined with --data-root\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox "--data-root=${empty_data_root}"
+    "--cooked-package=${private_missing_data_root}/secret.oocook"
 )
 
 directory_manifest("${native_save_directory}" native_save_after_contract)

@@ -1,11 +1,13 @@
 #include "front_end.h"
 #include "omega_app.h"
 
+#include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/level_ir.h"
 #include "omega/content/game_data_service.h"
 #include "omega/content/level_texture_store.h"
 #include "omega/runtime/config_service.h"
 #include "omega/runtime/content_startup.h"
+#include "omega/runtime/cooked_sandbox_loader.h"
 #include "omega/runtime/launch_options.h"
 #include "omega/runtime/render_frame_packet.h"
 #include "omega/runtime/runtime_settings.h"
@@ -41,11 +43,13 @@ struct OmegaAppTestAccess final
         const runtime::FrontEndPresentationMode presentation_mode =
             runtime::FrontEndPresentationMode::DeveloperDiagnostics,
         const bool canonical_level_view = false,
-        const std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt)
+        const std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
+        std::optional<runtime::CookedSandboxScene> cooked_scene = std::nullopt)
     {
         return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
             std::move(content), nullptr, debug_device, {}, std::nullopt,
-            presentation_mode, canonical_level_view, mesh_config, true);
+            presentation_mode, canonical_level_view, mesh_config, true,
+            std::move(cooked_scene));
     }
 
     [[nodiscard]] static runtime::RenderMeshPoolSnapshot HostMeshSnapshot(
@@ -53,6 +57,12 @@ struct OmegaAppTestAccess final
     {
         return app.host_ ? app.host_->MeshSnapshot()
                          : runtime::RenderMeshPoolSnapshot{};
+    }
+
+    [[nodiscard]] static GpuHostSnapshot HostGpuSnapshot(
+        const OmegaApp& app) noexcept
+    {
+        return app.host_ ? app.host_->Snapshot() : GpuHostSnapshot{};
     }
 
     [[nodiscard]] static runtime::RenderMeshDrawList ActiveMeshDrawList(
@@ -470,10 +480,18 @@ int main()
 
                 const auto snap0 = app.sandbox_3d_snapshot();
                 const auto gpu0 = Access::HostMeshSnapshot(app);
+                const auto gpu_host0 = Access::HostGpuSnapshot(app);
                 const auto handle0 = Access::FirstResidentMeshHandle(app);
                 Check(snap0.has_value() &&
                           snap0->camera_mode == omega::app::Sandbox3DCameraMode::ThirdPersonFollow &&
                           !snap0->uses_loaded_level_geometry &&
+                          !snap0->uses_cooked_package_geometry &&
+                          snap0->environment_textured &&
+                          snap0->input_profile_conflict_free &&
+                          snap0->active_loadout_slot == omega::gameplay::LoadoutSlot::Primary &&
+                          snap0->active_weapon_item_id == 101U &&
+                          snap0->active_magazine_ammo == 6U &&
+                          snap0->active_reserve_ammo == 18U &&
                           snap0->level_mesh_count == 2U &&
                           snap0->collision_triangle_count >= 2U &&
                           snap0->player_state.grounded &&
@@ -485,8 +503,9 @@ int main()
                           snap0->mission_outcome == omega::gameplay::MissionOutcome::InProgress &&
                           gpu0.resident_slots == 5U &&
                           gpu0.reserved_slots == 0U &&
+                          gpu0.resident_uvs > 0U &&
                           handle0.has_value() && handle0->valid(),
-                    "initial synthetic 3D sandbox starts grounded in ThirdPersonFollow with 5 resident meshes");
+                    "initial synthetic 3D sandbox starts grounded in ThirdPersonFollow with textured UV meshes, Primary loadout, and conflict-free input profile");
 
                 // Menu isolation: menus emit no 3D meshes and 'C' in Title does not toggle camera.
                 for (const auto mode : {
@@ -516,8 +535,12 @@ int main()
                           app.front_end_state().mode ==
                               omega::app::FrontEndMode::DiagnosticPlay,
                     "ProjectDiagnosticPlay enters DiagnosticPlay in 3D sandbox");
-                Check(Access::ActiveMeshDrawList(app).size() == 5U,
-                    "initial 3D sandbox emits 5 mesh draw commands (2 env + player + NPC + trigger)");
+                const auto initial_draw_list = Access::ActiveMeshDrawList(app);
+                Check(initial_draw_list.size() == 5U &&
+                          initial_draw_list.commands()[0U].texture.valid() &&
+                          initial_draw_list.commands()[1U].texture.valid() &&
+                          !initial_draw_list.commands()[2U].texture.valid(),
+                    "initial 3D sandbox binds valid albedo texture on UV environment meshes and flat color on dynamic diagnostic meshes");
 
                 auto frame_follow = Access::CaptureCurrentFrame(app);
                 Check(frame_follow && !frame_follow->empty() &&
@@ -586,11 +609,74 @@ int main()
                           after_combat->player_shots_fired >= 2U &&
                           after_combat->player_hits_landed >= 2U &&
                           after_combat->alive_npc_count == 0U &&
+                          after_combat->active_magazine_ammo < 6U &&
+                          after_combat->audio_voices_triggered >= 4U &&
+                          after_combat->audio_mixed_frames > 0U &&
+                          after_combat->audio_nonzero_samples > 0U &&
                           after_combat->objectives.status[1U] ==
                               omega::gameplay::ObjectiveStatus::Complete &&
                           after_combat->mission_outcome ==
                               omega::gameplay::MissionOutcome::Succeeded,
-                    "player hitscan neutralizes NPC, completes objective 2, and transitions mission to Succeeded");
+                    "player hitscan neutralizes NPC, consumes magazine ammo, mixes non-silent AudioMixer cues, completes objective 2, and transitions mission to Succeeded");
+
+                // Drain remaining Primary magazine rounds and verify empty-mag shot blocking,
+                // then reload via 'R' hotkey and swap to Sidearm via '2' hotkey.
+                for (int i = 0; i < 120; ++i)
+                {
+                    auto stepped = app.StepSandbox3D({.fire_held = true}, kDt);
+                    if (!stepped)
+                    {
+                        Check(false, "sandbox empty-mag drain step succeeds");
+                        break;
+                    }
+                }
+                const auto after_empty = app.sandbox_3d_snapshot();
+                Check(after_empty &&
+                          after_empty->active_magazine_ammo == 0U &&
+                          after_empty->player_shots_fired == 6U &&
+                          after_empty->blocked_empty_shots >= 1U,
+                    "InventoryLoadout blocks shots cleanly once the 6-round Primary magazine is empty");
+
+                Check(PushKey(SDL_SCANCODE_R, true), "reload hotkey keydown enqueues");
+                Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+                auto reload_run = app.Run(1);
+                Check(PushKey(SDL_SCANCODE_R, false), "reload hotkey keyup enqueues");
+                const auto after_reload = app.sandbox_3d_snapshot();
+                Check(reload_run.has_value() && after_reload &&
+                          after_reload->active_magazine_ammo == 6U &&
+                          after_reload->active_reserve_ammo == 12U &&
+                          after_reload->reload_count == 1U,
+                    "pressing 'R' reloads Primary weapon from reserve ammo via InventoryLoadout");
+
+                Check(PushKey(SDL_SCANCODE_2, true), "sidearm select keydown enqueues");
+                Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+                auto sidearm_run = app.Run(1);
+                Check(PushKey(SDL_SCANCODE_2, false), "sidearm select keyup enqueues");
+                const auto after_sidearm = app.sandbox_3d_snapshot();
+                Check(sidearm_run.has_value() && after_sidearm &&
+                          after_sidearm->active_loadout_slot ==
+                              omega::gameplay::LoadoutSlot::Sidearm &&
+                          after_sidearm->active_weapon_item_id == 102U &&
+                          after_sidearm->active_magazine_ammo == 4U,
+                    "pressing '2' swaps active loadout slot to Sidearm (item 102, 4 rounds)");
+
+                // Verify DefaultInputBindingProfile Tab binding also toggles camera mode.
+                Check(PushKey(SDL_SCANCODE_TAB, true), "profile Tab camera toggle keydown enqueues");
+                Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+                auto tab_to_freefly = app.Run(1);
+                Check(PushKey(SDL_SCANCODE_TAB, false), "profile Tab camera toggle keyup enqueues");
+                Check(tab_to_freefly.has_value() &&
+                          app.sandbox_3d_snapshot()->camera_mode ==
+                              omega::app::Sandbox3DCameraMode::FreeFly,
+                    "DefaultInputBindingProfile Tab binding toggles ThirdPersonFollow -> FreeFly");
+                Check(PushKey(SDL_SCANCODE_TAB, true), "profile Tab camera restore keydown enqueues");
+                Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+                auto tab_to_follow = app.Run(1);
+                Check(PushKey(SDL_SCANCODE_TAB, false), "profile Tab camera restore keyup enqueues");
+                Check(tab_to_follow.has_value() &&
+                          app.sandbox_3d_snapshot()->camera_mode ==
+                              omega::app::Sandbox3DCameraMode::ThirdPersonFollow,
+                    "DefaultInputBindingProfile Tab binding restores ThirdPersonFollow");
 
                 // Verify zero GPU mesh re-uploads across the entire simulation loop.
                 const auto gpu_mid = Access::HostMeshSnapshot(app);
@@ -740,13 +826,16 @@ int main()
                               omega::app::Sandbox3DCameraMode::ThirdPersonFollow,
                     "ToggleSandbox3DCameraMode returns to ThirdPersonFollow");
 
-                // Teardown leaves zero resident GPU meshes.
+                // Teardown leaves zero resident GPU meshes and releases the sandbox checker texture.
                 Access::ReleaseDiagnosticScene(app);
                 const auto gpu_teardown = Access::HostMeshSnapshot(app);
+                const auto gpu_host_teardown = Access::HostGpuSnapshot(app);
                 Check(gpu_teardown.resident_slots == 0U &&
                           gpu_teardown.reserved_slots == 0U &&
+                          gpu_host_teardown.textures.resident_slots + 1U ==
+                              gpu_host0.textures.resident_slots &&
                           !app.sandbox_3d_active(),
-                    "teardown releases every 3D sandbox mesh with zero resident leaks");
+                    "teardown releases every 3D sandbox mesh and its checker texture with zero resident leaks");
             }
         }
     }
@@ -853,6 +942,139 @@ int main()
             Check(!rejected.has_value(),
                 "3D sandbox fails closed when mesh pool capacity cannot hold all required meshes");
         }
+    }
+
+    // 6. M9 retail-free --cooked-package (OOCOOK01) boot: write synthetic OOCOOK01 package
+    //    containing a walkable SpatialMeshIR + MonoPcm16IR cue clip, verify corrupt-file
+    //    rejection, load via LoadCookedSandboxSceneFromFile, boot --3d-sandbox with ZERO
+    //    retail content, verify textured UV draw, AudioMixer active voice + non-silent mix,
+    //    offscreen GPU readback, and zero-resident mesh & texture teardown.
+    {
+        const auto stamp = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::filesystem::path cooked_dir =
+            std::filesystem::temp_directory_path() /
+            ("omega-cooked-sandbox-test-" + std::to_string(stamp));
+        std::error_code dir_error;
+        std::filesystem::create_directories(cooked_dir, dir_error);
+        const std::filesystem::path cooked_path = cooked_dir / "sandbox_arena.oocook";
+        const std::filesystem::path corrupt_path = cooked_dir / "corrupt.oocook";
+
+        omega::asset::CookedAssetPackage package{};
+        package.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "levels/synthetic_arena",
+            .payload = omega::asset::SpatialMeshIR{
+                .vertices = {
+                    {.x = -40.0F, .y = -40.0F, .z = 2.0F},
+                    {.x = 40.0F, .y = -40.0F, .z = 2.0F},
+                    {.x = 40.0F, .y = 40.0F, .z = 2.0F},
+                    {.x = -40.0F, .y = 40.0F, .z = 2.0F},
+                },
+                .triangles = {
+                    {.vertex_indices = {0U, 1U, 2U}},
+                    {.vertex_indices = {0U, 2U, 3U}},
+                },
+            },
+        });
+        omega::asset::MonoPcm16IR cooked_clip;
+        cooked_clip.sample_rate_hz = 48000U;
+        cooked_clip.samples.assign(4800U, static_cast<std::int16_t>(9000));
+        package.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "audio/fire_cue",
+            .payload = std::move(cooked_clip),
+        });
+
+        const auto written = omega::asset::WriteCookedPackageAtomic(cooked_path, package);
+        Check(!dir_error && written.has_value(),
+            "synthetic OOCOOK01 package writes atomically");
+
+        // Verify 1-bit corruption fails closed via LoadCookedSandboxSceneFromFile.
+        {
+            auto serialized = omega::asset::SerializeCookedPackage(package);
+            Check(serialized.has_value() && serialized->size() > 64U,
+                "synthetic OOCOOK01 serializes for corruption check");
+            if (serialized && serialized->size() > 64U)
+            {
+                (*serialized)[serialized->size() - 1U] ^= std::byte{0x01U};
+                Check(WriteFixtureBytes(corrupt_path, *serialized),
+                    "corrupted OOCOOK01 fixture writes");
+                auto bad_load =
+                    omega::runtime::LoadCookedSandboxSceneFromFile(corrupt_path);
+                Check(!bad_load.has_value(),
+                    "LoadCookedSandboxSceneFromFile rejects corrupted OOCOOK01 fail-closed");
+            }
+        }
+
+        if (written)
+        {
+            auto loaded_scene =
+                omega::runtime::LoadCookedSandboxSceneFromFile(cooked_path);
+            Check(loaded_scene.has_value() &&
+                      loaded_scene->spatial_chunk_count == 1U &&
+                      loaded_scene->audio_chunk_count == 1U &&
+                      loaded_scene->total_package_chunks == 2U,
+                "LoadCookedSandboxSceneFromFile extracts spatial mesh and audio clip cleanly");
+            auto config = omega::runtime::ParseConfigText("");
+            if (loaded_scene && config)
+            {
+                auto created = Access::CreateSandbox(std::move(*config), settings,
+                    omega::runtime::ContentStartupState{}, false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    false, std::nullopt, std::move(*loaded_scene));
+                Check(created.has_value(),
+                    "retail-free --3d-sandbox boots from OOCOOK01 cooked package");
+                if (created)
+                {
+                    auto app = std::move(*created);
+                    const auto snap = app.sandbox_3d_snapshot();
+                    const auto gpu = Access::HostMeshSnapshot(app);
+                    const auto gpu_host_before = Access::HostGpuSnapshot(app);
+                    Check(snap && snap->uses_cooked_package_geometry &&
+                              snap->uses_loaded_level_geometry &&
+                              snap->uses_cooked_audio_clip &&
+                              snap->environment_textured &&
+                              snap->level_mesh_count == 1U &&
+                              snap->collision_triangle_count == 2U &&
+                              snap->player_state.grounded &&
+                              std::fabs(snap->player_state.position.z - 4.0F) < 0.25F &&
+                              gpu.resident_slots == 4U &&
+                              gpu.resident_uvs > 0U,
+                        "cooked-package 3D sandbox grounds on cooked floor z=2, binds checker texture + UVs, and loads cooked audio clip");
+
+                    auto play_run = app.Run(1, -1,
+                        omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                    auto frame_cooked = Access::CaptureCurrentFrame(app);
+                    Check(play_run.has_value() && frame_cooked &&
+                              !frame_cooked->empty() &&
+                              CountNonClearPixels(*frame_cooked) > 0U &&
+                              Access::ActiveMeshDrawList(app).commands()[0U].texture.valid(),
+                        "cooked-package 3D sandbox renders non-empty textured offscreen frame");
+
+                    // Fire once to trigger cooked audio clip voice and mix non-silent samples.
+                    auto shot_step = app.StepSandbox3D({.fire_held = true}, 1.0F / 60.0F);
+                    const auto after_shot = app.sandbox_3d_snapshot();
+                    Check(shot_step.has_value() && after_shot &&
+                              after_shot->player_shots_fired == 1U &&
+                              after_shot->audio_voices_triggered == 1U &&
+                              after_shot->audio_active_voices >= 1U &&
+                              after_shot->audio_mixed_frames > 0U &&
+                              after_shot->audio_nonzero_samples > 0U,
+                        "firing in cooked-package 3D sandbox plays active AudioMixer voice and mixes non-silent samples");
+
+                    Access::ReleaseDiagnosticScene(app);
+                    const auto gpu_clean = Access::HostMeshSnapshot(app);
+                    const auto gpu_host_clean = Access::HostGpuSnapshot(app);
+                    Check(gpu_clean.resident_slots == 0U &&
+                              gpu_clean.reserved_slots == 0U &&
+                              gpu_host_clean.textures.resident_slots + 1U ==
+                                  gpu_host_before.textures.resident_slots,
+                        "cooked-package 3D sandbox teardown leaves 0 resident meshes and releases checker texture");
+                }
+            }
+        }
+
+        std::error_code rm_error;
+        std::filesystem::remove_all(cooked_dir, rm_error);
     }
 
     if (failures != 0)

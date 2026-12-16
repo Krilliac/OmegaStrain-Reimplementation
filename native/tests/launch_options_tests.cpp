@@ -57,6 +57,7 @@ int LaunchOptionsFailureCount()
               defaults->screenshot_frame == -1 && !defaults->data_root &&
               !defaults->level_code && !defaults->opening_movie_path &&
               !defaults->opening_movie_member &&
+              !defaults->cooked_package_path &&
               !defaults->config_path &&
               defaults->config_overrides.empty() && !defaults->capture_run &&
               !defaults->replay_capture && !defaults->probe_only &&
@@ -197,6 +198,54 @@ int LaunchOptionsFailureCount()
     CheckError(Parse({"--3d-sandbox", "--developer-diagnostics", "--help"}),
         "--help cannot be combined with other options",
         "standalone help cannot mask 3D sandbox");
+
+    auto cooked_sandbox = Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--cooked-package=D:/Synthetic/sandbox.oocook"});
+    Check(cooked_sandbox && cooked_sandbox->sandbox_3d &&
+              cooked_sandbox->cooked_package_path &&
+              cooked_sandbox->cooked_package_path->generic_string() ==
+                  "D:/Synthetic/sandbox.oocook",
+        "cooked package composes with --developer-diagnostics --3d-sandbox");
+    CheckError(Parse({"--cooked-package="}),
+        "--cooked-package requires a path",
+        "empty cooked package path is rejected");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--cooked-package=a.oocook", "--cooked-package=b.oocook"}),
+        "--cooked-package may be specified only once",
+        "duplicate cooked package options are rejected");
+    CheckSanitizedError(
+        Parse({"--cooked-package=C:/Private/secret.oocook"}),
+        "--cooked-package requires --developer-diagnostics",
+        {"C:/Private/secret.oocook"},
+        "retail-required launch rejects cooked package without echoing path");
+    CheckSanitizedError(
+        Parse({"--developer-diagnostics", "--cooked-package=C:/Private/secret.oocook"}),
+        "--cooked-package requires --3d-sandbox",
+        {"C:/Private/secret.oocook"},
+        "cooked package requires --3d-sandbox without echoing path");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--probe-only",
+                         "--cooked-package=a.oocook"}),
+        "--probe-only cannot be combined with --3d-sandbox",
+        "probe-only rejects 3D sandbox with cooked package");
+    CheckError(Parse({"--probe-only", "--cooked-package=a.oocook"}),
+        "--probe-only cannot be combined with --cooked-package",
+        "probe-only rejects cooked package directly");
+    CheckError(Parse({"--developer-diagnostics", "--capture-run", "--frames=1",
+                         "--cooked-package=a.oocook"}),
+        "--cooked-package cannot be combined with --capture-run",
+        "capture-run rejects cooked package");
+    CheckError(Parse({"--developer-diagnostics", "--canonical-level-view",
+                         "--cooked-package=a.oocook"}),
+        "--cooked-package cannot be combined with --canonical-level-view",
+        "canonical-level-view rejects cooked package");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--data-root=A", "--cooked-package=a.oocook"}),
+        "--cooked-package cannot be combined with --data-root",
+        "cooked package is mutually exclusive with --data-root");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--data-root=A", "--level=minsk", "--cooked-package=a.oocook"}),
+        "--cooked-package cannot be combined with --level",
+        "cooked package is mutually exclusive with --level");
 
     auto content = Parse({"--data-root=D:/Owned Game", "--level=minsk", "--probe-only"});
     Check(content && content->frame_limit == -1 && content->data_root &&
@@ -594,7 +643,7 @@ int LaunchOptionsFailureCount()
                    "[--data-root=PATH [--level=CODE]] [--probe-only] "
                    "[--opening-movie=PATH | --opening-movie-member=NAME] "
                    "[--developer-diagnostics [--start-diagnostic-play] "
-                   "[--canonical-level-view | --3d-sandbox]]\n",
+                   "[--canonical-level-view | --3d-sandbox [--cooked-package=PATH]]]\n",
         "usage documents standalone help plus nested diagnostic, replay, and level dependencies");
     return failures;
 }

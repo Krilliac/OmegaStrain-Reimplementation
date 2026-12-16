@@ -20,6 +20,7 @@ constexpr std::string_view kDataRootPrefix = "--data-root=";
 constexpr std::string_view kLevelPrefix = "--level=";
 constexpr std::string_view kOpeningMoviePrefix = "--opening-movie=";
 constexpr std::string_view kOpeningMovieMemberPrefix = "--opening-movie-member=";
+constexpr std::string_view kCookedPackagePrefix = "--cooked-package=";
 constexpr std::string_view kConfigPrefix = "--config=";
 constexpr std::string_view kSetPrefix = "--set=";
 constexpr std::size_t kMaximumDiagnosticOptionNameBytes = 64U;
@@ -88,6 +89,7 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     bool saw_level = false;
     bool saw_opening_movie = false;
     bool saw_opening_movie_member = false;
+    bool saw_cooked_package = false;
     bool saw_config = false;
     bool saw_capture_run = false;
     bool saw_replay_capture = false;
@@ -183,6 +185,19 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
             if (value.empty())
                 return std::unexpected("--opening-movie-member requires a name");
             result.opening_movie_member = std::string(value);
+            continue;
+        }
+        if (argument.starts_with(kCookedPackagePrefix))
+        {
+            if (saw_cooked_package)
+                return std::unexpected(
+                    "--cooked-package may be specified only once");
+            saw_cooked_package = true;
+            const std::string_view value =
+                argument.substr(kCookedPackagePrefix.size());
+            if (value.empty())
+                return std::unexpected("--cooked-package requires a path");
+            result.cooked_package_path = std::filesystem::path(value);
             continue;
         }
         if (argument.starts_with(kConfigPrefix))
@@ -322,6 +337,9 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.probe_only && result.sandbox_3d)
         return std::unexpected(
             "--probe-only cannot be combined with --3d-sandbox");
+    if (result.probe_only && result.cooked_package_path)
+        return std::unexpected(
+            "--probe-only cannot be combined with --cooked-package");
     if (result.probe_only && saw_developer_diagnostics)
         return std::unexpected(
             "--probe-only cannot be combined with --developer-diagnostics");
@@ -353,6 +371,18 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.sandbox_3d && result.canonical_level_view)
         return std::unexpected(
             "--3d-sandbox cannot be combined with --canonical-level-view");
+    if (result.cooked_package_path && result.capture_run)
+        return std::unexpected(
+            "--cooked-package cannot be combined with --capture-run");
+    if (result.cooked_package_path && result.canonical_level_view)
+        return std::unexpected(
+            "--cooked-package cannot be combined with --canonical-level-view");
+    if (result.cooked_package_path && result.level_code)
+        return std::unexpected(
+            "--cooked-package cannot be combined with --level");
+    if (result.cooked_package_path && result.data_root)
+        return std::unexpected(
+            "--cooked-package cannot be combined with --data-root");
     if (saw_screenshot_frame && result.capture_run)
         return std::unexpected(
             "--screenshot-frame cannot be combined with --capture-run");
@@ -377,6 +407,12 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.sandbox_3d && !saw_developer_diagnostics)
         return std::unexpected(
             "--3d-sandbox requires --developer-diagnostics");
+    if (result.cooked_package_path && !saw_developer_diagnostics)
+        return std::unexpected(
+            "--cooked-package requires --developer-diagnostics");
+    if (result.cooked_package_path && !result.sandbox_3d)
+        return std::unexpected(
+            "--cooked-package requires --3d-sandbox");
     if (result.start_diagnostic_play && saw_frames && result.frame_limit == 0)
         return std::unexpected(
             "--start-diagnostic-play cannot be combined with --frames=0");
@@ -392,6 +428,6 @@ std::string_view LaunchUsage() noexcept
            "[--data-root=PATH [--level=CODE]] [--probe-only] "
            "[--opening-movie=PATH | --opening-movie-member=NAME] "
            "[--developer-diagnostics [--start-diagnostic-play] "
-           "[--canonical-level-view | --3d-sandbox]]\n";
+           "[--canonical-level-view | --3d-sandbox [--cooked-package=PATH]]]\n";
 }
 } // namespace omega::runtime

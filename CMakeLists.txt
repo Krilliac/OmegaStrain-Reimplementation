@@ -240,6 +240,7 @@ add_library(omega_runtime STATIC
     native/src/runtime/animation_clip.cpp
     native/src/runtime/asset_service.cpp
     native/src/runtime/audio_mixer.cpp
+    native/src/runtime/cooked_sandbox_loader.cpp
     native/src/runtime/canonical_level_render_pages.cpp
     native/src/runtime/canonical_level_scene.cpp
     native/src/runtime/canonical_level_scene_materials.cpp
