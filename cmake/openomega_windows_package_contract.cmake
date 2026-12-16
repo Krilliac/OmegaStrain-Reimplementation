@@ -551,6 +551,10 @@ function(validate_dependencies executable)
         # platform APIs. MFPLAT is an operating-system component, not a
         # redistributable runtime that belongs in the portable package.
         MFPLAT
+        # Live M7 co-op sandbox multiplayer (omega_multiplayer_net) uses the
+        # inbox Windows Sockets 2 system library (WS2_32.dll), an OS component
+        # rather than a redistributable runtime.
+        WS2_32
         ${allowed_api_set_imports}
     )
     set(normalized_imports "")
