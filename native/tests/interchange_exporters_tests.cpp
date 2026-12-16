@@ -1211,6 +1211,7 @@ void TestMultiPrimitiveAndTexturedGlbImporter()
     {
         std::vector<std::byte> bin;
         // BV 0: Prim 0 positions (3 * 12 = 36 bytes, offset 0)
+        const std::size_t bv0_off = bin.size();
         const std::array<Float3IR, 3> p0{
             Float3IR{-5.0F, 0.0F, 0.0F},
             Float3IR{-2.0F, 0.0F, 0.0F},
@@ -1222,13 +1223,15 @@ void TestMultiPrimitiveAndTexturedGlbImporter()
             put_f32_le(bin, v.y);
             put_f32_le(bin, v.z);
         }
-        // BV 1: Prim 0 U16 indices (3 * 2 = 6 bytes, offset 36, padded to 40)
+        // BV 1: Prim 0 U16 indices (3 * 2 = 6 bytes, offset 36, padded to 44)
+        const std::size_t bv1_off = bin.size();
         put16_le(bin, 0U);
         put16_le(bin, 1U);
         put16_le(bin, 2U);
-        put16_le(bin, 0U); // pad to 4-byte boundary (offset 40)
+        put16_le(bin, 0U); // pad to 4-byte boundary (offset 44)
 
-        // BV 2: Prim 1 positions (4 * 12 = 48 bytes, offset 40)
+        // BV 2: Prim 1 positions (4 * 12 = 48 bytes, offset 44)
+        const std::size_t bv2_off = bin.size();
         const std::array<Float3IR, 4> p1{
             Float3IR{0.0F, 1.0F, 0.0F},
             Float3IR{2.0F, 1.0F, 0.0F},
@@ -1241,11 +1244,13 @@ void TestMultiPrimitiveAndTexturedGlbImporter()
             put_f32_le(bin, v.y);
             put_f32_le(bin, v.z);
         }
-        // BV 3: Prim 1 U32 indices (6 * 4 = 24 bytes, offset 88)
+        // BV 3: Prim 1 U32 indices (6 * 4 = 24 bytes, offset 92)
+        const std::size_t bv3_off = bin.size();
         for (const std::uint32_t idx : std::array<std::uint32_t, 6>{0U, 1U, 2U, 0U, 2U, 3U})
             put32_le(bin, idx);
 
-        // BV 4: Prim 2 positions (3 * 12 = 36 bytes, offset 112)
+        // BV 4: Prim 2 positions (3 * 12 = 36 bytes, offset 116)
+        const std::size_t bv4_off = bin.size();
         const std::array<Float3IR, 3> p2{
             Float3IR{4.0F, -1.0F, -4.0F},
             Float3IR{8.0F, -1.0F, 2.0F},
@@ -1257,20 +1262,22 @@ void TestMultiPrimitiveAndTexturedGlbImporter()
             put_f32_le(bin, v.y);
             put_f32_le(bin, v.z);
         }
-        // BV 5: Prim 2 U16 indices (3 * 2 = 6 bytes, offset 148)
+        // BV 5: Prim 2 U16 indices (3 * 2 = 6 bytes, offset 152)
+        const std::size_t bv5_off = bin.size();
         put16_le(bin, 2U);
         put16_le(bin, 1U);
         put16_le(bin, 0U);
 
-        // BV 6: Prim 0 UVs (3 * 8 = 24 bytes, offset 156 after 2-byte pad)
+        // BV 6: Prim 0 UVs (3 * 8 = 24 bytes, offset 160 after 2-byte pad)
         put16_le(bin, 0U);
+        const std::size_t bv6_off = bin.size();
         for (std::size_t i = 0U; i < 3U; ++i)
         {
             put_f32_le(bin, static_cast<float>(i) * 0.25F);
             put_f32_le(bin, 0.5F);
         }
 
-        const std::size_t declared_bin_len = bin.size(); // 180
+        const std::size_t declared_bin_len = bin.size(); // 184
         const std::string multi_json =
             "{\"asset\":{\"version\":\"2.0\"},"
             "\"meshes\":["
@@ -1283,13 +1290,13 @@ void TestMultiPrimitiveAndTexturedGlbImporter()
             std::to_string(declared_bin_len) +
             "}],"
             "\"bufferViews\":["
-            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962},"
-            "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6,\"target\":34963},"
-            "{\"buffer\":0,\"byteOffset\":40,\"byteLength\":48,\"target\":34962},"
-            "{\"buffer\":0,\"byteOffset\":88,\"byteLength\":24,\"target\":34963},"
-            "{\"buffer\":0,\"byteOffset\":112,\"byteLength\":36,\"target\":34962},"
-            "{\"buffer\":0,\"byteOffset\":148,\"byteLength\":6,\"target\":34963},"
-            "{\"buffer\":0,\"byteOffset\":156,\"byteLength\":24,\"target\":34962}],"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(bv0_off) + ",\"byteLength\":36,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(bv1_off) + ",\"byteLength\":6,\"target\":34963},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(bv2_off) + ",\"byteLength\":48,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(bv3_off) + ",\"byteLength\":24,\"target\":34963},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(bv4_off) + ",\"byteLength\":36,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(bv5_off) + ",\"byteLength\":6,\"target\":34963},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(bv6_off) + ",\"byteLength\":24,\"target\":34962}],"
             "\"accessors\":["
             "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
             "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},"

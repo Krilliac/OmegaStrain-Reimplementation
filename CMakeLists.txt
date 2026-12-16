@@ -140,6 +140,7 @@ target_compile_features(omega_simulation PUBLIC cxx_std_23)
 add_library(OpenOmega::omega_simulation ALIAS omega_simulation)
 
 add_library(omega_multiplayer STATIC
+    native/src/multiplayer/mp_coop_events.cpp
     native/src/multiplayer/mp_lobby_controller.cpp
     native/src/multiplayer/mp_protocol.cpp
     native/src/multiplayer/mp_sandbox_sync.cpp
@@ -311,7 +312,9 @@ add_library(omega_runtime STATIC
     native/src/runtime/content_startup.cpp
     native/src/runtime/content_startup_diagnostic.cpp
     native/src/runtime/cooked_asset_cache.cpp
+    native/src/runtime/crash_recovery_sentinel.cpp
     native/src/runtime/frame_scheduler.cpp
+    native/src/runtime/frame_time_tracker.cpp
     native/src/runtime/front_end_presentation_gate.cpp
     native/src/runtime/input_trace.cpp
     native/src/runtime/input_bindings.cpp
@@ -501,6 +504,7 @@ else()
 endif()
 
 add_library(omega_app_core STATIC
+    native/apps/openomega/briefing_controls_panel.cpp
     native/apps/openomega/front_end.cpp
     native/apps/openomega/run_capture.cpp
     native/apps/openomega/run_replay_session.cpp
@@ -1212,6 +1216,30 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_mp_sandbox_sync_tests COMMAND omega_mp_sandbox_sync_tests)
     set_tests_properties(omega_mp_sandbox_sync_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_mp_coop_events_tests
+        native/tests/mp_coop_events_tests.cpp
+    )
+    target_link_libraries(omega_mp_coop_events_tests PRIVATE omega_multiplayer)
+    if(MSVC)
+        target_compile_options(omega_mp_coop_events_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mp_coop_events_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+        )
+    endif()
+    add_test(NAME omega_mp_coop_events_tests COMMAND omega_mp_coop_events_tests)
+    set_tests_properties(omega_mp_coop_events_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_mp_session_runner_tests
         native/tests/mp_session_runner_tests.cpp
@@ -2031,6 +2059,58 @@ if(BUILD_TESTING)
     add_test(NAME omega_input_bindings_tests
         COMMAND omega_input_bindings_tests)
     set_tests_properties(omega_input_bindings_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_frame_time_tracker_tests
+        native/tests/frame_time_tracker_tests.cpp
+    )
+    target_link_libraries(omega_frame_time_tracker_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_frame_time_tracker_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_frame_time_tracker_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_frame_time_tracker_tests
+        COMMAND omega_frame_time_tracker_tests)
+    set_tests_properties(omega_frame_time_tracker_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_crash_recovery_sentinel_tests
+        native/tests/crash_recovery_sentinel_tests.cpp
+    )
+    target_link_libraries(omega_crash_recovery_sentinel_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_crash_recovery_sentinel_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_crash_recovery_sentinel_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_crash_recovery_sentinel_tests
+        COMMAND omega_crash_recovery_sentinel_tests)
+    set_tests_properties(omega_crash_recovery_sentinel_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_asset_importer_tests
         native/tests/asset_importer_tests.cpp
@@ -3283,6 +3363,32 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_front_end_tests COMMAND omega_front_end_tests)
     set_tests_properties(omega_front_end_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_briefing_controls_panel_tests
+        native/tests/briefing_controls_panel_tests.cpp
+    )
+    target_link_libraries(omega_briefing_controls_panel_tests PRIVATE omega_app_core)
+    if(MSVC)
+        target_compile_options(omega_briefing_controls_panel_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_briefing_controls_panel_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_briefing_controls_panel_tests
+        COMMAND omega_briefing_controls_panel_tests)
+    set_tests_properties(omega_briefing_controls_panel_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_front_end_presentation_gate_tests
         native/tests/front_end_presentation_gate_tests.cpp
