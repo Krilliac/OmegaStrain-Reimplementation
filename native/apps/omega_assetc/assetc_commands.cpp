@@ -3,6 +3,7 @@
 #include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/decode.h"
 #include "omega/asset/interchange_exporters.h"
+#include "omega/asset/project_scene_source.h"
 #include "omega/content/asset_importer.h"
 
 #include <algorithm>
@@ -649,6 +650,7 @@ void PrintUsage(std::ostream& out)
 {
     out << "Usage:\n"
         << "  omega_assetc cook-tree <source-dir> --output <pkg.oocook> [--strict]\n"
+        << "  omega_assetc cook-scene <scene.ooscene> --output <pkg.oocook>\n"
         << "  omega_assetc verify-package <pkg.oocook>\n"
         << "  omega_assetc export-package <pkg.oocook> --out-dir <dir>\n";
 }
@@ -880,6 +882,142 @@ void PrintUsage(std::ostream& out)
          << ",\"chunk_counts\":";
     WriteChunkCountsJson(json, kind_counts);
     json << "}\n";
+    out << json.str();
+    return kExitSuccess;
+}
+
+[[nodiscard]] int RunCookScene(
+    const std::span<const std::string_view> args,
+    std::ostream& out,
+    std::ostream& err)
+{
+    std::optional<std::filesystem::path> scene_path;
+    std::optional<std::filesystem::path> output_path;
+
+    for (std::size_t i = 0U; i < args.size(); ++i)
+    {
+        const std::string_view arg = args[i];
+        if (arg == "--output")
+        {
+            if (output_path.has_value() || i + 1U >= args.size())
+            {
+                err << "omega_assetc: invalid or duplicate --output option\n";
+                return kExitUsageError;
+            }
+            output_path = std::filesystem::path(args[++i]);
+        }
+        else if (!arg.empty() && arg.front() == '-')
+        {
+            err << "omega_assetc: unknown option for cook-scene\n";
+            return kExitUsageError;
+        }
+        else
+        {
+            if (scene_path.has_value())
+            {
+                err << "omega_assetc: unexpected extra positional argument for cook-scene\n";
+                return kExitUsageError;
+            }
+            scene_path = std::filesystem::path(arg);
+        }
+    }
+
+    if (!scene_path.has_value() || !output_path.has_value())
+    {
+        err << "omega_assetc: cook-scene requires <scene.ooscene> and --output <pkg.oocook>\n";
+        return kExitUsageError;
+    }
+
+    if (!VerifyPathChain(
+            *output_path, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/false))
+    {
+        err << "omega_assetc: output package path is unsafe or non-regular\n";
+        return kExitIoOrUnsafePath;
+    }
+
+    const asset::ProjectSceneLimits scene_limits{};
+    const auto raw_bytes = ReadRegularFileBounded(*scene_path, scene_limits.maximum_source_bytes);
+    if (!raw_bytes)
+    {
+        switch (raw_bytes.error())
+        {
+        case ReadFileError::UnsafeOrNonRegular:
+            err << "omega_assetc: scene source path is missing or unsafe\n";
+            return kExitIoOrUnsafePath;
+        case ReadFileError::TooLarge:
+            err << "omega_assetc: cook-scene failed at line 0 ("
+                << asset::ProjectSceneErrorCodeName(asset::ProjectSceneErrorCode::SourceTooLarge)
+                << "): source exceeds maximum byte budget\n";
+            return kExitIoOrUnsafePath;
+        case ReadFileError::IoFailed:
+            err << "omega_assetc: failed to read scene source file\n";
+            return kExitIoOrUnsafePath;
+        }
+        return kExitIoOrUnsafePath;
+    }
+
+    const std::string_view source_text(
+        raw_bytes->empty() ? "" : reinterpret_cast<const char*>(raw_bytes->data()),
+        raw_bytes->size());
+
+    const auto parsed = asset::ParseProjectSceneSource(source_text, scene_limits);
+    if (!parsed)
+    {
+        err << "omega_assetc: cook-scene failed at line " << parsed.error().line_number
+            << " (" << asset::ProjectSceneErrorCodeName(parsed.error().code) << "): "
+            << parsed.error().message << '\n';
+        return kExitIoOrUnsafePath;
+    }
+
+    const asset::CookedContainerLimits container_limits{};
+    const auto package = asset::CompileProjectSceneToCookedPackage(*parsed, container_limits);
+    if (!package)
+    {
+        err << "omega_assetc: cook-scene compile failed at line " << package.error().line_number
+            << " (" << asset::ProjectSceneErrorCodeName(package.error().code) << "): "
+            << package.error().message << '\n';
+        return kExitIoOrUnsafePath;
+    }
+
+    const auto serialized = asset::SerializeCookedPackage(*package, container_limits);
+    if (!serialized)
+    {
+        err << "omega_assetc: " << serialized.error().message << '\n';
+        return kExitIoOrUnsafePath;
+    }
+
+    const auto written = WriteFileAtomic(*output_path, *serialized);
+    if (!written)
+    {
+        err << "omega_assetc: "
+            << asset::CookedContainerErrorMessage(
+                   written.error() == WriteFileError::UnsafePath
+                       ? asset::CookedContainerErrorCode::UnsafePath
+                       : asset::CookedContainerErrorCode::IoError)
+            << '\n';
+        return kExitIoOrUnsafePath;
+    }
+
+    ChunkKindCounts kind_counts{};
+    for (const asset::CookedAssetChunk& chunk : package->chunks)
+        TallyChunkKind(chunk.payload, kind_counts);
+
+    const std::string sha256_hex = HexEncode(asset::ComputeCookedSha256(*serialized));
+
+    std::ostringstream json;
+    json << "{\"schema_version\":1,\"command\":\"cook-scene\""
+         << ",\"chunk_count\":" << package->chunks.size()
+         << ",\"package_bytes\":" << serialized->size()
+         << ",\"sha256\":\"" << sha256_hex << "\""
+         << ",\"chunk_counts\":";
+    WriteChunkCountsJson(json, kind_counts);
+    json << ",\"entity_counts\":{\"boxes\":" << parsed->boxes.size()
+         << ",\"floors\":" << parsed->floors.size()
+         << ",\"ramps\":" << parsed->ramps.size()
+         << ",\"has_spawn\":" << (parsed->spawn.has_value() ? "true" : "false")
+         << ",\"triggers\":" << parsed->triggers.size()
+         << ",\"waypoints\":" << parsed->waypoints.size()
+         << ",\"tones\":" << parsed->tones.size() << "}}\n";
     out << json.str();
     return kExitSuccess;
 }
@@ -1165,6 +1303,8 @@ int RunAssetcCli(
         const auto rest = args.subspan(1U);
         if (cmd == "cook-tree")
             return RunCookTree(rest, out, err);
+        if (cmd == "cook-scene")
+            return RunCookScene(rest, out, err);
         if (cmd == "verify-package")
             return RunVerifyPackage(rest, out, err);
         if (cmd == "export-package")

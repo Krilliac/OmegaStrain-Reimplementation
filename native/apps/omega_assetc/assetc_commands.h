@@ -15,9 +15,9 @@ inline constexpr int kExitValidationFailed = 2;
 inline constexpr int kExitUsageError = 64;
 
 // [main thread] Dispatches `omega_assetc` CLI arguments (`cook-tree`,
-// `verify-package`, `export-package`, or `--help`) and writes deterministic,
-// identity-free JSON to `out` on success or static error text to `err` on
-// failure. Never prints any input/output path or filename.
+// `cook-scene`, `verify-package`, `export-package`, or `--help`) and writes
+// deterministic, identity-free JSON to `out` on success or static error text
+// to `err` on failure. Never prints any input/output path or filename.
 [[nodiscard]] int RunAssetcCli(
     std::span<const std::string_view> args,
     std::ostream& out,

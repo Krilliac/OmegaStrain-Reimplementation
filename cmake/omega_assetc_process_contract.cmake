@@ -559,4 +559,201 @@ if(NOT rc_anc_ver STREQUAL "1" OR NOT out_anc_ver STREQUAL "")
 endif()
 assert_no_canary("${err_anc_ver}" "ancestor junction verify-package stderr")
 
+# ---------------------------------------------------------------------------
+# 6. cook-scene: SDK-6 samples/sdk6/training_courtyard.ooscene end-to-end
+#    cook -> verify -> determinism -> export (.glb + .wav) -> malformed -> junction
+# ---------------------------------------------------------------------------
+get_filename_component(OMEGA_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+set(sample_scene "${OMEGA_REPO_ROOT}/samples/sdk6/training_courtyard.ooscene")
+if(NOT EXISTS "${sample_scene}")
+    message(FATAL_ERROR "missing SDK-6 sample scene: ${sample_scene}")
+endif()
+
+set(sample_pkg "${OMEGA_TEST_WORK_ROOT}/canary_sample_scene.oocook")
+set(sample_pkg_repeat "${OMEGA_TEST_WORK_ROOT}/canary_sample_scene_repeat.oocook")
+set(sample_export_dir "${OMEGA_TEST_WORK_ROOT}/canary_sample_export")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-scene "${sample_scene}" --output "${sample_pkg}"
+    RESULT_VARIABLE rc_cs
+    OUTPUT_VARIABLE out_cs
+    ERROR_VARIABLE err_cs
+    TIMEOUT 15
+)
+normalize_text(out_cs "${out_cs}")
+normalize_text(err_cs "${err_cs}")
+if(NOT rc_cs STREQUAL "0" OR NOT err_cs STREQUAL "")
+    message(FATAL_ERROR "cook-scene failed (rc=${rc_cs}): stdout=[${out_cs}] stderr=[${err_cs}]")
+endif()
+assert_no_canary("${out_cs}" "cook-scene stdout")
+assert_no_canary("${err_cs}" "cook-scene stderr")
+string(FIND "${out_cs}" "training_courtyard" leak_sample_name)
+if(NOT leak_sample_name EQUAL -1)
+    message(FATAL_ERROR "cook-scene stdout leaked source filename: ${out_cs}")
+endif()
+
+string(JSON cs_ver GET "${out_cs}" schema_version)
+string(JSON cs_cmd GET "${out_cs}" command)
+string(JSON cs_chunks GET "${out_cs}" chunk_count)
+string(JSON cs_bytes GET "${out_cs}" package_bytes)
+string(JSON cs_sha GET "${out_cs}" sha256)
+string(JSON cs_spatial GET "${out_cs}" chunk_counts spatial_mesh)
+string(JSON cs_pcm GET "${out_cs}" chunk_counts mono_pcm16)
+string(JSON cs_boxes GET "${out_cs}" entity_counts boxes)
+string(JSON cs_floors GET "${out_cs}" entity_counts floors)
+string(JSON cs_ramps GET "${out_cs}" entity_counts ramps)
+string(JSON cs_triggers GET "${out_cs}" entity_counts triggers)
+string(JSON cs_waypoints GET "${out_cs}" entity_counts waypoints)
+string(JSON cs_tones GET "${out_cs}" entity_counts tones)
+if(NOT cs_ver STREQUAL "1" OR
+   NOT cs_cmd STREQUAL "cook-scene" OR
+   NOT cs_chunks STREQUAL "13" OR
+   NOT cs_spatial STREQUAL "11" OR
+   NOT cs_pcm STREQUAL "2" OR
+   NOT cs_boxes STREQUAL "8" OR
+   NOT cs_floors STREQUAL "2" OR
+   NOT cs_ramps STREQUAL "1" OR
+   NOT cs_triggers STREQUAL "2" OR
+   NOT cs_waypoints STREQUAL "4" OR
+   NOT cs_tones STREQUAL "2")
+    message(FATAL_ERROR "cook-scene manifest mismatch: ${out_cs}")
+endif()
+string(LENGTH "${cs_sha}" cs_sha_len)
+if(NOT cs_sha_len EQUAL 64)
+    message(FATAL_ERROR "cook-scene sha256 expected 64 hex chars, got: ${cs_sha}")
+endif()
+
+# Verify cooked sample package matches sha256 & package_bytes.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" verify-package "${sample_pkg}"
+    RESULT_VARIABLE rc_csv
+    OUTPUT_VARIABLE out_csv
+    ERROR_VARIABLE err_csv
+    TIMEOUT 15
+)
+normalize_text(out_csv "${out_csv}")
+normalize_text(err_csv "${err_csv}")
+if(NOT rc_csv STREQUAL "0" OR NOT err_csv STREQUAL "")
+    message(FATAL_ERROR "verify-package on sample scene failed (rc=${rc_csv})")
+endif()
+string(JSON csv_sha GET "${out_csv}" sha256)
+string(JSON csv_bytes GET "${out_csv}" package_bytes)
+string(JSON csv_chunks GET "${out_csv}" chunk_count)
+if(NOT csv_sha STREQUAL "${cs_sha}" OR
+   NOT csv_bytes STREQUAL "${cs_bytes}" OR
+   NOT csv_chunks STREQUAL "13")
+    message(FATAL_ERROR "verify-package on sample scene mismatch: ${out_csv}")
+endif()
+
+# Repeat cook-scene determinism check.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-scene "${sample_scene}" --output "${sample_pkg_repeat}"
+    RESULT_VARIABLE rc_csr
+    OUTPUT_VARIABLE out_csr
+    ERROR_VARIABLE err_csr
+    TIMEOUT 15
+)
+normalize_text(out_csr "${out_csr}")
+if(NOT rc_csr STREQUAL "0" OR NOT err_csr STREQUAL "" OR NOT out_csr STREQUAL out_cs)
+    message(FATAL_ERROR "repeat cook-scene not deterministic: [${out_csr}] vs [${out_cs}]")
+endif()
+
+# Export cooked sample package -> 11 .glb + 2 .wav and validate headers.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" export-package "${sample_pkg}" --out-dir "${sample_export_dir}"
+    RESULT_VARIABLE rc_cse
+    OUTPUT_VARIABLE out_cse
+    ERROR_VARIABLE err_cse
+    TIMEOUT 15
+)
+normalize_text(out_cse "${out_cse}")
+normalize_text(err_cse "${err_cse}")
+if(NOT rc_cse STREQUAL "0" OR NOT err_cse STREQUAL "")
+    message(FATAL_ERROR "export-package on sample scene failed (rc=${rc_cse}): ${err_cse}")
+endif()
+assert_no_canary("${out_cse}" "sample export-package stdout")
+string(JSON cse_glb GET "${out_cse}" exported_glb)
+string(JSON cse_wav GET "${out_cse}" exported_wav)
+string(JSON cse_skip GET "${out_cse}" skipped_chunks)
+if(NOT cse_glb STREQUAL "11" OR NOT cse_wav STREQUAL "2" OR NOT cse_skip STREQUAL "0")
+    message(FATAL_ERROR "sample export-package count mismatch: ${out_cse}")
+endif()
+
+set(verify_sample_exports "${OMEGA_TEST_WORK_ROOT}/verify_sample_exports.py")
+file(WRITE "${verify_sample_exports}" [=[
+import pathlib, struct, sys
+out_dir = pathlib.Path(sys.argv[1])
+for i in range(11):
+    p = out_dir / f"chunk_{i:04d}.glb"
+    assert p.is_file(), f"missing {p.name}"
+    data = p.read_bytes()
+    magic, version, total_len = struct.unpack_from("<4sII", data, 0)
+    assert magic == b"glTF" and version == 2 and total_len == len(data), f"bad glb {p.name}"
+for i in (11, 12):
+    p = out_dir / f"chunk_{i:04d}.wav"
+    assert p.is_file(), f"missing {p.name}"
+    data = p.read_bytes()
+    riff, riff_size, wave = struct.unpack_from("<4sI4s", data, 0)
+    assert riff == b"RIFF" and wave == b"WAVE" and riff_size + 8 == len(data), f"bad wav {p.name}"
+]=])
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_sample_exports}" "${sample_export_dir}"
+    RESULT_VARIABLE rc_sv
+    OUTPUT_VARIABLE out_sv
+    ERROR_VARIABLE err_sv
+)
+if(NOT rc_sv STREQUAL "0")
+    message(FATAL_ERROR "sample export header check failed: ${out_sv}\n${err_sv}")
+endif()
+
+# Malformed .ooscene reports 1-based line number & error category (rc=1, empty stdout, no output file).
+set(bad_scene "${OMEGA_TEST_WORK_ROOT}/canary_bad_scene.ooscene")
+set(bad_scene_pkg "${OMEGA_TEST_WORK_ROOT}/canary_bad_scene_out.oocook")
+file(WRITE "${bad_scene}" "OOSCENE1\nfloor ok -1 -1 1 1 0\nbogus_directive canary_token 1 2 3\n")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-scene "${bad_scene}" --output "${bad_scene_pkg}"
+    RESULT_VARIABLE rc_cs_bad
+    OUTPUT_VARIABLE out_cs_bad
+    ERROR_VARIABLE err_cs_bad
+    TIMEOUT 10
+)
+if(NOT rc_cs_bad STREQUAL "1" OR NOT out_cs_bad STREQUAL "")
+    message(FATAL_ERROR "malformed cook-scene expected rc=1 and empty stdout (got rc=${rc_cs_bad})")
+endif()
+if(EXISTS "${bad_scene_pkg}")
+    message(FATAL_ERROR "malformed cook-scene must not create output package")
+endif()
+assert_no_canary("${err_cs_bad}" "malformed cook-scene stderr")
+string(FIND "${err_cs_bad}" "line 3" has_line3)
+string(FIND "${err_cs_bad}" "unknown_directive" has_cat)
+if(has_line3 EQUAL -1 OR has_cat EQUAL -1)
+    message(FATAL_ERROR "malformed cook-scene stderr missing line 3 / unknown_directive: ${err_cs_bad}")
+endif()
+
+# Ancestor junction rejection for cook-scene (input and output).
+file(COPY_FILE "${sample_scene}" "${nested_child_target}/canary_nested_scene.ooscene")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-scene "${link_out_dir}/canary_nested_existing_child/canary_nested_scene.ooscene" --output "${OMEGA_TEST_WORK_ROOT}/canary_junc_scene_out.oocook"
+    RESULT_VARIABLE rc_cs_junc_in
+    OUTPUT_VARIABLE out_cs_junc_in
+    ERROR_VARIABLE err_cs_junc_in
+    TIMEOUT 10
+)
+if(NOT rc_cs_junc_in STREQUAL "1" OR NOT out_cs_junc_in STREQUAL "")
+    message(FATAL_ERROR "cook-scene must reject <junction>/child input with rc=1 (got rc=${rc_cs_junc_in})")
+endif()
+assert_no_canary("${err_cs_junc_in}" "junction cook-scene input stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-scene "${sample_scene}" --output "${link_out_dir}/canary_nested_existing_child/canary_junc_scene_out.oocook"
+    RESULT_VARIABLE rc_cs_junc_out
+    OUTPUT_VARIABLE out_cs_junc_out
+    ERROR_VARIABLE err_cs_junc_out
+    TIMEOUT 10
+)
+if(NOT rc_cs_junc_out STREQUAL "1" OR NOT out_cs_junc_out STREQUAL "")
+    message(FATAL_ERROR "cook-scene must reject <junction>/child output with rc=1 (got rc=${rc_cs_junc_out})")
+endif()
+assert_no_canary("${err_cs_junc_out}" "junction cook-scene output stderr")
+
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")
