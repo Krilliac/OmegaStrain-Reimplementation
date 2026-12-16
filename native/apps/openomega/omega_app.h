@@ -97,6 +97,7 @@ struct Sandbox3DInput
     bool toggle_camera_mode = false;
     bool reload_pressed = false;
     bool throw_pressed = false;
+    bool toggle_cover_pressed = false;
     std::optional<gameplay::LoadoutSlot> select_slot{};
 };
 
@@ -119,6 +120,7 @@ struct Sandbox3DSnapshot
     std::array<gameplay::MissionObjectiveState, 3U> objective_states{};
     std::uint32_t mission_graph_phase = 1U;
     std::uint32_t mission_graph_total_phases = 2U;
+    std::uint32_t mission_graph_node_count = 0U;
     std::uint32_t mission_graph_completed_required = 0U;
     std::uint32_t mission_graph_total_required = 2U;
     std::uint32_t mission_graph_checkpoint_mask = 0U;
@@ -145,11 +147,17 @@ struct Sandbox3DSnapshot
     bool follow_camera_clipped = false;
     bool uses_loaded_level_geometry = false;
     bool uses_cooked_package_geometry = false;
+    bool uses_scene_manifest = false;
+    std::size_t cover_segment_count = 0U;
+    bool player_in_cover = false;
+    std::optional<gameplay::CoverHeight> active_cover_height{};
+    std::uint32_t cover_blocked_shots = 0U;
     bool environment_textured = false;
     bool hud_active = false;
     std::uint64_t hud_update_count = 0U;
     std::string hud_text{};
     bool input_profile_conflict_free = false;
+    bool input_profile_loaded_from_file = false;
     std::uint32_t audio_active_voices = 0U;
     std::uint32_t audio_voices_triggered = 0U;
     std::uint64_t audio_mixed_frames = 0U;
@@ -199,7 +207,8 @@ public:
         std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
         std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
-        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt);
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string> Create(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, NativePersistence native_persistence,
@@ -209,7 +218,8 @@ public:
         std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
         std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
-        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt);
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt);
 
     // [game/main thread, after all worker clients have stopped]
     ~OmegaApp() noexcept;
@@ -302,6 +312,11 @@ public:
     // the active scene untouched on corruption or error.
     [[nodiscard]] std::expected<runtime::CookedGenerationId, std::string>
     ReloadCookedSandboxPackage();
+    // [game/main thread; no concurrent use] Reports whether an optional
+    // platform-local or explicit input_bindings.cfg profile was loaded into
+    // SdlInputService on startup, and returns the active validated profile.
+    [[nodiscard]] bool input_profile_loaded_from_file() const noexcept;
+    [[nodiscard]] runtime::InputBindingProfile active_input_binding_profile() const noexcept;
 
 private:
     friend struct detail::OmegaAppTestAccess;
@@ -331,6 +346,7 @@ private:
     static constexpr std::uint32_t kSandboxThrowProjectileAction = 31U;
     static constexpr std::uint32_t kSandboxCaptureCheckpointAction = 32U;
     static constexpr std::uint32_t kSandboxRestoreCheckpointAction = 33U;
+    static constexpr std::uint32_t kSandboxToggleCoverAction = 34U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -349,7 +365,8 @@ private:
         std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
         std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
-        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt);
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string>
     CreateWithTextureConfigAndOpeningMoviePlayback(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
@@ -367,7 +384,8 @@ private:
         std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
         std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
-        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt);
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt);
 
     struct RunLoopResult
     {
@@ -571,9 +589,10 @@ private:
         gameplay::WeaponParams weapon_params{};
         gameplay::WeaponState weapon{};
         gameplay::HealthState health{};
-        std::array<asset::Float3IR, 2U> patrol_waypoints{};
+        std::array<asset::Float3IR, 8U> patrol_waypoints{};
         std::uint32_t patrol_waypoint_count = 0U;
         std::uint32_t current_waypoint = 0U;
+        float move_speed = 10.0F;
         bool sees_player = false;
         float anim_time = 0.0F;
         float walk_blend = 0.0F;
@@ -581,8 +600,8 @@ private:
 
     struct Sandbox3DState
     {
-        static constexpr std::size_t kMaximumSandboxNpcs = 2U;
-        static constexpr std::size_t kMaximumSandboxTriggers = 2U;
+        static constexpr std::size_t kMaximumSandboxNpcs = 4U;
+        static constexpr std::size_t kMaximumSandboxTriggers = 8U;
         static constexpr std::size_t kMaxVisibleSandboxProjectiles = 8U;
         static constexpr std::size_t kMaximumSandboxRemotePeers = 3U;
 
@@ -648,6 +667,9 @@ private:
             gameplay::HealthState player_health{};
             gameplay::WeaponState player_weapon{};
             gameplay::InventoryLoadout loadout{};
+            bool player_in_cover = false;
+            std::optional<std::uint32_t> active_cover_segment_index{};
+            gameplay::CoverHeight active_cover_height = gameplay::CoverHeight::LowCover;
             std::array<ZoneTrigger, kMaximumSandboxTriggers> triggers{};
             std::uint32_t trigger_count = 0U;
             std::array<Sandbox3DNpcRuntime, kMaximumSandboxNpcs> npcs{};
@@ -655,11 +677,22 @@ private:
         };
 
         std::optional<gameplay::MissionGraphRuntime> mission_graph{};
+        std::uint32_t mission_total_phases = 2U;
+        std::array<std::uint32_t, gameplay::kMaxMissionObjectives> mission_node_phases{};
+        std::array<bool, gameplay::kMaxMissionObjectives> mission_node_required{};
+        std::uint32_t mission_optional_node_id = 3U;
         std::optional<Checkpoint> saved_checkpoint{};
         std::uint32_t checkpoint_capture_count = 0U;
         std::uint32_t checkpoint_restore_count = 0U;
         std::array<ZoneTrigger, kMaximumSandboxTriggers> triggers{};
         std::uint32_t trigger_count = 0U;
+
+        std::vector<gameplay::CoverSegment> cover_segments{};
+        bool player_in_cover = false;
+        std::optional<std::uint32_t> active_cover_segment_index{};
+        gameplay::CoverHeight active_cover_height = gameplay::CoverHeight::LowCover;
+        std::uint32_t cover_blocked_shots = 0U;
+        bool uses_scene_manifest = false;
 
         std::array<Sandbox3DNpcRuntime, kMaximumSandboxNpcs> npcs{};
         std::uint32_t npc_count = 0U;
@@ -898,7 +931,8 @@ private:
         bool sandbox_3d_enabled,
         std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
-        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt) noexcept;
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
+        bool input_profile_loaded_from_file = false) noexcept;
 
     // Declaration order is ownership order; destruction is the required reverse order.
     std::unique_ptr<NativePersistence> native_persistence_;
@@ -1060,5 +1094,6 @@ private:
     // Optional clean-room --mp-host / --mp-join multiplayer sandbox endpoints.
     std::optional<std::uint16_t> mp_host_port_;
     std::optional<runtime::LaunchMpJoinTarget> mp_join_target_;
+    bool input_profile_loaded_from_file_ = false;
 };
 } // namespace omega::app

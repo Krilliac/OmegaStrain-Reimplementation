@@ -4,6 +4,7 @@
 
 #include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/level_ir.h"
+#include "omega/asset/project_scene_source.h"
 #include "omega/content/game_data_service.h"
 #include "omega/content/level_texture_store.h"
 #include "omega/persistence/save_database.h"
@@ -52,13 +53,14 @@ struct OmegaAppTestAccess final
         std::optional<std::filesystem::path> cooked_path = std::nullopt,
         std::unique_ptr<NativePersistence> native_persistence = nullptr,
         const std::optional<std::uint16_t> mp_host_port = std::nullopt,
-        const std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt)
+        const std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt)
     {
         return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
             std::move(content), std::move(native_persistence), debug_device, {},
             std::nullopt, presentation_mode, canonical_level_view, mesh_config, true,
             std::move(cooked_scene), std::move(cooked_path),
-            mp_host_port, mp_join_target);
+            mp_host_port, mp_join_target, std::move(input_profile_path));
     }
 
     [[nodiscard]] static std::expected<OmegaApp::SandboxBoxProjectedMesh, std::string>
@@ -685,9 +687,9 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                         "menu modes never emit 3D sandbox mesh draw commands");
                 }
                 Access::SetFrontEndMode(app, omega::app::FrontEndMode::Title);
-                Check(PushKey(SDL_SCANCODE_C, true), "Title camera toggle keydown enqueues");
+                Check(PushKey(SDL_SCANCODE_TAB, true), "Title camera toggle keydown enqueues");
                 auto title_run = app.Run(1);
-                Check(PushKey(SDL_SCANCODE_C, false), "Title camera toggle keyup enqueues");
+                Check(PushKey(SDL_SCANCODE_TAB, false), "Title camera toggle keyup enqueues");
                 Check(title_run.has_value() &&
                           app.sandbox_3d_snapshot()->camera_mode ==
                               omega::app::Sandbox3DCameraMode::ThirdPersonFollow,
@@ -910,16 +912,16 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                           Access::LogDroppedCount(app) == 0U,
                     "default Info log floor skips per-step Debug calls via WouldWrite preflight (0 dropped records)");
 
-                // Camera switch Follow -> FreeFly via interactive hotkey 'C' + Run(1):
+                // Camera switch Follow -> FreeFly via interactive hotkey 'Tab' + Run(1):
                 // verify Z-up horizon/up-vector continuity across the toggle (zero 90-deg roll)
                 // and verify Z-up FreeFly movement axes (camera_vertical moves +Z, strafe stays in XY).
                 const auto view_before_toggle = Access::ActiveCameraWorldToView(app);
                 auto frame_before_freefly = Access::CaptureCurrentFrame(app);
-                Check(PushKey(SDL_SCANCODE_C, true), "DiagnosticPlay camera toggle keydown enqueues");
+                Check(PushKey(SDL_SCANCODE_TAB, true), "DiagnosticPlay camera toggle keydown enqueues");
                 Access::SetNextRunElapsedOverride(
                     app, std::chrono::milliseconds(17));
                 auto toggle_run = app.Run(1);
-                Check(PushKey(SDL_SCANCODE_C, false), "DiagnosticPlay camera toggle keyup enqueues");
+                Check(PushKey(SDL_SCANCODE_TAB, false), "DiagnosticPlay camera toggle keyup enqueues");
                 const auto after_toggle = app.sandbox_3d_snapshot();
                 const auto view_after_toggle = Access::ActiveCameraWorldToView(app);
                 bool view_continuous = view_before_toggle.has_value() &&
@@ -940,7 +942,7 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                           after_toggle->camera_mode ==
                               omega::app::Sandbox3DCameraMode::FreeFly &&
                           view_continuous,
-                    "pressing 'C' in DiagnosticPlay switches Follow -> FreeFly with continuous Z-up horizon/up basis");
+                    "pressing 'Tab' in DiagnosticPlay switches Follow -> FreeFly with continuous Z-up horizon/up basis");
 
                 const omega::asset::Float3IR player_pos_before_fly =
                     after_toggle ? after_toggle->player_state.position
@@ -2506,6 +2508,257 @@ void TestLiveCoopUdpMultiplayerSandbox(
                   gpu_host0.textures.resident_slots,
         "live co-op MP sandbox teardown stops UDP runner cleanly and leaks 0 GPU resources");
 }
+
+[[nodiscard]] std::optional<std::filesystem::path> LocateResearchFacilityScene()
+{
+    const std::array<std::filesystem::path, 5U> candidates{{
+        std::filesystem::path("samples/sdk6/research_facility.ooscene"),
+        std::filesystem::path("../samples/sdk6/research_facility.ooscene"),
+        std::filesystem::path("../../samples/sdk6/research_facility.ooscene"),
+        std::filesystem::path("../../../samples/sdk6/research_facility.ooscene"),
+        std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+            "samples" / "sdk6" / "research_facility.ooscene",
+    }};
+    for (const auto& candidate : candidates)
+    {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec) && !ec)
+            return candidate;
+    }
+    return std::nullopt;
+}
+
+void TestResearchFacilityManifestCoverAndCheckpoints(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 17. Wave 9 manifest-driven --3d-sandbox booting cooked research_facility.ooscene:
+    //     proves data-driven spawn, 3-phase 5-node MissionGraphRuntime DAG,
+    //     4 triggers, 3 multi-waypoint patrolling NPCs, 6 authored cover boxes
+    //     (24 CoverSegments), interactive 'C' tactical cover snap + CVR HUD badge,
+    //     and F6/F7 checkpoint rewind preserving cover & mission state.
+    const auto scene_path = LocateResearchFacilityScene();
+    Check(scene_path.has_value(), "research_facility.ooscene locates cleanly");
+    if (!scene_path)
+        return;
+
+    std::ifstream in(*scene_path, std::ios::binary);
+    const std::string scene_text(
+        (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto parsed = omega::asset::ParseProjectSceneSource(scene_text);
+    Check(parsed.has_value(), "research_facility.ooscene parses cleanly");
+    if (!parsed)
+        return;
+    auto compiled = omega::asset::CompileProjectSceneToCookedPackage(*parsed);
+    Check(compiled.has_value(), "research_facility.ooscene compiles to OOCOOK01 package");
+    if (!compiled)
+        return;
+    auto cooked_scene = omega::runtime::LoadCookedSandboxSceneFromPackage(*compiled);
+    Check(cooked_scene.has_value() && cooked_scene->scene_manifest.has_value(),
+        "CookedSandboxScene extracts CookedSceneManifestIR from research_facility package");
+    if (!cooked_scene)
+        return;
+
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "research_facility sandbox config parses");
+    if (!config)
+        return;
+
+    auto created = Access::CreateSandbox(std::move(*config), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        false, std::nullopt, std::move(*cooked_scene));
+    Check(created.has_value(), "research_facility cooked manifest boots in 3D sandbox");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto gpu_host0 = Access::HostGpuSnapshot(app);
+    const auto snap0 = app.sandbox_3d_snapshot();
+    Check(snap0 && snap0->uses_cooked_package_geometry &&
+              snap0->uses_scene_manifest &&
+              snap0->level_mesh_count == 18U &&
+              snap0->player_state.grounded &&
+              std::fabs(snap0->player_state.position.x - (-6.0F)) < 0.75F &&
+              std::fabs(snap0->player_state.position.y - (-16.0F)) < 0.75F &&
+              snap0->mission_graph_active &&
+              snap0->mission_graph_total_phases == 3U &&
+              snap0->mission_graph_node_count == 5U &&
+              snap0->mission_graph_total_required == 4U &&
+              snap0->mission_graph_phase == 1U &&
+              snap0->total_triggers == 4U &&
+              snap0->npc_count == 3U &&
+              snap0->alive_npc_count == 3U &&
+              snap0->cover_segment_count == 24U &&
+              !snap0->player_in_cover &&
+              snap0->hud_text.find("OBJ 0/4") != std::string::npos &&
+              snap0->hud_text.find("PH 1/3") != std::string::npos,
+        "research_facility boots with manifest spawn (-6,-16), 3-phase 5-node DAG (PH 1/3, OBJ 0/4), 4 triggers, 3 patrolling NPCs, and 24 cover segments");
+
+    auto play_run = app.Run(1, -1,
+        omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+    Check(play_run.has_value(), "research_facility sandbox enters DiagnosticPlay");
+
+    // Walk north (+Y) from (-6, -16) toward cover_atrium_desk_w (south face y=-11, x in [-8,-3]).
+    constexpr float kDt = 1.0F / 60.0F;
+    for (int i = 0; i < 12; ++i)
+        static_cast<void>(app.StepSandbox3D({.move_forward = 1.0F}, kDt));
+
+    // Press interactive 'C' hotkey to snap into tactical cover behind cover_atrium_desk_w.
+    Check(PushKey(SDL_SCANCODE_C, true), "cover snap 'C' keydown enqueues");
+    Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+    auto cover_run = app.Run(1);
+    Check(PushKey(SDL_SCANCODE_C, false), "cover snap 'C' keyup enqueues");
+    const auto in_cover_snap = app.sandbox_3d_snapshot();
+    Check(cover_run.has_value() && in_cover_snap &&
+              in_cover_snap->player_in_cover &&
+              in_cover_snap->active_cover_height.has_value() &&
+              *in_cover_snap->active_cover_height == omega::gameplay::CoverHeight::LowCover &&
+              in_cover_snap->hud_text.find("CVR") != std::string::npos,
+        "pressing 'C' snaps player to authored low cover behind cover_atrium_desk_w and displays CVR badge on HUD");
+
+    // Capture F6 checkpoint while in cover.
+    Check(PushKey(SDL_SCANCODE_F6, true), "facility F6 checkpoint keydown enqueues");
+    Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+    auto f6_run = app.Run(1);
+    Check(PushKey(SDL_SCANCODE_F6, false), "facility F6 checkpoint keyup enqueues");
+    const auto after_f6 = app.sandbox_3d_snapshot();
+    Check(f6_run.has_value() && after_f6 && after_f6->checkpoint_saved &&
+              after_f6->player_in_cover &&
+              after_f6->hud_text.find("CVR") != std::string::npos &&
+              after_f6->hud_text.find("CHK") != std::string::npos,
+        "F6 captures checkpoint in research_facility while preserving CVR + CHK HUD badges");
+
+    // Toggle 'C' off -> exits cover cleanly, then move toward atrium_entry trigger (-2,-7).
+    Check(PushKey(SDL_SCANCODE_C, true), "cover release 'C' keydown enqueues");
+    Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+    auto uncover_run = app.Run(1);
+    Check(PushKey(SDL_SCANCODE_C, false), "cover release 'C' keyup enqueues");
+    const auto after_uncover = app.sandbox_3d_snapshot();
+    Check(uncover_run.has_value() && after_uncover &&
+              !after_uncover->player_in_cover &&
+              after_uncover->hud_text.find("CVR") == std::string::npos,
+        "pressing 'C' a second time cleanly exits cover and removes CVR badge");
+
+    // Strafe east (+X) and walk north (+Y) into atrium_entry trigger (-2, -7, r=3).
+    for (int i = 0; i < 30; ++i)
+        static_cast<void>(app.StepSandbox3D({.move_forward = 1.0F, .move_strafe = 0.75F}, kDt));
+    const auto after_trigger = app.sandbox_3d_snapshot();
+    Check(after_trigger && after_trigger->fired_triggers >= 1U &&
+              after_trigger->mission_graph_completed_required >= 1U &&
+              after_trigger->hud_text.find("OBJ 1/4") != std::string::npos,
+        "entering manifest atrium_entry trigger completes reach_atrium (OBJ 1/4)");
+
+    // Press F7 to rewind transactionally back to the in-cover checkpoint!
+    Check(PushKey(SDL_SCANCODE_F7, true), "facility F7 restore keydown enqueues");
+    Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+    auto f7_run = app.Run(1);
+    Check(PushKey(SDL_SCANCODE_F7, false), "facility F7 restore keyup enqueues");
+    const auto after_f7 = app.sandbox_3d_snapshot();
+    Check(f7_run.has_value() && after_f7 &&
+              after_f7->player_in_cover &&
+              after_f7->fired_triggers == 0U &&
+              after_f7->mission_graph_completed_required == 0U &&
+              after_f7->hud_text.find("OBJ 0/4") != std::string::npos &&
+              after_f7->hud_text.find("CVR") != std::string::npos,
+        "F7 rewinds research_facility transactionally back to in-cover state with OBJ 0/4 and CVR restored");
+
+    auto facility_frame = Access::CaptureCurrentFrame(app);
+    Check(facility_frame.has_value() && !facility_frame->empty() &&
+              CountNonClearPixels(*facility_frame, kExpectedTactical3DClearColor) > 0U,
+        "offscreen capture of manifest-driven research_facility renders lit 3D scene");
+
+    Access::ReleaseDiagnosticScene(app);
+    const auto gpu_clean = Access::HostMeshSnapshot(app);
+    const auto gpu_host_clean = Access::HostGpuSnapshot(app);
+    Check(gpu_clean.resident_slots == 0U && gpu_clean.reserved_slots == 0U &&
+              gpu_host_clean.textures.resident_slots + 2U ==
+                  gpu_host0.textures.resident_slots,
+        "research_facility manifest sandbox teardown leaves 0 resident meshes and releases both textures");
+}
+
+void TestInputProfileFileAutoLoadAndFailSoft(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 18. Wave 9 input_bindings.cfg auto-load into SdlInputService:
+    //     valid custom profile loads cleanly; corrupt or unsafe path fails soft
+    //     to DefaultInputBindingProfile without aborting startup.
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-sandbox-input-profile-" + std::to_string(stamp));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(dir, dir_ec);
+    const std::filesystem::path valid_cfg = dir / "input_bindings.cfg";
+    const std::filesystem::path corrupt_cfg = dir / "corrupt_bindings.cfg";
+
+    omega::runtime::InputBindingProfile custom_profile =
+        omega::runtime::DefaultInputBindingProfile();
+    const auto rebound = omega::runtime::RebindAction(
+        custom_profile, omega::runtime::LogicalInputAction::MoveForward,
+        omega::runtime::BindingSlot::Primary,
+        omega::runtime::NeutralControlBinding::Key(omega::runtime::NeutralKeyCode::V),
+        omega::runtime::RebindConflictPolicy::SwapWithConflictingSlot);
+    const auto saved = omega::runtime::SaveInputBindingProfileToFile(valid_cfg, custom_profile);
+    Check(!dir_ec && rebound.has_value() && saved.has_value(),
+        "custom input_bindings.cfg writes atomically for auto-load test");
+
+    if (rebound && saved)
+    {
+        auto config = omega::runtime::ParseConfigText("");
+        Check(config.has_value(), "valid input-profile sandbox config parses");
+        if (config)
+        {
+            auto created = Access::CreateSandbox(std::move(*config), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+                std::nullopt, std::nullopt, valid_cfg);
+            Check(created.has_value(), "sandbox boots with custom input_bindings.cfg");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto snap = app.sandbox_3d_snapshot();
+                Check(app.input_profile_loaded_from_file() &&
+                          snap && snap->input_profile_loaded_from_file &&
+                          snap->input_profile_conflict_free &&
+                          app.active_input_binding_profile() == custom_profile,
+                    "OmegaApp auto-loads valid input_bindings.cfg directly into SdlInputService");
+                Access::ReleaseDiagnosticScene(app);
+            }
+        }
+    }
+
+    // Corrupt file fails soft to defaults.
+    {
+        std::ofstream bad_out(corrupt_cfg, std::ios::binary);
+        bad_out << "not_a_valid_key=BadToken\n";
+    }
+    {
+        auto config = omega::runtime::ParseConfigText("");
+        if (config)
+        {
+            auto created = Access::CreateSandbox(std::move(*config), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+                std::nullopt, std::nullopt, corrupt_cfg);
+            Check(created.has_value(), "corrupt input_bindings.cfg fails soft without aborting boot");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Check(!app.input_profile_loaded_from_file() &&
+                          app.active_input_binding_profile() ==
+                              omega::runtime::DefaultInputBindingProfile(),
+                    "corrupt input_bindings.cfg leaves SdlInputService at DefaultInputBindingProfile");
+                Access::ReleaseDiagnosticScene(app);
+            }
+        }
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove_all(dir, rm_ec);
+}
 } // namespace
 
 int main()
@@ -2541,6 +2794,8 @@ int main()
     TestLiveAudioMixStreamAttachEnqueueAndDetach(settings);
     TestMissionGraphCheckpointsAndTacticalClearColor(settings);
     TestLiveCoopUdpMultiplayerSandbox(settings);
+    TestResearchFacilityManifestCoverAndCheckpoints(settings);
+    TestInputProfileFileAutoLoadAndFailSoft(settings);
 
     if (failures != 0)
     {
