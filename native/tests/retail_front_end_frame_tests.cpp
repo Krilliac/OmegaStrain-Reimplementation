@@ -25,8 +25,13 @@
 namespace nav_test
 {
 using omega::content::FrontEndScreenKey;
+using omega::frontend::presentation::PlanRetailFrontEndNavCandidate;
+using omega::frontend::presentation::ResolveRetailFrontEndNavCommit;
+using omega::frontend::presentation::ResolveRetailStartScreenOverride;
 using omega::frontend::presentation::RetailFrontEndNavInput;
 using omega::frontend::presentation::RetailFrontEndNavState;
+using omega::frontend::presentation::RetailFrontEndPresentOutcome;
+using omega::frontend::presentation::ShouldProbeRetailAcceptTarget;
 using omega::frontend::presentation::StepRetailFrontEndNav;
 
 // next advances the selection; previous retreats it; both clamp to [0, count).
@@ -66,7 +71,137 @@ static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::Cr
 static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::Title, 1U},
                   RetailFrontEndNavInput{.back = true}, 3U, std::nullopt)
                   .screen == FrontEndScreenKey::Title);
-} // namespace nav_test
+
+// A stale selection at or past the current screen's button count clamps into range before
+// anything else acts on it, and a screen with no selectable button pins the selection at zero.
+static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::Title, 7U},
+                  RetailFrontEndNavInput{}, 3U, std::nullopt)
+                  .selected == 2U);
+static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::Title, 7U},
+                  RetailFrontEndNavInput{.next = true}, 3U, std::nullopt)
+                  .selected == 2U);
+static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::Title, 7U},
+                  RetailFrontEndNavInput{.previous = true}, 3U, std::nullopt)
+                  .selected == 1U);
+static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::Title, 4U},
+                  RetailFrontEndNavInput{.next = true}, 0U, std::nullopt)
+                  .selected == 0U);
+// Back recovers the Title from a sub-screen that has no selectable button.
+static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::CreateAgent, 3U},
+                  RetailFrontEndNavInput{.back = true}, 0U, std::nullopt)
+                  .screen == FrontEndScreenKey::Title);
+static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::CreateAgent, 3U},
+                  RetailFrontEndNavInput{.back = true}, 0U, std::nullopt)
+                  .selected == 0U);
+
+// --- Probe admission --------------------------------------------------------
+// A bundle load is spent only on an explicit Accept that could actually route.
+constexpr RetailFrontEndNavState kTitle{FrontEndScreenKey::Title, 0U};
+constexpr RetailFrontEndNavState kSubScreen{FrontEndScreenKey::CreateAgent, 0U};
+constexpr std::optional<FrontEndScreenKey> kTargeted{FrontEndScreenKey::CreateAgent};
+
+static_assert(ShouldProbeRetailAcceptTarget(
+    kTitle, RetailFrontEndNavInput{.accept = true}, kTargeted));
+// Back outranks Accept in the step, so an Accept beside it must cost nothing.
+static_assert(!ShouldProbeRetailAcceptTarget(
+    kTitle, RetailFrontEndNavInput{.accept = true, .back = true}, kTargeted));
+// Accept only switches screens from the Title, so an Accept elsewhere is inert.
+static_assert(!ShouldProbeRetailAcceptTarget(
+    kSubScreen, RetailFrontEndNavInput{.accept = true}, kTargeted));
+// A button with no declared target has nothing to load.
+static_assert(!ShouldProbeRetailAcceptTarget(
+    kTitle, RetailFrontEndNavInput{.accept = true}, std::nullopt));
+// Navigation without Accept never loads.
+static_assert(!ShouldProbeRetailAcceptTarget(
+    kTitle, RetailFrontEndNavInput{.next = true}, kTargeted));
+static_assert(!ShouldProbeRetailAcceptTarget(kTitle, RetailFrontEndNavInput{}, kTargeted));
+
+// --- Candidate planning -----------------------------------------------------
+// A loaded destination is admitted; an unloaded one leaves the player put. Admission never
+// substitutes a different screen, and a target-less button never gains one.
+static_assert(PlanRetailFrontEndNavCandidate(kTitle,
+                  RetailFrontEndNavInput{.accept = true}, 3U, kTargeted, true)
+                  .screen == FrontEndScreenKey::CreateAgent);
+static_assert(PlanRetailFrontEndNavCandidate(kTitle,
+                  RetailFrontEndNavInput{.accept = true}, 3U, kTargeted, false)
+                  .screen == FrontEndScreenKey::Title);
+static_assert(PlanRetailFrontEndNavCandidate(
+                  RetailFrontEndNavState{FrontEndScreenKey::Title, 1U},
+                  RetailFrontEndNavInput{.accept = true}, 3U, kTargeted, false)
+                  .selected == 1U);
+static_assert(PlanRetailFrontEndNavCandidate(
+                  RetailFrontEndNavState{FrontEndScreenKey::Title, 1U},
+                  RetailFrontEndNavInput{.accept = true}, 3U, kTargeted, true)
+                  .selected == 0U);
+static_assert(PlanRetailFrontEndNavCandidate(kTitle,
+                  RetailFrontEndNavInput{.accept = true}, 3U, std::nullopt, true)
+                  .screen == FrontEndScreenKey::Title);
+static_assert(PlanRetailFrontEndNavCandidate(kTitle, RetailFrontEndNavInput{.accept = true}, 3U,
+                  FrontEndScreenKey::LoadAgent, true)
+                  .screen == FrontEndScreenKey::LoadAgent);
+// Back still wins over an admitted destination on the same frame.
+static_assert(PlanRetailFrontEndNavCandidate(kSubScreen,
+                  RetailFrontEndNavInput{.accept = true, .back = true}, 1U,
+                  kTargeted, true)
+                  .screen == FrontEndScreenKey::Title);
+
+// --- The commit invariant ---------------------------------------------------
+// Only Published moves navigation. Every other outcome keeps the current state.
+static_assert(ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                  RetailFrontEndPresentOutcome::Published, true)
+                  .commit);
+static_assert(ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                  RetailFrontEndPresentOutcome::Published, true)
+                  .nav.screen == FrontEndScreenKey::CreateAgent);
+// A published candidate never warns, even though the attempt was explicit.
+static_assert(!ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                   RetailFrontEndPresentOutcome::Published, true)
+                   .warn);
+static_assert(!ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                   RetailFrontEndPresentOutcome::BundleUnavailable, true)
+                   .commit);
+static_assert(ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                  RetailFrontEndPresentOutcome::BundleUnavailable, true)
+                  .nav.screen == FrontEndScreenKey::Title);
+static_assert(!ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                   RetailFrontEndPresentOutcome::ComposeFailed, true)
+                   .commit);
+static_assert(ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                  RetailFrontEndPresentOutcome::ComposeFailed, true)
+                  .nav.screen == FrontEndScreenKey::Title);
+static_assert(!ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                   RetailFrontEndPresentOutcome::PublishFailed, true)
+                   .commit);
+static_assert(ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                  RetailFrontEndPresentOutcome::PublishFailed, true)
+                  .nav.screen == FrontEndScreenKey::Title);
+static_assert(!ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                   RetailFrontEndPresentOutcome::NotAttempted, true)
+                   .commit);
+// A warning is owed to an explicit attempt only, so an animated screen that keeps failing to
+// compose cannot emit a line per rendered frame.
+static_assert(ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                  RetailFrontEndPresentOutcome::ComposeFailed, true)
+                  .warn);
+static_assert(!ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                   RetailFrontEndPresentOutcome::ComposeFailed, false)
+                   .warn);
+// A failed same-screen recompose keeps the selection it already had.
+static_assert(ResolveRetailFrontEndNavCommit(
+                  RetailFrontEndNavState{FrontEndScreenKey::Title, 2U},
+                  RetailFrontEndNavState{FrontEndScreenKey::Title, 1U},
+                  RetailFrontEndPresentOutcome::ComposeFailed, false)
+                  .nav.selected == 2U);
+
+// --- Debug start-screen override --------------------------------------------
+// Exactly two spellings are supported; anything else is not guessed.
+static_assert(ResolveRetailStartScreenOverride("createagent") ==
+              FrontEndScreenKey::CreateAgent);
+static_assert(ResolveRetailStartScreenOverride("loadagent") == FrontEndScreenKey::LoadAgent);
+static_assert(!ResolveRetailStartScreenOverride("").has_value());
+static_assert(!ResolveRetailStartScreenOverride("title").has_value());
+static_assert(!ResolveRetailStartScreenOverride("CreateAgent").has_value());
+static_assert(!ResolveRetailStartScreenOverride("createagent ").has_value());} // namespace nav_test
 
 // Minimal test-only construction access, mirroring the pattern in
 // frontend_presentation_tests.cpp. Each test executable defines its own copy;
