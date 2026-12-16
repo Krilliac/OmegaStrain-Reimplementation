@@ -2473,6 +2473,46 @@ which needs no additional owner-side observation to design.
   pass (with PR #122 CI confirmed green across Public-tree, Linux x86-64, Windows x86-64, and Windows
   portable package). Retail parity remains unclaimed.
 
+## Wave 10 Live Tactical Animation Blending, M7 Co-op Event Replication, Briefing/Controls UI, Multi-Primitive Textured GLB Import, M10 External SDK Package & M8 Telemetry/Recovery (E-0148, E-0149, 2026-12-16)
+
+- **Live Tactical Animation Blending, M7 `OOCOOP01` Co-op Event Sync & M6/M8 Briefing/Controls UI (`E-0148`):**
+  - Adds `EvaluateAnimatedActorPose` and multi-layer `EvaluateTacticalActorMesh` (`Idle`/`Walk` -> `Crouch` ->
+    `Aim`) in `animated_actor_mesh`, wired live into `OmegaApp --3d-sandbox` (cover crouch blend, fire aim
+    blend, `F6`/`F7` blend preservation, remote co-op peer stance skinning, and optional `OOCOOK01`
+    `CookedAnimationClipIR` overrides with transactional `F5` hot-reload and skeleton-mismatch fallback).
+  - Adds the clean-room platform-neutral `OOCOOP01` v1 binary event protocol (`WeaponShot`, `ThrowableToss`,
+    `NpcDamaged`, `ObjectiveCompleted`, `CheckpointSynced`, IEEE 802.3 CRC-32, `<= 916` B batches, zero-heap
+    `CoopEventJournal` deduplication) and wires `InMatch`-gated live UDP relay, anti-spoofing/disconnected-slot
+    replay defense, slot-reuse journal reset, per-peer overflow fairness, and shared objective/checkpoint mask
+    convergence into `MpSessionRunner` (`omega_mp_coop_events_tests`, `omega_mp_session_runner_tests`).
+  - Adds `BriefingRoomSession` (`CampaignSummary` + prerequisite-gated clean-room scene selector),
+    `InteractiveControlsEditor` (conflict-free binding cycling + atomic `input_bindings.cfg` persistence), and
+    additive 128x72 Briefing Summary and Interactive Controls cards in `omega_app_core`
+    (`omega_briefing_controls_panel_tests`, `omega_front_end_tests`).
+- **Multi-Primitive Textured GLB Import, M10 `OpenOmegaSDK` CMake Package & M8 Telemetry/Crash Recovery (`E-0149`):**
+  - Extends `interchange_exporters` to merge multi-mesh/multi-primitive `.glb` files, adds pure C++23
+    stored-block RGBA8 PNG decoding with aliased-slice deduplication and `ImportTexturedModelFromGlb`, and
+    wires textured GLB cooking (`SpatialMesh` + `MaterialCatalog` + `TextureStorage` chunks) into
+    `omega_assetc cook-glb` and `cook-tree` (`omega_interchange_exporters_tests`,
+    `omega_assetc_process_contract`).
+  - Adds `OpenOmegaSDK` CMake install/export rules (`COMPONENT OpenOmegaSDK EXCLUDE_FROM_ALL`, exporting only
+    the 5 promoted `OpenOmega::` M10 targets and a verified self-contained header-only allowlist excluding
+    `omega_core`-backed and retail headers while keeping the Windows portable package untouched) plus
+    out-of-tree `samples/sdk8_external_consumer/` and `omega_sdk_external_consumer_contract` verified in both
+    Debug and Release.
+  - Adds zero-heap rolling `FrameTimeTracker`, C++23 `noreplace` atomic `CrashRecoverySentinel` (zero-residual
+    clean shutdown + `ApplySafeModeDefaults`), and path-sanitized launcher recovery helpers
+    (`omega_frame_time_tracker_tests`, `omega_crash_recovery_sentinel_tests`, `omega_launcher_config_tests`).
+- **Wave 10 verification:** Two independent read-only adversarial reviews caught and closed all 4 blocking,
+  4 important, and 6 nit findings. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (1,034
+  objects, 0 errors/warnings), **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0
+  `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror` syntax check (**18/18 files pass**), MSVC Release x64
+  shipping+SDK build (1,038 objects, 0 errors/warnings) + **7/7 Release contracts** (including both
+  `openomega_windows_portable_package_contract` and Release `omega_sdk_external_consumer_contract`), live
+  Release `openomega.exe` D3D12 visual smokes across 5 modes/scenes (`menu`, `sandbox`, `training_courtyard`,
+  textured `cook-glb` closed loop, and `research_facility`, **5/5 OK**), **577/577 Python tests**, and all 6
+  repository gates pass. Retail parity remains unclaimed.
+
 
 
 
