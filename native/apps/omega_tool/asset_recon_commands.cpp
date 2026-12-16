@@ -947,4 +947,42 @@ int InspectOosceneFile(const std::filesystem::path& scene_path)
     std::cout << out.str();
     return 0;
 }
+
+int ValidateGlbFile(const std::filesystem::path& glb_path)
+{
+    if (glb_path.empty())
+    {
+        std::cerr << "validate-glb: glb path must be non-empty [invalid_args]\n";
+        return 64;
+    }
+
+    const auto raw_bytes = ReadRegularFileBounded(glb_path, asset::kGlbImportHardMaxBytes);
+    if (!raw_bytes.has_value())
+    {
+        std::cerr << "validate-glb: unable to read input ["
+                  << FileReadFailureToken(raw_bytes.error()) << "]\n";
+        return 1;
+    }
+
+    const auto imported = asset::ImportSpatialMeshFromGlb(*raw_bytes);
+    if (!imported.has_value())
+    {
+        std::cerr << "validate-glb: validation failed ["
+                  << asset::InterchangeExportErrorCodeName(imported.error().code) << "]\n";
+        return 2;
+    }
+
+    BoundedBounds3 bounds{};
+    for (const asset::Float3IR& vertex : imported->vertices)
+        bounds.Include(vertex);
+
+    std::ostringstream out;
+    out << "{\"schema_version\":1,\"command\":\"validate-glb\",\"valid\":true"
+        << ",\"vertex_count\":" << imported->vertices.size()
+        << ",\"triangle_count\":" << imported->triangles.size();
+    WriteBoundsJsonField(out, "bounds_min", "bounds_max", bounds);
+    out << "}\n";
+    std::cout << out.str();
+    return 0;
+}
 } // namespace omega::tool

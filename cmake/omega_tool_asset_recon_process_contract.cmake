@@ -831,4 +831,171 @@ if(NOT rc_insp_usage STREQUAL "64" OR NOT out_insp_usage STREQUAL "")
     message(FATAL_ERROR "inspect-ooscene extra arg expected rc=64 and empty stdout (got rc=${rc_insp_usage})")
 endif()
 
+# ---------------------------------------------------------------------------
+# 8. validate-glb on textured GLB, flat GLB, corrupt GLB, missing, '..'
+#    traversal, ancestor junction, and bad usage
+# ---------------------------------------------------------------------------
+# 8a. Valid textured GLB exported from training_courtyard.ooscene.
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" validate-glb "${ooscene_glb_dir}/mesh_0000.glb"
+    RESULT_VARIABLE rc_vglb_tex
+    OUTPUT_VARIABLE out_vglb_tex
+    ERROR_VARIABLE err_vglb_tex
+    TIMEOUT 10
+)
+normalize_text(out_vglb_tex "${out_vglb_tex}")
+normalize_text(err_vglb_tex "${err_vglb_tex}")
+if(NOT rc_vglb_tex STREQUAL "0" OR NOT err_vglb_tex STREQUAL "")
+    message(FATAL_ERROR "validate-glb textured failed (rc=${rc_vglb_tex}): stdout=[${out_vglb_tex}] stderr=[${err_vglb_tex}]")
+endif()
+assert_no_canary("${out_vglb_tex}" "validate-glb textured stdout")
+string(JSON vgt_ver GET "${out_vglb_tex}" schema_version)
+string(JSON vgt_cmd GET "${out_vglb_tex}" command)
+string(JSON vgt_valid GET "${out_vglb_tex}" valid)
+string(JSON vgt_verts GET "${out_vglb_tex}" vertex_count)
+string(JSON vgt_tris GET "${out_vglb_tex}" triangle_count)
+string(JSON vgt_bmin_len LENGTH "${out_vglb_tex}" bounds_min)
+string(JSON vgt_bmax_len LENGTH "${out_vglb_tex}" bounds_max)
+if(NOT vgt_ver STREQUAL "1" OR
+   NOT vgt_cmd STREQUAL "validate-glb" OR
+   (NOT vgt_valid STREQUAL "ON" AND NOT vgt_valid STREQUAL "true") OR
+   vgt_verts LESS 3 OR
+   vgt_tris LESS 1 OR
+   NOT vgt_bmin_len STREQUAL "3" OR
+   NOT vgt_bmax_len STREQUAL "3")
+    message(FATAL_ERROR "validate-glb textured JSON mismatch: ${out_vglb_tex}")
+endif()
+
+# 8b. Valid flat (untextured) GLB synthesized on disk.
+set(flat_glb_script "${OMEGA_TEST_WORK_ROOT}/make_flat_glb.py")
+file(WRITE "${flat_glb_script}" [=[
+import json, pathlib, struct, sys
+
+out_path = pathlib.Path(sys.argv[1])
+bin_data = bytearray()
+for v in ((-1.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.5, 3.0, 1.5)):
+    bin_data.extend(struct.pack("<3f", *v))
+bin_data.extend(struct.pack("<3I", 0, 1, 2))
+doc = {
+    "asset": {"version": "2.0"},
+    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "mode": 4}]}],
+    "buffers": [{"byteLength": len(bin_data)}],
+    "bufferViews": [
+        {"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+        {"buffer": 0, "byteOffset": 36, "byteLength": 12, "target": 34963},
+    ],
+    "accessors": [
+        {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+        {"bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR"},
+    ],
+}
+json_bytes = json.dumps(doc).encode("utf-8")
+while len(json_bytes) % 4 != 0:
+    json_bytes += b" "
+while len(bin_data) % 4 != 0:
+    bin_data.append(0)
+total = 12 + 8 + len(json_bytes) + 8 + len(bin_data)
+glb = bytearray()
+glb.extend(struct.pack("<4sII", b"glTF", 2, total))
+glb.extend(struct.pack("<I4s", len(json_bytes), b"JSON"))
+glb.extend(json_bytes)
+glb.extend(struct.pack("<I4s", len(bin_data), b"BIN\x00"))
+glb.extend(bin_data)
+out_path.write_bytes(bytes(glb))
+]=])
+set(flat_glb_path "${OMEGA_TEST_WORK_ROOT}/canary_flat_secret.glb")
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${flat_glb_script}" "${flat_glb_path}"
+    RESULT_VARIABLE rc_mk_flat
+)
+if(NOT rc_mk_flat STREQUAL "0")
+    message(FATAL_ERROR "failed creating synthetic flat GLB fixture (rc=${rc_mk_flat})")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" validate-glb "${flat_glb_path}"
+    RESULT_VARIABLE rc_vglb_flat
+    OUTPUT_VARIABLE out_vglb_flat
+    ERROR_VARIABLE err_vglb_flat
+    TIMEOUT 10
+)
+normalize_text(out_vglb_flat "${out_vglb_flat}")
+normalize_text(err_vglb_flat "${err_vglb_flat}")
+if(NOT rc_vglb_flat STREQUAL "0" OR NOT err_vglb_flat STREQUAL "")
+    message(FATAL_ERROR "validate-glb flat failed (rc=${rc_vglb_flat}): stdout=[${out_vglb_flat}] stderr=[${err_vglb_flat}]")
+endif()
+assert_no_canary("${out_vglb_flat}" "validate-glb flat stdout")
+string(JSON vgf_verts GET "${out_vglb_flat}" vertex_count)
+string(JSON vgf_tris GET "${out_vglb_flat}" triangle_count)
+if(NOT vgf_verts STREQUAL "3" OR NOT vgf_tris STREQUAL "1")
+    message(FATAL_ERROR "validate-glb flat count mismatch: ${out_vglb_flat}")
+endif()
+
+# 8c. Corrupt GLB fails with rc=2, empty stdout, zero canary leak.
+set(corrupt_glb_path "${OMEGA_TEST_WORK_ROOT}/canary_corrupt_secret.glb")
+file(WRITE "${corrupt_glb_path}" "NOT_A_VALID_GLB_CONTAINER")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" validate-glb "${corrupt_glb_path}"
+    RESULT_VARIABLE rc_vglb_bad
+    OUTPUT_VARIABLE out_vglb_bad
+    ERROR_VARIABLE err_vglb_bad
+    TIMEOUT 10
+)
+if(NOT rc_vglb_bad STREQUAL "2" OR NOT out_vglb_bad STREQUAL "")
+    message(FATAL_ERROR "validate-glb corrupt expected rc=2 and empty stdout (got rc=${rc_vglb_bad})")
+endif()
+assert_no_canary("${err_vglb_bad}" "validate-glb corrupt stderr")
+
+# 8d. Missing GLB fails with rc=1, empty stdout, zero canary leak.
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" validate-glb "${OMEGA_TEST_WORK_ROOT}/canary_missing_secret.glb"
+    RESULT_VARIABLE rc_vglb_miss
+    OUTPUT_VARIABLE out_vglb_miss
+    ERROR_VARIABLE err_vglb_miss
+    TIMEOUT 10
+)
+if(NOT rc_vglb_miss STREQUAL "1" OR NOT out_vglb_miss STREQUAL "")
+    message(FATAL_ERROR "validate-glb missing expected rc=1 and empty stdout (got rc=${rc_vglb_miss})")
+endif()
+assert_no_canary("${err_vglb_miss}" "validate-glb missing stderr")
+
+# 8e. '..' traversal fails with rc=1, empty stdout, zero canary leak.
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" validate-glb "${OMEGA_TEST_WORK_ROOT}/canary_ooscene_glb_out/../canary_flat_secret.glb"
+    RESULT_VARIABLE rc_vglb_dotdot
+    OUTPUT_VARIABLE out_vglb_dotdot
+    ERROR_VARIABLE err_vglb_dotdot
+    TIMEOUT 10
+)
+if(NOT rc_vglb_dotdot STREQUAL "1" OR NOT out_vglb_dotdot STREQUAL "")
+    message(FATAL_ERROR "validate-glb must reject '..' path with rc=1 (got rc=${rc_vglb_dotdot})")
+endif()
+assert_no_canary("${err_vglb_dotdot}" "validate-glb dotdot stderr")
+
+# 8f. Ancestor junction/symlink fails with rc=1, empty stdout, zero canary leak.
+file(COPY_FILE "${flat_glb_path}" "${junc_target}/nested_child/canary_junc.glb")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" validate-glb "${junc_dir}/nested_child/canary_junc.glb"
+    RESULT_VARIABLE rc_vglb_junc
+    OUTPUT_VARIABLE out_vglb_junc
+    ERROR_VARIABLE err_vglb_junc
+    TIMEOUT 10
+)
+if(NOT rc_vglb_junc STREQUAL "1" OR NOT out_vglb_junc STREQUAL "")
+    message(FATAL_ERROR "validate-glb must reject ancestor junction with rc=1 (got rc=${rc_vglb_junc})")
+endif()
+assert_no_canary("${err_vglb_junc}" "validate-glb junction stderr")
+
+# 8g. Extra argument returns rc=64 with empty stdout.
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" validate-glb "${flat_glb_path}" --extra
+    RESULT_VARIABLE rc_vglb_usage
+    OUTPUT_VARIABLE out_vglb_usage
+    ERROR_VARIABLE err_vglb_usage
+    TIMEOUT 10
+)
+if(NOT rc_vglb_usage STREQUAL "64" OR NOT out_vglb_usage STREQUAL "")
+    message(FATAL_ERROR "validate-glb extra arg expected rc=64 and empty stdout (got rc=${rc_vglb_usage})")
+endif()
+
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

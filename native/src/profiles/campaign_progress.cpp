@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -11,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -338,7 +341,234 @@ DecodeProgress(const SaveRecord &record) {
 
   return decoded;
 }
+
+[[nodiscard]] std::optional<std::uint16_t>
+ParseCanonicalMissionSlotId(const std::string_view id) noexcept {
+  if (id.empty()) {
+    return std::nullopt;
+  }
+  std::string_view digits = id;
+  if (digits.starts_with("mission_")) {
+    digits.remove_prefix(8U);
+  } else if (digits.starts_with("slot_")) {
+    digits.remove_prefix(5U);
+  }
+  if (digits.empty() || digits.size() > 2U) {
+    return std::nullopt;
+  }
+  if (digits.size() == 2U && digits[0] == '0') {
+    return std::nullopt;
+  }
+  for (const char ch : digits) {
+    if (ch < '0' || ch > '9') {
+      return std::nullopt;
+    }
+  }
+  std::uint16_t slot = 0U;
+  const char *const begin = digits.data();
+  const char *const end = digits.data() + digits.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, slot);
+  if (ec != std::errc{} || ptr != end || slot >= kCampaignProgressMaxMissions) {
+    return std::nullopt;
+  }
+  return slot;
+}
+
+[[nodiscard]] std::optional<std::uint16_t>
+ResolveRosterMissionSlot(const std::string_view id,
+                         const std::span<const std::string_view> roster) noexcept {
+  if (id.empty() || roster.empty() ||
+      roster.size() > kCampaignProgressMaxMissions) {
+    return std::nullopt;
+  }
+  std::optional<std::uint16_t> matched;
+  for (std::size_t i = 0U; i < roster.size(); ++i) {
+    if (roster[i].empty()) {
+      return std::nullopt;
+    }
+    if (roster[i] == id) {
+      if (matched.has_value()) {
+        return std::nullopt;
+      }
+      matched = static_cast<std::uint16_t>(i);
+    }
+  }
+  return matched;
+}
+
+[[nodiscard]] const MissionProgressRecord *
+FindValidMissionRecord(const CampaignProgressState &progress,
+                       const std::uint16_t mission_slot) noexcept {
+  if (mission_slot >= kCampaignProgressMaxMissions) {
+    return nullptr;
+  }
+  for (const MissionProgressRecord &record : progress.missions) {
+    if (record.mission_slot == mission_slot &&
+        IsValidMissionProgressStatus(record.status)) {
+      return &record;
+    }
+  }
+  return nullptr;
+}
 } // namespace
+
+CampaignSummary
+ComputeCampaignSummary(const CampaignProgressState &progress) noexcept {
+  CampaignSummary summary{};
+  std::uint64_t seen_slots = 0ULL;
+  for (const MissionProgressRecord &record : progress.missions) {
+    if (record.mission_slot >= kCampaignProgressMaxMissions ||
+        !IsValidMissionProgressStatus(record.status)) {
+      continue;
+    }
+    const std::uint64_t slot_bit = std::uint64_t{1U} << record.mission_slot;
+    if ((seen_slots & slot_bit) != 0ULL) {
+      continue;
+    }
+    seen_slots |= slot_bit;
+
+    ++summary.total_missions_recorded;
+    switch (record.status) {
+    case MissionProgressStatus::Locked:
+      break;
+    case MissionProgressStatus::Unlocked:
+      ++summary.unlocked_missions;
+      break;
+    case MissionProgressStatus::Completed:
+      ++summary.completed_missions;
+      break;
+    }
+
+    const std::uint32_t bit_count =
+        static_cast<std::uint32_t>(std::popcount(record.checkpoint_mask));
+    summary.total_checkpoints_reached += bit_count;
+    summary.total_objectives_completed += bit_count;
+    summary.total_best_score += static_cast<std::uint64_t>(record.best_score);
+    summary.total_play_milliseconds +=
+        static_cast<std::uint64_t>(record.best_time_milliseconds);
+  }
+  summary.total_play_seconds = summary.total_play_milliseconds / 1000ULL;
+  return summary;
+}
+
+bool IsMissionSlotUnlocked(
+    const CampaignProgressState &progress, const std::uint16_t mission_slot,
+    const std::span<const std::uint16_t> required_prereq_slots) noexcept {
+  if (mission_slot >= kCampaignProgressMaxMissions) {
+    return false;
+  }
+
+  // Validate all prerequisites up front (reject out-of-range or self-prereq).
+  for (const std::uint16_t prereq_slot : required_prereq_slots) {
+    if (prereq_slot >= kCampaignProgressMaxMissions ||
+        prereq_slot == mission_slot) {
+      return false;
+    }
+  }
+
+  const MissionProgressRecord *const target =
+      FindValidMissionRecord(progress, mission_slot);
+  if (target != nullptr && (target->status == MissionProgressStatus::Unlocked ||
+                            target->status == MissionProgressStatus::Completed)) {
+    return true;
+  }
+
+  for (const std::uint16_t prereq_slot : required_prereq_slots) {
+    const MissionProgressRecord *const prereq =
+        FindValidMissionRecord(progress, prereq_slot);
+    if (prereq == nullptr ||
+        prereq->status != MissionProgressStatus::Completed) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsMissionUnlocked(
+    const CampaignProgressState &progress, const std::string_view mission_id,
+    const std::span<const std::string_view> required_prereq_ids) noexcept {
+  const auto target_slot = ParseCanonicalMissionSlotId(mission_id);
+  if (!target_slot.has_value()) {
+    return false;
+  }
+
+  std::array<std::uint16_t, kCampaignProgressMaxMissions> prereq_slots{};
+  if (required_prereq_ids.size() > prereq_slots.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < required_prereq_ids.size(); ++i) {
+    const auto slot = ParseCanonicalMissionSlotId(required_prereq_ids[i]);
+    if (!slot.has_value()) {
+      return false;
+    }
+    prereq_slots[i] = *slot;
+  }
+  return IsMissionSlotUnlocked(
+      progress, *target_slot,
+      std::span<const std::uint16_t>(prereq_slots.data(),
+                                     required_prereq_ids.size()));
+}
+
+bool IsMissionUnlocked(
+    const CampaignProgressState &progress, const std::string_view mission_id,
+    const std::span<const std::string_view> required_prereq_ids,
+    const std::span<const std::string_view> mission_roster) noexcept {
+  // Reject duplicate entries anywhere in the caller roster.
+  if (mission_roster.empty() ||
+      mission_roster.size() > kCampaignProgressMaxMissions) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < mission_roster.size(); ++i) {
+    if (mission_roster[i].empty()) {
+      return false;
+    }
+    for (std::size_t j = i + 1U; j < mission_roster.size(); ++j) {
+      if (mission_roster[i] == mission_roster[j]) {
+        return false;
+      }
+    }
+  }
+
+  const auto target_slot = ResolveRosterMissionSlot(mission_id, mission_roster);
+  if (!target_slot.has_value()) {
+    return false;
+  }
+
+  std::array<std::uint16_t, kCampaignProgressMaxMissions> prereq_slots{};
+  if (required_prereq_ids.size() > prereq_slots.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < required_prereq_ids.size(); ++i) {
+    const auto slot =
+        ResolveRosterMissionSlot(required_prereq_ids[i], mission_roster);
+    if (!slot.has_value()) {
+      return false;
+    }
+    prereq_slots[i] = *slot;
+  }
+  return IsMissionSlotUnlocked(
+      progress, *target_slot,
+      std::span<const std::uint16_t>(prereq_slots.data(),
+                                     required_prereq_ids.size()));
+}
+
+std::string FormatCampaignBriefLine(const CampaignProgressState &progress) {
+  const CampaignSummary summary = ComputeCampaignSummary(progress);
+  std::string line;
+  line.reserve(64U);
+  line += "CAMPAIGN ";
+  line += std::to_string(summary.completed_missions);
+  line += '/';
+  line += std::to_string(summary.total_missions_recorded);
+  line += " DONE  OBJ ";
+  line += std::to_string(summary.total_objectives_completed);
+  line += "  CHK ";
+  line += std::to_string(summary.total_checkpoints_reached);
+  line += "  TIME ";
+  line += std::to_string(summary.total_play_seconds);
+  line += 's';
+  return line;
+}
 
 std::string_view
 MissionProgressStatusName(const MissionProgressStatus status) noexcept {

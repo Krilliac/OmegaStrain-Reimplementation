@@ -23,10 +23,16 @@ using omega::persistence::SaveWriteCondition;
 using omega::profiles::CampaignProgress;
 using omega::profiles::CampaignProgressError;
 using omega::profiles::CampaignProgressErrorCode;
+using omega::profiles::CampaignProgressState;
 using omega::profiles::CampaignProgressStore;
+using omega::profiles::CampaignSummary;
 using omega::profiles::CharacterCatalog;
 using omega::profiles::CharacterId;
 using omega::profiles::CharacterMetadata;
+using omega::profiles::ComputeCampaignSummary;
+using omega::profiles::FormatCampaignBriefLine;
+using omega::profiles::IsMissionSlotUnlocked;
+using omega::profiles::IsMissionUnlocked;
 using omega::profiles::kCampaignProgressKeyBytes;
 using omega::profiles::kCampaignProgressMaxMissions;
 using omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
@@ -345,11 +351,167 @@ void TestValidationAndCorruptionRejections() {
   Check(!r && r.error().code == CampaignProgressErrorCode::CorruptRecord,
         "invalid stored status rejected as CorruptRecord");
 }
+
+void TestCampaignSummaryUnlockQueriesAndBriefLine() {
+  // 1. Empty state summary & brief line.
+  {
+    const CampaignProgressState empty{};
+    const CampaignSummary sum = ComputeCampaignSummary(empty);
+    Check(sum.total_missions_recorded == 0U && sum.completed_missions == 0U &&
+              sum.unlocked_missions == 0U &&
+              sum.total_objectives_completed == 0U &&
+              sum.total_checkpoints_reached == 0U &&
+              sum.total_best_score == 0U && sum.total_play_milliseconds == 0U &&
+              sum.total_play_seconds == 0U,
+          "empty campaign progress summarizes to all zeros");
+    Check(FormatCampaignBriefLine(empty) ==
+              "CAMPAIGN 0/0 DONE  OBJ 0  CHK 0  TIME 0s",
+          "empty campaign brief line matches exact deterministic format");
+    Check(IsMissionUnlocked(empty, "mission_0", {}),
+          "root mission with empty prerequisites is unlocked on fresh state");
+    const std::array<std::string_view, 1U> req0{"mission_0"};
+    Check(!IsMissionUnlocked(empty, "mission_1", req0),
+          "mission with uncompleted prerequisite is locked on fresh state");
+  }
+
+  // 2. Populated multi-mission state summary, bitmask popcount, and play time.
+  CampaignProgressState state{
+      .missions =
+          {
+              MissionProgressRecord{.mission_slot = 0U,
+                                    .status = MissionProgressStatus::Completed,
+                                    .best_score = 4'200U,
+                                    .best_time_milliseconds = 95'400U,
+                                    .checkpoint_mask = 0b0111U}, // 3 bits
+              MissionProgressRecord{.mission_slot = 1U,
+                                    .status = MissionProgressStatus::Completed,
+                                    .best_score = 5'800U,
+                                    .best_time_milliseconds = 82'600U,
+                                    .checkpoint_mask = 0b1111U}, // 4 bits
+              MissionProgressRecord{.mission_slot = 2U,
+                                    .status = MissionProgressStatus::Unlocked,
+                                    .best_score = 0U,
+                                    .best_time_milliseconds = 12'000U,
+                                    .checkpoint_mask = 0b0001U}, // 1 bit
+              MissionProgressRecord{.mission_slot = 3U,
+                                    .status = MissionProgressStatus::Locked,
+                                    .best_score = 0U,
+                                    .best_time_milliseconds = 0U,
+                                    .checkpoint_mask = 0U},
+          },
+      .updated_unix_milliseconds = 10'000U,
+  };
+
+  const CampaignSummary sum = ComputeCampaignSummary(state);
+  Check(sum.total_missions_recorded == 4U && sum.completed_missions == 2U &&
+            sum.unlocked_missions == 1U &&
+            sum.total_objectives_completed == 8U &&
+            sum.total_checkpoints_reached == 8U &&
+            sum.total_best_score == 10'000U &&
+            sum.total_play_milliseconds == 190'000U &&
+            sum.total_play_seconds == 190U,
+        "populated campaign summary aggregates exact counts, bits, score, and time");
+  Check(FormatCampaignBriefLine(state) ==
+            "CAMPAIGN 2/4 DONE  OBJ 8  CHK 8  TIME 190s",
+        "populated campaign brief line matches exact deterministic format");
+
+  // 3. Canonical slot-ID IsMissionUnlocked (mission_N / slot_N / N).
+  {
+    const std::array<std::string_view, 2U> both_done{"mission_0", "slot_1"};
+    Check(IsMissionUnlocked(state, "3", both_done),
+          "mission 3 unlocks once both prerequisites 0 and 1 are completed");
+
+    const std::array<std::string_view, 2U> one_unfinished{"mission_0",
+                                                          "mission_2"};
+    Check(!IsMissionUnlocked(state, "mission_3", one_unfinished),
+          "mission 3 stays locked when prereq mission_2 is only Unlocked");
+
+    // Explicitly Unlocked mission 2 remains unlocked even with an uncompleted prereq.
+    const std::array<std::string_view, 1U> req3{"mission_3"};
+    Check(IsMissionUnlocked(state, "mission_2", req3),
+          "explicitly Unlocked mission stays unlocked");
+
+    // Reject malformed, leading-zero, out-of-range, and self-referential IDs.
+    const std::array<std::string_view, 1U> self_req{"mission_4"};
+    Check(!IsMissionUnlocked(state, "mission_4", self_req),
+          "self-referential prerequisite fails closed");
+    Check(!IsMissionUnlocked(state, "mission_64", {}),
+          "out-of-range mission_64 fails closed");
+    Check(!IsMissionUnlocked(state, "mission_01", {}),
+          "leading-zero mission_01 fails closed");
+    Check(!IsMissionUnlocked(state, "", {}), "empty mission_id fails closed");
+    Check(!IsMissionUnlocked(state, "unknown_level", {}),
+          "non-canonical mission_id without roster fails closed");
+    const std::array<std::string_view, 1U> bad_prereq{"bad_prereq"};
+    Check(!IsMissionUnlocked(state, "mission_0", bad_prereq),
+          "malformed prerequisite ID fails closed");
+  }
+
+  // 4. Data-driven roster overload (arbitrary clean-room scene IDs).
+  {
+    const std::array<std::string_view, 4U> roster{
+        "training_courtyard",
+        "dockyard_infiltration",
+        "research_facility",
+        "final_extraction",
+    };
+    const std::array<std::string_view, 2U> done_prereqs{
+        "training_courtyard", "dockyard_infiltration"};
+    Check(IsMissionUnlocked(state, "final_extraction", done_prereqs, roster),
+          "roster-mapped mission unlocks when all prereq IDs are completed");
+
+    const std::array<std::string_view, 1U> incomplete_prereq{
+        "research_facility"};
+    Check(!IsMissionUnlocked(state, "final_extraction", incomplete_prereq,
+                             roster),
+          "roster-mapped mission stays locked while prereq is not completed");
+
+    Check(!IsMissionUnlocked(state, "not_in_roster", {}, roster),
+          "unknown roster mission ID fails closed");
+
+    const std::array<std::string_view, 2U> dup_roster{"training_courtyard",
+                                                      "training_courtyard"};
+    Check(!IsMissionUnlocked(state, "training_courtyard", {}, dup_roster),
+          "duplicate entries in roster fail closed");
+  }
+
+  // 5. Slot-based overload and resilience against unvalidated duplicate/invalid slots.
+  {
+    const std::array<std::uint16_t, 2U> slot_prereqs{0U, 1U};
+    Check(IsMissionSlotUnlocked(state, 3U, slot_prereqs),
+          "IsMissionSlotUnlocked succeeds when prerequisite slots are Completed");
+    Check(!IsMissionSlotUnlocked(state, 64U, {}),
+          "IsMissionSlotUnlocked rejects out-of-range slot 64");
+
+    CampaignProgressState dirty = state;
+    dirty.missions.push_back(MissionProgressRecord{
+        .mission_slot = 0U, // duplicate slot 0
+        .status = MissionProgressStatus::Completed,
+        .best_score = 99'999U,
+        .best_time_milliseconds = 99'999U,
+        .checkpoint_mask = 0xFFFFFFFFU,
+    });
+    dirty.missions.push_back(MissionProgressRecord{
+        .mission_slot = 70U, // out-of-range slot
+        .status = MissionProgressStatus::Completed,
+        .best_score = 50'000U,
+    });
+    dirty.missions.push_back(MissionProgressRecord{
+        .mission_slot = 5U,
+        .status = static_cast<MissionProgressStatus>(99U), // invalid status
+        .best_score = 50'000U,
+    });
+    const CampaignSummary clean_sum = ComputeCampaignSummary(dirty);
+    Check(clean_sum == sum,
+          "ComputeCampaignSummary ignores duplicate, out-of-range, and invalid-status records");
+  }
+}
 } // namespace
 
 int main() {
   TestRoundTripReopenAndRevisionChecks();
   TestValidationAndCorruptionRejections();
+  TestCampaignSummaryUnlockQueriesAndBriefLine();
   if (g_failures != 0) {
     std::cerr << g_failures << " campaign_progress failure(s)\n";
     return 1;

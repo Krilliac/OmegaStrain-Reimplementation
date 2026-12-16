@@ -46,4 +46,10 @@ namespace omega::tool
 // `..` traversal, and prints ONLY a deterministic path-free aggregate JSON
 // summary on stdout.
 [[nodiscard]] int InspectOosceneFile(const std::filesystem::path& scene_path);
+
+// Bounded single-read validation of a self-contained glTF 2.0 .glb binary via
+// asset::ImportSpatialMeshFromGlb. Rejects ancestor/leaf symlinks, junctions,
+// and `..` traversal, and prints ONLY a deterministic path-free aggregate JSON
+// summary on stdout.
+[[nodiscard]] int ValidateGlbFile(const std::filesystem::path& glb_path);
 } // namespace omega::tool

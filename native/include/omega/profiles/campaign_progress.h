@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <expected>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -60,6 +61,58 @@ struct CampaignProgress {
 
   [[nodiscard]] bool operator==(const CampaignProgress &) const = default;
 };
+
+using CampaignProgressState = CampaignProgress;
+
+// Clean-room aggregate summary derived purely from recorded MissionProgressRecord
+// entries (zero retail campaign IDs or hardcoded mission tables).
+struct CampaignSummary final {
+  std::uint32_t total_missions_recorded = 0U;
+  std::uint32_t completed_missions = 0U;
+  std::uint32_t unlocked_missions = 0U;
+  std::uint32_t total_objectives_completed = 0U;
+  std::uint32_t total_checkpoints_reached = 0U;
+  std::uint64_t total_best_score = 0U;
+  std::uint64_t total_play_milliseconds = 0U;
+  std::uint64_t total_play_seconds = 0U;
+
+  [[nodiscard]] bool operator==(const CampaignSummary &) const noexcept = default;
+};
+
+// [any thread; reentrant] Aggregates mission, objective/checkpoint bitmask, score,
+// and play-time totals across valid unique slots (< 64) in `progress`.
+[[nodiscard]] CampaignSummary
+ComputeCampaignSummary(const CampaignProgressState &progress) noexcept;
+
+// [any thread; reentrant] Returns true when `mission_slot` (< 64) is either
+// explicitly recorded as Unlocked/Completed in `progress` OR every slot in
+// `required_prereq_slots` is recorded as Completed (rejecting self-dependencies
+// and out-of-range slots >= 64).
+[[nodiscard]] bool IsMissionSlotUnlocked(
+    const CampaignProgressState &progress, std::uint16_t mission_slot,
+    std::span<const std::uint16_t> required_prereq_slots) noexcept;
+
+// [any thread; reentrant] Data-driven string-ID mission unlock query using
+// canonical slot identifiers ("0".."63", "slot_0".."slot_63", or
+// "mission_0".."mission_63"). Fails closed (false) on empty, malformed,
+// self-referential, or out-of-range IDs.
+[[nodiscard]] bool IsMissionUnlocked(
+    const CampaignProgressState &progress, std::string_view mission_id,
+    std::span<const std::string_view> required_prereq_ids) noexcept;
+
+// [any thread; reentrant] Data-driven mission unlock query resolving arbitrary
+// clean-room mission IDs through a caller-provided ordered `mission_roster`
+// (index == mission_slot < 64). Fails closed (false) on unknown, duplicate, or
+// out-of-range IDs.
+[[nodiscard]] bool IsMissionUnlocked(
+    const CampaignProgressState &progress, std::string_view mission_id,
+    std::span<const std::string_view> required_prereq_ids,
+    std::span<const std::string_view> mission_roster) noexcept;
+
+// [any thread; reentrant] Formats a compact, deterministic, identity-free ASCII
+// campaign summary line suitable for HUD/CLI display.
+[[nodiscard]] std::string
+FormatCampaignBriefLine(const CampaignProgressState &progress);
 
 struct CampaignProgressSnapshot {
   ProfileId profile_id;
