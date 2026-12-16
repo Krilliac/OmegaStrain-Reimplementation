@@ -87,7 +87,7 @@ static_assert(std::numeric_limits<float>::is_iec559);
 [[nodiscard]] bool IsValidChunkKindByte(const std::uint8_t value) noexcept
 {
     return value >= static_cast<std::uint8_t>(CookedChunkKind::SpatialMesh) &&
-           value <= static_cast<std::uint8_t>(CookedChunkKind::Model);
+           value <= static_cast<std::uint8_t>(CookedChunkKind::AnimationClip);
 }
 
 // ============================================================================
@@ -1410,6 +1410,247 @@ private:
     return model;
 }
 
+[[nodiscard]] bool IsUnitQuaternionXYZW(const std::array<float, 4>& q) noexcept
+{
+    for (const float v : q)
+    {
+        if (!std::isfinite(v))
+            return false;
+    }
+    const double x = static_cast<double>(q[0U]);
+    const double y = static_cast<double>(q[1U]);
+    const double z = static_cast<double>(q[2U]);
+    const double w = static_cast<double>(q[3U]);
+    const double norm_sq = x * x + y * y + z * z + w * w;
+    if (!(norm_sq > 0.0) || !std::isfinite(norm_sq))
+        return false;
+    const double norm = std::sqrt(norm_sq);
+    return std::fabs(norm - 1.0) <= static_cast<double>(kCookedAnimationMaxQuaternionNormDeviation);
+}
+
+[[nodiscard]] std::expected<void, CookedContainerError> EncodeAnimationClip(
+    const CookedAnimationClipIR& clip, const CookedContainerLimits& limits, ByteWriter& writer)
+{
+    if (!std::isfinite(clip.duration_seconds))
+        return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+    if (clip.duration_seconds < 0.0F ||
+        clip.duration_seconds > kCookedAnimationMaxDurationSeconds)
+    {
+        return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+    }
+    if (clip.joint_count > kMaximumSkeletonJoints ||
+        clip.joint_count > limits.maximum_elements_per_vector)
+    {
+        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    }
+    if (clip.tracks.size() > kMaximumSkeletonJoints ||
+        clip.tracks.size() > limits.maximum_elements_per_vector)
+    {
+        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    }
+    if (clip.tracks.size() > clip.joint_count)
+        return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+
+    if (auto ok = writer.WriteString(clip.clip_name, limits.maximum_string_bytes); !ok)
+        return ok;
+    if (auto ok = writer.WriteFiniteFloat(clip.duration_seconds); !ok)
+        return ok;
+    if (auto ok = writer.WriteU8(clip.looping ? 1U : 0U); !ok)
+        return ok;
+    if (auto ok = writer.WriteU32(clip.joint_count); !ok)
+        return ok;
+    if (auto ok = writer.WriteU32(static_cast<std::uint32_t>(clip.tracks.size())); !ok)
+        return ok;
+
+    std::array<bool, kMaximumSkeletonJoints> seen_joints{};
+    for (const CookedAnimationTrackIR& track : clip.tracks)
+    {
+        if (track.joint_index >= clip.joint_count)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (seen_joints[track.joint_index])
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        seen_joints[track.joint_index] = true;
+
+        if (track.keyframes.empty())
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (track.keyframes.size() > kMaximumClipKeyframes ||
+            track.keyframes.size() > limits.maximum_elements_per_vector)
+        {
+            return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+        }
+
+        if (auto ok = writer.WriteU32(track.joint_index); !ok)
+            return ok;
+        if (auto ok = writer.WriteU32(static_cast<std::uint32_t>(track.keyframes.size())); !ok)
+            return ok;
+
+        float prev_time = 0.0F;
+        for (std::size_t k = 0U; k < track.keyframes.size(); ++k)
+        {
+            const CookedAnimationKeyframeIR& kf = track.keyframes[k];
+            if (!std::isfinite(kf.time_seconds))
+                return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+            if (kf.time_seconds < 0.0F || kf.time_seconds > clip.duration_seconds)
+                return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+            if (k > 0U && kf.time_seconds < prev_time)
+                return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+            prev_time = kf.time_seconds;
+
+            for (const float v : kf.translation)
+            {
+                if (!std::isfinite(v))
+                    return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+            }
+            for (const float v : kf.rotation_xyzw)
+            {
+                if (!std::isfinite(v))
+                    return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+            }
+            if (!IsUnitQuaternionXYZW(kf.rotation_xyzw))
+                return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+            for (const float v : kf.scale)
+            {
+                if (!std::isfinite(v))
+                    return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+            }
+
+            if (auto ok = writer.WriteFiniteFloat(kf.time_seconds); !ok)
+                return ok;
+            for (const float v : kf.translation)
+            {
+                if (auto ok = writer.WriteFiniteFloat(v); !ok)
+                    return ok;
+            }
+            for (const float v : kf.rotation_xyzw)
+            {
+                if (auto ok = writer.WriteFiniteFloat(v); !ok)
+                    return ok;
+            }
+            for (const float v : kf.scale)
+            {
+                if (auto ok = writer.WriteFiniteFloat(v); !ok)
+                    return ok;
+            }
+        }
+    }
+    return {};
+}
+
+[[nodiscard]] std::expected<CookedAnimationClipIR, CookedContainerError> DecodeAnimationClip(
+    ByteReader& reader, const CookedContainerLimits& limits)
+{
+    CookedAnimationClipIR clip;
+    auto clip_name = reader.ReadString(limits.maximum_string_bytes);
+    if (!clip_name)
+        return std::unexpected(clip_name.error());
+    clip.clip_name = std::move(*clip_name);
+
+    auto duration = reader.ReadFiniteFloat();
+    if (!duration)
+        return std::unexpected(duration.error());
+    if (*duration < 0.0F || *duration > kCookedAnimationMaxDurationSeconds)
+        return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+    clip.duration_seconds = *duration;
+
+    auto looping_byte = reader.ReadU8();
+    if (!looping_byte)
+        return std::unexpected(looping_byte.error());
+    if (*looping_byte > 1U)
+        return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+    clip.looping = (*looping_byte == 1U);
+
+    auto joint_count = reader.ReadU32();
+    if (!joint_count)
+        return std::unexpected(joint_count.error());
+    if (*joint_count > kMaximumSkeletonJoints ||
+        *joint_count > limits.maximum_elements_per_vector)
+    {
+        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    }
+    clip.joint_count = *joint_count;
+
+    auto track_count = reader.ReadU32();
+    if (!track_count)
+        return std::unexpected(track_count.error());
+    const std::uint32_t max_tracks =
+        std::min<std::uint32_t>(kMaximumSkeletonJoints, limits.maximum_elements_per_vector);
+    // Minimum per-track wire footprint: joint_index(4) + kf_count(4) + 1 keyframe(44) = 52 bytes.
+    if (auto ok = CheckVectorReserve(*track_count, max_tracks, reader, 52ULL); !ok)
+        return std::unexpected(ok.error());
+    if (*track_count > clip.joint_count)
+        return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+
+    clip.tracks.reserve(*track_count);
+    std::array<bool, kMaximumSkeletonJoints> seen_joints{};
+    const std::uint32_t max_keyframes =
+        std::min<std::uint32_t>(kMaximumClipKeyframes, limits.maximum_elements_per_vector);
+
+    for (std::uint32_t t = 0U; t < *track_count; ++t)
+    {
+        auto joint_index = reader.ReadU32();
+        if (!joint_index)
+            return std::unexpected(joint_index.error());
+        if (*joint_index >= clip.joint_count || seen_joints[*joint_index])
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        seen_joints[*joint_index] = true;
+
+        auto keyframe_count = reader.ReadU32();
+        if (!keyframe_count)
+            return std::unexpected(keyframe_count.error());
+        if (*keyframe_count == 0U)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        // Each keyframe is exactly 11 IEEE-754 floats = 44 bytes on the wire.
+        if (auto ok = CheckVectorReserve(*keyframe_count, max_keyframes, reader, 44ULL); !ok)
+            return std::unexpected(ok.error());
+
+        CookedAnimationTrackIR track;
+        track.joint_index = *joint_index;
+        track.keyframes.reserve(*keyframe_count);
+
+        float prev_time = 0.0F;
+        for (std::uint32_t k = 0U; k < *keyframe_count; ++k)
+        {
+            CookedAnimationKeyframeIR kf;
+            auto time_val = reader.ReadFiniteFloat();
+            if (!time_val)
+                return std::unexpected(time_val.error());
+            if (*time_val < 0.0F || *time_val > clip.duration_seconds)
+                return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+            if (k > 0U && *time_val < prev_time)
+                return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+            prev_time = *time_val;
+            kf.time_seconds = *time_val;
+
+            for (float& v : kf.translation)
+            {
+                auto read_v = reader.ReadFiniteFloat();
+                if (!read_v)
+                    return std::unexpected(read_v.error());
+                v = *read_v;
+            }
+            for (float& v : kf.rotation_xyzw)
+            {
+                auto read_v = reader.ReadFiniteFloat();
+                if (!read_v)
+                    return std::unexpected(read_v.error());
+                v = *read_v;
+            }
+            if (!IsUnitQuaternionXYZW(kf.rotation_xyzw))
+                return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+            for (float& v : kf.scale)
+            {
+                auto read_v = reader.ReadFiniteFloat();
+                if (!read_v)
+                    return std::unexpected(read_v.error());
+                v = *read_v;
+            }
+            track.keyframes.push_back(kf);
+        }
+        clip.tracks.push_back(std::move(track));
+    }
+    return clip;
+}
+
 [[nodiscard]] std::expected<std::vector<std::byte>, CookedContainerError> EncodeChunkPayload(
     const CookedChunkPayload& payload, const CookedContainerLimits& limits)
 {
@@ -1427,6 +1668,8 @@ private:
                 return EncodeMonoPcm16(value, limits, writer);
             else if constexpr (std::is_same_v<T, ModelIR>)
                 return EncodeModel(value, limits, writer);
+            else if constexpr (std::is_same_v<T, CookedAnimationClipIR>)
+                return EncodeAnimationClip(value, limits, writer);
         },
         payload);
     if (!status)
@@ -1480,6 +1723,14 @@ private:
         if (!model)
             return std::unexpected(model.error());
         decoded = std::move(*model);
+        break;
+    }
+    case CookedChunkKind::AnimationClip:
+    {
+        auto clip = DecodeAnimationClip(reader, limits);
+        if (!clip)
+            return std::unexpected(clip.error());
+        decoded = std::move(*clip);
         break;
     }
     default:

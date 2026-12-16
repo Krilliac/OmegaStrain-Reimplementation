@@ -3,6 +3,7 @@
 #include "omega/asset/model_ir_validate.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@ namespace
     case asset::CookedChunkKind::TextureStorage:
     case asset::CookedChunkKind::MonoPcm16:
     case asset::CookedChunkKind::Model:
+    case asset::CookedChunkKind::AnimationClip:
         return true;
     }
     return false;
@@ -518,6 +520,133 @@ namespace
         return total_bytes;
     }
 
+    if (const auto* clip = std::get_if<asset::CookedAnimationClipIR>(&chunk.payload))
+    {
+        if (clip->clip_name.size() > static_cast<std::size_t>(limits.maximum_string_bytes) ||
+            !CheckedAddU64(total_bytes, static_cast<std::uint64_t>(clip->clip_name.size()),
+                           total_bytes))
+        {
+            return std::unexpected(CookedCacheError{
+                .code = CookedCacheErrorCode::BudgetExceeded,
+                .message = "animation clip name exceeds string budget",
+            });
+        }
+        if (!std::isfinite(clip->duration_seconds) || clip->duration_seconds < 0.0F ||
+            clip->duration_seconds > asset::kCookedAnimationMaxDurationSeconds)
+        {
+            return std::unexpected(CookedCacheError{
+                .code = CookedCacheErrorCode::InvalidSemanticData,
+                .message = "animation clip duration is invalid",
+            });
+        }
+        if (clip->joint_count > asset::kMaximumSkeletonJoints ||
+            clip->joint_count > limits.maximum_elements_per_vector ||
+            clip->tracks.size() > asset::kMaximumSkeletonJoints ||
+            !add_vec_bytes(clip->tracks.size(), sizeof(asset::CookedAnimationTrackIR)))
+        {
+            return std::unexpected(CookedCacheError{
+                .code = CookedCacheErrorCode::BudgetExceeded,
+                .message = "animation clip joint or track count exceeds budget",
+            });
+        }
+        if (clip->tracks.size() > clip->joint_count)
+        {
+            return std::unexpected(CookedCacheError{
+                .code = CookedCacheErrorCode::InvalidSemanticData,
+                .message = "animation clip track count exceeds joint count",
+            });
+        }
+
+        std::array<bool, asset::kMaximumSkeletonJoints> seen_joints{};
+        for (const asset::CookedAnimationTrackIR& track : clip->tracks)
+        {
+            if (track.joint_index >= clip->joint_count || seen_joints[track.joint_index])
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidSemanticData,
+                    .message = "animation clip track joint_index is out of range or duplicated",
+                });
+            }
+            seen_joints[track.joint_index] = true;
+
+            if (track.keyframes.empty())
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidSemanticData,
+                    .message = "animation clip track contains no keyframes",
+                });
+            }
+            if (track.keyframes.size() > asset::kMaximumClipKeyframes ||
+                !add_vec_bytes(track.keyframes.size(), sizeof(asset::CookedAnimationKeyframeIR)))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::BudgetExceeded,
+                    .message = "animation clip track keyframes exceed budget",
+                });
+            }
+
+            float prev_time = 0.0F;
+            for (std::size_t k = 0U; k < track.keyframes.size(); ++k)
+            {
+                const asset::CookedAnimationKeyframeIR& kf = track.keyframes[k];
+                if (!std::isfinite(kf.time_seconds) || kf.time_seconds < 0.0F ||
+                    kf.time_seconds > clip->duration_seconds ||
+                    (k > 0U && kf.time_seconds < prev_time))
+                {
+                    return std::unexpected(CookedCacheError{
+                        .code = CookedCacheErrorCode::InvalidSemanticData,
+                        .message = "animation clip keyframe timestamp is invalid or non-monotonic",
+                    });
+                }
+                prev_time = kf.time_seconds;
+
+                for (const float v : kf.translation)
+                {
+                    if (!std::isfinite(v))
+                    {
+                        return std::unexpected(CookedCacheError{
+                            .code = CookedCacheErrorCode::InvalidSemanticData,
+                            .message = "animation clip keyframe translation is non-finite",
+                        });
+                    }
+                }
+                for (const float v : kf.scale)
+                {
+                    if (!std::isfinite(v))
+                    {
+                        return std::unexpected(CookedCacheError{
+                            .code = CookedCacheErrorCode::InvalidSemanticData,
+                            .message = "animation clip keyframe scale is non-finite",
+                        });
+                    }
+                }
+                double norm_sq = 0.0;
+                for (const float v : kf.rotation_xyzw)
+                {
+                    if (!std::isfinite(v))
+                    {
+                        return std::unexpected(CookedCacheError{
+                            .code = CookedCacheErrorCode::InvalidSemanticData,
+                            .message = "animation clip keyframe rotation is non-finite",
+                        });
+                    }
+                    const double vd = static_cast<double>(v);
+                    norm_sq += vd * vd;
+                }
+                if (!(norm_sq > 0.0) || !std::isfinite(norm_sq) ||
+                    std::fabs(std::sqrt(norm_sq) - 1.0) >
+                        static_cast<double>(asset::kCookedAnimationMaxQuaternionNormDeviation))
+                {
+                    return std::unexpected(CookedCacheError{
+                        .code = CookedCacheErrorCode::InvalidSemanticData,
+                        .message = "animation clip keyframe rotation is not a unit quaternion",
+                    });
+                }
+            }
+        }
+        return total_bytes;
+    }
+
     return std::unexpected(CookedCacheError{
         .code = CookedCacheErrorCode::InvalidSemanticData,
         .message = "unrecognized cooked chunk payload type",
@@ -816,6 +945,31 @@ std::shared_ptr<const asset::ModelIR> CookedAssetSnapshot::FindModel(
     return AliasTypedChunk<asset::ModelIR>(Find(asset::CookedChunkKind::Model, key));
 }
 
+std::shared_ptr<const asset::CookedAnimationClipIR> CookedAssetSnapshot::FindAnimationClip(
+    const std::string_view key) const noexcept
+{
+    return AliasTypedChunk<asset::CookedAnimationClipIR>(
+        Find(asset::CookedChunkKind::AnimationClip, key));
+}
+
+std::shared_ptr<const asset::CookedAnimationClipIR> CookedAssetSnapshot::FindAnimationClipByName(
+    const std::string_view clip_name) const noexcept
+{
+    const auto start = std::lower_bound(
+        entries_.begin(), entries_.end(), asset::CookedChunkKind::AnimationClip,
+        [](const Entry& entry, const asset::CookedChunkKind target) {
+            return static_cast<std::uint8_t>(entry.kind) < static_cast<std::uint8_t>(target);
+        });
+    for (auto it = start;
+         it != entries_.end() && it->kind == asset::CookedChunkKind::AnimationClip; ++it)
+    {
+        const auto* clip = std::get_if<asset::CookedAnimationClipIR>(&it->chunk->payload);
+        if (clip != nullptr && std::string_view(clip->clip_name) == clip_name)
+            return std::shared_ptr<const asset::CookedAnimationClipIR>(it->chunk, clip);
+    }
+    return nullptr;
+}
+
 // ============================================================================
 // CookedAssetCache
 // ============================================================================
@@ -1093,5 +1247,21 @@ std::shared_ptr<const asset::ModelIR> CookedAssetCache::FindModel(
     if (!active_snapshot_)
         return nullptr;
     return active_snapshot_->FindModel(key);
+}
+
+std::shared_ptr<const asset::CookedAnimationClipIR> CookedAssetCache::FindAnimationClip(
+    const std::string_view key) const noexcept
+{
+    if (!active_snapshot_)
+        return nullptr;
+    return active_snapshot_->FindAnimationClip(key);
+}
+
+std::shared_ptr<const asset::CookedAnimationClipIR> CookedAssetCache::FindAnimationClipByName(
+    const std::string_view clip_name) const noexcept
+{
+    if (!active_snapshot_)
+        return nullptr;
+    return active_snapshot_->FindAnimationClipByName(clip_name);
 }
 } // namespace omega::runtime

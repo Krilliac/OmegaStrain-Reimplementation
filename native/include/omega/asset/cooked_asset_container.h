@@ -31,6 +31,38 @@ inline constexpr std::uint32_t kCookedContainerFormatVersion = 1U;
 inline constexpr std::size_t kCookedContainerDigestBytes = 32U;
 inline constexpr std::size_t kCookedContainerHeaderBytes = 56U;
 inline constexpr std::size_t kMaximumCookedAssetKeyBytes = 256U;
+inline constexpr float kCookedAnimationMaxDurationSeconds = 3600.0F;
+inline constexpr float kCookedAnimationMaxQuaternionNormDeviation = 1.0e-3F;
+
+// Project-owned cooked skeletal animation clip IR (independent of omega_runtime).
+struct CookedAnimationKeyframeIR
+{
+    float time_seconds = 0.0F;
+    std::array<float, 3> translation{0.0F, 0.0F, 0.0F};
+    std::array<float, 4> rotation_xyzw{0.0F, 0.0F, 0.0F, 1.0F};
+    std::array<float, 3> scale{1.0F, 1.0F, 1.0F};
+
+    bool operator==(const CookedAnimationKeyframeIR&) const = default;
+};
+
+struct CookedAnimationTrackIR
+{
+    std::uint32_t joint_index = 0U;
+    std::vector<CookedAnimationKeyframeIR> keyframes;
+
+    bool operator==(const CookedAnimationTrackIR&) const = default;
+};
+
+struct CookedAnimationClipIR
+{
+    std::string clip_name;
+    float duration_seconds = 0.0F;
+    bool looping = false;
+    std::uint32_t joint_count = 0U;
+    std::vector<CookedAnimationTrackIR> tracks;
+
+    bool operator==(const CookedAnimationClipIR&) const = default;
+};
 
 enum class CookedChunkKind : std::uint8_t
 {
@@ -39,6 +71,7 @@ enum class CookedChunkKind : std::uint8_t
     TextureStorage = 3U,
     MonoPcm16 = 4U,
     Model = 5U,
+    AnimationClip = 6U,
 };
 
 using CookedChunkPayload = std::variant<
@@ -46,7 +79,8 @@ using CookedChunkPayload = std::variant<
     MaterialCatalogIR,
     TextureStorageIR,
     MonoPcm16IR,
-    ModelIR>;
+    ModelIR,
+    CookedAnimationClipIR>;
 
 struct CookedAssetChunk
 {
@@ -207,6 +241,8 @@ struct CookedContainerError
         return CookedChunkKind::MonoPcm16;
     case 4U:
         return CookedChunkKind::Model;
+    case 5U:
+        return CookedChunkKind::AnimationClip;
     default:
         return CookedChunkKind::SpatialMesh;
     }

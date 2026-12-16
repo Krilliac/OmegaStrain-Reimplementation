@@ -1281,6 +1281,254 @@ void TestModelIrInvariantParity()
         }
     }
 }
+
+[[nodiscard]] CookedAnimationClipIR MakeSampleAnimationClip(
+    const std::string_view name = "humanoid_walk", const float duration = 1.25F)
+{
+    CookedAnimationClipIR clip{};
+    clip.clip_name = std::string(name);
+    clip.duration_seconds = duration;
+    clip.looping = true;
+    clip.joint_count = 4U;
+
+    const float half_sqrt2 = 0.70710678F;
+    CookedAnimationTrackIR root_track{};
+    root_track.joint_index = 0U;
+    root_track.keyframes = {
+        CookedAnimationKeyframeIR{
+            .time_seconds = 0.0F,
+            .translation = {0.0F, 0.0F, 0.0F},
+            .rotation_xyzw = {0.0F, 0.0F, 0.0F, 1.0F},
+            .scale = {1.0F, 1.0F, 1.0F},
+        },
+        CookedAnimationKeyframeIR{
+            .time_seconds = 0.5F,
+            .translation = {0.0F, 0.5F, 0.05F},
+            .rotation_xyzw = {0.0F, 0.0F, half_sqrt2, half_sqrt2},
+            .scale = {1.0F, 1.0F, 1.0F},
+        },
+        // Equal timestamp exercises monotonically non-decreasing allowance.
+        CookedAnimationKeyframeIR{
+            .time_seconds = 0.5F,
+            .translation = {0.0F, 0.5F, 0.05F},
+            .rotation_xyzw = {0.0F, 0.0F, half_sqrt2, half_sqrt2},
+            .scale = {1.0F, 1.0F, 1.0F},
+        },
+        CookedAnimationKeyframeIR{
+            .time_seconds = duration,
+            .translation = {0.0F, 1.0F, 0.0F},
+            .rotation_xyzw = {0.0F, 0.0F, 0.0F, 1.0F},
+            .scale = {1.0F, 1.0F, 1.0F},
+        },
+    };
+
+    CookedAnimationTrackIR limb_track{};
+    limb_track.joint_index = 3U;
+    limb_track.keyframes = {
+        CookedAnimationKeyframeIR{
+            .time_seconds = 0.0F,
+            .translation = {0.25F, 0.0F, 1.0F},
+            .rotation_xyzw = {0.0F, 0.0F, 0.0F, 1.0F},
+            .scale = {1.0F, 1.0F, 1.0F},
+        },
+        CookedAnimationKeyframeIR{
+            .time_seconds = duration,
+            .translation = {0.25F, 0.0F, 1.0F},
+            .rotation_xyzw = {half_sqrt2, 0.0F, 0.0F, half_sqrt2},
+            .scale = {1.0F, 1.0F, 1.0F},
+        },
+    };
+
+    clip.tracks = {std::move(root_track), std::move(limb_track)};
+    return clip;
+}
+
+void TestAnimationClipChunkRoundTripAndHardening()
+{
+    // 1. Round-trip + bit-determinism alongside existing chunk kinds.
+    {
+        CookedAssetPackage pkg = MakeFullScenePackage();
+        pkg.chunks.push_back(CookedAssetChunk{
+            .key = "anim/humanoid_walk",
+            .payload = MakeSampleAnimationClip("humanoid_walk", 1.25F),
+        });
+        pkg.chunks.push_back(CookedAssetChunk{
+            .key = "anim/empty_pose",
+            .payload = CookedAnimationClipIR{
+                .clip_name = "empty_pose",
+                .duration_seconds = 0.0F,
+                .looping = false,
+                .joint_count = 0U,
+                .tracks = {},
+            },
+        });
+
+        const auto bytes1 = SerializeCookedPackage(pkg);
+        const auto bytes2 = SerializeCookedPackage(pkg);
+        Expect(bytes1.has_value() && bytes2.has_value(), "Package with AnimationClip serializes");
+        if (bytes1 && bytes2)
+        {
+            Expect(*bytes1 == *bytes2, "AnimationClip OOCOOK01 serialization is bit-identical");
+            const auto decoded = DeserializeCookedPackage(*bytes1);
+            Expect(decoded.has_value(), "Package with AnimationClip deserializes cleanly");
+            if (decoded)
+            {
+                bool found_walk = false;
+                for (const CookedAssetChunk& chunk : decoded->chunks)
+                {
+                    if (chunk.key == "anim/humanoid_walk")
+                    {
+                        const auto* clip = std::get_if<CookedAnimationClipIR>(&chunk.payload);
+                        Expect(clip != nullptr && *clip == MakeSampleAnimationClip("humanoid_walk", 1.25F),
+                               "Decoded CookedAnimationClipIR matches source exactly");
+                        found_walk = true;
+                    }
+                }
+                Expect(found_walk, "Found decoded AnimationClip chunk in package");
+            }
+        }
+    }
+
+    // 2. DoS count-bomb wire payloads rejected BEFORE reserve() with TruncatedInput.
+    {
+        // Inflated track_count = 256 on tiny payload.
+        std::vector<std::byte> payload;
+        AppendU32LE(payload, 4U); // clip_name len = 4
+        payload.push_back(std::byte{'w'});
+        payload.push_back(std::byte{'a'});
+        payload.push_back(std::byte{'l'});
+        payload.push_back(std::byte{'k'});
+        AppendU32LE(payload, std::bit_cast<std::uint32_t>(1.0F)); // duration
+        payload.push_back(std::byte{1U});                         // looping
+        AppendU32LE(payload, 256U);                               // joint_count
+        AppendU32LE(payload, 256U);                               // inflated track_count
+        const auto wire = BuildSingleChunkWireContainer(
+            CookedChunkKind::AnimationClip, "dos/anim_tracks", payload);
+        const auto res = DeserializeCookedPackage(wire);
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+               "Inflated AnimationClip track_count rejected before reserve with TruncatedInput");
+    }
+    {
+        // Inflated keyframe_count = 4096 on tiny payload.
+        std::vector<std::byte> payload;
+        AppendU32LE(payload, 4U);
+        payload.push_back(std::byte{'i'});
+        payload.push_back(std::byte{'d'});
+        payload.push_back(std::byte{'l'});
+        payload.push_back(std::byte{'e'});
+        AppendU32LE(payload, std::bit_cast<std::uint32_t>(1.0F));
+        payload.push_back(std::byte{0U});
+        AppendU32LE(payload, 2U);    // joint_count
+        AppendU32LE(payload, 1U);    // track_count
+        AppendU32LE(payload, 0U);    // joint_index
+        AppendU32LE(payload, 4096U); // inflated keyframe_count (4096 * 44 bytes > remaining)
+        const auto wire = BuildSingleChunkWireContainer(
+            CookedChunkKind::AnimationClip, "dos/anim_keyframes", payload);
+        const auto res = DeserializeCookedPackage(wire);
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+               "Inflated AnimationClip keyframe_count rejected before reserve with TruncatedInput");
+    }
+    {
+        // Truncated payload mid-keyframe.
+        const auto valid = SerializeCookedPackage(CookedAssetPackage{
+            .chunks = {{.key = "anim/trunc", .payload = MakeSampleAnimationClip()}}});
+        Expect(valid.has_value(), "Baseline AnimationClip serializes for truncation test");
+        if (valid)
+        {
+            // Extract payload from wire, chop 8 bytes, re-wrap with valid SHA-256.
+            const std::size_t key_len = std::string_view("anim/trunc").size();
+            const std::size_t payload_start = kCookedContainerHeaderBytes + 1U + 4U + key_len + 8U + 8U;
+            std::vector<std::byte> truncated_payload(
+                valid->begin() + static_cast<std::ptrdiff_t>(payload_start),
+                valid->end() - 8);
+            const auto wire = BuildSingleChunkWireContainer(
+                CookedChunkKind::AnimationClip, "anim/trunc", truncated_payload);
+            const auto res = DeserializeCookedPackage(wire);
+            Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+                   "Truncated AnimationClip payload rejected with TruncatedInput");
+        }
+    }
+
+    // 3. Semantic & NaN / zero-quaternion / out-of-order keyframe / joint-index rejections.
+    {
+        auto bad = MakeSampleAnimationClip();
+        bad.tracks[0U].keyframes[0U].rotation_xyzw = {0.0F, 0.0F, 0.0F, 0.0F};
+        const auto res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "bad/zero_q", .payload = bad}}});
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+               "EncodeAnimationClip rejects zero quaternion");
+    }
+    {
+        auto bad = MakeSampleAnimationClip();
+        bad.tracks[0U].keyframes[0U].rotation_xyzw = {1.0F, 1.0F, 0.0F, 0.0F};
+        const auto res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "bad/nonunit_q", .payload = bad}}});
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+               "EncodeAnimationClip rejects non-unit quaternion");
+    }
+    {
+        auto bad = MakeSampleAnimationClip();
+        bad.tracks[0U].keyframes[0U].translation[1U] = std::numeric_limits<float>::quiet_NaN();
+        const auto res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "bad/nan_t", .payload = bad}}});
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::NonFiniteValue,
+               "EncodeAnimationClip rejects NaN translation");
+    }
+    {
+        auto bad = MakeSampleAnimationClip();
+        bad.tracks[0U].keyframes[2U].time_seconds = 0.25F; // < 0.5F
+        const auto res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "bad/order", .payload = bad}}});
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+               "EncodeAnimationClip rejects out-of-order keyframe timestamp");
+    }
+    {
+        auto bad = MakeSampleAnimationClip();
+        bad.tracks[1U].joint_index = 4U; // >= joint_count (4)
+        const auto res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "bad/joint_oob", .payload = bad}}});
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+               "EncodeAnimationClip rejects joint_index >= joint_count");
+    }
+    {
+        auto bad = MakeSampleAnimationClip();
+        bad.tracks[1U].joint_index = 0U; // duplicate track for joint 0
+        const auto res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "bad/dup_joint", .payload = bad}}});
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+               "EncodeAnimationClip rejects duplicate joint track");
+    }
+    {
+        // Wire-level decode rejection: patch valid clip's quaternion w=1.0F to 0.0F (zero quat).
+        CookedAnimationClipIR one_kf{};
+        one_kf.clip_name = "q";
+        one_kf.duration_seconds = 1.0F;
+        one_kf.looping = false;
+        one_kf.joint_count = 1U;
+        one_kf.tracks = {CookedAnimationTrackIR{
+            .joint_index = 0U,
+            .keyframes = {CookedAnimationKeyframeIR{
+                .time_seconds = 0.0F,
+                .translation = {0.0F, 0.0F, 0.0F},
+                .rotation_xyzw = {0.0F, 0.0F, 0.0F, 1.0F},
+                .scale = {1.0F, 1.0F, 1.0F},
+            }},
+        }};
+        const auto valid_wire = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "wire/zero_q", .payload = one_kf}}});
+        Expect(valid_wire.has_value(), "Single-keyframe clip serializes for wire patch test");
+        if (valid_wire)
+        {
+            auto mutated = *valid_wire;
+            // Last 3 floats (12 bytes) are scale; the float immediately before scale is quat.w.
+            WriteU32LE(mutated, mutated.size() - 16U, std::bit_cast<std::uint32_t>(0.0F));
+            RecomputeHeaderDigest(mutated);
+            const auto res = DeserializeCookedPackage(mutated);
+            Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+                   "DecodeAnimationClip rejects wire zero quaternion");
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -1293,6 +1541,7 @@ int main()
     TestAtomicFileHelpers();
     TestPreValidationReserveDosRejection();
     TestModelIrInvariantParity();
+    TestAnimationClipChunkRoundTripAndHardening();
 
     if (g_failures != 0)
     {

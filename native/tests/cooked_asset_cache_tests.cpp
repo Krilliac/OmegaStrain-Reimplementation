@@ -917,6 +917,140 @@ void TestCacheMoveSemantics()
     Expect(cache_c.ActiveGeneration() == 1U && cache_c.FindSpatialMesh("world/cell_01") != nullptr,
            "Move-assigned-to cache retains active generation and lookups");
 }
+
+[[nodiscard]] CookedAnimationClipIR MakeCacheTestClip(
+    const std::string_view name, const float duration, const bool looping)
+{
+    CookedAnimationClipIR clip{};
+    clip.clip_name = std::string(name);
+    clip.duration_seconds = duration;
+    clip.looping = looping;
+    clip.joint_count = 3U;
+    clip.tracks = {
+        CookedAnimationTrackIR{
+            .joint_index = 0U,
+            .keyframes = {
+                CookedAnimationKeyframeIR{
+                    .time_seconds = 0.0F,
+                    .translation = {0.0F, 0.0F, 0.0F},
+                    .rotation_xyzw = {0.0F, 0.0F, 0.0F, 1.0F},
+                    .scale = {1.0F, 1.0F, 1.0F},
+                },
+                CookedAnimationKeyframeIR{
+                    .time_seconds = duration,
+                    .translation = {0.0F, 1.0F, 0.0F},
+                    .rotation_xyzw = {0.0F, 0.0F, 0.0F, 1.0F},
+                    .scale = {1.0F, 1.0F, 1.0F},
+                },
+            },
+        },
+    };
+    return clip;
+}
+
+void TestAnimationClipHotReloadAndRollback()
+{
+    auto cache = *CookedAssetCache::Create();
+
+    // Publish generation 1 with two animation clips.
+    CookedAssetPackage pkg1{};
+    pkg1.chunks = {
+        CookedAssetChunk{
+            .key = "anim/idle",
+            .payload = MakeCacheTestClip("humanoid_idle", 2.0F, true),
+        },
+        CookedAssetChunk{
+            .key = "anim/walk",
+            .payload = MakeCacheTestClip("humanoid_walk", 1.0F, true),
+        },
+    };
+    const auto gen1 = cache.PublishPackage(std::move(pkg1));
+    Expect(gen1.has_value() && *gen1 == 1U, "AnimationClip gen 1 publishes cleanly");
+
+    const auto snap1 = cache.ActiveSnapshot();
+    const auto walk1_by_key = cache.FindAnimationClip("anim/walk");
+    const auto walk1_by_name = cache.FindAnimationClipByName("humanoid_walk");
+    const auto idle1_by_name = cache.FindAnimationClipByName("humanoid_idle");
+    Expect(walk1_by_key != nullptr && walk1_by_name != nullptr &&
+               walk1_by_key.get() == walk1_by_name.get() &&
+               *walk1_by_key == MakeCacheTestClip("humanoid_walk", 1.0F, true),
+           "FindAnimationClip and FindAnimationClipByName resolve identical immutable clip");
+    Expect(idle1_by_name != nullptr &&
+               *idle1_by_name == MakeCacheTestClip("humanoid_idle", 2.0F, true),
+           "FindAnimationClipByName resolves idle clip");
+    Expect(cache.FindAnimationClipByName("missing_clip") == nullptr,
+           "FindAnimationClipByName returns nullptr for unknown clip name");
+
+    // Hot-reload generation 2 via atomic OOCOOK01 file on disk.
+    ScopedTempDirectory temp_dir("omega_cooked_anim_cache_test");
+    const std::filesystem::path pkg_path = temp_dir.path / "clips.oocook";
+    CookedAssetPackage pkg2{};
+    pkg2.chunks = {
+        CookedAssetChunk{
+            .key = "anim/walk",
+            .payload = MakeCacheTestClip("humanoid_walk", 0.75F, true),
+        },
+    };
+    Expect(WriteCookedPackageAtomic(pkg_path, pkg2).has_value(),
+           "WriteCookedPackageAtomic with AnimationClip succeeds");
+    const auto gen2 = cache.PublishFile(pkg_path);
+    Expect(gen2.has_value() && *gen2 == 2U, "PublishFile hot-reloads AnimationClip gen 2");
+
+    const auto walk2 = cache.FindAnimationClipByName("humanoid_walk");
+    Expect(walk2 != nullptr && walk2->duration_seconds == 0.75F,
+           "Active cache serves gen 2 AnimationClip after hot reload");
+    Expect(cache.FindAnimationClipByName("humanoid_idle") == nullptr,
+           "Removed clip absent from gen 2");
+
+    Expect(cache.RetireOldGenerations() == 1U, "RetireOldGenerations reclaims gen 1");
+    Expect(snap1->FindAnimationClipByName("humanoid_walk") != nullptr &&
+               walk1_by_name->duration_seconds == 1.0F,
+           "Held gen 1 AnimationClip snapshot & shared_ptr stay valid after retirement");
+
+    const auto live_snap = cache.ActiveSnapshot();
+    const std::uint64_t live_chunks = cache.RetainedChunkCount();
+    const std::uint64_t live_bytes = cache.RetainedBytes();
+
+    // Transactional rollback on malformed AnimationClip updates (zero quat, NaN, out-of-order,
+    // joint OOB, empty keyframes) must leave live gen 2 100% untouched.
+    auto expect_malformed_rollback = [&](CookedAnimationClipIR bad_clip, const std::string_view label) {
+        CookedAssetPackage bad_pkg{};
+        bad_pkg.chunks = {CookedAssetChunk{.key = "anim/bad", .payload = std::move(bad_clip)}};
+        const auto res = cache.PublishPackage(std::move(bad_pkg));
+        Expect(!res.has_value() && res.error().code == CookedCacheErrorCode::InvalidSemanticData, label);
+        Expect(cache.ActiveGeneration() == 2U && cache.ActiveSnapshot() == live_snap &&
+                   cache.RetainedChunkCount() == live_chunks &&
+                   cache.RetainedBytes() == live_bytes,
+               label);
+    };
+
+    {
+        auto bad = MakeCacheTestClip("bad_q", 1.0F, false);
+        bad.tracks[0U].keyframes[0U].rotation_xyzw = {0.0F, 0.0F, 0.0F, 0.0F};
+        expect_malformed_rollback(std::move(bad), "Cache rolls back zero-quaternion AnimationClip");
+    }
+    {
+        auto bad = MakeCacheTestClip("bad_nan", 1.0F, false);
+        bad.tracks[0U].keyframes[0U].scale[0U] = std::numeric_limits<float>::quiet_NaN();
+        expect_malformed_rollback(std::move(bad), "Cache rolls back NaN-scale AnimationClip");
+    }
+    {
+        auto bad = MakeCacheTestClip("bad_order", 1.0F, false);
+        bad.tracks[0U].keyframes[0U].time_seconds = 0.8F;
+        bad.tracks[0U].keyframes[1U].time_seconds = 0.4F;
+        expect_malformed_rollback(std::move(bad), "Cache rolls back out-of-order AnimationClip");
+    }
+    {
+        auto bad = MakeCacheTestClip("bad_joint", 1.0F, false);
+        bad.tracks[0U].joint_index = 3U; // >= joint_count (3)
+        expect_malformed_rollback(std::move(bad), "Cache rolls back joint OOB AnimationClip");
+    }
+    {
+        auto bad = MakeCacheTestClip("bad_empty_kf", 1.0F, false);
+        bad.tracks[0U].keyframes.clear();
+        expect_malformed_rollback(std::move(bad), "Cache rolls back empty-keyframes AnimationClip");
+    }
+}
 } // namespace
 
 int main()
@@ -929,6 +1063,7 @@ int main()
     TestTransactionalFailurePreservesLiveGeneration();
     TestPublishFileAtomicHotReloadAndCorruptionSafety();
     TestCacheMoveSemantics();
+    TestAnimationClipHotReloadAndRollback();
 
     if (g_failures != 0)
     {
