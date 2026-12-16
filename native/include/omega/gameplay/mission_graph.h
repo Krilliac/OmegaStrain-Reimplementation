@@ -1,5 +1,7 @@
 #pragma once
 
+#include "omega/gameplay/objective_tracker.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -19,7 +21,6 @@ namespace omega::gameplay
 // with `CampaignProgressStore`'s `uint32_t checkpoint_mask`.
 // Strictly clean-room, stdlib-only, and asserts no retail mission/script parity.
 
-inline constexpr std::size_t kMaxMissionObjectives = 32U;
 inline constexpr std::size_t kMaxObjectivePrerequisites = 4U;
 inline constexpr std::uint32_t kMissionCheckpointSchemaVersion = 1U;
 
@@ -52,13 +53,6 @@ enum class MissionObjectiveState : std::uint8_t
     Locked = 0U,
     Active,
     Completed,
-    Failed,
-};
-
-enum class MissionOutcome : std::uint8_t
-{
-    InProgress = 0U,
-    Succeeded,
     Failed,
 };
 
