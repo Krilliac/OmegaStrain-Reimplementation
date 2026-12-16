@@ -5850,6 +5850,248 @@ void TestWave13AllCellBatchingAndPsmct32IsoTextures(
         }
     }
 
+    // Test 3: Multi-texture (>= 2 textures) ReloadCookedSandboxPackage zero-leak GPU texture
+    //         swap (2 -> 2 and 2 -> 1), plus measuring exact startup + HUD logical bytes for Test 4.
+    std::uint64_t w13_startup_texture_bytes = 0ULL;
+    std::uint64_t w13_hud_texture_bytes = 0ULL;
+    {
+        omega::asset::CookedAssetPackage multi_pkg{};
+        multi_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "levels/multi/cell_0000",
+            .payload = omega::asset::SpatialMeshIR{
+                .vertices = {
+                    {.x = -40.0F, .y = -40.0F, .z = 0.0F},
+                    {.x = 0.0F, .y = -40.0F, .z = 0.0F},
+                    {.x = 0.0F, .y = 40.0F, .z = 0.0F},
+                    {.x = -40.0F, .y = 40.0F, .z = 0.0F},
+                },
+                .triangles = {
+                    {.vertex_indices = {0U, 1U, 2U}},
+                    {.vertex_indices = {0U, 2U, 3U}},
+                },
+            },
+        });
+        multi_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "levels/multi/cell_0001",
+            .payload = omega::asset::SpatialMeshIR{
+                .vertices = {
+                    {.x = 0.0F, .y = -40.0F, .z = 0.0F},
+                    {.x = 40.0F, .y = -40.0F, .z = 0.0F},
+                    {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+                    {.x = 0.0F, .y = 40.0F, .z = 0.0F},
+                },
+                .triangles = {
+                    {.vertex_indices = {0U, 1U, 2U}},
+                    {.vertex_indices = {0U, 2U, 3U}},
+                },
+            },
+        });
+        multi_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "textures/multi/tex_0000",
+            .payload = MakeCookedPacked24Texture(8U, 8U, 180U),
+        });
+        multi_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "textures/multi/tex_0001",
+            .payload = MakeCookedIndexed8Texture(16U, 16U),
+        });
+
+        auto multi_scene = omega::runtime::LoadCookedSandboxSceneFromPackage(multi_pkg);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(multi_scene.has_value() && cfg.has_value(),
+            "W13-3 multi-texture cooked sandbox scene and config initialize cleanly");
+        if (multi_scene && cfg)
+        {
+            multi_scene->staged_package = multi_pkg;
+            const std::filesystem::path reload_path = work_dir / "multi_tex_reload.oocook";
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                false, std::nullopt, std::move(*multi_scene), reload_path);
+            Check(created.has_value(),
+                "W13-3 OmegaApp --3d-sandbox boots from 2-texture cooked package");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Access::SetFrontEndMode(app, omega::app::FrontEndMode::DiagnosticPlay);
+                const auto gpu_boot = Access::HostGpuSnapshot(app);
+                const auto snap_boot = app.sandbox_3d_snapshot();
+                const auto dl_boot = Access::ActiveMeshDrawList(app);
+                const auto cmds_boot = dl_boot.commands();
+                Check(snap_boot.has_value() &&
+                          snap_boot->uses_loaded_level_texture &&
+                          snap_boot->loaded_level_texture_count == 2U &&
+                          snap_boot->loaded_level_texture_width == 8U &&
+                          snap_boot->loaded_level_texture_height == 8U &&
+                          snap_boot->hud_active &&
+                          cmds_boot.size() >= 2U &&
+                          cmds_boot[0U].texture.valid() &&
+                          cmds_boot[1U].texture.valid() &&
+                          cmds_boot[0U].texture != cmds_boot[1U].texture,
+                    "W13-3 2-texture cooked sandbox binds both distinct textures and active HUD");
+
+                // Reload 2 -> 2: update both textures in-place without leaking GPU slots.
+                multi_pkg.chunks[2U].payload = MakeCookedPacked24Texture(16U, 16U, 96U);
+                multi_pkg.chunks[3U].payload = MakeCookedIndexed8Texture(16U, 8U);
+                const auto written_2to2 =
+                    omega::asset::WriteCookedPackageAtomic(reload_path, multi_pkg);
+                Check(written_2to2.has_value(),
+                    "W13-3 2->2 multi-texture cooked package writes atomically");
+                if (written_2to2)
+                {
+                    const auto reloaded = app.ReloadCookedSandboxPackage();
+                    const auto gpu_2to2 = Access::HostGpuSnapshot(app);
+                    const auto snap_2to2 = app.sandbox_3d_snapshot();
+                    const auto dl_2to2 = Access::ActiveMeshDrawList(app);
+                    const auto cmds_2to2 = dl_2to2.commands();
+                    Check(reloaded.has_value() && snap_2to2.has_value() &&
+                              snap_2to2->cooked_reload_count == 1U &&
+                              snap_2to2->loaded_level_texture_count == 2U &&
+                              snap_2to2->loaded_level_texture_width == 16U &&
+                              snap_2to2->loaded_level_texture_height == 16U &&
+                              snap_2to2->hud_active &&
+                              gpu_2to2.textures.resident_slots == gpu_boot.textures.resident_slots &&
+                              cmds_2to2.size() >= 2U &&
+                              cmds_2to2[0U].texture.valid() &&
+                              cmds_2to2[1U].texture.valid() &&
+                              cmds_2to2[0U].texture != cmds_2to2[1U].texture,
+                        "W13-3 ReloadCookedSandboxPackage 2->2 swaps both textures with zero GPU slot leaks");
+                }
+
+                // Reload 2 -> 1: drop second texture and verify its GPU slot is cleanly released.
+                multi_pkg.chunks.pop_back();
+                multi_pkg.chunks[2U].payload = MakeCookedPacked24Texture(8U, 8U, 64U);
+                const auto written_2to1 =
+                    omega::asset::WriteCookedPackageAtomic(reload_path, multi_pkg);
+                Check(written_2to1.has_value(),
+                    "W13-3 2->1 multi-texture cooked package writes atomically");
+                std::uint64_t resident_bytes_2to1 = 0ULL;
+                std::uint32_t resident_slots_2to1 = 0U;
+                if (written_2to1)
+                {
+                    const auto reloaded = app.ReloadCookedSandboxPackage();
+                    const auto gpu_2to1 = Access::HostGpuSnapshot(app);
+                    const auto snap_2to1 = app.sandbox_3d_snapshot();
+                    const auto dl_2to1 = Access::ActiveMeshDrawList(app);
+                    const auto cmds_2to1 = dl_2to1.commands();
+                    resident_bytes_2to1 = gpu_2to1.textures.resident_logical_bytes;
+                    resident_slots_2to1 =
+                        static_cast<std::uint32_t>(gpu_2to1.textures.resident_slots);
+                    Check(reloaded.has_value() && snap_2to1.has_value() &&
+                              snap_2to1->cooked_reload_count == 2U &&
+                              snap_2to1->loaded_level_texture_count == 1U &&
+                              snap_2to1->loaded_level_texture_width == 8U &&
+                              snap_2to1->loaded_level_texture_height == 8U &&
+                              snap_2to1->hud_active &&
+                              gpu_2to1.textures.resident_slots + 1U ==
+                                  gpu_boot.textures.resident_slots &&
+                              cmds_2to1.size() >= 2U &&
+                              cmds_2to1[0U].texture.valid() &&
+                              cmds_2to1[0U].texture == cmds_2to1[1U].texture,
+                        "W13-3 ReloadCookedSandboxPackage 2->1 releases dropped extra texture slot cleanly with zero leaks");
+                }
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          resident_slots_2to1 >= 2U &&
+                          gpu_after.textures.resident_slots + 2U == resident_slots_2to1,
+                    "W13-3 multi-texture reload sandbox teardown releases all remaining GPU meshes and textures cleanly");
+                w13_startup_texture_bytes = gpu_after.textures.resident_logical_bytes;
+                constexpr std::uint64_t kReloaded8x8Bytes = 8ULL * 8ULL * 4ULL;
+                if (resident_bytes_2to1 >= w13_startup_texture_bytes + kReloaded8x8Bytes)
+                {
+                    w13_hud_texture_bytes =
+                        resident_bytes_2to1 - w13_startup_texture_bytes - kReloaded8x8Bytes;
+                }
+            }
+        }
+    }
+
+    // Test 4: Tight byte-budget multi-texture HUD preservation (BLOCKING #3 proof).
+    //         tex0 (32x32 = 4,096 B) fits alongside the mandatory 448x64 HUD (114,688 B),
+    //         while tex1 (128x128 = 65,536 B) would have left < 114,688 B for the HUD if
+    //         uploaded before it. Because HUD is pre-allocated first, boot succeeds cleanly
+    //         with HUD active and tex1 failing soft!
+    Check(w13_hud_texture_bytes == 448ULL * 64ULL * 4ULL,
+        "W13-3 measured mandatory HUD logical bytes equal 448x64x4 (114,688 B)");
+    if (w13_hud_texture_bytes > 0ULL)
+    {
+        omega::asset::CookedAssetPackage tight_multi_pkg{};
+        tight_multi_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "levels/tight_multi/cell_0000",
+            .payload = omega::asset::SpatialMeshIR{
+                .vertices = {
+                    {.x = -40.0F, .y = -40.0F, .z = 0.0F},
+                    {.x = 40.0F, .y = -40.0F, .z = 0.0F},
+                    {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+                    {.x = -40.0F, .y = 40.0F, .z = 0.0F},
+                },
+                .triangles = {
+                    {.vertex_indices = {0U, 1U, 2U}},
+                    {.vertex_indices = {0U, 2U, 3U}},
+                },
+            },
+        });
+        tight_multi_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "textures/tight_multi/tex_0000",
+            .payload = MakeCookedIndexed8Texture(32U, 32U),
+        });
+        tight_multi_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "textures/tight_multi/tex_0001",
+            .payload = MakeCookedIndexed8Texture(128U, 128U),
+        });
+
+        auto tight_multi_scene =
+            omega::runtime::LoadCookedSandboxSceneFromPackage(tight_multi_pkg);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(tight_multi_scene.has_value() && cfg.has_value(),
+            "W13-3 tight-budget multi-texture cooked scene and config initialize cleanly");
+        if (tight_multi_scene && cfg)
+        {
+            tight_multi_scene->staged_package = tight_multi_pkg;
+            omega::runtime::RenderTexturePoolConfig tight_tex_cfg{};
+            constexpr std::uint64_t kTex0Bytes = 32ULL * 32ULL * 4ULL;   // 4,096 B
+            constexpr std::uint64_t kHeadroomBytes = 32'768ULL;          // < tex1 (65,536 B)
+            // Total budget above startup = HUD (114,688) + tex0 (4,096) + 32,768 = 151,552 B:
+            // tex0 + tex1 alone (69,632 B) would leave only 81,920 B < 114,688 B for HUD!
+            tight_tex_cfg.maximum_resident_logical_bytes =
+                w13_startup_texture_bytes + w13_hud_texture_bytes + kTex0Bytes + kHeadroomBytes;
+
+            auto created = Access::CreateSandboxWithTextureConfig(std::move(*cfg), settings,
+                omega::runtime::ContentStartupState{}, false, tight_tex_cfg,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                std::move(*tight_multi_scene));
+            Check(created.has_value(),
+                "W13-3 tight-budget multi-texture boot preserves mandatory HUD and fails soft on extra tex1");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto snap = app.sandbox_3d_snapshot();
+                auto run1 = app.Run(1, -1,
+                    omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                auto frame = Access::CaptureCurrentFrame(app);
+                Check(snap.has_value() &&
+                          snap->uses_cooked_package_geometry &&
+                          snap->hud_active &&
+                          snap->uses_loaded_level_texture &&
+                          snap->loaded_level_texture_count == 1U &&
+                          snap->loaded_level_texture_width == 32U &&
+                          snap->loaded_level_texture_height == 32U &&
+                          run1.has_value() && frame.has_value() &&
+                          CountNonClearPixels(*frame) > 0U,
+                    "W13-3 tight-budget multi-texture sandbox keeps HUD active, retains 32x32 tex0, drops oversized tex1, and renders non-clear frame");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 2U ==
+                              gpu_before.textures.resident_slots,
+                    "W13-3 tight-budget multi-texture teardown releases all GPU meshes and both tex0+HUD textures cleanly");
+            }
+        }
+    }
+
     std::error_code rm_ec;
     std::filesystem::remove_all(work_dir, rm_ec);
 }

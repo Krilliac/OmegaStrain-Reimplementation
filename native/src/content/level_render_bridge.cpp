@@ -1188,7 +1188,7 @@ std::expected<OwnedRgba8Texture, LevelRenderBridgeError> ExpandTextureStorageToR
                 .message = "Indexed8+Packed32 expanded dimensions overflow",
             });
         }
-        if (policy.plane_index == 0U && storage.width != 0U && storage.height != 0U &&
+        if (policy.plane_index == 0U && (storage.width != 0U || storage.height != 0U) &&
             (out_w_u64 != storage.width || out_h_u64 != storage.height))
         {
             return std::unexpected(LevelRenderBridgeError{
@@ -1309,7 +1309,7 @@ std::expected<OwnedRgba8Texture, LevelRenderBridgeError> ExpandTextureStorageToR
                 .message = "Indexed4+Packed32 expanded dimensions overflow",
             });
         }
-        if (policy.plane_index == 0U && storage.width != 0U && storage.height != 0U &&
+        if (policy.plane_index == 0U && (storage.width != 0U || storage.height != 0U) &&
             (out_w_u64 != storage.width || out_h_u64 != storage.height))
         {
             return std::unexpected(LevelRenderBridgeError{

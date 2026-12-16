@@ -210,6 +210,7 @@ enum class DiagnosticPaletteOrder : std::uint8_t
 enum class DiagnosticSwizzleOrder : std::uint8_t
 {
     Unassigned = 0U,
+    // Reserved; currently rejected (InvalidPolicy) for Indexed*+Packed32 transfer rectangles.
     Linear,
     Ps2GsPsmct32,
 };

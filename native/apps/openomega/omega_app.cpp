@@ -1914,6 +1914,11 @@ public:
     {
     }
 
+    SandboxExtraTexturesRollbackGuard(const SandboxExtraTexturesRollbackGuard&) = delete;
+    SandboxExtraTexturesRollbackGuard& operator=(const SandboxExtraTexturesRollbackGuard&) = delete;
+    SandboxExtraTexturesRollbackGuard(SandboxExtraTexturesRollbackGuard&&) = delete;
+    SandboxExtraTexturesRollbackGuard& operator=(SandboxExtraTexturesRollbackGuard&&) = delete;
+
     ~SandboxExtraTexturesRollbackGuard() noexcept
     {
         if (!active_ || host_ == nullptr || count_ == nullptr)
@@ -2470,63 +2475,97 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                 }
             }
 
+            std::uint32_t visual_empty_cells = 0U;
+            std::uint32_t visual_unsupported_cells = 0U;
+            std::uint32_t visual_malformed_cells = 0U;
+            std::uint64_t visual_limit_skipped_cells = 0U;
+            std::uint32_t visual_rejected_cells = 0U;
             if (auto diag = content->game_data->LoadLevelVisualGeometryDiagnostic(
                     *content->level_manifest))
             {
                 result->provisional_visual_decoded_cells = diag->decoded_cells;
                 result->provisional_visual_total_cells = diag->total_manifest_cells;
-                if (!diag->geometry.terrain_cells.empty())
+                visual_unsupported_cells = diag->unsupported_variant_cells;
+                visual_malformed_cells = diag->malformed_cells;
+                visual_limit_skipped_cells = diag->limit_skipped_cells;
+
+                content::LevelRenderBridgeLimits remaining_limits =
+                    content::kLevelRenderBridgeHardLimits;
+                std::uint32_t empty_cells = 0U;
+                std::uint32_t rejected_cells = 0U;
+                std::uint32_t bridge_limit_skipped_cells = 0U;
+                std::uint64_t validated_meshes = 0U;
+
+                for (const retail::VumVisualGeometryIR& cell : diag->geometry.terrain_cells)
                 {
-                    auto batch = content::BuildLevelVisualPreviewBatch(
-                        diag->geometry.terrain_cells, {}, nullptr, std::nullopt,
-                        content::kLevelRenderBridgeHardLimits);
-                    if (batch)
+                    if (cell.meshes.empty())
                     {
-                        result->provisional_visual_mesh_count =
-                            static_cast<std::uint32_t>(batch->accounting.meshes_emitted);
+                        ++empty_cells;
+                        continue;
                     }
-                    else if (batch.error().code ==
-                             content::LevelRenderBridgeErrorCode::LimitExceeded)
+                    if (remaining_limits.max_meshes == 0U ||
+                        remaining_limits.max_vertices == 0U ||
+                        remaining_limits.max_indices == 0U ||
+                        remaining_limits.max_output_bytes == 0U)
                     {
-                        std::size_t low = 0U;
-                        std::size_t high = diag->geometry.terrain_cells.size();
-                        std::uint32_t validated_meshes = 0U;
-                        while (low < high)
+                        ++bridge_limit_skipped_cells;
+                        continue;
+                    }
+                    auto built = content::BuildLevelRenderMeshes(
+                        cell, nullptr, nullptr, std::nullopt, remaining_limits);
+                    if (!built)
+                    {
+                        if (built.error().code ==
+                            content::LevelRenderBridgeErrorCode::LimitExceeded)
                         {
-                            const std::size_t mid = low + (high - low + 1U) / 2U;
-                            const auto prefix =
-                                std::span{diag->geometry.terrain_cells}.first(mid);
-                            if (auto prefix_batch = content::BuildLevelVisualPreviewBatch(
-                                    prefix, {}, nullptr, std::nullopt,
-                                    content::kLevelRenderBridgeHardLimits))
-                            {
-                                validated_meshes = static_cast<std::uint32_t>(
-                                    prefix_batch->accounting.meshes_emitted);
-                                low = mid;
-                            }
-                            else
-                            {
-                                high = mid - 1U;
-                            }
+                            ++bridge_limit_skipped_cells;
                         }
-                        result->provisional_visual_mesh_count = validated_meshes;
-                        if (log != nullptr)
+                        else
                         {
-                            log->Info("sandbox_3d",
-                                "provisional VUM visual preview batch hit bridge hard limits; validated prefix cells=" +
-                                    std::to_string(low) + "/" +
-                                    std::to_string(diag->geometry.terrain_cells.size()) +
-                                    " meshes=" + std::to_string(validated_meshes));
+                            ++rejected_cells;
                         }
+                        continue;
                     }
-                    else if (log != nullptr)
+
+                    const std::uint64_t meshes_used =
+                        static_cast<std::uint64_t>(built->size());
+                    std::uint64_t verts_used = 0U;
+                    std::uint64_t indices_used = 0U;
+                    std::uint64_t bytes_used = 0U;
+                    for (const content::OwnedTexturedMeshGeometry& mesh : *built)
                     {
-                        log->Info("sandbox_3d",
-                            "provisional VUM visual preview batch rejected: " +
-                                std::string(content::LevelRenderBridgeErrorCodeName(
-                                    batch.error().code)));
+                        const std::uint64_t v_count =
+                            static_cast<std::uint64_t>(mesh.positions.size());
+                        const std::uint64_t i_count =
+                            static_cast<std::uint64_t>(mesh.indices.size());
+                        verts_used += v_count;
+                        indices_used += i_count;
+                        bytes_used +=
+                            static_cast<std::uint64_t>(
+                                sizeof(content::OwnedTexturedMeshGeometry)) +
+                            v_count * static_cast<std::uint64_t>(sizeof(asset::Float3IR)) +
+                            static_cast<std::uint64_t>(mesh.uvs.size()) *
+                                static_cast<std::uint64_t>(sizeof(std::array<float, 2>)) +
+                            i_count * static_cast<std::uint64_t>(sizeof(std::uint32_t)) +
+                            static_cast<std::uint64_t>(mesh.material_name.size());
                     }
+                    validated_meshes += meshes_used;
+                    const auto deduct_sat = [](std::uint64_t& limit,
+                                               const std::uint64_t used) noexcept {
+                        limit = used >= limit ? 0ULL : (limit - used);
+                    };
+                    deduct_sat(remaining_limits.max_meshes, meshes_used);
+                    deduct_sat(remaining_limits.max_vertices, verts_used);
+                    deduct_sat(remaining_limits.max_indices, indices_used);
+                    deduct_sat(remaining_limits.max_output_bytes, bytes_used);
                 }
+
+                result->provisional_visual_mesh_count = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(
+                        validated_meshes, std::numeric_limits<std::uint32_t>::max()));
+                visual_empty_cells = empty_cells;
+                visual_rejected_cells = rejected_cells;
+                visual_limit_skipped_cells += bridge_limit_skipped_cells;
             }
 
             if (log != nullptr &&
@@ -2550,7 +2589,11 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                         std::to_string(result->provisional_visual_mesh_count) +
                         " (" + std::to_string(result->provisional_visual_decoded_cells) +
                         "/" + std::to_string(result->provisional_visual_total_cells) +
-                        " cells)" +
+                        " cells, empty=" + std::to_string(visual_empty_cells) +
+                        ", unsupported=" + std::to_string(visual_unsupported_cells) +
+                        ", malformed=" + std::to_string(visual_malformed_cells) +
+                        ", limit_skipped=" + std::to_string(visual_limit_skipped_cells) +
+                        ", rejected=" + std::to_string(visual_rejected_cells) + ")" +
                         " provisional_pop_npcs=" +
                         std::to_string(result->provisional_pop_npc_spawn_count) +
                         " provisional_pop_nav_nodes=" +
@@ -2906,13 +2949,42 @@ OmegaApp::BuildSandbox3DScenePresentation(
 
     DiagnosticSceneRollbackGuard rollback(
         host, presentation->mesh_handles, presentation->mesh_count);
+    SandboxTextureRollbackGuard hud_texture_rollback(
+        host, sandbox.hud_texture_handle);
     SandboxTextureRollbackGuard texture_rollback(
         host, sandbox.environment_texture_handle);
     SandboxExtraTexturesRollbackGuard extra_textures_rollback(
         host, sandbox.extra_environment_texture_handles,
         sandbox.extra_environment_texture_count);
-    SandboxTextureRollbackGuard hud_texture_rollback(
-        host, sandbox.hud_texture_handle);
+
+    // Upload the mandatory compact project-authored 2D HUD + 4-band actor
+    // Lambertian palette atlas (448x64 RGBA8) FIRST so its GPU texture slot and
+    // logical byte budget are reserved before optional primary/extra level
+    // textures (0..7) are uploaded. Initial HUD text and actor palette rows are
+    // rasterized and pushed in-place via UpdateRgba8Texture once state is ready.
+    try
+    {
+        sandbox.hud_pixels.assign(
+            static_cast<std::size_t>(kSandboxHudTextureWidth) *
+                static_cast<std::size_t>(kSandboxHudAtlasHeight) * 4U,
+            std::byte{0U});
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox HUD backing allocation failed"});
+    }
+    auto uploaded_hud = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+        .width = kSandboxHudTextureWidth,
+        .height = kSandboxHudAtlasHeight,
+        .pixels = sandbox.hud_pixels,
+    });
+    if (!uploaded_hud)
+    {
+        return std::unexpected(
+            "3D sandbox HUD texture upload failed: " + uploaded_hud.error());
+    }
+    sandbox.hud_texture_handle = *uploaded_hud;
 
     // Upload expanded level/cooked RGBA8 texture(s) when available (failing soft to
     // the 16x16 procedural checker if the primary texture upload fails, and failing
@@ -2944,16 +3016,6 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     Sandbox3DState::kMaximumSandboxLevelTextures);
                 for (std::size_t t = 1U; t < max_textures; ++t)
                 {
-                    if (host.Snapshot().textures.free_slots <= 1U)
-                    {
-                        if (log != nullptr)
-                        {
-                            log->Info("sandbox_3d",
-                                "extra loaded level texture upload stopped at slot " +
-                                    std::to_string(t) + ": reserving HUD texture slot");
-                        }
-                        break;
-                    }
                     const content::OwnedRgba8Texture& extra_tex =
                         loaded_assets->environment_textures[t];
                     const auto extra_bytes = std::as_bytes(std::span<const std::uint8_t>{
@@ -3157,6 +3219,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
 
                 try
                 {
+                    constexpr std::size_t kMaxU32 = static_cast<std::size_t>(
+                        std::numeric_limits<std::uint32_t>::max());
                     for (std::size_t b = 0U; b < target_batches; ++b)
                     {
                         const std::size_t begin = (b * total_cells) / target_batches;
@@ -3166,6 +3230,25 @@ OmegaApp::BuildSandbox3DScenePresentation(
 
                         merged_positions.clear();
                         merged_indices.clear();
+                        std::size_t reserve_positions = 0U;
+                        std::size_t reserve_indices = 0U;
+                        for (std::size_t idx = begin; idx < end; ++idx)
+                        {
+                            const runtime::CanonicalLevelSceneCell& cell =
+                                *non_empty_cells[idx];
+                            const std::size_t cp = cell.render_mesh.positions.size();
+                            const std::size_t ci = cell.render_mesh.triangle_indices.size();
+                            reserve_positions =
+                                cp >= kMaxIndicesPerBatch - reserve_positions
+                                    ? kMaxIndicesPerBatch
+                                    : (reserve_positions + cp);
+                            reserve_indices =
+                                ci >= kMaxIndicesPerBatch - reserve_indices
+                                    ? kMaxIndicesPerBatch
+                                    : (reserve_indices + ci);
+                        }
+                        merged_positions.reserve(reserve_positions);
+                        merged_indices.reserve(reserve_indices);
                         std::uint32_t batch_cell_count = 0U;
 
                         for (std::size_t idx = begin; idx < end; ++idx)
@@ -3177,17 +3260,26 @@ OmegaApp::BuildSandbox3DScenePresentation(
                             const std::size_t cell_positions =
                                 cell.render_mesh.positions.size();
 
+                            if ((cell_indices % 3U) != 0U)
+                            {
+                                return std::unexpected(std::string{
+                                    "3D sandbox batched level triangle index count is not a multiple of 3"});
+                            }
+                            if (static_cast<std::uint64_t>(cell_positions) >
+                                std::numeric_limits<std::uint32_t>::max())
+                            {
+                                return std::unexpected(std::string{
+                                    "3D sandbox batched level vertex count overflow"});
+                            }
+
                             const bool exceeds_index_cap =
                                 !merged_indices.empty() &&
                                 (cell_indices > kMaxIndicesPerBatch ||
                                  merged_indices.size() >
                                      kMaxIndicesPerBatch - cell_indices);
-                            constexpr std::size_t kMaxU32 = static_cast<std::size_t>(
-                                std::numeric_limits<std::uint32_t>::max());
                             const bool exceeds_vertex_offset =
-                                cell_positions > kMaxU32 ||
-                                (!merged_positions.empty() &&
-                                 merged_positions.size() > kMaxU32 - cell_positions);
+                                !merged_positions.empty() &&
+                                merged_positions.size() > kMaxU32 - cell_positions;
                             if (exceeds_index_cap || exceeds_vertex_offset)
                             {
                                 const std::size_t remaining_partitions =
@@ -3210,8 +3302,6 @@ OmegaApp::BuildSandbox3DScenePresentation(
 
                             const std::uint32_t vertex_offset =
                                 static_cast<std::uint32_t>(merged_positions.size());
-                            merged_positions.reserve(
-                                merged_positions.size() + cell_positions);
                             for (const asset::Float3IR& local_pos :
                                  cell.render_mesh.positions)
                             {
@@ -3224,7 +3314,6 @@ OmegaApp::BuildSandbox3DScenePresentation(
                                 }
                                 merged_positions.push_back(*world_pos);
                             }
-                            merged_indices.reserve(merged_indices.size() + cell_indices);
                             for (const std::uint32_t local_idx :
                                  cell.render_mesh.triangle_indices)
                             {
@@ -3683,21 +3772,10 @@ OmegaApp::BuildSandbox3DScenePresentation(
         sandbox.player_state.position, sandbox.player_params.radius);
     sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(follow_eye, follow_target);
 
-    // Upload the compact project-authored 2D HUD + 4-band actor Lambertian palette
-    // atlas once (rows 0..15 = HUD strip, rows 16..31 = shaded actor albedo ramp);
-    // later frames update it in-place via UpdateRgba8Texture when HUD text changes.
-    try
-    {
-        sandbox.hud_pixels.assign(
-            static_cast<std::size_t>(kSandboxHudTextureWidth) *
-                static_cast<std::size_t>(kSandboxHudAtlasHeight) * 4U,
-            std::byte{0U});
-    }
-    catch (const std::bad_alloc&)
-    {
-        return std::unexpected(
-            std::string{"3D sandbox HUD backing allocation failed"});
-    }
+    // Rasterize initial HUD text + 4-band actor Lambertian palette rows into
+    // sandbox.hud_pixels and push into the already-uploaded mandatory HUD
+    // texture via UpdateRgba8Texture (later frames update it in-place when HUD
+    // text changes).
     const std::optional<gameplay::InventoryItem> initial_item =
         gameplay::GetActiveItem(sandbox.loadout);
     const std::size_t initial_required = sandbox.mission_graph
@@ -3711,17 +3789,18 @@ OmegaApp::BuildSandbox3DScenePresentation(
         sandbox.player_health.hitpoints,
         SandboxNpcHudLabel(sandbox.npcs[0U].awareness.state), false);
     RasterizeSandboxHudRgba8(sandbox.hud_last_text, sandbox.hud_pixels);
-    auto uploaded_hud = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
-        .width = kSandboxHudTextureWidth,
-        .height = kSandboxHudAtlasHeight,
-        .pixels = sandbox.hud_pixels,
-    });
-    if (!uploaded_hud)
+    auto updated_hud = host.UpdateRgba8Texture(
+        sandbox.hud_texture_handle,
+        runtime::Rgba8TextureUploadView{
+            .width = kSandboxHudTextureWidth,
+            .height = kSandboxHudAtlasHeight,
+            .pixels = sandbox.hud_pixels,
+        });
+    if (!updated_hud)
     {
         return std::unexpected(
-            "3D sandbox HUD texture upload failed: " + uploaded_hud.error());
+            "3D sandbox HUD texture update failed: " + updated_hud.error());
     }
-    sandbox.hud_texture_handle = *uploaded_hud;
     const std::array hud_commands{
         runtime::RenderTextureBlitCommand{
             .texture = sandbox.hud_texture_handle,
@@ -3870,9 +3949,9 @@ OmegaApp::BuildSandbox3DScenePresentation(
     presentation->environment_command_count = sandbox.environment_mesh_count;
     presentation->draw_list = std::move(*created_draw_list);
     presentation->overlay_draw_list = sandbox.hud_draw_list;
-    hud_texture_rollback.Dismiss();
     extra_textures_rollback.Dismiss();
     texture_rollback.Dismiss();
+    hud_texture_rollback.Dismiss();
     rollback.Dismiss();
 
     if (log != nullptr)

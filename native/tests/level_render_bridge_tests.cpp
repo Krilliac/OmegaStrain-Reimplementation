@@ -1333,6 +1333,152 @@ void TestExpandPacked32SwizzleFailClosed()
         Check(!res && res.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
               "Indexed4+Packed32 enforces max_output_bytes on expanded output");
     }
+
+    // Half-zero storage headers (e.g. 64x0 or 0x32) fail closed with MalformedStorage,
+    // while completely unspecified 0x0 headers remain accepted.
+    {
+        auto bad = idx8;
+        bad.width = 64U;
+        bad.height = 0U;
+        const auto res = ExpandTextureStorageToRgba8(bad, valid_idx8);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Indexed8+Packed32 rejects half-zero 64x0 storage header");
+    }
+    {
+        auto bad = idx8;
+        bad.width = 0U;
+        bad.height = 32U;
+        const auto res = ExpandTextureStorageToRgba8(bad, valid_idx8);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Indexed8+Packed32 rejects half-zero 0x32 storage header");
+    }
+    {
+        auto unset = idx8;
+        unset.width = 0U;
+        unset.height = 0U;
+        const auto res = ExpandTextureStorageToRgba8(unset, valid_idx8);
+        Check(res.has_value() && res->width == 32U && res->height == 32U,
+              "Indexed8+Packed32 allows unset 0x0 storage header");
+    }
+    {
+        auto bad = idx4;
+        bad.width = 64U;
+        bad.height = 0U;
+        const auto res = ExpandTextureStorageToRgba8(bad, valid_idx4);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Indexed4+Packed32 rejects half-zero 64x0 storage header");
+    }
+    {
+        auto bad = idx4;
+        bad.width = 0U;
+        bad.height = 32U;
+        const auto res = ExpandTextureStorageToRgba8(bad, valid_idx4);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Indexed4+Packed32 rejects half-zero 0x32 storage header");
+    }
+    {
+        auto unset = idx4;
+        unset.width = 0U;
+        unset.height = 0U;
+        const auto res = ExpandTextureStorageToRgba8(unset, valid_idx4);
+        Check(res.has_value() && res->width == 32U && res->height == 32U,
+              "Indexed4+Packed32 allows unset 0x0 storage header");
+    }
+
+    // Indexed8+Packed32 with out_w > 3968 (tex_bw > 0x3E) fails closed with LimitExceeded.
+    {
+        TextureStorageIR wide_idx8;
+        wide_idx8.width = 3970U; // upload 1985x1 -> expanded 3970x2 -> tex_bw = 64 > 0x3E
+        wide_idx8.height = 2U;
+        wide_idx8.sample_encoding = TextureSampleEncoding::Indexed8;
+        TextureStorageBlockIR block;
+        TextureStoragePlaneIR plane;
+        plane.width = 1985U;
+        plane.height = 1U;
+        plane.element_encoding = TextureTransferElementEncoding::Packed32;
+        plane.bytes.assign(1985U * 1U * 4U, std::byte{0});
+        block.planes.push_back(std::move(plane));
+        TexturePaletteStorageIR pal;
+        pal.width = 16U;
+        pal.height = 16U;
+        pal.entries = MakeDistinguishingPalette(256U);
+        block.palette = std::move(pal);
+        wide_idx8.blocks.push_back(std::move(block));
+
+        const auto res = ExpandTextureStorageToRgba8(wide_idx8, valid_idx8);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "Indexed8+Packed32 with out_w > 3968 (tex_bw > 0x3E) fails closed with LimitExceeded");
+    }
+
+    // GS scratch buffer limit enforced when out_output_bytes fits but gs_bytes exceeds max_output_bytes.
+    {
+        LevelRenderBridgeLimits tight{};
+        tight.max_output_bytes = 4096U; // 32x32 RGBA8 == 4096 fits, 1 GS page == 8192 exceeds!
+        const auto res8 = ExpandTextureStorageToRgba8(idx8, valid_idx8, tight);
+        Check(!res8 && res8.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "Indexed8+Packed32 rejects gs_bytes > max_output_bytes when out_output_bytes fits");
+        const auto res4 = ExpandTextureStorageToRgba8(idx4, valid_idx4, tight);
+        Check(!res4 && res4.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "Indexed4+Packed32 rejects gs_bytes > max_output_bytes when out_output_bytes fits");
+    }
+
+    // 1x1 tiny Packed32 upload safety (Indexed8 -> 2x2 out, Indexed4 -> 2x4 out).
+    {
+        const auto pal256 = MakeDistinguishingPalette(256U);
+        TextureStorageIR tiny8;
+        tiny8.width = 2U;
+        tiny8.height = 2U;
+        tiny8.sample_encoding = TextureSampleEncoding::Indexed8;
+        TextureStorageBlockIR block;
+        TextureStoragePlaneIR plane;
+        plane.width = 1U;
+        plane.height = 1U;
+        plane.element_encoding = TextureTransferElementEncoding::Packed32;
+        plane.bytes = {std::byte{42U}, std::byte{7U}, std::byte{13U}, std::byte{99U}};
+        block.planes.push_back(std::move(plane));
+        TexturePaletteStorageIR pal;
+        pal.width = 16U;
+        pal.height = 16U;
+        pal.entries = pal256;
+        block.palette = std::move(pal);
+        tiny8.blocks.push_back(std::move(block));
+
+        const auto res = ExpandTextureStorageToRgba8(tiny8, valid_idx8);
+        const auto expected = BuildExpectedIndexedRgba8(
+            {42U, 0U, 0U, 0U}, pal256, DiagnosticChannelOrder::Rgba,
+            DiagnosticAlphaScale::Verbatim8Bit, DiagnosticPaletteOrder::Linear);
+        Check(res.has_value() && res->width == 2U && res->height == 2U &&
+                  res->rgba8_pixels == expected,
+              "Indexed8+Packed32 1x1 tiny upload expands safely to 2x2 RGBA8");
+    }
+    {
+        const auto pal16 = MakeDistinguishingPalette(16U);
+        TextureStorageIR tiny4;
+        tiny4.width = 2U;
+        tiny4.height = 4U;
+        tiny4.sample_encoding = TextureSampleEncoding::Indexed4;
+        TextureStorageBlockIR block;
+        TextureStoragePlaneIR plane;
+        plane.width = 1U;
+        plane.height = 1U;
+        plane.element_encoding = TextureTransferElementEncoding::Packed32;
+        plane.bytes = {std::byte{0x5BU}, std::byte{0U}, std::byte{0U}, std::byte{0U}};
+        block.planes.push_back(std::move(plane));
+        TexturePaletteStorageIR pal;
+        pal.width = 8U;
+        pal.height = 2U;
+        pal.entries = pal16;
+        block.palette = std::move(pal);
+        tiny4.blocks.push_back(std::move(block));
+
+        const auto res = ExpandTextureStorageToRgba8(tiny4, valid_idx4);
+        const auto expected = BuildExpectedIndexedRgba8(
+            {0x0BU, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, pal16, DiagnosticChannelOrder::Rgba,
+            DiagnosticAlphaScale::Verbatim8Bit, DiagnosticPaletteOrder::Linear);
+        Check(res.has_value() && res->width == 2U && res->height == 4U &&
+                  res->rgba8_pixels == expected,
+              "Indexed4+Packed32 1x1 tiny upload expands safely to 2x4 RGBA8");
+    }
 }
 } // namespace
 

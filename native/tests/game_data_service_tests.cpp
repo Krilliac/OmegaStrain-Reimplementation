@@ -2399,6 +2399,8 @@ void RunRichIsoLoaderTests(const std::int64_t nonce)
         AppendF32(bad_anchor_vif, 0.0F);
         AppendF32(bad_anchor_vif, 1.0F);
         const auto diag_vum_bad_anchor = MakeVumWithCustomVif("BAD0.TDX", bad_anchor_vif);
+        auto diag_vum_extreme_materials = diag_vum0;
+        WriteU32(diag_vum_extreme_materials, 24U, 0xFFFFFFFFU);
 
         const auto diag_cell0 = MakeCellHog(
             "CELL0.VUM", diag_vum0, {HogMember{.name = "C0.COL", .payload = col_a}});
@@ -2411,6 +2413,8 @@ void RunRichIsoLoaderTests(const std::int64_t nonce)
             "CELL1.VUM", Bytes("not-vum"), {HogMember{.name = "C1.COL", .payload = col_a}});
         const auto diag_cell_bad_anchor = MakeCellHog(
             "CELL2.VUM", diag_vum_bad_anchor, {HogMember{.name = "C2.COL", .payload = col_b}});
+        const auto diag_cell_extreme_materials = MakeCellHog(
+            "CELL1.VUM", diag_vum_extreme_materials, {HogMember{.name = "C1.COL", .payload = col_a}});
         const auto diag_cell_no_vum = MakeHog(
             {HogMember{.name = "C0.COL", .payload = col_a}}, 11U);
 
@@ -2427,6 +2431,10 @@ void RunRichIsoLoaderTests(const std::int64_t nonce)
             HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
             HogMember{.name = "CELL1.HOG", .payload = diag_cell_truncated_vum},
             HogMember{.name = "CELL2.HOG", .payload = diag_cell_bad_anchor},
+        });
+        const auto diag_extreme_materials_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
+            HogMember{.name = "CELL1.HOG", .payload = diag_cell_extreme_materials},
         });
         const auto diag_corrupt_cell_hog = MakeHog({
             HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
@@ -2483,6 +2491,22 @@ void RunRichIsoLoaderTests(const std::int64_t nonce)
                                             SyntheticIsoFile{
                                                 .name = "DATA.HOG",
                                                 .payload = diag_malformed_vums_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "MALFORM2",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop2},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = diag_extreme_materials_hog},
                                             SyntheticIsoFile{
                                                 .name = "TEX.HOG", .payload = MakeEmptyHog()},
                                             SyntheticIsoFile{
@@ -2755,6 +2779,33 @@ void RunRichIsoLoaderTests(const std::int64_t nonce)
                               malform_diag->decoded_cell_indices ==
                                   std::vector<std::uint32_t>{0U},
                         "truncated and out-of-range-anchor VUM cells count as malformed_cells");
+                }
+            }
+
+            // Corrupt extreme header counts count as malformed_cells, never truncated_by_budget.
+            auto malform2_manifest = diag_service->LoadLevelManifest("malform2");
+            Check(malform2_manifest && malform2_manifest->terrain_cells.size() == 2U,
+                "corrupt-header VUM 2-cell manifest loads");
+            if (malform2_manifest)
+            {
+                auto malform2_diag =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(*malform2_manifest);
+                Check(malform2_diag.has_value(),
+                    "diagnostic loader skips corrupt-header VUM payload without aborting");
+                if (malform2_diag)
+                {
+                    check_reconciled(*malform2_diag,
+                        "corrupt-header VUM diagnostic report reconciles to total_manifest_cells");
+                    Check(malform2_diag->total_manifest_cells == 2U &&
+                              malform2_diag->cells_attempted == 2U &&
+                              malform2_diag->decoded_cells == 1U &&
+                              malform2_diag->unsupported_variant_cells == 0U &&
+                              malform2_diag->malformed_cells == 1U &&
+                              malform2_diag->limit_skipped_cells == 0U &&
+                              !malform2_diag->truncated_by_budget &&
+                              malform2_diag->decoded_cell_indices ==
+                                  std::vector<std::uint32_t>{0U},
+                        "corrupt-header VUM cell counts as malformed_cells with truncated_by_budget=false");
                 }
             }
 

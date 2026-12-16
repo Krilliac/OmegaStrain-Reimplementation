@@ -3623,8 +3623,7 @@ GameDataService::LoadLevelVisualGeometryDiagnostic(
             {
                 ++report.unsupported_variant_cells;
             }
-            else if (decoded.error().code == asset::DecodeErrorCode::LimitExceeded ||
-                     decoded.error().code == asset::DecodeErrorCode::Overflow)
+            else if (decoded.error().code == asset::DecodeErrorCode::LimitExceeded)
             {
                 ++report.limit_skipped_cells;
                 report.truncated_by_budget = true;
@@ -3639,8 +3638,15 @@ GameDataService::LoadLevelVisualGeometryDiagnostic(
         auto committed = budget.CommitVisualGeometry(*decoded, vum_bytes.size());
         if (!committed)
         {
-            ++report.limit_skipped_cells;
-            report.truncated_by_budget = true;
+            if (committed.error().code == asset::DecodeErrorCode::LimitExceeded)
+            {
+                ++report.limit_skipped_cells;
+                report.truncated_by_budget = true;
+            }
+            else
+            {
+                ++report.malformed_cells;
+            }
             continue;
         }
 
