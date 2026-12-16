@@ -84,6 +84,12 @@ struct OmegaAppTestAccess final
         return app.canonical_viewer_hud_update_count_;
     }
 
+    [[nodiscard]] static std::string_view CanonicalViewerHudLastText(
+        const OmegaApp& app) noexcept
+    {
+        return app.canonical_viewer_hud_last_text_;
+    }
+
     [[nodiscard]] static runtime::RenderMeshDrawList ActiveMeshDrawList(
         const OmegaApp& app) noexcept
     {
@@ -750,6 +756,76 @@ int main()
             Check(!rejected.has_value() &&
                       rejected.error().find("requires loaded level content") != std::string::npos,
                   "canonical level viewer fails closed when no level content is loaded");
+        }
+    }
+
+    // 5. Wave 11 M8 FrameTimeTracker & F3 telemetry HUD overlay in --canonical-level-view.
+    {
+        auto content = BuildPagedCanonicalLevelContent(tree);
+        auto config = omega::runtime::ParseConfigText("");
+        Check(content && config, "telemetry HUD canonical viewer fixture prepares");
+        if (content && config)
+        {
+            auto created_app = Access::CreateCanonicalViewer(
+                std::move(*config), settings, std::move(*content), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created_app.has_value(),
+                  "DeveloperDiagnostics creates canonical level viewer for telemetry HUD test");
+            if (created_app)
+            {
+                auto app = std::move(*created_app);
+                const auto gpu_host0 = Access::HostGpuSnapshot(app);
+                Check(!app.telemetry_hud_enabled() &&
+                          app.frame_time_snapshot().total_frames_recorded == 0U,
+                      "canonical level viewer telemetry HUD starts disabled with 0 frames recorded");
+
+                // F3 in Title mode must respect menu isolation.
+                Access::SetFrontEndMode(app, omega::app::FrontEndMode::Title);
+                Check(PushKey(SDL_SCANCODE_F3, true), "Title F3 keydown enqueues");
+                auto title_f3_run = app.Run(1);
+                Check(PushKey(SDL_SCANCODE_F3, false), "Title F3 keyup enqueues");
+                Check(title_f3_run.has_value() && !app.telemetry_hud_enabled() &&
+                          app.frame_time_snapshot().total_frames_recorded == 1U,
+                      "F3 in Title leaves telemetry HUD off while recording rendered frame");
+
+                // Enter DiagnosticPlay and render 3 frames -> FrameTimeTracker records >= 4 frames.
+                auto play_run = app.Run(3, -1,
+                    omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                const auto ft = app.frame_time_snapshot();
+                Check(play_run.has_value() && play_run->rendered_frames == 3 &&
+                          ft.total_frames_recorded >= 4U && ft.sample_count >= 4U &&
+                          ft.avg_ms > 0.0 && ft.fps_avg > 0.0,
+                      "canonical level viewer records rendered frame times into FrameTimeTracker");
+
+                // Toggle telemetry HUD ON -> updates canonical HUD banner in-place with FT + FPS.
+                const std::uint64_t updates_before_toggle =
+                    Access::CanonicalViewerHudUpdateCount(app);
+                Check(app.ToggleTelemetryHud() && app.telemetry_hud_enabled() &&
+                          Access::CanonicalViewerHudUpdateCount(app) ==
+                              updates_before_toggle + 1U &&
+                          Access::CanonicalViewerHudLastText(app).find("PAGE ") !=
+                              std::string_view::npos &&
+                          Access::CanonicalViewerHudLastText(app).find("FT ") !=
+                              std::string_view::npos &&
+                          Access::CanonicalViewerHudLastText(app).find("FPS") !=
+                              std::string_view::npos,
+                      "ToggleTelemetryHud updates canonical viewer HUD banner with FT/FPS summary");
+
+                // Interactive F3 in DiagnosticPlay toggles telemetry HUD off cleanly.
+                Check(PushKey(SDL_SCANCODE_F3, true), "DiagnosticPlay F3 off keydown enqueues");
+                auto f3_off_run = app.Run(1);
+                Check(PushKey(SDL_SCANCODE_F3, false), "DiagnosticPlay F3 off keyup enqueues");
+                Check(f3_off_run.has_value() && !app.telemetry_hud_enabled() &&
+                          Access::CanonicalViewerHudLastText(app).empty() &&
+                          app.frame_time_snapshot().total_frames_recorded >= 5U,
+                      "interactive F3 in canonical level viewer toggles telemetry HUD off cleanly");
+
+                Access::ReleaseDiagnosticScene(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots + 2U ==
+                              gpu_host0.textures.resident_slots,
+                      "telemetry HUD canonical viewer teardown leaks 0 GPU meshes or textures");
+            }
         }
     }
 

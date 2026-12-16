@@ -1,6 +1,7 @@
 #pragma once
 
 #include "boot_sequence.h"
+#include "briefing_controls_panel.h"
 #include "front_end.h"
 #include "native_persistence.h"
 #include "opening_movie_audio_clock.h"
@@ -23,6 +24,7 @@
 #include "omega/gameplay/npc_ai.h"
 #include "omega/gameplay/spatial_bvh.h"
 #include "omega/gameplay/stealth_cover.h"
+#include "omega/multiplayer/mp_coop_events.h"
 #include "omega/multiplayer/mp_sandbox_sync.h"
 #include "omega/multiplayer_net/mp_session_runner.h"
 #include "omega/profiles/campaign_progress.h"
@@ -36,6 +38,7 @@
 #include "omega/runtime/cooked_asset_cache.h"
 #include "omega/runtime/cooked_sandbox_loader.h"
 #include "omega/runtime/frame_scheduler.h"
+#include "omega/runtime/frame_time_tracker.h"
 #include "omega/runtime/free_fly_camera.h"
 #include "omega/runtime/front_end_presentation_gate.h"
 #include "omega/runtime/input_bindings.h"
@@ -156,6 +159,8 @@ struct Sandbox3DSnapshot
     bool hud_active = false;
     std::uint64_t hud_update_count = 0U;
     std::string hud_text{};
+    bool telemetry_hud_enabled = false;
+    std::string telemetry_hud_summary{};
     bool input_profile_conflict_free = false;
     bool input_profile_loaded_from_file = false;
     std::uint32_t audio_active_voices = 0U;
@@ -194,6 +199,12 @@ struct Sandbox3DSnapshot
     std::array<asset::Float3IR, 3U> mp_remote_peer_positions{};
     std::uint64_t mp_pose_packets_sent = 0U;
     std::uint64_t mp_pose_packets_received = 0U;
+    std::uint64_t mp_coop_events_sent = 0U;
+    std::uint64_t mp_coop_events_received = 0U;
+    std::uint32_t mp_shared_objective_mask = 0U;
+    std::uint32_t mp_coop_objective_syncs = 0U;
+    std::uint32_t mp_remote_projectiles_spawned = 0U;
+    std::uint32_t mp_remote_npc_hits_applied = 0U;
     std::uint64_t completed_steps = 0U;
 };
 
@@ -325,6 +336,25 @@ public:
     [[nodiscard]] bool input_profile_loaded_from_file() const noexcept;
     [[nodiscard]] runtime::InputBindingProfile active_input_binding_profile() const noexcept;
 
+    // [game/main/render thread; no concurrent use] Live M8 rolling frame-time
+    // telemetry and F3 HUD overlay controls (off by default).
+    void SetTelemetryHudEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool ToggleTelemetryHud() noexcept;
+    [[nodiscard]] bool telemetry_hud_enabled() const noexcept;
+    [[nodiscard]] runtime::FrameTimeSnapshot frame_time_snapshot() const noexcept;
+
+    // [game/main thread; no concurrent use] Live M6/M8 Briefing Room campaign
+    // session and interactive input-binding controls editor.
+    [[nodiscard]] const BriefingRoomSession& briefing_room_session() const noexcept;
+    [[nodiscard]] const InteractiveControlsEditor& controls_editor() const noexcept;
+    void SelectNextBriefingScene() noexcept;
+    void SelectPreviousBriefingScene() noexcept;
+    void SelectNextControlsAction() noexcept;
+    void SelectPreviousControlsAction() noexcept;
+    [[nodiscard]] std::expected<void, std::string> CycleActiveControlsBinding();
+    [[nodiscard]] std::expected<void, std::string> SaveActiveControlsProfile(
+        std::optional<std::filesystem::path> explicit_path = std::nullopt);
+
 private:
     friend struct detail::OmegaAppTestAccess;
 
@@ -354,6 +384,7 @@ private:
     static constexpr std::uint32_t kSandboxCaptureCheckpointAction = 32U;
     static constexpr std::uint32_t kSandboxRestoreCheckpointAction = 33U;
     static constexpr std::uint32_t kSandboxToggleCoverAction = 34U;
+    static constexpr std::uint32_t kToggleTelemetryHudAction = 35U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -688,6 +719,8 @@ private:
         };
 
         std::optional<gameplay::MissionGraphRuntime> mission_graph{};
+        gameplay::MissionGraphDefinition mission_graph_definition{};
+        std::uint32_t last_published_objective_mask = 0U;
         std::uint32_t mission_total_phases = 2U;
         std::array<std::uint32_t, gameplay::kMaxMissionObjectives> mission_node_phases{};
         std::array<bool, gameplay::kMaxMissionObjectives> mission_node_required{};
@@ -768,6 +801,12 @@ private:
         bool mp_host_mode = false;
         bool mp_client_mode = false;
         std::uint16_t mp_bound_port = 0U;
+        std::uint64_t mp_coop_events_sent = 0U;
+        std::uint64_t mp_coop_events_received = 0U;
+        std::uint32_t mp_shared_objective_mask = 0U;
+        std::uint32_t mp_coop_objective_syncs = 0U;
+        std::uint32_t mp_remote_projectiles_spawned = 0U;
+        std::uint32_t mp_remote_npc_hits_applied = 0U;
 
         runtime::DiagnosticActorAsset humanoid_actor{};
         runtime::AnimationClip humanoid_idle_clip{};
@@ -880,6 +919,14 @@ private:
     // sandbox objective progress when a confirmed profile+character exists and the
     // database supports kCampaignProgressKeyBytes. Never fails sandbox play.
     void TryPersistSandboxCampaignProgress() noexcept;
+    // [game/main thread; no concurrent use] Fail-soft refresh of the live
+    // BriefingRoomSession from CampaignProgressStore when an active confirmed
+    // profile+character exists on a wide-key database.
+    void TryRefreshBriefingRoomFromPersistence() noexcept;
+    // [game/main thread; no concurrent use] Queues one clean-room OOCOOP01
+    // gameplay event when the sandbox MP session is running and InMatch.
+    [[nodiscard]] static bool QueueCoopEventIfInMatch(
+        Sandbox3DState& sandbox, multiplayer::CoopGameplayEvent ev) noexcept;
     // [game/main thread; no concurrent use] Attaches the active sandbox's
     // lock-free AudioMixStream to SdlAudioService (fail-soft if unavailable).
     void AttachSandbox3DRealtimeAudio() noexcept;
@@ -958,7 +1005,10 @@ private:
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
         std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
         bool input_profile_loaded_from_file = false,
-        std::optional<std::string> mp_player_name = std::nullopt) noexcept;
+        std::optional<std::string> mp_player_name = std::nullopt,
+        BriefingRoomSession briefing_room_session = BriefingRoomSession{},
+        InteractiveControlsEditor controls_editor = InteractiveControlsEditor{},
+        std::optional<std::filesystem::path> resolved_input_profile_path = std::nullopt) noexcept;
 
     // Declaration order is ownership order; destruction is the required reverse order.
     std::unique_ptr<NativePersistence> native_persistence_;
@@ -1122,5 +1172,11 @@ private:
     std::optional<runtime::LaunchMpJoinTarget> mp_join_target_;
     std::optional<std::string> mp_player_name_;
     bool input_profile_loaded_from_file_ = false;
+    runtime::FrameTimeTracker frame_time_tracker_{};
+    bool telemetry_hud_enabled_ = false;
+    std::string canonical_viewer_hud_last_text_{};
+    BriefingRoomSession briefing_room_session_{};
+    InteractiveControlsEditor controls_editor_{};
+    std::optional<std::filesystem::path> resolved_input_profile_path_;
 };
 } // namespace omega::app

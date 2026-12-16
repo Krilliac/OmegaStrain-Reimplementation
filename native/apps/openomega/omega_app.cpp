@@ -294,7 +294,8 @@ BuildSandboxMissionGraphFromManifest(
     std::array<std::uint32_t, gameplay::kMaxMissionObjectives>& out_phases,
     std::array<bool, gameplay::kMaxMissionObjectives>& out_required,
     std::array<std::uint32_t, gameplay::kMaxMissionObjectives>& out_trigger_zone_ids,
-    std::uint32_t& out_optional_id) noexcept
+    std::uint32_t& out_optional_id,
+    gameplay::MissionGraphDefinition& out_definition) noexcept
 {
     if (manifest.objectives.empty() ||
         manifest.objectives.size() > gameplay::kMaxMissionObjectives)
@@ -388,7 +389,152 @@ BuildSandboxMissionGraphFromManifest(
         return std::nullopt;
     out_total_phases = max_phase;
     out_optional_id = optional_id;
+    out_definition = def;
     return std::move(*created);
+}
+
+[[nodiscard]] bool CompleteActiveMissionGraphNode(
+    gameplay::MissionGraphRuntime& graph,
+    const gameplay::MissionGraphDefinition& def,
+    const std::size_t index,
+    const std::uint32_t shared_mask) noexcept
+{
+    const std::size_t count = std::min(graph.NodeCount(), def.node_count);
+    if (index >= count || count > gameplay::kMaxMissionObjectives)
+        return false;
+    const gameplay::MissionObjectiveNode& node = def.nodes[index];
+    if (graph.StateOf(node.id) != gameplay::MissionObjectiveState::Active)
+        return false;
+
+    const auto has_other_active_same_target = [&]() noexcept -> bool {
+        for (std::size_t j = 0U; j < count; ++j)
+        {
+            if (j == index)
+                continue;
+            const gameplay::MissionObjectiveNode& other = def.nodes[j];
+            if (other.kind != node.kind || other.target_id != node.target_id)
+                continue;
+            if (graph.StateOf(other.id) != gameplay::MissionObjectiveState::Active)
+                continue;
+            const std::uint8_t other_bit =
+                other.checkpoint_bit.value_or(static_cast<std::uint8_t>(j));
+            if (other_bit >= 32U ||
+                (shared_mask & (std::uint32_t{1U} << other_bit)) == 0U)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (node.kind != gameplay::MissionObjectiveKind::SurviveTimer &&
+        !has_other_active_same_target())
+    {
+        std::size_t completed = 0U;
+        switch (node.kind)
+        {
+        case gameplay::MissionObjectiveKind::ReachZone:
+            completed = graph.NotifyZoneReached(node.target_id);
+            break;
+        case gameplay::MissionObjectiveKind::EliminateGroup:
+            completed = graph.NotifyGroupEliminated(node.target_id);
+            break;
+        case gameplay::MissionObjectiveKind::Interact:
+            completed = graph.NotifyInteracted(node.target_id);
+            break;
+        case gameplay::MissionObjectiveKind::OptionalBonus:
+            completed = graph.NotifyOptionalBonusCompleted(node.target_id);
+            break;
+        case gameplay::MissionObjectiveKind::SurviveTimer:
+            break;
+        }
+        if (completed > 0U)
+            return true;
+    }
+
+    if (graph.Outcome() != gameplay::MissionOutcome::InProgress)
+        return false;
+    gameplay::MissionCheckpointSnapshot snap = graph.CaptureCheckpoint();
+    const std::uint32_t node_bit =
+        std::uint32_t{1U} << static_cast<std::uint32_t>(index);
+    if ((snap.active_mask & node_bit) == 0U)
+        return false;
+    snap.active_mask &= ~node_bit;
+    snap.completed_mask |= node_bit;
+    if (node.checkpoint_bit.has_value() && *node.checkpoint_bit < 32U)
+    {
+        snap.checkpoint_mask |=
+            std::uint32_t{1U} << static_cast<std::uint32_t>(*node.checkpoint_bit);
+    }
+
+    std::array<std::uint32_t, gameplay::kMaxMissionObjectives> prereq_masks{};
+    std::array<std::uint32_t, gameplay::kMaxMissionObjectives> topo_depths{};
+    std::uint32_t required_mask = 0U;
+    for (std::size_t i = 0U; i < count; ++i)
+    {
+        if (def.nodes[i].required)
+            required_mask |= (std::uint32_t{1U} << static_cast<std::uint32_t>(i));
+        for (std::uint8_t p = 0U; p < def.nodes[i].prerequisite_count; ++p)
+        {
+            const std::uint32_t pid = def.nodes[i].prerequisite_ids[p];
+            for (std::size_t k = 0U; k < count; ++k)
+            {
+                if (def.nodes[k].id == pid)
+                {
+                    prereq_masks[i] |=
+                        (std::uint32_t{1U} << static_cast<std::uint32_t>(k));
+                    break;
+                }
+            }
+        }
+    }
+    for (std::size_t pass = 0U; pass < count; ++pass)
+    {
+        for (std::size_t i = 0U; i < count; ++i)
+        {
+            for (std::size_t k = 0U; k < count; ++k)
+            {
+                if ((prereq_masks[i] &
+                        (std::uint32_t{1U} << static_cast<std::uint32_t>(k))) != 0U)
+                {
+                    topo_depths[i] = std::max(topo_depths[i], topo_depths[k] + 1U);
+                }
+            }
+        }
+    }
+
+    for (std::size_t i = 0U; i < count; ++i)
+    {
+        const std::uint32_t bit =
+            std::uint32_t{1U} << static_cast<std::uint32_t>(i);
+        if ((snap.active_mask & bit) != 0U || (snap.completed_mask & bit) != 0U ||
+            (snap.failed_mask & bit) != 0U)
+        {
+            continue;
+        }
+        if ((snap.completed_mask & prereq_masks[i]) == prereq_masks[i])
+        {
+            snap.active_mask |= bit;
+            snap.node_elapsed_seconds[i] = 0.0;
+        }
+    }
+
+    std::uint32_t phase = 0U;
+    for (std::size_t i = 0U; i < count; ++i)
+    {
+        if ((snap.completed_mask &
+                (std::uint32_t{1U} << static_cast<std::uint32_t>(i))) != 0U)
+        {
+            phase = std::max(phase, topo_depths[i] + 1U);
+        }
+    }
+    snap.active_phase = phase;
+    if ((snap.completed_mask & required_mask) == required_mask)
+    {
+        snap.outcome = gameplay::MissionOutcome::Succeeded;
+        snap.failure_reason = gameplay::MissionFailureReason::None;
+    }
+    return graph.RestoreCheckpoint(snap).has_value();
 }
 
 [[nodiscard]] std::optional<std::filesystem::path> CaptureDefaultInputProfilePath() noexcept
@@ -1097,6 +1243,7 @@ constexpr std::uint32_t kCanonicalViewerHudTextureHeight = 16U;
     case ':': return {0x00U, 0x04U, 0x04U, 0x00U, 0x04U, 0x04U, 0x00U};
     case '-': return {0x00U, 0x00U, 0x00U, 0x1FU, 0x00U, 0x00U, 0x00U};
     case '.': return {0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x0CU, 0x0CU};
+    case '|': return {0x04U, 0x04U, 0x04U, 0x04U, 0x04U, 0x04U, 0x04U};
     default:  return {0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
     }
 }
@@ -1223,6 +1370,79 @@ void RasterizeSandboxHudRgba8(
             }
         }
     }
+}
+
+[[nodiscard]] std::vector<std::byte> RasterizeCanonicalViewerHudBannerRgba8(
+    const std::string_view text, const std::uint32_t width,
+    const std::uint32_t height)
+{
+    const std::size_t total_bytes =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U;
+    std::vector<std::byte> pixels(total_bytes, std::byte{0U});
+    for (std::uint32_t y = 0U; y < height; ++y)
+    {
+        const bool top_row = (y == 0U);
+        const bool accent_row = (y + 1U == height);
+        const std::byte r = top_row ? std::byte{42U}
+                                    : (accent_row ? std::byte{64U} : std::byte{16U});
+        const std::byte g = top_row ? std::byte{64U}
+                                    : (accent_row ? std::byte{180U} : std::byte{22U});
+        const std::byte b = top_row ? std::byte{88U}
+                                    : (accent_row ? std::byte{220U} : std::byte{32U});
+        const std::byte a =
+            (top_row || accent_row) ? std::byte{255U} : std::byte{224U};
+        for (std::uint32_t x = 0U; x < width; ++x)
+        {
+            const std::size_t idx =
+                (static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
+                    static_cast<std::size_t>(x)) *
+                4U;
+            pixels[idx + 0U] = r;
+            pixels[idx + 1U] = g;
+            pixels[idx + 2U] = b;
+            pixels[idx + 3U] = a;
+        }
+    }
+
+    constexpr std::uint32_t kStartX = 4U;
+    const std::uint32_t start_y = (height > 7U) ? ((height - 7U) / 2U) : 1U;
+    std::uint32_t cursor_x = kStartX;
+    for (const char ch : text)
+    {
+        if (ch == ' ')
+        {
+            if (cursor_x + 4U > width)
+                break;
+            cursor_x += 4U;
+            continue;
+        }
+        if (cursor_x + 5U > width)
+            break;
+        const auto rows = SandboxHudGlyph5x7(ch);
+        for (std::uint32_t gy = 0U; gy < 7U; ++gy)
+        {
+            const std::uint8_t bits = rows[gy];
+            const std::uint32_t py = start_y + gy;
+            if (py >= height)
+                continue;
+            for (std::uint32_t gx = 0U; gx < 5U; ++gx)
+            {
+                if ((bits & static_cast<std::uint8_t>(1U << (4U - gx))) == 0U)
+                    continue;
+                const std::uint32_t px = cursor_x + gx;
+                const std::size_t idx =
+                    (static_cast<std::size_t>(py) * static_cast<std::size_t>(width) +
+                        static_cast<std::size_t>(px)) *
+                    4U;
+                pixels[idx + 0U] = std::byte{236U};
+                pixels[idx + 1U] = std::byte{246U};
+                pixels[idx + 2U] = std::byte{255U};
+                pixels[idx + 3U] = std::byte{255U};
+            }
+        }
+        cursor_x += 6U;
+    }
+    return pixels;
 }
 
 struct ShadedHumanoidGeometry
@@ -2579,7 +2799,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 *scene_manifest, sandbox.mission_total_phases,
                 sandbox.mission_node_phases, sandbox.mission_node_required,
                 sandbox.mission_node_trigger_zone_ids,
-                sandbox.mission_optional_node_id);
+                sandbox.mission_optional_node_id,
+                sandbox.mission_graph_definition);
         }
         if (manifest_graph)
         {
@@ -2587,14 +2808,17 @@ OmegaApp::BuildSandbox3DScenePresentation(
         }
         else
         {
+            const gameplay::MissionGraphDefinition default_def =
+                BuildSandboxMissionGraphDefinition();
             auto created_graph =
-                gameplay::MissionGraphRuntime::Create(BuildSandboxMissionGraphDefinition());
+                gameplay::MissionGraphRuntime::Create(default_def);
             if (!created_graph)
             {
                 return std::unexpected(
                     std::string{"3D sandbox mission graph initialization failed"});
             }
             sandbox.mission_graph.emplace(std::move(*created_graph));
+            sandbox.mission_graph_definition = default_def;
             sandbox.mission_total_phases = kSandboxMissionTotalPhases;
             sandbox.mission_node_phases.fill(1U);
             sandbox.mission_node_phases[0U] = 1U;
@@ -3413,6 +3637,11 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_0),
                     .action = kCanonicalViewerResetCameraAction,
                 },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_F3),
+                    .action = kToggleTelemetryHudAction,
+                },
             };
             std::array<runtime::InputBinding,
                 bindings.size() + canonical_viewer_bindings.size()>
@@ -3548,6 +3777,11 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_F7),
                     .action = kSandboxRestoreCheckpointAction,
                 },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_F3),
+                    .action = kToggleTelemetryHudAction,
+                },
             };
             for (const runtime::InputBinding& binding : sandbox_3d_bindings)
                 append_unique(binding);
@@ -3662,12 +3896,14 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
     // Auto-load optional custom input_bindings.cfg (explicit path or platform-local
     // config directory) into SdlInputService, failing soft to defaults if absent/invalid.
     bool input_profile_loaded_from_file = false;
+    std::optional<std::filesystem::path> resolved_input_profile_path;
     {
         const bool explicit_profile = input_profile_path.has_value();
         std::optional<std::filesystem::path> candidate_profile_path =
             explicit_profile ? input_profile_path : CaptureDefaultInputProfilePath();
         if (candidate_profile_path)
         {
+            resolved_input_profile_path = *candidate_profile_path;
             bool should_load = explicit_profile;
             if (!explicit_profile)
             {
@@ -4352,6 +4588,10 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         }
     }
 
+    BriefingRoomSession briefing_room_session{};
+    InteractiveControlsEditor controls_editor{};
+    static_cast<void>(controls_editor.LoadFromProfile(sdl_input->BindingProfile()));
+
     OmegaApp app(std::move(native_persistence), std::move(config_owner), nullptr,
         std::move(stderr_sink), std::move(ring_sink), std::move(log), std::move(jobs),
         std::move(assets), std::move(frame_scheduler), std::move(input),
@@ -4369,7 +4609,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         front_end_startup_model, presentation_mode, canonical_level_view,
         std::nullopt, sandbox_3d, std::move(cooked_sandbox_path),
         mp_host_port, mp_join_target, input_profile_loaded_from_file,
-        std::move(mp_player_name));
+        std::move(mp_player_name), std::move(briefing_room_session),
+        std::move(controls_editor), std::move(resolved_input_profile_path));
 
     auto adopted = app.AdoptLevelContent(
         std::move(content_owner), std::move(diagnostic_scene_overlay_draw_list),
@@ -4421,7 +4662,10 @@ OmegaApp::OmegaApp(
     const std::optional<std::uint16_t> mp_host_port,
     const std::optional<runtime::LaunchMpJoinTarget> mp_join_target,
     const bool input_profile_loaded_from_file,
-    std::optional<std::string> mp_player_name) noexcept
+    std::optional<std::string> mp_player_name,
+    BriefingRoomSession briefing_room_session,
+    InteractiveControlsEditor controls_editor,
+    std::optional<std::filesystem::path> resolved_input_profile_path) noexcept
     : native_persistence_(std::move(native_persistence)), config_(std::move(config)), content_(std::move(content)),
       stderr_sink_(std::move(stderr_sink)), ring_sink_(std::move(ring_sink)), log_(std::move(log)),
       jobs_(std::move(jobs)), assets_(std::move(assets)), frame_scheduler_(std::move(frame_scheduler)),
@@ -4466,8 +4710,13 @@ OmegaApp::OmegaApp(
       mp_host_port_(mp_host_port),
       mp_join_target_(mp_join_target),
       mp_player_name_(std::move(mp_player_name)),
-      input_profile_loaded_from_file_(input_profile_loaded_from_file)
+      input_profile_loaded_from_file_(input_profile_loaded_from_file),
+      briefing_room_session_(std::move(briefing_room_session)),
+      controls_editor_(std::move(controls_editor)),
+      resolved_input_profile_path_(std::move(resolved_input_profile_path))
 {
+    static_assert(std::is_nothrow_move_constructible_v<BriefingRoomSession>);
+    static_assert(std::is_nothrow_move_constructible_v<InteractiveControlsEditor>);
 }
 
 OmegaApp::~OmegaApp() noexcept
@@ -4642,6 +4891,44 @@ void OmegaApp::RefreshCanonicalLevelViewerHud() noexcept
     }
     try
     {
+        if (telemetry_hud_enabled_)
+        {
+            const runtime::CanonicalLevelViewerAccounting accounting =
+                runtime::DescribeCanonicalLevelViewer(*canonical_level_viewer_model_);
+            const std::uint64_t display_page =
+                accounting.page_count == 0U ? 0U : (accounting.active_page_index + 1U);
+            const char* const wire_text =
+                canonical_level_viewer_model_->camera_control.raster_mode ==
+                        runtime::RenderMeshRasterMode::Wireframe
+                    ? "ON"
+                    : "OFF";
+            std::string banner =
+                "PAGE " + std::to_string(display_page) + "/" +
+                std::to_string(accounting.page_count) +
+                " MESHES " + std::to_string(accounting.active_page_mesh_count) +
+                " CELLS " + std::to_string(accounting.renderable_cells) + "/" +
+                std::to_string(accounting.total_source_cells) +
+                " WIRE " + wire_text + " | " +
+                frame_time_tracker_.FormatHudSummary();
+            const std::vector<std::byte> pixels =
+                RasterizeCanonicalViewerHudBannerRgba8(
+                    banner, kSandboxHudTextureWidth,
+                    kCanonicalViewerHudTextureHeight);
+            auto updated = host_->UpdateRgba8Texture(
+                canonical_viewer_hud_texture_,
+                runtime::Rgba8TextureUploadView{
+                    .width = kSandboxHudTextureWidth,
+                    .height = kCanonicalViewerHudTextureHeight,
+                    .pixels = pixels,
+                });
+            if (updated)
+            {
+                canonical_viewer_hud_last_text_ = std::move(banner);
+                ++canonical_viewer_hud_update_count_;
+            }
+            return;
+        }
+
         auto rendered_hud = runtime::RenderCanonicalLevelViewerHudRgba8(
             *canonical_level_viewer_model_, kSandboxHudTextureWidth,
             kCanonicalViewerHudTextureHeight);
@@ -4658,6 +4945,7 @@ void OmegaApp::RefreshCanonicalLevelViewerHud() noexcept
             });
         if (updated)
         {
+            canonical_viewer_hud_last_text_.clear();
             ++canonical_viewer_hud_update_count_;
         }
     }
@@ -6216,6 +6504,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         "3D sandbox F7 checkpoint restore failed; preserving live state");
                 }
             }
+            if (input_snapshot.WasPressed(kToggleTelemetryHudAction))
+            {
+                static_cast<void>(ToggleTelemetryHud());
+            }
             if (plan.simulation_steps == 0U)
             {
                 if (sandbox_frame_input.toggle_camera_mode)
@@ -6493,6 +6785,14 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         "canonical level camera update failed; keeping prior camera");
                 }
             }
+            if (input_snapshot.WasPressed(kToggleTelemetryHudAction))
+            {
+                static_cast<void>(ToggleTelemetryHud());
+            }
+            else if (telemetry_hud_enabled_)
+            {
+                RefreshCanonicalLevelViewerHud();
+            }
         }
         if (!movie_is_active && FrontEndAllowsSimulation(front_end_state_,
                                     CurrentFrontEndCapabilities(), ActiveProfileIsConfirmed(),
@@ -6581,6 +6881,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             }
         }
         result.rendered_frames = *next_rendered_frame_count;
+        const std::uint64_t recorded_frame_ns = elapsed.count() > 0
+            ? std::min<std::uint64_t>(
+                  static_cast<std::uint64_t>(elapsed.count()), 10'000'000'000ULL)
+            : 16'666'667ULL;
+        static_cast<void>(
+            frame_time_tracker_.RecordFrameNanoseconds(recorded_frame_ns));
         if (movie_is_active)
             opening_movie_skip_armed_ = true;
 
@@ -7512,6 +7818,7 @@ std::expected<void, std::string> OmegaApp::ApplyFrontEndCommand(
         if (!confirmed)
             return std::unexpected(confirmation_failure(confirmed.error().code));
         active_character_id_ = *character_id;
+        TryRefreshBriefingRoomFromPersistence();
         return {};
     }
     if (command.type == FrontEndCommandType::StartDiagnosticCampaign)
@@ -7669,6 +7976,13 @@ std::expected<void, std::string> OmegaApp::ApplyFrontEndCommand(
     can_create_first_character_ = can_create_first_character;
     active_profile_id_ = *profile_id;
     active_character_id_.reset();
+    try
+    {
+        briefing_room_session_.UpdateCampaignProgress(profiles::CampaignProgressState{});
+    }
+    catch (...)
+    {
+    }
     return {};
 }
 
@@ -8478,6 +8792,8 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .hud_active = s.hud_texture_handle.valid() && !s.hud_draw_list.empty(),
         .hud_update_count = s.hud_update_count,
         .hud_text = s.hud_last_text,
+        .telemetry_hud_enabled = telemetry_hud_enabled_,
+        .telemetry_hud_summary = frame_time_tracker_.FormatHudSummary(),
         .input_profile_conflict_free = s.input_profile_conflict_free,
         .input_profile_loaded_from_file = input_profile_loaded_from_file_,
         .audio_active_voices = s.audio_mixer ? s.audio_mixer->ActiveVoiceCount() : 0U,
@@ -8517,6 +8833,12 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .mp_remote_peer_positions = mp_peer_positions,
         .mp_pose_packets_sent = mp_stats.pose_packets_sent,
         .mp_pose_packets_received = mp_stats.pose_packets_received,
+        .mp_coop_events_sent = s.mp_coop_events_sent,
+        .mp_coop_events_received = s.mp_coop_events_received,
+        .mp_shared_objective_mask = s.mp_shared_objective_mask,
+        .mp_coop_objective_syncs = s.mp_coop_objective_syncs,
+        .mp_remote_projectiles_spawned = s.mp_remote_projectiles_spawned,
+        .mp_remote_npc_hits_applied = s.mp_remote_npc_hits_applied,
         .completed_steps = s.completed_steps,
     };
 }
@@ -9041,6 +9363,21 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             }
             const asset::Float3IR aim_direction =
                 SandboxPlayerForward(sandbox.player_yaw);
+            const std::optional<gameplay::InventoryItem> fired_item =
+                gameplay::GetActiveItem(sandbox.loadout);
+            const std::uint16_t weapon_item_id =
+                fired_item ? fired_item->spec.item_id : std::uint16_t{0U};
+            static_cast<void>(QueueCoopEventIfInMatch(sandbox,
+                multiplayer::CoopGameplayEvent{
+                    .kind = multiplayer::CoopEventKind::WeaponShot,
+                    .weapon_item_id = weapon_item_id,
+                    .vec_a = {
+                        sandbox.player_state.position.x,
+                        sandbox.player_state.position.y,
+                        sandbox.player_state.position.z,
+                    },
+                    .vec_b = {aim_direction.x, aim_direction.y, aim_direction.z},
+                }));
             QuerySandboxRayOccluders(sandbox.collision_bvh,
                 sandbox.player_state.position, aim_direction, 60.0F,
                 sandbox.bvh_query_scratch, sandbox.hitscan_occluder_scratch);
@@ -9054,8 +9391,22 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             if (hit.hit && hit.target < sandbox.npc_count)
             {
                 ++sandbox.player_hits_landed;
+                const float hp_before = sandbox.npcs[hit.target].health.hitpoints;
                 sandbox.npcs[hit.target].health = gameplay::ApplyDamageToHealth(
                     sandbox.npcs[hit.target].health, ammo_fire->damage);
+                const float damage_applied = std::max(
+                    0.0F, hp_before - sandbox.npcs[hit.target].health.hitpoints);
+                static_cast<void>(QueueCoopEventIfInMatch(sandbox,
+                    multiplayer::CoopGameplayEvent{
+                        .kind = multiplayer::CoopEventKind::NpcDamaged,
+                        .flags = sandbox.npcs[hit.target].health.alive
+                            ? std::uint8_t{0U}
+                            : multiplayer::kCoopEventFlagNeutralized,
+                        .weapon_item_id = weapon_item_id,
+                        .target_index = hit.target,
+                        .scalar_a = damage_applied,
+                        .scalar_b = sandbox.npcs[hit.target].health.hitpoints,
+                    }));
                 sandbox.npc_skin_dirty = true;
                 check_all_npcs_neutralized();
             }
@@ -9078,13 +9429,14 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             .y = forward.y * 18.0F,
             .z = 10.0F,
         };
+        constexpr float kSandboxThrowableFuseSeconds = 1.25F;
         if (const auto spawned = sandbox.projectiles.Spawn(gameplay::ProjectileDesc{
                 .kind = gameplay::ProjectileKind::ArcingThrowable,
                 .position = launch_origin,
                 .velocity = launch_velocity,
                 .gravity = 24.0F,
                 .max_lifetime_seconds = 4.0F,
-                .fuse_seconds = 1.25F,
+                .fuse_seconds = kSandboxThrowableFuseSeconds,
                 .restitution = 0.45F,
                 .max_bounces = 4U,
                 .splash_radius = 12.0F,
@@ -9100,6 +9452,13 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                 sandbox.tracked_projectiles[sandbox.tracked_projectile_count++] =
                     *spawned;
             }
+            static_cast<void>(QueueCoopEventIfInMatch(sandbox,
+                multiplayer::CoopGameplayEvent{
+                    .kind = multiplayer::CoopEventKind::ThrowableToss,
+                    .vec_a = {launch_origin.x, launch_origin.y, launch_origin.z},
+                    .vec_b = {launch_velocity.x, launch_velocity.y, launch_velocity.z},
+                    .scalar_a = kSandboxThrowableFuseSeconds,
+                }));
         }
     }
     if (sandbox.projectiles.ActiveCount() > 0U)
@@ -9174,10 +9533,26 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                         const std::uint32_t idx = splash_hits[h].target_index;
                         if (idx < sandbox.npc_count && sandbox.npcs[idx].health.alive)
                         {
+                            const float hp_before = sandbox.npcs[idx].health.hitpoints;
                             const float dmg = ev.damage * splash_hits[h].damage_scale;
                             sandbox.npcs[idx].health = gameplay::ApplyDamageToHealth(
                                 sandbox.npcs[idx].health, dmg);
                             ++sandbox.projectile_splash_hits;
+                            if (ev.owner_id == 1U)
+                            {
+                                const float damage_applied = std::max(
+                                    0.0F, hp_before - sandbox.npcs[idx].health.hitpoints);
+                                static_cast<void>(QueueCoopEventIfInMatch(sandbox,
+                                    multiplayer::CoopGameplayEvent{
+                                        .kind = multiplayer::CoopEventKind::NpcDamaged,
+                                        .flags = sandbox.npcs[idx].health.alive
+                                            ? std::uint8_t{0U}
+                                            : multiplayer::kCoopEventFlagNeutralized,
+                                        .target_index = idx,
+                                        .scalar_a = damage_applied,
+                                        .scalar_b = sandbox.npcs[idx].health.hitpoints,
+                                    }));
+                            }
                             damaged_any = true;
                         }
                     }
@@ -9378,7 +9753,50 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     }
 
-    // Step live UDP co-op MpSessionRunner (publish local pose, ingest remote peers).
+    // Publish newly completed local mission objectives before stepping MpSessionRunner
+    // so outbound OOCOOP01 batches flush immediately on the same tick.
+    if (sandbox.mission_graph)
+    {
+        const std::uint32_t current_mask = sandbox.mission_graph->CheckpointMask();
+        const std::uint32_t newly_completed =
+            current_mask & ~sandbox.last_published_objective_mask;
+        if (newly_completed != 0U)
+        {
+            const bool mp_running =
+                sandbox.mp_session != nullptr && sandbox.mp_session->IsRunning();
+            const bool mp_in_match = mp_running &&
+                sandbox.mp_session->ViewModel().state ==
+                    multiplayer::MpSessionState::InMatch;
+            if (mp_in_match)
+            {
+                std::uint32_t newly_completed_node_id = 0U;
+                for (std::uint32_t bit = 0U; bit < 32U; ++bit)
+                {
+                    if ((newly_completed & (std::uint32_t{1U} << bit)) != 0U)
+                    {
+                        newly_completed_node_id = bit + 1U;
+                        break;
+                    }
+                }
+                if (QueueCoopEventIfInMatch(sandbox,
+                        multiplayer::CoopGameplayEvent{
+                            .kind = multiplayer::CoopEventKind::ObjectiveCompleted,
+                            .target_index = newly_completed_node_id,
+                            .mask = current_mask,
+                        }))
+                {
+                    sandbox.last_published_objective_mask = current_mask;
+                }
+            }
+            else if (!mp_running)
+            {
+                sandbox.last_published_objective_mask = current_mask;
+            }
+        }
+    }
+
+    // Step live UDP co-op MpSessionRunner (publish local pose & co-op events,
+    // ingest remote peers & OOCOOP01 gameplay events).
     if (sandbox.mp_session && sandbox.mp_session->IsRunning())
     {
         const auto clamp_coord = [](const float v) noexcept -> float {
@@ -9433,6 +9851,207 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                 sandbox.mp_remote_peers[p] = {};
             }
             sandbox.mp_remote_peer_count = copy_count;
+
+            // Drain and apply validated, deduplicated remote OOCOOP01 gameplay events.
+            const std::vector<multiplayer::CoopGameplayEvent> received =
+                sandbox.mp_session->DrainReceivedCoopEvents();
+            bool remote_npc_neutralized = false;
+            for (const multiplayer::CoopGameplayEvent& ev : received)
+            {
+                ++sandbox.mp_coop_events_received;
+                switch (ev.kind)
+                {
+                case multiplayer::CoopEventKind::WeaponShot:
+                {
+                    if (sandbox.audio_mixer && !sandbox.fire_cue_clip.IsNull())
+                    {
+                        if (sandbox.audio_mixer->Play(sandbox.fire_cue_clip,
+                                runtime::AudioPlayParams{.gain = 0.65F, .pan = 0.0F}))
+                        {
+                            ++sandbox.audio_voices_triggered;
+                        }
+                    }
+                    enqueue_rt_cue(sandbox.rt_fire_cue_clip, 0.65F);
+                    break;
+                }
+                case multiplayer::CoopEventKind::ThrowableToss:
+                {
+                    const auto clamp_ev_coord = [](const float v) noexcept -> float {
+                        return std::clamp(SanitizeFiniteOrZero(v),
+                            -multiplayer::kMpCoopMaxCoordinateAbs,
+                            multiplayer::kMpCoopMaxCoordinateAbs);
+                    };
+                    const asset::Float3IR origin{
+                        .x = clamp_ev_coord(ev.vec_a[0U]),
+                        .y = clamp_ev_coord(ev.vec_a[1U]),
+                        .z = clamp_ev_coord(ev.vec_a[2U]),
+                    };
+                    const asset::Float3IR velocity{
+                        .x = clamp_ev_coord(ev.vec_b[0U]),
+                        .y = clamp_ev_coord(ev.vec_b[1U]),
+                        .z = clamp_ev_coord(ev.vec_b[2U]),
+                    };
+                    const float fuse = (std::isfinite(ev.scalar_a) && ev.scalar_a > 0.0F)
+                        ? std::clamp(ev.scalar_a, 0.05F, multiplayer::kMpCoopMaxFuseSeconds)
+                        : 1.25F;
+                    if (const auto spawned = sandbox.projectiles.Spawn(
+                            gameplay::ProjectileDesc{
+                                .kind = gameplay::ProjectileKind::ArcingThrowable,
+                                .position = origin,
+                                .velocity = velocity,
+                                .gravity = 24.0F,
+                                .max_lifetime_seconds = std::max(4.0F, fuse + 1.0F),
+                                .fuse_seconds = fuse,
+                                .restitution = 0.45F,
+                                .max_bounces = 4U,
+                                .splash_radius = 0.0F,
+                                .damage = 0.0F,
+                                .owner_id = 100U + static_cast<std::uint32_t>(ev.peer_slot),
+                            }))
+                    {
+                        ++sandbox.mp_remote_projectiles_spawned;
+                        enqueue_rt_cue(sandbox.rt_throw_cue_clip, 0.65F);
+                        if (sandbox.tracked_projectile_count <
+                            Sandbox3DState::kMaxVisibleSandboxProjectiles)
+                        {
+                            sandbox.tracked_projectiles[sandbox.tracked_projectile_count++] =
+                                *spawned;
+                        }
+                    }
+                    break;
+                }
+                case multiplayer::CoopEventKind::NpcDamaged:
+                {
+                    if (ev.target_index < sandbox.npc_count &&
+                        sandbox.npcs[ev.target_index].health.alive)
+                    {
+                        const float clamped_dmg = std::isfinite(ev.scalar_a)
+                            ? std::clamp(
+                                  ev.scalar_a, 0.0F, multiplayer::kMpCoopMaxDamageOrHp)
+                            : 0.0F;
+                        const bool neutralized_flag =
+                            (ev.flags & multiplayer::kCoopEventFlagNeutralized) != 0U;
+                        Sandbox3DNpcRuntime& target_npc = sandbox.npcs[ev.target_index];
+                        const float remaining_hp = std::isfinite(target_npc.health.hitpoints)
+                            ? std::max(0.0F, target_npc.health.hitpoints)
+                            : 0.0F;
+                        const float effective_dmg = neutralized_flag
+                            ? std::max(clamped_dmg, remaining_hp)
+                            : clamped_dmg;
+                        if (effective_dmg > 0.0F || neutralized_flag)
+                        {
+                            const float next_hp = gameplay::ApplyDamage(
+                                target_npc.health.hitpoints, effective_dmg);
+                            target_npc.health.hitpoints = neutralized_flag ? 0.0F : next_hp;
+                            if (neutralized_flag || target_npc.health.hitpoints <= 0.0F)
+                            {
+                                target_npc.health.hitpoints = 0.0F;
+                                target_npc.health.alive = false;
+                                sandbox.npc_skin_dirty = true;
+                                remote_npc_neutralized = true;
+                            }
+                            ++sandbox.mp_remote_npc_hits_applied;
+                        }
+                    }
+                    break;
+                }
+                case multiplayer::CoopEventKind::ObjectiveCompleted:
+                case multiplayer::CoopEventKind::CheckpointSynced:
+                    break;
+                }
+            }
+
+            // Authoritative shared objective mask synchronization (fixed-point loop
+            // up to 16 iterations so prerequisites unlock downstream phases cleanly).
+            const std::uint32_t shared_mask =
+                sandbox.mp_session->shared_objective_mask() |
+                sandbox.mp_session->shared_checkpoint_mask();
+            sandbox.mp_shared_objective_mask = shared_mask;
+            bool synced_any_objective = false;
+            if (sandbox.mission_graph && shared_mask != 0U)
+            {
+                const std::size_t node_count = std::min(
+                    sandbox.mission_graph->NodeCount(),
+                    sandbox.mission_graph_definition.node_count);
+                for (std::size_t iter = 0U; iter < 16U; ++iter)
+                {
+                    bool progressed_this_iter = false;
+                    for (std::size_t idx = 0U; idx < node_count && idx < 32U; ++idx)
+                    {
+                        const gameplay::MissionObjectiveNode& node =
+                            sandbox.mission_graph_definition.nodes[idx];
+                        const std::uint8_t bit_index =
+                            node.checkpoint_bit.value_or(static_cast<std::uint8_t>(idx));
+                        if (bit_index >= 32U ||
+                            (shared_mask & (std::uint32_t{1U} << bit_index)) == 0U)
+                        {
+                            continue;
+                        }
+                        if (sandbox.mission_graph->StateOf(node.id) !=
+                            gameplay::MissionObjectiveState::Active)
+                        {
+                            continue;
+                        }
+                        if (CompleteActiveMissionGraphNode(
+                                *sandbox.mission_graph,
+                                sandbox.mission_graph_definition, idx, shared_mask))
+                        {
+                            ++sandbox.mp_coop_objective_syncs;
+                            synced_any_objective = true;
+                            progressed_this_iter = true;
+                        }
+                    }
+                    if (!progressed_this_iter)
+                        break;
+                }
+                if (synced_any_objective)
+                {
+                    sandbox.last_published_objective_mask |=
+                        sandbox.mission_graph->CheckpointMask();
+                    for (std::uint32_t t = 0U; t < sandbox.trigger_count; ++t)
+                    {
+                        if (sandbox.triggers[t].fired)
+                            continue;
+                        bool references_zone = false;
+                        bool has_remaining = false;
+                        const std::size_t zcount = std::min(
+                            node_count, sandbox.mission_node_trigger_zone_ids.size());
+                        for (std::size_t k = 0U; k < zcount; ++k)
+                        {
+                            if (sandbox.mission_node_trigger_zone_ids[k] !=
+                                sandbox.triggers[t].zone_id)
+                            {
+                                continue;
+                            }
+                            references_zone = true;
+                            const auto state = sandbox.mission_graph->StateOf(
+                                sandbox.mission_graph_definition.nodes[k].id);
+                            if (state == gameplay::MissionObjectiveState::Locked ||
+                                state == gameplay::MissionObjectiveState::Active)
+                            {
+                                has_remaining = true;
+                                break;
+                            }
+                        }
+                        if (references_zone && !has_remaining)
+                            sandbox.triggers[t].fired = true;
+                    }
+                    objectives_progressed = true;
+                    if (sandbox.audio_mixer && !sandbox.objective_cue_clip.IsNull())
+                    {
+                        if (sandbox.audio_mixer->Play(sandbox.objective_cue_clip,
+                                runtime::AudioPlayParams{.gain = 0.9F, .pan = 0.0F}))
+                        {
+                            ++sandbox.audio_voices_triggered;
+                        }
+                    }
+                    enqueue_rt_cue(sandbox.rt_objective_cue_clip, 0.9F);
+                }
+            }
+            if (remote_npc_neutralized || synced_any_objective)
+            {
+                check_all_npcs_neutralized();
+            }
         }
         else if (log_ != nullptr && log_->WouldWrite(runtime::LogSeverity::Debug))
         {
@@ -9904,6 +10523,11 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             npc_label, sandbox.saved_checkpoint.has_value(),
             mp_active, sandbox.mp_host_mode, sandbox.mp_remote_peer_count,
             sandbox.player_in_cover);
+        if (telemetry_hud_enabled_)
+        {
+            next_hud_text += " | ";
+            next_hud_text += frame_time_tracker_.FormatHudSummary();
+        }
         if (next_hud_text != sandbox.hud_last_text)
         {
             RasterizeSandboxHudRgba8(next_hud_text, sandbox.hud_pixels);
@@ -10161,6 +10785,11 @@ std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
         .npc_count = sandbox.npc_count,
     };
     ++sandbox.checkpoint_capture_count;
+    static_cast<void>(QueueCoopEventIfInMatch(sandbox,
+        multiplayer::CoopGameplayEvent{
+            .kind = multiplayer::CoopEventKind::CheckpointSynced,
+            .mask = sandbox.mission_graph->CheckpointMask(),
+        }));
     return RefreshSandbox3DDrawList();
 }
 
@@ -10211,6 +10840,7 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
         static_cast<void>(sandbox.realtime_audio_stream->TryEnqueueStopAll());
     sandbox.projectiles.Clear();
     sandbox.tracked_projectile_count = 0U;
+    sandbox.last_published_objective_mask = sandbox.mission_graph->CheckpointMask();
     sandbox.player_skin_dirty = true;
     sandbox.npc_skin_dirty = true;
     ++sandbox.checkpoint_restore_count;
@@ -10331,6 +10961,180 @@ runtime::InputBindingProfile OmegaApp::active_input_binding_profile() const noex
                                  : runtime::DefaultInputBindingProfile();
 }
 
+bool OmegaApp::QueueCoopEventIfInMatch(
+    Sandbox3DState& sandbox, multiplayer::CoopGameplayEvent ev) noexcept
+{
+    if (!sandbox.mp_session || !sandbox.mp_session->IsRunning() ||
+        sandbox.mp_session->ViewModel().state != multiplayer::MpSessionState::InMatch)
+    {
+        return false;
+    }
+    const auto clamp_coord = [](const float v) noexcept -> float {
+        return std::clamp(SanitizeFiniteOrZero(v),
+            -multiplayer::kMpCoopMaxCoordinateAbs,
+            multiplayer::kMpCoopMaxCoordinateAbs);
+    };
+    for (float& c : ev.vec_a)
+        c = clamp_coord(c);
+    for (float& c : ev.vec_b)
+        c = clamp_coord(c);
+    const float max_scalar_a =
+        (ev.kind == multiplayer::CoopEventKind::ThrowableToss)
+            ? multiplayer::kMpCoopMaxFuseSeconds
+            : multiplayer::kMpCoopMaxDamageOrHp;
+    ev.scalar_a = std::clamp(SanitizeFiniteOrZero(ev.scalar_a), 0.0F, max_scalar_a);
+    ev.scalar_b = std::clamp(
+        SanitizeFiniteOrZero(ev.scalar_b), 0.0F, multiplayer::kMpCoopMaxDamageOrHp);
+    ev.tick = sandbox.mp_local_pose_tick;
+    if (!sandbox.mp_session->QueueLocalCoopEvent(ev).has_value())
+        return false;
+    ++sandbox.mp_coop_events_sent;
+    return true;
+}
+
+void OmegaApp::SetTelemetryHudEnabled(const bool enabled) noexcept
+{
+    if (telemetry_hud_enabled_ == enabled)
+        return;
+    telemetry_hud_enabled_ = enabled;
+    if (sandbox_3d_active())
+    {
+        try
+        {
+            static_cast<void>(RefreshSandbox3DDrawList());
+        }
+        catch (...)
+        {
+        }
+    }
+    else if (canonical_level_viewer_active())
+    {
+        RefreshCanonicalLevelViewerHud();
+    }
+}
+
+bool OmegaApp::ToggleTelemetryHud() noexcept
+{
+    SetTelemetryHudEnabled(!telemetry_hud_enabled_);
+    return telemetry_hud_enabled_;
+}
+
+bool OmegaApp::telemetry_hud_enabled() const noexcept
+{
+    return telemetry_hud_enabled_;
+}
+
+runtime::FrameTimeSnapshot OmegaApp::frame_time_snapshot() const noexcept
+{
+    return frame_time_tracker_.Snapshot();
+}
+
+const BriefingRoomSession& OmegaApp::briefing_room_session() const noexcept
+{
+    return briefing_room_session_;
+}
+
+const InteractiveControlsEditor& OmegaApp::controls_editor() const noexcept
+{
+    return controls_editor_;
+}
+
+void OmegaApp::SelectNextBriefingScene() noexcept
+{
+    briefing_room_session_.SelectNextScene();
+}
+
+void OmegaApp::SelectPreviousBriefingScene() noexcept
+{
+    briefing_room_session_.SelectPreviousScene();
+}
+
+void OmegaApp::SelectNextControlsAction() noexcept
+{
+    controls_editor_.SelectNextAction();
+}
+
+void OmegaApp::SelectPreviousControlsAction() noexcept
+{
+    controls_editor_.SelectPreviousAction();
+}
+
+std::expected<void, std::string> OmegaApp::CycleActiveControlsBinding()
+{
+    if (sdl_input_ == nullptr)
+    {
+        return std::unexpected(
+            std::string{"SDL input service is unavailable"});
+    }
+    InteractiveControlsEditor candidate = controls_editor_;
+    candidate.CycleSelectedPrimaryBinding();
+    if (!sdl_input_->SetBindingProfile(candidate.profile()))
+    {
+        return std::unexpected(
+            std::string{"failed to apply updated input binding profile"});
+    }
+    controls_editor_ = std::move(candidate);
+    if (diagnostic_scene_presentation_ &&
+        diagnostic_scene_presentation_->sandbox)
+    {
+        Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
+        sandbox.input_profile = controls_editor_.profile();
+        sandbox.input_profile_conflict_free =
+            runtime::DetectConflicts(sandbox.input_profile).empty();
+    }
+    return {};
+}
+
+std::expected<void, std::string> OmegaApp::SaveActiveControlsProfile(
+    std::optional<std::filesystem::path> explicit_path)
+{
+    const std::optional<std::filesystem::path> target_path =
+        explicit_path.has_value() ? std::move(explicit_path)
+                                  : resolved_input_profile_path_;
+    if (!target_path.has_value() || target_path->empty())
+    {
+        return std::unexpected(
+            std::string{"input binding profile save path is unavailable"});
+    }
+    const auto saved = controls_editor_.SaveToFile(*target_path);
+    if (!saved)
+    {
+        return std::unexpected(
+            "input binding profile save failed [" +
+            std::string(runtime::InputBindingErrorCodeName(saved.error().code)) +
+            "]");
+    }
+    resolved_input_profile_path_ = *target_path;
+    return {};
+}
+
+void OmegaApp::TryRefreshBriefingRoomFromPersistence() noexcept
+{
+    if (native_persistence_ == nullptr ||
+        !ActiveProfileIsConfirmed() || !ActiveCharacterIsConfirmed() ||
+        !active_profile_id_.has_value() || !active_character_id_.has_value())
+    {
+        return;
+    }
+    const persistence::SaveDatabaseConfig* const db_config =
+        native_persistence_->database().config();
+    if (db_config == nullptr ||
+        db_config->limits.max_key_bytes < profiles::kCampaignProgressKeyBytes)
+    {
+        return;
+    }
+    try
+    {
+        profiles::CampaignProgressStore store(native_persistence_->database());
+        static_cast<void>(briefing_room_session_.RefreshFromStore(
+            store, *active_profile_id_, *active_character_id_));
+    }
+    catch (...)
+    {
+        // Fail-soft by contract: never disrupt front-end or sandbox persistence flows.
+    }
+}
+
 void OmegaApp::TryPersistSandboxCampaignProgress() noexcept
 {
     if (!sandbox_3d_active() || native_persistence_ == nullptr ||
@@ -10428,6 +11232,7 @@ void OmegaApp::TryPersistSandboxCampaignProgress() noexcept
         if (saved)
         {
             ++sandbox.campaign_progress_saves;
+            TryRefreshBriefingRoomFromPersistence();
         }
     }
     catch (...)

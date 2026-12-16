@@ -290,6 +290,54 @@ struct OmegaAppTestAccess final
         app.ReleaseDiagnosticScenePresentation();
     }
 
+    static void ReleaseSdlServicesBeforePeerQuit(OmegaApp& app) noexcept
+    {
+        app.ReleaseDiagnosticScenePresentation();
+        app.ReleaseCharacterPresentation(app.first_character_presentation_);
+        app.ReleaseCharacterPresentation(app.character_presentation_);
+        app.ReleaseOpeningMovieForFrontEnd();
+        app.retail_front_end_draw_list_ = {};
+        app.retail_front_end_ready_ = false;
+        app.diagnostic_asset_topology_draw_list_ = {};
+        app.diagnostic_controls_draw_list_ = {};
+        app.diagnostic_actor_draw_list_ = {};
+        app.diagnostic_hidden_draw_list_ = {};
+        if (app.host_ != nullptr)
+        {
+            auto rel = [&](runtime::RenderTextureHandle& h) noexcept {
+                if (h.valid())
+                {
+                    try
+                    {
+                        static_cast<void>(app.host_->ReleaseTexture(h));
+                    }
+                    catch (...)
+                    {
+                    }
+                    h = {};
+                }
+            };
+            rel(app.opening_movie_texture_);
+            rel(app.retail_front_end_texture_);
+            app.retail_front_end_texture_valid_ = false;
+            rel(app.diagnostic_asset_transfer_texture_);
+            rel(app.diagnostic_asset_topology_texture_);
+            rel(app.diagnostic_controls_texture_);
+            if (app.first_profile_presentation_)
+            {
+                rel(app.first_profile_presentation_->profiles_texture);
+                rel(app.first_profile_presentation_->main_texture);
+            }
+            rel(app.front_end_presentation_.profiles_texture);
+            rel(app.front_end_presentation_.main_texture);
+            rel(app.diagnostic_actor_marker_texture_);
+            rel(app.diagnostic_texture_);
+        }
+        app.host_.reset();
+        app.audio_.reset();
+        app.sdl_input_.reset();
+    }
+
     [[nodiscard]] static std::optional<runtime::RenderMeshHandle>
     FirstResidentMeshHandle(const OmegaApp& app) noexcept
     {
@@ -3294,6 +3342,396 @@ void TestCookedAnimationClipsBootHotReloadAndFallback(
     std::error_code rm_error;
     std::filesystem::remove_all(anim_dir, rm_error);
 }
+
+void TestLiveTwoInstanceCoopEventsAndMissionConvergence(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 21. Wave 11 live 2-instance loopback UDP OOCOOP01 co-op gameplay event
+    //     replication (WeaponShot, ThrowableToss, NpcDamaged, ObjectiveCompleted,
+    //     CheckpointSynced) and authoritative shared objective convergence across
+    //     two live OmegaApp --3d-sandbox instances.
+    auto host_cfg = omega::runtime::ParseConfigText("");
+    auto client_cfg = omega::runtime::ParseConfigText("");
+    Check(host_cfg.has_value() && client_cfg.has_value(),
+        "2-instance co-op sandbox configs parse");
+    if (!host_cfg || !client_cfg)
+        return;
+
+    auto created_host = Access::CreateSandbox(std::move(*host_cfg), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+        std::uint16_t{0U}, std::nullopt, std::nullopt, std::string{"HostLead"});
+    Check(created_host.has_value(), "2-instance co-op host OmegaApp creates cleanly");
+    if (!created_host)
+        return;
+
+    auto host_app = std::move(*created_host);
+    const auto host_snap0 = host_app.sandbox_3d_snapshot();
+    Check(host_snap0 && host_snap0->mp_session_active && host_snap0->mp_is_host &&
+              host_snap0->mp_bound_port != 0U,
+        "2-instance co-op host binds an ephemeral loopback UDP port");
+    if (!host_snap0 || host_snap0->mp_bound_port == 0U)
+        return;
+
+    const omega::runtime::LaunchMpJoinTarget join_target{
+        .ipv4_octets = {127U, 0U, 0U, 1U},
+        .port = host_snap0->mp_bound_port,
+    };
+    auto created_client = Access::CreateSandbox(std::move(*client_cfg), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+        std::nullopt, join_target, std::nullopt, std::string{"ClientAlly"});
+    Check(created_client.has_value(),
+        "2-instance co-op client OmegaApp creates cleanly pointing at host port");
+    if (!created_client)
+        return;
+
+    auto client_app = std::move(*created_client);
+    const auto host_gpu0 = Access::HostGpuSnapshot(host_app);
+    const auto client_gpu0 = Access::HostGpuSnapshot(client_app);
+
+    constexpr float kDt = 1.0F / 60.0F;
+    auto pump_pair = [&](const omega::app::Sandbox3DInput& host_in,
+                         const omega::app::Sandbox3DInput& client_in) {
+        static_cast<void>(host_app.StepSandbox3D(host_in, kDt));
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        static_cast<void>(client_app.StepSandbox3D(client_in, kDt));
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    };
+
+    // 1. Handshake until both live OmegaApp instances are InMatch with remote poses.
+    bool both_in_match = false;
+    for (int step = 0; step < 40; ++step)
+    {
+        pump_pair({}, {});
+        const auto hs = host_app.sandbox_3d_snapshot();
+        const auto cs = client_app.sandbox_3d_snapshot();
+        if (hs && cs && hs->mp_remote_peers_with_pose == 1U &&
+            cs->mp_remote_peers_with_pose == 1U)
+        {
+            both_in_match = true;
+            break;
+        }
+    }
+    Check(both_in_match,
+        "host and client OmegaApp --3d-sandbox instances reach InMatch with remote poses");
+
+    if (both_in_match)
+    {
+        // 2. Host walks into Trigger 0 (completes ReachZone objective 1 -> ObjectiveCompleted).
+        for (int step = 0; step < 30; ++step)
+        {
+            pump_pair({.move_forward = 1.0F}, {});
+            const auto hs = host_app.sandbox_3d_snapshot();
+            if (hs && hs->mission_graph_completed_required >= 1U)
+                break;
+        }
+
+        // 3. Host fires weapon at NPC 0 until neutralized (WeaponShot + NpcDamaged +
+        //    EliminateGroup ObjectiveCompleted) and tosses a 'G' throwable (ThrowableToss).
+        bool throw_sent = false;
+        for (int step = 0; step < 45; ++step)
+        {
+            omega::app::Sandbox3DInput host_in{};
+            host_in.fire_held = true;
+            if (!throw_sent && step == 2)
+            {
+                host_in.throw_pressed = true;
+                throw_sent = true;
+            }
+            pump_pair(host_in, {});
+            const auto hs = host_app.sandbox_3d_snapshot();
+            if (hs && hs->alive_npc_count == 0U && throw_sent)
+                break;
+        }
+
+        // 4. Host captures checkpoint (CheckpointSynced), then pump both peers to flush UDP.
+        Check(host_app.CaptureSandbox3DCheckpoint().has_value(),
+            "host CaptureSandbox3DCheckpoint succeeds during live co-op match");
+        for (int step = 0; step < 12; ++step)
+            pump_pair({}, {});
+
+        const auto host_after = host_app.sandbox_3d_snapshot();
+        const auto client_after = client_app.sandbox_3d_snapshot();
+        Check(host_after && client_after &&
+                  host_after->mp_coop_events_sent >= 4U &&
+                  client_after->mp_coop_events_received >= 4U &&
+                  client_after->mp_remote_projectiles_spawned >= 1U &&
+                  client_after->mp_remote_npc_hits_applied >= 1U &&
+                  client_after->alive_npc_count == 0U &&
+                  host_after->mp_shared_objective_mask != 0U &&
+                  (host_after->mp_shared_objective_mask & 0x3U) == 0x3U &&
+                  client_after->mp_shared_objective_mask ==
+                      host_after->mp_shared_objective_mask &&
+                  client_after->mp_coop_objective_syncs >= 2U &&
+                  client_after->mission_outcome ==
+                      omega::gameplay::MissionOutcome::Succeeded,
+            "live 2-instance UDP co-op replicates WeaponShot, ThrowableToss, NpcDamaged/kill, ObjectiveCompleted, and converges both peers to shared mission completion");
+
+        // 5. Bidirectional check: client fires + throws back to host, and verify no echo loop.
+        pump_pair({}, {.fire_held = true, .throw_pressed = true});
+        for (int step = 0; step < 10; ++step)
+            pump_pair({}, {});
+        const auto host_bidi = host_app.sandbox_3d_snapshot();
+        const auto client_bidi = client_app.sandbox_3d_snapshot();
+        Check(host_bidi && client_bidi &&
+                  client_bidi->mp_coop_events_sent >= 2U &&
+                  host_bidi->mp_coop_events_received >= 2U &&
+                  host_bidi->mp_remote_projectiles_spawned >= 1U,
+            "bidirectional co-op replication delivers client WeaponShot and ThrowableToss back to host");
+
+        // 6. Idle steps must produce zero objective echo loops.
+        const std::uint64_t host_sent_steady = host_bidi ? host_bidi->mp_coop_events_sent : 0U;
+        const std::uint64_t client_sent_steady =
+            client_bidi ? client_bidi->mp_coop_events_sent : 0U;
+        for (int step = 0; step < 6; ++step)
+            pump_pair({}, {});
+        const auto host_steady = host_app.sandbox_3d_snapshot();
+        const auto client_steady = client_app.sandbox_3d_snapshot();
+        Check(host_steady && client_steady &&
+                  host_steady->mp_coop_events_sent == host_sent_steady &&
+                  client_steady->mp_coop_events_sent == client_sent_steady,
+            "converged shared objectives produce zero co-op event echo loops");
+    }
+
+    Access::ReleaseDiagnosticScene(client_app);
+    Access::ReleaseDiagnosticScene(host_app);
+    Check(Access::HostMeshSnapshot(client_app).resident_slots == 0U &&
+              Access::HostGpuSnapshot(client_app).textures.resident_slots + 2U ==
+                  client_gpu0.textures.resident_slots &&
+              Access::HostMeshSnapshot(host_app).resident_slots == 0U &&
+              Access::HostGpuSnapshot(host_app).textures.resident_slots + 2U ==
+                  host_gpu0.textures.resident_slots,
+        "2-instance co-op sandbox teardown releases all GPU meshes and textures cleanly");
+
+    // Release SDL GPU/audio/input clients on both peers before either SdlPlatformService calls SDL_Quit().
+    Access::ReleaseSdlServicesBeforePeerQuit(client_app);
+    Access::ReleaseSdlServicesBeforePeerQuit(host_app);
+}
+
+void TestLiveF3TelemetryHudOverlay(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 22. Wave 11 live M8 FrameTimeTracker and F3 HUD telemetry overlay in --3d-sandbox.
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "telemetry HUD sandbox config parses");
+    if (!config)
+        return;
+
+    auto created = Access::CreateSandbox(std::move(*config), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+    Check(created.has_value(), "telemetry HUD 3D sandbox creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto snap0 = app.sandbox_3d_snapshot();
+    Check(!app.telemetry_hud_enabled() &&
+              app.frame_time_snapshot().total_frames_recorded == 0U &&
+              snap0 && !snap0->telemetry_hud_enabled &&
+              snap0->hud_text.find("FT ") == std::string::npos,
+        "telemetry HUD starts disabled with zero frames recorded and clean default HUD line");
+
+    // Run 3 live DiagnosticPlay frames to populate FrameTimeTracker.
+    auto run3 = app.Run(3, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+    const auto ft3 = app.frame_time_snapshot();
+    Check(run3.has_value() && run3->rendered_frames == 3 &&
+              ft3.total_frames_recorded >= 3U && ft3.sample_count >= 3U &&
+              ft3.avg_ms > 0.0 && ft3.fps_avg > 0.0,
+        "running 3 live sandbox frames records >= 3 samples in FrameTimeTracker");
+
+    // Toggle telemetry HUD ON programmatically -> HUD string appends FT ... FPS immediately.
+    Check(app.ToggleTelemetryHud() && app.telemetry_hud_enabled(),
+        "ToggleTelemetryHud enables telemetry overlay");
+    const auto snap_on = app.sandbox_3d_snapshot();
+    Check(snap_on && snap_on->telemetry_hud_enabled &&
+              snap_on->telemetry_hud_summary.find("FT ") != std::string::npos &&
+              snap_on->telemetry_hud_summary.find("FPS") != std::string::npos &&
+              snap_on->hud_text.find(snap_on->telemetry_hud_summary) != std::string::npos,
+        "enabled telemetry HUD exposes FT/FPS summary and appends it to sandbox hud_text");
+
+    // Interactive F3 key toggles telemetry HUD OFF and back ON in DiagnosticPlay.
+    Check(PushKey(SDL_SCANCODE_F3, true), "F3 telemetry off keydown enqueues");
+    auto f3_off_run = app.Run(1);
+    Check(PushKey(SDL_SCANCODE_F3, false), "F3 telemetry off keyup enqueues");
+    const auto snap_f3_off = app.sandbox_3d_snapshot();
+    Check(f3_off_run.has_value() && !app.telemetry_hud_enabled() &&
+              snap_f3_off && !snap_f3_off->telemetry_hud_enabled &&
+              snap_f3_off->hud_text.find("FT ") == std::string::npos,
+        "interactive F3 toggles telemetry HUD off cleanly");
+
+    Check(PushKey(SDL_SCANCODE_F3, true), "F3 telemetry on keydown enqueues");
+    auto f3_on_run = app.Run(1);
+    Check(PushKey(SDL_SCANCODE_F3, false), "F3 telemetry on keyup enqueues");
+    const auto snap_f3_on = app.sandbox_3d_snapshot();
+    Check(f3_on_run.has_value() && app.telemetry_hud_enabled() &&
+              snap_f3_on && snap_f3_on->telemetry_hud_enabled &&
+              snap_f3_on->hud_text.find("FT ") != std::string::npos &&
+              app.frame_time_snapshot().total_frames_recorded >= 5U,
+        "interactive F3 toggles telemetry HUD back on with updated frame count");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "telemetry HUD sandbox teardown leaves 0 resident meshes");
+}
+
+void TestLiveBriefingRoomAndInteractiveControlsEditor(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 23. Wave 11 live BriefingRoomSession (synced from CampaignProgressStore)
+    //     and InteractiveControlsEditor (live conflict-free cycling + atomic
+    //     input_bindings.cfg save and reload into a second OmegaApp instance).
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-briefing-controls-" + std::to_string(stamp));
+    const std::filesystem::path save_dir = work_dir / "save";
+    const std::filesystem::path bindings_cfg = work_dir / "input_bindings.cfg";
+    std::error_code dir_ec;
+    std::filesystem::create_directories(save_dir, dir_ec);
+    Check(!dir_ec, "briefing/controls test temp directory creates cleanly");
+
+    omega::runtime::InputBindingProfile saved_profile{};
+    bool profile_saved_ok = false;
+
+    {
+        omega::persistence::SaveDatabaseLimits wide_limits{};
+        wide_limits.max_key_bytes =
+            omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+        auto bootstrapped =
+            omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+        auto config = omega::runtime::ParseConfigText("");
+        Check(bootstrapped.has_value() && config.has_value(),
+            "wide-key NativePersistence bootstraps for briefing/controls test");
+        if (bootstrapped && config)
+        {
+            auto created = Access::CreateSandbox(std::move(*config), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                false, std::nullopt, std::nullopt, std::nullopt,
+                std::make_unique<omega::app::NativePersistence>(
+                    std::move(*bootstrapped)));
+            Check(created.has_value(),
+                "3D sandbox creates for briefing/controls test");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Check(app.briefing_room_session().scenes().size() == 3U &&
+                          app.briefing_room_session().selected_index() == 0U &&
+                          app.briefing_room_session().CanDeploySelectedScene(),
+                    "BriefingRoomSession initializes with 3 SDK-6 scenes and slot 0 unlocked");
+
+                app.SelectNextBriefingScene();
+                Check(app.briefing_room_session().selected_index() == 1U &&
+                          !app.briefing_room_session().CanDeploySelectedScene(),
+                    "SelectNextBriefingScene selects slot 1 (dockyard_infiltration), locked prior to slot 0 completion");
+
+                app.SelectPreviousBriefingScene();
+                Check(app.briefing_room_session().selected_index() == 0U,
+                    "SelectPreviousBriefingScene returns cleanly to slot 0");
+
+                // Establish confirmed profile + character and complete sandbox mission
+                // to verify BriefingRoomSession auto-refreshes from CampaignProgressStore.
+                const auto mk_p = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+                const auto sel_p = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::SetActiveProfile,
+                    .profile_slot = omega::app::FrontEndProfileSlot::First});
+                const auto mk_c = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+                const auto sel_c = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+                    .character_slot = omega::app::FrontEndCharacterSlot::First});
+                Check(mk_p.has_value() && sel_p.has_value() &&
+                          mk_c.has_value() && sel_c.has_value(),
+                    "profile and character confirm for briefing room persistence refresh");
+
+                constexpr float kDt = 1.0F / 60.0F;
+                for (int i = 0; i < 30; ++i)
+                    static_cast<void>(app.StepSandbox3D({.move_forward = 1.0F}, kDt));
+                for (int i = 0; i < 45; ++i)
+                    static_cast<void>(app.StepSandbox3D({.fire_held = true}, kDt));
+
+                Check(app.briefing_room_session().summary().completed_missions == 1U &&
+                          app.briefing_room_session().IsSceneUnlocked(1U),
+                    "persisting completed sandbox mission refreshes BriefingRoomSession and unlocks scene 1");
+
+                // Exercise InteractiveControlsEditor live cycling & atomic save.
+                const omega::runtime::InputBindingProfile initial_profile =
+                    app.active_input_binding_profile();
+                app.SelectNextControlsAction();
+                Check(app.controls_editor().selected_action_index() == 1U,
+                    "SelectNextControlsAction advances selection");
+                app.SelectPreviousControlsAction();
+                Check(app.controls_editor().selected_action_index() == 0U,
+                    "SelectPreviousControlsAction moves selection back");
+
+                const auto cycled = app.CycleActiveControlsBinding();
+                const omega::runtime::InputBindingProfile cycled_profile =
+                    app.active_input_binding_profile();
+                const auto snap_after_cycle = app.sandbox_3d_snapshot();
+                Check(cycled.has_value() &&
+                          cycled_profile != initial_profile &&
+                          cycled_profile == app.controls_editor().profile() &&
+                          omega::runtime::DetectConflicts(cycled_profile).empty() &&
+                          snap_after_cycle && snap_after_cycle->input_profile_conflict_free,
+                    "CycleActiveControlsBinding updates SdlInputService and sandbox conflict-free");
+
+                const auto saved = app.SaveActiveControlsProfile(bindings_cfg);
+                Check(saved.has_value() && !app.controls_editor().dirty(),
+                    "SaveActiveControlsProfile writes input_bindings.cfg atomically");
+                if (saved)
+                {
+                    saved_profile = cycled_profile;
+                    profile_saved_ok = true;
+                }
+
+                // Error path must not echo raw host paths.
+                const auto bad_save =
+                    app.SaveActiveControlsProfile(std::filesystem::path{});
+                Check(!bad_save.has_value() &&
+                          bad_save.error().find(work_dir.string()) == std::string::npos,
+                    "SaveActiveControlsProfile fails closed on empty path without leaking host paths");
+
+                Access::ReleaseDiagnosticScene(app);
+            }
+        }
+    }
+
+    // Boot a second OmegaApp instance pointing at the saved input_bindings.cfg and
+    // verify the saved profile reloads cleanly into SdlInputService and ControlsEditor.
+    if (profile_saved_ok)
+    {
+        auto config2 = omega::runtime::ParseConfigText("");
+        Check(config2.has_value(), "reload-check sandbox config parses");
+        if (config2)
+        {
+            auto created2 = Access::CreateSandbox(std::move(*config2), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+                std::nullopt, std::nullopt, bindings_cfg);
+            Check(created2.has_value(),
+                "second OmegaApp boots with saved input_bindings.cfg");
+            if (created2)
+            {
+                auto app2 = std::move(*created2);
+                Check(app2.input_profile_loaded_from_file() &&
+                          app2.active_input_binding_profile() == saved_profile &&
+                          app2.controls_editor().profile() == saved_profile,
+                    "saved input_bindings.cfg reloads identically into second OmegaApp instance");
+                Access::ReleaseDiagnosticScene(app2);
+            }
+        }
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove_all(work_dir, rm_ec);
+}
 } // namespace
 
 int main()
@@ -3334,6 +3772,9 @@ int main()
     TestWave9RegressionsTriggerReentryCrossFloorCoverAndSurviveNeutralize(settings);
     TestTacticalCrouchAimBlendingAndCheckpoints(settings);
     TestCookedAnimationClipsBootHotReloadAndFallback(settings);
+    TestLiveTwoInstanceCoopEventsAndMissionConvergence(settings);
+    TestLiveF3TelemetryHudOverlay(settings);
+    TestLiveBriefingRoomAndInteractiveControlsEditor(settings);
 
     if (failures != 0)
     {
