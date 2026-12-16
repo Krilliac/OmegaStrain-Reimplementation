@@ -287,6 +287,24 @@ dib = struct.pack("<IIIHHIIIIII", 40, w, h, 1, 24, 0, len(pixels), 2835, 2835, 0
             self.assertFalse(blank_summary["ok"])
             self.assertFalse(blank_summary["modes"][0]["non_uniform_ok"])
 
+    def test_bitfields_bmp_rejected_and_lowercase_posix_screenshots_found(self) -> None:
+        w, h = 4, 4
+        rgba = bytes([10, 20, 30, 255] * (w * h))
+        bmp = bytearray(make_synthetic_bmp(w, h, rgba, bpp=32, top_down=True))
+        # Set DIB compression field (offset 30) to BI_BITFIELDS (3).
+        struct.pack_into("<I", bmp, 30, 3)
+        with self.assertRaises(smoke.SmokeHarnessError):
+            smoke.parse_bmp_to_rgba8(bytes(bmp))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            lower_dir = tmp_path / "openomega" / "screenshots"
+            lower_dir.mkdir(parents=True)
+            valid_bmp = lower_dir / "screenshot-0001.bmp"
+            valid_bmp.write_bytes(make_synthetic_bmp(w, h, rgba, bpp=24))
+            found = smoke._find_captured_bmp(tmp_path)
+            self.assertEqual(found.resolve(), valid_bmp.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

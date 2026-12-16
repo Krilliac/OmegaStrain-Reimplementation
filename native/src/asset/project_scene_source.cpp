@@ -285,7 +285,11 @@ inline constexpr std::string_view kAudioKeyPrefix = "scene/audio/";
     };
     mesh.leaf_triangle_references = {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U};
     mesh.leaves = {SpatialLeafIR{
-        .bounds = Bounds3IR{.minimum = box.minimum, .maximum = box.maximum},
+        .bounds =
+            Bounds3IR{
+                .minimum = Float3IR{x0, y0, z0},
+                .maximum = Float3IR{x1, y1, z1},
+            },
         .first_triangle_reference = 0U,
         .triangle_reference_count = 12U,
     }};

@@ -526,14 +526,31 @@ std::size_t BallisticProjectilePool::StepProjectilesImpl(
         const double prev_age = static_cast<double>(slot.age_seconds);
         double remaining_dt = static_cast<double>(dt);
         bool fuse_triggers_this_step = false;
+        bool lifetime_expires_this_step = false;
+        const double time_to_lifetime =
+            std::max(0.0, static_cast<double>(slot.max_lifetime_seconds) - prev_age);
         if (slot.fuse_seconds > 0.0F)
         {
-            const double time_to_fuse = std::max(0.0, static_cast<double>(slot.fuse_seconds) - prev_age);
-            if (remaining_dt >= time_to_fuse)
+            const double time_to_fuse =
+                std::max(0.0, static_cast<double>(slot.fuse_seconds) - prev_age);
+            if (time_to_fuse <= time_to_lifetime)
             {
-                remaining_dt = time_to_fuse;
-                fuse_triggers_this_step = true;
+                if (remaining_dt >= time_to_fuse)
+                {
+                    remaining_dt = time_to_fuse;
+                    fuse_triggers_this_step = true;
+                }
             }
+            else if (remaining_dt >= time_to_lifetime)
+            {
+                remaining_dt = time_to_lifetime;
+                lifetime_expires_this_step = true;
+            }
+        }
+        else if (remaining_dt >= time_to_lifetime)
+        {
+            remaining_dt = time_to_lifetime;
+            lifetime_expires_this_step = true;
         }
 
         Vec3D pos = ToD(slot.position);
@@ -553,7 +570,14 @@ std::size_t BallisticProjectilePool::StepProjectilesImpl(
             const Vec3D next_pos = Add(pos, disp);
             const Vec3D next_vel{vel.x, vel.y, vel.z - gravity * remaining_dt};
 
-            if (!IsFiniteVec3D(next_pos) || !IsFiniteVec3D(next_vel))
+            const double dist_sq = LengthSq(disp);
+            const double dist = std::isfinite(dist_sq)
+                                    ? std::sqrt(dist_sq)
+                                    : std::numeric_limits<double>::infinity();
+            const float dist_f = static_cast<float>(dist);
+            if (!IsFiniteVec3D(next_pos) || !IsFiniteVec3D(next_vel) ||
+                !IsFiniteVec3(ToF(next_pos)) || !IsFiniteVec3(ToF(next_vel)) ||
+                !std::isfinite(dist_f))
             {
                 destroyed = true;
                 slot.active = false;
@@ -571,7 +595,6 @@ std::size_t BallisticProjectilePool::StepProjectilesImpl(
                 break;
             }
 
-            const double dist_sq = LengthSq(disp);
             if (dist_sq <= 1.0e-14)
             {
                 pos = next_pos;
@@ -580,9 +603,8 @@ std::size_t BallisticProjectilePool::StepProjectilesImpl(
                 break;
             }
 
-            const double dist = std::sqrt(dist_sq);
             const Vec3D unit_dir = Scale(disp, 1.0 / dist);
-            const auto hit = SweepRay(ToF(pos), ToF(unit_dir), static_cast<float>(dist), bvh, triangles);
+            const auto hit = SweepRay(ToF(pos), ToF(unit_dir), dist_f, bvh, triangles);
             if (!hit.has_value())
             {
                 pos = next_pos;
@@ -607,7 +629,25 @@ std::size_t BallisticProjectilePool::StepProjectilesImpl(
                     const double factor = (1.0 + static_cast<double>(slot.restitution)) * v_dot_n;
                     vel_at_hit = Sub(vel_at_hit, Scale(hit_normal, factor));
                 }
-                pos = Add(hit_pos, Scale(hit_normal, kBouncePushOutEpsilon));
+                const Vec3D bounced_pos = Add(hit_pos, Scale(hit_normal, kBouncePushOutEpsilon));
+                if (!IsFiniteVec3(ToF(bounced_pos)) || !IsFiniteVec3(ToF(vel_at_hit)))
+                {
+                    destroyed = true;
+                    slot.active = false;
+                    --active_count_;
+                    push_event(ProjectileEvent{
+                        .kind = ProjectileEventKind::Expired,
+                        .handle = handle,
+                        .owner_id = slot.owner_id,
+                        .position = ToF(pos),
+                        .normal = Float3IR{0.0F, 0.0F, 0.0F},
+                        .triangle_index = 0U,
+                        .damage = 0.0F,
+                        .splash_radius = 0.0F,
+                    });
+                    break;
+                }
+                pos = bounced_pos;
                 vel = vel_at_hit;
                 remaining_dt = remaining_dt * (1.0 - hit_frac);
 
@@ -665,7 +705,7 @@ std::size_t BallisticProjectilePool::StepProjectilesImpl(
                 .splash_radius = slot.splash_radius,
             });
         }
-        else if (slot.age_seconds >= slot.max_lifetime_seconds)
+        else if (lifetime_expires_this_step || slot.age_seconds >= slot.max_lifetime_seconds)
         {
             slot.active = false;
             --active_count_;

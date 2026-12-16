@@ -208,12 +208,18 @@ void TestConcurrentProducerConsumerStress()
     std::atomic<bool> producer_done{false};
     std::atomic<std::uint64_t> pushed_ok{0U};
     std::atomic<std::uint64_t> non_finite_samples{0U};
+    std::atomic<std::uint64_t> size_approx_overflows{0U};
 
     std::thread consumer([&]() {
         std::array<float, 128> mix_buf{};
         while (!producer_done.load(std::memory_order_acquire) ||
                stream.Stats().queued_commands > 0U)
         {
+            const std::size_t approx = stream.Stats().queued_commands;
+            if (approx > AudioMixCommandQueue::kCapacity)
+            {
+                size_approx_overflows.fetch_add(1U, std::memory_order_relaxed);
+            }
             const std::size_t frames = stream.ProcessAndMixStereoFloat(mix_buf);
             for (std::size_t i = 0U; i < frames * 2U; ++i)
             {
@@ -230,6 +236,10 @@ void TestConcurrentProducerConsumerStress()
     std::thread producer([&]() {
         for (std::uint64_t i = 0U; i < kTotalCommands; ++i)
         {
+            if (stream.Stats().queued_commands > AudioMixCommandQueue::kCapacity)
+            {
+                size_approx_overflows.fetch_add(1U, std::memory_order_relaxed);
+            }
             bool pushed = false;
             if ((i % 16U) == 0U)
             {
@@ -257,6 +267,8 @@ void TestConcurrentProducerConsumerStress()
     consumer.join();
 
     const auto stats = stream.Stats();
+    Check(size_approx_overflows.load(std::memory_order_relaxed) == 0U,
+          "SizeApprox never underflowed above kCapacity under concurrent producer/consumer traffic");
     Check(non_finite_samples.load(std::memory_order_relaxed) == 0U,
           "zero non-finite output samples under concurrent SPSC stress");
     Check(stats.queued_commands == 0U, "consumer drained all queued commands");

@@ -86,7 +86,8 @@ std::size_t AudioMixCommandQueue::SizeApprox() const noexcept
 {
     const std::size_t write = write_index_.load(std::memory_order_acquire);
     const std::size_t read = read_index_.load(std::memory_order_acquire);
-    return write - read;
+    const std::size_t diff = write - read;
+    return diff > kCapacity ? 0U : diff;
 }
 
 std::expected<std::unique_ptr<AudioMixStream>, AudioMixerError> AudioMixStream::Create(

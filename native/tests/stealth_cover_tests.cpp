@@ -387,6 +387,32 @@ void TestBallisticsBvhImpactBounceFuseSplashAndZeroHeap()
         pool.Clear();
         Expect(pool.ActiveCount() == 0U, "Clear resets pool to 0 active");
 
+        // 6. Lifetime clamping prevents oversized dt from impacting beyond max_lifetime range
+        const auto short_range = pool.Spawn(ProjectileDesc{
+            .kind = ProjectileKind::Linear,
+            .position = Float3IR{0.0F, 0.0F, 1.5F},
+            .velocity = Float3IR{100.0F, 0.0F, 0.0F},
+            .max_lifetime_seconds = 0.01F,
+        });
+        Expect(short_range.has_value(), "Short-lifetime projectile spawned");
+        const std::size_t n_short = pool.StepProjectiles(10.0F, &bvh, events);
+        Expect(n_short == 1U && events[0].kind == ProjectileEventKind::Expired &&
+                   events[0].position.x <= 1.01F && !pool.IsActive(*short_range),
+               "Oversized dt clamps motion to max_lifetime_seconds and expires before wall at x=5");
+
+        // 7. Huge velocity causing float overflow (finite in double, +inf in float) expires cleanly
+        const auto overflow_vel = pool.Spawn(ProjectileDesc{
+            .kind = ProjectileKind::Linear,
+            .position = Float3IR{0.0F, 0.0F, 1.5F},
+            .velocity = Float3IR{1.0e38F, 0.0F, 0.0F},
+            .max_lifetime_seconds = 1000.0F,
+        });
+        Expect(overflow_vel.has_value(), "Huge-velocity projectile spawned");
+        const std::size_t n_ovf = pool.StepProjectiles(100.0F, &bvh, events);
+        Expect(n_ovf == 1U && events[0].kind == ProjectileEventKind::Expired &&
+                   std::isfinite(events[0].position.x) && !pool.IsActive(*overflow_vel),
+               "Float-overflowing displacement expires cleanly without storing +/-inf or tunneling");
+
         Expect(no_heap.Count() == 0U,
                "ZERO heap allocations occurred during Spawn, StepProjectiles, and QuerySplashRadius");
     }

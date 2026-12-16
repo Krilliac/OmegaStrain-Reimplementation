@@ -123,8 +123,10 @@ def parse_bmp_to_rgba8(bmp_bytes: bytes) -> tuple[int, int, bytes]:
         raise SmokeHarnessError("BMP height out of supported bounds")
     if bpp not in (24, 32):
         raise SmokeHarnessError(f"unsupported BMP bit depth {bpp} (expected 24 or 32)")
-    if compression not in (0, 3):
-        raise SmokeHarnessError(f"unsupported BMP compression {compression}")
+    if compression != 0:
+        raise SmokeHarnessError(
+            f"unsupported BMP compression {compression} (only uncompressed BI_RGB=0 is supported)"
+        )
 
     height = abs(height_signed)
     top_down = height_signed < 0
@@ -276,13 +278,14 @@ def build_mode_args(
 
 
 def _find_captured_bmp(localappdata_root: Path) -> Path:
-    screenshots_dir = localappdata_root / "OpenOmega" / "screenshots"
     candidates: list[Path] = []
-    if screenshots_dir.is_dir():
-        ensure_no_symlink_in_chain(screenshots_dir, require_exists=True)
-        for entry in sorted(screenshots_dir.iterdir()):
-            if entry.name.lower().endswith(".bmp"):
-                candidates.append(entry)
+    for app_dir_name in ("OpenOmega", "openomega"):
+        screenshots_dir = localappdata_root / app_dir_name / "screenshots"
+        if screenshots_dir.is_dir():
+            ensure_no_symlink_in_chain(screenshots_dir, require_exists=True)
+            for entry in sorted(screenshots_dir.iterdir()):
+                if entry.name.lower().endswith(".bmp"):
+                    candidates.append(entry)
     if not candidates:
         raise SmokeHarnessError("no screenshot BMP was written in isolated LOCALAPPDATA")
     bmp_path = ensure_no_symlink_in_chain(candidates[0], require_exists=True)
