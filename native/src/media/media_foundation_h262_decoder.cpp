@@ -654,6 +654,10 @@ struct MediaFoundationH262Decoder::Impl {
 
   Impl(const Impl &) = delete;
   Impl &operator=(const Impl &) = delete;
+  // The COM/MF teardown in ~Impl is bound to the creating thread, so the
+  // instance is pinned in place and only ever owned through a unique_ptr.
+  Impl(Impl &&) = delete;
+  Impl &operator=(Impl &&) = delete;
 
   [[nodiscard]] bool IsCurrentThread() const noexcept {
     return detail::MediaFoundationH262LifetimeThreadMatches(

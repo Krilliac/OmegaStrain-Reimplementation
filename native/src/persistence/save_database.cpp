@@ -1427,8 +1427,10 @@ SaveDatabase::Open(SaveDatabaseConfig config) {
 
     Slot selected_slot = Slot::A;
     DecodedSnapshot selected;
-    if (a.status == SlotReadStatus::Valid &&
-        b.status == SlotReadStatus::Valid) {
+    // A valid status always carries a decoded snapshot, but the payload is
+    // tested alongside the status so no branch dereferences it unchecked.
+    if (a.status == SlotReadStatus::Valid && a.snapshot &&
+        b.status == SlotReadStatus::Valid && b.snapshot) {
       if (a.snapshot->generation == b.snapshot->generation &&
           a.snapshot->records != b.snapshot->records) {
         return std::unexpected(
@@ -1441,11 +1443,14 @@ SaveDatabase::Open(SaveDatabaseConfig config) {
       } else {
         selected = std::move(*a.snapshot);
       }
-    } else if (a.status == SlotReadStatus::Valid) {
+    } else if (a.status == SlotReadStatus::Valid && a.snapshot) {
       selected = std::move(*a.snapshot);
-    } else {
+    } else if (b.snapshot) {
       selected_slot = Slot::B;
       selected = std::move(*b.snapshot);
+    } else {
+      return std::unexpected(MakeError(SaveDatabaseErrorCode::CorruptSnapshot,
+                                       "save database has no valid snapshot"));
     }
 
     auto impl = std::make_unique<Impl>(std::move(*database_lock));
