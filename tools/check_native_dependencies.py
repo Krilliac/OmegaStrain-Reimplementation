@@ -313,6 +313,8 @@ _APP_CORE_EDGES = frozenset(
         "omega_runtime",
         "omega_simulation",
         "omega_gameplay",
+        "omega_multiplayer",
+        "omega_multiplayer_net",
     }
 )
 _APP_HOST_EDGES = frozenset(

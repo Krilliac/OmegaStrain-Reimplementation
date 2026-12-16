@@ -33,6 +33,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -49,12 +50,15 @@ struct OmegaAppTestAccess final
         const std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
         std::optional<runtime::CookedSandboxScene> cooked_scene = std::nullopt,
         std::optional<std::filesystem::path> cooked_path = std::nullopt,
-        std::unique_ptr<NativePersistence> native_persistence = nullptr)
+        std::unique_ptr<NativePersistence> native_persistence = nullptr,
+        const std::optional<std::uint16_t> mp_host_port = std::nullopt,
+        const std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt)
     {
         return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
             std::move(content), std::move(native_persistence), debug_device, {},
             std::nullopt, presentation_mode, canonical_level_view, mesh_config, true,
-            std::move(cooked_scene), std::move(cooked_path));
+            std::move(cooked_scene), std::move(cooked_path),
+            mp_host_port, mp_join_target);
     }
 
     [[nodiscard]] static std::expected<OmegaApp::SandboxBoxProjectedMesh, std::string>
@@ -95,6 +99,28 @@ struct OmegaAppTestAccess final
             !app.diagnostic_scene_presentation_->sandbox)
             return {};
         return app.diagnostic_scene_presentation_->sandbox->npc_mesh_handle;
+    }
+
+    [[nodiscard]] static runtime::RenderMeshHandle SandboxNpcNeutralizedMeshHandle(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+            return {};
+        return app.diagnostic_scene_presentation_->sandbox->npc_neutralized_mesh_handle;
+    }
+
+    [[nodiscard]] static runtime::RenderMeshHandle SandboxRemotePeerMeshHandle(
+        const OmegaApp& app, const std::size_t index) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox ||
+            index >= OmegaApp::Sandbox3DState::kMaximumSandboxRemotePeers)
+        {
+            return {};
+        }
+        return app.diagnostic_scene_presentation_->sandbox
+            ->mp_remote_peer_mesh_handles[index];
     }
 
     static bool AddSecondLivingNpcAndNeutralizeFirst(OmegaApp& app) noexcept
@@ -2053,13 +2079,27 @@ void TestStealthAuditoryAlertAndThrowableBallistics(
         Check(app.StepSandbox3D({}, kDt).has_value(),
             "sandbox steps cleanly with NPC 0 neutralized and NPC 1 alive");
         const auto after_npc1_step = app.sandbox_3d_snapshot();
+        const auto mixed_draws = Access::ActiveMeshDrawList(app);
+        const auto neut_handle = Access::SandboxNpcNeutralizedMeshHandle(app);
+        const auto live_handle = Access::SandboxNpcMeshHandle(app);
+        bool saw_distinct_npc_meshes = false;
+        if (mixed_draws.size() >= 5U)
+        {
+            // Env(2) + Player(1) + NPC0(neutralized) + NPC1(alive)
+            saw_distinct_npc_meshes =
+                mixed_draws.commands()[3U].mesh == neut_handle &&
+                mixed_draws.commands()[4U].mesh == live_handle &&
+                neut_handle != live_handle;
+        }
         Check(after_npc1_step &&
                   after_npc1_step->npc_count == 2U &&
                   after_npc1_step->alive_npc_count == 1U &&
-                  Access::SandboxNpcMeshHandle(app) != npc_handle_before &&
+                  live_handle != npc_handle_before &&
+                  neut_handle.valid() &&
+                  saw_distinct_npc_meshes &&
                   after_npc1_step->actor_skin_uploads >= uploads_before + 2U &&
-                  Access::HostMeshSnapshot(app).resident_slots == 6U,
-            "neutralizing NPC 0 continues animating shared npc_mesh_handle from living NPC 1 with 0 leaks");
+                  Access::HostMeshSnapshot(app).resident_slots == 7U,
+            "neutralizing NPC 0 gives it a distinct Band-3 slate mesh while living NPC 1 keeps animating Band-1/2 mesh with 0 leaks");
     }
 
     Access::ReleaseDiagnosticScene(app);
@@ -2289,6 +2329,168 @@ void TestMissionGraphCheckpointsAndTacticalClearColor(
                   gpu_host0.textures.resident_slots,
         "mission-graph checkpoint sandbox teardown detaches audio and leaks 0 GPU resources");
 }
+
+void TestLiveCoopUdpMultiplayerSandbox(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 16. Wave 8 live 127.0.0.1 UDP co-op multiplayer in OmegaApp --3d-sandbox:
+    //     Host OmegaApp (--mp-host=0 ephemeral port) + live MpSessionRunner client
+    //     exchanging OOPOSE01 poses over OS loopback UDP, rendering the connected
+    //     remote peer LIVE as a distinct Emerald-Green Band-4 rigged 11-joint
+    //     humanoid, updating HUD to MP H:1, freeing its GPU slot on disconnect,
+    //     and tearing down cleanly with 0 leaks.
+    {
+        auto bad_cfg = omega::runtime::ParseConfigText("");
+        Check(bad_cfg.has_value(), "MP mutual-exclusion config parses");
+        if (bad_cfg)
+        {
+            const omega::runtime::LaunchMpJoinTarget join_target{
+                .ipv4_octets = {127U, 0U, 0U, 1U},
+                .port = 27960U,
+            };
+            auto both = Access::CreateSandbox(std::move(*bad_cfg), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+                std::uint16_t{0U}, join_target);
+            Check(!both.has_value(),
+                "OmegaApp rejects combining mp_host_port and mp_join_target fail-closed");
+        }
+    }
+
+    auto host_config = omega::runtime::ParseConfigText("");
+    Check(host_config.has_value(), "MP host sandbox config parses");
+    if (!host_config)
+        return;
+
+    auto created_host = Access::CreateSandbox(std::move(*host_config), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+        std::uint16_t{0U}, std::nullopt);
+    Check(created_host.has_value(), "MP host 3D sandbox creates cleanly on ephemeral UDP port");
+    if (!created_host)
+        return;
+
+    auto host_app = std::move(*created_host);
+    const auto gpu_host0 = Access::HostGpuSnapshot(host_app);
+    const auto snap0 = host_app.sandbox_3d_snapshot();
+    Check(snap0 && snap0->mp_session_active && snap0->mp_is_host &&
+              snap0->mp_bound_port != 0U && snap0->mp_remote_peer_count == 0U &&
+              snap0->hud_text.find("MP H:0") != std::string::npos,
+        "MP host 3D sandbox starts live UDP host session and displays MP H:0 on HUD");
+    if (!snap0 || snap0->mp_bound_port == 0U)
+        return;
+
+    auto play_run = host_app.Run(1, -1,
+        omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+    Check(play_run.has_value(), "MP host 3D sandbox enters DiagnosticPlay");
+    const std::size_t draws_before_peer = Access::ActiveMeshDrawList(host_app).size();
+
+    // Launch a real in-process OS loopback UDP client pointing at the host's bound port.
+    omega::multiplayer_net::MpSessionRunner client;
+    const omega::multiplayer_net::MpSessionRunnerClientConfig client_cfg{
+        .host_endpoint =
+            omega::multiplayer_net::MpIpv4Endpoint::Loopback(snap0->mp_bound_port),
+        .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+        .player_name = "CoopAlly",
+        .client_nonce = 777U,
+        .auto_ready = true,
+        .interpolation_delay_ms = 0U,
+    };
+    const auto client_started = client.StartClient(client_cfg, 0U);
+    Check(client_started.has_value() && client.IsRunning(),
+        "in-process live UDP MpSessionRunner client starts against host port");
+
+    constexpr float kDt = 1.0F / 60.0F;
+    constexpr float kClientX = 6.0F;
+    constexpr float kClientY = 8.0F;
+    constexpr float kClientZ = 2.0F;
+    std::uint32_t client_tick = 0U;
+    bool peer_synced = false;
+    for (int step = 0; step < 30; ++step)
+    {
+        const omega::multiplayer::SandboxActorPoseFrame client_pose{
+            .peer_slot = 1U,
+            .tick = ++client_tick,
+            .pos = {kClientX, kClientY, kClientZ},
+            .yaw_radians = 0.75F,
+            .anim_phase = static_cast<float>(step) * kDt,
+            .hp = 100.0F,
+            .flags = omega::multiplayer::kSandboxPoseFlagMoving,
+            .objective_mask = 0U,
+        };
+        static_cast<void>(client.Step(static_cast<double>(kDt), client_pose));
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        const auto host_step = host_app.StepSandbox3D({.move_forward = 0.1F}, kDt);
+        Check(host_step.has_value(), "MP host sandbox step succeeds");
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        const auto s = host_app.sandbox_3d_snapshot();
+        if (s && s->mp_remote_peer_count == 1U && s->mp_remote_peers_with_pose == 1U &&
+            s->mp_pose_packets_received >= 2U)
+        {
+            peer_synced = true;
+            break;
+        }
+    }
+
+    const auto synced_snap = host_app.sandbox_3d_snapshot();
+    const auto synced_draws = Access::ActiveMeshDrawList(host_app);
+    const auto peer_mesh = Access::SandboxRemotePeerMeshHandle(host_app, 0U);
+    bool found_peer_draw_cmd = false;
+    for (std::size_t i = 0U; i < synced_draws.size(); ++i)
+    {
+        if (synced_draws.commands()[i].mesh == peer_mesh &&
+            synced_draws.commands()[i].texture == Access::SandboxHudTexture(host_app))
+        {
+            found_peer_draw_cmd = true;
+            break;
+        }
+    }
+    const auto client_peers = client.RemotePeerSnapshots();
+    Check(peer_synced && synced_snap &&
+              synced_snap->mp_remote_peer_count == 1U &&
+              synced_snap->mp_remote_peers_with_pose == 1U &&
+              std::fabs(synced_snap->mp_remote_peer_positions[0U].x - kClientX) < 0.5F &&
+              std::fabs(synced_snap->mp_remote_peer_positions[0U].y - kClientY) < 0.5F &&
+              std::fabs(synced_snap->mp_remote_peer_positions[0U].z - kClientZ) < 0.5F &&
+              synced_snap->hud_text.find("MP H:1") != std::string::npos &&
+              peer_mesh.valid() &&
+              synced_draws.size() == draws_before_peer + 1U &&
+              found_peer_draw_cmd &&
+              Access::HostMeshSnapshot(host_app).resident_slots == 7U &&
+              !client_peers.empty() && client_peers[0U].has_pose,
+        "live 127.0.0.1 UDP co-op sync renders connected remote peer as Emerald Band-4 humanoid at client world position and updates HUD to MP H:1");
+
+    auto coop_frame = Access::CaptureCurrentFrame(host_app);
+    Check(coop_frame.has_value() && !coop_frame->empty() &&
+              CountNonClearPixels(*coop_frame, kExpectedTactical3DClearColor) > 0U,
+        "offscreen capture of live co-op 3D sandbox renders remote peer humanoid cleanly");
+
+    // Graceful client disconnect must clear remote peer and release its GPU mesh slot immediately.
+    client.Stop(client.current_time_ms() + 16U);
+    for (int step = 0; step < 6; ++step)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        static_cast<void>(host_app.StepSandbox3D({}, kDt));
+    }
+    const auto after_dc = host_app.sandbox_3d_snapshot();
+    Check(after_dc && after_dc->mp_remote_peer_count == 0U &&
+              after_dc->hud_text.find("MP H:0") != std::string::npos &&
+              !Access::SandboxRemotePeerMeshHandle(host_app, 0U).valid() &&
+              Access::ActiveMeshDrawList(host_app).size() == draws_before_peer &&
+              Access::HostMeshSnapshot(host_app).resident_slots == 6U,
+        "remote peer disconnect removes Emerald humanoid draw command, updates HUD to MP H:0, and frees GPU slot immediately");
+
+    Access::ReleaseDiagnosticScene(host_app);
+    const auto gpu_clean = Access::HostMeshSnapshot(host_app);
+    const auto gpu_host_clean = Access::HostGpuSnapshot(host_app);
+    Check(!Access::AudioSnapshot(host_app).realtime_mix_attached &&
+              gpu_clean.resident_slots == 0U && gpu_clean.reserved_slots == 0U &&
+              gpu_host_clean.textures.resident_slots + 2U ==
+                  gpu_host0.textures.resident_slots,
+        "live co-op MP sandbox teardown stops UDP runner cleanly and leaks 0 GPU resources");
+}
 } // namespace
 
 int main()
@@ -2323,6 +2525,7 @@ int main()
     TestStealthAuditoryAlertAndThrowableBallistics(settings);
     TestLiveAudioMixStreamAttachEnqueueAndDetach(settings);
     TestMissionGraphCheckpointsAndTacticalClearColor(settings);
+    TestLiveCoopUdpMultiplayerSandbox(settings);
 
     if (failures != 0)
     {

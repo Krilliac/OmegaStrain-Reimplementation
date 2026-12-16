@@ -482,7 +482,13 @@ add_library(omega_app_core STATIC
 )
 target_include_directories(omega_app_core PUBLIC native/apps/openomega)
 target_link_libraries(omega_app_core
-    PUBLIC omega_profiles omega_runtime omega_simulation omega_gameplay)
+    PUBLIC
+        omega_profiles
+        omega_runtime
+        omega_simulation
+        omega_gameplay
+        omega_multiplayer_net
+)
 target_compile_features(omega_app_core PUBLIC cxx_std_23)
 if(MSVC)
     target_compile_options(omega_app_core PRIVATE

@@ -117,6 +117,12 @@ constexpr runtime::RenderMeshColorRgba8 kSandboxProjectileMeshColor{
     .blue = 48U,
     .alpha = 255U,
 };
+constexpr runtime::RenderMeshColorRgba8 kSandboxRemotePeerMeshColor{
+    .red = 48U,
+    .green = 224U,
+    .blue = 128U,
+    .alpha = 255U,
+};
 
 // Subtle tactical dark-navy atmospheric clear color (~(0.04, 0.06, 0.10, 1.0))
 // for developer 3D modes (--3d-sandbox and --canonical-level-view).
@@ -752,14 +758,17 @@ BuildCanonicalViewerSurfaceTexturePixels() noexcept
 
 constexpr std::uint32_t kSandboxHudTextureWidth = 448U;
 constexpr std::uint32_t kSandboxHudBarHeight = 16U;
-// Rows 0..15 hold the 448x16 2D HUD strip (cropped via source.bottom = 32768);
-// rows 16..31 hold a 4-band directional Lambertian albedo ramp (0.55 + 0.45*t)
-// sampled by the rigged 11-joint player/NPC humanoid meshes so they render with
-// sculpted 3D form rather than flat silhouettes, with zero extra GPU textures.
-constexpr std::uint32_t kSandboxHudAtlasHeight = 32U;
-constexpr std::uint32_t kSandboxActorPaletteBands = 4U;
+// Rows 0..15 hold the 448x16 2D HUD strip (cropped cleanly via exact Q16
+// source.bottom = kNormalizedRenderExtent / 4 = 16384);
+// rows 16..31 hold actor Lambertian bands 0..3 (Player cyan, NPC patrol amber,
+// NPC alerted crimson, NPC neutralized slate);
+// rows 32..47 hold band 4 (Remote co-op peer emerald green); rows 48..63 guard
+// bottom sampling with dark fill — zero extra GPU texture slots!
+constexpr std::uint32_t kSandboxHudAtlasHeight = 64U;
+constexpr std::uint32_t kSandboxActorPaletteCols = 4U;
+constexpr std::uint32_t kSandboxActorPaletteBands = 5U;
 constexpr std::uint32_t kSandboxActorBandWidth =
-    kSandboxHudTextureWidth / kSandboxActorPaletteBands; // 112 px per band
+    kSandboxHudTextureWidth / kSandboxActorPaletteCols; // 112 px per band
 constexpr std::uint32_t kSandboxActorBandMargin = 4U;
 constexpr std::uint32_t kCanonicalViewerHudTextureHeight = 16U;
 
@@ -865,24 +874,44 @@ void RasterizeSandboxHudRgba8(
         cursor_x += kAdvanceX;
     }
 
-    // Rows 16..31: 4-band directional Lambertian albedo ramp (0.55 + 0.45 * t):
-    //   band 0 = Player cyan, band 1 = NPC patrol amber,
-    //   band 2 = NPC alerted crimson, band 3 = NPC neutralized slate.
+    // Rows 16..47: 5-band directional Lambertian albedo ramp (0.55 + 0.45 * t):
+    //   row 0 (y=16..31): band 0 = Player cyan, band 1 = NPC patrol amber,
+    //                     band 2 = NPC alerted crimson, band 3 = NPC neutralized slate.
+    //   row 1 (y=32..47): band 4 = Remote co-op peer emerald green.
+    //   rows 48..63: dark guard fill.
+    for (std::uint32_t y = kSandboxHudBarHeight; y < kSandboxHudAtlasHeight; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kSandboxHudTextureWidth; ++x)
+        {
+            const std::size_t idx =
+                (static_cast<std::size_t>(y) * kSandboxHudTextureWidth + x) * 4U;
+            pixels[idx + 0U] = std::byte{10U};
+            pixels[idx + 1U] = std::byte{15U};
+            pixels[idx + 2U] = std::byte{26U};
+            pixels[idx + 3U] = std::byte{255U};
+        }
+    }
     constexpr std::array<runtime::RenderMeshColorRgba8, kSandboxActorPaletteBands>
         kActorBandBaseColors{{
             kSandboxPlayerMeshColor,
             kSandboxNpcPatrolColor,
             kSandboxNpcAlertedColor,
             kSandboxNpcNeutralizedColor,
+            kSandboxRemotePeerMeshColor,
         }};
     constexpr double kRampSpan = static_cast<double>(
         kSandboxActorBandWidth - 2U * kSandboxActorBandMargin - 1U);
-    for (std::uint32_t y = kSandboxHudBarHeight; y < kSandboxHudAtlasHeight; ++y)
+    for (std::uint32_t band = 0U; band < kSandboxActorPaletteBands; ++band)
     {
-        for (std::uint32_t band = 0U; band < kSandboxActorPaletteBands; ++band)
+        const runtime::RenderMeshColorRgba8 base = kActorBandBaseColors[band];
+        const std::uint32_t band_row = band / kSandboxActorPaletteCols;
+        const std::uint32_t band_col = band % kSandboxActorPaletteCols;
+        const std::uint32_t y0 =
+            kSandboxHudBarHeight + band_row * kSandboxHudBarHeight;
+        const std::uint32_t x0 = band_col * kSandboxActorBandWidth;
+        for (std::uint32_t dy = 0U; dy < kSandboxHudBarHeight; ++dy)
         {
-            const runtime::RenderMeshColorRgba8 base = kActorBandBaseColors[band];
-            const std::uint32_t x0 = band * kSandboxActorBandWidth;
+            const std::uint32_t y = y0 + dy;
             for (std::uint32_t lx = 0U; lx < kSandboxActorBandWidth; ++lx)
             {
                 const std::uint32_t clamped_lx = std::clamp(
@@ -929,18 +958,20 @@ BuildShadedHumanoidGeometry(
     }
     const std::uint32_t clamped_band =
         std::min(palette_band, kSandboxActorPaletteBands - 1U);
+    const std::uint32_t band_row = clamped_band / kSandboxActorPaletteCols;
+    const std::uint32_t band_col = clamped_band % kSandboxActorPaletteCols;
     constexpr double kSunLen = 1.0295630140987000; // sqrt(0.4^2 + 0.9^2 + 0.3^2)
     constexpr double kSunX = 0.4 / kSunLen;
     constexpr double kSunY = 0.9 / kSunLen;
     constexpr double kSunZ = 0.3 / kSunLen;
-    constexpr float kBandCenterV =
-        (static_cast<float>(kSandboxHudBarHeight) +
-            0.5F * static_cast<float>(kSandboxHudAtlasHeight - kSandboxHudBarHeight)) /
+    const float kBandCenterV =
+        (static_cast<float>(kSandboxHudBarHeight + band_row * kSandboxHudBarHeight) +
+            0.5F * static_cast<float>(kSandboxHudBarHeight)) /
         static_cast<float>(kSandboxHudAtlasHeight);
     constexpr float kRampSpanPx = static_cast<float>(
         kSandboxActorBandWidth - 2U * kSandboxActorBandMargin - 1U);
     const float band_start_px =
-        static_cast<float>(clamped_band * kSandboxActorBandWidth + kSandboxActorBandMargin);
+        static_cast<float>(band_col * kSandboxActorBandWidth + kSandboxActorBandMargin);
 
     try
     {
@@ -1026,7 +1057,8 @@ BuildShadedHumanoidGeometry(
     const std::size_t obj_done, const std::size_t obj_total,
     const std::uint32_t phase, const std::uint32_t total_phases,
     const float player_hp, const std::string_view npc_label,
-    const bool checkpoint_saved)
+    const bool checkpoint_saved, const bool mp_active = false,
+    const bool mp_is_host = false, const std::size_t mp_peer_count = 0U)
 {
     int slot_num = 1;
     switch (slot)
@@ -1061,7 +1093,7 @@ BuildShadedHumanoidGeometry(
     const int hp_int = static_cast<int>(hp_double + 0.5);
 
     std::string line;
-    line.reserve(72U);
+    line.reserve(80U);
     line += "AMMO ";
     line += std::to_string(mag);
     line += '/';
@@ -1084,6 +1116,11 @@ BuildShadedHumanoidGeometry(
     line += npc_label;
     if (checkpoint_saved)
         line += " CHK";
+    if (mp_active)
+    {
+        line += mp_is_host ? " MP H:" : " MP C:";
+        line += std::to_string(mp_peer_count);
+    }
     return line;
 }
 
@@ -1935,7 +1972,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
     constexpr std::size_t kSandboxDynamicMeshReserve =
         1U + Sandbox3DState::kMaximumSandboxNpcs +
         Sandbox3DState::kMaximumSandboxTriggers +
-        Sandbox3DState::kMaxVisibleSandboxProjectiles;
+        Sandbox3DState::kMaxVisibleSandboxProjectiles +
+        Sandbox3DState::kMaximumSandboxRemotePeers;
     constexpr std::size_t kMaximumSandboxEnvironmentMeshes =
         runtime::kMaximumRenderMeshDrawsPerFrame - kSandboxDynamicMeshReserve;
     constexpr asset::Matrix4x4IR kIdentityMatrix{
@@ -2329,7 +2367,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 .left = 0U,
                 .top = 0U,
                 .right = runtime::kNormalizedRenderExtent,
-                .bottom = runtime::kNormalizedRenderExtent / 2U,
+                .bottom = runtime::kNormalizedRenderExtent / 4U,
             },
             .destination = {
                 .left = 0U,
@@ -2493,14 +2531,17 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
     std::optional<std::filesystem::path> opening_movie_path,
     const bool canonical_level_view, const bool sandbox_3d,
     std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene,
-    std::optional<std::filesystem::path> cooked_sandbox_path)
+    std::optional<std::filesystem::path> cooked_sandbox_path,
+    const std::optional<std::uint16_t> mp_host_port,
+    const std::optional<runtime::LaunchMpJoinTarget> mp_join_target)
 {
     OMEGA_DEBUG_BREAK_SUBSYSTEM_ENTRY("omega_app_host");
     return CreateWithTextureConfig(std::move(config), settings, std::move(content),
         std::make_unique<NativePersistence>(std::move(native_persistence)),
         debug_device, {}, std::move(opening_movie_path), presentation_mode,
         canonical_level_view, std::nullopt, sandbox_3d,
-        std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path));
+        std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path),
+        mp_host_port, mp_join_target);
 }
 
 std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore config,
@@ -2510,7 +2551,9 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
     asset::OpeningMovieSource opening_movie_source,
     const bool canonical_level_view, const bool sandbox_3d,
     std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene,
-    std::optional<std::filesystem::path> cooked_sandbox_path)
+    std::optional<std::filesystem::path> cooked_sandbox_path,
+    const std::optional<std::uint16_t> mp_host_port,
+    const std::optional<runtime::LaunchMpJoinTarget> mp_join_target)
 {
     return CreateWithTextureConfigAndOpeningMoviePlayback(std::move(config), settings,
         std::move(content),
@@ -2518,7 +2561,8 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
         std::nullopt,
         std::optional<asset::OpeningMovieSource>{std::move(opening_movie_source)}, nullptr,
         presentation_mode, canonical_level_view, std::nullopt, sandbox_3d,
-        std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path));
+        std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path),
+        mp_host_port, mp_join_target);
 }
 
 std::expected<OmegaApp, std::string> OmegaApp::CreateWithTextureConfig(
@@ -2532,13 +2576,16 @@ std::expected<OmegaApp, std::string> OmegaApp::CreateWithTextureConfig(
     const std::optional<runtime::RenderMeshPoolConfig> mesh_config,
     const bool sandbox_3d,
     std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene,
-    std::optional<std::filesystem::path> cooked_sandbox_path)
+    std::optional<std::filesystem::path> cooked_sandbox_path,
+    const std::optional<std::uint16_t> mp_host_port,
+    const std::optional<runtime::LaunchMpJoinTarget> mp_join_target)
 {
     return CreateWithTextureConfigAndOpeningMoviePlayback(std::move(config),
         settings, std::move(content), std::move(native_persistence), debug_device,
         texture_config, std::move(opening_movie_path), std::nullopt, nullptr,
         presentation_mode, canonical_level_view, mesh_config, sandbox_3d,
-        std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path));
+        std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path),
+        mp_host_port, mp_join_target);
 }
 
 std::expected<OmegaApp, std::string>
@@ -2555,7 +2602,9 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
     const std::optional<runtime::RenderMeshPoolConfig> mesh_config,
     const bool sandbox_3d,
     std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene,
-    std::optional<std::filesystem::path> cooked_sandbox_path)
+    std::optional<std::filesystem::path> cooked_sandbox_path,
+    const std::optional<std::uint16_t> mp_host_port,
+    const std::optional<runtime::LaunchMpJoinTarget> mp_join_target)
 {
     if (presentation_mode != runtime::FrontEndPresentationMode::RetailRequired &&
         presentation_mode !=
@@ -2592,6 +2641,16 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
     {
         return std::unexpected(
             std::string{"cooked sandbox path requires 3D sandbox"});
+    }
+    if ((mp_host_port.has_value() || mp_join_target.has_value()) && !sandbox_3d)
+    {
+        return std::unexpected(
+            std::string{"multiplayer sandbox options require 3D sandbox"});
+    }
+    if (mp_host_port.has_value() && mp_join_target.has_value())
+    {
+        return std::unexpected(
+            std::string{"multiplayer sandbox cannot combine host and join modes"});
     }
     if (cooked_sandbox_scene &&
         (content.game_data || content.level_content ||
@@ -3815,7 +3874,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         std::move(diagnostic_controls_draw_list),
         std::move(diagnostic_asset_topology_draw_list), content_stage,
         front_end_startup_model, presentation_mode, canonical_level_view,
-        std::nullopt, sandbox_3d, std::move(cooked_sandbox_path));
+        std::nullopt, sandbox_3d, std::move(cooked_sandbox_path),
+        mp_host_port, mp_join_target);
 
     auto adopted = app.AdoptLevelContent(
         std::move(content_owner), std::move(diagnostic_scene_overlay_draw_list),
@@ -3863,7 +3923,9 @@ OmegaApp::OmegaApp(
     std::optional<runtime::CanonicalLevelViewerModel>
         canonical_level_viewer_model,
     const bool sandbox_3d_enabled,
-    std::optional<std::filesystem::path> cooked_sandbox_path) noexcept
+    std::optional<std::filesystem::path> cooked_sandbox_path,
+    const std::optional<std::uint16_t> mp_host_port,
+    const std::optional<runtime::LaunchMpJoinTarget> mp_join_target) noexcept
     : native_persistence_(std::move(native_persistence)), config_(std::move(config)), content_(std::move(content)),
       stderr_sink_(std::move(stderr_sink)), ring_sink_(std::move(ring_sink)), log_(std::move(log)),
       jobs_(std::move(jobs)), assets_(std::move(assets)), frame_scheduler_(std::move(frame_scheduler)),
@@ -3904,7 +3966,9 @@ OmegaApp::OmegaApp(
       canonical_level_viewer_enabled_(canonical_level_viewer_enabled),
       canonical_level_viewer_model_(std::move(canonical_level_viewer_model)),
       sandbox_3d_enabled_(sandbox_3d_enabled),
-      cooked_sandbox_path_(std::move(cooked_sandbox_path))
+      cooked_sandbox_path_(std::move(cooked_sandbox_path)),
+      mp_host_port_(mp_host_port),
+      mp_join_target_(mp_join_target)
 {
 }
 
@@ -4116,6 +4180,38 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
     presentation->overlay_draw_list = {};
     if (presentation->sandbox)
     {
+        if (presentation->sandbox->mp_session)
+        {
+            if (presentation->sandbox->mp_session->IsRunning())
+            {
+                presentation->sandbox->mp_session->Stop(
+                    presentation->sandbox->mp_session->current_time_ms());
+            }
+            presentation->sandbox->mp_session.reset();
+        }
+        presentation->sandbox->mp_remote_peer_count = 0U;
+        presentation->sandbox->mp_host_mode = false;
+        presentation->sandbox->mp_client_mode = false;
+        presentation->sandbox->mp_bound_port = 0U;
+        auto release_sandbox_mesh = [&](runtime::RenderMeshHandle& handle) noexcept {
+            const runtime::RenderMeshHandle released = handle;
+            handle = {};
+            if (host_ == nullptr || !released.valid())
+                return;
+            try
+            {
+                static_cast<void>(host_->ReleaseRenderMesh(released));
+            }
+            catch (...)
+            {
+            }
+        };
+        release_sandbox_mesh(presentation->sandbox->npc_neutralized_mesh_handle);
+        for (runtime::RenderMeshHandle& peer_handle :
+             presentation->sandbox->mp_remote_peer_mesh_handles)
+        {
+            release_sandbox_mesh(peer_handle);
+        }
         if (presentation->sandbox->realtime_audio_attached)
         {
             if (audio_ != nullptr && !audio_->DetachRealtimeMixStream() &&
@@ -4391,6 +4487,12 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
         }
         diagnostic_scene_presentation_ = std::move(*created_sandbox);
         AttachSandbox3DRealtimeAudio();
+        StartSandbox3DMultiplayerSession();
+        if (diagnostic_scene_presentation_->sandbox->mp_session &&
+            diagnostic_scene_presentation_->sandbox->mp_session->IsRunning())
+        {
+            static_cast<void>(RefreshSandbox3DDrawList());
+        }
         // 3D sandbox uses its own project-authored 2D HUD strip (overlay_draw_list),
         // never the legacy 2D DiagnosticPlay magenta actor marker overlay.
         return {};
@@ -7761,6 +7863,25 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
     const runtime::AudioMixStreamStats rt_stats =
         s.realtime_audio_stream ? s.realtime_audio_stream->Stats()
                                 : runtime::AudioMixStreamStats{};
+    const bool mp_running =
+        s.mp_session != nullptr && s.mp_session->IsRunning();
+    const multiplayer_net::MpSessionRunnerStats mp_stats =
+        mp_running ? s.mp_session->Stats() : multiplayer_net::MpSessionRunnerStats{};
+    std::size_t mp_peers_with_pose = 0U;
+    std::array<asset::Float3IR, 3U> mp_peer_positions{};
+    for (std::size_t p = 0U; p < s.mp_remote_peer_count && p < mp_peer_positions.size(); ++p)
+    {
+        if (s.mp_remote_peers[p].has_pose)
+        {
+            const auto& pose = s.mp_remote_peers[p].interpolated_pose;
+            mp_peer_positions[mp_peers_with_pose] = asset::Float3IR{
+                .x = pose.pos[0U],
+                .y = pose.pos[1U],
+                .z = pose.pos[2U],
+            };
+            ++mp_peers_with_pose;
+        }
+    }
     return Sandbox3DSnapshot{
         .camera_mode = s.camera_mode,
         .free_fly_pose = s.free_fly_pose,
@@ -7832,6 +7953,14 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .projectile_bounces = s.projectile_bounces,
         .projectile_detonations = s.projectile_detonations,
         .projectile_splash_hits = s.projectile_splash_hits,
+        .mp_session_active = mp_running,
+        .mp_is_host = mp_running && s.mp_host_mode,
+        .mp_bound_port = mp_running ? s.mp_bound_port : std::uint16_t{0U},
+        .mp_remote_peer_count = s.mp_remote_peer_count,
+        .mp_remote_peers_with_pose = mp_peers_with_pose,
+        .mp_remote_peer_positions = mp_peer_positions,
+        .mp_pose_packets_sent = mp_stats.pose_packets_sent,
+        .mp_pose_packets_received = mp_stats.pose_packets_received,
         .completed_steps = s.completed_steps,
     };
 }
@@ -8527,6 +8656,69 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     }
 
+    // Step live UDP co-op MpSessionRunner (publish local pose, ingest remote peers).
+    if (sandbox.mp_session && sandbox.mp_session->IsRunning())
+    {
+        const auto clamp_coord = [](const float v) noexcept -> float {
+            const float f = SanitizeFiniteOrZero(v);
+            return std::clamp(f, -multiplayer::kMpPoseMaxCoordinateAbs,
+                multiplayer::kMpPoseMaxCoordinateAbs);
+        };
+        const multiplayer::MpLobbyViewModel view = sandbox.mp_session->ViewModel();
+        const std::uint8_t local_slot =
+            view.local_slot < multiplayer::kMpMaxSquadSlots
+                ? view.local_slot
+                : std::uint8_t{0U};
+        std::uint8_t pose_flags = 0U;
+        if (sandbox.player_walk_blend > 0.1F)
+            pose_flags |= multiplayer::kSandboxPoseFlagMoving;
+        if (input.fire_held && sandbox.player_health.alive)
+            pose_flags |= multiplayer::kSandboxPoseFlagFiring;
+        if (!sandbox.player_health.alive)
+            pose_flags |= multiplayer::kSandboxPoseFlagNeutralized;
+        const multiplayer::SandboxActorPoseFrame local_pose{
+            .peer_slot = local_slot,
+            .tick = ++sandbox.mp_local_pose_tick,
+            .pos = {
+                clamp_coord(sandbox.player_state.position.x),
+                clamp_coord(sandbox.player_state.position.y),
+                clamp_coord(sandbox.player_state.position.z),
+            },
+            .yaw_radians = multiplayer::WrapSandboxYawRadians(sandbox.player_yaw),
+            .anim_phase = std::clamp(SanitizeFiniteOrZero(sandbox.player_anim_time),
+                0.0F, multiplayer::kMpPoseMaxAnimPhase),
+            .hp = std::clamp(SanitizeFiniteOrZero(sandbox.player_health.hitpoints),
+                0.0F, multiplayer::kMpPoseMaxHp),
+            .flags = pose_flags,
+            .objective_mask =
+                sandbox.mission_graph ? sandbox.mission_graph->CheckpointMask() : 0U,
+        };
+        const auto mp_step =
+            sandbox.mp_session->Step(static_cast<double>(safe_anim_dt), local_pose);
+        if (mp_step)
+        {
+            const std::vector<multiplayer_net::RemotePeerPoseSnapshot> peers =
+                sandbox.mp_session->RemotePeerSnapshots();
+            const std::size_t copy_count = std::min(
+                peers.size(), Sandbox3DState::kMaximumSandboxRemotePeers);
+            for (std::size_t p = 0U; p < copy_count; ++p)
+                sandbox.mp_remote_peers[p] = peers[p];
+            for (std::size_t p = copy_count;
+                 p < Sandbox3DState::kMaximumSandboxRemotePeers; ++p)
+            {
+                sandbox.mp_remote_peers[p] = {};
+            }
+            sandbox.mp_remote_peer_count = copy_count;
+        }
+        else if (log_ != nullptr && log_->WouldWrite(runtime::LogSeverity::Debug))
+        {
+            log_->Debug("sandbox_mp",
+                "MpSessionRunner step warning: " +
+                    std::string(multiplayer_net::MpSessionRunnerErrorName(
+                        mp_step.error())));
+        }
+    }
+
     if (objectives_progressed)
         TryPersistSandboxCampaignProgress();
 
@@ -8651,12 +8843,19 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             // Select the first living NPC (falling back to index 0 only if all
             // are neutralized) so neutralizing NPC 0 never freezes living NPC 1.
             std::uint32_t active_npc_index = 0U;
+            bool any_living_npc = false;
+            bool any_neutralized_npc = false;
             for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
             {
                 if (sandbox.npcs[i].health.alive)
                 {
-                    active_npc_index = i;
-                    break;
+                    if (!any_living_npc)
+                        active_npc_index = i;
+                    any_living_npc = true;
+                }
+                else
+                {
+                    any_neutralized_npc = true;
                 }
             }
             const Sandbox3DNpcRuntime& anim_npc = sandbox.npcs[active_npc_index];
@@ -8669,7 +8868,96 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             replace_skinned_mesh(sandbox.npc_mesh_slot_index,
                 sandbox.npc_mesh_handle, anim_npc.anim_time,
                 anim_npc.walk_blend, npc_band, false, nullptr);
+
+            // When both living and neutralized NPCs coexist, maintain a distinct
+            // Band 3 (slate) neutralized mesh so living (amber/crimson) and
+            // neutralized (slate) NPCs never share the wrong shading band.
+            if (any_living_npc && any_neutralized_npc)
+            {
+                if (!sandbox.npc_neutralized_mesh_handle.valid())
+                {
+                    auto neut_frame = runtime::EvaluateBlendedAnimatedActorMesh(
+                        sandbox.humanoid_actor, sandbox.humanoid_idle_clip, 0.0F,
+                        sandbox.humanoid_walk_clip, 0.0F, 0.0F, true, true);
+                    if (neut_frame && !neut_frame->positions.empty() &&
+                        !neut_frame->indices.empty())
+                    {
+                        if (auto neut_shaded =
+                                BuildShadedHumanoidGeometry(*neut_frame, 3U))
+                        {
+                            if (auto uploaded_neut = host_->UploadRenderMesh(
+                                    runtime::RenderMeshUploadView{
+                                        .positions = neut_shaded->positions,
+                                        .triangle_indices = neut_shaded->indices,
+                                        .uvs = neut_shaded->uvs,
+                                    }))
+                            {
+                                sandbox.npc_neutralized_mesh_handle = *uploaded_neut;
+                            }
+                        }
+                    }
+                }
+            }
+            else if (sandbox.npc_neutralized_mesh_handle.valid())
+            {
+                const runtime::RenderMeshHandle released =
+                    sandbox.npc_neutralized_mesh_handle;
+                sandbox.npc_neutralized_mesh_handle = {};
+                static_cast<void>(host_->ReleaseRenderMesh(released));
+            }
             sandbox.npc_skin_dirty = false;
+        }
+
+        // Maintain distinct Band 4 (emerald green) rigged 11-joint humanoid meshes
+        // for connected remote co-op peers, releasing disconnected slots immediately.
+        for (std::size_t p = 0U; p < Sandbox3DState::kMaximumSandboxRemotePeers; ++p)
+        {
+            const bool peer_renderable =
+                (p < sandbox.mp_remote_peer_count) && sandbox.mp_remote_peers[p].has_pose;
+            if (!peer_renderable)
+            {
+                if (sandbox.mp_remote_peer_mesh_handles[p].valid())
+                {
+                    const runtime::RenderMeshHandle released =
+                        sandbox.mp_remote_peer_mesh_handles[p];
+                    sandbox.mp_remote_peer_mesh_handles[p] = {};
+                    static_cast<void>(host_->ReleaseRenderMesh(released));
+                }
+                continue;
+            }
+            const multiplayer::SandboxActorPoseFrame& peer_pose =
+                sandbox.mp_remote_peers[p].interpolated_pose;
+            const bool peer_moving =
+                (peer_pose.flags & multiplayer::kSandboxPoseFlagMoving) != 0U;
+            const bool peer_down =
+                (peer_pose.flags & multiplayer::kSandboxPoseFlagNeutralized) != 0U;
+            const std::uint32_t peer_band = peer_down ? 3U : 4U;
+            auto peer_frame = runtime::EvaluateBlendedAnimatedActorMesh(
+                sandbox.humanoid_actor, sandbox.humanoid_idle_clip,
+                SanitizeFiniteOrZero(peer_pose.anim_phase),
+                sandbox.humanoid_walk_clip,
+                SanitizeFiniteOrZero(peer_pose.anim_phase),
+                peer_moving ? 1.0F : 0.0F, true, true);
+            if (!peer_frame || peer_frame->positions.empty() ||
+                peer_frame->indices.empty())
+            {
+                continue;
+            }
+            auto peer_shaded = BuildShadedHumanoidGeometry(*peer_frame, peer_band);
+            if (!peer_shaded)
+                continue;
+            auto uploaded_peer = host_->UploadRenderMesh(runtime::RenderMeshUploadView{
+                .positions = peer_shaded->positions,
+                .triangle_indices = peer_shaded->indices,
+                .uvs = peer_shaded->uvs,
+            });
+            if (!uploaded_peer)
+                continue;
+            const runtime::RenderMeshHandle prior = sandbox.mp_remote_peer_mesh_handles[p];
+            sandbox.mp_remote_peer_mesh_handles[p] = *uploaded_peer;
+            if (prior.valid())
+                static_cast<void>(host_->ReleaseRenderMesh(prior));
+            ++sandbox.actor_skin_uploads;
         }
     }
 
@@ -8721,10 +9009,52 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             return std::unexpected(
                 std::string{"3D sandbox NPC transform is non-finite"});
         }
+        const runtime::RenderMeshHandle npc_draw_mesh =
+            (!npc.health.alive && sandbox.npc_neutralized_mesh_handle.valid())
+                ? sandbox.npc_neutralized_mesh_handle
+                : sandbox.npc_mesh_handle;
         commands[command_count++] = runtime::RenderMeshDrawCommand{
-            .mesh = sandbox.npc_mesh_handle,
+            .mesh = npc_draw_mesh,
             .object_to_clip = *npc_clip,
             .color = color,
+            .raster_mode = runtime::RenderMeshRasterMode::Fill,
+            .texture = sandbox.hud_texture_handle,
+        };
+    }
+
+    for (std::size_t p = 0U; p < sandbox.mp_remote_peer_count &&
+                             p < Sandbox3DState::kMaximumSandboxRemotePeers;
+         ++p)
+    {
+        if (command_count >= runtime::kMaximumRenderMeshDrawsPerFrame)
+            break;
+        if (!sandbox.mp_remote_peers[p].has_pose ||
+            !sandbox.mp_remote_peer_mesh_handles[p].valid())
+        {
+            continue;
+        }
+        const multiplayer::SandboxActorPoseFrame& peer_pose =
+            sandbox.mp_remote_peers[p].interpolated_pose;
+        const bool peer_down =
+            (peer_pose.flags & multiplayer::kSandboxPoseFlagNeutralized) != 0U;
+        const float peer_z_scale = peer_down
+            ? (kSandboxHumanoidScale * 0.35F)
+            : kSandboxHumanoidScale;
+        const asset::Float3IR peer_feet{
+            .x = SanitizeFiniteOrZero(peer_pose.pos[0U]),
+            .y = SanitizeFiniteOrZero(peer_pose.pos[1U]),
+            .z = SanitizeFiniteOrZero(peer_pose.pos[2U]) - sandbox.player_params.radius,
+        };
+        const auto peer_clip = runtime::ComposeObjectToClip(next_camera,
+            MakeSandboxYawScaleTransform(
+                peer_feet, SanitizeFiniteOrZero(peer_pose.yaw_radians),
+                kSandboxHumanoidScale, peer_z_scale));
+        if (!peer_clip)
+            continue;
+        commands[command_count++] = runtime::RenderMeshDrawCommand{
+            .mesh = sandbox.mp_remote_peer_mesh_handles[p],
+            .object_to_clip = *peer_clip,
+            .color = peer_down ? kSandboxNpcNeutralizedColor : kSandboxRemotePeerMeshColor,
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
             .texture = sandbox.hud_texture_handle,
         };
@@ -8810,13 +9140,16 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 break;
             }
         }
+        const bool mp_active =
+            sandbox.mp_session != nullptr && sandbox.mp_session->IsRunning();
         std::string next_hud_text = FormatSandboxHudLine(
             active_item ? active_item->magazine_ammo : std::uint16_t{0U},
             active_item ? active_item->reserve_ammo : std::uint16_t{0U},
             sandbox.loadout.active_slot, sandbox.camera_mode,
             completed_objectives, total_objectives, display_phase,
             kSandboxMissionTotalPhases, sandbox.player_health.hitpoints,
-            npc_label, sandbox.saved_checkpoint.has_value());
+            npc_label, sandbox.saved_checkpoint.has_value(),
+            mp_active, sandbox.mp_host_mode, sandbox.mp_remote_peer_count);
         if (next_hud_text != sandbox.hud_last_text)
         {
             RasterizeSandboxHudRgba8(next_hud_text, sandbox.hud_pixels);
@@ -8859,6 +9192,113 @@ void OmegaApp::AttachSandbox3DRealtimeAudio() noexcept
         return;
     sandbox.realtime_audio_attached =
         audio_->AttachRealtimeMixStream(sandbox.realtime_audio_stream.get());
+}
+
+void OmegaApp::StartSandbox3DMultiplayerSession() noexcept
+{
+    if (!diagnostic_scene_presentation_ || !diagnostic_scene_presentation_->sandbox)
+        return;
+    if (!mp_host_port_.has_value() && !mp_join_target_.has_value())
+        return;
+
+    Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
+    if (sandbox.mp_session && sandbox.mp_session->IsRunning())
+        return;
+
+    try
+    {
+        auto runner = std::make_unique<multiplayer_net::MpSessionRunner>();
+        if (mp_host_port_.has_value())
+        {
+            const multiplayer_net::MpSessionRunnerHostConfig host_cfg{
+                .bind_endpoint = multiplayer_net::MpIpv4Endpoint::Loopback(*mp_host_port_),
+                .session_id = 1U,
+                .lobby_name = "OpenOmegaSandbox",
+                .host_player_name = "Host",
+                .match_seed = 1U,
+                .tick_rate_hz = 60U,
+                .auto_start_when_ready = true,
+                .min_players_to_auto_start = 2U,
+            };
+            const auto started = runner->StartHost(host_cfg, 0U);
+            if (!started)
+            {
+                if (log_ != nullptr)
+                {
+                    log_->Warning("sandbox_mp",
+                        "3D sandbox MP host startup failed [" +
+                            std::string(multiplayer_net::MpSessionRunnerErrorName(
+                                started.error())) +
+                            "]; continuing in local sandbox mode");
+                }
+                return;
+            }
+            sandbox.mp_host_mode = true;
+            sandbox.mp_client_mode = false;
+            sandbox.mp_bound_port = runner->bound_endpoint().port;
+            sandbox.mp_session = std::move(runner);
+            if (log_ != nullptr)
+            {
+                log_->Info("sandbox_mp",
+                    "3D sandbox live UDP host active on loopback port=" +
+                        std::to_string(sandbox.mp_bound_port));
+            }
+        }
+        else if (mp_join_target_.has_value())
+        {
+            const multiplayer_net::MpIpv4Endpoint host_ep{
+                .octets = mp_join_target_->ipv4_octets,
+                .port = mp_join_target_->port,
+            };
+            const multiplayer_net::MpIpv4Endpoint bind_ep = host_ep.IsLoopback()
+                ? multiplayer_net::MpIpv4Endpoint::Loopback(0U)
+                : multiplayer_net::MpIpv4Endpoint::Any(0U);
+            const multiplayer_net::MpSessionRunnerClientConfig client_cfg{
+                .host_endpoint = host_ep,
+                .bind_endpoint = bind_ep,
+                .player_name = "Client",
+                .client_nonce = 101U,
+                .auto_ready = true,
+            };
+            const auto started = runner->StartClient(client_cfg, 0U);
+            if (!started)
+            {
+                if (log_ != nullptr)
+                {
+                    log_->Warning("sandbox_mp",
+                        "3D sandbox MP client startup failed [" +
+                            std::string(multiplayer_net::MpSessionRunnerErrorName(
+                                started.error())) +
+                            "]; continuing in local sandbox mode");
+                }
+                return;
+            }
+            sandbox.mp_host_mode = false;
+            sandbox.mp_client_mode = true;
+            sandbox.mp_bound_port = runner->bound_endpoint().port;
+            sandbox.mp_session = std::move(runner);
+            if (log_ != nullptr)
+            {
+                log_->Info("sandbox_mp",
+                    "3D sandbox live UDP client active on port=" +
+                        std::to_string(sandbox.mp_bound_port));
+            }
+        }
+    }
+    catch (...)
+    {
+        if (log_ != nullptr)
+        {
+            try
+            {
+                log_->Warning("sandbox_mp",
+                    "3D sandbox MP session allocation failed; continuing in local sandbox mode");
+            }
+            catch (...)
+            {
+            }
+        }
+    }
 }
 
 std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
@@ -9005,6 +9445,12 @@ OmegaApp::ReloadCookedSandboxPackage()
     diagnostic_scene_presentation_ = std::move(*candidate);
     ReleaseDiagnosticScenePresentation(prior_presentation);
     AttachSandbox3DRealtimeAudio();
+    StartSandbox3DMultiplayerSession();
+    if (diagnostic_scene_presentation_->sandbox->mp_session &&
+        diagnostic_scene_presentation_->sandbox->mp_session->IsRunning())
+    {
+        static_cast<void>(RefreshSandbox3DDrawList());
+    }
     static_cast<void>(cooked_asset_cache_->RetireOldGenerations());
 
     if (log_ != nullptr)

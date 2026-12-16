@@ -72,6 +72,8 @@ class NativeDependencyGateTests(unittest.TestCase):
             ("native/apps/openomega/example.cpp", "omega/simulation/simulation_world.h"),
             ("native/apps/openomega/example.cpp", "omega/profiles/profile_catalog.h"),
             ("native/apps/openomega/example.cpp", "omega/media/nv12_to_rgba8.h"),
+            ("native/apps/openomega/example.cpp", "omega/multiplayer/mp_sandbox_sync.h"),
+            ("native/apps/openomega/example.cpp", "omega/multiplayer_net/mp_session_runner.h"),
         )
         for relative_path, include in cases:
             with self.subTest(relative_path=relative_path, include=include):
@@ -492,18 +494,34 @@ class NativeDependencyGateTests(unittest.TestCase):
             "unclassified shipping native source path",
         )
 
-    def test_openomega_cannot_consume_multiplayer_without_explicit_wiring(
+    def test_openomega_app_may_consume_multiplayer_while_sdl_and_launcher_cannot(
         self,
     ) -> None:
-        for relative_path in (
-            "native/apps/openomega/front_end.cpp",
-            "native/apps/openomega/omega_app.cpp",
+        for relative_path, include in (
+            ("native/apps/openomega/front_end.cpp", "omega/multiplayer/mp_menu.h"),
+            ("native/apps/openomega/omega_app.cpp", "omega/multiplayer/mp_sandbox_sync.h"),
+            (
+                "native/apps/openomega/omega_app.cpp",
+                "omega/multiplayer_net/mp_session_runner.h",
+            ),
         ):
-            with self.subTest(relative_path=relative_path):
+            with self.subTest(allowed_path=relative_path, include=include):
+                checked, errors = self.check_source(
+                    relative_path, f'#include "{include}"\n'
+                )
+                self.assertEqual(checked, 1)
+                self.assertEqual(errors, [])
+
+        for relative_path in (
+            "native/apps/openomega/sdl_platform_service.cpp",
+            "native/apps/openomega_launcher/launcher_config.cpp",
+            "native/apps/openomega_launcher/launcher_window.cpp",
+        ):
+            with self.subTest(rejected_path=relative_path):
                 self.assert_rejected(
                     relative_path,
                     '#include "omega/multiplayer/mp_menu.h"\n',
-                    "openomega includes forbidden dependency",
+                    "includes forbidden dependency",
                 )
 
     def test_multiplayer_net_is_non_platform_neutral_socket_leaf_over_multiplayer(
@@ -619,7 +637,7 @@ class NativeDependencyGateTests(unittest.TestCase):
                 )
 
         for relative_path in (
-            "native/apps/openomega/omega_app.cpp",
+            "native/apps/openomega/sdl_platform_service.cpp",
             "native/src/runtime/example.cpp",
             "native/src/gameplay/example.cpp",
             "native/src/content/example.cpp",

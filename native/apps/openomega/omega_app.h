@@ -23,6 +23,8 @@
 #include "omega/gameplay/npc_ai.h"
 #include "omega/gameplay/spatial_bvh.h"
 #include "omega/gameplay/stealth_cover.h"
+#include "omega/multiplayer/mp_sandbox_sync.h"
+#include "omega/multiplayer_net/mp_session_runner.h"
 #include "omega/profiles/campaign_progress.h"
 #include "omega/runtime/animated_actor_mesh.h"
 #include "omega/runtime/asset_service.h"
@@ -39,6 +41,7 @@
 #include "omega/runtime/input_bindings.h"
 #include "omega/runtime/input_tracker.h"
 #include "omega/runtime/job_service.h"
+#include "omega/runtime/launch_options.h"
 #include "omega/runtime/log_service.h"
 #include "omega/runtime/render_draw_list.h"
 #include "omega/runtime/render_mesh_draw_list.h"
@@ -170,6 +173,14 @@ struct Sandbox3DSnapshot
     std::uint32_t projectile_bounces = 0U;
     std::uint32_t projectile_detonations = 0U;
     std::uint32_t projectile_splash_hits = 0U;
+    bool mp_session_active = false;
+    bool mp_is_host = false;
+    std::uint16_t mp_bound_port = 0U;
+    std::size_t mp_remote_peer_count = 0U;
+    std::size_t mp_remote_peers_with_pose = 0U;
+    std::array<asset::Float3IR, 3U> mp_remote_peer_positions{};
+    std::uint64_t mp_pose_packets_sent = 0U;
+    std::uint64_t mp_pose_packets_received = 0U;
     std::uint64_t completed_steps = 0U;
 };
 
@@ -186,7 +197,9 @@ public:
         std::optional<std::filesystem::path> opening_movie_path = std::nullopt,
         bool canonical_level_view = false, bool sandbox_3d = false,
         std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
-        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt);
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
+        std::optional<std::uint16_t> mp_host_port = std::nullopt,
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string> Create(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, NativePersistence native_persistence,
@@ -194,7 +207,9 @@ public:
         asset::OpeningMovieSource opening_movie_source,
         bool canonical_level_view = false, bool sandbox_3d = false,
         std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
-        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt);
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
+        std::optional<std::uint16_t> mp_host_port = std::nullopt,
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt);
 
     // [game/main thread, after all worker clients have stopped]
     ~OmegaApp() noexcept;
@@ -332,7 +347,9 @@ private:
         std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
         bool sandbox_3d = false,
         std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
-        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt);
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
+        std::optional<std::uint16_t> mp_host_port = std::nullopt,
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string>
     CreateWithTextureConfigAndOpeningMoviePlayback(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
@@ -348,7 +365,9 @@ private:
         std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
         bool sandbox_3d = false,
         std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
-        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt);
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
+        std::optional<std::uint16_t> mp_host_port = std::nullopt,
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt);
 
     struct RunLoopResult
     {
@@ -565,6 +584,7 @@ private:
         static constexpr std::size_t kMaximumSandboxNpcs = 2U;
         static constexpr std::size_t kMaximumSandboxTriggers = 2U;
         static constexpr std::size_t kMaxVisibleSandboxProjectiles = 8U;
+        static constexpr std::size_t kMaximumSandboxRemotePeers = 3U;
 
         Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
         runtime::FreeFlyPose free_fly_pose{};
@@ -676,8 +696,23 @@ private:
         std::size_t player_mesh_slot_index = 0U;
         runtime::RenderMeshHandle npc_mesh_handle{};
         std::size_t npc_mesh_slot_index = 0U;
+        // Distinct neutralized NPC mesh shaded in Band 3 (slate) so neutralized
+        // and living NPCs never share the wrong albedo band simultaneously.
+        runtime::RenderMeshHandle npc_neutralized_mesh_handle{};
         runtime::RenderMeshHandle trigger_mesh_handle{};
         runtime::RenderMeshHandle projectile_mesh_handle{};
+        std::array<runtime::RenderMeshHandle, kMaximumSandboxRemotePeers>
+            mp_remote_peer_mesh_handles{};
+
+        // Live UDP co-op session runner (M7, strictly clean-room OOPOSE01/OOMP0001).
+        std::unique_ptr<multiplayer_net::MpSessionRunner> mp_session{};
+        std::array<multiplayer_net::RemotePeerPoseSnapshot, kMaximumSandboxRemotePeers>
+            mp_remote_peers{};
+        std::size_t mp_remote_peer_count = 0U;
+        std::uint32_t mp_local_pose_tick = 0U;
+        bool mp_host_mode = false;
+        bool mp_client_mode = false;
+        std::uint16_t mp_bound_port = 0U;
 
         runtime::DiagnosticActorAsset humanoid_actor{};
         runtime::AnimationClip humanoid_idle_clip{};
@@ -787,6 +822,10 @@ private:
     // [game/main thread; no concurrent use] Attaches the active sandbox's
     // lock-free AudioMixStream to SdlAudioService (fail-soft if unavailable).
     void AttachSandbox3DRealtimeAudio() noexcept;
+    // [game/main thread; no concurrent use] Starts the live UDP MpSessionRunner
+    // when --mp-host or --mp-join was configured for --3d-sandbox (fail-soft on
+    // socket/bind failure so local sandbox play continues cleanly).
+    void StartSandbox3DMultiplayerSession() noexcept;
     // [game/main/render thread; no concurrent use] Clears commands before releasing exact resident
     // generations in reverse upload order. The host remains the final cleanup authority.
     void ReleaseDiagnosticScenePresentation() noexcept;
@@ -849,7 +888,9 @@ private:
         std::optional<runtime::CanonicalLevelViewerModel>
             canonical_level_viewer_model,
         bool sandbox_3d_enabled,
-        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt) noexcept;
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
+        std::optional<std::uint16_t> mp_host_port = std::nullopt,
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt) noexcept;
 
     // Declaration order is ownership order; destruction is the required reverse order.
     std::unique_ptr<NativePersistence> native_persistence_;
@@ -1008,5 +1049,8 @@ private:
     // F5 / ReloadCookedSandboxPackage hot-reload.
     std::optional<std::filesystem::path> cooked_sandbox_path_;
     std::optional<runtime::CookedAssetCache> cooked_asset_cache_;
+    // Optional clean-room --mp-host / --mp-join multiplayer sandbox endpoints.
+    std::optional<std::uint16_t> mp_host_port_;
+    std::optional<runtime::LaunchMpJoinTarget> mp_join_target_;
 };
 } // namespace omega::app
