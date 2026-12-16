@@ -13,6 +13,7 @@
 #include "omega/multiplayer_net/mp_udp_transport.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -23,6 +24,11 @@ namespace omega::multiplayer_net
 {
 inline constexpr double kMpSessionRunnerMaxStepDtSeconds = 10.0;
 inline constexpr std::uint64_t kMpSessionRunnerDefaultInterpDelayMs = 50U;
+inline constexpr std::uint64_t kMpSessionRunnerMinHelloRetryIntervalMs = 10U;
+inline constexpr std::uint64_t kMpSessionRunnerMaxHelloRetryIntervalMs = 10000U;
+inline constexpr std::uint64_t kMpSessionRunnerDefaultHelloRetryIntervalMs = 100U;
+inline constexpr std::uint32_t kMpSessionRunnerMaxHelloAttempts = 600U;
+inline constexpr std::uint32_t kMpSessionRunnerDefaultHelloMaxAttempts = 50U;
 
 enum class MpSessionRunnerError : std::uint8_t
 {
@@ -76,6 +82,8 @@ struct MpSessionRunnerHostConfig final
     std::uint8_t min_players_to_auto_start = 2U;
     std::uint64_t interpolation_delay_ms = kMpSessionRunnerDefaultInterpDelayMs;
     omega::multiplayer::MpSessionLimits session_limits{};
+    std::uint64_t hello_retry_interval_ms = kMpSessionRunnerDefaultHelloRetryIntervalMs;
+    std::uint32_t hello_max_attempts = kMpSessionRunnerDefaultHelloMaxAttempts;
 };
 
 struct MpSessionRunnerClientConfig final
@@ -87,6 +95,8 @@ struct MpSessionRunnerClientConfig final
     bool auto_ready = true;
     std::uint64_t interpolation_delay_ms = kMpSessionRunnerDefaultInterpDelayMs;
     omega::multiplayer::MpSessionLimits session_limits{};
+    std::uint64_t hello_retry_interval_ms = kMpSessionRunnerDefaultHelloRetryIntervalMs;
+    std::uint32_t hello_max_attempts = kMpSessionRunnerDefaultHelloMaxAttempts;
 };
 
 struct RemotePeerPoseSnapshot final
@@ -114,6 +124,7 @@ struct MpSessionRunnerStats final
     std::uint64_t pose_frames_stale_or_dropped = 0U;
     std::uint64_t unknown_packets_dropped = 0U;
     std::uint64_t peers_disconnected_cleaned = 0U;
+    std::uint64_t hello_retries_sent = 0U;
 
     bool operator==(const MpSessionRunnerStats&) const noexcept = default;
 };
@@ -190,6 +201,7 @@ private:
         const MpUdpDatagram& datagram,
         std::uint64_t now_ms) noexcept;
     void FlushOutboundLobbyDatagrams(std::uint64_t now_ms) noexcept;
+    void StepClientHelloRetry(std::uint64_t now_ms) noexcept;
     void ReconcileDisconnectedSlots() noexcept;
     void BroadcastOrSendPoses(
         const omega::multiplayer::SandboxActorPoseFrame& local_pose) noexcept;
@@ -209,6 +221,13 @@ private:
     std::uint8_t host_min_players_to_auto_start_ = 2U;
     bool client_auto_ready_ = true;
     bool client_ready_sent_ = false;
+    std::uint64_t client_hello_retry_interval_ms_ =
+        kMpSessionRunnerDefaultHelloRetryIntervalMs;
+    std::uint32_t client_hello_max_attempts_ =
+        kMpSessionRunnerDefaultHelloMaxAttempts;
+    std::uint32_t client_hello_attempts_sent_ = 0U;
+    std::uint64_t client_last_hello_sent_ms_ = 0U;
+    std::vector<std::byte> client_hello_wire_bytes_{};
     std::uint32_t next_auto_peer_id_ = 1U;
     std::array<std::optional<std::uint32_t>, omega::multiplayer::kMpMaxSquadSlots>
         slot_to_peer_id_{};

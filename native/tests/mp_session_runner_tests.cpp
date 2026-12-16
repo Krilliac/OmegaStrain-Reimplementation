@@ -101,6 +101,37 @@ int main()
         bad_client.host_endpoint = MpIpv4Endpoint::Loopback(0U); // port 0 invalid send target
         Check(idle.StartClient(bad_client, 0U).error() == MpSessionRunnerError::InvalidConfig,
               "StartClient rejects port 0 host endpoint");
+
+        MpSessionRunnerClientConfig bad_retry_interval{};
+        bad_retry_interval.host_endpoint = MpIpv4Endpoint::Loopback(45001U);
+        bad_retry_interval.hello_retry_interval_ms = 0U;
+        Check(idle.StartClient(bad_retry_interval, 0U).error() ==
+                  MpSessionRunnerError::InvalidConfig,
+              "StartClient rejects hello_retry_interval_ms == 0");
+
+        bad_retry_interval.hello_retry_interval_ms =
+            kMpSessionRunnerMinHelloRetryIntervalMs - 1U;
+        Check(idle.StartClient(bad_retry_interval, 0U).error() ==
+                  MpSessionRunnerError::InvalidConfig,
+              "StartClient rejects hello_retry_interval_ms below minimum");
+
+        bad_retry_interval.hello_retry_interval_ms =
+            kMpSessionRunnerMaxHelloRetryIntervalMs + 1U;
+        Check(idle.StartClient(bad_retry_interval, 0U).error() ==
+                  MpSessionRunnerError::InvalidConfig,
+              "StartClient rejects hello_retry_interval_ms above maximum");
+
+        MpSessionRunnerClientConfig bad_retry_attempts{};
+        bad_retry_attempts.host_endpoint = MpIpv4Endpoint::Loopback(45001U);
+        bad_retry_attempts.hello_max_attempts = 0U;
+        Check(idle.StartClient(bad_retry_attempts, 0U).error() ==
+                  MpSessionRunnerError::InvalidConfig,
+              "StartClient rejects hello_max_attempts == 0");
+
+        bad_retry_attempts.hello_max_attempts = kMpSessionRunnerMaxHelloAttempts + 1U;
+        Check(idle.StartClient(bad_retry_attempts, 0U).error() ==
+                  MpSessionRunnerError::InvalidConfig,
+              "StartClient rejects hello_max_attempts above maximum");
     }
 
     // 2. Live 1 Host + 2 Clients over real OS 127.0.0.1 UDP sockets.
@@ -512,6 +543,204 @@ int main()
 
         auth_client1.Stop(auth_client1.current_time_ms() + 10U);
         auth_host.Stop(auth_host.current_time_ms() + 10U);
+    }
+
+    // 7. Client-before-Host startup resilience: Client starts FIRST against an
+    //    unbound loopback port, steps 300ms (accumulating hello_retries_sent >= 2),
+    //    then Host binds that port and starts SECOND -> automatic connection and
+    //    live OOPOSE01 pose exchange with 0 rejected packets.
+    {
+        auto port_probe = MpUdpTransport::Bind(
+            MpUdpTransportOptions{.bind_endpoint = MpIpv4Endpoint::Loopback(0U)});
+        Check(port_probe.has_value() && port_probe->bound_endpoint().port != 0U,
+              "probe socket acquires a free 127.0.0.1 ephemeral port");
+        if (port_probe)
+        {
+            const MpIpv4Endpoint delayed_host_ep = port_probe->bound_endpoint();
+            port_probe->Close();
+
+            MpSessionRunner early_client;
+            MpSessionRunnerClientConfig early_cfg{};
+            early_cfg.host_endpoint = delayed_host_ep;
+            early_cfg.player_name = "EarlyBird";
+            early_cfg.client_nonce = 707U;
+            early_cfg.auto_ready = true;
+            early_cfg.hello_retry_interval_ms = 100U;
+            early_cfg.hello_max_attempts = 50U;
+
+            Check(early_client.StartClient(early_cfg, 100U).has_value(),
+                  "early client starts before host binds UDP port");
+            Check(early_client.ViewModel().state == MpSessionState::Connecting &&
+                      early_client.Stats().hello_retries_sent == 0U,
+                  "early client begins Connecting with 0 retries before stepping");
+
+            // Step 300ms (15 x 20ms) while host port is still unbound.
+            for (std::uint32_t i = 0U; i < 15U; ++i)
+            {
+                Check(early_client
+                          .Step(0.02, MakePose(1U, i + 1U, 3.0F, 1.0F, 0.9F, 0.0F))
+                          .has_value(),
+                      "early client Step absorbs unbound host port cleanly");
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+            Check(early_client.ViewModel().state == MpSessionState::Connecting &&
+                      early_client.Stats().hello_retries_sent >= 2U,
+                  "early client accumulates >= 2 Hello retries over 300ms before host binds");
+
+            // Now bind Host on that exact port and start SECOND.
+            MpSessionRunner late_host;
+            MpSessionRunnerHostConfig late_host_cfg{};
+            late_host_cfg.bind_endpoint = delayed_host_ep;
+            late_host_cfg.session_id = 8888U;
+            late_host_cfg.lobby_name = "DelayedHost";
+            late_host_cfg.host_player_name = "LateHost";
+            late_host_cfg.match_seed = 88U;
+            late_host_cfg.tick_rate_hz = 60U;
+            late_host_cfg.auto_start_when_ready = true;
+            late_host_cfg.min_players_to_auto_start = 2U;
+
+            const auto late_host_started =
+                late_host.StartHost(late_host_cfg, early_client.current_time_ms());
+            Check(late_host_started.has_value(),
+                  "late host binds previously unbound loopback port");
+            if (late_host_started)
+            {
+                bool reconnected_in_match = false;
+                std::uint32_t late_tick = 20U;
+                for (int round = 0; round < 60; ++round)
+                {
+                    ++late_tick;
+                    Check(early_client
+                              .Step(0.02, MakePose(1U, late_tick, 4.0F, -2.0F, 0.9F, 0.5F))
+                              .has_value(),
+                          "early client Step succeeds while connecting to late host");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                    Check(late_host
+                              .Step(0.02, MakePose(0U, late_tick, -1.0F, 3.0F, 0.9F, -0.5F))
+                              .has_value(),
+                          "late host Step succeeds during delayed handshake");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+
+                    if (late_host.ViewModel().state == MpSessionState::InMatch &&
+                        early_client.ViewModel().state == MpSessionState::InMatch)
+                    {
+                        reconnected_in_match = true;
+                        break;
+                    }
+                }
+                Check(reconnected_in_match,
+                      "early client automatically connects via Hello retry once host binds");
+
+                const std::uint64_t retries_after_welcome =
+                    early_client.Stats().hello_retries_sent;
+                const std::uint8_t early_slot = early_client.ViewModel().local_slot;
+                for (std::uint32_t s = 0U; s < 10U; ++s)
+                {
+                    ++late_tick;
+                    const float fx = static_cast<float>(s);
+                    Check(early_client
+                              .Step(0.025,
+                                  MakePose(early_slot, late_tick, 12.0F + fx, -4.0F, 0.9F, 1.2F))
+                              .has_value(),
+                          "early client transmits OOPOSE01 poses after delayed connect");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                    Check(late_host
+                              .Step(0.025,
+                                  MakePose(0U, late_tick, -6.0F - fx, 5.0F, 0.9F, -0.7F))
+                              .has_value(),
+                          "late host relays OOPOSE01 poses after delayed connect");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                }
+                Check(early_client
+                          .Step(0.025,
+                              MakePose(early_slot, late_tick + 1U, 22.0F, -4.0F, 0.9F, 1.2F))
+                          .has_value(),
+                      "early client ingests final host pose");
+
+                const auto host_sees_early = late_host.FindRemotePeerSnapshot(early_slot);
+                const auto early_sees_host = early_client.FindRemotePeerSnapshot(0U);
+                Check(host_sees_early.has_value() && host_sees_early->has_pose &&
+                          host_sees_early->latest_pose.pos[0U] >= 15.0F,
+                      "late host received live OOPOSE01 poses from early client");
+                Check(early_sees_host.has_value() && early_sees_host->has_pose &&
+                          early_sees_host->latest_pose.pos[0U] <= -8.0F,
+                      "early client received live OOPOSE01 poses from late host");
+                Check(early_client.Stats().hello_retries_sent == retries_after_welcome,
+                      "Hello retries stop immediately once Welcome arrives");
+                Check(late_host.Stats().lobby_packets_rejected == 0U &&
+                          late_host.Stats().pose_packets_rejected == 0U &&
+                          early_client.Stats().lobby_packets_rejected == 0U &&
+                          early_client.Stats().pose_packets_rejected == 0U,
+                      "delayed client-before-host session completes with 0 rejected packets");
+                late_host.Stop(late_host.current_time_ms() + 10U);
+            }
+            early_client.Stop(early_client.current_time_ms() + 10U);
+        }
+    }
+
+    // 8. Hello retry exhaustion against an unbound port stops retrying cleanly
+    //    and transitions to Disconnected.
+    {
+        auto port_probe = MpUdpTransport::Bind(
+            MpUdpTransportOptions{.bind_endpoint = MpIpv4Endpoint::Loopback(0U)});
+        Check(port_probe.has_value() && port_probe->bound_endpoint().port != 0U,
+              "probe socket acquires unbound port for retry exhaustion test");
+        if (port_probe)
+        {
+            const MpIpv4Endpoint unbound_ep = port_probe->bound_endpoint();
+            port_probe->Close();
+
+            MpSessionRunner exhausted_client;
+            MpSessionRunnerClientConfig ex_cfg{};
+            ex_cfg.host_endpoint = unbound_ep;
+            ex_cfg.player_name = "RetryCap";
+            ex_cfg.client_nonce = 909U;
+            ex_cfg.auto_ready = true;
+            ex_cfg.hello_retry_interval_ms = 100U;
+            ex_cfg.hello_max_attempts = 3U;
+
+            Check(exhausted_client.StartClient(ex_cfg, 100U).has_value(),
+                  "retry exhaustion client starts against unbound port");
+            Check(exhausted_client.ViewModel().state == MpSessionState::Connecting &&
+                      exhausted_client.Stats().hello_retries_sent == 0U &&
+                      exhausted_client.Stats().lobby_packets_sent == 1U,
+                  "initial Hello counts as attempt 1 with 0 retries");
+
+            const auto idle_pose = MakePose(1U, 1U, 0.0F, 0.0F, 0.9F, 0.0F);
+            // Before first interval (150ms): no retry yet.
+            Check(exhausted_client.StepAt(150U, idle_pose).has_value() &&
+                      exhausted_client.Stats().hello_retries_sent == 0U &&
+                      exhausted_client.ViewModel().state == MpSessionState::Connecting,
+                  "no retry fires before hello_retry_interval_ms elapses");
+            // Attempt 2 (retry 1) at t = 200ms.
+            Check(exhausted_client.StepAt(200U, idle_pose).has_value() &&
+                      exhausted_client.Stats().hello_retries_sent == 1U &&
+                      exhausted_client.ViewModel().state == MpSessionState::Connecting,
+                  "attempt 2 emits first Hello retry at t=200ms");
+            // Attempt 3 (retry 2) at t = 300ms.
+            Check(exhausted_client.StepAt(300U, idle_pose).has_value() &&
+                      exhausted_client.Stats().hello_retries_sent == 2U &&
+                      exhausted_client.ViewModel().state == MpSessionState::Connecting,
+                  "attempt 3 emits second Hello retry at t=300ms");
+            // After final attempt wait expires at t = 400ms: exhausted -> Disconnected.
+            Check(exhausted_client.StepAt(400U, idle_pose).has_value() &&
+                      exhausted_client.ViewModel().state == MpSessionState::Disconnected &&
+                      !exhausted_client.ViewModel().active &&
+                      exhausted_client.Stats().hello_retries_sent == 2U &&
+                      exhausted_client.Stats().lobby_packets_sent == 3U,
+                  "exhausting hello_max_attempts=3 transitions cleanly to Disconnected");
+            // Further steps must send zero additional retries.
+            Check(exhausted_client.StepAt(600U, idle_pose).has_value() &&
+                      exhausted_client.StepAt(1000U, idle_pose).has_value() &&
+                      exhausted_client.ViewModel().state == MpSessionState::Disconnected &&
+                      exhausted_client.Stats().hello_retries_sent == 2U &&
+                      exhausted_client.Stats().lobby_packets_sent == 3U,
+                  "no further Hello retries are transmitted after exhaustion");
+
+            exhausted_client.Stop(exhausted_client.current_time_ms() + 10U);
+            Check(!exhausted_client.IsRunning(),
+                  "exhausted client stops cleanly");
+        }
     }
 
     if (g_failures == 0)

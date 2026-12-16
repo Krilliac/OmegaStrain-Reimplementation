@@ -85,6 +85,11 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StartHost(
     host_min_players_to_auto_start_ = config.min_players_to_auto_start;
     client_auto_ready_ = false;
     client_ready_sent_ = false;
+    client_hello_retry_interval_ms_ = kMpSessionRunnerDefaultHelloRetryIntervalMs;
+    client_hello_max_attempts_ = kMpSessionRunnerDefaultHelloMaxAttempts;
+    client_hello_attempts_sent_ = 0U;
+    client_last_hello_sent_ms_ = 0U;
+    client_hello_wire_bytes_.clear();
     next_auto_peer_id_ = 1U;
     slot_to_peer_id_.fill(std::nullopt);
     for (auto& history : remote_poses_)
@@ -102,6 +107,10 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StartClient(
     if (!config.host_endpoint.IsValidSendTarget() ||
         !config.bind_endpoint.IsValidBindAddress() ||
         config.client_nonce == 0U ||
+        config.hello_retry_interval_ms < kMpSessionRunnerMinHelloRetryIntervalMs ||
+        config.hello_retry_interval_ms > kMpSessionRunnerMaxHelloRetryIntervalMs ||
+        config.hello_max_attempts == 0U ||
+        config.hello_max_attempts > kMpSessionRunnerMaxHelloAttempts ||
         !config.session_limits.IsValid())
     {
         return std::unexpected(MpSessionRunnerError::InvalidConfig);
@@ -129,6 +138,36 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StartClient(
         return std::unexpected(MpSessionRunnerError::ControllerFailed);
     }
 
+    auto initial_outbound = candidate_controller.Step(now_ms);
+    if (!initial_outbound)
+    {
+        if (initial_outbound.error() == omega::multiplayer::MpSessionError::AllocationFailed)
+            return std::unexpected(MpSessionRunnerError::AllocationFailed);
+        return std::unexpected(MpSessionRunnerError::ControllerFailed);
+    }
+
+    std::vector<std::byte> hello_wire_bytes;
+    for (const auto& wire : *initial_outbound)
+    {
+        if (wire.peer_id != omega::multiplayer::kMpHostPeerId)
+            continue;
+        const auto decoded = omega::multiplayer::DecodeMpPacket(wire.bytes);
+        if (decoded &&
+            omega::multiplayer::MessageTypeOf(decoded->payload) ==
+                omega::multiplayer::MpMessageType::Hello)
+        {
+            try
+            {
+                hello_wire_bytes = wire.bytes;
+            }
+            catch (const std::bad_alloc&)
+            {
+                return std::unexpected(MpSessionRunnerError::AllocationFailed);
+            }
+            break;
+        }
+    }
+
     transport_ = std::move(*bound);
     controller_ = std::move(candidate_controller);
     running_ = true;
@@ -138,6 +177,11 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StartClient(
     interpolation_delay_ms_ = config.interpolation_delay_ms;
     client_auto_ready_ = config.auto_ready;
     client_ready_sent_ = false;
+    client_hello_retry_interval_ms_ = config.hello_retry_interval_ms;
+    client_hello_max_attempts_ = config.hello_max_attempts;
+    client_hello_attempts_sent_ = hello_wire_bytes.empty() ? 0U : 1U;
+    client_last_hello_sent_ms_ = now_ms;
+    client_hello_wire_bytes_ = std::move(hello_wire_bytes);
     next_auto_peer_id_ = 1U;
     slot_to_peer_id_.fill(std::nullopt);
     slot_to_peer_id_[0U] = omega::multiplayer::kMpHostPeerId;
@@ -146,7 +190,13 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StartClient(
     stats_ = {};
 
     // Dispatch initial Hello immediately so peers see the client without extra wait.
-    FlushOutboundLobbyDatagrams(now_ms);
+    // Transient OS send errors before the host binds its UDP port are absorbed;
+    // StepClientHelloRetry() retransmits on hello_retry_interval_ms_.
+    for (const auto& wire : *initial_outbound)
+    {
+        if (transport_.SendToPeer(wire.peer_id, wire.bytes).has_value())
+            ++stats_.lobby_packets_sent;
+    }
     return {};
 }
 
@@ -167,6 +217,11 @@ void MpSessionRunner::Stop(const std::uint64_t now_ms) noexcept
     for (auto& history : remote_poses_)
         history.Clear();
     client_ready_sent_ = false;
+    client_hello_retry_interval_ms_ = kMpSessionRunnerDefaultHelloRetryIntervalMs;
+    client_hello_max_attempts_ = kMpSessionRunnerDefaultHelloMaxAttempts;
+    client_hello_attempts_sent_ = 0U;
+    client_last_hello_sent_ms_ = 0U;
+    client_hello_wire_bytes_.clear();
 }
 
 std::expected<void, MpSessionRunnerError> MpSessionRunner::Step(
@@ -227,6 +282,15 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StepAt(
                 ++stats_.unknown_packets_dropped;
                 continue;
             }
+            // Absorb transient ICMP ECONNREFUSED/WSAECONNRESET receive errors
+            // while a client is waiting for the host to bind its UDP port.
+            if (received.error() == MpUdpTransportError::ReceiveFailed &&
+                role_ == omega::multiplayer::MpSessionRole::Client &&
+                controller_.ViewModel().state ==
+                    omega::multiplayer::MpSessionState::Connecting)
+            {
+                break;
+            }
             return std::unexpected(MpSessionRunnerError::TransportFailed);
         }
         if (!received->has_value())
@@ -267,6 +331,10 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StepAt(
 
     // 3. Step lobby timers and flush outbound OOMP0001 datagrams.
     FlushOutboundLobbyDatagrams(now_ms);
+
+    // 3b. Retransmit signed OOMP0001 Hello while awaiting Welcome (or fail
+    //     closed cleanly to Disconnected once hello_max_attempts is exhausted).
+    StepClientHelloRetry(now_ms);
 
     // 4. Clean up pose histories for any slots that disconnected or timed out.
     ReconcileDisconnectedSlots();
@@ -553,6 +621,45 @@ void MpSessionRunner::FlushOutboundLobbyDatagrams(const std::uint64_t now_ms) no
             }
         }
     }
+}
+
+void MpSessionRunner::StepClientHelloRetry(const std::uint64_t now_ms) noexcept
+{
+    if (role_ != omega::multiplayer::MpSessionRole::Client ||
+        client_hello_wire_bytes_.empty())
+    {
+        return;
+    }
+
+    const auto vm = controller_.ViewModel();
+    if (vm.state != omega::multiplayer::MpSessionState::Connecting)
+    {
+        client_hello_wire_bytes_.clear();
+        return;
+    }
+
+    if (now_ms < client_last_hello_sent_ms_ ||
+        (now_ms - client_last_hello_sent_ms_) < client_hello_retry_interval_ms_)
+    {
+        return;
+    }
+
+    if (client_hello_attempts_sent_ >= client_hello_max_attempts_)
+    {
+        client_hello_wire_bytes_.clear();
+        (void)controller_.LeaveLobby(now_ms);
+        return;
+    }
+
+    if (transport_.SendToPeer(
+            omega::multiplayer::kMpHostPeerId, client_hello_wire_bytes_)
+            .has_value())
+    {
+        ++stats_.lobby_packets_sent;
+        ++stats_.hello_retries_sent;
+    }
+    ++client_hello_attempts_sent_;
+    client_last_hello_sent_ms_ = now_ms;
 }
 
 void MpSessionRunner::ReconcileDisconnectedSlots() noexcept
