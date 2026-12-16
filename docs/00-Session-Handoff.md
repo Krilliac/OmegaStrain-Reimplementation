@@ -2439,6 +2439,40 @@ which needs no additional owner-side observation to design.
   and mid-stride emerald co-op partner standing flush on the floor, 577/577 Python tests, and all 6
   repository gates pass. Retail parity remains unclaimed.
 
+## Wave 9 Data-Driven Manifest Boot, Tactical Cover, Closed-Loop `.glb` Cooking, Cooked-Animation Bridge & Resilient Co-op Retry (E-0146, E-0147, 2026-12-16)
+
+- **Live `CookedSceneManifestIR` Sandbox Boot, Tactical Cover, Input Auto-Load & Resilient Co-op (`E-0146`):**
+  - Wires `CookedSceneManifestIR` directly into `OmegaApp --3d-sandbox`: boots authored BVH floor-snapped
+    spawns, multi-phase `MissionGraphRuntime` DAGs (with deferred trigger latching so early entry never
+    soft-locks downstream phases, plus `Survive -> Neutralize` and optional-`Neutralize` handling), up to 4
+    floor-snapped multi-waypoint patrolling 11-joint rigged NPCs, 8 triggers, and authored low/high
+    `CoverSegment`s with floor-isolated `'C'`-key `EvaluateCoverSnap()`, realistic eye/crouch
+    `IsFireBlockedByCover()` occlusion, `CVR` HUD badge, and `F6`/`F7` checkpoint persistence.
+  - Hardens `ComputeClippedSandboxFollowEye` with a dual torso+target BVH ray probe so spawns near perimeter
+    walls (e.g. `research_facility.ooscene`) pull cleanly inside the room without wall clipping.
+  - Adds `--input-profile=PATH` and `--mp-name=NAME` CLI options forwarded through `main.cpp` into
+    `OmegaApp::Create*` (auto-loading platform-local/explicit `input_bindings.cfg` fail-soft into
+    `SdlInputService`, applying custom host/client multiplayer names with deterministic FNV-1a nonces), and
+    adds bounded client `Hello` retry/backoff to `MpSessionRunner` so host and client processes connect
+    reliably in any startup order.
+- **Closed-Loop `.glb` Cooking, Cooked-Animation Runtime Bridge, M6 `CampaignSummary` & Docs Sync (`E-0147`):**
+  - Adds `omega_assetc cook-glb` and `.glb` source discovery in `cook-tree` (completing the closed DCC loop
+    `.ooscene -> .glb -> omega_tool validate-glb -> omega_assetc cook-glb -> OOCOOK01 -> openomega.exe`),
+    adds `omega_tool validate-glb`, adds bidirectional `ConvertCookedAnimationClipToRuntime` /
+    `ConvertRuntimeAnimationClipToCooked` plus `BuildDiagnosticCrouchClip` / `BuildDiagnosticAimClip`
+    (verified with bit-identical `OOCOOK01 -> SkinnedMeshFrame` round-trips), adds data-driven
+    `CampaignSummary` / `IsMissionUnlocked` / `FormatCampaignBriefLine` in `omega_profiles`, and syncs
+    `docs/02-Runtime-Architecture.md`, `docs/03-Milestones.md`, and `docs/07-Engine-and-SDK-Roadmap.md`.
+- **Wave 9 verification:** Independent adversarial review closed all 2 blocking, 3 important, and 4 nit
+  findings with final `PASS (0 blocking, 0 important, 0 nit)`. Verified on `ag/omega-integration-20261216`:
+  MSVC Debug `/W4 /WX` (1,026 objects, 0 errors/warnings), 157/157 Debug CTests, 7/7 Direct3D12 native GPU
+  smoke executables, MSVC Release x64 shipping+SDK build (0 errors/warnings) + 6/6 Release process/portable
+  package contracts (`OpenOmega-0.1.0-windows-x86_64.zip`, 2,459,775 bytes), live Release `openomega.exe`
+  visual smoke across 6 modes/scenes (`menu`, `sandbox`, `training_courtyard`, `dockyard_infiltration`,
+  `research_facility`, and `cook-glb` closed loop, 6/6 OK), 577/577 Python tests, and all 6 repository gates
+  pass (with PR #122 CI confirmed green across Public-tree, Linux x86-64, Windows x86-64, and Windows
+  portable package). Retail parity remains unclaimed.
+
 
 
 
