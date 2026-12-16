@@ -33,6 +33,84 @@ inline constexpr std::size_t kCookedContainerHeaderBytes = 56U;
 inline constexpr std::size_t kMaximumCookedAssetKeyBytes = 256U;
 inline constexpr float kCookedAnimationMaxDurationSeconds = 3600.0F;
 inline constexpr float kCookedAnimationMaxQuaternionNormDeviation = 1.0e-3F;
+inline constexpr std::uint32_t kCookedSceneManifestMaxTriggers = 256U;
+inline constexpr std::uint32_t kCookedSceneManifestMaxCovers = 512U;
+inline constexpr std::uint32_t kCookedSceneManifestMaxObjectives = 32U;
+inline constexpr std::uint32_t kCookedSceneManifestMaxObjectivePhase = 32U;
+inline constexpr std::uint32_t kCookedSceneManifestMaxPatrols = 64U;
+inline constexpr std::uint32_t kCookedSceneManifestMaxPatrolWaypoints = 32U;
+inline constexpr std::uint32_t kCookedSceneManifestMaxWaypoints = 256U;
+inline constexpr float kCookedSceneManifestMaxCoordinateAbs = 1.0e6F;
+inline constexpr float kCookedSceneManifestMaxPatrolSpeed = 100.0F;
+inline constexpr float kCookedSceneManifestMaxObjectiveTimeLimitSeconds = 86400.0F;
+
+// Project-owned cooked scene gameplay manifest IR (independent of omega_runtime).
+enum class CookedCoverHeight : std::uint8_t
+{
+    Low = 0U,
+    High = 1U,
+};
+
+enum class CookedObjectiveKind : std::uint8_t
+{
+    Reach = 0U,
+    Neutralize = 1U,
+    Survive = 2U,
+    Interact = 3U,
+};
+
+struct CookedSceneTriggerIR
+{
+    std::string name;
+    Float3IR position{};
+    float radius = 0.0F;
+
+    bool operator==(const CookedSceneTriggerIR&) const = default;
+};
+
+struct CookedSceneCoverIR
+{
+    std::string id;
+    Float3IR minimum{};
+    Float3IR maximum{};
+    CookedCoverHeight height = CookedCoverHeight::Low;
+
+    bool operator==(const CookedSceneCoverIR&) const = default;
+};
+
+struct CookedSceneObjectiveIR
+{
+    std::string id;
+    CookedObjectiveKind kind = CookedObjectiveKind::Reach;
+    bool required = true;
+    std::uint32_t phase = 1U;
+    std::string prerequisite_id;
+    float time_limit_seconds = 0.0F;
+
+    bool operator==(const CookedSceneObjectiveIR&) const = default;
+};
+
+struct CookedScenePatrolIR
+{
+    std::string npc_id;
+    float speed = 0.0F;
+    std::vector<Float3IR> waypoints;
+
+    bool operator==(const CookedScenePatrolIR&) const = default;
+};
+
+struct CookedSceneManifestIR
+{
+    bool has_spawn = false;
+    Float3IR spawn{};
+    std::vector<CookedSceneTriggerIR> triggers;
+    std::vector<CookedSceneCoverIR> covers;
+    std::vector<CookedSceneObjectiveIR> objectives;
+    std::vector<CookedScenePatrolIR> patrols;
+    std::vector<Float3IR> waypoints;
+
+    bool operator==(const CookedSceneManifestIR&) const = default;
+};
 
 // Project-owned cooked skeletal animation clip IR (independent of omega_runtime).
 struct CookedAnimationKeyframeIR
@@ -72,6 +150,7 @@ enum class CookedChunkKind : std::uint8_t
     MonoPcm16 = 4U,
     Model = 5U,
     AnimationClip = 6U,
+    SceneManifest = 7U,
 };
 
 using CookedChunkPayload = std::variant<
@@ -80,7 +159,8 @@ using CookedChunkPayload = std::variant<
     TextureStorageIR,
     MonoPcm16IR,
     ModelIR,
-    CookedAnimationClipIR>;
+    CookedAnimationClipIR,
+    CookedSceneManifestIR>;
 
 struct CookedAssetChunk
 {
@@ -243,6 +323,8 @@ struct CookedContainerError
         return CookedChunkKind::Model;
     case 5U:
         return CookedChunkKind::AnimationClip;
+    case 6U:
+        return CookedChunkKind::SceneManifest;
     default:
         return CookedChunkKind::SpatialMesh;
     }

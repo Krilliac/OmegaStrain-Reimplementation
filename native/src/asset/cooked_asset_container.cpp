@@ -87,7 +87,7 @@ static_assert(std::numeric_limits<float>::is_iec559);
 [[nodiscard]] bool IsValidChunkKindByte(const std::uint8_t value) noexcept
 {
     return value >= static_cast<std::uint8_t>(CookedChunkKind::SpatialMesh) &&
-           value <= static_cast<std::uint8_t>(CookedChunkKind::AnimationClip);
+           value <= static_cast<std::uint8_t>(CookedChunkKind::SceneManifest);
 }
 
 // ============================================================================
@@ -1651,6 +1651,510 @@ private:
     return clip;
 }
 
+[[nodiscard]] constexpr bool IsValidCookedCoverHeight(const CookedCoverHeight height) noexcept
+{
+    switch (height)
+    {
+    case CookedCoverHeight::Low:
+    case CookedCoverHeight::High:
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsValidCookedObjectiveKind(const CookedObjectiveKind kind) noexcept
+{
+    switch (kind)
+    {
+    case CookedObjectiveKind::Reach:
+    case CookedObjectiveKind::Neutralize:
+    case CookedObjectiveKind::Survive:
+    case CookedObjectiveKind::Interact:
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsValidManifestCoordinate(const float value) noexcept
+{
+    return std::isfinite(value) && std::fabs(value) <= kCookedSceneManifestMaxCoordinateAbs;
+}
+
+[[nodiscard]] bool IsValidManifestFloat3(const Float3IR& v) noexcept
+{
+    return IsValidManifestCoordinate(v.x) && IsValidManifestCoordinate(v.y) &&
+           IsValidManifestCoordinate(v.z);
+}
+
+[[nodiscard]] bool InsertUniqueString(std::vector<std::string>& sorted_names,
+                                      const std::string_view value)
+{
+    const auto it = std::lower_bound(sorted_names.begin(), sorted_names.end(), value);
+    if (it != sorted_names.end() && *it == value)
+        return false;
+    sorted_names.emplace(it, value);
+    return true;
+}
+
+[[nodiscard]] std::expected<void, CookedContainerError> ValidateSceneManifestObjectives(
+    const std::span<const CookedSceneObjectiveIR> objectives,
+    const CookedContainerLimits& limits)
+{
+    if (objectives.size() > kCookedSceneManifestMaxObjectives ||
+        objectives.size() > limits.maximum_elements_per_vector)
+    {
+        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    }
+
+    const std::size_t n = objectives.size();
+    for (std::size_t i = 0U; i < n; ++i)
+    {
+        const CookedSceneObjectiveIR& obj = objectives[i];
+        if (!IsValidAssetKey(obj.id, limits))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidAssetKey));
+        for (std::size_t j = 0U; j < i; ++j)
+        {
+            if (objectives[j].id == obj.id)
+                return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        }
+        if (!IsValidCookedObjectiveKind(obj.kind))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (obj.phase == 0U || obj.phase > kCookedSceneManifestMaxObjectivePhase)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (!std::isfinite(obj.time_limit_seconds))
+            return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+        if (obj.time_limit_seconds < 0.0F ||
+            obj.time_limit_seconds > kCookedSceneManifestMaxObjectiveTimeLimitSeconds)
+        {
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        }
+        if (obj.kind == CookedObjectiveKind::Survive && !(obj.time_limit_seconds > 0.0F))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+    }
+
+    std::array<std::uint8_t, kCookedSceneManifestMaxObjectives> in_degree{};
+    std::array<std::uint32_t, kCookedSceneManifestMaxObjectives> dependents_mask{};
+    for (std::size_t i = 0U; i < n; ++i)
+    {
+        const CookedSceneObjectiveIR& obj = objectives[i];
+        if (obj.prerequisite_id.empty())
+            continue;
+        if (!IsValidAssetKey(obj.prerequisite_id, limits))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidAssetKey));
+        if (obj.prerequisite_id == obj.id)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        std::size_t prereq_idx = n;
+        for (std::size_t k = 0U; k < n; ++k)
+        {
+            if (objectives[k].id == obj.prerequisite_id)
+            {
+                prereq_idx = k;
+                break;
+            }
+        }
+        if (prereq_idx == n)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (obj.required && !objectives[prereq_idx].required)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (objectives[prereq_idx].phase > obj.phase)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        dependents_mask[prereq_idx] |= (static_cast<std::uint32_t>(1U) << static_cast<std::uint32_t>(i));
+        ++in_degree[i];
+    }
+
+    std::array<std::size_t, kCookedSceneManifestMaxObjectives> queue{};
+    std::size_t head = 0U;
+    std::size_t tail = 0U;
+    for (std::size_t i = 0U; i < n; ++i)
+    {
+        if (in_degree[i] == 0U)
+            queue[tail++] = i;
+    }
+    std::size_t visited = 0U;
+    while (head < tail)
+    {
+        const std::size_t curr = queue[head++];
+        ++visited;
+        const std::uint32_t deps = dependents_mask[curr];
+        for (std::size_t next = 0U; next < n; ++next)
+        {
+            if ((deps & (static_cast<std::uint32_t>(1U) << static_cast<std::uint32_t>(next))) == 0U)
+                continue;
+            --in_degree[next];
+            if (in_degree[next] == 0U)
+                queue[tail++] = next;
+        }
+    }
+    if (visited != n)
+        return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+    return {};
+}
+
+[[nodiscard]] std::expected<void, CookedContainerError> EncodeSceneManifest(
+    const CookedSceneManifestIR& manifest, const CookedContainerLimits& limits, ByteWriter& writer)
+{
+    if (manifest.triggers.size() > kCookedSceneManifestMaxTriggers ||
+        manifest.triggers.size() > limits.maximum_elements_per_vector ||
+        manifest.covers.size() > kCookedSceneManifestMaxCovers ||
+        manifest.covers.size() > limits.maximum_elements_per_vector ||
+        manifest.objectives.size() > kCookedSceneManifestMaxObjectives ||
+        manifest.objectives.size() > limits.maximum_elements_per_vector ||
+        manifest.patrols.size() > kCookedSceneManifestMaxPatrols ||
+        manifest.patrols.size() > limits.maximum_elements_per_vector ||
+        manifest.waypoints.size() > kCookedSceneManifestMaxWaypoints ||
+        manifest.waypoints.size() > limits.maximum_elements_per_vector)
+    {
+        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+    }
+
+    if (auto ok = writer.WriteU8(manifest.has_spawn ? 1U : 0U); !ok)
+        return ok;
+    if (manifest.has_spawn)
+    {
+        if (!std::isfinite(manifest.spawn.x) || !std::isfinite(manifest.spawn.y) ||
+            !std::isfinite(manifest.spawn.z))
+            return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+        if (!IsValidManifestFloat3(manifest.spawn))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (auto ok = writer.WriteFloat3(manifest.spawn); !ok)
+            return ok;
+    }
+
+    std::vector<std::string> seen_triggers;
+    if (auto ok = writer.WriteU32(static_cast<std::uint32_t>(manifest.triggers.size())); !ok)
+        return ok;
+    for (const CookedSceneTriggerIR& trig : manifest.triggers)
+    {
+        if (!IsValidAssetKey(trig.name, limits))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidAssetKey));
+        if (!InsertUniqueString(seen_triggers, trig.name))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (!std::isfinite(trig.position.x) || !std::isfinite(trig.position.y) ||
+            !std::isfinite(trig.position.z) || !std::isfinite(trig.radius))
+            return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+        if (!IsValidManifestFloat3(trig.position) || !(trig.radius > 0.0F) ||
+            trig.radius > kCookedSceneManifestMaxCoordinateAbs)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (auto ok = writer.WriteString(trig.name, limits.maximum_string_bytes); !ok)
+            return ok;
+        if (auto ok = writer.WriteFloat3(trig.position); !ok)
+            return ok;
+        if (auto ok = writer.WriteFiniteFloat(trig.radius); !ok)
+            return ok;
+    }
+
+    std::vector<std::string> seen_covers;
+    if (auto ok = writer.WriteU32(static_cast<std::uint32_t>(manifest.covers.size())); !ok)
+        return ok;
+    for (const CookedSceneCoverIR& cov : manifest.covers)
+    {
+        if (!IsValidAssetKey(cov.id, limits))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidAssetKey));
+        if (!InsertUniqueString(seen_covers, cov.id))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (!IsValidCookedCoverHeight(cov.height))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (!std::isfinite(cov.minimum.x) || !std::isfinite(cov.minimum.y) ||
+            !std::isfinite(cov.minimum.z) || !std::isfinite(cov.maximum.x) ||
+            !std::isfinite(cov.maximum.y) || !std::isfinite(cov.maximum.z))
+            return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+        if (!IsValidManifestFloat3(cov.minimum) || !IsValidManifestFloat3(cov.maximum) ||
+            !(cov.minimum.x < cov.maximum.x && cov.minimum.y < cov.maximum.y &&
+              cov.minimum.z < cov.maximum.z))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (auto ok = writer.WriteString(cov.id, limits.maximum_string_bytes); !ok)
+            return ok;
+        if (auto ok = writer.WriteFloat3(cov.minimum); !ok)
+            return ok;
+        if (auto ok = writer.WriteFloat3(cov.maximum); !ok)
+            return ok;
+        if (auto ok = writer.WriteU8(static_cast<std::uint8_t>(cov.height)); !ok)
+            return ok;
+    }
+
+    if (auto ok = ValidateSceneManifestObjectives(manifest.objectives, limits); !ok)
+        return ok;
+    if (auto ok = writer.WriteU32(static_cast<std::uint32_t>(manifest.objectives.size())); !ok)
+        return ok;
+    for (const CookedSceneObjectiveIR& obj : manifest.objectives)
+    {
+        if (auto ok = writer.WriteString(obj.id, limits.maximum_string_bytes); !ok)
+            return ok;
+        if (auto ok = writer.WriteU8(static_cast<std::uint8_t>(obj.kind)); !ok)
+            return ok;
+        if (auto ok = writer.WriteU8(obj.required ? 1U : 0U); !ok)
+            return ok;
+        if (auto ok = writer.WriteU32(obj.phase); !ok)
+            return ok;
+        if (auto ok = writer.WriteString(obj.prerequisite_id, limits.maximum_string_bytes); !ok)
+            return ok;
+        if (auto ok = writer.WriteFiniteFloat(obj.time_limit_seconds); !ok)
+            return ok;
+    }
+
+    std::vector<std::string> seen_patrols;
+    if (auto ok = writer.WriteU32(static_cast<std::uint32_t>(manifest.patrols.size())); !ok)
+        return ok;
+    for (const CookedScenePatrolIR& patrol : manifest.patrols)
+    {
+        if (!IsValidAssetKey(patrol.npc_id, limits))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidAssetKey));
+        if (!InsertUniqueString(seen_patrols, patrol.npc_id))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (!std::isfinite(patrol.speed))
+            return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+        if (!(patrol.speed > 0.0F) || patrol.speed > kCookedSceneManifestMaxPatrolSpeed)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (patrol.waypoints.empty())
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (patrol.waypoints.size() > kCookedSceneManifestMaxPatrolWaypoints ||
+            patrol.waypoints.size() > limits.maximum_elements_per_vector)
+            return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+        if (auto ok = writer.WriteString(patrol.npc_id, limits.maximum_string_bytes); !ok)
+            return ok;
+        if (auto ok = writer.WriteFiniteFloat(patrol.speed); !ok)
+            return ok;
+        if (auto ok = writer.WriteU32(static_cast<std::uint32_t>(patrol.waypoints.size())); !ok)
+            return ok;
+        for (const Float3IR& wp : patrol.waypoints)
+        {
+            if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z))
+                return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+            if (!IsValidManifestFloat3(wp))
+                return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+            if (auto ok = writer.WriteFloat3(wp); !ok)
+                return ok;
+        }
+    }
+
+    if (auto ok = writer.WriteU32(static_cast<std::uint32_t>(manifest.waypoints.size())); !ok)
+        return ok;
+    for (const Float3IR& wp : manifest.waypoints)
+    {
+        if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z))
+            return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+        if (!IsValidManifestFloat3(wp))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (auto ok = writer.WriteFloat3(wp); !ok)
+            return ok;
+    }
+    return {};
+}
+
+[[nodiscard]] std::expected<CookedSceneManifestIR, CookedContainerError> DecodeSceneManifest(
+    ByteReader& reader, const CookedContainerLimits& limits)
+{
+    CookedSceneManifestIR manifest;
+
+    auto has_spawn_byte = reader.ReadU8();
+    if (!has_spawn_byte)
+        return std::unexpected(has_spawn_byte.error());
+    if (*has_spawn_byte > 1U)
+        return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+    manifest.has_spawn = (*has_spawn_byte == 1U);
+    if (manifest.has_spawn)
+    {
+        auto sp = reader.ReadFloat3();
+        if (!sp)
+            return std::unexpected(sp.error());
+        if (!IsValidManifestFloat3(*sp))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        manifest.spawn = *sp;
+    }
+
+    auto trigger_count = reader.ReadU32();
+    if (!trigger_count)
+        return std::unexpected(trigger_count.error());
+    const std::uint32_t max_triggers =
+        std::min<std::uint32_t>(kCookedSceneManifestMaxTriggers, limits.maximum_elements_per_vector);
+    // Min trigger wire bytes: name_len(4) + name(>=1) + pos(12) + radius(4) = 21 bytes.
+    if (auto ok = CheckVectorReserve(*trigger_count, max_triggers, reader, 21ULL); !ok)
+        return std::unexpected(ok.error());
+    manifest.triggers.reserve(*trigger_count);
+    std::vector<std::string> seen_triggers;
+    for (std::uint32_t i = 0U; i < *trigger_count; ++i)
+    {
+        auto name = reader.ReadString(limits.maximum_string_bytes);
+        if (!name)
+            return std::unexpected(name.error());
+        if (!IsValidAssetKey(*name, limits))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidAssetKey));
+        if (!InsertUniqueString(seen_triggers, *name))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        auto pos = reader.ReadFloat3();
+        if (!pos)
+            return std::unexpected(pos.error());
+        auto radius = reader.ReadFiniteFloat();
+        if (!radius)
+            return std::unexpected(radius.error());
+        if (!IsValidManifestFloat3(*pos) || !(*radius > 0.0F) ||
+            *radius > kCookedSceneManifestMaxCoordinateAbs)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        manifest.triggers.push_back(CookedSceneTriggerIR{
+            .name = std::move(*name),
+            .position = *pos,
+            .radius = *radius,
+        });
+    }
+
+    auto cover_count = reader.ReadU32();
+    if (!cover_count)
+        return std::unexpected(cover_count.error());
+    const std::uint32_t max_covers =
+        std::min<std::uint32_t>(kCookedSceneManifestMaxCovers, limits.maximum_elements_per_vector);
+    // Min cover wire bytes: id_len(4) + id(>=1) + min(12) + max(12) + height(1) = 30 bytes.
+    if (auto ok = CheckVectorReserve(*cover_count, max_covers, reader, 30ULL); !ok)
+        return std::unexpected(ok.error());
+    manifest.covers.reserve(*cover_count);
+    std::vector<std::string> seen_covers;
+    for (std::uint32_t i = 0U; i < *cover_count; ++i)
+    {
+        auto id = reader.ReadString(limits.maximum_string_bytes);
+        if (!id)
+            return std::unexpected(id.error());
+        if (!IsValidAssetKey(*id, limits))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidAssetKey));
+        if (!InsertUniqueString(seen_covers, *id))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        auto min_pt = reader.ReadFloat3();
+        if (!min_pt)
+            return std::unexpected(min_pt.error());
+        auto max_pt = reader.ReadFloat3();
+        if (!max_pt)
+            return std::unexpected(max_pt.error());
+        auto height_byte = reader.ReadU8();
+        if (!height_byte)
+            return std::unexpected(height_byte.error());
+        if (*height_byte > static_cast<std::uint8_t>(CookedCoverHeight::High))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (!IsValidManifestFloat3(*min_pt) || !IsValidManifestFloat3(*max_pt) ||
+            !(min_pt->x < max_pt->x && min_pt->y < max_pt->y && min_pt->z < max_pt->z))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        manifest.covers.push_back(CookedSceneCoverIR{
+            .id = std::move(*id),
+            .minimum = *min_pt,
+            .maximum = *max_pt,
+            .height = static_cast<CookedCoverHeight>(*height_byte),
+        });
+    }
+
+    auto objective_count = reader.ReadU32();
+    if (!objective_count)
+        return std::unexpected(objective_count.error());
+    const std::uint32_t max_objectives =
+        std::min<std::uint32_t>(kCookedSceneManifestMaxObjectives, limits.maximum_elements_per_vector);
+    // Min objective wire bytes: id_len(4)+id(1)+kind(1)+req(1)+phase(4)+prereq_len(4)+limit(4) = 19.
+    if (auto ok = CheckVectorReserve(*objective_count, max_objectives, reader, 19ULL); !ok)
+        return std::unexpected(ok.error());
+    manifest.objectives.reserve(*objective_count);
+    for (std::uint32_t i = 0U; i < *objective_count; ++i)
+    {
+        auto id = reader.ReadString(limits.maximum_string_bytes);
+        if (!id)
+            return std::unexpected(id.error());
+        auto kind_byte = reader.ReadU8();
+        if (!kind_byte)
+            return std::unexpected(kind_byte.error());
+        if (*kind_byte > static_cast<std::uint8_t>(CookedObjectiveKind::Interact))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        auto req_byte = reader.ReadU8();
+        if (!req_byte)
+            return std::unexpected(req_byte.error());
+        if (*req_byte > 1U)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        auto phase = reader.ReadU32();
+        if (!phase)
+            return std::unexpected(phase.error());
+        auto prereq_id = reader.ReadString(limits.maximum_string_bytes);
+        if (!prereq_id)
+            return std::unexpected(prereq_id.error());
+        auto time_limit = reader.ReadFiniteFloat();
+        if (!time_limit)
+            return std::unexpected(time_limit.error());
+        manifest.objectives.push_back(CookedSceneObjectiveIR{
+            .id = std::move(*id),
+            .kind = static_cast<CookedObjectiveKind>(*kind_byte),
+            .required = (*req_byte == 1U),
+            .phase = *phase,
+            .prerequisite_id = std::move(*prereq_id),
+            .time_limit_seconds = *time_limit,
+        });
+    }
+    if (auto ok = ValidateSceneManifestObjectives(manifest.objectives, limits); !ok)
+        return std::unexpected(ok.error());
+
+    auto patrol_count = reader.ReadU32();
+    if (!patrol_count)
+        return std::unexpected(patrol_count.error());
+    const std::uint32_t max_patrols =
+        std::min<std::uint32_t>(kCookedSceneManifestMaxPatrols, limits.maximum_elements_per_vector);
+    // Min patrol wire bytes: id_len(4)+id(1)+speed(4)+wp_count(4)+1*wp(12) = 25 bytes.
+    if (auto ok = CheckVectorReserve(*patrol_count, max_patrols, reader, 25ULL); !ok)
+        return std::unexpected(ok.error());
+    manifest.patrols.reserve(*patrol_count);
+    std::vector<std::string> seen_patrols;
+    const std::uint32_t max_patrol_wps =
+        std::min<std::uint32_t>(kCookedSceneManifestMaxPatrolWaypoints, limits.maximum_elements_per_vector);
+    for (std::uint32_t i = 0U; i < *patrol_count; ++i)
+    {
+        auto npc_id = reader.ReadString(limits.maximum_string_bytes);
+        if (!npc_id)
+            return std::unexpected(npc_id.error());
+        if (!IsValidAssetKey(*npc_id, limits))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidAssetKey));
+        if (!InsertUniqueString(seen_patrols, *npc_id))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        auto speed = reader.ReadFiniteFloat();
+        if (!speed)
+            return std::unexpected(speed.error());
+        if (!(*speed > 0.0F) || *speed > kCookedSceneManifestMaxPatrolSpeed)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        auto wp_count = reader.ReadU32();
+        if (!wp_count)
+            return std::unexpected(wp_count.error());
+        if (*wp_count == 0U)
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        if (auto ok = CheckVectorReserve(*wp_count, max_patrol_wps, reader, 12ULL); !ok)
+            return std::unexpected(ok.error());
+        std::vector<Float3IR> wps;
+        wps.reserve(*wp_count);
+        for (std::uint32_t w = 0U; w < *wp_count; ++w)
+        {
+            auto wp = reader.ReadFloat3();
+            if (!wp)
+                return std::unexpected(wp.error());
+            if (!IsValidManifestFloat3(*wp))
+                return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+            wps.push_back(*wp);
+        }
+        manifest.patrols.push_back(CookedScenePatrolIR{
+            .npc_id = std::move(*npc_id),
+            .speed = *speed,
+            .waypoints = std::move(wps),
+        });
+    }
+
+    auto wp_count = reader.ReadU32();
+    if (!wp_count)
+        return std::unexpected(wp_count.error());
+    const std::uint32_t max_wps =
+        std::min<std::uint32_t>(kCookedSceneManifestMaxWaypoints, limits.maximum_elements_per_vector);
+    if (auto ok = CheckVectorReserve(*wp_count, max_wps, reader, 12ULL); !ok)
+        return std::unexpected(ok.error());
+    manifest.waypoints.reserve(*wp_count);
+    for (std::uint32_t i = 0U; i < *wp_count; ++i)
+    {
+        auto wp = reader.ReadFloat3();
+        if (!wp)
+            return std::unexpected(wp.error());
+        if (!IsValidManifestFloat3(*wp))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        manifest.waypoints.push_back(*wp);
+    }
+
+    return manifest;
+}
+
 [[nodiscard]] std::expected<std::vector<std::byte>, CookedContainerError> EncodeChunkPayload(
     const CookedChunkPayload& payload, const CookedContainerLimits& limits)
 {
@@ -1670,6 +2174,8 @@ private:
                 return EncodeModel(value, limits, writer);
             else if constexpr (std::is_same_v<T, CookedAnimationClipIR>)
                 return EncodeAnimationClip(value, limits, writer);
+            else if constexpr (std::is_same_v<T, CookedSceneManifestIR>)
+                return EncodeSceneManifest(value, limits, writer);
         },
         payload);
     if (!status)
@@ -1731,6 +2237,14 @@ private:
         if (!clip)
             return std::unexpected(clip.error());
         decoded = std::move(*clip);
+        break;
+    }
+    case CookedChunkKind::SceneManifest:
+    {
+        auto manifest = DecodeSceneManifest(reader, limits);
+        if (!manifest)
+            return std::unexpected(manifest.error());
+        decoded = std::move(*manifest);
         break;
     }
     default:

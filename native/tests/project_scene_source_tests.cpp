@@ -108,8 +108,8 @@ void TestFullMultiRoomSceneRoundTripAndDeterminism()
         return;
 
     Expect(*pkg1 == *pkg2, "Compiled packages are identical");
-    // 2 floors + 1 ramp + 2 boxes = 5 SpatialMesh chunks; 2 tones = 2 MonoPcm16 chunks.
-    Expect(pkg1->chunks.size() == 7U, "Compiled package has exact 7 chunks");
+    // 2 floors + 1 ramp + 2 boxes = 5 SpatialMesh chunks; 2 tones = 2 MonoPcm16 chunks; 1 SceneManifest chunk.
+    Expect(pkg1->chunks.size() == 8U, "Compiled package has exact 8 chunks including scene/manifest");
 
     // Verify exact OOCOOK01 serialization bit-determinism and lossless round-trip.
     const auto bytes1 = SerializeCookedPackage(*pkg1);
@@ -571,8 +571,9 @@ void TestTacticalCoverObjectivesAndPatrolsRoundTrip()
     if (!pkg.has_value())
         return;
 
-    // 1 floor + 2 covers = 3 SpatialMeshIR chunks; 1 tone = 1 MonoPcm16IR chunk.
-    Expect(pkg->chunks.size() == 4U, "Compiled package contains floor, 2 cover meshes, and 1 tone");
+    // 1 floor + 2 covers = 3 SpatialMeshIR chunks; 1 tone = 1 MonoPcm16IR chunk; 1 SceneManifest chunk.
+    Expect(pkg->chunks.size() == 5U,
+           "Compiled package contains floor, 2 cover meshes, 1 tone, and 1 scene/manifest");
 
     const auto bytes = SerializeCookedPackage(*pkg);
     Expect(bytes.has_value(), "Tactical cooked package serializes cleanly");
@@ -584,9 +585,23 @@ void TestTacticalCoverObjectivesAndPatrolsRoundTrip()
 
     bool saw_low_cover = false;
     bool saw_high_cover = false;
+    bool saw_manifest = false;
     for (const CookedAssetChunk& chunk : decoded->chunks)
     {
-        if (chunk.key == "scene/mesh/wall_low" || chunk.key == "scene/mesh/pillar_hi")
+        if (chunk.key == "scene/manifest")
+        {
+            const auto* manifest = std::get_if<CookedSceneManifestIR>(&chunk.payload);
+            Expect(manifest != nullptr, "scene/manifest chunk holds CookedSceneManifestIR");
+            if (manifest != nullptr)
+            {
+                Expect(manifest->has_spawn && manifest->covers.size() == 2U &&
+                           manifest->objectives.size() == 5U && manifest->patrols.size() == 2U &&
+                           manifest->triggers.empty(),
+                       "Cooked scene/manifest preserves spawn, covers, objectives, and patrols");
+            }
+            saw_manifest = true;
+        }
+        else if (chunk.key == "scene/mesh/wall_low" || chunk.key == "scene/mesh/pillar_hi")
         {
             const auto* mesh = std::get_if<SpatialMeshIR>(&chunk.payload);
             Expect(mesh != nullptr && mesh->vertices.size() == 8U && mesh->triangles.size() == 12U,
@@ -618,7 +633,18 @@ void TestTacticalCoverObjectivesAndPatrolsRoundTrip()
                 saw_high_cover = true;
         }
     }
-    Expect(saw_low_cover && saw_high_cover, "Both low and high cover meshes emitted to OOCOOK01");
+    Expect(saw_low_cover && saw_high_cover && saw_manifest,
+           "Both low/high cover meshes and scene/manifest emitted to OOCOOK01");
+
+    // Geometry-only scene (no gameplay metadata) omits scene/manifest cleanly.
+    const auto geom_only_parsed = ParseProjectSceneSource("OOSCENE1\nfloor f 0 0 4 4 0\n");
+    Expect(geom_only_parsed.has_value(), "Geometry-only scene parses");
+    if (geom_only_parsed.has_value())
+    {
+        const auto geom_pkg = CompileProjectSceneToCookedPackage(*geom_only_parsed);
+        Expect(geom_pkg.has_value() && geom_pkg->chunks.size() == 1U,
+               "Geometry-only scene emits only spatial mesh without scene/manifest");
+    }
 }
 
 void TestTacticalDirectiveErrorsAndCompilerHardening()

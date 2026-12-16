@@ -23,6 +23,9 @@ struct CookedSandboxScene
     std::uint32_t total_package_chunks = 0U;
     std::uint32_t spatial_chunk_count = 0U;
     std::uint32_t audio_chunk_count = 0U;
+    // Optional gameplay manifest chunk (`CookedChunkKind::SceneManifest`)
+    // carrying authored spawn, triggers, covers, objectives, and patrols.
+    std::optional<asset::CookedSceneManifestIR> scene_manifest;
     // Optional exact in-memory OOCOOK01 package captured during the single file
     // read so CookedAssetCache::PublishPackage can commit the identical bytes
     // without a TOCTOU second disk read.

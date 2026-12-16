@@ -88,6 +88,14 @@ std::expected<CookedSandboxScene, std::string> LoadCookedSandboxSceneFromPackage
                     ++scene.audio_chunk_count;
                 }
             }
+            else if (const auto* const manifest =
+                         std::get_if<asset::CookedSceneManifestIR>(&chunk.payload))
+            {
+                if (!scene.scene_manifest.has_value() || chunk.key == "scene/manifest")
+                {
+                    scene.scene_manifest = *manifest;
+                }
+            }
         }
 
         if (!has_renderable_spatial)

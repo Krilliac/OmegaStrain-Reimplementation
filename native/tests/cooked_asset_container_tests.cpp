@@ -1529,6 +1529,190 @@ void TestAnimationClipChunkRoundTripAndHardening()
         }
     }
 }
+
+[[nodiscard]] CookedSceneManifestIR MakeSampleSceneManifest()
+{
+    CookedSceneManifestIR manifest{};
+    manifest.has_spawn = true;
+    manifest.spawn = Float3IR{0.0F, -8.0F, 0.0F};
+    manifest.triggers = {
+        CookedSceneTriggerIR{.name = "trig/entry", .position = Float3IR{0.0F, 0.0F, 0.0F}, .radius = 2.5F},
+        CookedSceneTriggerIR{.name = "trig/uplink", .position = Float3IR{12.0F, 4.0F, 3.0F}, .radius = 1.5F},
+    };
+    manifest.covers = {
+        CookedSceneCoverIR{
+            .id = "cov/low_a",
+            .minimum = Float3IR{-2.0F, -1.0F, 0.0F},
+            .maximum = Float3IR{2.0F, 0.0F, 1.1F},
+            .height = CookedCoverHeight::Low,
+        },
+        CookedSceneCoverIR{
+            .id = "cov/high_b",
+            .minimum = Float3IR{4.0F, 1.0F, 0.0F},
+            .maximum = Float3IR{5.0F, 3.0F, 2.4F},
+            .height = CookedCoverHeight::High,
+        },
+    };
+    manifest.objectives = {
+        CookedSceneObjectiveIR{
+            .id = "obj/entry",
+            .kind = CookedObjectiveKind::Reach,
+            .required = true,
+            .phase = 1U,
+            .prerequisite_id = "",
+            .time_limit_seconds = 0.0F,
+        },
+        CookedSceneObjectiveIR{
+            .id = "obj/hold",
+            .kind = CookedObjectiveKind::Survive,
+            .required = true,
+            .phase = 2U,
+            .prerequisite_id = "obj/entry",
+            .time_limit_seconds = 20.0F,
+        },
+        CookedSceneObjectiveIR{
+            .id = "obj/bonus",
+            .kind = CookedObjectiveKind::Interact,
+            .required = false,
+            .phase = 2U,
+            .prerequisite_id = "obj/entry",
+            .time_limit_seconds = 30.0F,
+        },
+    };
+    manifest.patrols = {
+        CookedScenePatrolIR{
+            .npc_id = "guard/alpha",
+            .speed = 3.25F,
+            .waypoints = {Float3IR{-4.0F, 2.0F, 0.0F}, Float3IR{4.0F, 2.0F, 0.0F}},
+        },
+    };
+    manifest.waypoints = {Float3IR{0.0F, 4.0F, 0.0F}, Float3IR{8.0F, 4.0F, 3.0F}};
+    return manifest;
+}
+
+void TestSceneManifestChunkRoundTripAndHardening()
+{
+    // 1. Round-trip + bit-determinism alongside all other chunk kinds.
+    {
+        CookedAssetPackage pkg = MakeFullScenePackage();
+        pkg.chunks.push_back(CookedAssetChunk{
+            .key = "scene/manifest",
+            .payload = MakeSampleSceneManifest(),
+        });
+        const auto bytes1 = SerializeCookedPackage(pkg);
+        const auto bytes2 = SerializeCookedPackage(pkg);
+        Expect(bytes1.has_value() && bytes2.has_value(), "Package with SceneManifest serializes");
+        if (bytes1 && bytes2)
+        {
+            Expect(*bytes1 == *bytes2, "SceneManifest OOCOOK01 serialization is bit-identical");
+            const auto decoded = DeserializeCookedPackage(*bytes1);
+            Expect(decoded.has_value(), "Package with SceneManifest deserializes cleanly");
+            if (decoded)
+            {
+                bool found = false;
+                for (const CookedAssetChunk& ch : decoded->chunks)
+                {
+                    if (ch.key == "scene/manifest")
+                    {
+                        const auto* m = std::get_if<CookedSceneManifestIR>(&ch.payload);
+                        Expect(m != nullptr && *m == MakeSampleSceneManifest(),
+                               "Decoded CookedSceneManifestIR matches source exactly");
+                        found = true;
+                    }
+                }
+                Expect(found, "Found decoded SceneManifest chunk");
+            }
+        }
+    }
+
+    // 2. Pre-reserve DoS count-bombs rejected with TruncatedInput.
+    {
+        std::vector<std::byte> payload;
+        payload.push_back(std::byte{0U}); // has_spawn = 0
+        AppendU32LE(payload, 256U);       // inflated trigger_count
+        const auto wire = BuildSingleChunkWireContainer(
+            CookedChunkKind::SceneManifest, "dos/manifest_triggers", payload);
+        const auto res = DeserializeCookedPackage(wire);
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+               "Inflated SceneManifest trigger_count rejected before reserve");
+    }
+    {
+        std::vector<std::byte> payload;
+        payload.push_back(std::byte{0U}); // has_spawn = 0
+        AppendU32LE(payload, 0U);         // triggers = 0
+        AppendU32LE(payload, 512U);       // inflated cover_count
+        const auto wire = BuildSingleChunkWireContainer(
+            CookedChunkKind::SceneManifest, "dos/manifest_covers", payload);
+        const auto res = DeserializeCookedPackage(wire);
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+               "Inflated SceneManifest cover_count rejected before reserve");
+    }
+    {
+        std::vector<std::byte> payload;
+        payload.push_back(std::byte{0U}); // has_spawn = 0
+        AppendU32LE(payload, 0U);         // triggers = 0
+        AppendU32LE(payload, 0U);         // covers = 0
+        AppendU32LE(payload, 32U);        // inflated objective_count
+        const auto wire = BuildSingleChunkWireContainer(
+            CookedChunkKind::SceneManifest, "dos/manifest_objectives", payload);
+        const auto res = DeserializeCookedPackage(wire);
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+               "Inflated SceneManifest objective_count rejected before reserve");
+    }
+    {
+        std::vector<std::byte> payload;
+        payload.push_back(std::byte{0U}); // has_spawn = 0
+        AppendU32LE(payload, 0U);         // triggers = 0
+        AppendU32LE(payload, 0U);         // covers = 0
+        AppendU32LE(payload, 0U);         // objectives = 0
+        AppendU32LE(payload, 64U);        // inflated patrol_count
+        const auto wire = BuildSingleChunkWireContainer(
+            CookedChunkKind::SceneManifest, "dos/manifest_patrols", payload);
+        const auto res = DeserializeCookedPackage(wire);
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::TruncatedInput,
+               "Inflated SceneManifest patrol_count rejected before reserve");
+    }
+
+    // 3. Semantic / DAG / NaN rejections on encode.
+    {
+        auto bad = MakeSampleSceneManifest();
+        bad.spawn.z = std::numeric_limits<float>::quiet_NaN();
+        const auto res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "scene/manifest", .payload = bad}}});
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::NonFiniteValue,
+               "EncodeSceneManifest rejects NaN spawn");
+    }
+    {
+        auto bad = MakeSampleSceneManifest();
+        bad.objectives = {
+            CookedSceneObjectiveIR{.id = "a", .kind = CookedObjectiveKind::Reach, .required = true, .phase = 1U, .prerequisite_id = "b"},
+            CookedSceneObjectiveIR{.id = "b", .kind = CookedObjectiveKind::Reach, .required = true, .phase = 1U, .prerequisite_id = "a"},
+        };
+        const auto res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "scene/manifest", .payload = bad}}});
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+               "EncodeSceneManifest rejects cyclic objectives");
+    }
+    {
+        auto bad = MakeSampleSceneManifest();
+        bad.objectives = {
+            CookedSceneObjectiveIR{.id = "opt", .kind = CookedObjectiveKind::Reach, .required = false, .phase = 1U, .prerequisite_id = ""},
+            CookedSceneObjectiveIR{.id = "req", .kind = CookedObjectiveKind::Reach, .required = true, .phase = 1U, .prerequisite_id = "opt"},
+        };
+        const auto res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "scene/manifest", .payload = bad}}});
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+               "EncodeSceneManifest rejects required objective depending on optional prerequisite");
+    }
+    {
+        auto bad = MakeSampleSceneManifest();
+        bad.covers[0U].minimum.x = 10.0F;
+        const auto res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "scene/manifest", .payload = bad}}});
+        Expect(!res.has_value() && res.error().code == CookedContainerErrorCode::InvalidSemanticData,
+               "EncodeSceneManifest rejects inverted cover bounds");
+    }
+}
 } // namespace
 
 int main()
@@ -1542,6 +1726,7 @@ int main()
     TestPreValidationReserveDosRejection();
     TestModelIrInvariantParity();
     TestAnimationClipChunkRoundTripAndHardening();
+    TestSceneManifestChunkRoundTripAndHardening();
 
     if (g_failures != 0)
     {

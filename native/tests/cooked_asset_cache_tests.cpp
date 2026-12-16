@@ -1,5 +1,6 @@
 #include "omega/asset/cooked_asset_container.h"
 #include "omega/runtime/cooked_asset_cache.h"
+#include "omega/runtime/cooked_sandbox_loader.h"
 
 #include <chrono>
 #include <cstddef>
@@ -1051,6 +1052,127 @@ void TestAnimationClipHotReloadAndRollback()
         expect_malformed_rollback(std::move(bad), "Cache rolls back empty-keyframes AnimationClip");
     }
 }
+
+[[nodiscard]] CookedSceneManifestIR MakeCacheTestManifest(const float spawn_y)
+{
+    CookedSceneManifestIR manifest{};
+    manifest.has_spawn = true;
+    manifest.spawn = Float3IR{0.0F, spawn_y, 0.0F};
+    manifest.triggers = {
+        CookedSceneTriggerIR{.name = "trig/zone_a", .position = Float3IR{2.0F, 3.0F, 0.0F}, .radius = 2.0F},
+    };
+    manifest.covers = {
+        CookedSceneCoverIR{
+            .id = "cov/wall_1",
+            .minimum = Float3IR{-2.0F, 0.0F, 0.0F},
+            .maximum = Float3IR{2.0F, 0.5F, 1.1F},
+            .height = CookedCoverHeight::Low,
+        },
+    };
+    manifest.objectives = {
+        CookedSceneObjectiveIR{
+            .id = "obj/reach",
+            .kind = CookedObjectiveKind::Reach,
+            .required = true,
+            .phase = 1U,
+            .prerequisite_id = "",
+            .time_limit_seconds = 0.0F,
+        },
+    };
+    manifest.patrols = {
+        CookedScenePatrolIR{
+            .npc_id = "npc/guard_1",
+            .speed = 2.5F,
+            .waypoints = {Float3IR{-3.0F, 4.0F, 0.0F}, Float3IR{3.0F, 4.0F, 0.0F}},
+        },
+    };
+    return manifest;
+}
+
+void TestSceneManifestHotReloadRollbackAndSandboxLoader()
+{
+    auto cache = *CookedAssetCache::Create();
+
+    CookedAssetPackage pkg1{};
+    pkg1.chunks = {
+        CookedAssetChunk{.key = "scene/mesh/floor", .payload = MakeSampleSpatialMesh(0.0F)},
+        CookedAssetChunk{.key = "scene/manifest", .payload = MakeCacheTestManifest(-4.0F)},
+    };
+
+    // Verify LoadCookedSandboxSceneFromPackage extracts scene_manifest when present
+    // and leaves it nullopt when absent.
+    const auto loaded_with = LoadCookedSandboxSceneFromPackage(pkg1);
+    Expect(loaded_with.has_value() && loaded_with->scene_manifest.has_value() &&
+               *loaded_with->scene_manifest == MakeCacheTestManifest(-4.0F),
+           "LoadCookedSandboxSceneFromPackage extracts CookedSceneManifestIR cleanly");
+
+    CookedAssetPackage pkg_no_manifest{};
+    pkg_no_manifest.chunks = {
+        CookedAssetChunk{.key = "scene/mesh/floor", .payload = MakeSampleSpatialMesh(0.0F)},
+    };
+    const auto loaded_without = LoadCookedSandboxSceneFromPackage(pkg_no_manifest);
+    Expect(loaded_without.has_value() && !loaded_without->scene_manifest.has_value(),
+           "LoadCookedSandboxSceneFromPackage stays backward-compatible without manifest");
+
+    // Publish gen 1 into CookedAssetCache, then hot-reload gen 2 via file and test rollback.
+    const auto gen1 = cache.PublishPackage(std::move(pkg1));
+    Expect(gen1.has_value() && *gen1 == 1U, "SceneManifest gen 1 publishes cleanly");
+    const auto snap1 = cache.ActiveSnapshot();
+    const auto manifest1 = cache.FindSceneManifest();
+    Expect(manifest1 != nullptr && manifest1->spawn.y == -4.0F,
+           "FindSceneManifest resolves gen 1 manifest");
+
+    ScopedTempDirectory temp_dir("omega_cooked_manifest_cache_test");
+    const std::filesystem::path pkg_path = temp_dir.path / "scene_v2.oocook";
+    CookedAssetPackage pkg2{};
+    pkg2.chunks = {
+        CookedAssetChunk{.key = "scene/mesh/floor", .payload = MakeSampleSpatialMesh(1.0F)},
+        CookedAssetChunk{.key = "scene/manifest", .payload = MakeCacheTestManifest(-9.0F)},
+    };
+    Expect(WriteCookedPackageAtomic(pkg_path, pkg2).has_value(),
+           "WriteCookedPackageAtomic with SceneManifest succeeds");
+    const auto gen2 = cache.PublishFile(pkg_path);
+    Expect(gen2.has_value() && *gen2 == 2U, "PublishFile hot-reloads SceneManifest gen 2");
+
+    const auto manifest2 = cache.FindSceneManifest();
+    Expect(manifest2 != nullptr && manifest2->spawn.y == -9.0F,
+           "FindSceneManifest returns gen 2 manifest");
+    Expect(cache.RetireOldGenerations() == 1U, "RetireOldGenerations reclaims gen 1");
+    Expect(snap1->FindSceneManifest() != nullptr && manifest1->spawn.y == -4.0F,
+           "Held gen 1 SceneManifest stays valid after retirement");
+
+    const auto live_snap = cache.ActiveSnapshot();
+    const std::uint64_t live_chunks = cache.RetainedChunkCount();
+    const std::uint64_t live_bytes = cache.RetainedBytes();
+
+    // Malformed manifest updates roll back transactionally.
+    {
+        auto bad = MakeCacheTestManifest(0.0F);
+        bad.objectives = {
+            CookedSceneObjectiveIR{.id = "a", .kind = CookedObjectiveKind::Reach, .required = true, .phase = 1U, .prerequisite_id = "b"},
+            CookedSceneObjectiveIR{.id = "b", .kind = CookedObjectiveKind::Reach, .required = true, .phase = 1U, .prerequisite_id = "a"},
+        };
+        CookedAssetPackage bad_pkg{};
+        bad_pkg.chunks = {CookedAssetChunk{.key = "scene/manifest", .payload = std::move(bad)}};
+        const auto res = cache.PublishPackage(std::move(bad_pkg));
+        Expect(!res.has_value() && res.error().code == CookedCacheErrorCode::InvalidSemanticData,
+               "Cache rolls back cyclic SceneManifest");
+        Expect(cache.ActiveGeneration() == 2U && cache.ActiveSnapshot() == live_snap &&
+                   cache.RetainedChunkCount() == live_chunks && cache.RetainedBytes() == live_bytes,
+               "Live gen 2 untouched after cyclic SceneManifest rejection");
+    }
+    {
+        auto bad = MakeCacheTestManifest(0.0F);
+        bad.spawn.x = std::numeric_limits<float>::quiet_NaN();
+        CookedAssetPackage bad_pkg{};
+        bad_pkg.chunks = {CookedAssetChunk{.key = "scene/manifest", .payload = std::move(bad)}};
+        const auto res = cache.PublishPackage(std::move(bad_pkg));
+        Expect(!res.has_value() && res.error().code == CookedCacheErrorCode::InvalidSemanticData,
+               "Cache rolls back NaN-spawn SceneManifest");
+        Expect(cache.ActiveGeneration() == 2U && cache.ActiveSnapshot() == live_snap,
+               "Live gen 2 untouched after NaN SceneManifest rejection");
+    }
+}
 } // namespace
 
 int main()
@@ -1064,6 +1186,7 @@ int main()
     TestPublishFileAtomicHotReloadAndCorruptionSafety();
     TestCacheMoveSemantics();
     TestAnimationClipHotReloadAndRollback();
+    TestSceneManifestHotReloadRollbackAndSandboxLoader();
 
     if (g_failures != 0)
     {

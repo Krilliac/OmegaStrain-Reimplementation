@@ -204,6 +204,8 @@ public:
         std::string_view key) const noexcept;
     [[nodiscard]] std::shared_ptr<const asset::CookedAnimationClipIR> FindAnimationClipByName(
         std::string_view clip_name) const noexcept;
+    [[nodiscard]] std::shared_ptr<const asset::CookedSceneManifestIR> FindSceneManifest(
+        std::string_view key = "scene/manifest") const noexcept;
 
 private:
     CookedGenerationId generation_ = 0U;
@@ -281,6 +283,8 @@ public:
         std::string_view key) const noexcept;
     [[nodiscard]] std::shared_ptr<const asset::CookedAnimationClipIR> FindAnimationClipByName(
         std::string_view clip_name) const noexcept;
+    [[nodiscard]] std::shared_ptr<const asset::CookedSceneManifestIR> FindSceneManifest(
+        std::string_view key = "scene/manifest") const noexcept;
 
     [[nodiscard]] std::size_t RetainedGenerationCount() const noexcept
     {

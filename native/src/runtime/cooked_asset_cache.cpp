@@ -31,6 +31,7 @@ namespace
     case asset::CookedChunkKind::MonoPcm16:
     case asset::CookedChunkKind::Model:
     case asset::CookedChunkKind::AnimationClip:
+    case asset::CookedChunkKind::SceneManifest:
         return true;
     }
     return false;
@@ -647,6 +648,283 @@ namespace
         return total_bytes;
     }
 
+    if (const auto* manifest = std::get_if<asset::CookedSceneManifestIR>(&chunk.payload))
+    {
+        auto valid_coord = [](const float v) noexcept {
+            return std::isfinite(v) && std::fabs(v) <= asset::kCookedSceneManifestMaxCoordinateAbs;
+        };
+        auto valid_f3 = [&](const asset::Float3IR& v) noexcept {
+            return valid_coord(v.x) && valid_coord(v.y) && valid_coord(v.z);
+        };
+        auto insert_unique = [](std::vector<std::string_view>& sorted, const std::string_view s) {
+            const auto it = std::lower_bound(sorted.begin(), sorted.end(), s);
+            if (it != sorted.end() && *it == s)
+                return false;
+            sorted.insert(it, s);
+            return true;
+        };
+
+        if (manifest->triggers.size() > asset::kCookedSceneManifestMaxTriggers ||
+            manifest->covers.size() > asset::kCookedSceneManifestMaxCovers ||
+            manifest->objectives.size() > asset::kCookedSceneManifestMaxObjectives ||
+            manifest->patrols.size() > asset::kCookedSceneManifestMaxPatrols ||
+            manifest->waypoints.size() > asset::kCookedSceneManifestMaxWaypoints ||
+            !add_vec_bytes(manifest->triggers.size(), sizeof(asset::CookedSceneTriggerIR)) ||
+            !add_vec_bytes(manifest->covers.size(), sizeof(asset::CookedSceneCoverIR)) ||
+            !add_vec_bytes(manifest->objectives.size(), sizeof(asset::CookedSceneObjectiveIR)) ||
+            !add_vec_bytes(manifest->patrols.size(), sizeof(asset::CookedScenePatrolIR)) ||
+            !add_vec_bytes(manifest->waypoints.size(), sizeof(asset::Float3IR)))
+        {
+            return std::unexpected(CookedCacheError{
+                .code = CookedCacheErrorCode::BudgetExceeded,
+                .message = "scene manifest exceeds entity or byte budget",
+            });
+        }
+
+        if (manifest->has_spawn && !valid_f3(manifest->spawn))
+        {
+            return std::unexpected(CookedCacheError{
+                .code = CookedCacheErrorCode::InvalidSemanticData,
+                .message = "scene manifest spawn position is invalid",
+            });
+        }
+
+        std::vector<std::string_view> seen_triggers;
+        seen_triggers.reserve(manifest->triggers.size());
+        for (const asset::CookedSceneTriggerIR& trig : manifest->triggers)
+        {
+            if (!IsValidCookedAssetKey(trig.name, key_cap))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidAssetId,
+                    .message = "scene manifest trigger name is invalid",
+                });
+            }
+            if (!insert_unique(seen_triggers, trig.name) || !valid_f3(trig.position) ||
+                !valid_coord(trig.radius) || !(trig.radius > 0.0F))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidSemanticData,
+                    .message = "scene manifest trigger is duplicated or out of bounds",
+                });
+            }
+            if (!CheckedAddU64(total_bytes, static_cast<std::uint64_t>(trig.name.size()),
+                               total_bytes))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::BudgetExceeded,
+                    .message = "scene manifest byte accounting overflow",
+                });
+            }
+        }
+
+        std::vector<std::string_view> seen_covers;
+        seen_covers.reserve(manifest->covers.size());
+        for (const asset::CookedSceneCoverIR& cov : manifest->covers)
+        {
+            if (!IsValidCookedAssetKey(cov.id, key_cap))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidAssetId,
+                    .message = "scene manifest cover id is invalid",
+                });
+            }
+            const bool valid_height = cov.height == asset::CookedCoverHeight::Low ||
+                                      cov.height == asset::CookedCoverHeight::High;
+            if (!valid_height || !insert_unique(seen_covers, cov.id) ||
+                !valid_f3(cov.minimum) || !valid_f3(cov.maximum) ||
+                !(cov.minimum.x < cov.maximum.x && cov.minimum.y < cov.maximum.y &&
+                  cov.minimum.z < cov.maximum.z))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidSemanticData,
+                    .message = "scene manifest cover is invalid or duplicated",
+                });
+            }
+            if (!CheckedAddU64(total_bytes, static_cast<std::uint64_t>(cov.id.size()), total_bytes))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::BudgetExceeded,
+                    .message = "scene manifest byte accounting overflow",
+                });
+            }
+        }
+
+        // Validate objective specs and DAG acyclicity (fixed 32-slot Kahn check).
+        const std::size_t obj_n = manifest->objectives.size();
+        for (std::size_t i = 0U; i < obj_n; ++i)
+        {
+            const asset::CookedSceneObjectiveIR& obj = manifest->objectives[i];
+            if (!IsValidCookedAssetKey(obj.id, key_cap))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidAssetId,
+                    .message = "scene manifest objective id is invalid",
+                });
+            }
+            for (std::size_t j = 0U; j < i; ++j)
+            {
+                if (manifest->objectives[j].id == obj.id)
+                {
+                    return std::unexpected(CookedCacheError{
+                        .code = CookedCacheErrorCode::InvalidSemanticData,
+                        .message = "scene manifest contains duplicate objective id",
+                    });
+                }
+            }
+            bool valid_kind = false;
+            switch (obj.kind)
+            {
+            case asset::CookedObjectiveKind::Reach:
+            case asset::CookedObjectiveKind::Neutralize:
+            case asset::CookedObjectiveKind::Survive:
+            case asset::CookedObjectiveKind::Interact:
+                valid_kind = true;
+                break;
+            }
+            if (!valid_kind || obj.phase == 0U ||
+                obj.phase > asset::kCookedSceneManifestMaxObjectivePhase ||
+                !std::isfinite(obj.time_limit_seconds) || obj.time_limit_seconds < 0.0F ||
+                obj.time_limit_seconds > asset::kCookedSceneManifestMaxObjectiveTimeLimitSeconds ||
+                (obj.kind == asset::CookedObjectiveKind::Survive &&
+                 !(obj.time_limit_seconds > 0.0F)))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidSemanticData,
+                    .message = "scene manifest objective metadata is invalid",
+                });
+            }
+            if (!CheckedAddU64(total_bytes,
+                               static_cast<std::uint64_t>(obj.id.size() + obj.prerequisite_id.size()),
+                               total_bytes))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::BudgetExceeded,
+                    .message = "scene manifest byte accounting overflow",
+                });
+            }
+        }
+        std::array<std::uint8_t, asset::kCookedSceneManifestMaxObjectives> in_degree{};
+        std::array<std::uint32_t, asset::kCookedSceneManifestMaxObjectives> deps_mask{};
+        for (std::size_t i = 0U; i < obj_n; ++i)
+        {
+            const asset::CookedSceneObjectiveIR& obj = manifest->objectives[i];
+            if (obj.prerequisite_id.empty())
+                continue;
+            if (!IsValidCookedAssetKey(obj.prerequisite_id, key_cap))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidAssetId,
+                    .message = "scene manifest objective prerequisite id is invalid",
+                });
+            }
+            std::size_t prereq_idx = obj_n;
+            for (std::size_t k = 0U; k < obj_n; ++k)
+            {
+                if (manifest->objectives[k].id == obj.prerequisite_id)
+                {
+                    prereq_idx = k;
+                    break;
+                }
+            }
+            if (prereq_idx == obj_n || prereq_idx == i ||
+                (obj.required && !manifest->objectives[prereq_idx].required) ||
+                manifest->objectives[prereq_idx].phase > obj.phase)
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidSemanticData,
+                    .message = "scene manifest objective prerequisite violates DAG invariants",
+                });
+            }
+            deps_mask[prereq_idx] |= (static_cast<std::uint32_t>(1U) << static_cast<std::uint32_t>(i));
+            ++in_degree[i];
+        }
+        std::array<std::size_t, asset::kCookedSceneManifestMaxObjectives> kahn_q{};
+        std::size_t q_head = 0U;
+        std::size_t q_tail = 0U;
+        for (std::size_t i = 0U; i < obj_n; ++i)
+        {
+            if (in_degree[i] == 0U)
+                kahn_q[q_tail++] = i;
+        }
+        std::size_t visited = 0U;
+        while (q_head < q_tail)
+        {
+            const std::size_t curr = kahn_q[q_head++];
+            ++visited;
+            for (std::size_t next = 0U; next < obj_n; ++next)
+            {
+                if ((deps_mask[curr] & (static_cast<std::uint32_t>(1U) << static_cast<std::uint32_t>(next))) == 0U)
+                    continue;
+                --in_degree[next];
+                if (in_degree[next] == 0U)
+                    kahn_q[q_tail++] = next;
+            }
+        }
+        if (visited != obj_n)
+        {
+            return std::unexpected(CookedCacheError{
+                .code = CookedCacheErrorCode::InvalidSemanticData,
+                .message = "scene manifest objectives contain a dependency cycle",
+            });
+        }
+
+        std::vector<std::string_view> seen_patrols;
+        seen_patrols.reserve(manifest->patrols.size());
+        for (const asset::CookedScenePatrolIR& patrol : manifest->patrols)
+        {
+            if (!IsValidCookedAssetKey(patrol.npc_id, key_cap))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidAssetId,
+                    .message = "scene manifest patrol npc_id is invalid",
+                });
+            }
+            if (!insert_unique(seen_patrols, patrol.npc_id) ||
+                !std::isfinite(patrol.speed) || !(patrol.speed > 0.0F) ||
+                patrol.speed > asset::kCookedSceneManifestMaxPatrolSpeed ||
+                patrol.waypoints.empty())
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidSemanticData,
+                    .message = "scene manifest patrol entry is invalid or duplicated",
+                });
+            }
+            if (patrol.waypoints.size() > asset::kCookedSceneManifestMaxPatrolWaypoints ||
+                !add_vec_bytes(patrol.waypoints.size(), sizeof(asset::Float3IR)) ||
+                !CheckedAddU64(total_bytes, static_cast<std::uint64_t>(patrol.npc_id.size()),
+                               total_bytes))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::BudgetExceeded,
+                    .message = "scene manifest patrol exceeds waypoint or byte budget",
+                });
+            }
+            for (const asset::Float3IR& wp : patrol.waypoints)
+            {
+                if (!valid_f3(wp))
+                {
+                    return std::unexpected(CookedCacheError{
+                        .code = CookedCacheErrorCode::InvalidSemanticData,
+                        .message = "scene manifest patrol waypoint is invalid",
+                    });
+                }
+            }
+        }
+
+        for (const asset::Float3IR& wp : manifest->waypoints)
+        {
+            if (!valid_f3(wp))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidSemanticData,
+                    .message = "scene manifest waypoint is invalid",
+                });
+            }
+        }
+        return total_bytes;
+    }
+
     return std::unexpected(CookedCacheError{
         .code = CookedCacheErrorCode::InvalidSemanticData,
         .message = "unrecognized cooked chunk payload type",
@@ -970,6 +1248,13 @@ std::shared_ptr<const asset::CookedAnimationClipIR> CookedAssetSnapshot::FindAni
     return nullptr;
 }
 
+std::shared_ptr<const asset::CookedSceneManifestIR> CookedAssetSnapshot::FindSceneManifest(
+    const std::string_view key) const noexcept
+{
+    return AliasTypedChunk<asset::CookedSceneManifestIR>(
+        Find(asset::CookedChunkKind::SceneManifest, key));
+}
+
 // ============================================================================
 // CookedAssetCache
 // ============================================================================
@@ -1263,5 +1548,13 @@ std::shared_ptr<const asset::CookedAnimationClipIR> CookedAssetCache::FindAnimat
     if (!active_snapshot_)
         return nullptr;
     return active_snapshot_->FindAnimationClipByName(clip_name);
+}
+
+std::shared_ptr<const asset::CookedSceneManifestIR> CookedAssetCache::FindSceneManifest(
+    const std::string_view key) const noexcept
+{
+    if (!active_snapshot_)
+        return nullptr;
+    return active_snapshot_->FindSceneManifest(key);
 }
 } // namespace omega::runtime

@@ -20,6 +20,7 @@ namespace
 {
 inline constexpr std::string_view kMeshKeyPrefix = "scene/mesh/";
 inline constexpr std::string_view kAudioKeyPrefix = "scene/audio/";
+inline constexpr std::string_view kSceneManifestKey = "scene/manifest";
 
 [[nodiscard]] constexpr ProjectSceneError MakeError(const ProjectSceneErrorCode code,
                                                     const std::uint32_t line_number,
@@ -1228,22 +1229,42 @@ std::expected<CookedAssetPackage, ProjectSceneError> CompileProjectSceneToCooked
 
     try
     {
+        const bool has_manifest = scene.spawn.has_value() || !scene.triggers.empty() ||
+                                  !scene.covers.empty() || !scene.objectives.empty() ||
+                                  !scene.patrols.empty() || !scene.waypoints.empty();
         const std::uint64_t total_chunks =
             static_cast<std::uint64_t>(scene.boxes.size()) +
             static_cast<std::uint64_t>(scene.floors.size()) +
             static_cast<std::uint64_t>(scene.ramps.size()) +
             static_cast<std::uint64_t>(scene.covers.size()) +
-            static_cast<std::uint64_t>(scene.tones.size());
+            static_cast<std::uint64_t>(scene.tones.size()) +
+            (has_manifest ? 1ULL : 0ULL);
         if (total_chunks > static_cast<std::uint64_t>(container_limits.maximum_chunks))
         {
             return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded, 0U,
                                              "compiled scene chunk count exceeds container budget"));
         }
 
+        if (scene.triggers.size() > kCookedSceneManifestMaxTriggers ||
+            scene.triggers.size() > container_limits.maximum_elements_per_vector ||
+            scene.covers.size() > kCookedSceneManifestMaxCovers ||
+            scene.covers.size() > container_limits.maximum_elements_per_vector ||
+            scene.objectives.size() > kCookedSceneManifestMaxObjectives ||
+            scene.objectives.size() > container_limits.maximum_elements_per_vector ||
+            scene.patrols.size() > kCookedSceneManifestMaxPatrols ||
+            scene.patrols.size() > container_limits.maximum_elements_per_vector ||
+            scene.waypoints.size() > kCookedSceneManifestMaxWaypoints ||
+            scene.waypoints.size() > container_limits.maximum_elements_per_vector)
+        {
+            return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded, 0U,
+                                             "compiled scene manifest exceeds container limits"));
+        }
+
         const std::size_t max_key_bytes = std::min<std::size_t>(
             kMaximumCookedAssetKeyBytes,
             static_cast<std::size_t>(container_limits.maximum_string_bytes));
-        if (max_key_bytes <= std::max(kMeshKeyPrefix.size(), kAudioKeyPrefix.size()))
+        if (max_key_bytes <= std::max(kMeshKeyPrefix.size(), kAudioKeyPrefix.size()) ||
+            (has_manifest && max_key_bytes < kSceneManifestKey.size()))
         {
             return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded, 0U,
                                              "string budget too small for canonical scene chunk keys"));
@@ -1562,6 +1583,151 @@ std::expected<CookedAssetPackage, ProjectSceneError> CompileProjectSceneToCooked
             package.chunks.push_back(CookedAssetChunk{
                 .key = std::move(key),
                 .payload = SynthesizeTonePcm16(tone, static_cast<std::size_t>(*sample_count)),
+            });
+        }
+
+        if (has_manifest)
+        {
+            CookedSceneManifestIR manifest{};
+            std::uint64_t manifest_wire_bytes = 21ULL;
+            if (scene.spawn.has_value())
+            {
+                manifest.has_spawn = true;
+                manifest.spawn = Float3IR{
+                    CanonicalZero(scene.spawn->x),
+                    CanonicalZero(scene.spawn->y),
+                    CanonicalZero(scene.spawn->z),
+                };
+                manifest_wire_bytes += 12ULL;
+            }
+
+            manifest.triggers.reserve(scene.triggers.size());
+            for (const ProjectSceneTrigger& trig : scene.triggers)
+            {
+                if (trig.name.size() > max_key_bytes)
+                {
+                    return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded, 0U,
+                                                     "trigger name exceeds container string limit"));
+                }
+                manifest_wire_bytes += 20ULL + trig.name.size();
+                manifest.triggers.push_back(CookedSceneTriggerIR{
+                    .name = trig.name,
+                    .position = Float3IR{
+                        CanonicalZero(trig.position.x),
+                        CanonicalZero(trig.position.y),
+                        CanonicalZero(trig.position.z),
+                    },
+                    .radius = CanonicalZero(trig.radius),
+                });
+            }
+
+            manifest.covers.reserve(scene.covers.size());
+            for (const SceneCoverSpec& cov : scene.covers)
+            {
+                if (cov.id.size() > max_key_bytes)
+                {
+                    return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded, 0U,
+                                                     "cover id exceeds container string limit"));
+                }
+                manifest_wire_bytes += 29ULL + cov.id.size();
+                manifest.covers.push_back(CookedSceneCoverIR{
+                    .id = cov.id,
+                    .minimum = Float3IR{
+                        CanonicalZero(cov.minimum.x),
+                        CanonicalZero(cov.minimum.y),
+                        CanonicalZero(cov.minimum.z),
+                    },
+                    .maximum = Float3IR{
+                        CanonicalZero(cov.maximum.x),
+                        CanonicalZero(cov.maximum.y),
+                        CanonicalZero(cov.maximum.z),
+                    },
+                    .height = cov.height == SceneCoverHeight::High ? CookedCoverHeight::High
+                                                                   : CookedCoverHeight::Low,
+                });
+            }
+
+            manifest.objectives.reserve(scene.objectives.size());
+            for (const SceneObjectiveSpec& obj : scene.objectives)
+            {
+                if (obj.id.size() > max_key_bytes || obj.prerequisite_id.size() > max_key_bytes)
+                {
+                    return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded, 0U,
+                                                     "objective id exceeds container string limit"));
+                }
+                manifest_wire_bytes += 18ULL + obj.id.size() + obj.prerequisite_id.size();
+                CookedObjectiveKind cooked_kind = CookedObjectiveKind::Reach;
+                switch (obj.kind)
+                {
+                case SceneObjectiveKind::Reach:
+                    cooked_kind = CookedObjectiveKind::Reach;
+                    break;
+                case SceneObjectiveKind::Neutralize:
+                    cooked_kind = CookedObjectiveKind::Neutralize;
+                    break;
+                case SceneObjectiveKind::Survive:
+                    cooked_kind = CookedObjectiveKind::Survive;
+                    break;
+                case SceneObjectiveKind::Interact:
+                    cooked_kind = CookedObjectiveKind::Interact;
+                    break;
+                }
+                manifest.objectives.push_back(CookedSceneObjectiveIR{
+                    .id = obj.id,
+                    .kind = cooked_kind,
+                    .required = obj.required,
+                    .phase = obj.phase,
+                    .prerequisite_id = obj.prerequisite_id,
+                    .time_limit_seconds = CanonicalZero(obj.time_limit_seconds),
+                });
+            }
+
+            manifest.patrols.reserve(scene.patrols.size());
+            for (const ScenePatrolSpec& patrol : scene.patrols)
+            {
+                if (patrol.npc_id.size() > max_key_bytes)
+                {
+                    return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded, 0U,
+                                                     "patrol npc_id exceeds container string limit"));
+                }
+                manifest_wire_bytes += 12ULL + patrol.npc_id.size() + patrol.waypoints.size() * 12ULL;
+                std::vector<Float3IR> wps;
+                wps.reserve(patrol.waypoints.size());
+                for (const Float3IR& wp : patrol.waypoints)
+                {
+                    wps.push_back(Float3IR{
+                        CanonicalZero(wp.x),
+                        CanonicalZero(wp.y),
+                        CanonicalZero(wp.z),
+                    });
+                }
+                manifest.patrols.push_back(CookedScenePatrolIR{
+                    .npc_id = patrol.npc_id,
+                    .speed = CanonicalZero(patrol.speed),
+                    .waypoints = std::move(wps),
+                });
+            }
+
+            manifest.waypoints.reserve(scene.waypoints.size());
+            manifest_wire_bytes += scene.waypoints.size() * 12ULL;
+            for (const Float3IR& wp : scene.waypoints)
+            {
+                manifest.waypoints.push_back(Float3IR{
+                    CanonicalZero(wp.x),
+                    CanonicalZero(wp.y),
+                    CanonicalZero(wp.z),
+                });
+            }
+
+            if (!charge_payload_bytes(manifest_wire_bytes))
+            {
+                return std::unexpected(MakeError(ProjectSceneErrorCode::BudgetExceeded, 0U,
+                                                 "compiled scene manifest exceeds container byte budget"));
+            }
+
+            package.chunks.push_back(CookedAssetChunk{
+                .key = std::string(kSceneManifestKey),
+                .payload = std::move(manifest),
             });
         }
 
