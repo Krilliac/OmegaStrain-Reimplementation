@@ -30,6 +30,7 @@
 #include <span>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -1693,6 +1694,156 @@ BuildShadedHumanoidGeometry(
     return clip;
 }
 
+// Unmapped raw-ISO .VAG archives frequently contain multi-second mission voice
+// dialogue rather than weapon SFX. Only short percussive clips (<= 0.45 s) are
+// eligible for raw-ISO trigger cue binding; longer clips are skipped so weapon
+// fire and objective triggers stay on crisp procedural SFX unless an authored
+// --cooked-package supplies explicit cues.
+[[nodiscard]] bool IsEligibleShortRawIsoAudioCue(
+    const asset::MonoPcm16IR& clip) noexcept
+{
+    if (clip.sample_rate_hz == 0U || clip.samples.empty())
+        return false;
+    // samples / sample_rate_hz <= 0.45  <=>  samples * 20 <= sample_rate_hz * 9
+    const auto samples = static_cast<std::uint64_t>(clip.samples.size());
+    const auto rate = static_cast<std::uint64_t>(clip.sample_rate_hz);
+    if (samples > std::numeric_limits<std::uint64_t>::max() / 20ULL)
+        return false;
+    return samples * 20ULL <= rate * 9ULL;
+}
+
+[[nodiscard]] constexpr std::size_t SandboxGunshotSampleCount(
+    const std::uint32_t sample_rate_hz) noexcept
+{
+    return static_cast<std::size_t>(
+        (static_cast<std::uint64_t>(sample_rate_hz) * 3ULL) / 20ULL);
+}
+
+[[nodiscard]] constexpr std::size_t SandboxObjectiveChimeSampleCount(
+    const std::uint32_t sample_rate_hz) noexcept
+{
+    return static_cast<std::size_t>(
+        (static_cast<std::uint64_t>(sample_rate_hz) * 9ULL) / 50ULL);
+}
+
+[[nodiscard]] constexpr std::size_t SandboxDetonationSampleCount(
+    const std::uint32_t sample_rate_hz) noexcept
+{
+    return static_cast<std::size_t>(
+        (static_cast<std::uint64_t>(sample_rate_hz) * 6ULL) / 25ULL);
+}
+
+static_assert(SandboxGunshotSampleCount(48000U) == 7200U);
+static_assert(SandboxObjectiveChimeSampleCount(48000U) == 8640U);
+static_assert(SandboxDetonationSampleCount(48000U) == 11520U);
+
+[[nodiscard]] asset::MonoPcm16IR BuildSandboxGunshotAudioClip(
+    const std::uint32_t sample_rate_hz)
+{
+    asset::MonoPcm16IR clip;
+    clip.sample_rate_hz = sample_rate_hz;
+    const std::size_t sample_count = SandboxGunshotSampleCount(sample_rate_hz);
+    if (sample_rate_hz == 0U || sample_count == 0U)
+        return clip;
+    clip.samples.resize(sample_count);
+    const double rate = static_cast<double>(sample_rate_hz);
+    const std::size_t fade_samples = std::max<std::size_t>(1U, sample_count / 15U);
+    std::uint32_t rng = 0x9E3779B9U;
+    for (std::size_t i = 0U; i < sample_count; ++i)
+    {
+        rng ^= rng << 13U;
+        rng ^= rng >> 17U;
+        rng ^= rng << 5U;
+        const double noise =
+            (static_cast<double>(rng) / 2147483647.5) - 1.0;
+        const double t = static_cast<double>(i) / rate;
+        const double crack = noise * std::exp(-t * 34.0) * 20000.0;
+        const double punch_freq = 135.0 - (90.0 * t / 0.15);
+        const double punch =
+            std::sin(kSandboxTwoPi * punch_freq * t) * std::exp(-t * 22.0) * 14000.0;
+        const double tail_fade =
+            (i + fade_samples > sample_count)
+                ? (static_cast<double>(sample_count - i) /
+                   static_cast<double>(fade_samples))
+                : 1.0;
+        const double clamped =
+            std::clamp((crack + punch) * tail_fade, -28000.0, 28000.0);
+        clip.samples[i] = static_cast<std::int16_t>(clamped);
+    }
+    return clip;
+}
+
+[[nodiscard]] asset::MonoPcm16IR BuildSandboxObjectiveChimeClip(
+    const std::uint32_t sample_rate_hz)
+{
+    asset::MonoPcm16IR clip;
+    clip.sample_rate_hz = sample_rate_hz;
+    const std::size_t sample_count = SandboxObjectiveChimeSampleCount(sample_rate_hz);
+    if (sample_rate_hz == 0U || sample_count == 0U)
+        return clip;
+    clip.samples.resize(sample_count);
+    const double rate = static_cast<double>(sample_rate_hz);
+    const std::size_t half = std::max<std::size_t>(1U, sample_count / 2U);
+    for (std::size_t i = 0U; i < sample_count; ++i)
+    {
+        const bool second_half = (i >= half);
+        const std::size_t seg_i = second_half ? (i - half) : i;
+        const std::size_t seg_len = second_half ? (sample_count - half) : half;
+        const double freq_hz = second_half ? 880.0 : 660.0;
+        const double seg_t = static_cast<double>(seg_i) / rate;
+        const double seg_frac =
+            static_cast<double>(seg_i) /
+            static_cast<double>(std::max<std::size_t>(1U, seg_len));
+        const double attack = seg_frac < 0.06 ? (seg_frac / 0.06) : 1.0;
+        const double release =
+            seg_frac > 0.85 ? ((1.0 - seg_frac) / 0.15) : 1.0;
+        const double env = attack * release * std::exp(-seg_t * 14.0);
+        const double tone =
+            std::sin(kSandboxTwoPi * freq_hz * seg_t) +
+            0.2 * std::sin(kSandboxTwoPi * (freq_hz * 2.0) * seg_t);
+        const double clamped = std::clamp(tone * env * 13000.0, -28000.0, 28000.0);
+        clip.samples[i] = static_cast<std::int16_t>(clamped);
+    }
+    return clip;
+}
+
+[[nodiscard]] asset::MonoPcm16IR BuildSandboxDetonationAudioClip(
+    const std::uint32_t sample_rate_hz)
+{
+    asset::MonoPcm16IR clip;
+    clip.sample_rate_hz = sample_rate_hz;
+    const std::size_t sample_count = SandboxDetonationSampleCount(sample_rate_hz);
+    if (sample_rate_hz == 0U || sample_count == 0U)
+        return clip;
+    clip.samples.resize(sample_count);
+    const double rate = static_cast<double>(sample_rate_hz);
+    const std::size_t fade_samples = std::max<std::size_t>(1U, sample_count / 12U);
+    std::uint32_t rng = 0x6A09E667U;
+    double lp_noise = 0.0;
+    for (std::size_t i = 0U; i < sample_count; ++i)
+    {
+        rng ^= rng << 13U;
+        rng ^= rng >> 17U;
+        rng ^= rng << 5U;
+        const double white =
+            (static_cast<double>(rng) / 2147483647.5) - 1.0;
+        lp_noise += 0.08 * (white - lp_noise);
+        const double t = static_cast<double>(i) / rate;
+        const double rumble = lp_noise * std::exp(-t * 10.0) * 26000.0;
+        const double thump =
+            std::sin(kSandboxTwoPi * 65.0 * t) * std::exp(-t * 12.0) * 16000.0;
+        const double tail_fade =
+            (i + fade_samples > sample_count)
+                ? (static_cast<double>(sample_count - i) /
+                   static_cast<double>(fade_samples))
+                : 1.0;
+        const double clamped =
+            std::clamp((rumble + thump) * tail_fade, -28000.0, 28000.0);
+        clip.samples[i] = static_cast<std::int16_t>(clamped);
+    }
+    return clip;
+}
+
 [[nodiscard]] std::optional<std::uint16_t> TranslateNeutralKeyToSdlScancode(
     const runtime::NeutralKeyCode key) noexcept
 {
@@ -2041,6 +2192,32 @@ TryExpandTextureForSandbox(const asset::TextureStorageIR& storage)
         return std::nullopt;
     }
     return std::move(*expanded);
+}
+
+[[nodiscard]] bool IsUniformFlatRgba8Texture(
+    const content::OwnedRgba8Texture& tex) noexcept
+{
+    if (tex.rgba8_pixels.size() < 8U)
+        return true;
+    const std::uint8_t r0 = tex.rgba8_pixels[0U];
+    const std::uint8_t g0 = tex.rgba8_pixels[1U];
+    const std::uint8_t b0 = tex.rgba8_pixels[2U];
+    const std::size_t pixel_count = tex.rgba8_pixels.size() / 4U;
+    const std::size_t step = std::max<std::size_t>(1U, pixel_count / 64U);
+    for (std::size_t p = 1U; p < pixel_count; p += step)
+    {
+        const std::size_t off = p * 4U;
+        if (tex.rgba8_pixels[off + 0U] != r0 ||
+            tex.rgba8_pixels[off + 1U] != g0 ||
+            tex.rgba8_pixels[off + 2U] != b0)
+        {
+            return false;
+        }
+    }
+    const std::size_t last_off = (pixel_count - 1U) * 4U;
+    return tex.rgba8_pixels[last_off + 0U] == r0 &&
+           tex.rgba8_pixels[last_off + 1U] == g0 &&
+           tex.rgba8_pixels[last_off + 2U] == b0;
 }
 
 [[nodiscard]] std::optional<asset::Float3IR> TransformPointByRowMajorMatrix(
@@ -2401,8 +2578,20 @@ OmegaApp::BuildSandboxBoxProjectedMesh(
 
 struct OmegaApp::LoadedLevelSandboxAssets
 {
+    struct BatchedVisualMesh
+    {
+        std::vector<asset::Float3IR> positions;
+        std::vector<std::array<float, 2>> uvs;
+        std::vector<std::uint32_t> indices;
+        std::uint8_t texture_slot = 0U;
+    };
+
     std::vector<content::OwnedRgba8Texture> environment_textures;
     std::vector<asset::MonoPcm16IR> audio_clips;
+    std::vector<BatchedVisualMesh> vum_render_batches;
+    std::uint32_t vum_matched_texture_count = 0U;
+    std::uint32_t vum_matched_mesh_count = 0U;
+    std::uint32_t vum_rendered_cell_count = 0U;
     std::uint32_t provisional_visual_mesh_count = 0U;
     std::uint32_t provisional_visual_decoded_cells = 0U;
     std::uint32_t provisional_visual_total_cells = 0U;
@@ -2428,31 +2617,6 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
         if (cooked_scene == nullptr && content != nullptr &&
             content->game_data.has_value() && content->level_manifest.has_value())
         {
-            if (content->level_texture_store.has_value() &&
-                content->level_texture_store->size() > 0U)
-            {
-                const std::size_t max_probe =
-                    std::min<std::size_t>(content->level_texture_store->size(), 64U);
-                for (std::size_t i = 0U;
-                     i < max_probe &&
-                     result->environment_textures.size() <
-                         Sandbox3DState::kMaximumSandboxLevelTextures;
-                     ++i)
-                {
-                    auto handle = content->level_texture_store->HandleAt(i);
-                    if (!handle)
-                        continue;
-                    auto loaded = content->level_texture_store->Load(
-                        *content->game_data, *handle);
-                    if (!loaded)
-                        continue;
-                    if (auto expanded = TryExpandTextureForSandbox(loaded->storage))
-                    {
-                        result->environment_textures.push_back(std::move(*expanded));
-                    }
-                }
-            }
-
             const std::string_view level_code = ExtractLevelCodeFromDataHogPath(
                 content->level_manifest->data_hog_source.game_path);
             if (!level_code.empty())
@@ -2489,15 +2653,37 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                 visual_malformed_cells = diag->malformed_cells;
                 visual_limit_skipped_cells = diag->limit_skipped_cells;
 
+                const auto* const catalogs =
+                    content->level_content.has_value()
+                        ? &content->level_content->material_catalogs.terrain_cells
+                        : nullptr;
+                const auto* const tex_store =
+                    (content->level_texture_store.has_value() &&
+                     content->level_texture_store->size() > 0U)
+                        ? &*content->level_texture_store
+                        : nullptr;
+                const std::optional<content::LevelTextureNameCandidatePolicy> lookup_policy =
+                    tex_store != nullptr
+                        ? std::optional<content::LevelTextureNameCandidatePolicy>{
+                              content::LevelTextureNameCandidatePolicy::
+                                  NormalizedExactThenOneTerminalExtensionElision}
+                        : std::nullopt;
+
                 content::LevelRenderBridgeLimits remaining_limits =
                     content::kLevelRenderBridgeHardLimits;
                 std::uint32_t empty_cells = 0U;
                 std::uint32_t rejected_cells = 0U;
                 std::uint32_t bridge_limit_skipped_cells = 0U;
+                std::uint32_t rendered_cells = 0U;
                 std::uint64_t validated_meshes = 0U;
+                std::uint64_t matched_mesh_count = 0U;
+                std::unordered_map<std::size_t, std::uint64_t> tex_triangle_weights;
+                std::vector<content::OwnedTexturedMeshGeometry> collected_vum_meshes;
 
-                for (const retail::VumVisualGeometryIR& cell : diag->geometry.terrain_cells)
+                for (std::size_t i = 0U; i < diag->geometry.terrain_cells.size(); ++i)
                 {
+                    const retail::VumVisualGeometryIR& cell =
+                        diag->geometry.terrain_cells[i];
                     if (cell.meshes.empty())
                     {
                         ++empty_cells;
@@ -2511,8 +2697,16 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                         ++bridge_limit_skipped_cells;
                         continue;
                     }
+                    const std::size_t manifest_cell_idx =
+                        (i < diag->decoded_cell_indices.size())
+                            ? static_cast<std::size_t>(diag->decoded_cell_indices[i])
+                            : i;
+                    const asset::MaterialCatalogIR* const cell_catalog =
+                        (catalogs != nullptr && manifest_cell_idx < catalogs->size())
+                            ? &(*catalogs)[manifest_cell_idx]
+                            : nullptr;
                     auto built = content::BuildLevelRenderMeshes(
-                        cell, nullptr, nullptr, std::nullopt, remaining_limits);
+                        cell, cell_catalog, tex_store, lookup_policy, remaining_limits);
                     if (!built)
                     {
                         if (built.error().code ==
@@ -2532,7 +2726,7 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                     std::uint64_t verts_used = 0U;
                     std::uint64_t indices_used = 0U;
                     std::uint64_t bytes_used = 0U;
-                    for (const content::OwnedTexturedMeshGeometry& mesh : *built)
+                    for (content::OwnedTexturedMeshGeometry& mesh : *built)
                     {
                         const std::uint64_t v_count =
                             static_cast<std::uint64_t>(mesh.positions.size());
@@ -2548,7 +2742,17 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                                 static_cast<std::uint64_t>(sizeof(std::array<float, 2>)) +
                             i_count * static_cast<std::uint64_t>(sizeof(std::uint32_t)) +
                             static_cast<std::uint64_t>(mesh.material_name.size());
+                        if (mesh.texture_index.has_value())
+                        {
+                            ++matched_mesh_count;
+                            const std::uint64_t tri_weight =
+                                std::max<std::uint64_t>(1ULL, i_count / 3ULL);
+                            tex_triangle_weights[*mesh.texture_index] += tri_weight;
+                        }
+                        collected_vum_meshes.push_back(std::move(mesh));
                     }
+                    if (meshes_used > 0U)
+                        ++rendered_cells;
                     validated_meshes += meshes_used;
                     const auto deduct_sat = [](std::uint64_t& limit,
                                                const std::uint64_t used) noexcept {
@@ -2560,12 +2764,313 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                     deduct_sat(remaining_limits.max_output_bytes, bytes_used);
                 }
 
+                result->vum_rendered_cell_count = rendered_cells;
                 result->provisional_visual_mesh_count = static_cast<std::uint32_t>(
                     std::min<std::uint64_t>(
                         validated_meshes, std::numeric_limits<std::uint32_t>::max()));
                 visual_empty_cells = empty_cells;
                 visual_rejected_cells = rejected_cells;
                 visual_limit_skipped_cells += bridge_limit_skipped_cells;
+
+                // Activation gate for material-matched VUM visual world batching:
+                // requires >= 2 distinct matched textures, or >= 1 matched texture
+                // spanning >= 2 decoded VUM cells and >= 2 matched meshes.
+                const bool activate_vum_rendering =
+                    tex_store != nullptr && !collected_vum_meshes.empty() &&
+                    (tex_triangle_weights.size() >= 2U ||
+                     (tex_triangle_weights.size() >= 1U &&
+                      diag->decoded_cells >= 2U &&
+                      matched_mesh_count >= 2U));
+                if (activate_vum_rendering)
+                {
+                    struct RankedTextureEntry
+                    {
+                        std::size_t store_index = 0U;
+                        std::uint64_t triangle_weight = 0ULL;
+                    };
+                    struct SmallMatchedTexture
+                    {
+                        std::size_t store_index = 0U;
+                        content::OwnedRgba8Texture texture;
+                    };
+
+                    std::vector<RankedTextureEntry> ranked_textures;
+                    ranked_textures.reserve(tex_triangle_weights.size());
+                    for (const auto& [store_idx, weight] : tex_triangle_weights)
+                    {
+                        ranked_textures.push_back(RankedTextureEntry{
+                            .store_index = store_idx,
+                            .triangle_weight = weight,
+                        });
+                    }
+                    std::sort(ranked_textures.begin(), ranked_textures.end(),
+                        [](const RankedTextureEntry& a,
+                           const RankedTextureEntry& b) noexcept {
+                            if (a.triangle_weight != b.triangle_weight)
+                                return a.triangle_weight > b.triangle_weight;
+                            return a.store_index < b.store_index;
+                        });
+
+                    std::vector<content::OwnedRgba8Texture> matched_textures;
+                    std::unordered_map<std::size_t, std::uint8_t> store_to_slot;
+                    std::vector<SmallMatchedTexture> small_matched;
+                    matched_textures.reserve(std::min<std::size_t>(
+                        ranked_textures.size(),
+                        Sandbox3DState::kMaximumSandboxLevelTextures));
+
+                    for (const RankedTextureEntry& entry : ranked_textures)
+                    {
+                        if (matched_textures.size() >=
+                            Sandbox3DState::kMaximumSandboxLevelTextures)
+                        {
+                            break;
+                        }
+                        auto handle = tex_store->HandleAt(entry.store_index);
+                        if (!handle)
+                            continue;
+                        auto loaded = tex_store->Load(*content->game_data, *handle);
+                        if (!loaded)
+                            continue;
+                        auto expanded = TryExpandTextureForSandbox(loaded->storage);
+                        if (!expanded)
+                            continue;
+                        if (expanded->width >= 32U && expanded->height >= 32U)
+                        {
+                            const auto slot =
+                                static_cast<std::uint8_t>(matched_textures.size());
+                            store_to_slot.emplace(entry.store_index, slot);
+                            matched_textures.push_back(std::move(*expanded));
+                        }
+                        else if (small_matched.size() <
+                                 Sandbox3DState::kMaximumSandboxLevelTextures)
+                        {
+                            small_matched.push_back(SmallMatchedTexture{
+                                .store_index = entry.store_index,
+                                .texture = std::move(*expanded),
+                            });
+                        }
+                    }
+                    for (SmallMatchedTexture& small_entry : small_matched)
+                    {
+                        if (matched_textures.size() >=
+                            Sandbox3DState::kMaximumSandboxLevelTextures)
+                        {
+                            break;
+                        }
+                        const auto slot =
+                            static_cast<std::uint8_t>(matched_textures.size());
+                        store_to_slot.emplace(small_entry.store_index, slot);
+                        matched_textures.push_back(std::move(small_entry.texture));
+                    }
+
+                    if (!matched_textures.empty())
+                    {
+                        const std::size_t slot_count = matched_textures.size();
+                        std::vector<std::vector<const content::OwnedTexturedMeshGeometry*>>
+                            buckets(slot_count);
+                        for (const content::OwnedTexturedMeshGeometry& mesh :
+                             collected_vum_meshes)
+                        {
+                            if (mesh.positions.empty() || mesh.indices.empty() ||
+                                mesh.positions.size() != mesh.uvs.size() ||
+                                (mesh.indices.size() % 3U) != 0U)
+                            {
+                                continue;
+                            }
+                            std::uint8_t slot = 0U;
+                            if (mesh.texture_index.has_value())
+                            {
+                                const auto it = store_to_slot.find(*mesh.texture_index);
+                                if (it != store_to_slot.end())
+                                {
+                                    slot = it->second;
+                                }
+                                else
+                                {
+                                    slot = static_cast<std::uint8_t>(
+                                        *mesh.texture_index % slot_count);
+                                }
+                            }
+                            buckets[slot].push_back(&mesh);
+                        }
+
+                        std::size_t non_empty_buckets = 0U;
+                        for (const auto& bucket : buckets)
+                        {
+                            if (!bucket.empty())
+                                ++non_empty_buckets;
+                        }
+
+                        constexpr std::size_t kMaxIndicesPerBatch = 250'000U;
+                        constexpr runtime::RenderMeshPoolConfig kDefaultMeshPool{};
+                        const std::size_t hard_max_positions = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(
+                                std::min<std::uint64_t>(
+                                    kDefaultMeshPool.maximum_resident_positions,
+                                    std::numeric_limits<std::uint32_t>::max()),
+                                std::numeric_limits<std::size_t>::max()));
+                        const std::size_t hard_max_indices = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(
+                                kDefaultMeshPool.maximum_resident_triangle_indices,
+                                std::numeric_limits<std::size_t>::max()));
+
+                        std::size_t extra_split_budget =
+                            non_empty_buckets <=
+                                    Sandbox3DState::kMaximumSandboxEnvironmentMeshes
+                                ? (Sandbox3DState::kMaximumSandboxEnvironmentMeshes -
+                                   non_empty_buckets)
+                                : 0U;
+
+                        std::vector<LoadedLevelSandboxAssets::BatchedVisualMesh> batches;
+                        batches.reserve(std::min<std::size_t>(
+                            Sandbox3DState::kMaximumSandboxEnvironmentMeshes,
+                            non_empty_buckets));
+                        bool batching_ok =
+                            non_empty_buckets > 0U &&
+                            non_empty_buckets <=
+                                Sandbox3DState::kMaximumSandboxEnvironmentMeshes;
+
+                        for (std::size_t s = 0U; s < slot_count && batching_ok; ++s)
+                        {
+                            if (buckets[s].empty())
+                                continue;
+                            LoadedLevelSandboxAssets::BatchedVisualMesh current{};
+                            current.texture_slot = static_cast<std::uint8_t>(s);
+
+                            for (const content::OwnedTexturedMeshGeometry* const mesh_ptr :
+                                 buckets[s])
+                            {
+                                const content::OwnedTexturedMeshGeometry& mesh = *mesh_ptr;
+                                const std::size_t mp = mesh.positions.size();
+                                const std::size_t mi = mesh.indices.size();
+                                if (mp > hard_max_positions || mi > hard_max_indices)
+                                {
+                                    batching_ok = false;
+                                    break;
+                                }
+
+                                const bool exceeds_soft_idx =
+                                    !current.indices.empty() &&
+                                    (mi > kMaxIndicesPerBatch ||
+                                     current.indices.size() > kMaxIndicesPerBatch - mi);
+                                const bool exceeds_hard_pos =
+                                    !current.positions.empty() &&
+                                    current.positions.size() > hard_max_positions - mp;
+                                const bool exceeds_hard_idx =
+                                    !current.indices.empty() &&
+                                    current.indices.size() > hard_max_indices - mi;
+
+                                if (exceeds_soft_idx || exceeds_hard_pos || exceeds_hard_idx)
+                                {
+                                    if (extra_split_budget > 0U)
+                                    {
+                                        batches.push_back(std::move(current));
+                                        --extra_split_budget;
+                                        current = LoadedLevelSandboxAssets::BatchedVisualMesh{};
+                                        current.texture_slot = static_cast<std::uint8_t>(s);
+                                    }
+                                    else if (exceeds_hard_pos || exceeds_hard_idx)
+                                    {
+                                        batching_ok = false;
+                                        break;
+                                    }
+                                }
+
+                                const auto vertex_offset =
+                                    static_cast<std::uint32_t>(current.positions.size());
+                                current.positions.insert(current.positions.end(),
+                                    mesh.positions.begin(), mesh.positions.end());
+                                current.uvs.insert(current.uvs.end(),
+                                    mesh.uvs.begin(), mesh.uvs.end());
+                                current.indices.reserve(current.indices.size() + mi);
+                                for (const std::uint32_t local_idx : mesh.indices)
+                                {
+                                    if (static_cast<std::size_t>(local_idx) >= mp)
+                                    {
+                                        batching_ok = false;
+                                        break;
+                                    }
+                                    current.indices.push_back(vertex_offset + local_idx);
+                                }
+                                if (!batching_ok)
+                                    break;
+                            }
+
+                            if (batching_ok &&
+                                !current.positions.empty() && !current.indices.empty())
+                            {
+                                batches.push_back(std::move(current));
+                            }
+                        }
+
+                        if (batching_ok && !batches.empty() &&
+                            batches.size() <=
+                                Sandbox3DState::kMaximumSandboxEnvironmentMeshes)
+                        {
+                            result->environment_textures = std::move(matched_textures);
+                            result->vum_render_batches = std::move(batches);
+                            result->vum_matched_texture_count =
+                                static_cast<std::uint32_t>(
+                                    result->environment_textures.size());
+                            result->vum_matched_mesh_count = static_cast<std::uint32_t>(
+                                std::min<std::uint64_t>(
+                                    matched_mesh_count,
+                                    std::numeric_limits<std::uint32_t>::max()));
+                        }
+                    }
+                }
+            }
+
+            // Fallback texture selection when VUM material-matched textures are not active:
+            // prefer >= 32x32 non-uniform architectural textures, then fill any remaining
+            // slots from smaller or flat textures so synthetic fixtures work identically.
+            if (result->environment_textures.empty() &&
+                content->level_texture_store.has_value() &&
+                content->level_texture_store->size() > 0U)
+            {
+                const std::size_t max_probe =
+                    std::min<std::size_t>(content->level_texture_store->size(), 128U);
+                std::vector<content::OwnedRgba8Texture> preferred_textures;
+                std::vector<content::OwnedRgba8Texture> fallback_textures;
+                preferred_textures.reserve(std::min<std::size_t>(
+                    max_probe, Sandbox3DState::kMaximumSandboxLevelTextures));
+                for (std::size_t i = 0U;
+                     i < max_probe &&
+                     preferred_textures.size() <
+                         Sandbox3DState::kMaximumSandboxLevelTextures;
+                     ++i)
+                {
+                    auto handle = content->level_texture_store->HandleAt(i);
+                    if (!handle)
+                        continue;
+                    auto loaded = content->level_texture_store->Load(
+                        *content->game_data, *handle);
+                    if (!loaded)
+                        continue;
+                    if (auto expanded = TryExpandTextureForSandbox(loaded->storage))
+                    {
+                        if (expanded->width >= 32U && expanded->height >= 32U &&
+                            !IsUniformFlatRgba8Texture(*expanded))
+                        {
+                            preferred_textures.push_back(std::move(*expanded));
+                        }
+                        else if (fallback_textures.size() <
+                                 Sandbox3DState::kMaximumSandboxLevelTextures)
+                        {
+                            fallback_textures.push_back(std::move(*expanded));
+                        }
+                    }
+                }
+                result->environment_textures = std::move(preferred_textures);
+                for (content::OwnedRgba8Texture& fallback_tex : fallback_textures)
+                {
+                    if (result->environment_textures.size() >=
+                        Sandbox3DState::kMaximumSandboxLevelTextures)
+                    {
+                        break;
+                    }
+                    result->environment_textures.push_back(std::move(fallback_tex));
+                }
             }
 
             if (log != nullptr &&
@@ -2594,6 +3099,12 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                         ", malformed=" + std::to_string(visual_malformed_cells) +
                         ", limit_skipped=" + std::to_string(visual_limit_skipped_cells) +
                         ", rejected=" + std::to_string(visual_rejected_cells) + ")" +
+                        " vum_render_batches=" +
+                        std::to_string(result->vum_render_batches.size()) +
+                        " vum_matched_textures=" +
+                        std::to_string(result->vum_matched_texture_count) +
+                        " vum_matched_meshes=" +
+                        std::to_string(result->vum_matched_mesh_count) +
                         " provisional_pop_npcs=" +
                         std::to_string(result->provisional_pop_npc_spawn_count) +
                         " provisional_pop_nav_nodes=" +
@@ -2611,6 +3122,10 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                        : nullptr);
         if (cooked_scene != nullptr && effective_package != nullptr)
         {
+            // Keep cooked-package texture residency at <= 28 so transactional F5
+            // hot-reload (2 * (1 HUD + 28 level) = 58 slots) never overflows the
+            // default 64-slot RenderTexturePoolConfig before the prior scene releases.
+            constexpr std::size_t kMaximumCookedPackageLevelTextures = 28U;
             std::size_t texture_chunks_probed = 0U;
             for (const asset::CookedAssetChunk& chunk : effective_package->chunks)
             {
@@ -2619,9 +3134,8 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                 {
                     continue;
                 }
-                if (texture_chunks_probed >= 16U ||
-                    result->environment_textures.size() >=
-                        Sandbox3DState::kMaximumSandboxLevelTextures)
+                if (texture_chunks_probed >= 64U ||
+                    result->environment_textures.size() >= kMaximumCookedPackageLevelTextures)
                 {
                     break;
                 }
@@ -2765,11 +3279,10 @@ OmegaApp::BuildSandbox3DScenePresentation(
     // AudioMixStream together so fixed procedural cues, shared sample budgets,
     // and atomic dual-bank commits never leak clip slots/samples or diverge.
     {
-        constexpr std::size_t kProceduralFireSamples = 4800U;
-        constexpr std::size_t kProceduralObjectiveSamples = 7200U;
+        constexpr std::size_t kProceduralObjectiveSamples =
+            SandboxObjectiveChimeSampleCount(48000U);
         constexpr std::size_t kProceduralReloadSamples = 3200U;
         constexpr std::size_t kProceduralThrowSamples = 2800U;
-        constexpr std::size_t kProceduralDetonateSamples = 9600U;
 
         auto created_mixer = runtime::AudioMixer::Create(runtime::AudioMixerConfig{
             .output_sample_rate_hz = 48000U,
@@ -2804,7 +3317,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
         auto rt_throw = sandbox.realtime_audio_stream->LoadClip(
             BuildSandboxProceduralAudioClip(48000U, kProceduralThrowSamples, 320.0F, 10000.0F));
         auto rt_detonate = sandbox.realtime_audio_stream->LoadClip(
-            BuildSandboxProceduralAudioClip(48000U, kProceduralDetonateSamples, 140.0F, 18000.0F));
+            BuildSandboxDetonationAudioClip(48000U));
         if (!rt_reload || !rt_throw || !rt_detonate)
         {
             return std::unexpected(
@@ -2870,10 +3383,17 @@ OmegaApp::BuildSandbox3DScenePresentation(
         else if (cooked_scene == nullptr && loaded_assets != nullptr &&
                  !loaded_assets->audio_clips.empty())
         {
+            std::size_t skipped_long_clips = 0U;
+            std::size_t skipped_budget_clips = 0U;
             for (const asset::MonoPcm16IR& clip : loaded_assets->audio_clips)
             {
                 if (!sandbox.fire_cue_clip.IsNull() && !sandbox.objective_cue_clip.IsNull())
                     break;
+                if (!IsEligibleShortRawIsoAudioCue(clip))
+                {
+                    ++skipped_long_clips;
+                    continue;
+                }
                 if (sandbox.fire_cue_clip.IsNull())
                 {
                     if (auto loaded = try_load_into_both(
@@ -2883,6 +3403,10 @@ OmegaApp::BuildSandbox3DScenePresentation(
                         sandbox.rt_fire_cue_clip = loaded->second;
                         sandbox.uses_loaded_level_audio = true;
                         ++sandbox.loaded_level_audio_clip_count;
+                    }
+                    else
+                    {
+                        ++skipped_budget_clips;
                     }
                 }
                 else if (sandbox.objective_cue_clip.IsNull())
@@ -2894,12 +3418,33 @@ OmegaApp::BuildSandbox3DScenePresentation(
                         sandbox.uses_loaded_level_audio = true;
                         ++sandbox.loaded_level_audio_clip_count;
                     }
+                    else
+                    {
+                        ++skipped_budget_clips;
+                    }
                 }
             }
             if (!sandbox.uses_loaded_level_audio && log != nullptr)
             {
-                log->Info("sandbox_3d",
-                    "loaded level audio clip exceeded mixer budget; using procedural cues");
+                if (skipped_long_clips > 0U && skipped_budget_clips == 0U)
+                {
+                    log->Info("sandbox_3d",
+                        "skipped " + std::to_string(skipped_long_clips) +
+                            " raw-ISO audio clip(s) exceeding 0.45s short-cue limit; using procedural SFX cues");
+                }
+                else if (skipped_long_clips > 0U && skipped_budget_clips > 0U)
+                {
+                    log->Info("sandbox_3d",
+                        "skipped " + std::to_string(skipped_long_clips) +
+                            " raw-ISO audio clip(s) exceeding 0.45s short-cue limit and " +
+                            std::to_string(skipped_budget_clips) +
+                            " clip(s) exceeding mixer budget; using procedural SFX cues");
+                }
+                else
+                {
+                    log->Info("sandbox_3d",
+                        "loaded level audio clip exceeded mixer budget; using procedural cues");
+                }
             }
         }
 
@@ -2907,8 +3452,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
         // headroom guarantees these never starve or fail due to oversized inputs.
         if (sandbox.objective_cue_clip.IsNull())
         {
-            const asset::MonoPcm16IR proc_objective = BuildSandboxProceduralAudioClip(
-                48000U, kProceduralObjectiveSamples, 660.0F, 14000.0F);
+            const asset::MonoPcm16IR proc_objective = BuildSandboxObjectiveChimeClip(48000U);
             auto loaded_objective = sandbox.audio_mixer->LoadClip(proc_objective);
             if (!loaded_objective)
             {
@@ -2927,8 +3471,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
         }
         if (sandbox.fire_cue_clip.IsNull())
         {
-            const asset::MonoPcm16IR proc_fire = BuildSandboxProceduralAudioClip(
-                48000U, kProceduralFireSamples, 440.0F, 12000.0F);
+            const asset::MonoPcm16IR proc_fire = BuildSandboxGunshotAudioClip(48000U);
             auto loaded_fire = sandbox.audio_mixer->LoadClip(proc_fire);
             if (!loaded_fire)
             {
@@ -2960,7 +3503,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
     // Upload the mandatory compact project-authored 2D HUD + 4-band actor
     // Lambertian palette atlas (448x64 RGBA8) FIRST so its GPU texture slot and
     // logical byte budget are reserved before optional primary/extra level
-    // textures (0..7) are uploaded. Initial HUD text and actor palette rows are
+    // textures (0..35) are uploaded. Initial HUD text and actor palette rows are
     // rasterized and pushed in-place via UpdateRgba8Texture once state is ready.
     try
     {
@@ -2988,7 +3531,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
 
     // Upload expanded level/cooked RGBA8 texture(s) when available (failing soft to
     // the 16x16 procedural checker if the primary texture upload fails, and failing
-    // soft on optional extra textures 1..7), otherwise upload the bounded 16x16
+    // soft on optional extra textures 1..35), otherwise upload the bounded 16x16
     // RGBA8 project-authored dev-checker albedo texture once for textured UV 3D
     // environment rendering (fail-soft to flat if DXIL unavailable).
     {
@@ -3069,13 +3612,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
         }
     }
 
-    constexpr std::size_t kSandboxDynamicMeshReserve =
-        1U + Sandbox3DState::kMaximumSandboxNpcs +
-        Sandbox3DState::kMaximumSandboxTriggers +
-        Sandbox3DState::kMaxVisibleSandboxProjectiles +
-        Sandbox3DState::kMaximumSandboxRemotePeers;
     constexpr std::size_t kMaximumSandboxEnvironmentMeshes =
-        runtime::kMaximumRenderMeshDrawsPerFrame - kSandboxDynamicMeshReserve;
+        Sandbox3DState::kMaximumSandboxEnvironmentMeshes;
     constexpr asset::Matrix4x4IR kIdentityMatrix{
         .row_major = {
             1.0F, 0.0F, 0.0F, 0.0F,
@@ -3127,7 +3665,95 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     ? static_cast<std::size_t>(sandbox.loaded_level_texture_count)
                     : std::size_t{0U};
 
-            if (non_empty_cells.size() <= kMaximumSandboxEnvironmentMeshes)
+            bool uploaded_vum_world = false;
+            if (loaded_assets != nullptr &&
+                !loaded_assets->vum_render_batches.empty() &&
+                sandbox.uses_loaded_level_texture &&
+                total_tex_count > 0U &&
+                loaded_assets->vum_render_batches.size() <=
+                    kMaximumSandboxEnvironmentMeshes)
+            {
+                const std::size_t mesh_count_before = presentation->mesh_count;
+                const std::size_t env_count_before = sandbox.environment_mesh_count;
+                bool all_vum_uploaded = true;
+                for (const LoadedLevelSandboxAssets::BatchedVisualMesh& batch :
+                     loaded_assets->vum_render_batches)
+                {
+                    if (batch.positions.empty() || batch.indices.empty() ||
+                        batch.uvs.size() != batch.positions.size())
+                    {
+                        all_vum_uploaded = false;
+                        break;
+                    }
+                    auto uploaded = host.UploadRenderMesh(runtime::RenderMeshUploadView{
+                        .positions = batch.positions,
+                        .triangle_indices = batch.indices,
+                        .uvs = batch.uvs,
+                    });
+                    if (!uploaded)
+                    {
+                        if (log != nullptr)
+                        {
+                            log->Info("sandbox_3d",
+                                "VUM visual batch upload fell back to COL geometry: " +
+                                    uploaded.error());
+                        }
+                        all_vum_uploaded = false;
+                        break;
+                    }
+                    const std::size_t slot = sandbox.environment_mesh_count;
+                    presentation->mesh_handles[presentation->mesh_count++] = *uploaded;
+                    sandbox.environment_mesh_handles[slot] = *uploaded;
+                    sandbox.environment_local_to_world[slot] = kIdentityMatrix;
+                    sandbox.environment_colors[slot] = kSandboxLevelMeshColor;
+                    sandbox.environment_texture_indices[slot] = static_cast<std::uint8_t>(
+                        std::min<std::size_t>(
+                            static_cast<std::size_t>(batch.texture_slot),
+                            total_tex_count - 1U));
+                    ++sandbox.environment_mesh_count;
+                }
+                if (all_vum_uploaded &&
+                    sandbox.environment_mesh_count > env_count_before)
+                {
+                    sandbox.uses_provisional_vum_visual_meshes = true;
+                    sandbox.loaded_level_rendered_cell_count = std::min<std::uint32_t>(
+                        loaded_assets->vum_rendered_cell_count,
+                        sandbox.loaded_level_cell_count);
+                    uploaded_vum_world = true;
+                }
+                else
+                {
+                    while (presentation->mesh_count > mesh_count_before)
+                    {
+                        --presentation->mesh_count;
+                        const runtime::RenderMeshHandle partial =
+                            presentation->mesh_handles[presentation->mesh_count];
+                        presentation->mesh_handles[presentation->mesh_count] = {};
+                        if (partial.valid())
+                        {
+                            try
+                            {
+                                static_cast<void>(host.ReleaseRenderMesh(partial));
+                            }
+                            catch (...)
+                            {
+                            }
+                        }
+                    }
+                    while (sandbox.environment_mesh_count > env_count_before)
+                    {
+                        --sandbox.environment_mesh_count;
+                        sandbox.environment_mesh_handles[sandbox.environment_mesh_count] = {};
+                        sandbox.environment_local_to_world[sandbox.environment_mesh_count] = {};
+                        sandbox.environment_colors[sandbox.environment_mesh_count] = {};
+                        sandbox.environment_texture_indices[sandbox.environment_mesh_count] = 0U;
+                    }
+                    sandbox.uses_provisional_vum_visual_meshes = false;
+                }
+            }
+
+            if (!uploaded_vum_world &&
+                non_empty_cells.size() <= kMaximumSandboxEnvironmentMeshes)
             {
                 for (const runtime::CanonicalLevelSceneCell* const cell_ptr : non_empty_cells)
                 {
@@ -3161,7 +3787,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     ++sandbox.loaded_level_rendered_cell_count;
                 }
             }
-            else
+            else if (!uploaded_vum_world)
             {
                 // World-space static mesh batching so large multi-cell levels
                 // upload and render every non-empty cell within the fixed GPU draw cap.
@@ -9718,6 +10344,7 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .provisional_visual_mesh_count = s.provisional_visual_mesh_count,
         .provisional_visual_decoded_cells = s.provisional_visual_decoded_cells,
         .provisional_visual_total_cells = s.provisional_visual_total_cells,
+        .uses_provisional_vum_visual_meshes = s.uses_provisional_vum_visual_meshes,
         .provisional_pop_npc_spawn_count = s.provisional_pop_npc_spawn_count,
         .provisional_pop_nav_node_count = s.provisional_pop_nav_node_count,
         .completed_steps = s.completed_steps,

@@ -6095,6 +6095,487 @@ void TestWave13AllCellBatchingAndPsmct32IsoTextures(
     std::error_code rm_ec;
     std::filesystem::remove_all(work_dir, rm_ec);
 }
+
+[[nodiscard]] std::vector<std::byte> MakeIsoVumMaterialMatchedUsn1(
+    const std::string_view matched_tex_name,
+    const float min_x, const float max_x,
+    const float min_y, const float max_y)
+{
+    constexpr std::string_view kUnusedName = "UNUSED.TGA";
+    const std::size_t raw_names_bytes =
+        (kUnusedName.size() + 1U) + (matched_tex_name.size() + 1U);
+    const std::uint32_t names_end =
+        static_cast<std::uint32_t>(112U + ((raw_names_bytes + 3U) & ~std::size_t{3U}));
+    const std::uint32_t first_material = names_end;
+    const std::uint32_t second_material = names_end + 92U;
+    const std::uint32_t materials_end = names_end + 184U;
+    const std::uint32_t metadata_t = materials_end;
+    const std::uint32_t metadata_q = materials_end + 16U;
+    const std::uint32_t metadata_p = materials_end + 32U;
+    const std::uint32_t metadata_end = materials_end + 48U;
+    const std::uint32_t payload_a = (metadata_end + 15U) & ~std::uint32_t{15U};
+    const std::uint32_t payload_b = payload_a + 16U;
+
+    auto append_vif_code = [](std::vector<std::byte>& out,
+                              const std::uint8_t cmd,
+                              const std::uint8_t num,
+                              const std::uint16_t immediate) {
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(immediate & 0xFFU)));
+        out.push_back(
+            static_cast<std::byte>(static_cast<std::uint8_t>((immediate >> 8U) & 0xFFU)));
+        out.push_back(static_cast<std::byte>(num));
+        out.push_back(static_cast<std::byte>(cmd));
+    };
+    auto append_u16 = [](std::vector<std::byte>& out, const std::uint16_t value) {
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(value & 0xFFU)));
+        out.push_back(
+            static_cast<std::byte>(static_cast<std::uint8_t>((value >> 8U) & 0xFFU)));
+    };
+    auto pad_to = [](std::vector<std::byte>& out, const std::size_t align) {
+        while ((out.size() % align) != 0U)
+            out.push_back(std::byte{0U});
+    };
+
+    // Leading 16-byte DMA end-tag sentinel {0x70000000, 0, 0, 0}, followed at +16
+    // by a USN=1 V4-32/V3-16/V3-8/V2-16 quad batch terminated by 0x4C43534D (MSCL).
+    std::vector<std::byte> final_payload;
+    AppendIsoU32(final_payload, 0x70000000U);
+    AppendIsoU32(final_payload, 0U);
+    AppendIsoU32(final_payload, 0U);
+    AppendIsoU32(final_payload, 0U);
+
+    // V4-32 anchors (cmd 0x6C, num=2, imm=0).
+    append_vif_code(final_payload, 0x6CU, 2U, 0U);
+    AppendIsoF32(final_payload, min_x);
+    AppendIsoF32(final_payload, min_y);
+    AppendIsoF32(final_payload, 0.0F);
+    AppendIsoF32(final_payload, 1.0F);
+    AppendIsoF32(final_payload, max_x);
+    AppendIsoF32(final_payload, max_y);
+    AppendIsoF32(final_payload, 1.0F);
+    AppendIsoF32(final_payload, 1.0F);
+
+    // V3-16 positions with USN=1 (cmd 0x69, num=4, imm=0x4000).
+    // Reconstructs to a +Z-up quad spanning [min_x, max_x] x [min_y, max_y] at z = 0.
+    constexpr std::uint8_t kVertexCount = 4U;
+    const auto dx_u16 = static_cast<std::uint16_t>((max_x - min_x) * 256.0F);
+    const auto dy_u16 = static_cast<std::uint16_t>((max_y - min_y) * 256.0F);
+    append_vif_code(final_payload, 0x69U, kVertexCount, 0x4000U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dx_u16);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dy_u16);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dx_u16);
+    append_u16(final_payload, dy_u16);
+    append_u16(final_payload, 0U);
+    pad_to(final_payload, 4U);
+
+    // V3-8 colors with USN=1 (cmd 0x6A, num=4, imm=0x4000).
+    append_vif_code(final_payload, 0x6AU, kVertexCount, 0x4000U);
+    for (std::uint8_t i = 0U; i < kVertexCount; ++i)
+    {
+        final_payload.push_back(std::byte{255U});
+        final_payload.push_back(std::byte{255U});
+        final_payload.push_back(std::byte{255U});
+    }
+    pad_to(final_payload, 4U);
+
+    // V2-16 UVs with USN=1 (cmd 0x65, num=4, imm=0x4000).
+    append_vif_code(final_payload, 0x65U, kVertexCount, 0x4000U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 4096U);
+
+    // Deferred MSCL batch terminator (0x4C43534D).
+    AppendIsoU32(final_payload, 0x4C43534DU);
+    pad_to(final_payload, 16U);
+    final_payload.resize(final_payload.size() + 16U, std::byte{0U});
+
+    const std::uint32_t primary_end =
+        payload_b + static_cast<std::uint32_t>(final_payload.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0U});
+    WriteIsoText(bytes, 0U, "VUMS");
+    WriteFixtureU32(bytes, 4U, 2U);
+    WriteFixtureU32(bytes, 12U, 3U);
+    WriteFixtureU32(bytes, 16U, 1U);
+    WriteFixtureU32(bytes, 20U, 2U);
+    WriteFixtureU32(bytes, 24U, 2U);
+    WriteFixtureU32(bytes, 28U, 1U);
+    WriteFixtureU32(bytes, 80U, names_end);
+    WriteFixtureU32(bytes, 84U, materials_end);
+    WriteFixtureU32(bytes, 88U, primary_end);
+    WriteFixtureU32(bytes, 92U, payload_a);
+    WriteFixtureU32(bytes, 96U, payload_b);
+    WriteIsoText(bytes, 112U, kUnusedName);
+    WriteIsoText(bytes, 112U + kUnusedName.size() + 1U, matched_tex_name);
+
+    auto write_single_mtrl = [&](const std::size_t off, const std::uint32_t name_idx) {
+        constexpr std::uint32_t kInactive = 0xFFFFFFFFU;
+        WriteIsoText(bytes, off, "MTRL");
+        WriteFixtureU32(bytes, off + 56U, name_idx);
+        WriteFixtureU32(bytes, off + 60U, kInactive);
+        WriteFixtureU32(bytes, off + 64U, kInactive);
+        WriteFixtureU32(bytes, off + 68U, kInactive);
+        WriteFixtureU32(bytes, off + 72U, 2U);
+        WriteFixtureU32(bytes, off + 76U, kInactive);
+        WriteFixtureU32(bytes, off + 80U, kInactive);
+        WriteFixtureU32(bytes, off + 84U, kInactive);
+        WriteFixtureU32(bytes, off + 88U, 1U);
+    };
+    // MTRL[0] -> UNUSED.TGA (unmatched); MTRL[1] -> matched_tex_name (TEX_A.TGA / TEX_B.TGA).
+    write_single_mtrl(first_material, 0U);
+    write_single_mtrl(second_material, 1U);
+
+    // T record targets metadata_q (word 2) and selects MTRL[1] (word 3).
+    WriteFixtureU32(bytes, metadata_t + 8U, metadata_q);
+    WriteFixtureU32(bytes, metadata_t + 12U, 1U);
+    WriteFixtureU32(bytes, metadata_q + 4U, payload_a);
+    WriteFixtureU32(bytes, payload_a + 4U, payload_b + 16U);
+    WriteFixtureU32(bytes, metadata_q + 12U, primary_end - 16U);
+    WriteFixtureU32(bytes, metadata_p, primary_end - 12U);
+    WriteFixtureU32(bytes, metadata_p + 8U, primary_end - 8U);
+    WriteFixtureU32(bytes, metadata_p + 12U, primary_end - 4U);
+    std::copy(final_payload.begin(), final_payload.end(),
+        bytes.begin() + static_cast<std::ptrdiff_t>(payload_b));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5U});
+    return bytes;
+}
+
+void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 27. Wave 14-2 end-to-end tests:
+    //     (W14-A) Raw-ISO multi-second .VAG clips (> 0.45s) are rejected for trigger cue
+    //             binding so gunfire stays on crisp procedural SFX with zero clip leaks.
+    //     (W14-B) Material-matched VUM visual meshes (leading 0x70000000 sentinel, T->Q/P
+    //             MTRL binding, USN=1 V4-32/V3-16/V3-8/V2-16 + MSCL) render directly with
+    //             distinct matched .TDX textures and tear down with zero GPU leaks.
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-w14-2-audio-vum-" + std::to_string(stamp));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(work_dir, dir_ec);
+    Check(!dir_ec, "W14-2 temp directory creates cleanly");
+    if (dir_ec)
+        return;
+
+    // Test W14-A: Multi-second raw-ISO dialogue .VAG rejection (> 1.5s at 22050 Hz).
+    {
+        const std::vector<std::byte> col_floor = MakeIsoWalkableFloorCol(40.0F, 0.0F);
+        const std::vector<std::byte> vum_visual = MakeIsoVumWithVisualGeometry("WALL.TDX");
+        const std::array<IsoHogMember, 2U> cell_members{
+            IsoHogMember{.name = "CELLA.VUM", .payload = vum_visual},
+            IsoHogMember{.name = "FLOOR.COL", .payload = col_floor},
+        };
+        const std::vector<std::byte> cell_hog = MakeIsoMultiMemberHog(cell_members, 11U);
+        const std::array<IsoHogMember, 1U> data_members{
+            IsoHogMember{.name = "CELLA.HOG", .payload = cell_hog},
+        };
+        const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+        const std::vector<std::byte> pop_bytes = MakeIsoPopWithObjects();
+
+        const std::vector<std::byte> tdx_8x8 = MakeIsoDirect24Tdx8x8();
+        const std::array<IsoHogMember, 1U> tex_members{
+            IsoHogMember{.name = "WALL.TDX", .payload = tdx_8x8},
+        };
+        const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+        const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+
+        // 1,200 ADPCM frames * 28 samples = 33,600 samples at 22,050 Hz (~1.524 s > 0.45 s).
+        constexpr std::uint32_t kLongVagFrames = 1200U;
+        const std::array<IsoHogMember, 2U> sfx_members{
+            IsoHogMember{
+                .name = "VOICE_LINE_01.VAG",
+                .payload = MakeIsoSyntheticVag(0x00U, 0x31U, kLongVagFrames),
+            },
+            IsoHogMember{
+                .name = "VOICE_LINE_02.VAG",
+                .payload = MakeIsoSyntheticVag(0x02U, 0x52U, kLongVagFrames),
+            },
+        };
+        const std::vector<std::byte> sfx_hog = MakeIsoMultiMemberHog(sfx_members);
+
+        SyntheticIsoDir iso_root{
+            .name = "",
+            .files = {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = IsoBytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = IsoBytes("synthetic boot placeholder"),
+                },
+            },
+            .subdirs = {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs = {
+                        SyntheticIsoDir{
+                            .name = "MINSK",
+                            .files = {
+                                SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                                SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                                SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                                SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                                SyntheticIsoFile{.name = "SFX.HOG", .payload = sfx_hog},
+                            },
+                            .subdirs = {},
+                        },
+                    },
+                },
+            },
+        };
+
+        const std::filesystem::path iso_path = work_dir / "synthetic_w14a_long_vag.iso";
+        Check(WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)),
+            "W14-A synthetic long-VAG ISO9660 image writes cleanly");
+
+        omega::runtime::LaunchOptions start_opts{};
+        start_opts.data_root = iso_path;
+        start_opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(start_opts);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(started.has_value() && cfg.has_value(),
+            "W14-A long-VAG ISO StartContent and config initialize cleanly");
+        if (started && cfg)
+        {
+            // Verify both > 1.5 s VAG clips actually decode from the ISO before sandbox boot
+            // so the test proves active rejection by the 0.45 s guard (not decode failure).
+            const auto decoded_audio = started->game_data->LoadLevelAudioClips("MINSK", 8U);
+            Check(decoded_audio.has_value() &&
+                      decoded_audio->clips.size() == 2U &&
+                      decoded_audio->clips[0U].pcm.sample_rate_hz == 22050U &&
+                      decoded_audio->clips[0U].pcm.samples.size() ==
+                          static_cast<std::size_t>(kLongVagFrames) * 28U &&
+                      decoded_audio->clips[1U].pcm.samples.size() ==
+                          static_cast<std::size_t>(kLongVagFrames) * 28U,
+                "W14-A synthetic ISO decodes both multi-second (> 1.5s) VAG clips cleanly");
+
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(),
+                "W14-A OmegaApp --3d-sandbox boots from multi-second VAG ISO");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto snap = app.sandbox_3d_snapshot();
+                const auto clip_counts = Access::SandboxAudioClipCounts(app);
+                Check(snap.has_value() &&
+                          !snap->uses_loaded_level_audio &&
+                          snap->loaded_level_audio_clip_count == 0U &&
+                          clip_counts.first == 2U &&
+                          clip_counts.second == 5U,
+                    "W14-A raw-ISO multi-second dialogue VAG clips are rejected for cue binding with procedural fallbacks and zero leaked clip slots");
+
+                auto fired = app.StepSandbox3D({.fire_held = true}, 1.0F / 60.0F);
+                const auto after_fire = app.sandbox_3d_snapshot();
+                Check(fired.has_value() && after_fire.has_value() &&
+                          after_fire->player_shots_fired >= 1U &&
+                          after_fire->audio_voices_triggered > 0U &&
+                          after_fire->audio_nonzero_samples > 0U,
+                    "W14-A firing plays procedural gunshot SFX and mixes nonzero audio");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 2U ==
+                              gpu_before.textures.resident_slots,
+                    "W14-A teardown releases all GPU meshes and level+HUD textures cleanly");
+            }
+        }
+
+        // Mixed long (>1.5s) + short (~0.005s) raw-ISO .VAG archive: skips the long voice clip
+        // and binds only the eligible short SFX clip (count == 1).
+        const std::array<IsoHogMember, 2U> mixed_sfx_members{
+            IsoHogMember{
+                .name = "A_VOICE_LONG.VAG",
+                .payload = MakeIsoSyntheticVag(0x00U, 0x31U, kLongVagFrames),
+            },
+            IsoHogMember{
+                .name = "B_SHORT_SFX.VAG",
+                .payload = MakeIsoSyntheticVag(0x02U, 0x52U, 4U),
+            },
+        };
+        const std::vector<std::byte> mixed_sfx_hog = MakeIsoMultiMemberHog(mixed_sfx_members);
+        SyntheticIsoDir mixed_root = iso_root;
+        mixed_root.subdirs[0U].subdirs[0U].files[4U].payload = mixed_sfx_hog;
+        const std::filesystem::path mixed_iso_path = work_dir / "synthetic_w14a_mixed_vag.iso";
+        Check(WriteFixtureBytes(mixed_iso_path, BuildSyntheticIso9660Image(mixed_root)),
+            "W14-A mixed long+short VAG ISO writes cleanly");
+        omega::runtime::LaunchOptions mixed_opts{};
+        mixed_opts.data_root = mixed_iso_path;
+        mixed_opts.level_code = "MINSK";
+        auto mixed_started = omega::runtime::StartContent(mixed_opts);
+        auto mixed_cfg = omega::runtime::ParseConfigText("");
+        if (mixed_started && mixed_cfg)
+        {
+            auto mixed_created = Access::CreateSandbox(std::move(*mixed_cfg), settings,
+                std::move(*mixed_started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(mixed_created.has_value(),
+                "W14-A mixed long+short VAG ISO boots cleanly");
+            if (mixed_created)
+            {
+                auto app = std::move(*mixed_created);
+                const auto snap = app.sandbox_3d_snapshot();
+                const auto clip_counts = Access::SandboxAudioClipCounts(app);
+                Check(snap.has_value() &&
+                          snap->uses_loaded_level_audio &&
+                          snap->loaded_level_audio_clip_count == 1U &&
+                          clip_counts.first == 2U &&
+                          clip_counts.second == 5U,
+                    "W14-A mixed archive skips long dialogue VAG and binds only the short <=0.45s SFX clip");
+                Access::ReleaseDiagnosticScene(app);
+            }
+        }
+    }
+
+    // Test W14-B: Material-matched VUM visual mesh multi-texture rendering.
+    {
+        const std::vector<std::byte> col0 = MakeIsoWalkableFloorCol(40.0F, 0.0F);
+        const std::vector<std::byte> col1 = MakeIsoWalkableFloorCol(30.0F, 0.0F);
+        const std::vector<std::byte> vum0 =
+            MakeIsoVumMaterialMatchedUsn1("TEX_A.TGA", -40.0F, 0.0F, -40.0F, 40.0F);
+        const std::vector<std::byte> vum1 =
+            MakeIsoVumMaterialMatchedUsn1("TEX_B.TGA", 0.0F, 40.0F, -40.0F, 40.0F);
+
+        const std::array<IsoHogMember, 2U> cell0_members{
+            IsoHogMember{.name = "CELL0.VUM", .payload = vum0},
+            IsoHogMember{.name = "FLOOR0.COL", .payload = col0},
+        };
+        const std::array<IsoHogMember, 2U> cell1_members{
+            IsoHogMember{.name = "CELL1.VUM", .payload = vum1},
+            IsoHogMember{.name = "FLOOR1.COL", .payload = col1},
+        };
+        const std::vector<std::byte> cell0_hog = MakeIsoMultiMemberHog(cell0_members, 11U);
+        const std::vector<std::byte> cell1_hog = MakeIsoMultiMemberHog(cell1_members, 11U);
+        const std::array<IsoHogMember, 2U> data_members{
+            IsoHogMember{.name = "CELL0.HOG", .payload = cell0_hog},
+            IsoHogMember{.name = "CELL1.HOG", .payload = cell1_hog},
+        };
+        const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+        const std::vector<std::byte> pop_bytes =
+            MakeIsoMultiCellPopWithObjects({"CELL0.VUM", "CELL1.VUM"});
+
+        const std::vector<std::byte> tdx_a = MakeIsoSwizzledIndexed8Tdx32x32();
+        const std::vector<std::byte> tdx_b = MakeIsoSwizzledIndexed4Tdx32x32();
+        const std::array<IsoHogMember, 2U> tex_members{
+            IsoHogMember{.name = "TEX_A.TDX", .payload = tdx_a},
+            IsoHogMember{.name = "TEX_B.TDX", .payload = tdx_b},
+        };
+        const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+        const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+
+        SyntheticIsoDir iso_root{
+            .name = "",
+            .files = {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = IsoBytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = IsoBytes("synthetic boot placeholder"),
+                },
+            },
+            .subdirs = {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs = {
+                        SyntheticIsoDir{
+                            .name = "MINSK",
+                            .files = {
+                                SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                                SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                                SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                                SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                            },
+                            .subdirs = {},
+                        },
+                    },
+                },
+            },
+        };
+
+        const std::filesystem::path iso_path = work_dir / "synthetic_w14b_vum_matched.iso";
+        Check(WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)),
+            "W14-B synthetic material-matched VUM ISO9660 image writes cleanly");
+
+        omega::runtime::LaunchOptions start_opts{};
+        start_opts.data_root = iso_path;
+        start_opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(start_opts);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(started.has_value() && cfg.has_value(),
+            "W14-B material-matched VUM ISO StartContent and config initialize cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(),
+                "W14-B OmegaApp --3d-sandbox boots with material-matched VUM visual world");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto snap = app.sandbox_3d_snapshot();
+                Check(snap.has_value() &&
+                          snap->uses_loaded_level_geometry &&
+                          snap->uses_provisional_vum_visual_meshes &&
+                          snap->provisional_visual_mesh_count >= 2U &&
+                          snap->loaded_level_texture_count == 2U &&
+                          snap->level_mesh_count >= 2U &&
+                          snap->player_state.grounded,
+                    "W14-B sandbox activates material-matched VUM visual meshes with 2 distinct matched TDX textures and COL collision");
+
+                auto run2 = app.Run(2, -1,
+                    omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                const auto draw_list = Access::ActiveMeshDrawList(app);
+                const auto cmds = draw_list.commands();
+                auto frame = Access::CaptureCurrentFrame(app);
+                Check(run2.has_value() && run2->rendered_frames == 2 &&
+                          cmds.size() >= 2U &&
+                          cmds[0U].texture.valid() &&
+                          cmds[1U].texture.valid() &&
+                          cmds[0U].texture != cmds[1U].texture &&
+                          frame.has_value() && !frame->empty() &&
+                          CountNonClearPixels(*frame) > 0U,
+                    "W14-B ActiveMeshDrawList binds distinct GPU texture handles across VUM batches and 2-frame D3D12 render produces non-clear pixels");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 3U ==
+                              gpu_before.textures.resident_slots,
+                    "W14-B teardown releases 100% of VUM GPU meshes and both matched TDX + HUD textures with zero leaks");
+            }
+        }
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove_all(work_dir, rm_ec);
+}
 } // namespace
 
 int main()
@@ -6141,6 +6622,7 @@ int main()
     TestRemoteThrowableDetonationDoesNotEcho(settings);
     TestSyntheticIsoAndCookedLevelLiveAssets(settings);
     TestWave13AllCellBatchingAndPsmct32IsoTextures(settings);
+    TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(settings);
 
     if (failures != 0)
     {

@@ -217,6 +217,7 @@ struct Sandbox3DSnapshot
     std::uint32_t provisional_visual_mesh_count = 0U;
     std::uint32_t provisional_visual_decoded_cells = 0U;
     std::uint32_t provisional_visual_total_cells = 0U;
+    bool uses_provisional_vum_visual_meshes = false;
     std::uint32_t provisional_pop_npc_spawn_count = 0U;
     std::uint32_t provisional_pop_nav_node_count = 0U;
     std::uint64_t completed_steps = 0U;
@@ -658,7 +659,14 @@ private:
         static constexpr std::size_t kMaximumSandboxTriggers = 8U;
         static constexpr std::size_t kMaxVisibleSandboxProjectiles = 8U;
         static constexpr std::size_t kMaximumSandboxRemotePeers = 3U;
-        static constexpr std::size_t kMaximumSandboxLevelTextures = 8U;
+        static constexpr std::size_t kMaximumSandboxLevelTextures = 36U;
+        static constexpr std::size_t kSandboxDynamicMeshReserve =
+            1U + kMaximumSandboxNpcs + kMaximumSandboxTriggers +
+            kMaxVisibleSandboxProjectiles + kMaximumSandboxRemotePeers;
+        static constexpr std::size_t kMaximumSandboxEnvironmentMeshes =
+            runtime::kMaximumRenderMeshDrawsPerFrame - kSandboxDynamicMeshReserve;
+        static_assert(kMaximumSandboxLevelTextures <= 255U);
+        static_assert(kMaximumSandboxEnvironmentMeshes >= kMaximumSandboxLevelTextures);
 
         Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
         runtime::FreeFlyPose free_fly_pose{};
@@ -871,6 +879,7 @@ private:
         std::uint32_t provisional_visual_mesh_count = 0U;
         std::uint32_t provisional_visual_decoded_cells = 0U;
         std::uint32_t provisional_visual_total_cells = 0U;
+        bool uses_provisional_vum_visual_meshes = false;
         std::uint32_t provisional_pop_npc_spawn_count = 0U;
         std::uint32_t provisional_pop_nav_node_count = 0U;
         runtime::CookedGenerationId cooked_cache_generation = 0U;
