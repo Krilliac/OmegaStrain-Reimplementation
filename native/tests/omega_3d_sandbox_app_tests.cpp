@@ -9,6 +9,7 @@
 #include "omega/content/level_texture_store.h"
 #include "omega/persistence/save_database.h"
 #include "omega/profiles/campaign_progress.h"
+#include "omega/retail/frontend_tdx_decoder.h"
 #include "omega/runtime/animated_actor_mesh.h"
 #include "omega/runtime/animation_clip.h"
 #include "omega/runtime/config_service.h"
@@ -5261,6 +5262,597 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
     std::error_code rm_ec;
     std::filesystem::remove_all(work_dir, rm_ec);
 }
+
+[[nodiscard]] std::vector<std::byte> MakeIsoVumWithUnsupportedStcycl(
+    const std::string_view first_name)
+{
+    constexpr std::uint32_t kNamesEnd = 132U;
+    constexpr std::uint32_t kMaterialsEnd = 316U;
+    constexpr std::uint32_t kPayloadA = 368U;
+    constexpr std::uint32_t kPayloadB = 384U;
+    constexpr std::uint32_t kFirstMaterial = kNamesEnd;
+    constexpr std::uint32_t kSecondMaterial = kNamesEnd + 92U;
+    constexpr std::uint32_t kMetadataT = kMaterialsEnd;
+    constexpr std::uint32_t kMetadataQ = kMaterialsEnd + 16U;
+    constexpr std::uint32_t kMetadataP = kMaterialsEnd + 32U;
+
+    if (first_name.size() != 8U)
+        return {};
+
+    // Fill-mode STCYCL (CL=1, WL=2 -> WL > CL) returns DecodeErrorCode::UnsupportedVariant
+    // from the provisional VUM visual decoder while keeping the container and material
+    // catalog structurally valid.
+    std::vector<std::byte> vif_bytes(48U, std::byte{0U});
+    vif_bytes[0U] = std::byte{0x01U};
+    vif_bytes[1U] = std::byte{0x02U};
+    vif_bytes[2U] = std::byte{0x00U};
+    vif_bytes[3U] = std::byte{0x01U};
+
+    const std::uint32_t primary_end =
+        kPayloadB + static_cast<std::uint32_t>(vif_bytes.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0U});
+    WriteIsoText(bytes, 0U, "VUMS");
+    WriteFixtureU32(bytes, 4U, 2U);
+    WriteFixtureU32(bytes, 12U, 3U);
+    WriteFixtureU32(bytes, 16U, 1U);
+    WriteFixtureU32(bytes, 20U, 2U);
+    WriteFixtureU32(bytes, 24U, 2U);
+    WriteFixtureU32(bytes, 28U, 1U);
+    WriteFixtureU32(bytes, 80U, kNamesEnd);
+    WriteFixtureU32(bytes, 84U, kMaterialsEnd);
+    WriteFixtureU32(bytes, 88U, primary_end);
+    WriteFixtureU32(bytes, 92U, kPayloadA);
+    WriteFixtureU32(bytes, 96U, kPayloadB);
+    WriteIsoText(bytes, 112U, first_name);
+    WriteIsoText(bytes, 121U, "DETAIL.TDX");
+
+    auto write_mtrl = [&](const std::size_t off,
+                          const std::span<const std::uint32_t> name_indices) {
+        constexpr std::uint32_t kInactive = 0xFFFFFFFFU;
+        WriteIsoText(bytes, off, "MTRL");
+        WriteFixtureU32(bytes, off + 68U, kInactive);
+        WriteFixtureU32(bytes, off + 84U, kInactive);
+        for (std::size_t slot = 0U; slot < 3U; ++slot)
+        {
+            WriteFixtureU32(bytes, off + 56U + slot * 4U,
+                slot < name_indices.size() ? name_indices[slot] : kInactive);
+            WriteFixtureU32(bytes, off + 72U + slot * 4U, kInactive);
+        }
+        if (name_indices.size() == 1U)
+        {
+            WriteFixtureU32(bytes, off + 72U, 2U);
+        }
+        else
+        {
+            WriteFixtureU32(bytes, off + 72U, 2U);
+            WriteFixtureU32(bytes, off + 76U, 12U);
+            WriteFixtureU32(bytes, off + 80U, 14U);
+        }
+        WriteFixtureU32(bytes, off + 88U, static_cast<std::uint32_t>(name_indices.size()));
+    };
+    constexpr std::array<std::uint32_t, 1U> kMtrl0{0U};
+    constexpr std::array<std::uint32_t, 3U> kMtrl1{1U, 0U, 1U};
+    write_mtrl(kFirstMaterial, kMtrl0);
+    write_mtrl(kSecondMaterial, kMtrl1);
+
+    WriteFixtureU32(bytes, kMetadataT + 8U, kMetadataQ);
+    WriteFixtureU32(bytes, kMetadataQ + 4U, kPayloadA);
+    WriteFixtureU32(bytes, kPayloadA + 4U, kPayloadB + 16U);
+    WriteFixtureU32(bytes, kMetadataQ + 12U, primary_end - 16U);
+    WriteFixtureU32(bytes, kMetadataP, primary_end - 12U);
+    WriteFixtureU32(bytes, kMetadataP + 8U, primary_end - 8U);
+    WriteFixtureU32(bytes, kMetadataP + 12U, primary_end - 4U);
+    std::copy(vif_bytes.begin(), vif_bytes.end(),
+        bytes.begin() + static_cast<std::ptrdiff_t>(kPayloadB));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5U});
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeIsoMultiCellPopWithObjects(
+    const std::initializer_list<std::string_view> vum_names)
+{
+    std::vector<std::byte> bytes;
+    AppendIsoU32(bytes, 70U);
+    AppendIsoText(bytes, "TER:");
+    AppendIsoU32(bytes, static_cast<std::uint32_t>(vum_names.size()));
+    std::uint32_t observed_index = 10U;
+    for (const std::string_view vum_name : vum_names)
+    {
+        AppendIsoU32(bytes, 4U);
+        AppendIsoU32(bytes, observed_index);
+        observed_index += 10U;
+        AppendIsoText(bytes, vum_name);
+        bytes.push_back(std::byte{0U});
+        while ((bytes.size() % 4U) != 0U)
+            bytes.push_back(std::byte{0U});
+    }
+    AppendIsoText(bytes, "GOB:");
+
+    AppendIsoText(bytes, "NPC:");
+    AppendIsoU32(bytes, 1U);
+    {
+        const std::size_t record_start = bytes.size();
+        AppendIsoU32(bytes, 12U);
+        AppendIsoU32(bytes, 0x2001U);
+        AppendIsoText(bytes, "guard_b.mdl");
+        bytes.push_back(std::byte{0U});
+        while (((bytes.size() - record_start) % 4U) != 0U)
+            bytes.push_back(std::byte{0U});
+        AppendIsoU32(bytes, 0xFFFFFF00U);
+        AppendIsoU32(bytes, 200U);
+        AppendIsoU32(bytes, 100U);
+        AppendIsoF32(bytes, 10.0F);
+        AppendIsoF32(bytes, 18.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 1.0F);
+    }
+
+    AppendIsoText(bytes, "WPN:");
+    AppendIsoU32(bytes, 0U);
+    AppendIsoText(bytes, "NOD:");
+    AppendIsoU32(bytes, 0U);
+    AppendIsoText(bytes, "GEN:");
+    AppendIsoU32(bytes, 0U);
+    AppendIsoText(bytes, "BOX:");
+    AppendIsoU32(bytes, 1U);
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeIsoSwizzledIndexed8Tdx32x32()
+{
+    constexpr std::uint16_t kWidth = 32U;
+    constexpr std::uint16_t kHeight = 32U;
+    constexpr std::uint32_t kUploadWidth = 16U;
+    constexpr std::uint32_t kUploadHeight = 16U;
+    constexpr std::uint32_t kDescriptorBytes = 128U;
+    constexpr std::uint32_t kPrimaryBase = 0xA0U;
+    constexpr std::uint32_t kSecondaryBase = 0x20U;
+    constexpr std::uint32_t kPaletteTarget = kSecondaryBase + kDescriptorBytes + 128U;
+    constexpr std::uint32_t kPrimaryStart = kPrimaryBase + kDescriptorBytes + 0x400U;
+    constexpr std::uint32_t kPrimaryBytes = kUploadWidth * kUploadHeight * 4U;
+    constexpr std::uint32_t kStride = kPrimaryStart + kPrimaryBytes;
+
+    std::vector<std::byte> bytes(64U, std::byte{0U});
+    WriteFixtureU16(bytes, 0x00U, 5U);
+    WriteFixtureU16(bytes, 0x02U, 1U);
+    WriteFixtureU16(bytes, 0x04U, kWidth);
+    WriteFixtureU16(bytes, 0x06U, kHeight);
+    WriteFixtureU16(bytes, 0x08U, 8U);
+    WriteFixtureU16(bytes, 0x0AU, 0x13U);
+    WriteFixtureU16(bytes, 0x0CU, 2U);
+    WriteFixtureU16(bytes, 0x0EU, 4U);
+    WriteFixtureU16(bytes, 0x10U, 16U);
+    WriteFixtureU16(bytes, 0x12U, 16U);
+    WriteFixtureU16(bytes, 0x14U, 32U);
+    WriteFixtureU16(bytes, 0x18U, 1U);
+    WriteFixtureU16(bytes, 0x1AU, 4U);
+    WriteFixtureU16(bytes, 0x22U, 1U);
+    WriteFixtureU16(bytes, 0x24U, 1U);
+    WriteFixtureU16(bytes, 0x26U, 1U);
+    WriteFixtureU16(bytes, 0x34U, static_cast<std::uint16_t>(kDescriptorBytes));
+    WriteFixtureU16(bytes, 0x36U, 128U);
+    WriteFixtureU32(bytes, 0x38U, kStride);
+
+    std::vector<std::byte> block(kStride, std::byte{0U});
+    WriteFixtureU32(block, 0x00U, 0x20U);
+    WriteFixtureU32(block, 0x14U, 0x20U);
+    WriteFixtureU32(block, 0x18U, kPrimaryBase);
+    WriteFixtureU32(block, 0x1CU, kSecondaryBase);
+
+    constexpr std::size_t kPrimaryObj = kPrimaryBase + 0x20U;
+    WriteFixtureU32(block, kPrimaryObj + 0x04U, 0x00U << 24U);
+    WriteFixtureU32(block, kPrimaryObj + 0x20U, kUploadWidth);
+    WriteFixtureU32(block, kPrimaryObj + 0x24U, kUploadHeight);
+    WriteFixtureU32(block, kPrimaryObj + 0x40U, kPrimaryBytes / 4U);
+    WriteFixtureU32(block, kPrimaryObj + 0x54U, 0U);
+
+    constexpr std::size_t kPaletteObj = kSecondaryBase + 0x20U;
+    WriteFixtureU32(block, kPaletteObj + 0x04U, 0U);
+    WriteFixtureU32(block, kPaletteObj + 0x20U, 16U);
+    WriteFixtureU32(block, kPaletteObj + 0x24U, 16U);
+    WriteFixtureU32(block, kPaletteObj + 0x40U, 256U);
+    WriteFixtureU32(block, kPaletteObj + 0x54U, 0U);
+
+    for (std::uint32_t entry = 0U; entry < 256U; ++entry)
+    {
+        const std::size_t off = kPaletteTarget + static_cast<std::size_t>(entry) * 4U;
+        block[off + 0U] = static_cast<std::byte>(static_cast<std::uint8_t>((48U + entry) & 0xFFU));
+        block[off + 1U] = static_cast<std::byte>(static_cast<std::uint8_t>((96U + (entry >> 1U)) & 0xFFU));
+        block[off + 2U] = static_cast<std::byte>(static_cast<std::uint8_t>((160U ^ entry) & 0xFFU));
+        block[off + 3U] = std::byte{0x80U};
+    }
+
+    std::vector<std::byte> gs_mem(8192U, std::byte{0U});
+    for (std::uint32_t y = 0U; y < kHeight; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kWidth; ++x)
+        {
+            const auto addr = omega::retail::GsPsmt8ByteAddress(0U, 2U, x, y);
+            if (addr && *addr < gs_mem.size())
+            {
+                gs_mem[*addr] = static_cast<std::byte>(
+                    static_cast<std::uint8_t>((x * 7U + y * 11U) & 0xFFU));
+            }
+        }
+    }
+    std::size_t dst = kPrimaryStart;
+    for (std::uint32_t uy = 0U; uy < kUploadHeight; ++uy)
+    {
+        for (std::uint32_t ux = 0U; ux < kUploadWidth; ++ux)
+        {
+            const auto word_addr = omega::retail::GsPsmct32WordAddress(0U, 1U, ux, uy);
+            if (word_addr && static_cast<std::size_t>(*word_addr) * 4U + 4U <= gs_mem.size())
+            {
+                const std::size_t src = static_cast<std::size_t>(*word_addr) * 4U;
+                block[dst + 0U] = gs_mem[src + 0U];
+                block[dst + 1U] = gs_mem[src + 1U];
+                block[dst + 2U] = gs_mem[src + 2U];
+                block[dst + 3U] = gs_mem[src + 3U];
+            }
+            dst += 4U;
+        }
+    }
+
+    bytes.insert(bytes.end(), block.begin(), block.end());
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeIsoSwizzledIndexed4Tdx32x32()
+{
+    constexpr std::uint16_t kWidth = 32U;
+    constexpr std::uint16_t kHeight = 32U;
+    constexpr std::uint32_t kUploadWidth = 16U;
+    constexpr std::uint32_t kUploadHeight = 8U;
+    constexpr std::uint32_t kDescriptorBytes = 128U;
+    constexpr std::uint32_t kPrimaryBase = 0xA0U;
+    constexpr std::uint32_t kSecondaryBase = 0x20U;
+    constexpr std::uint32_t kPaletteTarget = kSecondaryBase + kDescriptorBytes + 128U;
+    constexpr std::uint32_t kPrimaryStart = kPrimaryBase + kDescriptorBytes + 0x400U;
+    constexpr std::uint32_t kPrimaryBytes = kUploadWidth * kUploadHeight * 4U;
+    constexpr std::uint32_t kStride = kPrimaryStart + kPrimaryBytes;
+
+    std::vector<std::byte> bytes(64U, std::byte{0U});
+    WriteFixtureU16(bytes, 0x00U, 5U);
+    WriteFixtureU16(bytes, 0x02U, 1U);
+    WriteFixtureU16(bytes, 0x04U, kWidth);
+    WriteFixtureU16(bytes, 0x06U, kHeight);
+    WriteFixtureU16(bytes, 0x08U, 4U);
+    WriteFixtureU16(bytes, 0x0AU, 0x14U);
+    WriteFixtureU16(bytes, 0x0CU, 2U);
+    WriteFixtureU16(bytes, 0x0EU, 2U);
+    WriteFixtureU16(bytes, 0x10U, 8U);
+    WriteFixtureU16(bytes, 0x12U, 2U);
+    WriteFixtureU16(bytes, 0x14U, 32U);
+    WriteFixtureU16(bytes, 0x18U, 1U);
+    WriteFixtureU16(bytes, 0x1AU, 4U);
+    WriteFixtureU16(bytes, 0x22U, 1U);
+    WriteFixtureU16(bytes, 0x24U, 1U);
+    WriteFixtureU16(bytes, 0x26U, 1U);
+    WriteFixtureU16(bytes, 0x34U, static_cast<std::uint16_t>(kDescriptorBytes));
+    WriteFixtureU16(bytes, 0x36U, 128U);
+    WriteFixtureU32(bytes, 0x38U, kStride);
+
+    std::vector<std::byte> block(kStride, std::byte{0U});
+    WriteFixtureU32(block, 0x00U, 0x20U);
+    WriteFixtureU32(block, 0x14U, 0x20U);
+    WriteFixtureU32(block, 0x18U, kPrimaryBase);
+    WriteFixtureU32(block, 0x1CU, kSecondaryBase);
+
+    constexpr std::size_t kPrimaryObj = kPrimaryBase + 0x20U;
+    WriteFixtureU32(block, kPrimaryObj + 0x04U, 0x00U << 24U);
+    WriteFixtureU32(block, kPrimaryObj + 0x20U, kUploadWidth);
+    WriteFixtureU32(block, kPrimaryObj + 0x24U, kUploadHeight);
+    WriteFixtureU32(block, kPrimaryObj + 0x40U, kPrimaryBytes / 4U);
+    WriteFixtureU32(block, kPrimaryObj + 0x54U, 0U);
+
+    constexpr std::size_t kPaletteObj = kSecondaryBase + 0x20U;
+    WriteFixtureU32(block, kPaletteObj + 0x04U, 0U);
+    WriteFixtureU32(block, kPaletteObj + 0x20U, 8U);
+    WriteFixtureU32(block, kPaletteObj + 0x24U, 2U);
+    WriteFixtureU32(block, kPaletteObj + 0x40U, 16U);
+    WriteFixtureU32(block, kPaletteObj + 0x54U, 0U);
+
+    for (std::uint32_t entry = 0U; entry < 16U; ++entry)
+    {
+        const std::size_t off = kPaletteTarget + static_cast<std::size_t>(entry) * 4U;
+        block[off + 0U] = static_cast<std::byte>(static_cast<std::uint8_t>((40U + entry * 13U) & 0xFFU));
+        block[off + 1U] = static_cast<std::byte>(static_cast<std::uint8_t>((220U - entry * 9U) & 0xFFU));
+        block[off + 2U] = static_cast<std::byte>(static_cast<std::uint8_t>((72U + entry * 11U) & 0xFFU));
+        block[off + 3U] = std::byte{0x80U};
+    }
+
+    std::vector<std::byte> gs_mem(8192U, std::byte{0U});
+    for (std::uint32_t y = 0U; y < kHeight; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kWidth; ++x)
+        {
+            const auto nibble_addr = omega::retail::GsPsmt4NibbleAddress(0U, 2U, x, y);
+            const std::size_t byte_addr =
+                nibble_addr ? static_cast<std::size_t>(*nibble_addr >> 1U) : gs_mem.size();
+            if (nibble_addr && byte_addr < gs_mem.size())
+            {
+                const std::uint8_t nibble =
+                    static_cast<std::uint8_t>((x * 3U + y * 5U) & 0x0FU);
+                std::uint8_t current = std::to_integer<std::uint8_t>(gs_mem[byte_addr]);
+                if ((*nibble_addr & 1U) == 0U)
+                    current = static_cast<std::uint8_t>((current & 0xF0U) | nibble);
+                else
+                    current = static_cast<std::uint8_t>((current & 0x0FU) | (nibble << 4U));
+                gs_mem[byte_addr] = std::byte{current};
+            }
+        }
+    }
+    std::size_t dst = kPrimaryStart;
+    for (std::uint32_t uy = 0U; uy < kUploadHeight; ++uy)
+    {
+        for (std::uint32_t ux = 0U; ux < kUploadWidth; ++ux)
+        {
+            const auto word_addr = omega::retail::GsPsmct32WordAddress(0U, 1U, ux, uy);
+            if (word_addr && static_cast<std::size_t>(*word_addr) * 4U + 4U <= gs_mem.size())
+            {
+                const std::size_t src = static_cast<std::size_t>(*word_addr) * 4U;
+                block[dst + 0U] = gs_mem[src + 0U];
+                block[dst + 1U] = gs_mem[src + 1U];
+                block[dst + 2U] = gs_mem[src + 2U];
+                block[dst + 3U] = gs_mem[src + 3U];
+            }
+            dst += 4U;
+        }
+    }
+
+    bytes.insert(bytes.end(), block.begin(), block.end());
+    return bytes;
+}
+
+void TestWave13AllCellBatchingAndPsmct32IsoTextures(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 26. Wave 13-3 end-to-end GPU tests:
+    //     (1) 45-cell walkable level (> kMaximumSandboxEnvironmentMeshes=40) merges all
+    //         45 cells into <= 40 world-space static batches, renders live on D3D12, and
+    //         tears down with zero GPU leaks.
+    //     (2) Synthetic ISO9660 with PS2 GS PSMCT32-swizzled Indexed8+Packed32 &
+    //         Indexed4+Packed32 .TDX textures plus mixed valid/UnsupportedVariant VUM
+    //         cells streams both real textures and reports honest diagnostic VUM counts.
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-w13-3-batch-psmct32-" + std::to_string(stamp));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(work_dir, dir_ec);
+    Check(!dir_ec, "W13-3 temp directory creates cleanly");
+    if (dir_ec)
+        return;
+
+    // Test 1: 45-Cell All-Cells World-Space Batching (9x5 walkable tile grid).
+    {
+        omega::asset::CookedAssetPackage pkg{};
+        constexpr std::uint32_t kCols = 9U;
+        constexpr std::uint32_t kRows = 5U;
+        constexpr float kTileSize = 10.0F;
+        for (std::uint32_t r = 0U; r < kRows; ++r)
+        {
+            for (std::uint32_t c = 0U; c < kCols; ++c)
+            {
+                const std::uint32_t idx = r * kCols + c;
+                const float x0 = (static_cast<float>(c) - 4.5F) * kTileSize;
+                const float x1 = x0 + kTileSize;
+                const float y0 = (static_cast<float>(r) - 2.5F) * kTileSize;
+                const float y1 = y0 + kTileSize;
+                pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+                    .key = "levels/batch45/cell_" + std::to_string(idx),
+                    .payload = omega::asset::SpatialMeshIR{
+                        .vertices = {
+                            {.x = x0, .y = y0, .z = 0.0F},
+                            {.x = x1, .y = y0, .z = 0.0F},
+                            {.x = x1, .y = y1, .z = 0.0F},
+                            {.x = x0, .y = y1, .z = 0.0F},
+                        },
+                        .triangles = {
+                            {.vertex_indices = {0U, 1U, 2U}},
+                            {.vertex_indices = {0U, 2U, 3U}},
+                        },
+                    },
+                });
+            }
+        }
+
+        auto cooked_scene = omega::runtime::LoadCookedSandboxSceneFromPackage(pkg);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(cooked_scene.has_value() && cfg.has_value(),
+            "W13-3 45-cell cooked sandbox scene and config initialize cleanly");
+        if (cooked_scene && cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                false, std::nullopt, std::move(*cooked_scene));
+            Check(created.has_value(),
+                "W13-3 OmegaApp --3d-sandbox boots 45-cell walkable level via static batching");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto snap = app.sandbox_3d_snapshot();
+                Check(snap.has_value() &&
+                          snap->uses_loaded_level_geometry &&
+                          snap->uses_cooked_package_geometry &&
+                          snap->loaded_level_cell_count == 45U &&
+                          snap->loaded_level_rendered_cell_count == 45U &&
+                          snap->level_mesh_count > 0U &&
+                          snap->level_mesh_count <= 40U &&
+                          snap->collision_triangle_count == 90U &&
+                          snap->loaded_level_texture_count == 0U &&
+                          snap->player_state.grounded,
+                    "W13-3 45-cell level batches all 45 cells into <= 40 GPU meshes with full collision");
+
+                auto run2 = app.Run(2, -1,
+                    omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                auto stepped = app.StepSandbox3D({.move_forward = 1.0F}, 1.0F / 60.0F);
+                auto frame = Access::CaptureCurrentFrame(app);
+                Check(run2.has_value() && run2->rendered_frames == 2 &&
+                          stepped.has_value() && frame.has_value() && !frame->empty() &&
+                          CountNonClearPixels(*frame) > 0U,
+                    "W13-3 45-cell batched level renders non-clear D3D12 frame and steps cleanly");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 2U ==
+                              gpu_before.textures.resident_slots,
+                    "W13-3 45-cell batched level teardown releases all batched GPU meshes and textures cleanly");
+            }
+        }
+    }
+
+    // Test 2: Synthetic ISO9660 with PS2 GS PSMCT32-swizzled Indexed8+Packed32 &
+    //         Indexed4+Packed32 .TDX textures + mixed valid/UnsupportedVariant VUM cells.
+    {
+        const std::vector<std::byte> col0 = MakeIsoWalkableFloorCol(40.0F, 0.0F);
+        const std::vector<std::byte> col1 = MakeIsoWalkableFloorCol(30.0F, 0.0F);
+        const std::vector<std::byte> vum0_valid = MakeIsoVumWithVisualGeometry("SWZ8.TDX");
+        const std::vector<std::byte> vum1_unsp = MakeIsoVumWithUnsupportedStcycl("SWZ4.TDX");
+
+        const std::array<IsoHogMember, 2U> cell0_members{
+            IsoHogMember{.name = "CELL0.VUM", .payload = vum0_valid},
+            IsoHogMember{.name = "FLOOR0.COL", .payload = col0},
+        };
+        const std::array<IsoHogMember, 2U> cell1_members{
+            IsoHogMember{.name = "CELL1.VUM", .payload = vum1_unsp},
+            IsoHogMember{.name = "FLOOR1.COL", .payload = col1},
+        };
+        const std::vector<std::byte> cell0_hog = MakeIsoMultiMemberHog(cell0_members, 11U);
+        const std::vector<std::byte> cell1_hog = MakeIsoMultiMemberHog(cell1_members, 11U);
+        const std::array<IsoHogMember, 2U> data_members{
+            IsoHogMember{.name = "CELL0.HOG", .payload = cell0_hog},
+            IsoHogMember{.name = "CELL1.HOG", .payload = cell1_hog},
+        };
+        const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+        const std::vector<std::byte> pop_bytes =
+            MakeIsoMultiCellPopWithObjects({"CELL0.VUM", "CELL1.VUM"});
+
+        const std::vector<std::byte> tdx_idx8_swz = MakeIsoSwizzledIndexed8Tdx32x32();
+        const std::vector<std::byte> tdx_idx4_swz = MakeIsoSwizzledIndexed4Tdx32x32();
+        const std::array<IsoHogMember, 2U> tex_members{
+            IsoHogMember{.name = "SWZ8.TDX", .payload = tdx_idx8_swz},
+            IsoHogMember{.name = "SWZ4.TDX", .payload = tdx_idx4_swz},
+        };
+        const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+        const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+
+        SyntheticIsoDir iso_root{
+            .name = "",
+            .files = {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = IsoBytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = IsoBytes("synthetic boot placeholder"),
+                },
+            },
+            .subdirs = {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs = {
+                        SyntheticIsoDir{
+                            .name = "MINSK",
+                            .files = {
+                                SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                                SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                                SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                                SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                            },
+                            .subdirs = {},
+                        },
+                    },
+                },
+            },
+        };
+
+        const std::filesystem::path iso_path = work_dir / "synthetic_minsk_psmct32.iso";
+        Check(WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)),
+            "W13-3 PSMCT32 synthetic ISO9660 image writes to temp directory");
+
+        omega::runtime::LaunchOptions start_opts{};
+        start_opts.data_root = iso_path;
+        start_opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(start_opts);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(started.has_value() && cfg.has_value(),
+            "W13-3 PSMCT32 ISO StartContent and config initialize cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(),
+                "W13-3 OmegaApp --3d-sandbox boots from PSMCT32-swizzled ISO9660 image");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto snap = app.sandbox_3d_snapshot();
+                Check(snap.has_value() &&
+                          snap->uses_loaded_level_geometry &&
+                          snap->loaded_level_cell_count == 2U &&
+                          snap->loaded_level_rendered_cell_count == 2U &&
+                          snap->level_mesh_count == 2U &&
+                          snap->environment_textured &&
+                          snap->uses_loaded_level_texture &&
+                          snap->loaded_level_texture_count == 2U &&
+                          snap->loaded_level_texture_width == 32U &&
+                          snap->loaded_level_texture_height == 32U &&
+                          snap->provisional_visual_total_cells == 2U &&
+                          snap->provisional_visual_decoded_cells == 1U &&
+                          snap->provisional_visual_mesh_count >= 1U,
+                    "W13-3 PSMCT32 ISO sandbox streams both 32x32 Indexed8+Indexed4 swizzled textures and decodes 1/2 mixed VUM cells");
+
+                auto run2 = app.Run(2, -1,
+                    omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                const auto draw_list = Access::ActiveMeshDrawList(app);
+                const auto cmds = draw_list.commands();
+                Check(cmds.size() >= 2U &&
+                          cmds[0U].texture.valid() &&
+                          cmds[1U].texture.valid() &&
+                          cmds[0U].texture != cmds[1U].texture,
+                    "W13-3 multi-texture sandbox binds distinct uploaded PS2 GS textures across environment cells");
+
+                auto stepped = app.StepSandbox3D({.move_forward = 1.0F}, 1.0F / 60.0F);
+                const auto draw_list_after_step = Access::ActiveMeshDrawList(app);
+                const auto cmds_after = draw_list_after_step.commands();
+                auto frame = Access::CaptureCurrentFrame(app);
+                Check(run2.has_value() && run2->rendered_frames == 2 &&
+                          stepped.has_value() &&
+                          cmds_after.size() >= 2U &&
+                          cmds_after[0U].texture.valid() &&
+                          cmds_after[1U].texture.valid() &&
+                          cmds_after[0U].texture != cmds_after[1U].texture &&
+                          frame.has_value() && !frame->empty() &&
+                          CountNonClearPixels(*frame) > 0U,
+                    "W13-3 PSMCT32 ISO sandbox preserves multi-texture draw bindings across steps and renders non-clear D3D12 frame");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 3U ==
+                              gpu_before.textures.resident_slots,
+                    "W13-3 PSMCT32 ISO sandbox teardown releases all GPU meshes, both level textures, and HUD texture cleanly");
+            }
+        }
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove_all(work_dir, rm_ec);
+}
 } // namespace
 
 int main()
@@ -5306,6 +5898,7 @@ int main()
     TestLiveBriefingRoomAndInteractiveControlsEditor(settings);
     TestRemoteThrowableDetonationDoesNotEcho(settings);
     TestSyntheticIsoAndCookedLevelLiveAssets(settings);
+    TestWave13AllCellBatchingAndPsmct32IsoTextures(settings);
 
     if (failures != 0)
     {

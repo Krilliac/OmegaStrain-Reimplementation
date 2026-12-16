@@ -209,9 +209,14 @@ struct Sandbox3DSnapshot
     bool uses_loaded_level_texture = false;
     std::uint32_t loaded_level_texture_width = 0U;
     std::uint32_t loaded_level_texture_height = 0U;
+    std::uint32_t loaded_level_cell_count = 0U;
+    std::uint32_t loaded_level_rendered_cell_count = 0U;
+    std::uint32_t loaded_level_texture_count = 0U;
     bool uses_loaded_level_audio = false;
     std::uint32_t loaded_level_audio_clip_count = 0U;
     std::uint32_t provisional_visual_mesh_count = 0U;
+    std::uint32_t provisional_visual_decoded_cells = 0U;
+    std::uint32_t provisional_visual_total_cells = 0U;
     std::uint32_t provisional_pop_npc_spawn_count = 0U;
     std::uint32_t provisional_pop_nav_node_count = 0U;
     std::uint64_t completed_steps = 0U;
@@ -653,6 +658,7 @@ private:
         static constexpr std::size_t kMaximumSandboxTriggers = 8U;
         static constexpr std::size_t kMaxVisibleSandboxProjectiles = 8U;
         static constexpr std::size_t kMaximumSandboxRemotePeers = 3U;
+        static constexpr std::size_t kMaximumSandboxLevelTextures = 8U;
 
         Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
         runtime::FreeFlyPose free_fly_pose{};
@@ -773,9 +779,14 @@ private:
         std::array<runtime::RenderMeshColorRgba8,
             runtime::kMaximumRenderMeshDrawsPerFrame>
             environment_colors{};
+        std::array<std::uint8_t, runtime::kMaximumRenderMeshDrawsPerFrame>
+            environment_texture_indices{};
         std::size_t environment_mesh_count = 0U;
 
         runtime::RenderTextureHandle environment_texture_handle{};
+        std::array<runtime::RenderTextureHandle, kMaximumSandboxLevelTextures>
+            extra_environment_texture_handles{};
+        std::size_t extra_environment_texture_count = 0U;
         runtime::RenderTextureHandle hud_texture_handle{};
         runtime::RenderDrawList hud_draw_list{};
         std::vector<std::byte> hud_pixels{};
@@ -852,9 +863,14 @@ private:
         bool uses_loaded_level_texture = false;
         std::uint32_t loaded_level_texture_width = 0U;
         std::uint32_t loaded_level_texture_height = 0U;
+        std::uint32_t loaded_level_cell_count = 0U;
+        std::uint32_t loaded_level_rendered_cell_count = 0U;
+        std::uint32_t loaded_level_texture_count = 0U;
         bool uses_loaded_level_audio = false;
         std::uint32_t loaded_level_audio_clip_count = 0U;
         std::uint32_t provisional_visual_mesh_count = 0U;
+        std::uint32_t provisional_visual_decoded_cells = 0U;
+        std::uint32_t provisional_visual_total_cells = 0U;
         std::uint32_t provisional_pop_npc_spawn_count = 0U;
         std::uint32_t provisional_pop_nav_node_count = 0U;
         runtime::CookedGenerationId cooked_cache_generation = 0U;
