@@ -1,0 +1,496 @@
+cmake_minimum_required(VERSION 3.28)
+
+if(NOT DEFINED OMEGA_ASSETC_EXECUTABLE OR OMEGA_ASSETC_EXECUTABLE STREQUAL "")
+    message(FATAL_ERROR "OMEGA_ASSETC_EXECUTABLE is required")
+endif()
+if(NOT IS_ABSOLUTE "${OMEGA_ASSETC_EXECUTABLE}" OR
+   NOT EXISTS "${OMEGA_ASSETC_EXECUTABLE}" OR
+   IS_DIRECTORY "${OMEGA_ASSETC_EXECUTABLE}")
+    message(FATAL_ERROR "OMEGA_ASSETC_EXECUTABLE must name an existing absolute file")
+endif()
+if(NOT DEFINED OMEGA_TEST_WORK_ROOT OR OMEGA_TEST_WORK_ROOT STREQUAL "")
+    message(FATAL_ERROR "OMEGA_TEST_WORK_ROOT is required")
+endif()
+
+find_program(OMEGA_PYTHON_EXECUTABLE NAMES python3 python REQUIRED)
+
+file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")
+file(MAKE_DIRECTORY "${OMEGA_TEST_WORK_ROOT}")
+
+set(fixture_gen_script "${OMEGA_TEST_WORK_ROOT}/make_assetc_fixtures.py")
+file(WRITE "${fixture_gen_script}" [=[
+import pathlib, struct, sys
+
+root = pathlib.Path(sys.argv[1])
+strict_tree = root / "canary_strict_tree_54321"
+mixed_tree = root / "canary_mixed_tree_98765"
+strict_tree.mkdir(parents=True, exist_ok=True)
+mixed_tree.mkdir(parents=True, exist_ok=True)
+
+def make_synthetic_col() -> bytes:
+    buf = bytearray(176)
+    buf[0:3] = b"COL"
+    buf[3] = 5
+    struct.pack_into("<11I", buf, 4, 0, 48, 1, 48, 1, 96, 3, 112, 160, 1, 176)
+    struct.pack_into("<8f", buf, 48, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0)
+    struct.pack_into("<2I", buf, 80, 1, 160)
+    struct.pack_into("<I4HI", buf, 96, 0x7F800000, 0, 1, 2, 0xFFFF, 0xA5A55A5A)
+    struct.pack_into("<12f", buf, 112,
+        0.0, 0.0, 0.0, 1.0,
+        1.0, 0.0, 0.0, 1.0,
+        0.0, 1.0, 0.0, 1.0)
+    struct.pack_into("<I", buf, 160, 0)
+    return bytes(buf)
+
+def make_synthetic_vag() -> bytes:
+    buf = bytearray(48 + 16)
+    buf[0:4] = b"VAGp"
+    struct.pack_into(">IIII", buf, 4, 0x20, 0, 16, 22050)
+    return bytes(buf)
+
+def make_synthetic_tdx() -> bytes:
+    width, height = 16, 16
+    desc_bytes = 128
+    primary_base = 0x20
+    secondary_base = 0x20
+    primary_start = primary_base + desc_bytes
+    plane_bytes = width * height * 3
+    stride = primary_start + plane_bytes
+    buf = bytearray(64 + stride)
+    struct.pack_into("<8H", buf, 0x00, 5, 0, width, height, 24, 0x01, 1, plane_bytes // 256)
+    struct.pack_into("<3H", buf, 0x22, 1, 1, 0)
+    struct.pack_into("<2HI", buf, 0x34, desc_bytes, 0, stride)
+    blk = 64
+    struct.pack_into("<I", buf, blk + 0x00, 0x20)
+    struct.pack_into("<2I", buf, blk + 0x18, primary_base, secondary_base)
+    obj = blk + primary_base + 0x20
+    struct.pack_into("<I", buf, obj + 0x04, 0x01 << 24)
+    struct.pack_into("<I", buf, obj + 0x20, width)
+    struct.pack_into("<I", buf, obj + 0x24, height)
+    struct.pack_into("<I", buf, obj + 0x40, plane_bytes // 4)
+    struct.pack_into("<I", buf, obj + 0x54, 0)
+    for i in range(plane_bytes):
+        buf[blk + primary_start + i] = (0x41 + i) & 0xFF
+    return bytes(buf)
+
+def make_synthetic_vum() -> bytes:
+    names_end = 132
+    materials_end = 316
+    payload_a = 368
+    payload_b = 384
+    primary_end = 432
+    meta_t = materials_end
+    meta_q = materials_end + 16
+    meta_p = materials_end + 32
+    inactive = 0xFFFFFFFF
+
+    buf = bytearray(448)
+    buf[0:4] = b"VUMS"
+    struct.pack_into("<I", buf, 4, 2)
+    struct.pack_into("<5I", buf, 12, 3, 1, 2, 2, 1)
+    struct.pack_into("<5I", buf, 80, names_end, materials_end, primary_end, payload_a, payload_b)
+    buf[112:120] = b"BASE.TDX"
+    buf[121:131] = b"DETAIL.TDX"
+
+    def write_material(off: int, ids: tuple[int, ...]) -> None:
+        buf[off:off + 4] = b"MTRL"
+        struct.pack_into("<I", buf, off + 68, inactive)
+        struct.pack_into("<I", buf, off + 84, inactive)
+        for slot in range(3):
+            struct.pack_into("<I", buf, off + 56 + slot * 4, ids[slot] if slot < len(ids) else inactive)
+            struct.pack_into("<I", buf, off + 72 + slot * 4, inactive)
+        struct.pack_into("<I", buf, off + 72, 2)
+        if len(ids) == 3:
+            struct.pack_into("<I", buf, off + 76, 12)
+            struct.pack_into("<I", buf, off + 80, 14)
+        struct.pack_into("<I", buf, off + 88, len(ids))
+
+    write_material(names_end, (0,))
+    write_material(names_end + 92, (1, 0, 1))
+    struct.pack_into("<I", buf, meta_t + 8, meta_q)
+    struct.pack_into("<I", buf, meta_q + 4, payload_a)
+    struct.pack_into("<I", buf, payload_a + 4, payload_b + 16)
+    struct.pack_into("<I", buf, meta_q + 12, payload_b + 32)
+    struct.pack_into("<I", buf, meta_p, payload_b + 36)
+    struct.pack_into("<I", buf, meta_p + 8, payload_b + 40)
+    struct.pack_into("<I", buf, meta_p + 12, payload_b + 44)
+    return bytes(buf)
+
+col_bytes = make_synthetic_col()
+vag_bytes = make_synthetic_vag()
+tdx_bytes = make_synthetic_tdx()
+vum_bytes = make_synthetic_vum()
+tbl_bytes = bytes([0xA5] * 128 + [0] * 16)
+
+# Strict tree: valid .col + valid .vag + inspection-only .tbl
+(strict_tree / "canary_level_secret.col").write_bytes(col_bytes)
+(strict_tree / "canary_audio_secret.vag").write_bytes(vag_bytes)
+(strict_tree / "canary_table_secret.tbl").write_bytes(tbl_bytes)
+
+# Mixed tree: all 4 cookable families + inspection-only .tbl + unsupported .dat + malformed .col
+(mixed_tree / "canary_geom_secret.col").write_bytes(col_bytes)
+(mixed_tree / "canary_sound_secret.vag").write_bytes(vag_bytes)
+(mixed_tree / "canary_tex_secret.tdx").write_bytes(tdx_bytes)
+(mixed_tree / "canary_mat_secret.vum").write_bytes(vum_bytes)
+(mixed_tree / "canary_passive_secret.tbl").write_bytes(tbl_bytes)
+(mixed_tree / "canary_unknown_secret.dat").write_bytes(b"SECRET_CANARY_BYTES")
+(mixed_tree / "canary_corrupt_secret.col").write_bytes(b"BAD_COL_PAYLOAD")
+]=])
+
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${fixture_gen_script}" "${OMEGA_TEST_WORK_ROOT}"
+    RESULT_VARIABLE gen_rc
+    OUTPUT_VARIABLE gen_out
+    ERROR_VARIABLE gen_err
+)
+if(NOT gen_rc STREQUAL "0")
+    message(FATAL_ERROR "fixture generation failed (rc=${gen_rc}): ${gen_out}\n${gen_err}")
+endif()
+
+function(normalize_text out_var raw_text)
+    string(REPLACE "\r\n" "\n" norm "${raw_text}")
+    string(REPLACE "\r" "\n" norm "${norm}")
+    set(${out_var} "${norm}" PARENT_SCOPE)
+endfunction()
+
+function(assert_no_canary text context)
+    foreach(needle IN ITEMS "canary_" "SECRET_CANARY_BYTES" "${OMEGA_TEST_WORK_ROOT}")
+        string(FIND "${text}" "${needle}" pos)
+        if(NOT pos EQUAL -1)
+            message(FATAL_ERROR "${context}: leaked canary token '${needle}' in output:\n${text}")
+        endif()
+    endforeach()
+endfunction()
+
+set(strict_tree "${OMEGA_TEST_WORK_ROOT}/canary_strict_tree_54321")
+set(mixed_tree "${OMEGA_TEST_WORK_ROOT}/canary_mixed_tree_98765")
+set(strict_pkg "${OMEGA_TEST_WORK_ROOT}/canary_strict_pkg.oocook")
+set(strict_fail_pkg "${OMEGA_TEST_WORK_ROOT}/canary_strict_fail_pkg.oocook")
+set(mixed_pkg "${OMEGA_TEST_WORK_ROOT}/canary_mixed_pkg.oocook")
+set(corrupt_pkg "${OMEGA_TEST_WORK_ROOT}/canary_corrupt_pkg.oocook")
+set(export_dir "${OMEGA_TEST_WORK_ROOT}/canary_export_out")
+
+# ---------------------------------------------------------------------------
+# 1. cook-tree --strict succeeds on valid + inspection-only tree
+# ---------------------------------------------------------------------------
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-tree "${strict_tree}" --output "${strict_pkg}" --strict
+    RESULT_VARIABLE rc
+    OUTPUT_VARIABLE out
+    ERROR_VARIABLE err
+    TIMEOUT 15
+)
+normalize_text(out "${out}")
+normalize_text(err "${err}")
+if(NOT rc STREQUAL "0" OR NOT err STREQUAL "")
+    message(FATAL_ERROR "strict cook-tree failed (rc=${rc}): stdout=[${out}] stderr=[${err}]")
+endif()
+assert_no_canary("${out}" "strict cook-tree stdout")
+assert_no_canary("${err}" "strict cook-tree stderr")
+
+string(JSON s_ver GET "${out}" schema_version)
+string(JSON s_cmd GET "${out}" command)
+string(JSON s_chunks GET "${out}" chunk_count)
+string(JSON s_insp GET "${out}" inspection_only_files)
+string(JSON s_unsup GET "${out}" unsupported_files)
+string(JSON s_fail GET "${out}" failed_files)
+string(JSON s_bytes GET "${out}" package_bytes)
+string(JSON s_sha GET "${out}" sha256)
+string(JSON s_spatial GET "${out}" chunk_counts spatial_mesh)
+string(JSON s_pcm GET "${out}" chunk_counts mono_pcm16)
+if(NOT s_ver STREQUAL "1" OR
+   NOT s_cmd STREQUAL "cook-tree" OR
+   NOT s_chunks STREQUAL "2" OR
+   NOT s_insp STREQUAL "1" OR
+   NOT s_unsup STREQUAL "0" OR
+   NOT s_fail STREQUAL "0" OR
+   NOT s_spatial STREQUAL "1" OR
+   NOT s_pcm STREQUAL "1")
+    message(FATAL_ERROR "strict cook-tree manifest mismatch: ${out}")
+endif()
+string(LENGTH "${s_sha}" s_sha_len)
+if(NOT s_sha_len EQUAL 64)
+    message(FATAL_ERROR "expected 64-char sha256 hex digest, got: ${s_sha}")
+endif()
+
+# ---------------------------------------------------------------------------
+# 2. verify-package matches sha256 and package_bytes identically
+# ---------------------------------------------------------------------------
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" verify-package "${strict_pkg}"
+    RESULT_VARIABLE rc_v
+    OUTPUT_VARIABLE out_v
+    ERROR_VARIABLE err_v
+    TIMEOUT 15
+)
+normalize_text(out_v "${out_v}")
+normalize_text(err_v "${err_v}")
+if(NOT rc_v STREQUAL "0" OR NOT err_v STREQUAL "")
+    message(FATAL_ERROR "verify-package failed (rc=${rc_v}): stdout=[${out_v}] stderr=[${err_v}]")
+endif()
+assert_no_canary("${out_v}" "verify-package stdout")
+assert_no_canary("${err_v}" "verify-package stderr")
+
+string(JSON v_valid GET "${out_v}" valid)
+string(JSON v_chunks GET "${out_v}" chunk_count)
+string(JSON v_bytes GET "${out_v}" package_bytes)
+string(JSON v_sha GET "${out_v}" sha256)
+if((NOT v_valid STREQUAL "ON" AND NOT v_valid STREQUAL "true") OR
+   NOT v_chunks STREQUAL "2" OR
+   NOT v_bytes STREQUAL "${s_bytes}" OR
+   NOT v_sha STREQUAL "${s_sha}")
+    message(FATAL_ERROR "verify-package summary mismatch: ${out_v}")
+endif()
+
+# ---------------------------------------------------------------------------
+# 3. 1-bit flip causes verify-package failure (exit != 0, empty stdout)
+# ---------------------------------------------------------------------------
+set(flip_script "${OMEGA_TEST_WORK_ROOT}/flip_bit.py")
+file(WRITE "${flip_script}" [=[
+import pathlib, sys
+src = bytearray(pathlib.Path(sys.argv[1]).read_bytes())
+src[-1] ^= 0x01
+pathlib.Path(sys.argv[2]).write_bytes(bytes(src))
+]=])
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${flip_script}" "${strict_pkg}" "${corrupt_pkg}"
+    RESULT_VARIABLE flip_rc
+)
+if(NOT flip_rc STREQUAL "0")
+    message(FATAL_ERROR "flip_bit helper failed")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" verify-package "${corrupt_pkg}"
+    RESULT_VARIABLE rc_bad
+    OUTPUT_VARIABLE out_bad
+    ERROR_VARIABLE err_bad
+    TIMEOUT 15
+)
+if(rc_bad STREQUAL "0" OR NOT out_bad STREQUAL "")
+    message(FATAL_ERROR "1-bit flipped package must fail verify-package with empty stdout (rc=${rc_bad})")
+endif()
+assert_no_canary("${err_bad}" "corrupt verify-package stderr")
+
+# ---------------------------------------------------------------------------
+# 4. export-package emits valid glTF (.glb) and RIFF/WAVE (.wav) files
+# ---------------------------------------------------------------------------
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" export-package "${strict_pkg}" --out-dir "${export_dir}"
+    RESULT_VARIABLE rc_exp
+    OUTPUT_VARIABLE out_exp
+    ERROR_VARIABLE err_exp
+    TIMEOUT 15
+)
+normalize_text(out_exp "${out_exp}")
+normalize_text(err_exp "${err_exp}")
+if(NOT rc_exp STREQUAL "0" OR NOT err_exp STREQUAL "")
+    message(FATAL_ERROR "export-package failed (rc=${rc_exp}): stdout=[${out_exp}] stderr=[${err_exp}]")
+endif()
+assert_no_canary("${out_exp}" "export-package stdout")
+assert_no_canary("${err_exp}" "export-package stderr")
+
+string(JSON e_glb GET "${out_exp}" exported_glb)
+string(JSON e_wav GET "${out_exp}" exported_wav)
+string(JSON e_skip GET "${out_exp}" skipped_chunks)
+if(NOT e_glb STREQUAL "1" OR NOT e_wav STREQUAL "1" OR NOT e_skip STREQUAL "0")
+    message(FATAL_ERROR "export-package count mismatch: ${out_exp}")
+endif()
+
+set(verify_exports_script "${OMEGA_TEST_WORK_ROOT}/verify_exports.py")
+file(WRITE "${verify_exports_script}" [=[
+import pathlib, struct, sys
+out_dir = pathlib.Path(sys.argv[1])
+glb_path = out_dir / "chunk_0000.glb"
+wav_path = out_dir / "chunk_0001.wav"
+assert glb_path.is_file(), "missing chunk_0000.glb"
+assert wav_path.is_file(), "missing chunk_0001.wav"
+glb = glb_path.read_bytes()
+assert len(glb) >= 20, f"glb too short: {len(glb)}"
+magic, version, total_len = struct.unpack_from("<4sII", glb, 0)
+assert magic == b"glTF" and version == 2 and total_len == len(glb), f"bad glb header: {magic!r} v={version} len={total_len}/{len(glb)}"
+wav = wav_path.read_bytes()
+assert len(wav) >= 44, f"wav too short: {len(wav)}"
+riff, riff_size, wave = struct.unpack_from("<4sI4s", wav, 0)
+assert riff == b"RIFF" and wave == b"WAVE" and riff_size + 8 == len(wav), f"bad wav header: {riff!r} {wave!r}"
+]=])
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_exports_script}" "${export_dir}"
+    RESULT_VARIABLE exp_verify_rc
+    OUTPUT_VARIABLE exp_verify_out
+    ERROR_VARIABLE exp_verify_err
+)
+if(NOT exp_verify_rc STREQUAL "0")
+    message(FATAL_ERROR "exported file header verification failed: ${exp_verify_out}\n${exp_verify_err}")
+endif()
+
+# ---------------------------------------------------------------------------
+# 5. Mixed tree: --strict rejects unsupported/failed files without writing pkg;
+#    non-strict cooks all 4 families (.col/.vum/.tdx/.vag) and reports counts
+# ---------------------------------------------------------------------------
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-tree "${mixed_tree}" --output "${strict_fail_pkg}" --strict
+    RESULT_VARIABLE rc_sf
+    OUTPUT_VARIABLE out_sf
+    ERROR_VARIABLE err_sf
+    TIMEOUT 15
+)
+if(NOT rc_sf STREQUAL "2" OR NOT out_sf STREQUAL "")
+    message(FATAL_ERROR "mixed tree --strict expected rc=2 and empty stdout (rc=${rc_sf})")
+endif()
+if(EXISTS "${strict_fail_pkg}")
+    message(FATAL_ERROR "failed --strict cook-tree must not create output package")
+endif()
+assert_no_canary("${err_sf}" "strict-fail stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-tree "${mixed_tree}" --output "${mixed_pkg}"
+    RESULT_VARIABLE rc_m
+    OUTPUT_VARIABLE out_m
+    ERROR_VARIABLE err_m
+    TIMEOUT 15
+)
+normalize_text(out_m "${out_m}")
+normalize_text(err_m "${err_m}")
+if(NOT rc_m STREQUAL "0" OR NOT err_m STREQUAL "")
+    message(FATAL_ERROR "non-strict mixed cook-tree failed (rc=${rc_m}): stdout=[${out_m}] stderr=[${err_m}]")
+endif()
+assert_no_canary("${out_m}" "mixed cook-tree stdout")
+assert_no_canary("${err_m}" "mixed cook-tree stderr")
+
+string(JSON m_chunks GET "${out_m}" chunk_count)
+string(JSON m_insp GET "${out_m}" inspection_only_files)
+string(JSON m_unsup GET "${out_m}" unsupported_files)
+string(JSON m_fail GET "${out_m}" failed_files)
+string(JSON m_sp GET "${out_m}" chunk_counts spatial_mesh)
+string(JSON m_mc GET "${out_m}" chunk_counts material_catalog)
+string(JSON m_tx GET "${out_m}" chunk_counts texture_storage)
+string(JSON m_pc GET "${out_m}" chunk_counts mono_pcm16)
+if(NOT m_chunks STREQUAL "4" OR
+   NOT m_insp STREQUAL "1" OR
+   NOT m_unsup STREQUAL "1" OR
+   NOT m_fail STREQUAL "1" OR
+   NOT m_sp STREQUAL "1" OR
+   NOT m_mc STREQUAL "1" OR
+   NOT m_tx STREQUAL "1" OR
+   NOT m_pc STREQUAL "1")
+    message(FATAL_ERROR "mixed cook-tree manifest mismatch: ${out_m}")
+endif()
+
+# Export mixed package: chunk_0000.glb + chunk_0003.wav, skipping MaterialCatalog + TextureStorage.
+set(mixed_export_dir "${OMEGA_TEST_WORK_ROOT}/canary_mixed_export_out")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" export-package "${mixed_pkg}" --out-dir "${mixed_export_dir}"
+    RESULT_VARIABLE rc_mexp
+    OUTPUT_VARIABLE out_mexp
+    ERROR_VARIABLE err_mexp
+    TIMEOUT 15
+)
+normalize_text(out_mexp "${out_mexp}")
+normalize_text(err_mexp "${err_mexp}")
+if(NOT rc_mexp STREQUAL "0" OR NOT err_mexp STREQUAL "")
+    message(FATAL_ERROR "mixed export-package failed (rc=${rc_mexp}): stdout=[${out_mexp}] stderr=[${err_mexp}]")
+endif()
+assert_no_canary("${out_mexp}" "mixed export-package stdout")
+string(JSON me_glb GET "${out_mexp}" exported_glb)
+string(JSON me_wav GET "${out_mexp}" exported_wav)
+string(JSON me_skip GET "${out_mexp}" skipped_chunks)
+if(NOT me_glb STREQUAL "1" OR NOT me_wav STREQUAL "1" OR NOT me_skip STREQUAL "2")
+    message(FATAL_ERROR "mixed export-package count mismatch: ${out_mexp}")
+endif()
+if(NOT EXISTS "${mixed_export_dir}/chunk_0000.glb" OR NOT EXISTS "${mixed_export_dir}/chunk_0003.wav")
+    message(FATAL_ERROR "mixed export-package missing deterministic chunk_0000.glb / chunk_0003.wav")
+endif()
+
+# Verify usage error returns rc=64 with empty stdout.
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-tree "${strict_tree}" --bogus "${strict_pkg}"
+    RESULT_VARIABLE rc_usage
+    OUTPUT_VARIABLE out_usage
+    ERROR_VARIABLE err_usage
+    TIMEOUT 10
+)
+if(NOT rc_usage STREQUAL "64" OR NOT out_usage STREQUAL "")
+    message(FATAL_ERROR "bad flag expected rc=64 and empty stdout (got rc=${rc_usage})")
+endif()
+assert_no_canary("${err_usage}" "usage error stderr")
+
+# Verify repeat cook-tree determinism (identical sha256 and package_bytes).
+set(strict_pkg_repeat "${OMEGA_TEST_WORK_ROOT}/canary_strict_pkg_repeat.oocook")
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-tree "${strict_tree}" --output "${strict_pkg_repeat}" --strict
+    RESULT_VARIABLE rc_rep
+    OUTPUT_VARIABLE out_rep
+    ERROR_VARIABLE err_rep
+    TIMEOUT 15
+)
+normalize_text(out_rep "${out_rep}")
+normalize_text(err_rep "${err_rep}")
+if(NOT rc_rep STREQUAL "0" OR NOT err_rep STREQUAL "")
+    message(FATAL_ERROR "repeat cook-tree failed (rc=${rc_rep})")
+endif()
+string(JSON rep_sha GET "${out_rep}" sha256)
+string(JSON rep_bytes GET "${out_rep}" package_bytes)
+if(NOT rep_sha STREQUAL "${s_sha}" OR NOT rep_bytes STREQUAL "${s_bytes}")
+    message(FATAL_ERROR "repeat cook-tree not bit-deterministic: ${out_rep}")
+endif()
+
+# Verify symlink/junction rejection on --out-dir and inside <source-dir>.
+set(link_test_script "${OMEGA_TEST_WORK_ROOT}/make_link.py")
+file(WRITE "${link_test_script}" [=[
+import os, pathlib, subprocess, sys
+mode, link_path_str, target_path_str = sys.argv[1], sys.argv[2], sys.argv[3]
+link_path = pathlib.Path(link_path_str)
+target_path = pathlib.Path(target_path_str)
+if os.name == "nt":
+    res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+                         capture_output=True, text=True)
+    sys.exit(res.returncode)
+else:
+    os.symlink(target_path, link_path, target_is_directory=(mode == "dir"))
+]=])
+set(link_target_dir "${OMEGA_TEST_WORK_ROOT}/canary_link_target")
+set(link_out_dir "${OMEGA_TEST_WORK_ROOT}/canary_link_out")
+file(MAKE_DIRECTORY "${link_target_dir}")
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${link_test_script}" dir "${link_out_dir}" "${link_target_dir}"
+    RESULT_VARIABLE link_rc
+)
+if(NOT link_rc STREQUAL "0")
+    message(FATAL_ERROR "failed to create test junction/symlink for --out-dir (rc=${link_rc})")
+endif()
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" export-package "${strict_pkg}" --out-dir "${link_out_dir}"
+    RESULT_VARIABLE rc_link_exp
+    OUTPUT_VARIABLE out_link_exp
+    ERROR_VARIABLE err_link_exp
+    TIMEOUT 10
+)
+if(NOT rc_link_exp STREQUAL "1" OR NOT out_link_exp STREQUAL "")
+    message(FATAL_ERROR "export-package must reject symlink/junction --out-dir with rc=1 (got rc=${rc_link_exp})")
+endif()
+assert_no_canary("${err_link_exp}" "junction export-package stderr")
+
+set(link_src_tree "${OMEGA_TEST_WORK_ROOT}/canary_link_src_tree")
+file(MAKE_DIRECTORY "${link_src_tree}")
+set(link_src_child "${link_src_tree}/canary_junction_child")
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${link_test_script}" dir "${link_src_child}" "${link_target_dir}"
+    RESULT_VARIABLE link_rc2
+)
+if(NOT link_rc2 STREQUAL "0")
+    message(FATAL_ERROR "failed to create test junction/symlink inside source tree (rc=${link_rc2})")
+endif()
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-tree "${link_src_tree}" --output "${OMEGA_TEST_WORK_ROOT}/canary_link_out.oocook"
+    RESULT_VARIABLE rc_link_cook
+    OUTPUT_VARIABLE out_link_cook
+    ERROR_VARIABLE err_link_cook
+    TIMEOUT 10
+)
+if(NOT rc_link_cook STREQUAL "1" OR NOT out_link_cook STREQUAL "")
+    message(FATAL_ERROR "cook-tree must reject symlink/junction entry with rc=1 (got rc=${rc_link_cook})")
+endif()
+assert_no_canary("${err_link_cook}" "junction cook-tree stderr")
+
+file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

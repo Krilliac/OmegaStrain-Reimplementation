@@ -285,6 +285,9 @@ _FRONTEND_PRESENTATION_EDGES = frozenset(
 _CONTENT_EDGES = frozenset(
     {"omega_content", "omega_retail_formats", "omega_assets", "omega_core"}
 )
+_ASSETC_EDGES = frozenset(
+    {"omega_assetc", "omega_content", "omega_assets", "omega_core"}
+)
 _RUNTIME_EDGES = frozenset(
     {"omega_runtime", "omega_content", "omega_assets", "omega_core"}
 )
@@ -320,6 +323,12 @@ _APP_HOST_EDGES = frozenset(
 # path, module-syntax, PCSX2, and filesystem safety checks, but intentionally do
 # not receive shipping-library module-edge restrictions.
 MODULE_RULES = (
+    ModuleRule(
+        "native/apps/omega_assetc/",
+        "omega_assetc",
+        _ASSETC_EDGES,
+        platform_neutral=True,
+    ),
     ModuleRule("native/apps/openomega/sdl_", "omega_sdl_backend", _SDL_EDGES),
     ModuleRule("native/apps/openomega/", "openomega", _APP_CORE_EDGES),
     ModuleRule(

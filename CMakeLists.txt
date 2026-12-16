@@ -490,6 +490,21 @@ else()
     target_compile_options(omega_tool PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
 endif()
 
+add_executable(omega_assetc
+    native/apps/omega_assetc/assetc_commands.cpp
+    native/apps/omega_assetc/main.cpp
+)
+target_link_libraries(omega_assetc PRIVATE
+    omega_content
+    omega_core
+)
+target_compile_features(omega_assetc PRIVATE cxx_std_23)
+if(MSVC)
+    target_compile_options(omega_assetc PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+else()
+    target_compile_options(omega_assetc PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+endif()
+
 if(OMEGA_BUILD_RUNTIME)
     if(WIN32 AND MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
         if(NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -3962,6 +3977,17 @@ if(BUILD_TESTING)
     )
     set_tests_properties(omega_tool_asset_recon_process_contract PROPERTIES
         TIMEOUT 20
+        LABELS "integration"
+    )
+
+    add_test(NAME omega_assetc_process_contract
+        COMMAND "${CMAKE_COMMAND}"
+            "-DOMEGA_ASSETC_EXECUTABLE=$<TARGET_FILE:omega_assetc>"
+            "-DOMEGA_TEST_WORK_ROOT=${CMAKE_CURRENT_BINARY_DIR}/omega-assetc-process-contract"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_assetc_process_contract.cmake"
+    )
+    set_tests_properties(omega_assetc_process_contract PROPERTIES
+        TIMEOUT 15
         LABELS "integration"
     )
 

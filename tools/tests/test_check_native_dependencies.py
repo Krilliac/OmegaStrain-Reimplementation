@@ -1340,6 +1340,61 @@ constexpr int separated = 1'048'576;
         self.assertEqual(len(errors), 1)
         self.assertIn("native source root is missing", errors[0])
 
+    def test_omega_assetc_boundary_allows_content_core_assets_and_blocks_sdl_and_app(
+        self,
+    ) -> None:
+        checked, errors = self.check_sources(
+            {
+                "native/apps/omega_assetc/assetc_commands.h": (
+                    "#pragma once\n"
+                    "#include <iostream>\n"
+                    "#include <span>\n"
+                    "#include <string_view>\n"
+                ),
+                "native/apps/omega_assetc/assetc_commands.cpp": (
+                    '#include "assetc_commands.h"\n'
+                    '#include "omega/asset/cooked_asset_container.h"\n'
+                    '#include "omega/asset/interchange_exporters.h"\n'
+                    '#include "omega/content/asset_importer.h"\n'
+                ),
+                "native/apps/omega_assetc/main.cpp": (
+                    '#include "assetc_commands.h"\n'
+                    "#include <vector>\n"
+                ),
+            }
+        )
+        self.assertEqual(checked, 3)
+        self.assertEqual(errors, [])
+        rule = gate.module_rule(Path("native/apps/omega_assetc/main.cpp"))
+        self.assertIsNotNone(rule)
+        self.assertEqual(rule.name, "omega_assetc")
+        self.assertTrue(rule.platform_neutral)
+
+        forbidden_cases = (
+            ("#include <SDL3/SDL.h>\n", "includes unapproved external header"),
+            ("#include <windows.h>\n", "includes unapproved external header"),
+            ('#include "omega_app.h"\n', "includes unresolved local header"),
+            (
+                '#include "omega/runtime/launch_options.h"\n',
+                "omega_assetc includes forbidden dependency",
+            ),
+            (
+                '#include "omega/retail/col_decoder.h"\n',
+                "omega_assetc includes forbidden dependency",
+            ),
+            (
+                '#include "omega/frontend_presentation/retail_mission_ring.h"\n',
+                "omega_assetc includes forbidden dependency",
+            ),
+        )
+        for source, expected in forbidden_cases:
+            with self.subTest(source=source):
+                self.assert_rejected(
+                    "native/apps/omega_assetc/assetc_commands.cpp",
+                    source,
+                    expected,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
