@@ -34,6 +34,7 @@ struct LaunchOptions
     bool replay_capture = false;
     bool probe_only = false;
     bool start_diagnostic_play = false;
+    bool canonical_level_view = false;
     FrontEndPresentationMode front_end_presentation_mode =
         FrontEndPresentationMode::RetailRequired;
     bool show_help = false;

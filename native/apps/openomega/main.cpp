@@ -645,7 +645,11 @@ int main(const int argc, char** argv)
                        << " terrain_cells=" << content.level_manifest->terrain_cells.size()
                        << " spatial_meshes="
                        << content.level_content->spatial.terrain_cells.size()
-                       << " view=synthetic-spatial-wireframe\n";
+                       << " view="
+                       << (options->canonical_level_view
+                               ? "developer-canonical-level-viewer"
+                               : "synthetic-spatial-wireframe")
+                       << '\n';
         }
     }
 
@@ -752,12 +756,14 @@ int main(const int argc, char** argv)
             return omega::app::OmegaApp::Create(std::move(*config), *settings,
                 std::move(content), std::move(*native_persistence), debug_device,
                 options->front_end_presentation_mode,
-                std::move(*opening_movie_source));
+                std::move(*opening_movie_source),
+                options->canonical_level_view);
         }
         return omega::app::OmegaApp::Create(std::move(*config), *settings,
             std::move(content), std::move(*native_persistence), debug_device,
             options->front_end_presentation_mode,
-            std::move(options->opening_movie_path));
+            std::move(options->opening_movie_path),
+            options->canonical_level_view);
     }();
     if (!app)
     {

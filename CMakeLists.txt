@@ -201,6 +201,7 @@ add_library(omega_runtime STATIC
     native/src/runtime/canonical_level_scene.cpp
     native/src/runtime/canonical_level_scene_materials.cpp
     native/src/runtime/canonical_level_view_camera.cpp
+    native/src/runtime/canonical_level_viewer.cpp
     native/src/runtime/diagnostic_actor_scene.cpp
     native/src/runtime/level_texture_topology_preview.cpp
     native/src/runtime/config_service.cpp
@@ -2636,6 +2637,32 @@ if(BUILD_TESTING)
         COMMAND omega_canonical_level_view_camera_tests)
     set_tests_properties(omega_canonical_level_view_camera_tests PROPERTIES TIMEOUT 5)
 
+    add_executable(omega_canonical_level_viewer_tests
+        native/tests/canonical_level_viewer_tests.cpp
+    )
+    target_link_libraries(omega_canonical_level_viewer_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_canonical_level_viewer_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_canonical_level_viewer_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_canonical_level_viewer_tests
+        COMMAND omega_canonical_level_viewer_tests)
+    set_tests_properties(omega_canonical_level_viewer_tests PROPERTIES TIMEOUT 5)
+
     add_executable(omega_scene_structure_snapshot_tests
         native/tests/scene_structure_snapshot_tests.cpp
     )
@@ -2946,6 +2973,29 @@ if(BUILD_TESTING)
             )
         endif()
 
+        add_executable(omega_canonical_level_viewer_app_tests
+            native/tests/omega_canonical_level_viewer_app_tests.cpp
+        )
+        target_link_libraries(omega_canonical_level_viewer_app_tests PRIVATE omega_app_host)
+        if(MSVC)
+            target_compile_options(omega_canonical_level_viewer_app_tests PRIVATE
+                /W4
+                /WX
+                /permissive-
+                /Zc:__cplusplus
+                /Zc:preprocessor
+                /utf-8
+            )
+        else()
+            target_compile_options(omega_canonical_level_viewer_app_tests PRIVATE
+                -Wall
+                -Wextra
+                -Wpedantic
+                -Werror
+                -Wno-missing-field-initializers
+            )
+        endif()
+
         add_executable(omega_app_opening_movie_smoke
             native/tests/omega_app_opening_movie_smoke.cpp
         )
@@ -3013,6 +3063,15 @@ if(BUILD_TESTING)
 
             add_test(NAME omega_app_capture_smoke COMMAND omega_app_capture_smoke)
             set_tests_properties(omega_app_capture_smoke PROPERTIES
+                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+                TIMEOUT 20
+                RUN_SERIAL TRUE
+                LABELS "gpu;integration"
+            )
+
+            add_test(NAME omega_canonical_level_viewer_app_tests
+                COMMAND omega_canonical_level_viewer_app_tests)
+            set_tests_properties(omega_canonical_level_viewer_app_tests PROPERTIES
                 ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
                 TIMEOUT 20
                 RUN_SERIAL TRUE

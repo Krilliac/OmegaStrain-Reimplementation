@@ -129,10 +129,17 @@ private:
 
 std::expected<std::unique_ptr<OmegaApp::DiagnosticScenePresentation>, std::string>
 OmegaApp::BuildDiagnosticScenePresentation(
-    SdlGpuHost& host, const asset::SceneIR& scene)
+    SdlGpuHost& host, const asset::SceneIR& scene,
+    const runtime::RenderMeshRasterMode raster_mode)
 {
     static_assert(sizeof(std::unique_ptr<DiagnosticScenePresentation>) <
                   sizeof(DiagnosticScenePresentation));
+    if (raster_mode != runtime::RenderMeshRasterMode::Fill &&
+        raster_mode != runtime::RenderMeshRasterMode::Wireframe)
+    {
+        return std::unexpected(
+            std::string{"diagnostic scene raster mode is invalid"});
+    }
     if (scene.render_meshes.empty() != scene.mesh_instances.empty())
     {
         return std::unexpected(
@@ -227,7 +234,7 @@ OmegaApp::BuildDiagnosticScenePresentation(
                 .blue = 255U,
                 .alpha = 255U,
             },
-            .raster_mode = runtime::RenderMeshRasterMode::Fill,
+            .raster_mode = raster_mode,
         };
     }
     auto created_environment_draw_list = runtime::RenderMeshDrawList::Create(
@@ -276,26 +283,29 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
     const runtime::RuntimeSettings& settings, runtime::ContentStartupState content,
     NativePersistence native_persistence, const bool debug_device,
     const runtime::FrontEndPresentationMode presentation_mode,
-    std::optional<std::filesystem::path> opening_movie_path)
+    std::optional<std::filesystem::path> opening_movie_path,
+    const bool canonical_level_view)
 {
     OMEGA_DEBUG_BREAK_SUBSYSTEM_ENTRY("omega_app_host");
     return CreateWithTextureConfig(std::move(config), settings, std::move(content),
         std::make_unique<NativePersistence>(std::move(native_persistence)),
-        debug_device, {}, std::move(opening_movie_path), presentation_mode);
+        debug_device, {}, std::move(opening_movie_path), presentation_mode,
+        canonical_level_view);
 }
 
 std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore config,
     const runtime::RuntimeSettings& settings, runtime::ContentStartupState content,
     NativePersistence native_persistence, const bool debug_device,
     const runtime::FrontEndPresentationMode presentation_mode,
-    asset::OpeningMovieSource opening_movie_source)
+    asset::OpeningMovieSource opening_movie_source,
+    const bool canonical_level_view)
 {
     return CreateWithTextureConfigAndOpeningMoviePlayback(std::move(config), settings,
         std::move(content),
         std::make_unique<NativePersistence>(std::move(native_persistence)), debug_device, {},
         std::nullopt,
         std::optional<asset::OpeningMovieSource>{std::move(opening_movie_source)}, nullptr,
-        presentation_mode);
+        presentation_mode, canonical_level_view);
 }
 
 std::expected<OmegaApp, std::string> OmegaApp::CreateWithTextureConfig(
@@ -304,12 +314,14 @@ std::expected<OmegaApp, std::string> OmegaApp::CreateWithTextureConfig(
     std::unique_ptr<NativePersistence> native_persistence, const bool debug_device,
     const runtime::RenderTexturePoolConfig texture_config,
     std::optional<std::filesystem::path> opening_movie_path,
-    const runtime::FrontEndPresentationMode presentation_mode)
+    const runtime::FrontEndPresentationMode presentation_mode,
+    const bool canonical_level_view,
+    const std::optional<runtime::RenderMeshPoolConfig> mesh_config)
 {
     return CreateWithTextureConfigAndOpeningMoviePlayback(std::move(config),
         settings, std::move(content), std::move(native_persistence), debug_device,
         texture_config, std::move(opening_movie_path), std::nullopt, nullptr,
-        presentation_mode);
+        presentation_mode, canonical_level_view, mesh_config);
 }
 
 std::expected<OmegaApp, std::string>
@@ -321,7 +333,9 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
     std::optional<std::filesystem::path> opening_movie_path,
     std::optional<asset::OpeningMovieSource> opening_movie_source,
     std::unique_ptr<OpeningMoviePlayback> opening_movie_playback,
-    const runtime::FrontEndPresentationMode presentation_mode)
+    const runtime::FrontEndPresentationMode presentation_mode,
+    const bool canonical_level_view,
+    const std::optional<runtime::RenderMeshPoolConfig> mesh_config)
 {
     if (presentation_mode != runtime::FrontEndPresentationMode::RetailRequired &&
         presentation_mode !=
@@ -329,6 +343,13 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
     {
         return std::unexpected(
             std::string{"front-end presentation mode is invalid"});
+    }
+    if (canonical_level_view &&
+        presentation_mode !=
+            runtime::FrontEndPresentationMode::DeveloperDiagnostics)
+    {
+        return std::unexpected(
+            std::string{"canonical level viewer requires developer diagnostics"});
     }
 
     const unsigned source_selection_count = static_cast<unsigned>(opening_movie_path.has_value()) +
@@ -391,18 +412,65 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
     }
 
     asset::SceneIR diagnostic_scene;
+    std::optional<runtime::CanonicalLevelViewerModel> canonical_level_viewer_model;
     if (content_owner->level_content)
     {
-        auto built_scene = runtime::BuildGlobalSpatialDiagnosticScene(
-            content_owner->level_content->spatial);
-        if (!built_scene)
+        if (canonical_level_view)
         {
-            const std::string error =
-                "spatial diagnostic scene: " + built_scene.error();
-            log->Error("startup", error);
-            return std::unexpected(error);
+            auto built_viewer = runtime::BuildCanonicalLevelViewerModel(
+                content_owner->level_content->spatial);
+            if (!built_viewer)
+            {
+                const std::string error =
+                    "canonical level viewer: " + built_viewer.error();
+                log->Error("startup", error);
+                return std::unexpected(error);
+            }
+            auto built_page_scene =
+                runtime::BuildActiveCanonicalLevelViewerPageScene(*built_viewer);
+            if (!built_page_scene)
+            {
+                const std::string error =
+                    "canonical level viewer page: " + built_page_scene.error();
+                log->Error("startup", error);
+                return std::unexpected(error);
+            }
+            const runtime::CanonicalLevelViewerAccounting accounting =
+                runtime::DescribeCanonicalLevelViewer(*built_viewer);
+            log->Info("startup",
+                "canonical level viewer ready: total_cells=" +
+                    std::to_string(accounting.total_source_cells) +
+                    " renderable_cells=" +
+                    std::to_string(accounting.renderable_cells) +
+                    " non_renderable_cells=" +
+                    std::to_string(accounting.non_renderable_cells) +
+                    " pages=" + std::to_string(accounting.page_count) +
+                    " active_page=" +
+                    std::to_string(accounting.active_page_index) +
+                    " active_meshes=" +
+                    std::to_string(accounting.active_page_mesh_count) +
+                    " framed_positions=" +
+                    std::to_string(accounting.framed_positions) +
+                    " source_axes=" +
+                    std::to_string(accounting.source_axes[0]) + "," +
+                    std::to_string(accounting.source_axes[1]) + "," +
+                    std::to_string(accounting.source_axes[2]));
+            diagnostic_scene = std::move(*built_page_scene);
+            canonical_level_viewer_model.emplace(std::move(*built_viewer));
         }
-        diagnostic_scene = std::move(*built_scene);
+        else
+        {
+            auto built_scene = runtime::BuildGlobalSpatialDiagnosticScene(
+                content_owner->level_content->spatial);
+            if (!built_scene)
+            {
+                const std::string error =
+                    "spatial diagnostic scene: " + built_scene.error();
+                log->Error("startup", error);
+                return std::unexpected(error);
+            }
+            diagnostic_scene = std::move(*built_scene);
+        }
     }
 
     auto created_jobs = runtime::JobService::Create(settings.jobs);
@@ -577,7 +645,81 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
             .action = kDebugMoveRightAction,
         },
     };
-    auto binding_table = runtime::InputBindingTable::FromBindings(bindings);
+    auto binding_table = [&]() {
+        if (!canonical_level_view)
+            return runtime::InputBindingTable::FromBindings(bindings);
+        constexpr std::array canonical_viewer_bindings{
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_LEFTBRACKET),
+                .action = kCanonicalViewerPreviousPageAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_PAGEUP),
+                .action = kCanonicalViewerPreviousPageAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_RIGHTBRACKET),
+                .action = kCanonicalViewerNextPageAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_PAGEDOWN),
+                .action = kCanonicalViewerNextPageAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_Q),
+                .action = kCanonicalViewerYawLeftAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_E),
+                .action = kCanonicalViewerYawRightAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_R),
+                .action = kCanonicalViewerPitchUpAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_F),
+                .action = kCanonicalViewerPitchDownAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_EQUALS),
+                .action = kCanonicalViewerZoomInAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_MINUS),
+                .action = kCanonicalViewerZoomOutAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_V),
+                .action = kCanonicalViewerToggleRasterModeAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_0),
+                .action = kCanonicalViewerResetCameraAction,
+            },
+        };
+        std::array<runtime::InputBinding,
+            bindings.size() + canonical_viewer_bindings.size()>
+            combined_bindings{};
+        std::size_t write_index = 0U;
+        for (const runtime::InputBinding& binding : bindings)
+            combined_bindings[write_index++] = binding;
+        for (const runtime::InputBinding& binding : canonical_viewer_bindings)
+            combined_bindings[write_index++] = binding;
+        return runtime::InputBindingTable::FromBindings(combined_bindings);
+    }();
     if (!binding_table)
     {
         log->Error("startup", "input bindings: " + binding_table.error());
@@ -695,8 +837,20 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                 runtime::FrontEndPresentationMode::DeveloperDiagnostics
             ? SdlGpuWindowIdentity::DeveloperDiagnostics
             : SdlGpuWindowIdentity::NativeRuntime;
-    auto created_host = SdlGpuHost::Create(
-        *platform, debug_device, texture_config, {}, window_identity);
+    const runtime::RenderMeshPoolConfig effective_mesh_config = [&]() {
+        if (mesh_config)
+            return *mesh_config;
+        runtime::RenderMeshPoolConfig defaults{};
+        if (canonical_level_view)
+        {
+            // Keep room for both the resident page and the candidate page during
+            // transactional page switching before the prior page is released.
+            defaults.slot_capacity = 2U * runtime::kMaximumRenderMeshDrawsPerFrame;
+        }
+        return defaults;
+    }();
+    auto created_host = SdlGpuHost::Create(*platform, debug_device,
+        texture_config, effective_mesh_config, window_identity);
     if (!created_host)
     {
         log->Error("startup", "SDL/GPU host: " + created_host.error());
@@ -1324,8 +1478,12 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
 
     if (content_owner->level_content)
     {
-        auto created_scene_presentation =
-            BuildDiagnosticScenePresentation(*host, diagnostic_scene);
+        const runtime::RenderMeshRasterMode initial_raster_mode =
+            canonical_level_viewer_model
+                ? canonical_level_viewer_model->camera_control.raster_mode
+                : runtime::RenderMeshRasterMode::Fill;
+        auto created_scene_presentation = BuildDiagnosticScenePresentation(
+            *host, diagnostic_scene, initial_raster_mode);
         if (!created_scene_presentation)
         {
             log->Error("startup", created_scene_presentation.error());
@@ -1357,7 +1515,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     std::move(diagnostic_hidden_draw_list),
                     std::move(diagnostic_controls_draw_list),
                     std::move(diagnostic_asset_topology_draw_list), content_stage,
-                    front_end_startup_model, presentation_mode);
+                    front_end_startup_model, presentation_mode, canonical_level_view,
+                    std::move(canonical_level_viewer_model));
 }
 
 OmegaApp::OmegaApp(
@@ -1386,7 +1545,10 @@ OmegaApp::OmegaApp(
     runtime::RenderDrawList diagnostic_controls_draw_list,
     runtime::RenderDrawList diagnostic_asset_topology_draw_list, const runtime::ContentStartupStage content_stage,
     const FrontEndStartupModel front_end_startup_model,
-    const runtime::FrontEndPresentationMode presentation_mode) noexcept
+    const runtime::FrontEndPresentationMode presentation_mode,
+    const bool canonical_level_viewer_enabled,
+    std::optional<runtime::CanonicalLevelViewerModel>
+        canonical_level_viewer_model) noexcept
     : native_persistence_(std::move(native_persistence)), config_(std::move(config)), content_(std::move(content)),
       stderr_sink_(std::move(stderr_sink)), ring_sink_(std::move(ring_sink)), log_(std::move(log)),
       jobs_(std::move(jobs)), assets_(std::move(assets)), frame_scheduler_(std::move(frame_scheduler)),
@@ -1423,7 +1585,9 @@ OmegaApp::OmegaApp(
       // authorization source and must not be gated against one.
       requires_active_profile_for_diagnostic_play_(native_persistence_ != nullptr),
       requires_active_character_for_diagnostic_play_(
-          native_persistence_ != nullptr)
+          native_persistence_ != nullptr),
+      canonical_level_viewer_enabled_(canonical_level_viewer_enabled),
+      canonical_level_viewer_model_(std::move(canonical_level_viewer_model))
 {
 }
 
@@ -1544,23 +1708,27 @@ OmegaApp::~OmegaApp() noexcept
 
 void OmegaApp::ReleaseDiagnosticScenePresentation() noexcept
 {
-    if (!diagnostic_scene_presentation_)
+    ReleaseDiagnosticScenePresentation(diagnostic_scene_presentation_);
+}
+
+void OmegaApp::ReleaseDiagnosticScenePresentation(
+    std::unique_ptr<DiagnosticScenePresentation>& presentation) noexcept
+{
+    if (!presentation)
         return;
 
-    diagnostic_scene_presentation_->draw_list = {};
-    diagnostic_scene_presentation_->environment_draw_list = {};
-    diagnostic_scene_presentation_->overlay_draw_list = {};
-    diagnostic_scene_presentation_->environment_command_count = 0U;
-    diagnostic_scene_presentation_->actor_mesh_handle = {};
-    diagnostic_scene_presentation_->camera = {};
-    while (diagnostic_scene_presentation_->mesh_count != 0U)
+    presentation->draw_list = {};
+    presentation->environment_draw_list = {};
+    presentation->overlay_draw_list = {};
+    presentation->environment_command_count = 0U;
+    presentation->actor_mesh_handle = {};
+    presentation->camera = {};
+    while (presentation->mesh_count != 0U)
     {
-        --diagnostic_scene_presentation_->mesh_count;
+        --presentation->mesh_count;
         const runtime::RenderMeshHandle handle =
-            diagnostic_scene_presentation_->mesh_handles
-                [diagnostic_scene_presentation_->mesh_count];
-        diagnostic_scene_presentation_->mesh_handles
-            [diagnostic_scene_presentation_->mesh_count] = {};
+            presentation->mesh_handles[presentation->mesh_count];
+        presentation->mesh_handles[presentation->mesh_count] = {};
         if (host_ == nullptr || !handle.valid())
             continue;
 
@@ -1585,7 +1753,7 @@ void OmegaApp::ReleaseDiagnosticScenePresentation() noexcept
             }
         }
     }
-    diagnostic_scene_presentation_.reset();
+    presentation.reset();
 }
 
 std::expected<OmegaApp::CharacterPresentation, std::string>
@@ -1832,6 +2000,11 @@ std::expected<RunCaptureOutcome, std::string> OmegaApp::RunWithCapture(
 {
     auto first_elapsed_override =
         std::exchange(next_run_elapsed_override_for_testing_, std::nullopt);
+    if (canonical_level_viewer_enabled_)
+    {
+        return std::unexpected(
+            std::string{"canonical level viewer cannot be combined with run capture"});
+    }
     const auto planned = detail::PlanFiniteRunCapture(
         frame_limit, input_->next_frame_index());
     if (!planned)
@@ -2695,6 +2868,72 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
 
         const simulation::SimulationState simulation_snapshot = simulation_->Snapshot();
         const bool movie_is_active = IsBootSequenceActive(boot_sequence_state_);
+        if (!movie_was_active && !movie_is_active &&
+            canonical_level_viewer_active() && diagnostic_play_input_context &&
+            front_end_state_.mode == FrontEndMode::DiagnosticPlay)
+        {
+            const bool prev_page =
+                input_snapshot.WasPressed(kCanonicalViewerPreviousPageAction);
+            const bool next_page =
+                input_snapshot.WasPressed(kCanonicalViewerNextPageAction);
+            if (prev_page != next_page &&
+                !canonical_level_viewer_model_->render_pages.pages.empty())
+            {
+                auto switched = StepCanonicalLevelPage(next_page ? 1 : -1);
+                if (!switched && log_ != nullptr)
+                {
+                    log_->Warning("canonical_viewer",
+                        "canonical level page switch failed; keeping the active page");
+                }
+            }
+
+            constexpr float kOrbitRadiansPerFrame = 0.035F;
+            constexpr float kZoomFactorPerFrame = 1.04F;
+            const bool yaw_left =
+                input_snapshot.IsHeld(kCanonicalViewerYawLeftAction);
+            const bool yaw_right =
+                input_snapshot.IsHeld(kCanonicalViewerYawRightAction);
+            const bool pitch_up =
+                input_snapshot.IsHeld(kCanonicalViewerPitchUpAction);
+            const bool pitch_down =
+                input_snapshot.IsHeld(kCanonicalViewerPitchDownAction);
+            const bool zoom_in =
+                input_snapshot.IsHeld(kCanonicalViewerZoomInAction);
+            const bool zoom_out =
+                input_snapshot.IsHeld(kCanonicalViewerZoomOutAction);
+            const bool toggle_raster =
+                input_snapshot.WasPressed(kCanonicalViewerToggleRasterModeAction);
+            const bool reset_camera =
+                input_snapshot.WasPressed(kCanonicalViewerResetCameraAction);
+
+            runtime::CanonicalLevelViewerCameraDelta camera_delta{};
+            if (yaw_left != yaw_right)
+            {
+                camera_delta.yaw_delta_radians =
+                    yaw_right ? kOrbitRadiansPerFrame : -kOrbitRadiansPerFrame;
+            }
+            if (pitch_up != pitch_down)
+            {
+                camera_delta.pitch_delta_radians =
+                    pitch_up ? kOrbitRadiansPerFrame : -kOrbitRadiansPerFrame;
+            }
+            if (zoom_in != zoom_out)
+            {
+                camera_delta.zoom_factor =
+                    zoom_in ? kZoomFactorPerFrame : (1.0F / kZoomFactorPerFrame);
+            }
+            camera_delta.toggle_raster_mode = toggle_raster;
+            camera_delta.reset = reset_camera;
+            if (camera_delta != runtime::CanonicalLevelViewerCameraDelta{})
+            {
+                auto updated = ApplyCanonicalLevelViewerCameraDelta(camera_delta);
+                if (!updated && log_ != nullptr)
+                {
+                    log_->Warning("canonical_viewer",
+                        "canonical level camera update failed; keeping prior camera");
+                }
+            }
+        }
         if (!movie_is_active && FrontEndAllowsSimulation(front_end_state_,
                                     CurrentFrontEndCapabilities(), ActiveProfileIsConfirmed(),
                                     ActiveCharacterIsConfirmed()))
@@ -4202,5 +4441,237 @@ OmegaApp::diagnostic_actor_position() const noexcept
 FrontEndState OmegaApp::front_end_state() const noexcept
 {
     return front_end_state_;
+}
+
+bool OmegaApp::canonical_level_viewer_active() const noexcept
+{
+    return canonical_level_viewer_enabled_ &&
+           presentation_mode_ ==
+               runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
+           canonical_level_viewer_model_.has_value();
+}
+
+std::optional<runtime::CanonicalLevelViewerAccounting>
+OmegaApp::canonical_level_viewer_accounting() const noexcept
+{
+    if (!canonical_level_viewer_active())
+        return std::nullopt;
+    return runtime::DescribeCanonicalLevelViewer(*canonical_level_viewer_model_);
+}
+
+std::optional<runtime::CanonicalLevelViewerCameraControl>
+OmegaApp::canonical_level_viewer_camera_control() const noexcept
+{
+    if (!canonical_level_viewer_active())
+        return std::nullopt;
+    return canonical_level_viewer_model_->camera_control;
+}
+
+std::expected<void, std::string> OmegaApp::SelectCanonicalLevelPage(
+    const std::size_t page_index)
+{
+    if (!canonical_level_viewer_active() || host_ == nullptr)
+    {
+        return std::unexpected(
+            std::string{"canonical level viewer is not active"});
+    }
+    if (canonical_level_viewer_model_->render_pages.pages.empty())
+    {
+        return std::unexpected(
+            std::string{"canonical level viewer has no renderable pages"});
+    }
+    if (page_index >= canonical_level_viewer_model_->render_pages.pages.size())
+    {
+        return std::unexpected(
+            std::string{"canonical level viewer page index is out of range"});
+    }
+
+    auto candidate_scene = runtime::BuildCanonicalLevelViewerPageScene(
+        *canonical_level_viewer_model_, page_index,
+        canonical_level_viewer_model_->camera_control);
+    if (!candidate_scene)
+        return std::unexpected(std::move(candidate_scene.error()));
+
+    auto candidate_presentation = BuildDiagnosticScenePresentation(
+        *host_, *candidate_scene,
+        canonical_level_viewer_model_->camera_control.raster_mode);
+    if (!candidate_presentation)
+        return std::unexpected(std::move(candidate_presentation.error()));
+
+    if (diagnostic_scene_presentation_)
+    {
+        (*candidate_presentation)->overlay_draw_list =
+            diagnostic_scene_presentation_->overlay_draw_list;
+    }
+
+    std::unique_ptr<DiagnosticScenePresentation> prior_presentation =
+        std::move(diagnostic_scene_presentation_);
+    diagnostic_scene_presentation_ = std::move(*candidate_presentation);
+    canonical_level_viewer_model_->active_page_index = page_index;
+    ReleaseDiagnosticScenePresentation(prior_presentation);
+
+    if (log_ != nullptr)
+    {
+        const runtime::CanonicalLevelViewerAccounting accounting =
+            runtime::DescribeCanonicalLevelViewer(*canonical_level_viewer_model_);
+        log_->Info("canonical_viewer",
+            "switched canonical level page: active_page=" +
+                std::to_string(accounting.active_page_index) + "/" +
+                std::to_string(accounting.page_count) +
+                " active_meshes=" +
+                std::to_string(accounting.active_page_mesh_count));
+    }
+    return {};
+}
+
+std::expected<std::size_t, std::string> OmegaApp::StepCanonicalLevelPage(
+    const std::ptrdiff_t delta)
+{
+    if (!canonical_level_viewer_active())
+    {
+        return std::unexpected(
+            std::string{"canonical level viewer is not active"});
+    }
+    const std::size_t page_count =
+        canonical_level_viewer_model_->render_pages.pages.size();
+    if (page_count == 0U)
+    {
+        return std::unexpected(
+            std::string{"canonical level viewer has no renderable pages"});
+    }
+    if (canonical_level_viewer_model_->active_page_index >= page_count)
+    {
+        return std::unexpected(
+            std::string{"canonical level viewer active page index is out of range"});
+    }
+
+    std::size_t target_index = canonical_level_viewer_model_->active_page_index;
+    if (delta > 0)
+    {
+        const std::size_t step = static_cast<std::size_t>(delta) % page_count;
+        target_index = (target_index + step) % page_count;
+    }
+    else if (delta < 0)
+    {
+        const std::size_t magnitude =
+            static_cast<std::size_t>(-(delta + 1)) + 1U;
+        const std::size_t step = magnitude % page_count;
+        target_index = (target_index + page_count - step) % page_count;
+    }
+
+    auto selected = SelectCanonicalLevelPage(target_index);
+    if (!selected)
+        return std::unexpected(std::move(selected.error()));
+    return target_index;
+}
+
+std::expected<void, std::string> OmegaApp::ApplyCanonicalLevelViewerCameraDelta(
+    const runtime::CanonicalLevelViewerCameraDelta& delta)
+{
+    if (!canonical_level_viewer_active())
+    {
+        return std::unexpected(
+            std::string{"canonical level viewer is not active"});
+    }
+
+    auto next_control = runtime::StepCanonicalLevelViewerCameraControl(
+        canonical_level_viewer_model_->camera_control, delta);
+    if (!next_control)
+        return std::unexpected(std::move(next_control.error()));
+
+    auto next_camera = runtime::ComposeCanonicalLevelViewerCamera(
+        canonical_level_viewer_model_->base_view, *next_control);
+    if (!next_camera)
+        return std::unexpected(std::move(next_camera.error()));
+
+    if (diagnostic_scene_presentation_ &&
+        !diagnostic_scene_presentation_->environment_draw_list.empty())
+    {
+        const auto& pages = canonical_level_viewer_model_->render_pages.pages;
+        const std::size_t active_page =
+            canonical_level_viewer_model_->active_page_index;
+        if (active_page >= pages.size())
+        {
+            return std::unexpected(
+                std::string{"canonical level viewer active page index is out of range"});
+        }
+        const asset::SceneIR& page_scene = pages[active_page].scene;
+        const std::span<const runtime::RenderMeshDrawCommand> current_env =
+            diagnostic_scene_presentation_->environment_draw_list.commands();
+        if (current_env.size() !=
+                diagnostic_scene_presentation_->environment_command_count ||
+            current_env.size() != page_scene.mesh_instances.size() ||
+            current_env.size() >= runtime::kMaximumRenderMeshDrawsPerFrame ||
+            !diagnostic_scene_presentation_->actor_mesh_handle.valid())
+        {
+            return std::unexpected(
+                std::string{"canonical level viewer presentation state is invalid"});
+        }
+
+        std::array<runtime::RenderMeshDrawCommand,
+            runtime::kMaximumRenderMeshDrawsPerFrame> commands{};
+        for (std::size_t index = 0U; index < current_env.size(); ++index)
+        {
+            const auto composed = runtime::ComposeObjectToClip(
+                *next_camera, page_scene.mesh_instances[index].local_to_world);
+            if (!composed)
+            {
+                return std::unexpected(
+                    std::string{"canonical level viewer transform is non-finite"});
+            }
+            commands[index] = current_env[index];
+            commands[index].object_to_clip = *composed;
+            commands[index].raster_mode = next_control->raster_mode;
+        }
+
+        auto next_env_draw_list = runtime::RenderMeshDrawList::Create(
+            std::span<const runtime::RenderMeshDrawCommand>{
+                commands.data(), current_env.size()});
+        if (!next_env_draw_list)
+        {
+            return std::unexpected(
+                std::string{"canonical level viewer draw-list update failed"});
+        }
+
+        const simulation::Position3 actor_position =
+            simulation_ != nullptr
+                ? simulation_->PositionOf(debug_locomotion_entity_)
+                      .value_or(simulation::Position3{})
+                : simulation::Position3{};
+        const auto actor_object_to_clip = runtime::ComposeObjectToClip(
+            *next_camera,
+            PlanProjectDiagnosticActorMeshTransform(actor_position));
+        if (!actor_object_to_clip)
+        {
+            return std::unexpected(
+                std::string{"canonical level viewer actor transform is non-finite"});
+        }
+        commands[current_env.size()] = runtime::RenderMeshDrawCommand{
+            .mesh = diagnostic_scene_presentation_->actor_mesh_handle,
+            .object_to_clip = *actor_object_to_clip,
+            .color = kDiagnosticActorMeshColor,
+            .raster_mode = runtime::RenderMeshRasterMode::Fill,
+        };
+        auto next_draw_list = runtime::RenderMeshDrawList::Create(
+            std::span<const runtime::RenderMeshDrawCommand>{
+                commands.data(), current_env.size() + 1U});
+        if (!next_draw_list)
+        {
+            return std::unexpected(
+                std::string{"canonical level viewer draw-list update failed"});
+        }
+
+        diagnostic_scene_presentation_->camera = *next_camera;
+        diagnostic_scene_presentation_->environment_draw_list =
+            std::move(*next_env_draw_list);
+        diagnostic_scene_presentation_->draw_list = std::move(*next_draw_list);
+    }
+    else if (diagnostic_scene_presentation_)
+    {
+        diagnostic_scene_presentation_->camera = *next_camera;
+    }
+
+    canonical_level_viewer_model_->camera_control = *next_control;
+    return {};
 }
 } // namespace omega::app

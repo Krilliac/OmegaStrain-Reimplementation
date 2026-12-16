@@ -17,6 +17,7 @@
 #include "omega/gameplay/diagnostic_proximity_trigger.h"
 #include "omega/gameplay/diagnostic_target_fire.h"
 #include "omega/runtime/asset_service.h"
+#include "omega/runtime/canonical_level_viewer.h"
 #include "omega/runtime/config_service.h"
 #include "omega/runtime/content_startup.h"
 #include "omega/runtime/frame_scheduler.h"
@@ -68,12 +69,14 @@ public:
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, NativePersistence native_persistence,
         bool debug_device, runtime::FrontEndPresentationMode presentation_mode,
-        std::optional<std::filesystem::path> opening_movie_path = std::nullopt);
+        std::optional<std::filesystem::path> opening_movie_path = std::nullopt,
+        bool canonical_level_view = false);
     [[nodiscard]] static std::expected<OmegaApp, std::string> Create(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, NativePersistence native_persistence,
         bool debug_device, runtime::FrontEndPresentationMode presentation_mode,
-        asset::OpeningMovieSource opening_movie_source);
+        asset::OpeningMovieSource opening_movie_source,
+        bool canonical_level_view = false);
 
     // [game/main thread, after all worker clients have stopped]
     ~OmegaApp() noexcept;
@@ -119,10 +122,42 @@ public:
     diagnostic_actor_position() const noexcept;
     [[nodiscard]] FrontEndState front_end_state() const noexcept;
 
+    // [game/main thread; no concurrent use] Developer-only canonical level viewer
+    // state and controls. Always inactive under RetailRequired and whenever no
+    // canonical level viewer session was requested.
+    [[nodiscard]] bool canonical_level_viewer_active() const noexcept;
+    [[nodiscard]] std::optional<runtime::CanonicalLevelViewerAccounting>
+    canonical_level_viewer_accounting() const noexcept;
+    [[nodiscard]] std::optional<runtime::CanonicalLevelViewerCameraControl>
+    canonical_level_viewer_camera_control() const noexcept;
+    // [game/main/render thread; no concurrent use] Transactionally builds and
+    // uploads the target canonical render page completely before swapping and
+    // releasing the prior page. On failure the prior page stays resident with
+    // zero leaked GPU handles.
+    [[nodiscard]] std::expected<void, std::string> SelectCanonicalLevelPage(
+        std::size_t page_index);
+    [[nodiscard]] std::expected<std::size_t, std::string> StepCanonicalLevelPage(
+        std::ptrdiff_t delta);
+    // [game/main/render thread; no concurrent use] Allocation-free per-frame
+    // developer camera update for the active canonical level page.
+    [[nodiscard]] std::expected<void, std::string>
+    ApplyCanonicalLevelViewerCameraDelta(
+        const runtime::CanonicalLevelViewerCameraDelta& delta);
+
 private:
     friend struct detail::OmegaAppTestAccess;
 
     static constexpr std::uint32_t kQuitAction = 1U;
+    static constexpr std::uint32_t kCanonicalViewerPreviousPageAction = 10U;
+    static constexpr std::uint32_t kCanonicalViewerNextPageAction = 11U;
+    static constexpr std::uint32_t kCanonicalViewerYawLeftAction = 12U;
+    static constexpr std::uint32_t kCanonicalViewerYawRightAction = 13U;
+    static constexpr std::uint32_t kCanonicalViewerPitchUpAction = 14U;
+    static constexpr std::uint32_t kCanonicalViewerPitchDownAction = 15U;
+    static constexpr std::uint32_t kCanonicalViewerZoomInAction = 16U;
+    static constexpr std::uint32_t kCanonicalViewerZoomOutAction = 17U;
+    static constexpr std::uint32_t kCanonicalViewerToggleRasterModeAction = 18U;
+    static constexpr std::uint32_t kCanonicalViewerResetCameraAction = 19U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -134,7 +169,9 @@ private:
         runtime::RenderTexturePoolConfig texture_config,
         std::optional<std::filesystem::path> opening_movie_path = std::nullopt,
         runtime::FrontEndPresentationMode presentation_mode =
-            runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        bool canonical_level_view = false,
+        std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string>
     CreateWithTextureConfigAndOpeningMoviePlayback(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
@@ -145,7 +182,9 @@ private:
         std::optional<asset::OpeningMovieSource> opening_movie_source,
         std::unique_ptr<OpeningMoviePlayback> opening_movie_playback,
         runtime::FrontEndPresentationMode presentation_mode =
-            runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        bool canonical_level_view = false,
+        std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt);
 
     struct RunLoopResult
     {
@@ -356,10 +395,15 @@ private:
     // later upload or draw-list validation fails.
     [[nodiscard]] static std::expected<std::unique_ptr<DiagnosticScenePresentation>,
         std::string>
-    BuildDiagnosticScenePresentation(SdlGpuHost& host, const asset::SceneIR& scene);
+    BuildDiagnosticScenePresentation(
+        SdlGpuHost& host, const asset::SceneIR& scene,
+        runtime::RenderMeshRasterMode raster_mode =
+            runtime::RenderMeshRasterMode::Fill);
     // [game/main/render thread; no concurrent use] Clears commands before releasing exact resident
     // generations in reverse upload order. The host remains the final cleanup authority.
     void ReleaseDiagnosticScenePresentation() noexcept;
+    void ReleaseDiagnosticScenePresentation(
+        std::unique_ptr<DiagnosticScenePresentation>& presentation) noexcept;
 
     // [game/main/render thread; no concurrent use] Builds a complete immutable
     // character card. The returned texture remains host-owned and must be
@@ -404,7 +448,10 @@ private:
         runtime::RenderDrawList diagnostic_asset_topology_draw_list,
         runtime::ContentStartupStage content_stage,
         FrontEndStartupModel front_end_startup_model,
-        runtime::FrontEndPresentationMode presentation_mode) noexcept;
+        runtime::FrontEndPresentationMode presentation_mode,
+        bool canonical_level_viewer_enabled,
+        std::optional<runtime::CanonicalLevelViewerModel>
+            canonical_level_viewer_model) noexcept;
 
     // Declaration order is ownership order; destruction is the required reverse order.
     std::unique_ptr<NativePersistence> native_persistence_;
@@ -548,5 +595,9 @@ private:
     // and no production API can populate it. Run and RunWithCapture consume it before validation
     // so every exit path is leak-free and at most the first elapsed-bearing host frame observes it.
     std::optional<std::chrono::nanoseconds> next_run_elapsed_override_for_testing_;
+    // Isolated developer-only canonical level viewer state. Active only when
+    // presentation_mode_ == DeveloperDiagnostics and explicitly requested.
+    bool canonical_level_viewer_enabled_ = false;
+    std::optional<runtime::CanonicalLevelViewerModel> canonical_level_viewer_model_;
 };
 } // namespace omega::app

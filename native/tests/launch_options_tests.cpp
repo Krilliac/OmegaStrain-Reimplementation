@@ -61,6 +61,7 @@ int LaunchOptionsFailureCount()
               defaults->config_overrides.empty() && !defaults->capture_run &&
               !defaults->replay_capture && !defaults->probe_only &&
               !defaults->start_diagnostic_play &&
+              !defaults->canonical_level_view &&
               defaults->front_end_presentation_mode ==
                   omega::runtime::FrontEndPresentationMode::RetailRequired &&
               !defaults->show_help,
@@ -102,6 +103,49 @@ int LaunchOptionsFailureCount()
               diagnostic_screenshot->screenshot_frame == 1 &&
               diagnostic_screenshot->frame_limit == 1,
         "the typed diagnostic start composes with its intended headless screenshot route");
+
+    auto canonical_view =
+        Parse({"--developer-diagnostics", "--canonical-level-view"});
+    Check(canonical_view && canonical_view->canonical_level_view &&
+              canonical_view->front_end_presentation_mode ==
+                  omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        "canonical level view requires and composes with developer diagnostics");
+    auto canonical_view_start = Parse({"--developer-diagnostics",
+        "--start-diagnostic-play", "--canonical-level-view", "--frames=1"});
+    Check(canonical_view_start && canonical_view_start->canonical_level_view &&
+              canonical_view_start->start_diagnostic_play &&
+              canonical_view_start->frame_limit == 1,
+        "canonical level view composes with direct diagnostic play launch");
+    CheckError(Parse({"--canonical-level-view", "--developer-diagnostics",
+                         "--canonical-level-view"}),
+        "--canonical-level-view may be specified only once",
+        "canonical level view is an exact once-only launch token");
+    CheckError(Parse({"--canonical-level-view"}),
+        "--canonical-level-view requires --developer-diagnostics",
+        "retail-required launch rejects canonical level view fail-closed");
+    CheckError(Parse({"--canonical-level-view=true", "--developer-diagnostics"}),
+        "unknown option: --canonical-level-view",
+        "canonical level view is an exact boolean token without an attached value");
+    CheckError(Parse({"--probe-only", "--canonical-level-view",
+                         "--developer-diagnostics"}),
+        "--probe-only cannot be combined with --canonical-level-view",
+        "headless probing cannot enable canonical level view");
+    CheckError(Parse({"--developer-diagnostics", "--canonical-level-view",
+                         "--probe-only"}),
+        "--probe-only cannot be combined with --canonical-level-view",
+        "canonical level view and probe remain mutually exclusive in reverse order");
+    CheckError(Parse({"--developer-diagnostics", "--canonical-level-view",
+                         "--capture-run", "--frames=1"}),
+        "--canonical-level-view cannot be combined with --capture-run",
+        "deterministic capture rejects canonical level view");
+    CheckError(Parse({"--replay-capture", "--frames=1", "--capture-run",
+                         "--canonical-level-view", "--developer-diagnostics"}),
+        "--canonical-level-view cannot be combined with --capture-run",
+        "capture replay rejects canonical level view in reverse option order");
+    CheckError(Parse({"--canonical-level-view", "--developer-diagnostics",
+                         "--help"}),
+        "--help cannot be combined with other options",
+        "standalone help cannot mask canonical level view");
 
     auto content = Parse({"--data-root=D:/Owned Game", "--level=minsk", "--probe-only"});
     Check(content && content->frame_limit == -1 && content->data_root &&
@@ -498,7 +542,8 @@ int LaunchOptionsFailureCount()
                    "[--screenshot-frame=N] "
                    "[--data-root=PATH [--level=CODE]] [--probe-only] "
                    "[--opening-movie=PATH | --opening-movie-member=NAME] "
-                   "[--developer-diagnostics [--start-diagnostic-play]]\n",
+                   "[--developer-diagnostics [--start-diagnostic-play] "
+                   "[--canonical-level-view]]\n",
         "usage documents standalone help plus nested diagnostic, replay, and level dependencies");
     return failures;
 }
