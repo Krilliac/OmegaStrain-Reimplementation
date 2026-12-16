@@ -128,6 +128,43 @@ BuildLevelRenderMeshes(
     std::optional<LevelTextureNameCandidatePolicy> lookup_policy = std::nullopt,
     LevelRenderBridgeLimits limits = {});
 
+// Identity-free aggregate accounting for a multi-cell diagnostic preview batch.
+struct LevelVisualPreviewBatchAccounting final
+{
+    std::uint64_t cells_processed = 0U;
+    std::uint64_t meshes_emitted = 0U;
+    std::uint64_t matched_texture_meshes = 0U;
+    std::uint64_t untextured_meshes = 0U;
+    std::uint64_t skipped_empty_cells = 0U;
+
+    [[nodiscard]] constexpr bool operator==(
+        const LevelVisualPreviewBatchAccounting&) const noexcept = default;
+};
+
+struct LevelVisualPreviewBatch final
+{
+    static constexpr bool kProvisionalDiagnosticBridge = true;
+
+    std::vector<OwnedTexturedMeshGeometry> meshes;
+    LevelVisualPreviewBatchAccounting accounting{};
+
+    [[nodiscard]] bool operator==(const LevelVisualPreviewBatch&) const = default;
+};
+
+// [any thread; reentrant] Aggregates multiple provisional VUM cells and optional
+// parallel MaterialCatalogIR entries (empty or matching cell_geometries.size())
+// under one cumulative mesh/vertex/index/output-byte budget. Zero partial
+// publication on failure. Empty cells are skipped and counted in
+// `skipped_empty_cells`. If optional_texture_store is non-null, lookup_policy
+// must be explicitly provided and valid.
+[[nodiscard]] std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError>
+BuildLevelVisualPreviewBatch(
+    std::span<const retail::VumVisualGeometryIR> cell_geometries,
+    std::span<const asset::MaterialCatalogIR> cell_material_catalogs = {},
+    const LevelTextureStore* optional_texture_store = nullptr,
+    std::optional<LevelTextureNameCandidatePolicy> lookup_policy = std::nullopt,
+    const LevelRenderBridgeLimits& limits = {});
+
 // ============================================================================
 // EXPLICIT DIAGNOSTIC TEXTURE PROJECTION POLICY
 // Every unresolved format axis defaults to Unassigned and MUST be explicitly

@@ -583,6 +583,78 @@ void TestOutOfRangeEnumsAndTextureStoreLookup()
                           (*elided)[1].texture_index == std::optional<std::size_t>{1U},
                       "extension-elision policy matches both ALPHA.TDX and BETA");
             }
+
+            // Multi-cell BuildLevelVisualPreviewBatch: 3 cells (2 non-empty + 1 empty),
+            // cumulative budgets, exact identity-free accounting, and fail-closed guards.
+            {
+                VumVisualGeometryIR cell0;
+                cell0.meshes.push_back(MakeValidTriangleMesh(0.0F));
+                cell0.meshes.push_back(MakeValidTriangleMesh(1.0F));
+                VumVisualGeometryIR cell1_empty;
+                VumVisualGeometryIR cell2;
+                cell2.meshes.push_back(MakeValidTriangleMesh(2.0F));
+
+                MaterialCatalogIR cat0;
+                cat0.names = {"ALPHA.TDX", "MISSING.TDX"};
+                MaterialCatalogIR cat1_empty;
+                MaterialCatalogIR cat2;
+                cat2.names = {"BETA"};
+
+                const std::array<VumVisualGeometryIR, 3U> cells{cell0, cell1_empty, cell2};
+                const std::array<MaterialCatalogIR, 3U> cats{cat0, cat1_empty, cat2};
+
+                const auto batch = omega::content::BuildLevelVisualPreviewBatch(cells, cats,
+                    &*store,
+                    LevelTextureNameCandidatePolicy::NormalizedExactThenOneTerminalExtensionElision);
+                Check(batch.has_value(), "BuildLevelVisualPreviewBatch succeeds across 3 cells");
+                if (batch)
+                {
+                    Check(batch->meshes.size() == 3U &&
+                              batch->accounting.cells_processed == 3U &&
+                              batch->accounting.meshes_emitted == 3U &&
+                              batch->accounting.matched_texture_meshes == 2U &&
+                              batch->accounting.untextured_meshes == 1U &&
+                              batch->accounting.skipped_empty_cells == 1U,
+                        "multi-cell preview batch reports exact aggregate accounting");
+                    Check(batch->meshes[0].texture_index == std::optional<std::size_t>{0U} &&
+                              !batch->meshes[1].texture_index.has_value() &&
+                              batch->meshes[2].texture_index == std::optional<std::size_t>{1U},
+                        "multi-cell preview batch preserves per-cell material lookup indices");
+                }
+
+                // Cumulative mesh limit (2 < 3 across cells) rejects with LimitExceeded.
+                LevelRenderBridgeLimits tight{};
+                tight.max_meshes = 2U;
+                const auto over_meshes = omega::content::BuildLevelVisualPreviewBatch(
+                    cells, cats, &*store,
+                    LevelTextureNameCandidatePolicy::NormalizedExactTerminalMember, tight);
+                Check(!over_meshes &&
+                          over_meshes.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+                    "multi-cell preview batch enforces cumulative max_meshes across cells");
+
+                // Mismatched catalog span count (non-empty and != cells.size()) fails closed.
+                const std::array<MaterialCatalogIR, 2U> wrong_cats{cat0, cat1_empty};
+                const auto bad_cats = omega::content::BuildLevelVisualPreviewBatch(
+                    cells, wrong_cats, nullptr, std::nullopt);
+                Check(!bad_cats &&
+                          bad_cats.error().code == LevelRenderBridgeErrorCode::InvalidConfiguration,
+                    "mismatched cell_material_catalogs count fails closed");
+
+                // Empty catalog span succeeds with all meshes untextured.
+                const auto no_cats = omega::content::BuildLevelVisualPreviewBatch(
+                    cells, {}, nullptr, std::nullopt);
+                Check(no_cats.has_value() && no_cats->accounting.meshes_emitted == 3U &&
+                          no_cats->accounting.matched_texture_meshes == 0U &&
+                          no_cats->accounting.untextured_meshes == 3U &&
+                          no_cats->accounting.skipped_empty_cells == 1U,
+                    "multi-cell preview batch with empty catalogs emits all untextured meshes");
+
+                // Out-of-range lookup policy fails closed.
+                const auto bad_pol = omega::content::BuildLevelVisualPreviewBatch(
+                    cells, cats, &*store, static_cast<LevelTextureNameCandidatePolicy>(99U));
+                Check(!bad_pol && bad_pol.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+                    "multi-cell preview batch rejects out-of-range lookup_policy enum");
+            }
         }
     }
 

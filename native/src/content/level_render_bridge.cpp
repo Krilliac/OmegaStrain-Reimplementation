@@ -507,6 +507,245 @@ BuildLevelRenderMeshes(
     }
 }
 
+std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualPreviewBatch(
+    const std::span<const retail::VumVisualGeometryIR> cell_geometries,
+    const std::span<const asset::MaterialCatalogIR> cell_material_catalogs,
+    const LevelTextureStore* const optional_texture_store,
+    const std::optional<LevelTextureNameCandidatePolicy> lookup_policy,
+    const LevelRenderBridgeLimits& limits)
+{
+    const auto valid_limits = ValidateLevelRenderBridgeLimits(limits);
+    if (!valid_limits.has_value())
+        return std::unexpected(valid_limits.error());
+
+    if (!cell_material_catalogs.empty() &&
+        cell_material_catalogs.size() != cell_geometries.size())
+    {
+        return std::unexpected(LevelRenderBridgeError{
+            .code = LevelRenderBridgeErrorCode::InvalidConfiguration,
+            .message = "cell_material_catalogs must be empty or match cell_geometries count",
+        });
+    }
+
+    if (optional_texture_store != nullptr &&
+        (!lookup_policy.has_value() || !IsValidLookupPolicy(*lookup_policy)))
+    {
+        return std::unexpected(LevelRenderBridgeError{
+            .code = LevelRenderBridgeErrorCode::InvalidPolicy,
+            .message = "texture store lookup requires a valid explicit LevelTextureNameCandidatePolicy",
+        });
+    }
+
+    // Cumulative preflight across all cells before allocating output (zero partial publication).
+    std::uint64_t total_meshes = 0U;
+    std::uint64_t total_vertices = 0U;
+    std::uint64_t total_indices = 0U;
+    std::uint64_t total_output_bytes = 0U;
+    std::uint64_t skipped_empty = 0U;
+
+    for (std::size_t cell_idx = 0U; cell_idx < cell_geometries.size(); ++cell_idx)
+    {
+        const retail::VumVisualGeometryIR& cell = cell_geometries[cell_idx];
+        if (cell.meshes.empty())
+        {
+            ++skipped_empty;
+            continue;
+        }
+        const asset::MaterialCatalogIR* const catalog =
+            cell_material_catalogs.empty() ? nullptr : &cell_material_catalogs[cell_idx];
+
+        if (!CheckedAddU64(
+                total_meshes, static_cast<std::uint64_t>(cell.meshes.size()), total_meshes) ||
+            total_meshes > limits.max_meshes)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "cumulative mesh count exceeds bridge limit",
+            });
+        }
+
+        for (std::size_t mesh_index = 0U; mesh_index < cell.meshes.size(); ++mesh_index)
+        {
+            const retail::VumVisualMeshIR& src = cell.meshes[mesh_index];
+            if (src.positions.empty() || src.triangle_indices.empty())
+            {
+                return std::unexpected(LevelRenderBridgeError{
+                    .code = LevelRenderBridgeErrorCode::InvalidGeometry,
+                    .message = "mesh must contain at least one vertex and one triangle",
+                });
+            }
+            if (src.positions.size() != src.uvs.size())
+            {
+                return std::unexpected(LevelRenderBridgeError{
+                    .code = LevelRenderBridgeErrorCode::InvalidGeometry,
+                    .message = "mesh positions and UVs count mismatch",
+                });
+            }
+            if ((src.triangle_indices.size() % 3U) != 0U)
+            {
+                return std::unexpected(LevelRenderBridgeError{
+                    .code = LevelRenderBridgeErrorCode::InvalidGeometry,
+                    .message = "mesh triangle index count must be a multiple of three",
+                });
+            }
+
+            const auto v_count = static_cast<std::uint64_t>(src.positions.size());
+            const auto i_count = static_cast<std::uint64_t>(src.triangle_indices.size());
+            if (!CheckedAddU64(total_vertices, v_count, total_vertices) ||
+                total_vertices > limits.max_vertices)
+            {
+                return std::unexpected(LevelRenderBridgeError{
+                    .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                    .message = "cumulative vertex count exceeds bridge limit",
+                });
+            }
+            if (!CheckedAddU64(total_indices, i_count, total_indices) ||
+                total_indices > limits.max_indices)
+            {
+                return std::unexpected(LevelRenderBridgeError{
+                    .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                    .message = "cumulative index count exceeds bridge limit",
+                });
+            }
+
+            std::uint64_t pos_bytes = 0U;
+            std::uint64_t uv_bytes = 0U;
+            std::uint64_t idx_bytes = 0U;
+            std::uint64_t mesh_bytes = sizeof(OwnedTexturedMeshGeometry);
+            if (!CheckedMulU64(v_count, sizeof(asset::Float3IR), pos_bytes) ||
+                !CheckedMulU64(v_count, sizeof(std::array<float, 2>), uv_bytes) ||
+                !CheckedMulU64(i_count, sizeof(std::uint32_t), idx_bytes) ||
+                !CheckedAddU64(mesh_bytes, pos_bytes, mesh_bytes) ||
+                !CheckedAddU64(mesh_bytes, uv_bytes, mesh_bytes) ||
+                !CheckedAddU64(mesh_bytes, idx_bytes, mesh_bytes))
+            {
+                return std::unexpected(LevelRenderBridgeError{
+                    .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                    .message = "cumulative mesh byte calculation overflow",
+                });
+            }
+            if (catalog != nullptr && mesh_index < catalog->names.size())
+            {
+                if (!CheckedAddU64(mesh_bytes,
+                        static_cast<std::uint64_t>(catalog->names[mesh_index].size()), mesh_bytes))
+                {
+                    return std::unexpected(LevelRenderBridgeError{
+                        .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                        .message = "cumulative material name byte overflow",
+                    });
+                }
+            }
+            if (!CheckedAddU64(total_output_bytes, mesh_bytes, total_output_bytes) ||
+                total_output_bytes > limits.max_output_bytes)
+            {
+                return std::unexpected(LevelRenderBridgeError{
+                    .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                    .message = "cumulative output bytes exceed bridge limit",
+                });
+            }
+
+            for (const asset::Float3IR& pt : src.positions)
+            {
+                if (!IsFiniteFloat3(pt))
+                {
+                    return std::unexpected(LevelRenderBridgeError{
+                        .code = LevelRenderBridgeErrorCode::NonFiniteCoordinate,
+                        .message = "mesh contains non-finite vertex position",
+                    });
+                }
+            }
+            for (const std::array<float, 2>& uv : src.uvs)
+            {
+                if (!IsFiniteUv(uv))
+                {
+                    return std::unexpected(LevelRenderBridgeError{
+                        .code = LevelRenderBridgeErrorCode::NonFiniteCoordinate,
+                        .message = "mesh contains non-finite texture coordinate",
+                    });
+                }
+            }
+            for (const std::uint32_t idx : src.triangle_indices)
+            {
+                if (static_cast<std::size_t>(idx) >= src.positions.size())
+                {
+                    return std::unexpected(LevelRenderBridgeError{
+                        .code = LevelRenderBridgeErrorCode::IndexOutOfRange,
+                        .message = "mesh triangle index exceeds vertex count",
+                    });
+                }
+            }
+        }
+    }
+
+    try
+    {
+        LevelVisualPreviewBatch batch;
+        batch.meshes.reserve(static_cast<std::size_t>(total_meshes));
+        batch.accounting.cells_processed = static_cast<std::uint64_t>(cell_geometries.size());
+        batch.accounting.skipped_empty_cells = skipped_empty;
+
+        for (std::size_t cell_idx = 0U; cell_idx < cell_geometries.size(); ++cell_idx)
+        {
+            const retail::VumVisualGeometryIR& cell = cell_geometries[cell_idx];
+            if (cell.meshes.empty())
+                continue;
+            const asset::MaterialCatalogIR* const catalog =
+                cell_material_catalogs.empty() ? nullptr : &cell_material_catalogs[cell_idx];
+
+            for (std::size_t mesh_index = 0U; mesh_index < cell.meshes.size(); ++mesh_index)
+            {
+                const retail::VumVisualMeshIR& src = cell.meshes[mesh_index];
+                OwnedTexturedMeshGeometry mesh;
+                mesh.positions = src.positions;
+                mesh.uvs = src.uvs;
+                mesh.indices = src.triangle_indices;
+
+                asset::Float3IR bmin = src.positions.front();
+                asset::Float3IR bmax = src.positions.front();
+                for (const asset::Float3IR& pt : src.positions)
+                {
+                    bmin.x = std::min(bmin.x, pt.x);
+                    bmin.y = std::min(bmin.y, pt.y);
+                    bmin.z = std::min(bmin.z, pt.z);
+                    bmax.x = std::max(bmax.x, pt.x);
+                    bmax.y = std::max(bmax.y, pt.y);
+                    bmax.z = std::max(bmax.z, pt.z);
+                }
+                mesh.bounds_min = bmin;
+                mesh.bounds_max = bmax;
+
+                if (catalog != nullptr && mesh_index < catalog->names.size())
+                {
+                    mesh.material_name = catalog->names[mesh_index];
+                    if (optional_texture_store != nullptr && lookup_policy.has_value())
+                    {
+                        const auto resolved = ResolveTextureStoreIndex(
+                            *optional_texture_store, mesh.material_name, *lookup_policy);
+                        if (!resolved.has_value())
+                            return std::unexpected(resolved.error());
+                        mesh.texture_index = *resolved;
+                    }
+                }
+
+                if (mesh.texture_index.has_value())
+                    ++batch.accounting.matched_texture_meshes;
+                else
+                    ++batch.accounting.untextured_meshes;
+                ++batch.accounting.meshes_emitted;
+                batch.meshes.push_back(std::move(mesh));
+            }
+        }
+        return batch;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(LevelRenderBridgeError{
+            .code = LevelRenderBridgeErrorCode::LimitExceeded,
+            .message = "allocation failed while constructing level visual preview batch",
+        });
+    }
+}
+
 std::expected<OwnedRgba8Texture, LevelRenderBridgeError> ExpandTextureStorageToRgba8(
     const asset::TextureStorageIR& storage,
     const DiagnosticProjectionPolicy& policy,
