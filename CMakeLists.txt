@@ -116,13 +116,18 @@ target_include_directories(omega_simulation PUBLIC native/include)
 target_compile_features(omega_simulation PUBLIC cxx_std_23)
 
 add_library(omega_gameplay STATIC
+    native/src/gameplay/character_controller.cpp
+    native/src/gameplay/combat.cpp
     native/src/gameplay/debug_locomotion.cpp
     native/src/gameplay/diagnostic_mission_lifecycle.cpp
     native/src/gameplay/diagnostic_proximity_trigger.cpp
     native/src/gameplay/diagnostic_target_fire.cpp
+    native/src/gameplay/mission_trigger.cpp
+    native/src/gameplay/npc_ai.cpp
+    native/src/gameplay/objective_tracker.cpp
 )
 target_include_directories(omega_gameplay PUBLIC native/include)
-target_link_libraries(omega_gameplay PUBLIC omega_simulation)
+target_link_libraries(omega_gameplay PUBLIC omega_simulation omega_assets)
 target_compile_features(omega_gameplay PUBLIC cxx_std_23)
 
 add_library(omega_retail_formats STATIC
@@ -2291,6 +2296,131 @@ if(BUILD_TESTING)
     add_test(NAME omega_diagnostic_target_fire_tests
         COMMAND omega_diagnostic_target_fire_tests)
     set_tests_properties(omega_diagnostic_target_fire_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_character_controller_tests
+        native/tests/character_controller_tests.cpp
+    )
+    target_link_libraries(omega_character_controller_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_character_controller_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_character_controller_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_character_controller_tests COMMAND omega_character_controller_tests)
+    set_tests_properties(omega_character_controller_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_objective_tracker_tests
+        native/tests/objective_tracker_tests.cpp
+    )
+    target_link_libraries(omega_objective_tracker_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_objective_tracker_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_objective_tracker_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_objective_tracker_tests COMMAND omega_objective_tracker_tests)
+    set_tests_properties(omega_objective_tracker_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_mission_trigger_tests
+        native/tests/mission_trigger_tests.cpp
+    )
+    target_link_libraries(omega_mission_trigger_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_mission_trigger_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mission_trigger_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_mission_trigger_tests COMMAND omega_mission_trigger_tests)
+    set_tests_properties(omega_mission_trigger_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_npc_ai_tests
+        native/tests/npc_ai_tests.cpp
+    )
+    target_link_libraries(omega_npc_ai_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_npc_ai_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_npc_ai_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_npc_ai_tests COMMAND omega_npc_ai_tests)
+    set_tests_properties(omega_npc_ai_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_combat_tests
+        native/tests/combat_tests.cpp
+    )
+    target_link_libraries(omega_combat_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_combat_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_combat_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_combat_tests COMMAND omega_combat_tests)
+    set_tests_properties(omega_combat_tests PROPERTIES TIMEOUT 5)
 
     add_executable(omega_diagnostic_mission_lifecycle_tests
         native/tests/diagnostic_mission_lifecycle_tests.cpp
