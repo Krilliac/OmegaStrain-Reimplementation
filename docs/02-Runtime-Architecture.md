@@ -2799,9 +2799,9 @@ Waves 1–3 extended the architecture with the following verified, clean-room bo
     `ModelIR`/`PoseIR`/`ClipIR` + `MonoPcm16IR` strictly within `{omega_assets, omega_simulation,
     omega_gameplay, omega_persistence, omega_profiles}` (`omega_engine_proof_link_contract`).
 
-## Wave 8 Live Co-op UDP Sandbox, Input Binding Wiring & Persistence, glTF Importer & Cooked Scene Manifests
+## Wave 8 Live Co-op UDP Sandbox, Input Binding Wiring & Persistence, glTF Importer & Cooked Scene Manifests (`E-0144`, `E-0145`)
 
-- **Live co-op UDP multiplayer in `--3d-sandbox` and `omega_mp_node --sync-ticks`:**
+- **Live co-op UDP multiplayer in `--3d-sandbox` and `omega_mp_node --sync-ticks` (`E-0144`):**
   - `tools/check_native_dependencies.py` permits `omega_multiplayer` and `omega_multiplayer_net`
     strictly on `_APP_CORE_EDGES`; `omega_app_core` links `omega_multiplayer_net` and forwards
     `--mp-host` / `--mp-join` from `main.cpp` into `OmegaApp::Create` (`omega_app.{h,cpp}`).
@@ -2809,23 +2809,25 @@ Waves 1–3 extended the architecture with the following verified, clean-room bo
     `AdoptLevelContent` / `ReloadCookedSandboxPackage` after stopping any prior session, stopped
     cleanly on teardown/rollback/destructor), publishes local `SandboxActorPoseFrame` updates per
     step, renders up to 3 connected co-op peers in D3D12 as Band-4 Emerald-Green 11-joint rigged
-    humanoids via a 448x64 HUD/actor palette atlas (alongside distinct living vs neutralized NPC
-    shading and `MP H:<n>` / `MP C:<n>` HUD status; `omega_3d_sandbox_app_tests`).
+    humanoids via a 448x64 HUD/actor palette atlas (caching unchanged peer skin uploads, alongside
+    distinct living vs neutralized NPC shading and `MP H:<n>` / `MP C:<n>` HUD status;
+    `omega_3d_sandbox_app_tests`).
   - `omega_mp_node` adds `--sync-ticks <1..120>` (mutually exclusive with `--ticks`, standing pose
     `Z = 0.9` aligned to `OmegaApp`'s capsule center) driving `MpSessionRunner` across live
     3-process Host + 2 Clients `127.0.0.1` UDP loopback (`omega_mp_node_process_contract`).
-- **Live `SdlInputService` remapping and `InputBindingProfile` file persistence:**
+- **Live `SdlInputService` remapping and `InputBindingProfile` file persistence (`E-0144`):**
   - `SdlInputService` (`sdl_input_service.{h,cpp}`, `omega_sdl_input_tests`) stores a validated
     `omega::runtime::InputBindingProfile`, routes keyboard/mouse/gamepad events with zero heap
     allocations per event, preserves `F12` screenshot reservation, and resets held controls cleanly
     across mid-session `SetBindingProfile` changes.
-  - `omega/runtime/input_bindings.{h,cpp}` (`omega_input_bindings_tests`) adds bounded,
+  - `omega/runtime/input_bindings.{h,cpp}` (`omega_input_bindings_tests`) adds bounded (`<= 8 KiB`),
     symlink/traversal-safe `LoadInputBindingProfileFromFile` and atomic
     `SaveInputBindingProfileToFile` with zero path echoing on error.
-- **SDK-1/2/3/4/6 glTF 2.0 `.glb` importer, `CookedSceneManifestIR`, and `omega_tool inspect-ooscene`:**
+- **SDK-1/2/3/4/6 glTF 2.0 `.glb` importer, `CookedSceneManifestIR`, and `omega_tool inspect-ooscene` (`E-0145`):**
   - `omega_core` (`interchange_exporters.{h,cpp}`, `omega_interchange_exporters_tests`) adds bounded
-    `ImportSpatialMeshFromGlb` (`GlbImportLimits`, pre-reserve checks, `UNSIGNED_SHORT`/`UNSIGNED_INT`
-    indices, zero external URIs, exact single-leaf AABB `SpatialMeshIR` round-trip).
+    `ImportSpatialMeshFromGlb` (`GlbImportLimits`, pre-reserve checks, whitespace-tolerant version
+    2.0 JSON checks, `UNSIGNED_SHORT`/`UNSIGNED_INT` indices, zero external URIs, exact single-leaf
+    AABB `SpatialMeshIR` round-trip).
   - `OOCOOK01`, `OOSCENE1`, `CookedAssetCache`, and `CookedSandboxScene` add binary
     `CookedChunkKind::SceneManifest = 7` (`CookedSceneManifestIR`: spawn, triggers, covers, DAG
     objectives, patrols, waypoints; `omega_cooked_asset_container_tests`,
@@ -2835,8 +2837,46 @@ Waves 1–3 extended the architecture with the following verified, clean-room bo
   - `omega_tool` adds single-read path-free `inspect-ooscene <scene.ooscene>`
     (`omega_tool_asset_recon_process_contract`).
 
+## Wave 9 Manifest-Driven Sandbox, Closed-Loop DCC GLB Cooking, Animation Bridge & Co-op Resilience
+
+- **Manifest-driven `--3d-sandbox`, tactical cover snap, and CLI profile/player options:**
+  - `OmegaApp --3d-sandbox` (`omega_app.{h,cpp}`, `omega_3d_sandbox_app_tests`) consumes
+    `CookedSandboxScene::scene_manifest` directly when present: floor-snaps `manifest.spawn`,
+    compiles `manifest.objectives` into a multi-phase `MissionGraphRuntime` DAG (falling back to
+    the default 3-node DAG when omitted), populates up to 8 live trigger zones and up to 4
+    multi-waypoint patrolling NPCs from `manifest.patrols`, converts `manifest.covers` into
+    tactical `CoverSegment`s bound to `'C'` (`EvaluateCoverSnap` + `IsFireBlockedByCover`
+    occlusion + `CVR` HUD badge + checkpoint persistence), and auto-loads optional
+    `input_bindings.cfg` / `--input-profile=PATH` into `SdlInputService::SetBindingProfile`
+    (failing soft to defaults with zero path echoing).
+  - `LaunchOptions` (`launch_options.{h,cpp}`, `main.cpp`, `omega_core_tests`,
+    `openomega_process_contract`, `openomega_windows_package_contract`) adds `--input-profile=PATH`
+    and sanitized `--mp-name=NAME` (forwarded into `OmegaApp::Create` for live co-op sessions).
+- **Closed-loop DCC `.glb` cooking and validation (`omega_assetc`, `omega_tool`):**
+  - `omega_assetc` (`assetc_commands.{h,cpp}`, `omega_assetc_process_contract`) adds
+    `cook-glb <model.glb> --output <pkg.oocook>` (bounded single-read `ImportSpatialMeshFromGlb`,
+    canonical `glb/mesh/<sanitized-stem>` chunk key, path-free JSON with `vertex_count` and
+    `triangle_count`, strict path-chain/collision checks) and `.glb` discovery inside `cook-tree`,
+    closing the full `.glb -> OOCOOK01 -> verify/inspect/export -> .glb` pipeline.
+  - `omega_tool` (`asset_recon_commands.{h,cpp}`, `omega_tool_asset_recon_process_contract`) adds
+    read-only `validate-glb <file.glb>` emitting path-free JSON (`valid`, `vertex_count`,
+    `triangle_count`, `bounds_min`, `bounds_max`).
+- **Cooked animation runtime bridge, crouch/aim clips, co-op `Hello` retry, and campaign queries:**
+  - `omega_runtime` (`animation_clip.{h,cpp}`, `animated_actor_mesh.{h,cpp}`,
+    `omega_animation_clip_tests`, `omega_animated_actor_mesh_tests`) adds fail-closed
+    `ConvertCookedAnimationClipToRuntime` and `ConvertRuntimeAnimationClipToCooked` round-tripping
+    `CookedAnimationClipIR` through `OOCOOK01` to bit-identical skinned frames, plus
+    `BuildDiagnosticCrouchClip` and `BuildDiagnosticAimClip` for the 11-joint humanoid.
+  - `MpSessionRunner` (`mp_session_runner.{h,cpp}`, `omega_mp_session_runner_tests`) adds bounded
+    client `Hello` retransmission (`hello_retry_interval_ms`, `hello_max_attempts`,
+    `hello_retries_sent`) absorbing transient `ECONNREFUSED`/`WSAECONNRESET` so clients and hosts
+    can launch in any order.
+  - `omega_profiles` (`campaign_progress.{h,cpp}`, `omega_campaign_progress_tests`) adds zero-heap
+    `CampaignSummary`, `ComputeCampaignSummary`, `IsMissionSlotUnlocked` / `IsMissionUnlocked`,
+    and `FormatCampaignBriefLine` without any retail mission identifiers.
+
 Remaining architectural gaps: shipping non-diagnostic `OmegaApp` composition outside
-`--developer-diagnostics --3d-sandbox` (including `InventoryLoadout`, `InputBindingProfile`
-startup file loading, and non-diagnostic multiplayer/cooked boot), full combat/objective co-op
-replication, interactive Workbench GUI, and evidence-backed retail visual, audio, gameplay, save,
-and PCSX2 parity.
+`--developer-diagnostics --3d-sandbox` (including `InventoryLoadout`, controls remapping UI, and
+non-diagnostic multiplayer/cooked boot), live crouch/aim animation blending and combat/objective
+co-op replication, interactive Workbench GUI, and evidence-backed retail visual, audio, gameplay,
+save, and PCSX2 parity.
