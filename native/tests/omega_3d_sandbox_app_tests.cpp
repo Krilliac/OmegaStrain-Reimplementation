@@ -376,94 +376,83 @@ BuildWalkableSyntheticLevelContent(const GeneratedSandboxContentTree& tree,
     event.key.repeat = false;
     return SDL_PushEvent(&event);
 }
-} // namespace
+using Access = omega::app::detail::OmegaAppTestAccess;
 
-int main()
+void TestCliFlagGating()
 {
-    using Access = omega::app::detail::OmegaAppTestAccess;
+    const auto parse = [](const std::initializer_list<std::string_view> args) {
+        return omega::runtime::ParseLaunchOptions(
+            std::vector<std::string_view>(args));
+    };
+    const auto retail_rejected = parse({"--3d-sandbox"});
+    Check(!retail_rejected &&
+              retail_rejected.error() == "--3d-sandbox requires --developer-diagnostics",
+        "CLI rejects --3d-sandbox without --developer-diagnostics");
+    const auto probe_rejected =
+        parse({"--developer-diagnostics", "--3d-sandbox", "--probe-only"});
+    Check(!probe_rejected &&
+              probe_rejected.error() == "--probe-only cannot be combined with --3d-sandbox",
+        "CLI rejects --3d-sandbox combined with --probe-only");
+    const auto capture_rejected = parse(
+        {"--developer-diagnostics", "--3d-sandbox", "--capture-run", "--frames=1"});
+    Check(!capture_rejected &&
+              capture_rejected.error() == "--3d-sandbox cannot be combined with --capture-run",
+        "CLI rejects --3d-sandbox combined with --capture-run");
+    const auto canonical_rejected = parse(
+        {"--developer-diagnostics", "--3d-sandbox", "--canonical-level-view"});
+    Check(!canonical_rejected &&
+              canonical_rejected.error() ==
+                  "--3d-sandbox cannot be combined with --canonical-level-view",
+        "CLI rejects --3d-sandbox combined with --canonical-level-view");
+    const auto allowed = parse({"--developer-diagnostics", "--3d-sandbox"});
+    Check(allowed && allowed->sandbox_3d && !allowed->canonical_level_view &&
+              allowed->front_end_presentation_mode ==
+                  omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        "CLI accepts --developer-diagnostics --3d-sandbox");
+}
 
-    // 1. CLI flag gating and mutual exclusion (project-authored developer diagnostics only).
+void TestCreateRejectsRetailRequired(const omega::runtime::RuntimeSettings& settings)
+{
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "retail-gating config parses");
+    if (config)
     {
-        const auto parse = [](const std::initializer_list<std::string_view> args) {
-            return omega::runtime::ParseLaunchOptions(
-                std::vector<std::string_view>(args));
-        };
-        const auto retail_rejected = parse({"--3d-sandbox"});
-        Check(!retail_rejected &&
-                  retail_rejected.error() == "--3d-sandbox requires --developer-diagnostics",
-            "CLI rejects --3d-sandbox without --developer-diagnostics");
-        const auto probe_rejected =
-            parse({"--developer-diagnostics", "--3d-sandbox", "--probe-only"});
-        Check(!probe_rejected &&
-                  probe_rejected.error() == "--probe-only cannot be combined with --3d-sandbox",
-            "CLI rejects --3d-sandbox combined with --probe-only");
-        const auto capture_rejected = parse(
-            {"--developer-diagnostics", "--3d-sandbox", "--capture-run", "--frames=1"});
-        Check(!capture_rejected &&
-                  capture_rejected.error() == "--3d-sandbox cannot be combined with --capture-run",
-            "CLI rejects --3d-sandbox combined with --capture-run");
-        const auto canonical_rejected = parse(
-            {"--developer-diagnostics", "--3d-sandbox", "--canonical-level-view"});
-        Check(!canonical_rejected &&
-                  canonical_rejected.error() ==
-                      "--3d-sandbox cannot be combined with --canonical-level-view",
-            "CLI rejects --3d-sandbox combined with --canonical-level-view");
-        const auto allowed = parse({"--developer-diagnostics", "--3d-sandbox"});
-        Check(allowed && allowed->sandbox_3d && !allowed->canonical_level_view &&
-                  allowed->front_end_presentation_mode ==
-                      omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
-            "CLI accepts --developer-diagnostics --3d-sandbox");
+        auto rejected = Access::CreateSandbox(std::move(*config), settings,
+            omega::runtime::ContentStartupState{}, false,
+            omega::runtime::FrontEndPresentationMode::RetailRequired);
+        Check(!rejected &&
+                  rejected.error() == "3D sandbox requires developer diagnostics",
+            "OmegaApp::Create rejects --3d-sandbox under RetailRequired");
     }
+}
 
-    auto base_config = omega::runtime::ParseConfigText("");
-    Check(base_config.has_value(), "empty runtime configuration parses");
-    if (!base_config)
-        return 1;
-    auto resolved_settings = omega::runtime::ResolveRuntimeSettings(*base_config);
-    Check(resolved_settings.has_value(), "runtime settings resolve");
-    if (!resolved_settings)
-        return 1;
-    const omega::runtime::RuntimeSettings settings = *resolved_settings;
-
-    // 2. OmegaApp::Create defense-in-depth fail-closed gating.
+void TestCreateRejectsCanonicalOverlap(const omega::runtime::RuntimeSettings& settings)
+{
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "mutual-exclusion config parses");
+    if (config)
     {
-        auto config = omega::runtime::ParseConfigText("");
-        Check(config.has_value(), "retail-gating config parses");
-        if (config)
-        {
-            auto rejected = Access::CreateSandbox(std::move(*config), settings,
-                omega::runtime::ContentStartupState{}, false,
-                omega::runtime::FrontEndPresentationMode::RetailRequired);
-            Check(!rejected &&
-                      rejected.error() == "3D sandbox requires developer diagnostics",
-                "OmegaApp::Create rejects --3d-sandbox under RetailRequired");
-        }
+        auto rejected = Access::CreateSandbox(std::move(*config), settings,
+            omega::runtime::ContentStartupState{}, false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, true);
+        Check(!rejected &&
+                  rejected.error() ==
+                      "3D sandbox cannot be combined with canonical level viewer",
+            "OmegaApp::Create rejects combining --3d-sandbox and --canonical-level-view");
     }
-    {
-        auto config = omega::runtime::ParseConfigText("");
-        Check(config.has_value(), "mutual-exclusion config parses");
-        if (config)
-        {
-            auto rejected = Access::CreateSandbox(std::move(*config), settings,
-                omega::runtime::ContentStartupState{}, false,
-                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, true);
-            Check(!rejected &&
-                      rejected.error() ==
-                          "3D sandbox cannot be combined with canonical level viewer",
-                "OmegaApp::Create rejects combining --3d-sandbox and --canonical-level-view");
-        }
-    }
+}
 
+void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settings)
+{
     // 3. Live 3D sandbox lifecycle over synthetic walkable arena:
     //    startup -> menu isolation -> DiagnosticPlay -> locomotion + trigger -> objective 1
     //    -> NPC detection & fire -> player hitscan neutralization -> objective 2 & Succeeded
     //    -> camera Follow <-> FreeFly switch & fly movement -> offscreen frame readback
     //    -> zero-resident teardown.
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "synthetic sandbox config parses");
+    if (config)
     {
-        auto config = omega::runtime::ParseConfigText("");
-        Check(config.has_value(), "synthetic sandbox config parses");
-        if (config)
-        {
             auto created = Access::CreateSandbox(std::move(*config), settings,
                 omega::runtime::ContentStartupState{}, false,
                 omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
@@ -552,6 +541,22 @@ int main()
                           !app.StepSandbox3D({}, -0.1F) &&
                           !app.StepSandbox3D({}, std::numeric_limits<float>::quiet_NaN()),
                     "StepSandbox3D rejects non-positive and non-finite dt fail-closed");
+
+                // Huge finite dt must clamp desired audio mix frames in double BEFORE
+                // casting to size_t (no [conv.fpint] UB) and keep character state finite.
+                {
+                    const auto before_huge = app.sandbox_3d_snapshot();
+                    const auto huge_step = app.StepSandbox3D({}, 1e30F);
+                    const auto after_huge = app.sandbox_3d_snapshot();
+                    Check(huge_step.has_value() && before_huge && after_huge &&
+                              after_huge->audio_mixed_frames > before_huge->audio_mixed_frames &&
+                              after_huge->audio_mixed_frames - before_huge->audio_mixed_frames <=
+                                  1024U &&
+                              std::isfinite(after_huge->player_state.position.x) &&
+                              std::isfinite(after_huge->player_state.position.y) &&
+                              std::isfinite(after_huge->player_state.position.z),
+                        "StepSandbox3D clamps huge finite dt (1e30F) in double without UB and preserves finite state");
+                }
 
                 // Step locomotion forward into the trigger volume (y=10) -> completes objective 1.
                 constexpr float kDt = 1.0F / 60.0F;
@@ -838,14 +843,15 @@ int main()
                     "teardown releases every 3D sandbox mesh and its checker texture with zero resident leaks");
             }
         }
-    }
+}
 
+void TestLoadedLevelAndAdopt(const omega::runtime::RuntimeSettings& settings)
+{
     // 4. Loaded walkable LevelSpatialIR adoption + re-entrant AdoptLevelContent swap.
+    GeneratedSandboxContentTree tree;
+    Check(tree.ready(), "synthetic level content tree initializes for 3D sandbox");
+    if (tree.ready())
     {
-        GeneratedSandboxContentTree tree;
-        Check(tree.ready(), "synthetic level content tree initializes for 3D sandbox");
-        if (tree.ready())
-        {
             auto level_content = BuildWalkableSyntheticLevelContent(tree, 40.0F, 0.0F);
             auto config = omega::runtime::ParseConfigText("");
             Check(level_content && config, "loaded-level 3D sandbox fixture prepares");
@@ -926,31 +932,33 @@ int main()
                 }
             }
         }
-    }
+}
 
+void TestTightPoolRollback(const omega::runtime::RuntimeSettings& settings)
+{
     // 5. Tight mesh pool upload failure rolls back cleanly without leaks.
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "tight-pool rollback config parses");
+    if (config)
     {
-        auto config = omega::runtime::ParseConfigText("");
-        Check(config.has_value(), "tight-pool rollback config parses");
-        if (config)
-        {
-            const omega::runtime::RenderMeshPoolConfig tight_pool{.slot_capacity = 3U};
-            auto rejected = Access::CreateSandbox(std::move(*config), settings,
-                omega::runtime::ContentStartupState{}, false,
-                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
-                false, tight_pool);
-            Check(!rejected.has_value(),
-                "3D sandbox fails closed when mesh pool capacity cannot hold all required meshes");
-        }
+        const omega::runtime::RenderMeshPoolConfig tight_pool{.slot_capacity = 3U};
+        auto rejected = Access::CreateSandbox(std::move(*config), settings,
+            omega::runtime::ContentStartupState{}, false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            false, tight_pool);
+        Check(!rejected.has_value(),
+            "3D sandbox fails closed when mesh pool capacity cannot hold all required meshes");
     }
+}
 
+void TestCookedPackageBoot(const omega::runtime::RuntimeSettings& settings)
+{
     // 6. M9 retail-free --cooked-package (OOCOOK01) boot: write synthetic OOCOOK01 package
     //    containing a walkable SpatialMeshIR + MonoPcm16IR cue clip, verify corrupt-file
     //    rejection, load via LoadCookedSandboxSceneFromFile, boot --3d-sandbox with ZERO
     //    retail content, verify textured UV draw, AudioMixer active voice + non-silent mix,
     //    offscreen GPU readback, and zero-resident mesh & texture teardown.
-    {
-        const auto stamp = static_cast<std::uint64_t>(
+    const auto stamp = static_cast<std::uint64_t>(
             std::chrono::steady_clock::now().time_since_epoch().count());
         const std::filesystem::path cooked_dir =
             std::filesystem::temp_directory_path() /
@@ -1075,7 +1083,150 @@ int main()
 
         std::error_code rm_error;
         std::filesystem::remove_all(cooked_dir, rm_error);
+}
+
+void TestCookedOversizedAudioFallback(const omega::runtime::RuntimeSettings& settings)
+{
+    // 7a. Regression coverage for Wave 4 review BLOCKING #2:
+    //     Valid OOCOOK01 package with an oversized 1,000,000-sample audio clip boots
+    //     cleanly and falls back to the procedural fire cue instead of aborting boot.
+    const auto stamp = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::filesystem::path cooked_dir =
+            std::filesystem::temp_directory_path() /
+            ("omega-cooked-sandbox-oversized-audio-" + std::to_string(stamp));
+        std::error_code dir_error;
+        std::filesystem::create_directories(cooked_dir, dir_error);
+        const std::filesystem::path oversized_path =
+            cooked_dir / "oversized_audio.oocook";
+
+        omega::asset::CookedAssetPackage package{};
+        package.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "levels/oversized_audio_arena",
+            .payload = omega::asset::SpatialMeshIR{
+                .vertices = {
+                    {.x = -40.0F, .y = -40.0F, .z = 0.0F},
+                    {.x = 40.0F, .y = -40.0F, .z = 0.0F},
+                    {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+                    {.x = -40.0F, .y = 40.0F, .z = 0.0F},
+                },
+                .triangles = {
+                    {.vertex_indices = {0U, 1U, 2U}},
+                    {.vertex_indices = {0U, 2U, 3U}},
+                },
+            },
+        });
+        omega::asset::MonoPcm16IR oversized_clip;
+        oversized_clip.sample_rate_hz = 48000U;
+        oversized_clip.samples.assign(1'000'000U, static_cast<std::int16_t>(4000));
+        package.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "audio/oversized_fire_cue",
+            .payload = std::move(oversized_clip),
+        });
+
+        const auto written =
+            omega::asset::WriteCookedPackageAtomic(oversized_path, package);
+        Check(!dir_error && written.has_value(),
+            "oversized-audio OOCOOK01 package writes atomically");
+        if (written)
+        {
+            auto loaded_scene =
+                omega::runtime::LoadCookedSandboxSceneFromFile(oversized_path);
+            auto config = omega::runtime::ParseConfigText("");
+            Check(loaded_scene.has_value() && config.has_value(),
+                "oversized-audio OOCOOK01 loads via LoadCookedSandboxSceneFromFile");
+            if (loaded_scene && config)
+            {
+                auto created = Access::CreateSandbox(std::move(*config), settings,
+                    omega::runtime::ContentStartupState{}, false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    false, std::nullopt, std::move(*loaded_scene));
+                Check(created.has_value(),
+                    "oversized 1,000,000-sample cooked audio clip falls back cleanly instead of aborting boot");
+                if (created)
+                {
+                    auto app = std::move(*created);
+                    const auto snap = app.sandbox_3d_snapshot();
+                    const auto shot = app.StepSandbox3D({.fire_held = true}, 1.0F / 60.0F);
+                    const auto after_shot = app.sandbox_3d_snapshot();
+                    Check(snap && snap->uses_cooked_package_geometry &&
+                              !snap->uses_cooked_audio_clip &&
+                              shot.has_value() && after_shot &&
+                              after_shot->audio_voices_triggered == 1U &&
+                              after_shot->audio_nonzero_samples > 0U,
+                        "oversized cooked audio fallback keeps cooked geometry and plays procedural fire cue cleanly");
+                    Access::ReleaseDiagnosticScene(app);
+                    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+                        "oversized-audio cooked sandbox tears down with 0 resident meshes");
+                }
+            }
+        }
+        std::error_code rm_error;
+        std::filesystem::remove_all(cooked_dir, rm_error);
+}
+
+void TestCookedEmptySceneRejected(const omega::runtime::RuntimeSettings& settings)
+{
+    // 7b. Regression coverage for Wave 4 review IMPORTANT #3 (empty scene).
+    auto config_empty = omega::runtime::ParseConfigText("");
+    Check(config_empty.has_value(), "empty cooked-scene config parses");
+    if (config_empty)
+    {
+        auto rejected_empty = Access::CreateSandbox(std::move(*config_empty), settings,
+            omega::runtime::ContentStartupState{}, false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            false, std::nullopt, omega::runtime::CookedSandboxScene{});
+        Check(!rejected_empty.has_value() &&
+                  rejected_empty.error() ==
+                      "3D sandbox cooked package produced no renderable geometry",
+            "empty CookedSandboxScene fails closed instead of falling back to synthetic arena");
     }
+}
+
+void TestCookedZeroMeshSceneRejected(const omega::runtime::RuntimeSettings& settings)
+{
+    // 7c. Regression coverage for Wave 4 review IMPORTANT #3 (0-mesh scene).
+    auto config_zero_mesh = omega::runtime::ParseConfigText("");
+    Check(config_zero_mesh.has_value(), "zero-mesh cooked-scene config parses");
+    if (config_zero_mesh)
+    {
+        omega::runtime::CookedSandboxScene zero_mesh_scene{};
+        zero_mesh_scene.spatial.terrain_cells.push_back(omega::asset::SpatialMeshIR{});
+        auto rejected_zero = Access::CreateSandbox(std::move(*config_zero_mesh), settings,
+            omega::runtime::ContentStartupState{}, false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            false, std::nullopt, std::move(zero_mesh_scene));
+        Check(!rejected_zero.has_value() &&
+                  rejected_zero.error() ==
+                      "3D sandbox cooked package produced no renderable geometry",
+            "0-mesh CookedSandboxScene fails closed instead of falling back to synthetic arena");
+    }
+}
+} // namespace
+
+int main()
+{
+    TestCliFlagGating();
+
+    auto base_config = omega::runtime::ParseConfigText("");
+    Check(base_config.has_value(), "empty runtime configuration parses");
+    if (!base_config)
+        return 1;
+    auto resolved_settings = omega::runtime::ResolveRuntimeSettings(*base_config);
+    Check(resolved_settings.has_value(), "runtime settings resolve");
+    if (!resolved_settings)
+        return 1;
+    const omega::runtime::RuntimeSettings settings = *resolved_settings;
+
+    TestCreateRejectsRetailRequired(settings);
+    TestCreateRejectsCanonicalOverlap(settings);
+    TestSyntheticSandboxLifecycle(settings);
+    TestLoadedLevelAndAdopt(settings);
+    TestTightPoolRollback(settings);
+    TestCookedPackageBoot(settings);
+    TestCookedOversizedAudioFallback(settings);
+    TestCookedEmptySceneRejected(settings);
+    TestCookedZeroMeshSceneRejected(settings);
 
     if (failures != 0)
     {

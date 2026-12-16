@@ -1040,20 +1040,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 std::string{"3D sandbox audio mixer initialization failed"});
         }
         sandbox.audio_mixer.emplace(std::move(*created_mixer));
-        asset::MonoPcm16IR fire_clip =
-            (cooked_scene != nullptr && !cooked_scene->audio_clips.empty())
-                ? cooked_scene->audio_clips.front()
-                : BuildSandboxProceduralAudioClip(48000U, 4800U, 440.0F, 12000.0F);
-        auto loaded_fire = sandbox.audio_mixer->LoadClip(std::move(fire_clip));
-        if (!loaded_fire)
-        {
-            return std::unexpected(
-                std::string{"3D sandbox fire cue audio clip load failed"});
-        }
-        sandbox.fire_cue_clip = *loaded_fire;
-        sandbox.uses_cooked_audio_clip =
-            (cooked_scene != nullptr && !cooked_scene->audio_clips.empty());
-
+        // Load the bounded procedural objective cue FIRST so an oversized cooked
+        // audio clip can never starve the mixer budget or abort --cooked-package boot.
         auto loaded_objective = sandbox.audio_mixer->LoadClip(
             BuildSandboxProceduralAudioClip(48000U, 7200U, 660.0F, 14000.0F));
         if (!loaded_objective)
@@ -1062,6 +1050,42 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 std::string{"3D sandbox objective cue audio clip load failed"});
         }
         sandbox.objective_cue_clip = *loaded_objective;
+
+        if (cooked_scene != nullptr && !cooked_scene->audio_clips.empty())
+        {
+            const asset::MonoPcm16IR& cooked_fire = cooked_scene->audio_clips.front();
+            const std::uint64_t used_samples =
+                sandbox.audio_mixer->TotalLoadedSamples();
+            const std::uint64_t max_samples =
+                sandbox.audio_mixer->config().max_total_samples;
+            const std::uint64_t remaining_samples =
+                used_samples <= max_samples ? (max_samples - used_samples) : 0ULL;
+            if (static_cast<std::uint64_t>(cooked_fire.samples.size()) <=
+                remaining_samples)
+            {
+                if (auto loaded_cooked = sandbox.audio_mixer->LoadClip(cooked_fire))
+                {
+                    sandbox.fire_cue_clip = *loaded_cooked;
+                    sandbox.uses_cooked_audio_clip = true;
+                }
+            }
+            if (!sandbox.uses_cooked_audio_clip && log != nullptr)
+            {
+                log->Info("sandbox_3d",
+                    "cooked audio clip exceeded mixer budget; using procedural fire cue");
+            }
+        }
+        if (sandbox.fire_cue_clip.IsNull())
+        {
+            auto loaded_fire = sandbox.audio_mixer->LoadClip(
+                BuildSandboxProceduralAudioClip(48000U, 4800U, 440.0F, 12000.0F));
+            if (!loaded_fire)
+            {
+                return std::unexpected(
+                    std::string{"3D sandbox fire cue audio clip load failed"});
+            }
+            sandbox.fire_cue_clip = *loaded_fire;
+        }
     }
 
     DiagnosticSceneRollbackGuard rollback(
@@ -1152,16 +1176,17 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 loaded_geometry_ready = true;
             }
         }
-        else if (cooked_scene != nullptr)
-        {
-            return std::unexpected(std::string{
-                "3D sandbox cooked package contains no walkable canonical spatial cells"});
-        }
-        else if (log != nullptr)
+        else if (log != nullptr && cooked_scene == nullptr)
         {
             log->Info("sandbox_3d",
                 "loaded level spatial had no walkable canonical cells; using synthetic project sandbox arena");
         }
+    }
+
+    if (!loaded_geometry_ready && cooked_scene != nullptr)
+    {
+        return std::unexpected(std::string{
+            "3D sandbox cooked package produced no renderable geometry"});
     }
 
     if (!loaded_geometry_ready)
@@ -6757,9 +6782,13 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             static_cast<double>(sandbox.audio_mixer->output_sample_rate_hz()) *
             static_cast<double>(dt);
         const std::size_t max_frames = sandbox.audio_mix_scratch.size() / 2U;
-        const std::size_t frame_count = std::clamp<std::size_t>(
-            desired_frames > 1.0 ? static_cast<std::size_t>(desired_frames) : 1U,
-            1U, max_frames);
+        const std::size_t frame_count =
+            (!std::isfinite(desired_frames) ||
+                desired_frames >= static_cast<double>(max_frames))
+                ? max_frames
+                : (desired_frames <= 1.0
+                        ? std::size_t{1U}
+                        : static_cast<std::size_t>(desired_frames));
         const std::span<std::int16_t> slice(
             sandbox.audio_mix_scratch.data(), frame_count * 2U);
         const std::size_t mixed = sandbox.audio_mixer->MixStereoPcm16(slice);
