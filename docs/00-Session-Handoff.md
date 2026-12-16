@@ -2334,6 +2334,40 @@ which needs no additional owner-side observation to design.
   cooked `training_courtyard.ooscene` 3/3 OK), 575/575 Python tests, and all 6 repo gates pass. Retail parity
   remains unclaimed.
 
+## Wave 6 Skinned Humanoids, Stealth/Ballistics, Real-Time SDL Audio Mix, `MissionGraph`, `omega_mp_node` & Textured GLB (E-0140, E-0141, 2026-12-16)
+
+- **Skinned Humanoids, Stealth Noise/Ballistics, Shaded Viewer HUD, Real-Time Audio Mix & `MissionGraph` (`E-0140`):**
+  - Replaces static actor boxes in `OmegaApp --3d-sandbox` with rigged 11-joint `AnimatedActorMesh` player
+    and NPC humanoids animated with `Idle`/`Walk` SLERP blending and directional Lambertian 3D shading via
+    a 448x32 combined HUD/palette atlas (zero extra GPU texture slots; selects first living NPC so
+    neutralizing NPC 0 never freezes living NPC 1), wires `stealth_cover` auditory detection (`SpatialBvh`
+    acoustic occlusion) and `'G'`-key arcing throwables in zero-heap `BallisticProjectilePool` (live flight,
+    surface bounce, LOS-occluded splash), and upgrades `--canonical-level-view` to Lambertian-shaded
+    box-projected UV meshes with an in-place 448x16 HUD banner and `EvaluatePageFrustumVisibility` logging.
+  - Wires lock-free SPSC `AudioMixStream` real-time pull playback into `SdlAudioService`
+    (`AttachRealtimeMixStream` / `DetachRealtimeMixStream`, resume-before-publish rollback safety,
+    pause-before-clear detach, and opening-movie coexistence), adds zero-heap M5/SDK-6
+    `MissionGraphRuntime` objective DAG and validated checkpoint capture/restore (rejecting cycles,
+    `!required -> required` soft-lock dependencies, and tampered snapshots), and binds expected action
+    vectors as locals in `frontend_document_decoder_tests.cpp` to clear GCC `-Wdangling-pointer`.
+- **Standalone M7 `omega_mp_node` CLI, SDK-7 Textured GLB Export & Second SDK-6 Sample (`E-0141`):**
+  - Adds standalone platform-neutral `omega_mp_node` CLI (`host` / `join` over real OS `127.0.0.1` UDP via
+    `MpUdpTransport` + `MpLobbyController`, dedicated `tools/check_native_dependencies.py` rule, hardened
+    `ParseStrictU32` and top-level `catch (...)`, and 5-contract multi-process live loopback CTest), adds
+    SDK-7 textured UV + embedded PNG glTF 2.0 `.glb` export and bounded validator (`interchange_exporters`,
+    rejecting `byteStride` on `INDICES`, non-array resource fields, and out-of-range samplers) plus
+    `omega_tool export-ooscene-glb` and `vum-visual-export-glb` CLIs (with `..` rejection and pre-rename
+    path verification), adds a second original multi-level SDK-6 scene
+    `samples/sdk6/dockyard_infiltration.ooscene` + `omega_sdk6_cook_and_boot_contract`, and synchronizes
+    `docs/02-Runtime-Architecture.md`, `docs/03-Milestones.md`, and `docs/07-Engine-and-SDK-Roadmap.md`.
+- **Wave 6 verification:** Independent adversarial review closed all 3 blocking, 5 important, and 5 nit
+  findings with final `PASS`. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (0
+  errors/warnings), 155/155 Debug CTests, 7/7 Direct3D12 native GPU smoke executables, MSVC Release x64
+  shipping+SDK build (0 errors/warnings) + 6/6 Release process/portable package contracts
+  (`OpenOmega-0.1.0-windows-x86_64.zip`, 2,369,451 bytes), live Release `openomega.exe` visual smoke
+  (`menu`, `sandbox`, `training_courtyard.ooscene`, and `dockyard_infiltration.ooscene`, 4/4 OK), 577/577
+  Python tests, and all 6 repository gates pass. Retail parity remains unclaimed.
+
 
 
 
