@@ -1,9 +1,11 @@
 #include "omega/asset/interchange_exporters.h"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <span>
@@ -17,6 +19,7 @@ using omega::asset::ExportModelToGlb;
 using omega::asset::ExportMonoPcm16ToWav;
 using omega::asset::ExportRgba8ToPng;
 using omega::asset::ExportSpatialMeshToGlb;
+using omega::asset::ExportTexturedMeshToGlb;
 using omega::asset::Float3IR;
 using omega::asset::InterchangeExportErrorCode;
 using omega::asset::InterchangeExportErrorCodeName;
@@ -24,9 +27,11 @@ using omega::asset::ModelIR;
 using omega::asset::MonoPcm16IR;
 using omega::asset::SpatialMeshIR;
 using omega::asset::SpatialTriangleIR;
+using omega::asset::TexturedMeshExportInput;
 using omega::asset::ValidateAndReadWavMonoPcm16;
 using omega::asset::ValidateGlbContainer;
 using omega::asset::ValidatePngContainer;
+using omega::asset::ValidateTexturedGlbContainer;
 
 int g_failures = 0;
 
@@ -368,11 +373,291 @@ void TestPngExporterAndValidation()
               "checksum-mismatch",
         "error code diagnostic names are stable");
 }
+
+void TestTexturedGlbExporterAndValidation()
+{
+    const std::vector<Float3IR> positions{
+        Float3IR{.x = 0.0F, .y = 0.0F, .z = -0.0F},
+        Float3IR{.x = 2.0F, .y = 0.0F, .z = 0.0F},
+        Float3IR{.x = 2.0F, .y = 2.0F, .z = 0.0F},
+        Float3IR{.x = 0.0F, .y = 2.0F, .z = 0.0F},
+    };
+    const std::vector<std::array<float, 2>> uvs{
+        {-0.0F, 0.0F},
+        {1.0F, 0.0F},
+        {1.0F, 1.0F},
+        {0.0F, 1.0F},
+    };
+    const std::vector<std::uint32_t> indices{0U, 1U, 2U, 0U, 2U, 3U};
+
+    constexpr std::uint32_t kTexW = 4U;
+    constexpr std::uint32_t kTexH = 4U;
+    std::vector<std::uint8_t> rgba(kTexW * kTexH * 4U);
+    for (std::uint32_t y = 0U; y < kTexH; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kTexW; ++x)
+        {
+            const std::size_t off = (static_cast<std::size_t>(y) * kTexW + x) * 4U;
+            const bool light = ((x + y) % 2U) == 0U;
+            rgba[off + 0U] = light ? 220U : 60U;
+            rgba[off + 1U] = light ? 220U : 64U;
+            rgba[off + 2U] = light ? 224U : 72U;
+            rgba[off + 3U] = 255U;
+        }
+    }
+
+    const TexturedMeshExportInput textured_in{
+        .positions = positions,
+        .uvs = uvs,
+        .indices = indices,
+        .rgba8_pixels = rgba,
+        .texture_width = kTexW,
+        .texture_height = kTexH,
+    };
+
+    const auto glb_a = ExportTexturedMeshToGlb(textured_in);
+    const auto glb_b = ExportTexturedMeshToGlb(textured_in);
+    Check(glb_a.has_value() && glb_b.has_value(), "textured mesh with PNG exports to glb");
+    if (glb_a && glb_b)
+    {
+        Check(*glb_a == *glb_b, "textured glb export is bit-exact deterministic");
+        const auto base_summary = ValidateGlbContainer(*glb_a);
+        Check(base_summary.has_value(), "textured glb passes base ValidateGlbContainer");
+
+        const auto tex_summary = ValidateTexturedGlbContainer(*glb_a);
+        Check(tex_summary.has_value(), "textured glb passes ValidateTexturedGlbContainer");
+        if (tex_summary)
+        {
+            Check(tex_summary->container.version == 2U &&
+                      tex_summary->container.total_bytes == glb_a->size() &&
+                      (tex_summary->container.json_chunk_bytes % 4U) == 0U &&
+                      (tex_summary->container.bin_chunk_bytes % 4U) == 0U &&
+                      tex_summary->vertex_count == 4U && tex_summary->index_count == 6U &&
+                      tex_summary->has_texcoord_0 && tex_summary->has_embedded_png &&
+                      tex_summary->embedded_png.width == kTexW &&
+                      tex_summary->embedded_png.height == kTexH &&
+                      tex_summary->embedded_png.bit_depth == 8U &&
+                      tex_summary->embedded_png.color_type == 6U,
+                "textured glb summary captures exact geometry and embedded PNG dimensions");
+
+            // Verify embedded PNG slice inside BIN matches ExportRgba8ToPng bit-for-bit.
+            const auto expected_png = ExportRgba8ToPng(kTexW, kTexH, rgba);
+            Check(expected_png.has_value(), "reference PNG export succeeds");
+            if (expected_png)
+            {
+                const std::size_t bin_data_start =
+                    20U + static_cast<std::size_t>(tex_summary->container.json_chunk_bytes) + 8U;
+                const std::size_t png_offset_in_bin =
+                    positions.size() * 12U + uvs.size() * 8U + indices.size() * 4U;
+                const std::size_t png_abs_offset = bin_data_start + png_offset_in_bin;
+                Check(png_abs_offset + expected_png->size() <= glb_a->size() &&
+                          std::memcmp(glb_a->data() + png_abs_offset, expected_png->data(),
+                              expected_png->size()) == 0,
+                    "embedded PNG bytes inside GLB BIN match ExportRgba8ToPng bit-for-bit");
+
+                // Flip 1 bit inside embedded PNG payload -> ChecksumMismatch.
+                auto bad_png_glb = *glb_a;
+                bad_png_glb[png_abs_offset + 45U] ^= std::byte{0x01};
+                const auto bad_png_res = ValidateTexturedGlbContainer(bad_png_glb);
+                Check(!bad_png_res &&
+                          bad_png_res.error().code == InterchangeExportErrorCode::ChecksumMismatch,
+                    "1-bit corruption in embedded PNG fails ValidateTexturedGlbContainer");
+
+                // Corrupt UV float to NaN inside BIN -> NonFiniteValue.
+                auto nan_uv_glb = *glb_a;
+                const std::uint32_t nan_bits =
+                    std::bit_cast<std::uint32_t>(std::numeric_limits<float>::quiet_NaN());
+                const std::size_t uv_abs_offset = bin_data_start + positions.size() * 12U;
+                nan_uv_glb[uv_abs_offset + 0U] = static_cast<std::byte>(nan_bits & 0xFFU);
+                nan_uv_glb[uv_abs_offset + 1U] = static_cast<std::byte>((nan_bits >> 8U) & 0xFFU);
+                nan_uv_glb[uv_abs_offset + 2U] = static_cast<std::byte>((nan_bits >> 16U) & 0xFFU);
+                nan_uv_glb[uv_abs_offset + 3U] = static_cast<std::byte>((nan_bits >> 24U) & 0xFFU);
+                const auto nan_uv_res = ValidateTexturedGlbContainer(nan_uv_glb);
+                Check(!nan_uv_res &&
+                          nan_uv_res.error().code == InterchangeExportErrorCode::NonFiniteValue,
+                    "NaN TEXCOORD_0 in BIN fails ValidateTexturedGlbContainer");
+
+                // Corrupt POSITION float to NaN inside BIN -> NonFiniteValue.
+                auto nan_pos_glb = *glb_a;
+                nan_pos_glb[bin_data_start + 0U] = static_cast<std::byte>(nan_bits & 0xFFU);
+                nan_pos_glb[bin_data_start + 1U] = static_cast<std::byte>((nan_bits >> 8U) & 0xFFU);
+                nan_pos_glb[bin_data_start + 2U] =
+                    static_cast<std::byte>((nan_bits >> 16U) & 0xFFU);
+                nan_pos_glb[bin_data_start + 3U] =
+                    static_cast<std::byte>((nan_bits >> 24U) & 0xFFU);
+                const auto nan_pos_res = ValidateTexturedGlbContainer(nan_pos_glb);
+                Check(!nan_pos_res &&
+                          nan_pos_res.error().code == InterchangeExportErrorCode::NonFiniteValue,
+                    "NaN POSITION in BIN fails ValidateTexturedGlbContainer");
+
+                // Corrupt triangle index out of vertex range inside BIN -> InvalidGeometry.
+                auto bad_idx_glb = *glb_a;
+                const std::size_t idx_abs_offset =
+                    bin_data_start + positions.size() * 12U + uvs.size() * 8U;
+                bad_idx_glb[idx_abs_offset + 0U] = std::byte{99};
+                bad_idx_glb[idx_abs_offset + 1U] = std::byte{0};
+                bad_idx_glb[idx_abs_offset + 2U] = std::byte{0};
+                bad_idx_glb[idx_abs_offset + 3U] = std::byte{0};
+                const auto bad_idx_res = ValidateTexturedGlbContainer(bad_idx_glb);
+                Check(!bad_idx_res &&
+                          bad_idx_res.error().code == InterchangeExportErrorCode::InvalidGeometry,
+                    "out-of-range index in BIN fails ValidateTexturedGlbContainer");
+            }
+        }
+
+        // Validator tight byte budget -> LimitExceeded.
+        ExportLimits tight{};
+        tight.maximum_output_bytes = 64U;
+        const auto tight_val = ValidateTexturedGlbContainer(*glb_a, tight);
+        Check(!tight_val && tight_val.error().code == InterchangeExportErrorCode::LimitExceeded,
+            "ValidateTexturedGlbContainer enforces maximum_output_bytes");
+    }
+
+    // Crafted GLB JSON with unicode-escaped "\u0075ri" key or duplicate object key -> rejected.
+    {
+        auto build_glb_from_json = [](const std::string_view json_str) {
+            std::string padded(json_str);
+            while ((padded.size() % 4U) != 0U)
+                padded.push_back(' ');
+            const std::uint32_t json_len = static_cast<std::uint32_t>(padded.size());
+            const std::uint32_t bin_len = 4U;
+            const std::uint32_t total = 12U + 8U + json_len + 8U + bin_len;
+            std::vector<std::byte> out;
+            auto put32 = [&](const std::uint32_t v) {
+                out.push_back(static_cast<std::byte>(v & 0xFFU));
+                out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+                out.push_back(static_cast<std::byte>((v >> 16U) & 0xFFU));
+                out.push_back(static_cast<std::byte>((v >> 24U) & 0xFFU));
+            };
+            put32(0x46546C67U);
+            put32(2U);
+            put32(total);
+            put32(json_len);
+            put32(0x4E4F534AU);
+            for (const char ch : padded)
+                out.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+            put32(bin_len);
+            put32(0x004E4942U);
+            put32(0U);
+            return out;
+        };
+        const auto escaped_uri_glb = build_glb_from_json(
+            "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":4,"
+            "\"\\u0075ri\":\"external.bin\"}]}");
+        const auto res_uri = ValidateTexturedGlbContainer(escaped_uri_glb);
+        Check(!res_uri && res_uri.error().code == InterchangeExportErrorCode::MalformedContainer,
+            "unicode-escaped \\u0075ri key rejected by ValidateTexturedGlbContainer");
+
+        const auto dup_key_glb = build_glb_from_json(
+            "{\"asset\":{\"version\":\"2.0\",\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":4}]}");
+        const auto res_dup = ValidateTexturedGlbContainer(dup_key_glb);
+        Check(!res_dup && res_dup.error().code == InterchangeExportErrorCode::MalformedContainer,
+            "duplicate JSON object key rejected by ValidateTexturedGlbContainer");
+    }
+
+    // UV-only textured GLB (no embedded PNG) exports and validates with has_embedded_png=false.
+    {
+        const TexturedMeshExportInput uv_only{
+            .positions = positions,
+            .uvs = uvs,
+            .indices = indices,
+        };
+        const auto glb = ExportTexturedMeshToGlb(uv_only);
+        Check(glb.has_value(), "UV-only textured mesh exports cleanly");
+        if (glb)
+        {
+            const auto summary = ValidateTexturedGlbContainer(*glb);
+            Check(summary.has_value() && summary->has_texcoord_0 && !summary->has_embedded_png &&
+                      summary->vertex_count == 4U && summary->index_count == 6U,
+                "UV-only textured glb validates without embedded PNG");
+        }
+    }
+
+    // Untextured GLB (missing TEXCOORD_0) fails ValidateTexturedGlbContainer.
+    {
+        const auto untextured = ExportSpatialMeshToGlb(MakeUnitTriangleSpatialMesh());
+        Check(untextured.has_value(), "baseline untextured glb exports");
+        if (untextured)
+        {
+            const auto res = ValidateTexturedGlbContainer(*untextured);
+            Check(!res && res.error().code == InterchangeExportErrorCode::MalformedContainer,
+                "untextured glb without TEXCOORD_0 fails ValidateTexturedGlbContainer");
+        }
+    }
+
+    // Input rejection cases for ExportTexturedMeshToGlb.
+    {
+        TexturedMeshExportInput empty{};
+        const auto res = ExportTexturedMeshToGlb(empty);
+        Check(!res && res.error().code == InterchangeExportErrorCode::EmptyInput,
+            "empty textured mesh rejected");
+    }
+    {
+        const std::vector<std::array<float, 2>> short_uvs{{0.0F, 0.0F}, {1.0F, 0.0F}};
+        const auto res = ExportTexturedMeshToGlb(TexturedMeshExportInput{
+            .positions = positions,
+            .uvs = short_uvs,
+            .indices = indices,
+        });
+        Check(!res && res.error().code == InterchangeExportErrorCode::InvalidGeometry,
+            "mismatched UV count rejected");
+    }
+    {
+        auto bad_uvs = uvs;
+        bad_uvs[2][1] = std::numeric_limits<float>::infinity();
+        const auto res = ExportTexturedMeshToGlb(TexturedMeshExportInput{
+            .positions = positions,
+            .uvs = bad_uvs,
+            .indices = indices,
+        });
+        Check(!res && res.error().code == InterchangeExportErrorCode::NonFiniteValue,
+            "non-finite UV rejected");
+    }
+    {
+        const auto res = ExportTexturedMeshToGlb(TexturedMeshExportInput{
+            .positions = positions,
+            .uvs = uvs,
+            .indices = indices,
+            .rgba8_pixels = {},
+            .texture_width = 4U,
+            .texture_height = 4U,
+        });
+        Check(!res && res.error().code == InterchangeExportErrorCode::InvalidImage,
+            "partial texture spec (missing pixels) rejected");
+    }
+    {
+        const auto res = ExportTexturedMeshToGlb(TexturedMeshExportInput{
+            .positions = positions,
+            .uvs = uvs,
+            .indices = indices,
+            .rgba8_pixels = rgba,
+            .texture_width = 0U,
+            .texture_height = 4U,
+        });
+        Check(!res && res.error().code == InterchangeExportErrorCode::InvalidImage,
+            "partial texture spec (zero width) rejected");
+    }
+    {
+        ExportLimits tight{};
+        tight.maximum_image_dimension = 2U;
+        const auto res = ExportTexturedMeshToGlb(textured_in, tight);
+        Check(!res && res.error().code == InterchangeExportErrorCode::LimitExceeded,
+            "textured mesh exceeding maximum_image_dimension rejected");
+    }
+    {
+        ExportLimits tight{};
+        tight.maximum_output_bytes = 256U;
+        const auto res = ExportTexturedMeshToGlb(textured_in, tight);
+        Check(!res && res.error().code == InterchangeExportErrorCode::LimitExceeded,
+            "textured mesh exceeding maximum_output_bytes rejected");
+    }
+}
 } // namespace
 
 int main()
 {
     TestGlbExportersAndValidation();
+    TestTexturedGlbExporterAndValidation();
     TestWavExporterAndRoundTrip();
     TestPngExporterAndValidation();
 

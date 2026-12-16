@@ -29,6 +29,10 @@ constexpr std::uint32_t kGltfComponentUnsignedInt = 5125U;
 constexpr std::uint32_t kGltfComponentFloat = 5126U;
 constexpr std::uint32_t kGltfTargetArrayBuffer = 34962U;
 constexpr std::uint32_t kGltfTargetElementArrayBuffer = 34963U;
+constexpr std::uint32_t kGltfFilterLinear = 9729U;
+constexpr std::uint32_t kGltfWrapRepeat = 10497U;
+constexpr std::size_t kMaxGlbJsonDepth = 16U;
+constexpr std::size_t kMaxGlbJsonNodes = 8192U;
 
 constexpr std::array<std::uint8_t, 8U> kPngSignature{
     0x89U, 0x50U, 0x4EU, 0x47U, 0x0DU, 0x0AU, 0x1AU, 0x0AU,
@@ -117,6 +121,12 @@ constexpr std::size_t kZlibStoredBlockMaxBytes = 65535U;
            (static_cast<std::uint32_t>(ByteAt(bytes, offset + 1U)) << 16U) |
            (static_cast<std::uint32_t>(ByteAt(bytes, offset + 2U)) << 8U) |
            static_cast<std::uint32_t>(ByteAt(bytes, offset + 3U));
+}
+
+[[nodiscard]] float ReadF32Le(
+    const std::span<const std::byte> bytes, const std::size_t offset) noexcept
+{
+    return std::bit_cast<float>(ReadLe32(bytes, offset));
 }
 
 void AppendLe16(std::vector<std::byte>& out, const std::uint16_t value)
@@ -387,6 +397,406 @@ void AppendPngChunk(std::vector<std::byte>& out, const std::string_view type,
             InterchangeExportErrorCode::InvalidGeometry, "glb exporter unexpected failure"));
     }
 }
+
+struct JsonValue final
+{
+    enum class Kind : std::uint8_t
+    {
+        Null = 0U,
+        Bool,
+        Uint,
+        Number,
+        String,
+        Array,
+        Object,
+    };
+
+    Kind kind = Kind::Null;
+    bool bool_value = false;
+    std::uint64_t uint_value = 0U;
+    double number_value = 0.0;
+    std::string string_value;
+    std::vector<JsonValue> array_value;
+    std::vector<std::pair<std::string, JsonValue>> object_value;
+};
+
+class BoundedJsonParser final
+{
+public:
+    explicit BoundedJsonParser(const std::string_view input) noexcept : text_(input) {}
+
+    [[nodiscard]] bool ParseRoot(JsonValue& out)
+    {
+        SkipWs();
+        if (!ParseValue(out, 0U))
+            return false;
+        SkipWs();
+        return pos_ == text_.size();
+    }
+
+private:
+    std::string_view text_;
+    std::size_t pos_ = 0U;
+    std::size_t node_count_ = 0U;
+
+    void SkipWs() noexcept
+    {
+        while (pos_ < text_.size())
+        {
+            const char ch = text_[pos_];
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')
+                ++pos_;
+            else
+                break;
+        }
+    }
+
+    [[nodiscard]] bool ConsumeNodeBudget() noexcept
+    {
+        if (node_count_ >= kMaxGlbJsonNodes)
+            return false;
+        ++node_count_;
+        return true;
+    }
+
+    [[nodiscard]] static bool HexDigit(const char ch, std::uint32_t& digit) noexcept
+    {
+        if (ch >= '0' && ch <= '9')
+        {
+            digit = static_cast<std::uint32_t>(ch - '0');
+            return true;
+        }
+        if (ch >= 'a' && ch <= 'f')
+        {
+            digit = 10U + static_cast<std::uint32_t>(ch - 'a');
+            return true;
+        }
+        if (ch >= 'A' && ch <= 'F')
+        {
+            digit = 10U + static_cast<std::uint32_t>(ch - 'A');
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool ParseString(std::string& out)
+    {
+        if (pos_ >= text_.size() || text_[pos_] != '"')
+            return false;
+        ++pos_;
+        out.clear();
+        while (pos_ < text_.size())
+        {
+            const char ch = text_[pos_++];
+            if (ch == '"')
+                return true;
+            if (static_cast<unsigned char>(ch) < 0x20U)
+                return false;
+            if (ch == '\\')
+            {
+                if (pos_ >= text_.size())
+                    return false;
+                const char esc = text_[pos_++];
+                switch (esc)
+                {
+                case '"':
+                case '\\':
+                case '/':
+                    out.push_back(esc);
+                    break;
+                case 'b':
+                    out.push_back('\b');
+                    break;
+                case 'f':
+                    out.push_back('\f');
+                    break;
+                case 'n':
+                    out.push_back('\n');
+                    break;
+                case 'r':
+                    out.push_back('\r');
+                    break;
+                case 't':
+                    out.push_back('\t');
+                    break;
+                case 'u':
+                {
+                    if (text_.size() - pos_ < 4U)
+                        return false;
+                    std::uint32_t code = 0U;
+                    for (std::size_t i = 0U; i < 4U; ++i)
+                    {
+                        std::uint32_t d = 0U;
+                        if (!HexDigit(text_[pos_++], d))
+                            return false;
+                        code = (code << 4U) | d;
+                    }
+                    out.push_back(code < 0x80U ? static_cast<char>(code) : '?');
+                    break;
+                }
+                default:
+                    return false;
+                }
+            }
+            else
+            {
+                out.push_back(ch);
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool ParseNumber(JsonValue& out)
+    {
+        const std::size_t start = pos_;
+        bool is_negative = false;
+        if (pos_ < text_.size() && text_[pos_] == '-')
+        {
+            is_negative = true;
+            ++pos_;
+        }
+        if (pos_ >= text_.size())
+            return false;
+        if (text_[pos_] == '0')
+        {
+            ++pos_;
+            if (pos_ < text_.size() && text_[pos_] >= '0' && text_[pos_] <= '9')
+                return false;
+        }
+        else if (text_[pos_] >= '1' && text_[pos_] <= '9')
+        {
+            while (pos_ < text_.size() && text_[pos_] >= '0' && text_[pos_] <= '9')
+                ++pos_;
+        }
+        else
+        {
+            return false;
+        }
+
+        bool has_fraction_or_exp = false;
+        if (pos_ < text_.size() && text_[pos_] == '.')
+        {
+            has_fraction_or_exp = true;
+            ++pos_;
+            if (pos_ >= text_.size() || text_[pos_] < '0' || text_[pos_] > '9')
+                return false;
+            while (pos_ < text_.size() && text_[pos_] >= '0' && text_[pos_] <= '9')
+                ++pos_;
+        }
+        if (pos_ < text_.size() && (text_[pos_] == 'e' || text_[pos_] == 'E'))
+        {
+            has_fraction_or_exp = true;
+            ++pos_;
+            if (pos_ < text_.size() && (text_[pos_] == '+' || text_[pos_] == '-'))
+                ++pos_;
+            if (pos_ >= text_.size() || text_[pos_] < '0' || text_[pos_] > '9')
+                return false;
+            while (pos_ < text_.size() && text_[pos_] >= '0' && text_[pos_] <= '9')
+                ++pos_;
+        }
+
+        const char* begin = text_.data() + start;
+        const char* end = text_.data() + pos_;
+        if (!is_negative && !has_fraction_or_exp)
+        {
+            std::uint64_t uval = 0U;
+            const auto res = std::from_chars(begin, end, uval);
+            if (res.ec == std::errc{} && res.ptr == end)
+            {
+                out.kind = JsonValue::Kind::Uint;
+                out.uint_value = uval;
+                return true;
+            }
+        }
+        double dval = 0.0;
+        const auto res = std::from_chars(begin, end, dval);
+        if (res.ec != std::errc{} || res.ptr != end || !std::isfinite(dval))
+            return false;
+        out.kind = JsonValue::Kind::Number;
+        out.number_value = dval;
+        return true;
+    }
+
+    [[nodiscard]] bool ParseValue(JsonValue& out, const std::size_t depth)
+    {
+        if (depth > kMaxGlbJsonDepth || !ConsumeNodeBudget())
+            return false;
+        SkipWs();
+        if (pos_ >= text_.size())
+            return false;
+        const char ch = text_[pos_];
+        if (ch == '{')
+        {
+            ++pos_;
+            out.kind = JsonValue::Kind::Object;
+            SkipWs();
+            if (pos_ < text_.size() && text_[pos_] == '}')
+            {
+                ++pos_;
+                return true;
+            }
+            while (true)
+            {
+                SkipWs();
+                std::string key;
+                if (!ParseString(key))
+                    return false;
+                SkipWs();
+                if (pos_ >= text_.size() || text_[pos_] != ':')
+                    return false;
+                ++pos_;
+                JsonValue val;
+                if (!ParseValue(val, depth + 1U))
+                    return false;
+                for (const auto& [existing_key, _] : out.object_value)
+                {
+                    if (existing_key == key)
+                        return false;
+                }
+                out.object_value.emplace_back(std::move(key), std::move(val));
+                SkipWs();
+                if (pos_ >= text_.size())
+                    return false;
+                if (text_[pos_] == '}')
+                {
+                    ++pos_;
+                    return true;
+                }
+                if (text_[pos_] != ',')
+                    return false;
+                ++pos_;
+            }
+        }
+        if (ch == '[')
+        {
+            ++pos_;
+            out.kind = JsonValue::Kind::Array;
+            SkipWs();
+            if (pos_ < text_.size() && text_[pos_] == ']')
+            {
+                ++pos_;
+                return true;
+            }
+            while (true)
+            {
+                JsonValue elem;
+                if (!ParseValue(elem, depth + 1U))
+                    return false;
+                out.array_value.push_back(std::move(elem));
+                SkipWs();
+                if (pos_ >= text_.size())
+                    return false;
+                if (text_[pos_] == ']')
+                {
+                    ++pos_;
+                    return true;
+                }
+                if (text_[pos_] != ',')
+                    return false;
+                ++pos_;
+            }
+        }
+        if (ch == '"')
+        {
+            out.kind = JsonValue::Kind::String;
+            return ParseString(out.string_value);
+        }
+        if (ch == '-' || (ch >= '0' && ch <= '9'))
+        {
+            return ParseNumber(out);
+        }
+        if (text_.substr(pos_).starts_with("true"))
+        {
+            pos_ += 4U;
+            out.kind = JsonValue::Kind::Bool;
+            out.bool_value = true;
+            return true;
+        }
+        if (text_.substr(pos_).starts_with("false"))
+        {
+            pos_ += 5U;
+            out.kind = JsonValue::Kind::Bool;
+            out.bool_value = false;
+            return true;
+        }
+        if (text_.substr(pos_).starts_with("null"))
+        {
+            pos_ += 4U;
+            out.kind = JsonValue::Kind::Null;
+            return true;
+        }
+        return false;
+    }
+};
+
+[[nodiscard]] const JsonValue* FindObjectField(
+    const JsonValue& obj, const std::string_view key) noexcept
+{
+    if (obj.kind != JsonValue::Kind::Object)
+        return nullptr;
+    for (const auto& [k, v] : obj.object_value)
+    {
+        if (k == key)
+            return &v;
+    }
+    return nullptr;
+}
+
+[[nodiscard]] bool ContainsUriKey(const JsonValue& value) noexcept
+{
+    if (value.kind == JsonValue::Kind::Object)
+    {
+        for (const auto& [k, v] : value.object_value)
+        {
+            if (k == "uri" || ContainsUriKey(v))
+                return true;
+        }
+    }
+    else if (value.kind == JsonValue::Kind::Array)
+    {
+        for (const JsonValue& elem : value.array_value)
+        {
+            if (ContainsUriKey(elem))
+                return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool ReadRequiredUint(
+    const JsonValue& obj, const std::string_view key, std::uint64_t& out) noexcept
+{
+    const JsonValue* const field = FindObjectField(obj, key);
+    if (field == nullptr || field->kind != JsonValue::Kind::Uint)
+        return false;
+    out = field->uint_value;
+    return true;
+}
+
+[[nodiscard]] bool ReadOptionalUint(const JsonValue& obj, const std::string_view key,
+    const std::uint64_t default_val, std::uint64_t& out) noexcept
+{
+    const JsonValue* const field = FindObjectField(obj, key);
+    if (field == nullptr)
+    {
+        out = default_val;
+        return true;
+    }
+    if (field->kind != JsonValue::Kind::Uint)
+        return false;
+    out = field->uint_value;
+    return true;
+}
+
+[[nodiscard]] bool ReadRequiredString(
+    const JsonValue& obj, const std::string_view key, std::string_view& out) noexcept
+{
+    const JsonValue* const field = FindObjectField(obj, key);
+    if (field == nullptr || field->kind != JsonValue::Kind::String)
+        return false;
+    out = field->string_value;
+    return true;
+}
 } // namespace
 
 std::string_view InterchangeExportErrorCodeName(const InterchangeExportErrorCode code) noexcept
@@ -468,6 +878,317 @@ InterchangeResult<std::vector<std::byte>> ExportModelToGlb(
     return ExportIndexedTrianglesToGlb(model.mesh.positions, model.mesh.triangle_indices, limits);
 }
 
+InterchangeResult<std::vector<std::byte>> ExportTexturedMeshToGlb(
+    const TexturedMeshExportInput& input, const ExportLimits& requested_limits) noexcept
+{
+    const ExportLimits limits = TightenLimits(requested_limits);
+    if (input.positions.empty() || input.indices.empty())
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::EmptyInput,
+            "textured mesh export requires vertices and triangles"));
+    }
+    if (input.uvs.size() != input.positions.size())
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+            "textured mesh UV count must match vertex count"));
+    }
+    if ((input.indices.size() % 3U) != 0U)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+            "textured mesh triangle index count must be a multiple of three"));
+    }
+
+    const std::uint64_t vertex_count = input.positions.size();
+    const std::uint64_t triangle_count = input.indices.size() / 3U;
+    if (vertex_count > limits.maximum_vertices || triangle_count > limits.maximum_triangles)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+            "textured mesh exceeds exporter vertex or triangle budget"));
+    }
+
+    Float3IR min_bound{
+        .x = std::numeric_limits<float>::infinity(),
+        .y = std::numeric_limits<float>::infinity(),
+        .z = std::numeric_limits<float>::infinity(),
+    };
+    Float3IR max_bound{
+        .x = -std::numeric_limits<float>::infinity(),
+        .y = -std::numeric_limits<float>::infinity(),
+        .z = -std::numeric_limits<float>::infinity(),
+    };
+    for (const Float3IR& vertex : input.positions)
+    {
+        if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y) || !std::isfinite(vertex.z))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                "textured mesh contains a non-finite vertex coordinate"));
+        }
+        const float cx = CanonicalizeZero(vertex.x);
+        const float cy = CanonicalizeZero(vertex.y);
+        const float cz = CanonicalizeZero(vertex.z);
+        min_bound.x = std::min(min_bound.x, cx);
+        min_bound.y = std::min(min_bound.y, cy);
+        min_bound.z = std::min(min_bound.z, cz);
+        max_bound.x = std::max(max_bound.x, cx);
+        max_bound.y = std::max(max_bound.y, cy);
+        max_bound.z = std::max(max_bound.z, cz);
+    }
+
+    std::array<float, 2> min_uv{
+        std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::infinity(),
+    };
+    std::array<float, 2> max_uv{
+        -std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+    };
+    for (const std::array<float, 2>& uv : input.uvs)
+    {
+        if (!std::isfinite(uv[0]) || !std::isfinite(uv[1]))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                "textured mesh contains a non-finite UV coordinate"));
+        }
+        const float cu = CanonicalizeZero(uv[0]);
+        const float cv = CanonicalizeZero(uv[1]);
+        min_uv[0] = std::min(min_uv[0], cu);
+        min_uv[1] = std::min(min_uv[1], cv);
+        max_uv[0] = std::max(max_uv[0], cu);
+        max_uv[1] = std::max(max_uv[1], cv);
+    }
+
+    for (const std::uint32_t index : input.indices)
+    {
+        if (static_cast<std::uint64_t>(index) >= vertex_count)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                "textured mesh triangle index is out of vertex range"));
+        }
+    }
+
+    const bool has_any_texture_field =
+        !input.rgba8_pixels.empty() || input.texture_width != 0U || input.texture_height != 0U;
+    std::vector<std::byte> embedded_png;
+    if (has_any_texture_field)
+    {
+        if (input.rgba8_pixels.empty() || input.texture_width == 0U || input.texture_height == 0U)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidImage,
+                "textured mesh texture specification must supply width, height, and RGBA8 pixels"));
+        }
+        auto png_result = ExportRgba8ToPng(
+            input.texture_width, input.texture_height, input.rgba8_pixels, limits);
+        if (!png_result)
+            return std::unexpected(std::move(png_result.error()));
+        embedded_png = std::move(*png_result);
+    }
+
+    std::uint64_t position_bytes = 0U;
+    std::uint64_t uv_bytes = 0U;
+    std::uint64_t index_bytes = 0U;
+    std::uint64_t uv_offset = 0U;
+    std::uint64_t index_offset = 0U;
+    std::uint64_t png_offset = 0U;
+    std::uint64_t bin_unpadded_bytes = 0U;
+    std::uint64_t bin_plus_pad = 0U;
+    if (!CheckedMul(vertex_count, 12U, position_bytes) ||
+        !CheckedMul(vertex_count, 8U, uv_bytes) ||
+        !CheckedMul(input.indices.size(), 4U, index_bytes) ||
+        !CheckedAdd(0U, position_bytes, uv_offset) ||
+        !CheckedAdd(uv_offset, uv_bytes, index_offset) ||
+        !CheckedAdd(index_offset, index_bytes, png_offset) ||
+        !CheckedAdd(png_offset, embedded_png.size(), bin_unpadded_bytes) ||
+        !CheckedAdd(bin_unpadded_bytes, 3U, bin_plus_pad))
+    {
+        return std::unexpected(MakeError(
+            InterchangeExportErrorCode::Overflow, "textured glb binary buffer size overflows"));
+    }
+    const std::uint64_t bin_padded_bytes = bin_plus_pad & ~std::uint64_t{3U};
+    if (bin_padded_bytes > std::numeric_limits<std::uint32_t>::max())
+    {
+        return std::unexpected(MakeError(
+            InterchangeExportErrorCode::Overflow, "textured glb BIN chunk exceeds 32-bit length"));
+    }
+
+    try
+    {
+        std::string json;
+        json.reserve(1024U);
+        json += "{\"asset\":{\"version\":\"2.0\",\"generator\":\"OpenOmega-SDK7\"},";
+        json += "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],";
+        json += "\"nodes\":[{\"mesh\":0}],";
+        if (!embedded_png.empty())
+        {
+            json += "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,"
+                    "\"TEXCOORD_0\":1},\"indices\":2,\"material\":0,\"mode\":4}]}],";
+            json += "\"samplers\":[{\"magFilter\":";
+            json += std::to_string(kGltfFilterLinear);
+            json += ",\"minFilter\":";
+            json += std::to_string(kGltfFilterLinear);
+            json += ",\"wrapS\":";
+            json += std::to_string(kGltfWrapRepeat);
+            json += ",\"wrapT\":";
+            json += std::to_string(kGltfWrapRepeat);
+            json += "}],\"images\":[{\"bufferView\":3,\"mimeType\":\"image/png\"}],";
+            json += "\"textures\":[{\"sampler\":0,\"source\":0}],";
+            json += "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":"
+                    "{\"index\":0},\"metallicFactor\":0,\"roughnessFactor\":0.85}}],";
+        }
+        else
+        {
+            json += "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,"
+                    "\"TEXCOORD_0\":1},\"indices\":2,\"mode\":4}]}],";
+        }
+
+        json += "\"buffers\":[{\"byteLength\":";
+        json += std::to_string(bin_unpadded_bytes);
+        json += "}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":";
+        json += std::to_string(position_bytes);
+        json += ",\"target\":";
+        json += std::to_string(kGltfTargetArrayBuffer);
+        json += "},{\"buffer\":0,\"byteOffset\":";
+        json += std::to_string(uv_offset);
+        json += ",\"byteLength\":";
+        json += std::to_string(uv_bytes);
+        json += ",\"target\":";
+        json += std::to_string(kGltfTargetArrayBuffer);
+        json += "},{\"buffer\":0,\"byteOffset\":";
+        json += std::to_string(index_offset);
+        json += ",\"byteLength\":";
+        json += std::to_string(index_bytes);
+        json += ",\"target\":";
+        json += std::to_string(kGltfTargetElementArrayBuffer);
+        json += "}";
+        if (!embedded_png.empty())
+        {
+            json += ",{\"buffer\":0,\"byteOffset\":";
+            json += std::to_string(png_offset);
+            json += ",\"byteLength\":";
+            json += std::to_string(embedded_png.size());
+            json += "}";
+        }
+        json += "],\"accessors\":[{\"bufferView\":0,\"componentType\":";
+        json += std::to_string(kGltfComponentFloat);
+        json += ",\"count\":";
+        json += std::to_string(vertex_count);
+        json += ",\"type\":\"VEC3\",\"min\":[";
+        if (!FormatJsonFloat(json, min_bound.x))
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue, "min.x"));
+        json += ",";
+        if (!FormatJsonFloat(json, min_bound.y))
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue, "min.y"));
+        json += ",";
+        if (!FormatJsonFloat(json, min_bound.z))
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue, "min.z"));
+        json += "],\"max\":[";
+        if (!FormatJsonFloat(json, max_bound.x))
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue, "max.x"));
+        json += ",";
+        if (!FormatJsonFloat(json, max_bound.y))
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue, "max.y"));
+        json += ",";
+        if (!FormatJsonFloat(json, max_bound.z))
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue, "max.z"));
+        json += "]},{\"bufferView\":1,\"componentType\":";
+        json += std::to_string(kGltfComponentFloat);
+        json += ",\"count\":";
+        json += std::to_string(vertex_count);
+        json += ",\"type\":\"VEC2\",\"min\":[";
+        if (!FormatJsonFloat(json, min_uv[0]))
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue, "min.u"));
+        json += ",";
+        if (!FormatJsonFloat(json, min_uv[1]))
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue, "min.v"));
+        json += "],\"max\":[";
+        if (!FormatJsonFloat(json, max_uv[0]))
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue, "max.u"));
+        json += ",";
+        if (!FormatJsonFloat(json, max_uv[1]))
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue, "max.v"));
+        json += "]},{\"bufferView\":2,\"componentType\":";
+        json += std::to_string(kGltfComponentUnsignedInt);
+        json += ",\"count\":";
+        json += std::to_string(input.indices.size());
+        json += ",\"type\":\"SCALAR\"}]}";
+
+        std::uint64_t json_plus_pad = 0U;
+        if (!CheckedAdd(json.size(), 3U, json_plus_pad))
+        {
+            return std::unexpected(MakeError(
+                InterchangeExportErrorCode::Overflow, "textured glb JSON length overflows"));
+        }
+        const std::uint64_t json_padded_bytes = json_plus_pad & ~std::uint64_t{3U};
+        std::uint64_t total_bytes = 0U;
+        if (json_padded_bytes > std::numeric_limits<std::uint32_t>::max() ||
+            !CheckedAdd(12U + 8U, json_padded_bytes, total_bytes) ||
+            !CheckedAdd(total_bytes, 8U, total_bytes) ||
+            !CheckedAdd(total_bytes, bin_padded_bytes, total_bytes) ||
+            total_bytes > std::numeric_limits<std::uint32_t>::max())
+        {
+            return std::unexpected(MakeError(
+                InterchangeExportErrorCode::Overflow, "textured glb total byte length overflows"));
+        }
+        if (total_bytes > limits.maximum_output_bytes)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                "textured glb output exceeds exporter byte budget"));
+        }
+
+        std::vector<std::byte> out;
+        out.reserve(static_cast<std::size_t>(total_bytes));
+
+        // 12-byte GLB header.
+        AppendLe32(out, kGlbMagic);
+        AppendLe32(out, kGlbVersion);
+        AppendLe32(out, static_cast<std::uint32_t>(total_bytes));
+
+        // JSON chunk (space-padded to 4-byte boundary per glTF 2.0 spec).
+        AppendLe32(out, static_cast<std::uint32_t>(json_padded_bytes));
+        AppendLe32(out, kGlbChunkJson);
+        AppendAscii(out, json);
+        while (out.size() < 20U + static_cast<std::size_t>(json_padded_bytes))
+            out.push_back(std::byte{0x20});
+
+        // BIN chunk (zero-padded to 4-byte boundary per glTF 2.0 spec).
+        AppendLe32(out, static_cast<std::uint32_t>(bin_padded_bytes));
+        AppendLe32(out, kGlbChunkBin);
+        for (const Float3IR& vertex : input.positions)
+        {
+            AppendF32Le(out, CanonicalizeZero(vertex.x));
+            AppendF32Le(out, CanonicalizeZero(vertex.y));
+            AppendF32Le(out, CanonicalizeZero(vertex.z));
+        }
+        for (const std::array<float, 2>& uv : input.uvs)
+        {
+            AppendF32Le(out, CanonicalizeZero(uv[0]));
+            AppendF32Le(out, CanonicalizeZero(uv[1]));
+        }
+        for (const std::uint32_t index : input.indices)
+            AppendLe32(out, index);
+        if (!embedded_png.empty())
+            out.insert(out.end(), embedded_png.begin(), embedded_png.end());
+        while ((out.size() % 4U) != 0U)
+            out.push_back(std::byte{0x00});
+
+        return out;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::AllocationFailed,
+            "textured glb exporter allocation failed"));
+    }
+    catch (const std::length_error&)
+    {
+        return std::unexpected(MakeError(
+            InterchangeExportErrorCode::Overflow, "textured glb exporter length overflow"));
+    }
+    catch (...)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+            "textured glb exporter unexpected failure"));
+    }
+}
+
 InterchangeResult<GlbContainerSummary> ValidateGlbContainer(
     const std::span<const std::byte> glb_bytes) noexcept
 {
@@ -533,6 +1254,360 @@ InterchangeResult<GlbContainerSummary> ValidateGlbContainer(
         .json_chunk_bytes = json_length,
         .bin_chunk_bytes = bin_length,
     };
+}
+
+InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
+    const std::span<const std::byte> glb_bytes, const ExportLimits& requested_limits) noexcept
+{
+    const ExportLimits limits = TightenLimits(requested_limits);
+    if (glb_bytes.size() > limits.maximum_output_bytes)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+            "textured glb container exceeds exporter byte budget"));
+    }
+
+    const auto base = ValidateGlbContainer(glb_bytes);
+    if (!base)
+        return std::unexpected(base.error());
+    if (base->bin_chunk_bytes == 0U)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+            "textured glb container requires a BIN chunk"));
+    }
+
+    const std::string_view json_text(
+        reinterpret_cast<const char*>(glb_bytes.data() + 20U), base->json_chunk_bytes);
+    const std::span<const std::byte> bin_span(
+        glb_bytes.data() + 20U + static_cast<std::size_t>(base->json_chunk_bytes) + 8U,
+        static_cast<std::size_t>(base->bin_chunk_bytes));
+
+    try
+    {
+        JsonValue root;
+        BoundedJsonParser parser(json_text);
+        if (!parser.ParseRoot(root) || root.kind != JsonValue::Kind::Object)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "textured glb JSON chunk is malformed"));
+        }
+        if (ContainsUriKey(root))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "textured glb JSON must not contain external URI keys"));
+        }
+
+        const JsonValue* const asset_obj = FindObjectField(root, "asset");
+        std::string_view asset_version;
+        if (asset_obj == nullptr || !ReadRequiredString(*asset_obj, "version", asset_version) ||
+            asset_version != "2.0")
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "textured glb asset.version must be 2.0"));
+        }
+
+        const JsonValue* const buffers = FindObjectField(root, "buffers");
+        const JsonValue* const buffer_views = FindObjectField(root, "bufferViews");
+        const JsonValue* const accessors = FindObjectField(root, "accessors");
+        const JsonValue* const meshes = FindObjectField(root, "meshes");
+        if (buffers == nullptr || buffers->kind != JsonValue::Kind::Array ||
+            buffers->array_value.empty() || buffer_views == nullptr ||
+            buffer_views->kind != JsonValue::Kind::Array || accessors == nullptr ||
+            accessors->kind != JsonValue::Kind::Array || meshes == nullptr ||
+            meshes->kind != JsonValue::Kind::Array || meshes->array_value.empty())
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "textured glb JSON missing required buffers, bufferViews, accessors, or meshes"));
+        }
+
+        std::uint64_t declared_buffer_bytes = 0U;
+        if (!ReadRequiredUint(buffers->array_value[0], "byteLength", declared_buffer_bytes) ||
+            declared_buffer_bytes == 0U || declared_buffer_bytes > bin_span.size())
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "textured glb buffer byteLength exceeds BIN chunk"));
+        }
+
+        struct ResolvedView final
+        {
+            std::uint64_t offset = 0U;
+            std::uint64_t length = 0U;
+            std::uint64_t stride = 0U;
+            bool has_target = false;
+        };
+        auto resolve_view = [&](const std::uint64_t view_idx, ResolvedView& out_view) -> bool {
+            if (view_idx >= buffer_views->array_value.size())
+                return false;
+            const JsonValue& bv = buffer_views->array_value[static_cast<std::size_t>(view_idx)];
+            std::uint64_t buffer_idx = 0U;
+            std::uint64_t byte_offset = 0U;
+            std::uint64_t byte_length = 0U;
+            std::uint64_t byte_stride = 0U;
+            if (!ReadRequiredUint(bv, "buffer", buffer_idx) || buffer_idx != 0U ||
+                !ReadOptionalUint(bv, "byteOffset", 0U, byte_offset) ||
+                !ReadRequiredUint(bv, "byteLength", byte_length) || byte_length == 0U ||
+                !ReadOptionalUint(bv, "byteStride", 0U, byte_stride))
+            {
+                return false;
+            }
+            std::uint64_t end = 0U;
+            if (!CheckedAdd(byte_offset, byte_length, end) || end > declared_buffer_bytes)
+                return false;
+            out_view.offset = byte_offset;
+            out_view.length = byte_length;
+            out_view.stride = byte_stride;
+            out_view.has_target = FindObjectField(bv, "target") != nullptr;
+            return true;
+        };
+
+        struct ResolvedAccessor final
+        {
+            std::uint64_t data_offset = 0U;
+            std::uint64_t count = 0U;
+            std::uint64_t component_type = 0U;
+            std::string_view type;
+        };
+        auto resolve_accessor = [&](const std::uint64_t acc_idx, const std::string_view want_type,
+                                    const std::uint64_t want_component,
+                                    const std::uint64_t elem_bytes,
+                                    ResolvedAccessor& out_acc) -> bool {
+            if (acc_idx >= accessors->array_value.size())
+                return false;
+            const JsonValue& acc = accessors->array_value[static_cast<std::size_t>(acc_idx)];
+            std::uint64_t bv_idx = 0U;
+            std::uint64_t acc_offset = 0U;
+            std::uint64_t comp_type = 0U;
+            std::uint64_t count = 0U;
+            std::string_view type_name;
+            if (!ReadRequiredUint(acc, "bufferView", bv_idx) ||
+                !ReadOptionalUint(acc, "byteOffset", 0U, acc_offset) ||
+                !ReadRequiredUint(acc, "componentType", comp_type) ||
+                !ReadRequiredUint(acc, "count", count) ||
+                !ReadRequiredString(acc, "type", type_name))
+            {
+                return false;
+            }
+            if (comp_type != want_component || type_name != want_type || count == 0U)
+                return false;
+            ResolvedView view{};
+            if (!resolve_view(bv_idx, view))
+                return false;
+            if (view.stride != 0U && view.stride != elem_bytes)
+                return false;
+            std::uint64_t needed_bytes = 0U;
+            std::uint64_t acc_end_in_view = 0U;
+            std::uint64_t abs_offset = 0U;
+            if (!CheckedMul(count, elem_bytes, needed_bytes) ||
+                !CheckedAdd(acc_offset, needed_bytes, acc_end_in_view) ||
+                acc_end_in_view > view.length ||
+                !CheckedAdd(view.offset, acc_offset, abs_offset) || (abs_offset % 4U) != 0U)
+            {
+                return false;
+            }
+            out_acc.data_offset = abs_offset;
+            out_acc.count = count;
+            out_acc.component_type = comp_type;
+            out_acc.type = type_name;
+            return true;
+        };
+
+        const JsonValue* const primitives = FindObjectField(meshes->array_value[0], "primitives");
+        if (primitives == nullptr || primitives->kind != JsonValue::Kind::Array ||
+            primitives->array_value.empty())
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "textured glb mesh missing primitives"));
+        }
+        const JsonValue& prim = primitives->array_value[0];
+        std::uint64_t mode = 4U;
+        if (!ReadOptionalUint(prim, "mode", 4U, mode) || mode != 4U)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "textured glb primitive mode must be TRIANGLES (4)"));
+        }
+        const JsonValue* const attributes = FindObjectField(prim, "attributes");
+        std::uint64_t pos_acc_idx = 0U;
+        std::uint64_t uv_acc_idx = 0U;
+        std::uint64_t idx_acc_idx = 0U;
+        if (attributes == nullptr || !ReadRequiredUint(*attributes, "POSITION", pos_acc_idx) ||
+            !ReadRequiredUint(*attributes, "TEXCOORD_0", uv_acc_idx) ||
+            !ReadRequiredUint(prim, "indices", idx_acc_idx))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "textured glb primitive must declare POSITION, TEXCOORD_0, and indices"));
+        }
+
+        ResolvedAccessor pos_acc{};
+        ResolvedAccessor uv_acc{};
+        ResolvedAccessor idx_acc{};
+        if (!resolve_accessor(pos_acc_idx, "VEC3", kGltfComponentFloat, 12U, pos_acc) ||
+            !resolve_accessor(uv_acc_idx, "VEC2", kGltfComponentFloat, 8U, uv_acc) ||
+            !resolve_accessor(idx_acc_idx, "SCALAR", kGltfComponentUnsignedInt, 4U, idx_acc))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "textured glb POSITION, TEXCOORD_0, or indices accessor is invalid"));
+        }
+
+        if (pos_acc.count != uv_acc.count || (idx_acc.count % 3U) != 0U)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                "textured glb vertex/UV count mismatch or incomplete triangle indices"));
+        }
+        if (pos_acc.count > limits.maximum_vertices ||
+            (idx_acc.count / 3U) > limits.maximum_triangles)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                "textured glb geometry exceeds exporter vertex or triangle budget"));
+        }
+
+        // Verify all POSITION floats are finite.
+        for (std::uint64_t i = 0U; i < pos_acc.count * 3U; ++i)
+        {
+            const float value =
+                ReadF32Le(bin_span, static_cast<std::size_t>(pos_acc.data_offset + i * 4U));
+            if (!std::isfinite(value))
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                    "textured glb BIN contains a non-finite POSITION value"));
+            }
+        }
+        // Verify all TEXCOORD_0 floats are finite.
+        for (std::uint64_t i = 0U; i < uv_acc.count * 2U; ++i)
+        {
+            const float value =
+                ReadF32Le(bin_span, static_cast<std::size_t>(uv_acc.data_offset + i * 4U));
+            if (!std::isfinite(value))
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                    "textured glb BIN contains a non-finite TEXCOORD_0 value"));
+            }
+        }
+        // Verify all INDICES are in range.
+        for (std::uint64_t i = 0U; i < idx_acc.count; ++i)
+        {
+            const std::uint32_t vertex_index =
+                ReadLe32(bin_span, static_cast<std::size_t>(idx_acc.data_offset + i * 4U));
+            if (static_cast<std::uint64_t>(vertex_index) >= pos_acc.count)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                    "textured glb BIN contains an out-of-range vertex index"));
+            }
+        }
+
+        TexturedGlbContainerSummary summary{};
+        summary.container = *base;
+        summary.vertex_count = static_cast<std::uint32_t>(pos_acc.count);
+        summary.index_count = static_cast<std::uint32_t>(idx_acc.count);
+        summary.has_texcoord_0 = true;
+
+        const JsonValue* const mat_field = FindObjectField(prim, "material");
+        const JsonValue* const images = FindObjectField(root, "images");
+        const bool expects_embedded_png =
+            mat_field != nullptr ||
+            (images != nullptr && images->kind == JsonValue::Kind::Array &&
+                !images->array_value.empty());
+        if (expects_embedded_png)
+        {
+            std::uint64_t mat_idx = 0U;
+            const JsonValue* const materials = FindObjectField(root, "materials");
+            const JsonValue* const textures = FindObjectField(root, "textures");
+            if (!ReadRequiredUint(prim, "material", mat_idx) || materials == nullptr ||
+                materials->kind != JsonValue::Kind::Array ||
+                mat_idx >= materials->array_value.size() || textures == nullptr ||
+                textures->kind != JsonValue::Kind::Array || images == nullptr ||
+                images->kind != JsonValue::Kind::Array)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "textured glb material/texture/image tables are invalid"));
+            }
+
+            const JsonValue* const pbr = FindObjectField(
+                materials->array_value[static_cast<std::size_t>(mat_idx)], "pbrMetallicRoughness");
+            const JsonValue* const base_tex =
+                pbr != nullptr ? FindObjectField(*pbr, "baseColorTexture") : nullptr;
+            std::uint64_t tex_idx = 0U;
+            if (base_tex == nullptr || !ReadRequiredUint(*base_tex, "index", tex_idx) ||
+                tex_idx >= textures->array_value.size())
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "textured glb baseColorTexture reference is invalid"));
+            }
+
+            std::uint64_t img_idx = 0U;
+            if (!ReadRequiredUint(
+                    textures->array_value[static_cast<std::size_t>(tex_idx)], "source", img_idx) ||
+                img_idx >= images->array_value.size())
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "textured glb texture source image index is invalid"));
+            }
+
+            const JsonValue& img = images->array_value[static_cast<std::size_t>(img_idx)];
+            std::string_view mime_type;
+            std::uint64_t img_bv_idx = 0U;
+            if (!ReadRequiredString(img, "mimeType", mime_type) || mime_type != "image/png" ||
+                !ReadRequiredUint(img, "bufferView", img_bv_idx))
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "textured glb embedded image must declare mimeType image/png and bufferView"));
+            }
+
+            ResolvedView img_view{};
+            if (!resolve_view(img_bv_idx, img_view) || img_view.has_target)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "textured glb image bufferView is invalid"));
+            }
+
+            const std::span<const std::byte> png_slice = bin_span.subspan(
+                static_cast<std::size_t>(img_view.offset),
+                static_cast<std::size_t>(img_view.length));
+            const auto png_summary = ValidatePngContainer(png_slice, limits);
+            if (!png_summary)
+                return std::unexpected(png_summary.error());
+
+            // Validate any additional image entries in the container so no unverified
+            // payload or unsupported mimeType can be smuggled alongside images[img_idx].
+            for (std::size_t extra_idx = 0U; extra_idx < images->array_value.size(); ++extra_idx)
+            {
+                if (extra_idx == img_idx)
+                    continue;
+                const JsonValue& extra_img = images->array_value[extra_idx];
+                std::string_view extra_mime;
+                std::uint64_t extra_bv_idx = 0U;
+                ResolvedView extra_view{};
+                if (!ReadRequiredString(extra_img, "mimeType", extra_mime) ||
+                    extra_mime != "image/png" ||
+                    !ReadRequiredUint(extra_img, "bufferView", extra_bv_idx) ||
+                    !resolve_view(extra_bv_idx, extra_view) || extra_view.has_target)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "textured glb secondary image entry is invalid"));
+                }
+                const auto extra_png = ValidatePngContainer(
+                    bin_span.subspan(
+                        static_cast<std::size_t>(extra_view.offset),
+                        static_cast<std::size_t>(extra_view.length)),
+                    limits);
+                if (!extra_png)
+                    return std::unexpected(extra_png.error());
+            }
+
+            summary.has_embedded_png = true;
+            summary.embedded_png = *png_summary;
+        }
+
+        return summary;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::AllocationFailed,
+            "textured glb validator allocation failed"));
+    }
+    catch (...)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+            "textured glb validator unexpected failure"));
+    }
 }
 
 InterchangeResult<std::vector<std::byte>> ExportMonoPcm16ToWav(

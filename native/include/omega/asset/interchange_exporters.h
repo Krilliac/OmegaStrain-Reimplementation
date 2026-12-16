@@ -92,6 +92,36 @@ struct PngContainerSummary final
     [[nodiscard]] bool operator==(const PngContainerSummary&) const = default;
 };
 
+// Input payload for exporting a triangle mesh with explicit per-vertex UVs and
+// an optional embedded RGBA8 texture (PNG-encoded inside the GLB BIN chunk).
+struct TexturedMeshExportInput final
+{
+    std::span<const Float3IR> positions;
+    // Required: must match positions.size() (one finite (u, v) per vertex).
+    std::span<const std::array<float, 2>> uvs;
+    // Required: non-empty triangle list (multiple of 3), all < positions.size().
+    std::span<const std::uint32_t> indices;
+    // Optional embedded RGBA8 texture: either all three are empty/0 (UV-only
+    // mesh) or texture_width > 0, texture_height > 0, and
+    // rgba8_pixels.size() == texture_width * texture_height * 4.
+    std::span<const std::uint8_t> rgba8_pixels;
+    std::uint32_t texture_width = 0U;
+    std::uint32_t texture_height = 0U;
+};
+
+// Validated structural summary of a self-contained textured glTF 2.0 .glb binary.
+struct TexturedGlbContainerSummary final
+{
+    GlbContainerSummary container{};
+    std::uint32_t vertex_count = 0U;
+    std::uint32_t index_count = 0U;
+    bool has_texcoord_0 = false;
+    bool has_embedded_png = false;
+    PngContainerSummary embedded_png{};
+
+    [[nodiscard]] bool operator==(const TexturedGlbContainerSummary&) const = default;
+};
+
 // [any thread; reentrant] Exports a canonical SpatialMeshIR into a self-contained glTF 2.0
 // binary (.glb) with finite POSITION bounds and flat triangle indices. Zero external URIs.
 // Rejects empty meshes, non-finite coordinates, out-of-range vertex indices, and budget
@@ -106,12 +136,31 @@ struct PngContainerSummary final
 [[nodiscard]] InterchangeResult<std::vector<std::byte>> ExportModelToGlb(
     const ModelIR& model, const ExportLimits& limits = {}) noexcept;
 
+// [any thread; reentrant] Exports a triangle mesh with finite POSITION (VEC3),
+// finite TEXCOORD_0 (VEC2), and INDICES (SCALAR) into a self-contained glTF 2.0
+// binary (.glb). When RGBA8 texture pixels are supplied, encodes them via
+// ExportRgba8ToPng directly inside the BIN chunk and wires glTF 2.0 images,
+// textures, samplers, and materials[0].pbrMetallicRoughness.baseColorTexture.
+// Zero external URIs. Rejects empty geometry, mismatched UV counts, non-finite
+// positions/UVs, out-of-range indices, partial texture specifications, and
+// budget/size overflows.
+[[nodiscard]] InterchangeResult<std::vector<std::byte>> ExportTexturedMeshToGlb(
+    const TexturedMeshExportInput& input, const ExportLimits& limits = {}) noexcept;
+
 // [any thread; reentrant] Validates glTF 2.0 .glb container framing: 12-byte header (magic
 // 0x46546C67, version 2, exact total length), 4-byte-aligned JSON chunk (0x4E4F534A) containing
 // asset.version "2.0" and no external URI reference, and optional 4-byte-aligned BIN chunk
 // (0x004E4942) with exact length.
 [[nodiscard]] InterchangeResult<GlbContainerSummary> ValidateGlbContainer(
     std::span<const std::byte> glb_bytes) noexcept;
+
+// [any thread; reentrant] Validates a self-contained textured glTF 2.0 .glb container:
+// verifies GLB header and 4-byte-aligned JSON/BIN framing, zero external URIs,
+// valid POSITION (VEC3), TEXCOORD_0 (VEC2), and INDICES (SCALAR) accessors with
+// finite float payloads and in-range triangle indices, and when an embedded
+// image/png bufferView is declared, verifies the slice passes ValidatePngContainer.
+[[nodiscard]] InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
+    std::span<const std::byte> glb_bytes, const ExportLimits& limits = {}) noexcept;
 
 // [any thread; reentrant] Exports canonical MonoPcm16IR audio into a valid little-endian
 // RIFF/WAVE 16-bit mono PCM container. Rejects zero sample rate, empty sample buffer, and
