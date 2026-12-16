@@ -555,6 +555,125 @@ void TestTexturedGlbExporterAndValidation()
             "duplicate JSON object key rejected by ValidateTexturedGlbContainer");
     }
 
+    // Wave 6 review regressions (IMPORTANT #4 & NIT #5): non-array images/materials/textures/
+    // samplers when primitive omits material, byteStride on INDICES (ELEMENT_ARRAY_BUFFER),
+    // and out-of-range textures[i].sampler index.
+    {
+        auto rebuild_glb_with_patched_json = [](const std::vector<std::byte>& src_glb,
+                                                const std::string_view needle,
+                                                const std::string_view replacement) {
+            auto read32 = [&](const std::size_t off) {
+                return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(src_glb[off])) |
+                       (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(src_glb[off + 1U]))
+                           << 8U) |
+                       (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(src_glb[off + 2U]))
+                           << 16U) |
+                       (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(src_glb[off + 3U]))
+                           << 24U);
+            };
+            const std::uint32_t old_json_len = read32(12U);
+            std::string json_str(
+                reinterpret_cast<const char*>(src_glb.data() + 20U), old_json_len);
+            const std::size_t pos = json_str.find(needle);
+            Check(pos != std::string::npos, "regression test JSON patch needle found");
+            if (pos != std::string::npos)
+                json_str.replace(pos, needle.size(), replacement);
+            while (!json_str.empty() && json_str.back() == ' ')
+                json_str.pop_back();
+            while ((json_str.size() % 4U) != 0U)
+                json_str.push_back(' ');
+
+            const std::size_t old_bin_hdr = 20U + static_cast<std::size_t>(old_json_len);
+            const std::size_t bin_tail_bytes = src_glb.size() - old_bin_hdr;
+            const std::uint32_t new_json_len = static_cast<std::uint32_t>(json_str.size());
+            const std::uint32_t new_total =
+                static_cast<std::uint32_t>(20U + new_json_len + bin_tail_bytes);
+
+            std::vector<std::byte> out;
+            out.reserve(new_total);
+            auto put32 = [&](const std::uint32_t v) {
+                out.push_back(static_cast<std::byte>(v & 0xFFU));
+                out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+                out.push_back(static_cast<std::byte>((v >> 16U) & 0xFFU));
+                out.push_back(static_cast<std::byte>((v >> 24U) & 0xFFU));
+            };
+            put32(0x46546C67U);
+            put32(2U);
+            put32(new_total);
+            put32(new_json_len);
+            put32(0x4E4F534AU);
+            for (const char ch : json_str)
+                out.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+            out.insert(
+                out.end(), src_glb.begin() + static_cast<std::ptrdiff_t>(old_bin_hdr), src_glb.end());
+            return out;
+        };
+
+        const auto uv_only_glb = ExportTexturedMeshToGlb(TexturedMeshExportInput{
+            .positions = positions,
+            .uvs = uvs,
+            .indices = indices,
+        });
+        Check(uv_only_glb.has_value(), "uv-only baseline for review regressions exports");
+        if (uv_only_glb)
+        {
+            const auto bad_images = rebuild_glb_with_patched_json(
+                *uv_only_glb, "\"accessors\":[", "\"images\":\"bogus\",\"accessors\":[");
+            const auto r_img = ValidateTexturedGlbContainer(bad_images);
+            Check(!r_img && r_img.error().code == InterchangeExportErrorCode::MalformedContainer,
+                "non-array images field rejected even when primitive omits material");
+
+            const auto bad_mats = rebuild_glb_with_patched_json(
+                *uv_only_glb, "\"accessors\":[", "\"materials\":123,\"accessors\":[");
+            const auto r_mat = ValidateTexturedGlbContainer(bad_mats);
+            Check(!r_mat && r_mat.error().code == InterchangeExportErrorCode::MalformedContainer,
+                "non-array materials field rejected even when primitive omits material");
+
+            const auto bad_texs = rebuild_glb_with_patched_json(
+                *uv_only_glb, "\"accessors\":[", "\"textures\":{},\"accessors\":[");
+            const auto r_tex = ValidateTexturedGlbContainer(bad_texs);
+            Check(!r_tex && r_tex.error().code == InterchangeExportErrorCode::MalformedContainer,
+                "non-array textures field rejected even when primitive omits material");
+
+            const auto bad_samps = rebuild_glb_with_patched_json(
+                *uv_only_glb, "\"accessors\":[", "\"samplers\":true,\"accessors\":[");
+            const auto r_samp = ValidateTexturedGlbContainer(bad_samps);
+            Check(!r_samp && r_samp.error().code == InterchangeExportErrorCode::MalformedContainer,
+                "non-array samplers field rejected even when primitive omits material");
+
+            const auto bad_idx_stride = rebuild_glb_with_patched_json(
+                *uv_only_glb, "\"target\":34963}", "\"target\":34963,\"byteStride\":4}");
+            const auto r_idx_stride = ValidateTexturedGlbContainer(bad_idx_stride);
+            Check(!r_idx_stride &&
+                      r_idx_stride.error().code == InterchangeExportErrorCode::MalformedContainer,
+                "byteStride on INDICES (ELEMENT_ARRAY_BUFFER) rejected");
+
+            const auto ok_pos_stride = rebuild_glb_with_patched_json(
+                *uv_only_glb, "\"target\":34962}", "\"target\":34962,\"byteStride\":12}");
+            Check(ValidateTexturedGlbContainer(ok_pos_stride).has_value(),
+                "matching byteStride=12 on POSITION vertex bufferView still passes");
+        }
+
+        if (glb_a)
+        {
+            const auto oob_sampler = rebuild_glb_with_patched_json(
+                *glb_a, "\"textures\":[{\"sampler\":0,\"source\":0}]",
+                "\"textures\":[{\"sampler\":1,\"source\":0}]");
+            const auto r_oob_sampler = ValidateTexturedGlbContainer(oob_sampler);
+            Check(!r_oob_sampler &&
+                      r_oob_sampler.error().code == InterchangeExportErrorCode::MalformedContainer,
+                "out-of-range textures[0].sampler rejected");
+
+            const auto bad_type_sampler = rebuild_glb_with_patched_json(
+                *glb_a, "\"textures\":[{\"sampler\":0,\"source\":0}]",
+                "\"textures\":[{\"sampler\":\"bad\",\"source\":0}]");
+            const auto r_bad_type = ValidateTexturedGlbContainer(bad_type_sampler);
+            Check(!r_bad_type &&
+                      r_bad_type.error().code == InterchangeExportErrorCode::MalformedContainer,
+                "non-integer textures[0].sampler rejected");
+        }
+    }
+
     // UV-only textured GLB (no embedded PNG) exports and validates with has_embedded_png=false.
     {
         const TexturedMeshExportInput uv_only{

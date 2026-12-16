@@ -651,4 +651,53 @@ if(NOT rc_vum_junc STREQUAL "1" OR NOT out_vum_junc STREQUAL "")
 endif()
 assert_no_canary("${err_vum_junc}" "vum-visual-export-glb junction output stderr")
 
+# Parent-traversal ("..") rejection on input and --out-dir (Wave 6 review IMPORTANT #3).
+set(dotdot_in_out "${OMEGA_TEST_WORK_ROOT}/canary_dotdot_in_out")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" export-ooscene-glb "${OMEGA_TEST_WORK_ROOT}/canary_ooscene_glb_out/../canary_bad_scene.ooscene" --out-dir "${dotdot_in_out}"
+    RESULT_VARIABLE rc_dotdot_in
+    OUTPUT_VARIABLE out_dotdot_in
+    ERROR_VARIABLE err_dotdot_in
+    TIMEOUT 10
+)
+if(NOT rc_dotdot_in STREQUAL "1" OR NOT out_dotdot_in STREQUAL "")
+    message(FATAL_ERROR "export-ooscene-glb must reject '..' input path with rc=1 (got rc=${rc_dotdot_in})")
+endif()
+if(EXISTS "${dotdot_in_out}")
+    message(FATAL_ERROR "export-ooscene-glb must not create output directory when '..' input path is rejected")
+endif()
+assert_no_canary("${err_dotdot_in}" "export-ooscene-glb dotdot input stderr")
+
+set(dotdot_out_target "${OMEGA_TEST_WORK_ROOT}/canary_dotdot_out_dir")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" export-ooscene-glb "${sample_scene}" --out-dir "${OMEGA_TEST_WORK_ROOT}/canary_ooscene_glb_out/../canary_dotdot_out_dir"
+    RESULT_VARIABLE rc_dotdot_out
+    OUTPUT_VARIABLE out_dotdot_out
+    ERROR_VARIABLE err_dotdot_out
+    TIMEOUT 10
+)
+if(NOT rc_dotdot_out STREQUAL "1" OR NOT out_dotdot_out STREQUAL "")
+    message(FATAL_ERROR "export-ooscene-glb must reject '..' --out-dir with rc=1 (got rc=${rc_dotdot_out})")
+endif()
+if(EXISTS "${dotdot_out_target}")
+    message(FATAL_ERROR "export-ooscene-glb must not create '..' output directory")
+endif()
+assert_no_canary("${err_dotdot_out}" "export-ooscene-glb dotdot output stderr")
+
+set(dotdot_vum_out "${OMEGA_TEST_WORK_ROOT}/canary_dotdot_vum_out")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" vum-visual-export-glb "${OMEGA_TEST_WORK_ROOT}/canary_vum_glb_out/../canary_visual_secret.vum" --out-dir "${dotdot_vum_out}"
+    RESULT_VARIABLE rc_dotdot_vum
+    OUTPUT_VARIABLE out_dotdot_vum
+    ERROR_VARIABLE err_dotdot_vum
+    TIMEOUT 10
+)
+if(NOT rc_dotdot_vum STREQUAL "1" OR NOT out_dotdot_vum STREQUAL "")
+    message(FATAL_ERROR "vum-visual-export-glb must reject '..' input path with rc=1 (got rc=${rc_dotdot_vum})")
+endif()
+if(EXISTS "${dotdot_vum_out}")
+    message(FATAL_ERROR "vum-visual-export-glb must not create output directory when '..' input path is rejected")
+endif()
+assert_no_canary("${err_dotdot_vum}" "vum-visual-export-glb dotdot input stderr")
+
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

@@ -74,6 +74,8 @@ constexpr std::uint32_t kCheckerTextureDimension = 16U;
         std::vector<std::filesystem::path> components;
         for (const auto& part : abs_path.relative_path())
         {
+            if (part == "..")
+                return false;
             if (!part.empty() && part != ".")
                 components.push_back(part);
         }
@@ -178,6 +180,13 @@ enum class WriteFileFailure : std::uint8_t
             std::filesystem::remove(temp_path, cleanup_ec);
             return std::unexpected(WriteFileFailure::IoFailed);
         }
+    }
+
+    if (!VerifyPathChain(path, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/false))
+    {
+        std::error_code cleanup_ec;
+        std::filesystem::remove(temp_path, cleanup_ec);
+        return std::unexpected(WriteFileFailure::UnsafePath);
     }
 
     ec.clear();

@@ -1332,6 +1332,7 @@ InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
             std::uint64_t offset = 0U;
             std::uint64_t length = 0U;
             std::uint64_t stride = 0U;
+            bool has_stride = false;
             bool has_target = false;
         };
         auto resolve_view = [&](const std::uint64_t view_idx, ResolvedView& out_view) -> bool {
@@ -1355,6 +1356,7 @@ InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
             out_view.offset = byte_offset;
             out_view.length = byte_length;
             out_view.stride = byte_stride;
+            out_view.has_stride = FindObjectField(bv, "byteStride") != nullptr;
             out_view.has_target = FindObjectField(bv, "target") != nullptr;
             return true;
         };
@@ -1369,6 +1371,7 @@ InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
         auto resolve_accessor = [&](const std::uint64_t acc_idx, const std::string_view want_type,
                                     const std::uint64_t want_component,
                                     const std::uint64_t elem_bytes,
+                                    const bool allow_byte_stride,
                                     ResolvedAccessor& out_acc) -> bool {
             if (acc_idx >= accessors->array_value.size())
                 return false;
@@ -1391,7 +1394,7 @@ InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
             ResolvedView view{};
             if (!resolve_view(bv_idx, view))
                 return false;
-            if (view.stride != 0U && view.stride != elem_bytes)
+            if (view.has_stride && (!allow_byte_stride || view.stride != elem_bytes))
                 return false;
             std::uint64_t needed_bytes = 0U;
             std::uint64_t acc_end_in_view = 0U;
@@ -1439,9 +1442,9 @@ InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
         ResolvedAccessor pos_acc{};
         ResolvedAccessor uv_acc{};
         ResolvedAccessor idx_acc{};
-        if (!resolve_accessor(pos_acc_idx, "VEC3", kGltfComponentFloat, 12U, pos_acc) ||
-            !resolve_accessor(uv_acc_idx, "VEC2", kGltfComponentFloat, 8U, uv_acc) ||
-            !resolve_accessor(idx_acc_idx, "SCALAR", kGltfComponentUnsignedInt, 4U, idx_acc))
+        if (!resolve_accessor(pos_acc_idx, "VEC3", kGltfComponentFloat, 12U, true, pos_acc) ||
+            !resolve_accessor(uv_acc_idx, "VEC2", kGltfComponentFloat, 8U, true, uv_acc) ||
+            !resolve_accessor(idx_acc_idx, "SCALAR", kGltfComponentUnsignedInt, 4U, false, idx_acc))
         {
             return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
                 "textured glb POSITION, TEXCOORD_0, or indices accessor is invalid"));
@@ -1501,20 +1504,51 @@ InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
 
         const JsonValue* const mat_field = FindObjectField(prim, "material");
         const JsonValue* const images = FindObjectField(root, "images");
+        const JsonValue* const materials = FindObjectField(root, "materials");
+        const JsonValue* const textures = FindObjectField(root, "textures");
+        const JsonValue* const samplers = FindObjectField(root, "samplers");
+        if ((images != nullptr && images->kind != JsonValue::Kind::Array) ||
+            (materials != nullptr && materials->kind != JsonValue::Kind::Array) ||
+            (textures != nullptr && textures->kind != JsonValue::Kind::Array) ||
+            (samplers != nullptr && samplers->kind != JsonValue::Kind::Array))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "textured glb images, materials, textures, and samplers must be JSON arrays"));
+        }
+
+        if (textures != nullptr)
+        {
+            for (const JsonValue& tex_entry : textures->array_value)
+            {
+                if (tex_entry.kind != JsonValue::Kind::Object)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "textured glb texture entry must be a JSON object"));
+                }
+                const JsonValue* const sampler_field = FindObjectField(tex_entry, "sampler");
+                if (sampler_field != nullptr)
+                {
+                    std::uint64_t sampler_idx = 0U;
+                    if (!ReadRequiredUint(tex_entry, "sampler", sampler_idx) ||
+                        samplers == nullptr || sampler_idx >= samplers->array_value.size())
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "textured glb texture sampler index is out of bounds"));
+                    }
+                }
+            }
+        }
+
         const bool expects_embedded_png =
             mat_field != nullptr ||
-            (images != nullptr && images->kind == JsonValue::Kind::Array &&
-                !images->array_value.empty());
+            (images != nullptr && !images->array_value.empty());
         if (expects_embedded_png)
         {
             std::uint64_t mat_idx = 0U;
-            const JsonValue* const materials = FindObjectField(root, "materials");
-            const JsonValue* const textures = FindObjectField(root, "textures");
             if (!ReadRequiredUint(prim, "material", mat_idx) || materials == nullptr ||
-                materials->kind != JsonValue::Kind::Array ||
                 mat_idx >= materials->array_value.size() || textures == nullptr ||
-                textures->kind != JsonValue::Kind::Array || images == nullptr ||
-                images->kind != JsonValue::Kind::Array)
+                images == nullptr)
             {
                 return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
                     "textured glb material/texture/image tables are invalid"));
