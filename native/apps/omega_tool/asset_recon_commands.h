@@ -23,4 +23,21 @@ namespace omega::tool
 // regular file. Prints ONLY identity-free aggregate counts and numeric bounds
 // JSON on stdout (no paths, model names, IDs, or payload bytes).
 [[nodiscard]] int PopObjectsInspectFile(const std::filesystem::path& path);
+
+// Bounded single-read load of a project-authored OOSCENE1 source file,
+// compilation to a canonical CookedAssetPackage, and atomic export of every
+// SpatialMeshIR chunk with box-projected UVs and an embedded procedural
+// checker PNG into self-contained glTF 2.0 .glb files beneath out_dir.
+// Prints ONLY an identity-free aggregate JSON summary on stdout.
+[[nodiscard]] int ExportOosceneGlb(
+    const std::filesystem::path& scene_path,
+    const std::filesystem::path& out_dir);
+
+// Bounded single-read provisional VUM visual-geometry decode bridged through
+// content::BuildLevelVisualPreviewBatch and atomically exported as textured
+// glTF 2.0 .glb diagnostic previews beneath out_dir. Prints ONLY an
+// identity-free aggregate JSON summary (with provisional=true) on stdout.
+[[nodiscard]] int VumVisualExportGlb(
+    const std::filesystem::path& vum_path,
+    const std::filesystem::path& out_dir);
 } // namespace omega::tool

@@ -1,11 +1,19 @@
 #include "asset_recon_commands.h"
 
+#include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/decode.h"
+#include "omega/asset/interchange_exporters.h"
+#include "omega/asset/project_scene_source.h"
 #include "omega/content/asset_reconnaissance.h"
+#include "omega/content/level_render_bridge.h"
 #include "omega/retail/pop_game_objects_decoder.h"
 #include "omega/retail/vum_visual_geometry_decoder.h"
+#include "omega/runtime/canonical_level_viewer.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -16,9 +24,11 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace omega::tool
@@ -26,6 +36,207 @@ namespace omega::tool
 namespace
 {
 constexpr std::uint64_t kMaxInspectFileBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kMaxBatchExportGlbBytes = 128ULL * 1024ULL * 1024ULL;
+constexpr std::uint32_t kCheckerTextureDimension = 16U;
+
+[[nodiscard]] bool IsNonLinkRegularType(const std::filesystem::file_status status) noexcept
+{
+    return status.type() == std::filesystem::file_type::regular;
+}
+
+[[nodiscard]] bool IsNonLinkDirectoryType(const std::filesystem::file_status status) noexcept
+{
+    return status.type() == std::filesystem::file_type::directory;
+}
+
+// Walks every existing ancestor component of `raw_path` from root downward
+// using `symlink_status` without following symlinks or NTFS junctions.
+[[nodiscard]] bool VerifyPathChain(
+    const std::filesystem::path& raw_path,
+    const bool allow_missing_leaf,
+    const bool expect_directory_if_exists) noexcept
+{
+    try
+    {
+        if (raw_path.empty())
+            return false;
+
+        std::error_code ec;
+        std::filesystem::path abs_path = raw_path;
+        if (!abs_path.is_absolute())
+        {
+            const auto cwd = std::filesystem::current_path(ec);
+            if (ec)
+                return false;
+            abs_path = cwd / abs_path;
+        }
+
+        std::vector<std::filesystem::path> components;
+        for (const auto& part : abs_path.relative_path())
+        {
+            if (!part.empty() && part != ".")
+                components.push_back(part);
+        }
+
+        std::filesystem::path current = abs_path.root_path();
+        if (components.empty())
+        {
+            if (!expect_directory_if_exists)
+                return false;
+            const auto st = std::filesystem::symlink_status(current, ec);
+            return !ec && IsNonLinkDirectoryType(st);
+        }
+
+        for (std::size_t i = 0U; i + 1U < components.size(); ++i)
+        {
+            current /= components[i];
+            ec.clear();
+            const auto st = std::filesystem::symlink_status(current, ec);
+            if (ec || !IsNonLinkDirectoryType(st))
+                return false;
+        }
+
+        current /= components.back();
+        ec.clear();
+        const auto leaf_status = std::filesystem::symlink_status(current, ec);
+        if (ec)
+        {
+            return allow_missing_leaf && ec == std::errc::no_such_file_or_directory;
+        }
+        if (leaf_status.type() == std::filesystem::file_type::not_found)
+            return allow_missing_leaf;
+        return expect_directory_if_exists ? IsNonLinkDirectoryType(leaf_status)
+                                          : IsNonLinkRegularType(leaf_status);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+[[nodiscard]] bool EnsureSafeOutputDirectory(const std::filesystem::path& dir) noexcept
+{
+    if (!VerifyPathChain(dir, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/true))
+        return false;
+
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(dir, ec);
+    if (!ec && IsNonLinkDirectoryType(status))
+        return true;
+
+    ec.clear();
+    if (!std::filesystem::create_directory(dir, ec) && ec)
+        return false;
+    return VerifyPathChain(dir, /*allow_missing_leaf=*/false, /*expect_directory_if_exists=*/true);
+}
+
+enum class WriteFileFailure : std::uint8_t
+{
+    UnsafePath = 0U,
+    IoFailed,
+};
+
+[[nodiscard]] std::expected<void, WriteFileFailure> WriteFileAtomic(
+    const std::filesystem::path& path, const std::span<const std::byte> bytes)
+{
+    if (path.empty())
+        return std::unexpected(WriteFileFailure::UnsafePath);
+    const std::filesystem::path filename = path.filename();
+    if (filename.empty() || filename == "." || filename == "..")
+        return std::unexpected(WriteFileFailure::UnsafePath);
+
+    if (!VerifyPathChain(path, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/false))
+        return std::unexpected(WriteFileFailure::UnsafePath);
+
+    static std::atomic<std::uint64_t> temp_counter{0U};
+    const std::uint64_t stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::uint64_t seq = temp_counter.fetch_add(1U, std::memory_order_relaxed);
+    std::filesystem::path temp_path = path;
+    temp_path += ".omegatool.tmp." + std::to_string(stamp) + "." + std::to_string(seq);
+
+    std::error_code ec;
+    const auto temp_status = std::filesystem::symlink_status(temp_path, ec);
+    if (!ec && temp_status.type() != std::filesystem::file_type::not_found)
+        return std::unexpected(WriteFileFailure::UnsafePath);
+
+    {
+        std::ofstream output(temp_path, std::ios::binary | std::ios::trunc);
+        if (!output)
+            return std::unexpected(WriteFileFailure::IoFailed);
+        if (!bytes.empty())
+        {
+            output.write(
+                reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+        }
+        output.flush();
+        if (!output.good())
+        {
+            output.close();
+            std::error_code cleanup_ec;
+            std::filesystem::remove(temp_path, cleanup_ec);
+            return std::unexpected(WriteFileFailure::IoFailed);
+        }
+    }
+
+    ec.clear();
+    std::filesystem::rename(temp_path, path, ec);
+    if (ec)
+    {
+        std::error_code cleanup_ec;
+        std::filesystem::remove(temp_path, cleanup_ec);
+        return std::unexpected(WriteFileFailure::IoFailed);
+    }
+    return {};
+}
+
+[[nodiscard]] std::string FormatMeshGlbFilename(const std::size_t index)
+{
+    std::ostringstream oss;
+    oss << "mesh_" << std::setw(4) << std::setfill('0') << index << ".glb";
+    return oss.str();
+}
+
+// Deterministic project-authored 16x16 RGBA8 neutral architectural checker texture.
+[[nodiscard]] std::vector<std::uint8_t> BuildProceduralCheckerRgba8()
+{
+    std::vector<std::uint8_t> rgba(
+        static_cast<std::size_t>(kCheckerTextureDimension) * kCheckerTextureDimension * 4U);
+    for (std::uint32_t y = 0U; y < kCheckerTextureDimension; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kCheckerTextureDimension; ++x)
+        {
+            const std::size_t off =
+                (static_cast<std::size_t>(y) * kCheckerTextureDimension + x) * 4U;
+            const bool is_border = (x == 0U || y == 0U || x == kCheckerTextureDimension - 1U ||
+                                    y == kCheckerTextureDimension - 1U);
+            const bool light_tile = (((x / 4U) + (y / 4U)) % 2U) == 0U;
+            if (is_border)
+            {
+                rgba[off + 0U] = 96U;
+                rgba[off + 1U] = 104U;
+                rgba[off + 2U] = 114U;
+                rgba[off + 3U] = 255U;
+            }
+            else if (light_tile)
+            {
+                rgba[off + 0U] = 206U;
+                rgba[off + 1U] = 212U;
+                rgba[off + 2U] = 218U;
+                rgba[off + 3U] = 255U;
+            }
+            else
+            {
+                rgba[off + 0U] = 142U;
+                rgba[off + 1U] = 150U;
+                rgba[off + 2U] = 160U;
+                rgba[off + 3U] = 255U;
+            }
+        }
+    }
+    return rgba;
+}
 
 struct BoundedBounds3 final
 {
@@ -174,13 +385,16 @@ enum class FileReadFailure : std::uint8_t
 [[nodiscard]] std::expected<std::vector<std::byte>, FileReadFailure> ReadRegularFileBounded(
     const std::filesystem::path& path, const std::uint64_t max_bytes)
 {
-    std::error_code ec;
-    const std::filesystem::file_status status = std::filesystem::symlink_status(path, ec);
-    if (ec)
-        return std::unexpected(FileReadFailure::NotFoundOrUnreadable);
-    if (std::filesystem::is_symlink(status) || status.type() != std::filesystem::file_type::regular)
+    if (!VerifyPathChain(path, /*allow_missing_leaf=*/false, /*expect_directory_if_exists=*/false))
+    {
+        std::error_code ec;
+        const std::filesystem::file_status status = std::filesystem::symlink_status(path, ec);
+        if (ec || status.type() == std::filesystem::file_type::not_found)
+            return std::unexpected(FileReadFailure::NotFoundOrUnreadable);
         return std::unexpected(FileReadFailure::UnsafeOrNonRegular);
+    }
 
+    std::error_code ec;
     const std::uintmax_t raw_size = std::filesystem::file_size(path, ec);
     if (ec)
         return std::unexpected(FileReadFailure::NotFoundOrUnreadable);
@@ -409,6 +623,261 @@ int PopObjectsInspectFile(const std::filesystem::path& path)
     WriteBoundsJsonField(out, "npc_min_bounds", "npc_max_bounds", npc_bounds);
     WriteBoundsJsonField(out, "nav_min_bounds", "nav_max_bounds", nav_bounds);
     out << "}\n";
+    std::cout << out.str();
+    return 0;
+}
+
+int ExportOosceneGlb(
+    const std::filesystem::path& scene_path,
+    const std::filesystem::path& out_dir)
+{
+    if (scene_path.empty() || out_dir.empty())
+    {
+        std::cerr << "export-ooscene-glb: scene path and --out-dir must be non-empty [invalid_args]\n";
+        return 64;
+    }
+    if (!VerifyPathChain(out_dir, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/true))
+    {
+        std::cerr << "export-ooscene-glb: output directory path is unsafe [unsafe_output]\n";
+        return 1;
+    }
+
+    const asset::ProjectSceneLimits scene_limits{};
+    const auto raw_bytes = ReadRegularFileBounded(scene_path, scene_limits.maximum_source_bytes);
+    if (!raw_bytes.has_value())
+    {
+        std::cerr << "export-ooscene-glb: unable to read input ["
+                  << FileReadFailureToken(raw_bytes.error()) << "]\n";
+        return 1;
+    }
+
+    const std::string_view source_text(
+        raw_bytes->empty() ? "" : reinterpret_cast<const char*>(raw_bytes->data()),
+        raw_bytes->size());
+
+    const auto parsed = asset::ParseProjectSceneSource(source_text, scene_limits);
+    if (!parsed.has_value())
+    {
+        std::cerr << "export-ooscene-glb: parse failed at line " << parsed.error().line_number
+                  << " [" << asset::ProjectSceneErrorCodeName(parsed.error().code) << "]\n";
+        return 2;
+    }
+
+    const asset::CookedContainerLimits container_limits{};
+    const auto package = asset::CompileProjectSceneToCookedPackage(*parsed, container_limits);
+    if (!package.has_value())
+    {
+        std::cerr << "export-ooscene-glb: compile failed at line " << package.error().line_number
+                  << " [" << asset::ProjectSceneErrorCodeName(package.error().code) << "]\n";
+        return 2;
+    }
+
+    const std::vector<std::uint8_t> checker_rgba = BuildProceduralCheckerRgba8();
+    const asset::ExportLimits export_limits{};
+    const runtime::BoxProjectedMeshLimits projection_limits{};
+
+    std::vector<std::vector<std::byte>> staged_glbs;
+    std::uint64_t skipped_chunks = 0U;
+    std::uint64_t total_vertices = 0U;
+    std::uint64_t total_triangles = 0U;
+    std::uint64_t total_glb_bytes = 0U;
+
+    for (const asset::CookedAssetChunk& chunk : package->chunks)
+    {
+        const auto* const spatial = std::get_if<asset::SpatialMeshIR>(&chunk.payload);
+        if (spatial == nullptr)
+        {
+            ++skipped_chunks;
+            continue;
+        }
+
+        if (spatial->triangles.size() > std::numeric_limits<std::size_t>::max() / 3U)
+        {
+            std::cerr << "export-ooscene-glb: mesh index count overflow [overflow]\n";
+            return 2;
+        }
+        std::vector<std::uint32_t> flat_indices;
+        flat_indices.reserve(spatial->triangles.size() * 3U);
+        for (const asset::SpatialTriangleIR& tri : spatial->triangles)
+        {
+            flat_indices.push_back(tri.vertex_indices[0]);
+            flat_indices.push_back(tri.vertex_indices[1]);
+            flat_indices.push_back(tri.vertex_indices[2]);
+        }
+
+        const auto projected = runtime::BuildBoxProjectedMeshGeometry(
+            spatial->vertices, flat_indices, /*uv_scale=*/0.5F, projection_limits);
+        if (!projected.has_value())
+        {
+            std::cerr << "export-ooscene-glb: box-projected UV generation failed [invalid_geometry]\n";
+            return 2;
+        }
+
+        auto glb = asset::ExportTexturedMeshToGlb(
+            asset::TexturedMeshExportInput{
+                .positions = projected->positions,
+                .uvs = projected->uvs,
+                .indices = projected->triangle_indices,
+                .rgba8_pixels = checker_rgba,
+                .texture_width = kCheckerTextureDimension,
+                .texture_height = kCheckerTextureDimension,
+            },
+            export_limits);
+        if (!glb.has_value())
+        {
+            std::cerr << "export-ooscene-glb: glb export failed ["
+                      << asset::InterchangeExportErrorCodeName(glb.error().code) << "]\n";
+            return 2;
+        }
+
+        if (glb->size() > kMaxBatchExportGlbBytes - total_glb_bytes)
+        {
+            std::cerr << "export-ooscene-glb: cumulative export byte budget exceeded [limit_exceeded]\n";
+            return 2;
+        }
+        total_glb_bytes += static_cast<std::uint64_t>(glb->size());
+        total_vertices += static_cast<std::uint64_t>(projected->positions.size());
+        total_triangles += static_cast<std::uint64_t>(projected->triangle_indices.size() / 3U);
+        staged_glbs.push_back(std::move(*glb));
+    }
+
+    if (!EnsureSafeOutputDirectory(out_dir))
+    {
+        std::cerr << "export-ooscene-glb: unable to prepare safe output directory [unsafe_output]\n";
+        return 1;
+    }
+
+    for (std::size_t i = 0U; i < staged_glbs.size(); ++i)
+    {
+        const auto written = WriteFileAtomic(out_dir / FormatMeshGlbFilename(i), staged_glbs[i]);
+        if (!written.has_value())
+        {
+            std::cerr << "export-ooscene-glb: failed writing exported glb ["
+                      << (written.error() == WriteFileFailure::UnsafePath ? "unsafe_output"
+                                                                          : "write_failed")
+                      << "]\n";
+            return 1;
+        }
+    }
+
+    std::ostringstream out;
+    out << "{\"schema\":\"omega_ooscene_glb_export_v1\",\"exported_meshes\":" << staged_glbs.size()
+        << ",\"skipped_chunks\":" << skipped_chunks << ",\"total_vertices\":" << total_vertices
+        << ",\"total_triangles\":" << total_triangles << ",\"total_glb_bytes\":" << total_glb_bytes
+        << ",\"texture_width\":" << kCheckerTextureDimension
+        << ",\"texture_height\":" << kCheckerTextureDimension << "}\n";
+    std::cout << out.str();
+    return 0;
+}
+
+int VumVisualExportGlb(
+    const std::filesystem::path& vum_path,
+    const std::filesystem::path& out_dir)
+{
+    if (vum_path.empty() || out_dir.empty())
+    {
+        std::cerr << "vum-visual-export-glb: input path and --out-dir must be non-empty [invalid_args]\n";
+        return 64;
+    }
+    if (!VerifyPathChain(out_dir, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/true))
+    {
+        std::cerr << "vum-visual-export-glb: output directory path is unsafe [unsafe_output]\n";
+        return 1;
+    }
+
+    const auto bytes = ReadRegularFileBounded(vum_path, kMaxInspectFileBytes);
+    if (!bytes.has_value())
+    {
+        std::cerr << "vum-visual-export-glb: unable to read input ["
+                  << FileReadFailureToken(bytes.error()) << "]\n";
+        return 1;
+    }
+
+    const auto decoded = retail::DecodeVumVisualGeometry(*bytes);
+    if (!decoded.has_value())
+    {
+        std::cerr << "vum-visual-export-glb: decode failed ["
+                  << DecodeErrorToken(decoded.error().code) << "]\n";
+        return 2;
+    }
+
+    const auto batch = content::BuildLevelVisualPreviewBatch(
+        std::span<const retail::VumVisualGeometryIR>(&*decoded, 1U));
+    if (!batch.has_value())
+    {
+        std::cerr << "vum-visual-export-glb: preview batch bridge failed ["
+                  << content::LevelRenderBridgeErrorCodeName(batch.error().code) << "]\n";
+        return 2;
+    }
+
+    const std::vector<std::uint8_t> checker_rgba = BuildProceduralCheckerRgba8();
+    const asset::ExportLimits export_limits{};
+    std::vector<std::vector<std::byte>> staged_glbs;
+    staged_glbs.reserve(batch->meshes.size());
+
+    std::uint64_t total_vertices = 0U;
+    std::uint64_t total_triangles = 0U;
+    std::uint64_t total_glb_bytes = 0U;
+
+    for (const content::OwnedTexturedMeshGeometry& mesh : batch->meshes)
+    {
+        auto glb = asset::ExportTexturedMeshToGlb(
+            asset::TexturedMeshExportInput{
+                .positions = mesh.positions,
+                .uvs = mesh.uvs,
+                .indices = mesh.indices,
+                .rgba8_pixels = checker_rgba,
+                .texture_width = kCheckerTextureDimension,
+                .texture_height = kCheckerTextureDimension,
+            },
+            export_limits);
+        if (!glb.has_value())
+        {
+            std::cerr << "vum-visual-export-glb: glb export failed ["
+                      << asset::InterchangeExportErrorCodeName(glb.error().code) << "]\n";
+            return 2;
+        }
+
+        if (glb->size() > kMaxBatchExportGlbBytes - total_glb_bytes)
+        {
+            std::cerr << "vum-visual-export-glb: cumulative export byte budget exceeded [limit_exceeded]\n";
+            return 2;
+        }
+        total_glb_bytes += static_cast<std::uint64_t>(glb->size());
+        total_vertices += static_cast<std::uint64_t>(mesh.positions.size());
+        total_triangles += static_cast<std::uint64_t>(mesh.indices.size() / 3U);
+        staged_glbs.push_back(std::move(*glb));
+    }
+
+    if (!EnsureSafeOutputDirectory(out_dir))
+    {
+        std::cerr << "vum-visual-export-glb: unable to prepare safe output directory [unsafe_output]\n";
+        return 1;
+    }
+
+    for (std::size_t i = 0U; i < staged_glbs.size(); ++i)
+    {
+        const auto written = WriteFileAtomic(out_dir / FormatMeshGlbFilename(i), staged_glbs[i]);
+        if (!written.has_value())
+        {
+            std::cerr << "vum-visual-export-glb: failed writing exported glb ["
+                      << (written.error() == WriteFileFailure::UnsafePath ? "unsafe_output"
+                                                                          : "write_failed")
+                      << "]\n";
+            return 1;
+        }
+    }
+
+    std::ostringstream out;
+    out << "{\"schema\":\"omega_vum_visual_glb_export_v1\",\"provisional\":true,"
+        << "\"cells_processed\":" << batch->accounting.cells_processed
+        << ",\"skipped_empty_cells\":" << batch->accounting.skipped_empty_cells
+        << ",\"exported_meshes\":" << staged_glbs.size()
+        << ",\"total_vertices\":" << total_vertices
+        << ",\"total_triangles\":" << total_triangles
+        << ",\"total_glb_bytes\":" << total_glb_bytes
+        << ",\"texture_width\":" << kCheckerTextureDimension
+        << ",\"texture_height\":" << kCheckerTextureDimension << "}\n";
     std::cout << out.str();
     return 0;
 }

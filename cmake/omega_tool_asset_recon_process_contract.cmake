@@ -377,4 +377,278 @@ if(NOT rc_pop_miss STREQUAL "1" OR NOT out_pop_miss STREQUAL "")
 endif()
 assert_no_canary("${err_pop_miss}" "pop-objects-inspect-file missing stderr")
 
+# ---------------------------------------------------------------------------
+# 6. export-ooscene-glb on samples/sdk6/training_courtyard.ooscene +
+#    vum-visual-export-glb (BuildLevelVisualPreviewBatch) + error & junction cases
+# ---------------------------------------------------------------------------
+get_filename_component(OMEGA_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+set(sample_scene "${OMEGA_REPO_ROOT}/samples/sdk6/training_courtyard.ooscene")
+if(NOT EXISTS "${sample_scene}")
+    message(FATAL_ERROR "missing SDK-6 sample scene: ${sample_scene}")
+endif()
+
+set(verify_textured_glbs_script "${OMEGA_TEST_WORK_ROOT}/verify_textured_glbs.py")
+file(WRITE "${verify_textured_glbs_script}" [=[
+import json, pathlib, struct, sys, zlib
+
+out_dir = pathlib.Path(sys.argv[1])
+expected_count = int(sys.argv[2])
+
+entries = sorted(p.name for p in out_dir.iterdir())
+expected_names = [f"mesh_{i:04d}.glb" for i in range(expected_count)]
+assert entries == expected_names, f"unexpected files in {out_dir}: {entries} != {expected_names}"
+
+def check_no_uri(obj):
+    if isinstance(obj, dict):
+        assert "uri" not in obj, "GLB JSON must not contain external uri"
+        for v in obj.values():
+            check_no_uri(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            check_no_uri(v)
+
+for name in expected_names:
+    data = (out_dir / name).read_bytes()
+    assert len(data) >= 28 and len(data) % 4 == 0, f"{name}: bad total size {len(data)}"
+    magic, version, total_len = struct.unpack_from("<4sII", data, 0)
+    assert magic == b"glTF" and version == 2 and total_len == len(data), f"{name}: bad GLB header"
+
+    json_len, json_type = struct.unpack_from("<I4s", data, 12)
+    assert json_type == b"JSON" and json_len > 0 and json_len % 4 == 0, f"{name}: bad JSON chunk"
+    doc = json.loads(data[20:20 + json_len].decode("utf-8"))
+    check_no_uri(doc)
+    assert doc["asset"]["version"] == "2.0", f"{name}: wrong glTF version"
+    prim = doc["meshes"][0]["primitives"][0]
+    assert "POSITION" in prim["attributes"] and "TEXCOORD_0" in prim["attributes"], f"{name}: missing attributes"
+    assert doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["index"] == 0, f"{name}: missing baseColorTexture"
+    img = doc["images"][0]
+    assert img["mimeType"] == "image/png", f"{name}: unexpected image mimeType"
+    img_bv = doc["bufferViews"][img["bufferView"]]
+    assert "target" not in img_bv, f"{name}: image bufferView must not set target"
+
+    bin_off = 20 + json_len
+    bin_len, bin_type = struct.unpack_from("<I4s", data, bin_off)
+    assert bin_type == b"BIN\x00" and bin_len % 4 == 0 and bin_off + 8 + bin_len == len(data), f"{name}: bad BIN chunk"
+    bin_bytes = data[bin_off + 8:bin_off + 8 + bin_len]
+
+    png_off = img_bv.get("byteOffset", 0)
+    png_len = img_bv["byteLength"]
+    png = bin_bytes[png_off:png_off + png_len]
+    assert png[:8] == b"\x89PNG\r\n\x1a\n", f"{name}: missing PNG signature"
+    pos = 8
+    seen_ihdr = seen_idat = seen_iend = False
+    while pos < len(png):
+        clen = struct.unpack_from(">I", png, pos)[0]
+        ctype = png[pos + 4:pos + 8]
+        cpayload = png[pos + 8:pos + 8 + clen]
+        stored_crc = struct.unpack_from(">I", png, pos + 8 + clen)[0]
+        calc_crc = zlib.crc32(png[pos + 4:pos + 8 + clen]) & 0xFFFFFFFF
+        assert stored_crc == calc_crc, f"{name}: PNG CRC32 mismatch in {ctype!r}"
+        if ctype == b"IHDR":
+            w, h, bd, ct = struct.unpack_from(">IIBB", cpayload, 0)
+            assert (w, h, bd, ct) == (16, 16, 8, 6), f"{name}: unexpected IHDR {(w, h, bd, ct)}"
+            seen_ihdr = True
+        elif ctype == b"IDAT":
+            seen_idat = True
+        elif ctype == b"IEND":
+            assert clen == 0
+            seen_iend = True
+        pos += 12 + clen
+    assert seen_ihdr and seen_idat and seen_iend and pos == len(png), f"{name}: incomplete PNG chunks"
+]=])
+
+set(ooscene_glb_dir "${OMEGA_TEST_WORK_ROOT}/canary_ooscene_glb_out")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" export-ooscene-glb "${sample_scene}" --out-dir "${ooscene_glb_dir}"
+    RESULT_VARIABLE rc_ooscene
+    OUTPUT_VARIABLE out_ooscene
+    ERROR_VARIABLE err_ooscene
+    TIMEOUT 15
+)
+normalize_text(out_ooscene "${out_ooscene}")
+normalize_text(err_ooscene "${err_ooscene}")
+if(NOT rc_ooscene STREQUAL "0" OR NOT err_ooscene STREQUAL "")
+    message(FATAL_ERROR "export-ooscene-glb failed (rc=${rc_ooscene}): stdout=[${out_ooscene}] stderr=[${err_ooscene}]")
+endif()
+assert_no_canary("${out_ooscene}" "export-ooscene-glb stdout")
+assert_no_canary("${err_ooscene}" "export-ooscene-glb stderr")
+string(FIND "${out_ooscene}" "training_courtyard" leak_ooscene_name)
+if(NOT leak_ooscene_name EQUAL -1)
+    message(FATAL_ERROR "export-ooscene-glb stdout leaked source filename: ${out_ooscene}")
+endif()
+
+string(JSON oo_schema GET "${out_ooscene}" schema)
+string(JSON oo_meshes GET "${out_ooscene}" exported_meshes)
+string(JSON oo_skip GET "${out_ooscene}" skipped_chunks)
+string(JSON oo_tw GET "${out_ooscene}" texture_width)
+string(JSON oo_th GET "${out_ooscene}" texture_height)
+if(NOT oo_schema STREQUAL "omega_ooscene_glb_export_v1" OR
+   NOT oo_meshes STREQUAL "11" OR
+   NOT oo_skip STREQUAL "2" OR
+   NOT oo_tw STREQUAL "16" OR
+   NOT oo_th STREQUAL "16")
+    message(FATAL_ERROR "export-ooscene-glb JSON mismatch: ${out_ooscene}")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_textured_glbs_script}" "${ooscene_glb_dir}" "11"
+    RESULT_VARIABLE rc_verify_oo
+    OUTPUT_VARIABLE out_verify_oo
+    ERROR_VARIABLE err_verify_oo
+)
+if(NOT rc_verify_oo STREQUAL "0")
+    message(FATAL_ERROR "export-ooscene-glb GLB+PNG verification failed: ${out_verify_oo}\n${err_verify_oo}")
+endif()
+
+# Malformed OOSCENE1 fails with rc=2, empty stdout, zero canary leak, and does not create out-dir.
+set(bad_ooscene "${OMEGA_TEST_WORK_ROOT}/canary_bad_scene.ooscene")
+set(bad_ooscene_dir "${OMEGA_TEST_WORK_ROOT}/canary_bad_ooscene_out")
+file(WRITE "${bad_ooscene}" "OOSCENE1\nfloor ok -1 -1 1 1 0\nbogus_directive canary_token 1 2 3\n")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" export-ooscene-glb "${bad_ooscene}" --out-dir "${bad_ooscene_dir}"
+    RESULT_VARIABLE rc_oo_bad
+    OUTPUT_VARIABLE out_oo_bad
+    ERROR_VARIABLE err_oo_bad
+    TIMEOUT 10
+)
+if(NOT rc_oo_bad STREQUAL "2" OR NOT out_oo_bad STREQUAL "")
+    message(FATAL_ERROR "export-ooscene-glb malformed expected rc=2 and empty stdout (got rc=${rc_oo_bad})")
+endif()
+if(EXISTS "${bad_ooscene_dir}")
+    message(FATAL_ERROR "export-ooscene-glb must not create output directory on parse failure")
+endif()
+assert_no_canary("${err_oo_bad}" "export-ooscene-glb malformed stderr")
+
+# Bad usage returns rc=64 with empty stdout.
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" export-ooscene-glb "${sample_scene}" --bogus "${ooscene_glb_dir}"
+    RESULT_VARIABLE rc_oo_usage
+    OUTPUT_VARIABLE out_oo_usage
+    ERROR_VARIABLE err_oo_usage
+    TIMEOUT 10
+)
+if(NOT rc_oo_usage STREQUAL "64" OR NOT out_oo_usage STREQUAL "")
+    message(FATAL_ERROR "export-ooscene-glb bad flag expected rc=64 and empty stdout (got rc=${rc_oo_usage})")
+endif()
+
+# vum-visual-export-glb bridges DecodeVumVisualGeometry -> BuildLevelVisualPreviewBatch -> textured GLB.
+set(vum_glb_dir "${OMEGA_TEST_WORK_ROOT}/canary_vum_glb_out")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" vum-visual-export-glb "${OMEGA_TEST_WORK_ROOT}/canary_visual_secret.vum" --out-dir "${vum_glb_dir}"
+    RESULT_VARIABLE rc_vum_exp
+    OUTPUT_VARIABLE out_vum_exp
+    ERROR_VARIABLE err_vum_exp
+    TIMEOUT 15
+)
+normalize_text(out_vum_exp "${out_vum_exp}")
+normalize_text(err_vum_exp "${err_vum_exp}")
+if(NOT rc_vum_exp STREQUAL "0" OR NOT err_vum_exp STREQUAL "")
+    message(FATAL_ERROR "vum-visual-export-glb failed (rc=${rc_vum_exp}): stdout=[${out_vum_exp}] stderr=[${err_vum_exp}]")
+endif()
+assert_no_canary("${out_vum_exp}" "vum-visual-export-glb stdout")
+assert_no_canary("${err_vum_exp}" "vum-visual-export-glb stderr")
+
+string(JSON ve_schema GET "${out_vum_exp}" schema)
+string(JSON ve_prov GET "${out_vum_exp}" provisional)
+string(JSON ve_cells GET "${out_vum_exp}" cells_processed)
+string(JSON ve_meshes GET "${out_vum_exp}" exported_meshes)
+string(JSON ve_verts GET "${out_vum_exp}" total_vertices)
+string(JSON ve_tris GET "${out_vum_exp}" total_triangles)
+if(NOT ve_schema STREQUAL "omega_vum_visual_glb_export_v1" OR
+   (NOT ve_prov STREQUAL "ON" AND NOT ve_prov STREQUAL "true") OR
+   NOT ve_cells STREQUAL "1" OR
+   NOT ve_meshes STREQUAL "1" OR
+   NOT ve_verts STREQUAL "4" OR
+   NOT ve_tris STREQUAL "2")
+    message(FATAL_ERROR "vum-visual-export-glb JSON mismatch: ${out_vum_exp}")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${verify_textured_glbs_script}" "${vum_glb_dir}" "1"
+    RESULT_VARIABLE rc_verify_vum
+    OUTPUT_VARIABLE out_verify_vum
+    ERROR_VARIABLE err_verify_vum
+)
+if(NOT rc_verify_vum STREQUAL "0")
+    message(FATAL_ERROR "vum-visual-export-glb GLB+PNG verification failed: ${out_verify_vum}\n${err_verify_vum}")
+endif()
+
+# Malformed VUM fails with rc=2, empty stdout, and does not create out-dir.
+set(bad_vum_dir "${OMEGA_TEST_WORK_ROOT}/canary_bad_vum_out")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" vum-visual-export-glb "${OMEGA_TEST_WORK_ROOT}/canary_bad_secret.vum" --out-dir "${bad_vum_dir}"
+    RESULT_VARIABLE rc_vum_exp_bad
+    OUTPUT_VARIABLE out_vum_exp_bad
+    ERROR_VARIABLE err_vum_exp_bad
+    TIMEOUT 10
+)
+if(NOT rc_vum_exp_bad STREQUAL "2" OR NOT out_vum_exp_bad STREQUAL "")
+    message(FATAL_ERROR "vum-visual-export-glb malformed expected rc=2 and empty stdout (got rc=${rc_vum_exp_bad})")
+endif()
+if(EXISTS "${bad_vum_dir}")
+    message(FATAL_ERROR "vum-visual-export-glb must not create output directory on decode failure")
+endif()
+assert_no_canary("${err_vum_exp_bad}" "vum-visual-export-glb malformed stderr")
+
+# Ancestor junction/symlink rejection on input and --out-dir for export-ooscene-glb and vum-visual-export-glb.
+set(link_script "${OMEGA_TEST_WORK_ROOT}/make_link.py")
+file(WRITE "${link_script}" [=[
+import os, pathlib, subprocess, sys
+link_path = pathlib.Path(sys.argv[1])
+target_path = pathlib.Path(sys.argv[2])
+if os.name == "nt":
+    res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+                         capture_output=True, text=True)
+    sys.exit(res.returncode)
+else:
+    os.symlink(target_path, link_path, target_is_directory=True)
+]=])
+set(junc_target "${OMEGA_TEST_WORK_ROOT}/canary_junc_target")
+set(junc_dir "${OMEGA_TEST_WORK_ROOT}/canary_junc_link")
+file(MAKE_DIRECTORY "${junc_target}/nested_child")
+file(COPY_FILE "${sample_scene}" "${junc_target}/nested_child/canary_scene.ooscene")
+execute_process(
+    COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B "${link_script}" "${junc_dir}" "${junc_target}"
+    RESULT_VARIABLE junc_rc
+)
+if(NOT junc_rc STREQUAL "0")
+    message(FATAL_ERROR "failed creating test junction/symlink (rc=${junc_rc})")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" export-ooscene-glb "${junc_dir}/nested_child/canary_scene.ooscene" --out-dir "${OMEGA_TEST_WORK_ROOT}/canary_junc_in_out"
+    RESULT_VARIABLE rc_junc_in
+    OUTPUT_VARIABLE out_junc_in
+    ERROR_VARIABLE err_junc_in
+    TIMEOUT 10
+)
+if(NOT rc_junc_in STREQUAL "1" OR NOT out_junc_in STREQUAL "")
+    message(FATAL_ERROR "export-ooscene-glb must reject ancestor junction input with rc=1 (got rc=${rc_junc_in})")
+endif()
+assert_no_canary("${err_junc_in}" "export-ooscene-glb junction input stderr")
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" export-ooscene-glb "${sample_scene}" --out-dir "${junc_dir}/nested_child/new_glb_out"
+    RESULT_VARIABLE rc_junc_out
+    OUTPUT_VARIABLE out_junc_out
+    ERROR_VARIABLE err_junc_out
+    TIMEOUT 10
+)
+if(NOT rc_junc_out STREQUAL "1" OR NOT out_junc_out STREQUAL "")
+    message(FATAL_ERROR "export-ooscene-glb must reject ancestor junction --out-dir with rc=1 (got rc=${rc_junc_out})")
+endif()
+assert_no_canary("${err_junc_out}" "export-ooscene-glb junction output stderr")
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" vum-visual-export-glb "${OMEGA_TEST_WORK_ROOT}/canary_visual_secret.vum" --out-dir "${junc_dir}/nested_child/new_vum_out"
+    RESULT_VARIABLE rc_vum_junc
+    OUTPUT_VARIABLE out_vum_junc
+    ERROR_VARIABLE err_vum_junc
+    TIMEOUT 10
+)
+if(NOT rc_vum_junc STREQUAL "1" OR NOT out_vum_junc STREQUAL "")
+    message(FATAL_ERROR "vum-visual-export-glb must reject ancestor junction --out-dir with rc=1 (got rc=${rc_vum_junc})")
+endif()
+assert_no_canary("${err_vum_junc}" "vum-visual-export-glb junction output stderr")
+
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

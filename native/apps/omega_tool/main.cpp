@@ -55,7 +55,9 @@ void PrintUsage()
               << "  omega_tool front-end-screen-survey <root>\n"
               << "  omega_tool asset-recon-tree <root> [--private-jsonl <path>]\n"
               << "  omega_tool vum-visual-inspect-file <path>\n"
-              << "  omega_tool pop-objects-inspect-file <path>\n";
+              << "  omega_tool vum-visual-export-glb <path> --out-dir <dir>\n"
+              << "  omega_tool pop-objects-inspect-file <path>\n"
+              << "  omega_tool export-ooscene-glb <scene.ooscene> --out-dir <dir>\n";
 }
 
 [[nodiscard]] std::optional<std::uint64_t> CheckedAdd(
@@ -422,6 +424,20 @@ int RunMain(const int argc, char** argv)
             return omega::tool::AssetReconTree(argv[2], std::nullopt);
         if (argc == 5 && std::string_view(argv[3]) == "--private-jsonl")
             return omega::tool::AssetReconTree(argv[2], std::filesystem::path(argv[4]));
+        PrintUsage();
+        return 64;
+    }
+    if (command == "export-ooscene-glb")
+    {
+        if (argc == 5 && std::string_view(argv[3]) == "--out-dir")
+            return omega::tool::ExportOosceneGlb(argv[2], argv[4]);
+        PrintUsage();
+        return 64;
+    }
+    if (command == "vum-visual-export-glb")
+    {
+        if (argc == 5 && std::string_view(argv[3]) == "--out-dir")
+            return omega::tool::VumVisualExportGlb(argv[2], argv[4]);
         PrintUsage();
         return 64;
     }
