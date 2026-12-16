@@ -568,11 +568,12 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                           snap0->total_triggers == 1U &&
                           snap0->fired_triggers == 0U &&
                           snap0->mission_outcome == omega::gameplay::MissionOutcome::InProgress &&
-                          gpu0.resident_slots == 5U &&
+                          snap0->skinned_actors_active &&
+                          gpu0.resident_slots == 6U &&
                           gpu0.reserved_slots == 0U &&
-                          gpu0.resident_uvs == 72U &&
+                          gpu0.resident_uvs == 600U &&
                           handle0.has_value() && handle0->valid(),
-                    "initial synthetic 3D sandbox starts grounded in ThirdPersonFollow with SpatialBvh, 72 box-projected UVs, live HUD strip, Primary loadout, and conflict-free input profile");
+                    "initial synthetic 3D sandbox starts grounded in ThirdPersonFollow with SpatialBvh, 11-joint skinned humanoids (600 UVs), live HUD strip, Primary loadout, and conflict-free input profile");
 
                 // Menu isolation: menus emit no 3D meshes and 'C' in Title does not toggle camera.
                 for (const auto mode : {
@@ -666,9 +667,13 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                               omega::gameplay::MissionOutcome::InProgress &&
                           after_move->hud_text.find("OBJ 1/2") != std::string::npos &&
                           after_move->hud_update_count >= 1U &&
+                          after_move->actor_skin_uploads >= 1U &&
+                          after_move->player_walk_blend > 0.5F &&
+                          after_move->player_skinned_sample_vertex !=
+                              snap0->player_skinned_sample_vertex &&
                           gpu_host_after_move.successful_updates > gpu_host0.successful_updates &&
                           Access::ActiveMeshDrawList(app).size() == 4U,
-                    "walking into the world trigger keeps player grounded, fires trigger, completes objective 1, updates HUD in-place via UpdateRgba8Texture, and removes trigger beacon");
+                    "walking into the world trigger keeps player grounded, animates 11-joint walk skinning, fires trigger, completes objective 1, updates HUD in-place, and removes trigger beacon");
 
                 // Step idle while within NPC vision cone/range -> NPC detects, escalates, and fires.
                 for (int i = 0; i < 60; ++i)
@@ -776,12 +781,13 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                               omega::app::Sandbox3DCameraMode::ThirdPersonFollow,
                     "DefaultInputBindingProfile Tab binding restores ThirdPersonFollow");
 
-                // Verify zero GPU mesh re-uploads across the entire simulation loop.
+                // Verify zero environment GPU mesh re-uploads and zero slot leaks
+                // across the entire simulation and skinned-animation loop.
                 const auto gpu_mid = Access::HostMeshSnapshot(app);
-                Check(gpu_mid.resident_slots == 5U &&
+                Check(gpu_mid.resident_slots == 6U &&
                           gpu_mid.reserved_slots == 0U &&
                           Access::FirstResidentMeshHandle(app) == handle0,
-                    "simulation stepping and combat cause zero GPU mesh re-uploads");
+                    "simulation stepping, skinned actor updates, and combat preserve resident mesh slot count and never re-upload environment meshes");
 
                 // Verify LogService::WouldWrite(Debug) skipped Debug writes before LogService::Write:
                 // dropped_count() stays 0 (non-vacuous: calling Debug() directly below Info floor
@@ -964,9 +970,9 @@ void TestLoadedLevelAndAdopt(const omega::runtime::RuntimeSettings& settings)
                               snap->level_mesh_count == 1U &&
                               snap->collision_triangle_count == 2U &&
                               snap->player_state.grounded &&
-                              gpu.resident_slots == 4U &&
+                              gpu.resident_slots == 5U &&
                               gpu.reserved_slots == 0U,
-                        "loaded-level 3D sandbox adopts canonical spatial geometry and grounds player (4 resident meshes)");
+                        "loaded-level 3D sandbox adopts canonical spatial geometry and grounds player (5 resident meshes)");
 
                     auto play_run = app.Run(1, -1,
                         omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
@@ -992,7 +998,7 @@ void TestLoadedLevelAndAdopt(const omega::runtime::RuntimeSettings& settings)
                                       omega::runtime::ContentStartupStage::LevelContent &&
                                   snap_after_fail &&
                                   snap_after_fail->uses_loaded_level_geometry &&
-                                  gpu_after_fail.resident_slots == 4U &&
+                                  gpu_after_fail.resident_slots == 5U &&
                                   gpu_after_fail.reserved_slots == 0U &&
                                   Access::FirstResidentMeshHandle(app) == handle_before_fail,
                             "failed AdoptLevelContent leaves prior content_stage, presentation, and GPU handles untouched");
@@ -1012,7 +1018,7 @@ void TestLoadedLevelAndAdopt(const omega::runtime::RuntimeSettings& settings)
                                   snap2->uses_loaded_level_geometry &&
                                   snap2->player_state.grounded &&
                                   std::fabs(snap2->player_state.position.z - 6.0F) < 0.25F &&
-                                  gpu2.resident_slots == 4U &&
+                                  gpu2.resident_slots == 5U &&
                                   gpu2.reserved_slots == 0U,
                             "re-entrant AdoptLevelContent swaps level geometry, re-grounds at new floor z=4, and leaks 0 GPU slots");
                     }
@@ -1138,7 +1144,7 @@ void TestCookedPackageBoot(const omega::runtime::RuntimeSettings& settings)
                               snap->collision_triangle_count == 2U &&
                               snap->player_state.grounded &&
                               std::fabs(snap->player_state.position.z - 4.0F) < 0.25F &&
-                              gpu.resident_slots == 4U &&
+                              gpu.resident_slots == 5U &&
                               gpu.resident_uvs > 0U,
                         "cooked-package 3D sandbox grounds on cooked floor z=2, binds checker texture + UVs, and loads cooked audio clip");
 
@@ -1489,8 +1495,8 @@ void TestCookedPackageHotReloadAndCorruptPreservation(
                       snap_v1->cooked_reload_count == 0U &&
                       snap_v1->level_mesh_count == 1U &&
                       std::fabs(snap_v1->player_state.position.z - 4.0F) < 0.25F &&
-                      Access::HostMeshSnapshot(app).resident_slots == 4U,
-                "v1 cooked sandbox boots at cache generation 1 on floor z=2 (4 resident meshes)");
+                      Access::HostMeshSnapshot(app).resident_slots == 5U,
+                "v1 cooked sandbox boots at cache generation 1 on floor z=2 (5 resident meshes)");
 
             // v2 package: floor at z = 8.0F + side pillar cell -> 2 env meshes (5 total resident).
             omega::asset::CookedAssetPackage pkg_v2{};
@@ -1526,7 +1532,7 @@ void TestCookedPackageHotReloadAndCorruptPreservation(
                       snap_v2->cooked_reload_count == 1U &&
                       snap_v2->level_mesh_count == 2U &&
                       std::fabs(snap_v2->player_state.position.z - 10.0F) < 0.25F &&
-                      gpu_v2.resident_slots == 5U && gpu_v2.reserved_slots == 0U &&
+                      gpu_v2.resident_slots == 6U && gpu_v2.reserved_slots == 0U &&
                       gpu_host_v2.textures.resident_slots ==
                           gpu_host_v1.textures.resident_slots &&
                       handle_v2.has_value() && handle_v2->valid(),
@@ -1549,7 +1555,7 @@ void TestCookedPackageHotReloadAndCorruptPreservation(
                           snap_after_bad->cooked_reload_count == 1U &&
                           snap_after_bad->level_mesh_count == 2U &&
                           std::fabs(snap_after_bad->player_state.position.z - 10.0F) < 0.25F &&
-                          Access::HostMeshSnapshot(app).resident_slots == 5U &&
+                          Access::HostMeshSnapshot(app).resident_slots == 6U &&
                           Access::FirstResidentMeshHandle(app) == handle_v2,
                     "corrupt cooked package reload fails closed preserving live v2 scene and GPU handles untouched");
             }
@@ -1588,7 +1594,7 @@ void TestCookedPackageHotReloadAndCorruptPreservation(
                           Access::CookedCacheActiveGeneration(app) == 2U &&
                           snap_after_audio_only->cooked_cache_generation == 2U &&
                           snap_after_audio_only->cooked_reload_count == 1U &&
-                          Access::HostMeshSnapshot(app).resident_slots == 5U &&
+                          Access::HostMeshSnapshot(app).resident_slots == 6U &&
                           Access::HostGpuSnapshot(app).textures.resident_slots ==
                               gpu_host_v1.textures.resident_slots &&
                           Access::FirstResidentMeshHandle(app) == handle_v2,
@@ -1613,7 +1619,7 @@ void TestCookedPackageHotReloadAndCorruptPreservation(
                       snap_v3->cooked_reload_count == 2U &&
                       snap_v3->level_mesh_count == 1U &&
                       std::fabs(snap_v3->player_state.position.z - 14.0F) < 0.25F &&
-                      Access::HostMeshSnapshot(app).resident_slots == 4U &&
+                      Access::HostMeshSnapshot(app).resident_slots == 5U &&
                       Access::HostGpuSnapshot(app).textures.resident_slots ==
                           gpu_host_v1.textures.resident_slots,
                 "interactive F5 hot-reloads valid v3 OOCOOK01 package (gen=3, floor z=12, 0 leaks)");
@@ -1633,7 +1639,7 @@ void TestCookedPackageHotReloadAndCorruptPreservation(
                 auto budget_reload = app.ReloadCookedSandboxPackage();
                 Check(!budget_reload.has_value() &&
                           Access::CookedCacheActiveGeneration(app) == 0U &&
-                          Access::HostMeshSnapshot(app).resident_slots == 4U &&
+                          Access::HostMeshSnapshot(app).resident_slots == 5U &&
                           Access::HostMeshSnapshot(app).reserved_slots == 0U &&
                           Access::HostGpuSnapshot(app).textures.resident_slots ==
                               gpu_host_v1.textures.resident_slots &&
@@ -1873,6 +1879,96 @@ void TestSpatialBvhCloseWallCameraNeverPushesBehind(
         "close-wall clipped follow camera renders a valid offscreen frame");
     Access::ReleaseDiagnosticScene(app);
 }
+
+void TestStealthAuditoryAlertAndThrowableBallistics(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 13. Wave 6 stealth_cover auditory detection + zero-heap BallisticProjectilePool:
+    //     (a) Unsuppressed shot facing away from an out-of-vision-range NPC (26 > 20)
+    //         alerts/escalates the NPC via EvaluateNoiseStimulus.
+    //     (b) Interactive 'G' key spawns an arcing throwable rendered live as a 3D
+    //         marker mesh, bounces off SpatialBvh floor, detonates on fuse expiry,
+    //         and deals splash damage via QuerySplashRadius neutralizing the NPC.
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "stealth/ballistics sandbox config parses");
+    if (!config)
+        return;
+    auto created = Access::CreateSandbox(std::move(*config), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+    Check(created.has_value(), "stealth/ballistics sandbox creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto gpu_host0 = Access::HostGpuSnapshot(app);
+    auto play_run = app.Run(1, -1,
+        omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+    Check(play_run.has_value(), "stealth/ballistics sandbox enters DiagnosticPlay");
+
+    // (a) Advance ~5 units forward so player sits at distance ~21 from the NPC
+    //     (still strictly outside the NPC's 20-unit vision range, so Patrol stays
+    //     unalerted), then turn 90 degrees (+X, away from the +Y NPC) and fire one
+    //     unsuppressed shot -> within the 36-unit UnsuppressedShot hearing radius
+    //     with intensity > 0.25 threshold, alerting the out-of-LOS NPC via
+    //     EvaluateNoiseStimulus with 0 hitscan hits!
+    constexpr float kDt = 1.0F / 60.0F;
+    for (int i = 0; i < 12; ++i)
+        static_cast<void>(app.StepSandbox3D({.move_forward = 1.0F}, kDt));
+    const auto snap0 = app.sandbox_3d_snapshot();
+    Check(snap0 && snap0->alerted_or_chasing_npc_count == 0U &&
+              snap0->stealth_noise_alerts_triggered == 0U,
+        "out-of-range NPC starts unalerted in Patrol before unsuppressed shot");
+    auto shot_step = app.StepSandbox3D(
+        {.yaw_delta = 1.5707963F, .fire_held = true}, kDt);
+    const auto after_noise = app.sandbox_3d_snapshot();
+    Check(shot_step.has_value() && after_noise &&
+              after_noise->player_shots_fired == 1U &&
+              after_noise->player_hits_landed == 0U &&
+              after_noise->stealth_noise_alerts_triggered >= 1U &&
+              after_noise->alerted_or_chasing_npc_count == 1U,
+        "unsuppressed shot facing away alerts out-of-LOS NPC via EvaluateNoiseStimulus");
+
+    // (b) Turn back toward +Y and press interactive 'G' hotkey to throw an arcing
+    //     projectile; verify live 3D marker draw, SpatialBvh floor bounce, and detonation.
+    Check(app.StepSandbox3D({.yaw_delta = -1.5707963F}, kDt).has_value(),
+        "player turns back toward +Y");
+    const std::size_t draws_before_throw = Access::ActiveMeshDrawList(app).size();
+    Check(PushKey(SDL_SCANCODE_G, true), "throw hotkey 'G' keydown enqueues");
+    Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+    auto throw_run = app.Run(1);
+    Check(PushKey(SDL_SCANCODE_G, false), "throw hotkey 'G' keyup enqueues");
+    const auto after_throw = app.sandbox_3d_snapshot();
+    Check(throw_run.has_value() && after_throw &&
+              after_throw->projectiles_spawned == 1U &&
+              after_throw->active_projectile_count == 1U &&
+              Access::ActiveMeshDrawList(app).size() == draws_before_throw + 1U,
+        "pressing 'G' spawns an arcing throwable and appends its live 3D marker mesh draw command");
+
+    for (int i = 0; i < 100; ++i)
+    {
+        if (!app.StepSandbox3D({}, kDt))
+        {
+            Check(false, "throwable flight/bounce/detonation step succeeds");
+            break;
+        }
+    }
+    const auto after_detonate = app.sandbox_3d_snapshot();
+    Check(after_detonate &&
+              after_detonate->projectile_bounces >= 1U &&
+              after_detonate->projectile_detonations == 1U &&
+              after_detonate->active_projectile_count == 0U &&
+              after_detonate->projectile_splash_hits >= 1U,
+        "throwable bounces off SpatialBvh floor, detonates on fuse expiry, and lands splash hit via QuerySplashRadius");
+
+    Access::ReleaseDiagnosticScene(app);
+    const auto gpu_clean = Access::HostMeshSnapshot(app);
+    const auto gpu_host_clean = Access::HostGpuSnapshot(app);
+    Check(gpu_clean.resident_slots == 0U && gpu_clean.reserved_slots == 0U &&
+              gpu_host_clean.textures.resident_slots + 2U ==
+                  gpu_host0.textures.resident_slots,
+        "stealth/ballistics sandbox teardown leaves 0 resident meshes and releases both textures");
+}
 } // namespace
 
 int main()
@@ -1904,6 +2000,7 @@ int main()
     TestSandboxCampaignProgressWideDb(settings);
     TestSandboxCampaignProgressNarrowDbFailSoft(settings);
     TestSpatialBvhCloseWallCameraNeverPushesBehind(settings);
+    TestStealthAuditoryAlertAndThrowableBallistics(settings);
 
     if (failures != 0)
     {

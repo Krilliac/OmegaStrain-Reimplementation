@@ -54,6 +54,36 @@ struct OmegaAppTestAccess final
                          : runtime::RenderMeshPoolSnapshot{};
     }
 
+    [[nodiscard]] static GpuHostSnapshot HostGpuSnapshot(
+        const OmegaApp& app) noexcept
+    {
+        return app.host_ ? app.host_->Snapshot() : GpuHostSnapshot{};
+    }
+
+    [[nodiscard]] static runtime::RenderTextureHandle CanonicalViewerSurfaceTexture(
+        const OmegaApp& app) noexcept
+    {
+        return app.canonical_viewer_surface_texture_;
+    }
+
+    [[nodiscard]] static runtime::RenderTextureHandle CanonicalViewerHudTexture(
+        const OmegaApp& app) noexcept
+    {
+        return app.canonical_viewer_hud_texture_;
+    }
+
+    [[nodiscard]] static runtime::RenderTextureHandle DiagnosticActorMarkerTexture(
+        const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_actor_marker_texture_;
+    }
+
+    [[nodiscard]] static std::uint64_t CanonicalViewerHudUpdateCount(
+        const OmegaApp& app) noexcept
+    {
+        return app.canonical_viewer_hud_update_count_;
+    }
+
     [[nodiscard]] static runtime::RenderMeshDrawList ActiveMeshDrawList(
         const OmegaApp& app) noexcept
     {
@@ -464,8 +494,12 @@ int main()
                       "initial page 0 accounting reports 67 total = 65 renderable + 2 empty across 2 pages (63 + 2)");
 
                 const auto snap0 = Access::HostMeshSnapshot(app);
-                Check(snap0.resident_slots == 64U && snap0.reserved_slots == 0U,
-                      "page 0 holds exact 64 resident meshes (63 canonical cells + 1 actor)");
+                const auto gpu_host0 = Access::HostGpuSnapshot(app);
+                Check(snap0.resident_slots == 64U && snap0.reserved_slots == 0U &&
+                          snap0.resident_uvs == 378U &&
+                          Access::CanonicalViewerSurfaceTexture(app).valid() &&
+                          Access::CanonicalViewerHudTexture(app).valid(),
+                      "page 0 holds exact 64 resident meshes (63 box-projected UV cells = 378 UVs + 1 actor) plus shaded surface and HUD textures");
 
                 // Menu isolation across Title, AgentCreation, Profiles, Characters, BriefingRoom.
                 for (const auto mode : {
@@ -503,10 +537,18 @@ int main()
                           app.front_end_state().mode ==
                               omega::app::FrontEndMode::DiagnosticPlay,
                       "ProjectDiagnosticPlay enters DiagnosticPlay mode");
-                Check(Access::ActiveMeshDrawList(app).size() == 64U,
-                      "DiagnosticPlay emits all 64 mesh commands for page 0");
-                Check(Access::ActiveOverlayDrawList(app).empty(),
-                      "canonical level viewer suppresses legacy 2D DiagnosticPlay magenta overlay markers");
+                const auto page0_mesh_list = Access::ActiveMeshDrawList(app);
+                const auto& page0_overlay = Access::ActiveOverlayDrawList(app);
+                Check(page0_mesh_list.size() == 64U &&
+                          page0_mesh_list.commands()[0U].texture ==
+                              Access::CanonicalViewerSurfaceTexture(app),
+                      "DiagnosticPlay emits all 64 mesh commands for page 0 with shaded architectural surface texture in Fill mode");
+                Check(page0_overlay.size() == 1U &&
+                          page0_overlay.commands()[0U].texture ==
+                              Access::CanonicalViewerHudTexture(app) &&
+                          page0_overlay.commands()[0U].texture !=
+                              Access::DiagnosticActorMarkerTexture(app),
+                      "canonical level viewer overlays only its project-authored 2D HUD banner and suppresses legacy magenta 2D markers");
 
                 auto frame_page0 = Access::CaptureCurrentFrame(app);
                 Check(frame_page0 && !frame_page0->empty() &&
@@ -518,11 +560,16 @@ int main()
                 Check(to_page1.has_value(), "SelectCanonicalLevelPage(1) succeeds");
                 const auto accounting1 = app.canonical_level_viewer_accounting();
                 const auto snap1 = Access::HostMeshSnapshot(app);
+                const auto gpu_host1 = Access::HostGpuSnapshot(app);
                 Check(accounting1 && accounting1->active_page_index == 1U &&
                           accounting1->active_page_mesh_count == 2U &&
                           snap1.resident_slots == 3U && snap1.reserved_slots == 0U &&
+                          snap1.resident_uvs == 12U &&
+                          gpu_host1.textures.resident_slots ==
+                              gpu_host0.textures.resident_slots &&
+                          Access::CanonicalViewerHudUpdateCount(app) == 1U &&
                           Access::ActiveMeshDrawList(app).size() == 3U,
-                      "page 1 holds exact 3 resident meshes (2 canonical cells + 1 actor) with zero leaks");
+                      "page 1 holds exact 3 resident meshes (2 box-projected cells = 12 UVs + 1 actor), updates HUD in-place, and leaks 0 textures");
 
                 auto frame_page1 = Access::CaptureCurrentFrame(app);
                 Check(frame_page1 && !frame_page1->empty() &&
@@ -575,15 +622,21 @@ int main()
                           frame_after_wrap0 && *frame_orbited != *frame_after_wrap0,
                       "offscreen capture after camera orbit/zoom differs from fresh page-0 framing");
 
-                // Toggle wireframe raster mode.
+                // Toggle wireframe raster mode: clears surface texture for clean wireframe
+                // and updates the 2D HUD banner in-place (WIRE OFF -> WIRE ON).
+                const std::uint64_t hud_updates_before_wire =
+                    Access::CanonicalViewerHudUpdateCount(app);
                 auto wire = app.ApplyCanonicalLevelViewerCameraDelta(
                     {.toggle_raster_mode = true});
                 Check(wire.has_value() &&
                           app.canonical_level_viewer_camera_control()->raster_mode ==
                               omega::runtime::RenderMeshRasterMode::Wireframe &&
                           Access::HasRasterMode(
-                              app, omega::runtime::RenderMeshRasterMode::Wireframe),
-                      "wireframe toggle updates camera control and environment draw commands");
+                              app, omega::runtime::RenderMeshRasterMode::Wireframe) &&
+                          !Access::ActiveMeshDrawList(app).commands()[0U].texture.valid() &&
+                          Access::CanonicalViewerHudUpdateCount(app) ==
+                              hud_updates_before_wire + 1U,
+                      "wireframe toggle updates camera control, clears surface texture, and refreshes HUD banner in-place");
                 auto frame_wire = Access::CaptureCurrentFrame(app);
                 Check(frame_wire && !frame_wire->empty(),
                       "offscreen capture succeeds in wireframe raster mode");
@@ -617,15 +670,21 @@ int main()
                           app.canonical_level_viewer_camera_control()->raster_mode ==
                               omega::runtime::RenderMeshRasterMode::Wireframe &&
                           Access::HostMeshSnapshot(app).resident_slots == 3U &&
-                          Access::ActiveOverlayDrawList(app).empty(),
-                      "DiagnosticPlay hotkeys switch page and toggle wireframe live with zero 2D magenta overlay");
+                          Access::ActiveOverlayDrawList(app).size() == 1U &&
+                          Access::ActiveOverlayDrawList(app).commands()[0U].texture ==
+                              Access::CanonicalViewerHudTexture(app),
+                      "DiagnosticPlay hotkeys switch page and toggle wireframe live with project HUD banner and zero legacy magenta overlay");
 
-                // Clean teardown check: releasing presentation leaves 0 resident meshes.
+                // Clean teardown check: releasing presentation leaves 0 resident meshes
+                // and releases both canonical viewer surface + HUD textures.
                 Access::ReleaseDiagnosticScene(app);
                 const auto snap_teardown = Access::HostMeshSnapshot(app);
+                const auto gpu_host_teardown = Access::HostGpuSnapshot(app);
                 Check(snap_teardown.resident_slots == 0U &&
-                          snap_teardown.reserved_slots == 0U,
-                      "teardown releases every canonical level mesh with 0 resident slots");
+                          snap_teardown.reserved_slots == 0U &&
+                          gpu_host_teardown.textures.resident_slots + 2U ==
+                              gpu_host0.textures.resident_slots,
+                      "teardown releases every canonical level mesh plus both surface and HUD textures with 0 resident leaks");
             }
         }
     }

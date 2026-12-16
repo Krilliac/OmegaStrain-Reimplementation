@@ -24,7 +24,9 @@
 #include "omega/gameplay/npc_ai.h"
 #include "omega/gameplay/objective_tracker.h"
 #include "omega/gameplay/spatial_bvh.h"
+#include "omega/gameplay/stealth_cover.h"
 #include "omega/profiles/campaign_progress.h"
+#include "omega/runtime/animated_actor_mesh.h"
 #include "omega/runtime/asset_service.h"
 #include "omega/runtime/audio_mixer.h"
 #include "omega/runtime/canonical_level_viewer.h"
@@ -92,6 +94,7 @@ struct Sandbox3DInput
     bool fire_held = false;
     bool toggle_camera_mode = false;
     bool reload_pressed = false;
+    bool throw_pressed = false;
     std::optional<gameplay::LoadoutSlot> select_slot{};
 };
 
@@ -141,6 +144,17 @@ struct Sandbox3DSnapshot
     runtime::CookedGenerationId cooked_cache_generation = 0U;
     std::uint32_t cooked_reload_count = 0U;
     std::uint32_t campaign_progress_saves = 0U;
+    bool skinned_actors_active = false;
+    float player_anim_time = 0.0F;
+    float player_walk_blend = 0.0F;
+    asset::Float3IR player_skinned_sample_vertex{};
+    std::uint64_t actor_skin_uploads = 0U;
+    std::uint32_t stealth_noise_alerts_triggered = 0U;
+    std::size_t active_projectile_count = 0U;
+    std::uint32_t projectiles_spawned = 0U;
+    std::uint32_t projectile_bounces = 0U;
+    std::uint32_t projectile_detonations = 0U;
+    std::uint32_t projectile_splash_hits = 0U;
     std::uint64_t completed_steps = 0U;
 };
 
@@ -276,6 +290,7 @@ private:
     static constexpr std::uint32_t kSandboxSelectPrimaryAction = 28U;
     static constexpr std::uint32_t kSandboxSelectSidearmAction = 29U;
     static constexpr std::uint32_t kSandboxReloadCookedPackageAction = 30U;
+    static constexpr std::uint32_t kSandboxThrowProjectileAction = 31U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -515,12 +530,15 @@ private:
         std::uint32_t patrol_waypoint_count = 0U;
         std::uint32_t current_waypoint = 0U;
         bool sees_player = false;
+        float anim_time = 0.0F;
+        float walk_blend = 0.0F;
     };
 
     struct Sandbox3DState
     {
         static constexpr std::size_t kMaximumSandboxNpcs = 2U;
         static constexpr std::size_t kMaximumSandboxTriggers = 2U;
+        static constexpr std::size_t kMaxVisibleSandboxProjectiles = 8U;
 
         Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
         runtime::FreeFlyPose free_fly_pose{};
@@ -590,8 +608,32 @@ private:
         std::string hud_last_text{};
         std::uint64_t hud_update_count = 0U;
         runtime::RenderMeshHandle player_mesh_handle{};
+        std::size_t player_mesh_slot_index = 0U;
         runtime::RenderMeshHandle npc_mesh_handle{};
+        std::size_t npc_mesh_slot_index = 0U;
         runtime::RenderMeshHandle trigger_mesh_handle{};
+        runtime::RenderMeshHandle projectile_mesh_handle{};
+
+        runtime::DiagnosticActorAsset humanoid_actor{};
+        runtime::AnimationClip humanoid_idle_clip{};
+        runtime::AnimationClip humanoid_walk_clip{};
+        bool skinned_actors_active = false;
+        float player_anim_time = 0.0F;
+        float player_walk_blend = 0.0F;
+        asset::Float3IR player_skinned_sample_vertex{};
+        bool player_skin_dirty = false;
+        bool npc_skin_dirty = false;
+        std::uint64_t actor_skin_uploads = 0U;
+
+        gameplay::BallisticProjectilePool projectiles{};
+        std::array<gameplay::ProjectileHandle, kMaxVisibleSandboxProjectiles>
+            tracked_projectiles{};
+        std::size_t tracked_projectile_count = 0U;
+        std::uint32_t stealth_noise_alerts_triggered = 0U;
+        std::uint32_t projectiles_spawned = 0U;
+        std::uint32_t projectile_bounces = 0U;
+        std::uint32_t projectile_detonations = 0U;
+        std::uint32_t projectile_splash_hits = 0U;
 
         std::uint32_t player_shots_fired = 0U;
         std::uint32_t player_hits_landed = 0U;
@@ -626,7 +668,9 @@ private:
     BuildDiagnosticScenePresentation(
         SdlGpuHost& host, const asset::SceneIR& scene,
         runtime::RenderMeshRasterMode raster_mode =
-            runtime::RenderMeshRasterMode::Fill);
+            runtime::RenderMeshRasterMode::Fill,
+        bool box_project_uvs = false,
+        runtime::RenderTextureHandle surface_texture = {});
     struct SandboxBoxProjectedMesh
     {
         std::vector<asset::Float3IR> positions;
@@ -680,6 +724,14 @@ private:
     void ReleaseDiagnosticScenePresentation() noexcept;
     void ReleaseDiagnosticScenePresentation(
         std::unique_ptr<DiagnosticScenePresentation>& presentation) noexcept;
+
+    // [game/main/render thread; no concurrent use] Refreshes the in-place
+    // 448x16 RGBA8 diagnostic HUD banner for --canonical-level-view.
+    void RefreshCanonicalLevelViewerHud() noexcept;
+    // [game/main/render thread; no concurrent use] Releases canonical viewer
+    // surface and HUD textures (called on full teardown / re-adoption, never on
+    // in-place page swaps).
+    void ReleaseCanonicalLevelViewerTextures() noexcept;
 
     // [game/main/render thread; no concurrent use] Builds a complete immutable
     // character card. The returned texture remains host-owned and must be
@@ -877,6 +929,10 @@ private:
     // presentation_mode_ == DeveloperDiagnostics and explicitly requested.
     bool canonical_level_viewer_enabled_ = false;
     std::optional<runtime::CanonicalLevelViewerModel> canonical_level_viewer_model_;
+    runtime::RenderTextureHandle canonical_viewer_surface_texture_{};
+    runtime::RenderTextureHandle canonical_viewer_hud_texture_{};
+    runtime::RenderDrawList canonical_viewer_hud_draw_list_{};
+    std::uint64_t canonical_viewer_hud_update_count_ = 0U;
     // Isolated developer-only project-authored 3D sandbox flag. Active only when
     // presentation_mode_ == DeveloperDiagnostics and explicitly requested via --3d-sandbox.
     bool sandbox_3d_enabled_ = false;
