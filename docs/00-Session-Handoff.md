@@ -2236,3 +2236,44 @@ which needs no additional owner-side observation to design.
   gameplay/AI/combat/objective parity, live production app wiring of `FreeFlyCamera` or the new
   `omega_gameplay` modules, and PCSX2 equivalence remain unclaimed and pending future integration.
 
+## Wave 3 Full-Port Vertical Slices: Depth/Textured 3D GPU, `--3d-sandbox`, Mission Ring, AudioMixer, SDK-1/2/3/7, M6/M7/M8/M10, and Tooling (E-0133, E-0134, E-0135, 2026-12-16)
+
+- **3D GPU Depth Buffer, Textured UV Pipeline & `--3d-sandbox` (`E-0133`):**
+  - `SdlGpuHost` now creates a fail-soft 3D depth-stencil target (`D32_FLOAT` -> `D24_UNORM_S8_UINT` ->
+    `D16_UNORM`, resize-before-release, stencil load/store ops restricted to stencil formats, `cull_mode = NONE`
+    preserved pending winding evidence) and an in-house HLSL/DXIL textured mesh pipeline (`shaders/openomega/`,
+    `native/apps/openomega/sdl_shaders/`, portable `tools/compile_shaders.ps1`) with optional per-vertex UVs and
+    `RenderMeshDrawCommand::texture`. Verified on live Direct3D12 hardware with near-first/far-second depth
+    occlusion and 4-quadrant UV checker readback (`omega_sdl_gpu_mesh_smoke`).
+  - `OmegaApp` extracts transactional `AdoptLevelContent(...)`, adds `LogService::WouldWrite`, and wires the
+    developer-only `--3d-sandbox` mode (requiring `--developer-diagnostics`, mutually exclusive with
+    `RetailRequired`, `--probe-only`, `--capture-run`, and `--canonical-level-view`) composing Z-up
+    `ThirdPersonFollow`/`FreeFly` cameras with `CharacterController`, `MissionTrigger`, `ObjectiveTracker`,
+    `NpcAi`, and `Combat`, verified live in `omega_3d_sandbox_app_tests` and `openomega.exe`.
+  - Adds constrained observed-form `retail_mission_ring` + `analysis/formats/MISSION-RING.md` +
+    `tools/measure_mission_ring_state.py`, zero-allocation-on-mix bounded `omega::runtime::AudioMixer` / VAG
+    clip bank, and policy-explicit provisional `omega::content::LevelRenderBridge`.
+- **SDK-1/2/3/7 Asset Pipeline, `omega_tool` CLIs & RE/Bridge Tooling (`E-0134`):**
+  - Adds SDK-1 `AssetImporter` (`ImportAssetBytes` across all 8 canonical semantic decoders while classifying
+    envelope/passive families as `InspectionOnlyNotCookable`), SDK-2/3 deterministic `OOCOOK01`
+    `CookedAssetContainer` (FIPS 180-4 SHA-256, `ValidateModelIR` parity, pre-validation reserve bounds,
+    sibling-temp atomic writes across `SpatialMeshIR`, `MaterialCatalogIR`, `TextureStorageIR`, `MonoPcm16IR`,
+    and `ModelIR`), and SDK-7 self-contained GLB/WAV/PNG interchange exporters and validators.
+  - Adds verified native/launcher defect fixes, `omega_tool` `asset-recon-tree` / `vum-visual-inspect-file` /
+    `pop-objects-inspect-file` CLIs + process contract, clean-room hardened `tools/gs_dump_inspect.py`,
+    `tools/analyze_vum_strip_topology.py`, `tools/analyze_vum_batch_pair_alignment.py`, and turnkey
+    `tools/pcsx2_resymbol_bridge.py` (`preflight`, `probe-rsp`, `print-launch-plan`).
+- **M5/M6/M7/M8/M10 Engine Capabilities & Proof (`E-0135`):**
+  - Adds zero-heap fixed-capacity `omega::gameplay::InventoryLoadout`, durable versioned `OOCAMP01`
+    `omega::profiles::CampaignProgressStore` over `SaveDatabase`, clean-room M7 `OOMP0001` multiplayer binary
+    codec (IEEE 802.3 CRC-32) + transactional `MpLobbySession` (`native/src/multiplayer/` gated in
+    `tools/check_native_dependencies.py`), M8 `InputBindingProfile` remapper, and the **M10 retail-independent
+    engine proof** (`omega_engine_proof_sample` + `omega_engine_proof_link_contract` verifying link graph
+    `{omega_assets, omega_simulation, omega_gameplay, omega_persistence, omega_profiles}` with zero retail,
+    content, archive, frontend, SDL, or app-host edges).
+- **Independent adversarial review & verification:** All 5 blocking and 6 important findings from the Wave 3
+  adversarial review were resolved and re-verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX`
+  (569 objects, 0 errors/warnings), 141/141 CTests, 6/6 native GPU smokes, 566/566 Python tests, and all 6
+  repository gates pass. Retail visual/audio/gameplay/save/multiplayer/PCSX2 parity remains unclaimed.
+
+
