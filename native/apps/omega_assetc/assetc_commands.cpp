@@ -55,6 +55,75 @@ struct ChunkKindCounts final
     return status.type() == std::filesystem::file_type::directory;
 }
 
+[[nodiscard]] std::string PathToUtf8Generic(const std::filesystem::path& path)
+{
+    const std::u8string u8 = path.generic_u8string();
+    std::string out;
+    out.reserve(u8.size());
+    for (const char8_t ch : u8)
+        out.push_back(static_cast<char>(ch));
+    return out;
+}
+
+// Walks every existing ancestor component of `raw_path` from root downward
+// using `symlink_status` (without following symlinks/junctions). Rejects any
+// symlink, junction, reparse point, or non-directory intermediate component.
+[[nodiscard]] bool VerifyPathChain(
+    const std::filesystem::path& raw_path,
+    const bool allow_missing_leaf,
+    const bool expect_directory_if_exists) noexcept
+{
+    if (raw_path.empty())
+        return false;
+
+    std::error_code ec;
+    std::filesystem::path abs_path = raw_path;
+    if (!abs_path.is_absolute())
+    {
+        const auto cwd = std::filesystem::current_path(ec);
+        if (ec)
+            return false;
+        abs_path = cwd / abs_path;
+    }
+
+    std::vector<std::filesystem::path> components;
+    for (const auto& part : abs_path.relative_path())
+    {
+        if (!part.empty() && part != ".")
+            components.push_back(part);
+    }
+
+    std::filesystem::path current = abs_path.root_path();
+    if (components.empty())
+    {
+        if (!expect_directory_if_exists)
+            return false;
+        const auto st = std::filesystem::symlink_status(current, ec);
+        return !ec && IsNonLinkDirectoryType(st);
+    }
+
+    for (std::size_t i = 0U; i + 1U < components.size(); ++i)
+    {
+        current /= components[i];
+        ec.clear();
+        const auto st = std::filesystem::symlink_status(current, ec);
+        if (ec || !IsNonLinkDirectoryType(st))
+            return false;
+    }
+
+    current /= components.back();
+    ec.clear();
+    const auto leaf_status = std::filesystem::symlink_status(current, ec);
+    if (ec)
+    {
+        return allow_missing_leaf && ec == std::errc::no_such_file_or_directory;
+    }
+    if (leaf_status.type() == std::filesystem::file_type::not_found)
+        return allow_missing_leaf;
+    return expect_directory_if_exists ? IsNonLinkDirectoryType(leaf_status)
+                                      : IsNonLinkRegularType(leaf_status);
+}
+
 [[nodiscard]] std::string HexEncode(const std::span<const std::byte> bytes)
 {
     static constexpr char kHex[] = "0123456789abcdef";
@@ -107,6 +176,100 @@ void WriteChunkCountsJson(std::ostringstream& oss, const ChunkKindCounts& counts
         << ",\"model\":" << counts.model << '}';
 }
 
+[[nodiscard]] std::uint64_t SaturatingAdd(const std::uint64_t lhs, const std::uint64_t rhs) noexcept
+{
+    if (rhs > std::numeric_limits<std::uint64_t>::max() - lhs)
+        return std::numeric_limits<std::uint64_t>::max();
+    return lhs + rhs;
+}
+
+[[nodiscard]] std::uint64_t SaturatingMul(const std::uint64_t lhs, const std::uint64_t rhs) noexcept
+{
+    if (lhs != 0ULL && rhs > std::numeric_limits<std::uint64_t>::max() / lhs)
+        return std::numeric_limits<std::uint64_t>::max();
+    return lhs * rhs;
+}
+
+// Computes an exact lower-bound wire payload byte estimate for a decoded IR so
+// `cook-tree` rejects oversize trees incrementally before buffering unbounded
+// RAM across thousands of files.
+[[nodiscard]] std::uint64_t EstimatePayloadWireBytes(
+    const asset::CookedChunkPayload& payload) noexcept
+{
+    return std::visit(
+        [](const auto& value) -> std::uint64_t
+        {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T, asset::SpatialMeshIR>)
+            {
+                std::uint64_t total = 21ULL;
+                total = SaturatingAdd(total, SaturatingMul(value.vertices.size(), 12ULL));
+                total = SaturatingAdd(total, SaturatingMul(value.triangles.size(), 12ULL));
+                total = SaturatingAdd(
+                    total, SaturatingMul(value.leaf_triangle_references.size(), 4ULL));
+                total = SaturatingAdd(total, SaturatingMul(value.nodes.size(), 25ULL));
+                total = SaturatingAdd(total, SaturatingMul(value.leaves.size(), 32ULL));
+                return total;
+            }
+            else if constexpr (std::is_same_v<T, asset::MaterialCatalogIR>)
+            {
+                std::uint64_t total = 8ULL;
+                for (const std::string& name : value.names)
+                    total = SaturatingAdd(total, SaturatingAdd(4ULL, name.size()));
+                total = SaturatingAdd(total, SaturatingMul(value.materials.size(), 13ULL));
+                return total;
+            }
+            else if constexpr (std::is_same_v<T, asset::TextureStorageIR>)
+            {
+                std::uint64_t total = 13ULL;
+                for (const asset::TextureStorageBlockIR& block : value.blocks)
+                {
+                    total = SaturatingAdd(total, 5ULL);
+                    for (const asset::TextureStoragePlaneIR& plane : block.planes)
+                    {
+                        total = SaturatingAdd(total, SaturatingAdd(13ULL, plane.bytes.size()));
+                    }
+                    if (block.palette.has_value())
+                    {
+                        total = SaturatingAdd(
+                            total,
+                            SaturatingAdd(
+                                12ULL, SaturatingMul(block.palette->entries.size(), 4ULL)));
+                    }
+                }
+                return total;
+            }
+            else if constexpr (std::is_same_v<T, asset::MonoPcm16IR>)
+            {
+                std::uint64_t total = 12ULL;
+                total = SaturatingAdd(total, SaturatingMul(value.samples.size(), 2ULL));
+                total = SaturatingAdd(total, SaturatingMul(value.source_frames.size(), 9ULL));
+                return total;
+            }
+            else if constexpr (std::is_same_v<T, asset::ModelIR>)
+            {
+                std::uint64_t total = 10ULL;
+                total = SaturatingAdd(total, SaturatingMul(value.mesh.positions.size(), 12ULL));
+                total =
+                    SaturatingAdd(total, SaturatingMul(value.mesh.triangle_indices.size(), 4ULL));
+                if (value.skeleton.has_value())
+                {
+                    total = SaturatingAdd(total, 4ULL);
+                    for (const asset::JointIR& joint : value.skeleton->joints)
+                        total = SaturatingAdd(total, SaturatingAdd(69ULL, joint.name.size()));
+                }
+                if (value.skin_influences.has_value())
+                {
+                    total = SaturatingAdd(
+                        total,
+                        SaturatingAdd(4ULL, SaturatingMul(value.skin_influences->size(), 33ULL)));
+                }
+                return total;
+            }
+        },
+        payload);
+}
+
 [[nodiscard]] int ExitCodeForContainerError(
     const asset::CookedContainerErrorCode code) noexcept
 {
@@ -145,11 +308,10 @@ enum class ReadFileError : std::uint8_t
 [[nodiscard]] std::expected<std::vector<std::byte>, ReadFileError> ReadRegularFileBounded(
     const std::filesystem::path& path, const std::uint64_t max_bytes)
 {
-    std::error_code ec;
-    const auto status = std::filesystem::symlink_status(path, ec);
-    if (ec || !IsNonLinkRegularType(status))
+    if (!VerifyPathChain(path, /*allow_missing_leaf=*/false, /*expect_directory_if_exists=*/false))
         return std::unexpected(ReadFileError::UnsafeOrNonRegular);
 
+    std::error_code ec;
     const std::uintmax_t file_size = std::filesystem::file_size(path, ec);
     if (ec)
         return std::unexpected(ReadFileError::IoFailed);
@@ -191,22 +353,7 @@ enum class WriteFileError : std::uint8_t
     if (filename.empty() || filename == "." || filename == "..")
         return std::unexpected(WriteFileError::UnsafePath);
 
-    std::error_code ec;
-    const std::filesystem::path parent = path.parent_path();
-    if (!parent.empty())
-    {
-        const auto parent_status = std::filesystem::symlink_status(parent, ec);
-        if (ec || !IsNonLinkDirectoryType(parent_status))
-            return std::unexpected(WriteFileError::UnsafePath);
-    }
-
-    const auto target_status = std::filesystem::symlink_status(path, ec);
-    if (!ec && target_status.type() != std::filesystem::file_type::not_found &&
-        !IsNonLinkRegularType(target_status))
-    {
-        return std::unexpected(WriteFileError::UnsafePath);
-    }
-    if (ec && ec != std::errc::no_such_file_or_directory)
+    if (!VerifyPathChain(path, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/false))
         return std::unexpected(WriteFileError::UnsafePath);
 
     static std::atomic<std::uint64_t> temp_counter{0U};
@@ -216,7 +363,7 @@ enum class WriteFileError : std::uint8_t
     std::filesystem::path temp_path = path;
     temp_path += ".assetc.tmp." + std::to_string(stamp) + "." + std::to_string(seq);
 
-    ec.clear();
+    std::error_code ec;
     const auto temp_status = std::filesystem::symlink_status(temp_path, ec);
     if (!ec && temp_status.type() != std::filesystem::file_type::not_found)
         return std::unexpected(WriteFileError::UnsafePath);
@@ -252,34 +399,23 @@ enum class WriteFileError : std::uint8_t
     return {};
 }
 
-// Validates that an existing directory is not a symlink/reparse point, or
-// creates a single non-link directory beneath an existing non-link parent.
+// Validates that an existing directory and all of its ancestors are non-link
+// directories, or creates a single non-link leaf directory beneath a verified
+// non-link ancestor chain.
 [[nodiscard]] bool EnsureSafeOutputDirectory(const std::filesystem::path& dir) noexcept
 {
-    if (dir.empty())
-        return false;
-    std::error_code ec;
-    const auto status = std::filesystem::symlink_status(dir, ec);
-    if (!ec)
-        return IsNonLinkDirectoryType(status);
-    if (ec != std::errc::no_such_file_or_directory)
+    if (!VerifyPathChain(dir, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/true))
         return false;
 
-    const std::filesystem::path parent = dir.parent_path();
-    if (!parent.empty())
-    {
-        ec.clear();
-        const auto parent_status = std::filesystem::symlink_status(parent, ec);
-        if (ec || !IsNonLinkDirectoryType(parent_status))
-            return false;
-    }
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(dir, ec);
+    if (!ec && IsNonLinkDirectoryType(status))
+        return true;
 
     ec.clear();
     if (!std::filesystem::create_directory(dir, ec) && ec)
         return false;
-    ec.clear();
-    const auto created_status = std::filesystem::symlink_status(dir, ec);
-    return !ec && IsNonLinkDirectoryType(created_status);
+    return VerifyPathChain(dir, /*allow_missing_leaf=*/false, /*expect_directory_if_exists=*/true);
 }
 
 // Converts an arbitrary relative POSIX path into a deterministic canonical
@@ -345,29 +481,37 @@ enum class WriteFileError : std::uint8_t
     if (!used_keys.contains(sanitized))
         return sanitized;
 
-    std::string disambiguated = sanitized;
+    std::string base = sanitized;
     const std::string suffix = "_" + short_hash;
-    if (disambiguated.size() + suffix.size() > asset::kMaximumCookedAssetKeyBytes)
+    if (base.size() + suffix.size() > asset::kMaximumCookedAssetKeyBytes)
     {
-        disambiguated.resize(asset::kMaximumCookedAssetKeyBytes - suffix.size());
-        while (!disambiguated.empty() && disambiguated.back() == '/')
-            disambiguated.pop_back();
-        if (disambiguated.empty())
-            disambiguated = "a";
+        base.resize(asset::kMaximumCookedAssetKeyBytes - suffix.size());
+        while (!base.empty() && base.back() == '/')
+            base.pop_back();
+        if (base.empty())
+            base = "a";
     }
-    disambiguated.append(suffix);
+    base.append(suffix);
 
-    std::uint32_t counter = 1U;
-    while (used_keys.contains(disambiguated))
+    if (!used_keys.contains(base))
+        return base;
+
+    for (std::uint32_t counter = 1U;; ++counter)
     {
-        const std::string idx = "_" + std::to_string(counter++);
-        std::string candidate = disambiguated;
+        const std::string idx = "_" + std::to_string(counter);
+        std::string candidate = base;
         if (candidate.size() + idx.size() > asset::kMaximumCookedAssetKeyBytes)
+        {
             candidate.resize(asset::kMaximumCookedAssetKeyBytes - idx.size());
+            while (!candidate.empty() && candidate.back() == '/')
+                candidate.pop_back();
+            if (candidate.empty())
+                candidate = "a";
+        }
         candidate.append(idx);
-        disambiguated = std::move(candidate);
+        if (!used_keys.contains(candidate))
+            return candidate;
     }
-    return disambiguated;
 }
 
 struct DiscoveredFile final
@@ -387,9 +531,7 @@ enum class WalkTreeError : std::uint8_t
 [[nodiscard]] std::expected<std::vector<DiscoveredFile>, WalkTreeError> CollectRegularFilesBounded(
     const std::filesystem::path& root)
 {
-    std::error_code ec;
-    const auto root_status = std::filesystem::symlink_status(root, ec);
-    if (ec || !IsNonLinkDirectoryType(root_status))
+    if (!VerifyPathChain(root, /*allow_missing_leaf=*/false, /*expect_directory_if_exists=*/true))
         return std::unexpected(WalkTreeError::RootUnsafeOrMissing);
 
     struct StackFrame final
@@ -403,17 +545,19 @@ enum class WalkTreeError : std::uint8_t
     stack.push_back(StackFrame{.dir_path = root, .rel_prefix = {}, .depth = 0U});
 
     std::vector<DiscoveredFile> discovered;
+    std::error_code ec;
     while (!stack.empty())
     {
         StackFrame current = std::move(stack.back());
         stack.pop_back();
 
-        std::vector<std::filesystem::path> entries;
+        std::vector<std::pair<std::string, std::filesystem::path>> entries;
         ec.clear();
         for (std::filesystem::directory_iterator it(current.dir_path, ec), end;
              !ec && it != end; it.increment(ec))
         {
-            entries.push_back(it->path());
+            const std::filesystem::path entry_path = it->path();
+            entries.emplace_back(PathToUtf8Generic(entry_path.filename()), entry_path);
         }
         if (ec)
             return std::unexpected(WalkTreeError::IoFailed);
@@ -421,18 +565,16 @@ enum class WalkTreeError : std::uint8_t
         std::sort(
             entries.begin(),
             entries.end(),
-            [](const std::filesystem::path& lhs, const std::filesystem::path& rhs)
-            { return lhs.filename().generic_string() < rhs.filename().generic_string(); });
+            [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
 
         std::vector<StackFrame> child_dirs;
-        for (const std::filesystem::path& entry_path : entries)
+        for (const auto& [name, entry_path] : entries)
         {
             ec.clear();
             const auto entry_status = std::filesystem::symlink_status(entry_path, ec);
             if (ec)
                 return std::unexpected(WalkTreeError::IoFailed);
 
-            const std::string name = entry_path.filename().generic_string();
             const std::string rel =
                 current.rel_prefix.empty() ? name : (current.rel_prefix + "/" + name);
 
@@ -563,6 +705,13 @@ void PrintUsage(std::ostream& out)
         return kExitUsageError;
     }
 
+    if (!VerifyPathChain(
+            *output_path, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/false))
+    {
+        err << "omega_assetc: output package path is unsafe or non-regular\n";
+        return kExitIoOrUnsafePath;
+    }
+
     const auto files = CollectRegularFilesBounded(*source_dir);
     if (!files)
     {
@@ -584,9 +733,12 @@ void PrintUsage(std::ostream& out)
         return kExitIoOrUnsafePath;
     }
 
+    const asset::CookedContainerLimits defaults{};
     asset::CookedAssetPackage package{};
     std::set<std::string> used_keys;
     ChunkKindCounts kind_counts{};
+    std::uint64_t running_payload_bytes = 0ULL;
+    std::uint64_t running_package_bytes = asset::kCookedContainerHeaderBytes;
     std::uint64_t cooked_files = 0U;
     std::uint64_t inspection_only_files = 0U;
     std::uint64_t unsupported_files = 0U;
@@ -594,7 +746,7 @@ void PrintUsage(std::ostream& out)
 
     for (const DiscoveredFile& file : *files)
     {
-        const std::string ext = file.full_path.extension().generic_string();
+        const std::string ext = PathToUtf8Generic(file.full_path.extension());
         const content::AssetFamily family = content::ClassifyAssetFamilyBySuffix(ext);
         const content::AssetImportEligibility eligibility =
             content::ClassifyAssetImportEligibility(family);
@@ -653,7 +805,31 @@ void PrintUsage(std::ostream& out)
             continue;
         }
 
+        if (package.chunks.size() >= defaults.maximum_chunks)
+        {
+            err << "omega_assetc: "
+                << asset::CookedContainerErrorMessage(asset::CookedContainerErrorCode::BudgetExceeded)
+                << '\n';
+            return kExitValidationFailed;
+        }
+
         std::string key = MakeCanonicalAssetKey(file.relative_posix, used_keys);
+        const std::uint64_t payload_est = EstimatePayloadWireBytes(*payload);
+        const std::uint64_t dir_entry_bytes = SaturatingAdd(21ULL, key.size());
+        const std::uint64_t next_payload_bytes = SaturatingAdd(running_payload_bytes, payload_est);
+        const std::uint64_t next_package_bytes =
+            SaturatingAdd(running_package_bytes, SaturatingAdd(dir_entry_bytes, payload_est));
+        if (next_payload_bytes > defaults.maximum_payload_bytes ||
+            next_package_bytes > defaults.maximum_package_bytes)
+        {
+            err << "omega_assetc: "
+                << asset::CookedContainerErrorMessage(asset::CookedContainerErrorCode::BudgetExceeded)
+                << '\n';
+            return kExitValidationFailed;
+        }
+
+        running_payload_bytes = next_payload_bytes;
+        running_package_bytes = next_package_bytes;
         used_keys.insert(key);
         TallyChunkKind(*payload, kind_counts);
         package.chunks.push_back(asset::CookedAssetChunk{
@@ -669,18 +845,23 @@ void PrintUsage(std::ostream& out)
         return kExitValidationFailed;
     }
 
-    const auto serialized = asset::SerializeCookedPackage(package);
+    const auto serialized = asset::SerializeCookedPackage(package, defaults);
     if (!serialized)
     {
         err << "omega_assetc: " << serialized.error().message << '\n';
         return ExitCodeForContainerError(serialized.error().code);
     }
 
-    const auto written = asset::WriteCookedPackageAtomic(*output_path, package);
+    const auto written = WriteFileAtomic(*output_path, *serialized);
     if (!written)
     {
-        err << "omega_assetc: " << written.error().message << '\n';
-        return ExitCodeForContainerError(written.error().code);
+        err << "omega_assetc: "
+            << asset::CookedContainerErrorMessage(
+                   written.error() == WriteFileError::UnsafePath
+                       ? asset::CookedContainerErrorCode::UnsafePath
+                       : asset::CookedContainerErrorCode::IoError)
+            << '\n';
+        return kExitIoOrUnsafePath;
     }
 
     const std::string sha256_hex = HexEncode(asset::ComputeCookedSha256(*serialized));
@@ -715,19 +896,38 @@ void PrintUsage(std::ostream& out)
     }
 
     const std::filesystem::path pkg_path(args[0U]);
-    const auto package = asset::ReadCookedPackageFile(pkg_path);
-    if (!package)
-    {
-        err << "omega_assetc: " << package.error().message << '\n';
-        return ExitCodeForContainerError(package.error().code);
-    }
-
     const asset::CookedContainerLimits defaults{};
     const auto raw_bytes = ReadRegularFileBounded(pkg_path, defaults.maximum_package_bytes);
     if (!raw_bytes)
     {
-        err << "omega_assetc: failed to read verified package bytes\n";
+        switch (raw_bytes.error())
+        {
+        case ReadFileError::UnsafeOrNonRegular:
+            err << "omega_assetc: "
+                << asset::CookedContainerErrorMessage(asset::CookedContainerErrorCode::UnsafePath)
+                << '\n';
+            return kExitIoOrUnsafePath;
+        case ReadFileError::TooLarge:
+            err << "omega_assetc: "
+                << asset::CookedContainerErrorMessage(
+                       asset::CookedContainerErrorCode::BudgetExceeded)
+                << '\n';
+            return kExitValidationFailed;
+        case ReadFileError::IoFailed:
+            err << "omega_assetc: "
+                << asset::CookedContainerErrorMessage(asset::CookedContainerErrorCode::IoError)
+                << '\n';
+            return kExitIoOrUnsafePath;
+        }
         return kExitIoOrUnsafePath;
+    }
+
+    // Single-read verification: validate and digest the exact same in-memory buffer.
+    const auto package = asset::DeserializeCookedPackage(*raw_bytes, defaults);
+    if (!package)
+    {
+        err << "omega_assetc: " << package.error().message << '\n';
+        return ExitCodeForContainerError(package.error().code);
     }
 
     ChunkKindCounts kind_counts{};
@@ -790,19 +990,54 @@ void PrintUsage(std::ostream& out)
         return kExitUsageError;
     }
 
-    const auto package = asset::ReadCookedPackageFile(*pkg_path);
+    const asset::CookedContainerLimits defaults{};
+    const auto raw_bytes = ReadRegularFileBounded(*pkg_path, defaults.maximum_package_bytes);
+    if (!raw_bytes)
+    {
+        switch (raw_bytes.error())
+        {
+        case ReadFileError::UnsafeOrNonRegular:
+            err << "omega_assetc: "
+                << asset::CookedContainerErrorMessage(asset::CookedContainerErrorCode::UnsafePath)
+                << '\n';
+            return kExitIoOrUnsafePath;
+        case ReadFileError::TooLarge:
+            err << "omega_assetc: "
+                << asset::CookedContainerErrorMessage(
+                       asset::CookedContainerErrorCode::BudgetExceeded)
+                << '\n';
+            return kExitValidationFailed;
+        case ReadFileError::IoFailed:
+            err << "omega_assetc: "
+                << asset::CookedContainerErrorMessage(asset::CookedContainerErrorCode::IoError)
+                << '\n';
+            return kExitIoOrUnsafePath;
+        }
+        return kExitIoOrUnsafePath;
+    }
+
+    const auto package = asset::DeserializeCookedPackage(*raw_bytes, defaults);
     if (!package)
     {
         err << "omega_assetc: " << package.error().message << '\n';
         return ExitCodeForContainerError(package.error().code);
     }
 
-    if (!EnsureSafeOutputDirectory(*out_dir))
+    if (!VerifyPathChain(
+            *out_dir, /*allow_missing_leaf=*/true, /*expect_directory_if_exists=*/true))
     {
         err << "omega_assetc: export output directory is unsafe or unavailable\n";
         return kExitIoOrUnsafePath;
     }
 
+    // Build and self-validate every export artifact in memory before writing
+    // anything to disk so a mid-package error leaves zero partial files.
+    struct StagedExport final
+    {
+        std::string filename;
+        std::vector<std::byte> bytes;
+    };
+    std::vector<StagedExport> staged;
     std::uint64_t exported_glb = 0U;
     std::uint64_t exported_wav = 0U;
     std::uint64_t skipped_chunks = 0U;
@@ -817,7 +1052,7 @@ void PrintUsage(std::ostream& out)
         case asset::CookedChunkKind::SpatialMesh:
         {
             const auto& mesh = std::get<asset::SpatialMeshIR>(payload);
-            const auto glb = asset::ExportSpatialMeshToGlb(mesh);
+            auto glb = asset::ExportSpatialMeshToGlb(mesh);
             if (!glb)
             {
                 err << "omega_assetc: failed to export spatial mesh chunk to glb\n";
@@ -828,19 +1063,14 @@ void PrintUsage(std::ostream& out)
                 err << "omega_assetc: exported spatial mesh glb failed self-validation\n";
                 return kExitValidationFailed;
             }
-            const auto write_res = WriteFileAtomic(*out_dir / (stem + ".glb"), *glb);
-            if (!write_res)
-            {
-                err << "omega_assetc: failed to write exported glb file\n";
-                return kExitIoOrUnsafePath;
-            }
+            staged.push_back(StagedExport{.filename = stem + ".glb", .bytes = std::move(*glb)});
             ++exported_glb;
             break;
         }
         case asset::CookedChunkKind::Model:
         {
             const auto& model = std::get<asset::ModelIR>(payload);
-            const auto glb = asset::ExportModelToGlb(model);
+            auto glb = asset::ExportModelToGlb(model);
             if (!glb)
             {
                 err << "omega_assetc: failed to export model chunk to glb\n";
@@ -851,19 +1081,14 @@ void PrintUsage(std::ostream& out)
                 err << "omega_assetc: exported model glb failed self-validation\n";
                 return kExitValidationFailed;
             }
-            const auto write_res = WriteFileAtomic(*out_dir / (stem + ".glb"), *glb);
-            if (!write_res)
-            {
-                err << "omega_assetc: failed to write exported glb file\n";
-                return kExitIoOrUnsafePath;
-            }
+            staged.push_back(StagedExport{.filename = stem + ".glb", .bytes = std::move(*glb)});
             ++exported_glb;
             break;
         }
         case asset::CookedChunkKind::MonoPcm16:
         {
             const auto& audio = std::get<asset::MonoPcm16IR>(payload);
-            const auto wav = asset::ExportMonoPcm16ToWav(audio);
+            auto wav = asset::ExportMonoPcm16ToWav(audio);
             if (!wav)
             {
                 err << "omega_assetc: failed to export mono pcm16 chunk to wav\n";
@@ -874,12 +1099,7 @@ void PrintUsage(std::ostream& out)
                 err << "omega_assetc: exported wav failed self-validation\n";
                 return kExitValidationFailed;
             }
-            const auto write_res = WriteFileAtomic(*out_dir / (stem + ".wav"), *wav);
-            if (!write_res)
-            {
-                err << "omega_assetc: failed to write exported wav file\n";
-                return kExitIoOrUnsafePath;
-            }
+            staged.push_back(StagedExport{.filename = stem + ".wav", .bytes = std::move(*wav)});
             ++exported_wav;
             break;
         }
@@ -887,6 +1107,22 @@ void PrintUsage(std::ostream& out)
         case asset::CookedChunkKind::TextureStorage:
             ++skipped_chunks;
             break;
+        }
+    }
+
+    if (!EnsureSafeOutputDirectory(*out_dir))
+    {
+        err << "omega_assetc: export output directory is unsafe or unavailable\n";
+        return kExitIoOrUnsafePath;
+    }
+
+    for (const StagedExport& item : staged)
+    {
+        const auto write_res = WriteFileAtomic(*out_dir / item.filename, item.bytes);
+        if (!write_res)
+        {
+            err << "omega_assetc: failed to write exported file\n";
+            return kExitIoOrUnsafePath;
         }
     }
 

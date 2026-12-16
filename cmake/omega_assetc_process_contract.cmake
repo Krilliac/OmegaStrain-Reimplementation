@@ -493,4 +493,70 @@ if(NOT rc_link_cook STREQUAL "1" OR NOT out_link_cook STREQUAL "")
 endif()
 assert_no_canary("${err_link_cook}" "junction cook-tree stderr")
 
+# Verify intermediate ancestor junction (<junction>/existing_child and <junction>/new_child)
+# is rejected across export-package, cook-tree (source & output), and verify-package.
+set(nested_child_target "${link_target_dir}/canary_nested_existing_child")
+file(MAKE_DIRECTORY "${nested_child_target}")
+file(COPY_FILE "${strict_pkg}" "${nested_child_target}/canary_nested_pkg.oocook")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" export-package "${strict_pkg}" --out-dir "${link_out_dir}/canary_nested_existing_child"
+    RESULT_VARIABLE rc_anc_exp1
+    OUTPUT_VARIABLE out_anc_exp1
+    ERROR_VARIABLE err_anc_exp1
+    TIMEOUT 10
+)
+if(NOT rc_anc_exp1 STREQUAL "1" OR NOT out_anc_exp1 STREQUAL "")
+    message(FATAL_ERROR "export-package must reject <junction>/existing_child with rc=1 (got rc=${rc_anc_exp1})")
+endif()
+assert_no_canary("${err_anc_exp1}" "ancestor junction existing_child export stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" export-package "${strict_pkg}" --out-dir "${link_out_dir}/canary_nested_new_child"
+    RESULT_VARIABLE rc_anc_exp2
+    OUTPUT_VARIABLE out_anc_exp2
+    ERROR_VARIABLE err_anc_exp2
+    TIMEOUT 10
+)
+if(NOT rc_anc_exp2 STREQUAL "1" OR NOT out_anc_exp2 STREQUAL "")
+    message(FATAL_ERROR "export-package must reject <junction>/new_child with rc=1 (got rc=${rc_anc_exp2})")
+endif()
+assert_no_canary("${err_anc_exp2}" "ancestor junction new_child export stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-tree "${link_out_dir}/canary_nested_existing_child" --output "${OMEGA_TEST_WORK_ROOT}/canary_anc_out.oocook"
+    RESULT_VARIABLE rc_anc_src
+    OUTPUT_VARIABLE out_anc_src
+    ERROR_VARIABLE err_anc_src
+    TIMEOUT 10
+)
+if(NOT rc_anc_src STREQUAL "1" OR NOT out_anc_src STREQUAL "")
+    message(FATAL_ERROR "cook-tree must reject <junction>/existing_child source dir with rc=1 (got rc=${rc_anc_src})")
+endif()
+assert_no_canary("${err_anc_src}" "ancestor junction cook-tree source stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" cook-tree "${strict_tree}" --output "${link_out_dir}/canary_nested_existing_child/canary_out.oocook"
+    RESULT_VARIABLE rc_anc_out
+    OUTPUT_VARIABLE out_anc_out
+    ERROR_VARIABLE err_anc_out
+    TIMEOUT 10
+)
+if(NOT rc_anc_out STREQUAL "1" OR NOT out_anc_out STREQUAL "")
+    message(FATAL_ERROR "cook-tree must reject <junction>/existing_child output file with rc=1 (got rc=${rc_anc_out})")
+endif()
+assert_no_canary("${err_anc_out}" "ancestor junction cook-tree output stderr")
+
+execute_process(
+    COMMAND "${OMEGA_ASSETC_EXECUTABLE}" verify-package "${link_out_dir}/canary_nested_existing_child/canary_nested_pkg.oocook"
+    RESULT_VARIABLE rc_anc_ver
+    OUTPUT_VARIABLE out_anc_ver
+    ERROR_VARIABLE err_anc_ver
+    TIMEOUT 10
+)
+if(NOT rc_anc_ver STREQUAL "1" OR NOT out_anc_ver STREQUAL "")
+    message(FATAL_ERROR "verify-package must reject <junction>/existing_child/pkg with rc=1 (got rc=${rc_anc_ver})")
+endif()
+assert_no_canary("${err_anc_ver}" "ancestor junction verify-package stderr")
+
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")
