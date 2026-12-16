@@ -199,6 +199,7 @@ class ModuleRule:
     name: str
     allowed_omega_modules: frozenset[str]
     platform_neutral: bool = False
+    forbidden_external_prefixes: tuple[str, ...] = ()
 
 
 # Keep platform-header exceptions exact and local to the translation unit that
@@ -262,6 +263,8 @@ _GAMEPLAY_EDGES = frozenset(
     {"omega_gameplay", "omega_simulation", "omega_assets"}
 )
 _MULTIPLAYER_EDGES = frozenset({"omega_multiplayer"})
+_MULTIPLAYER_NET_EDGES = frozenset({"omega_multiplayer_net", "omega_multiplayer"})
+_FORBIDDEN_SDL_EXTERNAL_PREFIXES = ("sdl/", "sdl2/", "sdl3/", "sdl.h", "sdl_")
 _PERSISTENCE_EDGES = frozenset({"omega_persistence"})
 _PROFILES_EDGES = frozenset({"omega_profiles", "omega_persistence"})
 _PS2_COMPAT_EDGES = frozenset({"omega_ps2_compat"})
@@ -366,6 +369,20 @@ MODULE_RULES = (
         "omega_gameplay",
         _GAMEPLAY_EDGES,
         platform_neutral=True,
+    ),
+    ModuleRule(
+        "native/include/omega/multiplayer_net/",
+        "omega_multiplayer_net",
+        _MULTIPLAYER_NET_EDGES,
+        platform_neutral=False,
+        forbidden_external_prefixes=_FORBIDDEN_SDL_EXTERNAL_PREFIXES,
+    ),
+    ModuleRule(
+        "native/src/multiplayer_net/",
+        "omega_multiplayer_net",
+        _MULTIPLAYER_NET_EDGES,
+        platform_neutral=False,
+        forbidden_external_prefixes=_FORBIDDEN_SDL_EXTERNAL_PREFIXES,
     ),
     ModuleRule(
         "native/include/omega/multiplayer/",
@@ -581,6 +598,7 @@ PROJECT_HEADER_MODULES = (
     ("omega/frontend_presentation/", "omega_frontend_presentation"),
     ("omega/frontend/", "omega_frontend"),
     ("omega/gameplay/", "omega_gameplay"),
+    ("omega/multiplayer_net/", "omega_multiplayer_net"),
     ("omega/multiplayer/", "omega_multiplayer"),
     ("omega/profiles/", "omega_profiles"),
     ("omega/persistence/", "omega_persistence"),
@@ -1046,6 +1064,17 @@ def check_include(
                 f"{rule.name} includes unresolved local header <{include}>",
             )
         return None
+
+    if rule is not None and rule.forbidden_external_prefixes:
+        if any(
+            include_lower.startswith(prefix)
+            for prefix in rule.forbidden_external_prefixes
+        ):
+            return _format_error(
+                relative_path,
+                line_number,
+                f"{rule.name} includes forbidden external header <{include}>",
+            )
 
     if rule is not None and rule.platform_neutral:
         if delimiter == "<" and normalized in STANDARD_LIBRARY_HEADERS:

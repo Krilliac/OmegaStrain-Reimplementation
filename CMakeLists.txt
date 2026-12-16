@@ -144,6 +144,33 @@ else()
     )
 endif()
 
+add_library(omega_multiplayer_net STATIC
+    native/src/multiplayer_net/mp_udp_transport.cpp
+)
+target_include_directories(omega_multiplayer_net PUBLIC native/include)
+target_link_libraries(omega_multiplayer_net PUBLIC omega_multiplayer)
+if(WIN32)
+    target_link_libraries(omega_multiplayer_net PRIVATE ws2_32)
+endif()
+target_compile_features(omega_multiplayer_net PUBLIC cxx_std_23)
+if(MSVC)
+    target_compile_options(omega_multiplayer_net PRIVATE
+        /W4
+        /WX
+        /permissive-
+        /Zc:__cplusplus
+        /Zc:preprocessor
+        /utf-8
+    )
+else()
+    target_compile_options(omega_multiplayer_net PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+    )
+endif()
+
 add_library(omega_gameplay STATIC
     native/src/gameplay/character_controller.cpp
     native/src/gameplay/combat.cpp
@@ -996,6 +1023,33 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_mp_lobby_controller_tests COMMAND omega_mp_lobby_controller_tests)
     set_tests_properties(omega_mp_lobby_controller_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_mp_udp_transport_tests
+        native/tests/mp_udp_transport_tests.cpp
+    )
+    target_link_libraries(omega_mp_udp_transport_tests PRIVATE omega_multiplayer_net)
+    if(WIN32)
+        target_link_libraries(omega_mp_udp_transport_tests PRIVATE ws2_32)
+    endif()
+    if(MSVC)
+        target_compile_options(omega_mp_udp_transport_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mp_udp_transport_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+        )
+    endif()
+    add_test(NAME omega_mp_udp_transport_tests COMMAND omega_mp_udp_transport_tests)
+    set_tests_properties(omega_mp_udp_transport_tests PROPERTIES TIMEOUT 15)
 
     # Independent, test-only C++ construction of the generated front-end phase
     # wire vector. It deliberately links no shipping OpenOmega target.

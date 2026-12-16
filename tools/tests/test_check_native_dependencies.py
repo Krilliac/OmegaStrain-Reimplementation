@@ -506,6 +506,120 @@ class NativeDependencyGateTests(unittest.TestCase):
                     "openomega includes forbidden dependency",
                 )
 
+    def test_multiplayer_net_is_non_platform_neutral_socket_leaf_over_multiplayer(
+        self,
+    ) -> None:
+        checked, errors = self.check_sources(
+            {
+                "native/include/omega/multiplayer_net/mp_udp_transport.h": (
+                    "#pragma once\n"
+                    '#include "omega/multiplayer/mp_lobby_controller.h"\n'
+                    '#include "omega/multiplayer/mp_protocol.h"\n'
+                    "#include <expected>\n"
+                ),
+                "native/src/multiplayer_net/mp_udp_transport.cpp": (
+                    '#include "omega/multiplayer_net/mp_udp_transport.h"\n'
+                    "#include <winsock2.h>\n"
+                    "#include <ws2tcpip.h>\n"
+                    "#include <sys/socket.h>\n"
+                ),
+                "native/tests/mp_udp_transport_tests.cpp": (
+                    '#include "omega/multiplayer_net/mp_udp_transport.h"\n'
+                ),
+            }
+        )
+        self.assertEqual(checked, 3)
+        self.assertEqual(errors, [])
+
+        for candidate in (
+            Path("native/include/omega/multiplayer_net/mp_udp_transport.h"),
+            Path("native/src/multiplayer_net/mp_udp_transport.cpp"),
+        ):
+            rule = gate.module_rule(candidate)
+            self.assertIsNotNone(rule)
+            self.assertEqual(rule.name, "omega_multiplayer_net")
+            self.assertEqual(
+                rule.allowed_omega_modules,
+                frozenset({"omega_multiplayer_net", "omega_multiplayer"}),
+            )
+            self.assertFalse(rule.platform_neutral)
+
+    def test_multiplayer_stays_pure_and_multiplayer_net_rejects_sdl_app_retail_and_content(
+        self,
+    ) -> None:
+        for source, message in (
+            (
+                '#include "omega/multiplayer_net/mp_udp_transport.h"\n',
+                "omega_multiplayer includes forbidden dependency",
+            ),
+            ("#include <winsock2.h>\n", "includes unapproved external header"),
+            ("#include <sys/socket.h>\n", "includes unapproved external header"),
+        ):
+            with self.subTest(multiplayer_source=source):
+                self.assert_rejected(
+                    "native/src/multiplayer/mp_session.cpp",
+                    source,
+                    message,
+                )
+
+        for source, message in (
+            ("#include <SDL3/SDL.h>\n", "omega_multiplayer_net includes forbidden external header"),
+            ("#include <SDL2/SDL.h>\n", "omega_multiplayer_net includes forbidden external header"),
+            ("#include <SDL.h>\n", "omega_multiplayer_net includes forbidden external header"),
+            ('#include "omega_app.h"\n', "omega_multiplayer_net includes unresolved local header"),
+            ('#include "sdl_platform_service.h"\n', "omega_multiplayer_net includes unresolved local header"),
+            (
+                '#include "omega/retail/pop_level_manifest_decoder.h"\n',
+                "omega_multiplayer_net includes forbidden dependency",
+            ),
+            (
+                '#include "omega/content/game_data_service.h"\n',
+                "omega_multiplayer_net includes forbidden dependency",
+            ),
+            (
+                '#include "omega/runtime/frame_scheduler.h"\n',
+                "omega_multiplayer_net includes forbidden dependency",
+            ),
+            (
+                '#include "omega/gameplay/debug_locomotion.h"\n',
+                "omega_multiplayer_net includes forbidden dependency",
+            ),
+            (
+                '#include "pcsx2/GS/GS.h"\n',
+                "omega_multiplayer_net includes forbidden PCSX2 header",
+            ),
+        ):
+            with self.subTest(net_source=source):
+                self.assert_rejected(
+                    "native/src/multiplayer_net/mp_udp_transport.cpp",
+                    source,
+                    message,
+                )
+
+        for relative_path in (
+            "native/apps/openomega/omega_app.cpp",
+            "native/src/runtime/example.cpp",
+            "native/src/gameplay/example.cpp",
+            "native/src/content/example.cpp",
+        ):
+            with self.subTest(consumer=relative_path):
+                self.assert_rejected(
+                    relative_path,
+                    '#include "omega/multiplayer_net/mp_udp_transport.h"\n',
+                    "includes forbidden dependency",
+                )
+
+        self.assert_rejected(
+            "native/src/multiplayer_net_extra/example.cpp",
+            "constexpr int example = 0;\n",
+            "unclassified shipping native source path",
+        )
+        self.assert_rejected(
+            "native/src/multiplayer_net/example.cpp",
+            '#include "omega/multiplayer_net_extra/example.h"\n',
+            "unclassified project include",
+        )
+
     def test_persistence_header_and_source_form_standalone_layer(self) -> None:
         checked, errors = self.check_sources(
             {
