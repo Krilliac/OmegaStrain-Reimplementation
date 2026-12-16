@@ -73,6 +73,26 @@ struct LevelVisualGeometryIR
     [[nodiscard]] bool operator==(const LevelVisualGeometryIR&) const = default;
 };
 
+// PROVISIONAL / EXPERIMENTAL: Bounded fail-soft diagnostic result from
+// GameDataService::LoadLevelVisualGeometryDiagnostic. Carries zero retail rendering parity
+// claims and remains outside the canonical omega::asset IR.
+struct LevelVisualGeometryDiagnosticReport
+{
+    // Decoded provisional cell geometries in manifest order for cells that
+    // succeeded within budget (one entry per decoded cell, preserving cell index).
+    LevelVisualGeometryIR geometry;
+    std::vector<std::uint32_t> decoded_cell_indices;
+    std::uint32_t total_manifest_cells = 0U;
+    std::uint32_t cells_attempted = 0U;
+    std::uint32_t decoded_cells = 0U;
+    std::uint32_t unsupported_variant_cells = 0U;
+    std::uint32_t malformed_cells = 0U;
+    std::uint32_t limit_skipped_cells = 0U;
+    bool truncated_by_budget = false;
+
+    [[nodiscard]] bool operator==(const LevelVisualGeometryDiagnosticReport&) const = default;
+};
+
 inline constexpr std::size_t kDefaultMaximumLevelAudioClips = 32U;
 inline constexpr std::size_t kHardMaximumLevelAudioClips = 512U;
 
@@ -227,6 +247,17 @@ public:
     // retail rendering parity is claimed.
     [[nodiscard]] std::expected<LevelVisualGeometryIR, GameDataError>
     LoadLevelVisualGeometry(const asset::LevelManifestIR& manifest) const;
+
+    // [any worker thread after Open(); thread-safe] PROVISIONAL / EXPERIMENTAL.
+    // Fail-soft diagnostic variant of LoadLevelVisualGeometry for large multi-cell levels:
+    // still fails closed on missing/unreadable/malformed archive containers, but skips individual
+    // cell VUM payloads that report UnsupportedVariant, Malformed, or per-cell/cumulative budget
+    // limits rather than discarding all decoded cells. `max_cells == 0` inspects all manifest
+    // cells. Always records honest per-category cell counts (never reporting a floor as a total).
+    // Carries zero retail rendering parity claims.
+    [[nodiscard]] std::expected<LevelVisualGeometryDiagnosticReport, GameDataError>
+    LoadLevelVisualGeometryDiagnostic(
+        const asset::LevelManifestIR& manifest, std::size_t max_cells = 0U) const;
 
     // [any worker thread after Open(); thread-safe] Scans a level directory (direct .VAG files and
     // non-texture .HOG containers up to one nested .HOG level) in deterministic sorted order and

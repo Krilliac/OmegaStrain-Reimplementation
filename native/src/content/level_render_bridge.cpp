@@ -1,5 +1,6 @@
 #include "omega/content/level_render_bridge.h"
 
+#include "omega/retail/frontend_tdx_decoder.h"
 #include "omega/vfs/virtual_file_system.h"
 
 #include <algorithm>
@@ -248,6 +249,127 @@ void WritePaletteTexelRgba8(const std::array<std::byte, 4>& entry,
         out_pixel[2] = c2;
     }
     out_pixel[3] = ScaleDiagnosticAlpha(c3, alpha_scale);
+}
+
+constexpr std::uint64_t kGsPageBytes = 8192ULL;
+constexpr std::uint64_t kGsLocalMemoryBytes = 4ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kGsLocalMemoryWords = kGsLocalMemoryBytes / 4ULL;
+constexpr std::uint64_t kGsLocalMemoryNibbles = kGsLocalMemoryBytes * 2ULL;
+constexpr std::uint64_t kGsMaxEvenTexBufferWidth = 0x3EULL;
+
+struct Ps2GsUploadScratch final
+{
+    std::uint16_t tex_bw = 0U;
+    std::vector<std::byte> gs_mem;
+};
+
+[[nodiscard]] std::expected<Ps2GsUploadScratch, LevelRenderBridgeError>
+ReplayPsmct32PlaneToGsScratch(const asset::TextureStoragePlaneIR& plane,
+                              const std::uint32_t out_width,
+                              const std::uint32_t out_height,
+                              const std::uint32_t tex_page_height,
+                              const LevelRenderBridgeLimits& limits)
+{
+    std::uint64_t tex_bw_u64 = (static_cast<std::uint64_t>(out_width) + 63ULL) / 64ULL;
+    if (tex_bw_u64 < 2ULL)
+        tex_bw_u64 = 2ULL;
+    if ((tex_bw_u64 & 1ULL) != 0ULL)
+        ++tex_bw_u64;
+    if (tex_bw_u64 > kGsMaxEvenTexBufferWidth)
+    {
+        return std::unexpected(LevelRenderBridgeError{
+            .code = LevelRenderBridgeErrorCode::LimitExceeded,
+            .message = "PS2 GS texture buffer width exceeds hardware limit",
+        });
+    }
+    const auto tex_bw = static_cast<std::uint16_t>(tex_bw_u64);
+    const auto upload_bw = static_cast<std::uint16_t>(tex_bw / 2U);
+
+    const std::uint64_t upload_page_row = (static_cast<std::uint64_t>(plane.height) - 1ULL) / 32ULL;
+    const std::uint64_t upload_page_col = (static_cast<std::uint64_t>(plane.width) - 1ULL) / 64ULL;
+    std::uint64_t upload_pages = 0U;
+    if (!CheckedMulU64(upload_page_row, upload_bw, upload_pages) ||
+        !CheckedAddU64(upload_pages, upload_page_col, upload_pages) ||
+        !CheckedAddU64(upload_pages, 1ULL, upload_pages))
+    {
+        return std::unexpected(LevelRenderBridgeError{
+            .code = LevelRenderBridgeErrorCode::LimitExceeded,
+            .message = "PS2 GS upload page calculation overflow",
+        });
+    }
+
+    const std::uint64_t tex_page_row = (static_cast<std::uint64_t>(out_height) - 1ULL) /
+                                       static_cast<std::uint64_t>(tex_page_height);
+    const std::uint64_t tex_page_col = (static_cast<std::uint64_t>(out_width) - 1ULL) / 128ULL;
+    std::uint64_t tex_pages = 0U;
+    if (!CheckedMulU64(tex_page_row, upload_bw, tex_pages) ||
+        !CheckedAddU64(tex_pages, tex_page_col, tex_pages) ||
+        !CheckedAddU64(tex_pages, 1ULL, tex_pages))
+    {
+        return std::unexpected(LevelRenderBridgeError{
+            .code = LevelRenderBridgeErrorCode::LimitExceeded,
+            .message = "PS2 GS texture page calculation overflow",
+        });
+    }
+
+    const std::uint64_t required_pages = std::max(upload_pages, tex_pages);
+    std::uint64_t gs_bytes = 0U;
+    if (!CheckedMulU64(required_pages, kGsPageBytes, gs_bytes) ||
+        gs_bytes > kGsLocalMemoryBytes ||
+        gs_bytes > limits.max_output_bytes ||
+        gs_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+    {
+        return std::unexpected(LevelRenderBridgeError{
+            .code = LevelRenderBridgeErrorCode::LimitExceeded,
+            .message = "PS2 GS scratch buffer exceeds local memory or bridge output limit",
+        });
+    }
+
+    try
+    {
+        Ps2GsUploadScratch scratch{
+            .tex_bw = tex_bw,
+            .gs_mem = std::vector<std::byte>(static_cast<std::size_t>(gs_bytes), std::byte{0}),
+        };
+
+        std::size_t src_offset = 0U;
+        for (std::uint32_t uy = 0U; uy < plane.height; ++uy)
+        {
+            for (std::uint32_t ux = 0U; ux < plane.width; ++ux)
+            {
+                const auto word_addr = retail::GsPsmct32WordAddress(0U, upload_bw, ux, uy);
+                if (!word_addr.has_value() || *word_addr >= kGsLocalMemoryWords)
+                {
+                    return std::unexpected(LevelRenderBridgeError{
+                        .code = LevelRenderBridgeErrorCode::MalformedStorage,
+                        .message = "PS2 GS PSMCT32 upload address is invalid",
+                    });
+                }
+                const std::size_t dst_offset = static_cast<std::size_t>(*word_addr) * 4U;
+                if (dst_offset > scratch.gs_mem.size() ||
+                    4U > scratch.gs_mem.size() - dst_offset)
+                {
+                    return std::unexpected(LevelRenderBridgeError{
+                        .code = LevelRenderBridgeErrorCode::MalformedStorage,
+                        .message = "PS2 GS PSMCT32 upload address exceeds scratch buffer",
+                    });
+                }
+                scratch.gs_mem[dst_offset + 0U] = plane.bytes[src_offset + 0U];
+                scratch.gs_mem[dst_offset + 1U] = plane.bytes[src_offset + 1U];
+                scratch.gs_mem[dst_offset + 2U] = plane.bytes[src_offset + 2U];
+                scratch.gs_mem[dst_offset + 3U] = plane.bytes[src_offset + 3U];
+                src_offset += 4U;
+            }
+        }
+        return scratch;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(LevelRenderBridgeError{
+            .code = LevelRenderBridgeErrorCode::LimitExceeded,
+            .message = "allocation failed while constructing PS2 GS scratch buffer",
+        });
+    }
 }
 } // namespace
 
@@ -967,6 +1089,309 @@ std::expected<OwnedRgba8Texture, LevelRenderBridgeError> ExpandTextureStorageToR
             return std::unexpected(LevelRenderBridgeError{
                 .code = LevelRenderBridgeErrorCode::LimitExceeded,
                 .message = "allocation failed while expanding Indexed4 texture",
+            });
+        }
+    }
+
+    if (storage.sample_encoding == asset::TextureSampleEncoding::Packed32 &&
+        plane.element_encoding == asset::TextureTransferElementEncoding::Packed32)
+    {
+        if (!IsValidChannelOrder(policy.packed32_channel_order) ||
+            !IsValidAlphaScale(policy.packed32_alpha_scale))
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::InvalidPolicy,
+                .message = "Packed32 expansion requires valid explicit channel and alpha policies",
+            });
+        }
+        std::uint64_t expected_source_bytes = 0U;
+        if (!CheckedMulU64(pixel_count, 4U, expected_source_bytes) ||
+            plane.bytes.size() != expected_source_bytes)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::MalformedStorage,
+                .message = "Packed32 plane byte size does not match width * height * 4",
+            });
+        }
+
+        try
+        {
+            OwnedRgba8Texture texture{
+                .width = plane.width,
+                .height = plane.height,
+                .rgba8_pixels =
+                    std::vector<std::uint8_t>(static_cast<std::size_t>(output_bytes)),
+            };
+            for (std::size_t pixel = 0U; pixel < static_cast<std::size_t>(pixel_count); ++pixel)
+            {
+                const std::size_t off = pixel * 4U;
+                const std::array<std::byte, 4> texel{
+                    plane.bytes[off + 0U],
+                    plane.bytes[off + 1U],
+                    plane.bytes[off + 2U],
+                    plane.bytes[off + 3U],
+                };
+                WritePaletteTexelRgba8(texel, policy.packed32_channel_order,
+                                       policy.packed32_alpha_scale, &texture.rgba8_pixels[off]);
+            }
+            return texture;
+        }
+        catch (const std::bad_alloc&)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "allocation failed while expanding Packed32 texture",
+            });
+        }
+    }
+
+    if (storage.sample_encoding == asset::TextureSampleEncoding::Indexed8 &&
+        plane.element_encoding == asset::TextureTransferElementEncoding::Packed32)
+    {
+        if (!IsValidChannelOrder(policy.indexed_channel_order) ||
+            !IsValidAlphaScale(policy.indexed_alpha_scale) ||
+            !IsValidPaletteOrder(policy.indexed8_palette_order) ||
+            policy.indexed_packed32_swizzle != DiagnosticSwizzleOrder::Ps2GsPsmct32)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::InvalidPolicy,
+                .message = "Indexed8+Packed32 expansion requires valid explicit channel, alpha, "
+                           "palette, and Ps2GsPsmct32 swizzle policies",
+            });
+        }
+        if (!block.palette.has_value() || block.palette->entries.size() != 256U)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::MalformedStorage,
+                .message = "Indexed8+Packed32 block must carry an exact 256-entry CLUT",
+            });
+        }
+        std::uint64_t expected_source_bytes = 0U;
+        if (!CheckedMulU64(pixel_count, 4U, expected_source_bytes) ||
+            plane.bytes.size() != expected_source_bytes)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::MalformedStorage,
+                .message = "Indexed8+Packed32 plane byte size does not match upload width * height * 4",
+            });
+        }
+
+        std::uint64_t out_w_u64 = 0U;
+        std::uint64_t out_h_u64 = 0U;
+        if (!CheckedMulU64(plane.width, 2U, out_w_u64) ||
+            !CheckedMulU64(plane.height, 2U, out_h_u64) ||
+            out_w_u64 > std::numeric_limits<std::uint32_t>::max() ||
+            out_h_u64 > std::numeric_limits<std::uint32_t>::max())
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "Indexed8+Packed32 expanded dimensions overflow",
+            });
+        }
+        if (policy.plane_index == 0U && storage.width != 0U && storage.height != 0U &&
+            (out_w_u64 != storage.width || out_h_u64 != storage.height))
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::MalformedStorage,
+                .message = "Indexed8+Packed32 primary plane dimensions contradict storage header",
+            });
+        }
+
+        std::uint64_t out_pixel_count = 0U;
+        if (!CheckedMulU64(out_w_u64, out_h_u64, out_pixel_count) ||
+            out_pixel_count > limits.max_texture_pixels)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "Indexed8+Packed32 expanded pixel count exceeds bridge limit",
+            });
+        }
+        std::uint64_t out_output_bytes = 0U;
+        if (!CheckedMulU64(out_pixel_count, 4U, out_output_bytes) ||
+            out_output_bytes > limits.max_output_bytes ||
+            out_output_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "Indexed8+Packed32 RGBA8 output bytes exceed bridge limit",
+            });
+        }
+
+        const auto out_w = static_cast<std::uint32_t>(out_w_u64);
+        const auto out_h = static_cast<std::uint32_t>(out_h_u64);
+        auto scratch = ReplayPsmct32PlaneToGsScratch(plane, out_w, out_h, 64U, limits);
+        if (!scratch.has_value())
+            return std::unexpected(scratch.error());
+
+        try
+        {
+            OwnedRgba8Texture texture{
+                .width = out_w,
+                .height = out_h,
+                .rgba8_pixels =
+                    std::vector<std::uint8_t>(static_cast<std::size_t>(out_output_bytes)),
+            };
+            const auto& palette_entries = block.palette->entries;
+            std::size_t dst_pixel = 0U;
+            for (std::uint32_t y = 0U; y < out_h; ++y)
+            {
+                for (std::uint32_t x = 0U; x < out_w; ++x)
+                {
+                    const auto byte_addr = retail::GsPsmt8ByteAddress(0U, scratch->tex_bw, x, y);
+                    if (!byte_addr.has_value() || *byte_addr >= scratch->gs_mem.size())
+                    {
+                        return std::unexpected(LevelRenderBridgeError{
+                            .code = LevelRenderBridgeErrorCode::MalformedStorage,
+                            .message = "PS2 GS PSMT8 sample address exceeds scratch buffer",
+                        });
+                    }
+                    const auto raw_idx =
+                        std::to_integer<std::uint8_t>(scratch->gs_mem[*byte_addr]);
+                    const std::size_t palette_idx =
+                        RemapPaletteIndex8(raw_idx, policy.indexed8_palette_order);
+                    WritePaletteTexelRgba8(palette_entries[palette_idx],
+                                           policy.indexed_channel_order,
+                                           policy.indexed_alpha_scale,
+                                           &texture.rgba8_pixels[dst_pixel * 4U]);
+                    ++dst_pixel;
+                }
+            }
+            return texture;
+        }
+        catch (const std::bad_alloc&)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "allocation failed while expanding Indexed8+Packed32 texture",
+            });
+        }
+    }
+
+    if (storage.sample_encoding == asset::TextureSampleEncoding::Indexed4 &&
+        plane.element_encoding == asset::TextureTransferElementEncoding::Packed32)
+    {
+        if (!IsValidChannelOrder(policy.indexed_channel_order) ||
+            !IsValidAlphaScale(policy.indexed_alpha_scale) ||
+            policy.indexed_packed32_swizzle != DiagnosticSwizzleOrder::Ps2GsPsmct32)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::InvalidPolicy,
+                .message = "Indexed4+Packed32 expansion requires valid explicit channel, alpha, "
+                           "and Ps2GsPsmct32 swizzle policies",
+            });
+        }
+        if (!block.palette.has_value() || block.palette->entries.size() != 16U)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::MalformedStorage,
+                .message = "Indexed4+Packed32 block must carry an exact 16-entry CLUT",
+            });
+        }
+        std::uint64_t expected_source_bytes = 0U;
+        if (!CheckedMulU64(pixel_count, 4U, expected_source_bytes) ||
+            plane.bytes.size() != expected_source_bytes)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::MalformedStorage,
+                .message = "Indexed4+Packed32 plane byte size does not match upload width * height * 4",
+            });
+        }
+
+        std::uint64_t out_w_u64 = 0U;
+        std::uint64_t out_h_u64 = 0U;
+        if (!CheckedMulU64(plane.width, 2U, out_w_u64) ||
+            !CheckedMulU64(plane.height, 4U, out_h_u64) ||
+            out_w_u64 > std::numeric_limits<std::uint32_t>::max() ||
+            out_h_u64 > std::numeric_limits<std::uint32_t>::max())
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "Indexed4+Packed32 expanded dimensions overflow",
+            });
+        }
+        if (policy.plane_index == 0U && storage.width != 0U && storage.height != 0U &&
+            (out_w_u64 != storage.width || out_h_u64 != storage.height))
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::MalformedStorage,
+                .message = "Indexed4+Packed32 primary plane dimensions contradict storage header",
+            });
+        }
+
+        std::uint64_t out_pixel_count = 0U;
+        if (!CheckedMulU64(out_w_u64, out_h_u64, out_pixel_count) ||
+            out_pixel_count > limits.max_texture_pixels)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "Indexed4+Packed32 expanded pixel count exceeds bridge limit",
+            });
+        }
+        std::uint64_t out_output_bytes = 0U;
+        if (!CheckedMulU64(out_pixel_count, 4U, out_output_bytes) ||
+            out_output_bytes > limits.max_output_bytes ||
+            out_output_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "Indexed4+Packed32 RGBA8 output bytes exceed bridge limit",
+            });
+        }
+
+        const auto out_w = static_cast<std::uint32_t>(out_w_u64);
+        const auto out_h = static_cast<std::uint32_t>(out_h_u64);
+        auto scratch = ReplayPsmct32PlaneToGsScratch(plane, out_w, out_h, 128U, limits);
+        if (!scratch.has_value())
+            return std::unexpected(scratch.error());
+
+        try
+        {
+            OwnedRgba8Texture texture{
+                .width = out_w,
+                .height = out_h,
+                .rgba8_pixels =
+                    std::vector<std::uint8_t>(static_cast<std::size_t>(out_output_bytes)),
+            };
+            const auto& palette_entries = block.palette->entries;
+            std::size_t dst_pixel = 0U;
+            for (std::uint32_t y = 0U; y < out_h; ++y)
+            {
+                for (std::uint32_t x = 0U; x < out_w; ++x)
+                {
+                    const auto nibble_addr =
+                        retail::GsPsmt4NibbleAddress(0U, scratch->tex_bw, x, y);
+                    if (!nibble_addr.has_value() || *nibble_addr >= kGsLocalMemoryNibbles)
+                    {
+                        return std::unexpected(LevelRenderBridgeError{
+                            .code = LevelRenderBridgeErrorCode::MalformedStorage,
+                            .message = "PS2 GS PSMT4 sample address is invalid",
+                        });
+                    }
+                    const std::size_t byte_addr = static_cast<std::size_t>(*nibble_addr >> 1U);
+                    if (byte_addr >= scratch->gs_mem.size())
+                    {
+                        return std::unexpected(LevelRenderBridgeError{
+                            .code = LevelRenderBridgeErrorCode::MalformedStorage,
+                            .message = "PS2 GS PSMT4 sample address exceeds scratch buffer",
+                        });
+                    }
+                    const auto packed = std::to_integer<std::uint8_t>(scratch->gs_mem[byte_addr]);
+                    const std::size_t palette_idx = static_cast<std::size_t>(
+                        ((*nibble_addr & 1U) == 0U ? packed : (packed >> 4U)) & 0x0FU);
+                    WritePaletteTexelRgba8(palette_entries[palette_idx],
+                                           policy.indexed_channel_order,
+                                           policy.indexed_alpha_scale,
+                                           &texture.rgba8_pixels[dst_pixel * 4U]);
+                    ++dst_pixel;
+                }
+            }
+            return texture;
+        }
+        catch (const std::bad_alloc&)
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "allocation failed while expanding Indexed4+Packed32 texture",
             });
         }
     }

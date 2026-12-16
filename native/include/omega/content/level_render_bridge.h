@@ -26,8 +26,8 @@ namespace omega::content
 //
 // This bridge makes ZERO retail parity claims: material-to-mesh pairing,
 // lexical texture candidate matching, channel order, alpha scaling, nibble
-// order, and palette permutation remain explicit caller-chosen diagnostic
-// policies until independently proven.
+// order, palette permutation, and GS swizzle order remain explicit
+// caller-chosen diagnostic policies until independently proven.
 
 struct LevelRenderBridgeLimits final
 {
@@ -167,8 +167,9 @@ BuildLevelVisualPreviewBatch(
 
 // ============================================================================
 // EXPLICIT DIAGNOSTIC TEXTURE PROJECTION POLICY
-// Every unresolved format axis defaults to Unassigned and MUST be explicitly
-// named by the caller for the selected TextureStorageIR encoding.
+// Provisional diagnostic bridge making ZERO retail parity claims. Every
+// unresolved format axis defaults to Unassigned and MUST be explicitly named
+// by the caller for the selected TextureStorageIR encoding.
 // ============================================================================
 enum class DiagnosticRgbOrder : std::uint8_t
 {
@@ -206,19 +207,32 @@ enum class DiagnosticPaletteOrder : std::uint8_t
     Ps2Csm1BlockSwap,
 };
 
+enum class DiagnosticSwizzleOrder : std::uint8_t
+{
+    Unassigned = 0U,
+    Linear,
+    Ps2GsPsmct32,
+};
+
 struct DiagnosticProjectionPolicy final
 {
     std::size_t block_index = 0U;
     std::size_t plane_index = 0U;
     // Required for Packed24:
     DiagnosticRgbOrder packed24_rgb_order = DiagnosticRgbOrder::Unassigned;
-    // Required for Indexed8 (Packed8 + 256-CLUT) and Indexed4 (Packed4 + 16-CLUT):
+    // Required for Indexed8 (Packed8 or Packed32 + 256-CLUT) and
+    // Indexed4 (Packed4 or Packed32 + 16-CLUT):
     DiagnosticChannelOrder indexed_channel_order = DiagnosticChannelOrder::Unassigned;
     DiagnosticAlphaScale indexed_alpha_scale = DiagnosticAlphaScale::Unassigned;
-    // Required for Indexed8 (Packed8 + 256-CLUT):
+    // Required for Indexed8 (Packed8 or Packed32 + 256-CLUT):
     DiagnosticPaletteOrder indexed8_palette_order = DiagnosticPaletteOrder::Unassigned;
     // Required for Indexed4 (Packed4 + 16-CLUT):
     DiagnosticNibbleOrder indexed4_nibble_order = DiagnosticNibbleOrder::Unassigned;
+    // Required for Packed32 (direct 32-bit storage):
+    DiagnosticChannelOrder packed32_channel_order = DiagnosticChannelOrder::Unassigned;
+    DiagnosticAlphaScale packed32_alpha_scale = DiagnosticAlphaScale::Unassigned;
+    // Required for Indexed8+Packed32 and Indexed4+Packed32 (PS2 GS swizzled upload):
+    DiagnosticSwizzleOrder indexed_packed32_swizzle = DiagnosticSwizzleOrder::Unassigned;
 };
 
 struct OwnedRgba8Texture final
@@ -233,9 +247,12 @@ struct OwnedRgba8Texture final
     [[nodiscard]] bool operator==(const OwnedRgba8Texture&) const = default;
 };
 
-// [any thread; reentrant] Expands a canonical TextureStorageIR entry (Packed24,
-// Indexed8/Packed8 + 256-CLUT, or Indexed4/Packed4 + 16-CLUT) into owned RGBA8
-// pixels strictly under the caller's explicit DiagnosticProjectionPolicy.
+// [any thread; reentrant] Expands a canonical TextureStorageIR entry
+// (Packed24/Packed24, Packed32/Packed32, Indexed8/Packed8 or Packed32 +
+// 256-CLUT, or Indexed4/Packed4 or Packed32 + 16-CLUT) into owned RGBA8 pixels
+// strictly under the caller's explicit DiagnosticProjectionPolicy. Makes zero
+// retail parity claims; every applicable axis must be explicitly named by the
+// caller.
 [[nodiscard]] std::expected<OwnedRgba8Texture, LevelRenderBridgeError>
 ExpandTextureStorageToRgba8(const asset::TextureStorageIR& storage,
                             const DiagnosticProjectionPolicy& policy,

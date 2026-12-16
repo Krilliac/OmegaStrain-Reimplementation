@@ -1086,6 +1086,78 @@ std::vector<std::byte> MakeVumWithVisualGeometry(const std::string_view first_na
     return bytes;
 }
 
+std::vector<std::byte> MakeVumWithCustomVif(
+    const std::string_view first_name, std::vector<std::byte> vif_bytes)
+{
+    constexpr std::uint32_t names_end = 132U;
+    constexpr std::uint32_t materials_end = 316U;
+    constexpr std::uint32_t payload_a = 368U;
+    constexpr std::uint32_t payload_b = 384U;
+    constexpr std::uint32_t first_material = names_end;
+    constexpr std::uint32_t second_material = names_end + 92U;
+    constexpr std::uint32_t metadata_t = materials_end;
+    constexpr std::uint32_t metadata_q = materials_end + 16U;
+    constexpr std::uint32_t metadata_p = materials_end + 32U;
+
+    if (first_name.size() != 8U)
+        return {};
+    if (vif_bytes.size() < 48U)
+        vif_bytes.resize(48U, std::byte{0});
+    PadBytesTo(vif_bytes, 16U);
+
+    const std::uint32_t primary_end = payload_b + static_cast<std::uint32_t>(vif_bytes.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0});
+    WriteText(bytes, 0U, "VUMS");
+    WriteU32(bytes, 4U, 2U);
+    WriteU32(bytes, 12U, 3U);
+    WriteU32(bytes, 16U, 1U);
+    WriteU32(bytes, 20U, 2U);
+    WriteU32(bytes, 24U, 2U);
+    WriteU32(bytes, 28U, 1U);
+    WriteU32(bytes, 80U, names_end);
+    WriteU32(bytes, 84U, materials_end);
+    WriteU32(bytes, 88U, primary_end);
+    WriteU32(bytes, 92U, payload_a);
+    WriteU32(bytes, 96U, payload_b);
+    WriteText(bytes, 112U, first_name);
+    WriteText(bytes, 121U, "DETAIL.TDX");
+    WriteVumMaterial(bytes, first_material, {0U});
+    WriteVumMaterial(bytes, second_material, {1U, 0U, 1U});
+    WriteU32(bytes, metadata_t + 8U, metadata_q);
+    WriteU32(bytes, metadata_q + 4U, payload_a);
+    WriteU32(bytes, payload_a + 4U, payload_b + 16U);
+    WriteU32(bytes, metadata_q + 12U, primary_end - 16U);
+    WriteU32(bytes, metadata_p, primary_end - 12U);
+    WriteU32(bytes, metadata_p + 8U, primary_end - 8U);
+    WriteU32(bytes, metadata_p + 12U, primary_end - 4U);
+    std::ranges::copy(vif_bytes, bytes.begin() + static_cast<std::ptrdiff_t>(payload_b));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5});
+    return bytes;
+}
+
+std::vector<std::byte> MakeMultiCellPop(
+    const std::initializer_list<std::string_view> vum_names)
+{
+    std::vector<std::byte> bytes;
+    AppendU32(bytes, 70U);
+    AppendText(bytes, "TER:");
+    AppendU32(bytes, static_cast<std::uint32_t>(vum_names.size()));
+    std::uint32_t observed_index = 10U;
+    for (const std::string_view vum_name : vum_names)
+    {
+        AppendU32(bytes, 4U);
+        AppendU32(bytes, observed_index);
+        observed_index += 10U;
+        AppendText(bytes, vum_name);
+        bytes.push_back(std::byte{0});
+        while ((bytes.size() % 4U) != 0U)
+            bytes.push_back(std::byte{0});
+    }
+    AppendText(bytes, "GOB:");
+    return bytes;
+}
+
 void AppendPopNpcRecord(std::vector<std::byte>& bytes, const std::uint32_t id,
     const std::string_view model, const float x, const float y, const float z)
 {
@@ -2287,6 +2359,462 @@ void RunRichIsoLoaderTests(const std::int64_t nonce)
                 CheckDecodeError(small_cap_svc->LoadLevelAudioClips("minsk"),
                     omega::asset::DecodeErrorCode::LimitExceeded,
                     "direct .VAG exceeding maximum_data_hog_bytes is rejected pre-read");
+            }
+        }
+    }
+
+    // LoadLevelVisualGeometryDiagnostic synthetic ISO tests.
+    {
+        const auto check_reconciled = [&](
+                                          const omega::content::LevelVisualGeometryDiagnosticReport&
+                                              report,
+                                          const std::string_view label) {
+            const std::uint64_t accounted =
+                static_cast<std::uint64_t>(report.decoded_cells) +
+                static_cast<std::uint64_t>(report.unsupported_variant_cells) +
+                static_cast<std::uint64_t>(report.malformed_cells) +
+                static_cast<std::uint64_t>(report.limit_skipped_cells);
+            Check(accounted == report.total_manifest_cells &&
+                      report.decoded_cells == report.geometry.terrain_cells.size() &&
+                      report.decoded_cells == report.decoded_cell_indices.size() &&
+                      report.truncated_by_budget == (report.limit_skipped_cells > 0U),
+                label);
+        };
+
+        const auto diag_vum0 = MakeVumWithVisualGeometry("BASE.TDX", 2.0F, 6.0F, 3U);
+        // Fill-mode STCYCL (CL=1, WL=2 -> WL > CL) returns DecodeErrorCode::UnsupportedVariant.
+        const std::vector<std::byte> fill_stcycl_vif{
+            std::byte{0x01}, std::byte{0x02}, std::byte{0x00}, std::byte{0x01}};
+        const auto diag_vum1_unsupported = MakeVumWithCustomVif("UNSP.TDX", fill_stcycl_vif);
+        const auto diag_vum2 = MakeVumWithVisualGeometry("CELL.TDX", -10.0F, -6.0F, 4U);
+
+        std::vector<std::byte> bad_anchor_vif;
+        AppendVifCode(bad_anchor_vif, 0x6CU, 2U);
+        AppendF32(bad_anchor_vif, 2.0e6F);
+        AppendF32(bad_anchor_vif, 0.0F);
+        AppendF32(bad_anchor_vif, 0.0F);
+        AppendF32(bad_anchor_vif, 1.0F);
+        AppendF32(bad_anchor_vif, 3.0e6F);
+        AppendF32(bad_anchor_vif, 0.0F);
+        AppendF32(bad_anchor_vif, 0.0F);
+        AppendF32(bad_anchor_vif, 1.0F);
+        const auto diag_vum_bad_anchor = MakeVumWithCustomVif("BAD0.TDX", bad_anchor_vif);
+
+        const auto diag_cell0 = MakeCellHog(
+            "CELL0.VUM", diag_vum0, {HogMember{.name = "C0.COL", .payload = col_a}});
+        const auto diag_cell1_unsupported = MakeCellHog(
+            "CELL1.VUM", diag_vum1_unsupported, {HogMember{.name = "C1.COL", .payload = col_a}});
+        const auto diag_cell2 = MakeCellHog(
+            "CELL2.VUM", diag_vum2, {HogMember{.name = "C2.COL", .payload = col_b}});
+
+        const auto diag_cell_truncated_vum = MakeCellHog(
+            "CELL1.VUM", Bytes("not-vum"), {HogMember{.name = "C1.COL", .payload = col_a}});
+        const auto diag_cell_bad_anchor = MakeCellHog(
+            "CELL2.VUM", diag_vum_bad_anchor, {HogMember{.name = "C2.COL", .payload = col_b}});
+        const auto diag_cell_no_vum = MakeHog(
+            {HogMember{.name = "C0.COL", .payload = col_a}}, 11U);
+
+        const auto diag_pop3 = MakeMultiCellPop({"CELL0.VUM", "CELL1.VUM", "CELL2.VUM"});
+        const auto diag_pop2 = MakeMultiCellPop({"CELL0.VUM", "CELL1.VUM"});
+        const auto diag_pop1 = MakeMultiCellPop({"CELL0.VUM"});
+
+        const auto diag_data_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
+            HogMember{.name = "CELL1.HOG", .payload = diag_cell1_unsupported},
+            HogMember{.name = "CELL2.HOG", .payload = diag_cell2},
+        });
+        const auto diag_malformed_vums_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
+            HogMember{.name = "CELL1.HOG", .payload = diag_cell_truncated_vum},
+            HogMember{.name = "CELL2.HOG", .payload = diag_cell_bad_anchor},
+        });
+        const auto diag_corrupt_cell_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
+            HogMember{
+                .name = "CELL1.HOG",
+                .payload = Bytes("corrupt-nested-cell-hog-payload-over-24-bytes"),
+            },
+        });
+        const auto diag_no_vum_data_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell_no_vum},
+        });
+
+        SyntheticIsoDir diag_root{
+            .name = "",
+            .files =
+                {
+                    SyntheticIsoFile{
+                        .name = "SYSTEM.CNF",
+                        .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                    },
+                    SyntheticIsoFile{
+                        .name = "SCUS_972.64",
+                        .payload = Bytes("synthetic boot placeholder"),
+                    },
+                },
+            .subdirs =
+                {
+                    SyntheticIsoDir{
+                        .name = "GAMEDATA",
+                        .files = {},
+                        .subdirs =
+                            {
+                                SyntheticIsoDir{
+                                    .name = "MINSK",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop3},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG", .payload = diag_data_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "MALFORM1",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop3},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = diag_malformed_vums_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "BADDATA",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = Bytes("not-a-valid-data-hog")},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "BADCELL",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop2},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = diag_corrupt_cell_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "NOVUM1",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop1},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = diag_no_vum_data_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                            },
+                    },
+                },
+        };
+
+        const auto diag_iso_path = iso_dir / (sentinel + "-visual-diag.iso");
+        Check(WriteBytes(diag_iso_path, BuildSyntheticIso9660Image(diag_root)),
+            "visual-geometry diagnostic synthetic ISO image is written");
+
+        auto diag_service = omega::content::GameDataService::Open({.root = diag_iso_path});
+        Check(diag_service.has_value(), "visual-geometry diagnostic ISO service opens");
+        if (diag_service)
+        {
+            auto manifest = diag_service->LoadLevelManifest("minsk");
+            Check(manifest && manifest->terrain_cells.size() == 3U,
+                "diagnostic 3-cell ISO manifest loads cleanly");
+            if (manifest)
+            {
+                // Strict loader fails closed on UnsupportedVariant in cell 1.
+                auto strict_res = diag_service->LoadLevelVisualGeometry(*manifest);
+                CheckDecodeError(strict_res, omega::asset::DecodeErrorCode::UnsupportedVariant,
+                    "strict LoadLevelVisualGeometry still fails closed on UnsupportedVariant cell");
+
+                // Fail-soft diagnostic loader returns cells 0 and 2 and counts cell 1 honestly.
+                auto diag_res = diag_service->LoadLevelVisualGeometryDiagnostic(*manifest);
+                Check(diag_res.has_value(),
+                    "LoadLevelVisualGeometryDiagnostic succeeds across mixed UnsupportedVariant cells");
+                if (diag_res)
+                {
+                    check_reconciled(*diag_res,
+                        "diagnostic report reconciles decoded + skipped counters to manifest total");
+                    Check(diag_res->total_manifest_cells == 3U &&
+                              diag_res->cells_attempted == 3U &&
+                              diag_res->decoded_cells == 2U &&
+                              diag_res->unsupported_variant_cells == 1U &&
+                              diag_res->malformed_cells == 0U &&
+                              diag_res->limit_skipped_cells == 0U &&
+                              !diag_res->truncated_by_budget &&
+                              diag_res->decoded_cell_indices ==
+                                  std::vector<std::uint32_t>{0U, 2U} &&
+                              diag_res->geometry.terrain_cells.size() == 2U,
+                        "diagnostic report records exact counts and preserves cell indices {0, 2}");
+                    if (diag_res->geometry.terrain_cells.size() == 2U)
+                    {
+                        const auto& c0 = diag_res->geometry.terrain_cells[0];
+                        const auto& c2 = diag_res->geometry.terrain_cells[1];
+                        Check(c0.meshes.size() == 1U && c0.meshes[0].positions.size() == 3U &&
+                                  c0.meshes[0].triangle_indices.size() == 3U &&
+                                  std::fabs(c0.meshes[0].positions[0].x - 4.0F) < 0.02F,
+                            "diagnostic cell 0 preserves expected decoded geometry");
+                        Check(c2.meshes.size() == 1U && c2.meshes[0].positions.size() == 4U &&
+                                  c2.meshes[0].triangle_indices.size() == 6U &&
+                                  std::fabs(c2.meshes[0].positions[0].x - (-8.0F)) < 0.02F,
+                            "diagnostic cell 2 preserves expected decoded geometry");
+                    }
+                }
+
+                // max_cells = 1 caps attempted cells and reconciles remaining cells to limit_skipped.
+                auto capped1 = diag_service->LoadLevelVisualGeometryDiagnostic(*manifest, 1U);
+                Check(capped1.has_value(),
+                    "LoadLevelVisualGeometryDiagnostic max_cells=1 succeeds");
+                if (capped1)
+                {
+                    check_reconciled(*capped1,
+                        "max_cells=1 diagnostic report reconciles to total_manifest_cells");
+                    Check(capped1->total_manifest_cells == 3U &&
+                              capped1->cells_attempted == 1U &&
+                              capped1->decoded_cells == 1U &&
+                              capped1->unsupported_variant_cells == 0U &&
+                              capped1->malformed_cells == 0U &&
+                              capped1->limit_skipped_cells == 2U &&
+                              capped1->truncated_by_budget &&
+                              capped1->decoded_cell_indices == std::vector<std::uint32_t>{0U} &&
+                              capped1->geometry.terrain_cells.size() == 1U,
+                        "max_cells=1 returns cell 0, skips 2 cells, and sets truncated_by_budget");
+                }
+
+                // Empty manifest succeeds with zero counts and no truncation.
+                auto empty_manifest = *manifest;
+                empty_manifest.terrain_cells.clear();
+                auto empty_diag =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(empty_manifest);
+                Check(empty_diag && empty_diag->total_manifest_cells == 0U &&
+                          empty_diag->cells_attempted == 0U &&
+                          empty_diag->decoded_cells == 0U &&
+                          empty_diag->unsupported_variant_cells == 0U &&
+                          empty_diag->malformed_cells == 0U &&
+                          empty_diag->limit_skipped_cells == 0U &&
+                          !empty_diag->truncated_by_budget &&
+                          empty_diag->decoded_cell_indices.empty() &&
+                          empty_diag->geometry.terrain_cells.empty(),
+                    "empty manifest produces clean zeroed diagnostic report");
+
+                // Tight decode_limits.maximum_output_bytes keeps cell 0 and skips over-budget cells.
+                constexpr std::uint64_t cell0_output_bytes =
+                    sizeof(omega::retail::VumVisualGeometryIR) +
+                    sizeof(omega::retail::VumVisualMeshIR) +
+                    3U * (sizeof(omega::asset::Float3IR) + sizeof(std::array<float, 2>) +
+                             sizeof(omega::asset::Float3IR)) +
+                    3U * sizeof(std::uint32_t);
+                {
+                    // Exact fit for cell 0 plus root struct for cell 1, too small for cell 2 mesh.
+                    auto tight_out_cfg =
+                        omega::content::GameDataServiceConfig{.root = diag_iso_path};
+                    tight_out_cfg.decode_limits.maximum_output_bytes =
+                        sizeof(omega::content::LevelVisualGeometryIR) + cell0_output_bytes +
+                        sizeof(omega::retail::VumVisualGeometryIR);
+                    auto tight_out_svc =
+                        omega::content::GameDataService::Open(std::move(tight_out_cfg));
+                    Check(tight_out_svc.has_value(),
+                        "tight output-budget diagnostic ISO service opens");
+                    if (tight_out_svc)
+                    {
+                        auto tight_res =
+                            tight_out_svc->LoadLevelVisualGeometryDiagnostic(*manifest);
+                        Check(tight_res.has_value(),
+                            "tight maximum_output_bytes diagnostic call succeeds with partial cells");
+                        if (tight_res)
+                        {
+                            check_reconciled(*tight_res,
+                                "tight output-budget report reconciles to total_manifest_cells");
+                            Check(tight_res->total_manifest_cells == 3U &&
+                                      tight_res->cells_attempted == 3U &&
+                                      tight_res->decoded_cells == 1U &&
+                                      tight_res->unsupported_variant_cells == 1U &&
+                                      tight_res->malformed_cells == 0U &&
+                                      tight_res->limit_skipped_cells == 1U &&
+                                      tight_res->truncated_by_budget &&
+                                      tight_res->decoded_cell_indices ==
+                                          std::vector<std::uint32_t>{0U} &&
+                                      tight_res->geometry.terrain_cells.size() == 1U,
+                                "tight output budget retains cell 0, classifies cell 1 unsupported, and skips cell 2");
+                        }
+                    }
+                }
+                {
+                    // Exact fit for cell 0 only (zero output headroom left after cell 0).
+                    auto exact_cell0_cfg =
+                        omega::content::GameDataServiceConfig{.root = diag_iso_path};
+                    exact_cell0_cfg.decode_limits.maximum_output_bytes =
+                        sizeof(omega::content::LevelVisualGeometryIR) + cell0_output_bytes;
+                    auto exact_cell0_svc =
+                        omega::content::GameDataService::Open(std::move(exact_cell0_cfg));
+                    Check(exact_cell0_svc.has_value(),
+                        "exact-cell0 output-budget diagnostic ISO service opens");
+                    if (exact_cell0_svc)
+                    {
+                        auto exact_res =
+                            exact_cell0_svc->LoadLevelVisualGeometryDiagnostic(*manifest);
+                        Check(exact_res.has_value(),
+                            "exact-cell0 output budget returns cell 0 and skips remaining cells");
+                        if (exact_res)
+                        {
+                            check_reconciled(*exact_res,
+                                "exact-cell0 report reconciles to total_manifest_cells");
+                            Check(exact_res->decoded_cells == 1U &&
+                                      exact_res->limit_skipped_cells == 2U &&
+                                      exact_res->truncated_by_budget &&
+                                      exact_res->decoded_cell_indices ==
+                                          std::vector<std::uint32_t>{0U},
+                                "zero remaining output bytes skips subsequent cells without error");
+                        }
+                    }
+                }
+
+                // Tight maximum_nested_hog_bytes skips oversized cell 2 while retaining cell 0.
+                {
+                    auto nested_cap_cfg =
+                        omega::content::GameDataServiceConfig{.root = diag_iso_path};
+                    nested_cap_cfg.maximum_nested_hog_bytes =
+                        std::max(diag_cell0.size(), diag_cell1_unsupported.size());
+                    Check(diag_cell2.size() > nested_cap_cfg.maximum_nested_hog_bytes,
+                        "diagnostic cell 2 exceeds nested-HOG cap chosen from cells 0 and 1");
+                    auto nested_cap_svc =
+                        omega::content::GameDataService::Open(std::move(nested_cap_cfg));
+                    Check(nested_cap_svc.has_value(),
+                        "nested-HOG cap diagnostic ISO service opens");
+                    if (nested_cap_svc)
+                    {
+                        auto nested_res =
+                            nested_cap_svc->LoadLevelVisualGeometryDiagnostic(*manifest);
+                        Check(nested_res.has_value(),
+                            "nested-HOG cap skips oversized cell and retains smaller cells");
+                        if (nested_res)
+                        {
+                            check_reconciled(*nested_res,
+                                "nested-HOG cap report reconciles to total_manifest_cells");
+                            Check(nested_res->decoded_cells == 1U &&
+                                      nested_res->unsupported_variant_cells == 1U &&
+                                      nested_res->limit_skipped_cells == 1U &&
+                                      nested_res->truncated_by_budget &&
+                                      nested_res->decoded_cell_indices ==
+                                          std::vector<std::uint32_t>{0U},
+                                "nested-HOG cap skips cell 2 atomically and counts it as limit_skipped");
+                        }
+                    }
+                }
+            }
+
+            // Malformed / truncated VUM payloads are counted under malformed_cells.
+            auto malform_manifest = diag_service->LoadLevelManifest("malform1");
+            Check(malform_manifest && malform_manifest->terrain_cells.size() == 3U,
+                "malformed-VUM 3-cell manifest loads");
+            if (malform_manifest)
+            {
+                auto malform_diag =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(*malform_manifest);
+                Check(malform_diag.has_value(),
+                    "diagnostic loader skips truncated and malformed VUM payloads");
+                if (malform_diag)
+                {
+                    check_reconciled(*malform_diag,
+                        "malformed-VUM diagnostic report reconciles to total_manifest_cells");
+                    Check(malform_diag->total_manifest_cells == 3U &&
+                              malform_diag->cells_attempted == 3U &&
+                              malform_diag->decoded_cells == 1U &&
+                              malform_diag->unsupported_variant_cells == 0U &&
+                              malform_diag->malformed_cells == 2U &&
+                              malform_diag->limit_skipped_cells == 0U &&
+                              !malform_diag->truncated_by_budget &&
+                              malform_diag->decoded_cell_indices ==
+                                  std::vector<std::uint32_t>{0U},
+                        "truncated and out-of-range-anchor VUM cells count as malformed_cells");
+                }
+            }
+
+            // Container/archive corruption and broken references still fail closed.
+            if (manifest)
+            {
+                auto bad_data_manifest = *manifest;
+                bad_data_manifest.data_hog_source.game_path = "GAMEDATA/BADDATA/DATA.HOG";
+                auto bad_data_res =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(bad_data_manifest);
+                CheckError(bad_data_res, omega::content::GameDataErrorCode::MalformedArchive,
+                    "diagnostic loader fails closed with MalformedArchive on corrupt DATA.HOG");
+                if (!bad_data_res)
+                    check_no_host_path(
+                        bad_data_res.error(), "corrupt DATA.HOG error omits host path");
+
+                auto missing_cell_manifest = *manifest;
+                missing_cell_manifest.terrain_cells[1].data_hog_entry = "MISSING.HOG";
+                auto missing_cell_res =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(missing_cell_manifest);
+                CheckDecodeError(missing_cell_res, omega::asset::DecodeErrorCode::InvalidReference,
+                    "diagnostic loader fails closed with DecodeFailed on missing cell entry");
+                if (!missing_cell_res)
+                    check_no_host_path(
+                        missing_cell_res.error(), "missing cell entry error omits host path");
+            }
+
+            auto bad_cell_manifest = diag_service->LoadLevelManifest("badcell");
+            Check(bad_cell_manifest.has_value(), "corrupt cell-HOG manifest loads");
+            if (bad_cell_manifest)
+            {
+                auto res = diag_service->LoadLevelVisualGeometryDiagnostic(*bad_cell_manifest);
+                CheckError(res, omega::content::GameDataErrorCode::MalformedArchive,
+                    "diagnostic loader fails closed with MalformedArchive on corrupt cell HOG");
+                if (!res)
+                    check_no_host_path(res.error(), "corrupt cell HOG error omits host path");
+            }
+
+            auto no_vum_manifest = diag_service->LoadLevelManifest("novum1");
+            Check(no_vum_manifest.has_value(), "missing VUM-member manifest loads");
+            if (no_vum_manifest)
+            {
+                auto res = diag_service->LoadLevelVisualGeometryDiagnostic(*no_vum_manifest);
+                CheckDecodeError(res, omega::asset::DecodeErrorCode::InvalidReference,
+                    "diagnostic loader fails closed with DecodeFailed when cell HOG lacks VUM");
+                if (!res)
+                    check_no_host_path(res.error(), "missing VUM member error omits host path");
+            }
+
+            // Moved-from service fails closed with ForeignService.
+            if (manifest)
+            {
+                omega::content::GameDataService moved_diag_service = std::move(*diag_service);
+                (void)moved_diag_service;
+                auto moved_res = diag_service->LoadLevelVisualGeometryDiagnostic(*manifest);
+                CheckError(moved_res, omega::content::GameDataErrorCode::ForeignService,
+                    "moved-from service LoadLevelVisualGeometryDiagnostic fails with ForeignService");
+                if (!moved_res)
+                    check_no_host_path(
+                        moved_res.error(), "moved-from diagnostic error omits host path");
             }
         }
     }

@@ -1,5 +1,6 @@
 #include "omega/content/game_data_service.h"
 #include "omega/content/level_render_bridge.h"
+#include "omega/retail/frontend_tdx_decoder.h"
 
 #include <array>
 #include <chrono>
@@ -660,6 +661,679 @@ void TestOutOfRangeEnumsAndTextureStoreLookup()
 
     std::filesystem::remove_all(root, ec);
 }
+
+std::uint8_t ExpectedScaledAlpha(const std::uint8_t raw_alpha, const DiagnosticAlphaScale scale)
+{
+    switch (scale)
+    {
+    case DiagnosticAlphaScale::Verbatim8Bit:
+        return raw_alpha;
+    case DiagnosticAlphaScale::Ps2GsDoubleClamped: {
+        const unsigned doubled = static_cast<unsigned>(raw_alpha) * 2U;
+        return doubled >= 255U ? static_cast<std::uint8_t>(255U)
+                               : static_cast<std::uint8_t>(doubled);
+    }
+    case DiagnosticAlphaScale::Opaque255:
+        return 255U;
+    case DiagnosticAlphaScale::Unassigned:
+        return 0U;
+    }
+    return 0U;
+}
+
+std::uint16_t ComputeEvenGsTexBufferWidth(const std::uint32_t out_width)
+{
+    std::uint32_t bw = (out_width + 63U) / 64U;
+    if (bw < 2U)
+        bw = 2U;
+    if ((bw & 1U) != 0U)
+        ++bw;
+    return static_cast<std::uint16_t>(bw);
+}
+
+std::vector<std::array<std::byte, 4>> MakeDistinguishingPalette(const std::size_t entry_count)
+{
+    std::vector<std::array<std::byte, 4>> entries(entry_count);
+    for (std::size_t i = 0U; i < entry_count; ++i)
+    {
+        const auto r = static_cast<std::uint8_t>((i * 11U + 5U) & 0xFFU);
+        const auto g = static_cast<std::uint8_t>((i * 23U + 37U) & 0xFFU);
+        const auto b = static_cast<std::uint8_t>((i * 41U + 91U) & 0xFFU);
+        const auto a = static_cast<std::uint8_t>((i * 9U + 16U) & 0xFFU);
+        entries[i] = {std::byte{r}, std::byte{g}, std::byte{b}, std::byte{a}};
+    }
+    return entries;
+}
+
+std::vector<std::uint8_t> BuildExpectedIndexedRgba8(
+    const std::vector<std::uint8_t>& indices,
+    const std::vector<std::array<std::byte, 4>>& palette,
+    const DiagnosticChannelOrder channel_order,
+    const DiagnosticAlphaScale alpha_scale,
+    const DiagnosticPaletteOrder palette_order)
+{
+    std::vector<std::uint8_t> out(indices.size() * 4U);
+    for (std::size_t i = 0U; i < indices.size(); ++i)
+    {
+        std::size_t idx = static_cast<std::size_t>(indices[i]);
+        if (palette_order == DiagnosticPaletteOrder::Ps2Csm1BlockSwap)
+        {
+            const unsigned u = static_cast<unsigned>(indices[i]);
+            idx = static_cast<std::size_t>((u & 0xE7U) | ((u & 0x08U) << 1U) |
+                                           ((u & 0x10U) >> 1U));
+        }
+        const auto& e = palette[idx];
+        const auto c0 = std::to_integer<std::uint8_t>(e[0]);
+        const auto c1 = std::to_integer<std::uint8_t>(e[1]);
+        const auto c2 = std::to_integer<std::uint8_t>(e[2]);
+        const auto c3 = std::to_integer<std::uint8_t>(e[3]);
+        const bool is_bgra = channel_order == DiagnosticChannelOrder::Bgra;
+        out[i * 4U + 0U] = is_bgra ? c2 : c0;
+        out[i * 4U + 1U] = c1;
+        out[i * 4U + 2U] = is_bgra ? c0 : c2;
+        out[i * 4U + 3U] = ExpectedScaledAlpha(c3, alpha_scale);
+    }
+    return out;
+}
+
+TextureStoragePlaneIR MakeSwizzledIndexed8Plane(const std::uint32_t width,
+                                                const std::uint32_t height,
+                                                const std::vector<std::uint8_t>& indices)
+{
+    const std::uint32_t upload_w = width / 2U;
+    const std::uint32_t upload_h = height / 2U;
+    const std::uint16_t tex_bw = ComputeEvenGsTexBufferWidth(width);
+    const std::uint16_t upload_bw = static_cast<std::uint16_t>(tex_bw / 2U);
+    const std::size_t pages =
+        (static_cast<std::size_t>((height - 1U) / 64U) * upload_bw) +
+        static_cast<std::size_t>((width - 1U) / 128U) + 1U;
+    std::vector<std::byte> gs_mem(pages * 8192U, std::byte{0});
+
+    for (std::uint32_t y = 0U; y < height; ++y)
+    {
+        for (std::uint32_t x = 0U; x < width; ++x)
+        {
+            const auto addr = GsPsmt8ByteAddress(0U, tex_bw, x, y);
+            Check(addr.has_value() && *addr < gs_mem.size(),
+                  "synthetic PSMT8 swizzle address in range");
+            if (addr && *addr < gs_mem.size())
+                gs_mem[*addr] = std::byte{indices[static_cast<std::size_t>(y) * width + x]};
+        }
+    }
+
+    TextureStoragePlaneIR plane;
+    plane.width = upload_w;
+    plane.height = upload_h;
+    plane.element_encoding = TextureTransferElementEncoding::Packed32;
+    plane.bytes.resize(static_cast<std::size_t>(upload_w) * upload_h * 4U);
+    std::size_t dst = 0U;
+    for (std::uint32_t uy = 0U; uy < upload_h; ++uy)
+    {
+        for (std::uint32_t ux = 0U; ux < upload_w; ++ux)
+        {
+            const auto word_addr = GsPsmct32WordAddress(0U, upload_bw, ux, uy);
+            Check(word_addr.has_value() &&
+                      static_cast<std::size_t>(*word_addr) * 4U + 4U <= gs_mem.size(),
+                  "synthetic PSMCT32 readback address in range (Indexed8)");
+            if (word_addr && static_cast<std::size_t>(*word_addr) * 4U + 4U <= gs_mem.size())
+            {
+                const std::size_t src = static_cast<std::size_t>(*word_addr) * 4U;
+                plane.bytes[dst + 0U] = gs_mem[src + 0U];
+                plane.bytes[dst + 1U] = gs_mem[src + 1U];
+                plane.bytes[dst + 2U] = gs_mem[src + 2U];
+                plane.bytes[dst + 3U] = gs_mem[src + 3U];
+            }
+            dst += 4U;
+        }
+    }
+    return plane;
+}
+
+TextureStoragePlaneIR MakeSwizzledIndexed4Plane(const std::uint32_t width,
+                                                const std::uint32_t height,
+                                                const std::vector<std::uint8_t>& indices)
+{
+    const std::uint32_t upload_w = width / 2U;
+    const std::uint32_t upload_h = height / 4U;
+    const std::uint16_t tex_bw = ComputeEvenGsTexBufferWidth(width);
+    const std::uint16_t upload_bw = static_cast<std::uint16_t>(tex_bw / 2U);
+    const std::size_t pages =
+        (static_cast<std::size_t>((height - 1U) / 128U) * upload_bw) +
+        static_cast<std::size_t>((width - 1U) / 128U) + 1U;
+    std::vector<std::byte> gs_mem(pages * 8192U, std::byte{0});
+
+    for (std::uint32_t y = 0U; y < height; ++y)
+    {
+        for (std::uint32_t x = 0U; x < width; ++x)
+        {
+            const auto nibble_addr = GsPsmt4NibbleAddress(0U, tex_bw, x, y);
+            const std::size_t byte_addr =
+                nibble_addr.has_value() ? static_cast<std::size_t>(*nibble_addr >> 1U) : gs_mem.size();
+            Check(nibble_addr.has_value() && byte_addr < gs_mem.size(),
+                  "synthetic PSMT4 swizzle address in range");
+            if (nibble_addr && byte_addr < gs_mem.size())
+            {
+                const std::uint8_t nibble =
+                    static_cast<std::uint8_t>(indices[static_cast<std::size_t>(y) * width + x] & 0x0FU);
+                std::uint8_t current = std::to_integer<std::uint8_t>(gs_mem[byte_addr]);
+                if ((*nibble_addr & 1U) == 0U)
+                    current = static_cast<std::uint8_t>((current & 0xF0U) | nibble);
+                else
+                    current = static_cast<std::uint8_t>((current & 0x0FU) | (nibble << 4U));
+                gs_mem[byte_addr] = std::byte{current};
+            }
+        }
+    }
+
+    TextureStoragePlaneIR plane;
+    plane.width = upload_w;
+    plane.height = upload_h;
+    plane.element_encoding = TextureTransferElementEncoding::Packed32;
+    plane.bytes.resize(static_cast<std::size_t>(upload_w) * upload_h * 4U);
+    std::size_t dst = 0U;
+    for (std::uint32_t uy = 0U; uy < upload_h; ++uy)
+    {
+        for (std::uint32_t ux = 0U; ux < upload_w; ++ux)
+        {
+            const auto word_addr = GsPsmct32WordAddress(0U, upload_bw, ux, uy);
+            Check(word_addr.has_value() &&
+                      static_cast<std::size_t>(*word_addr) * 4U + 4U <= gs_mem.size(),
+                  "synthetic PSMCT32 readback address in range (Indexed4)");
+            if (word_addr && static_cast<std::size_t>(*word_addr) * 4U + 4U <= gs_mem.size())
+            {
+                const std::size_t src = static_cast<std::size_t>(*word_addr) * 4U;
+                plane.bytes[dst + 0U] = gs_mem[src + 0U];
+                plane.bytes[dst + 1U] = gs_mem[src + 1U];
+                plane.bytes[dst + 2U] = gs_mem[src + 2U];
+                plane.bytes[dst + 3U] = gs_mem[src + 3U];
+            }
+            dst += 4U;
+        }
+    }
+    return plane;
+}
+
+void TestExpandPacked32()
+{
+    TextureStorageIR storage;
+    storage.width = 2U;
+    storage.height = 2U;
+    storage.sample_encoding = TextureSampleEncoding::Packed32;
+
+    TextureStorageBlockIR block;
+    TextureStoragePlaneIR plane;
+    plane.width = 2U;
+    plane.height = 2U;
+    plane.element_encoding = TextureTransferElementEncoding::Packed32;
+    plane.bytes = {
+        std::byte{10},  std::byte{20},  std::byte{30},  std::byte{0x00},
+        std::byte{40},  std::byte{50},  std::byte{60},  std::byte{0x40},
+        std::byte{70},  std::byte{80},  std::byte{90},  std::byte{0x80},
+        std::byte{100}, std::byte{110}, std::byte{120}, std::byte{0xC0},
+    };
+    block.planes.push_back(std::move(plane));
+    storage.blocks.push_back(std::move(block));
+
+    // Unassigned and out-of-range axes fail closed.
+    {
+        DiagnosticProjectionPolicy pol{};
+        const auto res = ExpandTextureStorageToRgba8(storage, pol);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Packed32 rejects unassigned channel and alpha policies");
+    }
+    {
+        DiagnosticProjectionPolicy pol{};
+        pol.packed32_channel_order = DiagnosticChannelOrder::Rgba;
+        const auto res = ExpandTextureStorageToRgba8(storage, pol);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Packed32 rejects unassigned alpha_scale");
+    }
+    {
+        DiagnosticProjectionPolicy pol{};
+        pol.packed32_channel_order = static_cast<DiagnosticChannelOrder>(99U);
+        pol.packed32_alpha_scale = DiagnosticAlphaScale::Verbatim8Bit;
+        const auto res = ExpandTextureStorageToRgba8(storage, pol);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Packed32 rejects out-of-range channel_order enum");
+    }
+    {
+        DiagnosticProjectionPolicy pol{};
+        pol.packed32_channel_order = DiagnosticChannelOrder::Rgba;
+        pol.packed32_alpha_scale = static_cast<DiagnosticAlphaScale>(99U);
+        const auto res = ExpandTextureStorageToRgba8(storage, pol);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Packed32 rejects out-of-range alpha_scale enum");
+    }
+
+    // RGBA + Verbatim8Bit
+    {
+        DiagnosticProjectionPolicy pol{};
+        pol.packed32_channel_order = DiagnosticChannelOrder::Rgba;
+        pol.packed32_alpha_scale = DiagnosticAlphaScale::Verbatim8Bit;
+        const auto res = ExpandTextureStorageToRgba8(storage, pol);
+        Check(res.has_value() && res->width == 2U && res->height == 2U &&
+                  res->rgba8_pixels ==
+                      std::vector<std::uint8_t>({
+                          10,  20,  30,  0x00,
+                          40,  50,  60,  0x40,
+                          70,  80,  90,  0x80,
+                          100, 110, 120, 0xC0,
+                      }),
+              "Packed32 RGBA + Verbatim8Bit expands accurately");
+    }
+
+    // BGRA + Ps2GsDoubleClamped
+    {
+        DiagnosticProjectionPolicy pol{};
+        pol.packed32_channel_order = DiagnosticChannelOrder::Bgra;
+        pol.packed32_alpha_scale = DiagnosticAlphaScale::Ps2GsDoubleClamped;
+        const auto res = ExpandTextureStorageToRgba8(storage, pol);
+        Check(res.has_value() &&
+                  res->rgba8_pixels ==
+                      std::vector<std::uint8_t>({
+                          30,  20,  10,  0x00,
+                          60,  50,  40,  0x80,
+                          90,  80,  70,  0xFF,
+                          120, 110, 100, 0xFF,
+                      }),
+              "Packed32 BGRA + Ps2GsDoubleClamped expands accurately");
+    }
+
+    // RGBA + Opaque255
+    {
+        DiagnosticProjectionPolicy pol{};
+        pol.packed32_channel_order = DiagnosticChannelOrder::Rgba;
+        pol.packed32_alpha_scale = DiagnosticAlphaScale::Opaque255;
+        const auto res = ExpandTextureStorageToRgba8(storage, pol);
+        Check(res.has_value() &&
+                  res->rgba8_pixels ==
+                      std::vector<std::uint8_t>({
+                          10,  20,  30,  255,
+                          40,  50,  60,  255,
+                          70,  80,  90,  255,
+                          100, 110, 120, 255,
+                      }),
+              "Packed32 RGBA + Opaque255 expands accurately");
+    }
+
+    // Wrong byte length fails closed.
+    {
+        TextureStorageIR bad = storage;
+        bad.blocks[0].planes[0].bytes.pop_back();
+        DiagnosticProjectionPolicy pol{};
+        pol.packed32_channel_order = DiagnosticChannelOrder::Rgba;
+        pol.packed32_alpha_scale = DiagnosticAlphaScale::Verbatim8Bit;
+        const auto res = ExpandTextureStorageToRgba8(bad, pol);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Packed32 rejects truncated byte buffer");
+    }
+}
+
+void TestExpandIndexed8Packed32RoundTrip()
+{
+    const auto palette_entries = MakeDistinguishingPalette(256U);
+
+    auto run_case = [&](const std::uint32_t width,
+                        const std::uint32_t height,
+                        const DiagnosticChannelOrder channel_order,
+                        const DiagnosticAlphaScale alpha_scale,
+                        const DiagnosticPaletteOrder palette_order,
+                        const std::string_view label) {
+        std::vector<std::uint8_t> indices(static_cast<std::size_t>(width) * height);
+        for (std::uint32_t y = 0U; y < height; ++y)
+        {
+            for (std::uint32_t x = 0U; x < width; ++x)
+            {
+                indices[static_cast<std::size_t>(y) * width + x] = static_cast<std::uint8_t>(
+                    (x * 7U + y * 13U + (x / 16U) * 31U + (y / 16U) * 53U) & 0xFFU);
+            }
+        }
+
+        TextureStorageIR storage;
+        storage.width = width;
+        storage.height = height;
+        storage.sample_encoding = TextureSampleEncoding::Indexed8;
+        TextureStorageBlockIR block;
+        block.planes.push_back(MakeSwizzledIndexed8Plane(width, height, indices));
+        TexturePaletteStorageIR pal;
+        pal.width = 16U;
+        pal.height = 16U;
+        pal.entries = palette_entries;
+        block.palette = std::move(pal);
+        storage.blocks.push_back(std::move(block));
+
+        DiagnosticProjectionPolicy pol{};
+        pol.indexed_channel_order = channel_order;
+        pol.indexed_alpha_scale = alpha_scale;
+        pol.indexed8_palette_order = palette_order;
+        pol.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Ps2GsPsmct32;
+
+        const auto expanded = ExpandTextureStorageToRgba8(storage, pol);
+        const auto expected = BuildExpectedIndexedRgba8(
+            indices, palette_entries, channel_order, alpha_scale, palette_order);
+        Check(expanded.has_value() && expanded->width == width && expanded->height == height &&
+                  expanded->rgba8_pixels == expected,
+              label);
+    };
+
+    run_case(16U, 16U, DiagnosticChannelOrder::Rgba, DiagnosticAlphaScale::Verbatim8Bit,
+             DiagnosticPaletteOrder::Linear,
+             "Indexed8+Packed32 16x16 Linear RGBA Verbatim8Bit bit-exact round-trip");
+    run_case(32U, 32U, DiagnosticChannelOrder::Rgba, DiagnosticAlphaScale::Verbatim8Bit,
+             DiagnosticPaletteOrder::Linear,
+             "Indexed8+Packed32 32x32 Linear RGBA Verbatim8Bit bit-exact round-trip");
+    run_case(32U, 32U, DiagnosticChannelOrder::Bgra, DiagnosticAlphaScale::Ps2GsDoubleClamped,
+             DiagnosticPaletteOrder::Ps2Csm1BlockSwap,
+             "Indexed8+Packed32 32x32 CSM1 BGRA Ps2GsDoubleClamped bit-exact round-trip");
+    run_case(128U, 128U, DiagnosticChannelOrder::Rgba, DiagnosticAlphaScale::Opaque255,
+             DiagnosticPaletteOrder::Linear,
+             "Indexed8+Packed32 128x128 Linear RGBA Opaque255 bit-exact round-trip");
+    run_case(128U, 128U, DiagnosticChannelOrder::Rgba, DiagnosticAlphaScale::Ps2GsDoubleClamped,
+             DiagnosticPaletteOrder::Ps2Csm1BlockSwap,
+             "Indexed8+Packed32 128x128 CSM1 RGBA Ps2GsDoubleClamped bit-exact round-trip");
+    run_case(192U, 128U, DiagnosticChannelOrder::Rgba, DiagnosticAlphaScale::Verbatim8Bit,
+             DiagnosticPaletteOrder::Ps2Csm1BlockSwap,
+             "Indexed8+Packed32 192x128 CSM1 RGBA Verbatim8Bit odd-bw rounding round-trip");
+    run_case(256U, 128U, DiagnosticChannelOrder::Bgra, DiagnosticAlphaScale::Verbatim8Bit,
+             DiagnosticPaletteOrder::Linear,
+             "Indexed8+Packed32 256x128 Linear BGRA Verbatim8Bit bit-exact round-trip");
+    run_case(256U, 128U, DiagnosticChannelOrder::Rgba, DiagnosticAlphaScale::Verbatim8Bit,
+             DiagnosticPaletteOrder::Ps2Csm1BlockSwap,
+             "Indexed8+Packed32 256x128 CSM1 RGBA Verbatim8Bit bit-exact round-trip");
+
+    // Secondary plane (plane_index = 1U) smaller than storage.width x storage.height.
+    {
+        std::vector<std::uint8_t> idx_main(128U * 128U, 0U);
+        std::vector<std::uint8_t> idx_mip(64U * 64U);
+        for (std::size_t i = 0U; i < idx_mip.size(); ++i)
+            idx_mip[i] = static_cast<std::uint8_t>((i * 19U + 7U) & 0xFFU);
+
+        TextureStorageIR storage;
+        storage.width = 128U;
+        storage.height = 128U;
+        storage.sample_encoding = TextureSampleEncoding::Indexed8;
+        TextureStorageBlockIR block;
+        block.planes.push_back(MakeSwizzledIndexed8Plane(128U, 128U, idx_main));
+        block.planes.push_back(MakeSwizzledIndexed8Plane(64U, 64U, idx_mip));
+        TexturePaletteStorageIR pal;
+        pal.width = 16U;
+        pal.height = 16U;
+        pal.entries = palette_entries;
+        block.palette = std::move(pal);
+        storage.blocks.push_back(std::move(block));
+
+        DiagnosticProjectionPolicy pol{};
+        pol.plane_index = 1U;
+        pol.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+        pol.indexed_alpha_scale = DiagnosticAlphaScale::Verbatim8Bit;
+        pol.indexed8_palette_order = DiagnosticPaletteOrder::Ps2Csm1BlockSwap;
+        pol.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Ps2GsPsmct32;
+
+        const auto expanded = ExpandTextureStorageToRgba8(storage, pol);
+        const auto expected = BuildExpectedIndexedRgba8(
+            idx_mip, palette_entries, DiagnosticChannelOrder::Rgba,
+            DiagnosticAlphaScale::Verbatim8Bit, DiagnosticPaletteOrder::Ps2Csm1BlockSwap);
+        Check(expanded.has_value() && expanded->width == 64U && expanded->height == 64U &&
+                  expanded->rgba8_pixels == expected,
+              "Indexed8+Packed32 secondary plane (plane_index=1) expands bit-exact");
+    }
+}
+
+void TestExpandIndexed4Packed32RoundTrip()
+{
+    const auto palette_entries = MakeDistinguishingPalette(16U);
+
+    auto run_case = [&](const std::uint32_t width,
+                        const std::uint32_t height,
+                        const DiagnosticChannelOrder channel_order,
+                        const DiagnosticAlphaScale alpha_scale,
+                        const std::string_view label) {
+        std::vector<std::uint8_t> indices(static_cast<std::size_t>(width) * height);
+        for (std::uint32_t y = 0U; y < height; ++y)
+        {
+            for (std::uint32_t x = 0U; x < width; ++x)
+            {
+                indices[static_cast<std::size_t>(y) * width + x] = static_cast<std::uint8_t>(
+                    (x * 3U + y * 5U + (x / 16U) * 7U + (y / 16U) * 11U) & 0x0FU);
+            }
+        }
+
+        TextureStorageIR storage;
+        storage.width = width;
+        storage.height = height;
+        storage.sample_encoding = TextureSampleEncoding::Indexed4;
+        TextureStorageBlockIR block;
+        block.planes.push_back(MakeSwizzledIndexed4Plane(width, height, indices));
+        TexturePaletteStorageIR pal;
+        pal.width = 8U;
+        pal.height = 2U;
+        pal.entries = palette_entries;
+        block.palette = std::move(pal);
+        storage.blocks.push_back(std::move(block));
+
+        DiagnosticProjectionPolicy pol{};
+        pol.indexed_channel_order = channel_order;
+        pol.indexed_alpha_scale = alpha_scale;
+        pol.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Ps2GsPsmct32;
+        // Leave indexed4_nibble_order Unassigned to verify it is not required for PSMT4+PSMCT32.
+
+        const auto expanded = ExpandTextureStorageToRgba8(storage, pol);
+        const auto expected = BuildExpectedIndexedRgba8(
+            indices, palette_entries, channel_order, alpha_scale, DiagnosticPaletteOrder::Linear);
+        Check(expanded.has_value() && expanded->width == width && expanded->height == height &&
+                  expanded->rgba8_pixels == expected,
+              label);
+    };
+
+    run_case(32U, 32U, DiagnosticChannelOrder::Rgba, DiagnosticAlphaScale::Verbatim8Bit,
+             "Indexed4+Packed32 32x32 RGBA Verbatim8Bit bit-exact round-trip");
+    run_case(32U, 32U, DiagnosticChannelOrder::Bgra, DiagnosticAlphaScale::Ps2GsDoubleClamped,
+             "Indexed4+Packed32 32x32 BGRA Ps2GsDoubleClamped bit-exact round-trip");
+    run_case(64U, 64U, DiagnosticChannelOrder::Rgba, DiagnosticAlphaScale::Ps2GsDoubleClamped,
+             "Indexed4+Packed32 64x64 RGBA Ps2GsDoubleClamped bit-exact round-trip");
+    run_case(64U, 64U, DiagnosticChannelOrder::Bgra, DiagnosticAlphaScale::Opaque255,
+             "Indexed4+Packed32 64x64 BGRA Opaque255 bit-exact round-trip");
+    run_case(128U, 128U, DiagnosticChannelOrder::Rgba, DiagnosticAlphaScale::Verbatim8Bit,
+             "Indexed4+Packed32 128x128 RGBA Verbatim8Bit bit-exact round-trip");
+}
+
+void TestExpandPacked32SwizzleFailClosed()
+{
+    // Indexed8 + Packed32 fixture (32x32 -> upload 16x16 = 256 words = 1024 bytes).
+    TextureStorageIR idx8;
+    idx8.width = 32U;
+    idx8.height = 32U;
+    idx8.sample_encoding = TextureSampleEncoding::Indexed8;
+    {
+        TextureStorageBlockIR block;
+        TextureStoragePlaneIR plane;
+        plane.width = 16U;
+        plane.height = 16U;
+        plane.element_encoding = TextureTransferElementEncoding::Packed32;
+        plane.bytes.assign(16U * 16U * 4U, std::byte{0});
+        block.planes.push_back(std::move(plane));
+        TexturePaletteStorageIR pal;
+        pal.width = 16U;
+        pal.height = 16U;
+        pal.entries = MakeDistinguishingPalette(256U);
+        block.palette = std::move(pal);
+        idx8.blocks.push_back(std::move(block));
+    }
+
+    DiagnosticProjectionPolicy valid_idx8{};
+    valid_idx8.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+    valid_idx8.indexed_alpha_scale = DiagnosticAlphaScale::Verbatim8Bit;
+    valid_idx8.indexed8_palette_order = DiagnosticPaletteOrder::Linear;
+    valid_idx8.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Ps2GsPsmct32;
+
+    // Swizzle policy rejections for Indexed8+Packed32.
+    {
+        auto pol = valid_idx8;
+        pol.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Unassigned;
+        const auto res = ExpandTextureStorageToRgba8(idx8, pol);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Indexed8+Packed32 rejects Unassigned swizzle");
+    }
+    {
+        auto pol = valid_idx8;
+        pol.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Linear;
+        const auto res = ExpandTextureStorageToRgba8(idx8, pol);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Indexed8+Packed32 rejects Linear swizzle");
+    }
+    {
+        auto pol = valid_idx8;
+        pol.indexed_packed32_swizzle = static_cast<DiagnosticSwizzleOrder>(99U);
+        const auto res = ExpandTextureStorageToRgba8(idx8, pol);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Indexed8+Packed32 rejects out-of-range swizzle enum");
+    }
+
+    // Missing / wrong-size CLUT for Indexed8+Packed32.
+    {
+        auto bad = idx8;
+        bad.blocks[0].palette.reset();
+        const auto res = ExpandTextureStorageToRgba8(bad, valid_idx8);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Indexed8+Packed32 rejects missing CLUT");
+    }
+    {
+        auto bad = idx8;
+        bad.blocks[0].palette->entries.pop_back();
+        const auto res = ExpandTextureStorageToRgba8(bad, valid_idx8);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Indexed8+Packed32 rejects non-256 CLUT");
+    }
+
+    // Mismatched plane byte length & header dimensions for Indexed8+Packed32.
+    {
+        auto bad = idx8;
+        bad.blocks[0].planes[0].bytes.pop_back();
+        const auto res = ExpandTextureStorageToRgba8(bad, valid_idx8);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Indexed8+Packed32 rejects truncated plane bytes");
+    }
+    {
+        auto bad = idx8;
+        bad.width = 64U;
+        const auto res = ExpandTextureStorageToRgba8(bad, valid_idx8);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Indexed8+Packed32 rejects primary plane/storage dimension mismatch");
+    }
+
+    // Expanded output pixel limit enforced even when upload plane fits.
+    {
+        LevelRenderBridgeLimits tight{};
+        tight.max_texture_pixels = 512U; // upload 16*16=256 fits, expanded 32*32=1024 exceeds!
+        const auto res = ExpandTextureStorageToRgba8(idx8, valid_idx8, tight);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "Indexed8+Packed32 enforces max_texture_pixels on expanded output");
+    }
+    {
+        LevelRenderBridgeLimits tight{};
+        tight.max_output_bytes = 2048U; // upload 1024 fits, expanded 4096 exceeds!
+        const auto res = ExpandTextureStorageToRgba8(idx8, valid_idx8, tight);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "Indexed8+Packed32 enforces max_output_bytes on expanded output");
+    }
+
+    // Indexed4 + Packed32 fixture (32x32 -> upload 16x8 = 128 words = 512 bytes).
+    TextureStorageIR idx4;
+    idx4.width = 32U;
+    idx4.height = 32U;
+    idx4.sample_encoding = TextureSampleEncoding::Indexed4;
+    {
+        TextureStorageBlockIR block;
+        TextureStoragePlaneIR plane;
+        plane.width = 16U;
+        plane.height = 8U;
+        plane.element_encoding = TextureTransferElementEncoding::Packed32;
+        plane.bytes.assign(16U * 8U * 4U, std::byte{0});
+        block.planes.push_back(std::move(plane));
+        TexturePaletteStorageIR pal;
+        pal.width = 8U;
+        pal.height = 2U;
+        pal.entries = MakeDistinguishingPalette(16U);
+        block.palette = std::move(pal);
+        idx4.blocks.push_back(std::move(block));
+    }
+
+    DiagnosticProjectionPolicy valid_idx4{};
+    valid_idx4.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+    valid_idx4.indexed_alpha_scale = DiagnosticAlphaScale::Verbatim8Bit;
+    valid_idx4.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Ps2GsPsmct32;
+
+    // Swizzle policy rejections for Indexed4+Packed32.
+    {
+        auto pol = valid_idx4;
+        pol.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Unassigned;
+        const auto res = ExpandTextureStorageToRgba8(idx4, pol);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Indexed4+Packed32 rejects Unassigned swizzle");
+    }
+    {
+        auto pol = valid_idx4;
+        pol.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Linear;
+        const auto res = ExpandTextureStorageToRgba8(idx4, pol);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Indexed4+Packed32 rejects Linear swizzle");
+    }
+    {
+        auto pol = valid_idx4;
+        pol.indexed_packed32_swizzle = static_cast<DiagnosticSwizzleOrder>(99U);
+        const auto res = ExpandTextureStorageToRgba8(idx4, pol);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::InvalidPolicy,
+              "Indexed4+Packed32 rejects out-of-range swizzle enum");
+    }
+
+    // Missing / wrong-size CLUT for Indexed4+Packed32.
+    {
+        auto bad = idx4;
+        bad.blocks[0].palette.reset();
+        const auto res = ExpandTextureStorageToRgba8(bad, valid_idx4);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Indexed4+Packed32 rejects missing CLUT");
+    }
+    {
+        auto bad = idx4;
+        bad.blocks[0].palette->entries.pop_back();
+        const auto res = ExpandTextureStorageToRgba8(bad, valid_idx4);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Indexed4+Packed32 rejects non-16 CLUT");
+    }
+
+    // Mismatched plane byte length & header dimensions for Indexed4+Packed32.
+    {
+        auto bad = idx4;
+        bad.blocks[0].planes[0].bytes.push_back(std::byte{0});
+        const auto res = ExpandTextureStorageToRgba8(bad, valid_idx4);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Indexed4+Packed32 rejects oversized plane bytes");
+    }
+    {
+        auto bad = idx4;
+        bad.height = 64U;
+        const auto res = ExpandTextureStorageToRgba8(bad, valid_idx4);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::MalformedStorage,
+              "Indexed4+Packed32 rejects primary plane/storage dimension mismatch");
+    }
+
+    // Expanded output pixel & byte limits enforced even when upload plane fits.
+    {
+        LevelRenderBridgeLimits tight{};
+        tight.max_texture_pixels = 512U; // upload 16*8=128 fits, expanded 32*32=1024 exceeds!
+        const auto res = ExpandTextureStorageToRgba8(idx4, valid_idx4, tight);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "Indexed4+Packed32 enforces max_texture_pixels on expanded output");
+    }
+    {
+        LevelRenderBridgeLimits tight{};
+        tight.max_output_bytes = 2048U; // upload 512 fits, expanded 4096 exceeds!
+        const auto res = ExpandTextureStorageToRgba8(idx4, valid_idx4, tight);
+        Check(!res && res.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "Indexed4+Packed32 enforces max_output_bytes on expanded output");
+    }
+}
 } // namespace
 
 int main()
@@ -670,6 +1344,10 @@ int main()
     TestExpandIndexed8();
     TestExpandIndexed4AndLimits();
     TestOutOfRangeEnumsAndTextureStoreLookup();
+    TestExpandPacked32();
+    TestExpandIndexed8Packed32RoundTrip();
+    TestExpandIndexed4Packed32RoundTrip();
+    TestExpandPacked32SwizzleFailClosed();
 
     if (g_failures == 0)
     {
