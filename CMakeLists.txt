@@ -154,6 +154,7 @@ add_library(omega_gameplay STATIC
     native/src/gameplay/mission_trigger.cpp
     native/src/gameplay/npc_ai.cpp
     native/src/gameplay/objective_tracker.cpp
+    native/src/gameplay/spatial_bvh.cpp
 )
 target_include_directories(omega_gameplay PUBLIC native/include)
 target_link_libraries(omega_gameplay PUBLIC omega_simulation omega_assets)
@@ -1626,6 +1627,32 @@ if(BUILD_TESTING)
     add_test(NAME omega_animation_clip_tests
         COMMAND omega_animation_clip_tests)
     set_tests_properties(omega_animation_clip_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_spatial_bvh_tests
+        native/tests/spatial_bvh_tests.cpp
+    )
+    target_link_libraries(omega_spatial_bvh_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_spatial_bvh_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_spatial_bvh_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_spatial_bvh_tests
+        COMMAND omega_spatial_bvh_tests)
+    set_tests_properties(omega_spatial_bvh_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_interchange_exporters_tests
         native/tests/interchange_exporters_tests.cpp
