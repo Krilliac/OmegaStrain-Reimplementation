@@ -1,0 +1,717 @@
+#include "briefing_controls_panel.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace omega::app
+{
+namespace
+{
+constexpr std::size_t kMaxSceneIdBytes = 64U;
+constexpr std::size_t kMaxDisplayLabelBytes = 64U;
+constexpr std::size_t kMaxRelativePackagePathBytes = 256U;
+
+constexpr std::array<runtime::NeutralKeyCode, 27U> kCycleableKeys{{
+    runtime::NeutralKeyCode::W,
+    runtime::NeutralKeyCode::A,
+    runtime::NeutralKeyCode::S,
+    runtime::NeutralKeyCode::D,
+    runtime::NeutralKeyCode::Q,
+    runtime::NeutralKeyCode::E,
+    runtime::NeutralKeyCode::R,
+    runtime::NeutralKeyCode::F,
+    runtime::NeutralKeyCode::V,
+    runtime::NeutralKeyCode::Up,
+    runtime::NeutralKeyCode::Down,
+    runtime::NeutralKeyCode::Left,
+    runtime::NeutralKeyCode::Right,
+    runtime::NeutralKeyCode::Space,
+    runtime::NeutralKeyCode::Enter,
+    runtime::NeutralKeyCode::Escape,
+    runtime::NeutralKeyCode::Backspace,
+    runtime::NeutralKeyCode::Tab,
+    runtime::NeutralKeyCode::LeftShift,
+    runtime::NeutralKeyCode::LeftCtrl,
+    runtime::NeutralKeyCode::BracketLeft,
+    runtime::NeutralKeyCode::BracketRight,
+    runtime::NeutralKeyCode::PageUp,
+    runtime::NeutralKeyCode::PageDown,
+    runtime::NeutralKeyCode::Key0,
+    runtime::NeutralKeyCode::Key1,
+    runtime::NeutralKeyCode::Key2,
+}};
+
+[[nodiscard]] BriefingSceneError MakeSceneError(
+    const BriefingSceneErrorCode code, const std::string_view message)
+{
+    return BriefingSceneError{
+        .code = code,
+        .message = std::string(message),
+    };
+}
+
+[[nodiscard]] bool IsValidSceneId(const std::string_view scene_id) noexcept
+{
+    if (scene_id.empty() || scene_id.size() > kMaxSceneIdBytes)
+        return false;
+    for (const char ch : scene_id)
+    {
+        const bool is_alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+        const bool is_digit = (ch >= '0' && ch <= '9');
+        if (!is_alpha && !is_digit && ch != '_' && ch != '-')
+            return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsValidDisplayLabel(const std::string_view label) noexcept
+{
+    if (label.empty() || label.size() > kMaxDisplayLabelBytes)
+        return false;
+    bool has_visible = false;
+    for (const char ch : label)
+    {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20U || byte >= 0x7FU)
+            return false;
+        if (ch != ' ')
+            has_visible = true;
+    }
+    return has_visible;
+}
+
+[[nodiscard]] bool AsciiEqualIgnoreCase(
+    const std::string_view lhs, const std::string_view rhs) noexcept
+{
+    if (lhs.size() != rhs.size())
+        return false;
+    for (std::size_t i = 0U; i < lhs.size(); ++i)
+    {
+        char a = lhs[i];
+        char b = rhs[i];
+        if (a >= 'A' && a <= 'Z')
+            a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = static_cast<char>(b - 'A' + 'a');
+        if (a != b)
+            return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsWindowsReservedDeviceStem(const std::string_view stem) noexcept
+{
+    if (AsciiEqualIgnoreCase(stem, "con") || AsciiEqualIgnoreCase(stem, "prn") ||
+        AsciiEqualIgnoreCase(stem, "aux") || AsciiEqualIgnoreCase(stem, "nul"))
+    {
+        return true;
+    }
+    if (stem.size() == 4U && stem[3] >= '1' && stem[3] <= '9')
+    {
+        const std::string_view prefix = stem.substr(0U, 3U);
+        if (AsciiEqualIgnoreCase(prefix, "com") || AsciiEqualIgnoreCase(prefix, "lpt"))
+            return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsSafeRelativePackagePath(const std::string_view path) noexcept
+{
+    if (path.empty() || path.size() > kMaxRelativePackagePathBytes)
+        return false;
+    if (path.front() == '/' || path.front() == '\\' || path.back() == '/' || path.back() == '\\')
+        return false;
+
+    for (const char ch : path)
+    {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20U || byte >= 0x7FU)
+            return false;
+        if (ch == ':' || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' ||
+            ch == '*')
+        {
+            return false;
+        }
+    }
+
+    std::size_t cursor = 0U;
+    while (cursor < path.size())
+    {
+        std::size_t sep = cursor;
+        while (sep < path.size() && path[sep] != '/' && path[sep] != '\\')
+            ++sep;
+
+        const std::string_view segment = path.substr(cursor, sep - cursor);
+        if (segment.empty() || segment == "." || segment == "..")
+            return false;
+        if (segment.back() == ' ' || segment.back() == '.')
+            return false;
+
+        const std::size_t dot = segment.find('.');
+        const std::string_view stem =
+            dot == std::string_view::npos ? segment : segment.substr(0U, dot);
+        if (IsWindowsReservedDeviceStem(stem))
+            return false;
+
+        if (sep == path.size())
+            break;
+        cursor = sep + 1U;
+    }
+
+    try
+    {
+        const std::filesystem::path fs_path(path);
+        if (fs_path.empty() || fs_path.is_absolute() || fs_path.has_root_path() ||
+            fs_path.has_root_name() || fs_path.has_root_directory())
+        {
+            return false;
+        }
+        for (const auto &part : fs_path)
+        {
+            if (part == "." || part == "..")
+                return false;
+        }
+    }
+    catch (...)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+[[nodiscard]] std::string UppercaseAscii(const std::string_view input)
+{
+    std::string out;
+    out.reserve(input.size());
+    for (const char ch : input)
+    {
+        if (ch >= 'a' && ch <= 'z')
+            out.push_back(static_cast<char>(ch - 'a' + 'A'));
+        else
+            out.push_back(ch);
+    }
+    return out;
+}
+} // namespace
+
+std::string_view BriefingSceneErrorCodeName(const BriefingSceneErrorCode code) noexcept
+{
+    switch (code)
+    {
+    case BriefingSceneErrorCode::EmptyRoster:
+        return "empty-roster";
+    case BriefingSceneErrorCode::TooManyScenes:
+        return "too-many-scenes";
+    case BriefingSceneErrorCode::InvalidMissionSlot:
+        return "invalid-mission-slot";
+    case BriefingSceneErrorCode::DuplicateMissionSlot:
+        return "duplicate-mission-slot";
+    case BriefingSceneErrorCode::InvalidSceneId:
+        return "invalid-scene-id";
+    case BriefingSceneErrorCode::DuplicateSceneId:
+        return "duplicate-scene-id";
+    case BriefingSceneErrorCode::InvalidDisplayLabel:
+        return "invalid-display-label";
+    case BriefingSceneErrorCode::UnsafePackagePath:
+        return "unsafe-package-path";
+    case BriefingSceneErrorCode::InvalidPrerequisite:
+        return "invalid-prerequisite";
+    }
+    return "unknown";
+}
+
+std::vector<BriefingSceneEntry> DefaultProjectBriefingScenes()
+{
+    return {
+        BriefingSceneEntry{
+            .mission_slot = 0U,
+            .scene_id = "training_courtyard",
+            .display_label = "TRAINING COURTYARD",
+            .relative_package_path = "samples/sdk6/training_courtyard.ooscene",
+            .prereq_slots = {},
+            .prereq_count = 0U,
+        },
+        BriefingSceneEntry{
+            .mission_slot = 1U,
+            .scene_id = "dockyard_infiltration",
+            .display_label = "DOCKYARD INFILTRATION",
+            .relative_package_path = "samples/sdk6/dockyard_infiltration.ooscene",
+            .prereq_slots = {0U, 0U, 0U, 0U},
+            .prereq_count = 1U,
+        },
+        BriefingSceneEntry{
+            .mission_slot = 2U,
+            .scene_id = "research_facility",
+            .display_label = "RESEARCH FACILITY",
+            .relative_package_path = "samples/sdk6/research_facility.ooscene",
+            .prereq_slots = {1U, 0U, 0U, 0U},
+            .prereq_count = 1U,
+        },
+    };
+}
+
+BriefingRoomSession::BriefingRoomSession()
+    : scenes_(DefaultProjectBriefingScenes()),
+      selected_index_(0U),
+      progress_{},
+      summary_(profiles::ComputeCampaignSummary(progress_)),
+      brief_line_(profiles::FormatCampaignBriefLine(progress_))
+{
+}
+
+std::expected<void, BriefingSceneError> BriefingRoomSession::SetScenes(
+    std::vector<BriefingSceneEntry> scenes)
+{
+    if (scenes.empty())
+    {
+        return std::unexpected(MakeSceneError(
+            BriefingSceneErrorCode::EmptyRoster, "briefing scene roster must not be empty"));
+    }
+    if (scenes.size() > kMaxBriefingScenes)
+    {
+        return std::unexpected(MakeSceneError(
+            BriefingSceneErrorCode::TooManyScenes, "briefing scene roster exceeds maximum limit"));
+    }
+
+    std::uint64_t seen_slots = 0ULL;
+    for (std::size_t i = 0U; i < scenes.size(); ++i)
+    {
+        const BriefingSceneEntry &entry = scenes[i];
+        if (entry.mission_slot >= profiles::kCampaignProgressMaxMissions)
+        {
+            return std::unexpected(MakeSceneError(
+                BriefingSceneErrorCode::InvalidMissionSlot, "briefing mission slot is out of range"));
+        }
+        const std::uint64_t slot_bit = std::uint64_t{1U} << entry.mission_slot;
+        if ((seen_slots & slot_bit) != 0ULL)
+        {
+            return std::unexpected(MakeSceneError(
+                BriefingSceneErrorCode::DuplicateMissionSlot,
+                "briefing roster contains duplicate mission slot"));
+        }
+        seen_slots |= slot_bit;
+
+        if (!IsValidSceneId(entry.scene_id))
+        {
+            return std::unexpected(MakeSceneError(
+                BriefingSceneErrorCode::InvalidSceneId, "briefing scene identifier is invalid"));
+        }
+        for (std::size_t j = 0U; j < i; ++j)
+        {
+            if (scenes[j].scene_id == entry.scene_id)
+            {
+                return std::unexpected(MakeSceneError(
+                    BriefingSceneErrorCode::DuplicateSceneId,
+                    "briefing roster contains duplicate scene identifier"));
+            }
+        }
+
+        if (!IsValidDisplayLabel(entry.display_label))
+        {
+            return std::unexpected(MakeSceneError(
+                BriefingSceneErrorCode::InvalidDisplayLabel,
+                "briefing scene display label is invalid"));
+        }
+        if (!IsSafeRelativePackagePath(entry.relative_package_path))
+        {
+            return std::unexpected(MakeSceneError(
+                BriefingSceneErrorCode::UnsafePackagePath,
+                "briefing scene package path must be a safe relative path"));
+        }
+        if (entry.prereq_count > entry.prereq_slots.size())
+        {
+            return std::unexpected(MakeSceneError(
+                BriefingSceneErrorCode::InvalidPrerequisite,
+                "briefing scene prerequisite count exceeds capacity"));
+        }
+        std::uint64_t seen_prereqs = 0ULL;
+        for (std::size_t p = 0U; p < static_cast<std::size_t>(entry.prereq_count); ++p)
+        {
+            const std::uint16_t prereq = entry.prereq_slots[p];
+            if (prereq >= profiles::kCampaignProgressMaxMissions || prereq == entry.mission_slot)
+            {
+                return std::unexpected(MakeSceneError(
+                    BriefingSceneErrorCode::InvalidPrerequisite,
+                    "briefing scene prerequisite slot is invalid or self-referential"));
+            }
+            const std::uint64_t prereq_bit = std::uint64_t{1U} << prereq;
+            if ((seen_prereqs & prereq_bit) != 0ULL)
+            {
+                return std::unexpected(MakeSceneError(
+                    BriefingSceneErrorCode::InvalidPrerequisite,
+                    "briefing scene contains duplicate prerequisite slot"));
+            }
+            seen_prereqs |= prereq_bit;
+        }
+    }
+
+    scenes_ = std::move(scenes);
+    selected_index_ = 0U;
+    return {};
+}
+
+void BriefingRoomSession::UpdateCampaignProgress(const profiles::CampaignProgressState &progress)
+{
+    progress_ = progress;
+    summary_ = profiles::ComputeCampaignSummary(progress_);
+    brief_line_ = profiles::FormatCampaignBriefLine(progress_);
+}
+
+std::expected<void, profiles::CampaignProgressError> BriefingRoomSession::RefreshFromStore(
+    const profiles::CampaignProgressStore &store, const profiles::ProfileId profile_id,
+    const profiles::CharacterId character_id)
+{
+    const auto loaded = store.Load(profile_id, character_id);
+    if (!loaded)
+        return std::unexpected(loaded.error());
+
+    if (loaded->has_value())
+        UpdateCampaignProgress((*loaded)->progress);
+    else
+        UpdateCampaignProgress(profiles::CampaignProgressState{});
+    return {};
+}
+
+void BriefingRoomSession::SelectNextScene() noexcept
+{
+    if (scenes_.empty())
+    {
+        selected_index_ = 0U;
+        return;
+    }
+    if (selected_index_ + 1U < scenes_.size())
+        ++selected_index_;
+}
+
+void BriefingRoomSession::SelectPreviousScene() noexcept
+{
+    if (scenes_.empty())
+    {
+        selected_index_ = 0U;
+        return;
+    }
+    if (selected_index_ > 0U)
+        --selected_index_;
+}
+
+bool BriefingRoomSession::SelectScene(const std::size_t index) noexcept
+{
+    if (index >= scenes_.size())
+        return false;
+    selected_index_ = index;
+    return true;
+}
+
+bool BriefingRoomSession::IsSceneUnlocked(const std::size_t index) const noexcept
+{
+    if (index >= scenes_.size())
+        return false;
+    const BriefingSceneEntry &entry = scenes_[index];
+    return profiles::IsMissionSlotUnlocked(progress_, entry.mission_slot, entry.prereq_span());
+}
+
+bool BriefingRoomSession::CanDeploySelectedScene() const noexcept
+{
+    return !scenes_.empty() && selected_index_ < scenes_.size() &&
+           IsSceneUnlocked(selected_index_);
+}
+
+const BriefingSceneEntry *BriefingRoomSession::selected_scene() const noexcept
+{
+    if (selected_index_ >= scenes_.size())
+        return nullptr;
+    return &scenes_[selected_index_];
+}
+
+std::string BriefingRoomSession::FormatSelectedSceneHudLine() const
+{
+    const BriefingSceneEntry *const scene = selected_scene();
+    if (scene == nullptr)
+        return "SCENE NONE - LOCKED";
+
+    std::string line;
+    line.reserve(64U);
+    line += "SCENE ";
+    line += std::to_string(selected_index_ + 1U);
+    line += '/';
+    line += std::to_string(scenes_.size());
+    line += ' ';
+    line += UppercaseAscii(scene->display_label);
+    line += IsSceneUnlocked(selected_index_) ? " - READY" : " - LOCKED";
+    return line;
+}
+
+std::string_view FormatBindingDisplayToken(const runtime::NeutralControlBinding binding) noexcept
+{
+    if (!binding.IsBound())
+    {
+        return (binding.device == runtime::NeutralControlDevice::Unbound && binding.code == 0U)
+                   ? std::string_view{"UNBOUND"}
+                   : std::string_view{"INVALID"};
+    }
+
+    switch (binding.device)
+    {
+    case runtime::NeutralControlDevice::Unbound:
+        return "UNBOUND";
+    case runtime::NeutralControlDevice::Keyboard:
+        switch (static_cast<runtime::NeutralKeyCode>(binding.code))
+        {
+        case runtime::NeutralKeyCode::None:
+            return "INVALID";
+        case runtime::NeutralKeyCode::W:
+            return "KEY W";
+        case runtime::NeutralKeyCode::A:
+            return "KEY A";
+        case runtime::NeutralKeyCode::S:
+            return "KEY S";
+        case runtime::NeutralKeyCode::D:
+            return "KEY D";
+        case runtime::NeutralKeyCode::Q:
+            return "KEY Q";
+        case runtime::NeutralKeyCode::E:
+            return "KEY E";
+        case runtime::NeutralKeyCode::R:
+            return "KEY R";
+        case runtime::NeutralKeyCode::F:
+            return "KEY F";
+        case runtime::NeutralKeyCode::V:
+            return "KEY V";
+        case runtime::NeutralKeyCode::Up:
+            return "KEY UP";
+        case runtime::NeutralKeyCode::Down:
+            return "KEY DOWN";
+        case runtime::NeutralKeyCode::Left:
+            return "KEY LEFT";
+        case runtime::NeutralKeyCode::Right:
+            return "KEY RIGHT";
+        case runtime::NeutralKeyCode::Space:
+            return "KEY SPACE";
+        case runtime::NeutralKeyCode::Enter:
+            return "KEY ENTER";
+        case runtime::NeutralKeyCode::Escape:
+            return "KEY ESC";
+        case runtime::NeutralKeyCode::Backspace:
+            return "KEY BKSP";
+        case runtime::NeutralKeyCode::Tab:
+            return "KEY TAB";
+        case runtime::NeutralKeyCode::LeftShift:
+            return "KEY LSHIFT";
+        case runtime::NeutralKeyCode::LeftCtrl:
+            return "KEY LCTRL";
+        case runtime::NeutralKeyCode::BracketLeft:
+            return "KEY LBRK";
+        case runtime::NeutralKeyCode::BracketRight:
+            return "KEY RBRK";
+        case runtime::NeutralKeyCode::PageUp:
+            return "KEY PGUP";
+        case runtime::NeutralKeyCode::PageDown:
+            return "KEY PGDN";
+        case runtime::NeutralKeyCode::Key0:
+            return "KEY 0";
+        case runtime::NeutralKeyCode::Key1:
+            return "KEY 1";
+        case runtime::NeutralKeyCode::Key2:
+            return "KEY 2";
+        }
+        return "INVALID";
+    case runtime::NeutralControlDevice::MouseButton:
+        switch (static_cast<runtime::NeutralMouseButton>(binding.code))
+        {
+        case runtime::NeutralMouseButton::None:
+            return "INVALID";
+        case runtime::NeutralMouseButton::Left:
+            return "MOUSE L";
+        case runtime::NeutralMouseButton::Right:
+            return "MOUSE R";
+        case runtime::NeutralMouseButton::Middle:
+            return "MOUSE M";
+        case runtime::NeutralMouseButton::X1:
+            return "MOUSE X1";
+        case runtime::NeutralMouseButton::X2:
+            return "MOUSE X2";
+        }
+        return "INVALID";
+    case runtime::NeutralControlDevice::GamepadButton:
+        switch (static_cast<runtime::NeutralGamepadButton>(binding.code))
+        {
+        case runtime::NeutralGamepadButton::None:
+            return "INVALID";
+        case runtime::NeutralGamepadButton::South:
+            return "GP SOUTH";
+        case runtime::NeutralGamepadButton::East:
+            return "GP EAST";
+        case runtime::NeutralGamepadButton::West:
+            return "GP WEST";
+        case runtime::NeutralGamepadButton::North:
+            return "GP NORTH";
+        case runtime::NeutralGamepadButton::LeftShoulder:
+            return "GP LB";
+        case runtime::NeutralGamepadButton::RightShoulder:
+            return "GP RB";
+        case runtime::NeutralGamepadButton::LeftTrigger:
+            return "GP LT";
+        case runtime::NeutralGamepadButton::RightTrigger:
+            return "GP RT";
+        case runtime::NeutralGamepadButton::Back:
+            return "GP BACK";
+        case runtime::NeutralGamepadButton::Start:
+            return "GP START";
+        case runtime::NeutralGamepadButton::DpadUp:
+            return "GP UP";
+        case runtime::NeutralGamepadButton::DpadDown:
+            return "GP DOWN";
+        case runtime::NeutralGamepadButton::DpadLeft:
+            return "GP LEFT";
+        case runtime::NeutralGamepadButton::DpadRight:
+            return "GP RIGHT";
+        case runtime::NeutralGamepadButton::LeftStick:
+            return "GP LS";
+        case runtime::NeutralGamepadButton::RightStick:
+            return "GP RS";
+        }
+        return "INVALID";
+    }
+    return "INVALID";
+}
+
+std::expected<void, runtime::InputBindingError> InteractiveControlsEditor::LoadFromProfile(
+    const runtime::InputBindingProfile &profile)
+{
+    const auto valid = runtime::ValidateInputBindingProfile(profile);
+    if (!valid)
+        return std::unexpected(valid.error());
+
+    profile_ = profile;
+    dirty_ = false;
+    status_label_ = "LOADED";
+    return {};
+}
+
+std::expected<void, runtime::InputBindingError> InteractiveControlsEditor::LoadFromFile(
+    const std::filesystem::path &path)
+{
+    const auto loaded = runtime::LoadInputBindingProfileFromFile(path);
+    if (!loaded)
+    {
+        status_label_ = "LOAD ERROR";
+        return std::unexpected(loaded.error());
+    }
+
+    profile_ = *loaded;
+    dirty_ = false;
+    status_label_ = "LOADED";
+    return {};
+}
+
+std::expected<void, runtime::InputBindingError> InteractiveControlsEditor::SaveToFile(
+    const std::filesystem::path &path)
+{
+    const auto saved = runtime::SaveInputBindingProfileToFile(path, profile_);
+    if (!saved)
+    {
+        status_label_ = "SAVE ERROR";
+        return std::unexpected(saved.error());
+    }
+
+    dirty_ = false;
+    status_label_ = "SAVED";
+    return {};
+}
+
+void InteractiveControlsEditor::SelectNextAction() noexcept
+{
+    if (selected_action_index_ + 1U < runtime::kLogicalInputActionCount)
+        ++selected_action_index_;
+}
+
+void InteractiveControlsEditor::SelectPreviousAction() noexcept
+{
+    if (selected_action_index_ > 0U)
+        --selected_action_index_;
+}
+
+bool InteractiveControlsEditor::SelectAction(const std::size_t index) noexcept
+{
+    if (index >= runtime::kLogicalInputActionCount)
+        return false;
+    selected_action_index_ = index;
+    return true;
+}
+
+void InteractiveControlsEditor::CycleSelectedPrimaryBinding()
+{
+    const runtime::LogicalInputAction action = selected_action();
+    const std::size_t index = static_cast<std::size_t>(action);
+    const runtime::NeutralControlBinding current = profile_.actions[index].primary;
+
+    std::size_t next_index = 0U;
+    if (current.device == runtime::NeutralControlDevice::Keyboard)
+    {
+        for (std::size_t i = 0U; i < kCycleableKeys.size(); ++i)
+        {
+            if (static_cast<std::uint16_t>(kCycleableKeys[i]) == current.code)
+            {
+                next_index = (i + 1U) % kCycleableKeys.size();
+                break;
+            }
+        }
+    }
+
+    const runtime::NeutralControlBinding next_binding =
+        runtime::NeutralControlBinding::Key(kCycleableKeys[next_index]);
+    const auto rebound = runtime::RebindAction(
+        profile_, action, runtime::BindingSlot::Primary, next_binding,
+        runtime::RebindConflictPolicy::SwapWithConflictingSlot);
+    if (rebound.has_value())
+    {
+        dirty_ = true;
+        status_label_ = "MODIFIED";
+    }
+}
+
+void InteractiveControlsEditor::ResetToDefaults()
+{
+    runtime::ResetToDefaults(profile_);
+    dirty_ = true;
+    status_label_ = "DEFAULTS";
+}
+
+std::string InteractiveControlsEditor::FormatSelectedActionLine() const
+{
+    const runtime::LogicalInputAction action = selected_action();
+    const runtime::ActionBindingPair &pair = profile_.actions[static_cast<std::size_t>(action)];
+
+    std::string line;
+    line.reserve(64U);
+    line += UppercaseAscii(runtime::LogicalInputActionName(action));
+    line += "  ";
+    line += FormatBindingDisplayToken(pair.primary);
+    line += " / ";
+    line += FormatBindingDisplayToken(pair.secondary);
+    return line;
+}
+
+std::string_view InteractiveControlsEditor::FormatBindingDisplayToken(
+    const runtime::NeutralControlBinding binding) noexcept
+{
+    return omega::app::FormatBindingDisplayToken(binding);
+}
+
+runtime::LogicalInputAction InteractiveControlsEditor::selected_action() const noexcept
+{
+    const std::size_t bounded =
+        std::min<std::size_t>(selected_action_index_, runtime::kLogicalInputActionCount - 1U);
+    return static_cast<runtime::LogicalInputAction>(bounded);
+}
+} // namespace omega::app

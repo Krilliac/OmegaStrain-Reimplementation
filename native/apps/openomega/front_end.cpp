@@ -383,6 +383,196 @@ void DrawOpenOmegaHeader(runtime::DebugImage &image) noexcept
         .message = runtime::TextureStorageTopologyDebugImageErrorMessage(code),
     };
 }
+
+void AppendBufferText(char *const dst, std::size_t &length, const std::size_t capacity,
+                      const std::string_view text) noexcept
+{
+    const std::size_t available = length < capacity ? capacity - length : 0U;
+    const std::size_t count = std::min<std::size_t>(text.size(), available);
+    for (std::size_t index = 0U; index < count; ++index)
+        dst[length++] = text[index];
+}
+
+void AppendClampedUnsigned(char *const dst, std::size_t &length, const std::size_t capacity,
+                           const std::uint64_t value, const std::uint64_t maximum) noexcept
+{
+    const std::uint64_t clamped = std::min<std::uint64_t>(value, maximum);
+    std::array<char, 20U> digits{};
+    const auto converted = std::to_chars(digits.data(), digits.data() + digits.size(), clamped);
+    if (converted.ec == std::errc{})
+    {
+        AppendBufferText(dst, length, capacity,
+                         std::string_view(digits.data(), static_cast<std::size_t>(converted.ptr - digits.data())));
+    }
+}
+
+[[nodiscard]] std::string_view InteractiveControlActionLabel(const runtime::LogicalInputAction action) noexcept
+{
+    switch (action)
+    {
+    case runtime::LogicalInputAction::MoveForward:
+        return "MOVE FORWARD";
+    case runtime::LogicalInputAction::MoveBack:
+        return "MOVE BACK";
+    case runtime::LogicalInputAction::MoveLeft:
+        return "MOVE LEFT";
+    case runtime::LogicalInputAction::MoveRight:
+        return "MOVE RIGHT";
+    case runtime::LogicalInputAction::PrimaryFire:
+        return "PRIMARY FIRE";
+    case runtime::LogicalInputAction::SecondaryTarget:
+        return "SECOND TARGET";
+    case runtime::LogicalInputAction::CancelBack:
+        return "CANCEL BACK";
+    case runtime::LogicalInputAction::Confirm:
+        return "CONFIRM";
+    case runtime::LogicalInputAction::ToggleCamera:
+        return "TOGGLE CAMERA";
+    case runtime::LogicalInputAction::NextPage:
+        return "NEXT PAGE";
+    case runtime::LogicalInputAction::PrevPage:
+        return "PREV PAGE";
+    case runtime::LogicalInputAction::ToggleWireframe:
+        return "WIREFRAME";
+    case runtime::LogicalInputAction::PauseQuit:
+        return "PAUSE QUIT";
+    }
+    return "UNKNOWN";
+}
+
+[[nodiscard]] std::string_view InteractiveControlBindingToken(const runtime::NeutralControlBinding binding) noexcept
+{
+    if (!binding.IsBound())
+    {
+        return (binding.device == runtime::NeutralControlDevice::Unbound && binding.code == 0U)
+                   ? std::string_view{"UNBOUND"}
+                   : std::string_view{"INVALID"};
+    }
+
+    switch (binding.device)
+    {
+    case runtime::NeutralControlDevice::Unbound:
+        return "UNBOUND";
+    case runtime::NeutralControlDevice::Keyboard:
+        switch (static_cast<runtime::NeutralKeyCode>(binding.code))
+        {
+        case runtime::NeutralKeyCode::None:
+            return "INVALID";
+        case runtime::NeutralKeyCode::W:
+            return "KEY W";
+        case runtime::NeutralKeyCode::A:
+            return "KEY A";
+        case runtime::NeutralKeyCode::S:
+            return "KEY S";
+        case runtime::NeutralKeyCode::D:
+            return "KEY D";
+        case runtime::NeutralKeyCode::Q:
+            return "KEY Q";
+        case runtime::NeutralKeyCode::E:
+            return "KEY E";
+        case runtime::NeutralKeyCode::R:
+            return "KEY R";
+        case runtime::NeutralKeyCode::F:
+            return "KEY F";
+        case runtime::NeutralKeyCode::V:
+            return "KEY V";
+        case runtime::NeutralKeyCode::Up:
+            return "KEY UP";
+        case runtime::NeutralKeyCode::Down:
+            return "KEY DOWN";
+        case runtime::NeutralKeyCode::Left:
+            return "KEY LEFT";
+        case runtime::NeutralKeyCode::Right:
+            return "KEY RIGHT";
+        case runtime::NeutralKeyCode::Space:
+            return "KEY SPACE";
+        case runtime::NeutralKeyCode::Enter:
+            return "KEY ENTER";
+        case runtime::NeutralKeyCode::Escape:
+            return "KEY ESC";
+        case runtime::NeutralKeyCode::Backspace:
+            return "KEY BKSP";
+        case runtime::NeutralKeyCode::Tab:
+            return "KEY TAB";
+        case runtime::NeutralKeyCode::LeftShift:
+            return "KEY LSHIFT";
+        case runtime::NeutralKeyCode::LeftCtrl:
+            return "KEY LCTRL";
+        case runtime::NeutralKeyCode::BracketLeft:
+            return "KEY LBRK";
+        case runtime::NeutralKeyCode::BracketRight:
+            return "KEY RBRK";
+        case runtime::NeutralKeyCode::PageUp:
+            return "KEY PGUP";
+        case runtime::NeutralKeyCode::PageDown:
+            return "KEY PGDN";
+        case runtime::NeutralKeyCode::Key0:
+            return "KEY 0";
+        case runtime::NeutralKeyCode::Key1:
+            return "KEY 1";
+        case runtime::NeutralKeyCode::Key2:
+            return "KEY 2";
+        }
+        return "INVALID";
+    case runtime::NeutralControlDevice::MouseButton:
+        switch (static_cast<runtime::NeutralMouseButton>(binding.code))
+        {
+        case runtime::NeutralMouseButton::None:
+            return "INVALID";
+        case runtime::NeutralMouseButton::Left:
+            return "MOUSE L";
+        case runtime::NeutralMouseButton::Right:
+            return "MOUSE R";
+        case runtime::NeutralMouseButton::Middle:
+            return "MOUSE M";
+        case runtime::NeutralMouseButton::X1:
+            return "MOUSE X1";
+        case runtime::NeutralMouseButton::X2:
+            return "MOUSE X2";
+        }
+        return "INVALID";
+    case runtime::NeutralControlDevice::GamepadButton:
+        switch (static_cast<runtime::NeutralGamepadButton>(binding.code))
+        {
+        case runtime::NeutralGamepadButton::None:
+            return "INVALID";
+        case runtime::NeutralGamepadButton::South:
+            return "GP SOUTH";
+        case runtime::NeutralGamepadButton::East:
+            return "GP EAST";
+        case runtime::NeutralGamepadButton::West:
+            return "GP WEST";
+        case runtime::NeutralGamepadButton::North:
+            return "GP NORTH";
+        case runtime::NeutralGamepadButton::LeftShoulder:
+            return "GP LB";
+        case runtime::NeutralGamepadButton::RightShoulder:
+            return "GP RB";
+        case runtime::NeutralGamepadButton::LeftTrigger:
+            return "GP LT";
+        case runtime::NeutralGamepadButton::RightTrigger:
+            return "GP RT";
+        case runtime::NeutralGamepadButton::Back:
+            return "GP BACK";
+        case runtime::NeutralGamepadButton::Start:
+            return "GP START";
+        case runtime::NeutralGamepadButton::DpadUp:
+            return "GP UP";
+        case runtime::NeutralGamepadButton::DpadDown:
+            return "GP DOWN";
+        case runtime::NeutralGamepadButton::DpadLeft:
+            return "GP LEFT";
+        case runtime::NeutralGamepadButton::DpadRight:
+            return "GP RIGHT";
+        case runtime::NeutralGamepadButton::LeftStick:
+            return "GP LS";
+        case runtime::NeutralGamepadButton::RightStick:
+            return "GP RS";
+        }
+        return "INVALID";
+    }
+    return "INVALID";
+}
 } // namespace
 
 std::expected<FrontEndStartupModel, FrontEndModelError> MakeFrontEndStartupModel(
@@ -637,5 +827,128 @@ BuildProjectFrontEndAssetTopologyImage()
     {
         return std::unexpected(TopologyAllocationError());
     }
+}
+
+runtime::DebugImage BuildProjectFrontEndBriefingSummaryImage(const profiles::CampaignSummary &summary,
+                                                             const std::string_view selected_scene_label,
+                                                             const bool scene_unlocked)
+{
+    runtime::DebugImage image = BuildDiagnosticCardBase();
+
+    DrawOpenOmegaHeader(image);
+    DrawLabel(image, "BRIEFING", 42U, 11U);
+
+    // Campaign summary panel: max 26 chars at x=12 -> 12 + 26 * 4 = 116 <= 120.
+    FillRectangle(image, 8U, 23U, 120U, 40U, kSlateColor);
+    {
+        constexpr std::size_t kSummaryLineCapacity = 26U;
+        std::array<char, kSummaryLineCapacity> done_line{};
+        std::size_t done_length = 0U;
+        AppendBufferText(done_line.data(), done_length, done_line.size(), "DONE ");
+        AppendClampedUnsigned(done_line.data(), done_length, done_line.size(), summary.completed_missions, 9999U);
+        AppendBufferText(done_line.data(), done_length, done_line.size(), "/");
+        AppendClampedUnsigned(done_line.data(), done_length, done_line.size(), summary.total_missions_recorded, 9999U);
+        DrawText(image, std::string_view(done_line.data(), done_length), 12U, 25U);
+
+        std::array<char, kSummaryLineCapacity> stats_line{};
+        std::size_t stats_length = 0U;
+        AppendBufferText(stats_line.data(), stats_length, stats_line.size(), "OBJ ");
+        AppendClampedUnsigned(stats_line.data(), stats_length, stats_line.size(), summary.total_objectives_completed,
+                              9999U);
+        AppendBufferText(stats_line.data(), stats_length, stats_line.size(), " SCR ");
+        AppendClampedUnsigned(stats_line.data(), stats_length, stats_line.size(), summary.total_best_score,
+                              9'999'999U);
+        DrawText(image, std::string_view(stats_line.data(), stats_length), 12U, 33U);
+    }
+
+    // Selected scene panel: projected label has <= 24 cells -> 14 + 24 * 4 = 110 <= 120.
+    FillRectangle(image, 8U, 42U, 120U, 56U, kSlateColor);
+    FillRectangle(image, 8U, 42U, 11U, 56U, scene_unlocked ? kAmberColor : kCyanColor);
+    const FrontEndLabel projected = ProjectLabel(selected_scene_label);
+    if (projected.length == 0U)
+    {
+        DrawLabel(image, "NO SCENE", 14U, 47U);
+    }
+    else
+    {
+        DrawLabel(image, projected, 14U, 47U);
+        if (projected.truncated)
+            DrawLabel(image, ">", 113U, 47U);
+    }
+
+    // Bottom status & unlock badge panel: READY (5 chars) or LOCKED (6 chars) at x=92 -> 92 + 24 = 116 <= 120.
+    FillRectangle(image, 8U, 58U, 120U, 68U, kSlateColor);
+    DrawLabel(image, "DEPLOY", 12U, 61U);
+    FillRectangle(image, 84U, 59U, 88U, 67U, scene_unlocked ? kAmberColor : kBackgroundColor);
+    if (scene_unlocked)
+        DrawLabel(image, "READY", 92U, 61U);
+    else
+        DrawLabel(image, "LOCKED", 92U, 61U);
+
+    return image;
+}
+
+runtime::DebugImage BuildProjectFrontEndInteractiveControlsImage(const runtime::InputBindingProfile &profile,
+                                                                 const std::size_t selected_action_index,
+                                                                 const bool dirty_unsaved)
+{
+    constexpr std::size_t kVisibleRows = 3U;
+    static_assert(runtime::kLogicalInputActionCount >= kVisibleRows);
+
+    runtime::DebugImage image = BuildDiagnosticCardBase();
+
+    DrawOpenOmegaHeader(image);
+    DrawLabel(image, "CONTROLS", 42U, 11U);
+
+    const std::size_t clamped_selected =
+        std::min<std::size_t>(selected_action_index, runtime::kLogicalInputActionCount - 1U);
+    std::size_t window_start = 0U;
+    if (clamped_selected == 0U)
+        window_start = 0U;
+    else if (clamped_selected + 1U >= runtime::kLogicalInputActionCount)
+        window_start = runtime::kLogicalInputActionCount - kVisibleRows;
+    else
+        window_start = clamped_selected - 1U;
+
+    constexpr std::array<std::uint32_t, kVisibleRows> row_tops{24U, 35U, 46U};
+    for (std::size_t row = 0U; row < kVisibleRows; ++row)
+    {
+        const std::size_t action_index = window_start + row;
+        const bool is_selected = (action_index == clamped_selected);
+        const std::uint32_t top = row_tops[row];
+
+        FillRectangle(image, 8U, top, 120U, top + 9U, kSlateColor);
+        FillRectangle(image, 8U, top, 12U, top + 9U, is_selected ? kAmberColor : kCyanColor);
+        if (is_selected)
+            FillRectangle(image, 8U, top + 8U, 120U, top + 9U, kAmberColor);
+
+        const auto action = static_cast<runtime::LogicalInputAction>(action_index);
+        // Max action label is 13 chars -> 14 + 13 * 4 = 66 < 76.
+        DrawText(image, InteractiveControlActionLabel(action), 14U, top + 2U);
+        // Max binding token is 10 chars -> 76 + 10 * 4 = 116 <= 120.
+        DrawText(image, InteractiveControlBindingToken(profile.actions[action_index].primary), 76U, top + 2U);
+    }
+
+    // Bottom persistence status bar: "UNSAVED - F8 SAVE" is 17 chars -> 16 + 68 = 84 < 96;
+    // row counter "<1..13>/13" is <= 5 chars -> 96 + 20 = 116 <= 120.
+    FillRectangle(image, 8U, 57U, 120U, 68U, kSlateColor);
+    FillRectangle(image, 8U, 57U, 12U, 68U, dirty_unsaved ? kAmberColor : kCyanColor);
+    if (dirty_unsaved)
+        DrawLabel(image, "UNSAVED - F8 SAVE", 16U, 60U);
+    else
+        DrawLabel(image, "SAVED", 16U, 60U);
+
+    std::array<char, 8U> index_badge{};
+    std::size_t index_length = 0U;
+    AppendClampedUnsigned(index_badge.data(), index_length, index_badge.size(),
+                          static_cast<std::uint64_t>(clamped_selected + 1U),
+                          static_cast<std::uint64_t>(runtime::kLogicalInputActionCount));
+    AppendBufferText(index_badge.data(), index_length, index_badge.size(), "/");
+    AppendClampedUnsigned(index_badge.data(), index_length, index_badge.size(),
+                          static_cast<std::uint64_t>(runtime::kLogicalInputActionCount),
+                          static_cast<std::uint64_t>(runtime::kLogicalInputActionCount));
+    DrawText(image, std::string_view(index_badge.data(), index_length), 96U, 60U);
+
+    return image;
 }
 } // namespace omega::app

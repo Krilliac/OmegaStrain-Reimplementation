@@ -1,0 +1,663 @@
+#include "briefing_controls_panel.h"
+
+#include "omega/persistence/save_database.h"
+#include "omega/profiles/campaign_progress.h"
+#include "omega/profiles/character_catalog.h"
+#include "omega/profiles/profile_catalog.h"
+#include "omega/runtime/input_bindings.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace
+{
+using omega::app::BriefingRoomSession;
+using omega::app::BriefingSceneEntry;
+using omega::app::BriefingSceneErrorCode;
+using omega::app::BriefingSceneErrorCodeName;
+using omega::app::DefaultProjectBriefingScenes;
+using omega::app::FormatBindingDisplayToken;
+using omega::app::InteractiveControlsEditor;
+using omega::app::kMaxBriefingScenes;
+using omega::persistence::SaveDatabase;
+using omega::persistence::SaveDatabaseConfig;
+using omega::profiles::CampaignProgress;
+using omega::profiles::CampaignProgressErrorCode;
+using omega::profiles::CampaignProgressState;
+using omega::profiles::CampaignProgressStore;
+using omega::profiles::CharacterCatalog;
+using omega::profiles::CharacterId;
+using omega::profiles::CharacterMetadata;
+using omega::profiles::FormatCampaignBriefLine;
+using omega::profiles::kCampaignProgressMaxMissions;
+using omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+using omega::profiles::MissionProgressRecord;
+using omega::profiles::MissionProgressStatus;
+using omega::profiles::ProfileCatalog;
+using omega::profiles::ProfileId;
+using omega::profiles::ProfileMetadata;
+using omega::runtime::BindingSlot;
+using omega::runtime::DefaultInputBindingProfile;
+using omega::runtime::DetectConflicts;
+using omega::runtime::InputBindingErrorCode;
+using omega::runtime::InputBindingProfile;
+using omega::runtime::kLogicalInputActionCount;
+using omega::runtime::LogicalInputAction;
+using omega::runtime::NeutralControlBinding;
+using omega::runtime::NeutralControlDevice;
+using omega::runtime::NeutralGamepadButton;
+using omega::runtime::NeutralKeyCode;
+using omega::runtime::NeutralMouseButton;
+using omega::runtime::RebindAction;
+using omega::runtime::RebindConflictPolicy;
+using omega::runtime::ValidateInputBindingProfile;
+
+int g_failures = 0;
+
+void Check(const bool condition, const std::string_view message)
+{
+    if (!condition)
+    {
+        std::cerr << "FAILED: " << message << '\n';
+        ++g_failures;
+    }
+}
+
+struct TempDir final
+{
+    std::filesystem::path path;
+
+    explicit TempDir(const std::string_view tag)
+    {
+        static std::atomic<std::uint64_t> counter{0U};
+        const auto ticks = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::uint64_t seq = counter.fetch_add(1U, std::memory_order_relaxed);
+        path = std::filesystem::temp_directory_path() /
+               ("openomega-" + std::string(tag) + "-" + std::to_string(ticks) + "-" +
+                std::to_string(seq));
+        std::error_code ec;
+        std::filesystem::create_directories(path, ec);
+    }
+
+    ~TempDir()
+    {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+
+    TempDir(const TempDir &) = delete;
+    TempDir &operator=(const TempDir &) = delete;
+};
+
+SaveDatabaseConfig MakeDbConfig(const std::filesystem::path &dir)
+{
+    SaveDatabaseConfig config;
+    config.directory = dir;
+    config.limits.max_key_bytes = kCampaignProgressRecommendedMaxKeyBytes;
+    return config;
+}
+
+ProfileId TestProfileId()
+{
+    return ProfileId::FromBytes({0x21U, 0x22U, 0x23U, 0x24U, 0x25U, 0x26U, 0x27U, 0x28U, 0x29U,
+                                 0x2aU, 0x2bU, 0x2cU, 0x2dU, 0x2eU, 0x2fU, 0x30U});
+}
+
+CharacterId TestCharacterId()
+{
+    return CharacterId::FromBytes({0xb1U, 0xb2U, 0xb3U, 0xb4U, 0xb5U, 0xb6U, 0xb7U, 0xb8U, 0xb9U,
+                                   0xbaU, 0xbbU, 0xbcU, 0xbdU, 0xbeU, 0xbfU, 0xc0U});
+}
+
+void SeedProfileAndCharacter(SaveDatabase &db, const ProfileId profile_id,
+                             const CharacterId character_id)
+{
+    ProfileCatalog profiles(db);
+    const auto p = profiles.Create(
+        profile_id, ProfileMetadata{
+                        .display_name = "BriefingTestProfile",
+                        .created_unix_milliseconds = 1'000U,
+                        .modified_unix_milliseconds = 1'000U,
+                    });
+    Check(p.has_value(), "seed parent profile for briefing tests");
+
+    CharacterCatalog characters(db);
+    const auto c = characters.Create(
+        profile_id, character_id,
+        CharacterMetadata{
+            .display_name = "BriefingTestAgent",
+            .created_unix_milliseconds = 2'000U,
+            .modified_unix_milliseconds = 2'000U,
+        });
+    Check(c.has_value(), "seed parent character for briefing tests");
+}
+
+void TestBriefingRoomDefaultsGatingAndNavigation()
+{
+    const std::vector<BriefingSceneEntry> defaults = DefaultProjectBriefingScenes();
+    Check(defaults.size() == 3U && defaults[0].mission_slot == 0U &&
+              defaults[0].scene_id == "training_courtyard" && defaults[0].prereq_count == 0U &&
+              defaults[1].mission_slot == 1U && defaults[1].scene_id == "dockyard_infiltration" &&
+              defaults[1].prereq_count == 1U && defaults[1].prereq_slots[0] == 0U &&
+              defaults[2].mission_slot == 2U && defaults[2].scene_id == "research_facility" &&
+              defaults[2].prereq_count == 1U && defaults[2].prereq_slots[0] == 1U,
+          "DefaultProjectBriefingScenes returns the 3 clean-room SDK-6 project scenes");
+
+    BriefingRoomSession session;
+    Check(session.scenes() == defaults && session.selected_index() == 0U &&
+              session.selected_scene() != nullptr &&
+              session.selected_scene()->scene_id == "training_courtyard",
+          "fresh BriefingRoomSession starts on scene 0 of the default project roster");
+    Check(session.brief_line() == FormatCampaignBriefLine(CampaignProgressState{}) &&
+              session.summary().total_missions_recorded == 0U &&
+              session.summary().completed_missions == 0U,
+          "fresh BriefingRoomSession initializes summary and brief_line consistently");
+
+    // Prerequisite gating on empty progress: slot 0 unlocked, slots 1 & 2 locked.
+    Check(session.IsSceneUnlocked(0U) && !session.IsSceneUnlocked(1U) &&
+              !session.IsSceneUnlocked(2U) && !session.IsSceneUnlocked(3U),
+          "empty progress unlocks slot 0 and keeps slots 1, 2, and out-of-range locked");
+    Check(session.CanDeploySelectedScene(), "slot 0 is immediately deployable on fresh state");
+    const std::string hud_slot0 = session.FormatSelectedSceneHudLine();
+    Check(hud_slot0.find("TRAINING COURTYARD") != std::string::npos &&
+              hud_slot0.find("READY") != std::string::npos,
+          "slot 0 HUD line reports scene label and READY badge");
+
+    // Navigation bounds clamping.
+    session.SelectPreviousScene();
+    Check(session.selected_index() == 0U, "SelectPreviousScene clamps at index 0");
+    session.SelectNextScene();
+    Check(session.selected_index() == 1U && !session.CanDeploySelectedScene(),
+          "SelectNextScene advances to locked dockyard_infiltration");
+    const std::string hud_slot1_locked = session.FormatSelectedSceneHudLine();
+    Check(hud_slot1_locked.find("DOCKYARD INFILTRATION") != std::string::npos &&
+              hud_slot1_locked.find("LOCKED") != std::string::npos,
+          "locked slot 1 HUD line reports scene label and LOCKED badge");
+    session.SelectNextScene();
+    Check(session.selected_index() == 2U && !session.CanDeploySelectedScene(),
+          "SelectNextScene advances to locked research_facility");
+    session.SelectNextScene();
+    Check(session.selected_index() == 2U, "SelectNextScene clamps at final scene index");
+    Check(!session.SelectScene(99U) && session.selected_index() == 2U,
+          "SelectScene rejects out-of-range index without changing selection");
+    session.SelectPreviousScene();
+    session.SelectPreviousScene();
+    Check(session.selected_index() == 0U, "SelectPreviousScene steps back cleanly to index 0");
+
+    // Unlocked (not Completed) slot 0 does NOT unlock slot 1.
+    CampaignProgressState unlocked_only{
+        .missions = {MissionProgressRecord{
+            .mission_slot = 0U,
+            .status = MissionProgressStatus::Unlocked,
+            .best_score = 0U,
+            .best_time_milliseconds = 0U,
+            .checkpoint_mask = 0x1U,
+        }},
+        .updated_unix_milliseconds = 3'000U,
+    };
+    session.UpdateCampaignProgress(unlocked_only);
+    Check(session.IsSceneUnlocked(0U) && !session.IsSceneUnlocked(1U) &&
+              !session.IsSceneUnlocked(2U),
+          "Unlocked-only slot 0 does not unlock slot 1");
+
+    // Completed slot 0 unlocks slot 1 while keeping slot 2 locked.
+    CampaignProgressState after_slot0{
+        .missions = {MissionProgressRecord{
+            .mission_slot = 0U,
+            .status = MissionProgressStatus::Completed,
+            .best_score = 4'200U,
+            .best_time_milliseconds = 95'000U,
+            .checkpoint_mask = 0b0111U,
+        }},
+        .updated_unix_milliseconds = 4'000U,
+    };
+    session.UpdateCampaignProgress(after_slot0);
+    Check(session.IsSceneUnlocked(0U) && session.IsSceneUnlocked(1U) &&
+              !session.IsSceneUnlocked(2U) && session.summary().completed_missions == 1U &&
+              session.summary().total_objectives_completed == 3U &&
+              session.summary().total_best_score == 4'200U &&
+              session.brief_line() == FormatCampaignBriefLine(after_slot0),
+          "completing slot 0 unlocks slot 1 and refreshes summary + brief_line");
+    Check(session.SelectScene(1U) && session.CanDeploySelectedScene(),
+          "selected slot 1 becomes deployable after slot 0 completion");
+
+    // Completing slot 1 unlocks slot 2.
+    CampaignProgressState after_slot1 = after_slot0;
+    after_slot1.missions.push_back(MissionProgressRecord{
+        .mission_slot = 1U,
+        .status = MissionProgressStatus::Completed,
+        .best_score = 5'800U,
+        .best_time_milliseconds = 82'000U,
+        .checkpoint_mask = 0b1111U,
+    });
+    after_slot1.updated_unix_milliseconds = 5'000U;
+    session.UpdateCampaignProgress(after_slot1);
+    Check(session.IsSceneUnlocked(2U) && session.SelectScene(2U) &&
+              session.CanDeploySelectedScene() && session.summary().completed_missions == 2U &&
+              session.summary().total_best_score == 10'000U,
+          "completing slot 1 unlocks slot 2 and enables deployment");
+}
+
+void TestBriefingRoomRefreshFromStore()
+{
+    TempDir dir("briefing-room-store");
+    auto opened = SaveDatabase::Open(MakeDbConfig(dir.path));
+    Check(opened.has_value(), "open temp SaveDatabase for BriefingRoomSession");
+    if (!opened)
+        return;
+
+    SaveDatabase &db = *opened;
+    CampaignProgressStore store(db);
+    const ProfileId profile_id = TestProfileId();
+    const CharacterId character_id = TestCharacterId();
+
+    BriefingRoomSession session;
+    // Seed non-empty in-memory progress to verify failed RefreshFromStore preserves state.
+    CampaignProgressState sentinel{
+        .missions = {MissionProgressRecord{
+            .mission_slot = 0U,
+            .status = MissionProgressStatus::Completed,
+            .best_score = 1'111U,
+            .best_time_milliseconds = 10'000U,
+            .checkpoint_mask = 0x1U,
+        }},
+        .updated_unix_milliseconds = 1'000U,
+    };
+    session.UpdateCampaignProgress(sentinel);
+
+    // Missing parent profile/character returns typed NotFound and preserves existing state.
+    const auto missing = session.RefreshFromStore(store, profile_id, character_id);
+    Check(!missing && missing.error().code == CampaignProgressErrorCode::NotFound &&
+              session.summary().total_best_score == 1'111U,
+          "RefreshFromStore returns NotFound for missing parent without clobbering state");
+
+    // Seed parent profile + character with no progress record yet -> empty CampaignProgressState.
+    SeedProfileAndCharacter(db, profile_id, character_id);
+    const auto empty_refresh = session.RefreshFromStore(store, profile_id, character_id);
+    Check(empty_refresh.has_value() && session.summary().total_missions_recorded == 0U &&
+              session.summary().completed_missions == 0U && session.IsSceneUnlocked(0U) &&
+              !session.IsSceneUnlocked(1U),
+          "RefreshFromStore with absent snapshot resets to empty CampaignProgressState");
+
+    // Persist slot 0 completion and refresh -> slot 1 unlocks and summary updates.
+    CampaignProgress persisted{
+        .missions = {MissionProgressRecord{
+            .mission_slot = 0U,
+            .status = MissionProgressStatus::Completed,
+            .best_score = 6'500U,
+            .best_time_milliseconds = 64'000U,
+            .checkpoint_mask = 0x0fU,
+        }},
+        .updated_unix_milliseconds = 6'000U,
+    };
+    const auto saved = store.Save(profile_id, character_id, persisted);
+    Check(saved.has_value(), "save campaign progress into temp SaveDatabase");
+    if (!saved)
+        return;
+
+    const auto loaded_refresh = session.RefreshFromStore(store, profile_id, character_id);
+    Check(loaded_refresh.has_value() && session.summary().completed_missions == 1U &&
+              session.summary().total_objectives_completed == 4U &&
+              session.summary().total_best_score == 6'500U && session.IsSceneUnlocked(0U) &&
+              session.IsSceneUnlocked(1U) && !session.IsSceneUnlocked(2U) &&
+              session.brief_line() == FormatCampaignBriefLine(saved->progress),
+          "RefreshFromStore loads persisted snapshot and updates summary + scene unlocks");
+}
+
+void TestBriefingRoomSetScenesValidation()
+{
+    BriefingRoomSession session;
+    Check(session.SelectScene(1U), "select index 1 before testing SetScenes");
+    const std::vector<BriefingSceneEntry> baseline = session.scenes();
+
+    Check(BriefingSceneErrorCodeName(BriefingSceneErrorCode::UnsafePackagePath) ==
+              "unsafe-package-path",
+          "BriefingSceneErrorCodeName returns stable diagnostic tokens");
+
+    // 1. Empty roster rejected.
+    {
+        const auto res = session.SetScenes({});
+        Check(!res && res.error().code == BriefingSceneErrorCode::EmptyRoster,
+              "SetScenes rejects empty roster");
+    }
+
+    // 2. Too many scenes (> kMaxBriefingScenes) rejected.
+    {
+        std::vector<BriefingSceneEntry> too_many;
+        for (std::size_t i = 0U; i <= kMaxBriefingScenes; ++i)
+        {
+            too_many.push_back(BriefingSceneEntry{
+                .mission_slot = static_cast<std::uint16_t>(i),
+                .scene_id = "scene_" + std::to_string(i),
+                .display_label = "SCENE " + std::to_string(i),
+                .relative_package_path = "samples/sdk6/scene_" + std::to_string(i) + ".ooscene",
+            });
+        }
+        const auto res = session.SetScenes(std::move(too_many));
+        Check(!res && res.error().code == BriefingSceneErrorCode::TooManyScenes,
+              "SetScenes rejects > kMaxBriefingScenes entries");
+    }
+
+    // 3. Out-of-bounds and duplicate mission slots rejected.
+    {
+        const auto oob = session.SetScenes({BriefingSceneEntry{
+            .mission_slot = static_cast<std::uint16_t>(kCampaignProgressMaxMissions),
+            .scene_id = "oob_scene",
+            .display_label = "OOB SCENE",
+            .relative_package_path = "samples/sdk6/oob.ooscene",
+        }});
+        Check(!oob && oob.error().code == BriefingSceneErrorCode::InvalidMissionSlot,
+              "SetScenes rejects mission_slot >= 64");
+
+        const auto dup = session.SetScenes({
+            BriefingSceneEntry{
+                .mission_slot = 4U,
+                .scene_id = "scene_a",
+                .display_label = "SCENE A",
+                .relative_package_path = "samples/sdk6/a.ooscene",
+            },
+            BriefingSceneEntry{
+                .mission_slot = 4U,
+                .scene_id = "scene_b",
+                .display_label = "SCENE B",
+                .relative_package_path = "samples/sdk6/b.ooscene",
+            },
+        });
+        Check(!dup && dup.error().code == BriefingSceneErrorCode::DuplicateMissionSlot,
+              "SetScenes rejects duplicate mission_slot");
+    }
+
+    // 4. Unsafe paths (traversal, absolute, drive letters, UNC, reserved stems) rejected without echo.
+    constexpr std::array<std::string_view, 11U> unsafe_paths{
+        "",
+        "../canary_escape.ooscene",
+        "samples/../canary_escape.ooscene",
+        "samples\\..\\canary_escape.ooscene",
+        "/abs/canary_scene.ooscene",
+        "C:\\abs\\canary_scene.ooscene",
+        "D:/abs/canary_scene.ooscene",
+        "D:canary_drive_rel.ooscene",
+        "\\\\server\\share\\canary_scene.ooscene",
+        "samples/./canary_dot.ooscene",
+        "samples/CON.ooscene",
+    };
+    for (const std::string_view bad_path : unsafe_paths)
+    {
+        const auto res = session.SetScenes({BriefingSceneEntry{
+            .mission_slot = 0U,
+            .scene_id = "safe_id",
+            .display_label = "SAFE LABEL",
+            .relative_package_path = std::string(bad_path),
+        }});
+        Check(!res && res.error().code == BriefingSceneErrorCode::UnsafePackagePath &&
+                  res.error().message.find("canary_") == std::string::npos,
+              "SetScenes rejects unsafe package path without leaking raw path");
+    }
+
+    // 5. Invalid prerequisites (self-prereq, out-of-range, overflow count, duplicate) rejected.
+    {
+        const auto self_pre = session.SetScenes({BriefingSceneEntry{
+            .mission_slot = 2U,
+            .scene_id = "self_scene",
+            .display_label = "SELF SCENE",
+            .relative_package_path = "samples/sdk6/self.ooscene",
+            .prereq_slots = {2U, 0U, 0U, 0U},
+            .prereq_count = 1U,
+        }});
+        Check(!self_pre && self_pre.error().code == BriefingSceneErrorCode::InvalidPrerequisite,
+              "SetScenes rejects self-referential prerequisite");
+
+        const auto over_count = session.SetScenes({BriefingSceneEntry{
+            .mission_slot = 2U,
+            .scene_id = "over_pre",
+            .display_label = "OVER PRE",
+            .relative_package_path = "samples/sdk6/over.ooscene",
+            .prereq_slots = {0U, 1U, 3U, 4U},
+            .prereq_count = 5U,
+        }});
+        Check(!over_count && over_count.error().code == BriefingSceneErrorCode::InvalidPrerequisite,
+              "SetScenes rejects prereq_count > 4");
+    }
+
+    // All rejected calls left prior roster & selection untouched.
+    Check(session.scenes() == baseline && session.selected_index() == 1U,
+          "failed SetScenes calls preserve prior roster and selected index");
+
+    // 6. Valid custom roster succeeds and resets selected_index to 0.
+    const auto valid = session.SetScenes({
+        BriefingSceneEntry{
+            .mission_slot = 10U,
+            .scene_id = "custom_alpha",
+            .display_label = "CUSTOM ALPHA",
+            .relative_package_path = "samples/sdk6/custom_alpha.ooscene",
+        },
+        BriefingSceneEntry{
+            .mission_slot = 11U,
+            .scene_id = "custom_beta",
+            .display_label = "CUSTOM BETA",
+            .relative_package_path = "samples/sdk6/custom_beta.ooscene",
+            .prereq_slots = {10U, 0U, 0U, 0U},
+            .prereq_count = 1U,
+        },
+    });
+    Check(valid.has_value() && session.scenes().size() == 2U && session.selected_index() == 0U &&
+              session.IsSceneUnlocked(0U) && !session.IsSceneUnlocked(1U),
+          "valid SetScenes replaces roster and resets selection to index 0");
+}
+
+void TestInteractiveControlsEditorCyclingAndReset()
+{
+    InteractiveControlsEditor editor;
+    Check(editor.profile() == DefaultInputBindingProfile() &&
+              editor.selected_action_index() == 0U &&
+              editor.selected_action() == LogicalInputAction::MoveForward && !editor.dirty() &&
+              editor.status_label() == "READY" && DetectConflicts(editor.profile()).empty(),
+          "fresh InteractiveControlsEditor starts clean with default conflict-free bindings");
+
+    // Display token formatting across all control devices + unbound + invalid.
+    Check(FormatBindingDisplayToken(NeutralControlBinding::Key(NeutralKeyCode::W)) == "KEY W" &&
+              FormatBindingDisplayToken(NeutralControlBinding::Key(NeutralKeyCode::LeftShift)) ==
+                  "KEY LSHIFT" &&
+              FormatBindingDisplayToken(NeutralControlBinding::Mouse(NeutralMouseButton::Left)) ==
+                  "MOUSE L" &&
+              FormatBindingDisplayToken(
+                  NeutralControlBinding::Gamepad(NeutralGamepadButton::South)) == "GP SOUTH" &&
+              FormatBindingDisplayToken(NeutralControlBinding::Unbound()) == "UNBOUND" &&
+              InteractiveControlsEditor::FormatBindingDisplayToken(NeutralControlBinding{
+                  .device = NeutralControlDevice::Keyboard, .code = 9999U}) == "INVALID",
+          "FormatBindingDisplayToken formats keyboard, mouse, gamepad, unbound, and invalid tokens");
+
+    // Navigation bounds.
+    editor.SelectPreviousAction();
+    Check(editor.selected_action_index() == 0U, "SelectPreviousAction clamps at index 0");
+    for (std::size_t step = 0U; step < kLogicalInputActionCount + 3U; ++step)
+        editor.SelectNextAction();
+    Check(editor.selected_action_index() == kLogicalInputActionCount - 1U &&
+              editor.selected_action() == LogicalInputAction::PauseQuit,
+          "SelectNextAction clamps at kLogicalInputActionCount - 1");
+    editor.SelectPreviousAction();
+    Check(editor.selected_action_index() == kLogicalInputActionCount - 2U &&
+              editor.selected_action() == LogicalInputAction::ToggleWireframe,
+          "SelectPreviousAction decrements from final action cleanly");
+    editor.SelectNextAction();
+    Check(!editor.SelectAction(kLogicalInputActionCount) &&
+              editor.selected_action_index() == kLogicalInputActionCount - 1U,
+          "SelectAction rejects out-of-range index");
+
+    // Cycling every single logical action through >1 full table rotation stays 100% conflict-free.
+    bool all_steps_valid = true;
+    for (std::size_t action_idx = 0U; action_idx < kLogicalInputActionCount; ++action_idx)
+    {
+        if (!editor.SelectAction(action_idx))
+        {
+            all_steps_valid = false;
+            break;
+        }
+        for (std::size_t cycle = 0U; cycle < 29U; ++cycle)
+        {
+            const NeutralControlBinding before = editor.profile().actions[action_idx].primary;
+            editor.CycleSelectedPrimaryBinding();
+            const NeutralControlBinding after = editor.profile().actions[action_idx].primary;
+            if (after == before || !editor.dirty() || editor.status_label() != "MODIFIED" ||
+                !DetectConflicts(editor.profile()).empty() ||
+                !ValidateInputBindingProfile(editor.profile()).has_value() ||
+                editor.FormatSelectedActionLine().empty())
+            {
+                all_steps_valid = false;
+                break;
+            }
+        }
+        if (!all_steps_valid)
+            break;
+    }
+    Check(all_steps_valid,
+          "cycling every action through full NeutralKeyCode table always changes binding and stays conflict-free");
+
+    // ResetToDefaults restores defaults and marks dirty.
+    editor.ResetToDefaults();
+    Check(editor.profile() == DefaultInputBindingProfile() && editor.dirty() &&
+              editor.status_label() == "DEFAULTS" && DetectConflicts(editor.profile()).empty(),
+          "ResetToDefaults restores default profile and sets DEFAULTS status + dirty");
+
+    // LoadFromProfile validates conflict-free profiles and rejects conflicted ones.
+    InputBindingProfile custom = DefaultInputBindingProfile();
+    Check(RebindAction(custom, LogicalInputAction::MoveForward, BindingSlot::Primary,
+                       NeutralControlBinding::Key(NeutralKeyCode::Q),
+                       RebindConflictPolicy::RejectOnConflict)
+              .has_value(),
+          "prepare valid custom profile");
+    const auto load_ok = editor.LoadFromProfile(custom);
+    Check(load_ok.has_value() && editor.profile() == custom && !editor.dirty() &&
+              editor.status_label() == "LOADED",
+          "LoadFromProfile accepts valid profile and clears dirty flag");
+
+    InputBindingProfile conflicted = custom;
+    conflicted.actions[0].primary = conflicted.actions[1].primary;
+    const auto load_bad = editor.LoadFromProfile(conflicted);
+    Check(!load_bad && load_bad.error().code == InputBindingErrorCode::BindingConflict &&
+              editor.profile() == custom && !editor.dirty(),
+          "LoadFromProfile rejects conflicted profile without mutating editor state");
+}
+
+void TestInteractiveControlsEditorFilePersistenceAndSecurity()
+{
+    TempDir dir("controls-editor-io");
+    const std::filesystem::path cfg_path = dir.path / "canary_controls.cfg";
+
+    InteractiveControlsEditor editor;
+    Check(editor.SelectAction(static_cast<std::size_t>(LogicalInputAction::PrimaryFire)),
+          "select PrimaryFire for cycling before save");
+    editor.CycleSelectedPrimaryBinding();
+    editor.CycleSelectedPrimaryBinding();
+    Check(editor.dirty() && editor.status_label() == "MODIFIED" &&
+              DetectConflicts(editor.profile()).empty(),
+          "editor marks dirty after cycling PrimaryFire");
+
+    // Atomic SaveToFile clears dirty and updates status.
+    const auto saved = editor.SaveToFile(cfg_path);
+    Check(saved.has_value() && !editor.dirty() && editor.status_label() == "SAVED",
+          "SaveToFile persists modified bindings and clears dirty flag");
+
+    // Fresh editor LoadFromFile round-trips identically.
+    InteractiveControlsEditor reloaded;
+    const auto loaded = reloaded.LoadFromFile(cfg_path);
+    Check(loaded.has_value() && reloaded.profile() == editor.profile() && !reloaded.dirty() &&
+              reloaded.status_label() == "LOADED" && DetectConflicts(reloaded.profile()).empty(),
+          "LoadFromFile round-trips persisted profile identically");
+
+    // Reject '..' traversal on both SaveToFile and LoadFromFile without path leak or losing dirty.
+    reloaded.CycleSelectedPrimaryBinding();
+    Check(reloaded.dirty(), "dirty flag set before traversal test");
+    const std::filesystem::path sub_dir = dir.path / "sub";
+    std::error_code ec;
+    std::filesystem::create_directory(sub_dir, ec);
+    Check(!ec, "create temp subdir for traversal check");
+
+    const std::filesystem::path dotdot_save = sub_dir / ".." / "canary_dotdot_save.cfg";
+    const auto bad_save = reloaded.SaveToFile(dotdot_save);
+    Check(!bad_save && bad_save.error().code == InputBindingErrorCode::UnsafePath &&
+              bad_save.error().message.find("canary_") == std::string::npos && reloaded.dirty() &&
+              !std::filesystem::exists(dir.path / "canary_dotdot_save.cfg", ec),
+          "SaveToFile rejects '..' traversal without path leak or clearing dirty");
+
+    const std::filesystem::path dotdot_load = sub_dir / ".." / "canary_controls.cfg";
+    const InputBindingProfile before_bad_load = reloaded.profile();
+    const auto bad_load = reloaded.LoadFromFile(dotdot_load);
+    Check(!bad_load && bad_load.error().code == InputBindingErrorCode::UnsafePath &&
+              bad_load.error().message.find("canary_") == std::string::npos &&
+              reloaded.profile() == before_bad_load && reloaded.dirty(),
+          "LoadFromFile rejects '..' traversal without path leak or clobbering profile");
+
+    // Missing file fails cleanly with IoError and zero path echo.
+    const auto missing = reloaded.LoadFromFile(dir.path / "canary_missing.cfg");
+    Check(!missing && missing.error().code == InputBindingErrorCode::IoError &&
+              missing.error().message.find("canary_") == std::string::npos,
+          "LoadFromFile returns IoError for missing file without path leak");
+
+    // Ancestor junction/symlink rejection on both SaveToFile and LoadFromFile.
+    const std::filesystem::path real_target = dir.path / "real_target";
+    const std::filesystem::path link_dir = dir.path / "link_ancestor";
+    std::filesystem::create_directory(real_target, ec);
+    const auto seeded = editor.SaveToFile(real_target / "canary_seeded.cfg");
+    Check(seeded.has_value(), "seed valid controls file inside junction target");
+
+    bool link_created = false;
+#if defined(_WIN32)
+    const std::string mklink_cmd = "cmd /c mklink /J \"" + link_dir.string() + "\" \"" +
+                                   real_target.string() + "\" >nul 2>&1";
+    link_created = (std::system(mklink_cmd.c_str()) == 0);
+#else
+    std::filesystem::create_directory_symlink(real_target, link_dir, ec);
+    link_created = !ec;
+#endif
+    Check(link_created, "create directory junction/symlink for security test");
+    if (link_created)
+    {
+        const auto link_load = reloaded.LoadFromFile(link_dir / "canary_seeded.cfg");
+        Check(!link_load && link_load.error().code == InputBindingErrorCode::UnsafePath &&
+                  link_load.error().message.find("canary_") == std::string::npos,
+              "LoadFromFile rejects ancestor junction/symlink without path leak");
+
+        const auto link_save = reloaded.SaveToFile(link_dir / "canary_via_link.cfg");
+        Check(!link_save && link_save.error().code == InputBindingErrorCode::UnsafePath &&
+                  link_save.error().message.find("canary_") == std::string::npos &&
+                  !std::filesystem::exists(real_target / "canary_via_link.cfg", ec),
+              "SaveToFile rejects ancestor junction/symlink without path leak or file creation");
+
+#if defined(_WIN32)
+        const std::string rm_cmd = "cmd /c rmdir \"" + link_dir.string() + "\" >nul 2>&1";
+        (void)std::system(rm_cmd.c_str());
+#else
+        std::filesystem::remove(link_dir, ec);
+#endif
+    }
+}
+} // namespace
+
+int main()
+{
+    TestBriefingRoomDefaultsGatingAndNavigation();
+    TestBriefingRoomRefreshFromStore();
+    TestBriefingRoomSetScenesValidation();
+    TestInteractiveControlsEditorCyclingAndReset();
+    TestInteractiveControlsEditorFilePersistenceAndSecurity();
+
+    if (g_failures != 0)
+    {
+        std::cerr << g_failures << " briefing/controls panel test(s) failed\n";
+        return EXIT_FAILURE;
+    }
+    std::cout << "omega_briefing_controls_panel_tests: all checks passed\n";
+    return EXIT_SUCCESS;
+}

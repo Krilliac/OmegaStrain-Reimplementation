@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -734,6 +735,145 @@ void CheckInputAliasProjection()
               },
         "direct confirm and cancel edges remain available in DiagnosticPlay");
 }
+
+void CheckBriefingAndInteractiveControlsCards()
+{
+    const omega::profiles::CampaignSummary empty_summary{};
+    const omega::profiles::CampaignSummary active_summary{
+        .total_missions_recorded = 3U,
+        .completed_missions = 2U,
+        .unlocked_missions = 1U,
+        .total_objectives_completed = 7U,
+        .total_checkpoints_reached = 7U,
+        .total_best_score = 12'345U,
+        .total_play_milliseconds = 180'000U,
+        .total_play_seconds = 180U,
+    };
+    const omega::profiles::CampaignSummary extreme_summary{
+        .total_missions_recorded = std::numeric_limits<std::uint32_t>::max(),
+        .completed_missions = std::numeric_limits<std::uint32_t>::max(),
+        .unlocked_missions = std::numeric_limits<std::uint32_t>::max(),
+        .total_objectives_completed = std::numeric_limits<std::uint32_t>::max(),
+        .total_checkpoints_reached = std::numeric_limits<std::uint32_t>::max(),
+        .total_best_score = std::numeric_limits<std::uint64_t>::max(),
+        .total_play_milliseconds = std::numeric_limits<std::uint64_t>::max(),
+        .total_play_seconds = std::numeric_limits<std::uint64_t>::max(),
+    };
+
+    const DebugImage briefing_unlocked = omega::app::BuildProjectFrontEndBriefingSummaryImage(
+        active_summary, "TRAINING COURTYARD", true);
+    const DebugImage briefing_unlocked_repeat = omega::app::BuildProjectFrontEndBriefingSummaryImage(
+        active_summary, "TRAINING COURTYARD", true);
+    const DebugImage briefing_locked = omega::app::BuildProjectFrontEndBriefingSummaryImage(
+        active_summary, "TRAINING COURTYARD", false);
+    const DebugImage briefing_empty_progress = omega::app::BuildProjectFrontEndBriefingSummaryImage(
+        empty_summary, "TRAINING COURTYARD", true);
+    const DebugImage briefing_empty_label = omega::app::BuildProjectFrontEndBriefingSummaryImage(
+        active_summary, "", true);
+    const DebugImage briefing_long_label = omega::app::BuildProjectFrontEndBriefingSummaryImage(
+        extreme_summary, "TRAINING COURTYARD EXTRA LONG SCENE LABEL OVER 24 CHARS", false);
+    const std::string hostile_utf8 =
+        std::string("Jos") + "\xc3\xa9" + " " + "\xf0\x9f\x98\x80" + " " + "\x80\xe2\x82" + "END";
+    const DebugImage briefing_utf8_label = omega::app::BuildProjectFrontEndBriefingSummaryImage(
+        active_summary, hostile_utf8, true);
+
+    const std::array<const DebugImage *, 7U> briefing_cards{
+        &briefing_unlocked,
+        &briefing_unlocked_repeat,
+        &briefing_locked,
+        &briefing_empty_progress,
+        &briefing_empty_label,
+        &briefing_long_label,
+        &briefing_utf8_label,
+    };
+    Check(std::ranges::all_of(briefing_cards, [](const DebugImage *image) { return IsOpaqueCard(*image); }),
+          "all briefing summary cards are tightly packed opaque 128x72 RGBA8 images");
+    Check(briefing_unlocked.rgba8_pixels == briefing_unlocked_repeat.rgba8_pixels &&
+              briefing_unlocked.rgba8_pixels.data() != briefing_unlocked_repeat.rgba8_pixels.data(),
+          "briefing summary cards are deterministic with independently owned buffers");
+    Check(PixelAt(briefing_unlocked, 0U, 0U) == kCyanColor &&
+              PixelAt(briefing_unlocked, 4U, 4U) == kBackgroundColor &&
+              PixelAt(briefing_unlocked, 9U, 45U) == kAmberColor &&
+              PixelAt(briefing_unlocked, 85U, 62U) == kAmberColor &&
+              PixelAt(briefing_locked, 9U, 45U) == kCyanColor &&
+              PixelAt(briefing_locked, 85U, 62U) == kBackgroundColor &&
+              briefing_unlocked.rgba8_pixels != briefing_locked.rgba8_pixels,
+          "briefing summary card probes distinguish READY (unlocked) vs LOCKED states");
+    Check(briefing_unlocked.rgba8_pixels != briefing_empty_progress.rgba8_pixels &&
+              briefing_unlocked.rgba8_pixels != briefing_empty_label.rgba8_pixels,
+          "briefing summary card reflects campaign progress and scene label changes");
+    Check(PixelAt(briefing_unlocked, 113U, 47U) == kSlateColor &&
+              PixelAt(briefing_long_label, 113U, 47U) == kCyanColor &&
+              PixelAt(briefing_long_label, 115U, 49U) == kCyanColor,
+          "briefing summary card renders truncation indicator '>' only for over-24-cell labels");
+
+    const omega::runtime::InputBindingProfile defaults = omega::runtime::DefaultInputBindingProfile();
+    const DebugImage controls_row0_saved =
+        omega::app::BuildProjectFrontEndInteractiveControlsImage(defaults, 0U, false);
+    const DebugImage controls_row0_saved_repeat =
+        omega::app::BuildProjectFrontEndInteractiveControlsImage(defaults, 0U, false);
+    const DebugImage controls_row0_dirty =
+        omega::app::BuildProjectFrontEndInteractiveControlsImage(defaults, 0U, true);
+    const DebugImage controls_row1_saved =
+        omega::app::BuildProjectFrontEndInteractiveControlsImage(defaults, 1U, false);
+    const DebugImage controls_row5_saved =
+        omega::app::BuildProjectFrontEndInteractiveControlsImage(defaults, 5U, false);
+    const DebugImage controls_last_saved = omega::app::BuildProjectFrontEndInteractiveControlsImage(
+        defaults, omega::runtime::kLogicalInputActionCount - 1U, false);
+    const DebugImage controls_oob_clamped =
+        omega::app::BuildProjectFrontEndInteractiveControlsImage(defaults, 999U, false);
+
+    omega::runtime::InputBindingProfile rebound = defaults;
+    rebound.actions[0].primary = omega::runtime::NeutralControlBinding::Key(omega::runtime::NeutralKeyCode::LeftShift);
+    rebound.actions[1].primary = omega::runtime::NeutralControlBinding::Mouse(omega::runtime::NeutralMouseButton::X2);
+    rebound.actions[2].primary =
+        omega::runtime::NeutralControlBinding::Gamepad(omega::runtime::NeutralGamepadButton::South);
+    rebound.actions[3].primary = omega::runtime::NeutralControlBinding::Unbound();
+    rebound.actions[4].primary = omega::runtime::NeutralControlBinding{
+        .device = omega::runtime::NeutralControlDevice::Keyboard,
+        .code = 9999U,
+    };
+    const DebugImage controls_rebound_top =
+        omega::app::BuildProjectFrontEndInteractiveControlsImage(rebound, 1U, true);
+    const DebugImage controls_rebound_invalid =
+        omega::app::BuildProjectFrontEndInteractiveControlsImage(rebound, 4U, false);
+
+    const std::array<const DebugImage *, 9U> interactive_controls_cards{
+        &controls_row0_saved,
+        &controls_row0_saved_repeat,
+        &controls_row0_dirty,
+        &controls_row1_saved,
+        &controls_row5_saved,
+        &controls_last_saved,
+        &controls_oob_clamped,
+        &controls_rebound_top,
+        &controls_rebound_invalid,
+    };
+    Check(std::ranges::all_of(interactive_controls_cards, [](const DebugImage *image) { return IsOpaqueCard(*image); }),
+          "all interactive controls cards are tightly packed opaque 128x72 RGBA8 images");
+    Check(controls_row0_saved.rgba8_pixels == controls_row0_saved_repeat.rgba8_pixels &&
+              controls_row0_saved.rgba8_pixels.data() != controls_row0_saved_repeat.rgba8_pixels.data(),
+          "interactive controls cards are deterministic with independently owned buffers");
+    Check(PixelAt(controls_row0_saved, 9U, 60U) == kCyanColor &&
+              PixelAt(controls_row0_dirty, 9U, 60U) == kAmberColor &&
+              controls_row0_saved.rgba8_pixels != controls_row0_dirty.rgba8_pixels,
+          "interactive controls card distinguishes SAVED vs UNSAVED dirty status bar");
+    Check(PixelAt(controls_row0_saved, 9U, 27U) == kAmberColor &&
+              PixelAt(controls_row0_saved, 60U, 32U) == kAmberColor &&
+              PixelAt(controls_row0_saved, 9U, 38U) == kCyanColor &&
+              PixelAt(controls_row1_saved, 9U, 27U) == kCyanColor &&
+              PixelAt(controls_row1_saved, 9U, 38U) == kAmberColor &&
+              PixelAt(controls_row1_saved, 60U, 43U) == kAmberColor &&
+              PixelAt(controls_last_saved, 9U, 49U) == kAmberColor &&
+              PixelAt(controls_last_saved, 60U, 54U) == kAmberColor,
+          "interactive controls card amber highlight tracks top, centered, and bottom scrolling rows");
+    Check(controls_row1_saved.rgba8_pixels != controls_row5_saved.rgba8_pixels &&
+              controls_row5_saved.rgba8_pixels != controls_last_saved.rgba8_pixels &&
+              controls_oob_clamped.rgba8_pixels == controls_last_saved.rgba8_pixels,
+          "interactive controls card scrolls across actions and clamps out-of-range selection safely");
+    Check(controls_rebound_top.rgba8_pixels != controls_row1_saved.rgba8_pixels,
+          "interactive controls card reflects rebound primary bindings");
+}
 } // namespace
 
 int main()
@@ -744,6 +884,7 @@ int main()
     CheckActiveProfileGateContract();
     CheckRasterContract();
     CheckInputAliasProjection();
+    CheckBriefingAndInteractiveControlsCards();
 
     if (failures != 0)
     {
