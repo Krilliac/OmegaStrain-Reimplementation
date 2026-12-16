@@ -692,6 +692,86 @@ void RunVirtualFileSystemTests()
         "payload mutation after mount is rejected before bytes are published");
     Check(!mutation_vfs.Read("OPENING_MOVIE_ARCHIVE/TEST.SO"),
         "ISO identity changes also invalidate previously indexed HOG member ranges");
+    Check(!mutation_vfs.ListFileEntries(),
+        "ISO identity changes invalidate VFS directory listing before metadata is published");
+    {
+        std::array<std::byte, 4> mutated_slice{};
+        Check(!mutation_vfs.ReadRange("GAMEDATA/MINSK/DATA.POP", 0, mutated_slice),
+            "ISO identity changes reject ReadRange on ISO files");
+        Check(!mutation_vfs.ReadRange("OPENING_MOVIE_ARCHIVE/TEST.SO", 0, mutated_slice),
+            "ISO identity changes reject ReadRange on ISO-backed HOG members");
+    }
+
+    const auto enum_iso_path = root / "enum-range.iso";
+    Check(WriteFile(enum_iso_path, iso_fixture.bytes), "enumeration ISO fixture is written");
+    omega::vfs::VirtualFileSystem enum_iso_vfs;
+    Check(enum_iso_vfs.MountIso9660(enum_iso_path).has_value(),
+        "enumeration ISO fixture mounts");
+    Check(enum_iso_vfs.MountHogFromGameFile(
+              "OPENING_MOVIE_ARCHIVE", "ZMEDIA/ZMOVIES.HOG").has_value(),
+        "enumeration ISO fixture mounts embedded ZMOVIES.HOG");
+    Check(!enum_iso_vfs.ListFiles(), "VFS enumeration is rejected until Freeze()");
+    {
+        std::array<std::byte, 2> unfrozen_slice{};
+        Check(!enum_iso_vfs.ReadRange("GAMEDATA/MINSK/DATA.POP", 0, unfrozen_slice),
+            "VFS ReadRange is rejected until Freeze()");
+    }
+    enum_iso_vfs.Freeze();
+
+    const auto all_iso_entries = enum_iso_vfs.ListFileEntries();
+    Check(all_iso_entries && all_iso_entries->size() == 6U,
+        "ISO + embedded HOG enumeration returns all six sorted normalized entries");
+    if (all_iso_entries && all_iso_entries->size() == 6U)
+    {
+        Check((*all_iso_entries)[0].game_path == "GAMEDATA/MINSK/DATA.POP" &&
+                  (*all_iso_entries)[0].byte_size == 11U &&
+                  (*all_iso_entries)[1].game_path == "OPENING_MOVIE_ARCHIVE/TEST.SO" &&
+                  (*all_iso_entries)[1].byte_size == 4U &&
+                  (*all_iso_entries)[2].game_path == "PATCH.BIN;2" &&
+                  (*all_iso_entries)[3].game_path == "SCUS_972.64" &&
+                  (*all_iso_entries)[4].game_path == "SYSTEM.CNF" &&
+                  (*all_iso_entries)[5].game_path == "ZMEDIA/ZMOVIES.HOG",
+            "ISO + embedded HOG entries are lexicographically sorted with exact sizes");
+    }
+    const auto minsk_files = enum_iso_vfs.ListFiles("gamedata\\minsk");
+    Check(minsk_files && minsk_files->size() == 1U &&
+              (*minsk_files)[0] == "GAMEDATA/MINSK/DATA.POP",
+        "prefix enumeration normalizes slashes/case and filters to sub-tree");
+    const auto partial_segment = enum_iso_vfs.ListFiles("GAMEDATA/MIN");
+    Check(partial_segment && partial_segment->empty(),
+        "prefix enumeration matches only on path segment boundaries");
+    const auto exact_file_prefix = enum_iso_vfs.ListFiles("GAMEDATA/MINSK/DATA.POP");
+    Check(exact_file_prefix && exact_file_prefix->size() == 1U &&
+              (*exact_file_prefix)[0] == "GAMEDATA/MINSK/DATA.POP",
+        "prefix enumeration matches an exact normalized file path");
+    const auto movie_members = enum_iso_vfs.ListFiles("OPENING_MOVIE_ARCHIVE");
+    Check(movie_members && movie_members->size() == 1U &&
+              (*movie_members)[0] == "OPENING_MOVIE_ARCHIVE/TEST.SO",
+        "prefix enumeration lists ISO-backed HOG members without materializing the archive");
+    Check(!enum_iso_vfs.ListFiles("../escape"),
+        "prefix enumeration rejects traversal prefixes");
+    Check(!enum_iso_vfs.ListFileEntries({}, 5U),
+        "VFS enumeration enforces caller maximum_entries limit fail-closed");
+
+    {
+        std::array<std::byte, 5> level_tail{};
+        const auto level_range = enum_iso_vfs.ReadRange("GAMEDATA/MINSK/DATA.POP", 6U, level_tail);
+        Check(level_range.has_value() && level_tail[0] == std::byte{'L'} &&
+                  level_tail[4] == std::byte{'L'},
+            "ReadRange streams bounded byte slices directly from ISO9660 files");
+        std::array<std::byte, 2> hog_mid{};
+        const auto hog_range =
+            enum_iso_vfs.ReadRange("OPENING_MOVIE_ARCHIVE/TEST.SO", 1U, hog_mid);
+        Check(hog_range.has_value() && hog_mid[0] == std::byte{'M'} &&
+                  hog_mid[1] == std::byte{'E'},
+            "ReadRange streams bounded byte slices directly from ISO-backed HOG members");
+        std::array<std::byte, 2> past_eof{};
+        Check(!enum_iso_vfs.ReadRange("GAMEDATA/MINSK/DATA.POP", 10U, past_eof),
+            "ReadRange rejects slices extending past ISO9660 file size");
+        Check(enum_iso_vfs.ReadRange("GAMEDATA/MINSK/DATA.POP", 11U, std::span<std::byte>{})
+                  .has_value(),
+            "ReadRange allows empty zero-byte slice at EOF");
+    }
 
     const auto truncation_path = root / "truncation.iso";
     Check(WriteFile(truncation_path, iso_fixture.bytes), "truncation fixture is written");
@@ -721,6 +801,11 @@ void RunVirtualFileSystemTests()
               deleted_file_size.error() == "unable to determine mounted file size" &&
               deleted_file_size.error().find("private-owner") == std::string::npos,
         "deleted mounted-file failures are exact and omit the owner path");
+    const auto deleted_file_list = deleted_file_vfs.ListFileEntries();
+    Check(!deleted_file_list &&
+              deleted_file_list.error() == "unable to determine mounted file size" &&
+              deleted_file_list.error().find("private-owner") == std::string::npos,
+        "deleted mounted-file listing failures are exact and omit the owner path");
 
     omega::vfs::VirtualFileSystem vfs;
     Check(vfs.MountDirectory(root / "physical").has_value(), "physical directory mounts");
@@ -749,6 +834,24 @@ void RunVirtualFileSystemTests()
     Check(embedded && embedded->size() == 4 && (*embedded)[0] == std::byte{'O'}, "HOG payload reads");
     Check(!vfs.Read("GAMEDATA/MINSK/SCRIPTS/TEST.SO", 3), "HOG reads honor caller byte limits");
     Check(!vfs.Read("MISSING.BIN"), "missing paths return an error");
+
+    const auto layered_entries = vfs.ListFileEntries();
+    Check(layered_entries.has_value(), "layered directory + HOG VFS enumerates cleanly");
+    if (layered_entries)
+    {
+        std::size_t system_cnf_count = 0U;
+        std::uint64_t system_cnf_size = 0U;
+        for (const auto& entry : *layered_entries)
+        {
+            if (entry.game_path == "SYSTEM.CNF")
+            {
+                ++system_cnf_count;
+                system_cnf_size = entry.byte_size;
+            }
+        }
+        Check(system_cnf_count == 1U && system_cnf_size == 3U,
+            "newer mount overrides older mount size and deduplicates paths in ListFileEntries");
+    }
 
     std::filesystem::remove_all(root, error);
     Check(!error, "temporary test directory is removed");
