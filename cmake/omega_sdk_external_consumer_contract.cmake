@@ -143,8 +143,27 @@ set(_seen_profiles FALSE)
 set(_forbidden_segment_regex
     "(^|/)(retail|content|archive|vfs|frontend|frontend_presentation|frontend_text|runtime|media|compat|debug|multiplayer|multiplayer_net|launcher|sdl|sdl3)(/|$)"
 )
+set(_forbidden_asset_header_regex
+    "(^|/)(cooked_asset_container|interchange_exporters|model_ir_validate|pop_terrain_index|project_scene_source|frontend_ir|level_ir|lpd_envelope_ir|opening_movie_source|par_text_envelope_ir|skas_text_envelope_ir|source_locator)\\.h$"
+)
+set(_allowed_asset_headers
+    "omega/asset/audio_ir.h"
+    "omega/asset/decode.h"
+    "omega/asset/geometry_ir.h"
+    "omega/asset/indexed_image_ir.h"
+    "omega/asset/level_content_ir.h"
+    "omega/asset/level_material_catalogs_ir.h"
+    "omega/asset/level_spatial_ir.h"
+    "omega/asset/material_catalog_ir.h"
+    "omega/asset/model_ir.h"
+    "omega/asset/model_ir_result.h"
+    "omega/asset/render_mesh_ir.h"
+    "omega/asset/scene_ir.h"
+    "omega/asset/spatial_mesh_ir.h"
+    "omega/asset/texture_storage_ir.h"
+)
 set(_forbidden_header_include_regex
-    "omega/(retail|content|core|archive|vfs|frontend|frontend_presentation|frontend_text|media|compat|runtime|debug|multiplayer|multiplayer_net|launcher)/|SDL3/|pop_terrain_index\\.h"
+    "omega/(retail|content|core|archive|vfs|frontend|frontend_presentation|frontend_text|media|compat|runtime|debug|multiplayer|multiplayer_net|launcher)/|SDL3/|omega/asset/(cooked_asset_container|interchange_exporters|model_ir_validate|pop_terrain_index|project_scene_source|frontend_ir|level_ir|lpd_envelope_ir|opening_movie_source|par_text_envelope_ir|skas_text_envelope_ir|source_locator)\\.h"
 )
 
 foreach(_inc_rel IN LISTS _installed_include_files)
@@ -152,7 +171,7 @@ foreach(_inc_rel IN LISTS _installed_include_files)
     string(TOLOWER "${_inc_rel}" _inc_lower)
 
     if(_inc_lower MATCHES "${_forbidden_segment_regex}" OR
-       _inc_lower MATCHES "(^|/)pop_terrain_index\\.h$" OR
+       _inc_lower MATCHES "${_forbidden_asset_header_regex}" OR
        _inc_lower MATCHES "retail" OR
        _inc_lower MATCHES "sdl")
         message(FATAL_ERROR
@@ -165,6 +184,10 @@ foreach(_inc_rel IN LISTS _installed_include_files)
     endif()
 
     if(_inc_rel MATCHES "^omega/asset/")
+        if(NOT _inc_rel IN_LIST _allowed_asset_headers)
+            message(FATAL_ERROR
+                "OpenOmegaSDK package contract failed: non-promoted or core-backed omega/asset header installed: '${_inc_rel}'")
+        endif()
         set(_seen_asset TRUE)
     elseif(_inc_rel MATCHES "^omega/simulation/")
         set(_seen_simulation TRUE)
@@ -183,6 +206,10 @@ foreach(_inc_rel IN LISTS _installed_include_files)
             if(_hdr_inc MATCHES "${_forbidden_header_include_regex}")
                 message(FATAL_ERROR
                     "OpenOmegaSDK package contract failed: installed header '${_inc_rel}' includes forbidden header '${_hdr_inc}'")
+            endif()
+            if(_hdr_inc MATCHES "^omega/" AND NOT EXISTS "${_include_root}/${_hdr_inc}")
+                message(FATAL_ERROR
+                    "OpenOmegaSDK package contract failed: installed header '${_inc_rel}' includes missing header '${_hdr_inc}' outside SDK prefix")
             endif()
         endif()
     endforeach()

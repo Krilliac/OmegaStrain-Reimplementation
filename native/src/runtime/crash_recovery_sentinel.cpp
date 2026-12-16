@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -371,40 +372,37 @@ struct PathChainCheck final
             std::chrono::steady_clock::now().time_since_epoch().count());
 
         std::filesystem::path temp_path;
-        bool reserved = false;
-        for (std::size_t attempt = 0U; attempt < kMaxTempReservationAttempts; ++attempt)
         {
-            const std::uint64_t seq = temp_counter.fetch_add(1U, std::memory_order_relaxed);
-            std::filesystem::path candidate = sentinel_path;
-            candidate += ".sentinel.tmp." + std::to_string(stamp) + "." + std::to_string(seq);
-
-            std::error_code ec;
-            const auto temp_st = std::filesystem::symlink_status(candidate, ec);
-            if (IsNotFoundStatus(temp_st, ec))
+            std::ofstream output;
+            for (std::size_t attempt = 0U; attempt < kMaxTempReservationAttempts; ++attempt)
             {
-                temp_path = std::move(candidate);
-                reserved = true;
-                break;
-            }
-        }
-        if (!reserved)
-        {
-            return std::unexpected(MakeError(CrashRecoveryErrorCode::IoError,
-                "unable to reserve temporary crash recovery sentinel file"));
-        }
+                const std::uint64_t seq = temp_counter.fetch_add(1U, std::memory_order_relaxed);
+                std::filesystem::path candidate = sentinel_path;
+                candidate += ".sentinel.tmp." + std::to_string(stamp) + "." + std::to_string(seq);
 
-        {
-            std::ofstream output(temp_path, std::ios::binary | std::ios::trunc);
-            if (!output)
+                // Exclusive open (C++23 std::ios::noreplace) eliminates the check-then-open
+                // symlink clobber TOCTOU window: if the path exists (including as a symlink),
+                // open fails without following or truncating it, and the next suffix is tried.
+                output.open(candidate, std::ios::binary | std::ios::out | std::ios::noreplace);
+                if (output.is_open())
+                {
+                    temp_path = std::move(candidate);
+                    break;
+                }
+                output.clear();
+            }
+            if (!output.is_open())
             {
                 return std::unexpected(MakeError(CrashRecoveryErrorCode::IoError,
-                    "unable to open temporary crash recovery sentinel file"));
+                    "unable to reserve temporary crash recovery sentinel file"));
             }
+
             output.write(payload.data(), static_cast<std::streamsize>(payload.size()));
             output.flush();
-            if (!output.good())
+            const bool write_ok = output.good();
+            output.close();
+            if (!write_ok || !output)
             {
-                output.close();
                 std::error_code rm_ec;
                 std::filesystem::remove(temp_path, rm_ec);
                 return std::unexpected(MakeError(CrashRecoveryErrorCode::IoError,
@@ -433,7 +431,7 @@ struct PathChainCheck final
         }
 
         ec.clear();
-        std::filesystem::rename(temp_path, sentinel_path, ec);
+        std::filesystem::rename(temp_path, pre_commit_check.abs_path, ec);
         if (ec)
         {
             std::error_code rm_ec;
@@ -465,7 +463,7 @@ std::expected<CrashRecoveryInspection, CrashRecoveryError> InspectCrashRecoveryS
     case PathChainState::MissingLeaf:
         return CrashRecoveryInspection{};
     case PathChainState::ExistingRegularLeaf:
-        return ReadExistingSentinel(sentinel_path);
+        return ReadExistingSentinel(path_check.abs_path);
     }
     return std::unexpected(MakeError(CrashRecoveryErrorCode::UnsafePath,
         "crash recovery sentinel path could not be verified"));
@@ -503,7 +501,7 @@ std::expected<CrashRecoveryInspection, CrashRecoveryError> BeginCrashRecoverySes
                 "unable to create crash recovery sentinel directory"));
         }
 
-        path_check = VerifySentinelPathChain(sentinel_path);
+        path_check = VerifySentinelPathChain(path_check.abs_path);
         if (path_check.state == PathChainState::Unsafe)
         {
             return std::unexpected(MakeError(CrashRecoveryErrorCode::UnsafePath,
@@ -519,7 +517,7 @@ std::expected<CrashRecoveryInspection, CrashRecoveryError> BeginCrashRecoverySes
     std::uint8_t prev_unclean = 0U;
     if (path_check.state == PathChainState::ExistingRegularLeaf)
     {
-        const auto existing = ReadExistingSentinel(sentinel_path);
+        const auto existing = ReadExistingSentinel(path_check.abs_path);
         if (existing)
         {
             prev_unclean = existing->consecutive_unclean_starts;
@@ -541,7 +539,7 @@ std::expected<CrashRecoveryInspection, CrashRecoveryError> BeginCrashRecoverySes
     const std::uint8_t next_unclean =
         prev_unclean == 255U ? 255U : static_cast<std::uint8_t>(prev_unclean + 1U);
 
-    const auto written = WriteSentinelAtomically(sentinel_path, next_unclean);
+    const auto written = WriteSentinelAtomically(path_check.abs_path, next_unclean);
     if (!written)
         return std::unexpected(written.error());
 
@@ -572,7 +570,7 @@ std::expected<void, CrashRecoveryError> MarkCleanShutdown(
     try
     {
         std::error_code ec;
-        std::filesystem::remove(sentinel_path, ec);
+        std::filesystem::remove(path_check.abs_path, ec);
         if (ec && ec != std::errc::no_such_file_or_directory)
         {
             return std::unexpected(MakeError(CrashRecoveryErrorCode::IoError,

@@ -77,8 +77,10 @@ InspectCrashRecoverySentinel(const std::filesystem::path& sentinel_path) noexcep
 
 // [game thread, startup] Begins an active runtime session by inspecting any preexisting sentinel,
 // incrementing the unclean-start counter (clamped at 255), and atomically writing the active
-// sentinel (`schema=OOCRASH1\nstate=active\nconsecutive_unclean=<next>\n`) via a sibling
-// temporary file and rename.
+// sentinel (`schema=OOCRASH1\nstate=active\nconsecutive_unclean=<next>\n`) via an exclusively
+// created sibling temporary file and rename.
+// Durability note: uses atomic temp+rename without fsync, guaranteeing survival across process
+// crashes (not sudden OS kernel panics or power loss).
 // - Missing prior sentinel -> prior_unclean = 0, writes 1, returns
 //   `sentinel_present = true, prior_unclean_exit = false, consecutive_unclean_starts = 1,
 //   recommend_safe_mode = false`.
@@ -94,6 +96,9 @@ BeginCrashRecoverySession(const std::filesystem::path& sentinel_path) noexcept;
 // [game thread, shutdown / launcher UI thread] Validates path safety and removes the sentinel
 // file from disk so clean shutdown leaves zero residual sentinel file in the profile directory.
 // Succeeds cleanly when the sentinel file is already absent.
+// Durability note: removes the sentinel without directory fsync; like BeginCrashRecoverySession's
+// atomic temp+rename without fsync, transitions are guaranteed across process crashes (not sudden
+// OS kernel panics or power loss).
 [[nodiscard]] std::expected<void, CrashRecoveryError> MarkCleanShutdown(
     const std::filesystem::path& sentinel_path) noexcept;
 

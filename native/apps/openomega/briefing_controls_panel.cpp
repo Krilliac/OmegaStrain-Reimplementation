@@ -110,14 +110,20 @@ constexpr std::array<runtime::NeutralKeyCode, 27U> kCycleableKeys{{
 
 [[nodiscard]] bool IsWindowsReservedDeviceStem(const std::string_view stem) noexcept
 {
-    if (AsciiEqualIgnoreCase(stem, "con") || AsciiEqualIgnoreCase(stem, "prn") ||
-        AsciiEqualIgnoreCase(stem, "aux") || AsciiEqualIgnoreCase(stem, "nul"))
+    std::string_view trimmed = stem;
+    while (!trimmed.empty() && trimmed.back() == ' ')
+        trimmed.remove_suffix(1U);
+
+    if (AsciiEqualIgnoreCase(trimmed, "con") || AsciiEqualIgnoreCase(trimmed, "prn") ||
+        AsciiEqualIgnoreCase(trimmed, "aux") || AsciiEqualIgnoreCase(trimmed, "nul") ||
+        AsciiEqualIgnoreCase(trimmed, "conin$") || AsciiEqualIgnoreCase(trimmed, "conout$") ||
+        AsciiEqualIgnoreCase(trimmed, "clock$"))
     {
         return true;
     }
-    if (stem.size() == 4U && stem[3] >= '1' && stem[3] <= '9')
+    if (trimmed.size() == 4U && trimmed[3] >= '1' && trimmed[3] <= '9')
     {
-        const std::string_view prefix = stem.substr(0U, 3U);
+        const std::string_view prefix = trimmed.substr(0U, 3U);
         if (AsciiEqualIgnoreCase(prefix, "com") || AsciiEqualIgnoreCase(prefix, "lpt"))
             return true;
     }
@@ -157,8 +163,10 @@ constexpr std::array<runtime::NeutralKeyCode, 27U> kCycleableKeys{{
             return false;
 
         const std::size_t dot = segment.find('.');
-        const std::string_view stem =
+        std::string_view stem =
             dot == std::string_view::npos ? segment : segment.substr(0U, dot);
+        while (!stem.empty() && stem.back() == ' ')
+            stem.remove_suffix(1U);
         if (IsWindowsReservedDeviceStem(stem))
             return false;
 

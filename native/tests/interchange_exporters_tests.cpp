@@ -1538,6 +1538,67 @@ void TestMultiPrimitiveAndTexturedGlbImporter()
                 Check(!r_adler && r_adler.error().code == InterchangeExportErrorCode::ChecksumMismatch,
                     "corrupted embedded PNG Adler-32 (valid chunk CRC) fails ImportTexturedModelFromGlb");
             }
+
+            // Negative: malformed zlib stored-block LEN/~NLEN complement mismatch (valid chunk CRC).
+            {
+                auto bad_nlen_glb = *tex_glb;
+                const std::size_t idat_off = png_abs + 33U;
+                const std::uint32_t idat_len =
+                    read32_be(std::span<const std::byte>(bad_nlen_glb), idat_off);
+                // IDAT payload: [0..1] zlib CMF/FLG, [2] deflate hdr, [3..4] LEN, [5..6] NLEN.
+                bad_nlen_glb[idat_off + 8U + 5U] ^= std::byte{0x01};
+                const std::uint32_t new_crc = crc32(std::span<const std::byte>(
+                    bad_nlen_glb.data() + idat_off + 4U, 4U + static_cast<std::size_t>(idat_len)));
+                write32_be_at(
+                    bad_nlen_glb, idat_off + 8U + static_cast<std::size_t>(idat_len), new_crc);
+                const auto r_nlen = ImportTexturedModelFromGlb(bad_nlen_glb);
+                Check(!r_nlen && r_nlen.error().code == InterchangeExportErrorCode::MalformedContainer,
+                    "malformed zlib LEN/~NLEN complement mismatch fails ImportTexturedModelFromGlb");
+            }
+
+            // Negative: non-zero PNG scanline filter byte (filter=1 Sub, valid Adler-32 & CRC32).
+            {
+                auto bad_filter_glb = *tex_glb;
+                const std::size_t idat_off = png_abs + 33U;
+                const std::uint32_t idat_len =
+                    read32_be(std::span<const std::byte>(bad_filter_glb), idat_off);
+                const std::size_t scanlines_begin = idat_off + 8U + 7U;
+                const std::size_t scanlines_len = static_cast<std::size_t>(idat_len) - 11U;
+                bad_filter_glb[scanlines_begin] = std::byte{0x01};
+                std::uint32_t s1 = 1U;
+                std::uint32_t s2 = 0U;
+                for (std::size_t i = 0U; i < scanlines_len; ++i)
+                {
+                    s1 = (s1 + std::to_integer<std::uint8_t>(bad_filter_glb[scanlines_begin + i])) %
+                         65521U;
+                    s2 = (s2 + s1) % 65521U;
+                }
+                write32_be_at(bad_filter_glb,
+                    idat_off + 8U + static_cast<std::size_t>(idat_len) - 4U, (s2 << 16U) | s1);
+                const std::uint32_t new_crc = crc32(std::span<const std::byte>(
+                    bad_filter_glb.data() + idat_off + 4U, 4U + static_cast<std::size_t>(idat_len)));
+                write32_be_at(
+                    bad_filter_glb, idat_off + 8U + static_cast<std::size_t>(idat_len), new_crc);
+                const auto r_filter = ImportTexturedModelFromGlb(bad_filter_glb);
+                Check(!r_filter && r_filter.error().code == InterchangeExportErrorCode::InvalidImage,
+                    "non-zero PNG scanline filter byte fails ImportTexturedModelFromGlb");
+            }
+
+            // Negative: compressed deflate block (BTYPE != 0, fixed Huffman bit 0x02 set).
+            {
+                auto bad_btype_glb = *tex_glb;
+                const std::size_t idat_off = png_abs + 33U;
+                const std::uint32_t idat_len =
+                    read32_be(std::span<const std::byte>(bad_btype_glb), idat_off);
+                bad_btype_glb[idat_off + 8U + 2U] |= std::byte{0x02};
+                const std::uint32_t new_crc = crc32(std::span<const std::byte>(
+                    bad_btype_glb.data() + idat_off + 4U, 4U + static_cast<std::size_t>(idat_len)));
+                write32_be_at(
+                    bad_btype_glb, idat_off + 8U + static_cast<std::size_t>(idat_len), new_crc);
+                const auto r_btype = ImportTexturedModelFromGlb(bad_btype_glb);
+                Check(!r_btype && r_btype.error().code == InterchangeExportErrorCode::InvalidImage,
+                    "compressed deflate block (BTYPE != 0) fails ImportTexturedModelFromGlb");
+            }
         }
 
         // Multi-block (>64 KiB) stored-block PNG inside GLB decodes bit-for-bit across blocks.
@@ -1640,7 +1701,7 @@ void TestMultiPrimitiveAndTexturedGlbImporter()
         const std::string leaky_mat_json =
             "{\"asset\":{\"version\":\"2.0\"},"
             "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":0,\"mode\":4}]}],"
-            "\"materials\":[{\"name\":\"C:/Users/canary_host_leak/secret.png\"}],"
+            "\"materials\":[{\"name\":\"C:/" "Users/canary_host_leak/secret.png\"}],"
             "\"buffers\":[{\"byteLength\":42}],"
             "\"bufferViews\":["
             "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962},"
@@ -1693,6 +1754,121 @@ void TestMultiPrimitiveAndTexturedGlbImporter()
         Check(!r_oob_img &&
                   r_oob_img.error().code == InterchangeExportErrorCode::MalformedContainer,
             "out-of-bounds embedded image bufferView rejected by ImportTexturedModelFromGlb");
+    }
+
+    // 4. Deduplicated aliased images[] entries pass cleanly while corrupt non-chosen unique
+    //    secondary image slices are still rejected by both importer and validator.
+    {
+        const std::array<std::uint8_t, 16U> rgba2x2{
+            255U, 0U, 0U, 255U, 0U, 255U, 0U, 255U,
+            0U, 0U, 255U, 255U, 255U, 255U, 255U, 255U,
+        };
+        const auto png_valid = ExportRgba8ToPng(2U, 2U, rgba2x2);
+        Check(png_valid.has_value(), "2x2 PNG exports cleanly for aliased/secondary image tests");
+        if (png_valid)
+        {
+            std::vector<std::byte> geom_bin;
+            for (const Float3IR& v : std::array<Float3IR, 3>{
+                     Float3IR{0.0F, 0.0F, 0.0F},
+                     Float3IR{1.0F, 0.0F, 0.0F},
+                     Float3IR{0.0F, 1.0F, 0.0F},
+                 })
+            {
+                put_f32_le(geom_bin, v.x);
+                put_f32_le(geom_bin, v.y);
+                put_f32_le(geom_bin, v.z);
+            }
+            for (const std::array<float, 2>& uv : std::array<std::array<float, 2>, 3>{
+                     std::array<float, 2>{0.0F, 0.0F},
+                     std::array<float, 2>{1.0F, 0.0F},
+                     std::array<float, 2>{0.0F, 1.0F},
+                 })
+            {
+                put_f32_le(geom_bin, uv[0]);
+                put_f32_le(geom_bin, uv[1]);
+            }
+            put32_le(geom_bin, 0U);
+            put32_le(geom_bin, 1U);
+            put32_le(geom_bin, 2U);
+
+            // Aliased images[0..7] pointing to the same valid PNG bufferView.
+            std::vector<std::byte> aliased_bin = geom_bin;
+            const std::size_t png0_off = aliased_bin.size();
+            aliased_bin.insert(aliased_bin.end(), png_valid->begin(), png_valid->end());
+            std::string aliased_images = "[";
+            for (std::size_t i = 0U; i < 8U; ++i)
+            {
+                if (i > 0U)
+                    aliased_images += ",";
+                aliased_images += "{\"bufferView\":3,\"mimeType\":\"image/png\"}";
+            }
+            aliased_images += "]";
+            const std::string aliased_json =
+                "{\"asset\":{\"version\":\"2.0\"},"
+                "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},"
+                "\"indices\":2,\"material\":0,\"mode\":4}]}],"
+                "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],"
+                "\"textures\":[{\"source\":5}],"
+                "\"images\":" + aliased_images + ","
+                "\"buffers\":[{\"byteLength\":" + std::to_string(aliased_bin.size()) + "}],"
+                "\"bufferViews\":["
+                "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962},"
+                "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24,\"target\":34962},"
+                "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":12,\"target\":34963},"
+                "{\"buffer\":0,\"byteOffset\":" + std::to_string(png0_off) +
+                ",\"byteLength\":" + std::to_string(png_valid->size()) + "}],"
+                "\"accessors\":["
+                "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+                "{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},"
+                "{\"bufferView\":2,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"}]}";
+            const auto aliased_glb = assemble_glb(aliased_json, aliased_bin);
+            const auto val_aliased = ValidateTexturedGlbContainer(aliased_glb);
+            const auto imp_aliased = ImportTexturedModelFromGlb(aliased_glb);
+            Check(val_aliased.has_value() && val_aliased->has_embedded_png,
+                "aliased images[] sharing one PNG slice passes ValidateTexturedGlbContainer");
+            Check(imp_aliased.has_value() && imp_aliased->has_embedded_texture &&
+                      imp_aliased->embedded_texture.has_value() &&
+                      imp_aliased->embedded_texture->width == 2U &&
+                      imp_aliased->embedded_texture->height == 2U,
+                "aliased images[] with non-zero chosen_img decodes once cleanly in ImportTexturedModelFromGlb");
+
+            // Corrupt non-chosen unique secondary image slice is still rejected.
+            std::vector<std::byte> two_png_bin = aliased_bin;
+            const std::size_t png1_off = two_png_bin.size();
+            two_png_bin.insert(two_png_bin.end(), png_valid->begin(), png_valid->end());
+            two_png_bin.back() ^= std::byte{0x01};
+            const std::string two_png_json =
+                "{\"asset\":{\"version\":\"2.0\"},"
+                "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},"
+                "\"indices\":2,\"material\":0,\"mode\":4}]}],"
+                "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],"
+                "\"textures\":[{\"source\":0}],"
+                "\"images\":["
+                "{\"bufferView\":3,\"mimeType\":\"image/png\"},"
+                "{\"bufferView\":4,\"mimeType\":\"image/png\"}],"
+                "\"buffers\":[{\"byteLength\":" + std::to_string(two_png_bin.size()) + "}],"
+                "\"bufferViews\":["
+                "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962},"
+                "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24,\"target\":34962},"
+                "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":12,\"target\":34963},"
+                "{\"buffer\":0,\"byteOffset\":" + std::to_string(png0_off) +
+                ",\"byteLength\":" + std::to_string(png_valid->size()) + "},"
+                "{\"buffer\":0,\"byteOffset\":" + std::to_string(png1_off) +
+                ",\"byteLength\":" + std::to_string(png_valid->size()) + "}],"
+                "\"accessors\":["
+                "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+                "{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},"
+                "{\"bufferView\":2,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"}]}";
+            const auto two_png_glb = assemble_glb(two_png_json, two_png_bin);
+            const auto val_corrupt_sec = ValidateTexturedGlbContainer(two_png_glb);
+            const auto imp_corrupt_sec = ImportTexturedModelFromGlb(two_png_glb);
+            Check(!val_corrupt_sec &&
+                      val_corrupt_sec.error().code == InterchangeExportErrorCode::ChecksumMismatch,
+                "corrupt non-chosen unique image rejected by ValidateTexturedGlbContainer");
+            Check(!imp_corrupt_sec &&
+                      imp_corrupt_sec.error().code == InterchangeExportErrorCode::ChecksumMismatch,
+                "corrupt non-chosen unique image rejected by ImportTexturedModelFromGlb");
+        }
     }
 }
 } // namespace

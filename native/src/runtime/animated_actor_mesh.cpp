@@ -226,26 +226,26 @@ constexpr std::array<Float3IR, kDiagnosticHumanoidJointCount> kJointBindLocalOff
 [[nodiscard]] AnimatedActorResult<SkinnedMeshFrame> SkinPoseIntoFrame(
     const DiagnosticActorAsset& actor, const PoseIR& local_pose) noexcept
 {
-    const auto global_pose = EvaluatePose(*actor.model.skeleton, local_pose);
-    if (!global_pose)
-    {
-        return std::unexpected(MakeActorError(AnimatedActorErrorCode::PoseEvaluationFailed,
-            "failed to evaluate global skeleton pose"));
-    }
-
-    const std::size_t joint_count = actor.model.skeleton->joints.size();
-    std::array<Matrix4x4IR, asset::kMaximumSkeletonJoints> skin_storage{};
-    const std::span<Matrix4x4IR> skin_mats(skin_storage.data(), joint_count);
-    const auto composed = ComposeSkinningMatrices(
-        global_pose->joint_global_transforms, actor.inverse_bind_transforms, skin_mats);
-    if (!composed)
-    {
-        return std::unexpected(MakeActorError(AnimatedActorErrorCode::SkinningFailed,
-            "failed to compose skinning matrix palette"));
-    }
-
     try
     {
+        const auto global_pose = EvaluatePose(*actor.model.skeleton, local_pose);
+        if (!global_pose)
+        {
+            return std::unexpected(MakeActorError(AnimatedActorErrorCode::PoseEvaluationFailed,
+                "failed to evaluate global skeleton pose"));
+        }
+
+        const std::size_t joint_count = actor.model.skeleton->joints.size();
+        std::array<Matrix4x4IR, asset::kMaximumSkeletonJoints> skin_storage{};
+        const std::span<Matrix4x4IR> skin_mats(skin_storage.data(), joint_count);
+        const auto composed = ComposeSkinningMatrices(
+            global_pose->joint_global_transforms, actor.inverse_bind_transforms, skin_mats);
+        if (!composed)
+        {
+            return std::unexpected(MakeActorError(AnimatedActorErrorCode::SkinningFailed,
+                "failed to compose skinning matrix palette"));
+        }
+
         const auto& bind_positions = actor.model.mesh.positions;
         const auto& influences = *actor.model.skin_influences;
 

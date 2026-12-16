@@ -868,16 +868,30 @@ install(
     COMPONENT OpenOmegaSDK
     EXCLUDE_FROM_ALL
 )
-# Install only the five promoted header subtrees (excluding pop_terrain_index.h,
-# which is classified under omega_core in tools/check_native_dependencies.py).
+# Install only the five promoted header subtrees. For omega/asset, install an
+# explicit allowlist of pure header-only promoted semantic IR headers so neither
+# omega_core-backed declarations (cooked_asset_container.h, interchange_exporters.h,
+# model_ir_validate.h, pop_terrain_index.h, project_scene_source.h) nor
+# retail-envelope/source-locator headers leak into the standalone SDK prefix.
 install(
-    DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/"
+    FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/audio_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/decode.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/geometry_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/indexed_image_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/level_content_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/level_material_catalogs_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/level_spatial_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/material_catalog_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/model_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/model_ir_result.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/render_mesh_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/scene_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/spatial_mesh_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/texture_storage_ir.h"
     DESTINATION include/omega/asset
     COMPONENT OpenOmegaSDK
     EXCLUDE_FROM_ALL
-    FILES_MATCHING
-    PATTERN "pop_terrain_index.h" EXCLUDE
-    PATTERN "*.h"
 )
 foreach(_omega_sdk_header_subdir IN ITEMS simulation gameplay persistence profiles)
     install(

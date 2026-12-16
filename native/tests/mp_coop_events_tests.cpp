@@ -237,6 +237,49 @@ int main()
             55U, std::span<const CoopGameplayEvent>(&pos_zero, 1U));
         Check(w_neg.has_value() && w_pos.has_value() && *w_neg == *w_pos,
               "-0.0F normalizes to +0.0F deterministically in OOCOOP01 wire output");
+
+        // Decode-side -0.0F normalization round-trip: even if a wire packet
+        // carries raw IEEE-754 -0.0F (0x80000000) with a valid CRC-32,
+        // DecodeRecord normalizes all 8 float fields to canonical +0.0F bits.
+        if (w_pos)
+        {
+            auto wire_neg_zero = *w_pos;
+            const std::uint32_t neg_zero_bits = std::bit_cast<std::uint32_t>(-0.0F);
+            for (std::size_t field = 0U; field < 8U; ++field)
+                WriteU32LE(wire_neg_zero, kMpCoopHeaderBytes + 24U + field * 4U, neg_zero_bits);
+            RecomputeCoopCrc(wire_neg_zero);
+
+            const auto decoded_neg = DecodeCoopEventBatchPacket(wire_neg_zero);
+            Check(decoded_neg.has_value() && decoded_neg->count == 1U,
+                  "wire packet with raw -0.0F fields decodes cleanly");
+            if (decoded_neg)
+            {
+                const CoopGameplayEvent& ev = decoded_neg->events[0U];
+                const std::array<float, 8U> floats{
+                    ev.vec_a[0U], ev.vec_a[1U], ev.vec_a[2U],
+                    ev.vec_b[0U], ev.vec_b[1U], ev.vec_b[2U],
+                    ev.scalar_a, ev.scalar_b,
+                };
+                bool all_pos_zero_bits = true;
+                for (const float f : floats)
+                {
+                    if (std::bit_cast<std::uint32_t>(f) != 0U || std::signbit(f))
+                        all_pos_zero_bits = false;
+                }
+                Check(all_pos_zero_bits,
+                      "DecodeRecord normalizes raw wire -0.0F to canonical +0.0F bits");
+
+                const auto reencoded = EncodeCoopEventBatchPacket(
+                    55U, std::span<const CoopGameplayEvent>(&ev, 1U));
+                auto all_zero_ev = pos_zero;
+                all_zero_ev.vec_b = {0.0F, 0.0F, 0.0F};
+                const auto canonical_wire = EncodeCoopEventBatchPacket(
+                    55U, std::span<const CoopGameplayEvent>(&all_zero_ev, 1U));
+                Check(reencoded.has_value() && canonical_wire.has_value() &&
+                          *reencoded == *canonical_wire,
+                      "decoded -0.0F event round-trips to canonical +0.0F wire bytes");
+            }
+        }
     }
 
     // 2. Max batch (16 events) fits well inside kMpMaxPacketBytes (916 <= 1200 B).

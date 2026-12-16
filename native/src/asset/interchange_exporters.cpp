@@ -1885,6 +1885,9 @@ private:
         if (img_count > 0U)
         {
             const std::size_t chosen_img = primary_image_index.value_or(0U);
+            using ImageSlice = std::pair<std::uint64_t, std::uint64_t>;
+            std::vector<ImageSlice> image_slices;
+            image_slices.reserve(img_count);
             for (std::size_t img_idx = 0U; img_idx < img_count; ++img_idx)
             {
                 const JsonValue& img = images->array_value[img_idx];
@@ -1913,18 +1916,58 @@ private:
                     return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
                         "glb embedded image bufferView is invalid"));
                 }
-                const std::span<const std::byte> png_slice = bin_span.subspan(
-                    static_cast<std::size_t>(img_view.offset),
-                    static_cast<std::size_t>(img_view.length));
+                image_slices.emplace_back(img_view.offset, img_view.length);
+            }
+
+            // Deduplicate (offset, length) image slices and cap cumulative unique slice bytes
+            // at limits.maximum_glb_bytes so aliased or overlapping images[] entries cannot
+            // amplify PNG decode/validation work.
+            std::vector<ImageSlice> validated_slices;
+            validated_slices.reserve(img_count);
+            std::uint64_t cumulative_image_bytes = 0U;
+
+            const ImageSlice chosen_slice = image_slices[chosen_img];
+            if (!CheckedAdd(cumulative_image_bytes, chosen_slice.second, cumulative_image_bytes) ||
+                cumulative_image_bytes > limits.maximum_glb_bytes)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                    "glb unique embedded image bytes exceed importer budget"));
+            }
+            {
+                const std::span<const std::byte> chosen_png = bin_span.subspan(
+                    static_cast<std::size_t>(chosen_slice.first),
+                    static_cast<std::size_t>(chosen_slice.second));
                 auto decoded = DecodeUncompressedRgba8Png(
-                    png_slice, limits.maximum_image_dimension, limits.maximum_glb_bytes);
+                    chosen_png, limits.maximum_image_dimension, limits.maximum_glb_bytes);
                 if (!decoded)
                     return std::unexpected(std::move(decoded.error()));
-                if (img_idx == chosen_img)
+                out_model.embedded_texture = std::move(*decoded);
+                out_model.has_embedded_texture = true;
+                validated_slices.push_back(chosen_slice);
+            }
+
+            ExportLimits secondary_png_limits{};
+            secondary_png_limits.maximum_output_bytes = limits.maximum_glb_bytes;
+            secondary_png_limits.maximum_image_dimension = limits.maximum_image_dimension;
+            for (std::size_t img_idx = 0U; img_idx < img_count; ++img_idx)
+            {
+                const ImageSlice slice = image_slices[img_idx];
+                const auto it =
+                    std::lower_bound(validated_slices.begin(), validated_slices.end(), slice);
+                if (it != validated_slices.end() && *it == slice)
+                    continue;
+                if (!CheckedAdd(cumulative_image_bytes, slice.second, cumulative_image_bytes) ||
+                    cumulative_image_bytes > limits.maximum_glb_bytes)
                 {
-                    out_model.embedded_texture = std::move(*decoded);
-                    out_model.has_embedded_texture = true;
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                        "glb unique embedded image bytes exceed importer budget"));
                 }
+                const std::span<const std::byte> png_slice = bin_span.subspan(
+                    static_cast<std::size_t>(slice.first), static_cast<std::size_t>(slice.second));
+                const auto validated = ValidatePngContainer(png_slice, secondary_png_limits);
+                if (!validated)
+                    return std::unexpected(validated.error());
+                validated_slices.insert(it, slice);
             }
         }
 
@@ -2734,15 +2777,30 @@ InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
                     "textured glb image bufferView is invalid"));
             }
 
+            using ImageSlice = std::pair<std::uint64_t, std::uint64_t>;
+            std::vector<ImageSlice> validated_slices;
+            validated_slices.reserve(images->array_value.size());
+            std::uint64_t cumulative_image_bytes = 0U;
+
+            const ImageSlice primary_slice{img_view.offset, img_view.length};
+            if (!CheckedAdd(cumulative_image_bytes, primary_slice.second, cumulative_image_bytes) ||
+                cumulative_image_bytes > limits.maximum_output_bytes)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                    "textured glb unique embedded image bytes exceed validator budget"));
+            }
             const std::span<const std::byte> png_slice = bin_span.subspan(
                 static_cast<std::size_t>(img_view.offset),
                 static_cast<std::size_t>(img_view.length));
             const auto png_summary = ValidatePngContainer(png_slice, limits);
             if (!png_summary)
                 return std::unexpected(png_summary.error());
+            validated_slices.push_back(primary_slice);
 
             // Validate any additional image entries in the container so no unverified
             // payload or unsupported mimeType can be smuggled alongside images[img_idx].
+            // Deduplicate (offset, length) slices and enforce a cumulative unique-slice
+            // byte ceiling so aliased or overlapping images[] entries cannot amplify work.
             for (std::size_t extra_idx = 0U; extra_idx < images->array_value.size(); ++extra_idx)
             {
                 if (extra_idx == img_idx)
@@ -2759,6 +2817,18 @@ InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
                     return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
                         "textured glb secondary image entry is invalid"));
                 }
+                const ImageSlice extra_slice{extra_view.offset, extra_view.length};
+                const auto it = std::lower_bound(
+                    validated_slices.begin(), validated_slices.end(), extra_slice);
+                if (it != validated_slices.end() && *it == extra_slice)
+                    continue;
+                if (!CheckedAdd(
+                        cumulative_image_bytes, extra_slice.second, cumulative_image_bytes) ||
+                    cumulative_image_bytes > limits.maximum_output_bytes)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                        "textured glb unique embedded image bytes exceed validator budget"));
+                }
                 const auto extra_png = ValidatePngContainer(
                     bin_span.subspan(
                         static_cast<std::size_t>(extra_view.offset),
@@ -2766,6 +2836,7 @@ InterchangeResult<TexturedGlbContainerSummary> ValidateTexturedGlbContainer(
                     limits);
                 if (!extra_png)
                     return std::unexpected(extra_png.error());
+                validated_slices.insert(it, extra_slice);
             }
 
             summary.has_embedded_png = true;
@@ -3186,6 +3257,11 @@ InterchangeResult<PngContainerSummary> ValidatePngContainer(
                         "png IHDR fields are unsupported or out of bounds"));
                 }
                 seen_ihdr = true;
+            }
+            else if (chunk_type == "IHDR")
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "png container contains duplicate IHDR chunk"));
             }
             else if (chunk_type == "IDAT")
             {

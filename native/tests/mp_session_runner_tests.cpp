@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <thread>
@@ -80,6 +81,31 @@ void RecomputePoseCrc(std::vector<std::byte>& wire)
         wire.begin() + static_cast<std::ptrdiff_t>(kMpPoseHeaderBytes),
         wire.end());
     WriteU32LE(wire, 16U, ComputeMpCrc32(hashed));
+}
+
+[[nodiscard]] MpLobbySnapshotMessage MakeLobbySnapshot(
+    const std::uint32_t session_id,
+    const MpLobbyPhase phase,
+    const std::string_view lobby_name_sv,
+    const std::array<std::string_view, kMpMaxSquadSlots>& slot_names)
+{
+    MpLobbySnapshotMessage snap{};
+    snap.session_id = session_id;
+    snap.phase = phase;
+    snap.lobby_name = *MpSanitizedName::From(lobby_name_sv);
+    snap.slot_count = kMpMaxSquadSlots;
+    for (std::uint8_t i = 0U; i < kMpMaxSquadSlots; ++i)
+    {
+        snap.slots[i].slot_index = i;
+        if (!slot_names[i].empty())
+        {
+            snap.slots[i].occupied = true;
+            snap.slots[i].ready = true;
+            snap.slots[i].is_host = (i == 0U);
+            snap.slots[i].player_name = *MpSanitizedName::From(slot_names[i]);
+        }
+    }
+    return snap;
 }
 } // namespace
 
@@ -1290,6 +1316,880 @@ int main()
             }
 
             replay_host.Stop(replay_host.current_time_ms() + 10U);
+        }
+
+        // (d) Lobby-state rejection (both Host and Client reject QueueLocalCoopEvent
+        //     and inbound OOCOOP01 before InMatch without mutating masks or journal).
+        {
+            // Host side in Lobby.
+            MpSessionRunner lobby_host;
+            MpSessionRunnerHostConfig lh_cfg{};
+            lh_cfg.bind_endpoint = MpIpv4Endpoint::Loopback(0U);
+            lh_cfg.session_id = 7101U;
+            lh_cfg.lobby_name = "LobbyRejectHost";
+            lh_cfg.host_player_name = "LobbyHost";
+            lh_cfg.match_seed = 71U;
+            lh_cfg.tick_rate_hz = 60U;
+            lh_cfg.auto_start_when_ready = true;
+            lh_cfg.min_players_to_auto_start = 2U;
+
+            Check(lobby_host.StartHost(lh_cfg, 100U).has_value(),
+                  "lobby_host starts for Lobby-state OOCOOP01 rejection test");
+
+            auto raw_lobby_client = MpUdpTransport::Bind(
+                MpUdpTransportOptions{.bind_endpoint = MpIpv4Endpoint::Loopback(0U)});
+            Check(raw_lobby_client.has_value(), "raw_lobby_client binds");
+
+            if (raw_lobby_client)
+            {
+                const auto cname = MpSanitizedName::From("LobbyPeer");
+                const auto hello_wire = EncodeMpPacket(MpPacket{
+                    .sequence = 1U,
+                    .payload = MpHelloMessage{.player_name = *cname, .client_nonce = 7101U},
+                });
+                Check(hello_wire.has_value() &&
+                          raw_lobby_client->SendTo(lobby_host.bound_endpoint(), *hello_wire)
+                              .has_value(),
+                      "raw_lobby_client sends Hello");
+
+                std::uint8_t assigned_slot = 0U;
+                bool welcomed = false;
+                for (int round = 0; round < 30 && !welcomed; ++round)
+                {
+                    Check(lobby_host
+                              .Step(0.02, MakePose(0U, static_cast<std::uint32_t>(round + 1),
+                                                   0.0F, 0.0F, 0.0F, 0.0F))
+                              .has_value(),
+                          "lobby_host Step succeeds in Lobby");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                    for (int r = 0; r < 8; ++r)
+                    {
+                        auto dgram = raw_lobby_client->TryReceive();
+                        if (!dgram || !dgram->has_value())
+                            break;
+                        const auto pkt = DecodeMpPacket((*dgram)->bytes);
+                        if (pkt)
+                        {
+                            if (const auto* w = std::get_if<MpWelcomeMessage>(&pkt->payload))
+                            {
+                                assigned_slot = w->assigned_slot;
+                                welcomed = true;
+                            }
+                        }
+                    }
+                }
+                Check(welcomed && assigned_slot != 0U &&
+                          lobby_host.ViewModel().state == MpSessionState::Lobby,
+                      "lobby_host welcomed raw_lobby_client and remains in Lobby");
+
+                CoopGameplayEvent lobby_obj{};
+                lobby_obj.peer_slot = assigned_slot;
+                lobby_obj.event_seq = 1U;
+                lobby_obj.tick = 10U;
+                lobby_obj.kind = CoopEventKind::ObjectiveCompleted;
+                lobby_obj.target_index = 3U;
+                lobby_obj.mask = 0x04U;
+
+                Check(lobby_host.QueueLocalCoopEvent(lobby_obj).error() ==
+                              MpSessionRunnerError::ControllerFailed &&
+                          lobby_host.shared_objective_mask() == 0U,
+                      "Host QueueLocalCoopEvent fails closed with ControllerFailed in Lobby");
+
+                const auto lobby_coop_wire = EncodeCoopEventBatchPacket(
+                    7101U, std::span<const CoopGameplayEvent>(&lobby_obj, 1U));
+                Check(lobby_coop_wire.has_value() &&
+                          raw_lobby_client->SendTo(lobby_host.bound_endpoint(), *lobby_coop_wire)
+                              .has_value(),
+                      "raw_lobby_client sends authenticated OOCOOP01 while Host is in Lobby");
+                std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                Check(lobby_host.Step(0.02, MakePose(0U, 40U, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                      "lobby_host processes Lobby-state OOCOOP01 cleanly");
+                Check(lobby_host.Stats().coop_event_packets_rejected == 1U &&
+                          lobby_host.Stats().coop_event_packets_received == 0U &&
+                          lobby_host.shared_objective_mask() == 0U &&
+                          lobby_host.DrainReceivedCoopEvents().empty(),
+                      "Host rejects inbound OOCOOP01 in Lobby without mutating shared_objective_mask");
+
+                // Once ready -> InMatch, the same event_seq=1 is accepted cleanly (journal unpolluted).
+                const auto ready_wire = EncodeMpPacket(MpPacket{
+                    .sequence = 2U,
+                    .payload = MpSetReadyMessage{
+                        .session_id = 7101U,
+                        .slot_index = assigned_slot,
+                        .ready = true,
+                    },
+                });
+                Check(ready_wire.has_value() &&
+                          raw_lobby_client->SendTo(lobby_host.bound_endpoint(), *ready_wire)
+                              .has_value(),
+                      "raw_lobby_client sends SetReady to start match");
+                for (int round = 0; round < 20; ++round)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                    Check(lobby_host
+                              .Step(0.02, MakePose(0U, static_cast<std::uint32_t>(41 + round),
+                                                   0.0F, 0.0F, 0.0F, 0.0F))
+                              .has_value(),
+                          "lobby_host advances to InMatch");
+                    if (lobby_host.ViewModel().state == MpSessionState::InMatch)
+                        break;
+                }
+                Check(lobby_host.ViewModel().state == MpSessionState::InMatch,
+                      "lobby_host entered InMatch after SetReady");
+                Check(lobby_coop_wire.has_value() &&
+                          raw_lobby_client->SendTo(lobby_host.bound_endpoint(), *lobby_coop_wire)
+                              .has_value(),
+                      "raw_lobby_client re-sends event_seq=1 in InMatch");
+                std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                Check(lobby_host.Step(0.02, MakePose(0U, 80U, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                      "lobby_host processes InMatch OOCOOP01");
+                Check(lobby_host.Stats().coop_event_packets_received == 1U &&
+                          lobby_host.shared_objective_mask() == 0x04U &&
+                          lobby_host.DrainReceivedCoopEvents().size() == 1U,
+                      "Host accepts event_seq=1 once InMatch (Lobby rejection did not poison journal)");
+            }
+            lobby_host.Stop(lobby_host.current_time_ms() + 10U);
+
+            // Client side in Lobby.
+            auto raw_host = MpUdpTransport::Bind(
+                MpUdpTransportOptions{.bind_endpoint = MpIpv4Endpoint::Loopback(0U)});
+            Check(raw_host.has_value(), "raw_host binds for Client Lobby-state rejection test");
+            if (raw_host)
+            {
+                MpSessionRunner lobby_client;
+                MpSessionRunnerClientConfig lc_cfg{};
+                lc_cfg.host_endpoint = raw_host->bound_endpoint();
+                lc_cfg.player_name = "LobbyClient";
+                lc_cfg.client_nonce = 7102U;
+                lc_cfg.auto_ready = false;
+                Check(lobby_client.StartClient(lc_cfg, 100U).has_value(),
+                      "lobby_client starts against raw_host");
+
+                std::optional<MpIpv4Endpoint> client_ep;
+                for (int round = 0; round < 20 && !client_ep.has_value(); ++round)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                    auto dgram = raw_host->TryReceive();
+                    if (dgram && dgram->has_value())
+                        client_ep = (*dgram)->sender;
+                }
+                Check(client_ep.has_value(), "raw_host received Client Hello");
+                if (client_ep)
+                {
+                    const auto welcome_wire = EncodeMpPacket(MpPacket{
+                        .sequence = 1U,
+                        .payload = MpWelcomeMessage{
+                            .assigned_slot = 1U,
+                            .session_id = 7102U,
+                            .echoed_nonce = 7102U,
+                            .lobby_name = *MpSanitizedName::From("LobbyGate"),
+                        },
+                    });
+                    const auto snap_wire = EncodeMpPacket(MpPacket{
+                        .sequence = 2U,
+                        .payload = MakeLobbySnapshot(
+                            7102U, MpLobbyPhase::Lobby, "LobbyGate",
+                            {"SimHost", "LobbyClient", "", ""}),
+                    });
+                    Check(welcome_wire.has_value() && snap_wire.has_value() &&
+                              raw_host->SendTo(*client_ep, *welcome_wire).has_value() &&
+                              raw_host->SendTo(*client_ep, *snap_wire).has_value(),
+                          "raw_host sends Welcome + Lobby snapshot");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                    Check(lobby_client.Step(0.02, MakePose(1U, 1U, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "lobby_client enters Lobby");
+                    Check(lobby_client.ViewModel().state == MpSessionState::Lobby,
+                          "lobby_client is in Lobby state");
+
+                    CoopGameplayEvent host_lobby_obj{};
+                    host_lobby_obj.peer_slot = 0U;
+                    host_lobby_obj.event_seq = 1U;
+                    host_lobby_obj.tick = 5U;
+                    host_lobby_obj.kind = CoopEventKind::ObjectiveCompleted;
+                    host_lobby_obj.target_index = 1U;
+                    host_lobby_obj.mask = 0x08U;
+
+                    Check(lobby_client.QueueLocalCoopEvent(host_lobby_obj).error() ==
+                                  MpSessionRunnerError::ControllerFailed &&
+                              lobby_client.shared_objective_mask() == 0U,
+                          "Client QueueLocalCoopEvent fails closed with ControllerFailed in Lobby");
+
+                    const auto wire = EncodeCoopEventBatchPacket(
+                        7102U, std::span<const CoopGameplayEvent>(&host_lobby_obj, 1U));
+                    Check(wire.has_value() && raw_host->SendTo(*client_ep, *wire).has_value(),
+                          "raw_host sends OOCOOP01 while Client is in Lobby");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                    Check(lobby_client.Step(0.02, MakePose(1U, 2U, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "lobby_client processes Lobby OOCOOP01 cleanly");
+                    Check(lobby_client.Stats().coop_event_packets_rejected == 1U &&
+                              lobby_client.Stats().coop_event_packets_received == 0U &&
+                              lobby_client.shared_objective_mask() == 0U &&
+                              lobby_client.DrainReceivedCoopEvents().empty(),
+                          "Client rejects inbound OOCOOP01 in Lobby without mutating shared_objective_mask");
+                }
+                lobby_client.Stop(lobby_client.current_time_ms() + 10U);
+            }
+        }
+
+        // (e) & (f-Client) Disconnected-slot replay on Client across multiple Step()
+        //     ticks, slot-reuse journal reset (vacate->reoccupy AND direct name
+        //     change while occupied), and Client inbound overflow protection.
+        {
+            auto raw_host = MpUdpTransport::Bind(
+                MpUdpTransportOptions{.bind_endpoint = MpIpv4Endpoint::Loopback(0U)});
+            Check(raw_host.has_value(), "raw_host binds for Client replay/slot-reuse/overflow tests");
+            if (raw_host)
+            {
+                MpSessionRunner client;
+                MpSessionRunnerClientConfig c_cfg{};
+                c_cfg.host_endpoint = raw_host->bound_endpoint();
+                c_cfg.player_name = "WatchClient";
+                c_cfg.client_nonce = 7201U;
+                c_cfg.auto_ready = false;
+                Check(client.StartClient(c_cfg, 100U).has_value(),
+                      "WatchClient starts against raw_host");
+
+                std::optional<MpIpv4Endpoint> client_ep;
+                for (int round = 0; round < 20 && !client_ep.has_value(); ++round)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                    auto dgram = raw_host->TryReceive();
+                    if (dgram && dgram->has_value())
+                        client_ep = (*dgram)->sender;
+                }
+                Check(client_ep.has_value(), "raw_host captured WatchClient endpoint");
+
+                if (client_ep)
+                {
+                    std::uint32_t host_seq = 1U;
+                    const auto send_oomp = [&](const MpMessagePayload& payload) -> bool {
+                        const auto wire = EncodeMpPacket(MpPacket{
+                            .sequence = host_seq++,
+                            .payload = payload,
+                        });
+                        return wire.has_value() && raw_host->SendTo(*client_ep, *wire).has_value();
+                    };
+
+                    Check(send_oomp(MpWelcomeMessage{
+                              .assigned_slot = 1U,
+                              .session_id = 7200U,
+                              .echoed_nonce = 7201U,
+                              .lobby_name = *MpSanitizedName::From("WatchLobby"),
+                          }) &&
+                              send_oomp(MakeLobbySnapshot(
+                                  7200U, MpLobbyPhase::Lobby, "WatchLobby",
+                                  {"SimHost", "WatchClient", "DepartingPeer", ""})) &&
+                              send_oomp(MpStartMatchMessage{
+                                  .session_id = 7200U,
+                                  .match_seed = 72U,
+                                  .tick_rate_hz = 60U,
+                              }) &&
+                              send_oomp(MakeLobbySnapshot(
+                                  7200U, MpLobbyPhase::InMatch, "WatchLobby",
+                                  {"SimHost", "WatchClient", "DepartingPeer", ""})),
+                          "raw_host transitions WatchClient into InMatch with DepartingPeer in slot 2");
+
+                    std::uint32_t c_tick = 1U;
+                    std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                    Check(client.Step(0.02, MakePose(1U, c_tick++, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "WatchClient ingests handshake into InMatch");
+                    Check(client.ViewModel().state == MpSessionState::InMatch &&
+                              client.ViewModel().slots[2U].occupied,
+                          "WatchClient is InMatch with slot 2 occupied by DepartingPeer");
+
+                    // DepartingPeer sends event_seq=5 (ObjectiveCompleted 0x01) -> accepted once.
+                    CoopGameplayEvent peer2_ev5{};
+                    peer2_ev5.peer_slot = 2U;
+                    peer2_ev5.event_seq = 5U;
+                    peer2_ev5.tick = 10U;
+                    peer2_ev5.kind = CoopEventKind::ObjectiveCompleted;
+                    peer2_ev5.target_index = 1U;
+                    peer2_ev5.mask = 0x01U;
+                    const auto ev5_wire = EncodeCoopEventBatchPacket(
+                        7200U, std::span<const CoopGameplayEvent>(&peer2_ev5, 1U));
+                    Check(ev5_wire.has_value() && raw_host->SendTo(*client_ep, *ev5_wire).has_value(),
+                          "raw_host relays DepartingPeer seq=5");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                    Check(client.Step(0.02, MakePose(1U, c_tick++, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "WatchClient processes DepartingPeer seq=5");
+                    Check(client.DrainReceivedCoopEvents().size() == 1U &&
+                              client.shared_objective_mask() == 0x01U,
+                          "WatchClient accepted DepartingPeer seq=5 and set mask 0x01");
+
+                    // Slot 2 disconnects.
+                    Check(send_oomp(MakeLobbySnapshot(
+                              7200U, MpLobbyPhase::InMatch, "WatchLobby",
+                              {"SimHost", "WatchClient", "", ""})),
+                          "raw_host broadcasts slot 2 disconnect");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                    Check(client.Step(0.02, MakePose(1U, c_tick++, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "WatchClient reconciles slot 2 disconnect");
+                    Check(!client.ViewModel().slots[2U].occupied,
+                          "WatchClient marks slot 2 unoccupied");
+
+                    // (e) Replay disconnected slot 2 events across 3 consecutive Step() ticks:
+                    //     must NOT re-deliver or mutate masks on any tick!
+                    CoopGameplayEvent peer2_ev6 = peer2_ev5;
+                    peer2_ev6.event_seq = 6U;
+                    peer2_ev6.mask = 0x02U;
+                    const std::array<CoopGameplayEvent, 2U> disconnected_batch{
+                        peer2_ev5, peer2_ev6,
+                    };
+                    const auto disc_wire = EncodeCoopEventBatchPacket(7200U, disconnected_batch);
+                    Check(disc_wire.has_value(), "disconnected-slot replay batch encodes");
+
+                    const std::uint64_t dedup_before = client.Stats().coop_events_deduplicated;
+                    bool all_ticks_clean = true;
+                    for (int rep = 0; rep < 3; ++rep)
+                    {
+                        Check(disc_wire.has_value() &&
+                                  raw_host->SendTo(*client_ep, *disc_wire).has_value(),
+                              "raw_host replays disconnected-slot OOCOOP01");
+                        std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                        Check(client.Step(0.02, MakePose(1U, c_tick++, 0.0F, 0.0F, 0.0F, 0.0F))
+                                  .has_value(),
+                              "WatchClient survives disconnected-slot replay tick");
+                        if (!client.DrainReceivedCoopEvents().empty() ||
+                            client.shared_objective_mask() != 0x01U)
+                        {
+                            all_ticks_clean = false;
+                        }
+                    }
+                    Check(all_ticks_clean &&
+                              client.Stats().coop_events_deduplicated == dedup_before + 6U,
+                          "Client drops disconnected-slot OOCOOP01 replays across multiple Step() ticks without re-delivery or mask mutation");
+
+                    // (f-Client part 1) ReplacementPeer takes vacated slot 2 and sends event_seq=1
+                    //     in the same Step() as the LobbySnapshot -> journal reset allows seq=1!
+                    CoopGameplayEvent repl_ev1{};
+                    repl_ev1.peer_slot = 2U;
+                    repl_ev1.event_seq = 1U;
+                    repl_ev1.tick = 20U;
+                    repl_ev1.kind = CoopEventKind::ObjectiveCompleted;
+                    repl_ev1.target_index = 2U;
+                    repl_ev1.mask = 0x04U;
+                    const auto repl_wire = EncodeCoopEventBatchPacket(
+                        7200U, std::span<const CoopGameplayEvent>(&repl_ev1, 1U));
+                    Check(send_oomp(MakeLobbySnapshot(
+                              7200U, MpLobbyPhase::InMatch, "WatchLobby",
+                              {"SimHost", "WatchClient", "ReplacementPeer", ""})) &&
+                              repl_wire.has_value() &&
+                              raw_host->SendTo(*client_ep, *repl_wire).has_value(),
+                          "raw_host reoccupies slot 2 with ReplacementPeer and relays seq=1");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                    Check(client.Step(0.02, MakePose(1U, c_tick++, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "WatchClient ingests ReplacementPeer snapshot + seq=1");
+                    const auto repl_drained = client.DrainReceivedCoopEvents();
+                    Check(repl_drained.size() == 1U &&
+                              repl_drained[0U].peer_slot == 2U &&
+                              repl_drained[0U].event_seq == 1U &&
+                              client.shared_objective_mask() == 0x05U,
+                          "Client accepts new peer event_seq=1 after slot vacate and reuse");
+
+                    // (f-Client part 2) ReplacementPeer advances to seq=10, then slot 2 changes
+                    //     player_name directly to ThirdPeer (without an intermediate unoccupied
+                    //     snapshot!) -> name-change reconciliation clears slot 2 journal so
+                    //     ThirdPeer's event_seq=1 is accepted cleanly!
+                    CoopGameplayEvent repl_ev10{};
+                    repl_ev10.peer_slot = 2U;
+                    repl_ev10.event_seq = 10U;
+                    repl_ev10.tick = 25U;
+                    repl_ev10.kind = CoopEventKind::WeaponShot;
+                    repl_ev10.weapon_item_id = 88U;
+                    const auto repl10_wire = EncodeCoopEventBatchPacket(
+                        7200U, std::span<const CoopGameplayEvent>(&repl_ev10, 1U));
+                    Check(repl10_wire.has_value() &&
+                              raw_host->SendTo(*client_ep, *repl10_wire).has_value(),
+                          "raw_host relays ReplacementPeer seq=10");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                    Check(client.Step(0.02, MakePose(1U, c_tick++, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "WatchClient accepts ReplacementPeer seq=10");
+                    Check(client.DrainReceivedCoopEvents().size() == 1U,
+                          "ReplacementPeer advanced slot 2 journal high-water to seq=10");
+
+                    CoopGameplayEvent third_ev1{};
+                    third_ev1.peer_slot = 2U;
+                    third_ev1.event_seq = 1U;
+                    third_ev1.tick = 30U;
+                    third_ev1.kind = CoopEventKind::CheckpointSynced;
+                    third_ev1.mask = 0x10U;
+                    const auto third_wire = EncodeCoopEventBatchPacket(
+                        7200U, std::span<const CoopGameplayEvent>(&third_ev1, 1U));
+                    Check(send_oomp(MakeLobbySnapshot(
+                              7200U, MpLobbyPhase::InMatch, "WatchLobby",
+                              {"SimHost", "WatchClient", "ThirdPeer", ""})) &&
+                              third_wire.has_value() &&
+                              raw_host->SendTo(*client_ep, *third_wire).has_value(),
+                          "raw_host switches slot 2 name directly to ThirdPeer and relays seq=1");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                    Check(client.Step(0.02, MakePose(1U, c_tick++, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "WatchClient reconciles direct name change and ingests ThirdPeer seq=1");
+                    const auto third_drained = client.DrainReceivedCoopEvents();
+                    Check(third_drained.size() == 1U &&
+                              third_drained[0U].peer_slot == 2U &&
+                              third_drained[0U].event_seq == 1U &&
+                              client.shared_checkpoint_mask() == 0x10U,
+                          "Client resets slot journal on direct occupied player_name change and accepts seq=1");
+
+                    // Client inbound queue overflow protection: fill 128 inbound slots from Host
+                    // slot 0 + send 129th ObjectiveCompleted(mask=0x20, seq=328) without draining.
+                    std::uint32_t ov_seq = 200U;
+                    for (std::size_t pkt_i = 0U; pkt_i < 8U; ++pkt_i)
+                    {
+                        std::array<CoopGameplayEvent, kMpCoopMaxEventsPerPacket> fill_batch{};
+                        for (std::size_t k = 0U; k < fill_batch.size(); ++k)
+                        {
+                            fill_batch[k].peer_slot = 0U;
+                            fill_batch[k].event_seq = ov_seq++;
+                            fill_batch[k].tick = 40U + static_cast<std::uint32_t>(pkt_i * 16U + k);
+                            fill_batch[k].kind = CoopEventKind::WeaponShot;
+                            fill_batch[k].weapon_item_id = 12U;
+                        }
+                        const auto w = EncodeCoopEventBatchPacket(7200U, fill_batch);
+                        Check(w.has_value() && raw_host->SendTo(*client_ep, *w).has_value(),
+                              "raw_host sends Client inbound fill batch");
+                    }
+                    CoopGameplayEvent overflow_obj{};
+                    overflow_obj.peer_slot = 0U;
+                    overflow_obj.event_seq = ov_seq;
+                    overflow_obj.tick = 200U;
+                    overflow_obj.kind = CoopEventKind::ObjectiveCompleted;
+                    overflow_obj.target_index = 9U;
+                    overflow_obj.mask = 0x20U;
+                    const auto ov_obj_wire = EncodeCoopEventBatchPacket(
+                        7200U, std::span<const CoopGameplayEvent>(&overflow_obj, 1U));
+                    Check(ov_obj_wire.has_value() &&
+                              raw_host->SendTo(*client_ep, *ov_obj_wire).has_value(),
+                          "raw_host sends 129th ObjectiveCompleted while Client inbound queue fills");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                    Check(client.Step(0.02, MakePose(1U, c_tick++, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "WatchClient handles inbound queue overflow cleanly");
+                    Check(client.Stats().coop_events_dropped_overflow == 1U &&
+                              (client.shared_objective_mask() & 0x20U) == 0U,
+                          "Client inbound overflow increments coop_events_dropped_overflow without mutating shared_objective_mask");
+                    Check(client.DrainReceivedCoopEvents().size() ==
+                              kMpSessionRunnerMaxInboundCoopEvents,
+                          "Client inbound queue holds exact 128 events before drain");
+
+                    // After draining, retransmitting the exact overflow-dropped seq succeeds!
+                    Check(ov_obj_wire.has_value() &&
+                              raw_host->SendTo(*client_ep, *ov_obj_wire).has_value(),
+                          "raw_host retransmits overflow-dropped ObjectiveCompleted after drain");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                    Check(client.Step(0.02, MakePose(1U, c_tick++, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                          "WatchClient ingests retransmitted event after drain");
+                    const auto after_drain = client.DrainReceivedCoopEvents();
+                    Check(after_drain.size() == 1U &&
+                              after_drain[0U].event_seq == overflow_obj.event_seq &&
+                              (client.shared_objective_mask() & 0x20U) == 0x20U,
+                          "Client overflow drop did not poison journal; retransmit succeeds after drain");
+                }
+                client.Stop(client.current_time_ms() + 10U);
+            }
+        }
+
+        // (f-Host) Host Welcome slot-reuse cleanup: peer 1 joins slot 1, disconnects,
+        //     peer 2 is welcomed into the same slot 1, enters InMatch, and sends seq=1.
+        {
+            MpSessionRunner reuse_host;
+            MpSessionRunnerHostConfig rh_cfg{};
+            rh_cfg.bind_endpoint = MpIpv4Endpoint::Loopback(0U);
+            rh_cfg.session_id = 7300U;
+            rh_cfg.lobby_name = "HostReuseTest";
+            rh_cfg.host_player_name = "ReuseHost";
+            rh_cfg.match_seed = 73U;
+            rh_cfg.tick_rate_hz = 60U;
+            rh_cfg.auto_start_when_ready = true;
+            rh_cfg.min_players_to_auto_start = 2U;
+
+            Check(reuse_host.StartHost(rh_cfg, 100U).has_value(),
+                  "reuse_host binds for Host slot-reuse Welcome test");
+
+            auto raw_first = MpUdpTransport::Bind(
+                MpUdpTransportOptions{.bind_endpoint = MpIpv4Endpoint::Loopback(0U)});
+            auto raw_second = MpUdpTransport::Bind(
+                MpUdpTransportOptions{.bind_endpoint = MpIpv4Endpoint::Loopback(0U)});
+            Check(raw_first.has_value() && raw_second.has_value(),
+                  "raw_first and raw_second sockets bind");
+
+            if (raw_first && raw_second)
+            {
+                const auto h1 = EncodeMpPacket(MpPacket{
+                    .sequence = 1U,
+                    .payload = MpHelloMessage{
+                        .player_name = *MpSanitizedName::From("FirstJoiner"),
+                        .client_nonce = 7301U,
+                    },
+                });
+                Check(h1.has_value() &&
+                          raw_first->SendTo(reuse_host.bound_endpoint(), *h1).has_value(),
+                      "raw_first sends Hello");
+
+                std::uint8_t first_slot = 0U;
+                bool first_welcomed = false;
+                std::uint32_t r_tick = 1U;
+                for (int round = 0; round < 30 && !first_welcomed; ++round)
+                {
+                    Check(reuse_host.Step(0.02, MakePose(0U, r_tick++, 0.0F, 0.0F, 0.0F, 0.0F))
+                              .has_value(),
+                          "reuse_host Step welcomes raw_first");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                    for (int r = 0; r < 8; ++r)
+                    {
+                        auto dgram = raw_first->TryReceive();
+                        if (!dgram || !dgram->has_value())
+                            break;
+                        const auto pkt = DecodeMpPacket((*dgram)->bytes);
+                        if (pkt)
+                        {
+                            if (const auto* w = std::get_if<MpWelcomeMessage>(&pkt->payload))
+                            {
+                                first_slot = w->assigned_slot;
+                                first_welcomed = true;
+                            }
+                        }
+                    }
+                }
+                Check(first_welcomed && first_slot == 1U, "raw_first assigned slot 1");
+
+                // raw_first disconnects, freeing slot 1.
+                const auto disc = EncodeMpPacket(MpPacket{
+                    .sequence = 2U,
+                    .payload = MpDisconnectMessage{
+                        .session_id = 7300U,
+                        .slot_index = first_slot,
+                        .reason = MpDisconnectReason::Requested,
+                    },
+                });
+                Check(disc.has_value() &&
+                          raw_first->SendTo(reuse_host.bound_endpoint(), *disc).has_value(),
+                      "raw_first sends Disconnect");
+                std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                Check(reuse_host.Step(0.02, MakePose(0U, r_tick++, 0.0F, 0.0F, 0.0F, 0.0F))
+                          .has_value(),
+                      "reuse_host processes raw_first Disconnect");
+                Check(reuse_host.ViewModel().connected_count == 1U,
+                      "reuse_host freed slot 1 after raw_first Disconnect");
+
+                // raw_second takes the exact same slot 1, readies up, and sends event_seq=1.
+                const auto h2 = EncodeMpPacket(MpPacket{
+                    .sequence = 1U,
+                    .payload = MpHelloMessage{
+                        .player_name = *MpSanitizedName::From("SecondJoiner"),
+                        .client_nonce = 7302U,
+                    },
+                });
+                Check(h2.has_value() &&
+                          raw_second->SendTo(reuse_host.bound_endpoint(), *h2).has_value(),
+                      "raw_second sends Hello");
+
+                std::uint8_t second_slot = 0U;
+                bool second_welcomed = false;
+                for (int round = 0; round < 30 && !second_welcomed; ++round)
+                {
+                    Check(reuse_host.Step(0.02, MakePose(0U, r_tick++, 0.0F, 0.0F, 0.0F, 0.0F))
+                              .has_value(),
+                          "reuse_host Step welcomes raw_second");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                    for (int r = 0; r < 8; ++r)
+                    {
+                        auto dgram = raw_second->TryReceive();
+                        if (!dgram || !dgram->has_value())
+                            break;
+                        const auto pkt = DecodeMpPacket((*dgram)->bytes);
+                        if (pkt)
+                        {
+                            if (const auto* w = std::get_if<MpWelcomeMessage>(&pkt->payload))
+                            {
+                                second_slot = w->assigned_slot;
+                                second_welcomed = true;
+                            }
+                        }
+                    }
+                }
+                Check(second_welcomed && second_slot == first_slot,
+                      "raw_second reuses exact vacated slot 1 via Host Welcome");
+
+                const auto r2 = EncodeMpPacket(MpPacket{
+                    .sequence = 2U,
+                    .payload = MpSetReadyMessage{
+                        .session_id = 7300U,
+                        .slot_index = second_slot,
+                        .ready = true,
+                    },
+                });
+                Check(r2.has_value() &&
+                          raw_second->SendTo(reuse_host.bound_endpoint(), *r2).has_value(),
+                      "raw_second sends SetReady");
+                for (int round = 0; round < 20; ++round)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                    Check(reuse_host.Step(0.02, MakePose(0U, r_tick++, 0.0F, 0.0F, 0.0F, 0.0F))
+                              .has_value(),
+                          "reuse_host advances to InMatch with raw_second");
+                    if (reuse_host.ViewModel().state == MpSessionState::InMatch)
+                        break;
+                }
+                Check(reuse_host.ViewModel().state == MpSessionState::InMatch,
+                      "reuse_host entered InMatch with raw_second");
+
+                CoopGameplayEvent second_ev1{};
+                second_ev1.peer_slot = second_slot;
+                second_ev1.event_seq = 1U;
+                second_ev1.tick = 50U;
+                second_ev1.kind = CoopEventKind::ObjectiveCompleted;
+                second_ev1.target_index = 4U;
+                second_ev1.mask = 0x01U;
+                const auto s2_wire = EncodeCoopEventBatchPacket(
+                    7300U, std::span<const CoopGameplayEvent>(&second_ev1, 1U));
+                Check(s2_wire.has_value() &&
+                          raw_second->SendTo(reuse_host.bound_endpoint(), *s2_wire).has_value(),
+                      "raw_second sends event_seq=1 on reused slot 1");
+                std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                Check(reuse_host.Step(0.02, MakePose(0U, r_tick++, 0.0F, 0.0F, 0.0F, 0.0F))
+                          .has_value(),
+                      "reuse_host processes raw_second event_seq=1");
+                const auto s2_drained = reuse_host.DrainReceivedCoopEvents();
+                Check(s2_drained.size() == 1U &&
+                          s2_drained[0U].peer_slot == second_slot &&
+                          s2_drained[0U].event_seq == 1U &&
+                          reuse_host.shared_objective_mask() == 0x01U,
+                      "Host accepts event_seq=1 cleanly on Welcome-reused slot");
+            }
+            reuse_host.Stop(reuse_host.current_time_ms() + 10U);
+        }
+
+        // (g) Single-peer flood cap leaves relay headroom for a second peer's
+        //     ObjectiveCompleted event, increments coop_events_dropped_overflow,
+        //     and does NOT mutate masks or poison CoopEventJournal for dropped events.
+        {
+            MpSessionRunner flood_host;
+            MpSessionRunner honest_client;
+
+            MpSessionRunnerHostConfig fh_cfg{};
+            fh_cfg.bind_endpoint = MpIpv4Endpoint::Loopback(0U);
+            fh_cfg.session_id = 7400U;
+            fh_cfg.lobby_name = "FloodFairness";
+            fh_cfg.host_player_name = "FairHost";
+            fh_cfg.match_seed = 74U;
+            fh_cfg.tick_rate_hz = 60U;
+            fh_cfg.auto_start_when_ready = true;
+            fh_cfg.min_players_to_auto_start = 3U;
+
+            Check(flood_host.StartHost(fh_cfg, 100U).has_value(),
+                  "flood_host starts for single-peer flood fairness test");
+
+            MpSessionRunnerClientConfig hc_cfg{};
+            hc_cfg.host_endpoint = flood_host.bound_endpoint();
+            hc_cfg.player_name = "HonestPeer";
+            hc_cfg.client_nonce = 7401U;
+            hc_cfg.auto_ready = true;
+            Check(honest_client.StartClient(hc_cfg, 100U).has_value(),
+                  "honest_client starts");
+
+            auto raw_flooder = MpUdpTransport::Bind(
+                MpUdpTransportOptions{.bind_endpoint = MpIpv4Endpoint::Loopback(0U)});
+            Check(raw_flooder.has_value(), "raw_flooder socket binds");
+
+            if (raw_flooder)
+            {
+                const auto f_hello = EncodeMpPacket(MpPacket{
+                    .sequence = 1U,
+                    .payload = MpHelloMessage{
+                        .player_name = *MpSanitizedName::From("FloodPeer"),
+                        .client_nonce = 7402U,
+                    },
+                });
+                Check(f_hello.has_value() &&
+                          raw_flooder->SendTo(flood_host.bound_endpoint(), *f_hello).has_value(),
+                      "raw_flooder sends Hello");
+
+                std::uint8_t flood_slot = 0U;
+                bool flood_welcomed = false;
+                bool flood_ready_sent = false;
+                bool flood_in_match = false;
+                std::uint32_t f_tick = 1U;
+                for (int round = 0; round < 40; ++round)
+                {
+                    ++f_tick;
+                    Check(flood_host.Step(0.02, MakePose(0U, f_tick, 0.0F, 0.0F, 0.0F, 0.0F))
+                              .has_value(),
+                          "flood_host handshake Step succeeds");
+                    Check(honest_client.Step(0.02, MakePose(1U, f_tick, 2.0F, 0.0F, 0.0F, 0.0F))
+                              .has_value(),
+                          "honest_client handshake Step succeeds");
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                    for (int r = 0; r < 8; ++r)
+                    {
+                        auto dgram = raw_flooder->TryReceive();
+                        if (!dgram || !dgram->has_value())
+                            break;
+                        const auto pkt = DecodeMpPacket((*dgram)->bytes);
+                        if (pkt)
+                        {
+                            if (const auto* w = std::get_if<MpWelcomeMessage>(&pkt->payload))
+                            {
+                                flood_slot = w->assigned_slot;
+                                flood_welcomed = true;
+                            }
+                        }
+                    }
+                    if (flood_welcomed && !flood_ready_sent)
+                    {
+                        const auto f_ready = EncodeMpPacket(MpPacket{
+                            .sequence = 2U,
+                            .payload = MpSetReadyMessage{
+                                .session_id = 7400U,
+                                .slot_index = flood_slot,
+                                .ready = true,
+                            },
+                        });
+                        Check(f_ready.has_value() &&
+                                  raw_flooder->SendTo(flood_host.bound_endpoint(), *f_ready)
+                                      .has_value(),
+                              "raw_flooder sends SetReady");
+                        flood_ready_sent = true;
+                    }
+                    if (flood_host.ViewModel().state == MpSessionState::InMatch &&
+                        honest_client.ViewModel().state == MpSessionState::InMatch &&
+                        flood_host.ViewModel().connected_count == 3U)
+                    {
+                        flood_in_match = true;
+                        break;
+                    }
+                }
+                const std::uint8_t honest_slot = honest_client.ViewModel().local_slot;
+                Check(flood_welcomed && flood_in_match &&
+                          flood_slot != 0U && honest_slot != 0U && flood_slot != honest_slot,
+                      "flood_host, honest_client, and raw_flooder entered InMatch on distinct slots");
+
+                // Drain any pending handshake datagrams on raw_flooder before the flood tick.
+                for (int r = 0; r < 16; ++r)
+                {
+                    auto dgram = raw_flooder->TryReceive();
+                    if (!dgram || !dgram->has_value())
+                        break;
+                }
+                (void)flood_host.DrainReceivedCoopEvents();
+
+                // FloodPeer blasts 5 x 16 = 80 WeaponShot events (seq 1..80) + 1 ObjectiveCompleted
+                // (seq 81, mask 0x04) = 81 events in ONE Host tick (17 above the 64-event per-peer cap).
+                std::uint32_t flood_seq = 1U;
+                for (std::size_t pkt_i = 0U; pkt_i < 5U; ++pkt_i)
+                {
+                    std::array<CoopGameplayEvent, kMpCoopMaxEventsPerPacket> flood_batch{};
+                    for (std::size_t k = 0U; k < flood_batch.size(); ++k)
+                    {
+                        flood_batch[k].peer_slot = flood_slot;
+                        flood_batch[k].event_seq = flood_seq++;
+                        flood_batch[k].tick = f_tick + static_cast<std::uint32_t>(pkt_i * 16U + k);
+                        flood_batch[k].kind = CoopEventKind::WeaponShot;
+                        flood_batch[k].weapon_item_id = 55U;
+                    }
+                    const auto w = EncodeCoopEventBatchPacket(7400U, flood_batch);
+                    Check(w.has_value() &&
+                              raw_flooder->SendTo(flood_host.bound_endpoint(), *w).has_value(),
+                          "raw_flooder blasts flood batch");
+                }
+                CoopGameplayEvent flood_dropped_obj{};
+                flood_dropped_obj.peer_slot = flood_slot;
+                flood_dropped_obj.event_seq = flood_seq; // 81
+                flood_dropped_obj.tick = f_tick + 100U;
+                flood_dropped_obj.kind = CoopEventKind::ObjectiveCompleted;
+                flood_dropped_obj.target_index = 7U;
+                flood_dropped_obj.mask = 0x04U;
+                const auto flood_obj_wire = EncodeCoopEventBatchPacket(
+                    7400U, std::span<const CoopGameplayEvent>(&flood_dropped_obj, 1U));
+                Check(flood_obj_wire.has_value() &&
+                          raw_flooder->SendTo(flood_host.bound_endpoint(), *flood_obj_wire)
+                              .has_value(),
+                      "raw_flooder sends 81st event (ObjectiveCompleted 0x04) over per-peer cap");
+
+                // In the SAME tick, HonestPeer queues and sends ObjectiveCompleted(0x08).
+                CoopGameplayEvent honest_obj{};
+                honest_obj.tick = f_tick + 1U;
+                honest_obj.kind = CoopEventKind::ObjectiveCompleted;
+                honest_obj.target_index = 8U;
+                honest_obj.mask = 0x08U;
+                Check(honest_client.QueueLocalCoopEvent(honest_obj).has_value(),
+                      "honest_client queues ObjectiveCompleted(0x08)");
+                ++f_tick;
+                Check(honest_client.Step(0.02, MakePose(honest_slot, f_tick, 2.0F, 0.0F, 0.0F, 0.0F))
+                          .has_value(),
+                      "honest_client transmits ObjectiveCompleted(0x08)");
+
+                // Host steps ONCE to ingest all 7 OOCOOP01 datagrams and flush relay queue.
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                Check(flood_host.Step(0.02, MakePose(0U, f_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                      "flood_host processes flood + honest ObjectiveCompleted in one tick");
+
+                const auto host_drained = flood_host.DrainReceivedCoopEvents();
+                bool host_got_honest_obj = false;
+                bool host_got_dropped_flood_obj = false;
+                for (const auto& ev : host_drained)
+                {
+                    if (ev.peer_slot == honest_slot &&
+                        ev.kind == CoopEventKind::ObjectiveCompleted &&
+                        ev.mask == 0x08U)
+                    {
+                        host_got_honest_obj = true;
+                    }
+                    if (ev.peer_slot == flood_slot &&
+                        ev.event_seq == flood_dropped_obj.event_seq)
+                    {
+                        host_got_dropped_flood_obj = true;
+                    }
+                }
+                Check(flood_host.Stats().coop_events_dropped_overflow == 17U &&
+                          host_drained.size() == kMpSessionRunnerMaxPerPeerRelayCoopEvents + 1U &&
+                          host_got_honest_obj && !host_got_dropped_flood_obj &&
+                          flood_host.shared_objective_mask() == 0x08U,
+                      "Host per-peer flood cap drops 17 excess events without mask divergence while preserving headroom for HonestPeer ObjectiveCompleted(0x08)");
+
+                // Verify Host actually relayed HonestPeer's ObjectiveCompleted(0x08) over UDP!
+                std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                bool relayed_honest_obj = false;
+                for (int r = 0; r < 16; ++r)
+                {
+                    auto dgram = raw_flooder->TryReceive();
+                    if (!dgram || !dgram->has_value())
+                        break;
+                    const auto decoded = DecodeCoopEventBatchPacket((*dgram)->bytes);
+                    if (!decoded)
+                        continue;
+                    for (const auto& ev : decoded->EventsSpan())
+                    {
+                        if (ev.peer_slot == honest_slot &&
+                            ev.kind == CoopEventKind::ObjectiveCompleted &&
+                            ev.mask == 0x08U)
+                        {
+                            relayed_honest_obj = true;
+                        }
+                    }
+                }
+                Check(relayed_honest_obj,
+                      "Host relayed HonestPeer ObjectiveCompleted(0x08) to other peers despite single-peer flood");
+
+                // Next tick (after relay flush & inbound drain): retransmitting FloodPeer's
+                // previously overflow-dropped seq=81 succeeds cleanly (journal was NOT poisoned).
+                Check(flood_obj_wire.has_value() &&
+                          raw_flooder->SendTo(flood_host.bound_endpoint(), *flood_obj_wire)
+                              .has_value(),
+                      "raw_flooder retransmits overflow-dropped seq=81 on next tick");
+                std::this_thread::sleep_for(std::chrono::milliseconds{4});
+                ++f_tick;
+                Check(flood_host.Step(0.02, MakePose(0U, f_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                      "flood_host ingests retransmitted seq=81 on next tick");
+                const auto retransmit_drain = flood_host.DrainReceivedCoopEvents();
+                Check(retransmit_drain.size() == 1U &&
+                          retransmit_drain[0U].peer_slot == flood_slot &&
+                          retransmit_drain[0U].event_seq == flood_dropped_obj.event_seq &&
+                          flood_host.shared_objective_mask() == 0x0CU,
+                      "Host overflow drop did not mark seq=81 accepted in journal; retransmit succeeds next tick");
+            }
+
+            honest_client.Stop(honest_client.current_time_ms() + 10U);
+            flood_host.Stop(flood_host.current_time_ms() + 10U);
         }
     }
 

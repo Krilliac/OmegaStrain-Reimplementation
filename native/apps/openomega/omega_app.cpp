@@ -9394,7 +9394,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         std::uint8_t pose_flags = 0U;
         if (sandbox.player_walk_blend > 0.1F)
             pose_flags |= multiplayer::kSandboxPoseFlagMoving;
-        if (sandbox.player_in_cover)
+        if (sandbox.player_in_cover && sandbox.player_health.alive)
             pose_flags |= multiplayer::kSandboxPoseFlagCrouching;
         if (input.fire_held && sandbox.player_health.alive)
             pose_flags |= multiplayer::kSandboxPoseFlagFiring;

@@ -1,5 +1,6 @@
 #include "front_end.h"
 
+#include "briefing_controls_panel.h"
 #include "omega/debug/subsystem_entry_break.h"
 
 #include <algorithm>
@@ -439,140 +440,6 @@ void AppendClampedUnsigned(char *const dst, std::size_t &length, const std::size
     }
     return "UNKNOWN";
 }
-
-[[nodiscard]] std::string_view InteractiveControlBindingToken(const runtime::NeutralControlBinding binding) noexcept
-{
-    if (!binding.IsBound())
-    {
-        return (binding.device == runtime::NeutralControlDevice::Unbound && binding.code == 0U)
-                   ? std::string_view{"UNBOUND"}
-                   : std::string_view{"INVALID"};
-    }
-
-    switch (binding.device)
-    {
-    case runtime::NeutralControlDevice::Unbound:
-        return "UNBOUND";
-    case runtime::NeutralControlDevice::Keyboard:
-        switch (static_cast<runtime::NeutralKeyCode>(binding.code))
-        {
-        case runtime::NeutralKeyCode::None:
-            return "INVALID";
-        case runtime::NeutralKeyCode::W:
-            return "KEY W";
-        case runtime::NeutralKeyCode::A:
-            return "KEY A";
-        case runtime::NeutralKeyCode::S:
-            return "KEY S";
-        case runtime::NeutralKeyCode::D:
-            return "KEY D";
-        case runtime::NeutralKeyCode::Q:
-            return "KEY Q";
-        case runtime::NeutralKeyCode::E:
-            return "KEY E";
-        case runtime::NeutralKeyCode::R:
-            return "KEY R";
-        case runtime::NeutralKeyCode::F:
-            return "KEY F";
-        case runtime::NeutralKeyCode::V:
-            return "KEY V";
-        case runtime::NeutralKeyCode::Up:
-            return "KEY UP";
-        case runtime::NeutralKeyCode::Down:
-            return "KEY DOWN";
-        case runtime::NeutralKeyCode::Left:
-            return "KEY LEFT";
-        case runtime::NeutralKeyCode::Right:
-            return "KEY RIGHT";
-        case runtime::NeutralKeyCode::Space:
-            return "KEY SPACE";
-        case runtime::NeutralKeyCode::Enter:
-            return "KEY ENTER";
-        case runtime::NeutralKeyCode::Escape:
-            return "KEY ESC";
-        case runtime::NeutralKeyCode::Backspace:
-            return "KEY BKSP";
-        case runtime::NeutralKeyCode::Tab:
-            return "KEY TAB";
-        case runtime::NeutralKeyCode::LeftShift:
-            return "KEY LSHIFT";
-        case runtime::NeutralKeyCode::LeftCtrl:
-            return "KEY LCTRL";
-        case runtime::NeutralKeyCode::BracketLeft:
-            return "KEY LBRK";
-        case runtime::NeutralKeyCode::BracketRight:
-            return "KEY RBRK";
-        case runtime::NeutralKeyCode::PageUp:
-            return "KEY PGUP";
-        case runtime::NeutralKeyCode::PageDown:
-            return "KEY PGDN";
-        case runtime::NeutralKeyCode::Key0:
-            return "KEY 0";
-        case runtime::NeutralKeyCode::Key1:
-            return "KEY 1";
-        case runtime::NeutralKeyCode::Key2:
-            return "KEY 2";
-        }
-        return "INVALID";
-    case runtime::NeutralControlDevice::MouseButton:
-        switch (static_cast<runtime::NeutralMouseButton>(binding.code))
-        {
-        case runtime::NeutralMouseButton::None:
-            return "INVALID";
-        case runtime::NeutralMouseButton::Left:
-            return "MOUSE L";
-        case runtime::NeutralMouseButton::Right:
-            return "MOUSE R";
-        case runtime::NeutralMouseButton::Middle:
-            return "MOUSE M";
-        case runtime::NeutralMouseButton::X1:
-            return "MOUSE X1";
-        case runtime::NeutralMouseButton::X2:
-            return "MOUSE X2";
-        }
-        return "INVALID";
-    case runtime::NeutralControlDevice::GamepadButton:
-        switch (static_cast<runtime::NeutralGamepadButton>(binding.code))
-        {
-        case runtime::NeutralGamepadButton::None:
-            return "INVALID";
-        case runtime::NeutralGamepadButton::South:
-            return "GP SOUTH";
-        case runtime::NeutralGamepadButton::East:
-            return "GP EAST";
-        case runtime::NeutralGamepadButton::West:
-            return "GP WEST";
-        case runtime::NeutralGamepadButton::North:
-            return "GP NORTH";
-        case runtime::NeutralGamepadButton::LeftShoulder:
-            return "GP LB";
-        case runtime::NeutralGamepadButton::RightShoulder:
-            return "GP RB";
-        case runtime::NeutralGamepadButton::LeftTrigger:
-            return "GP LT";
-        case runtime::NeutralGamepadButton::RightTrigger:
-            return "GP RT";
-        case runtime::NeutralGamepadButton::Back:
-            return "GP BACK";
-        case runtime::NeutralGamepadButton::Start:
-            return "GP START";
-        case runtime::NeutralGamepadButton::DpadUp:
-            return "GP UP";
-        case runtime::NeutralGamepadButton::DpadDown:
-            return "GP DOWN";
-        case runtime::NeutralGamepadButton::DpadLeft:
-            return "GP LEFT";
-        case runtime::NeutralGamepadButton::DpadRight:
-            return "GP RIGHT";
-        case runtime::NeutralGamepadButton::LeftStick:
-            return "GP LS";
-        case runtime::NeutralGamepadButton::RightStick:
-            return "GP RS";
-        }
-        return "INVALID";
-    }
-    return "INVALID";
-}
 } // namespace
 
 std::expected<FrontEndStartupModel, FrontEndModelError> MakeFrontEndStartupModel(
@@ -926,7 +793,7 @@ runtime::DebugImage BuildProjectFrontEndInteractiveControlsImage(const runtime::
         // Max action label is 13 chars -> 14 + 13 * 4 = 66 < 76.
         DrawText(image, InteractiveControlActionLabel(action), 14U, top + 2U);
         // Max binding token is 10 chars -> 76 + 10 * 4 = 116 <= 120.
-        DrawText(image, InteractiveControlBindingToken(profile.actions[action_index].primary), 76U, top + 2U);
+        DrawText(image, FormatBindingDisplayToken(profile.actions[action_index].primary), 76U, top + 2U);
     }
 
     // Bottom persistence status bar: "UNSAVED - F8 SAVE" is 17 chars -> 16 + 68 = 84 < 96;

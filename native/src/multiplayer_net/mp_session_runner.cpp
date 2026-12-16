@@ -109,6 +109,7 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StartHost(
     client_hello_wire_bytes_.clear();
     next_auto_peer_id_ = 1U;
     slot_to_peer_id_.fill(std::nullopt);
+    last_observed_slot_names_.fill(std::nullopt);
     for (auto& history : remote_poses_)
         history.Clear();
     ResetCoopEventState();
@@ -203,6 +204,7 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StartClient(
     next_auto_peer_id_ = 1U;
     slot_to_peer_id_.fill(std::nullopt);
     slot_to_peer_id_[0U] = omega::multiplayer::kMpHostPeerId;
+    last_observed_slot_names_.fill(std::nullopt);
     for (auto& history : remote_poses_)
         history.Clear();
     ResetCoopEventState();
@@ -233,6 +235,7 @@ void MpSessionRunner::Stop(const std::uint64_t now_ms) noexcept
     running_ = false;
     role_.reset();
     slot_to_peer_id_.fill(std::nullopt);
+    last_observed_slot_names_.fill(std::nullopt);
     for (auto& history : remote_poses_)
         history.Clear();
     ResetCoopEventState();
@@ -396,8 +399,7 @@ MpSessionRunner::QueueLocalCoopEvent(
 
     const auto vm = controller_.ViewModel();
     if (!vm.active || vm.session_id == 0U ||
-        vm.state == omega::multiplayer::MpSessionState::Connecting ||
-        vm.state == omega::multiplayer::MpSessionState::Disconnected ||
+        vm.state != omega::multiplayer::MpSessionState::InMatch ||
         vm.local_slot >= omega::multiplayer::kMpMaxSquadSlots)
     {
         return std::unexpected(MpSessionRunnerError::ControllerFailed);
@@ -544,6 +546,7 @@ void MpSessionRunner::ClearPeerSlotBinding(const std::uint32_t peer_id) noexcept
                 ++stats_.peers_disconnected_cleaned;
             remote_poses_[slot].Clear();
             coop_event_journal_.ClearSlot(slot);
+            last_observed_slot_names_[slot].reset();
         }
     }
 }
@@ -606,6 +609,8 @@ void MpSessionRunner::HandleInboundLobbyDatagram(
             (void)transport_.UnregisterPeer(*peer_id);
         }
     }
+
+    ReconcileDisconnectedSlots();
 }
 
 void MpSessionRunner::HandleInboundPoseDatagram(
@@ -681,8 +686,7 @@ void MpSessionRunner::HandleInboundCoopEventDatagram(
 {
     const auto vm = controller_.ViewModel();
     if (!vm.active || vm.session_id == 0U ||
-        vm.state == omega::multiplayer::MpSessionState::Connecting ||
-        vm.state == omega::multiplayer::MpSessionState::Disconnected)
+        vm.state != omega::multiplayer::MpSessionState::InMatch)
     {
         ++stats_.coop_event_packets_rejected;
         return;
@@ -695,8 +699,9 @@ void MpSessionRunner::HandleInboundCoopEventDatagram(
         return;
     }
 
-    if (role_ == omega::multiplayer::MpSessionRole::Client &&
-        *peer_id != omega::multiplayer::kMpHostPeerId)
+    const bool client_role = (role_ == omega::multiplayer::MpSessionRole::Client);
+    const bool host_role = (role_ == omega::multiplayer::MpSessionRole::Host);
+    if (client_role && *peer_id != omega::multiplayer::kMpHostPeerId)
     {
         ++stats_.coop_event_packets_rejected;
         return;
@@ -710,13 +715,16 @@ void MpSessionRunner::HandleInboundCoopEventDatagram(
     }
 
     const auto events = decoded->EventsSpan();
-    if (role_ == omega::multiplayer::MpSessionRole::Host)
+    if (host_role)
     {
         // Fail closed atomically if any event in the batch impersonates another
-        // peer's squad slot or the host's own slot.
+        // peer's squad slot, targets an unoccupied slot, or impersonates the
+        // host's own slot.
         for (const auto& ev : events)
         {
-            if (ev.peer_slot == vm.local_slot ||
+            if (ev.peer_slot >= omega::multiplayer::kMpMaxSquadSlots ||
+                ev.peer_slot == vm.local_slot ||
+                !vm.slots[ev.peer_slot].occupied ||
                 slot_to_peer_id_[ev.peer_slot] != *peer_id)
             {
                 ++stats_.coop_event_packets_rejected;
@@ -725,15 +733,62 @@ void MpSessionRunner::HandleInboundCoopEventDatagram(
         }
     }
 
+    std::array<std::size_t, omega::multiplayer::kMpMaxSquadSlots> relay_count_by_slot{};
+    if (host_role)
+    {
+        for (const auto& queued : relay_coop_events_)
+        {
+            if (queued.peer_slot < omega::multiplayer::kMpMaxSquadSlots)
+                ++relay_count_by_slot[queued.peer_slot];
+        }
+    }
+
     ++stats_.coop_event_packets_received;
     for (const auto& ev : events)
     {
-        if (role_ == omega::multiplayer::MpSessionRole::Client &&
-            ev.peer_slot == vm.local_slot)
+        if (client_role &&
+            (ev.peer_slot >= omega::multiplayer::kMpMaxSquadSlots ||
+             ev.peer_slot == vm.local_slot ||
+             !vm.slots[ev.peer_slot].occupied))
         {
             ++stats_.coop_events_deduplicated;
             continue;
         }
+
+        if (inbound_coop_events_.size() >= kMpSessionRunnerMaxInboundCoopEvents ||
+            (host_role &&
+             (relay_coop_events_.size() >= kMpSessionRunnerMaxRelayCoopEvents ||
+              relay_count_by_slot[ev.peer_slot] >=
+                  kMpSessionRunnerMaxPerPeerRelayCoopEvents)))
+        {
+            ++stats_.coop_events_dropped_overflow;
+            continue;
+        }
+
+        try
+        {
+            if (inbound_coop_events_.size() == inbound_coop_events_.capacity())
+            {
+                const std::size_t next_cap = std::min(
+                    kMpSessionRunnerMaxInboundCoopEvents,
+                    std::max<std::size_t>(16U, inbound_coop_events_.capacity() * 2U));
+                inbound_coop_events_.reserve(next_cap);
+            }
+            if (host_role &&
+                relay_coop_events_.size() == relay_coop_events_.capacity())
+            {
+                const std::size_t next_cap = std::min(
+                    kMpSessionRunnerMaxRelayCoopEvents,
+                    std::max<std::size_t>(16U, relay_coop_events_.capacity() * 2U));
+                relay_coop_events_.reserve(next_cap);
+            }
+        }
+        catch (const std::bad_alloc&)
+        {
+            ++stats_.coop_events_dropped_overflow;
+            continue;
+        }
+
         if (!coop_event_journal_.TryAccept(ev))
         {
             ++stats_.coop_events_deduplicated;
@@ -745,26 +800,11 @@ void MpSessionRunner::HandleInboundCoopEventDatagram(
         else if (ev.kind == omega::multiplayer::CoopEventKind::CheckpointSynced)
             shared_checkpoint_mask_ |= ev.mask;
 
-        if (inbound_coop_events_.size() < kMpSessionRunnerMaxInboundCoopEvents)
+        inbound_coop_events_.push_back(ev);
+        if (host_role)
         {
-            try
-            {
-                inbound_coop_events_.push_back(ev);
-            }
-            catch (const std::bad_alloc&)
-            {
-            }
-        }
-        if (role_ == omega::multiplayer::MpSessionRole::Host &&
-            relay_coop_events_.size() < kMpSessionRunnerMaxRelayCoopEvents)
-        {
-            try
-            {
-                relay_coop_events_.push_back(ev);
-            }
-            catch (const std::bad_alloc&)
-            {
-            }
+            relay_coop_events_.push_back(ev);
+            ++relay_count_by_slot[ev.peer_slot];
         }
     }
 }
@@ -787,7 +827,11 @@ void MpSessionRunner::FlushOutboundLobbyDatagrams(const std::uint64_t now_ms) no
                         std::get_if<omega::multiplayer::MpWelcomeMessage>(&decoded->payload))
                 {
                     if (welcome->assigned_slot < omega::multiplayer::kMpMaxSquadSlots)
+                    {
                         slot_to_peer_id_[welcome->assigned_slot] = wire.peer_id;
+                        remote_poses_[welcome->assigned_slot].Clear();
+                        coop_event_journal_.ClearSlot(welcome->assigned_slot);
+                    }
                 }
             }
         }
@@ -863,6 +907,7 @@ void MpSessionRunner::ReconcileDisconnectedSlots() noexcept
                 ++stats_.peers_disconnected_cleaned;
             remote_poses_[slot].Clear();
             slot_to_peer_id_[slot].reset();
+            last_observed_slot_names_[slot].reset();
         }
         coop_event_journal_.Clear();
         return;
@@ -878,12 +923,25 @@ void MpSessionRunner::ReconcileDisconnectedSlots() noexcept
                 ++stats_.peers_disconnected_cleaned;
             remote_poses_[slot].Clear();
             coop_event_journal_.ClearSlot(slot);
+            last_observed_slot_names_[slot].reset();
             if (role_ == omega::multiplayer::MpSessionRole::Host &&
                 slot_to_peer_id_[slot].has_value())
             {
                 (void)transport_.UnregisterPeer(*slot_to_peer_id_[slot]);
                 slot_to_peer_id_[slot].reset();
             }
+        }
+        else
+        {
+            if (last_observed_slot_names_[slot].has_value() &&
+                *last_observed_slot_names_[slot] != vm.slots[slot].player_name)
+            {
+                if (!remote_poses_[slot].Empty())
+                    ++stats_.peers_disconnected_cleaned;
+                remote_poses_[slot].Clear();
+                coop_event_journal_.ClearSlot(slot);
+            }
+            last_observed_slot_names_[slot] = vm.slots[slot].player_name;
         }
     }
 }
@@ -952,8 +1010,7 @@ void MpSessionRunner::FlushOutboundCoopEvents() noexcept
 {
     const auto vm = controller_.ViewModel();
     if (!vm.active || vm.session_id == 0U ||
-        vm.state == omega::multiplayer::MpSessionState::Connecting ||
-        vm.state == omega::multiplayer::MpSessionState::Disconnected)
+        vm.state != omega::multiplayer::MpSessionState::InMatch)
     {
         return;
     }

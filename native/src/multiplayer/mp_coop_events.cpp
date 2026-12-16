@@ -127,14 +127,14 @@ void EncodeRecord(std::byte* const dst, const CoopGameplayEvent& event) noexcept
     const std::uint32_t tick = ReadU32LE(src + 12U);
     const std::uint32_t target_index = ReadU32LE(src + 16U);
     const std::uint32_t mask = ReadU32LE(src + 20U);
-    const float ax = ReadF32LE(src + 24U);
-    const float ay = ReadF32LE(src + 28U);
-    const float az = ReadF32LE(src + 32U);
-    const float bx = ReadF32LE(src + 36U);
-    const float by = ReadF32LE(src + 40U);
-    const float bz = ReadF32LE(src + 44U);
-    const float scalar_a = ReadF32LE(src + 48U);
-    const float scalar_b = ReadF32LE(src + 52U);
+    const float ax = NormalizeZero(ReadF32LE(src + 24U));
+    const float ay = NormalizeZero(ReadF32LE(src + 28U));
+    const float az = NormalizeZero(ReadF32LE(src + 32U));
+    const float bx = NormalizeZero(ReadF32LE(src + 36U));
+    const float by = NormalizeZero(ReadF32LE(src + 40U));
+    const float bz = NormalizeZero(ReadF32LE(src + 44U));
+    const float scalar_a = NormalizeZero(ReadF32LE(src + 48U));
+    const float scalar_b = NormalizeZero(ReadF32LE(src + 52U));
 
     if (reserved1 != 0U || reserved2 != 0U)
         return std::unexpected(MpCoopEventError::NonZeroReserved);

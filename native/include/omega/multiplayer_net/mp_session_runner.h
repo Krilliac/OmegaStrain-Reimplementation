@@ -33,6 +33,15 @@ inline constexpr std::uint32_t kMpSessionRunnerDefaultHelloMaxAttempts = 50U;
 inline constexpr std::size_t kMpSessionRunnerMaxOutboundCoopEvents = 64U;
 inline constexpr std::size_t kMpSessionRunnerMaxInboundCoopEvents = 128U;
 inline constexpr std::size_t kMpSessionRunnerMaxRelayCoopEvents = 128U;
+// Per-peer pending relay cap on Host: matches kMpSessionRunnerMaxOutboundCoopEvents
+// so a single legitimate client burst never self-overflows while capping any one
+// flooding peer to half of kMpSessionRunnerMaxRelayCoopEvents, leaving 64 slots
+// of relay headroom for other peers.
+inline constexpr std::size_t kMpSessionRunnerMaxPerPeerRelayCoopEvents = 64U;
+static_assert(kMpSessionRunnerMaxPerPeerRelayCoopEvents >=
+              kMpSessionRunnerMaxOutboundCoopEvents);
+static_assert(kMpSessionRunnerMaxPerPeerRelayCoopEvents <
+              kMpSessionRunnerMaxRelayCoopEvents);
 
 enum class MpSessionRunnerError : std::uint8_t
 {
@@ -137,6 +146,7 @@ struct MpSessionRunnerStats final
     std::uint64_t coop_event_packets_received = 0U;
     std::uint64_t coop_event_packets_rejected = 0U;
     std::uint64_t coop_events_deduplicated = 0U;
+    std::uint64_t coop_events_dropped_overflow = 0U;
 
     bool operator==(const MpSessionRunnerStats&) const noexcept = default;
 };
@@ -184,7 +194,8 @@ public:
         std::uint64_t now_ms) noexcept;
 
     // Validates and enqueues one local co-op gameplay event for OOCOOP01 batch
-    // transmission during Step()/StepAt(). Assigns local peer_slot and
+    // transmission during Step()/StepAt(). Requires InMatch state (fails closed
+    // with ControllerFailed before match start). Assigns local peer_slot and
     // monotonic event_seq, updates shared objective/checkpoint masks on
     // success, and returns the assigned event_seq.
     [[nodiscard]] std::expected<std::uint32_t, MpSessionRunnerError>
@@ -269,6 +280,9 @@ private:
     std::uint32_t next_auto_peer_id_ = 1U;
     std::array<std::optional<std::uint32_t>, omega::multiplayer::kMpMaxSquadSlots>
         slot_to_peer_id_{};
+    std::array<std::optional<omega::multiplayer::MpSanitizedName>,
+        omega::multiplayer::kMpMaxSquadSlots>
+        last_observed_slot_names_{};
     std::array<omega::multiplayer::SandboxPeerPoseHistory,
         omega::multiplayer::kMpMaxSquadSlots>
         remote_poses_{};
