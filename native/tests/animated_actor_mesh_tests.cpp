@@ -35,11 +35,6 @@ void Check(const bool condition, const std::string_view message)
     }
 }
 
-[[nodiscard]] bool Near(const float a, const float b, const float eps = 1e-4F) noexcept
-{
-    return std::isfinite(a) && std::isfinite(b) && std::fabs(a - b) <= eps;
-}
-
 [[nodiscard]] float MaxVertexDelta(const SkinnedMeshFrame& a, const SkinnedMeshFrame& b) noexcept
 {
     if (a.positions.size() != b.positions.size())

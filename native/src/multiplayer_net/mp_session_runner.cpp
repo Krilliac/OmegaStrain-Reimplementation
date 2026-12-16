@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <utility>
 #include <variant>
 
 namespace omega::multiplayer_net
@@ -179,6 +180,8 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::Step(
     {
         return std::unexpected(MpSessionRunnerError::InvalidDeltaTime);
     }
+    if (!omega::multiplayer::ValidateSandboxActorPoseFrame(local_pose).has_value())
+        return std::unexpected(MpSessionRunnerError::InvalidLocalPose);
 
     const double total_ms = dt_seconds * 1000.0 + sub_ms_remainder_;
     const double whole_ms_double = std::floor(total_ms);
@@ -186,13 +189,16 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::Step(
         (!std::isfinite(whole_ms_double) || whole_ms_double <= 0.0)
             ? 0ULL
             : static_cast<std::uint64_t>(whole_ms_double);
-    sub_ms_remainder_ = std::max(0.0, total_ms - whole_ms_double);
+    const double next_remainder = std::max(0.0, total_ms - whole_ms_double);
 
     const std::uint64_t next_ms =
         (advance_ms > std::numeric_limits<std::uint64_t>::max() - current_time_ms_)
             ? std::numeric_limits<std::uint64_t>::max()
             : (current_time_ms_ + advance_ms);
-    return StepAt(next_ms, local_pose);
+    const auto stepped = StepAt(next_ms, local_pose);
+    if (stepped)
+        sub_ms_remainder_ = next_remainder;
+    return stepped;
 }
 
 std::expected<void, MpSessionRunnerError> MpSessionRunner::StepAt(

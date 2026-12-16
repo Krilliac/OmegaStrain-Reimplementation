@@ -1,5 +1,6 @@
 #include "omega/multiplayer_net/mp_session_runner.h"
 
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -9,6 +10,7 @@
 #include <limits>
 #include <string_view>
 #include <thread>
+#include <variant>
 #include <vector>
 
 namespace
@@ -155,8 +157,12 @@ int main()
 
         const auto nan_pose = MakePose(
             0U, 1U, std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F, 0.0F);
-        Check(host.Step(0.016, nan_pose).error() == MpSessionRunnerError::InvalidLocalPose,
+        const std::uint64_t time_before_bad_step = host.current_time_ms();
+        Check(host.Step(0.0006, nan_pose).error() == MpSessionRunnerError::InvalidLocalPose,
               "Step rejects non-finite local pose");
+        Check(host.Step(0.0005, ok_pose).has_value() &&
+                  host.current_time_ms() == time_before_bad_step,
+              "rejected InvalidLocalPose does not leak fractional ms into sub_ms_remainder_");
     }
 
     // Pump handshake + auto-ready + auto-start until all 3 nodes enter InMatch.
@@ -343,6 +349,170 @@ int main()
     client1.Stop(client1.current_time_ms() + 10U);
     host.Stop(host.current_time_ms() + 10U);
     Check(!client1.IsRunning() && !host.IsRunning(), "all runners stop cleanly");
+
+    // 6. Authenticated cross-slot impersonation spoof test:
+    //    Connected raw Client 2 (assigned slot 2) attempts to spoof Client 1's
+    //    slot 1 pose, send a PoseBatch, and send a wire-NaN packet from its
+    //    authenticated endpoint — exercising slot_to_peer_id_ end-to-end.
+    {
+        MpSessionRunner auth_host;
+        MpSessionRunner auth_client1;
+
+        MpSessionRunnerHostConfig hcfg{};
+        hcfg.bind_endpoint = MpIpv4Endpoint::Loopback(0U);
+        hcfg.session_id = 7777U;
+        hcfg.lobby_name = "AuthSpoofTest";
+        hcfg.host_player_name = "AuthHost";
+        hcfg.match_seed = 77U;
+        hcfg.tick_rate_hz = 60U;
+        hcfg.auto_start_when_ready = true;
+        hcfg.min_players_to_auto_start = 3U;
+
+        Check(auth_host.StartHost(hcfg, 100U).has_value(), "auth_host binds for spoof test");
+
+        MpSessionRunnerClientConfig ac1_cfg{};
+        ac1_cfg.host_endpoint = auth_host.bound_endpoint();
+        ac1_cfg.player_name = "LegitOne";
+        ac1_cfg.client_nonce = 501U;
+        ac1_cfg.auto_ready = true;
+        Check(auth_client1.StartClient(ac1_cfg, 100U).has_value(), "auth_client1 starts");
+
+        auto raw_client2 = MpUdpTransport::Bind(
+            MpUdpTransportOptions{.bind_endpoint = MpIpv4Endpoint::Loopback(0U)});
+        Check(raw_client2.has_value(), "raw_client2 UDP socket binds");
+
+        if (raw_client2)
+        {
+            const auto raw_name = MpSanitizedName::From("SpooferTwo");
+            Check(raw_name.has_value(), "raw_client2 name valid");
+            const auto hello_wire = EncodeMpPacket(MpPacket{
+                .sequence = 1U,
+                .payload = MpHelloMessage{.player_name = *raw_name, .client_nonce = 502U},
+            });
+            Check(hello_wire.has_value() &&
+                      raw_client2->SendTo(auth_host.bound_endpoint(), *hello_wire).has_value(),
+                  "raw_client2 sends OOMP0001 Hello");
+
+            std::uint8_t raw_slot = 0U;
+            bool raw_welcomed = false;
+            bool raw_ready_sent = false;
+            bool entered_match = false;
+            for (int round = 0; round < 40; ++round)
+            {
+                Check(auth_host.Step(0.02, MakePose(0U, 1U, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                      "auth_host Step succeeds");
+                Check(auth_client1.Step(0.02, MakePose(1U, 1U, 5.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                      "auth_client1 Step succeeds");
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+
+                for (int r = 0; r < 8; ++r)
+                {
+                    auto dgram = raw_client2->TryReceive();
+                    if (!dgram || !dgram->has_value())
+                        break;
+                    const auto pkt = DecodeMpPacket((*dgram)->bytes);
+                    if (pkt)
+                    {
+                        if (const auto* w = std::get_if<MpWelcomeMessage>(&pkt->payload))
+                        {
+                            raw_slot = w->assigned_slot;
+                            raw_welcomed = true;
+                        }
+                    }
+                }
+                if (raw_welcomed && !raw_ready_sent)
+                {
+                    const auto ready_wire = EncodeMpPacket(MpPacket{
+                        .sequence = 2U,
+                        .payload = MpSetReadyMessage{
+                            .session_id = 7777U,
+                            .slot_index = raw_slot,
+                            .ready = true,
+                        },
+                    });
+                    Check(ready_wire.has_value() &&
+                              raw_client2->SendTo(auth_host.bound_endpoint(), *ready_wire).has_value(),
+                          "raw_client2 sends SetReady");
+                    raw_ready_sent = true;
+                }
+                if (auth_host.ViewModel().state == MpSessionState::InMatch &&
+                    auth_client1.ViewModel().state == MpSessionState::InMatch)
+                {
+                    entered_match = true;
+                    break;
+                }
+            }
+            Check(raw_welcomed && entered_match,
+                  "authenticated raw_client2 completed handshake and entered InMatch");
+
+            const std::uint8_t legit_slot = auth_client1.ViewModel().local_slot;
+            Check(legit_slot != raw_slot, "LegitOne and SpooferTwo occupy distinct slots");
+
+            // LegitOne sends its real pose (tick 10, x = 5.0) and Host ingests it.
+            Check(auth_client1.Step(0.02, MakePose(legit_slot, 10U, 5.0F, 1.0F, 0.0F, 0.0F)).has_value(),
+                  "auth_client1 sends real pose");
+            std::this_thread::sleep_for(std::chrono::milliseconds{3});
+            Check(auth_host.Step(0.02, MakePose(0U, 10U, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "auth_host ingests legit pose");
+
+            const auto legit_pose_before = auth_host.FindRemotePeerSnapshot(legit_slot);
+            Check(legit_pose_before.has_value() && legit_pose_before->has_pose &&
+                      NearlyEqual(legit_pose_before->latest_pose.pos[0U], 5.0F),
+                  "auth_host recorded LegitOne pose before authenticated spoof test");
+
+            const std::uint64_t rejected_before = auth_host.Stats().pose_packets_rejected;
+
+            // (a) Authenticated raw_client2 sends a legitimate pose for its OWN slot -> ACCEPTED.
+            const auto own_pose_wire = EncodeSandboxActorPosePacket(
+                7777U, MakePose(raw_slot, 10U, -7.0F, 2.0F, 0.0F, 0.5F));
+            Check(own_pose_wire.has_value() &&
+                      raw_client2->SendTo(auth_host.bound_endpoint(), *own_pose_wire).has_value(),
+                  "authenticated raw_client2 sends own-slot pose");
+
+            // (b) Authenticated raw_client2 impersonates LegitOne's slot -> REJECTED by slot_to_peer_id_.
+            const auto impersonate_wire = EncodeSandboxActorPosePacket(
+                7777U, MakePose(legit_slot, 999U, 8888.0F, 8888.0F, 0.0F, 0.0F));
+            Check(impersonate_wire.has_value() &&
+                      raw_client2->SendTo(auth_host.bound_endpoint(), *impersonate_wire).has_value(),
+                  "authenticated raw_client2 sends cross-slot impersonation pose");
+
+            // (c) Authenticated raw_client2 sends a PoseBatch (clients may only send SinglePose) -> REJECTED.
+            const std::array<SandboxActorPoseFrame, 1U> batch_frames{
+                MakePose(raw_slot, 11U, -8.0F, 2.0F, 0.0F, 0.5F),
+            };
+            const auto batch_wire = EncodeSandboxActorPoseBatchPacket(7777U, batch_frames);
+            Check(batch_wire.has_value() &&
+                      raw_client2->SendTo(auth_host.bound_endpoint(), *batch_wire).has_value(),
+                  "authenticated raw_client2 sends forbidden PoseBatch");
+
+            // (d) Authenticated raw_client2 sends valid-CRC wire-NaN for its own slot -> REJECTED.
+            auto auth_nan_wire = *own_pose_wire;
+            WriteU32LE(
+                auth_nan_wire, kMpPoseHeaderBytes + 8U,
+                std::bit_cast<std::uint32_t>(std::numeric_limits<float>::quiet_NaN()));
+            RecomputePoseCrc(auth_nan_wire);
+            Check(raw_client2->SendTo(auth_host.bound_endpoint(), auth_nan_wire).has_value(),
+                  "authenticated raw_client2 sends wire-NaN pose");
+
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            Check(auth_host.Step(0.02, MakePose(0U, 11U, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "auth_host processes authenticated spoof batch cleanly");
+
+            const auto raw_snap = auth_host.FindRemotePeerSnapshot(raw_slot);
+            const auto legit_after = auth_host.FindRemotePeerSnapshot(legit_slot);
+            Check(raw_snap.has_value() && raw_snap->has_pose &&
+                      NearlyEqual(raw_snap->latest_pose.pos[0U], -7.0F),
+                  "auth_host accepted authenticated own-slot pose from raw_client2");
+            Check(auth_host.Stats().pose_packets_rejected >= rejected_before + 3U,
+                  "auth_host rejected cross-slot impersonation, client PoseBatch, and authenticated wire-NaN");
+            Check(legit_after.has_value() && legit_pose_before.has_value() &&
+                      legit_after->latest_pose == legit_pose_before->latest_pose,
+                  "authenticated cross-slot impersonation did not modify LegitOne's pose");
+        }
+
+        auth_client1.Stop(auth_client1.current_time_ms() + 10U);
+        auth_host.Stop(auth_host.current_time_ms() + 10U);
+    }
 
     if (g_failures == 0)
         std::cout << "omega_mp_session_runner_tests: all checks passed\n";
