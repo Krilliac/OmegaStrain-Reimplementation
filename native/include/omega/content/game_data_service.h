@@ -1,5 +1,6 @@
 #pragma once
 
+#include "omega/asset/audio_ir.h"
 #include "omega/asset/decode.h"
 #include "omega/asset/level_content_ir.h"
 #include "omega/asset/level_ir.h"
@@ -8,6 +9,8 @@
 #include "omega/asset/opening_movie_source.h"
 #include "omega/asset/source_locator.h"
 #include "omega/content/front_end_screen_bundle.h"
+#include "omega/retail/pop_game_objects_decoder.h"
+#include "omega/retail/vum_visual_geometry_decoder.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +38,58 @@ struct GameDataIdentity
 {
     RetailBuild build = RetailBuild::NtscUScus97264;
     std::string boot_executable;
+};
+
+struct AvailableLevelInfo
+{
+    std::string level_code;
+    bool is_known_retail_level = false;
+    bool has_pop = false;
+    bool has_data_hog = false;
+    bool has_tex_hog = false;
+    bool has_maptex_hog = false;
+
+    [[nodiscard]] bool is_complete() const noexcept
+    {
+        return has_pop && has_data_hog && has_tex_hog && has_maptex_hog;
+    }
+    [[nodiscard]] bool operator==(const AvailableLevelInfo&) const = default;
+};
+
+struct OpeningMovieMemberInfo
+{
+    std::string member_name;
+    std::uint64_t byte_size = 0U;
+
+    [[nodiscard]] bool operator==(const OpeningMovieMemberInfo&) const = default;
+};
+
+// PROVISIONAL / EXPERIMENTAL: Per-terrain-cell visual geometry decoded from VUM VIF batches.
+// Carries no proven retail rendering parity and remains outside the canonical omega::asset IR.
+struct LevelVisualGeometryIR
+{
+    std::vector<retail::VumVisualGeometryIR> terrain_cells;
+
+    [[nodiscard]] bool operator==(const LevelVisualGeometryIR&) const = default;
+};
+
+inline constexpr std::size_t kDefaultMaximumLevelAudioClips = 32U;
+inline constexpr std::size_t kHardMaximumLevelAudioClips = 512U;
+
+struct LevelAudioClipEntry
+{
+    std::string normalized_member_name;
+    asset::MonoPcm16IR pcm;
+
+    [[nodiscard]] bool operator==(const LevelAudioClipEntry&) const = default;
+};
+
+struct LevelAudioCatalogIR
+{
+    std::vector<LevelAudioClipEntry> clips;
+    bool truncated_by_max_clips = false;
+
+    [[nodiscard]] bool operator==(const LevelAudioCatalogIR&) const = default;
 };
 
 enum class GameDataErrorCode
@@ -109,6 +164,18 @@ public:
     // [any thread after Open(); immutable]
     [[nodiscard]] const GameDataIdentity& identity() const noexcept;
 
+    // [any worker thread after Open(); thread-safe] Enumerates normalized level directories under
+    // GAMEDATA/ that contain at least one canonical level file (DATA.POP, DATA.HOG, TEX.HOG, or
+    // MAPTEX.HOG), sorted ascending by level_code. Works identically on extracted directories and
+    // mounted ISO9660 images.
+    [[nodiscard]] std::expected<std::vector<AvailableLevelInfo>, GameDataError>
+    ListAvailableLevels() const;
+
+    // [any worker thread after Open(); thread-safe] Lists normalized member names and byte sizes
+    // from the mounted opening-movie archive without materializing the archive payload.
+    [[nodiscard]] std::expected<std::vector<OpeningMovieMemberInfo>, GameDataError>
+    ListOpeningMovieMembers() const;
+
     // [game/main thread after Open(); no concurrent mutation] Resolves exactly one explicitly
     // selected member from the fixed opening-movie archive. The returned move-only value owns only
     // bounded bytes; neither it nor any failure diagnostic retains a path or member name.
@@ -146,6 +213,28 @@ public:
     // imply no binding.
     [[nodiscard]] std::expected<asset::LevelContentIR, GameDataError> LoadLevelContent(
         const asset::LevelManifestIR& manifest) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // PROVISIONAL / EXPERIMENTAL: Decodes candidate post-terrain game-object sections from
+    // GAMEDATA/<CODE>/DATA.POP. No retail gameplay parity is claimed.
+    [[nodiscard]] std::expected<retail::PopGameObjectsIR, GameDataError>
+    LoadLevelGameObjects(std::string_view level_code) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // PROVISIONAL / EXPERIMENTAL: Resolves the manifest's common archive and every cell HOG, then
+    // decodes candidate visual geometry meshes from each cell's unique VUM member under one shared
+    // operation budget. Preserves manifest cell order with zero partial publication on failure; no
+    // retail rendering parity is claimed.
+    [[nodiscard]] std::expected<LevelVisualGeometryIR, GameDataError>
+    LoadLevelVisualGeometry(const asset::LevelManifestIR& manifest) const;
+
+    // [any worker thread after Open(); thread-safe] Scans a level directory (direct .VAG files and
+    // non-texture .HOG containers up to one nested .HOG level) in deterministic sorted order and
+    // decodes bounded canonical mono PCM16 clips. Stops early with truncated_by_max_clips = true if
+    // more clips exist than max_clips.
+    [[nodiscard]] std::expected<LevelAudioCatalogIR, GameDataError> LoadLevelAudioClips(
+        std::string_view level_code,
+        std::size_t max_clips = kDefaultMaximumLevelAudioClips) const;
 
 private:
     // Opaque non-owning source identity. It follows the service implementation across moves but

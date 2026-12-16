@@ -1,4 +1,5 @@
 #include "omega/content/asset_reconnaissance.h"
+#include "omega/vfs/virtual_file_system.h"
 
 #include <algorithm>
 #include <array>
@@ -1142,6 +1143,331 @@ void TestFilesystemDirectoryTraversal()
     std::filesystem::remove_all(root, ec);
     Check(!ec, "filesystem test root cleaned up");
 }
+
+void WriteBothEndianU16(std::vector<std::byte>& bytes,
+                        const std::size_t offset,
+                        const std::uint16_t value)
+{
+    bytes[offset] = static_cast<std::byte>(value & 0xFFU);
+    bytes[offset + 1U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 2U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 3U] = static_cast<std::byte>(value & 0xFFU);
+}
+
+void WriteBothEndianU32(std::vector<std::byte>& bytes,
+                        const std::size_t offset,
+                        const std::uint32_t value)
+{
+    bytes[offset] = static_cast<std::byte>(value & 0xFFU);
+    bytes[offset + 1U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 2U] = static_cast<std::byte>((value >> 16U) & 0xFFU);
+    bytes[offset + 3U] = static_cast<std::byte>((value >> 24U) & 0xFFU);
+    bytes[offset + 4U] = static_cast<std::byte>((value >> 24U) & 0xFFU);
+    bytes[offset + 5U] = static_cast<std::byte>((value >> 16U) & 0xFFU);
+    bytes[offset + 6U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 7U] = static_cast<std::byte>(value & 0xFFU);
+}
+
+void WriteIsoDirectoryRecord(std::vector<std::byte>& bytes,
+                             std::size_t& cursor,
+                             const std::uint32_t extent_sector,
+                             const std::uint32_t data_length,
+                             const bool is_directory,
+                             const std::span<const std::byte> identifier)
+{
+    const std::size_t start = cursor;
+    const std::size_t record_length =
+        33U + identifier.size() + (identifier.size() % 2U == 0U ? 1U : 0U);
+    bytes[start] = static_cast<std::byte>(record_length);
+    WriteBothEndianU32(bytes, start + 2U, extent_sector);
+    WriteBothEndianU32(bytes, start + 10U, data_length);
+    bytes[start + 25U] = is_directory ? std::byte{0x02} : std::byte{0};
+    WriteBothEndianU16(bytes, start + 28U, 1U);
+    bytes[start + 32U] = static_cast<std::byte>(identifier.size());
+    std::ranges::copy(identifier, bytes.begin() + static_cast<std::ptrdiff_t>(start + 33U));
+    cursor += record_length;
+}
+
+void WriteIsoDirectoryRecord(std::vector<std::byte>& bytes,
+                             std::size_t& cursor,
+                             const std::uint32_t extent_sector,
+                             const std::uint32_t data_length,
+                             const bool is_directory,
+                             const std::string_view identifier)
+{
+    WriteIsoDirectoryRecord(bytes, cursor, extent_sector, data_length, is_directory,
+                            std::as_bytes(std::span(identifier.data(), identifier.size())));
+}
+
+// Synthetic 2048-byte-sector ISO9660 image builder with PVD + terminator + root +
+// GAMEDATA/MINSK/ subdirectory + nested HOG (VAG + TBL + unknown DAT) + SYSTEM.CNF.
+std::vector<std::byte> MakeSyntheticIso9660()
+{
+    constexpr std::uint32_t kSectorBytes = 2048U;
+    constexpr std::uint32_t kRootSector = 20U;
+    constexpr std::uint32_t kGameDataSector = 21U;
+    constexpr std::uint32_t kMinskSector = 22U;
+    constexpr std::uint32_t kSystemSector = 23U;
+
+    constexpr std::string_view kSystemConfig =
+        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n";
+
+    std::vector<std::byte> unknown_payload;
+    AppendText(unknown_payload, "CANARY_SECRET_UNKNOWN_PAYLOAD");
+    const std::vector<std::byte> pack_hog = MakeSyntheticHog({
+        HogMemberSpec{"SOUND.VAG", MakeSyntheticVag()},
+        HogMemberSpec{"TABLE.TBL", MakeSyntheticTbl()},
+        HogMemberSpec{"SECRET_UNKNOWN_CANARY.DAT", std::move(unknown_payload)},
+    });
+
+    const auto sectors_for = [](const std::size_t byte_count) -> std::uint32_t {
+        if (byte_count == 0U)
+            return 1U;
+        return static_cast<std::uint32_t>((byte_count + kSectorBytes - 1U) / kSectorBytes);
+    };
+
+    const std::uint32_t kSystemSectors = sectors_for(kSystemConfig.size());
+    const std::uint32_t kPackHogSector = kSystemSector + kSystemSectors;
+    const std::uint32_t kPackHogSectors = sectors_for(pack_hog.size());
+    const std::uint32_t kVolumeSectors = kPackHogSector + kPackHogSectors;
+
+    std::vector<std::byte> image(static_cast<std::size_t>(kVolumeSectors) * kSectorBytes,
+                                 std::byte{0});
+
+    constexpr std::array<std::byte, 5> kCdSignature{
+        std::byte{'C'}, std::byte{'D'}, std::byte{'0'}, std::byte{'0'}, std::byte{'1'}};
+    constexpr std::array<std::byte, 1> kCurrentDir{std::byte{0}};
+    constexpr std::array<std::byte, 1> kParentDir{std::byte{1}};
+
+    // Sector 16: Primary Volume Descriptor.
+    const std::size_t pvd = static_cast<std::size_t>(16U) * kSectorBytes;
+    image[pvd] = std::byte{1};
+    std::ranges::copy(kCdSignature, image.begin() + static_cast<std::ptrdiff_t>(pvd + 1U));
+    image[pvd + 6U] = std::byte{1};
+    WriteBothEndianU32(image, pvd + 80U, kVolumeSectors);
+    WriteBothEndianU16(image, pvd + 120U, 1U);
+    WriteBothEndianU16(image, pvd + 124U, 1U);
+    WriteBothEndianU16(image, pvd + 128U, static_cast<std::uint16_t>(kSectorBytes));
+    image[pvd + 881U] = std::byte{1};
+    std::size_t root_desc = pvd + 156U;
+    WriteIsoDirectoryRecord(image, root_desc, kRootSector, kSectorBytes, true, kCurrentDir);
+
+    // Sector 17: Volume Descriptor Set Terminator.
+    const std::size_t term = static_cast<std::size_t>(17U) * kSectorBytes;
+    image[term] = std::byte{0xFF};
+    std::ranges::copy(kCdSignature, image.begin() + static_cast<std::ptrdiff_t>(term + 1U));
+    image[term + 6U] = std::byte{1};
+
+    // Sector 20: Root directory.
+    std::size_t cursor = static_cast<std::size_t>(kRootSector) * kSectorBytes;
+    WriteIsoDirectoryRecord(image, cursor, kRootSector, kSectorBytes, true, kCurrentDir);
+    WriteIsoDirectoryRecord(image, cursor, kRootSector, kSectorBytes, true, kParentDir);
+    WriteIsoDirectoryRecord(image, cursor, kSystemSector,
+                            static_cast<std::uint32_t>(kSystemConfig.size()), false,
+                            "SYSTEM.CNF;1");
+    WriteIsoDirectoryRecord(image, cursor, kGameDataSector, kSectorBytes, true, "GAMEDATA");
+
+    // Sector 21: GAMEDATA directory.
+    cursor = static_cast<std::size_t>(kGameDataSector) * kSectorBytes;
+    WriteIsoDirectoryRecord(image, cursor, kGameDataSector, kSectorBytes, true, kCurrentDir);
+    WriteIsoDirectoryRecord(image, cursor, kRootSector, kSectorBytes, true, kParentDir);
+    WriteIsoDirectoryRecord(image, cursor, kMinskSector, kSectorBytes, true, "MINSK");
+
+    // Sector 22: GAMEDATA/MINSK directory.
+    cursor = static_cast<std::size_t>(kMinskSector) * kSectorBytes;
+    WriteIsoDirectoryRecord(image, cursor, kMinskSector, kSectorBytes, true, kCurrentDir);
+    WriteIsoDirectoryRecord(image, cursor, kGameDataSector, kSectorBytes, true, kParentDir);
+    WriteIsoDirectoryRecord(image, cursor, kPackHogSector,
+                            static_cast<std::uint32_t>(pack_hog.size()), false, "PACK.HOG;1");
+
+    // File payloads.
+    const auto sys_bytes =
+        std::as_bytes(std::span(kSystemConfig.data(), kSystemConfig.size()));
+    std::ranges::copy(sys_bytes,
+                      image.begin() + static_cast<std::ptrdiff_t>(
+                                          static_cast<std::size_t>(kSystemSector) * kSectorBytes));
+    std::ranges::copy(pack_hog,
+                      image.begin() + static_cast<std::ptrdiff_t>(
+                                          static_cast<std::size_t>(kPackHogSector) * kSectorBytes));
+
+    return image;
+}
+
+void TestIsoAndVfsReconnaissance()
+{
+    const auto unique_tag = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("omega-asset-recon-iso-test-" + std::to_string(unique_tag));
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root / "dir_mount" / "EXTRA", ec);
+    Check(!ec, "ISO/VFS test root created");
+    if (ec)
+        return;
+
+    auto write_file = [](const std::filesystem::path& path,
+                         const std::span<const std::byte> data) -> bool {
+        std::ofstream out(path, std::ios::binary);
+        if (!out)
+            return false;
+        if (!data.empty())
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        return out.good();
+    };
+
+    const std::filesystem::path iso_path = root / "canary_disc_secret.iso";
+    const std::filesystem::path corrupt_iso_path = root / "canary_corrupt_secret.iso";
+    Check(write_file(iso_path, MakeSyntheticIso9660()), "wrote synthetic ISO9660 image");
+    const std::vector<std::byte> corrupt_bytes{std::byte{'B'}, std::byte{'A'}, std::byte{'D'}};
+    Check(write_file(corrupt_iso_path, corrupt_bytes), "wrote corrupt non-ISO image");
+    Check(write_file(root / "dir_mount" / "EXTRA" / "CLIP.VAG", MakeSyntheticVag()),
+          "wrote directory overlay VAG");
+
+    // 1. Direct RunAssetReconnaissanceOnIso on synthetic ISO9660 image.
+    {
+        AssetReconPrivateReport priv;
+        const auto report =
+            RunAssetReconnaissanceOnIso(iso_path, DefaultAssetReconLimits(), &priv, nullptr);
+        Check(report.has_value(), "RunAssetReconnaissanceOnIso succeeds on synthetic ISO");
+        if (report)
+        {
+            Check(report->reconciled && report->Reconciles(),
+                  "ISO reconnaissance report reconciles strictly");
+            Check(report->discovered_nodes == 5U,
+                  "ISO scan discovers SYSTEM.CNF + PACK.HOG + 3 nested HOG members");
+            Check(report->directories_traversed == 2U,
+                  "ISO scan traverses GAMEDATA and MINSK directories");
+            Check(report->enumerated_nodes == 7U,
+                  "ISO scan accounts all 7 enumerated nodes");
+            Check(report->OutcomeCount(AssetReconOutcome::CanonicalDecoded) == 2U,
+                  "ISO scan canonically decodes PACK.HOG and nested SOUND.VAG");
+            Check(report->OutcomeCount(AssetReconOutcome::PassiveDescribed) == 1U,
+                  "ISO scan passively describes nested TABLE.TBL");
+            Check(report->OutcomeCount(AssetReconOutcome::UnknownFormat) == 2U,
+                  "ISO scan classifies SYSTEM.CNF and unknown DAT as UnknownFormat");
+            Check(report->max_depth_reached == 3U,
+                  "ISO scan reaches depth 3 inside GAMEDATA/MINSK/PACK.HOG::*");
+
+            Check(priv.records.size() == 5U, "ISO private report records all 5 discovered nodes");
+            bool saw_system = false;
+            bool saw_hog = false;
+            bool saw_nested_vag = false;
+            for (const auto& rec : priv.records)
+            {
+                Check(AssetReconPrivateRecord::kOwnerPrivateNonPublic,
+                      "private record marks owner_private_non_public");
+                if (rec.owner_private_virtual_path == "system.cnf")
+                    saw_system = true;
+                if (rec.owner_private_virtual_path == "gamedata/minsk/pack.hog")
+                    saw_hog = true;
+                if (rec.owner_private_virtual_path == "gamedata/minsk/pack.hog::sound.vag")
+                    saw_nested_vag = true;
+            }
+            Check(saw_system && saw_hog && saw_nested_vag,
+                  "ISO private report preserves normalized virtual paths and HOG :: members");
+
+            const std::string json = SerializeAssetReconPublicReportJson(*report);
+            for (const std::string_view canary :
+                 {"canary", "CANARY", "SECRET", "SYSTEM", "GAMEDATA", "MINSK", "PACK.HOG",
+                  "omega-asset-recon-iso-test"})
+            {
+                Check(json.find(canary) == std::string::npos,
+                      std::string("ISO public JSON leaks zero identity/path token: ") +
+                          std::string(canary));
+            }
+        }
+    }
+
+    // 2. Direct RunAssetReconnaissanceOnVfs on frozen combined VFS (ISO + directory).
+    {
+        omega::vfs::VirtualFileSystem unfrozen_vfs;
+        Check(unfrozen_vfs.MountIso9660(iso_path).has_value(), "ISO mounts into VFS");
+
+        AssetReconPrivateReport stale_priv;
+        AssetReconPrivateRecord stale_rec{};
+        stale_rec.owner_private_virtual_path = "stale";
+        stale_priv.records.push_back(std::move(stale_rec));
+        const auto unfrozen_res =
+            RunAssetReconnaissanceOnVfs(unfrozen_vfs, DefaultAssetReconLimits(), &stale_priv);
+        Check(!unfrozen_res.has_value() &&
+                  unfrozen_res.error().code == AssetReconConfigErrorCode::InternalFailure &&
+                  unfrozen_res.error().field_name == "vfs",
+              "RunAssetReconnaissanceOnVfs fails closed on unfrozen VFS");
+        Check(stale_priv.records.empty(),
+              "RunAssetReconnaissanceOnVfs clears private_report on unfrozen failure");
+
+        Check(unfrozen_vfs.MountDirectory(root / "dir_mount").has_value(),
+              "directory mounts into combined VFS");
+        unfrozen_vfs.Freeze();
+
+        AssetReconPrivateReport combined_priv;
+        const auto combined_res =
+            RunAssetReconnaissanceOnVfs(unfrozen_vfs, DefaultAssetReconLimits(), &combined_priv);
+        Check(combined_res.has_value() && combined_res->reconciled,
+              "RunAssetReconnaissanceOnVfs succeeds on frozen ISO + directory VFS");
+        if (combined_res)
+        {
+            Check(combined_res->discovered_nodes == 6U,
+                  "combined VFS discovers 5 ISO/HOG nodes + 1 directory VAG");
+            Check(combined_res->directories_traversed == 3U,
+                  "combined VFS traverses GAMEDATA, MINSK, and EXTRA");
+            Check(combined_res->OutcomeCount(AssetReconOutcome::CanonicalDecoded) == 3U,
+                  "combined VFS canonically decodes PACK.HOG, SOUND.VAG, and EXTRA/CLIP.VAG");
+        }
+
+        // Tight max_nodes truncates cleanly with reconciled == true.
+        AssetReconLimits tight = DefaultAssetReconLimits();
+        tight.max_nodes = 2U;
+        const auto truncated_res = RunAssetReconnaissanceOnVfs(unfrozen_vfs, tight);
+        Check(truncated_res.has_value() && truncated_res->reconciled &&
+                  truncated_res->Reconciles() && truncated_res->truncated &&
+                  truncated_res->node_limit_hit && truncated_res->skipped_by_limit > 0U &&
+                  truncated_res->discovered_nodes + truncated_res->directories_traversed <= 2U,
+              "RunAssetReconnaissanceOnVfs enforces tight max_nodes and reconciles");
+    }
+
+    // 3. Fail-closed checks on corrupt ISO, directory, missing file, and optional symlink.
+    {
+        AssetReconPrivateReport stale_priv;
+        AssetReconPrivateRecord stale_rec{};
+        stale_rec.owner_private_virtual_path = "stale";
+        stale_priv.records.push_back(std::move(stale_rec));
+        const auto corrupt_res =
+            RunAssetReconnaissanceOnIso(corrupt_iso_path, DefaultAssetReconLimits(), &stale_priv);
+        Check(!corrupt_res.has_value() &&
+                  corrupt_res.error().code == AssetReconConfigErrorCode::InternalFailure &&
+                  corrupt_res.error().field_name == "iso_path",
+              "RunAssetReconnaissanceOnIso rejects malformed non-ISO file");
+        Check(corrupt_res.error().message.find("canary") == std::string_view::npos,
+              "RunAssetReconnaissanceOnIso corrupt diagnostic never leaks host filename");
+        Check(stale_priv.records.empty(),
+              "RunAssetReconnaissanceOnIso clears private_report on mount failure");
+
+        const auto dir_res = RunAssetReconnaissanceOnIso(root);
+        Check(!dir_res.has_value() && dir_res.error().field_name == "iso_path",
+              "RunAssetReconnaissanceOnIso rejects directories");
+
+        const auto missing_res = RunAssetReconnaissanceOnIso(root / "missing.iso");
+        Check(!missing_res.has_value() && missing_res.error().field_name == "iso_path",
+              "RunAssetReconnaissanceOnIso rejects missing ISO paths");
+
+        const std::filesystem::path link_iso = root / "link.iso";
+        std::filesystem::create_symlink(iso_path, link_iso, ec);
+        if (!ec)
+        {
+            const auto link_res = RunAssetReconnaissanceOnIso(link_iso);
+            Check(!link_res.has_value() && link_res.error().field_name == "iso_path",
+                  "RunAssetReconnaissanceOnIso rejects symlink ISO paths");
+        }
+        ec.clear();
+    }
+
+    std::filesystem::remove_all(root, ec);
+    Check(!ec, "ISO/VFS test root cleaned up");
+}
 } // namespace
 
 int main()
@@ -1153,6 +1479,7 @@ int main()
     TestWidenedLimitsAndEveryTightenableBudget();
     TestDeterminismPrivacyAndObserverInvariance();
     TestFilesystemDirectoryTraversal();
+    TestIsoAndVfsReconnaissance();
 
     if (g_failures == 0)
     {

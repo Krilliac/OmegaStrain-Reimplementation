@@ -1659,6 +1659,193 @@ public:
 private:
     mutable std::vector<std::filesystem::path> paths_;
 };
+
+class VfsTreeSource final : public AssetReconTreeSource
+{
+public:
+    explicit VfsTreeSource(const vfs::VirtualFileSystem& files) : files_(files)
+    {
+        Initialize();
+    }
+
+    [[nodiscard]] std::expected<std::vector<AssetReconTreeEntry>, AssetReconSourceError>
+    ListChildren(const std::uint64_t directory_node_id) const override
+    {
+        if (directory_node_id == 0U && root_error_.has_value())
+            return std::unexpected(*root_error_);
+
+        if (directory_node_id >= nodes_.size() ||
+            nodes_[static_cast<std::size_t>(directory_node_id)].kind !=
+                AssetReconNodeKind::Directory)
+        {
+            return std::unexpected(AssetReconSourceError{
+                AssetReconSourceErrorKind::InternalError, "invalid_vfs_node_id"});
+        }
+        return nodes_[static_cast<std::size_t>(directory_node_id)].children;
+    }
+
+    [[nodiscard]] std::expected<std::vector<std::byte>, AssetReconSourceError> ReadFile(
+        const std::uint64_t file_node_id, const std::uint64_t max_bytes) const override
+    {
+        if (file_node_id >= nodes_.size() ||
+            nodes_[static_cast<std::size_t>(file_node_id)].kind != AssetReconNodeKind::File)
+        {
+            return std::unexpected(AssetReconSourceError{
+                AssetReconSourceErrorKind::InternalError, "invalid_vfs_node_id"});
+        }
+
+        const auto read =
+            files_.Read(nodes_[static_cast<std::size_t>(file_node_id)].game_path, max_bytes);
+        if (!read.has_value())
+        {
+            return std::unexpected(AssetReconSourceError{
+                AssetReconSourceErrorKind::ReadError, "vfs_read_failed"});
+        }
+        return *read;
+    }
+
+private:
+    struct TreeNode final
+    {
+        AssetReconNodeKind kind = AssetReconNodeKind::Directory;
+        std::vector<AssetReconTreeEntry> children;
+        std::string game_path;
+    };
+
+    void FailRoot(const AssetReconSourceErrorKind kind,
+                  const std::string_view diagnostic_token) noexcept
+    {
+        root_error_ = AssetReconSourceError{kind, diagnostic_token};
+        nodes_.resize(1U);
+        nodes_[0U].children.clear();
+    }
+
+    void Initialize()
+    {
+        nodes_.push_back(TreeNode{
+            .kind = AssetReconNodeKind::Directory,
+            .children = {},
+            .game_path = {},
+        });
+
+        if (!files_.frozen())
+        {
+            FailRoot(AssetReconSourceErrorKind::IntegrityError, "vfs_not_frozen");
+            return;
+        }
+
+        const auto entries = files_.ListFileEntries({}, kAssetReconHardLimits.max_nodes);
+        if (!entries.has_value())
+        {
+            FailRoot(AssetReconSourceErrorKind::ReadError, "vfs_list_failed");
+            return;
+        }
+
+        std::unordered_map<std::uint64_t, std::unordered_map<std::string, std::uint64_t>> child_maps;
+        for (const vfs::VfsFileEntry& entry : *entries)
+        {
+            if (entry.game_path.empty())
+            {
+                FailRoot(AssetReconSourceErrorKind::IntegrityError, "vfs_invalid_path");
+                return;
+            }
+
+            std::uint64_t current_dir_id = 0U;
+            std::size_t pos = 0U;
+            while (true)
+            {
+                const std::size_t slash = entry.game_path.find('/', pos);
+                const std::size_t end = slash == std::string::npos ? entry.game_path.size() : slash;
+                const std::string_view segment(entry.game_path.data() + pos, end - pos);
+                if (segment.empty())
+                {
+                    FailRoot(AssetReconSourceErrorKind::IntegrityError, "vfs_invalid_path");
+                    return;
+                }
+
+                const std::string segment_key(segment);
+                auto& current_map = child_maps[current_dir_id];
+                if (slash != std::string::npos)
+                {
+                    const auto existing = current_map.find(segment_key);
+                    if (existing != current_map.end())
+                    {
+                        const std::uint64_t existing_id = existing->second;
+                        if (nodes_[static_cast<std::size_t>(existing_id)].kind !=
+                            AssetReconNodeKind::Directory)
+                        {
+                            FailRoot(AssetReconSourceErrorKind::IntegrityError,
+                                     "vfs_path_collision");
+                            return;
+                        }
+                        current_dir_id = existing_id;
+                    }
+                    else
+                    {
+                        const auto new_dir_id = static_cast<std::uint64_t>(nodes_.size());
+                        current_map.emplace(segment_key, new_dir_id);
+                        nodes_[static_cast<std::size_t>(current_dir_id)].children.push_back(
+                            AssetReconTreeEntry{
+                                .name = segment_key,
+                                .kind = AssetReconNodeKind::Directory,
+                                .byte_size = 0U,
+                                .is_symlink_or_reparse = false,
+                                .node_id = new_dir_id,
+                            });
+                        nodes_.push_back(TreeNode{
+                            .kind = AssetReconNodeKind::Directory,
+                            .children = {},
+                            .game_path = {},
+                        });
+                        current_dir_id = new_dir_id;
+                    }
+                    pos = slash + 1U;
+                    continue;
+                }
+
+                if (current_map.contains(segment_key))
+                {
+                    FailRoot(AssetReconSourceErrorKind::IntegrityError, "vfs_path_collision");
+                    return;
+                }
+
+                const auto new_file_id = static_cast<std::uint64_t>(nodes_.size());
+                current_map.emplace(segment_key, new_file_id);
+                nodes_[static_cast<std::size_t>(current_dir_id)].children.push_back(
+                    AssetReconTreeEntry{
+                        .name = segment_key,
+                        .kind = AssetReconNodeKind::File,
+                        .byte_size = entry.byte_size,
+                        .is_symlink_or_reparse = false,
+                        .node_id = new_file_id,
+                    });
+                nodes_.push_back(TreeNode{
+                    .kind = AssetReconNodeKind::File,
+                    .children = {},
+                    .game_path = entry.game_path,
+                });
+                break;
+            }
+        }
+
+        for (TreeNode& node : nodes_)
+        {
+            if (node.kind == AssetReconNodeKind::Directory && node.children.size() > 1U)
+            {
+                std::sort(node.children.begin(), node.children.end(),
+                          [](const AssetReconTreeEntry& left, const AssetReconTreeEntry& right) {
+                              if (left.name != right.name)
+                                  return left.name < right.name;
+                              return left.node_id < right.node_id;
+                          });
+            }
+        }
+    }
+
+    const vfs::VirtualFileSystem& files_;
+    std::vector<TreeNode> nodes_;
+    std::optional<AssetReconSourceError> root_error_;
+};
 } // namespace
 
 std::expected<void, AssetReconConfigError> ValidateAssetReconLimits(
@@ -1938,6 +2125,99 @@ std::expected<AssetReconPublicReport, AssetReconConfigError> RunAssetReconnaissa
         FilesystemTreeSource source(root_directory);
         ReconExecution execution(source, limits, private_report, observer);
         return execution.Run();
+    }
+    catch (...)
+    {
+        if (private_report != nullptr)
+            private_report->Clear();
+        return std::unexpected(AssetReconConfigError{
+            .code = AssetReconConfigErrorCode::InternalFailure,
+            .field_name = "runtime",
+            .message = "asset reconnaissance aborted on internal failure",
+        });
+    }
+}
+
+std::expected<AssetReconPublicReport, AssetReconConfigError> RunAssetReconnaissanceOnVfs(
+    const vfs::VirtualFileSystem& files,
+    const AssetReconLimits limits,
+    AssetReconPrivateReport* const private_report,
+    AssetReconObserver* const observer)
+{
+    if (private_report != nullptr)
+        private_report->Clear();
+
+    const auto valid = ValidateAssetReconLimits(limits);
+    if (!valid)
+        return std::unexpected(valid.error());
+
+    if (!files.frozen())
+    {
+        return std::unexpected(AssetReconConfigError{
+            .code = AssetReconConfigErrorCode::InternalFailure,
+            .field_name = "vfs",
+            .message = "virtual file system must be frozen before reconnaissance",
+        });
+    }
+
+    try
+    {
+        VfsTreeSource source(files);
+        ReconExecution execution(source, limits, private_report, observer);
+        return execution.Run();
+    }
+    catch (...)
+    {
+        if (private_report != nullptr)
+            private_report->Clear();
+        return std::unexpected(AssetReconConfigError{
+            .code = AssetReconConfigErrorCode::InternalFailure,
+            .field_name = "runtime",
+            .message = "asset reconnaissance aborted on internal failure",
+        });
+    }
+}
+
+std::expected<AssetReconPublicReport, AssetReconConfigError> RunAssetReconnaissanceOnIso(
+    const std::filesystem::path& iso_path,
+    const AssetReconLimits limits,
+    AssetReconPrivateReport* const private_report,
+    AssetReconObserver* const observer)
+{
+    if (private_report != nullptr)
+        private_report->Clear();
+
+    const auto valid = ValidateAssetReconLimits(limits);
+    if (!valid)
+        return std::unexpected(valid.error());
+
+    try
+    {
+        std::error_code ec;
+        const std::filesystem::file_status status = std::filesystem::symlink_status(iso_path, ec);
+        if (ec || std::filesystem::is_symlink(status) ||
+            status.type() != std::filesystem::file_type::regular)
+        {
+            return std::unexpected(AssetReconConfigError{
+                .code = AssetReconConfigErrorCode::InternalFailure,
+                .field_name = "iso_path",
+                .message = "ISO9660 source is not a readable regular file",
+            });
+        }
+
+        vfs::VirtualFileSystem vfs;
+        const auto mounted = vfs.MountIso9660(iso_path);
+        if (!mounted.has_value())
+        {
+            return std::unexpected(AssetReconConfigError{
+                .code = AssetReconConfigErrorCode::InternalFailure,
+                .field_name = "iso_path",
+                .message = "unable to mount ISO9660 image",
+            });
+        }
+
+        vfs.Freeze();
+        return RunAssetReconnaissanceOnVfs(vfs, limits, private_report, observer);
     }
     catch (...)
     {

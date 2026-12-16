@@ -11,6 +11,11 @@
 #include <string_view>
 #include <vector>
 
+namespace omega::vfs
+{
+class VirtualFileSystem;
+} // namespace omega::vfs
+
 namespace omega::content
 {
 // Schema version for the deterministic, identity-free public aggregate report.
@@ -552,5 +557,23 @@ RunAssetReconnaissanceOnDirectory(const std::filesystem::path& root_directory,
                                   AssetReconLimits limits = DefaultAssetReconLimits(),
                                   AssetReconPrivateReport* private_report = nullptr,
                                   AssetReconObserver* observer = nullptr);
+
+// [any thread; reentrant on immutable frozen VFS] Exhaustively traverses all
+// files exposed by a frozen VirtualFileSystem (including ISO9660 images and
+// mounted HOGs) and any nested HOG containers within limits.
+[[nodiscard]] std::expected<AssetReconPublicReport, AssetReconConfigError>
+RunAssetReconnaissanceOnVfs(const vfs::VirtualFileSystem& files,
+                            AssetReconLimits limits = DefaultAssetReconLimits(),
+                            AssetReconPrivateReport* private_report = nullptr,
+                            AssetReconObserver* observer = nullptr);
+
+// [any thread; bounded read-only I/O] Mounts a regular, non-symlink ISO9660
+// image read-only via VirtualFileSystem::MountIso9660 and exhaustively
+// traverses its files and nested HOG containers within limits.
+[[nodiscard]] std::expected<AssetReconPublicReport, AssetReconConfigError>
+RunAssetReconnaissanceOnIso(const std::filesystem::path& iso_path,
+                            AssetReconLimits limits = DefaultAssetReconLimits(),
+                            AssetReconPrivateReport* private_report = nullptr,
+                            AssetReconObserver* observer = nullptr);
 
 } // namespace omega::content

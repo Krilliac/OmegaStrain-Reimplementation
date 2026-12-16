@@ -54,6 +54,7 @@ void PrintUsage()
               << "  omega_tool frontend-envelope-coverage-verify-tree <root>\n"
               << "  omega_tool front-end-screen-survey <root>\n"
               << "  omega_tool asset-recon-tree <root> [--private-jsonl <path>]\n"
+              << "  omega_tool asset-recon-iso <iso> [--private-jsonl <path>]\n"
               << "  omega_tool vum-visual-inspect-file <path>\n"
               << "  omega_tool vum-visual-export-glb <path> --out-dir <dir>\n"
               << "  omega_tool pop-objects-inspect-file <path>\n"
@@ -426,6 +427,15 @@ int RunMain(const int argc, char** argv)
             return omega::tool::AssetReconTree(argv[2], std::nullopt);
         if (argc == 5 && std::string_view(argv[3]) == "--private-jsonl")
             return omega::tool::AssetReconTree(argv[2], std::filesystem::path(argv[4]));
+        PrintUsage();
+        return 64;
+    }
+    if (command == "asset-recon-iso")
+    {
+        if (argc == 3)
+            return omega::tool::AssetReconIso(argv[2], std::nullopt);
+        if (argc == 5 && std::string_view(argv[3]) == "--private-jsonl")
+            return omega::tool::AssetReconIso(argv[2], std::filesystem::path(argv[4]));
         PrintUsage();
         return 64;
     }

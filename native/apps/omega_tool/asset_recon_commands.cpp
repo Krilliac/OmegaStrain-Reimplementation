@@ -537,6 +537,62 @@ int AssetReconTree(const std::filesystem::path& root,
     return 0;
 }
 
+int AssetReconIso(const std::filesystem::path& iso_path,
+                  const std::optional<std::filesystem::path>& private_jsonl_path)
+{
+    if (!VerifyPathChain(iso_path, /*allow_missing_leaf=*/false,
+                         /*expect_directory_if_exists=*/false))
+    {
+        std::cerr << "asset-recon-iso: input must be a plain regular ISO9660 file [unsafe_root]\n";
+        return 1;
+    }
+
+    if (private_jsonl_path.has_value())
+    {
+        if (private_jsonl_path->empty())
+        {
+            std::cerr << "asset-recon-iso: private JSONL path must be non-empty [invalid_args]\n";
+            return 64;
+        }
+        if (!VerifyPathChain(*private_jsonl_path, /*allow_missing_leaf=*/true,
+                             /*expect_directory_if_exists=*/false))
+        {
+            std::cerr << "asset-recon-iso: private JSONL path is unsafe [unsafe_output]\n";
+            return 1;
+        }
+    }
+
+    content::AssetReconPrivateReport private_report;
+    content::AssetReconPrivateReport* const private_ptr =
+        private_jsonl_path.has_value() ? &private_report : nullptr;
+
+    const auto report = content::RunAssetReconnaissanceOnIso(
+        iso_path, content::DefaultAssetReconLimits(), private_ptr, nullptr);
+    if (!report.has_value())
+    {
+        std::cerr << "asset-recon-iso: reconnaissance failed [" << report.error().field_name
+                  << "]\n";
+        return 1;
+    }
+    if (!report->reconciled)
+    {
+        std::cerr << "asset-recon-iso: report failed reconciliation [reconciliation_failed]\n";
+        return 1;
+    }
+
+    if (private_jsonl_path.has_value())
+    {
+        if (!WritePrivateJsonl(*private_jsonl_path, private_report))
+        {
+            std::cerr << "asset-recon-iso: failed writing private JSONL [private_write_failed]\n";
+            return 1;
+        }
+    }
+
+    std::cout << content::SerializeAssetReconPublicReportJson(*report) << '\n';
+    return 0;
+}
+
 int VumVisualInspectFile(const std::filesystem::path& path)
 {
     const auto bytes = ReadRegularFileBounded(path, kMaxInspectFileBytes);

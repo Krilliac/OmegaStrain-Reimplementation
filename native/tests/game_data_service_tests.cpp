@@ -8,6 +8,7 @@
 #include <barrier>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <initializer_list>
 #include <limits>
+#include <ranges>
 #include <span>
 #include <sstream>
 #include <string>
@@ -960,6 +962,853 @@ void RunSourceResolverTests(const std::filesystem::path& root)
                   .has_value(),
             "service move construction preserves source identity");
     }
+}
+
+void AppendS16(std::vector<std::byte>& bytes, const std::int16_t value)
+{
+    const auto raw = static_cast<std::uint16_t>(value);
+    bytes.push_back(static_cast<std::byte>(raw & 0xFFU));
+    bytes.push_back(static_cast<std::byte>((raw >> 8U) & 0xFFU));
+}
+
+void AppendF32(std::vector<std::byte>& bytes, const float value)
+{
+    AppendU32(bytes, std::bit_cast<std::uint32_t>(value));
+}
+
+void AppendVifCode(
+    std::vector<std::byte>& bytes, const std::uint8_t cmd, const std::uint8_t num)
+{
+    bytes.push_back(std::byte{0});
+    bytes.push_back(std::byte{0});
+    bytes.push_back(static_cast<std::byte>(num));
+    bytes.push_back(static_cast<std::byte>(cmd));
+}
+
+void PadBytesTo(std::vector<std::byte>& bytes, const std::size_t alignment)
+{
+    while ((bytes.size() % alignment) != 0U)
+        bytes.push_back(std::byte{0});
+}
+
+std::vector<std::byte> MakeVumWithVisualGeometry(const std::string_view first_name,
+    const float anchor_a_x, const float anchor_b_x, const std::uint8_t vertex_count)
+{
+    constexpr std::uint32_t names_end = 132U;
+    constexpr std::uint32_t materials_end = 316U;
+    constexpr std::uint32_t payload_a = 368U;
+    constexpr std::uint32_t payload_b = 384U;
+    constexpr std::uint32_t first_material = names_end;
+    constexpr std::uint32_t second_material = names_end + 92U;
+    constexpr std::uint32_t metadata_t = materials_end;
+    constexpr std::uint32_t metadata_q = materials_end + 16U;
+    constexpr std::uint32_t metadata_p = materials_end + 32U;
+
+    if (first_name.size() != 8U || vertex_count < 3U)
+        return {};
+
+    std::vector<std::byte> vif_bytes;
+    // V4-32 anchor box (cmd 0x6C, num=2)
+    AppendVifCode(vif_bytes, 0x6CU, 2U);
+    AppendF32(vif_bytes, anchor_a_x);
+    AppendF32(vif_bytes, -2.0F);
+    AppendF32(vif_bytes, -1.0F);
+    AppendF32(vif_bytes, 1.0F);
+    AppendF32(vif_bytes, anchor_b_x);
+    AppendF32(vif_bytes, 2.0F);
+    AppendF32(vif_bytes, 1.0F);
+    AppendF32(vif_bytes, 1.0F);
+
+    // V3-16 signed box-fraction positions (cmd 0x69)
+    AppendVifCode(vif_bytes, 0x69U, vertex_count);
+    for (std::uint8_t index = 0U; index < vertex_count; ++index)
+    {
+        std::int16_t sample = 0;
+        if (index == 1U)
+            sample = 32767;
+        else if (index == 2U)
+            sample = -32768;
+        else if (index == 3U)
+            sample = 16384;
+        AppendS16(vif_bytes, sample);
+        AppendS16(vif_bytes, sample);
+        AppendS16(vif_bytes, sample);
+    }
+    PadBytesTo(vif_bytes, 4U);
+
+    // V3-8 diffuse colors (cmd 0x6A)
+    AppendVifCode(vif_bytes, 0x6AU, vertex_count);
+    for (std::uint8_t index = 0U; index < vertex_count; ++index)
+    {
+        vif_bytes.push_back(std::byte{255});
+        vif_bytes.push_back(std::byte{128});
+        vif_bytes.push_back(std::byte{64});
+    }
+    PadBytesTo(vif_bytes, 4U);
+
+    // V2-16 UVs (cmd 0x65)
+    AppendVifCode(vif_bytes, 0x65U, vertex_count);
+    for (std::uint8_t index = 0U; index < vertex_count; ++index)
+    {
+        AppendS16(vif_bytes, static_cast<std::int16_t>(index == 0U ? 4096 : 2048));
+        AppendS16(vif_bytes, static_cast<std::int16_t>(index == 0U ? 2048 : 1024));
+    }
+    PadBytesTo(vif_bytes, 16U);
+
+    const std::uint32_t primary_end = payload_b + static_cast<std::uint32_t>(vif_bytes.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0});
+    WriteText(bytes, 0U, "VUMS");
+    WriteU32(bytes, 4U, 2U);
+    WriteU32(bytes, 12U, 3U);
+    WriteU32(bytes, 16U, 1U);
+    WriteU32(bytes, 20U, 2U);
+    WriteU32(bytes, 24U, 2U);
+    WriteU32(bytes, 28U, 1U);
+    WriteU32(bytes, 80U, names_end);
+    WriteU32(bytes, 84U, materials_end);
+    WriteU32(bytes, 88U, primary_end);
+    WriteU32(bytes, 92U, payload_a);
+    WriteU32(bytes, 96U, payload_b);
+    WriteText(bytes, 112U, first_name);
+    WriteText(bytes, 121U, "DETAIL.TDX");
+    WriteVumMaterial(bytes, first_material, {0U});
+    WriteVumMaterial(bytes, second_material, {1U, 0U, 1U});
+    WriteU32(bytes, metadata_t + 8U, metadata_q);
+    WriteU32(bytes, metadata_q + 4U, payload_a);
+    WriteU32(bytes, payload_a + 4U, payload_b + 16U);
+    WriteU32(bytes, metadata_q + 12U, primary_end - 16U);
+    WriteU32(bytes, metadata_p, primary_end - 12U);
+    WriteU32(bytes, metadata_p + 8U, primary_end - 8U);
+    WriteU32(bytes, metadata_p + 12U, primary_end - 4U);
+    std::ranges::copy(vif_bytes, bytes.begin() + static_cast<std::ptrdiff_t>(payload_b));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5});
+    return bytes;
+}
+
+void AppendPopNpcRecord(std::vector<std::byte>& bytes, const std::uint32_t id,
+    const std::string_view model, const float x, const float y, const float z)
+{
+    const std::size_t record_start = bytes.size();
+    AppendU32(bytes, 12U);
+    AppendU32(bytes, id);
+    AppendText(bytes, model);
+    bytes.push_back(std::byte{0});
+    while (((bytes.size() - record_start) % 4U) != 0U)
+        bytes.push_back(std::byte{0});
+    AppendU32(bytes, 0xFFFFFF00U);
+    AppendU32(bytes, 200U);
+    AppendU32(bytes, 100U);
+    AppendF32(bytes, x);
+    AppendF32(bytes, y);
+    AppendF32(bytes, z);
+    AppendF32(bytes, 0.0F);
+    AppendF32(bytes, 0.0F);
+    AppendF32(bytes, 0.0F);
+    AppendF32(bytes, 1.0F);
+}
+
+void AppendPopNodRecord(std::vector<std::byte>& bytes, const std::uint32_t id,
+    const float x, const float y, const float z,
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>>& links)
+{
+    AppendU32(bytes, 12U);
+    AppendU32(bytes, id);
+    AppendU32(bytes, 0U);
+    AppendU32(bytes, 0U);
+    AppendF32(bytes, x);
+    AppendF32(bytes, y);
+    AppendF32(bytes, z);
+    for (int index = 0; index < 6; ++index)
+        AppendF32(bytes, 0.0F);
+    AppendU32(bytes, static_cast<std::uint32_t>(links.size()));
+    for (const auto& [neighbor, weight] : links)
+    {
+        AppendU32(bytes, neighbor);
+        AppendU32(bytes, weight);
+    }
+}
+
+std::vector<std::byte> MakeIsoPopWithGameObjects()
+{
+    std::vector<std::byte> bytes = MakeSpatialPop();
+    AppendText(bytes, "NPC:");
+    AppendU32(bytes, 2U);
+    AppendPopNpcRecord(bytes, 0x1001U, "guard_a.mdl", 12.0F, 24.0F, 36.0F);
+    AppendPopNpcRecord(bytes, 0x1002U, "officer.mdl", -4.0F, 8.0F, -2.0F);
+    AppendText(bytes, "WPN:");
+    AppendU32(bytes, 0U);
+    AppendText(bytes, "NOD:");
+    AppendU32(bytes, 2U);
+    AppendPopNodRecord(bytes, 100U, 1.0F, 2.0F, 3.0F, {{1U, 50U}});
+    AppendPopNodRecord(bytes, 101U, 10.0F, 20.0F, 30.0F, {{0U, 75U}});
+    AppendText(bytes, "GEN:");
+    AppendU32(bytes, 0U);
+    AppendText(bytes, "BOX:");
+    AppendU32(bytes, 5U);
+    return bytes;
+}
+
+std::vector<std::byte> MakeSyntheticVag(
+    const std::uint8_t flags, const std::uint8_t nibble_byte)
+{
+    std::vector<std::byte> bytes(48U + 16U, std::byte{0});
+    bytes[0] = std::byte{'V'};
+    bytes[1] = std::byte{'A'};
+    bytes[2] = std::byte{'G'};
+    bytes[3] = std::byte{'p'};
+    bytes[0x0FU] = std::byte{16};
+    bytes[0x12U] = std::byte{0x56};
+    bytes[0x13U] = std::byte{0x22};
+    bytes[48U] = std::byte{0x04};
+    bytes[49U] = static_cast<std::byte>(flags);
+    for (std::size_t index = 0U; index < 14U; ++index)
+        bytes[50U + index] = static_cast<std::byte>(nibble_byte);
+    return bytes;
+}
+
+constexpr std::size_t kTestIsoSectorBytes = 2048U;
+
+struct SyntheticIsoFile
+{
+    std::string name;
+    std::vector<std::byte> payload;
+};
+
+struct SyntheticIsoDir
+{
+    std::string name;
+    std::vector<SyntheticIsoFile> files;
+    std::vector<SyntheticIsoDir> subdirs;
+};
+
+void WriteIsoBothEndianU16(
+    std::vector<std::byte>& bytes, const std::size_t offset, const std::uint16_t value)
+{
+    bytes[offset] = static_cast<std::byte>(value & 0xFFU);
+    bytes[offset + 1U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 2U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 3U] = static_cast<std::byte>(value & 0xFFU);
+}
+
+void WriteIsoBothEndianU32(
+    std::vector<std::byte>& bytes, const std::size_t offset, const std::uint32_t value)
+{
+    bytes[offset] = static_cast<std::byte>(value & 0xFFU);
+    bytes[offset + 1U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 2U] = static_cast<std::byte>((value >> 16U) & 0xFFU);
+    bytes[offset + 3U] = static_cast<std::byte>((value >> 24U) & 0xFFU);
+    bytes[offset + 4U] = static_cast<std::byte>((value >> 24U) & 0xFFU);
+    bytes[offset + 5U] = static_cast<std::byte>((value >> 16U) & 0xFFU);
+    bytes[offset + 6U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 7U] = static_cast<std::byte>(value & 0xFFU);
+}
+
+std::size_t IsoRecordLength(const std::size_t identifier_length) noexcept
+{
+    return 33U + identifier_length + ((identifier_length % 2U) == 0U ? 1U : 0U);
+}
+
+void AdvanceIsoDirectoryCursor(std::size_t& cursor, const std::size_t record_length) noexcept
+{
+    const std::size_t offset_in_sector = cursor % kTestIsoSectorBytes;
+    if (offset_in_sector + record_length > kTestIsoSectorBytes)
+        cursor += kTestIsoSectorBytes - offset_in_sector;
+}
+
+void WriteIsoDirectoryRecord(std::vector<std::byte>& image, std::size_t& cursor,
+    const std::uint32_t extent_sector, const std::uint32_t data_length,
+    const bool is_directory, const std::span<const std::byte> identifier)
+{
+    const std::size_t record_length = IsoRecordLength(identifier.size());
+    AdvanceIsoDirectoryCursor(cursor, record_length);
+    const std::size_t start = cursor;
+    image[start] = static_cast<std::byte>(record_length);
+    WriteIsoBothEndianU32(image, start + 2U, extent_sector);
+    WriteIsoBothEndianU32(image, start + 10U, data_length);
+    image[start + 25U] = is_directory ? std::byte{0x02} : std::byte{0};
+    WriteIsoBothEndianU16(image, start + 28U, 1U);
+    image[start + 32U] = static_cast<std::byte>(identifier.size());
+    std::ranges::copy(identifier, image.begin() + static_cast<std::ptrdiff_t>(start + 33U));
+    cursor += record_length;
+}
+
+std::vector<std::byte> BuildSyntheticIso9660Image(const SyntheticIsoDir& root)
+{
+    struct FlatDir
+    {
+        const SyntheticIsoDir* spec = nullptr;
+        std::size_t parent_index = 0U;
+        std::vector<std::size_t> child_dir_indices;
+        std::vector<std::size_t> child_file_indices;
+        std::uint32_t extent_sector = 0U;
+        std::uint32_t data_length = 0U;
+    };
+    struct FlatFile
+    {
+        const SyntheticIsoFile* spec = nullptr;
+        std::uint32_t extent_sector = 0U;
+    };
+
+    std::vector<FlatDir> dirs;
+    std::vector<FlatFile> files;
+    const auto flatten = [&](const auto& self, const SyntheticIsoDir& dir,
+                             const std::size_t parent_index) -> std::size_t {
+        const std::size_t my_index = dirs.size();
+        dirs.push_back(FlatDir{
+            .spec = &dir,
+            .parent_index = parent_index,
+            .child_dir_indices = {},
+            .child_file_indices = {},
+            .extent_sector = 0U,
+            .data_length = 0U,
+        });
+        for (const auto& file : dir.files)
+        {
+            const std::size_t file_index = files.size();
+            files.push_back(FlatFile{.spec = &file, .extent_sector = 0U});
+            dirs[my_index].child_file_indices.push_back(file_index);
+        }
+        for (const auto& sub : dir.subdirs)
+        {
+            const std::size_t sub_index = self(self, sub, my_index);
+            dirs[my_index].child_dir_indices.push_back(sub_index);
+        }
+        return my_index;
+    };
+    flatten(flatten, root, 0U);
+
+    std::uint32_t next_sector = 18U;
+    for (auto& dir : dirs)
+    {
+        std::size_t cursor = 0U;
+        cursor += IsoRecordLength(1U);
+        cursor += IsoRecordLength(1U);
+        for (const std::size_t file_index : dir.child_file_indices)
+        {
+            const std::size_t rec = IsoRecordLength(files[file_index].spec->name.size() + 2U);
+            AdvanceIsoDirectoryCursor(cursor, rec);
+            cursor += rec;
+        }
+        for (const std::size_t child_index : dir.child_dir_indices)
+        {
+            const std::size_t rec = IsoRecordLength(dirs[child_index].spec->name.size());
+            AdvanceIsoDirectoryCursor(cursor, rec);
+            cursor += rec;
+        }
+        const std::size_t sectors =
+            std::max<std::size_t>(1U, (cursor + kTestIsoSectorBytes - 1U) / kTestIsoSectorBytes);
+        dir.extent_sector = next_sector;
+        dir.data_length = static_cast<std::uint32_t>(sectors * kTestIsoSectorBytes);
+        next_sector += static_cast<std::uint32_t>(sectors);
+    }
+    for (auto& file : files)
+    {
+        const std::size_t sectors = std::max<std::size_t>(
+            1U, (file.spec->payload.size() + kTestIsoSectorBytes - 1U) / kTestIsoSectorBytes);
+        file.extent_sector = next_sector;
+        next_sector += static_cast<std::uint32_t>(sectors);
+    }
+
+    const std::uint32_t volume_sectors = next_sector;
+    std::vector<std::byte> image(
+        static_cast<std::size_t>(volume_sectors) * kTestIsoSectorBytes, std::byte{0});
+
+    constexpr std::array<std::byte, 5> signature{
+        std::byte{'C'}, std::byte{'D'}, std::byte{'0'}, std::byte{'0'}, std::byte{'1'}};
+    const std::size_t primary = 16U * kTestIsoSectorBytes;
+    image[primary] = std::byte{1};
+    std::ranges::copy(signature, image.begin() + static_cast<std::ptrdiff_t>(primary + 1U));
+    image[primary + 6U] = std::byte{1};
+    WriteIsoBothEndianU32(image, primary + 80U, volume_sectors);
+    WriteIsoBothEndianU16(image, primary + 120U, 1U);
+    WriteIsoBothEndianU16(image, primary + 124U, 1U);
+    WriteIsoBothEndianU16(image, primary + 128U, static_cast<std::uint16_t>(kTestIsoSectorBytes));
+    image[primary + 881U] = std::byte{1};
+    constexpr std::array<std::byte, 1> current_dir_id{std::byte{0}};
+    constexpr std::array<std::byte, 1> parent_dir_id{std::byte{1}};
+    std::size_t root_descriptor_cursor = primary + 156U;
+    WriteIsoDirectoryRecord(image, root_descriptor_cursor, dirs[0].extent_sector,
+        dirs[0].data_length, true, current_dir_id);
+
+    const std::size_t terminator = 17U * kTestIsoSectorBytes;
+    image[terminator] = std::byte{0xFF};
+    std::ranges::copy(signature, image.begin() + static_cast<std::ptrdiff_t>(terminator + 1U));
+    image[terminator + 6U] = std::byte{1};
+
+    for (const auto& dir : dirs)
+    {
+        std::size_t cursor = static_cast<std::size_t>(dir.extent_sector) * kTestIsoSectorBytes;
+        const auto& parent = dirs[dir.parent_index];
+        WriteIsoDirectoryRecord(
+            image, cursor, dir.extent_sector, dir.data_length, true, current_dir_id);
+        WriteIsoDirectoryRecord(
+            image, cursor, parent.extent_sector, parent.data_length, true, parent_dir_id);
+        for (const std::size_t file_index : dir.child_file_indices)
+        {
+            const std::string iso_name = files[file_index].spec->name + ";1";
+            WriteIsoDirectoryRecord(image, cursor, files[file_index].extent_sector,
+                static_cast<std::uint32_t>(files[file_index].spec->payload.size()), false,
+                std::as_bytes(std::span(iso_name.data(), iso_name.size())));
+        }
+        for (const std::size_t child_index : dir.child_dir_indices)
+        {
+            const std::string& sub_name = dirs[child_index].spec->name;
+            WriteIsoDirectoryRecord(image, cursor, dirs[child_index].extent_sector,
+                dirs[child_index].data_length, true,
+                std::as_bytes(std::span(sub_name.data(), sub_name.size())));
+        }
+    }
+    for (const auto& file : files)
+    {
+        if (!file.spec->payload.empty())
+        {
+            const std::size_t offset =
+                static_cast<std::size_t>(file.extent_sector) * kTestIsoSectorBytes;
+            std::ranges::copy(
+                file.spec->payload, image.begin() + static_cast<std::ptrdiff_t>(offset));
+        }
+    }
+    return image;
+}
+
+void RunRichIsoLoaderTests(const std::int64_t nonce)
+{
+    const std::string sentinel = "PrivateIsoOwnerVault";
+    const auto iso_dir = std::filesystem::temp_directory_path() /
+        ("openomega-" + sentinel + "-" + std::to_string(nonce));
+    std::error_code dir_error;
+    std::filesystem::create_directories(iso_dir, dir_error);
+    Check(!dir_error, "rich ISO test temporary directory is created");
+    if (dir_error)
+        return;
+
+    const auto check_no_host_path = [&](const omega::content::GameDataError& err,
+                                        const std::string_view label) {
+        Check(err.message.find(sentinel) == std::string::npos &&
+                  err.message.find(iso_dir.string()) == std::string::npos &&
+                  (!err.decode_error ||
+                      (err.decode_error->message.find(sentinel) == std::string::npos &&
+                          err.decode_error->message.find(iso_dir.string()) ==
+                              std::string::npos)),
+            label);
+    };
+
+    const auto vag_ambient = MakeSyntheticVag(0x02U, 0x21U);
+    const auto vag_alpha = MakeSyntheticVag(0x00U, 0x31U);
+    const auto vag_zebra = MakeSyntheticVag(0x01U, 0x42U);
+    const auto vum_a = MakeVumWithVisualGeometry("CELL.TDX", -10.0F, -6.0F, 4U);
+    const auto vum_b = MakeVumWithVisualGeometry("BASE.TDX", 2.0F, 6.0F, 3U);
+    const auto col_a = MakeDirectLeafCol(1.0F, 3);
+    const auto col_b = MakeDirectLeafCol(2.0F, 5);
+    const auto cell_a = MakeCellHog("CeLlA.vUm", vum_a,
+        {HogMember{.name = "aLpHa.CoL", .payload = col_a},
+            HogMember{.name = "Ambient.Vag", .payload = vag_ambient}});
+    const auto cell_b = MakeCellHog(
+        "cElLb.VuM", vum_b, {HogMember{.name = "BeTa.cOl", .payload = col_b}});
+    const auto data_hog = MakeSpatialDataHog(cell_a, cell_b);
+    const auto pop_with_objects = MakeIsoPopWithGameObjects();
+    const auto sfx_hog = MakeHog({
+        HogMember{.name = "Zebra.Vag", .payload = vag_zebra},
+        HogMember{.name = "alpha.vag", .payload = vag_alpha},
+    });
+    // Include malformed .VAG data inside TEX.HOG and MAPTEX.HOG to verify they are skipped.
+    const auto skipped_tex_hog =
+        MakeHog({HogMember{.name = "IGNORED.VAG", .payload = Bytes("bad-vag")}});
+    const auto movie_hog = MakeHog({
+        HogMember{.name = "Z_Outro.PSS", .payload = Bytes("outro-movie-payload-bytes")},
+        HogMember{.name = "a_intro.pss", .payload = Bytes("intro-bytes")},
+    });
+
+    SyntheticIsoDir iso_root{
+        .name = "",
+        .files =
+            {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = Bytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = Bytes("synthetic boot placeholder"),
+                },
+            },
+        .subdirs =
+            {
+                SyntheticIsoDir{
+                    .name = "ZMEDIA",
+                    .files = {SyntheticIsoFile{.name = "ZMOVIES.HOG", .payload = movie_hog}},
+                    .subdirs = {},
+                },
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs =
+                        {
+                            SyntheticIsoDir{
+                                .name = "MINSK",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{
+                                            .name = "DATA.POP", .payload = pop_with_objects},
+                                        SyntheticIsoFile{
+                                            .name = "DATA.HOG", .payload = data_hog},
+                                        SyntheticIsoFile{
+                                            .name = "TEX.HOG", .payload = skipped_tex_hog},
+                                        SyntheticIsoFile{
+                                            .name = "MAPTEX.HOG", .payload = skipped_tex_hog},
+                                        SyntheticIsoFile{
+                                            .name = "SFX.HOG", .payload = sfx_hog},
+                                    },
+                                .subdirs = {},
+                            },
+                            SyntheticIsoDir{
+                                .name = "CUSTOM1",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{.name = "DATA.POP", .payload = MakePop()},
+                                    },
+                                .subdirs = {},
+                            },
+                            SyntheticIsoDir{
+                                .name = "COMMON",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{
+                                            .name = "FONTS.HOG", .payload = MakeEmptyHog()},
+                                    },
+                                .subdirs = {},
+                            },
+                            SyntheticIsoDir{
+                                .name = "BAD_CODE",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{.name = "DATA.POP", .payload = MakePop()},
+                                    },
+                                .subdirs = {},
+                            },
+                        },
+                },
+            },
+    };
+
+    const auto iso_path = iso_dir / (sentinel + "-disc.iso");
+    const auto iso_bytes = BuildSyntheticIso9660Image(iso_root);
+    Check(WriteBytes(iso_path, iso_bytes), "rich synthetic ISO9660 disc image is written");
+
+    auto service = omega::content::GameDataService::Open({.root = iso_path});
+    Check(service.has_value(), "rich synthetic ISO9660 disc mounts in GameDataService");
+    if (service)
+    {
+        // 1. ListAvailableLevels()
+        auto levels = service->ListAvailableLevels();
+        Check(levels && levels->size() == 2U,
+            "ISO ListAvailableLevels enumerates valid level directories with canonical files");
+        if (levels && levels->size() == 2U)
+        {
+            const auto& custom = (*levels)[0];
+            Check(custom.level_code == "CUSTOM1" && !custom.is_known_retail_level &&
+                      custom.has_pop && !custom.has_data_hog && !custom.has_tex_hog &&
+                      !custom.has_maptex_hog && !custom.is_complete(),
+                "ISO ListAvailableLevels reports CUSTOM1 first as incomplete non-retail level");
+            const auto& minsk = (*levels)[1];
+            Check(minsk.level_code == "MINSK" && minsk.is_known_retail_level && minsk.has_pop &&
+                      minsk.has_data_hog && minsk.has_tex_hog && minsk.has_maptex_hog &&
+                      minsk.is_complete(),
+                "ISO ListAvailableLevels reports MINSK second as complete known retail level");
+        }
+
+        // 2. ListOpeningMovieMembers()
+        auto movies = service->ListOpeningMovieMembers();
+        Check(movies && movies->size() == 2U,
+            "ISO ListOpeningMovieMembers lists all members from mounted ZMOVIES.HOG");
+        if (movies && movies->size() == 2U)
+        {
+            Check((*movies)[0].member_name == "A_INTRO.PSS" &&
+                      (*movies)[0].byte_size == std::string_view("intro-bytes").size() &&
+                      (*movies)[1].member_name == "Z_OUTRO.PSS" &&
+                      (*movies)[1].byte_size ==
+                          std::string_view("outro-movie-payload-bytes").size(),
+                "ISO ListOpeningMovieMembers returns deterministically sorted names and exact sizes");
+        }
+
+        // 3. LoadLevelGameObjects("minsk")
+        auto objects = service->LoadLevelGameObjects("minsk");
+        Check(objects.has_value(), "ISO LoadLevelGameObjects decodes post-TER POP sections");
+        if (objects)
+        {
+            Check(objects->npc_section_count == 2U && objects->nav_node_count == 2U &&
+                      objects->hotbox_count == 5U,
+                "ISO LoadLevelGameObjects reports declared NPC/NOD/BOX section counts");
+            Check(objects->npc_spawns.size() == 2U &&
+                      objects->npc_spawns[0].id == 0x1001U &&
+                      objects->npc_spawns[0].model == "guard_a.mdl" &&
+                      objects->npc_spawns[0].position ==
+                          omega::asset::Float3IR{12.0F, 24.0F, 36.0F} &&
+                      objects->npc_spawns[1].id == 0x1002U &&
+                      objects->npc_spawns[1].model == "officer.mdl" &&
+                      objects->npc_spawns[1].position ==
+                          omega::asset::Float3IR{-4.0F, 8.0F, -2.0F},
+                "ISO LoadLevelGameObjects decodes exact NPC spawn records");
+            Check(objects->nav_nodes.size() == 2U &&
+                      objects->nav_nodes[0].id == 100U &&
+                      objects->nav_nodes[0].position ==
+                          omega::asset::Float3IR{1.0F, 2.0F, 3.0F} &&
+                      objects->nav_nodes[0].links.size() == 1U &&
+                      objects->nav_nodes[0].links[0] ==
+                          omega::retail::PopNavLink{.neighbor = 1U, .weight = 50U} &&
+                      objects->nav_nodes[1].id == 101U &&
+                      objects->nav_nodes[1].links.size() == 1U &&
+                      objects->nav_nodes[1].links[0] ==
+                          omega::retail::PopNavLink{.neighbor = 0U, .weight = 75U},
+                "ISO LoadLevelGameObjects decodes exact NOD nav nodes and adjacency links");
+        }
+
+        auto missing_objects = service->LoadLevelGameObjects("MISSING9");
+        CheckError(missing_objects, omega::content::GameDataErrorCode::MissingRequiredFile,
+            "ISO LoadLevelGameObjects fails closed on a missing level");
+        if (!missing_objects)
+            check_no_host_path(
+                missing_objects.error(), "missing-level game objects error omits host path");
+
+        auto invalid_objects = service->LoadLevelGameObjects("../MINSK");
+        CheckError(invalid_objects, omega::content::GameDataErrorCode::InvalidLevelCode,
+            "ISO LoadLevelGameObjects rejects invalid level codes");
+
+        // 4. LoadLevelVisualGeometry(manifest)
+        auto manifest = service->LoadLevelManifest("minsk");
+        Check(manifest && manifest->terrain_cells.size() == 2U,
+            "ISO LoadLevelManifest decodes two-cell manifest from ISO");
+        if (manifest)
+        {
+            auto visual = service->LoadLevelVisualGeometry(*manifest);
+            Check(visual && visual->terrain_cells.size() == 2U,
+                "ISO LoadLevelVisualGeometry decodes one visual-geometry container per cell");
+            if (visual && visual->terrain_cells.size() == 2U)
+            {
+                // Manifest order is CELLB (3 verts, anchor [2, 6]) then CELLA (4 verts, anchor [-10, -6]).
+                const auto& cell0 = visual->terrain_cells[0];
+                const auto& cell1 = visual->terrain_cells[1];
+                Check(cell0.meshes.size() == 1U && cell0.meshes[0].positions.size() == 3U &&
+                          cell0.meshes[0].triangle_indices.size() == 3U &&
+                          std::fabs(cell0.meshes[0].positions[0].x - 4.0F) < 0.02F,
+                    "ISO LoadLevelVisualGeometry preserves manifest order for cell 0 (CELLB)");
+                Check(cell1.meshes.size() == 1U && cell1.meshes[0].positions.size() == 4U &&
+                          cell1.meshes[0].triangle_indices.size() == 6U &&
+                          std::fabs(cell1.meshes[0].positions[0].x - (-8.0F)) < 0.02F,
+                    "ISO LoadLevelVisualGeometry preserves manifest order for cell 1 (CELLA)");
+            }
+
+            // Tight budget fails closed with DecodeFailed (LimitExceeded).
+            auto tight_visual_config = omega::content::GameDataServiceConfig{.root = iso_path};
+            tight_visual_config.decode_limits.maximum_output_bytes =
+                sizeof(omega::content::LevelVisualGeometryIR) +
+                2U * sizeof(omega::retail::VumVisualGeometryIR);
+            auto tight_visual_service =
+                omega::content::GameDataService::Open(std::move(tight_visual_config));
+            Check(tight_visual_service.has_value(),
+                "tight visual-geometry budget ISO service opens");
+            if (tight_visual_service)
+            {
+                auto over_budget = tight_visual_service->LoadLevelVisualGeometry(*manifest);
+                CheckDecodeError(over_budget, omega::asset::DecodeErrorCode::LimitExceeded,
+                    "ISO LoadLevelVisualGeometry enforces shared output budget without partial output");
+                if (!over_budget)
+                    check_no_host_path(over_budget.error(),
+                        "visual-geometry budget failure omits host path");
+            }
+        }
+
+        // 5. LoadLevelAudioClips("minsk")
+        auto audio = service->LoadLevelAudioClips("minsk");
+        Check(audio && !audio->truncated_by_max_clips && audio->clips.size() == 3U,
+            "ISO LoadLevelAudioClips decodes nested DATA.HOG and SFX.HOG clips while skipping TEX/MAPTEX");
+        if (audio && audio->clips.size() == 3U)
+        {
+            Check(audio->clips[0].normalized_member_name == "DATA.HOG/CELLA.HOG/AMBIENT.VAG" &&
+                      audio->clips[1].normalized_member_name == "SFX.HOG/ALPHA.VAG" &&
+                      audio->clips[2].normalized_member_name == "SFX.HOG/ZEBRA.VAG",
+                "ISO LoadLevelAudioClips returns deterministically sorted normalized member names");
+            Check(audio->clips[0].pcm.sample_rate_hz == 22050U &&
+                      audio->clips[0].pcm.samples.size() == 28U &&
+                      audio->clips[0].pcm.source_frames.size() == 1U &&
+                      audio->clips[0].pcm.source_frames[0].source_flags == 0x02U &&
+                      audio->clips[1].pcm.samples.size() == 28U &&
+                      audio->clips[2].pcm.samples.size() == 28U,
+                "ISO LoadLevelAudioClips decodes valid canonical mono PCM16 waveforms");
+        }
+
+        auto truncated_audio = service->LoadLevelAudioClips("minsk", 2U);
+        Check(truncated_audio && truncated_audio->truncated_by_max_clips &&
+                  truncated_audio->clips.size() == 2U &&
+                  truncated_audio->clips[0].normalized_member_name ==
+                      "DATA.HOG/CELLA.HOG/AMBIENT.VAG" &&
+                  truncated_audio->clips[1].normalized_member_name == "SFX.HOG/ALPHA.VAG",
+            "ISO LoadLevelAudioClips max_clips=2 stops early with truncated_by_max_clips=true");
+
+        auto exact_audio = service->LoadLevelAudioClips("minsk", 3U);
+        Check(exact_audio && !exact_audio->truncated_by_max_clips &&
+                  exact_audio->clips.size() == 3U,
+            "ISO LoadLevelAudioClips exact max_clips=3 reports truncated_by_max_clips=false");
+
+        auto empty_level_audio = service->LoadLevelAudioClips("custom1");
+        Check(empty_level_audio && empty_level_audio->clips.empty() &&
+                  !empty_level_audio->truncated_by_max_clips,
+            "ISO LoadLevelAudioClips succeeds with zero clips on a valid clip-free level");
+
+        CheckError(service->LoadLevelAudioClips("minsk", 0U),
+            omega::content::GameDataErrorCode::InvalidConfiguration,
+            "LoadLevelAudioClips rejects max_clips == 0 with InvalidConfiguration");
+        CheckError(service->LoadLevelAudioClips(
+                       "minsk", omega::content::kHardMaximumLevelAudioClips + 1U),
+            omega::content::GameDataErrorCode::InvalidConfiguration,
+            "LoadLevelAudioClips rejects max_clips > kHardMaximumLevelAudioClips");
+
+        auto missing_audio = service->LoadLevelAudioClips("MISSING9");
+        CheckError(missing_audio, omega::content::GameDataErrorCode::MissingRequiredFile,
+            "ISO LoadLevelAudioClips fails closed on a missing level");
+        if (!missing_audio)
+            check_no_host_path(
+                missing_audio.error(), "missing-level audio error omits host path");
+
+        // 6. Moved-from service fails closed with ForeignService on all 5 new loaders.
+        omega::content::GameDataService moved_target = std::move(*service);
+        (void)moved_target;
+        auto moved_levels = service->ListAvailableLevels();
+        CheckError(moved_levels, omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service ListAvailableLevels fails with ForeignService");
+        auto moved_movies = service->ListOpeningMovieMembers();
+        CheckError(moved_movies, omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service ListOpeningMovieMembers fails with ForeignService");
+        auto moved_objects = service->LoadLevelGameObjects("minsk");
+        CheckError(moved_objects, omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service LoadLevelGameObjects fails with ForeignService");
+        if (manifest)
+        {
+            auto moved_visual = service->LoadLevelVisualGeometry(*manifest);
+            CheckError(moved_visual, omega::content::GameDataErrorCode::ForeignService,
+                "moved-from service LoadLevelVisualGeometry fails with ForeignService");
+        }
+        auto moved_audio = service->LoadLevelAudioClips("minsk");
+        CheckError(moved_audio, omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service LoadLevelAudioClips fails with ForeignService");
+        if (!moved_audio)
+            check_no_host_path(moved_audio.error(), "moved-from service error omits host path");
+    }
+
+    // Malformed .VAG fails closed with DecodeFailed and omits host path.
+    SyntheticIsoDir malformed_vag_root{
+        .name = "",
+        .files =
+            {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = Bytes("synthetic boot placeholder"),
+                },
+            },
+        .subdirs =
+            {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs =
+                        {
+                            SyntheticIsoDir{
+                                .name = "MINSK",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{
+                                            .name = "DIRECT.VAG", .payload = vag_alpha},
+                                        SyntheticIsoFile{
+                                            .name = "SFX.HOG",
+                                            .payload = MakeHog({HogMember{
+                                                .name = "CORRUPT.VAG",
+                                                .payload = Bytes("not-a-valid-vag-file")}}),
+                                        },
+                                    },
+                                .subdirs = {},
+                            },
+                        },
+                },
+            },
+    };
+    const auto bad_vag_iso_path = iso_dir / (sentinel + "-bad-vag.iso");
+    Check(WriteBytes(bad_vag_iso_path, BuildSyntheticIso9660Image(malformed_vag_root)),
+        "malformed-VAG synthetic ISO image is written");
+    auto bad_vag_service = omega::content::GameDataService::Open({.root = bad_vag_iso_path});
+    Check(bad_vag_service.has_value(), "malformed-VAG ISO service opens");
+    if (bad_vag_service)
+    {
+        auto direct_only = bad_vag_service->LoadLevelAudioClips("minsk", 1U);
+        Check(direct_only && direct_only->truncated_by_max_clips &&
+                  direct_only->clips.size() == 1U &&
+                  direct_only->clips[0].normalized_member_name == "DIRECT.VAG",
+            "ISO LoadLevelAudioClips decodes direct .VAG files and stops honestly before malformed trailing clip when capped");
+
+        auto failed_audio = bad_vag_service->LoadLevelAudioClips("minsk");
+        CheckDecodeError(failed_audio, omega::asset::DecodeErrorCode::Truncated,
+            "ISO LoadLevelAudioClips fails closed with DecodeFailed on truncated .VAG");
+        if (!failed_audio)
+            check_no_host_path(failed_audio.error(), "truncated VAG error omits host path");
+    }
+
+    // 64-byte malformed .VAG (bad magic) also fails closed with DecodeFailed (Malformed).
+    std::vector<std::byte> bad_magic_vag = MakeSyntheticVag(0x00U, 0x11U);
+    bad_magic_vag[0] = std::byte{'X'};
+    SyntheticIsoDir bad_magic_root{
+        .name = "",
+        .files =
+            {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = Bytes("synthetic boot placeholder"),
+                },
+            },
+        .subdirs =
+            {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs =
+                        {
+                            SyntheticIsoDir{
+                                .name = "MINSK",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{
+                                            .name = "BADMAGIC.VAG", .payload = bad_magic_vag},
+                                    },
+                                .subdirs = {},
+                            },
+                        },
+                },
+            },
+    };
+    const auto bad_magic_iso_path = iso_dir / (sentinel + "-bad-magic.iso");
+    Check(WriteBytes(bad_magic_iso_path, BuildSyntheticIso9660Image(bad_magic_root)),
+        "bad-magic-VAG synthetic ISO image is written");
+    auto bad_magic_service = omega::content::GameDataService::Open({.root = bad_magic_iso_path});
+    Check(bad_magic_service.has_value(), "bad-magic-VAG ISO service opens");
+    if (bad_magic_service)
+    {
+        auto failed_magic = bad_magic_service->LoadLevelAudioClips("minsk");
+        CheckDecodeError(failed_magic, omega::asset::DecodeErrorCode::Malformed,
+            "ISO LoadLevelAudioClips fails closed with DecodeFailed on bad-magic .VAG");
+        if (!failed_magic)
+            check_no_host_path(failed_magic.error(), "bad-magic VAG error omits host path");
+    }
+
+    std::filesystem::remove_all(iso_dir, dir_error);
+    Check(!dir_error, "rich ISO test temporary directory is removed");
 }
 } // namespace
 
@@ -2090,6 +2939,9 @@ int GameDataServiceFailureCount()
                   missing_archive.error().message.find("PrivateOwner") == std::string::npos &&
                   missing_archive.error().message.find("ZMEDIA") == std::string::npos,
             "missing movie-archive diagnostics contain no path or member identity");
+        CheckError(missing_movie_archive_service->ListOpeningMovieMembers(),
+            omega::content::GameDataErrorCode::MissingRequiredFile,
+            "ListOpeningMovieMembers reports MissingRequiredFile when ZMOVIES.HOG is absent");
     }
 
     Check(WriteText(movie_archive_path, "not a HOG"),
@@ -2110,6 +2962,9 @@ int GameDataServiceFailureCount()
                       std::string::npos &&
                   malformed_archive.error().message.find("ZMEDIA") == std::string::npos,
             "malformed movie-archive diagnostics contain no path or member identity");
+        CheckError(malformed_movie_archive_service->ListOpeningMovieMembers(),
+            omega::content::GameDataErrorCode::MalformedArchive,
+            "ListOpeningMovieMembers reports MalformedArchive when ZMOVIES.HOG is malformed");
     }
 
     constexpr std::uint64_t oversized_movie_bytes =
@@ -2125,6 +2980,11 @@ int GameDataServiceFailureCount()
         "an indexed archive with an oversized member does not block game-data startup");
     if (oversized_movie_archive_service)
     {
+        auto oversized_members = oversized_movie_archive_service->ListOpeningMovieMembers();
+        Check(oversized_members && oversized_members->size() == 1U &&
+                  (*oversized_members)[0].member_name == "SYNTHETIC-OVERSIZED.PSS" &&
+                  (*oversized_members)[0].byte_size == oversized_movie_bytes,
+            "ListOpeningMovieMembers enumerates a >512 MiB member without materializing it");
         auto oversized_member = oversized_movie_archive_service->LoadOpeningMovieSource(
             "synthetic-oversized.pss");
         CheckDecodeError(oversized_member,
@@ -2162,6 +3022,8 @@ int GameDataServiceFailureCount()
     CheckError(omega::content::GameDataService::Open({}),
         omega::content::GameDataErrorCode::InvalidConfiguration,
         "an empty service configuration is rejected before filesystem access");
+
+    RunRichIsoLoaderTests(nonce);
 
     std::filesystem::remove_all(root, error);
     Check(!error, "synthetic game-data test tree is removed");

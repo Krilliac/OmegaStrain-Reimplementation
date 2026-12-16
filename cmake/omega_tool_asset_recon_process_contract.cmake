@@ -135,6 +135,96 @@ pop.extend(b"BOX:")
 pop.extend(struct.pack("<I", 5))
 (root / "canary_objects_secret.pop").write_bytes(bytes(pop))
 (root / "canary_bad_secret.pop").write_bytes(b"BAD_POP_DATA")
+
+# 6. Valid synthetic ISO9660 with GAMEDATA/MINSK/PACK.HOG (VAG + TBL) and UNKNOWN.DAT
+def make_hog(members):
+    count = len(members)
+    offsets_off = 0x14
+    names_off = offsets_off + (count + 1) * 4
+    name_table = bytearray()
+    for name, _ in members:
+        name_table.extend(name.encode("ascii") + b"\x00")
+    while (names_off + len(name_table)) % 16 != 0:
+        name_table.append(0)
+    data_off = names_off + len(name_table)
+    hog = bytearray(struct.pack("<5I", 0x4052673D, count, offsets_off, names_off, data_off))
+    cursor = 0
+    hog.extend(struct.pack("<I", cursor))
+    for _, payload in members:
+        cursor += len(payload)
+        hog.extend(struct.pack("<I", cursor))
+    hog.extend(name_table)
+    for _, payload in members:
+        hog.extend(payload)
+    return bytes(hog)
+
+def write_both16(buf, off, val):
+    struct.pack_into("<H", buf, off, val)
+    struct.pack_into(">H", buf, off + 2, val)
+
+def write_both32(buf, off, val):
+    struct.pack_into("<I", buf, off, val)
+    struct.pack_into(">I", buf, off + 4, val)
+
+def write_dir_rec(buf, cursor, extent_sec, data_len, is_dir, ident):
+    rec_len = 33 + len(ident) + (1 if len(ident) % 2 == 0 else 0)
+    buf[cursor] = rec_len
+    write_both32(buf, cursor + 2, extent_sec)
+    write_both32(buf, cursor + 10, data_len)
+    buf[cursor + 25] = 0x02 if is_dir else 0x00
+    write_both16(buf, cursor + 28, 1)
+    buf[cursor + 32] = len(ident)
+    buf[cursor + 33:cursor + 33 + len(ident)] = ident
+    return cursor + rec_len
+
+pack_hog = make_hog([
+    ("SOUND.VAG", bytes(vag)),
+    ("TABLE.TBL", bytes(tbl)),
+])
+unknown_dat = b"SECRET_PAYLOAD_TEXT"
+iso_sec = 2048
+root_sec, gd_sec, minsk_sec, unk_sec, hog_sec = 20, 21, 22, 23, 24
+hog_secs = max(1, (len(pack_hog) + iso_sec - 1) // iso_sec)
+vol_secs = hog_sec + hog_secs
+iso = bytearray(vol_secs * iso_sec)
+
+pvd = 16 * iso_sec
+iso[pvd] = 1
+iso[pvd + 1:pvd + 6] = b"CD001"
+iso[pvd + 6] = 1
+write_both32(iso, pvd + 80, vol_secs)
+write_both16(iso, pvd + 120, 1)
+write_both16(iso, pvd + 124, 1)
+write_both16(iso, pvd + 128, iso_sec)
+iso[pvd + 881] = 1
+write_dir_rec(iso, pvd + 156, root_sec, iso_sec, True, b"\x00")
+
+term = 17 * iso_sec
+iso[term] = 0xFF
+iso[term + 1:term + 6] = b"CD001"
+iso[term + 6] = 1
+
+c = root_sec * iso_sec
+c = write_dir_rec(iso, c, root_sec, iso_sec, True, b"\x00")
+c = write_dir_rec(iso, c, root_sec, iso_sec, True, b"\x01")
+c = write_dir_rec(iso, c, unk_sec, len(unknown_dat), False, b"UNKNOWN.DAT;1")
+write_dir_rec(iso, c, gd_sec, iso_sec, True, b"GAMEDATA")
+
+c = gd_sec * iso_sec
+c = write_dir_rec(iso, c, gd_sec, iso_sec, True, b"\x00")
+c = write_dir_rec(iso, c, root_sec, iso_sec, True, b"\x01")
+write_dir_rec(iso, c, minsk_sec, iso_sec, True, b"MINSK")
+
+c = minsk_sec * iso_sec
+c = write_dir_rec(iso, c, minsk_sec, iso_sec, True, b"\x00")
+c = write_dir_rec(iso, c, gd_sec, iso_sec, True, b"\x01")
+write_dir_rec(iso, c, hog_sec, len(pack_hog), False, b"PACK.HOG;1")
+
+iso[unk_sec * iso_sec:unk_sec * iso_sec + len(unknown_dat)] = unknown_dat
+iso[hog_sec * iso_sec:hog_sec * iso_sec + len(pack_hog)] = pack_hog
+
+(root / "canary_disc_secret.iso").write_bytes(bytes(iso))
+(root / "canary_corrupt_secret.iso").write_bytes(b"NOT_AN_ISO9660_IMAGE")
 ]=])
 
 execute_process(
@@ -996,6 +1086,138 @@ execute_process(
 )
 if(NOT rc_vglb_usage STREQUAL "64" OR NOT out_vglb_usage STREQUAL "")
     message(FATAL_ERROR "validate-glb extra arg expected rc=64 and empty stdout (got rc=${rc_vglb_usage})")
+endif()
+
+# ---------------------------------------------------------------------------
+# 9. asset-recon-iso (public only, --private-jsonl, corrupt ISO, dir-as-iso,
+#    '..', ancestor junction, bad usage)
+# ---------------------------------------------------------------------------
+set(disc_iso "${OMEGA_TEST_WORK_ROOT}/canary_disc_secret.iso")
+set(corrupt_iso "${OMEGA_TEST_WORK_ROOT}/canary_corrupt_secret.iso")
+set(private_iso_jsonl "${OMEGA_TEST_WORK_ROOT}/private_iso_records.jsonl")
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso "${disc_iso}"
+    RESULT_VARIABLE rc_iso
+    OUTPUT_VARIABLE out_iso
+    ERROR_VARIABLE err_iso
+    TIMEOUT 15
+)
+normalize_text(out_iso "${out_iso}")
+normalize_text(err_iso "${err_iso}")
+if(NOT rc_iso STREQUAL "0")
+    message(FATAL_ERROR "asset-recon-iso failed (rc=${rc_iso}): stdout=[${out_iso}] stderr=[${err_iso}]")
+endif()
+if(NOT err_iso STREQUAL "")
+    message(FATAL_ERROR "asset-recon-iso expected empty stderr, got: [${err_iso}]")
+endif()
+assert_no_canary("${out_iso}" "asset-recon-iso stdout")
+assert_no_canary("${err_iso}" "asset-recon-iso stderr")
+
+string(JSON iso_reconciled GET "${out_iso}" reconciled)
+string(JSON iso_discovered GET "${out_iso}" discovered_nodes)
+string(JSON iso_canonical GET "${out_iso}" outcome_counts canonical_decoded)
+string(JSON iso_passive GET "${out_iso}" outcome_counts passive_described)
+string(JSON iso_unknown GET "${out_iso}" outcome_counts unknown_format)
+if(NOT iso_reconciled STREQUAL "ON" AND NOT iso_reconciled STREQUAL "true")
+    message(FATAL_ERROR "asset-recon-iso reconciled != true: ${iso_reconciled}")
+endif()
+if(NOT iso_discovered STREQUAL "4" OR
+   NOT iso_canonical STREQUAL "2" OR
+   NOT iso_passive STREQUAL "1" OR
+   NOT iso_unknown STREQUAL "1")
+    message(FATAL_ERROR "asset-recon-iso count mismatch: ${out_iso}")
+endif()
+if(EXISTS "${private_iso_jsonl}")
+    message(FATAL_ERROR "ISO private JSONL must not be created unless explicitly requested")
+endif()
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso "${disc_iso}" --private-jsonl "${private_iso_jsonl}"
+    RESULT_VARIABLE rc_iso2
+    OUTPUT_VARIABLE out_iso2
+    ERROR_VARIABLE err_iso2
+    TIMEOUT 15
+)
+normalize_text(out_iso2 "${out_iso2}")
+normalize_text(err_iso2 "${err_iso2}")
+if(NOT rc_iso2 STREQUAL "0" OR NOT out_iso2 STREQUAL out_iso OR NOT err_iso2 STREQUAL "")
+    message(FATAL_ERROR "asset-recon-iso --private-jsonl mismatch (rc=${rc_iso2}): stderr=[${err_iso2}]")
+endif()
+assert_no_canary("${out_iso2}" "asset-recon-iso --private-jsonl stdout")
+if(NOT EXISTS "${private_iso_jsonl}")
+    message(FATAL_ERROR "ISO private JSONL file was not created")
+endif()
+file(STRINGS "${private_iso_jsonl}" iso_private_lines)
+list(LENGTH iso_private_lines iso_private_line_count)
+if(NOT iso_private_line_count EQUAL 4)
+    message(FATAL_ERROR "expected 4 ISO private JSONL lines, got ${iso_private_line_count}")
+endif()
+foreach(line IN LISTS iso_private_lines)
+    string(JSON is_priv GET "${line}" owner_private_non_public)
+    if(NOT is_priv STREQUAL "ON" AND NOT is_priv STREQUAL "true")
+        message(FATAL_ERROR "ISO private JSONL line missing owner_private_non_public=true: ${line}")
+    endif()
+endforeach()
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso "${corrupt_iso}"
+    RESULT_VARIABLE rc_iso_bad
+    OUTPUT_VARIABLE out_iso_bad
+    ERROR_VARIABLE err_iso_bad
+    TIMEOUT 10
+)
+if(NOT rc_iso_bad STREQUAL "1" OR NOT out_iso_bad STREQUAL "")
+    message(FATAL_ERROR "asset-recon-iso corrupt ISO expected rc=1 and empty stdout (got rc=${rc_iso_bad})")
+endif()
+assert_no_canary("${err_iso_bad}" "asset-recon-iso corrupt ISO stderr")
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso "${recon_root}"
+    RESULT_VARIABLE rc_iso_dir
+    OUTPUT_VARIABLE out_iso_dir
+    ERROR_VARIABLE err_iso_dir
+    TIMEOUT 10
+)
+if(NOT rc_iso_dir STREQUAL "1" OR NOT out_iso_dir STREQUAL "")
+    message(FATAL_ERROR "asset-recon-iso directory expected rc=1 and empty stdout (got rc=${rc_iso_dir})")
+endif()
+assert_no_canary("${err_iso_dir}" "asset-recon-iso directory stderr")
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso "${OMEGA_TEST_WORK_ROOT}/canary_ooscene_glb_out/../canary_disc_secret.iso"
+    RESULT_VARIABLE rc_iso_dotdot
+    OUTPUT_VARIABLE out_iso_dotdot
+    ERROR_VARIABLE err_iso_dotdot
+    TIMEOUT 10
+)
+if(NOT rc_iso_dotdot STREQUAL "1" OR NOT out_iso_dotdot STREQUAL "")
+    message(FATAL_ERROR "asset-recon-iso '..' path expected rc=1 and empty stdout (got rc=${rc_iso_dotdot})")
+endif()
+assert_no_canary("${err_iso_dotdot}" "asset-recon-iso '..' stderr")
+
+file(COPY_FILE "${disc_iso}" "${junc_target}/nested_child/canary_junc.iso")
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso "${junc_dir}/nested_child/canary_junc.iso"
+    RESULT_VARIABLE rc_iso_junc
+    OUTPUT_VARIABLE out_iso_junc
+    ERROR_VARIABLE err_iso_junc
+    TIMEOUT 10
+)
+if(NOT rc_iso_junc STREQUAL "1" OR NOT out_iso_junc STREQUAL "")
+    message(FATAL_ERROR "asset-recon-iso junction ancestor expected rc=1 and empty stdout (got rc=${rc_iso_junc})")
+endif()
+assert_no_canary("${err_iso_junc}" "asset-recon-iso junction stderr")
+
+execute_process(
+    COMMAND "${OMEGA_TOOL_EXECUTABLE}" asset-recon-iso "${disc_iso}" --bogus "${private_iso_jsonl}"
+    RESULT_VARIABLE rc_iso_flag
+    OUTPUT_VARIABLE out_iso_flag
+    ERROR_VARIABLE err_iso_flag
+    TIMEOUT 10
+)
+if(NOT rc_iso_flag STREQUAL "64" OR NOT out_iso_flag STREQUAL "")
+    message(FATAL_ERROR "asset-recon-iso bad flag expected rc=64 and empty stdout (got rc=${rc_iso_flag})")
 endif()
 
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")
