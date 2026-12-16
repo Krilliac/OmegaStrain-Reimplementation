@@ -209,7 +209,7 @@ string(CONCAT openomega_usage
     "[--screenshot-frame=N] "
     "[--data-root=PATH [--level=CODE]] [--probe-only] "
     "[--opening-movie=PATH | --opening-movie-member=NAME] "
-    "[--developer-diagnostics [--start-diagnostic-play] [--canonical-level-view]]\n"
+    "[--developer-diagnostics [--start-diagnostic-play] [--canonical-level-view | --3d-sandbox]]\n"
 )
 # E-0089's empty-profile startup exercises the bounded front-end model without entering the frame
 # loop; stdout remains the established process contract and no profile is implicitly created.
@@ -612,6 +612,22 @@ run_openomega_case(capture_requires_developer_diagnostics FALSE ""
 run_openomega_case(canonical_level_view_requires_developer_diagnostics FALSE ""
     "--canonical-level-view requires --developer-diagnostics\n${openomega_usage}"
     --canonical-level-view
+)
+run_openomega_case(sandbox_3d_requires_developer_diagnostics FALSE ""
+    "--3d-sandbox requires --developer-diagnostics\n${openomega_usage}"
+    --3d-sandbox
+)
+run_openomega_case(sandbox_3d_excludes_canonical_level_view FALSE ""
+    "--3d-sandbox cannot be combined with --canonical-level-view\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --canonical-level-view
+)
+run_openomega_case(sandbox_3d_excludes_probe_only FALSE ""
+    "--probe-only cannot be combined with --3d-sandbox\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --probe-only
+)
+run_openomega_case(sandbox_3d_excludes_capture_run FALSE ""
+    "--3d-sandbox cannot be combined with --capture-run\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --capture-run --frames=1
 )
 
 directory_manifest("${native_save_directory}" native_save_after_contract)

@@ -648,7 +648,9 @@ int main(const int argc, char** argv)
                        << " view="
                        << (options->canonical_level_view
                                ? "developer-canonical-level-viewer"
-                               : "synthetic-spatial-wireframe")
+                               : (options->sandbox_3d
+                                         ? "developer-3d-sandbox"
+                                         : "synthetic-spatial-wireframe"))
                        << '\n';
         }
     }
@@ -757,13 +759,15 @@ int main(const int argc, char** argv)
                 std::move(content), std::move(*native_persistence), debug_device,
                 options->front_end_presentation_mode,
                 std::move(*opening_movie_source),
-                options->canonical_level_view);
+                options->canonical_level_view,
+                options->sandbox_3d);
         }
         return omega::app::OmegaApp::Create(std::move(*config), *settings,
             std::move(content), std::move(*native_persistence), debug_device,
             options->front_end_presentation_mode,
             std::move(options->opening_movie_path),
-            options->canonical_level_view);
+            options->canonical_level_view,
+            options->sandbox_3d);
     }();
     if (!app)
     {

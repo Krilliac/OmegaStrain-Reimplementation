@@ -13,14 +13,21 @@
 
 #include "omega/content/front_end_screen_bundle.h"
 #include "omega/frontend_presentation/retail_front_end_nav.h"
+#include "omega/gameplay/character_controller.h"
+#include "omega/gameplay/combat.h"
 #include "omega/gameplay/diagnostic_mission_lifecycle.h"
 #include "omega/gameplay/diagnostic_proximity_trigger.h"
 #include "omega/gameplay/diagnostic_target_fire.h"
+#include "omega/gameplay/mission_data.h"
+#include "omega/gameplay/mission_trigger.h"
+#include "omega/gameplay/npc_ai.h"
+#include "omega/gameplay/objective_tracker.h"
 #include "omega/runtime/asset_service.h"
 #include "omega/runtime/canonical_level_viewer.h"
 #include "omega/runtime/config_service.h"
 #include "omega/runtime/content_startup.h"
 #include "omega/runtime/frame_scheduler.h"
+#include "omega/runtime/free_fly_camera.h"
 #include "omega/runtime/front_end_presentation_gate.h"
 #include "omega/runtime/input_tracker.h"
 #include "omega/runtime/job_service.h"
@@ -59,6 +66,51 @@ enum class OmegaAppStartMode : std::uint8_t
     ProjectDiagnosticPlay = 1U,
 };
 
+// Developer-only project-authored 3D sandbox camera mode. Asserts no retail
+// camera behavior or framing.
+enum class Sandbox3DCameraMode : std::uint8_t
+{
+    ThirdPersonFollow = 0U,
+    FreeFly = 1U,
+};
+
+// Per-step developer control input for the project-authored --3d-sandbox mode.
+struct Sandbox3DInput
+{
+    float move_forward = 0.0F;
+    float move_strafe = 0.0F;
+    float camera_vertical = 0.0F;
+    float yaw_delta = 0.0F;
+    float pitch_delta = 0.0F;
+    bool fire_held = false;
+    bool toggle_camera_mode = false;
+};
+
+// Owned diagnostic snapshot of the project-authored --3d-sandbox simulation.
+struct Sandbox3DSnapshot
+{
+    Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
+    runtime::FreeFlyPose free_fly_pose{};
+    float player_yaw = 0.0F;
+    gameplay::CharacterState player_state{};
+    gameplay::HealthState player_health{};
+    gameplay::WeaponState player_weapon{};
+    gameplay::ObjectiveState objectives{};
+    gameplay::MissionOutcome mission_outcome = gameplay::MissionOutcome::InProgress;
+    std::uint32_t total_triggers = 0U;
+    std::uint32_t fired_triggers = 0U;
+    std::uint32_t npc_count = 0U;
+    std::uint32_t alive_npc_count = 0U;
+    std::uint32_t alerted_or_chasing_npc_count = 0U;
+    std::uint32_t player_shots_fired = 0U;
+    std::uint32_t player_hits_landed = 0U;
+    std::uint32_t npc_shots_fired = 0U;
+    std::uint32_t level_mesh_count = 0U;
+    std::size_t collision_triangle_count = 0U;
+    bool uses_loaded_level_geometry = false;
+    std::uint64_t completed_steps = 0U;
+};
+
 // Non-hot-reloadable native composition root. It is the sole owner of service lifetimes; SDL and
 // service dependencies receive only non-owning references whose lifetime is guaranteed here.
 class OmegaApp final
@@ -70,13 +122,13 @@ public:
         runtime::ContentStartupState content, NativePersistence native_persistence,
         bool debug_device, runtime::FrontEndPresentationMode presentation_mode,
         std::optional<std::filesystem::path> opening_movie_path = std::nullopt,
-        bool canonical_level_view = false);
+        bool canonical_level_view = false, bool sandbox_3d = false);
     [[nodiscard]] static std::expected<OmegaApp, std::string> Create(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, NativePersistence native_persistence,
         bool debug_device, runtime::FrontEndPresentationMode presentation_mode,
         asset::OpeningMovieSource opening_movie_source,
-        bool canonical_level_view = false);
+        bool canonical_level_view = false, bool sandbox_3d = false);
 
     // [game/main thread, after all worker clients have stopped]
     ~OmegaApp() noexcept;
@@ -144,6 +196,18 @@ public:
     ApplyCanonicalLevelViewerCameraDelta(
         const runtime::CanonicalLevelViewerCameraDelta& delta);
 
+    // [game/main thread; no concurrent use] Project-authored developer-only
+    // --3d-sandbox inspection and controls. Always inactive under RetailRequired
+    // and whenever --3d-sandbox was not requested.
+    [[nodiscard]] bool sandbox_3d_active() const noexcept;
+    [[nodiscard]] std::optional<Sandbox3DSnapshot> sandbox_3d_snapshot() const noexcept;
+    [[nodiscard]] std::expected<void, std::string> SetSandbox3DCameraMode(
+        Sandbox3DCameraMode mode);
+    [[nodiscard]] std::expected<Sandbox3DCameraMode, std::string>
+    ToggleSandbox3DCameraMode();
+    [[nodiscard]] std::expected<void, std::string> StepSandbox3D(
+        const Sandbox3DInput& input, float dt);
+
 private:
     friend struct detail::OmegaAppTestAccess;
 
@@ -158,6 +222,13 @@ private:
     static constexpr std::uint32_t kCanonicalViewerZoomOutAction = 17U;
     static constexpr std::uint32_t kCanonicalViewerToggleRasterModeAction = 18U;
     static constexpr std::uint32_t kCanonicalViewerResetCameraAction = 19U;
+    static constexpr std::uint32_t kSandboxToggleCameraAction = 20U;
+    static constexpr std::uint32_t kSandboxCameraUpAction = 21U;
+    static constexpr std::uint32_t kSandboxCameraDownAction = 22U;
+    static constexpr std::uint32_t kSandboxYawLeftAction = 23U;
+    static constexpr std::uint32_t kSandboxYawRightAction = 24U;
+    static constexpr std::uint32_t kSandboxPitchUpAction = 25U;
+    static constexpr std::uint32_t kSandboxPitchDownAction = 26U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -171,7 +242,8 @@ private:
         runtime::FrontEndPresentationMode presentation_mode =
             runtime::FrontEndPresentationMode::DeveloperDiagnostics,
         bool canonical_level_view = false,
-        std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt);
+        std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
+        bool sandbox_3d = false);
     [[nodiscard]] static std::expected<OmegaApp, std::string>
     CreateWithTextureConfigAndOpeningMoviePlayback(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
@@ -184,7 +256,8 @@ private:
         runtime::FrontEndPresentationMode presentation_mode =
             runtime::FrontEndPresentationMode::DeveloperDiagnostics,
         bool canonical_level_view = false,
-        std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt);
+        std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
+        bool sandbox_3d = false);
 
     struct RunLoopResult
     {
@@ -377,6 +450,79 @@ private:
             selection_draw_lists;
     };
 
+    struct Sandbox3DNpcRuntime
+    {
+        gameplay::CharacterState character{};
+        asset::Float3IR facing{.x = 0.0F, .y = -1.0F, .z = 0.0F};
+        gameplay::NpcVisionParams vision{};
+        gameplay::NpcAwarenessParams awareness_params{};
+        gameplay::NpcAwarenessState awareness{};
+        gameplay::WeaponParams weapon_params{};
+        gameplay::WeaponState weapon{};
+        gameplay::HealthState health{};
+        std::array<asset::Float3IR, 2U> patrol_waypoints{};
+        std::uint32_t patrol_waypoint_count = 0U;
+        std::uint32_t current_waypoint = 0U;
+        bool sees_player = false;
+    };
+
+    struct Sandbox3DState
+    {
+        static constexpr std::size_t kMaximumSandboxNpcs = 2U;
+        static constexpr std::size_t kMaximumSandboxTriggers = 2U;
+
+        Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
+        runtime::FreeFlyPose free_fly_pose{};
+        float free_fly_move_speed = 18.0F;
+        float follow_distance = 16.0F;
+        float follow_height = 8.0F;
+        float aspect_ratio = 640.0F / 448.0F;
+        float fov_radians = 1.0471976F;
+        float near_plane = 0.25F;
+        float far_plane = 400.0F;
+
+        float player_yaw = 0.0F;
+        gameplay::CharacterState player_state{};
+        gameplay::CharacterControllerParams player_params{};
+        gameplay::HealthState player_health{};
+        gameplay::WeaponParams player_weapon_params{};
+        gameplay::WeaponState player_weapon{};
+
+        gameplay::ObjectiveState objectives{};
+        std::array<gameplay::MissionTrigger, kMaximumSandboxTriggers> triggers{};
+        std::uint32_t trigger_count = 0U;
+
+        std::array<Sandbox3DNpcRuntime, kMaximumSandboxNpcs> npcs{};
+        std::uint32_t npc_count = 0U;
+
+        std::vector<gameplay::CollisionTriangle> collision_triangles{};
+        // Retained per-step broadphase scratch buffers so player and NPC steps
+        // do not reallocate collision candidate vectors every frame.
+        std::vector<gameplay::CollisionTriangle> player_nearby_scratch{};
+        std::vector<gameplay::CollisionTriangle> npc_nearby_scratch{};
+
+        std::array<runtime::RenderMeshHandle,
+            runtime::kMaximumRenderMeshDrawsPerFrame>
+            environment_mesh_handles{};
+        std::array<asset::Matrix4x4IR,
+            runtime::kMaximumRenderMeshDrawsPerFrame>
+            environment_local_to_world{};
+        std::array<runtime::RenderMeshColorRgba8,
+            runtime::kMaximumRenderMeshDrawsPerFrame>
+            environment_colors{};
+        std::size_t environment_mesh_count = 0U;
+
+        runtime::RenderMeshHandle player_mesh_handle{};
+        runtime::RenderMeshHandle npc_mesh_handle{};
+        runtime::RenderMeshHandle trigger_mesh_handle{};
+
+        std::uint32_t player_shots_fired = 0U;
+        std::uint32_t player_hits_landed = 0U;
+        std::uint32_t npc_shots_fired = 0U;
+        bool uses_loaded_level_geometry = false;
+        std::uint64_t completed_steps = 0U;
+    };
+
     struct DiagnosticScenePresentation
     {
         std::array<runtime::RenderMeshHandle,
@@ -388,6 +534,7 @@ private:
         runtime::RenderMeshDrawList environment_draw_list;
         runtime::RenderMeshDrawList draw_list;
         runtime::RenderDrawList overlay_draw_list;
+        std::optional<Sandbox3DState> sandbox;
     };
 
     // [game/main/render thread, startup] Validates the complete scene-to-command projection before
@@ -399,6 +546,31 @@ private:
         SdlGpuHost& host, const asset::SceneIR& scene,
         runtime::RenderMeshRasterMode raster_mode =
             runtime::RenderMeshRasterMode::Fill);
+    // [game/main/render thread; no concurrent use] Builds the developer-only
+    // project-authored --3d-sandbox presentation over loaded spatial geometry or
+    // synthetic walkable arena geometry. Rolls back partial GPU uploads on failure.
+    [[nodiscard]] static std::expected<std::unique_ptr<DiagnosticScenePresentation>,
+        std::string>
+    BuildSandbox3DScenePresentation(
+        SdlGpuHost& host, const asset::LevelSpatialIR* spatial,
+        runtime::LogService* log);
+    // [game/main/render thread; no concurrent use] Takes ownership of one complete
+    // content-startup state and builds every level-derived scene presentation from
+    // it (canonical level viewer, 3D developer sandbox, or spatial diagnostic
+    // scene). Releases any prior presentation first so no GPU generation is leaked.
+    // Moving the owning unique_ptr preserves pointee stability for AssetService on
+    // initial adoption; subsequent re-adoptions rebuild AssetService cleanly.
+    [[nodiscard]] std::expected<void, std::string> AdoptLevelContent(
+        std::unique_ptr<runtime::ContentStartupState> content,
+        runtime::RenderDrawList scene_overlay_draw_list = {});
+    // [game/main/render thread; no concurrent use] Advances one fixed step of the
+    // project-authored --3d-sandbox simulation (camera, locomotion, triggers,
+    // objectives, NPC AI, combat) without allocating per step on the hot path.
+    [[nodiscard]] std::expected<void, std::string> StepSandbox3DSimulationOnly(
+        const Sandbox3DInput& input, float dt);
+    // [game/main/render thread; no concurrent use] Recomputes 3D sandbox camera
+    // matrices and mesh draw commands without re-uploading any GPU meshes.
+    [[nodiscard]] std::expected<void, std::string> RefreshSandbox3DDrawList();
     // [game/main/render thread; no concurrent use] Clears commands before releasing exact resident
     // generations in reverse upload order. The host remains the final cleanup authority.
     void ReleaseDiagnosticScenePresentation() noexcept;
@@ -451,7 +623,8 @@ private:
         runtime::FrontEndPresentationMode presentation_mode,
         bool canonical_level_viewer_enabled,
         std::optional<runtime::CanonicalLevelViewerModel>
-            canonical_level_viewer_model) noexcept;
+            canonical_level_viewer_model,
+        bool sandbox_3d_enabled) noexcept;
 
     // Declaration order is ownership order; destruction is the required reverse order.
     std::unique_ptr<NativePersistence> native_persistence_;
@@ -599,5 +772,8 @@ private:
     // presentation_mode_ == DeveloperDiagnostics and explicitly requested.
     bool canonical_level_viewer_enabled_ = false;
     std::optional<runtime::CanonicalLevelViewerModel> canonical_level_viewer_model_;
+    // Isolated developer-only project-authored 3D sandbox flag. Active only when
+    // presentation_mode_ == DeveloperDiagnostics and explicitly requested via --3d-sandbox.
+    bool sandbox_3d_enabled_ = false;
 };
 } // namespace omega::app

@@ -94,6 +94,7 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     bool saw_probe_only = false;
     bool saw_start_diagnostic_play = false;
     bool saw_canonical_level_view = false;
+    bool saw_sandbox_3d = false;
     bool saw_developer_diagnostics = false;
     bool saw_help = false;
 
@@ -262,6 +263,17 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
             result.canonical_level_view = true;
             continue;
         }
+        if (argument == "--3d-sandbox")
+        {
+            if (saw_sandbox_3d)
+            {
+                return std::unexpected(
+                    "--3d-sandbox may be specified only once");
+            }
+            saw_sandbox_3d = true;
+            result.sandbox_3d = true;
+            continue;
+        }
         if (argument == "--capture-run")
         {
             if (saw_capture_run)
@@ -307,6 +319,9 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.probe_only && result.canonical_level_view)
         return std::unexpected(
             "--probe-only cannot be combined with --canonical-level-view");
+    if (result.probe_only && result.sandbox_3d)
+        return std::unexpected(
+            "--probe-only cannot be combined with --3d-sandbox");
     if (result.probe_only && saw_developer_diagnostics)
         return std::unexpected(
             "--probe-only cannot be combined with --developer-diagnostics");
@@ -332,6 +347,12 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.canonical_level_view && result.capture_run)
         return std::unexpected(
             "--canonical-level-view cannot be combined with --capture-run");
+    if (result.sandbox_3d && result.capture_run)
+        return std::unexpected(
+            "--3d-sandbox cannot be combined with --capture-run");
+    if (result.sandbox_3d && result.canonical_level_view)
+        return std::unexpected(
+            "--3d-sandbox cannot be combined with --canonical-level-view");
     if (saw_screenshot_frame && result.capture_run)
         return std::unexpected(
             "--screenshot-frame cannot be combined with --capture-run");
@@ -353,6 +374,9 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.canonical_level_view && !saw_developer_diagnostics)
         return std::unexpected(
             "--canonical-level-view requires --developer-diagnostics");
+    if (result.sandbox_3d && !saw_developer_diagnostics)
+        return std::unexpected(
+            "--3d-sandbox requires --developer-diagnostics");
     if (result.start_diagnostic_play && saw_frames && result.frame_limit == 0)
         return std::unexpected(
             "--start-diagnostic-play cannot be combined with --frames=0");
@@ -368,6 +392,6 @@ std::string_view LaunchUsage() noexcept
            "[--data-root=PATH [--level=CODE]] [--probe-only] "
            "[--opening-movie=PATH | --opening-movie-member=NAME] "
            "[--developer-diagnostics [--start-diagnostic-play] "
-           "[--canonical-level-view]]\n";
+           "[--canonical-level-view | --3d-sandbox]]\n";
 }
 } // namespace omega::runtime

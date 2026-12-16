@@ -62,6 +62,7 @@ int LaunchOptionsFailureCount()
               !defaults->replay_capture && !defaults->probe_only &&
               !defaults->start_diagnostic_play &&
               !defaults->canonical_level_view &&
+              !defaults->sandbox_3d &&
               defaults->front_end_presentation_mode ==
                   omega::runtime::FrontEndPresentationMode::RetailRequired &&
               !defaults->show_help,
@@ -146,6 +147,56 @@ int LaunchOptionsFailureCount()
                          "--help"}),
         "--help cannot be combined with other options",
         "standalone help cannot mask canonical level view");
+
+    auto sandbox_3d = Parse({"--developer-diagnostics", "--3d-sandbox"});
+    Check(sandbox_3d && sandbox_3d->sandbox_3d &&
+              !sandbox_3d->canonical_level_view &&
+              sandbox_3d->front_end_presentation_mode ==
+                  omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        "3D sandbox requires and composes with developer diagnostics");
+    auto sandbox_3d_start = Parse({"--developer-diagnostics",
+        "--start-diagnostic-play", "--3d-sandbox", "--frames=1"});
+    Check(sandbox_3d_start && sandbox_3d_start->sandbox_3d &&
+              sandbox_3d_start->start_diagnostic_play &&
+              sandbox_3d_start->frame_limit == 1,
+        "3D sandbox composes with direct diagnostic play launch");
+    CheckError(Parse({"--3d-sandbox", "--developer-diagnostics",
+                         "--3d-sandbox"}),
+        "--3d-sandbox may be specified only once",
+        "3D sandbox is an exact once-only launch token");
+    CheckError(Parse({"--3d-sandbox"}),
+        "--3d-sandbox requires --developer-diagnostics",
+        "retail-required launch rejects 3D sandbox fail-closed");
+    CheckError(Parse({"--3d-sandbox=true", "--developer-diagnostics"}),
+        "unknown option: --3d-sandbox",
+        "3D sandbox is an exact boolean token without an attached value");
+    CheckError(Parse({"--probe-only", "--3d-sandbox",
+                         "--developer-diagnostics"}),
+        "--probe-only cannot be combined with --3d-sandbox",
+        "headless probing cannot enable 3D sandbox");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--probe-only"}),
+        "--probe-only cannot be combined with --3d-sandbox",
+        "3D sandbox and probe remain mutually exclusive in reverse order");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--capture-run", "--frames=1"}),
+        "--3d-sandbox cannot be combined with --capture-run",
+        "deterministic capture rejects 3D sandbox");
+    CheckError(Parse({"--replay-capture", "--frames=1", "--capture-run",
+                         "--3d-sandbox", "--developer-diagnostics"}),
+        "--3d-sandbox cannot be combined with --capture-run",
+        "capture replay rejects 3D sandbox in reverse option order");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--canonical-level-view"}),
+        "--3d-sandbox cannot be combined with --canonical-level-view",
+        "3D sandbox and canonical level view are mutually exclusive");
+    CheckError(Parse({"--canonical-level-view", "--3d-sandbox",
+                         "--developer-diagnostics"}),
+        "--3d-sandbox cannot be combined with --canonical-level-view",
+        "canonical level view and 3D sandbox remain mutually exclusive in reverse order");
+    CheckError(Parse({"--3d-sandbox", "--developer-diagnostics", "--help"}),
+        "--help cannot be combined with other options",
+        "standalone help cannot mask 3D sandbox");
 
     auto content = Parse({"--data-root=D:/Owned Game", "--level=minsk", "--probe-only"});
     Check(content && content->frame_limit == -1 && content->data_root &&
@@ -543,7 +594,7 @@ int LaunchOptionsFailureCount()
                    "[--data-root=PATH [--level=CODE]] [--probe-only] "
                    "[--opening-movie=PATH | --opening-movie-member=NAME] "
                    "[--developer-diagnostics [--start-diagnostic-play] "
-                   "[--canonical-level-view]]\n",
+                   "[--canonical-level-view | --3d-sandbox]]\n",
         "usage documents standalone help plus nested diagnostic, replay, and level dependencies");
     return failures;
 }
