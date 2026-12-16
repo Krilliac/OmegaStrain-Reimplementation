@@ -196,6 +196,12 @@ Other scene decoders remain incomplete.
   rendering, or gameplay semantics.
 - Inspectors for ELF, scripts, textures, meshes, skeletons, animation, audio, and maps.
 - Synthetic malformed-input tests for every decoder.
+- `E-0131` and `E-0134` add clean-room `omega::content::AssetReconnaissance` (18-family capability
+  registry, 12 terminal outcomes, nested HOG traversal, identity-free public reports) and
+  `omega_tool` inspection CLIs (`asset-recon-tree`, `vum-visual-inspect-file`,
+  `pop-objects-inspect-file`), plus `E-0132` provisional `omega::retail` VUM visual geometry and
+  POP game-objects decoders and policy-explicit `LevelTextureStore` lexical name lookup. Retail
+  scene binding and parity remain unclaimed.
 
 ## M2: Native shell
 
@@ -1299,6 +1305,13 @@ emulator equivalence. It is not wired into level loading, effects, or the front 
 - Decode and render MINSK geometry, textures, materials, cameras, and static objects.
 - Match coordinate system, transforms, visibility, and representative frames against PCSX2.
 - Load level through a native command-line option independent of the retail argument parser.
+- Wave 1–3 (`E-0131`, `E-0133`) progress: developer-only `--canonical-level-view` transactional
+  page viewer (`omega_canonical_level_viewer_app_tests`), D3D12-verified 3D depth buffer and
+  HLSL/DXIL textured UV mesh pipeline in `SdlGpuHost` (`omega_sdl_gpu_mesh_smoke`), constrained
+  observed-form `retail_mission_ring`, and policy-explicit provisional
+  `omega::content::LevelRenderBridge` (`omega_level_render_bridge_tests`). Remaining gaps:
+  evidence-backed retail coordinate/winding/lighting/visibility rules, shipping textured level
+  wiring, and PCSX2 frame parity.
 
 ## M4: Actors and controls
 
@@ -1326,6 +1339,12 @@ implementation.
 
 - Skeletons, animation, player movement, camera, collision, weapons, and basic AI.
 - Deterministic capture/replay for input and simulation state.
+- Wave 2–3 (`E-0132`, `E-0133`) progress: project-owned `FreeFlyCamera`, `CharacterController`,
+  `NpcAi`, `Combat`, `MissionTrigger`, and `ObjectiveTracker` implemented in `omega_runtime` /
+  `omega_gameplay` and wired into developer-only `OmegaApp --3d-sandbox` (`omega_3d_sandbox_app_tests`),
+  plus zero-allocation-on-mix `omega::runtime::AudioMixer` (`omega_audio_mixer_tests`). Remaining
+  gaps: runtime animation playback, BVH broadphase, shipping `AudioMixer` host hookup, and retail
+  actor/camera/AI/combat parity.
 
 ## M5: First mission loop
 
@@ -1346,6 +1365,10 @@ parity claim.
 - Independently rewritten native mission behavior required by MINSK.
 - Objectives, triggers, combat, inventory, checkpoints, failure, and completion.
 - Golden scenario comparisons at named checkpoints.
+- Wave 3 (`E-0135`) progress: zero-heap bounded `omega::gameplay::InventoryLoadout`
+  (`omega_inventory_loadout_tests`) and end-to-end synthetic mission-loop composition in both
+  `--3d-sandbox` and `omega_engine_proof_sample`. Remaining gaps: wiring `InventoryLoadout` into
+  live app gameplay, retail mission script behavior, and checkpoint golden parity.
 
 ## M6: Campaign coverage
 
@@ -1398,32 +1421,72 @@ asset lookup/binding, rendering, audio, or behavior.
 - All offline levels and mission variants load and complete.
 - Front end, character/gear progression, saves, difficulty, cinematics, subtitles, and audio.
 - Compatibility database for known retail-data variants.
+- Wave 3 (`E-0135`) progress: durable versioned `OOCAMP01` `omega::profiles::CampaignProgressStore`
+  over `SaveDatabase` (`omega_campaign_progress_tests`, [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)).
+  Remaining gaps: `OmegaApp` / `NativePersistence` campaign progression hookup, multi-level
+  campaign flow, and retail save/progression equivalence.
 
 ## M7: Multiplayer compatibility
 
+Status: in progress (clean-room protocol and lobby core implemented, `E-0135`).
+
+- `omega_multiplayer` now compiles as a self-contained static library providing `OOMP0001` CRC-32
+  binary framing (`mp_protocol`) and transactional replay-safe `MpLobbySession` (`mp_session`),
+  verified by `omega_mp_menu_tests` and `omega_mp_protocol_session_tests` (not yet wired into
+  `openomega`; see [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)).
+- Remaining gaps: real transport/socket layer, app composition, and lawful PS Rewired/DNAS
+  behavioral capture documentation.
 - Document the original PS Rewired/DNAS-facing behavior from legal captures.
 - Provide a local/community replacement protocol where lawful and technically feasible.
 - Keep service credentials and packet captures containing personal data out of the repository.
 
 ## M8: Ship-quality runtime
 
+Status: in progress (`E-0134`, `E-0135`).
+
+- Wave 3 progress: standalone deterministic `omega::runtime::InputBindingProfile` remapper
+  (`omega_input_bindings_tests`), verified `openomega_launcher` defect fixes, and turnkey
+  `tools/pcsx2_resymbol_bridge.py` (`preflight`, `probe-rsp`, `print-launch-plan`) backed by
+  PCSX2-Omega + ReSymbol TCP loopback parity tests.
+- Remaining gaps: wiring `InputBindingProfile` into `SdlInputService`, performance/crash-recovery
+  gates, accessibility, full CI matrix, and clean-machine release verification.
 - Performance budgets, crash recovery, accessibility, controller remapping, packaging,
   license notices, CI matrix, clean-machine install, and full regression suite.
 - No firmware, disc content, executable code, or extracted asset ships with the runtime.
 
 ## M9: OpenOmega SDK and authoring pipeline
 
+Status: in progress (`E-0134`, [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)).
+
 This milestone culminates the required SDK-0 through SDK-6 stages in
 [`07-Engine-and-SDK-Roadmap.md`](07-Engine-and-SDK-Roadmap.md); that roadmap owns the staged
 implementation details. Optional SDK-7 exporters are independent and do not gate M9 or M10.
+
+- Wave 3 progress: SDK-1 `AssetImporter` (`omega_asset_importer_tests`), SDK-2/3 `OOCOOK01`
+  `CookedAssetContainer` (`omega_cooked_asset_container_tests`), SDK-4 read-only `omega_tool`
+  inspection CLIs (`omega_tool_asset_recon_process_contract`), and optional SDK-7 GLB/WAV/PNG
+  interchange exporters (`omega_interchange_exporters_tests`).
+- Remaining gaps: standalone `omega_assetc` CLI compiler, runtime cooked-package loader in
+  `AssetService` / `OmegaApp`, and SDK-6 authoring/hot-reload workflow.
 
 Exit regression: a completely project-owned sample is validated, cooked, packaged, and run through
 the same promoted semantic/runtime contracts used by compatibility content.
 
 ## M10: Retail-independent engine proof
 
+Status: vertical-slice proof and mechanical link-graph contract verified (`E-0135`,
+[`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)); external API/ABI freeze
+remains future work.
+
 This milestone is the SDK-8 proof defined in
 [`07-Engine-and-SDK-Roadmap.md`](07-Engine-and-SDK-Roadmap.md).
+
+- Verified regressions: `omega_engine_proof_sample` and `omega_engine_proof_link_contract` confirm
+  that a synthetic project-authored micro-scenario executes end-to-end against only
+  `{omega_assets, omega_simulation, omega_gameplay, omega_persistence, omega_profiles}` with zero
+  retail, content, core, frontend, runtime, launcher, SDL, or `openomega` app-host edges.
+- Remaining gaps: full CI packaging/external-consumer SDK validation and public API stability
+  policy freeze.
 
 Exit regression: CI configures, builds, and runs a non-Omega, project-owned sample whose link graph is
 restricted to an allowlist of deliberately promoted engine/SDK targets. No retail/compatibility

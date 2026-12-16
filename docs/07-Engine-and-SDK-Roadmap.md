@@ -182,3 +182,20 @@ Create or amend an ADR before stabilizing a new public subsystem, cooked format,
 scripting/mission language, editor persistence format, network replacement protocol, or original-
 format exporter. Each decision must state callers, sole owner, borrowed dependencies, thread
 affinity, teardown order, reload boundary, compatibility impact, and the regression that proves it.
+
+## Current staged status (`E-0131`..`E-0135`)
+
+Formalized in [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md). Every row below
+reflects verified clean-room builds and tests only; retail parity remains unclaimed.
+
+| Stage | Status | Verified deliverables & regressions | Remaining exit gaps |
+| --- | --- | --- | --- |
+| **SDK-0** | Active / synced | `E-0131`..`E-0135` ledger records, ADR 0013, architecture & milestones synced; public-tree, dependency, ledger, and DCO gates green | Ongoing sync as later slices land |
+| **SDK-1** | Core boundary landed (`E-0134`) | `omega::content::ImportAssetBytes` (`asset_importer.{h,cpp}`, `omega_asset_importer_tests`) dispatching all 8 semantic decoders and rejecting envelope/passive/unknown families | Native project-authored source importers alongside retail adapters |
+| **SDK-2** | Initial v1 container landed (`E-0134`) | Versioned deterministic `OOCOOK01` serialization (`cooked_asset_container.{h,cpp}`, `omega_cooked_asset_container_tests`) for `SpatialMeshIR`, `MaterialCatalogIR`, `TextureStorageIR`, `MonoPcm16IR`, `ModelIR` | Scene, animation, UI, and mission schema coverage + migration tests |
+| **SDK-3** | Container foundation landed (`E-0134`) | Atomic `WriteCookedPackageAtomic`, SHA-256 verification, bounded `ReadCookedPackageFile` | Standalone `omega_assetc` CLI compiler and cooked-generation `AssetService` boot |
+| **SDK-4** | CLI diagnostics landed (`E-0131`, `E-0134`) | `AssetReconnaissance`, `omega_tool` `asset-recon-tree` / `vum-visual-inspect-file` / `pop-objects-inspect-file` (`omega_tool_asset_recon_process_contract`), `--canonical-level-view`, `tools/pcsx2_resymbol_bridge.py` | Interactive read-only Workbench GUI and structural-diff views |
+| **SDK-5** | Diagnostic slices landed (`E-0133`, `E-0135`) | Depth + textured 3D GPU host, `--3d-sandbox` gameplay loop, `AudioMixer`, `InventoryLoadout`, `CampaignProgressStore` (`OOCAMP01`), `omega_multiplayer` (`OOMP0001`) | Evidence-gated retail semantics, shipping runtime wiring, and behavioral parity |
+| **SDK-6** | Not started | — | Project source formats, DCC import, frame-boundary hot reload, authoring sample |
+| **SDK-7** | Standard interchange landed (`E-0134`, optional) | Self-contained GLB, WAV, and PNG exporters + validators (`omega_interchange_exporters_tests`) | Optional original-format writers only if later justified |
+| **SDK-8** | Initial proof verified (`E-0135`) | `omega_engine_proof_sample` + `omega_engine_proof_link_contract` verifying `{omega_assets, omega_simulation, omega_gameplay, omega_persistence, omega_profiles}` link graph | External-consumer demo packaging and public API/ABI stability freeze |

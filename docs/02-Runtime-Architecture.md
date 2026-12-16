@@ -292,12 +292,13 @@ The detailed maturity gates and staged exits live in
 omega_profiles -> omega_persistence
 omega_media -> omega_assets                         (+ Windows OS libraries privately)
 omega_frontend -> omega_assets
-omega_gameplay -> omega_simulation
+omega_gameplay -> omega_simulation + omega_assets
 omega_retail_formats -> omega_assets + omega_core
 omega_content -> omega_assets                       (public)
               -> omega_core + omega_retail_formats  (private)
 omega_runtime -> omega_assets + omega_content       (public)
               -> Threads                            (private)
+omega_multiplayer -> (self-contained static library; not app-wired)
 omega_app_core -> omega_profiles + omega_runtime + omega_simulation + omega_gameplay
 omega_sdl_backend -> SDL3                           (public)
                   -> omega_runtime                  (private)
@@ -316,11 +317,12 @@ SDK edge. A dependency-free target such as `omega_ps2_compat` intentionally has 
 backends and retail decoders remain architectural leaves. Core and simulation never include PCSX2,
 Windows, GPU API, or proprietary-format implementation headers.
 
-`omega_multiplayer` is currently a header-only logical layer rather than a shipping CMake library or
-application dependency. It contains only project-owned bounded menu values and a deterministic
-reducer, and the dependency gate deliberately prevents `openomega` from consuming it until an
-explicit composition contract is reviewed. This layer makes no claim about a retail multiplayer
-menu, server discovery behavior, network transport, session protocol, or implemented netcode.
+`omega_multiplayer` is a self-contained static library (`mp_menu`, `mp_protocol` with `OOMP0001`
+CRC-32 binary framing, and transactional `MpLobbySession`), deliberately kept outside `openomega`'s
+dependency graph by `tools/check_native_dependencies.py` until an explicit transport and composition
+contract is reviewed (see [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)). This
+layer makes no claim about a retail multiplayer menu, PS Rewired/DNAS behavior, server discovery, or
+shipping netcode.
 
 `omega_persistence` and `omega_profiles` are separate bottom-level native service layers. Persistence
 may use host filesystem APIs in its private implementation, but both public interfaces are
@@ -334,8 +336,9 @@ direction:
 - `omega_core`: HOG and ISO9660 indexing, VFS, and generic bounded infrastructure;
 - `omega_persistence`: the project-owned transactional save database, with no emulator or retail
   format dependency;
-- `omega_profiles`: bounded, versioned profile metadata over `omega_persistence`, with no implicit
-  default or active-profile policy;
+- `omega_profiles`: bounded, versioned profile metadata (`ProfileCatalog`), character metadata
+  (`CharacterCatalog`), and durable `OOCAMP01` campaign progression (`CampaignProgressStore`) over
+  `omega_persistence`, with no implicit default or active-profile policy;
 - `omega_ps2_compat`: stateless bounded standard PS2 memory-card image/filesystem codecs over owned
   bytes, with no dependency on persistence, retail payloads, PCSX2, or emulator state;
 - `omega_assets`: canonical owned IR values and decode contracts;
@@ -354,9 +357,11 @@ direction:
   Media-Foundation-named public header and `platform_code` error field are transitional internal
   contracts, not promoted SDK APIs, even though Windows SDK types remain hidden;
 - `omega_simulation`: platform-neutral deterministic world state and fixed-step execution;
-- `omega_gameplay`: project-owned gameplay systems over `omega_simulation`;
-- `omega_multiplayer`: allocation-free project-owned menu state and consumer-neutral UI actions,
-  header-only, self-contained, and not app-wired;
+- `omega_gameplay`: project-owned gameplay systems (`character_controller`, `combat`, `npc_ai`,
+  `mission_data`, `mission_trigger`, `objective_tracker`, `inventory_loadout`, plus diagnostic
+  reducers) over `omega_simulation` and `omega_assets`;
+- `omega_multiplayer`: self-contained static library providing project-owned menu state,
+  `OOMP0001` CRC-32 binary framing, and transactional `MpLobbySession`, not app-wired;
 - `omega_retail_formats`: stateless retail adapters and passive descriptors over `omega_assets` and
   `omega_core`;
 - `omega_content`: the non-hot-reloadable data-root service and retail-to-canonical startup
@@ -2624,3 +2629,47 @@ table owns 26 bindings and nine logical actions, remaining below the fixed 64-ac
 These bindings, precedence rules, and
 return rows are native host-shell policy only; they establish no retail control map, button-name,
 menu graph, timing, or behavioral-equivalence claim.
+
+## Wave 1–3 Runtime, SDK, and Engine Boundaries (`E-0131`..`E-0135`)
+
+Waves 1–3 extended the architecture with the following verified, clean-room boundaries (formalized in
+[`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md)):
+
+- **Developer 3D rendering and `--3d-sandbox` (`E-0131`, `E-0132`, `E-0133`):**
+  - `SdlGpuHost` adds a fail-soft 3D depth-stencil target (`D32_FLOAT` -> `D24_UNORM_S8_UINT` ->
+    `D16_UNORM`, resize-before-release, stencil load/store ops restricted to stencil-bearing formats,
+    `cull_mode = NONE` preserved pending winding evidence) and an in-house HLSL/DXIL textured mesh
+    pipeline (`shaders/openomega/`, `native/apps/openomega/sdl_shaders/`) with optional per-vertex
+    UVs and `RenderMeshDrawCommand::texture`.
+  - `OmegaApp` extracts transactional `AdoptLevelContent(...)`, adds `LogService::WouldWrite`,
+    and exposes two mutually exclusive developer-only 3D modes (both requiring
+    `--developer-diagnostics` and isolated from `RetailRequired`, `--probe-only`, `--capture-run`,
+    and modal menus): `--canonical-level-view` (transactional page viewer over
+    `CanonicalLevelRenderPages`) and `--3d-sandbox` (composing Z-up `FreeFlyCamera` /
+    `ThirdPersonFollow` with `CharacterController`, `MissionTrigger`, `ObjectiveTracker`, `NpcAi`,
+    and `Combat`).
+- **SDK-1/2/3/7 content, cooking, and audio boundaries (`E-0131`, `E-0132`, `E-0133`, `E-0134`):**
+  - `omega_content` adds clean-room `AssetReconnaissance` (18-family capability registry),
+    unified SDK-1 `AssetImporter` (`ImportAssetBytes` across all 8 canonical semantic decoders),
+    and policy-explicit provisional `LevelRenderBridge`.
+  - `omega_assets` adds SDK-2/3 deterministic `OOCOOK01` `CookedAssetContainer` (FIPS 180-4
+    SHA-256, `ValidateModelIR` parity, sibling-temp atomic writes) and SDK-7 GLB/WAV/PNG
+    interchange exporters (`interchange_exporters`).
+  - `omega_runtime` adds fixed-capacity, zero-allocation-on-mix `AudioMixer` (linear resampling,
+    VAG clip bank) and `InputBindingProfile` remapper (both standalone library modules, not yet
+    wired into `OmegaApp` audio/input loops).
+  - `omega_retail_formats` adds provisional `vum_visual_geometry_decoder` and
+    `pop_game_objects_decoder` isolated in `omega::retail` (no canonical IR or parity claim).
+- **M5/M6/M7/M10 standalone engine modules (`E-0135`):**
+  - `omega_gameplay` adds zero-heap `InventoryLoadout`; `omega_profiles` adds durable `OOCAMP01`
+    `CampaignProgressStore` over `SaveDatabase`; `omega_multiplayer` adds `OOMP0001` framing +
+    `MpLobbySession`.
+  - `omega_engine_proof_sample` and `omega_engine_proof_link_contract` mechanically verify that
+    `{omega_assets, omega_simulation, omega_gameplay, omega_persistence, omega_profiles}` execute
+    a complete synthetic micro-scenario end-to-end with zero retail, content, core, frontend,
+    runtime, launcher, SDL, or `openomega` app-host edges.
+
+Remaining architectural gaps: shipping `OmegaApp` wiring for `AudioMixer`, `InputBindingProfile`,
+`InventoryLoadout`, `CampaignProgressStore`, and cooked-package runtime loading; standalone
+`omega_assetc` CLI packaging; live transport for `omega_multiplayer`; and evidence-backed retail
+visual, audio, gameplay, save, and PCSX2 parity.
