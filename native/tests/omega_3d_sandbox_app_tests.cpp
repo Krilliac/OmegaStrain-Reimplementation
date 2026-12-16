@@ -116,6 +116,26 @@ struct OmegaAppTestAccess final
         return app.ring_sink_ ? app.ring_sink_->Snapshot()
                               : std::vector<runtime::LogRecord>{};
     }
+
+    [[nodiscard]] static std::uint64_t LogDroppedCount(
+        const OmegaApp& app) noexcept
+    {
+        return app.log_ ? app.log_->dropped_count() : 0U;
+    }
+
+    [[nodiscard]] static std::optional<asset::Matrix4x4IR> ActiveCameraWorldToView(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_)
+            return std::nullopt;
+        return app.diagnostic_scene_presentation_->camera.world_to_view;
+    }
+
+    [[nodiscard]] static runtime::ContentStartupStage ContentStage(
+        const OmegaApp& app) noexcept
+    {
+        return app.content_stage_;
+    }
 };
 } // namespace omega::app::detail
 
@@ -579,7 +599,9 @@ int main()
                           Access::FirstResidentMeshHandle(app) == handle0,
                     "simulation stepping and combat cause zero GPU mesh re-uploads");
 
-                // Verify LogService::WouldWrite(Debug) prevented debug trace spam at default Info floor.
+                // Verify LogService::WouldWrite(Debug) skipped Debug writes before LogService::Write:
+                // dropped_count() stays 0 (non-vacuous: calling Debug() directly below Info floor
+                // would increment dropped_count() on every step).
                 bool saw_debug_sandbox_trace = false;
                 for (const auto& record : Access::LogSnapshot(app))
                 {
@@ -591,10 +613,14 @@ int main()
                         break;
                     }
                 }
-                Check(!saw_debug_sandbox_trace,
-                    "default Info log floor suppresses per-step Debug traces via WouldWrite preflight");
+                Check(!saw_debug_sandbox_trace &&
+                          Access::LogDroppedCount(app) == 0U,
+                    "default Info log floor skips per-step Debug calls via WouldWrite preflight (0 dropped records)");
 
-                // Camera switch Follow -> FreeFly via interactive hotkey 'C' + Run(1), then fly.
+                // Camera switch Follow -> FreeFly via interactive hotkey 'C' + Run(1):
+                // verify Z-up horizon/up-vector continuity across the toggle (zero 90-deg roll)
+                // and verify Z-up FreeFly movement axes (camera_vertical moves +Z, strafe stays in XY).
+                const auto view_before_toggle = Access::ActiveCameraWorldToView(app);
                 auto frame_before_freefly = Access::CaptureCurrentFrame(app);
                 Check(PushKey(SDL_SCANCODE_C, true), "DiagnosticPlay camera toggle keydown enqueues");
                 Access::SetNextRunElapsedOverride(
@@ -602,22 +628,85 @@ int main()
                 auto toggle_run = app.Run(1);
                 Check(PushKey(SDL_SCANCODE_C, false), "DiagnosticPlay camera toggle keyup enqueues");
                 const auto after_toggle = app.sandbox_3d_snapshot();
+                const auto view_after_toggle = Access::ActiveCameraWorldToView(app);
+                bool view_continuous = view_before_toggle.has_value() &&
+                    view_after_toggle.has_value();
+                if (view_continuous)
+                {
+                    for (std::size_t i = 0U; i < 16U; ++i)
+                    {
+                        if (std::fabs(view_before_toggle->row_major[i] -
+                                      view_after_toggle->row_major[i]) > 1e-4F)
+                        {
+                            view_continuous = false;
+                            break;
+                        }
+                    }
+                }
                 Check(toggle_run.has_value() && after_toggle &&
                           after_toggle->camera_mode ==
-                              omega::app::Sandbox3DCameraMode::FreeFly,
-                    "pressing 'C' in DiagnosticPlay switches camera to FreeFly");
+                              omega::app::Sandbox3DCameraMode::FreeFly &&
+                          view_continuous,
+                    "pressing 'C' in DiagnosticPlay switches Follow -> FreeFly with continuous Z-up horizon/up basis");
 
                 const omega::asset::Float3IR player_pos_before_fly =
                     after_toggle ? after_toggle->player_state.position
                                  : omega::asset::Float3IR{};
-                const omega::runtime::FreeFlyPose pose_before_fly =
+                const omega::runtime::FreeFlyPose pose_before_vertical =
                     after_toggle ? after_toggle->free_fly_pose
                                  : omega::runtime::FreeFlyPose{};
-                for (int i = 0; i < 20; ++i)
+
+                // Pure vertical ascent must move along world +Z (not +Y) and leave X/Y unchanged.
+                for (int i = 0; i < 10; ++i)
+                {
+                    auto ascended = app.StepSandbox3D({.camera_vertical = 1.0F}, kDt);
+                    if (!ascended)
+                    {
+                        Check(false, "FreeFly Z-up vertical step succeeds");
+                        break;
+                    }
+                }
+                const auto after_vertical = app.sandbox_3d_snapshot();
+                Check(after_vertical &&
+                          std::fabs(after_vertical->free_fly_pose.position.x -
+                                    pose_before_vertical.position.x) < 1e-4F &&
+                          std::fabs(after_vertical->free_fly_pose.position.y -
+                                    pose_before_vertical.position.y) < 1e-4F &&
+                          after_vertical->free_fly_pose.position.z >
+                              pose_before_vertical.position.z + 2.0F,
+                    "FreeFly positive camera_vertical increases world Z while leaving X and Y unchanged");
+
+                // Pure strafe must stay in the XY horizon plane (delta Z == 0).
+                const omega::runtime::FreeFlyPose pose_before_strafe =
+                    after_vertical ? after_vertical->free_fly_pose
+                                   : omega::runtime::FreeFlyPose{};
+                for (int i = 0; i < 10; ++i)
+                {
+                    auto strafed = app.StepSandbox3D({.move_strafe = 1.0F}, kDt);
+                    if (!strafed)
+                    {
+                        Check(false, "FreeFly XY horizon strafe step succeeds");
+                        break;
+                    }
+                }
+                const auto after_strafe = app.sandbox_3d_snapshot();
+                const float strafe_xy_dist = after_strafe
+                    ? std::hypot(
+                          after_strafe->free_fly_pose.position.x -
+                              pose_before_strafe.position.x,
+                          after_strafe->free_fly_pose.position.y -
+                              pose_before_strafe.position.y)
+                    : 0.0F;
+                Check(after_strafe &&
+                          strafe_xy_dist > 2.0F &&
+                          std::fabs(after_strafe->free_fly_pose.position.z -
+                                    pose_before_strafe.position.z) < 1e-4F,
+                    "FreeFly strafe moves horizontally in the XY plane without drifting Z");
+
+                for (int i = 0; i < 10; ++i)
                 {
                     auto flew = app.StepSandbox3D(
-                        {.move_forward = 1.0F, .camera_vertical = 1.0F, .yaw_delta = 0.05F},
-                        kDt);
+                        {.move_forward = 1.0F, .yaw_delta = 0.05F}, kDt);
                     if (!flew)
                     {
                         Check(false, "FreeFly camera movement step succeeds");
@@ -633,7 +722,7 @@ int main()
                     : 999.0F;
                 Check(after_fly &&
                           after_fly->camera_mode == omega::app::Sandbox3DCameraMode::FreeFly &&
-                          after_fly->free_fly_pose != pose_before_fly &&
+                          after_fly->free_fly_pose != pose_before_vertical &&
                           dx_player < 1e-4F && dy_player < 1e-4F,
                     "FreeFly advances camera pose without moving player horizontally");
 
@@ -698,6 +787,28 @@ int main()
                               !frame_loaded->empty() &&
                               CountNonClearPixels(*frame_loaded) > 0U,
                         "offscreen capture of loaded-level 3D sandbox renders non-empty geometry");
+
+                    // Failed re-adoption with inconsistent content leaves prior content, stage,
+                    // active sandbox presentation, and GPU residency completely intact.
+                    {
+                        auto broken = std::make_unique<omega::runtime::ContentStartupState>();
+                        broken->level_content.emplace(); // missing game_data -> inconsistent-ownership
+                        const auto handle_before_fail = Access::FirstResidentMeshHandle(app);
+                        auto rejected_adopt =
+                            Access::AdoptLevelContent(app, std::move(broken));
+                        const auto snap_after_fail = app.sandbox_3d_snapshot();
+                        const auto gpu_after_fail = Access::HostMeshSnapshot(app);
+                        Check(!rejected_adopt.has_value() &&
+                                  app.sandbox_3d_active() &&
+                                  Access::ContentStage(app) ==
+                                      omega::runtime::ContentStartupStage::LevelContent &&
+                                  snap_after_fail &&
+                                  snap_after_fail->uses_loaded_level_geometry &&
+                                  gpu_after_fail.resident_slots == 4U &&
+                                  gpu_after_fail.reserved_slots == 0U &&
+                                  Access::FirstResidentMeshHandle(app) == handle_before_fail,
+                            "failed AdoptLevelContent leaves prior content_stage, presentation, and GPU handles untouched");
+                    }
 
                     // Re-adopt a second level through AdoptLevelContent without leaking prior GPU handles.
                     auto second_level = BuildWalkableSyntheticLevelContent(tree, 30.0F, 4.0F);

@@ -346,6 +346,35 @@ void AppendBoxCollisionTriangles(
     };
 }
 
+[[nodiscard]] asset::Float3IR SandboxFreeFlyForward(
+    const runtime::FreeFlyPose& pose) noexcept
+{
+    if (!runtime::IsFinitePose(pose))
+        return asset::Float3IR{.x = 0.0F, .y = 1.0F, .z = 0.0F};
+    const float cos_pitch = std::cos(pose.pitch);
+    // Z-up left-handed convention matching LookAtViewMatrix(..., {0, 0, 1}):
+    // yaw=0, pitch=0 faces world +Y; +yaw turns toward screen-right (-X at yaw=0);
+    // +pitch tilts toward world +Z.
+    return asset::Float3IR{
+        .x = -std::sin(pose.yaw) * cos_pitch,
+        .y = std::cos(pose.yaw) * cos_pitch,
+        .z = std::sin(pose.pitch),
+    };
+}
+
+[[nodiscard]] asset::Float3IR SandboxFreeFlyRight(
+    const runtime::FreeFlyPose& pose) noexcept
+{
+    if (!runtime::IsFinitePose(pose))
+        return asset::Float3IR{.x = -1.0F, .y = 0.0F, .z = 0.0F};
+    // Normalized Cross({0, 0, 1}, SandboxFreeFlyForward(pose)) in the XY horizon plane.
+    return asset::Float3IR{
+        .x = -std::cos(pose.yaw),
+        .y = -std::sin(pose.yaw),
+        .z = 0.0F,
+    };
+}
+
 [[nodiscard]] runtime::FreeFlyPose SeedFreeFlyPoseFromLookAt(
     const asset::Float3IR& eye, const asset::Float3IR& target) noexcept
 {
@@ -356,12 +385,60 @@ void AppendBoxCollisionTriangles(
     const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
     if (len > 1e-6F && std::isfinite(len))
     {
-        pose.yaw = WrapSandboxRadians(std::atan2(dx, dz));
-        const float sin_pitch = std::clamp(dy / len, -1.0F, 1.0F);
+        pose.yaw = WrapSandboxRadians(std::atan2(-dx, dy));
+        const float sin_pitch = std::clamp(dz / len, -1.0F, 1.0F);
         pose.pitch = std::clamp(
             std::asin(sin_pitch), -kSandboxFreeFlyPitchLimit, kSandboxFreeFlyPitchLimit);
     }
     return runtime::IsFinitePose(pose) ? pose : runtime::FreeFlyPose{};
+}
+
+[[nodiscard]] runtime::FreeFlyPose AdvanceSandboxFreeFly(
+    const runtime::FreeFlyPose pose, const runtime::FreeFlyInput& input,
+    const float move_speed) noexcept
+{
+    if (!runtime::IsFinitePose(pose))
+        return pose;
+
+    runtime::FreeFlyPose next = pose;
+    if (std::isfinite(input.yaw_delta))
+        next.yaw += input.yaw_delta;
+    if (std::isfinite(input.pitch_delta))
+        next.pitch += input.pitch_delta;
+    if (!std::isfinite(next.yaw) || !std::isfinite(next.pitch))
+        return pose;
+    next.yaw = WrapSandboxRadians(next.yaw);
+    next.pitch = std::clamp(
+        next.pitch, -kSandboxFreeFlyPitchLimit, kSandboxFreeFlyPitchLimit);
+
+    const asset::Float3IR forward = SandboxFreeFlyForward(next);
+    const asset::Float3IR right = SandboxFreeFlyRight(next);
+    const float f = SanitizeFiniteOrZero(input.forward);
+    const float s = SanitizeFiniteOrZero(input.strafe);
+    const float v = SanitizeFiniteOrZero(input.vertical);
+    const float speed = SanitizeFiniteOrZero(move_speed);
+
+    next.position.x += (forward.x * f + right.x * s) * speed;
+    next.position.y += (forward.y * f + right.y * s) * speed;
+    next.position.z += (forward.z * f + v) * speed;
+    if (!runtime::IsFinitePose(next))
+        return pose;
+    return next;
+}
+
+[[nodiscard]] std::optional<asset::Matrix4x4IR> SandboxFreeFlyViewMatrix(
+    const runtime::FreeFlyPose& pose) noexcept
+{
+    if (!runtime::IsFinitePose(pose))
+        return std::nullopt;
+    const asset::Float3IR forward = SandboxFreeFlyForward(pose);
+    const asset::Float3IR target{
+        .x = pose.position.x + forward.x,
+        .y = pose.position.y + forward.y,
+        .z = pose.position.z + forward.z,
+    };
+    return runtime::LookAtViewMatrix(
+        pose.position, target, asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F});
 }
 
 // [game/main thread; no I/O] Plans the same command-before-state publication
@@ -2504,6 +2581,76 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
         return std::unexpected(error);
     }
 
+    // Build replacement AssetService and CPU-side scene/viewer models BEFORE
+    // releasing or mutating prior live state, so any pre-GPU failure on
+    // re-adoption leaves content_, content_stage_, assets_, and the active
+    // presentation untouched and mutually consistent.
+    const bool replacing_content = !initial_adoption && content_.get() != content.get();
+    std::unique_ptr<runtime::AssetService> next_assets;
+    if (replacing_content && candidate_content.level_texture_store)
+    {
+        if (!candidate_content.game_data || jobs_ == nullptr)
+        {
+            constexpr std::string_view error =
+                "asset service requires an available game-data service";
+            log_->Error("startup", error);
+            return std::unexpected(std::string(error));
+        }
+        auto created_assets = runtime::AssetService::Create(
+            *jobs_, *candidate_content.game_data,
+            *candidate_content.level_texture_store);
+        if (!created_assets)
+        {
+            const std::string error = "asset service: " + std::string(
+                runtime::AssetServiceErrorCodeName(created_assets.error().code));
+            log_->Error("startup", error);
+            return std::unexpected(error);
+        }
+        next_assets = std::move(*created_assets);
+    }
+
+    asset::SceneIR diagnostic_scene;
+    std::optional<runtime::CanonicalLevelViewerModel> next_canonical_viewer;
+    if (!sandbox_3d_enabled_ && candidate_content.level_content)
+    {
+        if (canonical_level_viewer_enabled_)
+        {
+            auto built_viewer = runtime::BuildCanonicalLevelViewerModel(
+                candidate_content.level_content->spatial);
+            if (!built_viewer)
+            {
+                const std::string error =
+                    "canonical level viewer: " + built_viewer.error();
+                log_->Error("startup", error);
+                return std::unexpected(error);
+            }
+            auto built_page_scene =
+                runtime::BuildActiveCanonicalLevelViewerPageScene(*built_viewer);
+            if (!built_page_scene)
+            {
+                const std::string error =
+                    "canonical level viewer page: " + built_page_scene.error();
+                log_->Error("startup", error);
+                return std::unexpected(error);
+            }
+            diagnostic_scene = std::move(*built_page_scene);
+            next_canonical_viewer.emplace(std::move(*built_viewer));
+        }
+        else
+        {
+            auto built_scene = runtime::BuildGlobalSpatialDiagnosticScene(
+                candidate_content.level_content->spatial);
+            if (!built_scene)
+            {
+                const std::string error =
+                    "spatial diagnostic scene: " + built_scene.error();
+                log_->Error("startup", error);
+                return std::unexpected(error);
+            }
+            diagnostic_scene = std::move(*built_scene);
+        }
+    }
+
     // Release prior level presentation through the existing release path before
     // uploading any new generation, so no GPU handle is ever leaked or owned twice.
     ReleaseDiagnosticScenePresentation();
@@ -2512,32 +2659,14 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
     diagnostic_target_fire_state_ = {};
     diagnostic_mission_lifecycle_state_ = {};
 
-    if (!initial_adoption && content_.get() != content.get())
+    // Commit assets_, content_, and content_stage_ atomically together.
+    if (replacing_content)
     {
         if (jobs_ != nullptr)
             jobs_->WaitForIdle();
         assets_.reset();
         content_ = std::move(content);
-        if (content_->level_texture_store)
-        {
-            if (!content_->game_data || jobs_ == nullptr)
-            {
-                constexpr std::string_view error =
-                    "asset service requires an available game-data service";
-                log_->Error("startup", error);
-                return std::unexpected(std::string(error));
-            }
-            auto created_assets = runtime::AssetService::Create(
-                *jobs_, *content_->game_data, *content_->level_texture_store);
-            if (!created_assets)
-            {
-                const std::string error = "asset service: " + std::string(
-                    runtime::AssetServiceErrorCodeName(created_assets.error().code));
-                log_->Error("startup", error);
-                return std::unexpected(error);
-            }
-            assets_ = std::move(*created_assets);
-        }
+        assets_ = std::move(next_assets);
     }
     content_stage_ = *classified;
 
@@ -2561,30 +2690,10 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
     if (!content_->level_content)
         return {};
 
-    asset::SceneIR diagnostic_scene;
-    std::optional<runtime::CanonicalLevelViewerModel> next_canonical_viewer;
-    if (canonical_level_viewer_enabled_)
+    if (next_canonical_viewer)
     {
-        auto built_viewer = runtime::BuildCanonicalLevelViewerModel(
-            content_->level_content->spatial);
-        if (!built_viewer)
-        {
-            const std::string error =
-                "canonical level viewer: " + built_viewer.error();
-            log_->Error("startup", error);
-            return std::unexpected(error);
-        }
-        auto built_page_scene =
-            runtime::BuildActiveCanonicalLevelViewerPageScene(*built_viewer);
-        if (!built_page_scene)
-        {
-            const std::string error =
-                "canonical level viewer page: " + built_page_scene.error();
-            log_->Error("startup", error);
-            return std::unexpected(error);
-        }
         const runtime::CanonicalLevelViewerAccounting accounting =
-            runtime::DescribeCanonicalLevelViewer(*built_viewer);
+            runtime::DescribeCanonicalLevelViewer(*next_canonical_viewer);
         log_->Info("startup",
             "canonical level viewer ready: total_cells=" +
                 std::to_string(accounting.total_source_cells) +
@@ -2603,21 +2712,6 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
                 std::to_string(accounting.source_axes[0]) + "," +
                 std::to_string(accounting.source_axes[1]) + "," +
                 std::to_string(accounting.source_axes[2]));
-        diagnostic_scene = std::move(*built_page_scene);
-        next_canonical_viewer.emplace(std::move(*built_viewer));
-    }
-    else
-    {
-        auto built_scene = runtime::BuildGlobalSpatialDiagnosticScene(
-            content_->level_content->spatial);
-        if (!built_scene)
-        {
-            const std::string error =
-                "spatial diagnostic scene: " + built_scene.error();
-            log_->Error("startup", error);
-            return std::unexpected(error);
-        }
-        diagnostic_scene = std::move(*built_scene);
     }
 
     const runtime::RenderMeshRasterMode initial_raster_mode =
@@ -5786,7 +5880,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             .yaw_delta = yaw_delta,
             .pitch_delta = pitch_delta,
         };
-        sandbox.free_fly_pose = runtime::AdvanceFreeFly(
+        sandbox.free_fly_pose = AdvanceSandboxFreeFly(
             sandbox.free_fly_pose, ff_input, sandbox.free_fly_move_speed * dt);
     }
     else
@@ -6023,7 +6117,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
     }
     else
     {
-        world_to_view = runtime::FreeFlyViewMatrix(sandbox.free_fly_pose);
+        world_to_view = SandboxFreeFlyViewMatrix(sandbox.free_fly_pose);
     }
     if (!view_to_clip || !world_to_view)
     {
