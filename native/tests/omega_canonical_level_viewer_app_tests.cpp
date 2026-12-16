@@ -505,6 +505,8 @@ int main()
                       "ProjectDiagnosticPlay enters DiagnosticPlay mode");
                 Check(Access::ActiveMeshDrawList(app).size() == 64U,
                       "DiagnosticPlay emits all 64 mesh commands for page 0");
+                Check(Access::ActiveOverlayDrawList(app).empty(),
+                      "canonical level viewer suppresses legacy 2D DiagnosticPlay magenta overlay markers");
 
                 auto frame_page0 = Access::CaptureCurrentFrame(app);
                 Check(frame_page0 && !frame_page0->empty() &&
@@ -614,8 +616,9 @@ int main()
                           app.canonical_level_viewer_accounting()->active_page_index == 1U &&
                           app.canonical_level_viewer_camera_control()->raster_mode ==
                               omega::runtime::RenderMeshRasterMode::Wireframe &&
-                          Access::HostMeshSnapshot(app).resident_slots == 3U,
-                      "DiagnosticPlay hotkeys switch page and toggle wireframe live");
+                          Access::HostMeshSnapshot(app).resident_slots == 3U &&
+                          Access::ActiveOverlayDrawList(app).empty(),
+                      "DiagnosticPlay hotkeys switch page and toggle wireframe live with zero 2D magenta overlay");
 
                 // Clean teardown check: releasing presentation leaves 0 resident meshes.
                 Access::ReleaseDiagnosticScene(app);

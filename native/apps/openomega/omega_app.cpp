@@ -218,10 +218,91 @@ void AppendBoxCollisionTriangles(
     return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
 }
 
-[[nodiscard]] std::optional<asset::Float3IR> ComputeWalkableLoadedSpawn(
-    const std::span<const gameplay::CollisionTriangle> triangles,
-    const float radius) noexcept
+void QuerySandboxNearbyTriangles(
+    const gameplay::SpatialBvh& bvh, const asset::Float3IR& center,
+    const float radius, std::vector<std::uint32_t>& index_scratch,
+    std::vector<gameplay::CollisionTriangle>& out_triangles)
 {
+    out_triangles.clear();
+    if (bvh.empty() || !IsFinitePoint(center))
+        return;
+    const float safe_radius =
+        (std::isfinite(radius) && radius > 0.0F)
+            ? std::clamp(radius, 0.5F, 256.0F)
+            : 8.0F;
+    const asset::Float3IR min_pt{
+        .x = center.x - safe_radius,
+        .y = center.y - safe_radius,
+        .z = center.z - safe_radius,
+    };
+    const asset::Float3IR max_pt{
+        .x = center.x + safe_radius,
+        .y = center.y + safe_radius,
+        .z = center.z + safe_radius,
+    };
+    if (!IsFinitePoint(min_pt) || !IsFinitePoint(max_pt))
+        return;
+    bvh.QueryAabb(min_pt, max_pt, index_scratch);
+    const std::span<const gameplay::CollisionTriangle> tris = bvh.triangles();
+    out_triangles.reserve(index_scratch.size());
+    for (const std::uint32_t idx : index_scratch)
+    {
+        if (idx < tris.size())
+            out_triangles.push_back(tris[idx]);
+    }
+}
+
+void QuerySandboxRayOccluders(
+    const gameplay::SpatialBvh& bvh, const asset::Float3IR& origin,
+    const asset::Float3IR& direction, const float max_distance,
+    std::vector<std::uint32_t>& index_scratch,
+    std::vector<gameplay::CollisionTriangle>& out_triangles)
+{
+    out_triangles.clear();
+    if (bvh.empty() || !IsFinitePoint(origin) || !IsFinitePoint(direction) ||
+        !std::isfinite(max_distance) || !(max_distance > 0.0F))
+    {
+        return;
+    }
+    const double len = std::sqrt(
+        static_cast<double>(direction.x) * static_cast<double>(direction.x) +
+        static_cast<double>(direction.y) * static_cast<double>(direction.y) +
+        static_cast<double>(direction.z) * static_cast<double>(direction.z));
+    if (!std::isfinite(len) || !(len > 1e-8))
+        return;
+    const float clamped_dist = std::min(max_distance, 512.0F);
+    const asset::Float3IR end{
+        .x = origin.x + static_cast<float>(static_cast<double>(direction.x) / len) * clamped_dist,
+        .y = origin.y + static_cast<float>(static_cast<double>(direction.y) / len) * clamped_dist,
+        .z = origin.z + static_cast<float>(static_cast<double>(direction.z) / len) * clamped_dist,
+    };
+    if (!IsFinitePoint(end))
+        return;
+    constexpr float kPad = 0.5F;
+    const asset::Float3IR min_pt{
+        .x = std::min(origin.x, end.x) - kPad,
+        .y = std::min(origin.y, end.y) - kPad,
+        .z = std::min(origin.z, end.z) - kPad,
+    };
+    const asset::Float3IR max_pt{
+        .x = std::max(origin.x, end.x) + kPad,
+        .y = std::max(origin.y, end.y) + kPad,
+        .z = std::max(origin.z, end.z) + kPad,
+    };
+    bvh.QueryAabb(min_pt, max_pt, index_scratch);
+    const std::span<const gameplay::CollisionTriangle> tris = bvh.triangles();
+    out_triangles.reserve(index_scratch.size());
+    for (const std::uint32_t idx : index_scratch)
+    {
+        if (idx < tris.size())
+            out_triangles.push_back(tris[idx]);
+    }
+}
+
+[[nodiscard]] std::optional<asset::Float3IR> ComputeWalkableLoadedSpawn(
+    const gameplay::SpatialBvh& bvh, const float radius) noexcept
+{
+    const std::span<const gameplay::CollisionTriangle> triangles = bvh.triangles();
     bool has_bounds = false;
     asset::Float3IR min_pt{};
     asset::Float3IR max_pt{};
@@ -259,6 +340,59 @@ void AppendBoxCollisionTriangles(
     if (!IsFinitePoint(center))
         return std::nullopt;
 
+    const float headroom = std::max(radius * 2.5F, 1.0F);
+    auto has_clear_headroom = [&](const float px, const float py, const float floor_z) -> bool {
+        const asset::Float3IR origin{.x = px, .y = py, .z = floor_z + 0.1F};
+        const auto ceiling = bvh.Raycast(
+            origin, asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F}, headroom);
+        return !ceiling.has_value();
+    };
+
+    // 1. Raycast downward near level center (plus a bounded ring of offsets) to find
+    //    a clean upward-facing floor with clear headroom above it.
+    const float extent_x = std::max(0.0F, max_pt.x - min_pt.x);
+    const float extent_y = std::max(0.0F, max_pt.y - min_pt.y);
+    const float top_origin_z = max_pt.z + radius * 4.0F + 2.0F;
+    const float top_ray_dist = (max_pt.z - min_pt.z) + radius * 8.0F + 4.0F;
+    constexpr std::array<std::pair<float, float>, 9U> kCenterProbeFractions{{
+        {0.0F, 0.0F},
+        {0.15F, 0.0F},
+        {-0.15F, 0.0F},
+        {0.0F, 0.15F},
+        {0.0F, -0.15F},
+        {0.25F, 0.25F},
+        {-0.25F, 0.25F},
+        {0.25F, -0.25F},
+        {-0.25F, -0.25F},
+    }};
+    if (std::isfinite(top_origin_z) && std::isfinite(top_ray_dist) && top_ray_dist > 0.0F)
+    {
+        for (const auto& [fx, fy] : kCenterProbeFractions)
+        {
+            const float px = center.x + extent_x * fx;
+            const float py = center.y + extent_y * fy;
+            const auto hit = bvh.Raycast(
+                asset::Float3IR{.x = px, .y = py, .z = top_origin_z},
+                asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = -1.0F},
+                top_ray_dist);
+            if (!hit || hit->normal.z < 0.5F)
+                continue;
+            const float floor_z = top_origin_z - hit->distance;
+            if (!std::isfinite(floor_z) || !has_clear_headroom(px, py, floor_z))
+                continue;
+            const asset::Float3IR candidate{
+                .x = px, .y = py, .z = floor_z + radius + 0.05F};
+            if (IsFinitePoint(candidate))
+                return candidate;
+        }
+    }
+
+    // 2. Interior/roofed level fallback: pick the closest upward-facing walkable
+    //    triangle centroid to level center, preferring one with verified BVH headroom.
+    bool found_with_headroom = false;
+    float best_headroom_dist2 = std::numeric_limits<float>::infinity();
+    asset::Float3IR best_headroom_spawn{};
+
     bool found_walkable = false;
     float best_dist2 = std::numeric_limits<float>::infinity();
     asset::Float3IR best_spawn{};
@@ -266,20 +400,20 @@ void AppendBoxCollisionTriangles(
     {
         if (!IsFinitePoint(tri.a) || !IsFinitePoint(tri.b) || !IsFinitePoint(tri.c))
             continue;
-        const float abx = tri.b.x - tri.a.x;
-        const float aby = tri.b.y - tri.a.y;
-        const float abz = tri.b.z - tri.a.z;
-        const float acx = tri.c.x - tri.a.x;
-        const float acy = tri.c.y - tri.a.y;
-        const float acz = tri.c.z - tri.a.z;
-        const float nx = aby * acz - abz * acy;
-        const float ny = abz * acx - abx * acz;
-        const float nz = abx * acy - aby * acx;
-        const float len2 = nx * nx + ny * ny + nz * nz;
-        if (!(len2 > 1e-8F) || !std::isfinite(len2))
+        const double abx = static_cast<double>(tri.b.x) - static_cast<double>(tri.a.x);
+        const double aby = static_cast<double>(tri.b.y) - static_cast<double>(tri.a.y);
+        const double abz = static_cast<double>(tri.b.z) - static_cast<double>(tri.a.z);
+        const double acx = static_cast<double>(tri.c.x) - static_cast<double>(tri.a.x);
+        const double acy = static_cast<double>(tri.c.y) - static_cast<double>(tri.a.y);
+        const double acz = static_cast<double>(tri.c.z) - static_cast<double>(tri.a.z);
+        const double nx = aby * acz - abz * acy;
+        const double ny = abz * acx - abx * acz;
+        const double nz = abx * acy - aby * acx;
+        const double len2 = nx * nx + ny * ny + nz * nz;
+        if (!(len2 > 1e-12) || !std::isfinite(len2))
             continue;
-        const float abs_nz = std::fabs(nz) / std::sqrt(len2);
-        if (abs_nz < 0.5F)
+        const double abs_nz = std::fabs(nz) / std::sqrt(len2);
+        if (abs_nz < 0.5)
             continue;
         const asset::Float3IR centroid{
             .x = (tri.a.x + tri.b.x + tri.c.x) / 3.0F,
@@ -291,17 +425,31 @@ void AppendBoxCollisionTriangles(
         const float dx = centroid.x - center.x;
         const float dy = centroid.y - center.y;
         const float dist2 = dx * dx + dy * dy;
-        if (std::isfinite(dist2) && dist2 < best_dist2)
+        if (!std::isfinite(dist2))
+            continue;
+        const asset::Float3IR candidate{
+            .x = centroid.x,
+            .y = centroid.y,
+            .z = centroid.z + radius + 0.05F,
+        };
+        if (!IsFinitePoint(candidate))
+            continue;
+        if (dist2 < best_dist2)
         {
             best_dist2 = dist2;
-            best_spawn = asset::Float3IR{
-                .x = centroid.x,
-                .y = centroid.y,
-                .z = centroid.z + radius + 0.05F,
-            };
+            best_spawn = candidate;
             found_walkable = true;
         }
+        if (dist2 < best_headroom_dist2 &&
+            has_clear_headroom(centroid.x, centroid.y, centroid.z))
+        {
+            best_headroom_dist2 = dist2;
+            best_headroom_spawn = candidate;
+            found_with_headroom = true;
+        }
     }
+    if (found_with_headroom && IsFinitePoint(best_headroom_spawn))
+        return best_headroom_spawn;
     if (found_walkable && IsFinitePoint(best_spawn))
         return best_spawn;
 
@@ -343,6 +491,47 @@ void AppendBoxCollisionTriangles(
         .x = player_pos.x,
         .y = player_pos.y,
         .z = player_pos.z + player_radius * 0.5F,
+    };
+}
+
+[[nodiscard]] asset::Float3IR ComputeClippedSandboxFollowEye(
+    const gameplay::SpatialBvh& bvh, const asset::Float3IR& player_pos,
+    const float player_yaw, const float player_radius,
+    const float follow_distance, const float follow_height,
+    bool* const out_clipped = nullptr) noexcept
+{
+    if (out_clipped != nullptr)
+        *out_clipped = false;
+    const asset::Float3IR target = SandboxFollowTarget(player_pos, player_radius);
+    const asset::Float3IR desired_eye = SandboxFollowEye(
+        player_pos, player_yaw, follow_distance, follow_height);
+    if (bvh.empty() || !IsFinitePoint(target) || !IsFinitePoint(desired_eye))
+        return desired_eye;
+
+    const double dx = static_cast<double>(desired_eye.x) - static_cast<double>(target.x);
+    const double dy = static_cast<double>(desired_eye.y) - static_cast<double>(target.y);
+    const double dz = static_cast<double>(desired_eye.z) - static_cast<double>(target.z);
+    const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(dist) || !(dist > 1e-4))
+        return desired_eye;
+
+    const asset::Float3IR ray_dir{
+        .x = static_cast<float>(dx / dist),
+        .y = static_cast<float>(dy / dist),
+        .z = static_cast<float>(dz / dist),
+    };
+    const auto hit = bvh.Raycast(target, ray_dir, static_cast<float>(dist));
+    if (!hit || !std::isfinite(hit->distance) || !(hit->distance < static_cast<float>(dist)))
+        return desired_eye;
+
+    const float wall_margin = std::min(0.75F, hit->distance * 0.5F);
+    const float pulled_dist = std::max(0.25F, hit->distance - wall_margin);
+    if (out_clipped != nullptr)
+        *out_clipped = true;
+    return asset::Float3IR{
+        .x = target.x + ray_dir.x * pulled_dist,
+        .y = target.y + ray_dir.y * pulled_dist,
+        .z = target.z + ray_dir.z * pulled_dist,
     };
 }
 
@@ -466,22 +655,185 @@ BuildSandboxCheckerTexturePixels() noexcept
     return pixels;
 }
 
-[[nodiscard]] std::vector<std::array<float, 2>> BuildSandboxPlanarUvs(
-    const std::span<const asset::Float3IR> positions,
-    const float uv_scale = 0.125F)
+constexpr std::uint32_t kSandboxHudTextureWidth = 448U;
+constexpr std::uint32_t kSandboxHudTextureHeight = 16U;
+
+[[nodiscard]] std::array<std::uint8_t, 7U> SandboxHudGlyph5x7(const char ch) noexcept
 {
-    std::vector<std::array<float, 2>> uvs;
-    uvs.reserve(positions.size());
-    for (const asset::Float3IR& p : positions)
+    switch (ch)
     {
-        const float u = (p.x + p.z * 0.5F) * uv_scale;
-        const float v = (p.y + p.z * 0.5F) * uv_scale;
-        uvs.push_back(std::array<float, 2>{
-            std::isfinite(u) ? u : 0.0F,
-            std::isfinite(v) ? v : 0.0F,
-        });
+    case '0': return {0x0EU, 0x11U, 0x13U, 0x15U, 0x19U, 0x11U, 0x0EU};
+    case '1': return {0x04U, 0x0CU, 0x04U, 0x04U, 0x04U, 0x04U, 0x0EU};
+    case '2': return {0x0EU, 0x11U, 0x01U, 0x02U, 0x04U, 0x08U, 0x1FU};
+    case '3': return {0x1FU, 0x02U, 0x04U, 0x02U, 0x01U, 0x11U, 0x0EU};
+    case '4': return {0x02U, 0x06U, 0x0AU, 0x12U, 0x1FU, 0x02U, 0x02U};
+    case '5': return {0x1FU, 0x10U, 0x1EU, 0x01U, 0x01U, 0x11U, 0x0EU};
+    case '6': return {0x06U, 0x08U, 0x10U, 0x1EU, 0x11U, 0x11U, 0x0EU};
+    case '7': return {0x1FU, 0x01U, 0x02U, 0x04U, 0x08U, 0x08U, 0x08U};
+    case '8': return {0x0EU, 0x11U, 0x11U, 0x0EU, 0x11U, 0x11U, 0x0EU};
+    case '9': return {0x0EU, 0x11U, 0x11U, 0x0FU, 0x01U, 0x02U, 0x0CU};
+    case 'A': return {0x0EU, 0x11U, 0x11U, 0x1FU, 0x11U, 0x11U, 0x11U};
+    case 'B': return {0x1EU, 0x11U, 0x11U, 0x1EU, 0x11U, 0x11U, 0x1EU};
+    case 'C': return {0x0EU, 0x11U, 0x10U, 0x10U, 0x10U, 0x11U, 0x0EU};
+    case 'D': return {0x1CU, 0x12U, 0x11U, 0x11U, 0x11U, 0x12U, 0x1CU};
+    case 'E': return {0x1FU, 0x10U, 0x10U, 0x1EU, 0x10U, 0x10U, 0x1FU};
+    case 'F': return {0x1FU, 0x10U, 0x10U, 0x1EU, 0x10U, 0x10U, 0x10U};
+    case 'G': return {0x0EU, 0x11U, 0x10U, 0x17U, 0x11U, 0x11U, 0x0FU};
+    case 'H': return {0x11U, 0x11U, 0x11U, 0x1FU, 0x11U, 0x11U, 0x11U};
+    case 'I': return {0x0EU, 0x04U, 0x04U, 0x04U, 0x04U, 0x04U, 0x0EU};
+    case 'J': return {0x07U, 0x02U, 0x02U, 0x02U, 0x02U, 0x12U, 0x0CU};
+    case 'K': return {0x11U, 0x12U, 0x14U, 0x18U, 0x14U, 0x12U, 0x11U};
+    case 'L': return {0x10U, 0x10U, 0x10U, 0x10U, 0x10U, 0x10U, 0x1FU};
+    case 'M': return {0x11U, 0x1BU, 0x15U, 0x15U, 0x11U, 0x11U, 0x11U};
+    case 'N': return {0x11U, 0x19U, 0x15U, 0x13U, 0x11U, 0x11U, 0x11U};
+    case 'O': return {0x0EU, 0x11U, 0x11U, 0x11U, 0x11U, 0x11U, 0x0EU};
+    case 'P': return {0x1EU, 0x11U, 0x11U, 0x1EU, 0x10U, 0x10U, 0x10U};
+    case 'Q': return {0x0EU, 0x11U, 0x11U, 0x11U, 0x15U, 0x12U, 0x0DU};
+    case 'R': return {0x1EU, 0x11U, 0x11U, 0x1EU, 0x14U, 0x12U, 0x11U};
+    case 'S': return {0x0FU, 0x10U, 0x10U, 0x0EU, 0x01U, 0x01U, 0x1EU};
+    case 'T': return {0x1FU, 0x04U, 0x04U, 0x04U, 0x04U, 0x04U, 0x04U};
+    case 'U': return {0x11U, 0x11U, 0x11U, 0x11U, 0x11U, 0x11U, 0x0EU};
+    case 'V': return {0x11U, 0x11U, 0x11U, 0x11U, 0x11U, 0x0AU, 0x04U};
+    case 'W': return {0x11U, 0x11U, 0x11U, 0x15U, 0x15U, 0x1BU, 0x11U};
+    case 'X': return {0x11U, 0x11U, 0x0AU, 0x04U, 0x0AU, 0x11U, 0x11U};
+    case 'Y': return {0x11U, 0x11U, 0x0AU, 0x04U, 0x04U, 0x04U, 0x04U};
+    case 'Z': return {0x1FU, 0x01U, 0x02U, 0x04U, 0x08U, 0x10U, 0x1FU};
+    case '/': return {0x01U, 0x01U, 0x02U, 0x04U, 0x08U, 0x10U, 0x10U};
+    case ':': return {0x00U, 0x04U, 0x04U, 0x00U, 0x04U, 0x04U, 0x00U};
+    case '-': return {0x00U, 0x00U, 0x00U, 0x1FU, 0x00U, 0x00U, 0x00U};
+    case '.': return {0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x0CU, 0x0CU};
+    default:  return {0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
     }
-    return uvs;
+}
+
+void RasterizeSandboxHudRgba8(
+    const std::string_view text, std::vector<std::byte>& pixels) noexcept
+{
+    constexpr std::size_t kExpectedBytes =
+        static_cast<std::size_t>(kSandboxHudTextureWidth) *
+        static_cast<std::size_t>(kSandboxHudTextureHeight) * 4U;
+    if (pixels.size() != kExpectedBytes)
+        return;
+
+    for (std::uint32_t y = 0U; y < kSandboxHudTextureHeight; ++y)
+    {
+        const bool accent_row = (y + 1U == kSandboxHudTextureHeight);
+        for (std::uint32_t x = 0U; x < kSandboxHudTextureWidth; ++x)
+        {
+            const std::size_t idx =
+                (static_cast<std::size_t>(y) * kSandboxHudTextureWidth + x) * 4U;
+            pixels[idx + 0U] = std::byte{accent_row ? 64U : 14U};
+            pixels[idx + 1U] = std::byte{accent_row ? 180U : 22U};
+            pixels[idx + 2U] = std::byte{accent_row ? 224U : 34U};
+            pixels[idx + 3U] = std::byte{accent_row ? 255U : 232U};
+        }
+    }
+
+    constexpr std::uint32_t kStartX = 8U;
+    constexpr std::uint32_t kStartY = 4U;
+    constexpr std::uint32_t kAdvanceX = 6U;
+    std::uint32_t cursor_x = kStartX;
+    for (const char ch : text)
+    {
+        if (cursor_x + 5U >= kSandboxHudTextureWidth)
+            break;
+        const auto rows = SandboxHudGlyph5x7(ch);
+        for (std::uint32_t gy = 0U; gy < 7U; ++gy)
+        {
+            const std::uint8_t bits = rows[gy];
+            const std::uint32_t py = kStartY + gy;
+            if (py >= kSandboxHudTextureHeight)
+                continue;
+            for (std::uint32_t gx = 0U; gx < 5U; ++gx)
+            {
+                if ((bits & (1U << (4U - gx))) == 0U)
+                    continue;
+                const std::uint32_t px = cursor_x + gx;
+                const std::size_t idx =
+                    (static_cast<std::size_t>(py) * kSandboxHudTextureWidth + px) * 4U;
+                pixels[idx + 0U] = std::byte{236U};
+                pixels[idx + 1U] = std::byte{246U};
+                pixels[idx + 2U] = std::byte{255U};
+                pixels[idx + 3U] = std::byte{255U};
+            }
+        }
+        cursor_x += kAdvanceX;
+    }
+}
+
+[[nodiscard]] std::string_view SandboxNpcHudLabel(const gameplay::NpcState state) noexcept
+{
+    switch (state)
+    {
+    case gameplay::NpcState::Patrol:
+        return "PATROL";
+    case gameplay::NpcState::Alerted:
+        return "ALERT";
+    case gameplay::NpcState::Chasing:
+        return "CHASE";
+    case gameplay::NpcState::Searching:
+        return "SEARCH";
+    }
+    return "PATROL";
+}
+
+[[nodiscard]] std::string FormatSandboxHudLine(
+    const std::uint16_t mag, const std::uint16_t reserve,
+    const gameplay::LoadoutSlot slot, const Sandbox3DCameraMode camera_mode,
+    const std::size_t obj_done, const std::size_t obj_total,
+    const float player_hp, const std::string_view npc_label)
+{
+    int slot_num = 1;
+    switch (slot)
+    {
+    case gameplay::LoadoutSlot::Primary:
+        slot_num = 1;
+        break;
+    case gameplay::LoadoutSlot::Sidearm:
+        slot_num = 2;
+        break;
+    case gameplay::LoadoutSlot::Gadget:
+        slot_num = 3;
+        break;
+    case gameplay::LoadoutSlot::Consumable:
+        slot_num = 4;
+        break;
+    }
+
+    std::string_view cam_label = "FOLLOW";
+    switch (camera_mode)
+    {
+    case Sandbox3DCameraMode::ThirdPersonFollow:
+        cam_label = "FOLLOW";
+        break;
+    case Sandbox3DCameraMode::FreeFly:
+        cam_label = "FREE";
+        break;
+    }
+
+    const double hp_double =
+        std::isfinite(player_hp) ? std::clamp(static_cast<double>(player_hp), 0.0, 999.0) : 0.0;
+    const int hp_int = static_cast<int>(hp_double + 0.5);
+
+    std::string line;
+    line.reserve(72U);
+    line += "AMMO ";
+    line += std::to_string(mag);
+    line += '/';
+    line += std::to_string(reserve);
+    line += "  SLOT ";
+    line += std::to_string(slot_num);
+    line += "  CAM ";
+    line += cam_label;
+    line += "  OBJ ";
+    line += std::to_string(obj_done);
+    line += '/';
+    line += std::to_string(obj_total);
+    line += "  HP ";
+    line += std::to_string(hp_int);
+    line += "  NPC ";
+    line += npc_label;
+    return line;
 }
 
 [[nodiscard]] asset::MonoPcm16IR BuildSandboxProceduralAudioClip(
@@ -933,6 +1285,123 @@ OmegaApp::BuildDiagnosticScenePresentation(
         std::in_place, std::move(presentation)};
 }
 
+std::expected<OmegaApp::SandboxBoxProjectedMesh, std::string>
+OmegaApp::BuildSandboxBoxProjectedMesh(
+    const std::span<const asset::Float3IR> positions,
+    const std::span<const std::uint32_t> triangle_indices,
+    const float uv_scale)
+{
+    if (positions.empty() || triangle_indices.size() < 3U ||
+        (triangle_indices.size() % 3U) != 0U)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox box-projected mesh input is empty or misaligned"});
+    }
+    if (!std::isfinite(uv_scale) || !(uv_scale > 0.0F))
+    {
+        return std::unexpected(
+            std::string{"3D sandbox box-projected UV scale must be finite and positive"});
+    }
+    constexpr std::size_t kMaxUnindexedVertices =
+        static_cast<std::size_t>(runtime::RenderMeshPoolConfig{}.maximum_resident_positions);
+    if (triangle_indices.size() > kMaxUnindexedVertices)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox box-projected mesh exceeds vertex budget"});
+    }
+
+    try
+    {
+        SandboxBoxProjectedMesh out;
+        out.positions.reserve(triangle_indices.size());
+        out.uvs.reserve(triangle_indices.size());
+        out.triangle_indices.reserve(triangle_indices.size());
+
+        for (std::size_t i = 0U; i < triangle_indices.size(); i += 3U)
+        {
+            const std::uint32_t i0 = triangle_indices[i + 0U];
+            const std::uint32_t i1 = triangle_indices[i + 1U];
+            const std::uint32_t i2 = triangle_indices[i + 2U];
+            if (i0 >= positions.size() || i1 >= positions.size() || i2 >= positions.size())
+            {
+                return std::unexpected(
+                    std::string{"3D sandbox box-projected mesh index out of range"});
+            }
+            const asset::Float3IR& p0 = positions[i0];
+            const asset::Float3IR& p1 = positions[i1];
+            const asset::Float3IR& p2 = positions[i2];
+            if (!IsFinitePoint(p0) || !IsFinitePoint(p1) || !IsFinitePoint(p2))
+            {
+                return std::unexpected(
+                    std::string{"3D sandbox box-projected mesh vertex is non-finite"});
+            }
+
+            const double e1x = static_cast<double>(p1.x) - static_cast<double>(p0.x);
+            const double e1y = static_cast<double>(p1.y) - static_cast<double>(p0.y);
+            const double e1z = static_cast<double>(p1.z) - static_cast<double>(p0.z);
+            const double e2x = static_cast<double>(p2.x) - static_cast<double>(p0.x);
+            const double e2y = static_cast<double>(p2.y) - static_cast<double>(p0.y);
+            const double e2z = static_cast<double>(p2.z) - static_cast<double>(p0.z);
+            const double nx = e1y * e2z - e1z * e2y;
+            const double ny = e1z * e2x - e1x * e2z;
+            const double nz = e1x * e2y - e1y * e2x;
+            const double ax = std::fabs(nx);
+            const double ay = std::fabs(ny);
+            const double az = std::fabs(nz);
+
+            // Project each triangle along the two non-dominant axes of its face normal:
+            // |nx| -> (y, z), |ny| -> (x, z), |nz| (or degenerate fallback) -> (x, y).
+            const int axis =
+                (std::isfinite(ax) && std::isfinite(ay) && std::isfinite(az))
+                    ? ((ax >= ay && ax >= az && ax > 1e-12)
+                            ? 0
+                            : ((ay >= ax && ay >= az && ay > 1e-12) ? 1 : 2))
+                    : 2;
+
+            const auto project = [axis, uv_scale](const asset::Float3IR& p) -> std::array<float, 2> {
+                float u = 0.0F;
+                float v = 0.0F;
+                if (axis == 0)
+                {
+                    u = p.y * uv_scale;
+                    v = p.z * uv_scale;
+                }
+                else if (axis == 1)
+                {
+                    u = p.x * uv_scale;
+                    v = p.z * uv_scale;
+                }
+                else
+                {
+                    u = p.x * uv_scale;
+                    v = p.y * uv_scale;
+                }
+                return std::array<float, 2>{
+                    std::isfinite(u) ? u : 0.0F,
+                    std::isfinite(v) ? v : 0.0F,
+                };
+            };
+
+            const std::uint32_t base = static_cast<std::uint32_t>(out.positions.size());
+            out.positions.push_back(p0);
+            out.positions.push_back(p1);
+            out.positions.push_back(p2);
+            out.uvs.push_back(project(p0));
+            out.uvs.push_back(project(p1));
+            out.uvs.push_back(project(p2));
+            out.triangle_indices.push_back(base + 0U);
+            out.triangle_indices.push_back(base + 1U);
+            out.triangle_indices.push_back(base + 2U);
+        }
+        return out;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox box-projected mesh allocation failed"});
+    }
+}
+
 std::expected<std::unique_ptr<OmegaApp::DiagnosticScenePresentation>, std::string>
 OmegaApp::BuildSandbox3DScenePresentation(
     SdlGpuHost& host, const asset::LevelSpatialIR* const spatial,
@@ -1092,6 +1561,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
         host, presentation->mesh_handles, presentation->mesh_count);
     SandboxTextureRollbackGuard texture_rollback(
         host, sandbox.environment_texture_handle);
+    SandboxTextureRollbackGuard hud_texture_rollback(
+        host, sandbox.hud_texture_handle);
 
     // Upload the bounded 16x16 RGBA8 project-authored dev-checker albedo texture
     // once for textured UV 3D environment rendering (fail-soft to flat if DXIL unavailable).
@@ -1134,10 +1605,13 @@ OmegaApp::BuildSandbox3DScenePresentation(
         auto canonical_scene = runtime::BuildCanonicalLevelScene(*effective_spatial);
         std::vector<gameplay::CollisionTriangle> level_collision =
             gameplay::BuildLevelCollisionTriangles(*effective_spatial);
+        auto built_level_bvh = gameplay::BuildSpatialBvh(level_collision);
         const std::optional<asset::Float3IR> loaded_spawn =
-            ComputeWalkableLoadedSpawn(level_collision, sandbox.player_params.radius);
+            (built_level_bvh && !built_level_bvh->empty())
+                ? ComputeWalkableLoadedSpawn(*built_level_bvh, sandbox.player_params.radius)
+                : std::nullopt;
         if (canonical_scene && !canonical_scene->cells.empty() &&
-            !level_collision.empty() && loaded_spawn)
+            !level_collision.empty() && built_level_bvh && loaded_spawn)
         {
             for (const runtime::CanonicalLevelSceneCell& cell : canonical_scene->cells)
             {
@@ -1148,11 +1622,16 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 {
                     continue;
                 }
-                const auto uvs = BuildSandboxPlanarUvs(cell.render_mesh.positions);
+                auto projected = BuildSandboxBoxProjectedMesh(
+                    cell.render_mesh.positions, cell.render_mesh.triangle_indices);
+                if (!projected)
+                {
+                    return std::unexpected(std::move(projected.error()));
+                }
                 auto uploaded = host.UploadRenderMesh(runtime::RenderMeshUploadView{
-                    .positions = cell.render_mesh.positions,
-                    .triangle_indices = cell.render_mesh.triangle_indices,
-                    .uvs = uvs,
+                    .positions = projected->positions,
+                    .triangle_indices = projected->triangle_indices,
+                    .uvs = projected->uvs,
                 });
                 if (!uploaded)
                 {
@@ -1170,6 +1649,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
             if (sandbox.environment_mesh_count > 0U)
             {
                 sandbox.collision_triangles = std::move(level_collision);
+                sandbox.collision_bvh = std::move(*built_level_bvh);
                 sandbox.uses_loaded_level_geometry = true;
                 sandbox.uses_cooked_package_geometry = (cooked_scene != nullptr);
                 spawn_origin = *loaded_spawn;
@@ -1195,11 +1675,16 @@ OmegaApp::BuildSandbox3DScenePresentation(
         // top surface at z = 0 and a side cover block for occlusion/wall-slide tests.
         const asset::RenderMeshIR floor_mesh =
             BuildSandboxBoxMesh(-48.0F, 48.0F, -48.0F, 48.0F, -1.0F, 0.0F);
-        const auto floor_uvs = BuildSandboxPlanarUvs(floor_mesh.positions);
+        auto projected_floor = BuildSandboxBoxProjectedMesh(
+            floor_mesh.positions, floor_mesh.triangle_indices);
+        if (!projected_floor)
+        {
+            return std::unexpected(std::move(projected_floor.error()));
+        }
         auto uploaded_floor = host.UploadRenderMesh(runtime::RenderMeshUploadView{
-            .positions = floor_mesh.positions,
-            .triangle_indices = floor_mesh.triangle_indices,
-            .uvs = floor_uvs,
+            .positions = projected_floor->positions,
+            .triangle_indices = projected_floor->triangle_indices,
+            .uvs = projected_floor->uvs,
         });
         if (!uploaded_floor)
         {
@@ -1214,11 +1699,16 @@ OmegaApp::BuildSandbox3DScenePresentation(
 
         const asset::RenderMeshIR cover_mesh =
             BuildSandboxBoxMesh(-22.0F, -14.0F, 8.0F, 12.0F, 0.0F, 12.0F);
-        const auto cover_uvs = BuildSandboxPlanarUvs(cover_mesh.positions);
+        auto projected_cover = BuildSandboxBoxProjectedMesh(
+            cover_mesh.positions, cover_mesh.triangle_indices);
+        if (!projected_cover)
+        {
+            return std::unexpected(std::move(projected_cover.error()));
+        }
         auto uploaded_cover = host.UploadRenderMesh(runtime::RenderMeshUploadView{
-            .positions = cover_mesh.positions,
-            .triangle_indices = cover_mesh.triangle_indices,
-            .uvs = cover_uvs,
+            .positions = projected_cover->positions,
+            .triangle_indices = projected_cover->triangle_indices,
+            .uvs = projected_cover->uvs,
         });
         if (!uploaded_cover)
         {
@@ -1245,6 +1735,13 @@ OmegaApp::BuildSandbox3DScenePresentation(
         });
         AppendBoxCollisionTriangles(
             sandbox.collision_triangles, -22.0F, -14.0F, 8.0F, 12.0F, 0.0F, 12.0F);
+        auto built_arena_bvh = gameplay::BuildSpatialBvh(sandbox.collision_triangles);
+        if (!built_arena_bvh)
+        {
+            return std::unexpected(
+                "3D sandbox spatial BVH build failed: " + built_arena_bvh.error().message);
+        }
+        sandbox.collision_bvh = std::move(*built_arena_bvh);
     }
 
     // Upload the 3 shared project-authored dynamic diagnostic meshes (player, NPC, trigger).
@@ -1279,7 +1776,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
     presentation->mesh_handles[presentation->mesh_count++] = *uploaded_trigger;
     sandbox.trigger_mesh_handle = *uploaded_trigger;
 
-    // Settle the player character onto the walkable surface.
+    // Settle the player character onto the walkable surface using SpatialBvh.
     sandbox.player_state = gameplay::CharacterState{
         .position = spawn_origin,
         .velocity = {},
@@ -1288,9 +1785,9 @@ OmegaApp::BuildSandbox3DScenePresentation(
     constexpr float kSettleDt = 1.0F / 60.0F;
     for (int settle = 0; settle < 20; ++settle)
     {
-        gameplay::SelectNearbyCollisionTriangles(sandbox.collision_triangles,
+        QuerySandboxNearbyTriangles(sandbox.collision_bvh,
             sandbox.player_state.position, sandbox.player_params.radius + 4.0F,
-            sandbox.player_nearby_scratch);
+            sandbox.bvh_query_scratch, sandbox.player_nearby_scratch);
         sandbox.player_state = gameplay::StepCharacter(sandbox.player_state,
             gameplay::CharacterInput{}, sandbox.player_params,
             sandbox.player_nearby_scratch, kSettleDt);
@@ -1344,9 +1841,9 @@ OmegaApp::BuildSandbox3DScenePresentation(
     };
     for (int settle = 0; settle < 20; ++settle)
     {
-        gameplay::SelectNearbyCollisionTriangles(sandbox.collision_triangles,
+        QuerySandboxNearbyTriangles(sandbox.collision_bvh,
             npc.character.position, sandbox.player_params.radius + 4.0F,
-            sandbox.npc_nearby_scratch);
+            sandbox.bvh_query_scratch, sandbox.npc_nearby_scratch);
         npc.character = gameplay::StepCharacter(npc.character,
             gameplay::CharacterInput{}, sandbox.player_params,
             sandbox.npc_nearby_scratch, kSettleDt);
@@ -1379,12 +1876,77 @@ OmegaApp::BuildSandbox3DScenePresentation(
     npc.current_waypoint = 0U;
     sandbox.npc_count = 1U;
 
-    const asset::Float3IR follow_eye = SandboxFollowEye(
-        sandbox.player_state.position, sandbox.player_yaw,
-        sandbox.follow_distance, sandbox.follow_height);
+    bool initial_clipped = false;
+    const asset::Float3IR follow_eye = ComputeClippedSandboxFollowEye(
+        sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
+        sandbox.player_params.radius, sandbox.follow_distance, sandbox.follow_height,
+        &initial_clipped);
+    sandbox.active_camera_eye = follow_eye;
+    sandbox.follow_camera_clipped = initial_clipped;
     const asset::Float3IR follow_target = SandboxFollowTarget(
         sandbox.player_state.position, sandbox.player_params.radius);
     sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(follow_eye, follow_target);
+
+    // Upload the compact project-authored 2D HUD strip texture once; later frames
+    // update it in-place via UpdateRgba8Texture when HUD text changes.
+    try
+    {
+        sandbox.hud_pixels.assign(
+            static_cast<std::size_t>(kSandboxHudTextureWidth) *
+                static_cast<std::size_t>(kSandboxHudTextureHeight) * 4U,
+            std::byte{0U});
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox HUD backing allocation failed"});
+    }
+    const std::optional<gameplay::InventoryItem> initial_item =
+        gameplay::GetActiveItem(sandbox.loadout);
+    sandbox.hud_last_text = FormatSandboxHudLine(
+        initial_item ? initial_item->magazine_ammo : std::uint16_t{0U},
+        initial_item ? initial_item->reserve_ammo : std::uint16_t{0U},
+        sandbox.loadout.active_slot, sandbox.camera_mode, 0U,
+        kSandboxDiagnosticObjectives.size(), sandbox.player_health.hitpoints,
+        SandboxNpcHudLabel(sandbox.npcs[0U].awareness.state));
+    RasterizeSandboxHudRgba8(sandbox.hud_last_text, sandbox.hud_pixels);
+    auto uploaded_hud = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+        .width = kSandboxHudTextureWidth,
+        .height = kSandboxHudTextureHeight,
+        .pixels = sandbox.hud_pixels,
+    });
+    if (!uploaded_hud)
+    {
+        return std::unexpected(
+            "3D sandbox HUD texture upload failed: " + uploaded_hud.error());
+    }
+    sandbox.hud_texture_handle = *uploaded_hud;
+    const std::array hud_commands{
+        runtime::RenderTextureBlitCommand{
+            .texture = sandbox.hud_texture_handle,
+            .source = {
+                .left = 0U,
+                .top = 0U,
+                .right = runtime::kNormalizedRenderExtent,
+                .bottom = runtime::kNormalizedRenderExtent,
+            },
+            .destination = {
+                .left = 0U,
+                .top = 0U,
+                .right = runtime::kNormalizedRenderExtent,
+                .bottom = 3584U,
+            },
+            .fit_mode = runtime::RenderTextureFitMode::Stretch,
+            .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+        },
+    };
+    auto created_hud_draw_list = runtime::RenderDrawList::Create(hud_commands);
+    if (!created_hud_draw_list)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox HUD draw-list creation failed"});
+    }
+    sandbox.hud_draw_list = std::move(*created_hud_draw_list);
 
     // Build initial camera and draw list atomically before committing.
     const auto view_to_clip = runtime::PerspectiveProjection(
@@ -1485,6 +2047,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
     presentation->camera = initial_camera;
     presentation->environment_command_count = sandbox.environment_mesh_count;
     presentation->draw_list = std::move(*created_draw_list);
+    presentation->overlay_draw_list = sandbox.hud_draw_list;
+    hud_texture_rollback.Dismiss();
     texture_rollback.Dismiss();
     rollback.Dismiss();
 
@@ -1494,9 +2058,11 @@ OmegaApp::BuildSandbox3DScenePresentation(
             "project-authored 3D sandbox ready: env_meshes=" +
                 std::to_string(sandbox.environment_mesh_count) +
                 " collision_tris=" + std::to_string(sandbox.collision_triangles.size()) +
+                " bvh_nodes=" + std::to_string(sandbox.collision_bvh.node_count()) +
                 " npcs=" + std::to_string(sandbox.npc_count) +
                 " triggers=" + std::to_string(sandbox.trigger_count) +
                 " textured=" + (sandbox.environment_texture_handle.valid() ? "yes" : "no") +
+                " hud=" + (sandbox.hud_texture_handle.valid() ? "yes" : "no") +
                 " source=" +
                 (sandbox.uses_cooked_package_geometry
                         ? "cooked-package"
@@ -1513,14 +2079,15 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
     const runtime::FrontEndPresentationMode presentation_mode,
     std::optional<std::filesystem::path> opening_movie_path,
     const bool canonical_level_view, const bool sandbox_3d,
-    std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene)
+    std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene,
+    std::optional<std::filesystem::path> cooked_sandbox_path)
 {
     OMEGA_DEBUG_BREAK_SUBSYSTEM_ENTRY("omega_app_host");
     return CreateWithTextureConfig(std::move(config), settings, std::move(content),
         std::make_unique<NativePersistence>(std::move(native_persistence)),
         debug_device, {}, std::move(opening_movie_path), presentation_mode,
         canonical_level_view, std::nullopt, sandbox_3d,
-        std::move(cooked_sandbox_scene));
+        std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path));
 }
 
 std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore config,
@@ -1529,7 +2096,8 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
     const runtime::FrontEndPresentationMode presentation_mode,
     asset::OpeningMovieSource opening_movie_source,
     const bool canonical_level_view, const bool sandbox_3d,
-    std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene)
+    std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene,
+    std::optional<std::filesystem::path> cooked_sandbox_path)
 {
     return CreateWithTextureConfigAndOpeningMoviePlayback(std::move(config), settings,
         std::move(content),
@@ -1537,7 +2105,7 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
         std::nullopt,
         std::optional<asset::OpeningMovieSource>{std::move(opening_movie_source)}, nullptr,
         presentation_mode, canonical_level_view, std::nullopt, sandbox_3d,
-        std::move(cooked_sandbox_scene));
+        std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path));
 }
 
 std::expected<OmegaApp, std::string> OmegaApp::CreateWithTextureConfig(
@@ -1550,13 +2118,14 @@ std::expected<OmegaApp, std::string> OmegaApp::CreateWithTextureConfig(
     const bool canonical_level_view,
     const std::optional<runtime::RenderMeshPoolConfig> mesh_config,
     const bool sandbox_3d,
-    std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene)
+    std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene,
+    std::optional<std::filesystem::path> cooked_sandbox_path)
 {
     return CreateWithTextureConfigAndOpeningMoviePlayback(std::move(config),
         settings, std::move(content), std::move(native_persistence), debug_device,
         texture_config, std::move(opening_movie_path), std::nullopt, nullptr,
         presentation_mode, canonical_level_view, mesh_config, sandbox_3d,
-        std::move(cooked_sandbox_scene));
+        std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path));
 }
 
 std::expected<OmegaApp, std::string>
@@ -1572,7 +2141,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
     const bool canonical_level_view,
     const std::optional<runtime::RenderMeshPoolConfig> mesh_config,
     const bool sandbox_3d,
-    std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene)
+    std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene,
+    std::optional<std::filesystem::path> cooked_sandbox_path)
 {
     if (presentation_mode != runtime::FrontEndPresentationMode::RetailRequired &&
         presentation_mode !=
@@ -1604,6 +2174,11 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
     {
         return std::unexpected(
             std::string{"cooked sandbox scene requires 3D sandbox"});
+    }
+    if (cooked_sandbox_path && !sandbox_3d)
+    {
+        return std::unexpected(
+            std::string{"cooked sandbox path requires 3D sandbox"});
     }
     if (cooked_sandbox_scene &&
         (content.game_data || content.level_content ||
@@ -2028,6 +2603,11 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     .device = runtime::InputDevice::Keyboard,
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_2),
                     .action = kSandboxSelectSidearmAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_F5),
+                    .action = kSandboxReloadCookedPackageAction,
                 },
             };
             for (const runtime::InputBinding& binding : sandbox_3d_bindings)
@@ -2807,7 +3387,7 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         std::move(diagnostic_controls_draw_list),
         std::move(diagnostic_asset_topology_draw_list), content_stage,
         front_end_startup_model, presentation_mode, canonical_level_view,
-        std::nullopt, sandbox_3d);
+        std::nullopt, sandbox_3d, std::move(cooked_sandbox_path));
 
     auto adopted = app.AdoptLevelContent(
         std::move(content_owner), std::move(diagnostic_scene_overlay_draw_list),
@@ -2854,7 +3434,8 @@ OmegaApp::OmegaApp(
     const bool canonical_level_viewer_enabled,
     std::optional<runtime::CanonicalLevelViewerModel>
         canonical_level_viewer_model,
-    const bool sandbox_3d_enabled) noexcept
+    const bool sandbox_3d_enabled,
+    std::optional<std::filesystem::path> cooked_sandbox_path) noexcept
     : native_persistence_(std::move(native_persistence)), config_(std::move(config)), content_(std::move(content)),
       stderr_sink_(std::move(stderr_sink)), ring_sink_(std::move(ring_sink)), log_(std::move(log)),
       jobs_(std::move(jobs)), assets_(std::move(assets)), frame_scheduler_(std::move(frame_scheduler)),
@@ -2894,7 +3475,8 @@ OmegaApp::OmegaApp(
           native_persistence_ != nullptr),
       canonical_level_viewer_enabled_(canonical_level_viewer_enabled),
       canonical_level_viewer_model_(std::move(canonical_level_viewer_model)),
-      sandbox_3d_enabled_(sandbox_3d_enabled)
+      sandbox_3d_enabled_(sandbox_3d_enabled),
+      cooked_sandbox_path_(std::move(cooked_sandbox_path))
 {
 }
 
@@ -3036,15 +3618,17 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
     {
         if (presentation->sandbox->audio_mixer)
             presentation->sandbox->audio_mixer->StopAll();
-        const runtime::RenderTextureHandle env_texture =
-            presentation->sandbox->environment_texture_handle;
-        presentation->sandbox->environment_texture_handle = {};
-        if (host_ != nullptr && env_texture.valid())
-        {
+        presentation->sandbox->hud_draw_list = {};
+        auto release_sandbox_texture = [&](runtime::RenderTextureHandle& handle,
+                                           const std::string_view label) noexcept {
+            const runtime::RenderTextureHandle released = handle;
+            handle = {};
+            if (host_ == nullptr || !released.valid())
+                return;
             bool release_failed = false;
             try
             {
-                release_failed = !host_->ReleaseTexture(env_texture);
+                release_failed = !host_->ReleaseTexture(released);
             }
             catch (...)
             {
@@ -3055,13 +3639,18 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
                 try
                 {
                     log_->Warning("shutdown",
-                        "3D sandbox environment texture release failed; SDL/GPU host cleanup will retry");
+                        std::string(label) +
+                            " release failed; SDL/GPU host cleanup will retry");
                 }
                 catch (...)
                 {
                 }
             }
-        }
+        };
+        release_sandbox_texture(presentation->sandbox->hud_texture_handle,
+            "3D sandbox HUD texture");
+        release_sandbox_texture(presentation->sandbox->environment_texture_handle,
+            "3D sandbox environment texture");
     }
     presentation->sandbox.reset();
     presentation->environment_command_count = 0U;
@@ -3255,9 +3844,29 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
             log_->Error("startup", created_sandbox.error());
             return std::unexpected(std::move(created_sandbox.error()));
         }
+        if (cooked_sandbox_path_ && cooked_ptr != nullptr)
+        {
+            if (!cooked_asset_cache_)
+            {
+                if (auto created_cache = runtime::CookedAssetCache::Create())
+                    cooked_asset_cache_.emplace(std::move(*created_cache));
+            }
+            if (cooked_asset_cache_)
+            {
+                if (auto published = cooked_asset_cache_->PublishFile(*cooked_sandbox_path_))
+                {
+                    (*created_sandbox)->sandbox->cooked_cache_generation = *published;
+                }
+                else
+                {
+                    log_->Warning("sandbox_3d",
+                        "initial cooked asset cache publish skipped; F5 reload remains available");
+                }
+            }
+        }
         diagnostic_scene_presentation_ = std::move(*created_sandbox);
-        diagnostic_scene_presentation_->overlay_draw_list =
-            std::move(scene_overlay_draw_list);
+        // 3D sandbox uses its own project-authored 2D HUD strip (overlay_draw_list),
+        // never the legacy 2D DiagnosticPlay magenta actor marker overlay.
         return {};
     }
 
@@ -3300,8 +3909,11 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
         return std::unexpected(std::move(created_scene_presentation.error()));
     }
     diagnostic_scene_presentation_ = std::move(*created_scene_presentation);
+    // Suppress the legacy 2D magenta actor/objective marker overlay in canonical
+    // 3D level viewer mode while preserving it for legacy spatial DiagnosticPlay.
     diagnostic_scene_presentation_->overlay_draw_list =
-        std::move(scene_overlay_draw_list);
+        next_canonical_viewer ? runtime::RenderDrawList{}
+                              : std::move(scene_overlay_draw_list);
     canonical_level_viewer_model_ = std::move(next_canonical_viewer);
     return {};
 }
@@ -4323,6 +4935,16 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 sandbox_frame_input.select_slot = gameplay::LoadoutSlot::Primary;
             else if (input_snapshot.WasPressed(kSandboxSelectSidearmAction))
                 sandbox_frame_input.select_slot = gameplay::LoadoutSlot::Sidearm;
+            if (input_snapshot.WasPressed(kSandboxReloadCookedPackageAction) &&
+                cooked_sandbox_path_.has_value())
+            {
+                auto reloaded_pkg = ReloadCookedSandboxPackage();
+                if (!reloaded_pkg && log_ != nullptr)
+                {
+                    log_->Warning("sandbox_3d",
+                        "cooked sandbox package F5 reload failed; preserving live scene");
+                }
+            }
             if (plan.simulation_steps == 0U)
             {
                 if (sandbox_frame_input.toggle_camera_mode)
@@ -5941,8 +6563,24 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
     diagnostic_actor_draw_list_ = std::move(*created);
     if (diagnostic_scene_presentation_)
     {
-        diagnostic_scene_presentation_->overlay_draw_list =
-            std::move(*created_scene_overlay);
+        if (sandbox_3d_active())
+        {
+            // Keep the project-authored 2D HUD strip; never draw legacy 2D
+            // DiagnosticPlay magenta markers over the 3D sandbox view.
+            diagnostic_scene_presentation_->overlay_draw_list =
+                diagnostic_scene_presentation_->sandbox->hud_draw_list;
+        }
+        else if (canonical_level_viewer_active())
+        {
+            // Suppress legacy 2D DiagnosticPlay magenta markers over the 3D
+            // canonical level viewer.
+            diagnostic_scene_presentation_->overlay_draw_list = {};
+        }
+        else
+        {
+            diagnostic_scene_presentation_->overlay_draw_list =
+                std::move(*created_scene_overlay);
+        }
         if (refresh_scene_draw_list)
         {
             diagnostic_scene_presentation_->draw_list =
@@ -6398,15 +7036,25 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .npc_shots_fired = s.npc_shots_fired,
         .level_mesh_count = static_cast<std::uint32_t>(s.environment_mesh_count),
         .collision_triangle_count = s.collision_triangles.size(),
+        .bvh_active = !s.collision_bvh.empty(),
+        .bvh_node_count = s.collision_bvh.node_count(),
+        .active_camera_eye = s.active_camera_eye,
+        .follow_camera_clipped = s.follow_camera_clipped,
         .uses_loaded_level_geometry = s.uses_loaded_level_geometry,
         .uses_cooked_package_geometry = s.uses_cooked_package_geometry,
         .environment_textured = s.environment_texture_handle.valid(),
+        .hud_active = s.hud_texture_handle.valid() && !s.hud_draw_list.empty(),
+        .hud_update_count = s.hud_update_count,
+        .hud_text = s.hud_last_text,
         .input_profile_conflict_free = s.input_profile_conflict_free,
         .audio_active_voices = s.audio_mixer ? s.audio_mixer->ActiveVoiceCount() : 0U,
         .audio_voices_triggered = s.audio_voices_triggered,
         .audio_mixed_frames = s.audio_mixed_frames,
         .audio_nonzero_samples = s.audio_nonzero_samples,
         .uses_cooked_audio_clip = s.uses_cooked_audio_clip,
+        .cooked_cache_generation = s.cooked_cache_generation,
+        .cooked_reload_count = s.cooked_reload_count,
+        .campaign_progress_saves = s.campaign_progress_saves,
         .completed_steps = s.completed_steps,
     };
 }
@@ -6427,9 +7075,10 @@ std::expected<void, std::string> OmegaApp::SetSandbox3DCameraMode(
     if (mode == Sandbox3DCameraMode::FreeFly &&
         prior_mode != Sandbox3DCameraMode::FreeFly)
     {
-        const asset::Float3IR eye = SandboxFollowEye(
-            sandbox.player_state.position, sandbox.player_yaw,
-            sandbox.follow_distance, sandbox.follow_height);
+        const asset::Float3IR eye = ComputeClippedSandboxFollowEye(
+            sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
+            sandbox.player_params.radius, sandbox.follow_distance,
+            sandbox.follow_height);
         const asset::Float3IR target = SandboxFollowTarget(
             sandbox.player_state.position, sandbox.player_params.radius);
         sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(eye, target);
@@ -6483,9 +7132,10 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
     {
         if (sandbox.camera_mode == Sandbox3DCameraMode::ThirdPersonFollow)
         {
-            const asset::Float3IR eye = SandboxFollowEye(
-                sandbox.player_state.position, sandbox.player_yaw,
-                sandbox.follow_distance, sandbox.follow_height);
+            const asset::Float3IR eye = ComputeClippedSandboxFollowEye(
+                sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
+                sandbox.player_params.radius, sandbox.follow_distance,
+                sandbox.follow_height);
             const asset::Float3IR target = SandboxFollowTarget(
                 sandbox.player_state.position, sandbox.player_params.radius);
             sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(eye, target);
@@ -6529,12 +7179,19 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     }
 
-    // Step kinematic player character against retained broadphase scratch.
+    // Step kinematic player character against SpatialBvh broadphase scratch.
+    const double raw_player_cull =
+        static_cast<double>(sandbox.player_params.radius) +
+        static_cast<double>(sandbox.player_params.move_speed) *
+            static_cast<double>(dt) +
+        2.0;
     const float player_cull_radius =
-        sandbox.player_params.radius + sandbox.player_params.move_speed * dt + 2.0F;
-    gameplay::SelectNearbyCollisionTriangles(sandbox.collision_triangles,
+        std::isfinite(raw_player_cull)
+            ? static_cast<float>(std::clamp(raw_player_cull, 1.0, 256.0))
+            : 256.0F;
+    QuerySandboxNearbyTriangles(sandbox.collision_bvh,
         sandbox.player_state.position, player_cull_radius,
-        sandbox.player_nearby_scratch);
+        sandbox.bvh_query_scratch, sandbox.player_nearby_scratch);
     sandbox.player_state = gameplay::StepCharacter(sandbox.player_state,
         player_move_input, sandbox.player_params, sandbox.player_nearby_scratch, dt);
 
@@ -6550,6 +7207,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
     }
 
     // Step project-authored world-space mission triggers.
+    bool objectives_progressed = false;
     if (sandbox.trigger_count > 0U)
     {
         const gameplay::MissionTriggerResult trigger_result =
@@ -6561,6 +7219,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         if (trigger_result.changed)
         {
             sandbox.objectives = trigger_result.state;
+            objectives_progressed = true;
             if (sandbox.audio_mixer && !sandbox.objective_cue_clip.IsNull())
             {
                 if (sandbox.audio_mixer->Play(sandbox.objective_cue_clip,
@@ -6625,13 +7284,16 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             }
             const asset::Float3IR aim_direction =
                 SandboxPlayerForward(sandbox.player_yaw);
+            QuerySandboxRayOccluders(sandbox.collision_bvh,
+                sandbox.player_state.position, aim_direction, 60.0F,
+                sandbox.bvh_query_scratch, sandbox.hitscan_occluder_scratch);
             const gameplay::HitscanResult hit = gameplay::ResolveHitscan(
                 sandbox.player_state.position, aim_direction,
                 std::span<const asset::Float3IR>{
                     target_positions.data(), sandbox.npc_count},
                 std::span<const bool>{target_alive.data(), sandbox.npc_count},
                 sandbox.player_params.radius * 1.25F, 60.0F,
-                sandbox.collision_triangles);
+                sandbox.hitscan_occluder_scratch);
             if (hit.hit && hit.target < sandbox.npc_count)
             {
                 ++sandbox.player_hits_landed;
@@ -6659,6 +7321,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                     if (completed)
                     {
                         sandbox.objectives = completed->state;
+                        objectives_progressed = true;
                         if (sandbox.audio_mixer &&
                             !sandbox.objective_cue_clip.IsNull())
                         {
@@ -6692,8 +7355,9 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
         const float npc_cull_radius = std::max(
             npc.vision.range, sandbox.player_params.radius + 8.0F);
-        gameplay::SelectNearbyCollisionTriangles(sandbox.collision_triangles,
-            npc.character.position, npc_cull_radius, sandbox.npc_nearby_scratch);
+        QuerySandboxNearbyTriangles(sandbox.collision_bvh,
+            npc.character.position, npc_cull_radius,
+            sandbox.bvh_query_scratch, sandbox.npc_nearby_scratch);
 
         npc.sees_player = sandbox.player_health.alive &&
             gameplay::NpcSeesPlayer(npc.character.position, npc.facing,
@@ -6800,6 +7464,9 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     }
 
+    if (objectives_progressed)
+        TryPersistSandboxCampaignProgress();
+
     ++sandbox.completed_steps;
     return {};
 }
@@ -6808,23 +7475,28 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
 {
     if (!sandbox_3d_active())
         return std::unexpected(std::string{"3D sandbox is not active"});
-    const Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
+    Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
 
     const auto view_to_clip = runtime::PerspectiveProjection(
         sandbox.fov_radians, sandbox.aspect_ratio, sandbox.near_plane, sandbox.far_plane);
     std::optional<asset::Matrix4x4IR> world_to_view;
+    asset::Float3IR resolved_eye = sandbox.active_camera_eye;
+    bool resolved_clipped = false;
     if (sandbox.camera_mode == Sandbox3DCameraMode::ThirdPersonFollow)
     {
-        const asset::Float3IR eye = SandboxFollowEye(
-            sandbox.player_state.position, sandbox.player_yaw,
-            sandbox.follow_distance, sandbox.follow_height);
+        resolved_eye = ComputeClippedSandboxFollowEye(
+            sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
+            sandbox.player_params.radius, sandbox.follow_distance,
+            sandbox.follow_height, &resolved_clipped);
         const asset::Float3IR target = SandboxFollowTarget(
             sandbox.player_state.position, sandbox.player_params.radius);
         world_to_view = runtime::LookAtViewMatrix(
-            eye, target, asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F});
+            resolved_eye, target, asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F});
     }
     else
     {
+        resolved_eye = sandbox.free_fly_pose.position;
+        resolved_clipped = false;
         world_to_view = SandboxFreeFlyViewMatrix(sandbox.free_fly_pose);
     }
     if (!view_to_clip || !world_to_view)
@@ -6832,6 +7504,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         return std::unexpected(
             std::string{"3D sandbox camera matrix composition failed"});
     }
+    sandbox.active_camera_eye = resolved_eye;
+    sandbox.follow_camera_clipped = resolved_clipped;
     const asset::SceneCameraIR next_camera{
         .world_to_view = *world_to_view,
         .view_to_clip = *view_to_clip,
@@ -6934,6 +7608,53 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
     }
     diagnostic_scene_presentation_->camera = next_camera;
     diagnostic_scene_presentation_->draw_list = std::move(*created_draw_list);
+
+    // Update the project-authored 2D HUD strip texture in-place only when its
+    // live state line changed, keeping zero resident leaks and zero idle churn.
+    if (host_ != nullptr && sandbox.hud_texture_handle.valid() &&
+        !sandbox.hud_pixels.empty())
+    {
+        const std::optional<gameplay::InventoryItem> active_item =
+            gameplay::GetActiveItem(sandbox.loadout);
+        std::size_t completed_objectives = 0U;
+        for (std::size_t i = 0U; i < kSandboxDiagnosticObjectives.size(); ++i)
+        {
+            if (sandbox.objectives.status[i] == gameplay::ObjectiveStatus::Complete)
+                ++completed_objectives;
+        }
+        std::string_view npc_label = "CLEAR";
+        for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
+        {
+            if (sandbox.npcs[i].health.alive)
+            {
+                npc_label = SandboxNpcHudLabel(sandbox.npcs[i].awareness.state);
+                break;
+            }
+        }
+        std::string next_hud_text = FormatSandboxHudLine(
+            active_item ? active_item->magazine_ammo : std::uint16_t{0U},
+            active_item ? active_item->reserve_ammo : std::uint16_t{0U},
+            sandbox.loadout.active_slot, sandbox.camera_mode,
+            completed_objectives, kSandboxDiagnosticObjectives.size(),
+            sandbox.player_health.hitpoints, npc_label);
+        if (next_hud_text != sandbox.hud_last_text)
+        {
+            RasterizeSandboxHudRgba8(next_hud_text, sandbox.hud_pixels);
+            auto updated_hud = host_->UpdateRgba8Texture(
+                sandbox.hud_texture_handle,
+                runtime::Rgba8TextureUploadView{
+                    .width = kSandboxHudTextureWidth,
+                    .height = kSandboxHudTextureHeight,
+                    .pixels = sandbox.hud_pixels,
+                });
+            if (updated_hud)
+            {
+                sandbox.hud_last_text = std::move(next_hud_text);
+                ++sandbox.hud_update_count;
+            }
+        }
+        diagnostic_scene_presentation_->overlay_draw_list = sandbox.hud_draw_list;
+    }
     return {};
 }
 
@@ -6944,5 +7665,203 @@ std::expected<void, std::string> OmegaApp::StepSandbox3D(
     if (!stepped)
         return std::unexpected(std::move(stepped.error()));
     return RefreshSandbox3DDrawList();
+}
+
+std::expected<runtime::CookedGenerationId, std::string>
+OmegaApp::ReloadCookedSandboxPackage()
+{
+    if (!sandbox_3d_active() || host_ == nullptr)
+        return std::unexpected(std::string{"3D sandbox is not active"});
+    if (!cooked_sandbox_path_.has_value())
+    {
+        return std::unexpected(
+            std::string{"3D sandbox has no cooked package path to reload"});
+    }
+
+    if (!cooked_asset_cache_)
+    {
+        auto created_cache = runtime::CookedAssetCache::Create();
+        if (!created_cache)
+        {
+            return std::unexpected(
+                "3D sandbox cooked asset cache init failed: " +
+                std::string(created_cache.error().message));
+        }
+        cooked_asset_cache_.emplace(std::move(*created_cache));
+    }
+
+    // Retire prior inactive generations before publishing so repeated F5
+    // hot-reloads never hit maximum_generations.
+    static_cast<void>(cooked_asset_cache_->RetireOldGenerations());
+
+    auto published = cooked_asset_cache_->PublishFile(*cooked_sandbox_path_);
+    if (!published)
+    {
+        return std::unexpected(
+            "3D sandbox cooked package reload [" +
+            std::string(runtime::CookedCacheErrorCodeName(published.error().code)) +
+            "]: " + std::string(published.error().message));
+    }
+
+    auto loaded_scene =
+        runtime::LoadCookedSandboxSceneFromFile(*cooked_sandbox_path_);
+    if (!loaded_scene)
+    {
+        return std::unexpected(
+            "3D sandbox cooked package scene load failed: " + loaded_scene.error());
+    }
+    const auto active_snapshot = cooked_asset_cache_->ActiveSnapshot();
+    if (!active_snapshot ||
+        static_cast<std::size_t>(loaded_scene->total_package_chunks) !=
+            active_snapshot->ChunkCount())
+    {
+        return std::unexpected(
+            std::string{"3D sandbox cooked package changed during reload"});
+    }
+
+    // Build the entire replacement presentation BEFORE releasing the prior one
+    // so any GPU upload or geometry error preserves the live scene untouched.
+    auto candidate = BuildSandbox3DScenePresentation(
+        *host_, nullptr, &*loaded_scene, log_.get());
+    if (!candidate)
+    {
+        return std::unexpected(std::move(candidate.error()));
+    }
+
+    const std::uint32_t prior_reload_count =
+        diagnostic_scene_presentation_->sandbox->cooked_reload_count;
+    const std::uint32_t prior_campaign_saves =
+        diagnostic_scene_presentation_->sandbox->campaign_progress_saves;
+    (*candidate)->sandbox->cooked_cache_generation = *published;
+    (*candidate)->sandbox->cooked_reload_count = prior_reload_count + 1U;
+    (*candidate)->sandbox->campaign_progress_saves = prior_campaign_saves;
+
+    std::unique_ptr<DiagnosticScenePresentation> prior_presentation =
+        std::move(diagnostic_scene_presentation_);
+    diagnostic_scene_presentation_ = std::move(*candidate);
+    ReleaseDiagnosticScenePresentation(prior_presentation);
+    static_cast<void>(cooked_asset_cache_->RetireOldGenerations());
+
+    if (log_ != nullptr)
+    {
+        log_->Info("sandbox_3d",
+            "reloaded cooked sandbox package: generation=" +
+                std::to_string(*published) +
+                " env_meshes=" +
+                std::to_string(
+                    diagnostic_scene_presentation_->sandbox->environment_mesh_count) +
+                " collision_tris=" +
+                std::to_string(
+                    diagnostic_scene_presentation_->sandbox->collision_triangles.size()));
+    }
+    return *published;
+}
+
+void OmegaApp::TryPersistSandboxCampaignProgress() noexcept
+{
+    if (!sandbox_3d_active() || native_persistence_ == nullptr ||
+        !ActiveProfileIsConfirmed() || !ActiveCharacterIsConfirmed() ||
+        !active_profile_id_.has_value() || !active_character_id_.has_value())
+    {
+        return;
+    }
+
+    const persistence::SaveDatabaseConfig* const db_config =
+        native_persistence_->database().config();
+    if (db_config == nullptr ||
+        db_config->limits.max_key_bytes < profiles::kCampaignProgressKeyBytes)
+    {
+        return;
+    }
+
+    try
+    {
+        Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
+        profiles::CampaignProgressStore store(native_persistence_->database());
+        auto existing = store.Load(*active_profile_id_, *active_character_id_);
+        if (!existing)
+            return;
+
+        profiles::CampaignProgress progress =
+            existing->has_value() ? (*existing)->progress : profiles::CampaignProgress{};
+        const std::optional<std::uint64_t> expected_revision =
+            existing->has_value()
+                ? std::optional<std::uint64_t>{(*existing)->revision}
+                : std::nullopt;
+
+        std::uint32_t checkpoint_mask = 0U;
+        std::uint32_t completed_count = 0U;
+        for (std::size_t i = 0U; i < kSandboxDiagnosticObjectives.size(); ++i)
+        {
+            if (sandbox.objectives.status[i] == gameplay::ObjectiveStatus::Complete)
+            {
+                checkpoint_mask |= (std::uint32_t{1U} << i);
+                ++completed_count;
+            }
+        }
+        const gameplay::MissionOutcome outcome =
+            gameplay::EvaluateMissionOutcome(kSandboxDiagnosticMission, sandbox.objectives);
+        const profiles::MissionProgressStatus status =
+            outcome == gameplay::MissionOutcome::Succeeded
+                ? profiles::MissionProgressStatus::Completed
+                : profiles::MissionProgressStatus::Unlocked;
+        const std::uint32_t score =
+            sandbox.player_hits_landed * 100U + completed_count * 250U;
+
+        std::uint64_t timestamp_ms = 1U;
+        if (first_profile_timestamp_override_for_testing_)
+        {
+            timestamp_ms = *first_profile_timestamp_override_for_testing_;
+        }
+        else
+        {
+            const auto elapsed = std::chrono::system_clock::now().time_since_epoch();
+            if (elapsed > std::chrono::system_clock::duration::zero())
+            {
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+                if (ms > 0)
+                {
+                    timestamp_ms = std::min<std::uint64_t>(
+                        static_cast<std::uint64_t>(ms),
+                        profiles::kCharacterTimestampMaxUnixMilliseconds);
+                }
+            }
+        }
+        progress.updated_unix_milliseconds = timestamp_ms;
+
+        constexpr std::uint16_t kSandboxMissionSlot = 0U;
+        auto it = std::find_if(progress.missions.begin(), progress.missions.end(),
+            [](const profiles::MissionProgressRecord& rec) {
+                return rec.mission_slot == kSandboxMissionSlot;
+            });
+        if (it == progress.missions.end())
+        {
+            progress.missions.push_back(profiles::MissionProgressRecord{
+                .mission_slot = kSandboxMissionSlot,
+                .status = status,
+                .best_score = score,
+                .best_time_milliseconds = 0U,
+                .checkpoint_mask = checkpoint_mask,
+            });
+        }
+        else
+        {
+            if (static_cast<std::uint8_t>(status) > static_cast<std::uint8_t>(it->status))
+                it->status = status;
+            it->best_score = std::max(it->best_score, score);
+            it->checkpoint_mask |= checkpoint_mask;
+        }
+
+        auto saved = store.Save(*active_profile_id_, *active_character_id_,
+            std::move(progress), expected_revision);
+        if (saved)
+        {
+            ++sandbox.campaign_progress_saves;
+        }
+    }
+    catch (...)
+    {
+        // Fail-soft by contract: sandbox play never fails due to optional persistence.
+    }
 }
 } // namespace omega::app

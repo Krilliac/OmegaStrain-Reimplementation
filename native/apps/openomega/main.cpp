@@ -786,7 +786,8 @@ int main(const int argc, char** argv)
                 std::move(*opening_movie_source),
                 options->canonical_level_view,
                 options->sandbox_3d,
-                std::move(cooked_sandbox_scene));
+                std::move(cooked_sandbox_scene),
+                options->cooked_package_path);
         }
         return omega::app::OmegaApp::Create(std::move(*config), *settings,
             std::move(content), std::move(*native_persistence), debug_device,
@@ -794,7 +795,8 @@ int main(const int argc, char** argv)
             std::move(options->opening_movie_path),
             options->canonical_level_view,
             options->sandbox_3d,
-            std::move(cooked_sandbox_scene));
+            std::move(cooked_sandbox_scene),
+            options->cooked_package_path);
     }();
     if (!app)
     {

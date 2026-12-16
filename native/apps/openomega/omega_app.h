@@ -23,11 +23,14 @@
 #include "omega/gameplay/mission_trigger.h"
 #include "omega/gameplay/npc_ai.h"
 #include "omega/gameplay/objective_tracker.h"
+#include "omega/gameplay/spatial_bvh.h"
+#include "omega/profiles/campaign_progress.h"
 #include "omega/runtime/asset_service.h"
 #include "omega/runtime/audio_mixer.h"
 #include "omega/runtime/canonical_level_viewer.h"
 #include "omega/runtime/config_service.h"
 #include "omega/runtime/content_startup.h"
+#include "omega/runtime/cooked_asset_cache.h"
 #include "omega/runtime/cooked_sandbox_loader.h"
 #include "omega/runtime/frame_scheduler.h"
 #include "omega/runtime/free_fly_camera.h"
@@ -119,15 +122,25 @@ struct Sandbox3DSnapshot
     std::uint32_t npc_shots_fired = 0U;
     std::uint32_t level_mesh_count = 0U;
     std::size_t collision_triangle_count = 0U;
+    bool bvh_active = false;
+    std::size_t bvh_node_count = 0U;
+    asset::Float3IR active_camera_eye{};
+    bool follow_camera_clipped = false;
     bool uses_loaded_level_geometry = false;
     bool uses_cooked_package_geometry = false;
     bool environment_textured = false;
+    bool hud_active = false;
+    std::uint64_t hud_update_count = 0U;
+    std::string hud_text{};
     bool input_profile_conflict_free = false;
     std::uint32_t audio_active_voices = 0U;
     std::uint32_t audio_voices_triggered = 0U;
     std::uint64_t audio_mixed_frames = 0U;
     std::uint64_t audio_nonzero_samples = 0U;
     bool uses_cooked_audio_clip = false;
+    runtime::CookedGenerationId cooked_cache_generation = 0U;
+    std::uint32_t cooked_reload_count = 0U;
+    std::uint32_t campaign_progress_saves = 0U;
     std::uint64_t completed_steps = 0U;
 };
 
@@ -143,14 +156,16 @@ public:
         bool debug_device, runtime::FrontEndPresentationMode presentation_mode,
         std::optional<std::filesystem::path> opening_movie_path = std::nullopt,
         bool canonical_level_view = false, bool sandbox_3d = false,
-        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt);
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string> Create(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, NativePersistence native_persistence,
         bool debug_device, runtime::FrontEndPresentationMode presentation_mode,
         asset::OpeningMovieSource opening_movie_source,
         bool canonical_level_view = false, bool sandbox_3d = false,
-        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt);
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt);
 
     // [game/main thread, after all worker clients have stopped]
     ~OmegaApp() noexcept;
@@ -229,6 +244,12 @@ public:
     ToggleSandbox3DCameraMode();
     [[nodiscard]] std::expected<void, std::string> StepSandbox3D(
         const Sandbox3DInput& input, float dt);
+    // [game/main/render thread; no concurrent use] Transactionally reloads the
+    // active --cooked-package OOCOOK01 file through CookedAssetCache::PublishFile,
+    // swapping the live 3D sandbox presentation only on full success and leaving
+    // the active scene untouched on corruption or error.
+    [[nodiscard]] std::expected<runtime::CookedGenerationId, std::string>
+    ReloadCookedSandboxPackage();
 
 private:
     friend struct detail::OmegaAppTestAccess;
@@ -254,6 +275,7 @@ private:
     static constexpr std::uint32_t kSandboxReloadAction = 27U;
     static constexpr std::uint32_t kSandboxSelectPrimaryAction = 28U;
     static constexpr std::uint32_t kSandboxSelectSidearmAction = 29U;
+    static constexpr std::uint32_t kSandboxReloadCookedPackageAction = 30U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -269,7 +291,8 @@ private:
         bool canonical_level_view = false,
         std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
         bool sandbox_3d = false,
-        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt);
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string>
     CreateWithTextureConfigAndOpeningMoviePlayback(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
@@ -284,7 +307,8 @@ private:
         bool canonical_level_view = false,
         std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
         bool sandbox_3d = false,
-        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt);
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt);
 
     struct RunLoopResult
     {
@@ -538,10 +562,15 @@ private:
         std::uint32_t npc_count = 0U;
 
         std::vector<gameplay::CollisionTriangle> collision_triangles{};
-        // Retained per-step broadphase scratch buffers so player and NPC steps
-        // do not reallocate collision candidate vectors every frame.
+        gameplay::SpatialBvh collision_bvh{};
+        // Retained per-step broadphase scratch buffers so player, NPC, and hitscan
+        // steps do not reallocate collision candidate vectors every frame.
+        std::vector<std::uint32_t> bvh_query_scratch{};
         std::vector<gameplay::CollisionTriangle> player_nearby_scratch{};
         std::vector<gameplay::CollisionTriangle> npc_nearby_scratch{};
+        std::vector<gameplay::CollisionTriangle> hitscan_occluder_scratch{};
+        asset::Float3IR active_camera_eye{};
+        bool follow_camera_clipped = false;
 
         std::array<runtime::RenderMeshHandle,
             runtime::kMaximumRenderMeshDrawsPerFrame>
@@ -555,6 +584,11 @@ private:
         std::size_t environment_mesh_count = 0U;
 
         runtime::RenderTextureHandle environment_texture_handle{};
+        runtime::RenderTextureHandle hud_texture_handle{};
+        runtime::RenderDrawList hud_draw_list{};
+        std::vector<std::byte> hud_pixels{};
+        std::string hud_last_text{};
+        std::uint64_t hud_update_count = 0U;
         runtime::RenderMeshHandle player_mesh_handle{};
         runtime::RenderMeshHandle npc_mesh_handle{};
         runtime::RenderMeshHandle trigger_mesh_handle{};
@@ -564,6 +598,9 @@ private:
         std::uint32_t npc_shots_fired = 0U;
         bool uses_loaded_level_geometry = false;
         bool uses_cooked_package_geometry = false;
+        runtime::CookedGenerationId cooked_cache_generation = 0U;
+        std::uint32_t cooked_reload_count = 0U;
+        std::uint32_t campaign_progress_saves = 0U;
         std::uint64_t completed_steps = 0U;
     };
 
@@ -590,6 +627,22 @@ private:
         SdlGpuHost& host, const asset::SceneIR& scene,
         runtime::RenderMeshRasterMode raster_mode =
             runtime::RenderMeshRasterMode::Fill);
+    struct SandboxBoxProjectedMesh
+    {
+        std::vector<asset::Float3IR> positions;
+        std::vector<std::array<float, 2>> uvs;
+        std::vector<std::uint32_t> triangle_indices;
+    };
+
+    // [any thread; reentrant] Unindexes triangle geometry and projects each
+    // face along the two non-dominant axes of its face normal so vertical walls
+    // and horizontal floors receive square checker UVs.
+    [[nodiscard]] static std::expected<SandboxBoxProjectedMesh, std::string>
+    BuildSandboxBoxProjectedMesh(
+        std::span<const asset::Float3IR> positions,
+        std::span<const std::uint32_t> triangle_indices,
+        float uv_scale = 0.125F);
+
     // [game/main/render thread; no concurrent use] Builds the developer-only
     // project-authored --3d-sandbox presentation over loaded spatial geometry or
     // synthetic walkable arena geometry. Rolls back partial GPU uploads on failure.
@@ -615,8 +668,13 @@ private:
     [[nodiscard]] std::expected<void, std::string> StepSandbox3DSimulationOnly(
         const Sandbox3DInput& input, float dt);
     // [game/main/render thread; no concurrent use] Recomputes 3D sandbox camera
-    // matrices and mesh draw commands without re-uploading any GPU meshes.
+    // matrices, in-place 2D HUD texture updates, and mesh draw commands without
+    // re-uploading any GPU meshes.
     [[nodiscard]] std::expected<void, std::string> RefreshSandbox3DDrawList();
+    // [game/main thread; no concurrent use] Fail-soft persistence of project-owned
+    // sandbox objective progress when a confirmed profile+character exists and the
+    // database supports kCampaignProgressKeyBytes. Never fails sandbox play.
+    void TryPersistSandboxCampaignProgress() noexcept;
     // [game/main/render thread; no concurrent use] Clears commands before releasing exact resident
     // generations in reverse upload order. The host remains the final cleanup authority.
     void ReleaseDiagnosticScenePresentation() noexcept;
@@ -670,7 +728,8 @@ private:
         bool canonical_level_viewer_enabled,
         std::optional<runtime::CanonicalLevelViewerModel>
             canonical_level_viewer_model,
-        bool sandbox_3d_enabled) noexcept;
+        bool sandbox_3d_enabled,
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt) noexcept;
 
     // Declaration order is ownership order; destruction is the required reverse order.
     std::unique_ptr<NativePersistence> native_persistence_;
@@ -821,5 +880,9 @@ private:
     // Isolated developer-only project-authored 3D sandbox flag. Active only when
     // presentation_mode_ == DeveloperDiagnostics and explicitly requested via --3d-sandbox.
     bool sandbox_3d_enabled_ = false;
+    // Optional OOCOOK01 file path and transactional generation cache for --cooked-package
+    // F5 / ReloadCookedSandboxPackage hot-reload.
+    std::optional<std::filesystem::path> cooked_sandbox_path_;
+    std::optional<runtime::CookedAssetCache> cooked_asset_cache_;
 };
 } // namespace omega::app

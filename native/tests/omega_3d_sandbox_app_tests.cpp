@@ -1,10 +1,13 @@
 #include "front_end.h"
+#include "native_persistence.h"
 #include "omega_app.h"
 
 #include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/level_ir.h"
 #include "omega/content/game_data_service.h"
 #include "omega/content/level_texture_store.h"
+#include "omega/persistence/save_database.h"
+#include "omega/profiles/campaign_progress.h"
 #include "omega/runtime/config_service.h"
 #include "omega/runtime/content_startup.h"
 #include "omega/runtime/cooked_sandbox_loader.h"
@@ -44,12 +47,57 @@ struct OmegaAppTestAccess final
             runtime::FrontEndPresentationMode::DeveloperDiagnostics,
         const bool canonical_level_view = false,
         const std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
-        std::optional<runtime::CookedSandboxScene> cooked_scene = std::nullopt)
+        std::optional<runtime::CookedSandboxScene> cooked_scene = std::nullopt,
+        std::optional<std::filesystem::path> cooked_path = std::nullopt,
+        std::unique_ptr<NativePersistence> native_persistence = nullptr)
     {
         return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
-            std::move(content), nullptr, debug_device, {}, std::nullopt,
-            presentation_mode, canonical_level_view, mesh_config, true,
-            std::move(cooked_scene));
+            std::move(content), std::move(native_persistence), debug_device, {},
+            std::nullopt, presentation_mode, canonical_level_view, mesh_config, true,
+            std::move(cooked_scene), std::move(cooked_path));
+    }
+
+    [[nodiscard]] static std::expected<OmegaApp::SandboxBoxProjectedMesh, std::string>
+    BuildBoxProjectedMesh(
+        const std::span<const asset::Float3IR> positions,
+        const std::span<const std::uint32_t> triangle_indices,
+        const float uv_scale = 0.125F)
+    {
+        return OmegaApp::BuildSandboxBoxProjectedMesh(
+            positions, triangle_indices, uv_scale);
+    }
+
+    [[nodiscard]] static const runtime::RenderDrawList& ActiveOverlayDrawList(
+        const OmegaApp& app) noexcept
+    {
+        return app.CurrentFrontEndDrawList();
+    }
+
+    [[nodiscard]] static runtime::RenderTextureHandle DiagnosticActorMarkerTexture(
+        const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_actor_marker_texture_;
+    }
+
+    [[nodiscard]] static runtime::RenderTextureHandle SandboxHudTexture(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+            return {};
+        return app.diagnostic_scene_presentation_->sandbox->hud_texture_handle;
+    }
+
+    [[nodiscard]] static std::expected<void, std::string> ApplyCommand(
+        OmegaApp& app, const FrontEndCommand command)
+    {
+        return app.ApplyFrontEndCommand(command);
+    }
+
+    [[nodiscard]] static persistence::SaveDatabase* PersistenceDatabase(
+        OmegaApp& app) noexcept
+    {
+        return app.native_persistence_ ? &app.native_persistence_->database() : nullptr;
     }
 
     [[nodiscard]] static runtime::RenderMeshPoolSnapshot HostMeshSnapshot(
@@ -483,6 +531,16 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                           snap0->active_reserve_ammo == 18U &&
                           snap0->level_mesh_count == 2U &&
                           snap0->collision_triangle_count >= 2U &&
+                          snap0->bvh_active &&
+                          snap0->bvh_node_count >= 1U &&
+                          !snap0->follow_camera_clipped &&
+                          snap0->hud_active &&
+                          snap0->hud_text.find("AMMO 6/18") != std::string::npos &&
+                          snap0->hud_text.find("SLOT 1") != std::string::npos &&
+                          snap0->hud_text.find("CAM FOLLOW") != std::string::npos &&
+                          snap0->hud_text.find("OBJ 0/2") != std::string::npos &&
+                          snap0->hud_text.find("HP 100") != std::string::npos &&
+                          snap0->hud_text.find("NPC PATROL") != std::string::npos &&
                           snap0->player_state.grounded &&
                           snap0->npc_count == 1U &&
                           snap0->alive_npc_count == 1U &&
@@ -492,9 +550,9 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                           snap0->mission_outcome == omega::gameplay::MissionOutcome::InProgress &&
                           gpu0.resident_slots == 5U &&
                           gpu0.reserved_slots == 0U &&
-                          gpu0.resident_uvs > 0U &&
+                          gpu0.resident_uvs == 72U &&
                           handle0.has_value() && handle0->valid(),
-                    "initial synthetic 3D sandbox starts grounded in ThirdPersonFollow with textured UV meshes, Primary loadout, and conflict-free input profile");
+                    "initial synthetic 3D sandbox starts grounded in ThirdPersonFollow with SpatialBvh, 72 box-projected UVs, live HUD strip, Primary loadout, and conflict-free input profile");
 
                 // Menu isolation: menus emit no 3D meshes and 'C' in Title does not toggle camera.
                 for (const auto mode : {
@@ -525,11 +583,17 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                               omega::app::FrontEndMode::DiagnosticPlay,
                     "ProjectDiagnosticPlay enters DiagnosticPlay in 3D sandbox");
                 const auto initial_draw_list = Access::ActiveMeshDrawList(app);
+                const auto& initial_overlay = Access::ActiveOverlayDrawList(app);
                 Check(initial_draw_list.size() == 5U &&
                           initial_draw_list.commands()[0U].texture.valid() &&
                           initial_draw_list.commands()[1U].texture.valid() &&
                           !initial_draw_list.commands()[2U].texture.valid(),
                     "initial 3D sandbox binds valid albedo texture on UV environment meshes and flat color on dynamic diagnostic meshes");
+                Check(initial_overlay.size() == 1U &&
+                          initial_overlay.commands()[0U].texture == Access::SandboxHudTexture(app) &&
+                          initial_overlay.commands()[0U].texture !=
+                              Access::DiagnosticActorMarkerTexture(app),
+                    "3D sandbox suppresses legacy 2D magenta actor marker and overlays only the project-authored HUD strip");
 
                 auto frame_follow = Access::CaptureCurrentFrame(app);
                 Check(frame_follow && !frame_follow->empty() &&
@@ -569,6 +633,7 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                         break;
                 }
                 const auto after_move = app.sandbox_3d_snapshot();
+                const auto gpu_host_after_move = Access::HostGpuSnapshot(app);
                 Check(after_move &&
                           after_move->player_state.position.y > start_y + 8.0F &&
                           after_move->player_state.grounded &&
@@ -579,8 +644,11 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                               omega::gameplay::ObjectiveStatus::Active &&
                           after_move->mission_outcome ==
                               omega::gameplay::MissionOutcome::InProgress &&
+                          after_move->hud_text.find("OBJ 1/2") != std::string::npos &&
+                          after_move->hud_update_count >= 1U &&
+                          gpu_host_after_move.successful_updates > gpu_host0.successful_updates &&
                           Access::ActiveMeshDrawList(app).size() == 4U,
-                    "walking into the world trigger keeps player grounded, fires trigger, completes objective 1, and removes trigger beacon");
+                    "walking into the world trigger keeps player grounded, fires trigger, completes objective 1, updates HUD in-place via UpdateRgba8Texture, and removes trigger beacon");
 
                 // Step idle while within NPC vision cone/range -> NPC detects, escalates, and fires.
                 for (int i = 0; i < 60; ++i)
@@ -621,8 +689,10 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                           after_combat->objectives.status[1U] ==
                               omega::gameplay::ObjectiveStatus::Complete &&
                           after_combat->mission_outcome ==
-                              omega::gameplay::MissionOutcome::Succeeded,
-                    "player hitscan neutralizes NPC, consumes magazine ammo, mixes non-silent AudioMixer cues, completes objective 2, and transitions mission to Succeeded");
+                              omega::gameplay::MissionOutcome::Succeeded &&
+                          after_combat->hud_text.find("OBJ 2/2") != std::string::npos &&
+                          after_combat->hud_text.find("NPC CLEAR") != std::string::npos,
+                    "player hitscan neutralizes NPC, consumes magazine ammo, mixes non-silent AudioMixer cues, completes objective 2, updates HUD to OBJ 2/2 + NPC CLEAR, and transitions mission to Succeeded");
 
                 // Drain remaining Primary magazine rounds and verify empty-mag shot blocking,
                 // then reload via 'R' hotkey and swap to Sidearm via '2' hotkey.
@@ -662,8 +732,9 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                           after_sidearm->active_loadout_slot ==
                               omega::gameplay::LoadoutSlot::Sidearm &&
                           after_sidearm->active_weapon_item_id == 102U &&
-                          after_sidearm->active_magazine_ammo == 4U,
-                    "pressing '2' swaps active loadout slot to Sidearm (item 102, 4 rounds)");
+                          after_sidearm->active_magazine_ammo == 4U &&
+                          after_sidearm->hud_text.find("SLOT 2") != std::string::npos,
+                    "pressing '2' swaps active loadout slot to Sidearm (item 102, 4 rounds) and updates HUD to SLOT 2");
 
                 // Verify DefaultInputBindingProfile Tab binding also toggles camera mode.
                 Check(PushKey(SDL_SCANCODE_TAB, true), "profile Tab camera toggle keydown enqueues");
@@ -672,8 +743,10 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                 Check(PushKey(SDL_SCANCODE_TAB, false), "profile Tab camera toggle keyup enqueues");
                 Check(tab_to_freefly.has_value() &&
                           app.sandbox_3d_snapshot()->camera_mode ==
-                              omega::app::Sandbox3DCameraMode::FreeFly,
-                    "DefaultInputBindingProfile Tab binding toggles ThirdPersonFollow -> FreeFly");
+                              omega::app::Sandbox3DCameraMode::FreeFly &&
+                          app.sandbox_3d_snapshot()->hud_text.find("CAM FREE") !=
+                              std::string::npos,
+                    "DefaultInputBindingProfile Tab binding toggles ThirdPersonFollow -> FreeFly and updates HUD to CAM FREE");
                 Check(PushKey(SDL_SCANCODE_TAB, true), "profile Tab camera restore keydown enqueues");
                 Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
                 auto tab_to_follow = app.Run(1);
@@ -831,16 +904,16 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                               omega::app::Sandbox3DCameraMode::ThirdPersonFollow,
                     "ToggleSandbox3DCameraMode returns to ThirdPersonFollow");
 
-                // Teardown leaves zero resident GPU meshes and releases the sandbox checker texture.
+                // Teardown leaves zero resident GPU meshes and releases both checker + HUD textures.
                 Access::ReleaseDiagnosticScene(app);
                 const auto gpu_teardown = Access::HostMeshSnapshot(app);
                 const auto gpu_host_teardown = Access::HostGpuSnapshot(app);
                 Check(gpu_teardown.resident_slots == 0U &&
                           gpu_teardown.reserved_slots == 0U &&
-                          gpu_host_teardown.textures.resident_slots + 1U ==
+                          gpu_host_teardown.textures.resident_slots + 2U ==
                               gpu_host0.textures.resident_slots &&
                           !app.sandbox_3d_active(),
-                    "teardown releases every 3D sandbox mesh and its checker texture with zero resident leaks");
+                    "teardown releases every 3D sandbox mesh plus both checker and HUD textures with zero resident leaks");
             }
         }
 }
@@ -1074,9 +1147,9 @@ void TestCookedPackageBoot(const omega::runtime::RuntimeSettings& settings)
                     const auto gpu_host_clean = Access::HostGpuSnapshot(app);
                     Check(gpu_clean.resident_slots == 0U &&
                               gpu_clean.reserved_slots == 0U &&
-                              gpu_host_clean.textures.resident_slots + 1U ==
+                              gpu_host_clean.textures.resident_slots + 2U ==
                                   gpu_host_before.textures.resident_slots,
-                        "cooked-package 3D sandbox teardown leaves 0 resident meshes and releases checker texture");
+                        "cooked-package 3D sandbox teardown leaves 0 resident meshes and releases both checker and HUD textures");
                 }
             }
         }
@@ -1202,11 +1275,476 @@ void TestCookedZeroMeshSceneRejected(const omega::runtime::RuntimeSettings& sett
             "0-mesh CookedSandboxScene fails closed instead of falling back to synthetic arena");
     }
 }
+void TestBoxProjectedVerticalWallUvs()
+{
+    // 8. Wave 5 box-projected UVs: verify each face projects along the two
+    //    non-dominant axes of its face normal (|nx|->(y,z), |ny|->(x,z), |nz|->(x,y))
+    //    so vertical walls never stretch flat planar (x,y) UVs.
+    constexpr float kScale = 0.125F;
+    const std::array<omega::asset::Float3IR, 4U> x_wall_pos{{
+        {.x = 5.0F, .y = 0.0F, .z = 0.0F},
+        {.x = 5.0F, .y = 8.0F, .z = 0.0F},
+        {.x = 5.0F, .y = 8.0F, .z = 16.0F},
+        {.x = 5.0F, .y = 0.0F, .z = 16.0F},
+    }};
+    const std::array<std::uint32_t, 6U> quad_idx{{0U, 1U, 2U, 0U, 2U, 3U}};
+    auto x_proj = Access::BuildBoxProjectedMesh(x_wall_pos, quad_idx, kScale);
+    Check(x_proj.has_value() && x_proj->positions.size() == 6U &&
+              x_proj->uvs.size() == 6U && x_proj->triangle_indices.size() == 6U &&
+              std::fabs(x_proj->uvs[0U][0U] - 0.0F) < 1e-5F &&
+              std::fabs(x_proj->uvs[0U][1U] - 0.0F) < 1e-5F &&
+              std::fabs(x_proj->uvs[1U][0U] - 1.0F) < 1e-5F &&
+              std::fabs(x_proj->uvs[1U][1U] - 0.0F) < 1e-5F &&
+              std::fabs(x_proj->uvs[2U][0U] - 1.0F) < 1e-5F &&
+              std::fabs(x_proj->uvs[2U][1U] - 2.0F) < 1e-5F,
+        "X-facing vertical wall projects UVs onto (y, z) without stretching");
+
+    const std::array<omega::asset::Float3IR, 4U> y_wall_pos{{
+        {.x = 0.0F, .y = 3.0F, .z = 0.0F},
+        {.x = 8.0F, .y = 3.0F, .z = 0.0F},
+        {.x = 8.0F, .y = 3.0F, .z = 16.0F},
+        {.x = 0.0F, .y = 3.0F, .z = 16.0F},
+    }};
+    auto y_proj = Access::BuildBoxProjectedMesh(y_wall_pos, quad_idx, kScale);
+    Check(y_proj.has_value() && y_proj->uvs.size() == 6U &&
+              std::fabs(y_proj->uvs[1U][0U] - 1.0F) < 1e-5F &&
+              std::fabs(y_proj->uvs[1U][1U] - 0.0F) < 1e-5F &&
+              std::fabs(y_proj->uvs[2U][0U] - 1.0F) < 1e-5F &&
+              std::fabs(y_proj->uvs[2U][1U] - 2.0F) < 1e-5F,
+        "Y-facing vertical wall projects UVs onto (x, z) without stretching");
+
+    const std::array<omega::asset::Float3IR, 4U> z_floor_pos{{
+        {.x = 0.0F, .y = 0.0F, .z = 2.0F},
+        {.x = 8.0F, .y = 0.0F, .z = 2.0F},
+        {.x = 8.0F, .y = 16.0F, .z = 2.0F},
+        {.x = 0.0F, .y = 16.0F, .z = 2.0F},
+    }};
+    auto z_proj = Access::BuildBoxProjectedMesh(z_floor_pos, quad_idx, kScale);
+    Check(z_proj.has_value() && z_proj->uvs.size() == 6U &&
+              std::fabs(z_proj->uvs[1U][0U] - 1.0F) < 1e-5F &&
+              std::fabs(z_proj->uvs[1U][1U] - 0.0F) < 1e-5F &&
+              std::fabs(z_proj->uvs[2U][0U] - 1.0F) < 1e-5F &&
+              std::fabs(z_proj->uvs[2U][1U] - 2.0F) < 1e-5F,
+        "Z-facing horizontal floor projects UVs onto (x, y)");
+
+    // Non-positive scale fails closed.
+    Check(!Access::BuildBoxProjectedMesh(x_wall_pos, quad_idx, 0.0F).has_value() &&
+              !Access::BuildBoxProjectedMesh(
+                  x_wall_pos, quad_idx, std::numeric_limits<float>::quiet_NaN())
+                   .has_value(),
+        "BuildSandboxBoxProjectedMesh rejects non-positive and non-finite scale fail-closed");
+}
+
+void TestSpatialBvhCameraWallClipAndSmartSpawn(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 9. Wave 5 SpatialBvh smart raycast spawn + Follow-camera wall-clip pullback:
+    //    Floor at z = 0 plus a solid vertical wall right behind spawn at y = -6.
+    //    Desired follow eye (y = -16) lies behind the wall; SpatialBvh::Raycast
+    //    must pull active_camera_eye cleanly in front of y = -6!
+    omega::runtime::CookedSandboxScene walled_scene{};
+    walled_scene.spatial.terrain_cells.push_back(omega::asset::SpatialMeshIR{
+        .vertices = {
+            {.x = -40.0F, .y = -40.0F, .z = 0.0F},
+            {.x = 40.0F, .y = -40.0F, .z = 0.0F},
+            {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+            {.x = -40.0F, .y = 40.0F, .z = 0.0F},
+        },
+        .triangles = {
+            {.vertex_indices = {0U, 1U, 2U}},
+            {.vertex_indices = {0U, 2U, 3U}},
+        },
+    });
+    walled_scene.spatial.terrain_cells.push_back(omega::asset::SpatialMeshIR{
+        .vertices = {
+            {.x = -20.0F, .y = -6.0F, .z = 0.0F},
+            {.x = 20.0F, .y = -6.0F, .z = 0.0F},
+            {.x = 20.0F, .y = -6.0F, .z = 20.0F},
+            {.x = -20.0F, .y = -6.0F, .z = 20.0F},
+        },
+        .triangles = {
+            {.vertex_indices = {0U, 1U, 2U}},
+            {.vertex_indices = {0U, 2U, 3U}},
+        },
+    });
+    walled_scene.spatial_chunk_count = 2U;
+    walled_scene.total_package_chunks = 2U;
+
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "wall-clip config parses");
+    if (!config)
+        return;
+    auto created = Access::CreateSandbox(std::move(*config), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        false, std::nullopt, std::move(walled_scene));
+    Check(created.has_value(), "walled cooked 3D sandbox creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto gpu_host_before = Access::HostGpuSnapshot(app);
+    const auto snap = app.sandbox_3d_snapshot();
+    Check(snap && snap->bvh_active && snap->bvh_node_count >= 1U &&
+              snap->player_state.grounded &&
+              std::fabs(snap->player_state.position.z - 2.0F) < 0.25F &&
+              snap->follow_camera_clipped &&
+              snap->active_camera_eye.y > -6.0F &&
+              snap->active_camera_eye.y < snap->player_state.position.y,
+        "SpatialBvh::Raycast places spawn on floor with headroom and pulls ThirdPersonFollow camera in front of y=-6 wall");
+
+    // Switching to FreeFly seeds from the clipped eye position (no jump behind the wall).
+    auto toggled = app.ToggleSandbox3DCameraMode();
+    const auto after_toggle = app.sandbox_3d_snapshot();
+    Check(toggled.has_value() && after_toggle && snap &&
+              std::fabs(after_toggle->free_fly_pose.position.y -
+                        snap->active_camera_eye.y) < 1e-4F &&
+              after_toggle->free_fly_pose.position.y > -6.0F,
+        "Follow -> FreeFly toggle preserves clipped camera eye position in front of wall");
+
+    Access::ReleaseDiagnosticScene(app);
+    const auto gpu_clean = Access::HostMeshSnapshot(app);
+    const auto gpu_host_clean = Access::HostGpuSnapshot(app);
+    Check(gpu_clean.resident_slots == 0U &&
+              gpu_host_clean.textures.resident_slots + 2U ==
+                  gpu_host_before.textures.resident_slots,
+        "walled 3D sandbox tears down with zero mesh or texture leaks");
+}
+
+void TestCookedPackageHotReloadAndCorruptPreservation(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 10. Wave 5 CookedAssetCache transactional hot-reload via
+    //     ReloadCookedSandboxPackage() and interactive F5 hotkey, plus
+    //     corrupt-file rejection preserving live scene untouched.
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path reload_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-cooked-sandbox-reload-" + std::to_string(stamp));
+    std::error_code dir_error;
+    std::filesystem::create_directories(reload_dir, dir_error);
+    const std::filesystem::path pkg_path = reload_dir / "hot_reload.oocook";
+
+    auto make_floor_mesh = [](const float z) -> omega::asset::SpatialMeshIR {
+        return omega::asset::SpatialMeshIR{
+            .vertices = {
+                {.x = -40.0F, .y = -40.0F, .z = z},
+                {.x = 40.0F, .y = -40.0F, .z = z},
+                {.x = 40.0F, .y = 40.0F, .z = z},
+                {.x = -40.0F, .y = 40.0F, .z = z},
+            },
+            .triangles = {
+                {.vertex_indices = {0U, 1U, 2U}},
+                {.vertex_indices = {0U, 2U, 3U}},
+            },
+        };
+    };
+
+    // v1 package: single floor at z = 2.0F.
+    omega::asset::CookedAssetPackage pkg_v1{};
+    pkg_v1.chunks.push_back(omega::asset::CookedAssetChunk{
+        .key = "levels/floor_v1",
+        .payload = make_floor_mesh(2.0F),
+    });
+    const auto wrote_v1 = omega::asset::WriteCookedPackageAtomic(pkg_path, pkg_v1);
+    auto loaded_v1 = omega::runtime::LoadCookedSandboxSceneFromFile(pkg_path);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(!dir_error && wrote_v1.has_value() && loaded_v1.has_value() && config.has_value(),
+        "hot-reload v1 OOCOOK01 package writes and loads");
+    if (wrote_v1 && loaded_v1 && config)
+    {
+        auto created = Access::CreateSandbox(std::move(*config), settings,
+            omega::runtime::ContentStartupState{}, false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            false, std::nullopt, std::move(*loaded_v1), pkg_path);
+        Check(created.has_value(), "hot-reload 3D sandbox boots on v1 cooked package");
+        if (created)
+        {
+            auto app = std::move(*created);
+            const auto gpu_host_v1 = Access::HostGpuSnapshot(app);
+            const auto snap_v1 = app.sandbox_3d_snapshot();
+            Check(snap_v1 && snap_v1->uses_cooked_package_geometry &&
+                      snap_v1->cooked_cache_generation == 1U &&
+                      snap_v1->cooked_reload_count == 0U &&
+                      snap_v1->level_mesh_count == 1U &&
+                      std::fabs(snap_v1->player_state.position.z - 4.0F) < 0.25F &&
+                      Access::HostMeshSnapshot(app).resident_slots == 4U,
+                "v1 cooked sandbox boots at cache generation 1 on floor z=2 (4 resident meshes)");
+
+            // v2 package: floor at z = 8.0F + side pillar cell -> 2 env meshes (5 total resident).
+            omega::asset::CookedAssetPackage pkg_v2{};
+            pkg_v2.chunks.push_back(omega::asset::CookedAssetChunk{
+                .key = "levels/floor_v2",
+                .payload = make_floor_mesh(8.0F),
+            });
+            pkg_v2.chunks.push_back(omega::asset::CookedAssetChunk{
+                .key = "levels/pillar_v2",
+                .payload = omega::asset::SpatialMeshIR{
+                    .vertices = {
+                        {.x = 18.0F, .y = 18.0F, .z = 8.0F},
+                        {.x = 22.0F, .y = 18.0F, .z = 8.0F},
+                        {.x = 22.0F, .y = 18.0F, .z = 16.0F},
+                        {.x = 18.0F, .y = 18.0F, .z = 16.0F},
+                    },
+                    .triangles = {
+                        {.vertex_indices = {0U, 1U, 2U}},
+                        {.vertex_indices = {0U, 2U, 3U}},
+                    },
+                },
+            });
+            Check(omega::asset::WriteCookedPackageAtomic(pkg_path, pkg_v2).has_value(),
+                "hot-reload v2 OOCOOK01 package writes atomically");
+
+            auto reloaded_v2 = app.ReloadCookedSandboxPackage();
+            const auto snap_v2 = app.sandbox_3d_snapshot();
+            const auto gpu_v2 = Access::HostMeshSnapshot(app);
+            const auto gpu_host_v2 = Access::HostGpuSnapshot(app);
+            const auto handle_v2 = Access::FirstResidentMeshHandle(app);
+            Check(reloaded_v2.has_value() && *reloaded_v2 == 2U && snap_v2 &&
+                      snap_v2->cooked_cache_generation == 2U &&
+                      snap_v2->cooked_reload_count == 1U &&
+                      snap_v2->level_mesh_count == 2U &&
+                      std::fabs(snap_v2->player_state.position.z - 10.0F) < 0.25F &&
+                      gpu_v2.resident_slots == 5U && gpu_v2.reserved_slots == 0U &&
+                      gpu_host_v2.textures.resident_slots ==
+                          gpu_host_v1.textures.resident_slots &&
+                      handle_v2.has_value() && handle_v2->valid(),
+                "ReloadCookedSandboxPackage swaps transactionally to v2 (gen=2, floor z=8, 2 env meshes, 0 leaked meshes/textures)");
+
+            // Corrupt the file on disk (1-bit flip) -> both direct API and interactive F5
+            // must fail closed / fail soft and leave live v2 scene 100% untouched.
+            auto serialized_v2 = omega::asset::SerializeCookedPackage(pkg_v2);
+            Check(serialized_v2.has_value() && serialized_v2->size() > 64U,
+                "v2 OOCOOK01 serializes for corruption test");
+            if (serialized_v2 && serialized_v2->size() > 64U)
+            {
+                (*serialized_v2)[serialized_v2->size() - 1U] ^= std::byte{0x01U};
+                Check(WriteFixtureBytes(pkg_path, *serialized_v2),
+                    "corrupted OOCOOK01 writes over hot-reload path");
+                auto bad_reload = app.ReloadCookedSandboxPackage();
+                const auto snap_after_bad = app.sandbox_3d_snapshot();
+                Check(!bad_reload.has_value() && snap_after_bad &&
+                          snap_after_bad->cooked_cache_generation == 2U &&
+                          snap_after_bad->cooked_reload_count == 1U &&
+                          snap_after_bad->level_mesh_count == 2U &&
+                          std::fabs(snap_after_bad->player_state.position.z - 10.0F) < 0.25F &&
+                          Access::HostMeshSnapshot(app).resident_slots == 5U &&
+                          Access::FirstResidentMeshHandle(app) == handle_v2,
+                    "corrupt cooked package reload fails closed preserving live v2 scene and GPU handles untouched");
+            }
+
+            // Enter DiagnosticPlay, press F5 while corrupt -> app keeps running and preserves v2.
+            auto play_run = app.Run(1, -1,
+                omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+            Check(play_run.has_value(), "hot-reload sandbox enters DiagnosticPlay");
+            Check(PushKey(SDL_SCANCODE_F5, true), "corrupt F5 keydown enqueues");
+            Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+            auto f5_corrupt_run = app.Run(1);
+            Check(PushKey(SDL_SCANCODE_F5, false), "corrupt F5 keyup enqueues");
+            Check(f5_corrupt_run.has_value() &&
+                      app.sandbox_3d_snapshot()->cooked_cache_generation == 2U &&
+                      Access::FirstResidentMeshHandle(app) == handle_v2,
+                "interactive F5 on corrupt package preserves live v2 scene without aborting");
+
+            // Write valid v3 package (floor z = 12.0F) and trigger live interactive F5 reload.
+            omega::asset::CookedAssetPackage pkg_v3{};
+            pkg_v3.chunks.push_back(omega::asset::CookedAssetChunk{
+                .key = "levels/floor_v3",
+                .payload = make_floor_mesh(12.0F),
+            });
+            Check(omega::asset::WriteCookedPackageAtomic(pkg_path, pkg_v3).has_value(),
+                "hot-reload v3 OOCOOK01 package writes atomically");
+            Check(PushKey(SDL_SCANCODE_F5, true), "valid F5 keydown enqueues");
+            Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+            auto f5_v3_run = app.Run(1);
+            Check(PushKey(SDL_SCANCODE_F5, false), "valid F5 keyup enqueues");
+            const auto snap_v3 = app.sandbox_3d_snapshot();
+            Check(f5_v3_run.has_value() && snap_v3 &&
+                      snap_v3->cooked_cache_generation == 3U &&
+                      snap_v3->cooked_reload_count == 2U &&
+                      snap_v3->level_mesh_count == 1U &&
+                      std::fabs(snap_v3->player_state.position.z - 14.0F) < 0.25F &&
+                      Access::HostMeshSnapshot(app).resident_slots == 4U &&
+                      Access::HostGpuSnapshot(app).textures.resident_slots ==
+                          gpu_host_v1.textures.resident_slots,
+                "interactive F5 hot-reloads valid v3 OOCOOK01 package (gen=3, floor z=12, 0 leaks)");
+
+            Access::ReleaseDiagnosticScene(app);
+            Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                      Access::HostGpuSnapshot(app).textures.resident_slots + 2U ==
+                          gpu_host_v1.textures.resident_slots,
+                "hot-reload sandbox teardown leaves 0 resident meshes and releases both textures");
+        }
+    }
+
+    std::error_code rm_error;
+    std::filesystem::remove_all(reload_dir, rm_error);
+}
+
+void TestSandboxCampaignProgressWideDb(const omega::runtime::RuntimeSettings& settings)
+{
+    // 11a. Wave 5 CampaignProgressStore persistence when confirmed profile+character
+    //      exist and SaveDatabase supports kCampaignProgressKeyBytes (>= 128).
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path save_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-sandbox-campaign-wide-" + std::to_string(stamp));
+    omega::persistence::SaveDatabaseLimits wide_limits{};
+    wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+
+    auto bootstrapped = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(bootstrapped.has_value() && config.has_value(),
+        "wide-key NativePersistence bootstraps for sandbox campaign progress test");
+    if (bootstrapped && config)
+    {
+        auto created = Access::CreateSandbox(std::move(*config), settings,
+            omega::runtime::ContentStartupState{}, false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            false, std::nullopt, std::nullopt, std::nullopt,
+            std::make_unique<omega::app::NativePersistence>(std::move(*bootstrapped)));
+        Check(created.has_value(), "3D sandbox creates with wide-key NativePersistence");
+        if (created)
+        {
+            auto app = std::move(*created);
+            const auto mk_profile = Access::ApplyCommand(
+                app, omega::app::FrontEndCommand{
+                         .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+            const auto sel_profile = Access::ApplyCommand(
+                app, omega::app::FrontEndCommand{
+                         .type = omega::app::FrontEndCommandType::SetActiveProfile,
+                         .profile_slot = omega::app::FrontEndProfileSlot::First});
+            const auto mk_char = Access::ApplyCommand(
+                app, omega::app::FrontEndCommand{
+                         .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+            const auto sel_char = Access::ApplyCommand(
+                app, omega::app::FrontEndCommand{
+                         .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+                         .character_slot = omega::app::FrontEndCharacterSlot::First});
+            Check(mk_profile.has_value() && sel_profile.has_value() &&
+                      mk_char.has_value() && sel_char.has_value() &&
+                      app.active_profile_id().has_value() &&
+                      app.active_character_id().has_value(),
+                "confirmed profile + character establish cleanly on wide-key persistence");
+
+            constexpr float kDt = 1.0F / 60.0F;
+            for (int i = 0; i < 30; ++i)
+                static_cast<void>(app.StepSandbox3D({.move_forward = 1.0F}, kDt));
+            const auto after_obj1 = app.sandbox_3d_snapshot();
+            auto* db = Access::PersistenceDatabase(app);
+            Check(after_obj1 && after_obj1->campaign_progress_saves == 1U && db != nullptr,
+                "completing objective 1 persists campaign progress once on wide-key DB");
+            if (db != nullptr && app.active_profile_id() && app.active_character_id())
+            {
+                omega::profiles::CampaignProgressStore store(*db);
+                auto loaded1 = store.Load(*app.active_profile_id(), *app.active_character_id());
+                Check(loaded1.has_value() && loaded1->has_value() &&
+                          (*loaded1)->progress.missions.size() == 1U &&
+                          (*loaded1)->progress.missions[0U].checkpoint_mask == 1U &&
+                          (*loaded1)->progress.missions[0U].status ==
+                              omega::profiles::MissionProgressStatus::Unlocked,
+                    "CampaignProgressStore reads back objective 1 checkpoint_mask=1 Unlocked");
+            }
+
+            // Neutralize NPC to complete objective 2 -> MissionOutcome::Succeeded -> Completed.
+            for (int i = 0; i < 45; ++i)
+                static_cast<void>(app.StepSandbox3D({.fire_held = true}, kDt));
+            const auto after_obj2 = app.sandbox_3d_snapshot();
+            Check(after_obj2 && after_obj2->campaign_progress_saves == 2U,
+                "completing objective 2 persists updated campaign progress on wide-key DB");
+            if (db != nullptr && app.active_profile_id() && app.active_character_id())
+            {
+                omega::profiles::CampaignProgressStore store(*db);
+                auto loaded2 = store.Load(*app.active_profile_id(), *app.active_character_id());
+                Check(loaded2.has_value() && loaded2->has_value() &&
+                          (*loaded2)->progress.missions.size() == 1U &&
+                          (*loaded2)->progress.missions[0U].checkpoint_mask == 3U &&
+                          (*loaded2)->progress.missions[0U].status ==
+                              omega::profiles::MissionProgressStatus::Completed,
+                    "CampaignProgressStore reads back full completion checkpoint_mask=3 Completed");
+            }
+            Access::ReleaseDiagnosticScene(app);
+        }
+    }
+
+    std::error_code rm_error;
+    std::filesystem::remove_all(save_dir, rm_error);
+}
+
+void TestSandboxCampaignProgressNarrowDbFailSoft(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 11b. Narrow default SaveDatabase (max_key_bytes = 96 < 103) must fail soft:
+    //      zero campaign saves, sandbox objective completion still succeeds cleanly!
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path save_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-sandbox-campaign-narrow-" + std::to_string(stamp));
+    omega::persistence::SaveDatabaseLimits narrow_limits{};
+    narrow_limits.max_key_bytes = 96U;
+    auto bootstrapped =
+        omega::app::NativePersistence::Bootstrap(save_dir, narrow_limits);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(bootstrapped.has_value() && config.has_value(),
+        "narrow-key NativePersistence bootstraps for fail-soft test");
+    if (bootstrapped && config)
+    {
+        auto created = Access::CreateSandbox(std::move(*config), settings,
+            omega::runtime::ContentStartupState{}, false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            false, std::nullopt, std::nullopt, std::nullopt,
+            std::make_unique<omega::app::NativePersistence>(std::move(*bootstrapped)));
+        Check(created.has_value(), "3D sandbox creates with narrow-key NativePersistence");
+        if (created)
+        {
+            auto app = std::move(*created);
+            static_cast<void>(Access::ApplyCommand(
+                app, omega::app::FrontEndCommand{
+                         .type = omega::app::FrontEndCommandType::CreateFirstProfile}));
+            static_cast<void>(Access::ApplyCommand(
+                app, omega::app::FrontEndCommand{
+                         .type = omega::app::FrontEndCommandType::SetActiveProfile,
+                         .profile_slot = omega::app::FrontEndProfileSlot::First}));
+            static_cast<void>(Access::ApplyCommand(
+                app, omega::app::FrontEndCommand{
+                         .type = omega::app::FrontEndCommandType::CreateFirstCharacter}));
+            static_cast<void>(Access::ApplyCommand(
+                app, omega::app::FrontEndCommand{
+                         .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+                         .character_slot = omega::app::FrontEndCharacterSlot::First}));
+
+            constexpr float kDt = 1.0F / 60.0F;
+            bool all_steps_ok = true;
+            for (int i = 0; i < 30; ++i)
+            {
+                if (!app.StepSandbox3D({.move_forward = 1.0F}, kDt))
+                {
+                    all_steps_ok = false;
+                    break;
+                }
+            }
+            const auto after_obj1 = app.sandbox_3d_snapshot();
+            Check(all_steps_ok && after_obj1 &&
+                      after_obj1->objectives.status[0U] ==
+                          omega::gameplay::ObjectiveStatus::Complete &&
+                      after_obj1->campaign_progress_saves == 0U,
+                "narrow-key DB (96 < 103) fails soft with 0 campaign saves while sandbox play succeeds");
+            Access::ReleaseDiagnosticScene(app);
+        }
+    }
+
+    std::error_code rm_error;
+    std::filesystem::remove_all(save_dir, rm_error);
+}
 } // namespace
 
 int main()
 {
     TestCliFlagGating();
+    TestBoxProjectedVerticalWallUvs();
 
     auto base_config = omega::runtime::ParseConfigText("");
     Check(base_config.has_value(), "empty runtime configuration parses");
@@ -1227,6 +1765,10 @@ int main()
     TestCookedOversizedAudioFallback(settings);
     TestCookedEmptySceneRejected(settings);
     TestCookedZeroMeshSceneRejected(settings);
+    TestSpatialBvhCameraWallClipAndSmartSpawn(settings);
+    TestCookedPackageHotReloadAndCorruptPreservation(settings);
+    TestSandboxCampaignProgressWideDb(settings);
+    TestSandboxCampaignProgressNarrowDbFailSoft(settings);
 
     if (failures != 0)
     {
