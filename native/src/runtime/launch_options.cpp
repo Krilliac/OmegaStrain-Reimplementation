@@ -23,6 +23,8 @@ constexpr std::string_view kOpeningMovieMemberPrefix = "--opening-movie-member="
 constexpr std::string_view kCookedPackagePrefix = "--cooked-package=";
 constexpr std::string_view kConfigPrefix = "--config=";
 constexpr std::string_view kSetPrefix = "--set=";
+constexpr std::string_view kMpHostPrefix = "--mp-host=";
+constexpr std::string_view kMpJoinPrefix = "--mp-join=";
 constexpr std::size_t kMaximumDiagnosticOptionNameBytes = 64U;
 static_assert(kMaximumRunCaptureSessionFrames <=
               static_cast<std::size_t>(std::numeric_limits<int>::max()));
@@ -77,7 +79,103 @@ static_assert(kMaximumRunCaptureSessionFrames <=
         return "unknown option: " + std::string(option_name);
     return "unknown option";
 }
+
+[[nodiscard]] bool ParseStrictUnsignedInRange(const std::string_view text,
+    const std::uint32_t min_value, const std::uint32_t max_value,
+    std::uint32_t& out_value) noexcept
+{
+    if (text.empty())
+        return false;
+    if (text.size() > 1U && text[0U] == '0')
+        return false;
+
+    std::uint32_t value = 0U;
+    for (const char ch : text)
+    {
+        if (ch < '0' || ch > '9')
+            return false;
+        const std::uint32_t digit = static_cast<std::uint32_t>(ch - '0');
+        if (digit > max_value || value > (max_value - digit) / 10U)
+            return false;
+        value = value * 10U + digit;
+    }
+    if (value < min_value || value > max_value)
+        return false;
+    out_value = value;
+    return true;
+}
+
+[[nodiscard]] std::optional<LaunchMpJoinTarget> ParseMpJoinTarget(
+    const std::string_view value) noexcept
+{
+    const std::size_t colon = value.find(':');
+    if (colon == std::string_view::npos ||
+        value.find(':', colon + 1U) != std::string_view::npos)
+    {
+        return std::nullopt;
+    }
+
+    const std::string_view host_part = value.substr(0U, colon);
+    const std::string_view port_part = value.substr(colon + 1U);
+    if (host_part.empty() || host_part.size() > 15U || port_part.empty())
+        return std::nullopt;
+
+    std::uint32_t parsed_port = 0U;
+    if (!ParseStrictUnsignedInRange(port_part, 1U, 65535U, parsed_port))
+        return std::nullopt;
+
+    LaunchMpJoinTarget target{};
+    target.port = static_cast<std::uint16_t>(parsed_port);
+
+    std::size_t cursor = 0U;
+    for (std::size_t part = 0U; part < 4U; ++part)
+    {
+        std::size_t end = host_part.find('.', cursor);
+        if (part < 3U)
+        {
+            if (end == std::string_view::npos)
+                return std::nullopt;
+        }
+        else
+        {
+            if (end != std::string_view::npos)
+                return std::nullopt;
+            end = host_part.size();
+        }
+
+        std::uint32_t octet = 0U;
+        if (!ParseStrictUnsignedInRange(
+                host_part.substr(cursor, end - cursor), 0U, 255U, octet))
+        {
+            return std::nullopt;
+        }
+        target.ipv4_octets[part] = static_cast<std::uint8_t>(octet);
+        cursor = end + 1U;
+    }
+
+    const bool is_unspecified = target.ipv4_octets[0U] == 0U &&
+                                target.ipv4_octets[1U] == 0U &&
+                                target.ipv4_octets[2U] == 0U &&
+                                target.ipv4_octets[3U] == 0U;
+    const bool is_broadcast = target.ipv4_octets[0U] == 255U &&
+                              target.ipv4_octets[1U] == 255U &&
+                              target.ipv4_octets[2U] == 255U &&
+                              target.ipv4_octets[3U] == 255U;
+    const bool is_multicast = (target.ipv4_octets[0U] & 0xF0U) == 0xE0U;
+    if (is_unspecified || is_broadcast || is_multicast)
+        return std::nullopt;
+
+    return target;
+}
 } // namespace
+
+std::string LaunchMpJoinTarget::CanonicalHost() const
+{
+    return std::to_string(ipv4_octets[0U]) + '.' +
+           std::to_string(ipv4_octets[1U]) + '.' +
+           std::to_string(ipv4_octets[2U]) + '.' +
+           std::to_string(ipv4_octets[3U]);
+}
 
 std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     const std::span<const std::string_view> arguments)
@@ -97,6 +195,8 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     bool saw_start_diagnostic_play = false;
     bool saw_canonical_level_view = false;
     bool saw_sandbox_3d = false;
+    bool saw_mp_host = false;
+    bool saw_mp_join = false;
     bool saw_developer_diagnostics = false;
     bool saw_help = false;
 
@@ -289,6 +389,44 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
             result.sandbox_3d = true;
             continue;
         }
+        if (argument == "--mp-host")
+        {
+            if (saw_mp_host)
+                return std::unexpected("--mp-host may be specified only once");
+            saw_mp_host = true;
+            result.mp_host_port = kDefaultMpHostPort;
+            continue;
+        }
+        if (argument.starts_with(kMpHostPrefix))
+        {
+            if (saw_mp_host)
+                return std::unexpected("--mp-host may be specified only once");
+            saw_mp_host = true;
+            const std::string_view value = argument.substr(kMpHostPrefix.size());
+            std::uint32_t parsed_port = 0U;
+            if (!ParseStrictUnsignedInRange(value, 1U, 65535U, parsed_port))
+            {
+                return std::unexpected(
+                    "--mp-host requires a port in the range 1..65535");
+            }
+            result.mp_host_port = static_cast<std::uint16_t>(parsed_port);
+            continue;
+        }
+        if (argument.starts_with(kMpJoinPrefix))
+        {
+            if (saw_mp_join)
+                return std::unexpected("--mp-join may be specified only once");
+            saw_mp_join = true;
+            const std::string_view value = argument.substr(kMpJoinPrefix.size());
+            const auto parsed_target = ParseMpJoinTarget(value);
+            if (!parsed_target)
+            {
+                return std::unexpected(
+                    "--mp-join requires a valid IPv4 HOST:PORT with port in the range 1..65535");
+            }
+            result.mp_join_target = *parsed_target;
+            continue;
+        }
         if (argument == "--capture-run")
         {
             if (saw_capture_run)
@@ -340,6 +478,12 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.probe_only && result.cooked_package_path)
         return std::unexpected(
             "--probe-only cannot be combined with --cooked-package");
+    if (result.probe_only && result.mp_host_port)
+        return std::unexpected(
+            "--probe-only cannot be combined with --mp-host");
+    if (result.probe_only && result.mp_join_target)
+        return std::unexpected(
+            "--probe-only cannot be combined with --mp-join");
     if (result.probe_only && saw_developer_diagnostics)
         return std::unexpected(
             "--probe-only cannot be combined with --developer-diagnostics");
@@ -377,6 +521,21 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.cooked_package_path && result.canonical_level_view)
         return std::unexpected(
             "--cooked-package cannot be combined with --canonical-level-view");
+    if (result.mp_host_port && result.mp_join_target)
+        return std::unexpected(
+            "--mp-host and --mp-join are mutually exclusive");
+    if (result.mp_host_port && result.capture_run)
+        return std::unexpected(
+            "--mp-host cannot be combined with --capture-run");
+    if (result.mp_join_target && result.capture_run)
+        return std::unexpected(
+            "--mp-join cannot be combined with --capture-run");
+    if (result.mp_host_port && result.canonical_level_view)
+        return std::unexpected(
+            "--mp-host cannot be combined with --canonical-level-view");
+    if (result.mp_join_target && result.canonical_level_view)
+        return std::unexpected(
+            "--mp-join cannot be combined with --canonical-level-view");
     if (result.cooked_package_path && result.level_code)
         return std::unexpected(
             "--cooked-package cannot be combined with --level");
@@ -413,6 +572,18 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.cooked_package_path && !result.sandbox_3d)
         return std::unexpected(
             "--cooked-package requires --3d-sandbox");
+    if (result.mp_host_port && !saw_developer_diagnostics)
+        return std::unexpected(
+            "--mp-host requires --developer-diagnostics");
+    if (result.mp_host_port && !result.sandbox_3d)
+        return std::unexpected(
+            "--mp-host requires --3d-sandbox");
+    if (result.mp_join_target && !saw_developer_diagnostics)
+        return std::unexpected(
+            "--mp-join requires --developer-diagnostics");
+    if (result.mp_join_target && !result.sandbox_3d)
+        return std::unexpected(
+            "--mp-join requires --3d-sandbox");
     if (result.start_diagnostic_play && saw_frames && result.frame_limit == 0)
         return std::unexpected(
             "--start-diagnostic-play cannot be combined with --frames=0");
@@ -428,6 +599,7 @@ std::string_view LaunchUsage() noexcept
            "[--data-root=PATH [--level=CODE]] [--probe-only] "
            "[--opening-movie=PATH | --opening-movie-member=NAME] "
            "[--developer-diagnostics [--start-diagnostic-play] "
-           "[--canonical-level-view | --3d-sandbox [--cooked-package=PATH]]]\n";
+           "[--canonical-level-view | --3d-sandbox [--cooked-package=PATH] "
+           "[--mp-host[=PORT] | --mp-join=HOST:PORT]]]\n";
 }
 } // namespace omega::runtime

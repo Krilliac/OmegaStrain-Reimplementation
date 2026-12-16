@@ -209,7 +209,7 @@ string(CONCAT openomega_usage
     "[--screenshot-frame=N] "
     "[--data-root=PATH [--level=CODE]] [--probe-only] "
     "[--opening-movie=PATH | --opening-movie-member=NAME] "
-    "[--developer-diagnostics [--start-diagnostic-play] [--canonical-level-view | --3d-sandbox [--cooked-package=PATH]]]\n"
+    "[--developer-diagnostics [--start-diagnostic-play] [--canonical-level-view | --3d-sandbox [--cooked-package=PATH] [--mp-host[=PORT] | --mp-join=HOST:PORT]]]\n"
 )
 # E-0089's empty-profile startup exercises the bounded front-end model without entering the frame
 # loop; stdout remains the established process contract and no profile is implicitly created.
@@ -641,6 +641,69 @@ run_openomega_case(cooked_package_excludes_data_root FALSE ""
     "--cooked-package cannot be combined with --data-root\n${openomega_usage}"
     --developer-diagnostics --3d-sandbox "--data-root=${empty_data_root}"
     "--cooked-package=${private_missing_data_root}/secret.oocook"
+)
+
+string(CONCAT mp_host_default_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega multiplayer sandbox: mode=host port=27960\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(mp_host_default_zero_frames TRUE
+    "${mp_host_default_zero_frame_stdout}" ""
+    "--config=${explicit_empty_config}"
+    --developer-diagnostics --3d-sandbox --mp-host --frames=0
+)
+string(CONCAT mp_host_custom_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega multiplayer sandbox: mode=host port=28123\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(mp_host_custom_port_zero_frames TRUE
+    "${mp_host_custom_zero_frame_stdout}" ""
+    "--config=${explicit_empty_config}"
+    --developer-diagnostics --3d-sandbox --mp-host=28123 --frames=0
+)
+string(CONCAT mp_join_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega multiplayer sandbox: mode=join host=127.0.0.1 port=28123\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(mp_join_zero_frames TRUE
+    "${mp_join_zero_frame_stdout}" ""
+    "--config=${explicit_empty_config}"
+    --developer-diagnostics --3d-sandbox --mp-join=127.0.0.1:28123 --frames=0
+)
+run_openomega_case(mp_host_requires_developer_diagnostics FALSE ""
+    "--mp-host requires --developer-diagnostics\n${openomega_usage}"
+    --mp-host
+)
+run_openomega_case(mp_host_requires_sandbox_3d FALSE ""
+    "--mp-host requires --3d-sandbox\n${openomega_usage}"
+    --developer-diagnostics --mp-host
+)
+run_openomega_case(mp_host_rejects_port_zero FALSE ""
+    "--mp-host requires a port in the range 1..65535\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --mp-host=0
+)
+run_openomega_case(mp_host_rejects_port_65536 FALSE ""
+    "--mp-host requires a port in the range 1..65535\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --mp-host=65536
+)
+run_openomega_case(mp_host_rejects_u32_wrap_4294967297 FALSE ""
+    "--mp-host requires a port in the range 1..65535\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --mp-host=4294967297
+)
+run_openomega_case(mp_join_requires_sandbox_3d FALSE ""
+    "--mp-join requires --3d-sandbox\n${openomega_usage}"
+    --developer-diagnostics --mp-join=127.0.0.1:27960
+)
+run_openomega_case(mp_join_rejects_bad_ipv4_without_leak FALSE ""
+    "--mp-join requires a valid IPv4 HOST:PORT with port in the range 1..65535\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox "--mp-join=PrivateUser.SecretVault:27960"
+)
+run_openomega_case(mp_host_and_mp_join_mutually_exclusive FALSE ""
+    "--mp-host and --mp-join are mutually exclusive\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --mp-host --mp-join=127.0.0.1:27960
 )
 
 directory_manifest("${native_save_directory}" native_save_after_contract)

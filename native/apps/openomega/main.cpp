@@ -728,6 +728,17 @@ int main(const int argc, char** argv)
         }
     }
     std::cout << "OpenOmega native persistence: profiles=" << startup_profile_count << '\n';
+    if (options->mp_host_port)
+    {
+        std::cout << "OpenOmega multiplayer sandbox: mode=host port="
+                  << *options->mp_host_port << '\n';
+    }
+    else if (options->mp_join_target)
+    {
+        std::cout << "OpenOmega multiplayer sandbox: mode=join host="
+                  << options->mp_join_target->CanonicalHost()
+                  << " port=" << options->mp_join_target->port << '\n';
+    }
 
     if (options->frame_limit == 0)
     {

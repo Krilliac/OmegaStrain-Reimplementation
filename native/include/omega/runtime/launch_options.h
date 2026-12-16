@@ -2,6 +2,8 @@
 
 #include "omega/runtime/front_end_presentation_gate.h"
 
+#include <array>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -13,11 +15,22 @@
 namespace omega::runtime
 {
 inline constexpr std::size_t kMaxLaunchConfigOverrides = 256U;
+inline constexpr std::uint16_t kDefaultMpHostPort = 27960U;
 
 struct LaunchConfigOverride
 {
     std::string key;
     std::string value;
+};
+
+struct LaunchMpJoinTarget
+{
+    std::array<std::uint8_t, 4U> ipv4_octets{0U, 0U, 0U, 0U};
+    std::uint16_t port = 0U;
+
+    [[nodiscard]] std::string CanonicalHost() const;
+
+    bool operator==(const LaunchMpJoinTarget&) const noexcept = default;
 };
 
 struct LaunchOptions
@@ -37,6 +50,8 @@ struct LaunchOptions
     bool start_diagnostic_play = false;
     bool canonical_level_view = false;
     bool sandbox_3d = false;
+    std::optional<std::uint16_t> mp_host_port;
+    std::optional<LaunchMpJoinTarget> mp_join_target;
     FrontEndPresentationMode front_end_presentation_mode =
         FrontEndPresentationMode::RetailRequired;
     bool show_help = false;

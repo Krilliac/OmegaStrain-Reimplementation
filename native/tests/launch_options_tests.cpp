@@ -64,6 +64,8 @@ int LaunchOptionsFailureCount()
               !defaults->start_diagnostic_play &&
               !defaults->canonical_level_view &&
               !defaults->sandbox_3d &&
+              !defaults->mp_host_port &&
+              !defaults->mp_join_target &&
               defaults->front_end_presentation_mode ==
                   omega::runtime::FrontEndPresentationMode::RetailRequired &&
               !defaults->show_help,
@@ -246,6 +248,174 @@ int LaunchOptionsFailureCount()
                          "--data-root=A", "--level=minsk", "--cooked-package=a.oocook"}),
         "--cooked-package cannot be combined with --level",
         "cooked package is mutually exclusive with --level");
+
+    auto mp_host_default =
+        Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host"});
+    Check(mp_host_default && mp_host_default->sandbox_3d &&
+              mp_host_default->mp_host_port ==
+                  omega::runtime::kDefaultMpHostPort &&
+              !mp_host_default->mp_join_target,
+        "--mp-host defaults to UDP port 27960 inside --developer-diagnostics --3d-sandbox");
+    auto mp_host_custom = Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--mp-host=28123", "--cooked-package=D:/Synthetic/sandbox.oocook"});
+    Check(mp_host_custom && mp_host_custom->mp_host_port == 28123U &&
+              mp_host_custom->cooked_package_path.has_value(),
+        "--mp-host=PORT composes with --3d-sandbox and --cooked-package");
+    auto mp_host_min =
+        Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host=1"});
+    Check(mp_host_min && mp_host_min->mp_host_port == 1U,
+        "--mp-host accepts minimum port 1");
+    auto mp_host_max =
+        Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host=65535"});
+    Check(mp_host_max && mp_host_max->mp_host_port == 65535U,
+        "--mp-host accepts maximum port 65535");
+
+    auto mp_join_loopback = Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--mp-join=127.0.0.1:27960"});
+    Check(mp_join_loopback && !mp_join_loopback->mp_host_port &&
+              mp_join_loopback->mp_join_target &&
+              mp_join_loopback->mp_join_target->ipv4_octets ==
+                  std::array<std::uint8_t, 4U>{127U, 0U, 0U, 1U} &&
+              mp_join_loopback->mp_join_target->port == 27960U &&
+              mp_join_loopback->mp_join_target->CanonicalHost() == "127.0.0.1",
+        "--mp-join parses canonical loopback IPv4 and port");
+    auto mp_join_lan = Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--mp-join=192.168.10.42:65535"});
+    Check(mp_join_lan && mp_join_lan->mp_join_target &&
+              mp_join_lan->mp_join_target->ipv4_octets ==
+                  std::array<std::uint8_t, 4U>{192U, 168U, 10U, 42U} &&
+              mp_join_lan->mp_join_target->port == 65535U &&
+              mp_join_lan->mp_join_target->CanonicalHost() == "192.168.10.42",
+        "--mp-join parses canonical LAN IPv4 and port 65535");
+
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                         "--mp-host"}),
+        "--mp-host may be specified only once",
+        "duplicate bare --mp-host is rejected");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                         "--mp-host=28000"}),
+        "--mp-host may be specified only once",
+        "bare --mp-host followed by --mp-host=PORT is rejected");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--mp-host=28000", "--mp-host"}),
+        "--mp-host may be specified only once",
+        "--mp-host=PORT followed by bare --mp-host is rejected");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--mp-join=127.0.0.1:27960",
+                         "--mp-join=127.0.0.1:27961"}),
+        "--mp-join may be specified only once",
+        "duplicate --mp-join is rejected");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-join"}),
+        "unknown option: --mp-join",
+        "bare --mp-join without value is rejected");
+
+    constexpr std::string_view mp_host_port_error =
+        "--mp-host requires a port in the range 1..65535";
+    const std::array<std::string_view, 14U> invalid_mp_host_args = {
+        "--mp-host=",
+        "--mp-host=0",
+        "--mp-host=00",
+        "--mp-host=01",
+        "--mp-host=027960",
+        "--mp-host=65536",
+        "--mp-host=4294967297",
+        "--mp-host=99999999999999999999",
+        "--mp-host=-1",
+        "--mp-host=+27960",
+        "--mp-host= 27960",
+        "--mp-host=27960 ",
+        "--mp-host=27960\x7f",
+        "--mp-host=PrivateSecretPort",
+    };
+    for (const std::string_view bad_arg : invalid_mp_host_args)
+    {
+        CheckSanitizedError(
+            Parse({"--developer-diagnostics", "--3d-sandbox", bad_arg}),
+            mp_host_port_error, {"PrivateSecretPort", "4294967297"},
+            "invalid --mp-host port is rejected without echoing value");
+    }
+
+    constexpr std::string_view mp_join_error =
+        "--mp-join requires a valid IPv4 HOST:PORT with port in the range 1..65535";
+    const std::array<std::string_view, 22U> invalid_mp_join_args = {
+        "--mp-join=",
+        "--mp-join=:27960",
+        "--mp-join=127.0.0.1",
+        "--mp-join=127.0.0.1:",
+        "--mp-join=127.0.0.1:0",
+        "--mp-join=127.0.0.1:01",
+        "--mp-join=127.0.0.1:65536",
+        "--mp-join=127.0.0.1:4294967297",
+        "--mp-join=127.00.0.1:27960",
+        "--mp-join=01.0.0.1:27960",
+        "--mp-join=256.0.0.1:27960",
+        "--mp-join=127.0.1:27960",
+        "--mp-join=127.0.0.1.2:27960",
+        "--mp-join=127.0.0.1:27960:1",
+        "--mp-join= 127.0.0.1:27960",
+        "--mp-join=127.0.0.1:27960 ",
+        "--mp-join=127.0.0.1:27960\n",
+        "--mp-join=127.0.0.1:27960\x7f",
+        "--mp-join=PrivateHost.internal:27960",
+        "--mp-join=0.0.0.0:27960",
+        "--mp-join=255.255.255.255:27960",
+        "--mp-join=224.0.0.1:27960",
+    };
+    for (const std::string_view bad_arg : invalid_mp_join_args)
+    {
+        CheckSanitizedError(
+            Parse({"--developer-diagnostics", "--3d-sandbox", bad_arg}),
+            mp_join_error, {"PrivateHost.internal", "4294967297"},
+            "invalid --mp-join endpoint is rejected without echoing value");
+    }
+
+    CheckError(Parse({"--mp-host"}),
+        "--mp-host requires --developer-diagnostics",
+        "--mp-host requires --developer-diagnostics");
+    CheckError(Parse({"--developer-diagnostics", "--mp-host"}),
+        "--mp-host requires --3d-sandbox",
+        "--mp-host requires --3d-sandbox");
+    CheckError(Parse({"--mp-join=127.0.0.1:27960"}),
+        "--mp-join requires --developer-diagnostics",
+        "--mp-join requires --developer-diagnostics");
+    CheckError(
+        Parse({"--developer-diagnostics", "--mp-join=127.0.0.1:27960"}),
+        "--mp-join requires --3d-sandbox",
+        "--mp-join requires --3d-sandbox");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                         "--mp-join=127.0.0.1:27960"}),
+        "--mp-host and --mp-join are mutually exclusive",
+        "--mp-host and --mp-join are mutually exclusive");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--mp-join=127.0.0.1:27960", "--mp-host=28000"}),
+        "--mp-host and --mp-join are mutually exclusive",
+        "--mp-join and --mp-host remain mutually exclusive in reverse order");
+    CheckError(Parse({"--probe-only", "--mp-host"}),
+        "--probe-only cannot be combined with --mp-host",
+        "--probe-only rejects --mp-host");
+    CheckError(Parse({"--probe-only", "--mp-join=127.0.0.1:27960"}),
+        "--probe-only cannot be combined with --mp-join",
+        "--probe-only rejects --mp-join");
+    CheckError(Parse({"--developer-diagnostics", "--capture-run", "--frames=1",
+                         "--mp-host"}),
+        "--mp-host cannot be combined with --capture-run",
+        "--capture-run rejects --mp-host");
+    CheckError(Parse({"--developer-diagnostics", "--capture-run", "--frames=1",
+                         "--mp-join=127.0.0.1:27960"}),
+        "--mp-join cannot be combined with --capture-run",
+        "--capture-run rejects --mp-join");
+    CheckError(Parse({"--developer-diagnostics", "--canonical-level-view",
+                         "--mp-host"}),
+        "--mp-host cannot be combined with --canonical-level-view",
+        "--canonical-level-view rejects --mp-host");
+    CheckError(Parse({"--developer-diagnostics", "--canonical-level-view",
+                         "--mp-join=127.0.0.1:27960"}),
+        "--mp-join cannot be combined with --canonical-level-view",
+        "--canonical-level-view rejects --mp-join");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                         "--help"}),
+        "--help cannot be combined with other options",
+        "standalone help cannot mask --mp-host");
 
     auto content = Parse({"--data-root=D:/Owned Game", "--level=minsk", "--probe-only"});
     Check(content && content->frame_limit == -1 && content->data_root &&
@@ -643,7 +813,8 @@ int LaunchOptionsFailureCount()
                    "[--data-root=PATH [--level=CODE]] [--probe-only] "
                    "[--opening-movie=PATH | --opening-movie-member=NAME] "
                    "[--developer-diagnostics [--start-diagnostic-play] "
-                   "[--canonical-level-view | --3d-sandbox [--cooked-package=PATH]]]\n",
-        "usage documents standalone help plus nested diagnostic, replay, and level dependencies");
+                   "[--canonical-level-view | --3d-sandbox [--cooked-package=PATH] "
+                   "[--mp-host[=PORT] | --mp-join=HOST:PORT]]]\n",
+        "usage documents standalone help plus nested diagnostic, replay, level, and multiplayer dependencies");
     return failures;
 }
