@@ -701,8 +701,16 @@ private:
         runtime::RenderMeshHandle npc_neutralized_mesh_handle{};
         runtime::RenderMeshHandle trigger_mesh_handle{};
         runtime::RenderMeshHandle projectile_mesh_handle{};
+        struct RemotePeerSkinCache
+        {
+            bool valid = false;
+            float anim_phase = 0.0F;
+            std::uint8_t flags = 0U;
+        };
         std::array<runtime::RenderMeshHandle, kMaximumSandboxRemotePeers>
             mp_remote_peer_mesh_handles{};
+        std::array<RemotePeerSkinCache, kMaximumSandboxRemotePeers>
+            mp_remote_peer_skin_cache{};
 
         // Live UDP co-op session runner (M7, strictly clean-room OOPOSE01/OOMP0001).
         std::unique_ptr<multiplayer_net::MpSessionRunner> mp_session{};

@@ -724,9 +724,9 @@ BuildSandboxCheckerTexturePixels() noexcept
             const bool light = (((x / 4U) + (y / 4U)) & 1U) == 0U;
             const std::size_t idx =
                 (static_cast<std::size_t>(y) * kSandboxCheckerTextureSize + x) * 4U;
-            pixels[idx + 0U] = std::byte{light ? 196U : 56U};
-            pixels[idx + 1U] = std::byte{light ? 214U : 84U};
-            pixels[idx + 2U] = std::byte{light ? 232U : 112U};
+            pixels[idx + 0U] = light ? std::byte{196U} : std::byte{56U};
+            pixels[idx + 1U] = light ? std::byte{214U} : std::byte{84U};
+            pixels[idx + 2U] = light ? std::byte{232U} : std::byte{112U};
             pixels[idx + 3U] = std::byte{255U};
         }
     }
@@ -747,9 +747,9 @@ BuildCanonicalViewerSurfaceTexturePixels() noexcept
             const bool light = (((x / 4U) + (y / 4U)) & 1U) == 0U;
             const std::size_t idx =
                 (static_cast<std::size_t>(y) * kSandboxCheckerTextureSize + x) * 4U;
-            pixels[idx + 0U] = std::byte{light ? 212U : 148U};
-            pixels[idx + 1U] = std::byte{light ? 220U : 160U};
-            pixels[idx + 2U] = std::byte{light ? 228U : 174U};
+            pixels[idx + 0U] = light ? std::byte{212U} : std::byte{148U};
+            pixels[idx + 1U] = light ? std::byte{220U} : std::byte{160U};
+            pixels[idx + 2U] = light ? std::byte{228U} : std::byte{174U};
             pixels[idx + 3U] = std::byte{255U};
         }
     }
@@ -836,10 +836,10 @@ void RasterizeSandboxHudRgba8(
         {
             const std::size_t idx =
                 (static_cast<std::size_t>(y) * kSandboxHudTextureWidth + x) * 4U;
-            pixels[idx + 0U] = std::byte{accent_row ? 64U : 14U};
-            pixels[idx + 1U] = std::byte{accent_row ? 180U : 22U};
-            pixels[idx + 2U] = std::byte{accent_row ? 224U : 34U};
-            pixels[idx + 3U] = std::byte{accent_row ? 255U : 232U};
+            pixels[idx + 0U] = accent_row ? std::byte{64U} : std::byte{14U};
+            pixels[idx + 1U] = accent_row ? std::byte{180U} : std::byte{22U};
+            pixels[idx + 2U] = accent_row ? std::byte{224U} : std::byte{34U};
+            pixels[idx + 3U] = accent_row ? std::byte{255U} : std::byte{232U};
         }
     }
 
@@ -4212,6 +4212,7 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
         {
             release_sandbox_mesh(peer_handle);
         }
+        presentation->sandbox->mp_remote_peer_skin_cache = {};
         if (presentation->sandbox->realtime_audio_attached)
         {
             if (audio_ != nullptr && !audio_->DetachRealtimeMixStream() &&
@@ -8909,7 +8910,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         }
 
         // Maintain distinct Band 4 (emerald green) rigged 11-joint humanoid meshes
-        // for connected remote co-op peers, releasing disconnected slots immediately.
+        // for connected remote co-op peers, releasing disconnected slots immediately
+        // and skipping redundant re-skinning when (anim_phase, flags) are unchanged.
         for (std::size_t p = 0U; p < Sandbox3DState::kMaximumSandboxRemotePeers; ++p)
         {
             const bool peer_renderable =
@@ -8923,10 +8925,20 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                     sandbox.mp_remote_peer_mesh_handles[p] = {};
                     static_cast<void>(host_->ReleaseRenderMesh(released));
                 }
+                sandbox.mp_remote_peer_skin_cache[p] = {};
                 continue;
             }
             const multiplayer::SandboxActorPoseFrame& peer_pose =
                 sandbox.mp_remote_peers[p].interpolated_pose;
+            const float peer_anim_phase = SanitizeFiniteOrZero(peer_pose.anim_phase);
+            const Sandbox3DState::RemotePeerSkinCache& cached_skin =
+                sandbox.mp_remote_peer_skin_cache[p];
+            if (cached_skin.valid && sandbox.mp_remote_peer_mesh_handles[p].valid() &&
+                cached_skin.anim_phase == peer_anim_phase &&
+                cached_skin.flags == peer_pose.flags)
+            {
+                continue;
+            }
             const bool peer_moving =
                 (peer_pose.flags & multiplayer::kSandboxPoseFlagMoving) != 0U;
             const bool peer_down =
@@ -8934,9 +8946,9 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             const std::uint32_t peer_band = peer_down ? 3U : 4U;
             auto peer_frame = runtime::EvaluateBlendedAnimatedActorMesh(
                 sandbox.humanoid_actor, sandbox.humanoid_idle_clip,
-                SanitizeFiniteOrZero(peer_pose.anim_phase),
+                peer_anim_phase,
                 sandbox.humanoid_walk_clip,
-                SanitizeFiniteOrZero(peer_pose.anim_phase),
+                peer_anim_phase,
                 peer_moving ? 1.0F : 0.0F, true, true);
             if (!peer_frame || peer_frame->positions.empty() ||
                 peer_frame->indices.empty())
@@ -8955,6 +8967,11 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 continue;
             const runtime::RenderMeshHandle prior = sandbox.mp_remote_peer_mesh_handles[p];
             sandbox.mp_remote_peer_mesh_handles[p] = *uploaded_peer;
+            sandbox.mp_remote_peer_skin_cache[p] = Sandbox3DState::RemotePeerSkinCache{
+                .valid = true,
+                .anim_phase = peer_anim_phase,
+                .flags = peer_pose.flags,
+            };
             if (prior.valid())
                 static_cast<void>(host_->ReleaseRenderMesh(prior));
             ++sandbox.actor_skin_uploads;

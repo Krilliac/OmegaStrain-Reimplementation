@@ -2467,6 +2467,21 @@ void TestLiveCoopUdpMultiplayerSandbox(
               CountNonClearPixels(*coop_frame, kExpectedTactical3DClearColor) > 0U,
         "offscreen capture of live co-op 3D sandbox renders remote peer humanoid cleanly");
 
+    // Verify per-remote-peer skinning cache skips redundant re-upload when
+    // RefreshSandbox3DDrawList runs with unchanged (anim_phase, flags).
+    {
+        const std::uint64_t uploads_before_refresh =
+            synced_snap ? synced_snap->actor_skin_uploads : 0U;
+        Check(host_app.SetSandbox3DCameraMode(
+                  omega::app::Sandbox3DCameraMode::ThirdPersonFollow).has_value(),
+            "idle RefreshSandbox3DDrawList succeeds with connected remote peer");
+        const auto after_idle_refresh = host_app.sandbox_3d_snapshot();
+        Check(after_idle_refresh &&
+                  after_idle_refresh->actor_skin_uploads == uploads_before_refresh &&
+                  Access::SandboxRemotePeerMeshHandle(host_app, 0U) == peer_mesh,
+            "remote peer skinning cache skips redundant GPU upload when anim_phase and flags are unchanged");
+    }
+
     // Graceful client disconnect must clear remote peer and release its GPU mesh slot immediately.
     client.Stop(client.current_time_ms() + 16U);
     for (int step = 0; step < 6; ++step)
