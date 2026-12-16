@@ -194,6 +194,7 @@ add_library(omega_frontend_presentation STATIC
     native/src/frontend_presentation/retail_front_end_frame.cpp
     native/src/frontend_presentation/retail_frontend_timeline.cpp
     native/src/frontend_presentation/retail_frontend_texture_sampler.cpp
+    native/src/frontend_presentation/retail_mission_ring.cpp
     native/src/frontend_presentation/retail_title_compositor.cpp
 )
 target_include_directories(omega_frontend_presentation PUBLIC native/include)
