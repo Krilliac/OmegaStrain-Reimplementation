@@ -497,6 +497,11 @@ std::expected<std::string, InputBindingError> SerializeInputBindingProfile(
 {
     try
     {
+        if (!DetectConflicts(profile).empty())
+        {
+            return std::unexpected(MakeError(InputBindingErrorCode::BindingConflict,
+                "input profile contains conflicting control bindings"));
+        }
         std::string out;
         out.reserve(1024U);
         for (std::size_t index = 0U; index < kLogicalInputActionCount; ++index)
@@ -541,7 +546,7 @@ std::expected<InputBindingProfile, InputBindingError> ParseInputBindingProfile(
     for (const char ch : text)
     {
         const auto byte = static_cast<unsigned char>(ch);
-        if (byte == 0U || byte > 0x7FU || (byte < 0x20U && byte != '\n' && byte != '\r'))
+        if (byte == 0U || byte >= 0x7FU || (byte < 0x20U && byte != '\n' && byte != '\r'))
         {
             return std::unexpected(MakeError(InputBindingErrorCode::NonAsciiInput,
                 "input profile contains non-ASCII or control bytes"));

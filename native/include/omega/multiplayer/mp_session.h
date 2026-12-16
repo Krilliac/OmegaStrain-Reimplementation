@@ -22,6 +22,11 @@
 
 namespace omega::multiplayer
 {
+namespace detail
+{
+struct MpLobbySessionTestAccess;
+}
+
 inline constexpr std::uint32_t kMpHostPeerId = 0U;
 
 inline constexpr std::size_t kMpHardMaxOutboundQueue = 256U;
@@ -279,7 +284,12 @@ private:
 
     MpLobbySession() = default;
 
+    friend struct detail::MpLobbySessionTestAccess;
+
     [[nodiscard]] bool HasOutboundRoom(std::size_t count) const noexcept;
+    [[nodiscard]] bool HasSequenceHeadroomForRemotePeers(
+        std::uint32_t needed_per_peer,
+        std::optional<std::uint8_t> skip_slot = std::nullopt) const noexcept;
     [[nodiscard]] std::size_t ActiveRemotePeerCount() const noexcept;
     [[nodiscard]] std::optional<std::uint8_t> FindPeerSlot(
         std::uint32_t peer_id) const noexcept;

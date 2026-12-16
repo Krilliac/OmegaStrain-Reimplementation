@@ -286,6 +286,44 @@ class DiscoveryAndCliTest(unittest.TestCase):
                     with redirect_stderr(err):
                         self.assertEqual(mrs.main(bad_args), 2)
 
+    def test_cli_rejects_json_output_through_link_or_reparse_point(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dump = root / "slot08" / "capture.gs.zst"
+            dump.parent.mkdir()
+            dump.write_bytes(b"a")
+
+            real_out = root / "real_out"
+            real_out.mkdir()
+            link_out = root / "link_out"
+            if os.name == "nt":
+                proc = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link_out), str(real_out)],
+                    capture_output=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    self.skipTest("cannot create directory junction")
+            else:
+                os.symlink(real_out, link_out, target_is_directory=True)
+
+            try:
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with mock.patch.object(
+                    mrs, "_inspect_dump", return_value=synthetic_inspect_result(1)
+                ):
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        rc = mrs.main([str(dump), "--json", str(link_out / "ring.json")])
+                self.assertEqual(rc, 2)
+                self.assertIn("symlink or reparse point", stderr.getvalue())
+                self.assertEqual(list(real_out.iterdir()), [])
+            finally:
+                if os.name == "nt":
+                    os.rmdir(link_out)
+                else:
+                    os.unlink(link_out)
+
 
 if __name__ == "__main__":
     unittest.main()

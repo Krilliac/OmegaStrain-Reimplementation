@@ -8,6 +8,12 @@ namespace omega::multiplayer
 {
 namespace
 {
+[[nodiscard]] constexpr bool HasSequenceHeadroom(
+    const std::uint32_t seq_counter, const std::uint32_t needed) noexcept
+{
+    return (std::numeric_limits<std::uint32_t>::max() - seq_counter) >= needed;
+}
+
 void InitEmptySlots(
     std::array<MpLobbySlotInfo, kMpMaxSquadSlots>& slots) noexcept
 {
@@ -118,6 +124,23 @@ bool MpLobbySession::HasOutboundRoom(const std::size_t count) const noexcept
 {
     return count <= limits_.max_outbound_queue &&
            outbound_.size() <= limits_.max_outbound_queue - count;
+}
+
+bool MpLobbySession::HasSequenceHeadroomForRemotePeers(
+    const std::uint32_t needed_per_peer,
+    const std::optional<std::uint8_t> skip_slot) const noexcept
+{
+    for (std::uint8_t i = 1U; i < kMpMaxSquadSlots; ++i)
+    {
+        if (!peers_[i].active || (skip_slot && *skip_slot == i))
+            continue;
+        if (!HasSequenceHeadroom(
+                peers_[i].next_outbound_sequence, needed_per_peer))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::size_t MpLobbySession::ActiveRemotePeerCount() const noexcept
@@ -309,12 +332,15 @@ std::expected<void, MpSessionError> MpLobbySession::HandleHostPacket(
                 MpRejectMessage{.reason = MpRejectReason::LobbyFull});
         }
 
-        // Preflight room for Welcome + LobbySnapshot to all remote peers
-        // (including the newly admitted peer) before mutating state.
+        // Preflight room and sequence headroom for Welcome + LobbySnapshot to
+        // all remote peers (including the newly admitted peer) before mutating
+        // state.
         const std::size_t required_datagrams =
             1U + (ActiveRemotePeerCount() + 1U);
         if (!HasOutboundRoom(required_datagrams))
             return std::unexpected(MpSessionError::OutboundQueueFull);
+        if (!HasSequenceHeadroomForRemotePeers(1U))
+            return std::unexpected(MpSessionError::SequenceExhausted);
 
         const std::uint8_t slot_idx = *free_slot;
         slots_[slot_idx] = MpLobbySlotInfo{
@@ -377,6 +403,8 @@ std::expected<void, MpSessionError> MpLobbySession::HandleHostPacket(
             return std::unexpected(MpSessionError::SlotMismatch);
         if (!HasOutboundRoom(ActiveRemotePeerCount()))
             return std::unexpected(MpSessionError::OutboundQueueFull);
+        if (!HasSequenceHeadroomForRemotePeers(1U))
+            return std::unexpected(MpSessionError::SequenceExhausted);
 
         peer.last_inbound_sequence = packet.sequence;
         peer.last_seen_ms = now_ms;
@@ -402,6 +430,8 @@ std::expected<void, MpSessionError> MpLobbySession::HandleHostPacket(
             ActiveRemotePeerCount() > 0U ? ActiveRemotePeerCount() - 1U : 0U;
         if (!HasOutboundRoom(relay_targets))
             return std::unexpected(MpSessionError::OutboundQueueFull);
+        if (!HasSequenceHeadroomForRemotePeers(1U, slot_idx))
+            return std::unexpected(MpSessionError::SequenceExhausted);
 
         try
         {
@@ -427,6 +457,8 @@ std::expected<void, MpSessionError> MpLobbySession::HandleHostPacket(
             return std::unexpected(MpSessionError::SlotMismatch);
         if (!HasOutboundRoom(1U))
             return std::unexpected(MpSessionError::OutboundQueueFull);
+        if (!HasSequenceHeadroom(peer.next_outbound_sequence, 1U))
+            return std::unexpected(MpSessionError::SequenceExhausted);
 
         peer.last_inbound_sequence = packet.sequence;
         peer.last_seen_ms = now_ms;
@@ -450,6 +482,8 @@ std::expected<void, MpSessionError> MpLobbySession::HandleHostPacket(
             ActiveRemotePeerCount() > 0U ? ActiveRemotePeerCount() - 1U : 0U;
         if (!HasOutboundRoom(remaining))
             return std::unexpected(MpSessionError::OutboundQueueFull);
+        if (!HasSequenceHeadroomForRemotePeers(1U, slot_idx))
+            return std::unexpected(MpSessionError::SequenceExhausted);
 
         peer = PeerTracker{};
         slots_[slot_idx] = MpLobbySlotInfo{
@@ -523,6 +557,13 @@ std::expected<void, MpSessionError> MpLobbySession::HandleClientPacket(
         const auto& msg = std::get<MpLobbySnapshotMessage>(packet.payload);
         if (msg.session_id != session_id_)
             return std::unexpected(MpSessionError::SessionIdMismatch);
+        // Reject a phase regression once in-match so a stale or malicious
+        // Lobby snapshot cannot desync state_ (InMatch) and phase_ (Lobby).
+        if (state_ == MpSessionState::InMatch &&
+            msg.phase != MpLobbyPhase::InMatch)
+        {
+            return std::unexpected(MpSessionError::InvalidState);
+        }
 
         has_host_inbound_sequence_ = true;
         host_last_inbound_sequence_ = packet.sequence;
@@ -623,6 +664,8 @@ std::expected<void, MpSessionError> MpLobbySession::SetLocalReady(
     {
         if (!HasOutboundRoom(ActiveRemotePeerCount()))
             return std::unexpected(MpSessionError::OutboundQueueFull);
+        if (!HasSequenceHeadroomForRemotePeers(1U))
+            return std::unexpected(MpSessionError::SequenceExhausted);
         slots_[0U].ready = ready;
         return BroadcastToRemotePeers(BuildSnapshot());
     }
@@ -653,6 +696,8 @@ std::expected<void, MpSessionError> MpLobbySession::RequestStartMatch(
     const std::size_t remotes = ActiveRemotePeerCount();
     if (!HasOutboundRoom(remotes * 2U))
         return std::unexpected(MpSessionError::OutboundQueueFull);
+    if (!HasSequenceHeadroomForRemotePeers(2U))
+        return std::unexpected(MpSessionError::SequenceExhausted);
 
     last_tick_ms_ = now_ms;
     match_seed_ = match_seed;
@@ -695,6 +740,8 @@ std::expected<void, MpSessionError> MpLobbySession::SubmitLocalInputTick(
     {
         if (!HasOutboundRoom(ActiveRemotePeerCount()))
             return std::unexpected(MpSessionError::OutboundQueueFull);
+        if (!HasSequenceHeadroomForRemotePeers(1U))
+            return std::unexpected(MpSessionError::SequenceExhausted);
         last_tick_ms_ = now_ms;
         has_local_sim_tick_ = true;
         last_local_sim_tick_ = input.sim_tick;
@@ -741,6 +788,10 @@ std::expected<void, MpSessionError> MpLobbySession::StepTime(
         const std::size_t survivors = ActiveRemotePeerCount() - evictions;
         if (!HasOutboundRoom(evictions + survivors))
             return std::unexpected(MpSessionError::OutboundQueueFull);
+        // Every active remote peer receives 1 datagram (Disconnect if evicted,
+        // updated LobbySnapshot if surviving); preflight before any mutation.
+        if (!HasSequenceHeadroomForRemotePeers(1U))
+            return std::unexpected(MpSessionError::SequenceExhausted);
 
         for (std::uint8_t i = 1U; i < kMpMaxSquadSlots; ++i)
         {
@@ -806,6 +857,8 @@ std::expected<void, MpSessionError> MpLobbySession::Shutdown(
     {
         if (!HasOutboundRoom(ActiveRemotePeerCount()))
             return std::unexpected(MpSessionError::OutboundQueueFull);
+        if (!HasSequenceHeadroomForRemotePeers(1U))
+            return std::unexpected(MpSessionError::SequenceExhausted);
         for (std::uint8_t i = 1U; i < kMpMaxSquadSlots; ++i)
         {
             if (!peers_[i].active)

@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import socket
 import sys
@@ -158,6 +159,7 @@ def validate_timeout(timeout: float) -> float:
     if (
         isinstance(timeout, bool)
         or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
         or timeout <= 0.0
         or timeout > MAX_TIMEOUT_SECONDS
     ):
@@ -524,7 +526,14 @@ def probe_rsp_endpoint(
 
             g_raw = rsp_transact(sock, b"g")
             try:
-                decoded_g = bytes.fromhex(g_raw.decode("ascii"))
+                g_text = g_raw.decode("ascii")
+                if (
+                    not g_text
+                    or (len(g_text) % 2) != 0
+                    or any(c not in "0123456789abcdefABCDEF" for c in g_text)
+                ):
+                    raise ValueError("non-hex or whitespace byte in 'g' reply")
+                decoded_g = bytes.fromhex(g_text)
                 gpacket_bytes = len(decoded_g)
             except (UnicodeDecodeError, ValueError):
                 errors.append("reply to 'g' was not valid hexadecimal")
@@ -583,6 +592,13 @@ def probe_rsp_endpoint(
     )
 
 
+def _ps_single_quote(value: str) -> str:
+    """Wrap a path/value in PowerShell single quotes so $ and backticks never expand."""
+    if "\r" in value or "\n" in value or "\x00" in value:
+        raise BridgeError("launch-plan value must not contain newlines or NUL bytes")
+    return "'" + value.replace("'", "''") + "'"
+
+
 def format_launch_plan(
     pcsx2_bin: str = "<PCSX2_UNIFIED_GDB_EXE>",
     resymbol_dir: str = "<RESYMBOL_WORKTREE>",
@@ -596,28 +612,33 @@ def format_launch_plan(
     if profile not in SUPPORTED_OBSERVER_PROFILES:
         raise BridgeError(f"unsupported R5900 observer profile: {profile!r}")
 
+    q_pcsx2 = _ps_single_quote(pcsx2_bin)
+    q_resymbol = _ps_single_quote(resymbol_dir)
+    q_report = _ps_single_quote(report_output)
+    q_elf = _ps_single_quote(elf_path)
+
     lines = [
         "# PCSX2-Omega <-> ReSymbol Turnkey Launch Plan (Windows PowerShell 5.1)",
         "# Keep BIOS, disc images, savestates, and private reports OUTSIDE every Git worktree.",
         "",
         "# 1. Run preflight (binary markers + port + mutual-exclusion check):",
-        f'python -B tools/pcsx2_resymbol_bridge.py preflight --pcsx2-bin "{pcsx2_bin}" --port {clean_port} --env OMEGA_GDB_RSP=1 --env OMEGA_GDB_RSP_PORT={clean_port}',
+        f"python -B tools/pcsx2_resymbol_bridge.py preflight --pcsx2-bin {q_pcsx2} --port {clean_port} --env OMEGA_GDB_RSP=1 --env OMEGA_GDB_RSP_PORT={clean_port}",
         "",
         "# 2. Launch PCSX2-Omega with GDB RSP enabled (and conflicting trace vars cleared):",
         "Remove-Item Env:OMEGA_VUM_TRACE,Env:OMEGA_FRONTEND_TRACE,Env:OMEGA_SCENE_TRACE -ErrorAction SilentlyContinue",
         "$env:OMEGA_GDB_RSP = '1'",
         f"$env:OMEGA_GDB_RSP_PORT = '{clean_port}'",
-        f'& "{pcsx2_bin}"',
+        f"& {q_pcsx2}",
         "# Boot the owned title in PCSX2-Omega (do NOT combine with -gsdump* flags).",
         "",
         "# 3. Probe the live loopback GDB endpoint (verifies 9,018-byte mips:5900 XML, 708-byte g-packet, read-only posture):",
         f"python -B tools/pcsx2_resymbol_bridge.py probe-rsp --host 127.0.0.1 --port {clean_port}",
         "",
         "# 4. Launch ReSymbol Workbench and connect to 127.0.0.1:" + str(clean_port) + ":",
-        f'Push-Location "{resymbol_dir}"; cargo run -p resymbol-workbench; Pop-Location',
+        f"Push-Location {q_resymbol}; cargo run -p resymbol-workbench; Pop-Location",
         "",
         "# 5. Optional: static deterministic PS2 EE observer-site scan (never executes the ELF):",
-        f'Push-Location "{resymbol_dir}"; cargo run -p resymbol-cli -- ps2 observe --profile {profile} --output "{report_output}" "{elf_path}"; Pop-Location',
+        f"Push-Location {q_resymbol}; cargo run -p resymbol-cli -- ps2 observe --profile {profile} --output {q_report} {q_elf}; Pop-Location",
     ]
     return "\n".join(lines) + "\n"
 

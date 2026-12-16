@@ -74,6 +74,7 @@ class MockPcsx2RspServer:
         *,
         target_xml: bytes | None = None,
         gpacket_bytes: bytes | None = None,
+        gpacket_raw: bytes | None = None,
         read_only_reply: bytes = b"E03",
         stop_reply: bytes = b"S05",
     ) -> None:
@@ -81,6 +82,7 @@ class MockPcsx2RspServer:
         self.gpacket_bytes = (
             gpacket_bytes if gpacket_bytes is not None else bytes(bridge.CANONICAL_GPACKET_BYTES)
         )
+        self.gpacket_raw = gpacket_raw
         self.read_only_reply = read_only_reply
         self.stop_reply = stop_reply
         self.received_packets: list[str] = []
@@ -160,6 +162,8 @@ class MockPcsx2RspServer:
         if pkt == "?":
             return self.stop_reply, False
         if pkt == "g":
+            if self.gpacket_raw is not None:
+                return self.gpacket_raw, False
             return self.gpacket_bytes.hex().encode("ascii"), False
         if pkt and pkt[0] in ("G", "P", "M", "X"):
             return self.read_only_reply, False
@@ -303,6 +307,31 @@ class Pcsx2ResymbolBridgeTests(unittest.TestCase):
             report = bridge.probe_rsp_endpoint("127.0.0.1", short_server.port)
             self.assertFalse(report.ok)
             self.assertFalse(report.gpacket_size_matches)
+
+        whitespace_g = b" ".join(b"00" for _ in range(bridge.CANONICAL_GPACKET_BYTES))
+        with MockPcsx2RspServer(gpacket_raw=whitespace_g) as ws_server:
+            report = bridge.probe_rsp_endpoint("127.0.0.1", ws_server.port)
+            self.assertFalse(report.ok)
+            self.assertFalse(report.gpacket_size_matches)
+
+    def test_timeout_rejects_nan_and_launch_plan_uses_powershell_single_quotes(self) -> None:
+        for bad_timeout in (float("nan"), float("inf"), float("-inf"), 0.0, -1.0, True):
+            with self.subTest(timeout=bad_timeout):
+                with self.assertRaises(bridge.BridgeError):
+                    bridge.validate_timeout(bad_timeout)
+
+        plan = bridge.format_launch_plan(
+            pcsx2_bin="C:/Tools/O'Brien/$env:PWN/`tick/pcsx2.exe",
+            resymbol_dir="C:/Tools/$dir/ReSymbol",
+            port=2345,
+            elf_path="C:/Priv/$elf.elf",
+            report_output="C:/Priv/$out.json",
+        )
+        self.assertIn("'C:/Tools/O''Brien/$env:PWN/`tick/pcsx2.exe'", plan)
+        self.assertIn("Push-Location 'C:/Tools/$dir/ReSymbol'", plan)
+        self.assertNotIn('"$', plan)
+        with self.assertRaises(bridge.BridgeError):
+            bridge.format_launch_plan(pcsx2_bin="bad\npath.exe")
 
     def test_print_launch_plan_cli_and_preflight_cli(self) -> None:
         plan_out = io.StringIO()

@@ -10,6 +10,24 @@
 #include <string_view>
 #include <vector>
 
+namespace omega::multiplayer::detail
+{
+struct MpLobbySessionTestAccess final
+{
+    static void SetPeerNextOutboundSequence(MpLobbySession& session,
+        const std::uint8_t slot, const std::uint32_t next_seq) noexcept
+    {
+        session.peers_[slot].next_outbound_sequence = next_seq;
+    }
+
+    [[nodiscard]] static std::uint32_t HostLastInboundSequence(
+        const MpLobbySession& session) noexcept
+    {
+        return session.host_last_inbound_sequence_;
+    }
+};
+} // namespace omega::multiplayer::detail
+
 namespace
 {
 using namespace omega::multiplayer;
@@ -787,6 +805,139 @@ void TestLimitsClockAndQueueBounds()
             "outbound queue never exceeds configured cap");
     }
 }
+
+void TestTransactionalSequencePreflightAndPhaseRegression()
+{
+    MpSessionLimits limits{};
+    limits.heartbeat_interval_ms = 500U;
+    limits.heartbeat_timeout_ms = 2000U;
+
+    std::uint64_t now = 1000U;
+    auto host_res = MpLobbySession::CreateHost(
+        0x51525354U, MustName("PreflightRoom"), MustName("HostA"), now, limits);
+    auto client_res =
+        MpLobbySession::CreateClient(MustName("GuestB"), 77U, now, limits);
+    Check(host_res && client_res, "host and client create for preflight test");
+    if (!host_res || !client_res)
+        return;
+
+    MpLobbySession host = std::move(*host_res);
+    MpLobbySession client = std::move(*client_res);
+    PumpClientToHost(client, 201U, host, now);
+    PumpHostToClients(host, {&client, nullptr, nullptr}, {201U, 0U, 0U}, now);
+    Check(host.SetLocalReady(true, now).has_value(), "host readies");
+    PumpHostToClients(host, {&client, nullptr, nullptr}, {201U, 0U, 0U}, now);
+    Check(client.SetLocalReady(true, now).has_value(), "client readies");
+    PumpClientToHost(client, 201U, host, now);
+    PumpHostToClients(host, {&client, nullptr, nullptr}, {201U, 0U, 0U}, now);
+
+    // 1. Sequence exhaustion preflight on RequestStartMatch (needs 2 per peer):
+    // set peer 1 to UINT32_MAX - 1 (only 1 sequence left). RequestStartMatch
+    // must fail transactionally: stay in Lobby, emit 0 packets.
+    detail::MpLobbySessionTestAccess::SetPeerNextOutboundSequence(
+        host, 1U, std::numeric_limits<std::uint32_t>::max() - 1U);
+    const auto exhausted_start = host.RequestStartMatch(1234U, 60U, now);
+    Check(!exhausted_start &&
+              exhausted_start.error() == MpSessionError::SequenceExhausted,
+        "RequestStartMatch fails with SequenceExhausted when <2 seqs remain");
+    Check(host.state() == MpSessionState::Lobby &&
+              host.phase() == MpLobbyPhase::Lobby &&
+              host.OutboundCount() == 0U,
+        "failed RequestStartMatch mutates neither state/phase nor outbound queue");
+
+    // 2. Sequence exhaustion preflight on StepTime timeout eviction (needs 1):
+    // set peer 1 to UINT32_MAX (0 sequences left). StepTime must fail without
+    // vacating slot 1 or incrementing evicted_timeout_count.
+    detail::MpLobbySessionTestAccess::SetPeerNextOutboundSequence(
+        host, 1U, std::numeric_limits<std::uint32_t>::max());
+    const auto exhausted_step = host.StepTime(now + 2500U);
+    Check(!exhausted_step &&
+              exhausted_step.error() == MpSessionError::SequenceExhausted,
+        "StepTime eviction fails with SequenceExhausted when 0 seqs remain");
+    Check(host.ConnectedPlayerCount() == 2U && host.slots()[1U].occupied &&
+              host.evicted_timeout_count() == 0U && host.OutboundCount() == 0U,
+        "failed StepTime leaves peer slot and eviction count intact");
+
+    // 3. Sequence exhaustion preflight on HandleHostPacket(Heartbeat) and
+    // SubmitLocalInputTick: restore sequence headroom, enter InMatch, then
+    // exhaust peer 1 and verify both fail transactionally.
+    detail::MpLobbySessionTestAccess::SetPeerNextOutboundSequence(host, 1U, 100U);
+    now += 2600U;
+    // Keep client alive first by advancing a clean StartMatch after resetting
+    // peer 1's sequence (note host last_tick_ms_ is now+2500; client was not
+    // evicted). Actually use a fresh pair for InMatch tests to keep timing crisp.
+    auto host2_res = MpLobbySession::CreateHost(
+        0x61626364U, MustName("MatchRoom"), MustName("HostM"), 100U, limits);
+    auto client2_res =
+        MpLobbySession::CreateClient(MustName("GuestM"), 99U, 100U, limits);
+    Check(host2_res && client2_res, "second host/client pair creates");
+    if (!host2_res || !client2_res)
+        return;
+    MpLobbySession host2 = std::move(*host2_res);
+    MpLobbySession client2 = std::move(*client2_res);
+    PumpClientToHost(client2, 301U, host2, 100U);
+    PumpHostToClients(host2, {&client2, nullptr, nullptr}, {301U, 0U, 0U}, 100U);
+    Check(host2.SetLocalReady(true, 100U).has_value(), "host2 readies");
+    PumpHostToClients(host2, {&client2, nullptr, nullptr}, {301U, 0U, 0U}, 100U);
+    Check(client2.SetLocalReady(true, 100U).has_value(), "client2 readies");
+    PumpClientToHost(client2, 301U, host2, 100U);
+    PumpHostToClients(host2, {&client2, nullptr, nullptr}, {301U, 0U, 0U}, 100U);
+    Check(host2.RequestStartMatch(42U, 60U, 100U).has_value(),
+        "host2 enters InMatch");
+    PumpHostToClients(host2, {&client2, nullptr, nullptr}, {301U, 0U, 0U}, 100U);
+    Check(client2.state() == MpSessionState::InMatch &&
+              client2.phase() == MpLobbyPhase::InMatch,
+        "client2 is InMatch");
+
+    // Exhaust peer 1 outbound sequence on host2 -> SubmitLocalInputTick fails
+    // without advancing last_local_sim_tick_ or queuing anything.
+    detail::MpLobbySessionTestAccess::SetPeerNextOutboundSequence(
+        host2, 1U, std::numeric_limits<std::uint32_t>::max());
+    const auto exhausted_input = host2.SubmitLocalInputTick(
+        MpLocalInputFrame{.sim_tick = 1U}, 116U);
+    Check(!exhausted_input &&
+              exhausted_input.error() == MpSessionError::SequenceExhausted,
+        "SubmitLocalInputTick fails with SequenceExhausted when 0 seqs remain");
+    Check(host2.OutboundCount() == 0U,
+        "failed SubmitLocalInputTick emits zero datagrams");
+    // Restoring headroom allows sim_tick=1 to succeed (proves sim_tick was not
+    // partially committed on failure).
+    detail::MpLobbySessionTestAccess::SetPeerNextOutboundSequence(
+        host2, 1U, 50U);
+    Check(host2.SubmitLocalInputTick(MpLocalInputFrame{.sim_tick = 1U}, 116U)
+              .has_value(),
+        "sim_tick=1 succeeds after headroom restored (no partial commit)");
+    (void)host2.DrainOutbound();
+
+    // 4. Client rejects LobbySnapshot phase regression (InMatch -> Lobby) so
+    // state_ and phase_ can never become desynchronized.
+    MpLobbySnapshotMessage regressive{};
+    regressive.session_id = client2.session_id();
+    regressive.phase = MpLobbyPhase::Lobby;
+    regressive.lobby_name = MustName("MatchRoom");
+    regressive.slot_count = kMpMaxSquadSlots;
+    regressive.slots = client2.slots();
+    const std::uint32_t next_host_seq =
+        detail::MpLobbySessionTestAccess::HostLastInboundSequence(client2) + 1U;
+    const auto regressive_wire = EncodeMpPacket(MpPacket{
+        .sequence = next_host_seq,
+        .payload = regressive,
+    });
+    Check(regressive_wire.has_value(), "regressive LobbySnapshot encodes");
+    if (regressive_wire)
+    {
+        const auto res =
+            client2.IngestWirePacket(kMpHostPeerId, *regressive_wire, 120U);
+        Check(!res && res.error() == MpSessionError::InvalidState,
+            "InMatch client rejects LobbySnapshot with phase=Lobby");
+        Check(client2.state() == MpSessionState::InMatch &&
+                  client2.phase() == MpLobbyPhase::InMatch,
+            "rejected phase regression leaves client InMatch cleanly");
+        Check(detail::MpLobbySessionTestAccess::HostLastInboundSequence(
+                  client2) == next_host_seq - 1U,
+            "rejected phase regression does not advance host sequence cursor");
+    }
+}
 } // namespace
 
 int main()
@@ -797,6 +948,7 @@ int main()
     TestProtocolRejections();
     TestFullFourPlayerLoopbackLifecycle();
     TestLimitsClockAndQueueBounds();
+    TestTransactionalSequencePreflightAndPhaseRegression();
 
     if (g_failures != 0)
     {

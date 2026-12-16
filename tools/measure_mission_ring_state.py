@@ -81,6 +81,30 @@ def _is_reparse_or_link(path: Path) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def _path_traverses_reparse_or_link(path: Path) -> bool:
+    """Return True if path itself (when present) or any existing ancestor is a link/reparse."""
+    absolute = Path(os.path.abspath(str(path)))
+    parts = absolute.parts
+    if not parts:
+        return True
+    current = Path(parts[0])
+    for index, part in enumerate(parts):
+        if index > 0:
+            current = current / part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            # Remaining non-existent leaf components will be created fresh.
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(st.st_mode) or bool(
+            getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            return True
+    return False
+
+
 def _inspect_dump(path: Path) -> dict[str, Any]:
     """Lazily invoke ``tools/gs_dump_inspect.py`` so geometry helpers remain importable."""
     try:
@@ -457,7 +481,13 @@ def main(argv: list[str] | None = None) -> int:
                           f"({p['dx']:+.4f}, {p['dy']:+.4f})")
 
     if args.json:
+        if _path_traverses_reparse_or_link(args.json):
+            sys.stderr.write("refusing --json output through a symlink or reparse point\n")
+            return 2
         args.json.parent.mkdir(parents=True, exist_ok=True)
+        if _path_traverses_reparse_or_link(args.json):
+            sys.stderr.write("refusing --json output through a symlink or reparse point\n")
+            return 2
         args.json.write_text(
             json.dumps(
                 {"dumps": summaries, "comparisons": comparisons},

@@ -232,7 +232,15 @@ void TestSerializeAndParseRoundTripAndErrors()
             "parsed profile with binding conflict rejected");
     }
 
-    // Serializer rejects an invalid binding in a corrupted struct.
+    // Parser rejects DEL (0x7F), including inside comment lines.
+    {
+        const auto del_comment = ParseInputBindingProfile("# comment\x7f\n");
+        Check(!del_comment &&
+                  del_comment.error().code == InputBindingErrorCode::NonAsciiInput,
+            "DEL (0x7F) byte in comment is rejected");
+    }
+
+    // Serializer rejects an invalid binding or manually introduced conflict.
     {
         InputBindingProfile bad = DefaultInputBindingProfile();
         bad.actions[0].primary =
@@ -240,6 +248,13 @@ void TestSerializeAndParseRoundTripAndErrors()
         const auto res = SerializeInputBindingProfile(bad);
         Check(!res && res.error().code == InputBindingErrorCode::InvalidControl,
             "serializer rejects invalid control code");
+    }
+    {
+        InputBindingProfile conflicted = DefaultInputBindingProfile();
+        conflicted.actions[0].primary = conflicted.actions[1].primary;
+        const auto res = SerializeInputBindingProfile(conflicted);
+        Check(!res && res.error().code == InputBindingErrorCode::BindingConflict,
+            "serializer rejects manually conflicted profile");
     }
 }
 } // namespace
