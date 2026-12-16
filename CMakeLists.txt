@@ -433,6 +433,7 @@ endif()
 
 add_executable(omega_tool
     native/apps/omega_tool/asset_commands.cpp
+    native/apps/omega_tool/asset_recon_commands.cpp
     native/apps/omega_tool/front_end_screen_survey_commands.cpp
     native/apps/omega_tool/front_end_screen_survey_report.cpp
     native/apps/omega_tool/frontend_envelope_commands.cpp
@@ -3547,6 +3548,17 @@ if(BUILD_TESTING)
     )
     set_tests_properties(omega_tool_front_end_screen_survey_process PROPERTIES
         TIMEOUT 5
+        LABELS "integration"
+    )
+
+    add_test(NAME omega_tool_asset_recon_process_contract
+        COMMAND "${CMAKE_COMMAND}"
+            "-DOMEGA_TOOL_EXECUTABLE=$<TARGET_FILE:omega_tool>"
+            "-DOMEGA_TEST_WORK_ROOT=${CMAKE_CURRENT_BINARY_DIR}/omega-tool-asset-recon-process-contract"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_tool_asset_recon_process_contract.cmake"
+    )
+    set_tests_properties(omega_tool_asset_recon_process_contract PROPERTIES
+        TIMEOUT 20
         LABELS "integration"
     )
 
