@@ -195,6 +195,12 @@ struct ValidatedTopology final
                 return std::unexpected(MakeError(MissionGraphErrorCode::MissingPrerequisite,
                                                  "objective prerequisite references unknown id"));
             }
+            if (node.required && !nodes[prereq_idx].required)
+            {
+                return std::unexpected(
+                    MakeError(MissionGraphErrorCode::InvalidObjectiveKind,
+                              "required objective cannot depend on an optional prerequisite"));
+            }
             const std::uint32_t bit = BitOf(prereq_idx);
             if ((mask & bit) != 0U)
             {
@@ -336,7 +342,7 @@ MissionOutcome MissionGraphRuntime::Step(const float dt) noexcept
         if ((active_snapshot & bit) == 0U)
             continue;
 
-        const double next_elapsed = node_elapsed_seconds_[i] + dt_d;
+        const double next_elapsed = std::min(node_elapsed_seconds_[i] + dt_d, mission_elapsed_seconds_);
         if (!std::isfinite(next_elapsed))
             continue;
         node_elapsed_seconds_[i] = next_elapsed;
@@ -474,7 +480,8 @@ std::expected<void, MissionGraphError> MissionGraphRuntime::RestoreCheckpoint(
     for (std::size_t i = 0U; i < node_count_; ++i)
     {
         const double elapsed = snapshot.node_elapsed_seconds[i];
-        if (!std::isfinite(elapsed) || elapsed < 0.0)
+        if (!std::isfinite(elapsed) || elapsed < 0.0 ||
+            elapsed > snapshot.mission_elapsed_seconds)
         {
             return std::unexpected(MakeError(MissionGraphErrorCode::InvalidCheckpointSnapshot,
                                              "checkpoint snapshot node timer is invalid"));
@@ -484,12 +491,18 @@ std::expected<void, MissionGraphError> MissionGraphRuntime::RestoreCheckpoint(
         const bool is_active = (snapshot.active_mask & bit) != 0U;
         const bool is_completed = (snapshot.completed_mask & bit) != 0U;
         const bool is_failed = (snapshot.failed_mask & bit) != 0U;
+        const bool is_locked = !is_active && !is_completed && !is_failed;
         const bool prereqs_met = (snapshot.completed_mask & prereq_masks_[i]) == prereq_masks_[i];
 
-        if ((is_active || is_completed) && !prereqs_met)
+        if ((is_active || is_completed || is_failed) && !prereqs_met)
         {
             return std::unexpected(MakeError(MissionGraphErrorCode::InvalidCheckpointSnapshot,
                                              "checkpoint snapshot violates prerequisite ordering"));
+        }
+        if (is_locked && elapsed != 0.0)
+        {
+            return std::unexpected(MakeError(MissionGraphErrorCode::InvalidCheckpointSnapshot,
+                                             "checkpoint snapshot locked node has non-zero timer"));
         }
 
         if (is_active && nodes_[i].time_limit_seconds > 0.0F &&
@@ -546,10 +559,12 @@ std::expected<void, MissionGraphError> MissionGraphRuntime::RestoreCheckpoint(
     }
     else // MissionOutcome::Failed
     {
-        if (snapshot.failure_reason == MissionFailureReason::None || snapshot.active_mask != 0U)
+        if (snapshot.failure_reason == MissionFailureReason::None || snapshot.active_mask != 0U ||
+            all_required_completed)
         {
-            return std::unexpected(MakeError(MissionGraphErrorCode::InvalidCheckpointSnapshot,
-                                             "failed snapshot missing failure reason or has active nodes"));
+            return std::unexpected(
+                MakeError(MissionGraphErrorCode::InvalidCheckpointSnapshot,
+                          "failed snapshot inconsistent with outcome or node states"));
         }
     }
 
@@ -635,6 +650,8 @@ void MissionGraphRuntime::CompleteNodeByIndex(const std::size_t index) noexcept
     completed_mask_ |= bit;
     if (nodes_[index].checkpoint_bit.has_value())
         checkpoint_mask_ |= BitOf(*nodes_[index].checkpoint_bit);
+    active_phase_ = std::max<std::uint32_t>(
+        active_phase_, static_cast<std::uint32_t>(topo_depths_[index]) + 1U);
 }
 
 void MissionGraphRuntime::FailMission(const MissionFailureReason reason) noexcept

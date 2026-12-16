@@ -251,6 +251,45 @@ void TestGraphValidationRejections()
         Expect(!res.has_value() && res.error().code == MissionGraphErrorCode::NoRequiredObjective,
                "Graph with zero required objectives rejected");
     }
+    // BLOCKING #2 regression: required node cannot depend on non-required / OptionalBonus prerequisite
+    {
+        MissionGraphDefinition def{};
+        (void)def.AddNode(MissionObjectiveNode{
+            .id = 1U,
+            .kind = MissionObjectiveKind::OptionalBonus,
+            .required = false,
+            .time_limit_seconds = 5.0F,
+        });
+        (void)def.AddNode(MissionObjectiveNode{
+            .id = 2U,
+            .kind = MissionObjectiveKind::ReachZone,
+            .prerequisite_ids = {1U, 0U, 0U, 0U},
+            .prerequisite_count = 1U,
+            .required = true,
+        });
+        const auto res = MissionGraphRuntime::Create(def);
+        Expect(!res.has_value() && res.error().code == MissionGraphErrorCode::InvalidObjectiveKind,
+               "Required objective depending on OptionalBonus prerequisite is rejected");
+    }
+    {
+        MissionGraphDefinition def{};
+        (void)def.AddNode(MissionObjectiveNode{
+            .id = 1U,
+            .kind = MissionObjectiveKind::Interact,
+            .required = false,
+            .time_limit_seconds = 5.0F,
+        });
+        (void)def.AddNode(MissionObjectiveNode{
+            .id = 2U,
+            .kind = MissionObjectiveKind::ReachZone,
+            .prerequisite_ids = {1U, 0U, 0U, 0U},
+            .prerequisite_count = 1U,
+            .required = true,
+        });
+        const auto res = MissionGraphRuntime::Create(def);
+        Expect(!res.has_value() && res.error().code == MissionGraphErrorCode::InvalidObjectiveKind,
+               "Required objective depending on non-required prerequisite is rejected");
+    }
 }
 
 void TestDiamondDagOptionalBonusTimersCheckpointsAndZeroHeap()
@@ -334,6 +373,45 @@ void TestDiamondDagOptionalBonusTimersCheckpointsAndZeroHeap()
                    bad_res.error().code == MissionGraphErrorCode::InvalidCheckpointSnapshot,
                "Prerequisite-violating checkpoint fails closed");
     }
+    // IMPORTANT #2 regressions: unreached node marked Failed, locked non-zero timer,
+    // node timer > mission_elapsed_seconds, and Failed with all_required_completed.
+    {
+        MissionCheckpointSnapshot bad_cp = saved_cp;
+        bad_cp.failed_mask |= (1U << 3U); // Node 40 failed before prereq 30 completed!
+        const auto bad_res = rt.RestoreCheckpoint(bad_cp);
+        Expect(!bad_res.has_value() &&
+                   bad_res.error().code == MissionGraphErrorCode::InvalidCheckpointSnapshot,
+               "Unreached node marked Failed in checkpoint fails closed");
+    }
+    {
+        MissionCheckpointSnapshot bad_cp = saved_cp;
+        bad_cp.node_elapsed_seconds[3U] = 1.0; // Node 40 is locked!
+        const auto bad_res = rt.RestoreCheckpoint(bad_cp);
+        Expect(!bad_res.has_value() &&
+                   bad_res.error().code == MissionGraphErrorCode::InvalidCheckpointSnapshot,
+               "Locked node with non-zero timer in checkpoint fails closed");
+    }
+    {
+        MissionCheckpointSnapshot bad_cp = saved_cp;
+        bad_cp.node_elapsed_seconds[2U] = bad_cp.mission_elapsed_seconds + 1.0;
+        const auto bad_res = rt.RestoreCheckpoint(bad_cp);
+        Expect(!bad_res.has_value() &&
+                   bad_res.error().code == MissionGraphErrorCode::InvalidCheckpointSnapshot,
+               "Node timer exceeding mission_elapsed_seconds fails closed");
+    }
+    {
+        MissionCheckpointSnapshot bad_cp = saved_cp;
+        bad_cp.active_mask = 0U;
+        bad_cp.completed_mask = (1U << 0U) | (1U << 1U) | (1U << 2U) | (1U << 3U);
+        bad_cp.checkpoint_mask = (1U << 0U) | (1U << 1U) | (1U << 2U) | (1U << 3U);
+        bad_cp.active_phase = 3U;
+        bad_cp.outcome = MissionOutcome::Failed;
+        bad_cp.failure_reason = MissionFailureReason::PlayerDefeated;
+        const auto bad_res = rt.RestoreCheckpoint(bad_cp);
+        Expect(!bad_res.has_value() &&
+                   bad_res.error().code == MissionGraphErrorCode::InvalidCheckpointSnapshot,
+               "Failed checkpoint with all required objectives completed fails closed");
+    }
 
     // Valid lossless checkpoint restore recovers mid-mission state cleanly!
     const auto restore_ok = rt.RestoreCheckpoint(saved_cp);
@@ -396,12 +474,57 @@ void TestDiamondDagOptionalBonusTimersCheckpointsAndZeroHeap()
     Expect(no_heap.Count() == 0U,
            "ZERO heap allocations across Create, Step, Notify*, CaptureCheckpoint, and RestoreCheckpoint");
 }
+
+void TestSimultaneousSurviveCompletionAndDeadlineExpiryCheckpointRoundTrip()
+{
+    // BLOCKING #1 regression: SurviveTimer completes on the exact same Step(dt) tick
+    // that a sibling required timed objective expires -> active_phase_ must stay synced
+    // so CaptureCheckpoint() -> RestoreCheckpoint() round-trips cleanly!
+    MissionGraphDefinition def{};
+    (void)def.AddNode(MissionObjectiveNode{
+        .id = 1U,
+        .kind = MissionObjectiveKind::SurviveTimer,
+        .required = true,
+        .time_limit_seconds = 2.0F,
+        .checkpoint_bit = static_cast<std::uint8_t>(0U),
+    });
+    (void)def.AddNode(MissionObjectiveNode{
+        .id = 2U,
+        .kind = MissionObjectiveKind::Interact,
+        .target_id = 42U,
+        .required = true,
+        .time_limit_seconds = 2.0F,
+        .checkpoint_bit = static_cast<std::uint8_t>(1U),
+    });
+
+    ScopedNoHeapAllocations no_heap;
+
+    auto rt = *MissionGraphRuntime::Create(def);
+    Expect(rt.Step(2.0F) == MissionOutcome::Failed &&
+               rt.FailureReason() == MissionFailureReason::ObjectiveTimerExpired,
+           "Simultaneous SurviveTimer completion + required deadline expiry fails mission");
+    Expect(rt.StateOf(1U) == MissionObjectiveState::Completed &&
+               rt.StateOf(2U) == MissionObjectiveState::Failed,
+           "SurviveTimer node completed while sibling deadline node failed");
+    Expect(rt.ActivePhase() == 1U,
+           "active_phase_ updated on SurviveTimer completion before failure return");
+
+    const MissionCheckpointSnapshot snap = rt.CaptureCheckpoint();
+    auto rt2 = *MissionGraphRuntime::Create(def);
+    const auto restore = rt2.RestoreCheckpoint(snap);
+    Expect(restore.has_value(),
+           "CaptureCheckpoint -> RestoreCheckpoint succeeds after simultaneous completion+expiry");
+    Expect(rt2.CaptureCheckpoint() == snap,
+           "Restored snapshot is bit-identical after simultaneous completion+expiry");
+    Expect(no_heap.Count() == 0U, "Simultaneous completion+expiry test allocates zero heap bytes");
+}
 } // namespace
 
 int main()
 {
     TestGraphValidationRejections();
     TestDiamondDagOptionalBonusTimersCheckpointsAndZeroHeap();
+    TestSimultaneousSurviveCompletionAndDeadlineExpiryCheckpointRoundTrip();
 
     if (g_failures != 0)
     {
