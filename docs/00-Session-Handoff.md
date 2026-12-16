@@ -2403,6 +2403,42 @@ which needs no additional owner-side observation to design.
   `research_facility.ooscene`, 5/5 OK), 577/577 Python tests, and all 6 repository gates pass. Retail parity
   remains unclaimed.
 
+## Wave 8 Live Co-op UDP Multiplayer in `openomega.exe`, Live `InputBindingProfile`, Round-Trip GLB Import & `CookedSceneManifestIR` (E-0144, E-0145, 2026-12-16)
+
+- **Live Co-op UDP Multiplayer in `openomega.exe` & Live Remappable Input (`E-0144`):**
+  - Links `omega_multiplayer_net` into `omega_app_core` (`_APP_CORE_EDGES` updated in
+    `tools/check_native_dependencies.py`; inbox `WS2_32.dll` allowlisted in
+    `cmake/openomega_windows_package_contract.cmake`), forwards `--mp-host` / `--mp-join` from `main.cpp`
+    into `OmegaApp::Create`, owns `MpSessionRunner` inside `Sandbox3DState` (clean `Stop()` on teardown,
+    re-adoption, reload), publishes local `SandboxActorPoseFrame` on each tick, and renders up to 3
+    connected remote co-op peers live in Direct3D 12 as Band-4 Emerald-Green Lambertian-shaded 11-joint
+    rigged humanoids via a `448x64` combined HUD/actor atlas (caching unchanged remote peer skin uploads,
+    separating Band-3 slate neutralized NPCs from living amber/crimson NPCs, and displaying `MP H:<n>` /
+    `MP C:<n>` in the HUD).
+  - Adds `--sync-ticks` live multi-process `OOPOSE01` pose replication to `omega_mp_node` (6/6 contracts
+    including live 3-process 1 Host + 2 Clients UDP pose sync, rejecting `--ticks` + `--sync-ticks`
+    conflict, and aligning standing Z height to `0.9m`), clears the final Linux GCC `-Werror=narrowing`
+    `std::byte` ternaries in `omega_app.cpp`, wires `InputBindingProfile` live into `SdlInputService`
+    (zero-allocation remapped keyboard/mouse/gamepad routing, `F12` reservation, and `pending_control_reset`
+    on mid-session rebind), and adds bounded `<= 8 KiB` single-read/atomic-write `InputBindingProfile` file
+    persistence.
+- **Round-Trip GLB Importer, `CookedSceneManifestIR` & `omega_tool inspect-ooscene` (`E-0145`):**
+  - Adds bounded `ImportSpatialMeshFromGlb` (pre-reserve DoS guards, pretty-printed whitespace-tolerant
+    `"version": "2.0"` support, bit-exact flat and textured GLB round-trip parity) in `interchange_exporters`,
+    adds `CookedChunkKind::SceneManifest = 7` (`CookedSceneManifestIR` carrying spawn, triggers, covers,
+    Kahn-validated objective DAGs, patrols, and waypoints) across `OOCOOK01`, `OOSCENE1`, `CookedAssetCache`,
+    `CookedSandboxScene`, and `omega_assetc` (explicit `scene_manifest` counts & wire-byte accounting),
+    adds `omega_tool inspect-ooscene`, and syncs `docs/02-Runtime-Architecture.md`, `docs/03-Milestones.md`,
+    and `docs/07-Engine-and-SDK-Roadmap.md`.
+- **Wave 8 verification:** Independent adversarial review returned `PASS` (0 blocking; 2 important and all 4
+  nits resolved cleanly). Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (1,026 objects,
+  0 errors/warnings), 157/157 Debug CTests, 7/7 Direct3D12 native GPU smoke executables (including live
+  loopback UDP co-op host+client), MSVC Release x64 shipping+SDK build (0 errors/warnings) + 6/6 Release
+  process/portable package contracts (`OpenOmega-0.1.0-windows-x86_64.zip`, 2,439,939 bytes), live Release
+  2-process `openomega.exe --mp-host` + `omega_mp_node.exe join` D3D12 capture visually confirming `MP H:1`
+  and mid-stride emerald co-op partner standing flush on the floor, 577/577 Python tests, and all 6
+  repository gates pass. Retail parity remains unclaimed.
+
 
 
 
