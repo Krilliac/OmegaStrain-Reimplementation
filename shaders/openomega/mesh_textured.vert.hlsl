@@ -1,0 +1,45 @@
+// Project-authored textured 3D mesh vertex shader.
+//
+// SDL GPU HLSL binding convention (D3D12/DXIL): a vertex uniform buffer lives in
+// register space1; vertex inputs are addressed as TEXCOORDn by attribute
+// location (location 0 -> TEXCOORD0, location 1 -> TEXCOORD1, location 2 ->
+// TEXCOORD2), matching the mesh pipeline's vertex buffers (slot 0 = float3
+// position, slot 1 = float3 per-instance color, slot 2 = float2 per-vertex UV).
+// Compiled to DXIL via tools/compile_shaders.ps1 into
+// native/apps/openomega/sdl_shaders/*.dxil.h so ordinary builds need no shader
+// compiler.
+//
+// Per-vertex UVs are passed straight through to the pixel stage alongside the
+// object-space position, which feeds a project-authored derivative-based key
+// light for 3D diagnostic readability. This assigns no retail lighting,
+// material, or combiner semantics.
+
+cbuffer UBO : register(b0, space1)
+{
+    float4x4 ModelViewProj;
+};
+
+struct VSInput
+{
+    float3 Position : TEXCOORD0;
+    float3 Color : TEXCOORD1;
+    float2 Uv : TEXCOORD2;
+};
+
+struct VSOutput
+{
+    float3 ObjectPos : TEXCOORD0;
+    float3 Color : TEXCOORD1;
+    float2 Uv : TEXCOORD2;
+    float4 Position : SV_Position;
+};
+
+VSOutput main(VSInput input)
+{
+    VSOutput output;
+    output.ObjectPos = input.Position;
+    output.Color = input.Color;
+    output.Uv = input.Uv;
+    output.Position = mul(ModelViewProj, float4(input.Position, 1.0f));
+    return output;
+}
