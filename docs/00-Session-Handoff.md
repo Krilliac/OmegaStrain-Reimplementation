@@ -2276,4 +2276,35 @@ which needs no additional owner-side observation to design.
   (569 objects, 0 errors/warnings), 141/141 CTests, 6/6 native GPU smokes, 566/566 Python tests, and all 6
   repository gates pass. Retail visual/audio/gameplay/save/multiplayer/PCSX2 parity remains unclaimed.
 
+## Wave 4 End-to-End Integration: `omega_assetc`, Textured/Cooked `--3d-sandbox`, `CookedAssetCache`, `MpLobbyController`, `AnimationClip`/`SpatialBvh`, ADR 0013 & Release Package Proof (E-0136, E-0137, 2026-12-16)
+
+- **SDK-3/SDK-6/M9 End-to-End Cooked Asset & Sandbox Wiring (`E-0136`):**
+  - Adds standalone platform-neutral `omega_assetc` (`cook-tree`, single-read TOCTOU-free `verify-package`,
+    staged `export-package` to `.glb`/`.wav`, ancestor-chain symlink/junction checks, `check_native_dependencies.py`
+    rule blocking SDL/`openomega`/`omega_retail_formats`, and `omega_assetc_process_contract` CTest).
+  - Adds `omega::runtime::CookedAssetCache` (immutable generation snapshots, atomic frame-boundary hot-reload
+    with fail-closed rollback, `RetireOldGenerations()`) and `CookedDependencyGraph` (iterative Kahn's algorithm
+    with cycle/missing-dep detection).
+  - Wires textured UV 3D GPU rendering, `InventoryLoadout` ammo/reload/slot-swap, `DefaultInputBindingProfile`
+    action mapping, zero-allocation `AudioMixer` cues (with oversized cooked-clip procedural fallback), and
+    retail-free `--cooked-package=PATH` (`OOCOOK01`) boot directly into `OmegaApp --3d-sandbox` via
+    `omega_runtime::cooked_sandbox_loader`, syncing `LaunchUsage()` across all process and Windows portable
+    package contracts.
+- **M4 Animation/BVH, M7 Lobby Controller, PNG Hardening & SDK-0 Docs (`E-0137`):**
+  - Adds deterministic `AnimationClip` SLERP/pose-blend evaluation (verified end-to-end through `EvaluatePose`,
+    `ComposeSkinningMatrices`, and `SkinVertexPosition`), iterative `SpatialBvh` AABB/raycast broadphase
+    (100% agreement vs brute-force over a 1,152-triangle terrain mesh + double-precision wide-triangle math),
+    strict PNG validation (consecutive `IDAT`, `CINFO <= 7`, scanline filter bytes `0..4`), transport-agnostic
+    `MpLobbyController` bridging `MpMenu` to `MpLobbySession` over a fault-injecting 4-player `SimulatedPacketBus`,
+    unmocked binary GS-dump ↔ `measure_mission_ring_state` integration tests, and **ADR 0013** plus synced
+    `02-Runtime-Architecture.md`, `03-Milestones.md`, and `07-Engine-and-SDK-Roadmap.md`.
+- **Wave 4 review & full Debug + Release verification:** All 3 blocking, 6 important, and 9 nit findings from
+  the Wave 4 independent adversarial review were fixed and re-verified on `ag/omega-integration-20261216`:
+  MSVC Debug `/W4 /WX` (580 objects, 0 errors/warnings), 146/146 Debug CTests, 6/6 Direct3D12 native GPU
+  smokes, MSVC Release x64 shipping+SDK build (0 errors/warnings) + 4/4 Release process/portable-package
+  contracts (`openomega_windows_portable_package_contract`, `openomega_process_contract`,
+  `omega_assetc_process_contract`, `omega_tool_asset_recon_process_contract`), 569/569 Python tests, and all
+  6 repository gates pass. Retail parity remains unclaimed.
+
+
 
