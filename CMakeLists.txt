@@ -48,6 +48,7 @@ option(OMEGA_RUN_GPU_SMOKE_TEST
 
 add_library(omega_core STATIC
     native/src/archive/hog_archive.cpp
+    native/src/asset/interchange_exporters.cpp
     native/src/asset/model_ir_validate.cpp
     native/src/asset/pop_terrain_index.cpp
     native/src/vfs/virtual_file_system.cpp
@@ -1554,6 +1555,32 @@ if(BUILD_TESTING)
     add_test(NAME omega_tbl_envelope_descriptor_tests
         COMMAND omega_tbl_envelope_descriptor_tests)
     set_tests_properties(omega_tbl_envelope_descriptor_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_interchange_exporters_tests
+        native/tests/interchange_exporters_tests.cpp
+    )
+    target_link_libraries(omega_interchange_exporters_tests PRIVATE omega_core)
+    if(MSVC)
+        target_compile_options(omega_interchange_exporters_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_interchange_exporters_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_interchange_exporters_tests
+        COMMAND omega_interchange_exporters_tests)
+    set_tests_properties(omega_interchange_exporters_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_asset_importer_tests
         native/tests/asset_importer_tests.cpp

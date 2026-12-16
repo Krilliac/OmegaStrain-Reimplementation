@@ -1,0 +1,140 @@
+#pragma once
+
+#include "omega/asset/audio_ir.h"
+#include "omega/asset/model_ir.h"
+#include "omega/asset/spatial_mesh_ir.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace omega::asset
+{
+// SDK-7 Standard Interchange Exporters.
+//
+// Project-owned, deterministic, bounded exporters from canonical semantic IRs to standard
+// interchange containers (glTF 2.0 binary .glb, RIFF/WAVE 16-bit mono PCM, and PNG RGBA8)
+// plus self-verifying structural/round-trip validators. Pure C++23 standard library only
+// (no external codecs, no OS/filesystem I/O, no retail compatibility claims).
+
+// Fixed, unraiseable exporter safety ceilings. Caller ExportLimits may tighten these values
+// but can never widen them.
+inline constexpr std::uint64_t kInterchangeHardMaxOutputBytes = 128ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint32_t kInterchangeHardMaxVertices = 2'000'000U;
+inline constexpr std::uint32_t kInterchangeHardMaxTriangles = 2'000'000U;
+inline constexpr std::uint32_t kInterchangeHardMaxAudioSamples = 64'000'000U;
+inline constexpr std::uint32_t kInterchangeHardMaxImageDimension = 8192U;
+
+struct ExportLimits final
+{
+    std::uint64_t maximum_output_bytes = kInterchangeHardMaxOutputBytes;
+    std::uint32_t maximum_vertices = kInterchangeHardMaxVertices;
+    std::uint32_t maximum_triangles = kInterchangeHardMaxTriangles;
+    std::uint32_t maximum_audio_samples = kInterchangeHardMaxAudioSamples;
+    std::uint32_t maximum_image_dimension = kInterchangeHardMaxImageDimension;
+
+    [[nodiscard]] bool operator==(const ExportLimits&) const = default;
+};
+
+enum class InterchangeExportErrorCode : std::uint8_t
+{
+    EmptyInput = 0U,
+    InvalidGeometry,
+    InvalidAudio,
+    InvalidImage,
+    NonFiniteValue,
+    LimitExceeded,
+    Overflow,
+    MalformedContainer,
+    ChecksumMismatch,
+    AllocationFailed,
+};
+
+struct InterchangeExportError final
+{
+    InterchangeExportErrorCode code = InterchangeExportErrorCode::InvalidGeometry;
+    std::string message;
+
+    [[nodiscard]] bool operator==(const InterchangeExportError&) const = default;
+};
+
+template <typename Value>
+using InterchangeResult = std::expected<Value, InterchangeExportError>;
+
+[[nodiscard]] std::string_view InterchangeExportErrorCodeName(
+    InterchangeExportErrorCode code) noexcept;
+
+// Validated structural summary of a self-contained glTF 2.0 .glb binary.
+struct GlbContainerSummary final
+{
+    std::uint32_t version = 0U;
+    std::uint32_t total_bytes = 0U;
+    std::uint32_t json_chunk_bytes = 0U;
+    std::uint32_t bin_chunk_bytes = 0U;
+
+    [[nodiscard]] bool operator==(const GlbContainerSummary&) const = default;
+};
+
+// Validated structural summary of a PNG container.
+struct PngContainerSummary final
+{
+    std::uint32_t width = 0U;
+    std::uint32_t height = 0U;
+    std::uint8_t bit_depth = 0U;
+    std::uint8_t color_type = 0U;
+    std::uint64_t idat_payload_bytes = 0U;
+
+    [[nodiscard]] bool operator==(const PngContainerSummary&) const = default;
+};
+
+// [any thread; reentrant] Exports a canonical SpatialMeshIR into a self-contained glTF 2.0
+// binary (.glb) with finite POSITION bounds and flat triangle indices. Zero external URIs.
+// Rejects empty meshes, non-finite coordinates, out-of-range vertex indices, and budget
+// overflows.
+[[nodiscard]] InterchangeResult<std::vector<std::byte>> ExportSpatialMeshToGlb(
+    const SpatialMeshIR& mesh, const ExportLimits& limits = {}) noexcept;
+
+// [any thread; reentrant] Exports a canonical ModelIR's RenderMeshIR into a self-contained
+// glTF 2.0 binary (.glb) with finite POSITION bounds and flat triangle indices. Zero external
+// URIs. Rejects empty meshes, incomplete triangles (index count not divisible by 3), non-finite
+// coordinates, out-of-range vertex indices, and budget overflows.
+[[nodiscard]] InterchangeResult<std::vector<std::byte>> ExportModelToGlb(
+    const ModelIR& model, const ExportLimits& limits = {}) noexcept;
+
+// [any thread; reentrant] Validates glTF 2.0 .glb container framing: 12-byte header (magic
+// 0x46546C67, version 2, exact total length), 4-byte-aligned JSON chunk (0x4E4F534A) containing
+// asset.version "2.0" and no external URI reference, and optional 4-byte-aligned BIN chunk
+// (0x004E4942) with exact length.
+[[nodiscard]] InterchangeResult<GlbContainerSummary> ValidateGlbContainer(
+    std::span<const std::byte> glb_bytes) noexcept;
+
+// [any thread; reentrant] Exports canonical MonoPcm16IR audio into a valid little-endian
+// RIFF/WAVE 16-bit mono PCM container. Rejects zero sample rate, empty sample buffer, and
+// budget/32-bit RIFF size overflows.
+[[nodiscard]] InterchangeResult<std::vector<std::byte>> ExportMonoPcm16ToWav(
+    const MonoPcm16IR& audio, const ExportLimits& limits = {}) noexcept;
+
+// [any thread; reentrant] Validates a RIFF/WAVE 16-bit mono PCM container and decodes its
+// sample rate and exact 16-bit signed little-endian samples. Rejects malformed headers,
+// non-PCM / non-mono / non-16-bit formats, truncated/trailing bytes, and budget overruns.
+[[nodiscard]] InterchangeResult<MonoPcm16IR> ValidateAndReadWavMonoPcm16(
+    std::span<const std::byte> wav_bytes, const ExportLimits& limits = {}) noexcept;
+
+// [any thread; reentrant] Exports tightly packed RGBA8 pixels (width * height * 4 bytes) into a
+// valid PNG container (8-byte signature, IHDR, zlib uncompressed stored-block IDAT with exact
+// Adler-32 + per-chunk IEEE CRC32, IEND). Rejects zero dimensions, mismatched buffer size, and
+// budget overflows.
+[[nodiscard]] InterchangeResult<std::vector<std::byte>> ExportRgba8ToPng(
+    std::uint32_t width, std::uint32_t height, std::span<const std::uint8_t> rgba,
+    const ExportLimits& limits = {}) noexcept;
+
+// [any thread; reentrant] Validates PNG framing, IHDR geometry, per-chunk IEEE CRC32, zlib
+// header/Adler-32 integrity for stored blocks, and IEND termination.
+[[nodiscard]] InterchangeResult<PngContainerSummary> ValidatePngContainer(
+    std::span<const std::byte> png_bytes, const ExportLimits& limits = {}) noexcept;
+} // namespace omega::asset
