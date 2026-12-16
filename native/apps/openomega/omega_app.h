@@ -184,6 +184,7 @@ struct Sandbox3DSnapshot
     bool mp_session_active = false;
     bool mp_is_host = false;
     std::uint16_t mp_bound_port = 0U;
+    std::string mp_local_player_name{};
     std::size_t mp_remote_peer_count = 0U;
     std::size_t mp_remote_peers_with_pose = 0U;
     std::array<asset::Float3IR, 3U> mp_remote_peer_positions{};
@@ -208,7 +209,8 @@ public:
         std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
         std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
-        std::optional<std::filesystem::path> input_profile_path = std::nullopt);
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt,
+        std::optional<std::string> mp_player_name = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string> Create(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, NativePersistence native_persistence,
@@ -219,7 +221,8 @@ public:
         std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
         std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
-        std::optional<std::filesystem::path> input_profile_path = std::nullopt);
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt,
+        std::optional<std::string> mp_player_name = std::nullopt);
 
     // [game/main thread, after all worker clients have stopped]
     ~OmegaApp() noexcept;
@@ -366,7 +369,8 @@ private:
         std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
         std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
-        std::optional<std::filesystem::path> input_profile_path = std::nullopt);
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt,
+        std::optional<std::string> mp_player_name = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string>
     CreateWithTextureConfigAndOpeningMoviePlayback(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
@@ -385,7 +389,8 @@ private:
         std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
         std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
-        std::optional<std::filesystem::path> input_profile_path = std::nullopt);
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt,
+        std::optional<std::string> mp_player_name = std::nullopt);
 
     struct RunLoopResult
     {
@@ -680,6 +685,8 @@ private:
         std::uint32_t mission_total_phases = 2U;
         std::array<std::uint32_t, gameplay::kMaxMissionObjectives> mission_node_phases{};
         std::array<bool, gameplay::kMaxMissionObjectives> mission_node_required{};
+        std::array<std::uint32_t, gameplay::kMaxMissionObjectives>
+            mission_node_trigger_zone_ids{};
         std::uint32_t mission_optional_node_id = 3U;
         std::optional<Checkpoint> saved_checkpoint{};
         std::uint32_t checkpoint_capture_count = 0U;
@@ -688,6 +695,7 @@ private:
         std::uint32_t trigger_count = 0U;
 
         std::vector<gameplay::CoverSegment> cover_segments{};
+        std::vector<gameplay::CoverSegment> floor_cover_scratch{};
         bool player_in_cover = false;
         std::optional<std::uint32_t> active_cover_segment_index{};
         gameplay::CoverHeight active_cover_height = gameplay::CoverHeight::LowCover;
@@ -932,7 +940,8 @@ private:
         std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
         std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
-        bool input_profile_loaded_from_file = false) noexcept;
+        bool input_profile_loaded_from_file = false,
+        std::optional<std::string> mp_player_name = std::nullopt) noexcept;
 
     // Declaration order is ownership order; destruction is the required reverse order.
     std::unique_ptr<NativePersistence> native_persistence_;
@@ -1094,6 +1103,7 @@ private:
     // Optional clean-room --mp-host / --mp-join multiplayer sandbox endpoints.
     std::optional<std::uint16_t> mp_host_port_;
     std::optional<runtime::LaunchMpJoinTarget> mp_join_target_;
+    std::optional<std::string> mp_player_name_;
     bool input_profile_loaded_from_file_ = false;
 };
 } // namespace omega::app

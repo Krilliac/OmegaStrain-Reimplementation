@@ -54,13 +54,55 @@ struct OmegaAppTestAccess final
         std::unique_ptr<NativePersistence> native_persistence = nullptr,
         const std::optional<std::uint16_t> mp_host_port = std::nullopt,
         const std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
-        std::optional<std::filesystem::path> input_profile_path = std::nullopt)
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt,
+        std::optional<std::string> mp_player_name = std::nullopt)
     {
         return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
             std::move(content), std::move(native_persistence), debug_device, {},
             std::nullopt, presentation_mode, canonical_level_view, mesh_config, true,
             std::move(cooked_scene), std::move(cooked_path),
-            mp_host_port, mp_join_target, std::move(input_profile_path));
+            mp_host_port, mp_join_target, std::move(input_profile_path),
+            std::move(mp_player_name));
+    }
+
+    static void SetSandboxPlayerPosition(
+        OmegaApp& app, const asset::Float3IR& pos) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+            return;
+        app.diagnostic_scene_presentation_->sandbox->player_state.position = pos;
+    }
+
+    static void SetSandboxNpcEngagingAt(
+        OmegaApp& app, const std::size_t index, const asset::Float3IR& pos,
+        const asset::Float3IR& facing) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+            return;
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        if (index >= sb.npc_count)
+            return;
+        sb.npcs[index].character.position = pos;
+        sb.npcs[index].facing = facing;
+        sb.npcs[index].awareness.state = gameplay::NpcState::Chasing;
+        sb.npcs[index].awareness.has_last_seen = true;
+        sb.npcs[index].awareness.last_seen_player_pos = sb.player_state.position;
+        sb.npcs[index].awareness.timer = 0.0F;
+    }
+
+    static void NeutralizeAllSandboxNpcs(OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+            return;
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        for (std::uint32_t i = 0U; i < sb.npc_count; ++i)
+        {
+            sb.npcs[i].health.hitpoints = 0.0F;
+            sb.npcs[i].health.alive = false;
+        }
     }
 
     [[nodiscard]] static std::expected<OmegaApp::SandboxBoxProjectedMesh, std::string>
@@ -2369,7 +2411,7 @@ void TestLiveCoopUdpMultiplayerSandbox(
         omega::runtime::ContentStartupState{}, false,
         omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
         false, std::nullopt, std::nullopt, std::nullopt, nullptr,
-        std::uint16_t{0U}, std::nullopt);
+        std::uint16_t{0U}, std::nullopt, std::nullopt, std::string{"AlphaLead"});
     Check(created_host.has_value(), "MP host 3D sandbox creates cleanly on ephemeral UDP port");
     if (!created_host)
         return;
@@ -2379,8 +2421,9 @@ void TestLiveCoopUdpMultiplayerSandbox(
     const auto snap0 = host_app.sandbox_3d_snapshot();
     Check(snap0 && snap0->mp_session_active && snap0->mp_is_host &&
               snap0->mp_bound_port != 0U && snap0->mp_remote_peer_count == 0U &&
+              snap0->mp_local_player_name == "AlphaLead" &&
               snap0->hud_text.find("MP H:0") != std::string::npos,
-        "MP host 3D sandbox starts live UDP host session and displays MP H:0 on HUD");
+        "MP host 3D sandbox starts live UDP host session with custom mp_player_name and displays MP H:0 on HUD");
     if (!snap0 || snap0->mp_bound_port == 0U)
         return;
 
@@ -2461,8 +2504,9 @@ void TestLiveCoopUdpMultiplayerSandbox(
               synced_draws.size() == draws_before_peer + 1U &&
               found_peer_draw_cmd &&
               Access::HostMeshSnapshot(host_app).resident_slots == 7U &&
-              !client_peers.empty() && client_peers[0U].has_pose,
-        "live 127.0.0.1 UDP co-op sync renders connected remote peer as Emerald Band-4 humanoid at client world position and updates HUD to MP H:1");
+              !client_peers.empty() && client_peers[0U].has_pose &&
+              client_peers[0U].player_name.view() == "AlphaLead",
+        "live 127.0.0.1 UDP co-op sync renders connected remote peer as Emerald Band-4 humanoid at client world position, propagates AlphaLead host name, and updates HUD to MP H:1");
 
     auto coop_frame = Access::CaptureCurrentFrame(host_app);
     Check(coop_frame.has_value() && !coop_frame->empty() &&
@@ -2590,9 +2634,11 @@ void TestResearchFacilityManifestCoverAndCheckpoints(
               snap0->alive_npc_count == 3U &&
               snap0->cover_segment_count == 24U &&
               !snap0->player_in_cover &&
+              snap0->follow_camera_clipped &&
+              snap0->active_camera_eye.y > -20.0F &&
               snap0->hud_text.find("OBJ 0/4") != std::string::npos &&
               snap0->hud_text.find("PH 1/3") != std::string::npos,
-        "research_facility boots with manifest spawn (-6,-16), 3-phase 5-node DAG (PH 1/3, OBJ 0/4), 4 triggers, 3 patrolling NPCs, and 24 cover segments");
+        "research_facility boots with manifest spawn (-6,-16), wall-clipped follow camera inside wall_south_atrium, 3-phase 5-node DAG (PH 1/3, OBJ 0/4), 4 triggers, 3 patrolling NPCs, and 24 cover segments");
 
     auto play_run = app.Run(1, -1,
         omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
@@ -2615,6 +2661,19 @@ void TestResearchFacilityManifestCoverAndCheckpoints(
               *in_cover_snap->active_cover_height == omega::gameplay::CoverHeight::LowCover &&
               in_cover_snap->hud_text.find("CVR") != std::string::npos,
         "pressing 'C' snaps player to authored low cover behind cover_atrium_desk_w and displays CVR badge on HUD");
+
+    // Verify crouched LowCover actually blocks an alerted/chasing NPC firing from
+    // the north side of cover_atrium_desk_w (realistic eye/crouched Z heights).
+    Access::SetSandboxNpcEngagingAt(app, 0U,
+        omega::asset::Float3IR{.x = -6.0F, .y = -5.0F, .z = 2.0F},
+        omega::asset::Float3IR{.x = 0.0F, .y = -1.0F, .z = 0.0F});
+    for (int i = 0; i < 36; ++i)
+        static_cast<void>(app.StepSandbox3D({}, kDt));
+    const auto cover_blocked_snap = app.sandbox_3d_snapshot();
+    Check(cover_blocked_snap && cover_blocked_snap->player_in_cover &&
+              cover_blocked_snap->cover_blocked_shots >= 1U &&
+              cover_blocked_snap->player_health.hitpoints == 100.0F,
+        "crouched LowCover behind cover_atrium_desk_w blocks alerted NPC sight/fire with zero player damage");
 
     // Capture F6 checkpoint while in cover.
     Check(PushKey(SDL_SCANCODE_F6, true), "facility F6 checkpoint keydown enqueues");
@@ -2759,6 +2818,143 @@ void TestInputProfileFileAutoLoadAndFailSoft(
     std::error_code rm_ec;
     std::filesystem::remove_all(dir, rm_ec);
 }
+
+void TestWave9RegressionsTriggerReentryCrossFloorCoverAndSurviveNeutralize(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 19. Wave 9 review-fix regressions:
+    //     (a) entering a downstream Phase-2 trigger before Phase 1 completes must
+    //         NOT latch trigger.fired; re-entering after Phase 1 completes succeeds;
+    //     (b) a ground-floor player standing beneath 2nd-floor cover_walkway_shield
+    //         must NOT snap to the upper-floor cover segment;
+    //     (c) Survive -> Neutralize + optional Neutralize completes cleanly even
+    //         when all NPCs were already neutralized before Survive finishes.
+    constexpr float kDt = 1.0F / 60.0F;
+    const auto scene_path = LocateResearchFacilityScene();
+    Check(scene_path.has_value(), "regression test locates research_facility.ooscene");
+    if (scene_path)
+    {
+        std::ifstream in(*scene_path, std::ios::binary);
+        const std::string scene_text(
+            (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        auto parsed = omega::asset::ParseProjectSceneSource(scene_text);
+        Check(parsed.has_value(), "regression test parses research_facility.ooscene");
+        if (parsed)
+        {
+            auto compiled = omega::asset::CompileProjectSceneToCookedPackage(*parsed);
+            Check(compiled.has_value(), "regression test compiles research_facility");
+            if (compiled)
+            {
+                auto cooked_scene = omega::runtime::LoadCookedSandboxSceneFromPackage(*compiled);
+                auto config = omega::runtime::ParseConfigText("");
+                Check(cooked_scene.has_value() && config.has_value(),
+                    "regression test cooks research_facility cleanly");
+                if (cooked_scene && config)
+                {
+                    auto created = Access::CreateSandbox(std::move(*config), settings,
+                        omega::runtime::ContentStartupState{}, false,
+                        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                        false, std::nullopt, std::move(*cooked_scene));
+                    Check(created.has_value(), "regression test boots research_facility");
+                    if (created)
+                    {
+                        auto app = std::move(*created);
+                        // (a) Early entry into Phase-2 security_override trigger (20, -5)
+                        //     before Phase-1 atrium_entry (-2, -7) must NOT latch it.
+                        Access::SetSandboxPlayerPosition(app,
+                            omega::asset::Float3IR{.x = 20.0F, .y = -5.0F, .z = 2.0F});
+                        Check(app.StepSandbox3D({}, kDt).has_value(), "early trigger step succeeds");
+                        const auto after_early = app.sandbox_3d_snapshot();
+                        Check(after_early && after_early->fired_triggers == 0U &&
+                                  after_early->mission_graph_completed_required == 0U,
+                            "entering downstream security_override trigger before Phase 1 does NOT latch trigger.fired");
+
+                        // Complete Phase-1 atrium_entry (-2, -7), then re-enter security_override.
+                        Access::SetSandboxPlayerPosition(app,
+                            omega::asset::Float3IR{.x = -2.0F, .y = -7.0F, .z = 2.0F});
+                        Check(app.StepSandbox3D({}, kDt).has_value(), "Phase-1 trigger step succeeds");
+                        const auto after_phase1 = app.sandbox_3d_snapshot();
+                        Check(after_phase1 && after_phase1->fired_triggers == 1U &&
+                                  after_phase1->mission_graph_completed_required == 1U,
+                            "completing Phase-1 atrium_entry advances required objectives to 1");
+
+                        Access::SetSandboxPlayerPosition(app,
+                            omega::asset::Float3IR{.x = 20.0F, .y = -5.0F, .z = 2.0F});
+                        Check(app.StepSandbox3D({}, kDt).has_value(), "re-entering Phase-2 trigger succeeds");
+                        const auto after_reentry = app.sandbox_3d_snapshot();
+                        Check(after_reentry && after_reentry->fired_triggers == 2U &&
+                                  after_reentry->mission_graph_completed_required == 2U,
+                            "re-entering security_override after Phase 1 succeeds without soft-lock");
+
+                        // (b) Cross-floor cover isolation: ground-floor player (feet z=0)
+                        //     directly beneath 2nd-floor cover_walkway_shield (z=3.5..4.6,
+                        //     x in [-6,4], y in [10.5,11.2]) must NOT snap to upper-floor cover.
+                        Access::SetSandboxPlayerPosition(app,
+                            omega::asset::Float3IR{.x = 0.0F, .y = 9.0F, .z = 2.0F});
+                        Check(app.StepSandbox3D({.toggle_cover_pressed = true}, kDt).has_value(),
+                            "cross-floor cover probe step succeeds");
+                        const auto after_floor_probe = app.sandbox_3d_snapshot();
+                        Check(after_floor_probe && !after_floor_probe->player_in_cover,
+                            "ground-floor player directly beneath 2nd-floor cover_walkway_shield does NOT snap cross-floor");
+
+                        Access::ReleaseDiagnosticScene(app);
+                    }
+                }
+            }
+        }
+    }
+
+    // (c) Survive -> Neutralize + optional Neutralize without soft-lock when all
+    //     NPCs are neutralized before Survive finishes.
+    {
+        constexpr std::string_view kSurviveNeutralizeScene =
+            "OOSCENE1\n"
+            "floor pad -10 -10 10 10 0\n"
+            "spawn 0 -4 0.1\n"
+            "objective hold_brief survive 1 1 - 0.1\n"
+            "objective clear_after neutralize 1 2 hold_brief\n"
+            "objective bonus_elim neutralize 0 2 -\n"
+            "patrol lone_guard 1.0 0,4,0.1 0,6,0.1\n";
+        auto parsed = omega::asset::ParseProjectSceneSource(kSurviveNeutralizeScene);
+        Check(parsed.has_value(), "Survive->Neutralize regression scene parses");
+        if (parsed)
+        {
+            auto compiled = omega::asset::CompileProjectSceneToCookedPackage(*parsed);
+            Check(compiled.has_value(), "Survive->Neutralize regression scene compiles");
+            if (compiled)
+            {
+                auto cooked_scene = omega::runtime::LoadCookedSandboxSceneFromPackage(*compiled);
+                auto config = omega::runtime::ParseConfigText("");
+                Check(cooked_scene.has_value() && config.has_value(),
+                    "Survive->Neutralize regression scene cooks cleanly");
+                if (cooked_scene && config)
+                {
+                    auto created = Access::CreateSandbox(std::move(*config), settings,
+                        omega::runtime::ContentStartupState{}, false,
+                        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                        false, std::nullopt, std::move(*cooked_scene));
+                    Check(created.has_value(), "Survive->Neutralize regression scene boots");
+                    if (created)
+                    {
+                        auto app = std::move(*created);
+                        Access::NeutralizeAllSandboxNpcs(app);
+                        // Step past 0.1s SurviveTimer without firing again.
+                        for (int i = 0; i < 12; ++i)
+                            static_cast<void>(app.StepSandbox3D({}, kDt));
+                        const auto final_snap = app.sandbox_3d_snapshot();
+                        Check(final_snap &&
+                                  final_snap->mission_outcome ==
+                                      omega::gameplay::MissionOutcome::Succeeded &&
+                                  final_snap->mission_graph_completed_required == 2U &&
+                                  final_snap->mission_graph_bonus_completed,
+                            "Survive->Neutralize and optional Neutralize both complete cleanly when all NPCs died prior to timer expiry");
+                        Access::ReleaseDiagnosticScene(app);
+                    }
+                }
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -2796,6 +2992,7 @@ int main()
     TestLiveCoopUdpMultiplayerSandbox(settings);
     TestResearchFacilityManifestCoverAndCheckpoints(settings);
     TestInputProfileFileAutoLoadAndFailSoft(settings);
+    TestWave9RegressionsTriggerReentryCrossFloorCoverAndSurviveNeutralize(settings);
 
     if (failures != 0)
     {

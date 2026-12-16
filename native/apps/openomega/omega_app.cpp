@@ -142,6 +142,7 @@ constexpr std::uint32_t kSandboxOptionalBonusObjectiveId = 3U;
 constexpr std::uint32_t kSandboxPrimaryZoneId = 1U;
 constexpr std::uint32_t kSandboxEnemyGroupId = 1U;
 constexpr std::uint32_t kSandboxBonusId = 100U;
+constexpr std::uint32_t kSandboxNeutralizeBonusId = 101U;
 constexpr std::uint32_t kSandboxMissionTotalPhases = 2U;
 constexpr std::uint32_t kSandboxMissionRequiredCount = 2U;
 
@@ -292,6 +293,7 @@ BuildSandboxMissionGraphFromManifest(
     std::uint32_t& out_total_phases,
     std::array<std::uint32_t, gameplay::kMaxMissionObjectives>& out_phases,
     std::array<bool, gameplay::kMaxMissionObjectives>& out_required,
+    std::array<std::uint32_t, gameplay::kMaxMissionObjectives>& out_trigger_zone_ids,
     std::uint32_t& out_optional_id) noexcept
 {
     if (manifest.objectives.empty() ||
@@ -303,6 +305,7 @@ BuildSandboxMissionGraphFromManifest(
     gameplay::MissionGraphDefinition def{};
     out_phases.fill(1U);
     out_required.fill(false);
+    out_trigger_zone_ids.fill(0U);
     std::uint32_t max_phase = 1U;
     std::uint32_t optional_id = 0U;
     std::uint32_t next_trigger_target_id = 1U;
@@ -330,16 +333,19 @@ BuildSandboxMissionGraphFromManifest(
             node.kind = obj.required ? gameplay::MissionObjectiveKind::ReachZone
                                      : gameplay::MissionObjectiveKind::OptionalBonus;
             node.target_id = std::min(next_trigger_target_id++, trigger_cap);
+            out_trigger_zone_ids[i] = node.target_id;
             break;
         case asset::CookedObjectiveKind::Interact:
             node.kind = obj.required ? gameplay::MissionObjectiveKind::Interact
                                      : gameplay::MissionObjectiveKind::OptionalBonus;
             node.target_id = std::min(next_trigger_target_id++, trigger_cap);
+            out_trigger_zone_ids[i] = node.target_id;
             break;
         case asset::CookedObjectiveKind::Neutralize:
             node.kind = obj.required ? gameplay::MissionObjectiveKind::EliminateGroup
                                      : gameplay::MissionObjectiveKind::OptionalBonus;
-            node.target_id = kSandboxEnemyGroupId;
+            node.target_id = obj.required ? kSandboxEnemyGroupId
+                                          : kSandboxNeutralizeBonusId;
             break;
         case asset::CookedObjectiveKind::Survive:
             node.kind = gameplay::MissionObjectiveKind::SurviveTimer;
@@ -835,13 +841,50 @@ void QuerySandboxRayOccluders(
         .y = static_cast<float>(dy / dist),
         .z = static_cast<float>(dz / dist),
     };
-    const auto hit = bvh.Raycast(target, ray_dir, static_cast<float>(dist));
-    if (!hit || !std::isfinite(hit->distance) || !(hit->distance < static_cast<float>(dist)))
+
+    // Cast both target -> desired_eye and torso -> desired_eye against the BVH
+    // so elevated follow cameras do not skim over lower perimeter walls while
+    // leaving open-room and low-cover sightlines unaffected.
+    double best_frac = 2.0;
+    auto probe_ray = [&](const asset::Float3IR& origin) noexcept {
+        if (!IsFinitePoint(origin))
+            return;
+        const double ox = static_cast<double>(desired_eye.x) - static_cast<double>(origin.x);
+        const double oy = static_cast<double>(desired_eye.y) - static_cast<double>(origin.y);
+        const double oz = static_cast<double>(desired_eye.z) - static_cast<double>(origin.z);
+        const double odist = std::sqrt(ox * ox + oy * oy + oz * oz);
+        if (!std::isfinite(odist) || !(odist > 1e-4))
+            return;
+        const asset::Float3IR odir{
+            .x = static_cast<float>(ox / odist),
+            .y = static_cast<float>(oy / odist),
+            .z = static_cast<float>(oz / odist),
+        };
+        const auto hit = bvh.Raycast(origin, odir, static_cast<float>(odist));
+        if (hit && std::isfinite(hit->distance) && hit->distance >= 0.0F &&
+            hit->distance < static_cast<float>(odist))
+        {
+            const double frac = static_cast<double>(hit->distance) / odist;
+            if (std::isfinite(frac) && frac < best_frac)
+                best_frac = frac;
+        }
+    };
+
+    probe_ray(target);
+    const asset::Float3IR torso_origin{
+        .x = player_pos.x,
+        .y = player_pos.y,
+        .z = (player_pos.z - player_radius) + 1.4F,
+    };
+    probe_ray(torso_origin);
+
+    if (!(best_frac < 1.0))
         return desired_eye;
 
-    const float safe_margin = std::min(0.75F, hit->distance * 0.5F);
+    const float hit_dist = static_cast<float>(best_frac * dist);
+    const float safe_margin = std::min(0.75F, hit_dist * 0.5F);
     const float pulled_dist =
-        (hit->distance > 1e-4F) ? std::max(0.0F, hit->distance - safe_margin) : 1e-3F;
+        (hit_dist > 1e-4F) ? std::max(0.0F, hit_dist - safe_margin) : 1e-3F;
     if (out_clipped != nullptr)
         *out_clipped = true;
     return asset::Float3IR{
@@ -1081,13 +1124,21 @@ void RasterizeSandboxHudRgba8(
         }
     }
 
-    constexpr std::uint32_t kStartX = 8U;
+    constexpr std::uint32_t kStartX = 4U;
     constexpr std::uint32_t kStartY = 4U;
     constexpr std::uint32_t kAdvanceX = 6U;
+    constexpr std::uint32_t kSpaceAdvanceX = 4U;
     std::uint32_t cursor_x = kStartX;
     for (const char ch : text)
     {
-        if (cursor_x + 5U >= kSandboxHudTextureWidth)
+        if (ch == ' ')
+        {
+            if (cursor_x + kSpaceAdvanceX > kSandboxHudTextureWidth)
+                break;
+            cursor_x += kSpaceAdvanceX;
+            continue;
+        }
+        if (cursor_x + 5U > kSandboxHudTextureWidth)
             break;
         const auto rows = SandboxHudGlyph5x7(ch);
         for (std::uint32_t gy = 0U; gy < 7U; ++gy)
@@ -2406,6 +2457,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 cover.minimum, cover.maximum, h);
         }
     }
+    sandbox.floor_cover_scratch.reserve(sandbox.cover_segments.size());
 
     // Build the rigged 11-joint project-authored diagnostic humanoid + idle/walk clips
     // and upload skinned actor meshes for player and NPC (plus trigger & projectile markers).
@@ -2520,6 +2572,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
             manifest_graph = BuildSandboxMissionGraphFromManifest(
                 *scene_manifest, sandbox.mission_total_phases,
                 sandbox.mission_node_phases, sandbox.mission_node_required,
+                sandbox.mission_node_trigger_zone_ids,
                 sandbox.mission_optional_node_id);
         }
         if (manifest_graph)
@@ -2544,6 +2597,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
             sandbox.mission_node_required.fill(false);
             sandbox.mission_node_required[0U] = true;
             sandbox.mission_node_required[1U] = true;
+            sandbox.mission_node_trigger_zone_ids.fill(0U);
+            sandbox.mission_node_trigger_zone_ids[0U] = kSandboxPrimaryZoneId;
             sandbox.mission_optional_node_id = kSandboxOptionalBonusObjectiveId;
         }
     }
@@ -2554,17 +2609,20 @@ OmegaApp::BuildSandbox3DScenePresentation(
     {
         const std::size_t count = std::min(
             scene_manifest->triggers.size(), Sandbox3DState::kMaximumSandboxTriggers);
+        std::uint32_t valid_triggers = 0U;
         for (std::size_t t = 0U; t < count; ++t)
         {
             const asset::CookedSceneTriggerIR& src = scene_manifest->triggers[t];
-            sandbox.triggers[t] = Sandbox3DState::ZoneTrigger{
+            if (!IsFinitePoint(src.position))
+                continue;
+            sandbox.triggers[valid_triggers++] = Sandbox3DState::ZoneTrigger{
                 .zone_id = static_cast<std::uint32_t>(t + 1U),
                 .position = src.position,
                 .radius = std::max(0.5F, SanitizeFiniteOrZero(src.radius)),
                 .fired = false,
             };
         }
-        sandbox.trigger_count = static_cast<std::uint32_t>(count);
+        sandbox.trigger_count = valid_triggers;
     }
     else
     {
@@ -2633,22 +2691,30 @@ OmegaApp::BuildSandbox3DScenePresentation(
             const asset::CookedScenePatrolIR& patrol = scene_manifest->patrols[p];
             if (patrol.waypoints.empty())
                 continue;
+            decltype(Sandbox3DNpcRuntime::patrol_waypoints) finite_waypoints{};
+            std::size_t finite_wp_count = 0U;
+            for (std::size_t w = 0U;
+                 w < patrol.waypoints.size() && finite_wp_count < finite_waypoints.size(); ++w)
+            {
+                if (IsFinitePoint(patrol.waypoints[w]))
+                    finite_waypoints[finite_wp_count++] = patrol.waypoints[w];
+            }
+            if (finite_wp_count == 0U)
+                continue;
             Sandbox3DNpcRuntime& npc = sandbox.npcs[spawned];
             const asset::Float3IR snapped_start = SnapSandboxPositionToWalkableFloor(
-                sandbox.collision_bvh, patrol.waypoints.front(),
+                sandbox.collision_bvh, finite_waypoints[0U],
                 sandbox.player_params.radius);
             init_npc_common(npc, snapped_start, patrol.speed);
-            const std::size_t wp_cap = std::min(
-                patrol.waypoints.size(), npc.patrol_waypoints.size());
-            for (std::size_t w = 0U; w < wp_cap; ++w)
+            for (std::size_t w = 0U; w < finite_wp_count; ++w)
             {
                 npc.patrol_waypoints[w] = asset::Float3IR{
-                    .x = patrol.waypoints[w].x,
-                    .y = patrol.waypoints[w].y,
+                    .x = finite_waypoints[w].x,
+                    .y = finite_waypoints[w].y,
                     .z = npc.character.position.z,
                 };
             }
-            npc.patrol_waypoint_count = static_cast<std::uint32_t>(wp_cap);
+            npc.patrol_waypoint_count = static_cast<std::uint32_t>(finite_wp_count);
             ++spawned;
         }
         sandbox.npc_count = spawned;
@@ -2896,7 +2962,8 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
     std::optional<std::filesystem::path> cooked_sandbox_path,
     const std::optional<std::uint16_t> mp_host_port,
     const std::optional<runtime::LaunchMpJoinTarget> mp_join_target,
-    std::optional<std::filesystem::path> input_profile_path)
+    std::optional<std::filesystem::path> input_profile_path,
+    std::optional<std::string> mp_player_name)
 {
     OMEGA_DEBUG_BREAK_SUBSYSTEM_ENTRY("omega_app_host");
     return CreateWithTextureConfig(std::move(config), settings, std::move(content),
@@ -2904,7 +2971,8 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
         debug_device, {}, std::move(opening_movie_path), presentation_mode,
         canonical_level_view, std::nullopt, sandbox_3d,
         std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path),
-        mp_host_port, mp_join_target, std::move(input_profile_path));
+        mp_host_port, mp_join_target, std::move(input_profile_path),
+        std::move(mp_player_name));
 }
 
 std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore config,
@@ -2917,7 +2985,8 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
     std::optional<std::filesystem::path> cooked_sandbox_path,
     const std::optional<std::uint16_t> mp_host_port,
     const std::optional<runtime::LaunchMpJoinTarget> mp_join_target,
-    std::optional<std::filesystem::path> input_profile_path)
+    std::optional<std::filesystem::path> input_profile_path,
+    std::optional<std::string> mp_player_name)
 {
     return CreateWithTextureConfigAndOpeningMoviePlayback(std::move(config), settings,
         std::move(content),
@@ -2926,7 +2995,8 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
         std::optional<asset::OpeningMovieSource>{std::move(opening_movie_source)}, nullptr,
         presentation_mode, canonical_level_view, std::nullopt, sandbox_3d,
         std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path),
-        mp_host_port, mp_join_target, std::move(input_profile_path));
+        mp_host_port, mp_join_target, std::move(input_profile_path),
+        std::move(mp_player_name));
 }
 
 std::expected<OmegaApp, std::string> OmegaApp::CreateWithTextureConfig(
@@ -2943,14 +3013,16 @@ std::expected<OmegaApp, std::string> OmegaApp::CreateWithTextureConfig(
     std::optional<std::filesystem::path> cooked_sandbox_path,
     const std::optional<std::uint16_t> mp_host_port,
     const std::optional<runtime::LaunchMpJoinTarget> mp_join_target,
-    std::optional<std::filesystem::path> input_profile_path)
+    std::optional<std::filesystem::path> input_profile_path,
+    std::optional<std::string> mp_player_name)
 {
     return CreateWithTextureConfigAndOpeningMoviePlayback(std::move(config),
         settings, std::move(content), std::move(native_persistence), debug_device,
         texture_config, std::move(opening_movie_path), std::nullopt, nullptr,
         presentation_mode, canonical_level_view, mesh_config, sandbox_3d,
         std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path),
-        mp_host_port, mp_join_target, std::move(input_profile_path));
+        mp_host_port, mp_join_target, std::move(input_profile_path),
+        std::move(mp_player_name));
 }
 
 std::expected<OmegaApp, std::string>
@@ -2970,7 +3042,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
     std::optional<std::filesystem::path> cooked_sandbox_path,
     const std::optional<std::uint16_t> mp_host_port,
     const std::optional<runtime::LaunchMpJoinTarget> mp_join_target,
-    std::optional<std::filesystem::path> input_profile_path)
+    std::optional<std::filesystem::path> input_profile_path,
+    std::optional<std::string> mp_player_name)
 {
     if (presentation_mode != runtime::FrontEndPresentationMode::RetailRequired &&
         presentation_mode !=
@@ -3008,7 +3081,9 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         return std::unexpected(
             std::string{"cooked sandbox path requires 3D sandbox"});
     }
-    if ((mp_host_port.has_value() || mp_join_target.has_value()) && !sandbox_3d)
+    if ((mp_host_port.has_value() || mp_join_target.has_value() ||
+            mp_player_name.has_value()) &&
+        !sandbox_3d)
     {
         return std::unexpected(
             std::string{"multiplayer sandbox options require 3D sandbox"});
@@ -4287,7 +4362,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         std::move(diagnostic_asset_topology_draw_list), content_stage,
         front_end_startup_model, presentation_mode, canonical_level_view,
         std::nullopt, sandbox_3d, std::move(cooked_sandbox_path),
-        mp_host_port, mp_join_target, input_profile_loaded_from_file);
+        mp_host_port, mp_join_target, input_profile_loaded_from_file,
+        std::move(mp_player_name));
 
     auto adopted = app.AdoptLevelContent(
         std::move(content_owner), std::move(diagnostic_scene_overlay_draw_list),
@@ -4338,7 +4414,8 @@ OmegaApp::OmegaApp(
     std::optional<std::filesystem::path> cooked_sandbox_path,
     const std::optional<std::uint16_t> mp_host_port,
     const std::optional<runtime::LaunchMpJoinTarget> mp_join_target,
-    const bool input_profile_loaded_from_file) noexcept
+    const bool input_profile_loaded_from_file,
+    std::optional<std::string> mp_player_name) noexcept
     : native_persistence_(std::move(native_persistence)), config_(std::move(config)), content_(std::move(content)),
       stderr_sink_(std::move(stderr_sink)), ring_sink_(std::move(ring_sink)), log_(std::move(log)),
       jobs_(std::move(jobs)), assets_(std::move(assets)), frame_scheduler_(std::move(frame_scheduler)),
@@ -4382,6 +4459,7 @@ OmegaApp::OmegaApp(
       cooked_sandbox_path_(std::move(cooked_sandbox_path)),
       mp_host_port_(mp_host_port),
       mp_join_target_(mp_join_target),
+      mp_player_name_(std::move(mp_player_name)),
       input_profile_loaded_from_file_(input_profile_loaded_from_file)
 {
 }
@@ -8303,6 +8381,25 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         s.mp_session != nullptr && s.mp_session->IsRunning();
     const multiplayer_net::MpSessionRunnerStats mp_stats =
         mp_running ? s.mp_session->Stats() : multiplayer_net::MpSessionRunnerStats{};
+    std::string mp_local_player_name;
+    if (mp_running)
+    {
+        const auto view = s.mp_session->ViewModel();
+        if (view.local_slot < view.slots.size() &&
+            !view.slots[view.local_slot].player_name.view().empty())
+        {
+            mp_local_player_name.assign(
+                view.slots[view.local_slot].player_name.view());
+        }
+        else if (mp_player_name_.has_value() && !mp_player_name_->empty())
+        {
+            mp_local_player_name = *mp_player_name_;
+        }
+        else
+        {
+            mp_local_player_name = s.mp_host_mode ? "Host" : "Client";
+        }
+    }
     std::size_t mp_peers_with_pose = 0U;
     std::array<asset::Float3IR, 3U> mp_peer_positions{};
     for (std::size_t p = 0U; p < s.mp_remote_peer_count && p < mp_peer_positions.size(); ++p)
@@ -8401,6 +8498,7 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .mp_session_active = mp_running,
         .mp_is_host = mp_running && s.mp_host_mode,
         .mp_bound_port = mp_running ? s.mp_bound_port : std::uint16_t{0U},
+        .mp_local_player_name = std::move(mp_local_player_name),
         .mp_remote_peer_count = s.mp_remote_peer_count,
         .mp_remote_peers_with_pose = mp_peers_with_pose,
         .mp_remote_peer_positions = mp_peer_positions,
@@ -8594,8 +8692,15 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     };
 
-    // Toggle tactical cover snap ('C' hotkey) against authored cover volumes,
-    // and auto-disengage cover if player moves away from the snapped cover wall.
+    // Toggle tactical cover snap ('C' hotkey) against same-floor authored cover
+    // volumes, and auto-disengage cover if player moves away from the snapped wall.
+    const float player_feet_z =
+        sandbox.player_state.position.z - sandbox.player_params.radius;
+    const asset::Float3IR player_feet{
+        .x = sandbox.player_state.position.x,
+        .y = sandbox.player_state.position.y,
+        .z = player_feet_z,
+    };
     if (input.toggle_cover_pressed && sandbox.player_health.alive)
     {
         if (sandbox.player_in_cover)
@@ -8606,16 +8711,40 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
         else if (!sandbox.cover_segments.empty())
         {
-            if (const auto snap = gameplay::EvaluateCoverSnap(
-                    sandbox.player_state.position, sandbox.player_params.radius,
-                    sandbox.cover_segments, kSandboxCoverSnapMaxDistance))
+            sandbox.floor_cover_scratch.clear();
+            for (const gameplay::CoverSegment& seg : sandbox.cover_segments)
             {
-                sandbox.player_in_cover = true;
-                sandbox.active_cover_segment_index = snap->segment_index;
-                sandbox.active_cover_height = snap->height;
-                sandbox.player_state.position.x = snap->snap_position.x;
-                sandbox.player_state.position.y = snap->snap_position.y;
-                sandbox.player_skin_dirty = true;
+                if (std::isfinite(seg.start.z) &&
+                    std::fabs(player_feet_z - seg.start.z) <= 1.0F)
+                {
+                    sandbox.floor_cover_scratch.push_back(seg);
+                }
+            }
+            if (!sandbox.floor_cover_scratch.empty())
+            {
+                if (const auto snap = gameplay::EvaluateCoverSnap(
+                        player_feet, sandbox.player_params.radius,
+                        sandbox.floor_cover_scratch, kSandboxCoverSnapMaxDistance))
+                {
+                    std::optional<std::uint32_t> resolved_index;
+                    for (std::size_t idx = 0U; idx < sandbox.cover_segments.size(); ++idx)
+                    {
+                        if (sandbox.cover_segments[idx].id == snap->segment_id)
+                        {
+                            resolved_index = static_cast<std::uint32_t>(idx);
+                            break;
+                        }
+                    }
+                    if (resolved_index.has_value())
+                    {
+                        sandbox.player_in_cover = true;
+                        sandbox.active_cover_segment_index = resolved_index;
+                        sandbox.active_cover_height = snap->height;
+                        sandbox.player_state.position.x = snap->snap_position.x;
+                        sandbox.player_state.position.y = snap->snap_position.y;
+                        sandbox.player_skin_dirty = true;
+                    }
+                }
             }
         }
     }
@@ -8632,7 +8761,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         {
             const std::span<const gameplay::CoverSegment> active_span(
                 &sandbox.cover_segments[*sandbox.active_cover_segment_index], 1U);
-            if (!gameplay::EvaluateCoverSnap(sandbox.player_state.position,
+            if (!gameplay::EvaluateCoverSnap(player_feet,
                     sandbox.player_params.radius, active_span,
                     sandbox.player_params.radius + 3.0F)
                      .has_value())
@@ -8642,10 +8771,6 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             }
         }
     }
-
-    // Advance MissionGraphRuntime timers deterministically on each fixed step.
-    if (sandbox.mission_graph)
-        static_cast<void>(sandbox.mission_graph->Step(safe_anim_dt));
 
     bool objectives_progressed = false;
     auto check_all_npcs_neutralized = [&]() {
@@ -8661,7 +8786,9 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             }
         }
         if (!any_alive &&
-            sandbox.mission_graph->NotifyGroupEliminated(kSandboxEnemyGroupId) > 0U)
+            (sandbox.mission_graph->NotifyGroupEliminated(kSandboxEnemyGroupId) +
+                sandbox.mission_graph->NotifyOptionalBonusCompleted(
+                    kSandboxNeutralizeBonusId)) > 0U)
         {
             objectives_progressed = true;
             if (sandbox.audio_mixer && !sandbox.objective_cue_clip.IsNull())
@@ -8676,6 +8803,15 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             enqueue_rt_cue(sandbox.rt_objective_cue_clip, 0.9F);
         }
     };
+
+    // Advance MissionGraphRuntime timers deterministically on each fixed step,
+    // and immediately evaluate neutralize objectives that may have unlocked
+    // after a SurviveTimer phase completes.
+    if (sandbox.mission_graph)
+    {
+        static_cast<void>(sandbox.mission_graph->Step(safe_anim_dt));
+        check_all_npcs_neutralized();
+    }
 
     // Step project-authored world-space zone triggers driving MissionGraphRuntime.
     if (sandbox.trigger_count > 0U && sandbox.mission_graph)
@@ -8696,13 +8832,31 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                 static_cast<double>(trigger.radius) * static_cast<double>(trigger.radius);
             if (std::isfinite(dist_sq) && dist_sq <= r_sq)
             {
-                trigger.fired = true;
                 const std::size_t completed_by_trigger =
                     sandbox.mission_graph->NotifyZoneReached(trigger.zone_id) +
                     sandbox.mission_graph->NotifyInteracted(trigger.zone_id) +
                     sandbox.mission_graph->NotifyOptionalBonusCompleted(trigger.zone_id);
                 if (completed_by_trigger > 0U)
                 {
+                    bool has_remaining_for_zone = false;
+                    const std::size_t node_count = std::min(
+                        sandbox.mission_graph->NodeCount(),
+                        sandbox.mission_node_trigger_zone_ids.size());
+                    for (std::size_t k = 0U; k < node_count; ++k)
+                    {
+                        if (sandbox.mission_node_trigger_zone_ids[k] != trigger.zone_id)
+                            continue;
+                        const auto state = sandbox.mission_graph->StateOf(
+                            static_cast<std::uint32_t>(k + 1U));
+                        if (state == gameplay::MissionObjectiveState::Locked ||
+                            state == gameplay::MissionObjectiveState::Active)
+                        {
+                            has_remaining_for_zone = true;
+                            break;
+                        }
+                    }
+                    if (!has_remaining_for_zone)
+                        trigger.fired = true;
                     objectives_progressed = true;
                     if (sandbox.audio_mixer && !sandbox.objective_cue_clip.IsNull())
                     {
@@ -9039,11 +9193,27 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             sandbox.active_cover_segment_index.has_value() &&
             *sandbox.active_cover_segment_index < sandbox.cover_segments.size())
         {
+            const float npc_feet_z =
+                npc.character.position.z - sandbox.player_params.radius;
+            const asset::Float3IR shooter_eye{
+                .x = npc.character.position.x,
+                .y = npc.character.position.y,
+                .z = npc_feet_z + 1.4F,
+            };
+            const asset::Float3IR covered_target{
+                .x = sandbox.player_state.position.x,
+                .y = sandbox.player_state.position.y,
+                .z = player_feet_z + 0.75F,
+            };
             blocked_by_player_cover = gameplay::IsFireBlockedByCover(
-                npc.character.position, sandbox.player_state.position,
+                shooter_eye, covered_target,
                 sandbox.cover_segments[*sandbox.active_cover_segment_index], true);
-            if (blocked_by_player_cover)
+            if (blocked_by_player_cover &&
+                (npc.awareness.state == gameplay::NpcState::Alerted ||
+                    npc.awareness.state == gameplay::NpcState::Chasing))
+            {
                 ++sandbox.cover_blocked_shots;
+            }
         }
         npc.sees_player = raw_sees_player && !blocked_by_player_cover;
         npc.awareness = gameplay::StepNpcAwarenessLoop(npc.awareness,
@@ -9745,11 +9915,15 @@ void OmegaApp::StartSandbox3DMultiplayerSession() noexcept
         auto runner = std::make_unique<multiplayer_net::MpSessionRunner>();
         if (mp_host_port_.has_value())
         {
+            const std::string_view host_name =
+                (mp_player_name_.has_value() && !mp_player_name_->empty())
+                    ? std::string_view{*mp_player_name_}
+                    : std::string_view{"Host"};
             const multiplayer_net::MpSessionRunnerHostConfig host_cfg{
                 .bind_endpoint = multiplayer_net::MpIpv4Endpoint::Loopback(*mp_host_port_),
                 .session_id = 1U,
                 .lobby_name = "OpenOmegaSandbox",
-                .host_player_name = "Host",
+                .host_player_name = host_name,
                 .match_seed = 1U,
                 .tick_rate_hz = 60U,
                 .auto_start_when_ready = true,
@@ -9788,11 +9962,26 @@ void OmegaApp::StartSandbox3DMultiplayerSession() noexcept
             const multiplayer_net::MpIpv4Endpoint bind_ep = host_ep.IsLoopback()
                 ? multiplayer_net::MpIpv4Endpoint::Loopback(0U)
                 : multiplayer_net::MpIpv4Endpoint::Any(0U);
+            const std::string_view client_name =
+                (mp_player_name_.has_value() && !mp_player_name_->empty())
+                    ? std::string_view{*mp_player_name_}
+                    : std::string_view{"Client"};
+            std::uint32_t client_nonce = 101U;
+            if (mp_player_name_.has_value() && !mp_player_name_->empty())
+            {
+                std::uint32_t hash = 2166136261U;
+                for (const char ch : *mp_player_name_)
+                {
+                    hash ^= static_cast<std::uint8_t>(ch);
+                    hash *= 16777619U;
+                }
+                client_nonce = (hash == 0U) ? 101U : hash;
+            }
             const multiplayer_net::MpSessionRunnerClientConfig client_cfg{
                 .host_endpoint = host_ep,
                 .bind_endpoint = bind_ep,
-                .player_name = "Client",
-                .client_nonce = 101U,
+                .player_name = client_name,
+                .client_nonce = client_nonce,
                 .auto_ready = true,
             };
             const auto started = runner->StartClient(client_cfg, 0U);
@@ -9985,6 +10174,15 @@ OmegaApp::ReloadCookedSandboxPackage()
         std::move(diagnostic_scene_presentation_);
     diagnostic_scene_presentation_ = std::move(*candidate);
     ReleaseDiagnosticScenePresentation(prior_presentation);
+    if (sdl_input_ != nullptr && diagnostic_scene_presentation_->sandbox)
+    {
+        diagnostic_scene_presentation_->sandbox->input_profile =
+            sdl_input_->BindingProfile();
+        diagnostic_scene_presentation_->sandbox->input_profile_conflict_free =
+            runtime::DetectConflicts(
+                diagnostic_scene_presentation_->sandbox->input_profile)
+                .empty();
+    }
     AttachSandbox3DRealtimeAudio();
     StartSandbox3DMultiplayerSession();
     if (diagnostic_scene_presentation_->sandbox->mp_session &&
