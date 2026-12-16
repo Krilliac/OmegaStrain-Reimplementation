@@ -258,7 +258,9 @@ _ASSET_EDGES = frozenset({"omega_assets"})
 _FRONTEND_EDGES = frozenset({"omega_frontend", "omega_assets"})
 _MEDIA_EDGES = frozenset({"omega_media", "omega_assets"})
 _SIMULATION_EDGES = frozenset({"omega_simulation", "omega_assets", "omega_core"})
-_GAMEPLAY_EDGES = frozenset({"omega_gameplay", "omega_simulation"})
+_GAMEPLAY_EDGES = frozenset(
+    {"omega_gameplay", "omega_simulation", "omega_assets"}
+)
 _MULTIPLAYER_EDGES = frozenset({"omega_multiplayer"})
 _PERSISTENCE_EDGES = frozenset({"omega_persistence"})
 _PROFILES_EDGES = frozenset({"omega_profiles", "omega_persistence"})

@@ -302,6 +302,29 @@ class NativeDependencyGateTests(unittest.TestCase):
                 self.assertIsNotNone(rule)
                 self.assertEqual(rule.name, "omega_gameplay")
 
+    def test_gameplay_may_include_canonical_asset_value_types_only(self) -> None:
+        checked, errors = self.check_sources(
+            {
+                "native/include/omega/gameplay/example.h": (
+                    "#pragma once\n"
+                    '#include "omega/asset/geometry_ir.h"\n'
+                ),
+            }
+        )
+        self.assertEqual(checked, 1)
+        self.assertEqual(errors, [])
+        for source in (
+            '#include "omega/retail/vum_visual_geometry_decoder.h"\n',
+            '#include "omega/content/level_texture_store.h"\n',
+            '#include "omega/archive/hog_archive.h"\n',
+        ):
+            with self.subTest(source=source):
+                self.assert_rejected(
+                    "native/src/gameplay/example.cpp",
+                    source,
+                    "omega_gameplay includes forbidden dependency",
+                )
+
     def test_gameplay_rejects_runtime_sdl_and_app_dependencies(self) -> None:
         cases = (
             (
