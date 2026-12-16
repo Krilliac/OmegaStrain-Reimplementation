@@ -248,6 +248,109 @@ void TestPngExporterAndValidation()
         }
     }
 
+    // Negative tests for Wave 3 review NIT #6: non-consecutive IDAT chunks, zlib CINFO > 7,
+    // and invalid PNG scanline filter bytes (> 4).
+    {
+        auto crc32 = [](const std::span<const std::byte> data) {
+            std::uint32_t crc = 0xFFFFFFFFU;
+            for (const std::byte b : data)
+            {
+                crc ^= static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b));
+                for (unsigned bit = 0U; bit < 8U; ++bit)
+                    crc = (crc >> 1U) ^ (0xEDB88320U & (0U - (crc & 1U)));
+            }
+            return ~crc;
+        };
+        auto append_be32 = [](std::vector<std::byte>& out, const std::uint32_t v) {
+            out.push_back(static_cast<std::byte>((v >> 24U) & 0xFFU));
+            out.push_back(static_cast<std::byte>((v >> 16U) & 0xFFU));
+            out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+            out.push_back(static_cast<std::byte>(v & 0xFFU));
+        };
+        auto append_chunk = [&](std::vector<std::byte>& out, const std::string_view type,
+                                const std::span<const std::byte> payload) {
+            append_be32(out, static_cast<std::uint32_t>(payload.size()));
+            const std::size_t start = out.size();
+            for (const char ch : type)
+                out.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+            out.insert(out.end(), payload.begin(), payload.end());
+            append_be32(out, crc32(std::span<const std::byte>(out.data() + start, 4U + payload.size())));
+        };
+        auto build_1x1_png = [&](const std::uint8_t cmf, const std::uint8_t flg,
+                                 const std::uint8_t filter_byte, const bool interleave_tEXt) {
+            std::vector<std::byte> out{
+                std::byte{0x89}, std::byte{0x50}, std::byte{0x4E}, std::byte{0x47},
+                std::byte{0x0D}, std::byte{0x0A}, std::byte{0x1A}, std::byte{0x0A},
+            };
+            std::vector<std::byte> ihdr;
+            append_be32(ihdr, 1U);
+            append_be32(ihdr, 1U);
+            ihdr.push_back(std::byte{8});
+            ihdr.push_back(std::byte{6});
+            ihdr.push_back(std::byte{0});
+            ihdr.push_back(std::byte{0});
+            ihdr.push_back(std::byte{0});
+            append_chunk(out, "IHDR", ihdr);
+
+            const std::array<std::uint8_t, 5U> scanline{filter_byte, 10U, 20U, 30U, 255U};
+            std::uint32_t s1 = 1U;
+            std::uint32_t s2 = 0U;
+            for (const std::uint8_t v : scanline)
+            {
+                s1 = (s1 + v) % 65521U;
+                s2 = (s2 + s1) % 65521U;
+            }
+            std::vector<std::byte> idat;
+            idat.push_back(static_cast<std::byte>(cmf));
+            idat.push_back(static_cast<std::byte>(flg));
+            idat.push_back(std::byte{0x01}); // final stored block
+            idat.push_back(std::byte{0x05});
+            idat.push_back(std::byte{0x00});
+            idat.push_back(std::byte{0xFA});
+            idat.push_back(std::byte{0xFF});
+            for (const std::uint8_t v : scanline)
+                idat.push_back(static_cast<std::byte>(v));
+            append_be32(idat, (s2 << 16U) | s1);
+
+            if (interleave_tEXt)
+            {
+                const std::size_t mid = idat.size() / 2U;
+                append_chunk(out, "IDAT", std::span<const std::byte>(idat.data(), mid));
+                const std::array<std::byte, 4U> text_payload{
+                    std::byte{'k'}, std::byte{0}, std::byte{'v'}, std::byte{'1'}};
+                append_chunk(out, "tEXt", text_payload);
+                append_chunk(
+                    out, "IDAT", std::span<const std::byte>(idat.data() + mid, idat.size() - mid));
+            }
+            else
+            {
+                append_chunk(out, "IDAT", idat);
+            }
+            append_chunk(out, "IEND", {});
+            return out;
+        };
+
+        // Control: valid 1x1 PNG crafted by the helper passes.
+        Check(ValidatePngContainer(build_1x1_png(0x78U, 0x01U, 0U, false)).has_value(),
+            "control 1x1 PNG passes validation");
+
+        // 1. Interleaved non-IDAT chunk between two IDAT chunks -> MalformedContainer.
+        const auto non_consecutive = ValidatePngContainer(build_1x1_png(0x78U, 0x01U, 0U, true));
+        Check(!non_consecutive &&
+                  non_consecutive.error().code == InterchangeExportErrorCode::MalformedContainer,
+            "non-consecutive IDAT chunks rejected");
+
+        // 2. Zlib CINFO=8 (0x88) with valid mod-31 FCHECK (0x880D % 31 == 0, FDICT=0) -> rejected.
+        const auto bad_cinfo = ValidatePngContainer(build_1x1_png(0x88U, 0x0DU, 0U, false));
+        Check(!bad_cinfo && bad_cinfo.error().code == InterchangeExportErrorCode::MalformedContainer,
+            "zlib CINFO > 7 rejected even with valid FCHECK");
+
+        // 3. Invalid PNG scanline filter byte (5) with valid CRC32 & Adler-32 -> rejected.
+        const auto bad_filter = ValidatePngContainer(build_1x1_png(0x78U, 0x01U, 5U, false));
+        Check(!bad_filter && bad_filter.error().code == InterchangeExportErrorCode::MalformedContainer,
+            "out-of-range PNG scanline filter byte (>4) rejected");
+    }
+
     // Invalid image dimensions, mismatched buffer, and budget limits.
     Check(!ExportRgba8ToPng(0U, 4U, {}).has_value(), "zero width rejected");
     Check(!ExportRgba8ToPng(4U, 0U, {}).has_value(), "zero height rejected");

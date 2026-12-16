@@ -851,6 +851,8 @@ InterchangeResult<PngContainerSummary> ValidatePngContainer(
 
     std::size_t cursor = 8U;
     bool seen_ihdr = false;
+    bool seen_idat = false;
+    bool idat_closed = false;
     bool seen_iend = false;
     PngContainerSummary summary{};
     std::vector<std::byte> combined_idat;
@@ -917,6 +919,12 @@ InterchangeResult<PngContainerSummary> ValidatePngContainer(
             }
             else if (chunk_type == "IDAT")
             {
+                if (idat_closed)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "png IDAT chunks must be consecutive"));
+                }
+                seen_idat = true;
                 summary.idat_payload_bytes += payload.size();
                 if (summary.idat_payload_bytes > limits.maximum_output_bytes)
                 {
@@ -932,7 +940,14 @@ InterchangeResult<PngContainerSummary> ValidatePngContainer(
                     return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
                         "png IEND chunk must be empty"));
                 }
+                if (seen_idat)
+                    idat_closed = true;
                 seen_iend = true;
+            }
+            else
+            {
+                if (seen_idat)
+                    idat_closed = true;
             }
             cursor += 12U + static_cast<std::size_t>(length);
         }
@@ -949,11 +964,13 @@ InterchangeResult<PngContainerSummary> ValidatePngContainer(
             "png container missing required IHDR, IDAT, or IEND chunks"));
     }
 
-    // Validate RFC 1950 header and RFC 1951 stored blocks + Adler-32.
+    // Validate RFC 1950 header (CM=8 deflate, CINFO<=7, FCHECK mod 31 == 0, FDICT=0) and
+    // RFC 1951 stored blocks + Adler-32 + PNG scanline filter bytes (0..4).
     const std::uint8_t cmf = ByteAt(combined_idat, 0U);
     const std::uint8_t flg = ByteAt(combined_idat, 1U);
-    if ((cmf & 0x0FU) != 8U || ((static_cast<std::uint16_t>(cmf) << 8U) | flg) % 31U != 0U ||
-        (flg & 0x20U) != 0U)
+    const std::uint8_t cinfo = static_cast<std::uint8_t>((cmf >> 4U) & 0x0FU);
+    if ((cmf & 0x0FU) != 8U || cinfo > 7U ||
+        ((static_cast<std::uint16_t>(cmf) << 8U) | flg) % 31U != 0U || (flg & 0x20U) != 0U)
     {
         return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
             "png zlib header is invalid"));
@@ -1004,6 +1021,11 @@ InterchangeResult<PngContainerSummary> ValidatePngContainer(
         for (std::uint16_t i = 0U; i < len; ++i)
         {
             const std::uint8_t value = ByteAt(combined_idat, zcursor + i);
+            if (((decoded_bytes + i) % scanline_stride) == 0U && value > 4U)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "png scanline filter byte is out of range"));
+            }
             adler_s1 = (adler_s1 + value) % kAdler32Modulus;
             adler_s2 = (adler_s2 + adler_s1) % kAdler32Modulus;
         }
