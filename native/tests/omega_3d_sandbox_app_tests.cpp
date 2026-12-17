@@ -12678,23 +12678,42 @@ void TestSandboxStartView()
     Check(near_yaw(wrapped, -kPi + walk_step / 2.0F),
         "supported-walk candidate wraps across positive pi in radians");
 
+    const float gap = -6.5F * walk_step;
+    const float narrow = omega::app::ChooseSupportedWalkYaw(
+        0.0F, 8.0F, 2.0F, [&](float yaw) { return near_yaw(yaw, gap); },
+        [](float) { return 8.0F; });
+    Check(near_yaw(narrow, gap), "a narrow supported path between coarse headings is usable");
+    const float retained = omega::app::ChooseSupportedWalkYaw(
+        0.0F, 8.0F, 2.0F,
+        [&](float yaw) { return near_yaw(yaw, walk_step) || near_yaw(yaw, gap); },
+        [&](float yaw) { return near_yaw(yaw, gap) ? 8.0F : 2.0F; });
+    Check(near_yaw(retained, walk_step),
+        "a usable coarse fallback takes precedence over refining the search");
+    const float fine_arm = omega::app::ChooseSupportedWalkYaw(
+        0.0F, 8.0F, 2.0F,
+        [&](float yaw) { return near_yaw(std::abs(yaw), walk_step * 0.5F); },
+        [](float yaw) { return yaw < 0.0F ? 8.0F : 2.0F; });
+    Check(near_yaw(fine_arm, -walk_step * 0.5F),
+        "the refined search still prefers a clear longer camera arm");
+
     calls.clear();
     arm_checks = 0U;
     const float blocked_walk = omega::app::ChooseSupportedWalkYaw(
         0.0F, 8.0F, 2.0F,
         [&](float yaw) { calls.push_back(yaw); return false; }, clear_arm);
-    bool complete_candidates = calls.size() == 24U;
-    for (int step = -11; step <= 12; ++step)
+    bool complete_candidates = calls.size() == 48U;
+    for (int step = -23; step <= 24; ++step)
     {
         std::size_t matches = 0U;
-        for (const float yaw : calls)
-            if (near_yaw(yaw, static_cast<float>(step) * walk_step) ||
-                (step == 12 && near_yaw(yaw, -kPi)))
+        for (std::size_t i = 0; i < calls.size(); ++i)
+            if ((i < 24U) == (step % 2 == 0) &&
+                (near_yaw(calls[i], static_cast<float>(step) * walk_step * 0.5F) ||
+                    (step == 24 && near_yaw(calls[i], -kPi))))
                 ++matches;
         complete_candidates = complete_candidates && matches == 1U;
     }
-    Check(blocked_walk == 0.0F && complete_candidates && arm_checks == 23U,
-        "blocked search covers 24 unique headings including one half-turn and tests each replacement view");
+    Check(blocked_walk == 0.0F && complete_candidates && arm_checks == 47U,
+        "blocked search covers 24 unique headings then their 24 midpoints with one half-turn");
 
     for (const float unusable_arm : {0.0F, -1.0F,
              std::numeric_limits<float>::quiet_NaN(),
@@ -12706,7 +12725,7 @@ void TestSandboxStartView()
             0.0F, 8.0F, 2.0F,
             [&](float yaw) { ++walk_checks; return alternate_walk(yaw); },
             [&](float) { ++arm_checks; return unusable_arm; });
-        Check(rejected == 0.0F && walk_checks == 1U && arm_checks == 23U,
+        Check(rejected == 0.0F && walk_checks == 1U && arm_checks == 47U,
             "unusable alternate cameras skip expensive trial walks and preserve the settled yaw");
     }
 

@@ -3317,13 +3317,13 @@ The mounted viewer probes a copy of the settled player for 120 steps
 at 60 Hz. Each step must stay grounded. Every 15 steps, forward travel
 must reach 90 percent of the expected cumulative distance. A replacement
 heading must also meet that threshold over the last 15 steps alone.
-The extra search is limited to 24 headings and 1,048,576 candidate
+The original search was limited to 24 headings and 1,048,576 candidate
 triangle visits passed to the controller. It leaves the player position,
 triggers and patrols in place. See E-0199.
 
 Run `omega_3d_sandbox_app_tests`. The private walk comparison checks
 ground contact, visibility and position every five steps. MINSK and
-CHECHNYA retained their earlier directions and fell short of the full
+CHECHNYA initially retained their directions and fell short of the full
 distance threshold. These tests do not establish authored starts.
 
 ## W57 · Distant scenery and inspection cameras
@@ -3341,3 +3341,16 @@ Run `omega_spatial_bvh_tests`, `omega_mounted_camera_tests` and
 pixels at fixed poses by rendering with two clear colors. Matching
 coverage does not imply equal depth precision or identical shading.
 The chosen limits are specific to the PC viewer.
+
+## W58 · Narrow routes between starting directions
+
+The PC viewer now tries the 24 midpoints between the W56 headings if
+none of the original directions works. Both passes share the same
+triangle budget. A usable first-pass view wins even when its camera
+arm is shorter than preferred. See E-0201.
+
+Run `omega_3d_sandbox_app_tests`. For a mounted comparison, hold forward
+for 120 steps at 60 Hz. Only CHECHNYA changed direction. Its travel
+increased from 36.2 to 47.9 units. MINSK still stops early. Neither level
+changed starting coordinates. Check both Continue and F7 with earlier
+PC saves to verify the saved camera overrides the initial direction.

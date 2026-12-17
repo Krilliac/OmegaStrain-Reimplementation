@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <initializer_list>
 #include <numbers>
 
 namespace omega::app
@@ -131,8 +132,9 @@ template <class Advance>
 // [initialization only, reentrant] Test the settled view first. When a
 // longer walk would run into an obstacle or leave the floor, prefer the
 // smallest turn with room behind the player. A closer but still usable
-// camera is a fallback only when there is no longer arm. At most 24 walks
-// and 23 sight checks, no ownership of the caller's scene or scratch.
+// camera is a fallback only when there is no longer arm. Try the midpoints
+// only if every coarse direction failed. At most 48 walks and 47 sight
+// checks share the caller's existing collision budget.
 template <class CanWalk, class ClearArm>
 [[nodiscard]] float ChooseSupportedWalkYaw(const float settled_yaw,
     const float preferred_arm, const float minimum_arm, CanWalk can_walk, ClearArm clear_arm)
@@ -143,23 +145,34 @@ template <class CanWalk, class ClearArm>
         return settled_yaw;
 
     constexpr float pi = std::numbers::pi_v<float>;
-    float fallback = settled_yaw;
-    bool have_fallback = false;
-    for (int i = 1; i < 24; ++i)
+    constexpr float half_step = pi / 24.0F;
+    for (const int first : {2, 1})
     {
-        // +15, -15, +30, -30, ... and one half-turn.
-        const int offset = i % 2 == 1 ? (i + 1) / 2 : -(i / 2);
-        const float yaw = std::remainder(settled_yaw +
-            static_cast<float>(offset) * (pi / 12.0F), 2.0F * pi);
-        const float arm = clear_arm(yaw);
-        if (!std::isfinite(arm) || arm < minimum_arm ||
-            (have_fallback && arm < preferred_arm) || !can_walk(yaw))
-            continue;
-        if (arm >= preferred_arm)
-            return yaw;
-        fallback = yaw;
-        have_fallback = true;
+        // Even steps give +/-15, +/-30, ... then a single half-turn.
+        // Odd steps fill the gaps in the same nearest-first order.
+        float fallback = settled_yaw;
+        bool have_fallback = false;
+        for (int step = first; step <= 24; step += 2)
+        {
+            for (const int offset : {step, -step})
+            {
+                if (offset == -24)
+                    break;
+                const float yaw = std::remainder(settled_yaw +
+                    static_cast<float>(offset) * half_step, 2.0F * pi);
+                const float arm = clear_arm(yaw);
+                if (!std::isfinite(arm) || arm < minimum_arm ||
+                    (have_fallback && arm < preferred_arm) || !can_walk(yaw))
+                    continue;
+                if (arm >= preferred_arm)
+                    return yaw;
+                fallback = yaw;
+                have_fallback = true;
+            }
+        }
+        if (have_fallback)
+            return fallback;
     }
-    return fallback;
+    return settled_yaw;
 }
 } // namespace omega::app

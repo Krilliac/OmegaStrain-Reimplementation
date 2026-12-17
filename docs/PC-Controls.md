@@ -192,7 +192,8 @@ walk and camera visibility at up to eight headings. With a visual camera
 index, it then tests two seconds of forward travel on a copy of the player.
 If the route stalls or loses ground contact, it checks other directions
 in 15-degree steps, favoring smaller turns with room behind the player.
-If no alternative passes, the earlier heading stays in effect.
+If every direction fails, it tests halfway between those headings for a
+narrow opening. If that also fails, the earlier heading stays in effect.
 
 Only the automatic starting direction can change during this second
 check. Explicit scene placements and restored camera angles keep their
