@@ -478,6 +478,167 @@ int main()
             (void)pump_preview();
         }
 
+        {
+            using omega::app::ControlsInputMode;
+            constexpr std::uint32_t kBrowserConfirm = 401U;
+            constexpr std::array browser_bindings = {
+                InputBinding{.device = InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_F1), .action = kBrowserConfirm},
+                InputBinding{.device = InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_RETURN), .action = kBrowserConfirm},
+            };
+            auto browser_table = InputBindingTable::FromBindings(browser_bindings);
+            auto browser_tracker = browser_table
+                ? InputTracker::Create(std::move(*browser_table), 64U)
+                : std::unexpected(std::string("missing browser table"));
+            Check(browser_tracker.has_value(), "browser Confirm fixture initializes");
+            if (browser_tracker)
+            {
+                const auto pump_browser = [&](const ControlsInputMode mode = ControlsInputMode::Gameplay,
+                                              const bool collect = true) {
+                    return keyboard_mouse_only->PumpEvents(*browser_tracker, log, mode, false, collect);
+                };
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                for (const auto key : {SDL_SCANCODE_F1, SDL_SCANCODE_RETURN})
+                {
+                    Check(PushKey(true, false, key), "browser Confirm key queues");
+                    const auto keyed = pump_browser();
+                    Check(keyed.level_browser_back_key == (key == SDL_SCANCODE_F1) &&
+                              browser_tracker->EndFrame().WasPressed(kBrowserConfirm),
+                        "F1 alone marks Back while both F1 and Enter retain logical Confirm");
+                    Check(PushKey(true, true, key) && PushKey(false, false, key),
+                        "browser repeat and key release queue");
+                    Check(!pump_browser().level_browser_back_key,
+                        "repeat and release never mark browser Back");
+                    (void)browser_tracker->EndFrame();
+                }
+                Check(!pump_browser().level_browser_back_key,
+                    "browser Back is current-pump only");
+                (void)browser_tracker->EndFrame();
+                Check(PushMouseMotion(pointer_window_id, 200.0F, 150.0F),
+                    "browser hover queues");
+                const auto hover = pump_browser();
+                Check(hover.preview_pointer && !hover.preview_pointer->pressed &&
+                          hover.preview_pointer->position == PointerPositionQ16{16'384U, 16'384U},
+                    "Gameplay browser opt-in publishes actual hover");
+                (void)browser_tracker->EndFrame();
+                Check(PushMouseButton(true, pointer_window_id, 200.0F, 150.0F) &&
+                          PushMouseMotion(pointer_window_id, 400.0F, 300.0F) &&
+                          PushMouseButton(false, pointer_window_id),
+                    "browser Fire arbitration queues");
+                const auto press = pump_browser();
+                Check(press.preview_pointer && press.preview_pointer->pressed &&
+                          press.preview_pointer->position == PointerPositionQ16{16'384U, 16'384U},
+                    "browser first Fire press wins over later hover");
+                (void)browser_tracker->EndFrame();
+                Check(PushMouseButton(true, pointer_window_id, -1.0F, 100.0F) &&
+                          PushMouseButton(false, pointer_window_id) &&
+                          PushMouseMotion(pointer_window_id, 200.0F, 150.0F),
+                    "invalid browser Fire press queues");
+                const auto invalid = pump_browser();
+                Check(invalid.preview_pointer && invalid.preview_pointer->pressed &&
+                          invalid.preview_pointer->width_pixels == 0U &&
+                          invalid.preview_pointer->height_pixels == 0U,
+                    "browser invalid Fire press remains a miss");
+                (void)browser_tracker->EndFrame();
+                Check(!pump_browser().preview_pointer, "browser pointer does not persist");
+                (void)browser_tracker->EndFrame();
+                auto remapped = omega::runtime::DefaultInputBindingProfile();
+                Check(omega::runtime::RebindAction(remapped,
+                          omega::runtime::LogicalInputAction::PrimaryFire,
+                          omega::runtime::BindingSlot::Primary,
+                          omega::runtime::NeutralControlBinding::Mouse(
+                              omega::runtime::NeutralMouseButton::Right),
+                          omega::runtime::RebindConflictPolicy::SwapWithConflictingSlot).has_value() &&
+                          keyboard_mouse_only->SetBindingProfile(remapped),
+                    "browser Fire swaps to right mouse");
+                (void)pump_browser();
+                (void)browser_tracker->EndFrame();
+                Check(PushMouseButton(true, pointer_window_id, 200.0F, 150.0F) &&
+                          PushMouseButton(false, pointer_window_id),
+                    "browser rebound-away Fire queues");
+                Check(!pump_browser().preview_pointer, "browser ignores rebound-away Fire");
+                (void)browser_tracker->EndFrame();
+                Check(PushMouseButton(true, pointer_window_id, 400.0F, 300.0F, SDL_BUTTON_RIGHT) &&
+                          PushMouseButton(false, pointer_window_id, 400.0F, 300.0F, SDL_BUTTON_RIGHT),
+                    "browser remapped Fire queues");
+                const auto remapped_press = pump_browser();
+                Check(remapped_press.preview_pointer && remapped_press.preview_pointer->pressed &&
+                          remapped_press.preview_pointer->position == PointerPositionQ16{32'768U, 32'768U},
+                    "browser follows the active Fire binding");
+                (void)browser_tracker->EndFrame();
+                Check(keyboard_mouse_only->SetBindingProfile(omega::runtime::DefaultInputBindingProfile()),
+                    "browser restores default binding profile");
+                (void)pump_browser();
+                (void)browser_tracker->EndFrame();
+                for (const auto mode : {ControlsInputMode::Disabled, ControlsInputMode::Gameplay,
+                         ControlsInputMode::Browsing, ControlsInputMode::Capturing})
+                {
+                    const bool collect = mode != ControlsInputMode::Gameplay;
+                    Check(PushKey(true, false, SDL_SCANCODE_F1) &&
+                              PushMouseMotion(pointer_window_id, 200.0F, 150.0F) &&
+                              PushKey(false, false, SDL_SCANCODE_F1),
+                        "excluded browser input queues");
+                    const auto excluded = pump_browser(mode, collect);
+                    Check(!excluded.preview_pointer && !excluded.level_browser_back_key,
+                        "browser collection requires its own opt-in and Gameplay mode");
+                    (void)browser_tracker->EndFrame();
+                }
+                for (const auto terminal : {SDL_EVENT_WINDOW_FOCUS_LOST, SDL_EVENT_QUIT,
+                         SDL_EVENT_WINDOW_CLOSE_REQUESTED})
+                {
+                    SDL_Event event{};
+                    event.type = terminal;
+                    event.window.windowID = pointer_window_id;
+                    Check(PushKey(true, false, SDL_SCANCODE_F1) &&
+                              PushMouseMotion(pointer_window_id, 200.0F, 150.0F) && PushEvent(event) &&
+                              PushKey(true, false, SDL_SCANCODE_F1) &&
+                              PushMouseButton(true, pointer_window_id, 200.0F, 150.0F) &&
+                              PushMouseButton(false, pointer_window_id) &&
+                              PushKey(false, false, SDL_SCANCODE_F1),
+                        "terminal browser event queues between input events");
+                    const auto ended = pump_browser();
+                    Check(!ended.preview_pointer && !ended.level_browser_back_key,
+                        "terminal events clear and disarm browser pointer and Back");
+                    (void)browser_tracker->EndFrame();
+                }
+                Check(PushKey(true, false, SDL_SCANCODE_F1) &&
+                          PushMouseMotion(pointer_window_id, 200.0F, 150.0F) &&
+                          PushKey(true, false, SDL_SCANCODE_F2) &&
+                          PushMouseButton(true, pointer_window_id, 200.0F, 150.0F),
+                    "F2 queues amid browser input");
+                const auto opened = pump_browser();
+                Check(opened.controls_command == omega::app::ControlsCommand::Open &&
+                          !opened.preview_pointer && !opened.level_browser_back_key,
+                    "F2 suppresses all same-pump browser signals");
+                (void)browser_tracker->EndFrame();
+                keyboard_mouse_only->RequestControlReset();
+                Check(PushKey(true, false, SDL_SCANCODE_F1) &&
+                          PushMouseMotion(pointer_window_id, 200.0F, 150.0F),
+                    "browser input queues during requested reset");
+                const auto reset = pump_browser();
+                const auto reset_frame = browser_tracker->EndFrame();
+                Check(!reset.preview_pointer && reset_frame.WasPressed(kBrowserConfirm) &&
+                          reset.level_browser_back_key,
+                    "a fresh F1 after reset remains Back even though the tracker emits Confirm");
+                Check(PushKey(false, false, SDL_SCANCODE_F1) &&
+                          PushKey(false, false, SDL_SCANCODE_F2) &&
+                          PushMouseButton(false, pointer_window_id), "browser fixture releases input");
+                (void)pump_browser();
+                (void)browser_tracker->EndFrame();
+                Check(PushKey(true, false, SDL_SCANCODE_F1) &&
+                          PushMouseMotion(pointer_window_id, 200.0F, 150.0F),
+                    "browser signals queue ahead of gameplay overflow");
+                for (std::size_t i = 0U; i <= InputTracker::kMaxEventsPerFrameLimit; ++i)
+                    Check(PushKey((i % 2U) == 0U), "browser overflow input queues");
+                const auto overflow = pump_browser();
+                Check(!overflow.preview_pointer && !overflow.level_browser_back_key,
+                    "gameplay batch suppression clears browser signals");
+                (void)browser_tracker->EndFrame();
+            }
+            keyboard_mouse_only->RequestControlReset();
+        }
+
         Check(PushMouseMotion(pointer_window_id, 200.0F, 150.0F),
             "absolute mouse motion enters the default input queue");
         const auto mouse_motion_pump =

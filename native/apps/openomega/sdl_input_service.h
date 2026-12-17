@@ -42,6 +42,9 @@ struct InputPumpResult
 {
     // Opt-in, current-pump only: latest motion or the first profile Fire press.
     std::optional<PreviewPointerSample> preview_pointer;
+    // Fresh non-repeat F1 only while Gameplay browser collection is armed.
+    // Pair with logical Confirm to distinguish the browser Back key from Enter.
+    bool level_browser_back_key = false;
     ControlsCommand controls_command = ControlsCommand::None;
     runtime::NeutralControlBinding captured_binding{};
     bool quit_requested = false;
@@ -117,11 +120,14 @@ public:
 
     // [main thread] Owns the SDL event queue, translating neutral controls into the borrowed
     // tracker. OmegaApp owns frame closure and quit-action policy. Preview collection
-    // is allocation-free, enabled only in Disabled mode, and never reuses tracker state.
+    // is allocation-free and never reuses tracker state. The preview opt-in applies
+    // only in Disabled mode; the separate browser opt-in applies only in Gameplay.
+    // Callers enable browser collection only while the offline browser is active.
     [[nodiscard]] InputPumpResult PumpEvents(
         runtime::InputTracker& input, runtime::LogService& log,
         ControlsInputMode mode = ControlsInputMode::Disabled,
-        bool collect_preview_pointer = false);
+        bool collect_preview_pointer = false,
+        bool collect_level_browser_pointer = false);
 
 private:
     struct Impl;

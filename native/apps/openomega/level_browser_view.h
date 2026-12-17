@@ -2,10 +2,23 @@
 
 #include "pc_controls_view.h"
 
+#include <optional>
+
 namespace omega::app
 {
 namespace level_browser_detail
 {
+inline constexpr std::size_t kRows = 9U;
+inline constexpr std::size_t kPageSize = kRows * 2U;
+struct Card { std::size_t x, y; };
+inline constexpr std::size_t kCardWidth = 284U;
+inline constexpr std::size_t kCardHeight = 21U;
+
+[[nodiscard]] constexpr Card CardAt(const std::size_t slot) noexcept
+{
+    return {24U + (slot / kRows) * 308U, 164U + (slot % kRows) * 23U};
+}
+
 // Borrowed ASCII identifiers only; no locale, allocation, mutation, or retained
 // storage. Safe on any thread when the caller keeps both views alive and stable.
 inline bool SameLevel(const std::string_view left, const std::string_view right) noexcept
@@ -38,6 +51,26 @@ void Label(const std::span<std::byte> pixels, const std::string_view text,
 }
 } // namespace level_browser_detail
 
+// Like the renderer, use column-major card order and only the visible page.
+// A locked row can be selected, but the normal deployment gate still applies.
+[[nodiscard]] inline std::optional<std::size_t> LevelBrowserRowAt(
+    const BriefingRoomSession& session, const double x, const double y) noexcept
+{
+    using namespace level_browser_detail;
+    const auto count = std::min(session.scenes().size(), kMaxBriefingScenes);
+    if (count == 0U)
+        return std::nullopt;
+    const auto first = std::min(session.selected_index(), count - 1U) / kPageSize * kPageSize;
+    for (auto i = first; i < std::min(first + kPageSize, count); ++i)
+    {
+        const auto card = CardAt(i - first);
+        if (x >= static_cast<double>(card.x) && x < static_cast<double>(card.x + kCardWidth) &&
+            y >= static_cast<double>(card.y) && y < static_cast<double>(card.y + kCardHeight))
+            return i;
+    }
+    return std::nullopt;
+}
+
 // Exclusive UI-thread RGBA8 render. Borrows writable pixels and const session /
 // active-level storage for this call; retains nothing. Glyph has ordinary value
 // copy/move semantics and supplies seven five-bit rows without throwing. No heap
@@ -48,7 +81,7 @@ void Label(const std::span<std::byte> pixels, const std::string_view text,
 template <class Glyph>
 void RasterizeLevelBrowser(const std::span<std::byte> pixels,
     const BriefingRoomSession& session, const std::string_view active_level,
-    const bool deploy_failed, Glyph glyph) noexcept
+    const bool deploy_failed, Glyph glyph, const bool gamepad = false) noexcept
 {
     using namespace pc_controls_detail;
     using level_browser_detail::Label;
@@ -59,7 +92,7 @@ void RasterizeLevelBrowser(const std::span<std::byte> pixels,
     constexpr Color kGreen{151U, 224U, 176U, 255U};
     constexpr Color kCard{15U, 27U, 39U, 255U};
     constexpr Color kRule{44U, 68U, 87U, 255U};
-    constexpr std::size_t kPageSize = 18U;
+    using level_browser_detail::kPageSize;
     const auto& scenes = session.scenes();
     const auto count = std::min(scenes.size(), kMaxBriefingScenes);
     const auto selected = count == 0U ? 0U : std::min(session.selected_index(), count - 1U);
@@ -99,13 +132,12 @@ void RasterizeLevelBrowser(const std::span<std::byte> pixels,
     for (std::size_t i = begin; i < end; ++i)
     {
         const auto slot = i - begin;
-        const auto x = 24U + (slot / 9U) * 308U;
-        const auto y = 164U + (slot % 9U) * 23U;
+        const auto [x, y] = level_browser_detail::CardAt(slot);
         const bool focused = i == selected;
         const bool current = SameLevel(scenes[i].scene_id, active_level);
         const bool locked = !session.IsSceneUnlocked(i);
         const auto accent = locked ? kAmber : kIce;
-        Rectangle(pixels, x, y, 284U, 21U,
+        Rectangle(pixels, x, y, level_browser_detail::kCardWidth, level_browser_detail::kCardHeight,
             focused ? Color{27U, 53U, 70U, 255U} : kCard);
         Rectangle(pixels, x, y, focused ? 4U : 2U, 21U, focused ? kIce : kRule);
         if (focused)
@@ -144,7 +176,8 @@ void RasterizeLevelBrowser(const std::span<std::byte> pixels,
     Rectangle(pixels, 24U, 382U, 3U, 26U, status_color);
     Text(pixels, status, 38U, 388U, status_color, 2U, 46U, glyph);
     Rectangle(pixels, 24U, 418U, 592U, 1U, kRule);
-    Text(pixels, "[ ] SELECT   F4 LOAD   F1 BACK   F11 CLEAN",
+    Text(pixels, gamepad ? "LB/RB SELECT  SOUTH LOAD  EAST BACK  L3 CLEAN"
+                         : "[ ] SELECT   ENTER LOAD   F1 BACK   F11 CLEAN",
         24U, 429U, kInk, 2U, 49U, glyph);
 }
 } // namespace omega::app

@@ -13,11 +13,13 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -822,6 +824,96 @@ void TestLevelBrowserRasterPagination()
     }
 }
 
+void TestLevelBrowserRowAtBounds()
+{
+    using omega::app::LevelBrowserRowAt;
+    BriefingRoomSession session;
+    Check(session.SetScenes(BrowserScenes(18U)).has_value(),
+        "hit testing accepts the existing eighteen-scene fixture");
+    Check(session.SelectScene(17U), "hit testing starts on the last page-one entry");
+    static_assert(noexcept(LevelBrowserRowAt(session, 24.0, 164.0)));
+    for (std::size_t slot = 0U; slot < 18U; ++slot)
+    {
+        const double x = slot < 9U ? 24.0 : 332.0;
+        const double y = 164.0 + static_cast<double>(slot % 9U) * 23.0;
+        Check(LevelBrowserRowAt(session, x, y) == slot &&
+                  LevelBrowserRowAt(session, x + 142.0, y + 10.5) == slot &&
+                  LevelBrowserRowAt(session, std::nextafter(x + 284.0, x),
+                      std::nextafter(y + 21.0, y)) == slot,
+            "every visible card includes its top-left corner, center and inner bottom-right");
+        Check(!LevelBrowserRowAt(session, std::nextafter(x, 0.0), y) &&
+                  !LevelBrowserRowAt(session, x + 284.0, y) &&
+                  !LevelBrowserRowAt(session, x, y + 21.0) &&
+                  !LevelBrowserRowAt(session, x, y + 22.0) &&
+                  !LevelBrowserRowAt(session, x, std::nextafter(y + 23.0, y)),
+            "card edges exclude horizontal margins and the full two-pixel row gutter");
+    }
+    for (const double x : {0.0, 23.0, 308.0, 320.0, 331.0, 616.0, 639.0, 640.0})
+        Check(!LevelBrowserRowAt(session, x, 174.0),
+            "column gutter and outside horizontal margins never select a card");
+    for (const double y : {0.0, 84.0, 146.0, 163.0, 369.0, 382.0, 429.0, 448.0})
+        Check(!LevelBrowserRowAt(session, 38.0, y),
+            "headers, status, footer and vertical margins never select a card");
+    Check(session.selected_index() == 17U,
+        "hit testing returns candidates without mutating selection");
+
+    BriefingRoomSession locked;
+    Check(!locked.IsSceneUnlocked(1U) && LevelBrowserRowAt(locked, 24.0, 187.0) == 1U,
+        "locked visible cards still return their roster index for selection");
+}
+
+void TestLevelBrowserRowAtPagination()
+{
+    using omega::app::LevelBrowserRowAt;
+    for (const std::size_t count : {1U, 19U, 32U})
+    {
+        BriefingRoomSession session;
+        Check(session.SetScenes(BrowserScenes(count)).has_value(),
+            "hit testing installs a sparse or paginated roster fixture");
+        if (count > 18U)
+        {
+            Check(session.SelectScene(17U) && LevelBrowserRowAt(session, 332.0, 348.0) == 17U,
+                "eighteenth entry remains the bottom-right card of page one");
+            Check(session.SelectScene(18U) && LevelBrowserRowAt(session, 24.0, 164.0) == 18U,
+                "nineteenth entry changes the first card to page-two roster index eighteen");
+        }
+        const std::size_t begin = count > 18U ? 18U : 0U;
+        for (std::size_t slot = 0U; slot < 18U; ++slot)
+        {
+            const double x = slot < 9U ? 38.0 : 346.0;
+            const double y = 174.0 + static_cast<double>(slot % 9U) * 23.0;
+            const auto hit = LevelBrowserRowAt(session, x, y);
+            Check(begin + slot < count ? hit == begin + slot : !hit.has_value(),
+                "partial pages return only existing roster entries and reject every empty slot");
+        }
+        Check(session.SelectScene(count - 1U), "select final entry in hit-test fixture");
+        if (count == 32U)
+            Check(LevelBrowserRowAt(session, 332.0, 256.0) == 31U &&
+                      !LevelBrowserRowAt(session, 332.0, 279.0),
+                "entry thirty-two is row five in column two with an empty row beneath it");
+        if (count > 18U)
+        {
+            Check(session.SelectScene(17U) && LevelBrowserRowAt(session, 24.0, 164.0) == 0U,
+                "returning to page one resets hit-test roster offsets");
+        }
+    }
+}
+
+void TestLevelBrowserRowAtInvalidCoordinates()
+{
+    using omega::app::LevelBrowserRowAt;
+    BriefingRoomSession session;
+    const double infinity = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double maximum = std::numeric_limits<double>::max();
+    for (const double invalid : {-0.25, -1.0, -maximum, maximum, -infinity, infinity, nan})
+        Check(!LevelBrowserRowAt(session, invalid, 174.0) &&
+                  !LevelBrowserRowAt(session, 38.0, invalid),
+            "negative, nonfinite and out-of-range finite coordinates reject on either axis");
+    Check(!LevelBrowserRowAt(session, nan, nan),
+        "two nonfinite coordinates cannot produce a card index");
+}
+
 void TestPcControlsRaster()
 {
     constexpr std::size_t bytes = 640U * 448U * 4U;
@@ -1068,6 +1160,9 @@ int main()
     TestLevelBrowserRasterBounds();
     TestLevelBrowserRasterSlotsAndStates();
     TestLevelBrowserRasterPagination();
+    TestLevelBrowserRowAtBounds();
+    TestLevelBrowserRowAtPagination();
+    TestLevelBrowserRowAtInvalidCoordinates();
     TestPcControlsRaster();
     TestInteractiveControlsEditorCyclingAndReset();
     TestInteractiveControlsEditorFilePersistenceAndSecurity();

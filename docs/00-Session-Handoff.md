@@ -2917,3 +2917,16 @@ stopping ticks in total. The new pass lost none before the jump. A separate
 check requested a jump on the very next tick after the 15-step walk. All
 18 mounted starts launched and landed. These results cover the sampled
 paths only.
+
+## Wave 32 PC input in the level browser (E-0175, 2026-12-17)
+
+Use [mouse, keys or controller](PC-Controls.md#choose-a-mounted-level)
+to select and load a destination. The mouse uses the same display rectangle
+as the rendered panel. A click in the gap between columns is inert. A
+successful click clears pending controls so it cannot also fire a weapon.
+
+The owner-local SDL event run exercised hover, gap click, cancellation,
+a direct click on a different row and Enter to return. The virtual pad
+test entered inspection, moved the selection, cancelled, loaded a level,
+returned to clean scenery and resumed simulation. Both sequences matched
+across ISO and directory mounts. Physical gamepad testing remains open.

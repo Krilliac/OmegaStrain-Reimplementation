@@ -485,6 +485,8 @@ private:
     static constexpr std::uint32_t kSandboxBriefingNextAction = 44U;
     static constexpr std::uint32_t kSandboxBriefingDeployAction = 45U;
     static constexpr std::uint32_t kSandboxCycleViewAction = 46U;
+    static constexpr std::uint32_t kSandboxPadPreviousLevelAction = 47U;
+    static constexpr std::uint32_t kSandboxPadNextLevelAction = 48U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path

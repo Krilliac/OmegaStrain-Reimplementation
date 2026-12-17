@@ -11442,6 +11442,25 @@ void TestWave18AtmosphereBriefingAndCombatFeel(
                                   gpu_browser_info.textures.resident_slots,
                         "W29 F11 dismisses the browser into clean scenery without deploying its selection or leaking a panel texture");
                     (void)browser_tap(SDL_SCANCODE_F11);
+                    (void)browser_tap(SDL_SCANCODE_F11);
+                    (void)browser_tap(SDL_SCANCODE_LEFTBRACKET);
+                    const auto escape_cancel = browser_tap(SDL_SCANCODE_ESCAPE);
+                    Check(escape_cancel && !escape_cancel->level_browser_open &&
+                              escape_cancel->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+                              escape_cancel->active_level_code == "ZONEB" &&
+                              app.briefing_room_session().selected_index() == 1U &&
+                              app.front_end_state().mode == omega::app::FrontEndMode::DiagnosticPlay,
+                        "Escape backs out of the browser without leaving the mounted viewer");
+                    (void)browser_tap(SDL_SCANCODE_LEFTBRACKET);
+                    const auto confirmed = browser_tap(SDL_SCANCODE_RETURN);
+                    Check(confirmed && !confirmed->level_browser_open &&
+                              confirmed->active_level_code == "ZONEA" &&
+                              confirmed->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+                              app.briefing_room_session().selected_index() == 0U &&
+                              app.front_end_state().mode == omega::app::FrontEndMode::DiagnosticPlay,
+                        "Enter deploys the selected browser row and preserves the inspection strip");
+                    (void)browser_tap(SDL_SCANCODE_F11);
+                    (void)browser_tap(SDL_SCANCODE_F11);
 
                     Access::ReleaseDiagnosticScene(app);
                     const auto gpu_clean = Access::HostGpuSnapshot(app);

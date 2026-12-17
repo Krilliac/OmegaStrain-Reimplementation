@@ -946,11 +946,14 @@ std::optional<std::uint16_t> SdlInputService::KeyboardScancode(
 
 InputPumpResult SdlInputService::PumpEvents(
     runtime::InputTracker& input, runtime::LogService& log, const ControlsInputMode mode,
-    const bool collect_preview_pointer)
+    const bool collect_preview_pointer, const bool collect_level_browser_pointer)
 {
     InputPumpResult result;
     if (!impl_)
         return result;
+    const bool browser_collection = collect_level_browser_pointer &&
+        mode == ControlsInputMode::Gameplay;
+    const bool browser_reset = browser_collection && impl_->pending_control_reset;
     if (impl_->pending_control_reset)
     {
         impl_->ClearMappedControls();
@@ -969,7 +972,8 @@ InputPumpResult SdlInputService::PumpEvents(
     std::size_t pending_count = 0U;
     bool suppress = mode == ControlsInputMode::Browsing || mode == ControlsInputMode::Capturing;
     bool disarmed = false;
-    bool preview_disarmed = !collect_preview_pointer || mode != ControlsInputMode::Disabled;
+    bool preview_disarmed = !((collect_preview_pointer && mode == ControlsInputMode::Disabled) ||
+        (browser_collection && !browser_reset));
     if (suppress)
     {
         impl_->ClearMappedControls();
@@ -985,7 +989,16 @@ InputPumpResult SdlInputService::PumpEvents(
             event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
         {
             result.preview_pointer.reset();
+            result.level_browser_back_key = false;
             preview_disarmed = true;
+        }
+        // Reset clears held controls before fresh keys are delivered. Keep
+        // the F1 marker paired with the new Confirm edge even on that pump.
+        if (browser_collection && !suppress && !result.window_focus_lost && !result.quit_requested &&
+            event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+            event.key.scancode == SDL_SCANCODE_F1)
+        {
+            result.level_browser_back_key = true;
         }
         if (!preview_disarmed &&
             (!result.preview_pointer || !result.preview_pointer->pressed))
@@ -1219,6 +1232,11 @@ InputPumpResult SdlInputService::PumpEvents(
     }
     if (suppress)
     {
+        if (browser_collection)
+        {
+            result.preview_pointer.reset();
+            result.level_browser_back_key = false;
+        }
         impl_->ClearMappedControls();
         impl_->ClearStickSamples();
         input.ResetAllControls();

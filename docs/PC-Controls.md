@@ -52,6 +52,12 @@ clears gameplay input from the sticks and triggers. Release a held trigger
 before assigning or pressing it again. Capture/replay and multiplayer sessions
 do not consume the new analog controls.
 
+For mounted offline play, click the **left stick** to cycle inspection
+views. With the information strip visible, press a **shoulder button**
+to open the level browser. Shoulders move the selection. Use the south
+face button to load or the east face button to cancel. Remapped gameplay
+actions take priority over these additional controller shortcuts.
+
 ## Change controls with F2
 
 F2 opens the panel during offline `--3d-sandbox` DiagnosticPlay. It is unavailable
@@ -98,9 +104,14 @@ selection and the green indicator marks the loaded level. The list shows
 | Key | While the level browser is open |
 | --- | --- |
 | `[` or `]` | Move to the previous or next entry, stopping at the ends |
-| F4 | Load the selection and return to the information strip |
-| F1 | Cancel and reselect the loaded level |
+| Mouse | Hover to select a row. Click it with the mouse button assigned to Fire to load it |
+| Enter or F4 | Load the selection and return to the information strip |
+| F1, Escape or Backspace | Cancel and reselect the loaded level |
 | F11 | Cancel and switch to clean scenery |
+
+The gap between columns and the margins around the list ignore clicks.
+Opening the browser releases captured mouse look. Press M after leaving
+the browser to capture the mouse again.
 
 If loading fails, the current level stays active. Choose another entry or
 retry. The list describes mounted data. Its order and availability do not

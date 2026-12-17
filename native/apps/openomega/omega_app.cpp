@@ -48,6 +48,31 @@ namespace omega::app
 {
 namespace
 {
+struct PanelPoint { double x, y; };
+
+// Invert the same half-open, aspect-preserving blit used for publication.
+// Drawable pixel extents also cover high-DPI and resized windows.
+[[nodiscard]] std::optional<PanelPoint> MapPanelPointer(
+    const PreviewPointerSample& pointer, const std::uint32_t width,
+    const std::uint32_t height) noexcept
+{
+    const auto plan = runtime::PlanTextureBlit(
+        {0U, 0U, width, height},
+        {0U, 0U, runtime::kNormalizedRenderExtent, runtime::kNormalizedRenderExtent},
+        runtime::RenderTextureFitMode::Contain, pointer.width_pixels, pointer.height_pixels);
+    if (!plan)
+        return std::nullopt;
+    const auto& area = plan->destination;
+    const double x = static_cast<double>(pointer.position.x) *
+        pointer.width_pixels / runtime::kNormalizedInputExtent;
+    const double y = static_cast<double>(pointer.position.y) *
+        pointer.height_pixels / runtime::kNormalizedInputExtent;
+    if (x < area.left || x >= area.right || y < area.top || y >= area.bottom)
+        return std::nullopt;
+    return PanelPoint{(x - area.left) * width / (area.right - area.left),
+        (y - area.top) * height / (area.bottom - area.top)};
+}
+
 // Fixed, identity-free warnings for explicit decoded-preview actions. They echo
 // no owner path, member, widget, requested spelling, or decoder detail.
 constexpr std::string_view kRetailScreenChangeFailedWarning =
@@ -6671,6 +6696,21 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
 
             constexpr std::array sandbox_3d_bindings{
                 runtime::InputBinding{
+                    .device = runtime::InputDevice::GamepadButton,
+                    .code = static_cast<std::uint16_t>(SDL_GAMEPAD_BUTTON_LEFT_STICK),
+                    .action = kSandboxCycleViewAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::GamepadButton,
+                    .code = static_cast<std::uint16_t>(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER),
+                    .action = kSandboxPadPreviousLevelAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::GamepadButton,
+                    .code = static_cast<std::uint16_t>(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER),
+                    .action = kSandboxPadNextLevelAction,
+                },
+                runtime::InputBinding{
                     .device = runtime::InputDevice::Keyboard,
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_V),
                     .action = kSandboxAimAction,
@@ -9065,8 +9105,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         // mouse-down position. Keep capture/replay on the shared edge path.
         const bool pointer_preview = capture_session == nullptr && !fixed_capture_step &&
             !movie_was_active && RetailPreviewActive();
-        const InputPumpResult events =
-            sdl_input_->PumpEvents(*input_, *log_, controls_mode, pointer_preview);
+        const bool browser_input = editor_available &&
+            controls_mode == ControlsInputMode::Gameplay &&
+            diagnostic_scene_presentation_->sandbox->level_browser_open;
+        const InputPumpResult events = sdl_input_->PumpEvents(
+            *input_, *log_, controls_mode, pointer_preview, browser_input);
         if (editor_available && !events.quit_requested &&
             events.controls_command != ControlsCommand::None)
             HandlePcControls(events);
@@ -9148,9 +9191,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         // persistence/state-publication path later in this frame.
         // F1 / accept is normally a front-end action. In the information
         // strip it belongs to the inspector and must not also leave the level.
-        const bool inspection_accept = editor_available && !controls_modal &&
+        const bool inspector_primary = editor_available && !controls_modal &&
             diagnostic_scene_presentation_->sandbox->view_mode == Sandbox3DViewMode::LevelInfo &&
             input_snapshot.WasPressed(kFrontEndPrimaryAction);
+        const bool browser_cancel = browser_input && !controls_modal &&
+            (input_snapshot.WasPressed(kFrontEndCancelAction) ||
+                (inspector_primary && events.level_browser_back_key));
+        const bool inspection_accept = browser_input ? browser_cancel : inspector_primary;
         std::optional<FrontEndReduction> project_front_end;
         if (!movie_was_active && !RetailPreviewActive())
         {
@@ -9158,13 +9205,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 ResolveFrontEndInputEdges(front_end_state_.mode,
                     FrontEndInputEdges{
                         .primary_pressed =
-                            !inspection_accept && input_snapshot.WasPressed(kFrontEndPrimaryAction),
+                            !inspector_primary && input_snapshot.WasPressed(kFrontEndPrimaryAction),
                         .previous_pressed =
                             input_snapshot.WasPressed(kFrontEndPreviousAction),
                         .next_pressed =
                             input_snapshot.WasPressed(kFrontEndNextAction),
                         .cancel_pressed =
-                            input_snapshot.WasPressed(kFrontEndCancelAction),
+                            !browser_input && input_snapshot.WasPressed(kFrontEndCancelAction),
                     },
                     input_snapshot.WasPressed(kDebugMoveLeftAction),
                     input_snapshot.WasPressed(kDebugMoveRightAction),
@@ -9666,7 +9713,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 // Drag follows the logical target action, including remapped mouse buttons.
                 const bool target_drag = input_snapshot.IsHeld(kDebugTargetAction);
                 bool suppress_mouse_deltas = false;
-                if (events.window_focus_lost ||
+                if (events.window_focus_lost || sb.level_browser_open ||
                     input_snapshot.WasPressed(kFrontEndCancelAction))
                 {
                     sb.smoothed_mouse_dx = 0.0F;
@@ -9907,8 +9954,19 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         "3D sandbox F9 previous-level switch failed; preserving live level");
                 }
             }
-            const bool previous_level = input_snapshot.WasPressed(kSandboxBriefingPrevAction);
-            const bool next_level = input_snapshot.WasPressed(kSandboxBriefingNextAction);
+            const bool changing_level = input_snapshot.WasPressed(kSandboxNextLevelAction) ||
+                input_snapshot.WasPressed(kSandboxPrevLevelAction);
+            const bool browser_ready = editor_available && !controls_modal && !inspection_accept &&
+                !events.window_focus_lost && !changed_view && !changing_level;
+            const bool pad_browse = browser_ready &&
+                diagnostic_scene_presentation_->sandbox->HasMountedGeometry() &&
+                diagnostic_scene_presentation_->sandbox->view_mode != Sandbox3DViewMode::Scenery;
+            const bool previous_level = (!browser_input || browser_ready) &&
+                (input_snapshot.WasPressed(kSandboxBriefingPrevAction) ||
+                    (pad_browse && input_snapshot.WasPressed(kSandboxPadPreviousLevelAction)));
+            const bool next_level = (!browser_input || browser_ready) &&
+                (input_snapshot.WasPressed(kSandboxBriefingNextAction) ||
+                    (pad_browse && input_snapshot.WasPressed(kSandboxPadNextLevelAction)));
             if (previous_level)
             {
                 SelectPreviousBriefingScene();
@@ -9927,8 +9985,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         briefing_room_session().FormatSelectedSceneHudLine());
                 }
             }
-            if ((previous_level || next_level) && editor_available && !controls_modal &&
-                !events.window_focus_lost && !inspection_accept && !changed_view)
+            if ((previous_level || next_level) && browser_ready)
             {
                 auto& sb = *diagnostic_scene_presentation_->sandbox;
                 if (sb.HasMountedGeometry() && !briefing_room_session().scenes().empty())
@@ -9940,6 +9997,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         sb.level_browser_open = true;
                         sb.level_browser_dirty = true;
                         sb.bookmark_seconds = 0.0F;
+                        if (sb.mouse_look_captured && host_)
+                        {
+                            sb.mouse_look_captured = false;
+                            host_->SetRelativeMouseMode(false);
+                        }
                         sb.smoothed_mouse_dx = sb.smoothed_mouse_dy = 0.0F;
                         pending_sandbox_mouse_dx = pending_sandbox_mouse_dy = 0.0F;
                         sandbox_frame_input = {};
@@ -9948,11 +10010,42 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         sb.level_preview_seconds = 4.0F;
                 }
             }
-            if (input_snapshot.WasPressed(kSandboxBriefingDeployAction))
+            bool deploy_level = input_snapshot.WasPressed(kSandboxBriefingDeployAction) &&
+                (!browser_input || browser_ready);
+            if (browser_input && browser_ready && !previous_level && !next_level)
+            {
+                deploy_level |= inspector_primary;
+                if (!deploy_level && events.preview_pointer &&
+                    (!events.preview_pointer->pressed || input_snapshot.WasPressed(kDebugFireAction)))
+                {
+                    auto& session = telemetry_and_panel_state_->briefing_room_session;
+                    const auto point = MapPanelPointer(
+                        *events.preview_pointer, kScreenshotWidth, kScreenshotHeight);
+                    const auto row = point ? LevelBrowserRowAt(session, point->x, point->y)
+                                           : std::nullopt;
+                    const auto prior_row = session.selected_index();
+                    if (row && session.SelectScene(*row))
+                    {
+                        auto& sb = *diagnostic_scene_presentation_->sandbox;
+                        if (*row != prior_row)
+                        {
+                            sb.level_browser_dirty = true;
+                            sb.level_deploy_failed = false;
+                        }
+                        deploy_level = events.preview_pointer->pressed;
+                    }
+                }
+            }
+            if (deploy_level)
             {
                 auto deployed_briefing = DeploySelectedBriefingLevel();
                 // A successful deployment may have replaced the whole scene.
                 auto& current = *diagnostic_scene_presentation_->sandbox;
+                if (browser_input && deployed_briefing)
+                {
+                    sandbox_frame_input = {};
+                    sdl_input_->RequestControlReset();
+                }
                 if (current.level_browser_open)
                 {
                     if (deployed_briefing)
@@ -11033,29 +11126,15 @@ std::optional<std::uint32_t> OmegaApp::RetailButtonAtPointer(
     const std::span<const RetailFrontEndButton> buttons,
     const PreviewPointerSample& pointer) noexcept
 {
-    // Invert the same half-open, aspect-preserving blit used for publication.
-    // Using pixel extents here also covers high-DPI and resized windows.
-    constexpr auto width = frontend::presentation::kRetailFrontEndFrameWidth;
-    constexpr auto height = frontend::presentation::kRetailFrontEndFrameHeight;
-    const auto plan = runtime::PlanTextureBlit(
-        {0U, 0U, width, height},
-        {0U, 0U, runtime::kNormalizedRenderExtent, runtime::kNormalizedRenderExtent},
-        runtime::RenderTextureFitMode::Contain, pointer.width_pixels, pointer.height_pixels);
-    if (!plan)
+    const auto point = MapPanelPointer(pointer,
+        frontend::presentation::kRetailFrontEndFrameWidth,
+        frontend::presentation::kRetailFrontEndFrameHeight);
+    if (!point)
         return std::nullopt;
-    const auto& area = plan->destination;
-    const double x = static_cast<double>(pointer.position.x) *
-        pointer.width_pixels / runtime::kNormalizedInputExtent;
-    const double y = static_cast<double>(pointer.position.y) *
-        pointer.height_pixels / runtime::kNormalizedInputExtent;
-    if (x < area.left || x >= area.right || y < area.top || y >= area.bottom)
-        return std::nullopt;
-    const double raster_x = (x - area.left) * width / (area.right - area.left);
-    const double raster_y = (y - area.top) * height / (area.bottom - area.top);
     for (std::size_t i = 0U; i < buttons.size(); ++i)
     {
         if (frontend::presentation::RetailWidgetContainsRasterPoint(
-                buttons[i].rectangle, raster_x, raster_y))
+                buttons[i].rectangle, point->x, point->y))
             return static_cast<std::uint32_t>(i);
     }
     return std::nullopt;
@@ -15795,7 +15874,8 @@ bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
         {
             std::vector<std::byte> pixels(kScreenshotRgba8ByteCount);
             RasterizeLevelBrowser(pixels, briefing_room_session(), sb.active_level_code,
-                sb.level_deploy_failed, SandboxHudGlyph5x7);
+                sb.level_deploy_failed, SandboxHudGlyph5x7,
+                sdl_input_ && sdl_input_->GamepadEnabled());
             if (!PublishLevelPanel(sb, pixels))
                 return false;
             sb.level_browser_dirty = false;
