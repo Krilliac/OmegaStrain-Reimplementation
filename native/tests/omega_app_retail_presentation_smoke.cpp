@@ -538,7 +538,7 @@ private:
 // only the capability creates an otherwise identical uncomposable candidate.
 [[nodiscard]] FrontEndScreenBundle MakeRoutingBundle(
     const bool valid_capability, const bool hidden_button_ancestor = false,
-    const bool pointer_routes = false)
+    const bool pointer_routes = false, const bool disable_first_button = false)
 {
     FrontendVisualNodeIR root = MakeQuad("ROOT_root", 320.0F, 224.0F,
         FrontendColorRgba8IR{
@@ -566,6 +566,7 @@ private:
     }
     FrontendWidgetIR button = MakeWidget("newagent");
     button.kind = FrontendWidgetKind::Button;
+    button.enabled = !disable_first_button;
     if (pointer_routes)
         button.rectangle = {.left = -220.0F, .top = 100.0F,
             .width = 160.0F, .height = 80.0F};
@@ -1106,6 +1107,101 @@ void CheckRetailPointerNavigation()
         "the same hover commits once texture publication succeeds");
 }
 
+void CheckDisabledRetailButtons()
+{
+    using omega::app::PreviewPointerSample;
+    using omega::content::FrontEndScreenKey;
+    using omega::frontend::presentation::RetailFrontEndNavInput;
+    using omega::frontend::presentation::RetailFrontEndNavState;
+
+    auto title = MakeRoutingBundle(true, false, true, true);
+    Check(OmegaAppTestAccess::SelectableButtonCount(title) == 1U,
+        "a visible disabled first button consumes no selection ordinal");
+    auto disabled_only = MakeRoutingBundle(true, false, false, true);
+    Check(OmegaAppTestAccess::SelectableButtonCount(disabled_only) == 0U,
+        "a screen containing only a disabled button has no keyboard targets");
+
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "diagnostic host starts for disabled-button coverage");
+    if (!app)
+        return;
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, std::move(title));
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::CreateAgent, MakeRoutingBundle(true));
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::LoadAgent, MakeRoutingBundle(true));
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+    const auto check_nav = [&](const FrontEndScreenKey screen,
+                               const std::string_view message) {
+        const RetailFrontEndNavState expected{.screen = screen, .selected = 0U};
+        Check(OmegaAppTestAccess::RetailNav(*app) == expected &&
+                  OmegaAppTestAccess::RetailComposedNav(*app) == expected &&
+                  OmegaAppTestAccess::RetailPreviewActive(*app),
+            message);
+    };
+    check_nav(FrontEndScreenKey::Title,
+        "the enabled route after a disabled button starts at ordinal zero");
+
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.next = true});
+    check_nav(FrontEndScreenKey::Title,
+        "keyboard next cannot select an additional disabled-button ordinal");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.previous = true});
+    check_nav(FrontEndScreenKey::Title,
+        "keyboard previous keeps the sole enabled route at ordinal zero");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.accept = true});
+    check_nav(FrontEndScreenKey::LoadAgent,
+        "keyboard accept at ordinal zero skips the disabled CreateAgent route");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.back = true});
+
+    // Same synthetic geometry as CheckRetailPointerNavigation: the first
+    // button is disabled, and the second button remains enabled.
+    constexpr auto extent = omega::runtime::kNormalizedInputExtent;
+    PreviewPointerSample disabled{
+        .position = {.x = extent * 9U / 32U, .y = extent * 49U / 128U},
+        .width_pixels = 1280U, .height_pixels = 1024U};
+    PreviewPointerSample enabled{
+        .position = {.x = extent * 23U / 32U, .y = extent * 49U / 128U},
+        .width_pixels = 1280U, .height_pixels = 1024U};
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &enabled);
+    check_nav(FrontEndScreenKey::Title,
+        "hovering the enabled second button uses the compacted ordinal zero");
+    const auto before_disabled_hover = OmegaAppTestAccess::Gpu(*app);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &disabled);
+    check_nav(FrontEndScreenKey::Title,
+        "hovering a disabled button preserves the enabled selection");
+    Check(OmegaAppTestAccess::Gpu(*app).successful_updates ==
+              before_disabled_hover.successful_updates,
+        "a disabled-button hover publishes no focus change");
+    disabled.pressed = true;
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &disabled);
+    check_nav(FrontEndScreenKey::Title,
+        "clicking the disabled button cannot activate its CreateAgent route");
+    enabled.pressed = true;
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &enabled);
+    check_nav(FrontEndScreenKey::LoadAgent,
+        "the enabled neighbor still accepts a direct pointer click");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.back = true});
+
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, std::move(disabled_only));
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.next = true});
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.accept = true});
+    check_nav(FrontEndScreenKey::Title,
+        "keyboard accept remains inert when every button is disabled");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &disabled);
+    check_nav(FrontEndScreenKey::Title,
+        "pointer accept remains inert when every button is disabled");
+}
+
 void CheckStartScreenOverrideIsTransactional()
 {
     using omega::content::FrontEndScreenKey;
@@ -1390,6 +1486,7 @@ int main()
     CheckRunPropagatesRetailAnimationElapsed();
     CheckRetailNavigationCommitsOnlyAfterPublication();
     CheckRetailPointerNavigation();
+    CheckDisabledRetailButtons();
     CheckStartScreenOverrideIsTransactional();
     CheckPreviewProvenanceAndActivationBoundary();
     CheckBoundaryWithoutMovie();

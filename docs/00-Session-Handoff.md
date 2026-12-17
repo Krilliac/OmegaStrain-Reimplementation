@@ -2968,3 +2968,26 @@ It now has 37,142 at frame 12 and 46,312 at frame 80. The split-time test
 still produced four updates in both four and eight renders at equal elapsed
 time. The layer policy is a measured approximation. The character view
 and runtime data fields remain open. See E-0177 and DEBUGGING.md.
+
+## W36 · Native profiles in the Load Agent preview
+
+The opt-in viewer can present up to three projected PC profile names at
+startup. It keeps the display separate from profile confirmation. The
+button order ignores hidden subtrees and disabled buttons. Only a blank
+button caption in Load Agent can receive the corresponding label. Long
+centered names use at most a quarter of the canvas width to clear the
+moving selector. Empty, invalid and missing entries leave their rows blank.
+
+The PC and static label counts are separate. In both mounted trials four
+synthetic profile records produced three tagged labels and five empty rows.
+Hover, keyboard navigation, clicking an occupied row, moving to an empty row
+and returning to the title left both save database files unchanged. The
+nine paired captures matched. The separate no-profile sequence remained
+unchanged across all nine images. See E-0178. This checks a read-only PC
+profile projection. It does not establish PS2 save compatibility.
+
+For the compositor tests, select all three CTest names with
+`-R "^omega_retail_front_end_(frame|backdrop|pc_label)_tests$"`.
+Running the frame executable with no arguments also executes every group.
+The combined Debug test approached its ten-second timeout, so each group
+now gets a separate run with the original timeout.

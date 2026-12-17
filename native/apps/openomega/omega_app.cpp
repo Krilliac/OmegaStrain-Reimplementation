@@ -11107,7 +11107,7 @@ std::vector<OmegaApp::RetailFrontEndButton> OmegaApp::RetailScreenSelectableButt
         // its whole subtree, so descendants cannot acquire selection ordinals.
         if (!widget.visible)
             return;
-        if (widget.kind == asset::FrontendWidgetKind::Button)
+        if (frontend::presentation::IsSelectableRetailButton(widget))
         {
             std::optional<content::FrontEndScreenKey> target;
             if (widget.identifier == "newagent")
@@ -11330,10 +11330,41 @@ OmegaApp::ComposeRetailScreenPresentation(
         };
     }
 
+    // The preview borrows only projected startup labels. Empty slots keep
+    // their positions and the synchronous compose cannot retain these views.
+    constexpr std::string_view prefix = "PC 1 ";
+    static_assert(kFrontEndVisibleProfiles <= 9U);
+    constexpr auto row_size = frontend::presentation::kPcProfileLabelMaxBytes;
+    static_assert(prefix.size() + kFrontEndLabelCells + 3U <= row_size);
+    std::array<std::array<char, row_size>, kFrontEndVisibleProfiles> pc_rows{};
+    std::array<std::string_view, kFrontEndVisibleProfiles> pc_profile_labels{};
+    if (bundle.key() == content::FrontEndScreenKey::LoadAgent)
+    {
+        const auto& model = front_end_startup_model_;
+        const auto count = std::min<std::size_t>(
+            {model.profiles.size(), model.visible_profiles, model.total_profiles});
+        for (std::size_t slot = 0U; slot < count; ++slot)
+        {
+            const auto& profile = model.profiles[slot];
+            const auto& label = profile.label;
+            if (!profile.id || label.length == 0U || label.length > label.cells.size())
+                continue;
+
+            auto& row = pc_rows[slot];
+            auto* end = std::copy(prefix.begin(), prefix.end(), row.data());
+            row[3] = static_cast<char>('1' + slot);
+            end = std::copy_n(label.cells.begin(), label.length, end);
+            if (label.truncated)
+                end = std::fill_n(end, 3U, '.');
+            pc_profile_labels[slot] = std::string_view(
+                row.data(), static_cast<std::size_t>(end - row.data()));
+        }
+    }
+
     frontend::presentation::RetailFrontEndFrameDiagnostics diagnostics;
     const auto frame = frontend::presentation::ComposeRetailFrontEndFrame(
         bundle, {}, &diagnostics, selected_identifier, animation_tick,
-        raster_executor);
+        raster_executor, pc_profile_labels);
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 4996)
@@ -11361,7 +11392,8 @@ OmegaApp::ComposeRetailScreenPresentation(
                 std::to_string(diagnostics.triangles_skipped_degenerate) +
                 " text_widgets=" +
                 std::to_string(diagnostics.text_widgets_seen) + " str_ok=" +
-                std::to_string(diagnostics.strings_resolved) + " str_miss=" +
+                std::to_string(diagnostics.strings_resolved) + " pc_labels=" +
+                std::to_string(diagnostics.pc_labels_resolved) + " str_miss=" +
                 std::to_string(diagnostics.strings_missing) + " font_ok=" +
                 std::to_string(diagnostics.fonts_resolved) + " font_miss=" +
                 std::to_string(diagnostics.fonts_missing) + " layout_fail=" +

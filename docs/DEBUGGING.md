@@ -228,6 +228,12 @@ all 25 cells in a five-by-five grid. The test measures projected geometry.
 Texture transparency and gaps between samples can still affect the result.
 Later controls keep their order. This heuristic is specific to the preview.
 
+On Load Agent, `pc_labels` counts substitutions from the projected startup
+profile list. These are distinct from `str_ok` and `str_miss`. The trace
+reports counts only. Empty names, invalid bytes, disabled controls and
+unresolved nonempty references cannot supply a PC label. Compare the glyph
+count and the image as well, since a missing font can prevent display.
+
 ### Compare serial and parallel menu rendering
 
 The interactive preview advances its animation according to elapsed time.

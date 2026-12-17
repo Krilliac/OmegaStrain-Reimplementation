@@ -775,6 +775,7 @@ inline constexpr float kRetailGlyphTracking = 2.0F;
 void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
     const asset::FrontendWidgetIR& widget, const std::uint32_t depth,
     const std::string_view selected_identifier,
+    std::span<const std::string_view>& remaining_labels,
     TriangleAppendBudget& budget,
     RetailFrontEndFrameDiagnostics* const diag,
     std::vector<RetailFrontEndRasterTriangle>& out)
@@ -786,6 +787,15 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
     if (!widget.visible)
         return;
 
+    // Consume an ordinal even for an authored label or a missing reference.
+    // Otherwise a name could be attributed to a different profile row.
+    std::string_view pc_label;
+    if (!remaining_labels.empty() && IsSelectableRetailButton(widget))
+    {
+        pc_label = remaining_labels.front();
+        remaining_labels = remaining_labels.subspan(1U);
+    }
+
     const bool is_text_widget =
         widget.kind == asset::FrontendWidgetKind::Text ||
         widget.kind == asset::FrontendWidgetKind::Button;
@@ -795,6 +805,7 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
             ++diag->text_widgets_seen;
 
         std::string_view text;
+        bool supplied_by_pc = false;
         // Retail localization convention (matches game_data_service's validation):
         // a widget text reference is a "$name" key; the string-table lookup strips
         // the leading '$'. RetailStringTableIR::Find lowercases the query to match
@@ -807,6 +818,16 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
             text = entry->value;
             if (diag != nullptr)
                 ++diag->strings_resolved;
+        }
+        else if (widget.text_reference->empty() && !pc_label.empty() &&
+            pc_label.size() <= kPcProfileLabelMaxBytes &&
+            std::all_of(pc_label.begin(), pc_label.end(),
+                [](unsigned char c) { return c >= 0x20U && c <= 0x7EU; }))
+        {
+            text = pc_label;
+            supplied_by_pc = true;
+            if (diag != nullptr)
+                ++diag->pc_labels_resolved;
         }
         else
         {
@@ -863,11 +884,20 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
                         static_cast<float>(atlas->image().height))
                     .value_or(widget.rectangle.height);
 
+            // The animated selector can slide inside the button bounds.
+            // Reserve the middle quarter of the canvas for a centered PC
+            // caption, without changing the hit box or any disc text.
+            auto rect = widget.rectangle;
+            constexpr float pc_column = kCanonicalRasterWidth * 0.25F;
+            if (supplied_by_pc && rect.width > pc_column &&
+                widget.text_alignment == asset::FrontendTextAlignment::Center)
+            {
+                rect.left += (rect.width - pc_column) * 0.5F;
+                rect.width = pc_column;
+            }
             const frontend::TextLayoutOptions options{
-                .rectangle = {.left = widget.rectangle.left,
-                    .top = widget.rectangle.top,
-                    .width = widget.rectangle.width,
-                    .height = widget.rectangle.height},
+                .rectangle = {.left = rect.left, .top = rect.top,
+                    .width = rect.width, .height = rect.height},
                 .atlas_extent = {.width =
                                      static_cast<float>(atlas->image().width),
                     .height = static_cast<float>(atlas->image().height)},
@@ -876,7 +906,9 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
                     MapHorizontalAlignment(widget.text_alignment),
                 .vertical_alignment = frontend::VerticalTextAlignment::Center,
                 .wrap_mode = frontend::TextWrapMode::ExplicitNewlinesOnly,
-                .ellipsis_mode = frontend::TextEllipsisMode::Disabled,
+                .ellipsis_mode = supplied_by_pc
+                    ? frontend::TextEllipsisMode::LiteralThreeDots
+                    : frontend::TextEllipsisMode::Disabled,
                 .pair_adjustments = {},
                 .limits = {.maximum_codepoints =
                                frontend::kMaximumTextLayoutCodepoints,
@@ -915,8 +947,8 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
 
     for (const auto& child : widget.children)
     {
-        AppendGuiTextTriangles(
-            bundle, child, depth + 1U, selected_identifier, budget, diag, out);
+        AppendGuiTextTriangles(bundle, child, depth + 1U, selected_identifier,
+            remaining_labels, budget, diag, out);
         if (budget.exceeded)
             return;
     }
@@ -942,7 +974,8 @@ RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
     RetailFrontEndFrameDiagnostics* const diagnostics,
     const std::string_view selected_widget_identifier,
     const std::uint32_t animation_tick,
-    const RetailFrontEndRasterExecutor executor) noexcept
+    const RetailFrontEndRasterExecutor executor,
+    std::span<const std::string_view> pc_profile_labels) noexcept
 {
     if (diagnostics != nullptr)
         *diagnostics = {};
@@ -1011,9 +1044,11 @@ RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
         // Phase 2 GUI text pass. The experimental PROJECT policy appends glyph
         // quads after IE geometry so submission ordinals draw them on top.
         // Public evidence does not establish the retail IE/text interleave.
+        if (bundle.key() != content::FrontEndScreenKey::LoadAgent)
+            pc_profile_labels = {};
         AppendGuiTextTriangles(bundle, bundle.widget_document().root, 0U,
-            selected_widget_identifier, triangle_budget, diagnostics,
-            triangles);
+            selected_widget_identifier, pc_profile_labels, triangle_budget,
+            diagnostics, triangles);
         if (triangle_budget.exceeded)
             return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
     }

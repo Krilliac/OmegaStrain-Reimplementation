@@ -226,7 +226,7 @@ try {
 }
 ```
 
-Move the mouse over a visible button to highlight it. Click with the mouse
+Move the mouse over an enabled button to highlight it. Click with the mouse
 button assigned to Fire (left by default) to select that row and follow its
 route. Empty space and the margins around the image ignore clicks. Use the
 arrow keys to move, Enter to accept and Backspace to return. A stationary
@@ -237,8 +237,15 @@ highlighted but has no destination. The subpages show the decoded layout.
 They do not create an agent or load a save. The preview draws the leading
 shared background behind the animated title artwork, interface panels and
 control icons. It estimates the layer order from canvas coverage. Character
-display and dynamic labels remain incomplete. Recorded runs retain logical
+display and some dynamic labels remain incomplete. Recorded runs retain logical
 navigation without event-specific mouse positioning.
+
+Load Agent can display the first three native profiles from the startup
+catalog. A `PC` prefix and a number distinguish these names from disc labels.
+Only empty button captions can receive a name. Long names end with three
+dots. The remaining rows stay empty. These rows are read-only. Highlighting
+or accepting one leaves the active profile and the saved data unchanged.
+Private screenshots of this page may show your PC profile names.
 
 ## Keep a private profile
 

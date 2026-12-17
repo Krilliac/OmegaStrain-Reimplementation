@@ -2,8 +2,10 @@
 
 #include "omega/frontend_presentation/retail_frontend_cpu_raster.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <string_view>
 
 namespace omega::content
@@ -15,6 +17,16 @@ namespace omega::frontend::presentation
 {
 inline constexpr std::uint32_t kRetailFrontEndFrameWidth = kCanonicalRasterWidth;
 inline constexpr std::uint32_t kRetailFrontEndFrameHeight = kCanonicalRasterHeight;
+inline constexpr std::size_t kPcProfileLabelMaxBytes = 32U;
+
+// Navigation and live row labels must agree on the same button ordinals.
+// Both walks separately suppress the subtree of a hidden ancestor.
+[[nodiscard]] constexpr bool IsSelectableRetailButton(
+    const asset::FrontendWidgetIR& widget) noexcept
+{
+    return widget.kind == asset::FrontendWidgetKind::Button &&
+        widget.visible && widget.enabled;
+}
 
 // [any thread; reentrant] Test a point in composed-frame pixels against a
 // decoded GUI rectangle. Left and top are inclusive, right and bottom exclusive.
@@ -69,6 +81,8 @@ struct RetailFrontEndFrameDiagnostics final
     std::uint32_t alternate_plane_triangles = 0U;
     // Subset of IE triangles moved behind the primary screen as one group.
     std::uint32_t shared_backdrop_triangles = 0U;
+    // Runtime substitutions are distinct from disc string-table matches.
+    std::uint32_t pc_labels_resolved = 0U;
 };
 
 // [any thread; stateless/reentrant] Composes one decoded front-end screen into a
@@ -120,6 +134,11 @@ struct RetailFrontEndFrameDiagnostics final
 // selected-button visual is not yet reverse-engineered); an empty value or an
 // identifier no widget carries simply draws every label in its normal colour.
 //
+// On Load Agent only, pc_profile_labels supplies optional display text by
+// visible, enabled button ordinal, matching navigation. Only buttons with an
+// explicit empty reference and no matching static text can use it. A label
+// must be 1 to 32 printable ASCII bytes. It may be shortened to fit the row.
+// The caller retains these strings. They are never logged or stored here.
 // The immutable bundle and optional synchronous raster executor are borrowed
 // for this call only. The result owns its bytes independently of the caller.
 [[nodiscard]] RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
@@ -128,5 +147,6 @@ struct RetailFrontEndFrameDiagnostics final
     RetailFrontEndFrameDiagnostics* diagnostics = nullptr,
     std::string_view selected_widget_identifier = {},
     std::uint32_t animation_tick = 0U,
-    RetailFrontEndRasterExecutor executor = {}) noexcept;
+    RetailFrontEndRasterExecutor executor = {},
+    std::span<const std::string_view> pc_profile_labels = {}) noexcept;
 } // namespace omega::frontend::presentation

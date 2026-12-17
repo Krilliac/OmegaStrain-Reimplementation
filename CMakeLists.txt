@@ -4732,9 +4732,17 @@ if(BUILD_TESTING)
             -Wno-missing-field-initializers
         )
     endif()
+    # Each group rasterizes full frames. Bound the groups separately so a
+    # Debug build can run every pixel comparison with the same timeout.
     add_test(NAME omega_retail_front_end_frame_tests
-        COMMAND omega_retail_front_end_frame_tests)
-    set_tests_properties(omega_retail_front_end_frame_tests PROPERTIES TIMEOUT 10)
+        COMMAND omega_retail_front_end_frame_tests --frames)
+    add_test(NAME omega_retail_front_end_backdrop_tests
+        COMMAND omega_retail_front_end_frame_tests --backdrops)
+    add_test(NAME omega_retail_front_end_pc_label_tests
+        COMMAND omega_retail_front_end_frame_tests --pc-labels)
+    set_tests_properties(omega_retail_front_end_frame_tests
+        omega_retail_front_end_backdrop_tests omega_retail_front_end_pc_label_tests
+        PROPERTIES TIMEOUT 10)
 
     add_executable(omega_retail_presentation_requirements_tests
         native/tests/retail_presentation_requirements_tests.cpp

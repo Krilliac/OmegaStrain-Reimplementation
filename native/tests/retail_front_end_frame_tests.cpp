@@ -1099,11 +1099,11 @@ using omega::retail::RetailStringTableIR;
         FrontEndTextureAlphaMode::UsesPaletteAlpha);
 }
 
-// A valid IE root (so composition succeeds) plus a Text widget referencing a
-// string key. When provide_font is false the font/atlas are absent so the text
-// pass must be fail-soft.
-[[nodiscard]] FrontEndScreenBundle MakeTextBundle(
-    const bool provide_font, std::string text = "AB")
+// A valid IE root plus caller-authored synthetic GUI text widgets and strings.
+// Missing font/atlas exercises the text pass's existing fail-soft path.
+[[nodiscard]] FrontEndScreenBundle MakeGuiTextBundle(
+    const FrontEndScreenKey key, std::vector<FrontendWidgetIR> widgets,
+    RetailStringTableIR strings = {}, const bool provide_font = true)
 {
     FrontendVisualNodeIR root_visual = MakeQuad("ROOT_root", 320.0F, 224.0F,
         FrontendColorRgba8IR{.red = 20U, .green = 40U, .blue = 60U,
@@ -1117,14 +1117,7 @@ using omega::retail::RetailStringTableIR;
     scopes.emplace("TITLE", std::move(scope));
 
     FrontendWidgetIR root_widget = MakeWidget("ROOT");
-    FrontendWidgetIR label = MakeWidget("LABEL");
-    label.kind = FrontendWidgetKind::Text;
-    label.rectangle = {
-        .left = -60.0F, .top = 40.0F, .width = 120.0F, .height = 40.0F};
-    // "$key" localization reference; the table stores the '$'-stripped key
-    // pre-lowercased (as the decoder does), and Find lowercases the query.
-    label.text_reference = "$MENU_KEY";
-    root_widget.children.push_back(std::move(label));
+    root_widget.children = std::move(widgets);
 
     FrontEndScreenBundle::FontMap fonts;
     FrontEndScreenBundle::TextureMap atlases;
@@ -1133,20 +1126,380 @@ using omega::retail::RetailStringTableIR;
         fonts.emplace("DEFAULT.FNT", MakeFont());
         atlases.emplace("SYNTHFNT.TDX", MakeFontAtlas());
     }
-    RetailStringTableIR strings;
-    strings.entries.push_back(
-        RetailStringEntryIR{.key = "menu_key", .value = std::move(text)});
 
     return FrontEndScreenBundleTestAccess::MakeBundleWithFonts(
-        FrontEndScreenKey::Title,
+        key,
         omega::asset::FrontendWidgetDocumentIR{.root = std::move(root_widget)},
         "TITLE", std::move(scopes), std::move(fonts), std::move(atlases),
         std::move(strings),
         RetailFrontEndPresentationCapabilityTestAccess::Make(true));
 }
-} // namespace
 
-int main()
+[[nodiscard]] FrontendWidgetIR MakePcLabelRow(std::string identifier = "LABEL")
+{
+    auto row = MakeWidget(std::move(identifier));
+    row.kind = FrontendWidgetKind::Button;
+    row.rectangle = {
+        .left = -240.0F, .top = 40.0F, .width = 480.0F, .height = 40.0F};
+    row.text_reference = "";
+    return row;
+}
+
+[[nodiscard]] FrontEndScreenBundle MakeTextBundle(
+    const bool provide_font, std::string text = "AB")
+{
+    FrontendWidgetIR label = MakeWidget("LABEL");
+    label.kind = FrontendWidgetKind::Text;
+    label.rectangle = {
+        .left = -60.0F, .top = 40.0F, .width = 120.0F, .height = 40.0F};
+    // "$key" localization reference; the table stores the '$'-stripped key
+    // pre-lowercased (as the decoder does), and Find lowercases the query.
+    label.text_reference = "$MENU_KEY";
+    RetailStringTableIR strings;
+    strings.entries.push_back(
+        RetailStringEntryIR{.key = "menu_key", .value = std::move(text)});
+
+    return MakeGuiTextBundle(FrontEndScreenKey::Title, {std::move(label)},
+        std::move(strings), provide_font);
+}
+// Project-owned display labels use synthetic text, never claimed retail bytes.
+void CheckPcProfileLabels()
+{
+    const std::array<std::string_view, 1U> labels{"PC A"};
+    RetailStringTableIR expected_strings;
+    expected_strings.entries.push_back({.key = "expected", .value = "PC A"});
+    auto static_row = MakePcLabelRow();
+    static_row.text_reference = "$EXPECTED";
+    const auto expected = ComposeRetailFrontEndFrame(MakeGuiTextBundle(
+        FrontEndScreenKey::LoadAgent, {static_row}, expected_strings));
+    RetailFrontEndFrameDiagnostics diagnostics;
+    const auto labeled = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        {}, &diagnostics, {}, 0U, {}, labels);
+    Check(labeled && expected && labeled->pixels == expected->pixels,
+        "PC label final display text renders exactly like the same static text");
+    Check(diagnostics.pc_labels_resolved == 1U &&
+              diagnostics.strings_resolved == 0U && diagnostics.strings_missing == 0U &&
+              diagnostics.glyph_quads_emitted == 3U,
+        "PC label resolution is counted separately and preserves display spaces");
+
+    const auto selected = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        {}, nullptr, "LABEL", 0U, {}, labels);
+    const auto unmatched = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        {}, nullptr, "ABSENT", 0U, {}, labels);
+    Check(selected && labeled && selected->pixels != labeled->pixels &&
+              unmatched && unmatched->pixels == labeled->pixels,
+        "PC labels retain selected-identifier highlighting");
+
+    // Every denial must retain the ordinary frame, including an explicitly
+    // supplied empty string-table key whose value is authoritative.
+    for (unsigned int case_index = 0U; case_index < 7U; ++case_index)
+    {
+        auto row = MakePcLabelRow();
+        auto key = FrontEndScreenKey::LoadAgent;
+        RetailStringTableIR strings;
+        switch (case_index)
+        {
+        case 0U:
+            row.text_reference = "$KNOWN";
+            strings.entries.push_back({.key = "known", .value = "AB"});
+            break;
+        case 1U: row.text_reference = "$UNRESOLVED"; break;
+        case 2U: row.text_reference.reset(); break;
+        case 3U: row.kind = FrontendWidgetKind::Text; break;
+        case 4U: key = FrontEndScreenKey::Title; break;
+        case 5U:
+            strings.entries.push_back({.key = "", .value = "STATIC"});
+            break;
+        case 6U:
+            strings.entries.push_back({.key = "", .value = ""});
+            break;
+        }
+        const auto baseline = ComposeRetailFrontEndFrame(
+            MakeGuiTextBundle(key, {row}, strings));
+        const auto supplied = ComposeRetailFrontEndFrame(
+            MakeGuiTextBundle(key, {row}, strings), {}, &diagnostics,
+            {}, 0U, {}, labels);
+        Check(baseline && supplied && baseline->pixels == supplied->pixels &&
+                  diagnostics.pc_labels_resolved == 0U,
+            "PC labels preserve static, unresolved, absent, non-Button and other-screen text");
+        if (case_index == 1U)
+            Check(diagnostics.strings_missing == 1U,
+                "unresolved nonempty reference remains a missing static string");
+        if (case_index == 0U || case_index >= 5U)
+            Check(diagnostics.strings_resolved == 1U,
+                "static lookup including an empty key retains its diagnostics");
+    }
+
+    const auto blank = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        {}, &diagnostics);
+    Check(blank && diagnostics.pc_labels_resolved == 0U &&
+              diagnostics.strings_missing == 1U && diagnostics.glyph_quads_emitted == 0U,
+        "omitting PC labels preserves the default blank row");
+    const std::array<std::string_view, 7U> invalid{
+        "", std::string_view("A\0B", 3U), "A\nB", "A\tB",
+        std::string_view("\x1f", 1U), std::string_view("\x7f", 1U),
+        std::string_view("\x80", 1U)};
+    for (const auto invalid_label : invalid)
+    {
+        const std::array one{invalid_label};
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+            {}, &diagnostics, {}, 0U, {}, one);
+        Check(frame && blank && frame->pixels == blank->pixels &&
+                  diagnostics.pc_labels_resolved == 0U && diagnostics.strings_missing == 1U,
+            "empty, control, embedded-NUL and non-ASCII PC labels fail soft");
+    }
+    const std::string oversized(33U, 'A');
+    const std::array<std::string_view, 1U> too_long{oversized};
+    const auto rejected = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        {}, &diagnostics, {}, 0U, {}, too_long);
+    Check(rejected && blank && rejected->pixels == blank->pixels &&
+              diagnostics.pc_labels_resolved == 0U,
+        "33-byte PC labels are rejected rather than truncated into validity");
+    const std::string maximum(32U, '~');
+    for (const auto valid : {std::string_view("!"), std::string_view(" "),
+                               std::string_view(maximum)})
+    {
+        auto row = MakePcLabelRow();
+        row.rectangle.width = 1000.0F;
+        const std::array one{valid};
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {row}),
+            {}, &diagnostics, {}, 0U, {}, one);
+        Check(frame && diagnostics.pc_labels_resolved == 1U &&
+                  diagnostics.strings_missing == 0U,
+            "1 and 32 bytes and both printable ASCII boundaries are accepted");
+    }
+
+    // Visible/enabled Button ordinal includes authoritative/static and absent
+    // references, but excludes Text widgets, hidden subtrees and disabled rows.
+    auto hidden = MakeWidget("HIDDEN");
+    hidden.visible = false;
+    hidden.children.push_back(MakePcLabelRow("HIDDEN_CHILD"));
+    auto disabled = MakePcLabelRow("DISABLED");
+    disabled.enabled = false;
+    auto text = MakePcLabelRow("TEXT");
+    text.kind = FrontendWidgetKind::Text;
+    auto absent = MakePcLabelRow("NO_REFERENCE");
+    absent.text_reference.reset();
+    auto authoritative = MakePcLabelRow("STATIC");
+    authoritative.text_reference = "$STATIC";
+    authoritative.rectangle.top = 120.0F;
+    auto parent = MakeWidget("NESTED");
+    parent.children.push_back(MakePcLabelRow("NESTED_ROW"));
+    auto last = MakePcLabelRow("LAST");
+    last.rectangle.top = -80.0F;
+    std::vector<FrontendWidgetIR> rows{
+        hidden, disabled, text, absent, authoritative, parent, last};
+    RetailStringTableIR row_strings;
+    row_strings.entries.push_back({.key = "static", .value = "S"});
+    const std::array<std::string_view, 4U> ordered_labels{
+        "IGNORED_NO_REF", "IGNORED_STATIC", "PC A", "PC BBB"};
+    const auto ordered = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, rows, row_strings),
+        {}, &diagnostics, {}, 0U, {}, ordered_labels);
+    rows[5U].children[0U].text_reference = "$FIRST";
+    rows[6U].text_reference = "$SECOND";
+    row_strings.entries.push_back({.key = "first", .value = "PC A"});
+    row_strings.entries.push_back({.key = "second", .value = "PC BBB"});
+    const auto ordered_expected = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, rows, row_strings));
+    Check(ordered && ordered_expected && ordered->pixels == ordered_expected->pixels &&
+              diagnostics.pc_labels_resolved == 2U && diagnostics.strings_resolved == 1U,
+        "PC labels track enabled visible Button preorder through hidden and nested groups");
+
+    // An invalid first value cannot shift the following ordinal onto its row;
+    // surplus values also cannot manufacture another row.
+    auto second = MakePcLabelRow("SECOND");
+    second.rectangle.top = -80.0F;
+    const std::array<std::string_view, 3U> sparse_labels{"", "PC A", "EXTRA"};
+    const auto sparse = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow(), second}),
+        {}, &diagnostics, {}, 0U, {}, sparse_labels);
+    second.text_reference = "$EXPECTED";
+    const auto sparse_expected = ComposeRetailFrontEndFrame(MakeGuiTextBundle(
+        FrontEndScreenKey::LoadAgent, {MakePcLabelRow(), second}, expected_strings));
+    Check(sparse && sparse_expected && sparse->pixels == sparse_expected->pixels &&
+              diagnostics.pc_labels_resolved == 1U && diagnostics.strings_missing == 1U,
+        "invalid and surplus PC labels preserve ordinal positions");
+    const auto short_span = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent,
+            {MakePcLabelRow(), MakePcLabelRow("NO_VALUE")}),
+        {}, &diagnostics, {}, 0U, {}, labels);
+    Check(short_span && diagnostics.pc_labels_resolved == 1U &&
+              diagnostics.strings_missing == 1U,
+        "a shorter label span leaves the unmatched row blank");
+
+    auto narrow = MakePcLabelRow();
+    narrow.rectangle.width = 90.0F;
+    const std::array<std::string_view, 1U> long_label{"ABCDEFGH"};
+    const auto ellipsized = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {narrow}),
+        {}, &diagnostics, {}, 0U, {}, long_label);
+    narrow.text_reference = "$DOTS";
+    RetailStringTableIR dots;
+    dots.entries.push_back({.key = "dots", .value = "..."});
+    const auto literal_dots = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {narrow}, dots));
+    Check(ellipsized && literal_dots && ellipsized->pixels == literal_dots->pixels &&
+              diagnostics.glyph_quads_emitted == 3U && diagnostics.pc_labels_resolved == 1U,
+        "a narrow PC row lays out literal three-dot ellipsis within its rectangle");
+
+    // A centered PC caption leaves both ends of the row clear for the
+    // animated selector. Its shorter text keeps the original center point.
+    auto bracketed = MakePcLabelRow();
+    bracketed.rectangle.left = -120.0F;
+    bracketed.rectangle.width = 240.0F;
+    bracketed.text_alignment = omega::asset::FrontendTextAlignment::Center;
+    const auto inset = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {bracketed}),
+        {}, &diagnostics, {}, 0U, {}, long_label);
+    bracketed.text_reference = "$SHORTENED";
+    RetailStringTableIR shortened;
+    shortened.entries.push_back({.key = "shortened", .value = "AB..."});
+    const auto expected_inset = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {bracketed}, shortened));
+    Check(inset && expected_inset && inset->pixels == expected_inset->pixels &&
+              diagnostics.glyph_quads_emitted == 5U,
+        "centered PC text leaves room for the moving selector at both edges");
+
+    const std::array<std::string_view, 1U> one_glyph{"A"};
+    const auto exact = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        RetailFrontEndRasterLimits{.maximum_triangles = 4U},
+        nullptr, {}, 0U, {}, one_glyph);
+    const auto limited = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        RetailFrontEndRasterLimits{.maximum_triangles = 3U},
+        &diagnostics, {}, 0U, {}, one_glyph);
+    Check(exact && !limited && limited.error() == RetailFrontEndFrameError::LimitExceeded &&
+              diagnostics.glyph_quads_emitted == 0U,
+        "PC glyphs obey the same exact triangle boundary and fail closed below it");
+}
+
+void CheckSharedBackdrops()
+{
+    // Only the leading, stand-alone cross-scope Container may be treated as a
+    // backdrop. Its four triangles move together before the primary group.
+    for (const bool interior : {false, true})
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
+            SharedBackdropOptions{.interior_primary = interior}), {}, &diagnostics);
+        Check(frame.has_value(), "shared backdrop with full/interior primary composes");
+        if (frame)
+        {
+            const auto center_pixel = Pixel(*frame, 320U, 223U);
+            Check(center_pixel[0U] > 180U && center_pixel[1U] < 80U,
+                "primary remains visible over the leading shared backdrop");
+            const auto edge = Pixel(*frame, 32U, 32U);
+            Check(interior ? (edge[1U] > 150U && edge[0U] < 80U)
+                           : (edge[0U] > 180U && edge[1U] < 80U),
+                "backdrop fills exposed canvas while full primary stays in front");
+        }
+        Check(diagnostics.shared_backdrop_triangles == 4U &&
+                  diagnostics.ie_triangles_emitted == 6U && diagnostics.total_triangles == 6U,
+            "backdrop reordering neither duplicates nor drops IE triangles");
+    }
+
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
+            SharedBackdropOptions{.button_after = true}), {}, &diagnostics);
+        Check(frame.has_value(), "shared backdrop and later small button compose");
+        if (frame)
+        {
+            const auto button = Pixel(*frame, 320U, 223U);
+            const auto primary = Pixel(*frame, 400U, 223U);
+            Check(button[2U] > 180U && button[0U] < 80U &&
+                      primary[0U] > 180U && primary[1U] < 80U,
+                "later small button stays above primary after backdrop reordering");
+        }
+        Check(diagnostics.shared_backdrop_triangles == 4U &&
+                  diagnostics.ie_triangles_emitted == 8U,
+            "only backdrop triangles count when a later button is present");
+    }
+
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
+            SharedBackdropOptions{.late_full_overlay = true}), {}, &diagnostics);
+        Check(frame.has_value(), "two full-canvas shared groups compose");
+        if (frame)
+        {
+            const auto center_pixel = Pixel(*frame, 320U, 223U);
+            const auto corner_pixel = Pixel(*frame, 32U, 32U);
+            Check(center_pixel[2U] > 180U && corner_pixel[2U] > 180U &&
+                      center_pixel[0U] < 80U && corner_pixel[0U] < 80U,
+                "second full-canvas group retains its foreground painter order");
+        }
+        Check(diagnostics.shared_backdrop_triangles == 4U,
+            "only the first leading full-canvas shared group is reordered");
+    }
+
+    // 253/255 is above .99; 252/255 is below it. These are synthetic
+    // modulation-alpha boundary values for this preview policy.
+    for (const std::uint8_t alpha : {std::uint8_t{253U}, std::uint8_t{252U}, std::uint8_t{64U}})
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
+            SharedBackdropOptions{.alpha = alpha}), {}, &diagnostics);
+        Check(frame.has_value(), "shared-container alpha boundary composes");
+        const bool opaque_enough = alpha == 253U;
+        Check(diagnostics.shared_backdrop_triangles == (opaque_enough ? 4U : 0U),
+            "only strong modulation alpha qualifies as a shared backdrop");
+        if (frame && alpha != 64U)
+        {
+            const auto center_pixel = Pixel(*frame, 320U, 223U);
+            Check(opaque_enough ? center_pixel[0U] > 180U : center_pixel[1U] > 150U,
+                "alpha threshold changes actual primary/backdrop paint order");
+        }
+    }
+
+    for (const auto options : {
+             SharedBackdropOptions{.button_candidate = true},
+             SharedBackdropOptions{.nested_candidate = true},
+             SharedBackdropOptions{.candidate_has_child = true},
+             SharedBackdropOptions{.same_scope = true},
+             SharedBackdropOptions{.partial = true},
+             SharedBackdropOptions{.border_only = true},
+             SharedBackdropOptions{.preceding_control = true}})
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakeSharedBackdropBundle(options), {}, &diagnostics);
+        Check(frame.has_value(), "ineligible shared-container fixture composes");
+        Check(diagnostics.shared_backdrop_triangles == 0U,
+            "partial/border coverage and ordinary claims retain authored order");
+        if (frame)
+        {
+            const auto foreground = Pixel(*frame, 100U, 223U);
+            Check(options.border_only ? foreground[0U] > 180U : foreground[1U] > 150U,
+                "ineligible art retains visible foreground or uncovered interior");
+        }
+    }
+
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto exact = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(),
+            RetailFrontEndRasterLimits{.maximum_triangles = 6U}, &diagnostics);
+        Check(exact.has_value() && diagnostics.shared_backdrop_triangles == 4U &&
+                  diagnostics.total_triangles == 6U,
+            "backdrop reordering succeeds at the exact triangle budget");
+        const auto limited = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(),
+            RetailFrontEndRasterLimits{.maximum_triangles = 5U}, &diagnostics);
+        Check(!limited && limited.error() == RetailFrontEndFrameError::LimitExceeded &&
+                  diagnostics.ie_triangles_emitted == 5U && diagnostics.total_triangles == 0U,
+            "backdrop handling preserves fail-closed triangle-budget enforcement");
+    }
+}
+
+void CheckFrames()
 {
     const FrontendColorRgba8IR root_color{
         .red = 20U, .green = 40U, .blue = 60U, .alpha = 255U};
@@ -1165,10 +1518,7 @@ int main()
         ComposeRetailFrontEndFrame(MakeRootPlusChildBundle(root_color, child_color));
     Check(composed.has_value(), "root plus child composition succeeds");
     if (!composed)
-    {
-        std::cerr << failures << " retail front-end frame test(s) failed\n";
-        return 1;
-    }
+        return;
 
     Check(composed->width == 640U && composed->height == 448U,
         "composed frame has canonical dimensions");
@@ -1585,120 +1935,6 @@ int main()
             "one shared node claimed twice emits two instances");
     }
 
-    // Only the leading, stand-alone cross-scope Container may be treated as a
-    // backdrop. Its four triangles move together before the primary group.
-    for (const bool interior : {false, true})
-    {
-        RetailFrontEndFrameDiagnostics diagnostics;
-        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
-            SharedBackdropOptions{.interior_primary = interior}), {}, &diagnostics);
-        Check(frame.has_value(), "shared backdrop with full/interior primary composes");
-        if (frame)
-        {
-            const auto center_pixel = Pixel(*frame, 320U, 223U);
-            Check(center_pixel[0U] > 180U && center_pixel[1U] < 80U,
-                "primary remains visible over the leading shared backdrop");
-            const auto edge = Pixel(*frame, 32U, 32U);
-            Check(interior ? (edge[1U] > 150U && edge[0U] < 80U)
-                           : (edge[0U] > 180U && edge[1U] < 80U),
-                "backdrop fills exposed canvas while full primary stays in front");
-        }
-        Check(diagnostics.shared_backdrop_triangles == 4U &&
-                  diagnostics.ie_triangles_emitted == 6U && diagnostics.total_triangles == 6U,
-            "backdrop reordering neither duplicates nor drops IE triangles");
-    }
-
-    {
-        RetailFrontEndFrameDiagnostics diagnostics;
-        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
-            SharedBackdropOptions{.button_after = true}), {}, &diagnostics);
-        Check(frame.has_value(), "shared backdrop and later small button compose");
-        if (frame)
-        {
-            const auto button = Pixel(*frame, 320U, 223U);
-            const auto primary = Pixel(*frame, 400U, 223U);
-            Check(button[2U] > 180U && button[0U] < 80U &&
-                      primary[0U] > 180U && primary[1U] < 80U,
-                "later small button stays above primary after backdrop reordering");
-        }
-        Check(diagnostics.shared_backdrop_triangles == 4U &&
-                  diagnostics.ie_triangles_emitted == 8U,
-            "only backdrop triangles count when a later button is present");
-    }
-
-    {
-        RetailFrontEndFrameDiagnostics diagnostics;
-        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
-            SharedBackdropOptions{.late_full_overlay = true}), {}, &diagnostics);
-        Check(frame.has_value(), "two full-canvas shared groups compose");
-        if (frame)
-        {
-            const auto center_pixel = Pixel(*frame, 320U, 223U);
-            const auto corner_pixel = Pixel(*frame, 32U, 32U);
-            Check(center_pixel[2U] > 180U && corner_pixel[2U] > 180U &&
-                      center_pixel[0U] < 80U && corner_pixel[0U] < 80U,
-                "second full-canvas group retains its foreground painter order");
-        }
-        Check(diagnostics.shared_backdrop_triangles == 4U,
-            "only the first leading full-canvas shared group is reordered");
-    }
-
-    // 253/255 is above .99; 252/255 is below it. These are synthetic
-    // modulation-alpha boundary values for this preview policy.
-    for (const std::uint8_t alpha : {std::uint8_t{253U}, std::uint8_t{252U}, std::uint8_t{64U}})
-    {
-        RetailFrontEndFrameDiagnostics diagnostics;
-        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
-            SharedBackdropOptions{.alpha = alpha}), {}, &diagnostics);
-        Check(frame.has_value(), "shared-container alpha boundary composes");
-        const bool opaque_enough = alpha == 253U;
-        Check(diagnostics.shared_backdrop_triangles == (opaque_enough ? 4U : 0U),
-            "only strong modulation alpha qualifies as a shared backdrop");
-        if (frame && alpha != 64U)
-        {
-            const auto center_pixel = Pixel(*frame, 320U, 223U);
-            Check(opaque_enough ? center_pixel[0U] > 180U : center_pixel[1U] > 150U,
-                "alpha threshold changes actual primary/backdrop paint order");
-        }
-    }
-
-    for (const auto options : {
-             SharedBackdropOptions{.button_candidate = true},
-             SharedBackdropOptions{.nested_candidate = true},
-             SharedBackdropOptions{.candidate_has_child = true},
-             SharedBackdropOptions{.same_scope = true},
-             SharedBackdropOptions{.partial = true},
-             SharedBackdropOptions{.border_only = true},
-             SharedBackdropOptions{.preceding_control = true}})
-    {
-        RetailFrontEndFrameDiagnostics diagnostics;
-        const auto frame = ComposeRetailFrontEndFrame(
-            MakeSharedBackdropBundle(options), {}, &diagnostics);
-        Check(frame.has_value(), "ineligible shared-container fixture composes");
-        Check(diagnostics.shared_backdrop_triangles == 0U,
-            "partial/border coverage and ordinary claims retain authored order");
-        if (frame)
-        {
-            const auto foreground = Pixel(*frame, 100U, 223U);
-            Check(options.border_only ? foreground[0U] > 180U : foreground[1U] > 150U,
-                "ineligible art retains visible foreground or uncovered interior");
-        }
-    }
-
-    {
-        RetailFrontEndFrameDiagnostics diagnostics;
-        const auto exact = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(),
-            RetailFrontEndRasterLimits{.maximum_triangles = 6U}, &diagnostics);
-        Check(exact.has_value() && diagnostics.shared_backdrop_triangles == 4U &&
-                  diagnostics.total_triangles == 6U,
-            "backdrop reordering succeeds at the exact triangle budget");
-        const auto limited = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(),
-            RetailFrontEndRasterLimits{.maximum_triangles = 5U}, &diagnostics);
-        Check(!limited && limited.error() == RetailFrontEndFrameError::LimitExceeded &&
-                  diagnostics.ie_triangles_emitted == 5U && diagnostics.total_triangles == 0U,
-            "backdrop handling preserves fail-closed triangle-budget enforcement");
-    }
-
     // Shared instancing multiplies source geometry. The compositor must stop at
     // the caller's append budget rather than materialize all 32 * 16 triangles
     // and ask the rasterizer to reject the oversized intermediate afterwards.
@@ -1857,6 +2093,24 @@ int main()
                 excessive.error() == RetailFrontEndFrameError::LimitExceeded,
             "an excessive visual depth fails closed before rendering");
     }
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    const std::string_view group = argc == 2 ? argv[1] : "";
+    if (argc > 2 || (argc == 2 && group != "--frames" &&
+                        group != "--backdrops" && group != "--pc-labels"))
+    {
+        std::cerr << "Expected --frames, --backdrops, --pc-labels or no argument\n";
+        return 2;
+    }
+    if (group.empty() || group == "--frames")
+        CheckFrames();
+    if (group.empty() || group == "--backdrops")
+        CheckSharedBackdrops();
+    if (group.empty() || group == "--pc-labels")
+        CheckPcProfileLabels();
 
     if (failures != 0)
     {
