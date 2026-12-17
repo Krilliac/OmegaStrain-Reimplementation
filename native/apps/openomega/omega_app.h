@@ -878,6 +878,7 @@ private:
         std::uint32_t mission_optional_node_id = 3U;
         std::optional<Checkpoint> saved_checkpoint{};
         std::optional<SandboxSceneId> checkpoint_scene{};
+        std::optional<SandboxStartLayout> alternate_start{};
         std::optional<SandboxCheckpointOwner> checkpoint_owner{};
         bool checkpoint_prompt_open = false;
         bool checkpoint_shortcut_visible = false;
@@ -1267,8 +1268,10 @@ private:
         const Sandbox3DState& sb, std::optional<float> start_yaw = std::nullopt) noexcept;
     // [game thread, initialization] Settle one spawn, probing bounded alternatives
     // only when a mounted diagnostic level starts with a severely clipped camera.
+    // A budgeted floor trial settles its one candidate without further retries.
     static void SettleSandboxPlayer(Sandbox3DState& sandbox,
-        const asset::Float3IR& spawn_origin, float settle_dt);
+        const asset::Float3IR& spawn_origin, float settle_dt,
+        std::size_t* trial_budget = nullptr);
 
     // [game/main/render thread; no concurrent use] Builds the developer-only
     // project-authored --3d-sandbox presentation over loaded spatial geometry or
@@ -1279,7 +1282,7 @@ private:
         SdlGpuHost& host, const asset::LevelSpatialIR* spatial,
         const runtime::CookedSandboxScene* cooked_scene,
         runtime::LogService* log,
-        const LoadedLevelSandboxAssets* loaded_assets = nullptr);
+        const LoadedLevelSandboxAssets* loaded_assets, bool offline);
     // [game/main/render thread; no concurrent use] Takes ownership of one complete
     // content-startup state and builds every level-derived scene presentation from
     // it (canonical level viewer, 3D developer sandbox, or spatial diagnostic

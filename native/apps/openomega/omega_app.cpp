@@ -4149,7 +4149,7 @@ OmegaApp::SandboxFollowCameraRig OmegaApp::ComputeClippedSandboxFollowRig(
 }
 
 void OmegaApp::SettleSandboxPlayer(Sandbox3DState& sandbox,
-    const asset::Float3IR& spawn_origin, const float settle_dt)
+    const asset::Float3IR& spawn_origin, const float settle_dt, std::size_t* const trial_budget)
 {
     const float radius = sandbox.player_params.radius;
     const auto& bvh = sandbox.collision_bvh;
@@ -4163,12 +4163,25 @@ void OmegaApp::SettleSandboxPlayer(Sandbox3DState& sandbox,
         {
             QuerySandboxNearbyTriangles(bvh, sandbox.player_state.position, radius + 4.0F,
                 sandbox.bvh_query_scratch, sandbox.player_nearby_scratch);
+            if (trial_budget)
+            {
+                const auto cost = sandbox.player_nearby_scratch.size();
+                if (cost > *trial_budget)
+                {
+                    *trial_budget = 0U;
+                    sandbox.player_state.grounded = false;
+                    return;
+                }
+                *trial_budget -= cost;
+            }
             sandbox.player_state = gameplay::StepCharacter(sandbox.player_state,
                 gameplay::CharacterInput{}, sandbox.player_params,
                 sandbox.player_nearby_scratch, settle_dt);
         }
     };
     settle(spawn_origin);
+    if (trial_budget)
+        return;
 
     // Preserve ordinary wall clipping. Retry only if the vertical field of
     // view at the target is too small to fit a player diameter.
@@ -4261,7 +4274,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
     SdlGpuHost& host, const asset::LevelSpatialIR* const spatial,
     const runtime::CookedSandboxScene* const cooked_scene,
     runtime::LogService* const log,
-    const LoadedLevelSandboxAssets* const loaded_assets)
+    const LoadedLevelSandboxAssets* const loaded_assets, const bool offline)
 {
     std::unique_ptr<DiagnosticScenePresentation> presentation{
         new (std::nothrow) DiagnosticScenePresentation{}};
@@ -5404,7 +5417,9 @@ OmegaApp::BuildSandbox3DScenePresentation(
     // broad phase and shallow-slope correction as play. Only the copied
     // character moves. No clock, objective, patrol or cue advances.
     std::size_t long_walk_budget = 1U << 20U;
-    const auto can_walk = [&](const float yaw, const bool extended = false) {
+    bool needs_lower_start = false;
+    const auto can_walk = [&](const float yaw, const bool extended = false,
+                              const bool new_position = false) {
         if (!loaded_assets || loaded_assets->provisional_pop_nav_nodes.empty())
             return true;
         const auto& params = sandbox.player_params;
@@ -5435,7 +5450,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
         };
         if (extended)
             return HasSupportedStartWalk(sandbox.player_state, forward,
-                params.move_speed * kSettleDt, advance, yaw != sandbox.player_yaw);
+                params.move_speed * kSettleDt, advance, new_position || yaw != sandbox.player_yaw);
 
         // Preserve the short-probe policy for the original start selector.
         auto trial = sandbox.player_state;
@@ -5490,6 +5505,15 @@ OmegaApp::BuildSandbox3DScenePresentation(
             can_walk);
     }
 
+    const auto clear_arm = [&](const float yaw) {
+        const auto rig = ComputeClippedSandboxFollowRig(sandbox, yaw);
+        if (sandbox.camera_geometry.Distance(rig.target, rig.eye) ||
+            sandbox.camera_geometry.Distance(sandbox.player_state.position, rig.eye))
+            return 0.0F;
+        return std::hypot(rig.eye.x - rig.target.x, rig.eye.y - rig.target.y,
+            rig.eye.z - rig.target.z);
+    };
+
     // Build the follow camera from successfully published visual batches.
     if (loaded_assets && sandbox.HasMountedGeometry() && sandbox.uses_provisional_vum_visual_meshes)
     {
@@ -5503,17 +5527,16 @@ OmegaApp::BuildSandbox3DScenePresentation(
             // Preserve the short-probe result if it already has a continuous
             // two-second path. Use the final clipped rig and opaque visual
             // faces for replacement views, including partially masked foliage.
-            const auto clear_arm = [&](const float yaw) {
-                const auto rig = ComputeClippedSandboxFollowRig(sandbox, yaw);
-                if (sandbox.camera_geometry.Distance(rig.target, rig.eye) ||
-                    sandbox.camera_geometry.Distance(sandbox.player_state.position, rig.eye))
-                    return 0.0F;
-                return std::hypot(rig.eye.x - rig.target.x, rig.eye.y - rig.target.y,
-                    rig.eye.z - rig.target.z);
-            };
+            bool found = false;
             sandbox.player_yaw = ChooseSupportedWalkYaw(sandbox.player_yaw,
                 sandbox.follow_distance * 0.5F, sandbox.player_params.radius * 2.5F,
-                [&](const float yaw) { return can_walk(yaw, true); }, clear_arm);
+                [&](const float yaw) {
+                    const bool viable = can_walk(yaw, true);
+                    found = found || viable;
+                    return viable;
+                }, clear_arm);
+            needs_lower_start = offline && !found && cooked_scene == nullptr &&
+                scene_manifest == nullptr && long_walk_budget > 0U;
         }
     }
 
@@ -6039,33 +6062,81 @@ OmegaApp::BuildSandbox3DScenePresentation(
         sandbox.npc_count = 1U;
     }
 
+    // Bind the original start after patrol placement. A change of floor
+    // must preserve that exact layout for earlier PC saves.
+    if (sandbox.HasMountedGeometry() && sandbox.mission_graph)
+    {
+        if (const auto index = content::FindRetailLevelIndex(sandbox.active_level_code))
+        {
+            const auto scene_id = [&] {
+                const auto initial = SnapshotCheckpoint(sandbox);
+                return ComputeSandboxSceneId({
+                    .level = content::RetailLevelCodeAt(*index),
+                    .initial = initial,
+                    .player_params = sandbox.player_params,
+                    .player_weapon_params = sandbox.player_weapon_params,
+                    .collision = sandbox.collision_triangles,
+                    .cover = sandbox.cover_segments,
+                    .uses_scene_manifest = sandbox.uses_scene_manifest,
+                    .uses_manifest_objectives = sandbox.uses_manifest_objectives,
+                    .visual = sandbox.uses_provisional_vum_visual_meshes,
+                });
+            };
+            sandbox.checkpoint_scene = scene_id();
+            if (needs_lower_start && loaded_assets && sandbox.checkpoint_scene &&
+                sandbox.trigger_count == 1U && !sandbox.uses_manifest_objectives)
+            {
+                const auto previous = sandbox.player_state;
+                const float radius = sandbox.player_params.radius;
+                // Keep the default +Y marker on the tested path. No patrols,
+                // mission state or camera settings advance during these trials.
+                const auto try_floor = [&](const asset::Float3IR& center) {
+                    if (long_walk_budget == 0U)
+                        return false;
+                    SettleSandboxPlayer(sandbox, center, kSettleDt, &long_walk_budget);
+                    const auto& pos = sandbox.player_state.position;
+                    if (!sandbox.player_state.grounded || !IsFinitePoint(pos) ||
+                        mounted_start_detail::Distance(pos, center) > radius)
+                        return false;
+                    for (std::size_t i = 0U; i < sandbox.npc_count; ++i)
+                        if (mounted_start_detail::Distance(pos, sandbox.npcs[i].character.position) <
+                            6.0 * radius)
+                            return false;
+                    return clear_arm(0.0F) >= sandbox.follow_distance * 0.5F &&
+                        can_walk(0.0F, true, true);
+                };
+                const bool accepted = TryLowerMountedStart(sandbox.collision_bvh, settled_spawn,
+                    loaded_assets->provisional_pop_nav_nodes, loaded_assets->provisional_pop_npc_spawns,
+                    radius, sandbox.player_params.walkable_normal_dot, try_floor);
+                if (accepted)
+                {
+                    auto& marker = sandbox.triggers[0];
+                    const SandboxStartLayout original{*sandbox.checkpoint_scene, marker};
+                    const auto& pos = sandbox.player_state.position;
+                    marker.position = {pos.x, pos.y + 10.0F, pos.z};
+                    marker.visual_floor_z = ResolveSandboxTriggerVisualPadZ(
+                        sandbox.collision_bvh, marker.position, radius);
+                    if (const auto lower = scene_id(); lower && *lower != original.scene)
+                    {
+                        sandbox.alternate_start = original;
+                        sandbox.checkpoint_scene = lower;
+                        sandbox.player_yaw = 0.0F;
+                    }
+                    else
+                        marker = original.marker;
+                }
+                if (!sandbox.alternate_start)
+                    sandbox.player_state = previous;
+            }
+        }
+    }
+
     const SandboxFollowCameraRig follow_rig = ComputeClippedSandboxFollowRig(sandbox);
     const asset::Float3IR follow_eye = follow_rig.eye;
     const asset::Float3IR follow_target = follow_rig.target;
     sandbox.active_camera_eye = follow_eye;
     sandbox.follow_camera_clipped = follow_rig.clipped;
     sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(follow_eye, follow_target);
-
-    // Bind a future PC checkpoint to the finalized collision and actor
-    // layout before simulation starts moving the player or patrols.
-    if (sandbox.HasMountedGeometry() && sandbox.mission_graph)
-    {
-        if (const auto index = content::FindRetailLevelIndex(sandbox.active_level_code))
-        {
-            const auto initial = SnapshotCheckpoint(sandbox);
-            sandbox.checkpoint_scene = ComputeSandboxSceneId({
-                .level = content::RetailLevelCodeAt(*index),
-                .initial = initial,
-                .player_params = sandbox.player_params,
-                .player_weapon_params = sandbox.player_weapon_params,
-                .collision = sandbox.collision_triangles,
-                .cover = sandbox.cover_segments,
-                .uses_scene_manifest = sandbox.uses_scene_manifest,
-                .uses_manifest_objectives = sandbox.uses_manifest_objectives,
-                .visual = sandbox.uses_provisional_vum_visual_meshes,
-            });
-        }
-    }
 
     // Rasterize initial HUD text + 4-band actor Lambertian palette rows into
     // sandbox.hud_pixels and push into the already-uploaded mandatory HUD
@@ -8389,7 +8460,8 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
         auto loaded_assets = BuildLoadedLevelSandboxAssets(
             content_.get(), cooked_ptr, log_.get());
         auto created_sandbox = BuildSandbox3DScenePresentation(
-            *host_, spatial, cooked_ptr, log_.get(), loaded_assets.get());
+            *host_, spatial, cooked_ptr, log_.get(), loaded_assets.get(),
+            !mp_host_port_ && !mp_join_target_);
         if (!created_sandbox)
         {
             log_->Error("startup", created_sandbox.error());
@@ -11525,6 +11597,7 @@ std::optional<SandboxCheckpoint> OmegaApp::ReadPcAgentCheckpoint(const PcAgentMe
         .live = live,
         .graph = *sandbox.mission_graph,
         .cover = sandbox.cover_segments,
+        .alternate_start = sandbox.alternate_start,
     });
     if (!disk)
         return std::nullopt;
@@ -15808,6 +15881,7 @@ void OmegaApp::HandleMountedCheckpoint(const bool save)
         .live = current,
         .graph = *sandbox.mission_graph,
         .cover = sandbox.cover_segments,
+        .alternate_start = sandbox.alternate_start,
     };
     auto& database = native_persistence_->database();
     if (save)
@@ -15904,6 +15978,12 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
 std::expected<void, std::string> OmegaApp::ApplySandboxCheckpoint(
     Sandbox3DState& sandbox, const SandboxCheckpoint& chk)
 {
+    const bool switching_start = chk.restored_scene && chk.restored_scene != sandbox.checkpoint_scene;
+    if (switching_start && (!sandbox.checkpoint_scene || !sandbox.alternate_start ||
+            sandbox.alternate_start->scene != *chk.restored_scene ||
+            sandbox.trigger_count != 1U || chk.trigger_count != 1U))
+        return std::unexpected("3D sandbox checkpoint does not belong to this start");
+
     // Validate and restore MissionGraphRuntime transactionally BEFORE mutating
     // any live sandbox entity state.
     auto restored = sandbox.mission_graph->RestoreCheckpoint(chk.mission_checkpoint);
@@ -15951,6 +16031,12 @@ std::expected<void, std::string> OmegaApp::ApplySandboxCheckpoint(
     sandbox.player_in_cover = chk.player_in_cover;
     sandbox.active_cover_segment_index = chk.active_cover_segment_index;
     sandbox.active_cover_height = chk.active_cover_height;
+    if (switching_start)
+    {
+        // Keep the other exact start available when switching PC profiles.
+        sandbox.alternate_start = SandboxStartLayout{*sandbox.checkpoint_scene, sandbox.triggers[0]};
+        sandbox.checkpoint_scene = chk.restored_scene;
+    }
     sandbox.triggers = chk.triggers;
     sandbox.trigger_count = chk.trigger_count;
     sandbox.npcs = chk.npcs;
@@ -16010,7 +16096,7 @@ OmegaApp::ReloadCookedSandboxPackage()
     auto loaded_assets = BuildLoadedLevelSandboxAssets(
         nullptr, &staged->scene, log_.get(), &staged->package);
     auto candidate = BuildSandbox3DScenePresentation(
-        *host_, nullptr, &staged->scene, log_.get(), loaded_assets.get());
+        *host_, nullptr, &staged->scene, log_.get(), loaded_assets.get(), false);
     if (!candidate)
     {
         return std::unexpected(std::move(candidate.error()));
@@ -16159,7 +16245,8 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandboxLevel(
     // transactionally while the active level remains live. Any upload failure
     // rolls back every candidate GPU handle with zero leaks.
     auto candidate = BuildSandbox3DScenePresentation(
-        *host_, &level_content->spatial, nullptr, log_.get(), loaded_assets.get());
+        *host_, &level_content->spatial, nullptr, log_.get(), loaded_assets.get(),
+        !mp_host_port_ && !mp_join_target_);
     if (!candidate)
     {
         return std::unexpected(

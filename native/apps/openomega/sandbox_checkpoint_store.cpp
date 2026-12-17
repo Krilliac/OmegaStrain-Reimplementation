@@ -36,11 +36,30 @@ namespace format = runtime::checkpoint;
 {
     if (record.schema_version != format::kSchema || record.key != key)
         return std::unexpected(Error::InvalidRecord);
-    const auto payload = format::Unwrap(key, context.scene, record.value);
+    auto payload = format::Unwrap(key, context.scene, record.value);
+    const auto& alternate = context.alternate_start;
+    // Only an exact second scene computed at startup can supply the old
+    // marker. Neither a different key nor damaged data is recoverable here.
+    const bool use_alternate = !payload && payload.error() == format::Error::Incompatible &&
+        alternate && context.live.trigger_count == 1U &&
+        alternate->marker.zone_id == context.live.triggers[0].zone_id;
+    if (use_alternate)
+        payload = format::Unwrap(key, alternate->scene, record.value);
     if (!payload)
         return std::unexpected(payload.error() == format::Error::Incompatible
             ? Error::Incompatible : Error::InvalidRecord);
-    return DecodeSandboxCheckpoint(context, *payload);
+    auto result = DecodeSandboxCheckpoint(context, *payload);
+    if (result)
+    {
+        result->restored_scene = use_alternate ? alternate->scene : context.scene;
+        if (use_alternate)
+        {
+            const bool fired = result->triggers[0].fired;
+            result->triggers[0] = alternate->marker;
+            result->triggers[0].fired = fired;
+        }
+    }
+    return result;
 }
 } // namespace
 
@@ -76,6 +95,8 @@ std::expected<void, SandboxCheckpointError> WriteSandboxCheckpoint(
         auto key = Key(context);
         if (!key)
             return std::unexpected(Error::InvalidState);
+        if (context.live.restored_scene && *context.live.restored_scene != context.scene)
+            return std::unexpected(Error::Incompatible);
         const auto payload = EncodeSandboxCheckpoint(context);
         if (!payload)
             return std::unexpected(payload.error());

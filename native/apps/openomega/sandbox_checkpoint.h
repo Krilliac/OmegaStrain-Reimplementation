@@ -61,6 +61,8 @@ struct SandboxCheckpointTrigger
     float visual_floor_z = 0.0F;
 };
 
+using SandboxSceneId = runtime::checkpoint::Digest;
+
 struct SandboxCheckpoint
 {
     static constexpr std::size_t kMaximumSandboxNpcs = 24U;
@@ -93,9 +95,18 @@ struct SandboxCheckpoint
     std::uint32_t trigger_count = 0U;
     std::array<SandboxCheckpointNpc, kMaximumSandboxNpcs> npcs{};
     std::uint32_t npc_count = 0U;
+    // Set locally only after validating a disk record. Never serialized.
+    std::optional<SandboxSceneId> restored_scene{};
 };
 
-using SandboxSceneId = runtime::checkpoint::Digest;
+// The automatic viewer can have two starts with the same patrols,
+// collision and mission graph. Both identities come from local geometry.
+struct SandboxStartLayout
+{
+    SandboxSceneId scene;
+    SandboxCheckpointTrigger marker;
+};
+
 struct SandboxCheckpointOwner
 {
     // An empty pair is the explicit offline guest slot. Partial pairs are invalid.
@@ -113,6 +124,7 @@ struct SandboxCheckpointContext
     const SandboxCheckpoint& live;
     const gameplay::MissionGraphRuntime& graph;
     std::span<const gameplay::CoverSegment> cover;
+    std::optional<SandboxStartLayout> alternate_start{};
 };
 
 struct SandboxSceneDescription

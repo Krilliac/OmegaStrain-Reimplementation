@@ -406,6 +406,9 @@ DecodeSandboxCheckpoint(const SandboxCheckpointContext& context,
         if (version != kPayloadVersion)
             return std::unexpected(SandboxCheckpointError::Incompatible);
         auto candidate = context.live;
+        // Scene identity belongs to the verified envelope, never to the
+        // dynamic payload or the template used to decode it.
+        candidate.restored_scene.reset();
         bool incompatible = false;
         if (!Transfer(reader, candidate, incompatible) || !reader.valid || reader.cursor != payload.size())
             return std::unexpected(SandboxCheckpointError::InvalidRecord);

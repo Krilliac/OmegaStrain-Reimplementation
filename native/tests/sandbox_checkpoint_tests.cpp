@@ -421,6 +421,57 @@ private:
     std::filesystem::path root_;
 };
 
+void TestAutomaticStartCompatibility() {
+    Fixture old_start, new_start;
+    new_start.initial.player_state.position.y += 16.0F;
+    new_start.initial.triggers[0].position.y += 16.0F;
+    new_start.initial.triggers[0].visual_floor_z = 2.5F;
+    const auto id = app::ComputeSandboxSceneId(new_start.Description());
+    Require(id && *id != old_start.scene, "separate automatic starts have distinct scene IDs");
+    new_start.scene = *id;
+    TempDirectory temp;
+    auto db = persist::SaveDatabase::Open({temp.path(), {}});
+    Require(db.has_value(), "two-start checkpoint database opens");
+    const auto old = old_start.Dynamic();
+    Require(app::WriteSandboxCheckpoint(*db, old_start.Context(old)).has_value(), "write first start");
+    const auto saved = db->generation();
+    auto current = new_start.Context(new_start.initial);
+    current.alternate_start = app::SandboxStartLayout{old_start.scene, old_start.initial.triggers[0]};
+    const auto earlier = app::ReadSandboxCheckpoint(*db, current);
+    Require(earlier && *earlier, "exact earlier start is accepted");
+    SameDynamic(**earlier, old);
+    Check((**earlier).restored_scene == old_start.scene &&
+          (**earlier).triggers[0].position.y == old.triggers[0].position.y &&
+          (**earlier).triggers[0].visual_floor_z == old.triggers[0].visual_floor_z &&
+          (**earlier).triggers[0].fired, "earlier geometry keeps the saved fired state");
+    const auto bytes = app::EncodeSandboxCheckpoint(old_start.Context(old));
+    Require(bytes.has_value(), "original layout encodes");
+    const auto payload = app::DecodeSandboxCheckpoint(old_start.Context(**earlier), *bytes);
+    Check(payload && !payload->restored_scene,
+          "payload decoding alone never inherits a scene identity from the live state");
+    Error(app::WriteSandboxCheckpoint(*db, new_start.Context(**earlier)),
+          app::SandboxCheckpointError::Incompatible, "a restored record cannot be relabeled");
+    auto wrong = current;
+    ++wrong.alternate_start->marker.zone_id;
+    Error(app::ReadSandboxCheckpoint(*db, wrong), app::SandboxCheckpointError::Incompatible,
+          "a different marker cannot substitute for the primary zone");
+    wrong.alternate_start = current.alternate_start;
+    wrong.alternate_start->scene[0] ^= std::byte{1};
+    Error(app::ReadSandboxCheckpoint(*db, wrong), app::SandboxCheckpointError::Incompatible,
+          "an unrelated scene still fails both checks");
+    Error(app::WriteSandboxCheckpoint(*db, wrong), app::SandboxCheckpointError::Incompatible,
+          "unknown scene cannot overwrite earlier record");
+    Check(db->generation() == saved, "preview and rejection preserve the database");
+    Require(app::WriteSandboxCheckpoint(*db, current).has_value(), "explicit save replaces compatible record");
+    auto prior = old_start.Context(old);
+    prior.alternate_start = app::SandboxStartLayout{*id, new_start.initial.triggers[0]};
+    const auto later = app::ReadSandboxCheckpoint(*db, prior);
+    Require(later && *later, "reverse direction also selects the exact layout");
+    Check((**later).restored_scene == *id && !(**later).triggers[0].fired &&
+          (**later).triggers[0].position.y == new_start.initial.triggers[0].position.y &&
+          (**later).triggers[0].visual_floor_z == 2.5F, "newer geometry and fired state agree");
+}
+
 void TestDatabaseCheckpointLifecycle() {
     Fixture f;
     TempDirectory temp;
@@ -548,6 +599,13 @@ void TestDamagedCheckpointGuards() {
         const auto check_guard = [&] {
             Error(app::ReadSandboxCheckpoint(*opened, context), expected, "damaged or copied checkpoint cannot restore");
             Error(app::WriteSandboxCheckpoint(*opened, context), expected, "damaged or copied checkpoint cannot be overwritten");
+            auto with_previous = context;
+            with_previous.alternate_start = app::SandboxStartLayout{f.scene, f.initial.triggers[0]};
+            with_previous.scene[0] ^= std::byte{1};
+            Error(app::ReadSandboxCheckpoint(*opened, with_previous), expected,
+                  "an exact alternate scene cannot restore a damaged or copied record");
+            Error(app::WriteSandboxCheckpoint(*opened, with_previous), expected,
+                  "alternate scene validation cannot replace damaged or copied records");
             const auto retained = opened->Read(damaged.key);
             Check(opened->generation() == generation && retained && retained->has_value() &&
                   (**retained).value == damaged.value && (**retained).schema_version == damaged.schema_version &&
@@ -619,6 +677,7 @@ int main() {
         TestRoundtripAndRejectedPayloads();
         TestEncodeValidation();
         TestDatabaseCheckpointLifecycle();
+        TestAutomaticStartCompatibility();
         TestDamagedCheckpointGuards();
         TestCheckpointStorageLimits();
     } catch (const std::exception& error) {

@@ -3354,3 +3354,26 @@ for 120 steps at 60 Hz. Only CHECHNYA changed direction. Its travel
 increased from 36.2 to 47.9 units. MINSK still stops early. Neither level
 changed starting coordinates. Check both Continue and F7 with earlier
 PC saves to verify the saved camera overrides the initial direction.
+
+## W59 · A nearby floor for isolated automatic starts
+
+The offline mounted viewer can test a lower floor when all 48 headings
+fail and collision work remains. It considers the nearest eight eligible
+navigation points within 32 player radii, at least four radii below the
+original position. Source order breaks ties. Each trial settles the
+player once, checks camera and actor clearance and tests a full walk
+in the default direction. The trials share the W56 triangle budget.
+Explicit scenes, cooked packages and multiplayer skip this step.
+
+The original and lower starts have separate scene fingerprints. Patrols
+are established before checking lower floors. The default zone moves
+with the new start. Restoring the earlier layout restores its zone and
+uses the matching fingerprint on subsequent saves. See E-0202 and
+[mounted checkpoints](04-Native-Persistence.md#mounted-pc-diagnostic-checkpoints).
+
+Run `omega_mounted_start_tests`, `omega_sandbox_checkpoint_tests` and
+`omega_3d_sandbox_app_tests`. For the mounted test use a temporary PC
+profile. Confirm that Continue and F7 agree across both sources, that a
+second F7 keeps the same layout, and that an earlier build can load a
+rooftop save written again after reaching the zone. The automatic start
+is a PC viewer choice. It does not identify a scripted mission entrance.

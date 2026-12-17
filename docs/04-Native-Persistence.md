@@ -391,6 +391,12 @@ their original formats. Inspection views use a separate key namespace.
   NPC tuning and weapon and inventory templates. The calculation uses a
   versioned sequence of 64 KiB blocks. Both mount types use the same
   canonical values. Paths, texture handles and GPU state stay out.
+- If an automatic offline start moves to a lower floor, the viewer
+  calculates both scene fingerprints from the mounted level. Only the
+  starting position and the default zone placement differ. A match to
+  the earlier layout restores its zone with the saved activation state.
+  The next F6 uses that layout until a fresh start or a different layout
+  is loaded. No layout flag or zone coordinates come from the payload.
 - The payload stores changing fields in explicit little-endian order.
   Decode starts with the current scene's static templates. It checks
   references, counts, finite values, inventory rules and a copy of the

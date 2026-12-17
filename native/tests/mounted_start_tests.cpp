@@ -97,6 +97,43 @@ bool IsFloorCandidate(const std::optional<Float3IR>& result)
         });
 }
 
+void TestLowerWalkCandidates()
+{
+    const auto room = MakeRoom();
+    using omega::app::TryLowerMountedStart;
+    std::vector<float> seen;
+    const auto visit = [&](const Float3IR& p) {
+        Check(Near(p.z, kFloorStart.z), "lower candidates are projected onto the floor");
+        seen.push_back(p.x);
+        return p.x < 0.0F;
+    };
+    Check(TryLowerMountedStart(room, kLedgeStart, kFloorNodes, kNoActors, kRadius, 0.7F, visit) &&
+            seen == std::vector<float>{12.0F, -12.0F},
+        "try the nearest points in source order and stop on success");
+    seen.clear();
+    const std::array<Actor, 1> occupied{{{{12.0F, 0.0F, 2.0F}}}};
+    Check(TryLowerMountedStart(room, kLedgeStart, kFloorNodes, occupied, kRadius, 0.7F, visit) &&
+            seen == std::vector<float>{-12.0F}, "a nearby actor disqualifies a candidate");
+    seen.clear();
+    Check(!TryLowerMountedStart(room, kFloorStart, kFloorNodes, kNoActors, kRadius, 0.7F, visit) &&
+            !TryLowerMountedStart(MakeRoom(true, true), kLedgeStart, kFloorNodes,
+                kNoActors, kRadius, 0.7F, visit) &&
+            !TryLowerMountedStart(MakeRoom(false), kLedgeStart, kFloorNodes,
+                kNoActors, kRadius, 0.7F, visit) && seen.empty(),
+        "the same floor, a low ceiling or a missing floor never reaches the controller");
+    std::vector<Node> nodes;
+    for (int x = 19; x >= 10; --x)
+        nodes.push_back({{static_cast<float>(x), 0.0F, 0.0F}});
+    Check(!TryLowerMountedStart(room, kLedgeStart, nodes, kNoActors, kRadius, 0.7F, visit) &&
+            seen == std::vector<float>{10, 11, 12, 13, 14, 15, 16, 17},
+        "only eight nearest candidates reach the walk trial even in reverse input order");
+    seen.clear();
+    nodes.assign(2048U, Node{{std::numeric_limits<float>::quiet_NaN(), 0, 0}});
+    nodes.push_back(kFloorNodes[2]);
+    Check(!TryLowerMountedStart(room, kLedgeStart, nodes, kNoActors, kRadius, 0.7F, visit) &&
+            seen.empty(), "invalid entries and nodes beyond the retained range are ignored");
+}
+
 void TestRawFloorNodesRecoverFromHighLedge()
 {
     const auto bvh = MakeRoom();
@@ -369,6 +406,7 @@ void TestGroundContactGuards()
 
 int main()
 {
+    TestLowerWalkCandidates();
     TestRawFloorNodesRecoverFromHighLedge();
     TestSupportedRoomFloorIsPreserved();
     TestEmptyAndMalformedNodes();

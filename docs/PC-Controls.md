@@ -193,11 +193,18 @@ index, it then tests two seconds of forward travel on a copy of the player.
 If the route stalls or loses ground contact, it checks other directions
 in 15-degree steps, favoring smaller turns with room behind the player.
 If every direction fails, it tests halfway between those headings for a
-narrow opening. If that also fails, the earlier heading stays in effect.
+narrow opening.
 
-Only the automatic starting direction can change during this second
-check. Explicit scene placements and restored camera angles keep their
-own settings. The viewer can still start on a narrow ledge or near a wall.
+When no heading works, an offline viewer starting on a high surface can
+try up to eight nearby points on a lower floor. It checks for a clear
+camera, room around the player and a supported route past the green
+marker. Patrols keep their original positions. If the checks fail,
+the earlier start stays in effect. Explicit scene placements stay fixed.
+
+For example, a new offline visit to Minsk can start on the street.
+Continue or F7 with a compatible rooftop save returns you to the roof
+with your saved view and zone progress. F6 after a restore keeps that
+layout. Starting fresh and pressing F6 replaces the save in that slot.
 
 The mounted viewer adjusts how far you can see based on the visual map
 bounds. When you fly outside those bounds, the range can increase in
