@@ -229,6 +229,11 @@ materials. Resident textures reached the GPU. A missing material or an upload
 that exceeded the GPU budget uses neutral shading without borrowing another
 surface's image. Fallback counts refer to source meshes, before batching.
 
+**MIPS** counts smaller texture images loaded from the same material for
+sampling at a distance. It excludes the base textures. An amber count means
+some valid smaller images could not be uploaded. The viewer prioritizes
+base textures when the available memory is tight.
+
 The audio section counts the last successful search. The viewer tries eight
 clips first, then up to 32 and finally up to 128. The search widens only
 when more entries exist and fewer than two clips qualify. If the wider read

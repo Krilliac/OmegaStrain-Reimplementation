@@ -419,6 +419,189 @@ enum class CheckerSwatch
     return 0;
 }
 
+// Synthetic explicit mip payloads, sampled through the existing textured DXIL pipeline.
+// On the 8x8 readback target an 8x8 base with UV scales 1/2/4 requests LOD 0/1/2.
+// Scale 16 requests LOD 4, beyond this deliberately partial chain's final LOD 2.
+// Solid colors make addressing/filtering within a level irrelevant to the proof.
+[[nodiscard]] int RunExplicitMipCase(const omega::app::SdlPlatformService& platform)
+{
+    constexpr std::size_t kBaseBytes = 8U * 8U * 4U;
+    constexpr std::size_t kChainBytes = kBaseBytes + 4U * 4U * 4U + 2U * 2U * 4U;
+    constexpr std::uint64_t kQuadBytes = 4U * 12U + 6U * 4U + 4U * 8U;
+    auto created_host = omega::app::SdlGpuHost::Create(platform, false,
+        omega::runtime::RenderTexturePoolConfig{
+            .slot_capacity = 1U,
+            .maximum_resident_logical_bytes = kChainBytes,
+        },
+        omega::runtime::RenderMeshPoolConfig{
+            .slot_capacity = 1U,
+            .maximum_resident_positions = 4U,
+            .maximum_resident_triangle_indices = 6U,
+            .maximum_resident_logical_bytes = kQuadBytes,
+        });
+    if (!created_host)
+        return Fail("explicit mip host creation failed", created_host.error());
+    auto host = std::move(*created_host);
+    const std::string driver(host.driver_name());
+    if (driver != "direct3d12")
+    {
+        std::cout << "omega_sdl_gpu_mesh_smoke: EXPLICIT MIP CASE SKIPPED (driver=" << driver
+                  << " has no DXIL textured pipeline; mip sampling is unverified here)\n";
+        return 0;
+    }
+
+    const auto solid_pixels = [](auto& pixels, const std::size_t channel) {
+        for (std::size_t offset = 0U; offset < pixels.size(); offset += 4U)
+        {
+            pixels[offset + channel] = std::byte{255U};
+            pixels[offset + 3U] = std::byte{255U};
+        }
+    };
+    std::array<std::byte, kBaseBytes> red_pixels{};
+    std::array<std::byte, kBaseBytes> green_base_pixels{};
+    std::array<std::byte, 4U * 4U * 4U> green_pixels{};
+    std::array<std::byte, 2U * 2U * 4U> blue_pixels{};
+    solid_pixels(red_pixels, 0U);
+    solid_pixels(green_base_pixels, 1U);
+    solid_pixels(green_pixels, 1U);
+    solid_pixels(blue_pixels, 2U);
+
+    constexpr std::array<omega::asset::Float3IR, 4U> positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.5F},
+    };
+    constexpr std::array<std::uint32_t, 6U> indices{0U, 1U, 2U, 0U, 2U, 3U};
+    auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+    auto& packet = *packet_storage;
+    packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+    const auto check_sample = [&](const omega::runtime::RenderTextureHandle texture,
+                                  const float scale, const CheckerSwatch expected) -> bool {
+        const std::array uvs{
+            std::array<float, 2U>{0.0F, 0.0F},
+            std::array<float, 2U>{scale, 0.0F},
+            std::array<float, 2U>{scale, scale},
+            std::array<float, 2U>{0.0F, scale},
+        };
+        auto quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+            .positions = positions,
+            .triangle_indices = indices,
+            .uvs = uvs,
+        });
+        if (!quad)
+        {
+            (void)Fail("explicit mip quad upload failed", quad.error());
+            return false;
+        }
+        const std::array commands{
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *quad,
+                .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+                .color = {.red = 255U, .green = 0U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = texture,
+            },
+        };
+        auto list = omega::runtime::RenderMeshDrawList::Create(commands);
+        if (!list)
+        {
+            (void)Fail("explicit mip draw-list creation failed");
+            return false;
+        }
+        packet.mesh_draw_list = *list;
+        auto readback =
+            omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+        if (!readback)
+        {
+            (void)Fail("explicit mip readback failed", readback.error());
+            return false;
+        }
+        for (std::size_t index = 0U; index < readback->size(); ++index)
+        {
+            const auto actual = ClassifyCheckerPixel((*readback)[index]);
+            if (actual != expected)
+            {
+                std::cerr << "omega_sdl_gpu_mesh_smoke: explicit mip UV scale=" << scale
+                          << " pixel=" << index << " expected=" << CheckerSwatchName(expected)
+                          << " actual=" << CheckerSwatchName(actual) << '\n';
+                return false;
+            }
+        }
+        if (auto released = host.ReleaseRenderMesh(*quad); !released)
+        {
+            (void)Fail("explicit mip quad release failed", released.error());
+            return false;
+        }
+        packet.mesh_draw_list = {};
+        return true;
+    };
+
+    // Empty lower_levels keeps the original base-only upload/update behavior, including
+    // minification beyond its sole level. Reuse the same slot for the multi-level resource.
+    auto base = host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+        .width = 8U, .height = 8U, .pixels = red_pixels,
+    });
+    if (!base)
+        return Fail("base-only control upload failed", base.error());
+    if (!check_sample(*base, 1.0F, CheckerSwatch::Red) ||
+        !check_sample(*base, 16.0F, CheckerSwatch::Red))
+        return 1;
+    const omega::runtime::Rgba8TextureUploadView green_update{
+        .width = 8U, .height = 8U, .pixels = green_base_pixels,
+    };
+    if (auto updated = host.UpdateRgba8Texture(*base, green_update); !updated)
+        return Fail("base-only control update failed", updated.error());
+    if (!check_sample(*base, 16.0F, CheckerSwatch::Green))
+        return 1;
+    if (auto released = host.ReleaseTexture(*base); !released)
+        return Fail("base-only control release failed", released.error());
+
+    const std::array lower_levels{
+        omega::runtime::Rgba8TextureMipView{
+            .width = 4U, .height = 4U, .pixels = green_pixels,
+        },
+        omega::runtime::Rgba8TextureMipView{
+            .width = 2U, .height = 2U, .pixels = blue_pixels,
+        },
+    };
+    auto mip_texture = host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+        .width = 8U, .height = 8U, .pixels = red_pixels, .lower_levels = lower_levels,
+    });
+    if (!mip_texture)
+        return Fail("explicit mip upload failed", mip_texture.error());
+    const auto uploaded = host.Snapshot();
+    if (uploaded.textures.resident_slots != 1U ||
+        uploaded.textures.resident_logical_bytes != kChainBytes ||
+        uploaded.successful_uploads != 2U ||
+        uploaded.successful_upload_logical_bytes != kBaseBytes + kChainBytes ||
+        uploaded.successful_updates != 1U)
+        return Fail("explicit mip upload did not charge all levels exactly");
+
+    // Even a valid base-sized replacement must reject a multi-level destination; otherwise
+    // lower levels become stale. Check snapshot and subsequent pixels for non-mutation.
+    if (host.UpdateRgba8Texture(*mip_texture, green_update))
+        return Fail("a base-only update of a multi-level texture was accepted");
+    if (host.Snapshot() != uploaded)
+        return Fail("rejected multi-level texture update mutated GPU host state");
+    if (!check_sample(*mip_texture, 1.0F, CheckerSwatch::Red) ||
+        !check_sample(*mip_texture, 2.0F, CheckerSwatch::Green) ||
+        !check_sample(*mip_texture, 4.0F, CheckerSwatch::Blue) ||
+        !check_sample(*mip_texture, 16.0F, CheckerSwatch::Blue))
+        return 1;
+
+    if (auto released = host.ReleaseTexture(*mip_texture); !released)
+        return Fail("explicit mip texture release failed", released.error());
+    if (auto idle = host.WaitForIdle(); !idle)
+        return Fail("explicit mip idle wait failed", idle.error());
+    const auto final = host.Snapshot();
+    if (!TexturePoolIsEmpty(final.textures) || !MeshPoolIsEmpty(final.meshes))
+        return Fail("explicit mip proof left residual texture or mesh residency");
+    std::cout << "omega_sdl_gpu_mesh_smoke: explicit mips passed driver=" << driver
+              << " lod0=red lod1=green lod2=blue lod4=blue base_only=passed update=passed\n";
+    return 0;
+}
+
 // Per-vertex RGB lighting/tint color (slot 3) readback proof.
 //
 // Uploads a white-default textured quad (empty vertex_colors) alongside a dim textured quad
@@ -1197,6 +1380,8 @@ int main()
     // Runs first with its own host so only one GPU device is live at a time.
     if (const int uv_result = RunUvCheckerCase(platform); uv_result != 0)
         return uv_result;
+    if (const int mip_result = RunExplicitMipCase(platform); mip_result != 0)
+        return mip_result;
     if (const int vc_result = RunVertexColorModulationCase(platform); vc_result != 0)
         return vc_result;
     if (const int ac_result = RunAlphaCutoutRevealCase(platform); ac_result != 0)

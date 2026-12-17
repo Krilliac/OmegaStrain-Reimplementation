@@ -199,7 +199,34 @@ GPU publication. Older logs without a coverage line yield only a capped
 
 The optional `scene.materials` section records distinct requested texture
 indices, GPU-resident textures, total visual mesh count and the number using
-neutral fallback shading. The optional `scene.audio` section records examined,
+neutral fallback shading.
+
+For a mounted visual scene, `scene.mips` reports residency of optional lower
+texture images. `textures` counts slots with at least one lower image.
+`levels` excludes the bases. `bytes` counts only the extra RGBA8 texels in
+those resident images. Staging alignment and GPU allocator overhead are
+outside that measurement. `omitted` counts valid candidates left unused by
+the upload budget or a failed upload. Older logs may omit the whole section.
+
+For each matched material, the diagnostic viewer first expands plane zero.
+It then considers consecutive planes in the same block, stopping at the first
+invalid size, unsupported plane or expansion limit. The decoded width and
+height must both halve exactly. Indexed images can switch transfer encoding
+at a smaller size, so comparing raw transfer rectangles alone is insufficient.
+This is an interpretation of the supplied images for PC display. No levels
+are synthesized. A visible base keeps the original alpha cutouts and stops
+before a wholly invisible lower plane. For an entirely sub-threshold base,
+the existing opaque fallback extends to its lower levels.
+
+The base images take priority within each mounted level's upload budget.
+Each full or partial chain uses one texture handle. Dynamic in-place updates
+are restricted to single-level textures. Direct3D 12 requests 4× anisotropic
+filtering for textures with lower levels and falls back to linear mip
+filtering if the optional sampler is unavailable. Run
+`omega_sdl_gpu_mesh_smoke` on Direct3D 12 to exercise color readback at
+several scales. Check its printed driver and skip messages.
+
+The optional `scene.audio` section records examined,
 eligible and bound clips, truncation and read failure status. A truncated
 audio search can still supply usable cues. See [level details](PC-Controls.md#read-level-details).
 

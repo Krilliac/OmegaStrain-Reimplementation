@@ -506,6 +506,12 @@ struct MeshColorRgbF
     float blue = 0.0F;
 };
 
+struct ResolvedAlbedo
+{
+    SDL_GPUTexture* texture = nullptr;
+    bool has_mips = false;
+};
+
 struct ResolvedMeshDraw
 {
     SDL_GPUBuffer* positions = nullptr;
@@ -513,8 +519,7 @@ struct ResolvedMeshDraw
     SDL_GPUBuffer* uvs = nullptr;
     SDL_GPUBuffer* vertex_colors = nullptr;
     std::uint32_t triangle_index_count = 0U;
-    // Resolved backend albedo texture, or nullptr when the draw has no valid texture -> flat path.
-    SDL_GPUTexture* texture = nullptr;
+    ResolvedAlbedo albedo{};
 };
 
 static_assert(sizeof(asset::Float3IR) == sizeof(float) * 3U);
@@ -791,6 +796,7 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
     SDL_GPUBuffer* color_buffer, SDL_GPUGraphicsPipeline* fill_pipeline,
     SDL_GPUGraphicsPipeline* wireframe_pipeline,
     SDL_GPUGraphicsPipeline* textured_pipeline, SDL_GPUSampler* sampler,
+    SDL_GPUSampler* mip_sampler,
     SDL_GPUTexture* depth_texture, const SDL_GPUTextureFormat depth_format) noexcept
 {
     SDL_GPUColorTargetInfo target{};
@@ -825,7 +831,7 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
 
         const bool use_textured =
             draw.raster_mode == runtime::RenderMeshRasterMode::Fill &&
-            resolved.texture != nullptr && textured_pipeline != nullptr &&
+            resolved.albedo.texture != nullptr && textured_pipeline != nullptr &&
             sampler != nullptr;
         SDL_GPUGraphicsPipeline* pipeline =
             use_textured ? textured_pipeline
@@ -836,8 +842,8 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         if (use_textured)
         {
             const SDL_GPUTextureSamplerBinding texture_binding{
-                .texture = resolved.texture,
-                .sampler = sampler,
+                .texture = resolved.albedo.texture,
+                .sampler = resolved.albedo.has_mips && mip_sampler ? mip_sampler : sampler,
             };
             SDL_BindGPUFragmentSamplers(pass, 0U, &texture_binding, 1U);
         }
@@ -1003,6 +1009,11 @@ struct SdlGpuHost::Impl
                 SDL_ReleaseGPUSampler(device, mesh_sampler);
                 mesh_sampler = nullptr;
             }
+            if (mesh_mip_sampler != nullptr)
+            {
+                SDL_ReleaseGPUSampler(device, mesh_mip_sampler);
+                mesh_mip_sampler = nullptr;
+            }
             if (mesh_depth_texture != nullptr)
             {
                 SDL_ReleaseGPUTexture(device, mesh_depth_texture);
@@ -1044,6 +1055,7 @@ struct SdlGpuHost::Impl
     // Textured fill pipeline and sampler (null fail-soft on backends without DXIL).
     SDL_GPUGraphicsPipeline* mesh_textured_pipeline = nullptr;
     SDL_GPUSampler* mesh_sampler = nullptr;
+    SDL_GPUSampler* mesh_mip_sampler = nullptr;
     SDL_GPUTextureFormat mesh_pipeline_format = SDL_GPU_TEXTUREFORMAT_INVALID;
     // Depth-stencil format resolved once at device setup so pipelines and depth textures agree.
     SDL_GPUTextureFormat mesh_depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -1079,20 +1091,20 @@ struct SdlGpuHost::Impl
     std::vector<MeshColorRgbF> mesh_color_scratch;
 
     // Resolves an optional mesh-draw albedo texture handle to its backend
-    // texture. Fail-soft: an invalid/stale handle returns nullptr so the draw
+    // texture. An invalid/stale handle returns an empty result so the draw
     // uses the flat pipeline instead of failing the frame.
-    [[nodiscard]] SDL_GPUTexture* ResolveTextureSlot(
+    [[nodiscard]] ResolvedAlbedo ResolveTextureSlot(
         const runtime::RenderTextureHandle& handle) noexcept
     {
         if (!handle.valid())
-            return nullptr;
+            return {};
         auto metadata = texture_pool.Get(handle);
         if (!metadata)
-            return nullptr;
+            return {};
         const std::uint32_t slot_index = metadata->handle.slot_index;
         if (slot_index >= texture_slots.size())
-            return nullptr;
-        return texture_slots[slot_index];
+            return {};
+        return {texture_slots[slot_index], metadata->mip_count > 1U};
     }
 
     [[nodiscard]] std::expected<void, std::string> EnsureMeshPipelines(
@@ -1262,8 +1274,21 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
                 .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
                 .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
                 .address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+                // A zero-initialized upper clamp forces every sample to the
+                // base image. The texture view clamps partial chains again.
+                .max_lod = static_cast<float>(runtime::kMaximumRenderTextureMipCount - 1U),
             };
             mesh_sampler = SDL_CreateGPUSampler(device, &sampler_info);
+            // Grazing views can cover many texels along only one axis.
+            // Limit filtering to supplied chains and keep the ordinary
+            // trilinear sampler as a fallback if the backend declines it.
+            if (mesh_sampler && driver == "direct3d12")
+            {
+                auto filtered = sampler_info;
+                filtered.enable_anisotropy = true;
+                filtered.max_anisotropy = 4.0F;
+                mesh_mip_sampler = SDL_CreateGPUSampler(device, &filtered);
+            }
         }
 
         if (!same_format && (mesh_fill_pipeline != nullptr ||
@@ -1399,10 +1424,32 @@ std::expected<runtime::RenderTextureHandle, std::string> SdlGpuHost::UploadRgba8
         {
             return std::unexpected("render texture backend slot invariant failed");
         }
-        if (upload.pixels.size() > std::numeric_limits<std::uint32_t>::max())
+        // Pack the whole chain into one copy pass. D3D12 can copy directly
+        // from a 512-byte-aligned offset with a 256-byte-aligned row pitch.
+        // Padding is transient, never included in resident pixel accounting.
+        struct PlaneCopy
         {
-            return std::unexpected(
-                "render texture upload exceeds the SDL transfer-buffer size limit");
+            std::uint32_t offset;
+            std::uint32_t pitch;
+        };
+        std::array<PlaneCopy, runtime::kMaximumRenderTextureMipCount> copies{};
+        const auto level_at = [&](std::uint32_t i) noexcept {
+            return i == 0U
+                ? runtime::Rgba8TextureMipView{upload.width, upload.height, upload.pixels}
+                : upload.lower_levels[i - 1U];
+        };
+        constexpr std::uint64_t max_transfer = std::numeric_limits<std::uint32_t>::max();
+        std::uint64_t transfer_bytes = 0U;
+        for (std::uint32_t i = 0U; i < reservation->mip_count; ++i)
+        {
+            const auto image = level_at(i);
+            const std::uint64_t row = 4ULL * image.width;
+            const auto pitch = reservation->mip_count > 1U ? (row + 255ULL) & ~255ULL : row;
+            const auto start = (transfer_bytes + 511ULL) & ~511ULL;
+            if (start > max_transfer || pitch > (max_transfer - start) / image.height)
+                return std::unexpected("render texture upload exceeds the SDL transfer-buffer size limit");
+            copies[i] = {static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(pitch)};
+            transfer_bytes = start + pitch * image.height;
         }
 
         const SDL_GPUTextureCreateInfo texture_info{
@@ -1412,7 +1459,7 @@ std::expected<runtime::RenderTextureHandle, std::string> SdlGpuHost::UploadRgba8
             .width = reservation->width,
             .height = reservation->height,
             .layer_count_or_depth = 1,
-            .num_levels = 1,
+            .num_levels = reservation->mip_count,
             .sample_count = SDL_GPU_SAMPLECOUNT_1,
             .props = 0,
         };
@@ -1423,7 +1470,7 @@ std::expected<runtime::RenderTextureHandle, std::string> SdlGpuHost::UploadRgba8
 
         const SDL_GPUTransferBufferCreateInfo transfer_info{
             .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-            .size = static_cast<std::uint32_t>(upload.pixels.size()),
+            .size = static_cast<std::uint32_t>(transfer_bytes),
             .props = 0,
         };
         SDL_GPUTransferBuffer* transfer =
@@ -1435,7 +1482,17 @@ std::expected<runtime::RenderTextureHandle, std::string> SdlGpuHost::UploadRgba8
         void* mapped = SDL_MapGPUTransferBuffer(impl_->device, transfer, false);
         if (mapped == nullptr)
             return std::unexpected(SdlError("render texture transfer-buffer map"));
-        std::memcpy(mapped, upload.pixels.data(), upload.pixels.size());
+        for (std::uint32_t i = 0U; i < reservation->mip_count; ++i)
+        {
+            const auto image = level_at(i);
+            auto* const dst = static_cast<std::byte*>(mapped) + copies[i].offset;
+            const auto row = static_cast<std::size_t>(image.width) * 4U;
+            if (row == copies[i].pitch)
+                std::memcpy(dst, image.pixels.data(), image.pixels.size());
+            else
+                for (std::size_t y = 0U; y < image.height; ++y)
+                    std::memcpy(dst + y * copies[i].pitch, image.pixels.data() + y * row, row);
+        }
         SDL_UnmapGPUTransferBuffer(impl_->device, transfer);
 
         SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(impl_->device);
@@ -1452,24 +1509,23 @@ std::expected<runtime::RenderTextureHandle, std::string> SdlGpuHost::UploadRgba8
             return std::unexpected(std::move(error));
         }
 
-        const SDL_GPUTextureTransferInfo source{
-            .transfer_buffer = transfer,
-            .offset = 0,
-            .pixels_per_row = reservation->width,
-            .rows_per_layer = reservation->height,
-        };
-        const SDL_GPUTextureRegion destination{
-            .texture = texture,
-            .mip_level = 0,
-            .layer = 0,
-            .x = 0,
-            .y = 0,
-            .z = 0,
-            .w = reservation->width,
-            .h = reservation->height,
-            .d = 1,
-        };
-        SDL_UploadToGPUTexture(copy, &source, &destination, false);
+        for (std::uint32_t i = 0U; i < reservation->mip_count; ++i)
+        {
+            const auto image = level_at(i);
+            const SDL_GPUTextureTransferInfo source{
+                .transfer_buffer = transfer,
+                .offset = copies[i].offset,
+                .pixels_per_row = copies[i].pitch / 4U,
+                .rows_per_layer = image.height,
+            };
+            const SDL_GPUTextureRegion destination{
+                .texture = texture,
+                .mip_level = i,
+                .layer = 0, .x = 0, .y = 0, .z = 0,
+                .w = image.width, .h = image.height, .d = 1,
+            };
+            SDL_UploadToGPUTexture(copy, &source, &destination, false);
+        }
         SDL_EndGPUCopyPass(copy);
         if (!command_guard.Submit())
             return std::unexpected(SdlError("render texture command-buffer submit"));
@@ -1521,7 +1577,8 @@ std::expected<void, std::string> SdlGpuHost::UpdateRgba8Texture(
             SaturatingIncrement(impl_->rejected_nondefault_texture_handles);
             return std::unexpected("render texture backend slot invariant failed during update");
         }
-        if (upload.width != metadata->width || upload.height != metadata->height ||
+        if (metadata->mip_count != 1U || !upload.lower_levels.empty() ||
+            upload.width != metadata->width || upload.height != metadata->height ||
             upload.pixels.size() != metadata->logical_bytes)
         {
             return std::unexpected("render texture update view does not match resident metadata");
@@ -2407,7 +2464,7 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
                 .uvs = mesh.uvs,
                 .vertex_colors = mesh.vertex_colors,
                 .triangle_index_count = mesh.triangle_index_count,
-                .texture = impl_->ResolveTextureSlot(draw.texture),
+                .albedo = impl_->ResolveTextureSlot(draw.texture),
             });
             colors.push_back(ToMeshColor(draw.color));
             switch (draw.raster_mode)
@@ -2611,7 +2668,7 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
                       resolved_draws.data(), mesh_draws.size()},
                   impl_->mesh_color_buffer, impl_->mesh_fill_pipeline,
                   impl_->mesh_wireframe_pipeline, impl_->mesh_textured_pipeline,
-                  impl_->mesh_sampler, mesh_depth, impl_->mesh_depth_format);
+                  impl_->mesh_sampler, impl_->mesh_mip_sampler, mesh_depth, impl_->mesh_depth_format);
         if (!recorded_target)
         {
             SetSdlErrorBounded(post_acquire_error, "mesh readback render-pass begin");
@@ -2813,7 +2870,7 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                 .uvs = mesh.uvs,
                 .vertex_colors = mesh.vertex_colors,
                 .triangle_index_count = mesh.triangle_index_count,
-                .texture = impl_->ResolveTextureSlot(draw.texture),
+                .albedo = impl_->ResolveTextureSlot(draw.texture),
             });
             mesh_colors.push_back(ToMeshColor(draw.color));
             switch (draw.raster_mode)
@@ -2991,7 +3048,7 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                                                    impl_->mesh_fill_pipeline,
                                                    impl_->mesh_wireframe_pipeline,
                                                    impl_->mesh_textured_pipeline,
-                                                   impl_->mesh_sampler, mesh_depth,
+                                                   impl_->mesh_sampler, impl_->mesh_mip_sampler, mesh_depth,
                                                    impl_->mesh_depth_format);
             if (!recorded_target)
             {
@@ -3069,6 +3126,11 @@ bool SdlGpuHost::RelativeMouseMode() const noexcept
 runtime::RenderTexturePoolSnapshot SdlGpuHost::TextureSnapshot() const noexcept
 {
     return impl_->texture_pool.Snapshot();
+}
+
+std::uint64_t SdlGpuHost::AvailableTextureBytes() const noexcept
+{
+    return impl_->texture_pool.AvailableLogicalBytes();
 }
 
 runtime::RenderMeshPoolSnapshot SdlGpuHost::MeshSnapshot() const noexcept

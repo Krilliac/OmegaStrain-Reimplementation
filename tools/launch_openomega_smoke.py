@@ -268,6 +268,28 @@ def _validate_native_launch(
             raise SmokeHarnessError("native material coverage counts inconsistent")
         scene["materials"] = {"requested": requested, "resident": resident,
             "meshes": meshes, "fallback": fallback}
+    mip_prefix = " INFO sandbox_3d: level mip coverage"
+    mip_lines = [line.split(mip_prefix, 1)[1] for line in err_lines if mip_prefix in line]
+    if len(mip_lines) > 1:
+        raise SmokeHarnessError("native mip coverage summary ambiguous")
+    if mip_lines:
+        mips = re.fullmatch(
+            r": textures=([0-9]{1,10}) levels=([0-9]{1,12}) "
+            r"bytes=([0-9]{1,20}) omitted=([0-9]{1,12})", mip_lines[0]
+        )
+        if mips is None:
+            raise SmokeHarnessError("native mip coverage summary malformed")
+        textures, levels, lower_bytes, omitted = (int(mips[i]) for i in (1, 2, 3, 4))
+        # Only resident lower planes count toward levels and logical RGBA8 bytes.
+        # Omitted validated planes may belong to slots beyond the resident set.
+        if ("materials" not in scene or scene.get("renderer") != "visual"
+                or textures > resident or not textures <= levels <= 31 * textures
+                or lower_bytes > (1 << 64) - 1 or lower_bytes % 4
+                or (levels == 0 and lower_bytes != 0) or lower_bytes < 4 * levels
+                or levels + omitted > 31 * requested):
+            raise SmokeHarnessError("native mip coverage counts inconsistent")
+        scene["mips"] = {"textures": textures, "levels": levels,
+            "bytes": lower_bytes, "omitted": omitted}
     return scene
 
 

@@ -2,6 +2,7 @@
 #include "omega/content/level_render_bridge.h"
 #include "omega/retail/frontend_tdx_decoder.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -229,6 +230,221 @@ void TestExpandPacked24()
     Check(bgr.has_value() &&
               bgr->rgba8_pixels == std::vector<std::uint8_t>({30, 20, 10, 255, 60, 50, 40, 255}),
           "Packed24 BGR swaps R and B accurately");
+}
+
+void TestDiagnosticMipLevels()
+{
+    // Local fixture owns its source bytes; dimensions are texels, color is RGB.
+    const auto make_plane = [](const std::uint32_t width, const std::uint32_t height,
+                               const std::byte color) {
+        TextureStoragePlaneIR plane;
+        plane.width = width;
+        plane.height = height;
+        plane.element_encoding = TextureTransferElementEncoding::Packed24;
+        plane.bytes.assign(static_cast<std::size_t>(width) * height * 3U, color);
+        return plane;
+    };
+    TextureStorageIR storage;
+    storage.sample_encoding = TextureSampleEncoding::Packed24;
+    storage.blocks.resize(1U);
+    storage.blocks[0].planes = {make_plane(8U, 8U, std::byte{10}),
+                                make_plane(4U, 4U, std::byte{20}),
+                                make_plane(2U, 2U, std::byte{30}),
+                                make_plane(1U, 1U, std::byte{40})};
+    DiagnosticProjectionPolicy policy;
+    policy.packed24_rgb_order = DiagnosticRgbOrder::Rgb;
+    const auto expanded = ExpandTextureStorageToRgba8(storage, policy);
+    Check(expanded.has_value(), "mip fixture base expands");
+    if (!expanded)
+        return;
+    const auto& base = *expanded;
+    const auto levels = ExpandDiagnosticMipLevels(storage, policy, base);
+    Check(levels.size() == 3U, "mip chain excludes base and reaches one texel");
+    if (levels.size() == 3U)
+    {
+        for (std::size_t index = 0U; index < levels.size(); ++index)
+        {
+            const auto& level = levels[index];
+            Check(level.width == (4U >> index) && level.height == (4U >> index),
+                  "mip dimensions halve in source order");
+            bool colors_match = true;
+            for (std::size_t pixel = 0U; pixel < level.rgba8_pixels.size(); pixel += 4U)
+                colors_match = colors_match &&
+                    level.rgba8_pixels[pixel] == 20U + index * 10U &&
+                    level.rgba8_pixels[pixel + 1U] == 20U + index * 10U &&
+                    level.rgba8_pixels[pixel + 2U] == 20U + index * 10U &&
+                    level.rgba8_pixels[pixel + 3U] == 255U;
+            Check(colors_match, "mip ordered colors are decoded with unchanged policy");
+        }
+    }
+    LevelRenderBridgeLimits limits;
+    limits.max_output_bytes = 340U;
+    limits.max_texture_pixels = 85U;
+    Check(ExpandDiagnosticMipLevels(storage, policy, base, limits).size() == 3U,
+          "mip cumulative byte and pixel budgets accept exact full chain");
+    limits.max_output_bytes = 320U;
+    Check(ExpandDiagnosticMipLevels(storage, policy, base, limits).size() == 1U,
+          "mip exact byte budget retains one lower level");
+    limits.max_output_bytes = 319U;
+    Check(ExpandDiagnosticMipLevels(storage, policy, base, limits).empty(),
+          "mip byte budget includes base");
+    limits = {};
+    limits.max_texture_pixels = 84U;
+    Check(ExpandDiagnosticMipLevels(storage, policy, base, limits).size() == 2U,
+          "mip cumulative pixel budget retains valid prefix");
+    limits.max_texture_pixels = 79U;
+    Check(ExpandDiagnosticMipLevels(storage, policy, base, limits).empty(),
+          "mip pixel budget includes base");
+    limits.max_texture_pixels = 63U;
+    Check(ExpandDiagnosticMipLevels(storage, policy, base, limits).empty(),
+          "mip over-budget base rejected");
+    limits = {};
+    limits.max_output_bytes = 0U;
+    Check(ExpandDiagnosticMipLevels(storage, policy, base, limits).empty(),
+          "mip invalid limits rejected");
+
+    auto bad_base = base;
+    bad_base.rgba8_pixels.pop_back();
+    Check(ExpandDiagnosticMipLevels(storage, policy, bad_base).empty(),
+          "mip non-tight base rejected");
+    bad_base = base;
+    bad_base.width = 0U;
+    Check(ExpandDiagnosticMipLevels(storage, policy, bad_base).empty(),
+          "mip zero base dimension rejected");
+    bad_base = base;
+    bad_base.width = 4U;
+    bad_base.height = 16U;
+    Check(ExpandDiagnosticMipLevels(storage, policy, bad_base).empty(),
+          "mip base shape must match selected primary plane");
+    auto bad_policy = policy;
+    bad_policy.plane_index = 1U;
+    Check(ExpandDiagnosticMipLevels(storage, bad_policy, base).empty(),
+          "mip only accepts a primary-plane base");
+    bad_policy = policy;
+    bad_policy.block_index = 1U;
+    Check(ExpandDiagnosticMipLevels(storage, bad_policy, base).empty(),
+          "mip missing selected block rejected");
+    bad_policy = {};
+    Check(ExpandDiagnosticMipLevels(storage, bad_policy, base).empty(),
+          "mip lower expansion policy failure stops chain");
+
+    auto partial = storage;
+    partial.blocks[0].planes.resize(2U);
+    partial.blocks.push_back(storage.blocks[0]);
+    Check(ExpandDiagnosticMipLevels(partial, policy, base).size() == 1U,
+          "mip missing tail preserves prefix without reading secondary block");
+    partial.blocks[0].planes.resize(1U);
+    Check(ExpandDiagnosticMipLevels(partial, policy, base).empty(),
+          "mip secondary block never supplies missing lower planes");
+    bad_policy = policy;
+    bad_policy.block_index = 1U;
+    Check(ExpandDiagnosticMipLevels(partial, bad_policy, base).size() == 3U,
+          "mip honors explicitly chosen secondary block");
+    partial.blocks[0].planes.clear();
+    Check(ExpandDiagnosticMipLevels(partial, policy, base).empty(),
+          "mip missing primary plane rejected");
+    partial.blocks.clear();
+    Check(ExpandDiagnosticMipLevels(partial, policy, base).empty(),
+          "mip missing storage blocks rejected");
+
+    partial = storage;
+    partial.blocks[0].planes[2].bytes.pop_back();
+    Check(ExpandDiagnosticMipLevels(partial, policy, base).size() == 1U,
+          "mip malformed lower plane preserves validated prefix");
+    partial = storage;
+    partial.blocks[0].planes[1].bytes.clear();
+    Check(ExpandDiagnosticMipLevels(partial, policy, base).empty(),
+          "mip malformed first lower plane prevents skipping to later planes");
+    partial = storage;
+    partial.blocks[0].planes[2] = make_plane(1U, 1U, std::byte{50});
+    Check(ExpandDiagnosticMipLevels(partial, policy, base).size() == 1U,
+          "mip dimension gap stops at first mismatch");
+    partial = storage;
+    partial.blocks[0].planes[2] = make_plane(4U, 4U, std::byte{50});
+    Check(ExpandDiagnosticMipLevels(partial, policy, base).size() == 1U,
+          "mip repeated dimensions stop chain");
+    partial = storage;
+    partial.blocks[0].planes[2].height = 0U;
+    Check(ExpandDiagnosticMipLevels(partial, policy, base).size() == 1U,
+          "mip zero lower dimension stops chain");
+    partial = storage;
+    partial.blocks[0].planes[2].element_encoding = TextureTransferElementEncoding::Packed8;
+    Check(ExpandDiagnosticMipLevels(partial, policy, base).size() == 1U,
+          "mip unsupported lower encoding preserves prefix");
+    partial = storage;
+    partial.blocks[0].planes = {make_plane(6U, 4U, std::byte{10}),
+                                make_plane(3U, 2U, std::byte{20}),
+                                make_plane(1U, 1U, std::byte{30})};
+    const auto odd_base = ExpandTextureStorageToRgba8(partial, policy);
+    Check(odd_base && ExpandDiagnosticMipLevels(partial, policy, *odd_base).size() == 1U,
+          "mip odd dimensions stop after valid partial chain");
+    partial.blocks[0].planes = {make_plane(8U, 1U, std::byte{10}),
+                                make_plane(4U, 1U, std::byte{20})};
+    const auto flat_base = ExpandTextureStorageToRgba8(partial, policy);
+    Check(flat_base && ExpandDiagnosticMipLevels(partial, policy, *flat_base).empty(),
+          "mip dimension below two stops chain");
+
+    for (const bool indexed4 : {false, true})
+    {
+        TextureStorageIR indexed;
+        indexed.width = 8U;
+        indexed.height = 8U;
+        indexed.sample_encoding = indexed4 ? TextureSampleEncoding::Indexed4
+                                           : TextureSampleEncoding::Indexed8;
+        indexed.blocks.resize(1U);
+        auto& block = indexed.blocks[0];
+        block.planes = {make_plane(8U, 8U, std::byte{0}),
+                        make_plane(2U, indexed4 ? 1U : 2U, std::byte{0}),
+                        make_plane(2U, 2U, std::byte{0}),
+                        make_plane(1U, 1U, std::byte{0})};
+        for (auto& plane : block.planes)
+        {
+            plane.element_encoding = indexed4 ? TextureTransferElementEncoding::Packed4
+                                               : TextureTransferElementEncoding::Packed8;
+            const std::size_t pixels = static_cast<std::size_t>(plane.width) * plane.height;
+            plane.bytes.assign(indexed4 ? (pixels + 1U) / 2U : pixels, std::byte{0});
+        }
+        block.planes[1].element_encoding = TextureTransferElementEncoding::Packed32;
+        block.planes[1].bytes.assign(indexed4 ? 8U : 16U, std::byte{0});
+        TexturePaletteStorageIR palette;
+        palette.width = indexed4 ? 4U : 16U;
+        palette.height = indexed4 ? 4U : 16U;
+        palette.entries.assign(indexed4 ? 16U : 256U,
+                               {std::byte{9}, std::byte{8}, std::byte{7}, std::byte{6}});
+        block.palette = std::move(palette);
+        DiagnosticProjectionPolicy indexed_policy;
+        indexed_policy.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+        indexed_policy.indexed_alpha_scale = DiagnosticAlphaScale::Opaque255;
+        indexed_policy.indexed8_palette_order = DiagnosticPaletteOrder::Linear;
+        indexed_policy.indexed4_nibble_order = DiagnosticNibbleOrder::LowNibbleFirst;
+        indexed_policy.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Ps2GsPsmct32;
+        const auto indexed_base = ExpandTextureStorageToRgba8(indexed, indexed_policy);
+        Check(indexed_base.has_value(), "mip indexed transition fixture base expands");
+        if (!indexed_base)
+            continue;
+        const auto indexed_levels = ExpandDiagnosticMipLevels(indexed, indexed_policy, *indexed_base);
+        // Packed4 requires an even texel count. A final 1x1 Packed4 plane
+        // is intentionally malformed and must preserve the 4x4, 2x2 prefix.
+        const std::size_t expected_levels = indexed4 ? 2U : 3U;
+        Check(indexed_levels.size() == expected_levels,
+              "mip decoded halves survive direct/upload/direct transfer encoding changes");
+        if (indexed_levels.size() == expected_levels)
+        {
+            auto last_policy = indexed_policy;
+            last_policy.plane_index = 3U;
+            const auto last = ExpandTextureStorageToRgba8(indexed, last_policy);
+            Check(indexed4 ? (!last && last.error().code ==
+                                          LevelRenderBridgeErrorCode::MalformedStorage)
+                           : (last && *last == indexed_levels.back()),
+                  "1x1 terminal plane follows the selected transfer encoding contract");
+            const std::vector<std::uint8_t> pixel{9, 8, 7, 255};
+            Check(indexed_levels[0].width == 4U && indexed_levels[0].height == 4U &&
+                      indexed_levels[1].width == 2U && indexed_levels[1].height == 2U &&
+                      indexed_levels.back().rgba8_pixels.size() == (indexed4 ? 16U : 4U) &&
+                      std::equal(pixel.begin(), pixel.end(), indexed_levels.back().rgba8_pixels.begin()),
+                  "mip transfer transitions preserve projected shape and palette policy");
+        }
+    }
 }
 
 void TestExpandIndexed8()
@@ -1841,6 +2057,7 @@ int main()
     TestBuildLevelRenderMeshes();
     TestVertexColorPropagationAndValidation();
     TestExpandPacked24();
+    TestDiagnosticMipLevels();
     TestExpandIndexed8();
     TestExpandIndexed4AndLimits();
     TestOutOfRangeEnumsAndTextureStoreLookup();

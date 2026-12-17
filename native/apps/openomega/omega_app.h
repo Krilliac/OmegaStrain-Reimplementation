@@ -257,6 +257,10 @@ struct Sandbox3DSnapshot
     std::uint32_t loaded_level_shared_cell_count = 0U;
     std::uint32_t loaded_level_texture_count = 0U;
     std::uint32_t requested_texture_count = 0U;
+    std::uint32_t mip_texture_count = 0U;
+    std::uint32_t mip_level_count = 0U;
+    std::uint64_t mip_logical_bytes = 0U;
+    std::uint32_t mip_omitted_count = 0U;
     std::uint32_t fallback_visual_mesh_count = 0U;
     bool uses_loaded_level_audio = false;
     std::uint32_t loaded_level_audio_clip_count = 0U;
@@ -1060,6 +1064,10 @@ private:
         std::uint32_t loaded_level_shared_cell_count = 0U;
         std::uint32_t loaded_level_texture_count = 0U;
         std::uint32_t requested_texture_count = 0U;
+        std::uint32_t mip_texture_count = 0U;
+        std::uint32_t mip_level_count = 0U;
+        std::uint64_t mip_logical_bytes = 0U;
+        std::uint32_t mip_omitted_count = 0U;
         std::uint32_t fallback_visual_mesh_count = 0U;
         bool uses_loaded_level_audio = false;
         std::uint32_t loaded_level_audio_clip_count = 0U;

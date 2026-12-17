@@ -3036,3 +3036,36 @@ In a resized window the native click sequence rejected the letterbox and
 column gap, changed the secondary Jump binding, wrote a private test file
 and discarded a subsequent clear. All 19 images agreed between the two
 mounts. See E-0181 and [PC controls](PC-Controls.md#change-pc-controls).
+
+## W40 · Mounted texture detail and rendering coverage
+
+The existing single-image upload left 1,677 smaller images unused on
+750 texture slots across 18 levels. All projected images halved both parent
+dimensions, including 463 transitions where the raw transfer rectangles
+did not halve. Compared with a two-by-two box average of the previous
+level, the mean absolute RGB channel error was 1.21 on a 0–255 scale.
+A horizontally shifted control gave 14.60. This supports the new PC
+interpretation without establishing original hardware sampling rules.
+
+The GPU now receives the validated prefix from the selected block under
+the existing per-texture and global budgets. A partial chain is valid.
+The renderer prioritizes every base image in the load, retries an
+unsuccessful chain upload with just the base and keeps dynamic updates
+single-level. See E-0182, the F1 **MIPS** counter and the optional
+`scene.mips` summary in [DEBUGGING.md](DEBUGGING.md).
+
+In the local owner checks, the 5,351 cells yielded 148,386 visual batches
+and 19,432 empty markers. The 484 cells without visual meshes had no
+geometry headers in their short payloads. Both source types preserved
+5,964,575 positions and UVs and 4,258,221 triangles through 5,585 GPU
+environment draws, using 5,584 base slots. The reported byte total sums
+image sizes across separate runs. Peak GPU memory use was not measured.
+
+At each mounted start, the local comparison held the camera and geometry
+fixed. It compared the center sample for each filter with the average of
+16 subpixel offsets using the base image. Among the 755,943 pixels where
+the tested filters differed, mean absolute RGB channel error fell from
+1.112 for base-only and 1.111 for trilinear to 0.626 for 4× anisotropic
+sampling. All 14 affected views favored the latter. Four were unchanged.
+This measures these camera views against a local reference. No external
+images or owner data are checked in.

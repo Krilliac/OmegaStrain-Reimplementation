@@ -54,6 +54,10 @@ NATIVE_MATERIAL_LOG = (
     "[5] +901ns INFO sandbox_3d: level material coverage: requested=550 "
     "resident=464 meshes=12300 fallback=111\n"
 )
+NATIVE_MIP_LOG = (
+    "[7] +321ns INFO sandbox_3d: level mip coverage: textures=2 "
+    "levels=5 bytes=352 omitted=1\n"
+)
 NATIVE_CELL_LOG = (
     "[3] +789ns INFO sandbox_3d: level cell coverage: renderer=visual drawn=226 shared=226\n"
 )
@@ -679,6 +683,58 @@ class NativeLevelSmokeTests(unittest.TestCase):
             with self.subTest(line=line, coverage=coverage), self.assertRaises(smoke.SmokeHarnessError):
                 smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
                     (ready + coverage + line).encode(), "MINSK", 48)
+
+    def test_native_mip_evidence_is_optional_and_uses_lower_planes_only(self) -> None:
+        evidence = (NATIVE_READY_LOG.replace("textures=361", "textures=464") +
+            NATIVE_CELL_LOG + NATIVE_MATERIAL_LOG)
+        absent = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+            evidence.encode(), "MINSK", 48)
+        self.assertNotIn("mips", absent)
+        for textures, levels, lower_bytes, omitted in (
+                (2, 5, 352, 1), (0, 0, 0, 0), (0, 0, 0, 31 * 550),
+                (464, 464, 4 * 464, 0), (464, 31 * 464, 4 * 31 * 464, 31 * (550 - 464)),
+                (1, 1, (1 << 64) - 4, 0)):
+            line = (f"[7] +321ns INFO sandbox_3d: level mip coverage: textures={textures} "
+                f"levels={levels} bytes={lower_bytes} omitted={omitted}\n")
+            with self.subTest(line=line):
+                scene = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+                    (evidence + line).encode(), "MINSK", 48)
+                self.assertEqual(scene["mips"], {"textures": textures, "levels": levels,
+                    "bytes": lower_bytes, "omitted": omitted})
+                self.assertTrue(all(type(value) is int for value in scene["mips"].values()))
+
+    def test_native_mip_rejects_missing_material_or_visual_evidence(self) -> None:
+        ready = NATIVE_READY_LOG.replace("textures=361", "textures=464")
+        for evidence in (ready, ready + NATIVE_CELL_LOG,
+                ready + NATIVE_CELL_LOG.replace("renderer=visual", "renderer=spatial")):
+            with self.subTest(evidence=evidence), self.assertRaisesRegex(
+                    smoke.SmokeHarnessError, "mip coverage counts inconsistent"):
+                smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+                    (evidence + NATIVE_MIP_LOG).encode(), "MINSK", 48)
+
+    def test_native_mip_rejects_partial_duplicate_and_invalid_counts(self) -> None:
+        evidence = (NATIVE_READY_LOG.replace("textures=361", "textures=464") +
+            NATIVE_CELL_LOG + NATIVE_MATERIAL_LOG)
+        cases = [NATIVE_MIP_LOG * 2]
+        cases += [NATIVE_MIP_LOG.replace(old, new) for old, new in (
+            ("textures=2", "textures=465"), ("textures=2", "textures=0"),
+            ("textures=2", "textures=-1"), ("textures=2", "textures=99999999999"),
+            ("levels=5", "levels=1"), ("levels=5", "levels=63"),
+            ("levels=5", "levels=-1"), ("levels=5", "levels=9999999999999"),
+            ("bytes=352", "bytes=16"), ("bytes=352", "bytes=353"),
+            ("bytes=352", "bytes=0"), ("bytes=352", "bytes=-4"),
+            ("bytes=352", f"bytes={1 << 64}"),
+            ("bytes=352", "bytes=999999999999999999999"),
+            ("omitted=1", "omitted=-1"), ("omitted=1", "omitted=9999999999999"),
+            ("omitted=1", f"omitted={31 * 550 - 4}"),
+            (" omitted=1", ""), ("coverage:", "coverage"),
+            ("omitted=1", "omitted=1 path=private"),
+            ("textures=2 levels=5 bytes=352", "textures=0 levels=0 bytes=4"))]
+        for line in cases:
+            with self.subTest(line=line), self.assertRaisesRegex(
+                    smoke.SmokeHarnessError, "native mip coverage"):
+                smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+                    (evidence + line).encode(), "MINSK", 48)
 
     def test_native_audio_material_report_privacy_and_failed_capture_schema(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

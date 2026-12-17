@@ -9,6 +9,7 @@
 namespace omega::runtime
 {
 inline constexpr std::size_t kMaximumRenderTextureSlotCapacity = 8192U;
+inline constexpr std::uint32_t kMaximumRenderTextureMipCount = 32U;
 
 // Renderer-neutral, non-owning identity. The issuing RenderTexturePool remains the authority for
 // pool membership, publication state, and generation validation. Value initialization is invalid.
@@ -30,13 +31,24 @@ struct RenderTextureHandle
 static_assert(std::is_trivially_copyable_v<RenderTextureHandle>);
 static_assert(std::is_standard_layout_v<RenderTextureHandle>);
 
-// The caller owns the pixels and must keep them alive only for the synchronous Reserve preflight
-// and backend upload. V0 accepts exactly tightly packed RGBA8: width * height * 4 bytes.
+// Non-owning, freely copyable/movable view of caller-owned immutable bytes. The caller keeps the
+// pixels alive through synchronous preflight/upload on the main/render thread.
+struct Rgba8TextureMipView
+{
+    std::uint32_t width = 0U;
+    std::uint32_t height = 0U;
+    std::span<const std::byte> pixels;
+};
+
+// The caller owns the pixels and lower-level descriptors through synchronous Reserve preflight
+// and backend upload. Each level is tightly packed RGBA8: width * height * 4 bytes. Optional lower
+// levels halve each preceding dimension (floor, clamped to one); partial chains are accepted.
 struct Rgba8TextureUploadView
 {
     std::uint32_t width = 0U;
     std::uint32_t height = 0U;
     std::span<const std::byte> pixels;
+    std::span<const Rgba8TextureMipView> lower_levels{};
 };
 
 struct RenderTexturePoolConfig
@@ -124,6 +136,7 @@ struct RenderTextureReservation
     std::uint32_t width = 0U;
     std::uint32_t height = 0U;
     std::uint64_t logical_bytes = 0U;
+    std::uint32_t mip_count = 1U;
 };
 
 struct RenderTextureMetadata
@@ -132,6 +145,7 @@ struct RenderTextureMetadata
     std::uint32_t width = 0U;
     std::uint32_t height = 0U;
     std::uint64_t logical_bytes = 0U;
+    std::uint32_t mip_count = 1U;
 };
 
 struct RenderTexturePoolSnapshot

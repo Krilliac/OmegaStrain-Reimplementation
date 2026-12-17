@@ -37,7 +37,7 @@ constexpr std::uint32_t kNoFreeSlot = std::numeric_limits<std::uint32_t>::max();
 }
 
 [[nodiscard]] std::expected<std::uint64_t, RenderTextureError> ExactRgba8Bytes(
-    const Rgba8TextureUploadView upload) noexcept
+    const Rgba8TextureMipView upload) noexcept
 {
     if (upload.width == 0U || upload.height == 0U)
         return std::unexpected(Error(RenderTextureErrorCode::InvalidImage));
@@ -54,6 +54,37 @@ constexpr std::uint32_t kNoFreeSlot = std::numeric_limits<std::uint32_t>::max();
     if (logical_bytes != static_cast<std::uint64_t>(upload.pixels.size()))
         return std::unexpected(Error(RenderTextureErrorCode::InvalidImage));
     return logical_bytes;
+}
+
+// Pure synchronous preflight of borrowed immutable descriptors; no allocations, pixel reads, or
+// ownership transfer. Checked arithmetic precedes accumulation; traversal is bounded to 32 levels.
+[[nodiscard]] std::expected<std::uint64_t, RenderTextureError> ExactUploadBytes(
+    const Rgba8TextureUploadView upload) noexcept
+{
+    if (upload.lower_levels.size() >= kMaximumRenderTextureMipCount)
+        return std::unexpected(Error(RenderTextureErrorCode::InvalidImage));
+
+    auto total = ExactRgba8Bytes({upload.width, upload.height, upload.pixels});
+    if (!total)
+        return std::unexpected(total.error());
+
+    std::uint32_t width = upload.width;
+    std::uint32_t height = upload.height;
+    for (const auto& level : upload.lower_levels)
+    {
+        if (width == 1U && height == 1U)
+            return std::unexpected(Error(RenderTextureErrorCode::InvalidImage));
+        width = width > 1U ? width / 2U : 1U;
+        height = height > 1U ? height / 2U : 1U;
+        if (level.width != width || level.height != height)
+            return std::unexpected(Error(RenderTextureErrorCode::InvalidImage));
+
+        const auto bytes = ExactRgba8Bytes(level);
+        if (!bytes || *bytes > std::numeric_limits<std::uint64_t>::max() - *total)
+            return std::unexpected(Error(RenderTextureErrorCode::InvalidImage));
+        *total += *bytes;
+    }
+    return total;
 }
 } // namespace
 
@@ -114,7 +145,7 @@ RenderTexturePool::RenderTexturePool(RenderTexturePool&& other) noexcept
 std::expected<RenderTextureReservation, RenderTextureError> RenderTexturePool::Reserve(
     const Rgba8TextureUploadView upload) noexcept
 {
-    auto exact_bytes = ExactRgba8Bytes(upload);
+    auto exact_bytes = ExactUploadBytes(upload);
     if (!exact_bytes)
         return std::unexpected(exact_bytes.error());
     if (identity_ == 0U)
@@ -136,6 +167,7 @@ std::expected<RenderTextureReservation, RenderTextureError> RenderTexturePool::R
     slot.width = upload.width;
     slot.height = upload.height;
     slot.logical_bytes = *exact_bytes;
+    slot.mip_count = 1U + static_cast<std::uint32_t>(upload.lower_levels.size());
     ++reserved_slots_;
     reserved_logical_bytes_ += *exact_bytes;
 
@@ -144,6 +176,7 @@ std::expected<RenderTextureReservation, RenderTextureError> RenderTexturePool::R
         .width = slot.width,
         .height = slot.height,
         .logical_bytes = slot.logical_bytes,
+        .mip_count = slot.mip_count,
     };
 }
 
@@ -154,7 +187,7 @@ std::expected<RenderTextureHandle, RenderTextureError> RenderTexturePool::Publis
         return std::unexpected(Error(RenderTextureErrorCode::InvalidReservation));
     Slot& slot = slots_[reservation.handle.slot_index];
     if (reservation.width != slot.width || reservation.height != slot.height ||
-        reservation.logical_bytes != slot.logical_bytes)
+        reservation.logical_bytes != slot.logical_bytes || reservation.mip_count != slot.mip_count)
     {
         return std::unexpected(Error(RenderTextureErrorCode::InvalidReservation));
     }
@@ -174,7 +207,7 @@ std::expected<void, RenderTextureError> RenderTexturePool::Rollback(
         return std::unexpected(Error(RenderTextureErrorCode::InvalidReservation));
     Slot& slot = slots_[reservation.handle.slot_index];
     if (reservation.width != slot.width || reservation.height != slot.height ||
-        reservation.logical_bytes != slot.logical_bytes)
+        reservation.logical_bytes != slot.logical_bytes || reservation.mip_count != slot.mip_count)
     {
         return std::unexpected(Error(RenderTextureErrorCode::InvalidReservation));
     }
@@ -196,6 +229,7 @@ std::expected<RenderTextureMetadata, RenderTextureError> RenderTexturePool::Get(
         .width = slot.width,
         .height = slot.height,
         .logical_bytes = slot.logical_bytes,
+        .mip_count = slot.mip_count,
     };
 }
 
@@ -210,6 +244,7 @@ std::expected<RenderTextureMetadata, RenderTextureError> RenderTexturePool::Rele
         .width = slot.width,
         .height = slot.height,
         .logical_bytes = slot.logical_bytes,
+        .mip_count = slot.mip_count,
     };
     --resident_slots_;
     resident_logical_bytes_ -= slot.logical_bytes;
@@ -254,6 +289,7 @@ void RenderTexturePool::Recycle(const std::uint32_t slot_index, Slot& slot) noex
     slot.logical_bytes = 0U;
     slot.width = 0U;
     slot.height = 0U;
+    slot.mip_count = 1U;
     if (slot.generation == std::numeric_limits<std::uint64_t>::max())
     {
         slot.state = SlotState::Retired;

@@ -5878,6 +5878,11 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                               snap->provisional_pop_npc_spawn_count == 1U &&
                               snap->provisional_pop_nav_node_count == 2U,
                         "W12-5 ISO sandbox loads 8x8 TDX texture, 2 VAG audio clips (zero leaked clip slots), canonical COL floor, and provisional VUM/POP diagnostics");
+                    Check(snap && snap->mip_texture_count == 0U &&
+                              snap->mip_level_count == 0U &&
+                              snap->mip_logical_bytes == 0ULL &&
+                              snap->mip_omitted_count == 0U,
+                        "W12-5 single-plane mounted TDX reports no supplied lower levels or omissions");
 
                     auto run2 = app.Run(2, -1,
                         omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
@@ -6376,19 +6381,22 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
     return bytes;
 }
 
-[[nodiscard]] std::vector<std::byte> MakeIsoSwizzledIndexed8Tdx32x32()
+[[nodiscard]] std::vector<std::byte> MakeIsoSwizzledIndexed8Tdx32x32(
+    const bool include_lower_planes = false)
 {
     constexpr std::uint16_t kWidth = 32U;
     constexpr std::uint16_t kHeight = 32U;
     constexpr std::uint32_t kUploadWidth = 16U;
     constexpr std::uint32_t kUploadHeight = 16U;
-    constexpr std::uint32_t kDescriptorBytes = 128U;
+    const std::uint32_t plane_count = include_lower_planes ? 3U : 1U;
+    const std::uint32_t kDescriptorBytes = plane_count * 128U;
     constexpr std::uint32_t kPrimaryBase = 0xA0U;
     constexpr std::uint32_t kSecondaryBase = 0x20U;
-    constexpr std::uint32_t kPaletteTarget = kSecondaryBase + kDescriptorBytes + 128U;
-    constexpr std::uint32_t kPrimaryStart = kPrimaryBase + kDescriptorBytes + 0x400U;
+    const std::uint32_t kPaletteTarget = kSecondaryBase + kDescriptorBytes + 128U;
+    const std::uint32_t kPrimaryStart = kPrimaryBase + kDescriptorBytes + 0x400U;
     constexpr std::uint32_t kPrimaryBytes = kUploadWidth * kUploadHeight * 4U;
-    constexpr std::uint32_t kStride = kPrimaryStart + kPrimaryBytes;
+    const std::uint32_t kStride = kPrimaryStart + kPrimaryBytes +
+        (include_lower_planes ? (8U * 8U + 4U * 4U) * 4U : 0U);
 
     std::vector<std::byte> bytes(64U, std::byte{0U});
     WriteFixtureU16(bytes, 0x00U, 5U);
@@ -6405,7 +6413,7 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
     WriteFixtureU16(bytes, 0x18U, 1U);
     WriteFixtureU16(bytes, 0x1AU, 4U);
     WriteFixtureU16(bytes, 0x22U, 1U);
-    WriteFixtureU16(bytes, 0x24U, 1U);
+    WriteFixtureU16(bytes, 0x24U, static_cast<std::uint16_t>(plane_count));
     WriteFixtureU16(bytes, 0x26U, 1U);
     WriteFixtureU16(bytes, 0x34U, static_cast<std::uint16_t>(kDescriptorBytes));
     WriteFixtureU16(bytes, 0x36U, 128U);
@@ -6423,6 +6431,28 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
     WriteFixtureU32(block, kPrimaryObj + 0x24U, kUploadHeight);
     WriteFixtureU32(block, kPrimaryObj + 0x40U, kPrimaryBytes / 4U);
     WriteFixtureU32(block, kPrimaryObj + 0x54U, 0U);
+
+    // analysis/formats/TDX.md, "Block storage": source-order primary objects
+    // and their unique data targets. Exact halves are a project diagnostic
+    // rendering rule, not a claim about retail mip semantics. Zero-filled
+    // Packed32 transfers select palette entry zero at both lower levels.
+    if (include_lower_planes)
+    {
+        std::uint32_t data_offset = kPrimaryBytes;
+        for (std::uint32_t index = 1U; index < plane_count; ++index)
+        {
+            const std::uint32_t extent = kUploadWidth >> index;
+            const std::uint32_t relative_object = 0x20U + index * 128U;
+            const std::size_t object = kPrimaryBase + relative_object;
+            WriteFixtureU32(block, index * 4U, relative_object);
+            WriteFixtureU32(block, object + 0x04U, 0U);
+            WriteFixtureU32(block, object + 0x20U, extent);
+            WriteFixtureU32(block, object + 0x24U, extent);
+            WriteFixtureU32(block, object + 0x40U, extent * extent);
+            WriteFixtureU32(block, object + 0x54U, data_offset);
+            data_offset += extent * extent * 4U;
+        }
+    }
 
     constexpr std::size_t kPaletteObj = kSecondaryBase + 0x20U;
     WriteFixtureU32(block, kPaletteObj + 0x04U, 0U);
@@ -7717,7 +7747,7 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
         const std::vector<std::byte> pop_bytes =
             MakeIsoMultiCellPopWithObjects({"CELL0.VUM", "CELL1.VUM", "CELL2.VUM"});
 
-        const std::vector<std::byte> tdx_a = MakeIsoSwizzledIndexed8Tdx32x32();
+        const std::vector<std::byte> tdx_a = MakeIsoSwizzledIndexed8Tdx32x32(true);
         const std::vector<std::byte> tdx_b = MakeIsoSwizzledIndexed4Tdx32x32();
         const std::array<IsoHogMember, 2U> tex_members{
             IsoHogMember{.name = "TEX_A.TDX", .payload = tdx_a},
@@ -7791,8 +7821,8 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                 auto app = std::move(*created);
                 const auto gpu_before = Access::HostGpuSnapshot(app);
                 const auto snap = app.sandbox_3d_snapshot();
-                // Measure startup + mandatory HUD + both 32x32 RGBA uploads, then
-                // remove exactly one texture's bytes for the constrained rerun.
+                // Measure startup + mandatory HUD + both 32x32 RGBA bases and
+                // TEX_A's lower levels, then remove TEX_B's single-level bytes.
                 constexpr std::uint64_t kVumTextureBytes = 32ULL * 32ULL * 4ULL;
                 if (gpu_before.textures.resident_logical_bytes > kVumTextureBytes)
                     single_vum_texture_budget =
@@ -7808,6 +7838,11 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                           snap->level_mesh_count >= 2U &&
                           snap->player_state.grounded,
                     "W14-B sandbox activates material-matched VUM visual meshes with 2 distinct matched TDX textures and COL collision");
+                Check(snap && snap->mip_texture_count == 1U &&
+                          snap->mip_level_count == 2U &&
+                          snap->mip_logical_bytes == (16ULL * 16ULL + 8ULL * 8ULL) * 4ULL &&
+                          snap->mip_omitted_count == 0U,
+                    "W14-B active mounted VUM texture retains both supplied lower levels and excludes base bytes from mip accounting");
                 Check(snap && snap->loaded_level_rendered_cell_count == 2U &&
                           snap->loaded_level_cell_count == 2U &&
                           snap->loaded_level_shared_cell_count == 1U,
@@ -7979,6 +8014,14 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                 constrain_residency
                     ? "W14-B partial residency retains both visual source meshes and counts one material fallback"
                     : "W14-B missing catalog material retains both visual source meshes and counts one material fallback");
+            Check(snap && snap->mip_texture_count == (constrain_residency ? 0U : 1U) &&
+                      snap->mip_level_count == (constrain_residency ? 0U : 2U) &&
+                      snap->mip_logical_bytes == (constrain_residency ? 0ULL :
+                          (16ULL * 16ULL + 8ULL * 8ULL) * 4ULL) &&
+                      snap->mip_omitted_count == (constrain_residency ? 2U : 0U),
+                constrain_residency
+                    ? "W14-B constrained residency prioritizes both requested bases and reports both omitted lower levels"
+                    : "W14-B missing material preserves the remaining resident texture's supplied lower levels");
             if (constrain_residency)
                 Check(snap && snap->requested_texture_count == 2U,
                     "W14-B failed secondary GPU upload remains in unique requested texture count");

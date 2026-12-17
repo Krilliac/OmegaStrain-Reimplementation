@@ -267,4 +267,20 @@ struct OwnedRgba8Texture final
 ExpandTextureStorageToRgba8(const asset::TextureStorageIR& storage,
                             const DiagnosticProjectionPolicy& policy,
                             LevelRenderBridgeLimits limits = {});
+// [any thread; reentrant] Mounted diagnostic projection only: interpret the
+// contiguous exact half-size planes after plane zero in the selected block as
+// candidate lower mip levels. No retail mip semantics are claimed. The caller
+// supplies the already-expanded base; inputs are borrowed const and unchanged.
+// Returns owned lower levels in source order (excluding base), moving decoded
+// buffers into the result. Limits count cumulative base + lower RGBA8 bytes and
+// texels, not source bytes. Dimensions are in texels after projection. Stops at
+// the first invalid/non-halving plane, odd or sub-two dimension, exhausted
+// budget, or allocation/expansion failure, preserving the validated prefix.
+// Allocates per-level pixels and a dimension-bounded result vector; no shared
+// state, thread affinity, SIMD assumptions, or borrowed output pointers.
+[[nodiscard]] std::vector<OwnedRgba8Texture> ExpandDiagnosticMipLevels(
+    const asset::TextureStorageIR& storage,
+    const DiagnosticProjectionPolicy& policy,
+    const OwnedRgba8Texture& base,
+    LevelRenderBridgeLimits limits = {});
 } // namespace omega::content

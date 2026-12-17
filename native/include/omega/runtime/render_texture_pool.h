@@ -30,8 +30,10 @@ public:
     RenderTexturePool& operator=(const RenderTexturePool&) = delete;
     ~RenderTexturePool() = default;
 
-    // [main/render thread] Validates exact tightly packed RGBA8 extent, charges the combined
-    // reserved/resident logical budget, and returns one generation-scoped transaction.
+    // [main/render thread] Validates exact tightly packed RGBA8 extents for all supplied levels,
+    // with no allocation or retained caller data and at most 32 sequential descriptor reads;
+    // charges the combined reserved/resident logical budget and returns one generation-scoped
+    // transaction.
     [[nodiscard]] std::expected<RenderTextureReservation, RenderTextureError> Reserve(
         Rgba8TextureUploadView upload) noexcept;
 
@@ -56,6 +58,14 @@ public:
     // [main/render thread] Aggregate metadata only; no pool identity or external resource identity.
     [[nodiscard]] RenderTexturePoolSnapshot Snapshot() const noexcept;
 
+    // [main/render thread] Remaining logical budget including outstanding reservations.
+    // The caller must still Reserve to acquire space.
+    [[nodiscard]] std::uint64_t AvailableLogicalBytes() const noexcept
+    {
+        return identity_ == 0U ? 0U : config_.maximum_resident_logical_bytes -
+            resident_logical_bytes_ - reserved_logical_bytes_;
+    }
+
 private:
     friend struct detail::RenderTexturePoolTestAccess;
 
@@ -73,6 +83,7 @@ private:
         std::uint64_t logical_bytes = 0U;
         std::uint32_t width = 0U;
         std::uint32_t height = 0U;
+        std::uint32_t mip_count = 1U;
         std::uint32_t next_free = 0U;
         SlotState state = SlotState::Free;
     };

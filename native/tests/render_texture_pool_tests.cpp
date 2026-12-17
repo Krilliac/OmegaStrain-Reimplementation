@@ -38,6 +38,7 @@ using omega::runtime::RenderTextureHandle;
 using omega::runtime::RenderTexturePool;
 using omega::runtime::RenderTexturePoolConfig;
 using omega::runtime::RenderTexturePoolSnapshot;
+using omega::runtime::Rgba8TextureMipView;
 using omega::runtime::Rgba8TextureUploadView;
 
 int failures = 0;
@@ -133,6 +134,11 @@ void CheckContractAndConfiguration()
     Check(omega::runtime::kMaximumRenderTextureSlotCapacity == 8192U,
         "the render texture pool hard maximum is fixed at 8192 slots");
     const RenderTexturePoolConfig defaults;
+    Check(omega::runtime::kMaximumRenderTextureMipCount == 32U &&
+              omega::runtime::RenderTextureReservation{}.mip_count == 1U &&
+              omega::runtime::RenderTextureMetadata{}.mip_count == 1U &&
+              Rgba8TextureUploadView{}.lower_levels.empty(),
+        "mip count hard bound and single-level defaults are explicit");
     Check(defaults.slot_capacity == 64U &&
               defaults.maximum_resident_logical_bytes == 64ULL * 1024ULL * 1024ULL,
         "default render texture limits are explicit synthetic policy");
@@ -276,7 +282,8 @@ void CheckTransactionsAndDuplicates()
         "one failed backend transaction cannot roll back twice");
 
     const auto live = pool.Get(*published);
-    Check(live && live->width == 1U && live->height == 1U && live->logical_bytes == 4U,
+    Check(live && live->width == 1U && live->height == 1U && live->logical_bytes == 4U &&
+              live->mip_count == 1U && first->mip_count == 1U,
         "resident lookup returns only portable metadata");
     const auto resident = pool.Snapshot();
     Check(resident.free_slots == 1U && resident.reserved_slots == 0U &&
@@ -461,6 +468,157 @@ void CheckGenerationRetirement()
               IsConsistent(rolled_back),
         "maximum rolled-back generation retires its slot permanently");
 }
+
+// Main-thread CPU fixtures own every pixel/descriptor array until synchronous pool calls finish.
+void CheckMipTransactionsAndBudget()
+{
+    const std::array<std::byte, 84> base{};
+    const std::array<std::byte, 12> middle{};
+    const std::array<std::byte, 4> last{};
+    const std::array levels{
+        Rgba8TextureMipView{3U, 1U, middle}, Rgba8TextureMipView{1U, 1U, last}};
+    const Rgba8TextureUploadView full{7U, 3U, base, levels};
+    const Rgba8TextureUploadView partial{
+        7U, 3U, base, std::span<const Rgba8TextureMipView>(levels).first(1U)};
+    auto created = RenderTexturePool::Create(Config(3U, 196U));
+    auto below = RenderTexturePool::Create(Config(1U, 99U));
+    Check(created && below, "mip transaction and budget pools are created");
+    if (!created || !below)
+        return;
+    RenderTexturePool pool = std::move(*created);
+    const auto empty = pool.Snapshot();
+    const auto below_empty = below->Snapshot();
+    CheckError(below->Reserve(full), RenderTextureErrorCode::ResidentBudgetExceeded,
+        "one byte below the full mip chain budget rejects the whole upload");
+    Check(below->Snapshot() == below_empty,
+        "mip budget rejection consumes no slot or bytes");
+
+    auto first = pool.Reserve(full);
+    auto second = pool.Reserve(partial);
+    Check(first && first->mip_count == 3U && first->logical_bytes == 100U &&
+              second && second->mip_count == 2U && second->logical_bytes == 96U &&
+              pool.Snapshot().reserved_logical_bytes == 196U &&
+              pool.AvailableLogicalBytes() == 0U,
+        "odd rectangular full and partial chains charge every supplied level exactly");
+    if (!first || !second)
+        return;
+    CheckError(pool.Reserve(Upload(last, 1U, 1U)),
+        RenderTextureErrorCode::ResidentBudgetExceeded,
+        "reserved mip bytes count toward the combined budget");
+    const auto reserved = pool.Snapshot();
+    for (const std::uint32_t count : std::array{0U, 1U, 4U, 33U})
+    {
+        auto forged = *first;
+        forged.mip_count = count;
+        CheckError(pool.Publish(forged), RenderTextureErrorCode::InvalidReservation,
+            "a tampered mip count cannot publish");
+        CheckError(pool.Rollback(forged), RenderTextureErrorCode::InvalidReservation,
+            "a tampered mip count cannot roll back");
+        Check(pool.Snapshot() == reserved, "mip count tampering leaves accounting unchanged");
+    }
+    const auto handle = pool.Publish(*first);
+    Check(handle && *handle == first->handle &&
+              pool.Snapshot().resident_logical_bytes == 100U &&
+              pool.Snapshot().reserved_logical_bytes == 96U,
+        "mip publication preserves identity and transfers the whole chain charge");
+    CheckError(pool.Reserve(Upload(last, 1U, 1U)),
+        RenderTextureErrorCode::ResidentBudgetExceeded,
+        "resident and reserved mip bytes jointly prevent overcommit");
+    Check(pool.Rollback(*second).has_value(), "partial mip chain rolls back atomically");
+    Check(pool.AvailableLogicalBytes() == 96U, "rollback frees only the unpublished chain");
+    if (!handle)
+        return;
+    RenderTexturePool moved = std::move(pool);
+    const auto metadata = moved.Get(*handle);
+    Check(moved.AvailableLogicalBytes() == 96U && pool.AvailableLogicalBytes() == 0U &&
+              metadata && metadata->mip_count == 3U && metadata->logical_bytes == 100U &&
+              metadata->width == 7U && metadata->height == 3U,
+        "move and lookup preserve complete mip metadata");
+    const auto released = moved.Release(*handle);
+    Check(moved.AvailableLogicalBytes() == 196U &&
+              released && released->mip_count == 3U && released->logical_bytes == 100U &&
+              moved.Snapshot() == empty,
+        "release returns the chain metadata and frees all logical bytes");
+    CheckError(moved.Get(*handle), RenderTextureErrorCode::InvalidHandle,
+        "released mip chain handles remain stale");
+    auto single = moved.Reserve(Upload(last, 1U, 1U));
+    Check(single && single->mip_count == 1U && single->logical_bytes == 4U &&
+              moved.Rollback(*single),
+        "recycled mip slots reset to single-level metadata");
+
+    auto exact = below->Reserve(partial);
+    Check(exact && exact->logical_bytes == 96U && below->Rollback(*exact),
+        "a partial chain can fit when the full chain exceeds the budget");
+    auto exact_created = RenderTexturePool::Create(Config(1U, 100U));
+    Check(exact_created.has_value(), "exact mip budget pool is created");
+    if (exact_created)
+    {
+        auto exact_full = exact_created->Reserve(full);
+        Check(exact_full && exact_created->Publish(*exact_full) &&
+                  exact_created->Release(exact_full->handle),
+            "a complete mip chain exactly at the byte boundary publishes and releases");
+    }
+}
+
+void CheckMipPreflight()
+{
+    const std::array<std::byte, 32> base{};
+    const std::array<std::byte, 8> middle{};
+    const std::array<std::byte, 4> last{};
+    auto created = RenderTexturePool::Create(Config(1U, 1024U));
+    Check(created.has_value(), "mip preflight pool is created");
+    if (!created)
+        return;
+    RenderTexturePool pool = std::move(*created);
+    const auto empty = pool.Snapshot();
+    const std::array invalid_levels{
+        Rgba8TextureMipView{0U, 1U, middle},
+        Rgba8TextureMipView{2U, 0U, middle},
+        Rgba8TextureMipView{1U, 1U, last},
+        Rgba8TextureMipView{4U, 1U, middle},
+        Rgba8TextureMipView{2U, 1U, {}},
+        Rgba8TextureMipView{2U, 1U, std::span<const std::byte>(middle).first(7U)},
+        Rgba8TextureMipView{2U, 1U, base},
+        Rgba8TextureMipView{std::numeric_limits<std::uint32_t>::max(),
+            std::numeric_limits<std::uint32_t>::max(), {}},
+    };
+    for (const auto& level : invalid_levels)
+    {
+        CheckError(pool.Reserve({4U, 2U, base, {&level, 1U}}),
+            RenderTextureErrorCode::InvalidImage,
+            "invalid lower dimensions or exact byte extents fail preflight");
+        Check(pool.Snapshot() == empty, "invalid lower mip consumes no slot or byte");
+    }
+    const std::array too_many = std::array<Rgba8TextureMipView, 32>{};
+    CheckError(pool.Reserve({4U, 2U, base, too_many}),
+        RenderTextureErrorCode::InvalidImage, "more than 32 total mip levels are rejected");
+    const std::array terminal{Rgba8TextureMipView{1U, 1U, last}};
+    CheckError(pool.Reserve({1U, 1U, last, terminal}), RenderTextureErrorCode::InvalidImage,
+        "a base already at 1x1 cannot have lower levels");
+    const std::array past_terminal{Rgba8TextureMipView{2U, 1U, middle},
+        Rgba8TextureMipView{1U, 1U, last}, Rgba8TextureMipView{1U, 1U, last}};
+    CheckError(pool.Reserve({4U, 2U, base, past_terminal}),
+        RenderTextureErrorCode::InvalidImage, "a chain cannot continue beyond its 1x1 level");
+    const std::array rounded_up{Rgba8TextureMipView{2U, 1U, middle}};
+    CheckError(pool.Reserve({3U, 1U, std::span<const std::byte>(base).first(12U), rounded_up}),
+        RenderTextureErrorCode::InvalidImage, "odd mip dimensions round down, not up");
+    Check(pool.Snapshot() == empty, "all invalid mip chains leave the pool empty");
+
+    const std::array narrow_levels{
+        Rgba8TextureMipView{1U, 2U, middle}, Rgba8TextureMipView{1U, 1U, last}};
+    auto vertical = pool.Reserve(
+        {1U, 4U, std::span<const std::byte>(base).first(16U), narrow_levels});
+    Check(vertical && vertical->mip_count == 3U && vertical->logical_bytes == 28U &&
+              pool.Rollback(*vertical),
+        "one-dimensional vertical chains clamp width to one");
+    const std::array horizontal_levels{
+        Rgba8TextureMipView{2U, 1U, middle}, Rgba8TextureMipView{1U, 1U, last}};
+    auto horizontal = pool.Reserve(
+        {4U, 1U, std::span<const std::byte>(base).first(16U), horizontal_levels});
+    Check(horizontal && horizontal->mip_count == 3U && horizontal->logical_bytes == 28U &&
+              pool.Rollback(*horizontal) && pool.Snapshot() == empty,
+        "one-dimensional horizontal chains clamp height to one");
+}
 } // namespace
 
 int main()
@@ -471,6 +629,8 @@ int main()
     CheckResidentBudgetAndHandleValidation();
     CheckMoveAndSequentialGenerations();
     CheckGenerationRetirement();
+    CheckMipTransactionsAndBudget();
+    CheckMipPreflight();
 
     if (failures == 0)
         std::cout << "omega_render_texture_pool_tests: all checks passed\n";

@@ -77,12 +77,13 @@ public:
     SdlGpuHost(const SdlGpuHost&) = delete;
     SdlGpuHost& operator=(const SdlGpuHost&) = delete;
 
-    // [main/render thread] Synchronously uploads one exact tightly packed RGBA8 image. The caller's
-    // pixels are borrowed only through command submission and are never retained.
+    // [main/render thread] Upload one tightly packed RGBA8 base and its optional
+    // lower levels as a single resident texture. All descriptors and pixels are
+    // borrowed through synchronous submission. No input pointer is retained.
     [[nodiscard]] std::expected<runtime::RenderTextureHandle, std::string>
         UploadRgba8Texture(runtime::Rgba8TextureUploadView upload);
 
-    // [main/render thread] Replaces one exact resident texture in place. Width, height, handle
+    // [main/render thread] Updates single-level textures only. Width, height, handle
     // generation, and logical byte count remain unchanged; pixels are not retained after submit.
     [[nodiscard]] std::expected<void, std::string> UpdateRgba8Texture(
         const runtime::RenderTextureHandle& handle,
@@ -132,6 +133,7 @@ public:
 
     // [main/render thread] Aggregate-only snapshots; neither exposes a resource identity.
     [[nodiscard]] runtime::RenderTexturePoolSnapshot TextureSnapshot() const noexcept;
+    [[nodiscard]] std::uint64_t AvailableTextureBytes() const noexcept;
     [[nodiscard]] runtime::RenderMeshPoolSnapshot MeshSnapshot() const noexcept;
     [[nodiscard]] GpuHostSnapshot Snapshot() const noexcept;
     [[nodiscard]] std::string_view driver_name() const noexcept;

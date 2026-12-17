@@ -12,7 +12,7 @@ struct LevelDetailsData
     std::string_view level{};
     bool visual{};
     std::uint32_t drawn{}, spatial{}, shared{}, triangles{}, textures{},
-        requested_textures{}, fallback_meshes{}, total_meshes{}, audio_examined{},
+        requested_textures{}, mip_levels{}, omitted_mips{}, fallback_meshes{}, total_meshes{}, audio_examined{},
         audio_eligible{}, audio_bound{};
     bool audio_truncated{}, audio_read_failed{}, models_available{}, models_truncated{}, common_models{};
     std::uint32_t skm{}, ska{}, skas{}, skl{}, model_failures{}, archive_failures{}, archive_skipped{};
@@ -105,6 +105,12 @@ void RasterizeLevelDetails(const std::span<std::byte> pixels,
     Text(pixels, data.visual ? "VISUAL PUBLISHED" : "GEOMETRY PUBLISHED",
         38U, 103U, kIce, 1U, 40U, glyph);
     Text(pixels, "TEXTURES AND MESHES", 346U, 103U, kGreen, 1U, 40U, glyph);
+    if (data.visual)
+    {
+        Text(pixels, "MIPS", 506U, 103U, kMuted, 1U, 4U, glyph);
+        Number(pixels, data.mip_levels, 604U, 103U,
+            data.omitted_mips != 0U ? kAmber : kGreen, 1U, glyph);
+    }
     row(24U, 123U, "DRAWN", data.drawn, kInk);
     row(24U, 149U, "SPATIAL", data.spatial, kInk);
     row(24U, 175U, "SHARED", data.shared, kInk);

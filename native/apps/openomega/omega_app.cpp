@@ -2679,8 +2679,16 @@ private:
     bool active_ = true;
 };
 
-[[nodiscard]] std::optional<content::OwnedRgba8Texture>
-TryExpandTextureForSandbox(const asset::TextureStorageIR& storage)
+// Keep optional lower levels with their own base through texture ranking.
+// No input pointers survive the mounted load.
+struct SandboxSurface final
+{
+    content::OwnedRgba8Texture base;
+    std::vector<content::OwnedRgba8Texture> lower;
+};
+
+[[nodiscard]] std::optional<SandboxSurface> TryExpandTextureForSandbox(
+    const asset::TextureStorageIR& storage, bool mounted_material = false)
 {
     constexpr content::DiagnosticProjectionPolicy kSandboxTexturePolicy{
         .block_index = 0U,
@@ -2704,27 +2712,36 @@ TryExpandTextureForSandbox(const asset::TextureStorageIR& storage)
     {
         return std::nullopt;
     }
-    // Defensive all-zero-alpha safety net: if no pixel has alpha >= 64 (e.g. a
-    // degenerate or synthetic all-zero-alpha texture), lift all pixel alphas to
-    // 255 so the surface never vanishes under the cutout shader's clip(a - 0.25).
-    // Real cutout textures contain both alpha == 0 transparent background pixels
-    // and alpha >= 64 foreground pixels, so their cutouts are preserved cleanly.
-    const std::size_t pixel_count = expanded->rgba8_pixels.size() / 4U;
-    bool has_visible_alpha = false;
-    for (std::size_t i = 0U; i < pixel_count; ++i)
+    SandboxSurface surface{.base = std::move(*expanded), .lower = {}};
+    if (mounted_material)
+        surface.lower = content::ExpandDiagnosticMipLevels(
+            storage, kSandboxTexturePolicy, surface.base, limits);
+
+    // The existing diagnostic fallback treats a wholly sub-threshold base
+    // as opaque. Apply it consistently to the whole chain. For true cutouts
+    // retain the supplied alpha, stopping before an entirely invisible level.
+    const auto visible = [](const content::OwnedRgba8Texture& image) {
+        for (std::size_t a = 3U; a < image.rgba8_pixels.size(); a += 4U)
+            if (image.rgba8_pixels[a] >= 64U)
+                return true;
+        return false;
+    };
+    if (!visible(surface.base))
     {
-        if (expanded->rgba8_pixels[i * 4U + 3U] >= 64U)
-        {
-            has_visible_alpha = true;
-            break;
-        }
+        const auto opaque = [](content::OwnedRgba8Texture& image) {
+            for (std::size_t a = 3U; a < image.rgba8_pixels.size(); a += 4U)
+                image.rgba8_pixels[a] = 255U;
+        };
+        opaque(surface.base);
+        for (auto& level : surface.lower)
+            opaque(level);
     }
-    if (!has_visible_alpha)
+    else
     {
-        for (std::size_t i = 0U; i < pixel_count; ++i)
-            expanded->rgba8_pixels[i * 4U + 3U] = 255U;
+        surface.lower.erase(std::find_if_not(surface.lower.begin(), surface.lower.end(), visible),
+            surface.lower.end());
     }
-    return std::move(*expanded);
+    return surface;
 }
 
 [[nodiscard]] bool IsUniformFlatRgba8Texture(
@@ -3207,7 +3224,7 @@ struct OmegaApp::LoadedLevelSandboxAssets
         std::uint32_t source_mesh_count = 0U;
     };
 
-    std::vector<content::OwnedRgba8Texture> environment_textures;
+    std::vector<SandboxSurface> environment_textures;
     std::vector<asset::MonoPcm16IR> audio_clips;
     std::uint32_t mounted_audio_examined = 0U;
     std::uint32_t mounted_audio_eligible = 0U;
@@ -3501,7 +3518,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                     struct SmallMatchedTexture
                     {
                         std::size_t store_index = 0U;
-                        content::OwnedRgba8Texture texture;
+                        SandboxSurface texture;
                     };
 
                     std::vector<RankedTextureEntry> ranked_textures;
@@ -3521,7 +3538,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             return a.store_index < b.store_index;
                         });
 
-                    std::vector<content::OwnedRgba8Texture> matched_textures;
+                    std::vector<SandboxSurface> matched_textures;
                     std::unordered_map<std::size_t, std::uint16_t> store_to_slot;
                     std::vector<SmallMatchedTexture> small_matched;
                     matched_textures.reserve(std::min<std::size_t>(
@@ -3541,10 +3558,10 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                         auto loaded = tex_store->Load(*game_data, *handle);
                         if (!loaded)
                             continue;
-                        auto expanded = TryExpandTextureForSandbox(loaded->storage);
+                        auto expanded = TryExpandTextureForSandbox(loaded->storage, true);
                         if (!expanded)
                             continue;
-                        if (expanded->width >= 32U && expanded->height >= 32U)
+                        if (expanded->base.width >= 32U && expanded->base.height >= 32U)
                         {
                             const auto slot =
                                 static_cast<std::uint16_t>(matched_textures.size());
@@ -3771,8 +3788,8 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
             {
                 const std::size_t max_probe =
                     std::min<std::size_t>(tex_store_arg->size(), 128U);
-                std::vector<content::OwnedRgba8Texture> preferred_textures;
-                std::vector<content::OwnedRgba8Texture> fallback_textures;
+                std::vector<SandboxSurface> preferred_textures;
+                std::vector<SandboxSurface> fallback_textures;
                 preferred_textures.reserve(std::min<std::size_t>(
                     max_probe, Sandbox3DState::kMaximumSandboxLevelTextures));
                 for (std::size_t i = 0U;
@@ -3789,8 +3806,8 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                         continue;
                     if (auto expanded = TryExpandTextureForSandbox(loaded->storage))
                     {
-                        if (expanded->width >= 32U && expanded->height >= 32U &&
-                            !IsUniformFlatRgba8Texture(*expanded))
+                        if (expanded->base.width >= 32U && expanded->base.height >= 32U &&
+                            !IsUniformFlatRgba8Texture(expanded->base))
                         {
                             preferred_textures.push_back(std::move(*expanded));
                         }
@@ -3802,7 +3819,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                     }
                 }
                 result->environment_textures = std::move(preferred_textures);
-                for (content::OwnedRgba8Texture& fallback_tex : fallback_textures)
+                for (SandboxSurface& fallback_tex : fallback_textures)
                 {
                     if (result->environment_textures.size() >=
                         Sandbox3DState::kMaximumSandboxLevelTextures)
@@ -3826,8 +3843,8 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                         std::to_string(result->environment_textures.size()) +
                         " primary_texture=" +
                         (!result->environment_textures.empty()
-                             ? (std::to_string(result->environment_textures.front().width) + "x" +
-                                std::to_string(result->environment_textures.front().height))
+                             ? (std::to_string(result->environment_textures.front().base.width) + "x" +
+                                std::to_string(result->environment_textures.front().base.height))
                              : std::string("none")) +
                         " audio_clips=" + std::to_string(result->audio_clips.size()) +
                         " provisional_vum_meshes=" +
@@ -3894,7 +3911,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
             if (log != nullptr && !result->environment_textures.empty())
             {
                 const content::OwnedRgba8Texture& primary =
-                    result->environment_textures.front();
+                    result->environment_textures.front().base;
                 log->Info("sandbox_3d",
                     "loaded cooked package environment textures: count=" +
                         std::to_string(result->environment_textures.size()) +
@@ -4654,57 +4671,84 @@ OmegaApp::BuildSandbox3DScenePresentation(
     {
         if (loaded_assets != nullptr && !loaded_assets->environment_textures.empty())
         {
-            const content::OwnedRgba8Texture& tex0 =
-                loaded_assets->environment_textures[0U];
-            const auto pixel_bytes0 = std::as_bytes(std::span<const std::uint8_t>{
-                tex0.rgba8_pixels.data(), tex0.rgba8_pixels.size()});
-            auto uploaded_level_tex = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
-                .width = tex0.width,
-                .height = tex0.height,
-                .pixels = pixel_bytes0,
-            });
-            if (uploaded_level_tex)
+            const auto& surfaces = loaded_assets->environment_textures;
+            const std::size_t limit = std::min<std::size_t>(
+                surfaces.size(), Sandbox3DState::kMaximumSandboxLevelTextures);
+            // Optional levels must never crowd out a later base in this load.
+            // No other texture is reserved between this preflight and the loop.
+            auto spare_bytes = host.AvailableTextureBytes();
+            for (std::size_t i = 0U; i < limit; ++i)
             {
-                sandbox.environment_texture_handle = *uploaded_level_tex;
-                sandbox.uses_loaded_level_texture = true;
-                sandbox.loaded_level_texture_width = tex0.width;
-                sandbox.loaded_level_texture_height = tex0.height;
-                sandbox.loaded_level_texture_count = 1U;
-
-                const std::size_t max_textures = std::min<std::size_t>(
-                    loaded_assets->environment_textures.size(),
-                    Sandbox3DState::kMaximumSandboxLevelTextures);
-                for (std::size_t t = 1U; t < max_textures; ++t)
-                {
-                    const content::OwnedRgba8Texture& extra_tex =
-                        loaded_assets->environment_textures[t];
-                    const auto extra_bytes = std::as_bytes(std::span<const std::uint8_t>{
-                        extra_tex.rgba8_pixels.data(), extra_tex.rgba8_pixels.size()});
-                    auto uploaded_extra = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
-                        .width = extra_tex.width,
-                        .height = extra_tex.height,
-                        .pixels = extra_bytes,
-                    });
-                    if (!uploaded_extra)
-                    {
-                        if (log != nullptr)
-                        {
-                            log->Info("sandbox_3d",
-                                "extra loaded level texture upload stopped at slot " +
-                                    std::to_string(t) + ": " + uploaded_extra.error());
-                        }
-                        break;
-                    }
-                    sandbox.extra_environment_texture_handles
-                        [sandbox.extra_environment_texture_count++] = *uploaded_extra;
-                    ++sandbox.loaded_level_texture_count;
-                }
+                const auto& surface = surfaces[i];
+                spare_bytes -= std::min<std::uint64_t>(spare_bytes,
+                    surface.base.rgba8_pixels.size());
+                sandbox.mip_omitted_count += static_cast<std::uint32_t>(surface.lower.size());
             }
-            else if (log != nullptr)
+            for (std::size_t i = 0U; i < limit; ++i)
             {
-                log->Info("sandbox_3d",
-                    "loaded level texture upload fell back to procedural checker: " +
-                        uploaded_level_tex.error());
+                const auto& surface = surfaces[i];
+                const auto& base = surface.base;
+                std::array<runtime::Rgba8TextureMipView,
+                    runtime::kMaximumRenderTextureMipCount - 1U> lower{};
+                std::size_t count = 0U;
+                std::uint64_t bytes = 0U;
+                for (const auto& image : surface.lower)
+                {
+                    if (count == lower.size() || image.rgba8_pixels.size() > spare_bytes - bytes)
+                        break;
+                    lower[count++] = {image.width, image.height,
+                        std::as_bytes(std::span(image.rgba8_pixels))};
+                    bytes += image.rgba8_pixels.size();
+                }
+                runtime::Rgba8TextureUploadView upload{
+                    .width = base.width,
+                    .height = base.height,
+                    .pixels = std::as_bytes(std::span(base.rgba8_pixels)),
+                    .lower_levels = std::span(lower).first(count),
+                };
+                auto uploaded = host.UploadRgba8Texture(upload);
+                if (!uploaded && count != 0U)
+                {
+                    // A backend can reject the larger allocation. The failed
+                    // reservation has rolled back, so keep the base drawable.
+                    upload.lower_levels = {};
+                    uploaded = host.UploadRgba8Texture(upload);
+                    count = 0U;
+                    bytes = 0U;
+                }
+                if (!uploaded)
+                {
+                    if (log != nullptr)
+                    {
+                        log->Info("sandbox_3d", i == 0U
+                            ? "loaded level texture upload fell back to procedural checker: " +
+                                uploaded.error()
+                            : "extra loaded level texture upload stopped at slot " +
+                                std::to_string(i) + ": " + uploaded.error());
+                    }
+                    break;
+                }
+                if (i == 0U)
+                {
+                    sandbox.environment_texture_handle = *uploaded;
+                    sandbox.uses_loaded_level_texture = true;
+                    sandbox.loaded_level_texture_width = base.width;
+                    sandbox.loaded_level_texture_height = base.height;
+                }
+                else
+                {
+                    sandbox.extra_environment_texture_handles
+                        [sandbox.extra_environment_texture_count++] = *uploaded;
+                }
+                ++sandbox.loaded_level_texture_count;
+                if (count != 0U)
+                {
+                    spare_bytes -= bytes;
+                    ++sandbox.mip_texture_count;
+                    sandbox.mip_level_count += static_cast<std::uint32_t>(count);
+                    sandbox.mip_logical_bytes += bytes;
+                    sandbox.mip_omitted_count -= static_cast<std::uint32_t>(count);
+                }
             }
         }
         if (!sandbox.environment_texture_handle.valid())
@@ -6144,6 +6188,11 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 " resident=" + std::to_string(sandbox.loaded_level_texture_count) +
                 " meshes=" + std::to_string(sandbox.provisional_visual_mesh_count) +
                 " fallback=" + std::to_string(sandbox.fallback_visual_mesh_count));
+            log->Info("sandbox_3d", "level mip coverage: textures=" +
+                std::to_string(sandbox.mip_texture_count) +
+                " levels=" + std::to_string(sandbox.mip_level_count) +
+                " bytes=" + std::to_string(sandbox.mip_logical_bytes) +
+                " omitted=" + std::to_string(sandbox.mip_omitted_count));
         }
         if (sandbox.uses_loaded_level_geometry)
         {
@@ -12687,6 +12736,10 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .loaded_level_shared_cell_count = s.loaded_level_shared_cell_count,
         .loaded_level_texture_count = s.loaded_level_texture_count,
         .requested_texture_count = s.requested_texture_count,
+        .mip_texture_count = s.mip_texture_count,
+        .mip_level_count = s.mip_level_count,
+        .mip_logical_bytes = s.mip_logical_bytes,
+        .mip_omitted_count = s.mip_omitted_count,
         .fallback_visual_mesh_count = s.fallback_visual_mesh_count,
         .uses_loaded_level_audio = s.uses_loaded_level_audio,
         .loaded_level_audio_clip_count = s.loaded_level_audio_clip_count,
@@ -15995,6 +16048,8 @@ bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
             .triangles = static_cast<std::uint32_t>(sb.collision_triangles.size()),
             .textures = sb.loaded_level_texture_count,
             .requested_textures = sb.requested_texture_count,
+            .mip_levels = sb.mip_level_count,
+            .omitted_mips = sb.mip_omitted_count,
             .fallback_meshes = sb.fallback_visual_mesh_count,
             .total_meshes = sb.provisional_visual_mesh_count,
             .audio_examined = sb.mounted_audio_examined,

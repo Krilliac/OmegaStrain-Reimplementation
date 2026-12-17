@@ -1530,4 +1530,83 @@ std::expected<OwnedRgba8Texture, LevelRenderBridgeError> ExpandTextureStorageToR
         .message = "texture sample/transfer encoding pair is unsupported by diagnostic projection",
     });
 }
+std::vector<OwnedRgba8Texture> ExpandDiagnosticMipLevels(
+    const asset::TextureStorageIR& storage,
+    const DiagnosticProjectionPolicy& policy,
+    const OwnedRgba8Texture& base,
+    const LevelRenderBridgeLimits limits)
+{
+    std::vector<OwnedRgba8Texture> levels;
+    try
+    {
+        if (!ValidateLevelRenderBridgeLimits(limits) || policy.plane_index != 0U ||
+            policy.block_index >= storage.blocks.size() || base.width == 0U ||
+            base.height == 0U)
+            return levels;
+
+        const auto& planes = storage.blocks[policy.block_index].planes;
+        if (planes.empty() || planes.front().width == 0U || planes.front().height == 0U)
+            return levels;
+
+        std::uint64_t used_pixels = 0U;
+        std::uint64_t used_bytes = 0U;
+        if (!CheckedMulU64(base.width, base.height, used_pixels) ||
+            !CheckedMulU64(used_pixels, 4U, used_bytes) ||
+            used_pixels > limits.max_texture_pixels || used_bytes > limits.max_output_bytes ||
+            used_bytes != base.rgba8_pixels.size())
+            return levels;
+
+        // Packed32 indexed planes are transfer rectangles, not texel rectangles.
+        const auto matches_extent = [&](const asset::TextureStoragePlaneIR& plane,
+                                        std::uint32_t w, std::uint32_t h) noexcept {
+            const bool packed = plane.element_encoding ==
+                asset::TextureTransferElementEncoding::Packed32;
+            const bool indexed4 = storage.sample_encoding == asset::TextureSampleEncoding::Indexed4;
+            const bool scaled = packed && (indexed4 ||
+                storage.sample_encoding == asset::TextureSampleEncoding::Indexed8);
+            return static_cast<std::uint64_t>(plane.width) * (scaled ? 2U : 1U) == w &&
+                static_cast<std::uint64_t>(plane.height) *
+                    (scaled ? (indexed4 ? 4U : 2U) : 1U) == h;
+        };
+        if (!matches_extent(planes.front(), base.width, base.height))
+            return levels;
+
+        std::uint32_t width = base.width;
+        std::uint32_t height = base.height;
+        auto lower_policy = policy;
+        // Each accepted plane halves both dimensions, bounding iterations by
+        // the bit width of the dimensions even for an arbitrarily long source.
+        for (std::size_t index = 1U; index < planes.size(); ++index)
+        {
+            const auto& plane = planes[index];
+            if (width < 2U || height < 2U || width % 2U != 0U || height % 2U != 0U)
+                break;
+            if (!matches_extent(plane, width / 2U, height / 2U))
+                break;
+
+            const std::uint64_t pixels = static_cast<std::uint64_t>(width / 2U) * (height / 2U);
+            const std::uint64_t bytes = pixels * 4U;
+            if (pixels > limits.max_texture_pixels - used_pixels ||
+                bytes > limits.max_output_bytes - used_bytes)
+                break;
+
+            lower_policy.plane_index = index;
+            auto expanded = ExpandTextureStorageToRgba8(storage, lower_policy, limits);
+            if (!expanded || expanded->width != width / 2U || expanded->height != height / 2U ||
+                expanded->rgba8_pixels.size() != bytes)
+                break;
+
+            levels.push_back(std::move(*expanded));
+            used_pixels += pixels;
+            used_bytes += bytes;
+            width /= 2U;
+            height /= 2U;
+        }
+    }
+    catch (const std::bad_alloc&)
+    {
+        // Optional lower levels must not discard a valid base or earlier levels.
+    }
+    return levels;
+}
 } // namespace omega::content
