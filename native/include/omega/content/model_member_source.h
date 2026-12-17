@@ -174,4 +174,32 @@ struct MountedModelInventory
 [[nodiscard]] std::expected<MountedModelInventory, ModelMemberError> InspectMountedModels(
     const vfs::VirtualFileSystem& files, std::string_view prefix,
     ModelMemberDiscoveryLimits limits = {});
+
+// A single whole-source statistic about lexical candidates, never a mapping
+// from assets to characters. No owner IDs, strings or borrowed data escape.
+struct ModelNameCoverage
+{
+    std::uint64_t queries = 0;
+    std::uint64_t unique = 0;
+    std::uint64_t ambiguous = 0;
+    std::uint64_t unmatched = 0;
+
+    bool operator==(const ModelNameCoverage&) const = default;
+};
+
+enum class ModelNameError : std::uint8_t
+{
+    MissingScope,
+    Incomplete,
+    LimitExceeded,
+    Unavailable,
+};
+
+using ModelNameResult = std::expected<std::optional<ModelNameCoverage>, ModelNameError>;
+
+// [any thread after Freeze; reentrant] Every scope gets its own tightened
+// limits under one 512 MiB read ceiling. An empty success withholds the
+// entire result for small cohorts. See docs/Model-Name-Coverage.md.
+[[nodiscard]] ModelNameResult InspectMountedModelNames(
+    const vfs::VirtualFileSystem& files, ModelMemberDiscoveryLimits limits = {});
 } // namespace omega::content

@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -112,10 +113,13 @@ constexpr std::uint32_t kCheckerTextureDimension = 16U;
 
 // Walks every existing ancestor component of `raw_path` from root downward
 // using `symlink_status` without following symlinks or NTFS junctions.
+// Borrows raw_path and optional exception flag; no ownership transfers or shared state.
+// Writes the flag only on a contained exception; callers initialize it before checking.
 [[nodiscard]] bool VerifyPathChain(
     const std::filesystem::path& raw_path,
     const bool allow_missing_leaf,
-    const bool expect_directory_if_exists) noexcept
+    const bool expect_directory_if_exists,
+    bool* const contained_exception = nullptr) noexcept
 {
     try
     {
@@ -179,6 +183,8 @@ constexpr std::uint32_t kCheckerTextureDimension = 16U;
     }
     catch (...)
     {
+        if (contained_exception != nullptr)
+            *contained_exception = true;
         return false;
     }
 }
@@ -1192,6 +1198,78 @@ int LevelModelInventory(
 int CommonModelInventory(const std::filesystem::path& source)
 {
     return ModelInventory(source, std::nullopt);
+}
+
+int ModelNameCoverage(const std::filesystem::path& source)
+{
+    try
+    {
+        if (source.empty())
+        {
+            std::cerr << "model-name-coverage [invalid_args]\n";
+            return 64;
+        }
+        bool contained_exception = false;
+        const bool safe_directory = VerifyPathChain(source, /*allow_missing_leaf=*/false,
+            /*expect_directory_if_exists=*/true, &contained_exception);
+        const bool safe_file = !safe_directory && !contained_exception &&
+            VerifyPathChain(source, /*allow_missing_leaf=*/false,
+                /*expect_directory_if_exists=*/false, &contained_exception);
+        if (contained_exception)
+        {
+            std::cerr << "model-name-coverage [unavailable]\n";
+            return 2;
+        }
+        if (!safe_directory && !safe_file)
+        {
+            std::cerr << "model-name-coverage [unsafe_root]\n";
+            return 1;
+        }
+        const auto service = content::GameDataService::Open({.root = source});
+        if (!service)
+        {
+            std::cerr << "model-name-coverage [mount_failed]\n";
+            return 2;
+        }
+        const auto coverage = service->InspectModelNameCoverage();
+        if (!coverage)
+        {
+            switch (coverage.error())
+            {
+            case content::ModelNameError::MissingScope:
+                std::cerr << "model-name-coverage [missing_scope]\n";
+                break;
+            case content::ModelNameError::Incomplete:
+                std::cerr << "model-name-coverage [incomplete]\n";
+                break;
+            case content::ModelNameError::LimitExceeded:
+                std::cerr << "model-name-coverage [limit_exceeded]\n";
+                break;
+            case content::ModelNameError::Unavailable:
+            default:
+                std::cerr << "model-name-coverage [unavailable]\n";
+                break;
+            }
+            return 2;
+        }
+        if (!coverage->has_value())
+        {
+            std::cout << "{\"schema_version\":1,\"status\":\"suppressed\"}\n";
+            return 0;
+        }
+        const auto& counts = coverage->value();
+        const std::string output = std::format(
+            "{{\"schema_version\":1,\"status\":\"complete\",\"queries\":{},"
+            "\"unique\":{},\"ambiguous\":{},\"unmatched\":{}}}\n",
+            counts.queries, counts.unique, counts.ambiguous, counts.unmatched);
+        std::cout << output;
+        return 0;
+    }
+    catch (...)
+    {
+        std::cerr << "model-name-coverage [unavailable]\n";
+        return 2;
+    }
 }
 
 int IsoListLevels(const std::filesystem::path& iso_path)

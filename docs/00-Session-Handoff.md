@@ -3069,3 +3069,18 @@ the tested filters differed, mean absolute RGB channel error fell from
 sampling. All 14 affected views favored the latter. Four were unchanged.
 This measures these camera views against a local reference. No external
 images or owner data are checked in.
+
+## W41 · Local model name candidates
+
+Use `omega_tool model-name-coverage <source>` for the fixed whole-source
+comparison described in [Model-Name-Coverage.md](Model-Name-Coverage.md).
+The command counts occurrences of eligible list records. An exact match
+to one validated model filename is a candidate. It cannot establish a
+character, joint, transform or animation relationship. The viewer still
+uses its diagnostic actor. See E-0183.
+
+Both local mount types produced the same result in Debug and Release.
+The SDK withholds all counts when the sample is too small and never
+reports individual names. Enumeration over the entry limit yields a
+distinct failure even if none of the files are models. The older inventory
+API keeps its existing read error for that case.

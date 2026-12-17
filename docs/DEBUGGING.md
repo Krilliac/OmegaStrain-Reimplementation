@@ -318,6 +318,21 @@ These commands inspect the existing structural descriptors. They neither
 identify character roles nor validate animation playback. Keep owner-derived
 reports with the local captures.
 
+To check names across the shared library and every supported level together,
+run the following in the same shell.
+
+```powershell
+& $tool model-name-coverage $env:OPENOMEGA_DATA_ROOT
+```
+
+The [name lookup contract](Model-Name-Coverage.md) specifies the two JSON
+results. A complete result counts eligible occurrences, including repeated
+names. A unique match means exactly one candidate filename stem was found in
+the allowed scopes. A match in both scopes is ambiguous. No other level can
+supply a candidate. Only the entire source is inspected. Small cohorts return
+`suppressed` with no counts. Failure returns a fixed category on stderr.
+These comparisons cannot establish model roles or skeletal relationships.
+
 These checks establish mounted diagnostic rendering. The earlier `--probe-only`
 command establishes headless content loading. Original mission behavior, camera
 framing, character presentation and HUD fidelity require separate reference

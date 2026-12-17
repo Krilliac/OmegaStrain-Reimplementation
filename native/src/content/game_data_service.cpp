@@ -3723,6 +3723,13 @@ std::expected<MountedModelInventory, GameDataError> GameDataService::InspectLeve
     return *inventory;
 }
 
+ModelNameResult GameDataService::InspectModelNameCoverage() const
+{
+    if (!impl_)
+        return std::unexpected(ModelNameError::Unavailable);
+    return InspectMountedModelNames(impl_->files, ModelInspectionLimits(impl_->config));
+}
+
 std::expected<MountedModelInventory, GameDataError> GameDataService::InspectCommonModels() const
 {
     if (!impl_)

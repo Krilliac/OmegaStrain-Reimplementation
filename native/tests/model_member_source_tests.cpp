@@ -1,4 +1,5 @@
 #include "omega/content/model_member_source.h"
+#include "omega/content/retail_level_table.h"
 
 #include "omega/retail/ska_container_descriptor.h"
 #include "omega/retail/skl_container_descriptor.h"
@@ -191,6 +192,253 @@ void WriteU32(std::vector<std::byte>& bytes, const std::size_t offset, const std
     for (const auto& member : members)
         bytes.insert(bytes.end(), member.second.begin(), member.second.end());
     return bytes;
+}
+
+// Uses the existing synthetic SKL grammar: ten through sixty CRLF records, with
+// the fourth record a .SKEL marker. Names here are deliberately invented test data.
+[[nodiscard]] std::vector<std::byte> MakeNameList(
+    const std::vector<std::string_view>& records)
+{
+    std::vector<std::byte> bytes;
+    for (const auto record : records)
+    {
+        for (const char value : record)
+            bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(value)));
+        bytes.push_back(std::byte{'\r'});
+        bytes.push_back(std::byte{'\n'});
+    }
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::string_view> RepeatedNameRecords(
+    const std::size_t count = 10)
+{
+    std::vector<std::string_view> records(count, "MATCH");
+    records[3] = "MARKER.SKEL";
+    return records;
+}
+
+void WriteNameScopes(const std::filesystem::path& root)
+{
+    std::filesystem::create_directories(root / "GAMEDATA" / "COMMON");
+    WriteFile(root / "GAMEDATA" / "COMMON" / "INDEX.BIN", {});
+    for (const auto code : omega::content::RetailLevelCodes())
+    {
+        const auto scope = root / "GAMEDATA" / code;
+        std::filesystem::create_directories(scope);
+        WriteFile(scope / "INDEX.BIN", {});
+    }
+}
+
+void WriteNameLists(const std::filesystem::path& scope, const std::size_t count,
+    const std::vector<std::string_view>& records)
+{
+    std::vector<std::pair<std::string, std::vector<std::byte>>> members;
+    for (std::size_t index = 0; index < count; ++index)
+        members.emplace_back("LIST" + std::to_string(index) + ".sKl", MakeNameList(records));
+    WriteFile(scope / "LISTS.HOG", MakeInventoryHog(members));
+}
+
+void RunModelNameCoverageTests(const std::filesystem::path& root)
+{
+    using omega::content::InspectMountedModelNames;
+    using omega::content::ModelNameError;
+    const auto codes = omega::content::RetailLevelCodes();
+    const auto common = std::filesystem::path("GAMEDATA") / "COMMON";
+    const auto local = std::filesystem::path("GAMEDATA") / codes[0];
+    const auto other = std::filesystem::path("GAMEDATA") / codes[1];
+    const auto inspect = [](const std::filesystem::path& source,
+                             const ModelMemberDiscoveryLimits limits = {}) {
+        omega::vfs::VirtualFileSystem files;
+        Check(files.MountDirectory(source).has_value(), "name coverage synthetic source mounts");
+        files.Freeze();
+        return InspectMountedModelNames(files, limits);
+    };
+
+    // Exact folded stems, duplicate occurrences, two sources of ambiguity, blanks,
+    // marker exclusion and another level's isolation all have visible >=32 cohorts.
+    const auto scoped = root / "NAME_SCOPED";
+    WriteNameScopes(scoped);
+    WriteNameLists(scoped / local, 32,
+        {"lOcAl  ", "sHaReD", "DuP", "MARKER.SKEL", "BOTH", "OTHER", "LOC", "", "   ", "LOCAL"});
+    WriteFile(scoped / local / "LOCAL.sKm", MakeValidSkm());
+    WriteFile(scoped / local / "BOTH.SKM", MakeValidSkm());
+    WriteFile(scoped / local / "DUP.SKM", MakeValidSkm());
+    WriteFile(scoped / local / "MODELS.HOG", MakeInventoryHog({
+        {"SUB/dup.skm", MakeValidSkm()}}));
+    WriteFile(scoped / common / "SHARED.SKM", MakeValidSkm());
+    WriteFile(scoped / common / "BOTH.SKM", MakeValidSkm());
+    WriteFile(scoped / other / "OTHER.SKM", MakeValidSkm());
+    WriteFile(scoped / other / "LOCAL.SKM", MakeValidSkm());
+    WriteFile(scoped / local / "MARKER.SKEL.SKM", MakeValidSkm());
+    // These families are outside this lookup, even when their payload is malformed.
+    WriteFile(scoped / local / "IGNORED.SKA", {});
+    WriteFile(scoped / local / "IGNORED.SKAS", {});
+    auto scoped_result = inspect(scoped);
+    Check(scoped_result && scoped_result->has_value(), "scoped name cohorts are reportable");
+    if (scoped_result && *scoped_result)
+    {
+        const auto& coverage = **scoped_result;
+        Check(coverage.queries == 224 && coverage.unique == 96 &&
+                  coverage.ambiguous == 64 && coverage.unmatched == 64,
+            "name lookup folds exact stems, counts occurrences, rejects partial names and other-level fallback");
+        Check(coverage.queries == coverage.unique + coverage.ambiguous + coverage.unmatched,
+            "eligible name occurrences partition exactly once");
+    }
+
+    // Common lists cannot see any level; local candidates never become shared aliases.
+    const auto shared_only = root / "NAME_SHARED_ONLY";
+    WriteNameScopes(shared_only);
+    WriteNameLists(shared_only / common, 32, RepeatedNameRecords());
+    WriteFile(shared_only / local / "MATCH.SKM", MakeValidSkm());
+    const auto shared_result = inspect(shared_only);
+    Check(shared_result && *shared_result && (**shared_result).queries == 288 &&
+              (**shared_result).unique == 0 && (**shared_result).ambiguous == 0 &&
+              (**shared_result).unmatched == 288,
+        "common list queries cannot resolve against a level model");
+
+    for (const std::size_t count : {std::size_t{31}, std::size_t{32}})
+    {
+        const auto source = root / ("NAME_COHORT" + std::to_string(count));
+        WriteNameScopes(source);
+        WriteNameLists(source / local, count, RepeatedNameRecords());
+        WriteFile(source / common / "MATCH.SKM", MakeValidSkm());
+        const auto result = inspect(source);
+        Check(result.has_value(), "cohort boundary is a successful operation");
+        if (result)
+        {
+            if (count == 31)
+                Check(!*result, "31 contributing lists suppress all counts despite 279 queries");
+            else
+                Check(*result && (**result).queries == 288 && (**result).unique == 288 &&
+                          (**result).ambiguous == 0 && (**result).unmatched == 0,
+                    "32 contributing lists publish exact counts with zero categories allowed");
+        }
+    }
+    const auto single = root / "NAME_SINGLE_LIST";
+    WriteNameScopes(single);
+    WriteNameLists(single / local, 1, RepeatedNameRecords(60));
+    WriteFile(single / common / "MATCH.SKM", MakeValidSkm());
+    const auto single_result = inspect(single);
+    Check(single_result && !*single_result,
+        "59 repeated queries in one list cannot satisfy the distinct-list cohort");
+
+    // An abundant unique cohort cannot disclose a category seen in only 31 lists.
+    for (const std::size_t minority : {std::size_t{31}, std::size_t{32}})
+    {
+        const auto source = root / ("NAME_CATEGORY" + std::to_string(minority));
+        WriteNameScopes(source);
+        WriteFile(source / common / "MATCH.SKM", MakeValidSkm());
+        std::vector<std::pair<std::string, std::vector<std::byte>>> members;
+        for (std::size_t index = 0; index < 32; ++index)
+        {
+            auto records = RepeatedNameRecords();
+            if (index < minority) records[9] = "MISSING";
+            members.emplace_back("LIST" + std::to_string(index) + ".SKL", MakeNameList(records));
+        }
+        WriteFile(source / local / "LISTS.HOG", MakeInventoryHog(members));
+        const auto result = inspect(source);
+        if (minority == 31)
+            Check(result && !*result, "a small nonzero category suppresses the denominator too");
+        else
+            Check(result && *result && (**result).queries == 288 && (**result).unique == 256 &&
+                      (**result).ambiguous == 0 && (**result).unmatched == 32,
+                "a nonzero category becomes reportable at 32 distinct lists");
+    }
+
+    const auto empty = root / "NAME_EMPTY";
+    WriteNameScopes(empty);
+    const auto no_queries = inspect(empty);
+    Check(no_queries && !*no_queries, "all fixed scopes with no eligible lists suppress successfully");
+    // Overlay a synthetic archive on the existing INDEX.BIN. Listing has a
+    // separate cap from model candidates, even for irrelevant filenames.
+    std::vector<std::pair<std::string, std::vector<std::byte>>> listed;
+    for (unsigned index = 0; index < 4095; ++index)
+        listed.emplace_back(std::to_string(index) + ".bin", std::vector<std::byte>{});
+    for (const bool over_limit : {false, true})
+    {
+        if (over_limit)
+            listed.emplace_back("EXTRA.BIN", std::vector<std::byte>{});
+        const auto archive = root / (over_limit ? "ABOVE.HOG" : "AT.HOG");
+        WriteFile(archive, MakeInventoryHog(listed));
+        omega::vfs::VirtualFileSystem files;
+        Check(files.MountDirectory(empty).has_value() &&
+                files.MountHog("GAMEDATA/COMMON", archive).has_value(),
+            "listing boundary overlay mounts");
+        files.Freeze();
+        const auto names = InspectMountedModelNames(files);
+        if (!over_limit)
+            Check(names && !*names, "4,096 listed files complete the name scan");
+        else
+        {
+            Check(!names && names.error() == ModelNameError::LimitExceeded,
+                "4,097 listed files report a name scan limit without counts");
+            const auto inventory = omega::content::InspectMountedModels(files, "GAMEDATA/COMMON");
+            Check(!inventory && inventory.error().code == ModelMemberErrorCode::ReadFailed,
+                "listing overflow retains the original inventory error");
+        }
+    }
+    // Remove each required scope's sole indexed member in turn. Directory presence alone
+    // never makes a scope available, including the final level in the fixed table.
+    std::vector<std::filesystem::path> scopes{common};
+    for (const auto code : codes) scopes.push_back(std::filesystem::path("GAMEDATA") / code);
+    for (const auto& scope : scopes)
+    {
+        std::filesystem::remove(empty / scope / "INDEX.BIN");
+        const auto missing = inspect(empty);
+        Check(!missing && missing.error() == ModelNameError::MissingScope,
+            "each fixed scope independently requires an indexed member");
+        WriteFile(empty / scope / "INDEX.BIN", {});
+    }
+    omega::vfs::VirtualFileSystem unfrozen;
+    const auto unfrozen_result = InspectMountedModelNames(unfrozen);
+    Check(!unfrozen_result && unfrozen_result.error() == ModelNameError::Incomplete,
+        "unfrozen VFS returns incomplete rather than partial name counts");
+
+    const auto removed_source = root / "NAME_READ_FAILURE";
+    WriteNameScopes(removed_source);
+    const auto removed_member = removed_source / local / "REMOVED.SKL";
+    WriteFile(removed_member, MakeNameList(RepeatedNameRecords()));
+    omega::vfs::VirtualFileSystem removed_files;
+    Check(removed_files.MountDirectory(removed_source).has_value(),
+        "read-failure name source mounts before its file disappears");
+    removed_files.Freeze();
+    Check(std::filesystem::remove(removed_member), "indexed synthetic list is removed after freezing");
+    const auto removed_result = InspectMountedModelNames(removed_files);
+    Check(!removed_result && removed_result.error() == ModelNameError::Incomplete,
+        "an indexed member read failure cannot publish partial name counts");
+
+    for (const std::string_view suffix : {"SKL", "SKM", "HOG"})
+    {
+        const auto source = root / ("NAME_INVALID_" + std::string(suffix));
+        WriteNameScopes(source);
+        WriteFile(source / local / ("BROKEN." + std::string(suffix)),
+            std::vector<std::byte>{std::byte{0}});
+        const auto invalid = inspect(source);
+        Check(!invalid && invalid.error() == ModelNameError::Incomplete,
+            "malformed relevant lists, models and archives fail the complete operation");
+    }
+
+    for (unsigned axis = 0; axis < 9; ++axis)
+    {
+        ModelMemberDiscoveryLimits limits;
+        if (axis == 0) limits.maximum_candidates = 0;
+        if (axis == 1) limits.maximum_total_read_bytes = 0;
+        if (axis == 2) limits.maximum_total_items = 0;
+        if (axis == 3) limits.maximum_total_output_bytes = 0;
+        if (axis == 4) limits.maximum_total_path_bytes = 0;
+        if (axis == 5) limits.maximum_read_bytes_per_candidate = 0;
+        if (axis == 6) limits.maximum_hog_directory_bytes = 0;
+        if (axis >= 7)
+        {
+            limits.decoder_limits = omega::asset::DecodeLimits{};
+            if (axis == 7) limits.decoder_limits->maximum_items = 0;
+            if (axis == 8) limits.decoder_limits->maximum_nesting_depth = 0;
+        }
+        const auto limited = inspect(scoped, limits);
+        Check(!limited && limited.error() == ModelNameError::LimitExceeded,
+            "tightened resource and archive limits fail without partial name counts");
+    }
 }
 } // namespace
 
@@ -689,6 +937,8 @@ void RunModelMemberSourceTests()
                 "inventory candidates share cumulative read, decoder item and output budgets");
         }
     }
+
+    RunModelNameCoverageTests(root);
 
     std::filesystem::remove_all(root, error);
     Check(!error, "temporary test directory is removed");

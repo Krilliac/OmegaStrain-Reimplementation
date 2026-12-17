@@ -79,4 +79,9 @@ namespace omega::tool
 // Same borrowed-source ownership and CLI-thread output contract as LevelModelInventory;
 // inspects only the fixed shared COMMON scope, with no caller-selected prefix.
 [[nodiscard]] int CommonModelInventory(const std::filesystem::path& source);
+
+// Borrows the immutable source for this call; owns the mounted service and output.
+// CLI-thread only (stdout/stderr), with no ownership transfer or shared mutable state.
+// Emits only fixed coverage schema fields or a fixed failure category; contains exceptions.
+[[nodiscard]] int ModelNameCoverage(const std::filesystem::path& source);
 } // namespace omega::tool

@@ -21,6 +21,20 @@ struct VfsFileEntry
     std::uint64_t byte_size = 0U;
 };
 
+enum class VfsListingFailure : std::uint8_t
+{
+    InvalidPrefix,
+    Source,
+    EntryLimit,
+    Unavailable,
+};
+
+struct VfsListingError
+{
+    VfsListingFailure code;
+    std::string message;
+};
+
 // Game paths are ASCII, slash-separated, relative, and case-insensitive.
 [[nodiscard]] std::expected<std::string, std::string> NormalizeGamePath(std::string_view path);
 
@@ -84,6 +98,11 @@ public:
     [[nodiscard]] std::expected<std::vector<VfsFileEntry>, std::string> ListFileEntries(
         std::string_view prefix = {},
         std::size_t maximum_entries = kDefaultMaximumListEntries) const;
+
+    // Same frozen listing, with a typed cause for callers that must distinguish
+    // an entry cap from a changed backing file without parsing diagnostic text.
+    [[nodiscard]] std::expected<std::vector<VfsFileEntry>, VfsListingError> ListFileEntriesChecked(
+        std::string_view prefix, std::size_t maximum_entries) const;
 
     // [any thread after Freeze(); thread-safe] Convenience wrapper returning sorted normalized game
     // paths matching prefix.

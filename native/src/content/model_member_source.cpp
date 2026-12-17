@@ -1,6 +1,7 @@
 #include "omega/content/model_member_source.h"
 
 #include "omega/archive/hog_archive.h"
+#include "omega/content/retail_level_table.h"
 #include "omega/retail/ska_container_descriptor.h"
 #include "omega/retail/skas_text_envelope_decoder.h"
 #include "omega/retail/skl_container_descriptor.h"
@@ -139,9 +140,55 @@ struct DecodedMember
     return effective;
 }
 
+// The list grammar caps a line at 29 bytes. A longer filename stem cannot
+// match a token. Fixed keys make the transient index charge independent of
+// allocator capacity, and no source string or payload survives the call.
+using NameKey = std::array<char, 29>;
+struct Query
+{
+    NameKey key{};
+    bool first_in_list = false;
+};
+
+struct ScopeNames
+{
+    std::vector<NameKey> models;
+    std::vector<Query> queries;
+    bool present = false;
+};
+
+[[nodiscard]] std::optional<NameKey> FoldKey(std::string_view text) noexcept
+{
+    NameKey key{};
+    if (text.empty() || text.size() > key.size())
+        return std::nullopt;
+    for (std::size_t i = 0; i < text.size(); ++i)
+    {
+        char c = text[i];
+        if (c >= 'a' && c <= 'z')
+            c = static_cast<char>(c - 'a' + 'A');
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return std::nullopt;
+        key[i] = c;
+    }
+    return key;
+}
+
+// Account for all lookup entries of a member before retaining the first.
+[[nodiscard]] bool ChargeKeys(std::uint64_t count, std::size_t entry_bytes,
+    const asset::DecodeLimits& limits, Usage& usage) noexcept
+{
+    std::uint64_t bytes = 0;
+    return Multiply(count, entry_bytes, bytes) &&
+           Add(usage.items, count, usage.items) && usage.items <= limits.maximum_items &&
+           Add(usage.output_bytes, bytes, usage.output_bytes) &&
+           usage.output_bytes <= limits.maximum_output_bytes;
+}
+
 [[nodiscard]] std::expected<DecodedMember, ModelMemberError> DecodeMember(
     const ModelMemberKind kind, const std::vector<std::byte>& bytes,
-    const asset::DecodeLimits& limits)
+    const asset::DecodeLimits& limits, ScopeNames* names = nullptr,
+    std::string_view basename = {})
 {
     switch (kind)
     {
@@ -158,6 +205,21 @@ struct DecodedMember
             {
                 return std::unexpected(Error(ModelMemberErrorCode::LimitExceeded));
             }
+            Usage usage{1U + result->chunks.size(), output_bytes};
+            if (names && basename.size() > 4U)
+            {
+                // ClassifySuffix already established the terminal extension.
+                const auto slash = basename.rfind('/');
+                if (slash != std::string_view::npos)
+                    basename.remove_prefix(slash + 1U);
+                basename.remove_suffix(4U);
+                if (const auto key = FoldKey(basename))
+                {
+                    if (!ChargeKeys(1U, sizeof(NameKey), limits, usage))
+                        return std::unexpected(Error(ModelMemberErrorCode::LimitExceeded));
+                    names->models.push_back(*key);
+                }
+            }
             return DecodedMember{
                 .summary = SkmMemberSummary{
                     .format_version = result->format_version,
@@ -165,10 +227,7 @@ struct DecodedMember
                     .observed_logical_bytes = result->logical_extent.observed_bytes,
                     .input_bytes = result->logical_extent.input_bytes,
                 },
-                .usage = Usage{
-                    .items = 1U + result->chunks.size(),
-                    .output_bytes = output_bytes,
-                },
+                .usage = usage,
             };
         }
         case ModelMemberKind::Ska:
@@ -204,11 +263,36 @@ struct DecodedMember
             {
                 return std::unexpected(Error(ModelMemberErrorCode::LimitExceeded));
             }
-            // The decoder owns its bounded record vector only for this call. Reading its const
-            // ranges adds no allocations or payload copies; at most 60 scalar records are visited.
+            // Only the optional name lookup retains any folded keys. A
+            // validated list has exactly one dotted marker and at most 60 rows.
             std::uint32_t blank_records = 0;
             for (const auto& record : result->records)
                 blank_records += record.token_region.size == 0 ? 1U : 0U;
+            Usage usage{1U + result->records.size(), output_bytes};
+            if (names)
+            {
+                const auto eligible = result->records.size() - blank_records - 1U;
+                if (!ChargeKeys(eligible, sizeof(Query), limits, usage))
+                    return std::unexpected(Error(ModelMemberErrorCode::LimitExceeded));
+                bool first = true;
+                const auto text = std::string_view(
+                    reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                for (const auto& record : result->records)
+                {
+                    const auto region = record.token_region;
+                    if (region.size == 0)
+                        continue;
+                    const auto token = text.substr(static_cast<std::size_t>(region.offset),
+                        static_cast<std::size_t>(region.size));
+                    if (token.find('.') != std::string_view::npos)
+                        continue;
+                    const auto key = FoldKey(token);
+                    if (!key)
+                        return std::unexpected(Error(ModelMemberErrorCode::DecodeFailed));
+                    names->queries.push_back({*key, first});
+                    first = false;
+                }
+            }
             return DecodedMember{
                 .summary = SklMemberSummary{
                     .record_count = static_cast<std::uint32_t>(result->records.size()),
@@ -218,10 +302,7 @@ struct DecodedMember
                     .logical_text_bytes = result->logical_extent.observed_bytes,
                     .input_bytes = result->logical_extent.input_bytes,
                 },
-                .usage = Usage{
-                    .items = 1U + result->records.size(),
-                    .output_bytes = output_bytes,
-                },
+                .usage = usage,
             };
         }
         case ModelMemberKind::Skas:
@@ -271,6 +352,7 @@ public:
 
     const vfs::VirtualFileSystem& files;
     const ModelMemberDiscoveryLimits& limits;
+    ScopeNames* names = nullptr;
     MountedModelInventory result;
     std::uint64_t read_bytes = 0;
     std::uint64_t output_bytes = sizeof(MountedModelInventory);
@@ -287,6 +369,16 @@ public:
         MountedInventoryWalker& walker;
         std::string_view path;
     };
+
+    // Only the two participating families are inputs to a name comparison.
+    // Preserve the existing four-family behavior for ordinary inventories.
+    [[nodiscard]] std::optional<ModelMemberKind> Candidate(const std::string& name) const
+    {
+        const auto kind = ClassifySuffix(name);
+        if (names && kind != ModelMemberKind::Skm && kind != ModelMemberKind::Skl)
+            return std::nullopt;
+        return kind;
+    }
 
     // The source/path are borrowed only through this synchronous operation; output belongs to
     // the caller. Charge attempted reads as well as successes to bound failing-source work.
@@ -340,7 +432,7 @@ public:
             ++result.archives;
             ++result.archive_failures;
         }
-        else if (ClassifySuffix(name))
+        else if (Candidate(name))
         {
             if (result.candidates < limits.maximum_candidates)
             {
@@ -363,7 +455,7 @@ public:
     void Inspect(Source& source, const std::uint64_t root_size, const std::uint64_t offset,
         const std::uint64_t size, const std::string& normalized_name, const std::uint32_t depth)
     {
-        const auto kind = ClassifySuffix(normalized_name);
+        const auto kind = Candidate(normalized_name);
         if (kind)
         {
             if (result.candidates >= limits.maximum_candidates)
@@ -386,7 +478,7 @@ public:
             std::vector<std::byte> payload(static_cast<std::size_t>(size));
             if (!Read(source, offset, payload))
                 return;
-            const auto decoded = DecodeMember(*kind, payload, decoder_limits);
+            const auto decoded = DecodeMember(*kind, payload, decoder_limits, names, normalized_name);
             if (!decoded)
             {
                 if (decoded.error().code == ModelMemberErrorCode::LimitExceeded ||
@@ -644,17 +736,18 @@ std::expected<std::vector<ModelMemberResult>, ModelMemberError> DiscoverModelMem
     return results;
 }
 
-std::expected<MountedModelInventory, ModelMemberError> InspectMountedModels(
+namespace
+{
+std::expected<MountedModelInventory, vfs::VfsListingFailure> WalkScope(
     const vfs::VirtualFileSystem& files, const std::string_view prefix,
-    ModelMemberDiscoveryLimits limits)
+    ModelMemberDiscoveryLimits limits, ScopeNames* names, std::uint64_t& remaining_reads)
 {
     if (!files.frozen())
-        return std::unexpected(Error(ModelMemberErrorCode::ReadFailed));
+        return std::unexpected(vfs::VfsListingFailure::Source);
     if (!prefix.empty() && !vfs::NormalizeGamePath(prefix))
-        return std::unexpected(Error(ModelMemberErrorCode::InvalidGamePath));
+        return std::unexpected(vfs::VfsListingFailure::InvalidPrefix);
     limits.maximum_candidates = std::min(limits.maximum_candidates, kMaximumModelMemberCandidates);
-    limits.maximum_total_read_bytes =
-        std::min(limits.maximum_total_read_bytes, kMaximumModelMemberReadBytes);
+    limits.maximum_total_read_bytes = std::min(limits.maximum_total_read_bytes, remaining_reads);
     limits.maximum_total_output_bytes =
         std::min(limits.maximum_total_output_bytes, kMaximumModelMemberOutputBytes);
     limits.maximum_total_path_bytes =
@@ -666,19 +759,34 @@ std::expected<MountedModelInventory, ModelMemberError> InspectMountedModels(
         std::min(limits.maximum_hog_directory_bytes, kMaximumModelMemberReadBytesPerCandidate);
     limits.maximum_nested_hog_bytes =
         std::min(limits.maximum_nested_hog_bytes, kMaximumModelMemberReadBytesPerCandidate);
-    MountedInventoryWalker walker{.files = files, .limits = limits};
-    if (limits.maximum_total_output_bytes < walker.output_bytes || limits.maximum_total_items < 1)
+    MountedInventoryWalker walker{.files = files, .limits = limits, .names = names};
+    if (names)
+    {
+        walker.output_bytes += sizeof(ScopeNames);
+        ++walker.items;
+    }
+    if (limits.maximum_total_output_bytes < walker.output_bytes ||
+        limits.maximum_total_items < walker.items)
     {
         walker.result.truncated = true;
         return walker.result;
     }
     try
     {
-        const auto entries = files.ListFileEntries(prefix, MountedInventoryWalker::kMaximumListedEntries);
+        const auto entries = files.ListFileEntriesChecked(
+            prefix, MountedInventoryWalker::kMaximumListedEntries);
         if (!entries)
-            return std::unexpected(Error(ModelMemberErrorCode::ReadFailed));
+            return std::unexpected(entries.error().code);
         for (const auto& entry : *entries)
         {
+            if (names)
+            {
+                // A file exactly equal to the directory prefix is not a scope.
+                if (entry.game_path.size() <= prefix.size() ||
+                    entry.game_path[prefix.size()] != '/')
+                    continue;
+                names->present = true;
+            }
             if (!walker.Visit(entry.game_path))
             {
                 walker.RecordUnvisited(entry.game_path);
@@ -690,12 +798,135 @@ std::expected<MountedModelInventory, ModelMemberError> InspectMountedModels(
     }
     catch (const std::bad_alloc&)
     {
+        if (names)
+            throw;
         walker.result.truncated = true;
     }
     catch (const std::length_error&)
     {
+        if (names)
+            throw;
         walker.result.truncated = true;
     }
+    remaining_reads -= walker.read_bytes;
     return walker.result;
+}
+
+struct NameTotals
+{
+    ModelNameCoverage counts{};
+    std::uint32_t lists = 0;
+    std::array<std::uint32_t, 3> contributors{};
+
+    // Each nonzero category needs the minimum number of contributing
+    // members independently, even if a single member repeats one token.
+    [[nodiscard]] bool Suppress() const noexcept
+    {
+        constexpr std::uint32_t minimum = 32U;
+        return lists < minimum || std::any_of(contributors.begin(), contributors.end(),
+            [](std::uint32_t n) { return n != 0U && n < minimum; });
+    }
+
+    void Resolve(const ScopeNames& scope, std::span<const NameKey> shared)
+    {
+        const auto matches = [](std::span<const NameKey> keys, const NameKey& query) {
+            const auto [begin, end] = std::equal_range(keys.begin(), keys.end(), query);
+            return end - begin;
+        };
+        std::array<bool, 3> seen{};
+        for (const Query& query : scope.queries)
+        {
+            if (query.first_in_list)
+            {
+                ++lists;
+                seen = {};
+            }
+            const auto found = matches(scope.models, query.key) + matches(shared, query.key);
+            ++counts.queries;
+            if (found == 0)
+                ++counts.unmatched;
+            else if (found == 1)
+                ++counts.unique;
+            else
+                ++counts.ambiguous;
+            const std::size_t category = found == 0 ? 0U : found == 1 ? 1U : 2U;
+            if (!seen[category])
+            {
+                ++contributors[category];
+                seen[category] = true;
+            }
+        }
+    }
+};
+} // namespace
+
+std::expected<MountedModelInventory, ModelMemberError> InspectMountedModels(
+    const vfs::VirtualFileSystem& files, const std::string_view prefix,
+    ModelMemberDiscoveryLimits limits)
+{
+    auto remaining = kMaximumModelMemberReadBytes;
+    const auto report = WalkScope(files, prefix, limits, nullptr, remaining);
+    if (!report)
+        return std::unexpected(Error(report.error() == vfs::VfsListingFailure::InvalidPrefix
+            ? ModelMemberErrorCode::InvalidGamePath : ModelMemberErrorCode::ReadFailed));
+    return *report;
+}
+
+ModelNameResult InspectMountedModelNames(
+    const vfs::VirtualFileSystem& files, const ModelMemberDiscoveryLimits limits)
+{
+    if (!files.frozen())
+        return std::unexpected(ModelNameError::Incomplete);
+    try
+    {
+        // Fixed corpus order, one local workspace at a time. Keep only the
+        // sorted shared model keys after evaluating the shared lists once.
+        auto remaining = kMaximumModelMemberReadBytes;
+        NameTotals total;
+        std::vector<NameKey> shared;
+        const auto scan = [&](std::string_view prefix, bool library)
+            -> std::expected<void, ModelNameError> {
+            ScopeNames local;
+            const auto report = WalkScope(files, prefix, limits, &local, remaining);
+            if (!report)
+            {
+                if (report.error() == vfs::VfsListingFailure::EntryLimit)
+                    return std::unexpected(ModelNameError::LimitExceeded);
+                if (report.error() == vfs::VfsListingFailure::Unavailable)
+                    return std::unexpected(ModelNameError::Unavailable);
+                return std::unexpected(ModelNameError::Incomplete);
+            }
+            if (report->truncated)
+                return std::unexpected(ModelNameError::LimitExceeded);
+            if (!local.present)
+                return std::unexpected(ModelNameError::MissingScope);
+            if (report->failed || report->archive_failures || report->archive_skipped)
+                return std::unexpected(ModelNameError::Incomplete);
+            std::sort(local.models.begin(), local.models.end());
+            total.Resolve(local, shared);
+            if (library)
+                shared = std::move(local.models);
+            return {};
+        };
+        if (const auto result = scan("GAMEDATA/COMMON", true); !result)
+            return std::unexpected(result.error());
+        for (const auto code : RetailLevelCodes())
+        {
+            const auto result = scan("GAMEDATA/" + std::string(code), false);
+            if (!result)
+                return std::unexpected(result.error());
+        }
+        if (total.Suppress())
+            return std::nullopt;
+        return total.counts;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(ModelNameError::Unavailable);
+    }
+    catch (const std::length_error&)
+    {
+        return std::unexpected(ModelNameError::Unavailable);
+    }
 }
 } // namespace omega::content

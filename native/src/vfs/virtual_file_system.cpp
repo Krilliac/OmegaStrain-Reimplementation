@@ -92,6 +92,12 @@ constexpr std::size_t kMaximumDirectoryMountEntries = 1U << 20U;
            normalized_path[normalized_prefix.size()] == '/';
 }
 
+[[nodiscard]] std::unexpected<VfsListingError> ListingLimit()
+{
+    return std::unexpected(VfsListingError{
+        VfsListingFailure::EntryLimit, "VFS listing exceeds caller's entry limit"});
+}
+
 class Mount
 {
 public:
@@ -104,7 +110,7 @@ public:
         std::span<std::byte> output) const = 0;
     [[nodiscard]] virtual std::expected<std::vector<std::byte>, std::string> Read(
         std::string_view normalized_path, std::uint64_t maximum_bytes) const = 0;
-    [[nodiscard]] virtual std::expected<void, std::string> CollectEntries(
+    [[nodiscard]] virtual std::expected<void, VfsListingError> CollectEntries(
         std::string_view normalized_prefix, std::size_t maximum_entries,
         std::unordered_set<std::string>& seen_paths,
         std::vector<VfsFileEntry>& entries) const = 0;
@@ -188,7 +194,7 @@ public:
         return ReadRange(resolved->first, 0, resolved->second, maximum_bytes);
     }
 
-    std::expected<void, std::string> CollectEntries(const std::string_view normalized_prefix,
+    std::expected<void, VfsListingError> CollectEntries(const std::string_view normalized_prefix,
         const std::size_t maximum_entries, std::unordered_set<std::string>& seen_paths,
         std::vector<VfsFileEntry>& entries) const override
     {
@@ -198,10 +204,11 @@ public:
             if (!MatchesPrefix(path, normalized_prefix) || seen_paths.contains(path))
                 continue;
             if (entries.size() >= maximum_entries)
-                return std::unexpected("VFS listing exceeds caller's entry limit");
+                return ListingLimit();
             auto resolved = Resolve(path);
             if (!resolved)
-                return std::unexpected(resolved.error());
+                return std::unexpected(VfsListingError{
+                    VfsListingFailure::Source, std::move(resolved.error())});
             seen_paths.insert(path);
             entries.push_back(VfsFileEntry{
                 .game_path = path,
@@ -921,19 +928,20 @@ public:
         }
     }
 
-    std::expected<void, std::string> CollectEntries(const std::string_view normalized_prefix,
+    std::expected<void, VfsListingError> CollectEntries(const std::string_view normalized_prefix,
         const std::size_t maximum_entries, std::unordered_set<std::string>& seen_paths,
         std::vector<VfsFileEntry>& entries) const override
     {
         auto current = QueryIso9660ImageIdentity(image_path_);
         if (!current || !SameIso9660ImageIdentity(identity_, *current))
-            return std::unexpected("ISO9660 image changed after it was mounted");
+            return std::unexpected(VfsListingError{
+                VfsListingFailure::Source, "ISO9660 image changed after it was mounted"});
         for (const auto& [path, entry] : entries_)
         {
             if (!MatchesPrefix(path, normalized_prefix) || seen_paths.contains(path))
                 continue;
             if (entries.size() >= maximum_entries)
-                return std::unexpected("VFS listing exceeds caller's entry limit");
+                return ListingLimit();
             seen_paths.insert(path);
             entries.push_back(VfsFileEntry{
                 .game_path = path,
@@ -1060,20 +1068,21 @@ public:
         }
     }
 
-    std::expected<void, std::string> CollectEntries(const std::string_view normalized_prefix,
+    std::expected<void, VfsListingError> CollectEntries(const std::string_view normalized_prefix,
         const std::size_t maximum_entries, std::unordered_set<std::string>& seen_paths,
         std::vector<VfsFileEntry>& entries) const override
     {
         std::error_code error;
         const auto current_size = std::filesystem::file_size(archive_path_, error);
         if (error || current_size != archive_size_)
-            return std::unexpected("HOG backing file changed after it was mounted");
+            return std::unexpected(VfsListingError{
+                VfsListingFailure::Source, "HOG backing file changed after it was mounted"});
         for (const auto& [path, entry] : entries_)
         {
             if (!MatchesPrefix(path, normalized_prefix) || seen_paths.contains(path))
                 continue;
             if (entries.size() >= maximum_entries)
-                return std::unexpected("VFS listing exceeds caller's entry limit");
+                return ListingLimit();
             seen_paths.insert(path);
             entries.push_back(VfsFileEntry{
                 .game_path = path,
@@ -1209,19 +1218,20 @@ public:
         }
     }
 
-    std::expected<void, std::string> CollectEntries(const std::string_view normalized_prefix,
+    std::expected<void, VfsListingError> CollectEntries(const std::string_view normalized_prefix,
         const std::size_t maximum_entries, std::unordered_set<std::string>& seen_paths,
         std::vector<VfsFileEntry>& entries) const override
     {
         auto current_size = source_->FileSize(archive_path_);
         if (!current_size || *current_size != archive_size_)
-            return std::unexpected("mounted HOG source changed after it was indexed");
+            return std::unexpected(VfsListingError{
+                VfsListingFailure::Source, "mounted HOG source changed after it was indexed"});
         for (const auto& [path, entry] : entries_)
         {
             if (!MatchesPrefix(path, normalized_prefix) || seen_paths.contains(path))
                 continue;
             if (entries.size() >= maximum_entries)
-                return std::unexpected("VFS listing exceeds caller's entry limit");
+                return ListingLimit();
             seen_paths.insert(path);
             entries.push_back(VfsFileEntry{
                 .game_path = path,
@@ -1457,22 +1467,32 @@ std::expected<std::uint64_t, std::string> VirtualFileSystem::FileSize(
 std::expected<std::vector<VfsFileEntry>, std::string> VirtualFileSystem::ListFileEntries(
     const std::string_view prefix, const std::size_t maximum_entries) const
 {
-    if (!impl_)
-        return std::unexpected("cannot use a moved-from VFS");
-    if (!impl_->frozen)
-        return std::unexpected("VFS enumeration requires Freeze() after all mounts are configured");
+    auto entries = ListFileEntriesChecked(prefix, maximum_entries);
+    if (!entries)
+        return std::unexpected(std::move(entries.error().message));
+    return std::move(*entries);
+}
 
-    std::string normalized_prefix;
-    if (!prefix.empty())
-    {
-        auto normalized = NormalizeGamePath(prefix);
-        if (!normalized)
-            return std::unexpected(normalized.error());
-        normalized_prefix = std::move(*normalized);
-    }
+std::expected<std::vector<VfsFileEntry>, VfsListingError> VirtualFileSystem::ListFileEntriesChecked(
+    const std::string_view prefix, const std::size_t maximum_entries) const
+{
+    if (!impl_)
+        return std::unexpected(VfsListingError{VfsListingFailure::Source, "cannot use a moved-from VFS"});
+    if (!impl_->frozen)
+        return std::unexpected(VfsListingError{VfsListingFailure::Source,
+            "VFS enumeration requires Freeze() after all mounts are configured"});
 
     try
     {
+        std::string normalized_prefix;
+        if (!prefix.empty())
+        {
+            auto normalized = NormalizeGamePath(prefix);
+            if (!normalized)
+                return std::unexpected(VfsListingError{
+                    VfsListingFailure::InvalidPrefix, std::move(normalized.error())});
+            normalized_prefix = std::move(*normalized);
+        }
         std::unordered_set<std::string> seen_paths;
         std::vector<VfsFileEntry> entries;
         for (auto iterator = impl_->mounts.rbegin(); iterator != impl_->mounts.rend(); ++iterator)
@@ -1480,7 +1500,7 @@ std::expected<std::vector<VfsFileEntry>, std::string> VirtualFileSystem::ListFil
             auto collected =
                 (*iterator)->CollectEntries(normalized_prefix, maximum_entries, seen_paths, entries);
             if (!collected)
-                return std::unexpected(collected.error());
+                return std::unexpected(std::move(collected.error()));
         }
         std::ranges::sort(entries,
             [](const VfsFileEntry& left, const VfsFileEntry& right) {
@@ -1490,11 +1510,13 @@ std::expected<std::vector<VfsFileEntry>, std::string> VirtualFileSystem::ListFil
     }
     catch (const std::bad_alloc&)
     {
-        return std::unexpected("VFS listing allocation exceeded process capacity");
+        return std::unexpected(VfsListingError{
+            VfsListingFailure::Unavailable, "VFS listing allocation exceeded process capacity"});
     }
     catch (const std::length_error&)
     {
-        return std::unexpected("VFS listing allocation exceeded container capacity");
+        return std::unexpected(VfsListingError{
+            VfsListingFailure::Unavailable, "VFS listing allocation exceeded container capacity"});
     }
 }
 

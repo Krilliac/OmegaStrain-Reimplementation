@@ -392,6 +392,56 @@ common_zero_tree = (model_tree[0], [("GAMEDATA", ([], [
 ]))])
 (root / "canary_common_zero.iso").write_bytes(build_iso9660(common_zero_tree))
 extract_tree(root / "canary_common_zero_root", common_zero_tree)
+
+# Model-Name-Coverage.md: every fixed scope must contain an indexed file.
+# Scope identifiers come from native/src/content/retail_level_table.cpp.
+# Reuse the ten-record SKL profile above: seven eligible records, one marker,
+# two blanks. Names and payloads here are generated, with no owner data.
+coverage_scopes = ("COMMON", "TORONTO1", "TORONTO2", "TORONTO3", "ITALY",
+                   "BELARUS1", "BELARUS2", "KYRGSTAN", "YEMEN1", "YEMEN2",
+                   "MINSK", "CHECHNYA", "LORELEI", "TOKYO", "MYANMAR",
+                   "ZURICH", "MNTNEGR1", "UKRAINE", "TRAINING")
+coverage_skl = b"CANARY_MODEL_SECRET\r\nB\r\nC  \r\nD.SKEL\r\nE\r\n\r\n   \r\nF\r\nG\r\nH\r\n"
+coverage_many = [b"CANARY_MODEL_SECRET"] * 60
+coverage_many[3] = b"D.SKEL"
+for case, count in (("complete", 32), ("matched", 32), ("cohort31", 31), ("single", 1),
+                    ("limited", 32),
+                    ("empty", 0), ("missing_common", 32),
+                    ("missing_level", 32), ("malformed", 32)):
+    scope_nodes = []
+    for scope in coverage_scopes:
+        if (case == "missing_common" and scope == "COMMON") or (
+                case == "missing_level" and scope == "TRAINING"):
+            continue
+        members = [("CANARY_NOTICE.TXT", b"SECRET_PAYLOAD_TEXT")]
+        if case == "matched":
+            # Same synthetic two-chunk layout as MakeValidSkm in the
+            # model-member unit tests. One shared match and a collision.
+            synthetic_model = bytes([2, 3, 4, 1, 5, 2]) + bytes(154)
+            if scope == "COMMON":
+                members += [("CANARY_MODEL_SECRET.SKM", synthetic_model),
+                            ("B.SKM", synthetic_model)]
+            elif scope == "TORONTO1":
+                members.append(("B.SKM", synthetic_model))
+            elif scope == "TORONTO2":
+                members.append(("H.SKM", synthetic_model))
+        if case == "limited" and scope == "TRAINING":
+            nested = make_hog([])
+            for _ in range(4):
+                nested = make_hog([("CANARY_NESTED.HOG", nested)])
+            members.append(("CANARY_LIMIT.HOG", nested))
+        if scope == "TORONTO1":
+            payload = (b"\r\n".join(coverage_many) + b"\r\n"
+                       if case == "single" else coverage_skl)
+            members += [(f"CANARY_LIST_{index:02}.SKL", payload)
+                        for index in range(count)]
+            if case == "malformed":
+                members.append(("CANARY_BAD.SKL", b"SECRET_PAYLOAD_TEXT"))
+        scope_nodes.append((scope, (members, [])))
+    coverage_tree = (model_tree[0], [("GAMEDATA", ([], scope_nodes))])
+    extract_tree(root / f"canary_coverage_{case}_root", coverage_tree)
+    if case in ("matched", "cohort31"):
+        (root / f"canary_coverage_{case}.iso").write_bytes(build_iso9660(coverage_tree))
 ]=])
 
 execute_process(
@@ -1667,5 +1717,63 @@ if(NOT unknown_rc STREQUAL "64" OR NOT unknown_out STREQUAL "")
     message(FATAL_ERROR "unknown inventory command must reject with usage")
 endif()
 assert_no_canary("${unknown_err}" "unknown inventory command")
+
+# Mounted model-name coverage has a closed anonymous JSON/error contract.
+# The existing CTest process-contract registration runs all cases below.
+function(assert_name_coverage expected_rc expected_out expected_err)
+    normalize_text(coverage_out "${coverage_out}")
+    normalize_text(coverage_err "${coverage_err}")
+    assert_no_canary("${coverage_out}${coverage_err}" "model-name-coverage streams")
+    if(NOT coverage_rc STREQUAL "${expected_rc}" OR
+       NOT coverage_out STREQUAL "${expected_out}" OR
+       NOT coverage_err STREQUAL "${expected_err}")
+        message(FATAL_ERROR "model-name-coverage closed output contract mismatch (rc=${coverage_rc}, expected=${expected_rc})")
+    endif()
+endfunction()
+
+function(check_name_coverage expected_rc expected_out expected_err)
+    execute_process(COMMAND "${OMEGA_TOOL_EXECUTABLE}" model-name-coverage ${ARGN}
+        RESULT_VARIABLE coverage_rc OUTPUT_VARIABLE coverage_out ERROR_VARIABLE coverage_err TIMEOUT 10)
+    assert_name_coverage("${expected_rc}" "${expected_out}" "${expected_err}")
+endfunction()
+
+# 32 distinct contributing members permit disclosure; zero categories are valid.
+# Seven unmatched occurrences per list give 224, including repeated occurrences
+# across members. Exact equality also forbids extra fields or additional lines.
+check_name_coverage(0 "{\"schema_version\":1,\"status\":\"complete\",\"queries\":224,\"unique\":0,\"ambiguous\":0,\"unmatched\":224}\n" ""
+    "${OMEGA_TEST_WORK_ROOT}/canary_coverage_complete_root")
+foreach(coverage_form IN ITEMS "_root" ".iso")
+    check_name_coverage(0 "{\"schema_version\":1,\"status\":\"complete\",\"queries\":224,\"unique\":32,\"ambiguous\":32,\"unmatched\":160}\n" ""
+        "${OMEGA_TEST_WORK_ROOT}/canary_coverage_matched${coverage_form}")
+endforeach()
+check_name_coverage(0 "{\"schema_version\":1,\"status\":\"suppressed\"}\n" ""
+    "${OMEGA_TEST_WORK_ROOT}/canary_coverage_cohort31.iso")
+foreach(coverage_case IN ITEMS cohort31 single empty)
+    # A single list's 59 eligible records cannot satisfy a 32-member cohort.
+    check_name_coverage(0 "{\"schema_version\":1,\"status\":\"suppressed\"}\n" ""
+        "${OMEGA_TEST_WORK_ROOT}/canary_coverage_${coverage_case}_root")
+endforeach()
+
+check_name_coverage(64 "" "model-name-coverage [invalid_args]\n")
+check_name_coverage(64 "" "model-name-coverage [invalid_args]\n"
+    "${OMEGA_TEST_WORK_ROOT}/canary_coverage_complete_root" CANARY_MODEL_SECRET)
+# Preserve the explicit empty argument: unquoted ARGN expansion would drop it.
+execute_process(COMMAND "${OMEGA_TOOL_EXECUTABLE}" model-name-coverage ""
+    RESULT_VARIABLE coverage_rc OUTPUT_VARIABLE coverage_out ERROR_VARIABLE coverage_err TIMEOUT 10)
+assert_name_coverage(64 "" "model-name-coverage [invalid_args]\n")
+check_name_coverage(1 "" "model-name-coverage [unsafe_root]\n"
+    "${OMEGA_TEST_WORK_ROOT}/canary_ooscene_glb_out/../canary_coverage_complete_root")
+check_name_coverage(1 "" "model-name-coverage [unsafe_root]\n"
+    "${OMEGA_TEST_WORK_ROOT}/canary_missing_coverage_root")
+check_name_coverage(2 "" "model-name-coverage [mount_failed]\n"
+    "${OMEGA_TEST_WORK_ROOT}/canary_corrupt_secret.iso")
+foreach(coverage_case IN ITEMS missing_common missing_level)
+    check_name_coverage(2 "" "model-name-coverage [missing_scope]\n"
+        "${OMEGA_TEST_WORK_ROOT}/canary_coverage_${coverage_case}_root")
+endforeach()
+check_name_coverage(2 "" "model-name-coverage [incomplete]\n"
+    "${OMEGA_TEST_WORK_ROOT}/canary_coverage_malformed_root")
+check_name_coverage(2 "" "model-name-coverage [limit_exceeded]\n"
+    "${OMEGA_TEST_WORK_ROOT}/canary_coverage_limited_root")
 
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

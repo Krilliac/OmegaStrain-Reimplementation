@@ -207,6 +207,10 @@ public:
     [[nodiscard]] std::expected<MountedModelInventory, GameDataError>
     InspectCommonModels() const;
 
+    // [any worker thread after Open; reentrant] Fixed whole-source scope.
+    // Small cohorts return an empty success rather than partial statistics.
+    [[nodiscard]] ModelNameResult InspectModelNameCoverage() const;
+
     // [any worker thread after Open(); thread-safe] Lists normalized member names and byte sizes
     // from the mounted opening-movie archive without materializing the archive payload.
     [[nodiscard]] std::expected<std::vector<OpeningMovieMemberInfo>, GameDataError>
