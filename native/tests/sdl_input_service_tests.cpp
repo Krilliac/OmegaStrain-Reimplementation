@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -84,13 +85,15 @@ constexpr std::uint16_t kGamepadCode =
 }
 
 [[nodiscard]] bool PushMouseMotion(const SDL_WindowID window_id,
-    const float x, const float y)
+    const float x, const float y, const float xrel = 0.0F, const float yrel = 0.0F)
 {
     SDL_Event event{};
     event.type = SDL_EVENT_MOUSE_MOTION;
     event.motion.windowID = window_id;
     event.motion.x = x;
     event.motion.y = y;
+    event.motion.xrel = xrel;
+    event.motion.yrel = yrel;
     return PushEvent(event);
 }
 
@@ -407,6 +410,86 @@ int main()
                   malformed_mouse_motion.accepted_event_count() == 0U &&
                   malformed_mouse_motion.rejected_event_count() == 0U,
             "invalid absolute samples leave the prior position and digital-event counters unchanged");
+
+        // Wave 16: relative mouse-look deltas, per-event warp clamp, non-finite guard,
+        // right-mouse held tracking, and focus-loss reset without modal-input signal.
+        Check(PushMouseMotion(pointer_window_id, 200.0F, 100.0F, 12.5F, -6.0F) &&
+                  PushMouseMotion(pointer_window_id, 204.0F, 101.5F, -4.0F, 1.5F) &&
+                  PushMouseMotion(pointer_window_id, 204.0F, 101.5F,
+                      std::numeric_limits<float>::quiet_NaN(),
+                      std::numeric_limits<float>::infinity()),
+            "relative mouse motion events (including non-finite guard) enter the SDL queue");
+        const auto rel_motion_pump =
+            keyboard_mouse_only->PumpEvents(tracker, log);
+        const auto rel_motion_frame = tracker.EndFrame();
+        Check(!rel_motion_pump.keyboard_or_mouse_pressed &&
+                  !rel_motion_pump.window_focus_lost &&
+                  !rel_motion_pump.right_mouse_held &&
+                  std::fabs(rel_motion_pump.mouse_delta_x - 8.5F) < 1e-4F &&
+                  std::fabs(rel_motion_pump.mouse_delta_y - (-4.5F)) < 1e-4F &&
+                  rel_motion_frame.accepted_event_count() == 0U,
+            "SDL_EVENT_MOUSE_MOTION accumulates finite xrel/yrel and ignores NaN/Inf without setting keyboard_or_mouse_pressed");
+
+        Check(PushMouseMotion(pointer_window_id, 204.0F, 101.5F, 900.0F, -900.0F) &&
+                  PushMouseMotion(pointer_window_id, 204.0F, 101.5F, 300.0F, -400.0F),
+            "large mouse warp events enter the SDL queue");
+        const auto clamped_warp_pump =
+            keyboard_mouse_only->PumpEvents(tracker, log);
+        (void)tracker.EndFrame();
+        Check(!clamped_warp_pump.keyboard_or_mouse_pressed &&
+                  std::fabs(clamped_warp_pump.mouse_delta_x - 500.0F) < 1e-4F &&
+                  std::fabs(clamped_warp_pump.mouse_delta_y - (-500.0F)) < 1e-4F,
+            "each SDL_EVENT_MOUSE_MOTION xrel/yrel clamps to [-250, 250] before accumulation");
+
+        const auto idle_after_warp =
+            keyboard_mouse_only->PumpEvents(tracker, log);
+        (void)tracker.EndFrame();
+        Check(idle_after_warp.mouse_delta_x == 0.0F &&
+                  idle_after_warp.mouse_delta_y == 0.0F &&
+                  !idle_after_warp.right_mouse_held &&
+                  !idle_after_warp.window_focus_lost,
+            "subsequent empty pump resets per-frame mouse deltas to zero");
+
+        Check(PushMouseButton(true, pointer_window_id, 100.0F, 100.0F, SDL_BUTTON_RIGHT),
+            "right mouse button down enters the SDL queue");
+        const auto rmb_down_pump =
+            keyboard_mouse_only->PumpEvents(tracker, log);
+        (void)tracker.EndFrame();
+        Check(rmb_down_pump.right_mouse_held &&
+                  rmb_down_pump.keyboard_or_mouse_pressed &&
+                  !rmb_down_pump.window_focus_lost,
+            "right mouse button down sets right_mouse_held");
+
+        Check(PushMouseMotion(pointer_window_id, 110.0F, 100.0F, 10.0F, 0.0F),
+            "mouse drag while holding RMB enters the SDL queue");
+        const auto rmb_drag_pump =
+            keyboard_mouse_only->PumpEvents(tracker, log);
+        (void)tracker.EndFrame();
+        Check(rmb_drag_pump.right_mouse_held &&
+                  !rmb_drag_pump.keyboard_or_mouse_pressed &&
+                  std::fabs(rmb_drag_pump.mouse_delta_x - 10.0F) < 1e-4F,
+            "right_mouse_held persists across motion pumps while RMB stays down");
+
+        SDL_Event rmb_focus_lost{};
+        rmb_focus_lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+        Check(PushEvent(rmb_focus_lost), "window focus loss enters the SDL queue while RMB is held");
+        const auto rmb_focus_pump =
+            keyboard_mouse_only->PumpEvents(tracker, log);
+        (void)tracker.EndFrame();
+        Check(rmb_focus_pump.window_focus_lost &&
+                  !rmb_focus_pump.right_mouse_held &&
+                  !rmb_focus_pump.keyboard_or_mouse_pressed,
+            "SDL_EVENT_WINDOW_FOCUS_LOST clears right_mouse_held and sets window_focus_lost without modal-input press");
+
+        Check(PushMouseButton(true, pointer_window_id, 100.0F, 100.0F, SDL_BUTTON_RIGHT) &&
+                  PushMouseButton(false, pointer_window_id, 100.0F, 100.0F, SDL_BUTTON_RIGHT),
+            "RMB press+release pair enters the SDL queue");
+        const auto rmb_release_pump =
+            keyboard_mouse_only->PumpEvents(tracker, log);
+        (void)tracker.EndFrame();
+        Check(!rmb_release_pump.right_mouse_held &&
+                  !rmb_release_pump.window_focus_lost,
+            "RMB button-up clears right_mouse_held");
     }
 
     {

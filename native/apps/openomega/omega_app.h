@@ -105,6 +105,10 @@ struct Sandbox3DInput
     bool toggle_cover_pressed = false;
     std::optional<gameplay::LoadoutSlot> select_slot{};
     bool jump_pressed = false;
+    float mouse_delta_x = 0.0F;
+    float mouse_delta_y = 0.0F;
+    bool toggle_mouse_look_capture = false;
+    bool release_mouse_look_capture = false;
 };
 
 // Owned diagnostic snapshot of the project-authored --3d-sandbox simulation.
@@ -151,6 +155,8 @@ struct Sandbox3DSnapshot
     std::size_t bvh_node_count = 0U;
     asset::Float3IR active_camera_eye{};
     bool follow_camera_clipped = false;
+    float follow_pitch_offset = 0.0F;
+    bool mouse_look_captured = false;
     bool uses_loaded_level_geometry = false;
     bool uses_cooked_package_geometry = false;
     bool uses_scene_manifest = false;
@@ -223,6 +229,8 @@ struct Sandbox3DSnapshot
     bool uses_vum_vertex_lighting = false;
     std::uint32_t provisional_pop_npc_spawn_count = 0U;
     std::uint32_t provisional_pop_nav_node_count = 0U;
+    std::uint32_t active_pop_npc_count = 0U;
+    std::uint32_t active_pop_patrol_waypoint_count = 0U;
     std::uint64_t completed_steps = 0U;
 };
 
@@ -404,6 +412,7 @@ private:
     static constexpr std::uint32_t kSandboxToggleCoverAction = 34U;
     static constexpr std::uint32_t kToggleTelemetryHudAction = 35U;
     static constexpr std::uint32_t kSandboxJumpAction = 36U;
+    static constexpr std::uint32_t kSandboxMouseLookToggleAction = 37U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -659,11 +668,11 @@ private:
 
     struct Sandbox3DState
     {
-        static constexpr std::size_t kMaximumSandboxNpcs = 4U;
+        static constexpr std::size_t kMaximumSandboxNpcs = 24U;
         static constexpr std::size_t kMaximumSandboxTriggers = 8U;
         static constexpr std::size_t kMaxVisibleSandboxProjectiles = 8U;
         static constexpr std::size_t kMaximumSandboxRemotePeers = 3U;
-        static constexpr std::size_t kMaximumSandboxLevelTextures = 480U;
+        static constexpr std::size_t kMaximumSandboxLevelTextures = 464U;
         static constexpr std::size_t kSandboxDynamicMeshReserve =
             1U + kMaximumSandboxNpcs + kMaximumSandboxTriggers +
             kMaxVisibleSandboxProjectiles + kMaximumSandboxRemotePeers;
@@ -677,6 +686,10 @@ private:
         float free_fly_move_speed = 18.0F;
         float follow_distance = 16.0F;
         float follow_height = 8.0F;
+        float follow_pitch_offset = 0.0F;
+        float smoothed_mouse_dx = 0.0F;
+        float smoothed_mouse_dy = 0.0F;
+        bool mouse_look_captured = false;
         float aspect_ratio = 640.0F / 448.0F;
         float fov_radians = 1.0471976F;
         float near_plane = 0.25F;
@@ -728,6 +741,7 @@ private:
             Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
             runtime::FreeFlyPose free_fly_pose{};
             float player_yaw = 0.0F;
+            float follow_pitch_offset = 0.0F;
             float player_anim_time = 0.0F;
             float player_walk_blend = 0.0F;
             float player_crouch_blend = 0.0F;
@@ -891,6 +905,8 @@ private:
         bool uses_vum_vertex_lighting = false;
         std::uint32_t provisional_pop_npc_spawn_count = 0U;
         std::uint32_t provisional_pop_nav_node_count = 0U;
+        std::uint32_t active_pop_npc_count = 0U;
+        std::uint32_t active_pop_patrol_waypoint_count = 0U;
         runtime::CookedGenerationId cooked_cache_generation = 0U;
         std::uint32_t cooked_reload_count = 0U;
         std::uint32_t campaign_progress_saves = 0U;

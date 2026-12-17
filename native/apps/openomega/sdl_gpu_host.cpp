@@ -1015,7 +1015,11 @@ struct SdlGpuHost::Impl
             SDL_DestroyGPUDevice(device);
         }
         if (window != nullptr)
+        {
+            if (SDL_GetWindowRelativeMouseMode(window))
+                static_cast<void>(SDL_SetWindowRelativeMouseMode(window, false));
             SDL_DestroyWindow(window);
+        }
         if (subsystems_initialized)
             SDL_QuitSubSystem(SDL_INIT_VIDEO);
     }
@@ -3047,6 +3051,19 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
     {
         return std::unexpected("render frame failed unexpectedly");
     }
+}
+
+bool SdlGpuHost::SetRelativeMouseMode(const bool enabled) noexcept
+{
+    if (!impl_ || impl_->window == nullptr)
+        return false;
+    return SDL_SetWindowRelativeMouseMode(impl_->window, enabled);
+}
+
+bool SdlGpuHost::RelativeMouseMode() const noexcept
+{
+    return impl_ && impl_->window != nullptr &&
+           SDL_GetWindowRelativeMouseMode(impl_->window);
 }
 
 runtime::RenderTexturePoolSnapshot SdlGpuHost::TextureSnapshot() const noexcept

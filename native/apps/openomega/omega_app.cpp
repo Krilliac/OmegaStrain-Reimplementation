@@ -9,6 +9,7 @@
 #include "omega/gameplay/debug_locomotion.h"
 #include "omega/debug/subsystem_entry_break.h"
 #include "omega/frontend_presentation/retail_front_end_frame.h"
+#include "omega/retail/pop_game_objects_decoder.h"
 #include "omega/runtime/diagnostic_actor_scene.h"
 #include "omega/runtime/level_texture_topology_preview.h"
 #include "omega/runtime/runtime_config_discovery.h"
@@ -932,6 +933,74 @@ void QuerySandboxRayOccluders(
                                    : std::nullopt;
 }
 
+[[nodiscard]] std::optional<asset::Float3IR> SnapPopEntityToWalkableFloor(
+    const gameplay::SpatialBvh& bvh,
+    const asset::Float3IR& level_min,
+    const asset::Float3IR& level_max,
+    const asset::Float3IR& raw_pos,
+    const float actor_radius) noexcept
+{
+    if (bvh.empty() || !IsFinitePoint(raw_pos) ||
+        !IsFinitePoint(level_min) || !IsFinitePoint(level_max))
+    {
+        return std::nullopt;
+    }
+    constexpr float kAabbPad = 8.0F;
+    if (raw_pos.x < level_min.x - kAabbPad || raw_pos.x > level_max.x + kAabbPad ||
+        raw_pos.y < level_min.y - kAabbPad || raw_pos.y > level_max.y + kAabbPad ||
+        raw_pos.z < level_min.z - kAabbPad || raw_pos.z > level_max.z + kAabbPad)
+    {
+        return std::nullopt;
+    }
+    const asset::Float3IR ray_down{.x = 0.0F, .y = 0.0F, .z = -1.0F};
+    auto try_cast = [&](const float z_offset, const float max_dist) noexcept
+        -> std::optional<asset::Float3IR> {
+        const asset::Float3IR origin{
+            .x = raw_pos.x,
+            .y = raw_pos.y,
+            .z = raw_pos.z + z_offset,
+        };
+        if (!IsFinitePoint(origin))
+            return std::nullopt;
+        if (const auto hit = bvh.Raycast(origin, ray_down, max_dist))
+        {
+            if (hit->normal.z > 0.5F && std::isfinite(hit->distance))
+            {
+                const float floor_z = origin.z - hit->distance;
+                const asset::Float3IR snapped{
+                    .x = raw_pos.x,
+                    .y = raw_pos.y,
+                    .z = floor_z + actor_radius + 0.05F,
+                };
+                if (IsFinitePoint(snapped))
+                    return snapped;
+            }
+        }
+        return std::nullopt;
+    };
+    if (const auto tight_hit = try_cast(2.0F, 16.0F))
+        return tight_hit;
+    return try_cast(6.0F, 32.0F);
+}
+
+constexpr float kSandboxFollowElevMin = 0.08F;
+constexpr float kSandboxFollowElevMax = 1.25F;
+constexpr float kSandboxMouseLookRadiansPerPixel = 0.0035F;
+
+[[nodiscard]] std::pair<float, float> SandboxFollowPitchOffsetBounds(
+    const float follow_distance, const float follow_height) noexcept
+{
+    const float safe_dist =
+        (std::isfinite(follow_distance) && follow_distance > 1e-3F) ? follow_distance : 16.0F;
+    const float safe_height =
+        std::isfinite(follow_height) ? follow_height : 8.0F;
+    const float base_elev = std::atan2(safe_height, safe_dist);
+    return {
+        base_elev - kSandboxFollowElevMax,
+        base_elev - kSandboxFollowElevMin,
+    };
+}
+
 [[nodiscard]] asset::Float3IR SandboxPlayerForward(const float player_yaw) noexcept
 {
     const float yaw = SanitizeFiniteOrZero(player_yaw);
@@ -944,13 +1013,29 @@ void QuerySandboxRayOccluders(
 
 [[nodiscard]] asset::Float3IR SandboxFollowEye(
     const asset::Float3IR& player_pos, const float player_yaw,
-    const float follow_distance, const float follow_height) noexcept
+    const float follow_distance, const float follow_height,
+    const float follow_pitch_offset = 0.0F) noexcept
 {
     const asset::Float3IR forward = SandboxPlayerForward(player_yaw);
+    const float pitch_offset = SanitizeFiniteOrZero(follow_pitch_offset);
+    if (std::fabs(pitch_offset) <= 1e-6F)
+    {
+        return asset::Float3IR{
+            .x = player_pos.x - forward.x * follow_distance,
+            .y = player_pos.y - forward.y * follow_distance,
+            .z = player_pos.z + follow_height,
+        };
+    }
+    const float orbit_radius = std::hypot(follow_distance, follow_height);
+    const float base_elev = std::atan2(follow_height, follow_distance);
+    const float elev = std::clamp(
+        base_elev - pitch_offset, kSandboxFollowElevMin, kSandboxFollowElevMax);
+    const float horiz = orbit_radius * std::cos(elev);
+    const float vert = orbit_radius * std::sin(elev);
     return asset::Float3IR{
-        .x = player_pos.x - forward.x * follow_distance,
-        .y = player_pos.y - forward.y * follow_distance,
-        .z = player_pos.z + follow_height,
+        .x = player_pos.x - forward.x * horiz,
+        .y = player_pos.y - forward.y * horiz,
+        .z = player_pos.z + vert,
     };
 }
 
@@ -968,13 +1053,15 @@ void QuerySandboxRayOccluders(
     const gameplay::SpatialBvh& bvh, const asset::Float3IR& player_pos,
     const float player_yaw, const float player_radius,
     const float follow_distance, const float follow_height,
-    bool* const out_clipped = nullptr) noexcept
+    bool* const out_clipped = nullptr,
+    const float follow_pitch_offset = 0.0F) noexcept
 {
     if (out_clipped != nullptr)
         *out_clipped = false;
     const asset::Float3IR target = SandboxFollowTarget(player_pos, player_radius);
     const asset::Float3IR desired_eye = SandboxFollowEye(
-        player_pos, player_yaw, follow_distance, follow_height);
+        player_pos, player_yaw, follow_distance, follow_height,
+        follow_pitch_offset);
     if (bvh.empty() || !IsFinitePoint(target) || !IsFinitePoint(desired_eye))
         return desired_eye;
 
@@ -2174,11 +2261,11 @@ TryExpandTextureForSandbox(const asset::TextureStorageIR& storage)
         .plane_index = 0U,
         .packed24_rgb_order = content::DiagnosticRgbOrder::Rgb,
         .indexed_channel_order = content::DiagnosticChannelOrder::Rgba,
-        .indexed_alpha_scale = content::DiagnosticAlphaScale::Opaque255,
+        .indexed_alpha_scale = content::DiagnosticAlphaScale::Ps2GsDoubleClamped,
         .indexed8_palette_order = content::DiagnosticPaletteOrder::Ps2Csm1BlockSwap,
         .indexed4_nibble_order = content::DiagnosticNibbleOrder::LowNibbleFirst,
         .packed32_channel_order = content::DiagnosticChannelOrder::Rgba,
-        .packed32_alpha_scale = content::DiagnosticAlphaScale::Opaque255,
+        .packed32_alpha_scale = content::DiagnosticAlphaScale::Ps2GsDoubleClamped,
         .indexed_packed32_swizzle = content::DiagnosticSwizzleOrder::Ps2GsPsmct32,
     };
     content::LevelRenderBridgeLimits limits{};
@@ -2190,6 +2277,26 @@ TryExpandTextureForSandbox(const asset::TextureStorageIR& storage)
         expanded->rgba8_pixels.empty())
     {
         return std::nullopt;
+    }
+    // Defensive all-zero-alpha safety net: if no pixel has alpha >= 64 (e.g. a
+    // degenerate or synthetic all-zero-alpha texture), lift all pixel alphas to
+    // 255 so the surface never vanishes under the cutout shader's clip(a - 0.25).
+    // Real cutout textures contain both alpha == 0 transparent background pixels
+    // and alpha >= 64 foreground pixels, so their cutouts are preserved cleanly.
+    const std::size_t pixel_count = expanded->rgba8_pixels.size() / 4U;
+    bool has_visible_alpha = false;
+    for (std::size_t i = 0U; i < pixel_count; ++i)
+    {
+        if (expanded->rgba8_pixels[i * 4U + 3U] >= 64U)
+        {
+            has_visible_alpha = true;
+            break;
+        }
+    }
+    if (!has_visible_alpha)
+    {
+        for (std::size_t i = 0U; i < pixel_count; ++i)
+            expanded->rgba8_pixels[i * 4U + 3U] = 255U;
     }
     return std::move(*expanded);
 }
@@ -2651,6 +2758,8 @@ struct OmegaApp::LoadedLevelSandboxAssets
     std::uint32_t provisional_visual_total_cells = 0U;
     std::uint32_t provisional_pop_npc_spawn_count = 0U;
     std::uint32_t provisional_pop_nav_node_count = 0U;
+    std::vector<retail::PopNpcSpawn> provisional_pop_npc_spawns;
+    std::vector<retail::PopNavNode> provisional_pop_nav_nodes;
 };
 
 std::unique_ptr<OmegaApp::LoadedLevelSandboxAssets>
@@ -2690,6 +2799,24 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                         static_cast<std::uint32_t>(pop->npc_spawns.size());
                     result->provisional_pop_nav_node_count =
                         static_cast<std::uint32_t>(pop->nav_nodes.size());
+                    constexpr std::size_t kMaxRetainedPopNpcSpawns = 128U;
+                    constexpr std::size_t kMaxRetainedPopNavNodes = 2048U;
+                    const std::size_t retain_npcs = std::min(
+                        pop->npc_spawns.size(), kMaxRetainedPopNpcSpawns);
+                    result->provisional_pop_npc_spawns.reserve(retain_npcs);
+                    for (std::size_t i = 0U; i < retain_npcs; ++i)
+                    {
+                        result->provisional_pop_npc_spawns.push_back(
+                            std::move(pop->npc_spawns[i]));
+                    }
+                    const std::size_t retain_navs = std::min(
+                        pop->nav_nodes.size(), kMaxRetainedPopNavNodes);
+                    result->provisional_pop_nav_nodes.reserve(retain_navs);
+                    for (std::size_t i = 0U; i < retain_navs; ++i)
+                    {
+                        result->provisional_pop_nav_nodes.push_back(
+                            std::move(pop->nav_nodes[i]));
+                    }
                 }
             }
 
@@ -3595,7 +3722,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
     // Upload the mandatory compact project-authored 2D HUD + 4-band actor
     // Lambertian palette atlas (448x64 RGBA8) FIRST so its GPU texture slot and
     // logical byte budget are reserved before optional primary/extra level
-    // textures (0..479) are uploaded. Initial HUD text and actor palette rows are
+    // textures (0..463) are uploaded. Initial HUD text and actor palette rows are
     // rasterized and pushed in-place via UpdateRgba8Texture once state is ready.
     try
     {
@@ -3623,7 +3750,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
 
     // Upload expanded level/cooked RGBA8 texture(s) when available (failing soft to
     // the 16x16 procedural checker if the primary texture upload fails, and failing
-    // soft on optional extra textures 1..479), otherwise upload the bounded 16x16
+    // soft on optional extra textures 1..463), otherwise upload the bounded 16x16
     // RGBA8 project-authored dev-checker albedo texture once for textured UV 3D
     // environment rendering (fail-soft to flat if DXIL unavailable).
     {
@@ -4466,6 +4593,341 @@ OmegaApp::BuildSandbox3DScenePresentation(
         }
         sandbox.npc_count = spawned;
     }
+    else if (loaded_assets != nullptr &&
+             !loaded_assets->provisional_pop_npc_spawns.empty() &&
+             !sandbox.collision_bvh.empty())
+    {
+        // Provisional clean-room POP multi-NPC placement and nav patrol routing:
+        // prioritize nearest walkable POP spawns to the player, snap strictly onto
+        // .COL BVH floors, deduplicate overlaps, and assemble bounded patrol loops
+        // from explicit NOD: links with an unobstructed proximity fallback.
+        bool has_level_bounds = false;
+        asset::Float3IR level_min{};
+        asset::Float3IR level_max{};
+        for (const gameplay::CollisionTriangle& tri : sandbox.collision_bvh.triangles())
+        {
+            if (!IsFinitePoint(tri.a) || !IsFinitePoint(tri.b) || !IsFinitePoint(tri.c))
+                continue;
+            for (const asset::Float3IR& v : {tri.a, tri.b, tri.c})
+            {
+                if (!has_level_bounds)
+                {
+                    level_min = v;
+                    level_max = v;
+                    has_level_bounds = true;
+                }
+                else
+                {
+                    level_min.x = std::min(level_min.x, v.x);
+                    level_min.y = std::min(level_min.y, v.y);
+                    level_min.z = std::min(level_min.z, v.z);
+                    level_max.x = std::max(level_max.x, v.x);
+                    level_max.y = std::max(level_max.y, v.y);
+                    level_max.z = std::max(level_max.z, v.z);
+                }
+            }
+        }
+        if (has_level_bounds)
+        {
+            try
+            {
+                struct PopSpawnCandidate
+                {
+                    const retail::PopNpcSpawn* spawn = nullptr;
+                    double dist2 = 0.0;
+                };
+                constexpr float kPopAabbPad = 8.0F;
+                std::vector<PopSpawnCandidate> pop_candidates;
+                pop_candidates.reserve(loaded_assets->provisional_pop_npc_spawns.size());
+                for (const retail::PopNpcSpawn& sp :
+                     loaded_assets->provisional_pop_npc_spawns)
+                {
+                    const asset::Float3IR& p = sp.position;
+                    if (!IsFinitePoint(p))
+                        continue;
+                    if (p.x < level_min.x - kPopAabbPad || p.x > level_max.x + kPopAabbPad ||
+                        p.y < level_min.y - kPopAabbPad || p.y > level_max.y + kPopAabbPad ||
+                        p.z < level_min.z - kPopAabbPad || p.z > level_max.z + kPopAabbPad)
+                    {
+                        continue;
+                    }
+                    const double dx =
+                        static_cast<double>(p.x) - static_cast<double>(settled_spawn.x);
+                    const double dy =
+                        static_cast<double>(p.y) - static_cast<double>(settled_spawn.y);
+                    const double dz =
+                        static_cast<double>(p.z) - static_cast<double>(settled_spawn.z);
+                    const double d2 = dx * dx + dy * dy + dz * dz;
+                    if (!std::isfinite(d2))
+                        continue;
+                    pop_candidates.push_back(PopSpawnCandidate{.spawn = &sp, .dist2 = d2});
+                }
+                std::sort(pop_candidates.begin(), pop_candidates.end(),
+                    [](const PopSpawnCandidate& a, const PopSpawnCandidate& b) noexcept {
+                        if (a.dist2 != b.dist2)
+                            return a.dist2 < b.dist2;
+                        return a.spawn->id < b.spawn->id;
+                    });
+
+                struct ResolvedPopNavNode
+                {
+                    bool valid = false;
+                    asset::Float3IR snapped_pos{};
+                };
+                std::vector<ResolvedPopNavNode> resolved_navs(
+                    loaded_assets->provisional_pop_nav_nodes.size());
+                for (std::size_t n = 0U;
+                     n < loaded_assets->provisional_pop_nav_nodes.size(); ++n)
+                {
+                    const retail::PopNavNode& node =
+                        loaded_assets->provisional_pop_nav_nodes[n];
+                    if (const auto snapped_nav = SnapPopEntityToWalkableFloor(
+                            sandbox.collision_bvh, level_min, level_max, node.position,
+                            sandbox.player_params.radius))
+                    {
+                        resolved_navs[n].valid = true;
+                        resolved_navs[n].snapped_pos = *snapped_nav;
+                    }
+                }
+
+                auto has_unobstructed_patrol_los =
+                    [&](const asset::Float3IR& a, const asset::Float3IR& b) noexcept -> bool {
+                    if (!IsFinitePoint(a) || !IsFinitePoint(b))
+                        return false;
+                    const asset::Float3IR pa{
+                        .x = a.x,
+                        .y = a.y,
+                        .z = (a.z - sandbox.player_params.radius) + 1.0F,
+                    };
+                    const asset::Float3IR pb{
+                        .x = b.x,
+                        .y = b.y,
+                        .z = (b.z - sandbox.player_params.radius) + 1.0F,
+                    };
+                    if (!IsFinitePoint(pa) || !IsFinitePoint(pb))
+                        return false;
+                    const double dx = static_cast<double>(pb.x) - static_cast<double>(pa.x);
+                    const double dy = static_cast<double>(pb.y) - static_cast<double>(pa.y);
+                    const double dz = static_cast<double>(pb.z) - static_cast<double>(pa.z);
+                    const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (!std::isfinite(dist))
+                        return false;
+                    if (!(dist > 1e-4))
+                        return true;
+                    const float fdist = static_cast<float>(dist);
+                    if (!std::isfinite(fdist))
+                        return false;
+                    const asset::Float3IR dir{
+                        .x = static_cast<float>(dx / dist),
+                        .y = static_cast<float>(dy / dist),
+                        .z = static_cast<float>(dz / dist),
+                    };
+                    if (!IsFinitePoint(dir))
+                        return false;
+                    const float cast_dist = std::max(0.0F, fdist - 0.1F);
+                    return !sandbox.collision_bvh.Raycast(pa, dir, cast_dist).has_value();
+                };
+
+                std::uint32_t spawned_pop = 0U;
+                std::uint32_t total_pop_waypoints = 0U;
+                std::vector<std::uint8_t> nav_visited(resolved_navs.size(), 0U);
+                for (const PopSpawnCandidate& cand : pop_candidates)
+                {
+                    if (spawned_pop >= Sandbox3DState::kMaximumSandboxNpcs)
+                        break;
+                    const asset::Float3IR& raw = cand.spawn->position;
+                    const double pdx =
+                        static_cast<double>(raw.x) - static_cast<double>(settled_spawn.x);
+                    const double pdy =
+                        static_cast<double>(raw.y) - static_cast<double>(settled_spawn.y);
+                    if (!std::isfinite(pdx) || !std::isfinite(pdy) ||
+                        (pdx * pdx + pdy * pdy) < 25.0)
+                    {
+                        continue;
+                    }
+                    const auto snapped = SnapPopEntityToWalkableFloor(
+                        sandbox.collision_bvh, level_min, level_max, raw,
+                        sandbox.player_params.radius);
+                    if (!snapped)
+                        continue;
+
+                    bool overlaps_existing = false;
+                    for (std::uint32_t existing = 0U; existing < spawned_pop; ++existing)
+                    {
+                        const asset::Float3IR& ep =
+                            sandbox.npcs[existing].character.position;
+                        const double edx =
+                            static_cast<double>(snapped->x) - static_cast<double>(ep.x);
+                        const double edy =
+                            static_cast<double>(snapped->y) - static_cast<double>(ep.y);
+                        const double edz =
+                            static_cast<double>(snapped->z) - static_cast<double>(ep.z);
+                        if (edx * edx + edy * edy + edz * edz < 4.0)
+                        {
+                            overlaps_existing = true;
+                            break;
+                        }
+                    }
+                    if (overlaps_existing)
+                        continue;
+
+                    Sandbox3DNpcRuntime& npc = sandbox.npcs[spawned_pop];
+                    init_npc_common(npc, *snapped, 10.0F);
+                    const asset::Float3IR settled_npc = npc.character.position;
+
+                    constexpr std::uint32_t kMaxPopPatrolWaypoints = 6U;
+                    npc.patrol_waypoints[0U] = settled_npc;
+                    std::uint32_t wp_count = 1U;
+                    bool followed_explicit_link = false;
+
+                    if (!resolved_navs.empty())
+                    {
+                        std::fill(nav_visited.begin(), nav_visited.end(), std::uint8_t{0U});
+                        auto is_far_enough_from_existing_wps =
+                            [&](const asset::Float3IR& candidate_wp) noexcept -> bool {
+                            for (std::uint32_t w = 0U; w < wp_count; ++w)
+                            {
+                                const double wdx =
+                                    static_cast<double>(candidate_wp.x) -
+                                    static_cast<double>(npc.patrol_waypoints[w].x);
+                                const double wdy =
+                                    static_cast<double>(candidate_wp.y) -
+                                    static_cast<double>(npc.patrol_waypoints[w].y);
+                                if (wdx * wdx + wdy * wdy < 4.0)
+                                    return false;
+                            }
+                            return true;
+                        };
+
+                        std::optional<std::size_t> start_nav;
+                        double best_nav_dist2 = 28.0 * 28.0;
+                        for (std::size_t n = 0U; n < resolved_navs.size(); ++n)
+                        {
+                            if (!resolved_navs[n].valid)
+                                continue;
+                            const asset::Float3IR& np = resolved_navs[n].snapped_pos;
+                            if (std::fabs(np.z - settled_npc.z) > 6.0F)
+                                continue;
+                            const double ndx =
+                                static_cast<double>(np.x) - static_cast<double>(settled_npc.x);
+                            const double ndy =
+                                static_cast<double>(np.y) - static_cast<double>(settled_npc.y);
+                            const double d2 = ndx * ndx + ndy * ndy;
+                            if (d2 <= best_nav_dist2 &&
+                                has_unobstructed_patrol_los(settled_npc, np))
+                            {
+                                best_nav_dist2 = d2;
+                                start_nav = n;
+                            }
+                        }
+
+                        if (start_nav.has_value())
+                        {
+                            std::size_t current_nav = *start_nav;
+                            nav_visited[current_nav] = 1U;
+                            if (is_far_enough_from_existing_wps(
+                                    resolved_navs[current_nav].snapped_pos))
+                            {
+                                npc.patrol_waypoints[wp_count++] =
+                                    resolved_navs[current_nav].snapped_pos;
+                            }
+
+                            while (wp_count < kMaxPopPatrolWaypoints)
+                            {
+                                const auto& links =
+                                    loaded_assets->provisional_pop_nav_nodes[current_nav].links;
+                                const asset::Float3IR& prev_wp =
+                                    npc.patrol_waypoints[wp_count - 1U];
+                                std::optional<std::size_t> next_nav;
+                                for (const retail::PopNavLink& link : links)
+                                {
+                                    const std::size_t nbr =
+                                        static_cast<std::size_t>(link.neighbor);
+                                    if (nbr >= resolved_navs.size() ||
+                                        nav_visited[nbr] != 0U ||
+                                        !resolved_navs[nbr].valid)
+                                    {
+                                        continue;
+                                    }
+                                    const asset::Float3IR& nbr_pos =
+                                        resolved_navs[nbr].snapped_pos;
+                                    if (std::fabs(nbr_pos.z - prev_wp.z) > 6.0F)
+                                        continue;
+                                    if (!is_far_enough_from_existing_wps(nbr_pos))
+                                        continue;
+                                    if (!has_unobstructed_patrol_los(prev_wp, nbr_pos))
+                                        continue;
+                                    next_nav = nbr;
+                                    break;
+                                }
+                                if (!next_nav.has_value())
+                                    break;
+                                current_nav = *next_nav;
+                                nav_visited[current_nav] = 1U;
+                                npc.patrol_waypoints[wp_count++] =
+                                    resolved_navs[current_nav].snapped_pos;
+                                followed_explicit_link = true;
+                            }
+                        }
+
+                        if (wp_count < 2U ||
+                            (!followed_explicit_link && wp_count < 3U))
+                        {
+                            const std::uint32_t greedy_target = std::min<std::uint32_t>(
+                                kMaxPopPatrolWaypoints, wp_count + 4U);
+                            while (wp_count < greedy_target)
+                            {
+                                const asset::Float3IR& prev_wp =
+                                    npc.patrol_waypoints[wp_count - 1U];
+                                std::optional<std::size_t> best_next;
+                                double best_d2 = 28.0 * 28.0;
+                                for (std::size_t n = 0U; n < resolved_navs.size(); ++n)
+                                {
+                                    if (nav_visited[n] != 0U || !resolved_navs[n].valid)
+                                        continue;
+                                    const asset::Float3IR& np = resolved_navs[n].snapped_pos;
+                                    if (std::fabs(np.z - prev_wp.z) > 4.0F)
+                                        continue;
+                                    const double ndx =
+                                        static_cast<double>(np.x) - static_cast<double>(prev_wp.x);
+                                    const double ndy =
+                                        static_cast<double>(np.y) - static_cast<double>(prev_wp.y);
+                                    const double d2 = ndx * ndx + ndy * ndy;
+                                    if (!std::isfinite(d2) || d2 < 9.0 || d2 > best_d2)
+                                        continue;
+                                    if (!is_far_enough_from_existing_wps(np))
+                                        continue;
+                                    if (!has_unobstructed_patrol_los(prev_wp, np))
+                                        continue;
+                                    best_d2 = d2;
+                                    best_next = n;
+                                }
+                                if (!best_next.has_value())
+                                    break;
+                                nav_visited[*best_next] = 1U;
+                                npc.patrol_waypoints[wp_count++] =
+                                    resolved_navs[*best_next].snapped_pos;
+                            }
+                        }
+                    }
+
+                    npc.patrol_waypoint_count = wp_count;
+                    npc.current_waypoint = (wp_count > 1U) ? 1U : 0U;
+                    total_pop_waypoints += wp_count;
+                    ++spawned_pop;
+                }
+                sandbox.npc_count = spawned_pop;
+                sandbox.active_pop_npc_count = spawned_pop;
+                sandbox.active_pop_patrol_waypoint_count = total_pop_waypoints;
+            }
+            catch (const std::bad_alloc&)
+            {
+                sandbox.npc_count = 0U;
+                sandbox.active_pop_npc_count = 0U;
+                sandbox.active_pop_patrol_waypoint_count = 0U;
+            }
+        }
+    }
     if (sandbox.npc_count == 0U)
     {
         Sandbox3DNpcRuntime& npc = sandbox.npcs[0U];
@@ -4489,7 +4951,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
     const asset::Float3IR follow_eye = ComputeClippedSandboxFollowEye(
         sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
         sandbox.player_params.radius, sandbox.follow_distance, sandbox.follow_height,
-        &initial_clipped);
+        &initial_clipped, sandbox.follow_pitch_offset);
     sandbox.active_camera_eye = follow_eye;
     sandbox.follow_camera_clipped = initial_clipped;
     const asset::Float3IR follow_target = SandboxFollowTarget(
@@ -4685,6 +5147,9 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 " collision_tris=" + std::to_string(sandbox.collision_triangles.size()) +
                 " bvh_nodes=" + std::to_string(sandbox.collision_bvh.node_count()) +
                 " npcs=" + std::to_string(sandbox.npc_count) +
+                " active_pop_npcs=" + std::to_string(sandbox.active_pop_npc_count) +
+                " pop_patrol_waypoints=" +
+                std::to_string(sandbox.active_pop_patrol_waypoint_count) +
                 " triggers=" + std::to_string(sandbox.trigger_count) +
                 " textured=" + (sandbox.environment_texture_handle.valid() ? "yes" : "no") +
                 " textures=" + std::to_string(sandbox.loaded_level_texture_count) +
@@ -5318,6 +5783,11 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     .device = runtime::InputDevice::Keyboard,
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_F3),
                     .action = kToggleTelemetryHudAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_M),
+                    .action = kSandboxMouseLookToggleAction,
                 },
             };
             for (const runtime::InputBinding& binding : sandbox_3d_bindings)
@@ -6401,6 +6871,8 @@ OmegaApp::~OmegaApp() noexcept
 void OmegaApp::ReleaseDiagnosticScenePresentation() noexcept
 {
     ReleaseDiagnosticScenePresentation(diagnostic_scene_presentation_);
+    if (host_ != nullptr && host_->RelativeMouseMode())
+        host_->SetRelativeMouseMode(false);
     ReleaseCanonicalLevelViewerTextures();
 }
 
@@ -6537,6 +7009,12 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
     presentation->overlay_draw_list = {};
     if (presentation->sandbox)
     {
+        if (presentation->sandbox->mouse_look_captured)
+        {
+            presentation->sandbox->mouse_look_captured = false;
+            if (host_ != nullptr && host_->RelativeMouseMode())
+                host_->SetRelativeMouseMode(false);
+        }
         if (presentation->sandbox->mp_session)
         {
             if (presentation->sandbox->mp_session->IsRunning())
@@ -7486,6 +7964,23 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
     bool running = true;
     auto previous_frame = Clock::now();
     AudioServiceSnapshot audio_fault_baseline = audio_->Snapshot();
+    float pending_sandbox_mouse_dx = 0.0F;
+    float pending_sandbox_mouse_dy = 0.0F;
+    struct RelativeMouseReleaseGuard final
+    {
+        SdlGpuHost* host = nullptr;
+        explicit RelativeMouseReleaseGuard(SdlGpuHost* const target_host) noexcept
+            : host(target_host)
+        {
+        }
+        RelativeMouseReleaseGuard(const RelativeMouseReleaseGuard&) = delete;
+        RelativeMouseReleaseGuard& operator=(const RelativeMouseReleaseGuard&) = delete;
+        ~RelativeMouseReleaseGuard() noexcept
+        {
+            if (host != nullptr && host->RelativeMouseMode())
+                host->SetRelativeMouseMode(false);
+        }
+    } relative_mouse_release_guard(host_.get());
     const auto front_end_gate_failure = [this]() -> std::optional<std::string>
     {
         const auto authorized = AuthorizeCurrentFrontEndPresentation();
@@ -8053,9 +8548,97 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             !movie_was_active && sandbox_3d_active() &&
             simulation_allowed && diagnostic_play_input_context &&
             front_end_state_.mode == FrontEndMode::DiagnosticPlay;
+        if (!sandbox_play_active)
+        {
+            pending_sandbox_mouse_dx = 0.0F;
+            pending_sandbox_mouse_dy = 0.0F;
+            if (diagnostic_scene_presentation_ &&
+                diagnostic_scene_presentation_->sandbox &&
+                diagnostic_scene_presentation_->sandbox->mouse_look_captured)
+            {
+                diagnostic_scene_presentation_->sandbox->mouse_look_captured = false;
+                diagnostic_scene_presentation_->sandbox->smoothed_mouse_dx = 0.0F;
+                diagnostic_scene_presentation_->sandbox->smoothed_mouse_dy = 0.0F;
+                if (host_ != nullptr)
+                    host_->SetRelativeMouseMode(false);
+            }
+            else if (host_ != nullptr && host_->RelativeMouseMode())
+            {
+                host_->SetRelativeMouseMode(false);
+            }
+        }
         Sandbox3DInput sandbox_frame_input{};
         if (sandbox_play_active)
         {
+            if (diagnostic_scene_presentation_ &&
+                diagnostic_scene_presentation_->sandbox)
+            {
+                Sandbox3DState& sb = *diagnostic_scene_presentation_->sandbox;
+                if (sb.mouse_look_captured && host_ != nullptr && !host_->RelativeMouseMode())
+                    host_->SetRelativeMouseMode(true);
+                bool suppress_mouse_deltas = false;
+                if (events.window_focus_lost ||
+                    input_snapshot.WasPressed(kFrontEndCancelAction))
+                {
+                    sb.smoothed_mouse_dx = 0.0F;
+                    sb.smoothed_mouse_dy = 0.0F;
+                    if (sb.mouse_look_captured ||
+                        (host_ != nullptr && host_->RelativeMouseMode()))
+                    {
+                        sb.mouse_look_captured = false;
+                        if (host_ != nullptr)
+                            host_->SetRelativeMouseMode(false);
+                    }
+                    pending_sandbox_mouse_dx = 0.0F;
+                    pending_sandbox_mouse_dy = 0.0F;
+                    suppress_mouse_deltas = true;
+                }
+                else if (input_snapshot.WasPressed(kSandboxMouseLookToggleAction))
+                {
+                    const bool was_captured = sb.mouse_look_captured;
+                    sb.mouse_look_captured = !was_captured;
+                    if (!was_captured)
+                    {
+                        // Suppress pre-toggle uncaptured cursor deltas on the engage frame.
+                        pending_sandbox_mouse_dx = 0.0F;
+                        pending_sandbox_mouse_dy = 0.0F;
+                        suppress_mouse_deltas = true;
+                    }
+                    else
+                    {
+                        sb.smoothed_mouse_dx = 0.0F;
+                        sb.smoothed_mouse_dy = 0.0F;
+                        if (!events.right_mouse_held)
+                        {
+                            pending_sandbox_mouse_dx = 0.0F;
+                            pending_sandbox_mouse_dy = 0.0F;
+                        }
+                    }
+                    if (host_ != nullptr)
+                        host_->SetRelativeMouseMode(sb.mouse_look_captured);
+                }
+                if (!suppress_mouse_deltas &&
+                    (sb.mouse_look_captured || events.right_mouse_held))
+                {
+                    if (std::isfinite(events.mouse_delta_x))
+                    {
+                        pending_sandbox_mouse_dx = std::clamp(
+                            pending_sandbox_mouse_dx + events.mouse_delta_x,
+                            -500.0F, 500.0F);
+                    }
+                    if (std::isfinite(events.mouse_delta_y))
+                    {
+                        pending_sandbox_mouse_dy = std::clamp(
+                            pending_sandbox_mouse_dy + events.mouse_delta_y,
+                            -500.0F, 500.0F);
+                    }
+                }
+                else
+                {
+                    pending_sandbox_mouse_dx = 0.0F;
+                    pending_sandbox_mouse_dy = 0.0F;
+                }
+            }
             constexpr float kSandboxLookRateRadiansPerStep = 0.045F;
             sandbox_frame_input.move_forward =
                 (input_snapshot.IsHeld(kDebugMoveForwardAction) ? 1.0F : 0.0F) -
@@ -8087,6 +8670,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 input_snapshot.WasPressed(kSandboxToggleCoverAction);
             sandbox_frame_input.jump_pressed =
                 input_snapshot.WasPressed(kSandboxJumpAction);
+            sandbox_frame_input.mouse_delta_x = pending_sandbox_mouse_dx;
+            sandbox_frame_input.mouse_delta_y = pending_sandbox_mouse_dy;
+            if (plan.simulation_steps > 0U)
+            {
+                pending_sandbox_mouse_dx = 0.0F;
+                pending_sandbox_mouse_dy = 0.0F;
+            }
             if (input_snapshot.WasPressed(kSandboxSelectPrimaryAction))
                 sandbox_frame_input.select_slot = gameplay::LoadoutSlot::Primary;
             else if (input_snapshot.WasPressed(kSandboxSelectSidearmAction))
@@ -8233,6 +8823,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     (step == 0U) && sandbox_frame_input.toggle_cover_pressed;
                 step_input.jump_pressed =
                     (step == 0U) && sandbox_frame_input.jump_pressed;
+                step_input.mouse_delta_x =
+                    (step == 0U) ? sandbox_frame_input.mouse_delta_x : 0.0F;
+                step_input.mouse_delta_y =
+                    (step == 0U) ? sandbox_frame_input.mouse_delta_y : 0.0F;
+                step_input.toggle_mouse_look_capture = false;
+                step_input.release_mouse_look_capture = false;
                 if (step != 0U)
                     step_input.select_slot.reset();
                 auto stepped_sandbox =
@@ -10424,6 +11020,8 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .bvh_node_count = s.collision_bvh.node_count(),
         .active_camera_eye = s.active_camera_eye,
         .follow_camera_clipped = s.follow_camera_clipped,
+        .follow_pitch_offset = s.follow_pitch_offset,
+        .mouse_look_captured = s.mouse_look_captured,
         .uses_loaded_level_geometry = s.uses_loaded_level_geometry,
         .uses_cooked_package_geometry = s.uses_cooked_package_geometry,
         .uses_scene_manifest = s.uses_scene_manifest,
@@ -10502,6 +11100,8 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .uses_vum_vertex_lighting = s.uses_vum_vertex_lighting,
         .provisional_pop_npc_spawn_count = s.provisional_pop_npc_spawn_count,
         .provisional_pop_nav_node_count = s.provisional_pop_nav_node_count,
+        .active_pop_npc_count = s.active_pop_npc_count,
+        .active_pop_patrol_waypoint_count = s.active_pop_patrol_waypoint_count,
         .completed_steps = s.completed_steps,
     };
 }
@@ -10525,7 +11125,7 @@ std::expected<void, std::string> OmegaApp::SetSandbox3DCameraMode(
         const asset::Float3IR eye = ComputeClippedSandboxFollowEye(
             sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
             sandbox.player_params.radius, sandbox.follow_distance,
-            sandbox.follow_height);
+            sandbox.follow_height, nullptr, sandbox.follow_pitch_offset);
         const asset::Float3IR target = SandboxFollowTarget(
             sandbox.player_state.position, sandbox.player_params.radius);
         sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(eye, target);
@@ -10574,6 +11174,50 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
     const float camera_vertical = SanitizeFiniteOrZero(input.camera_vertical);
     const float yaw_delta = SanitizeFiniteOrZero(input.yaw_delta);
     const float pitch_delta = SanitizeFiniteOrZero(input.pitch_delta);
+    const float raw_mouse_dx = std::isfinite(input.mouse_delta_x)
+        ? std::clamp(input.mouse_delta_x, -500.0F, 500.0F)
+        : 0.0F;
+    const float raw_mouse_dy = std::isfinite(input.mouse_delta_y)
+        ? std::clamp(input.mouse_delta_y, -500.0F, 500.0F)
+        : 0.0F;
+
+    if (input.release_mouse_look_capture)
+    {
+        sandbox.mouse_look_captured = false;
+        sandbox.smoothed_mouse_dx = 0.0F;
+        sandbox.smoothed_mouse_dy = 0.0F;
+    }
+    else if (input.toggle_mouse_look_capture)
+    {
+        sandbox.mouse_look_captured = !sandbox.mouse_look_captured;
+        if (!sandbox.mouse_look_captured)
+        {
+            sandbox.smoothed_mouse_dx = 0.0F;
+            sandbox.smoothed_mouse_dy = 0.0F;
+        }
+    }
+
+    const float smooth_dt = std::clamp(dt, 0.0F, 1.0F);
+    const float mouse_blend =
+        (smooth_dt > 0.0F) ? (1.0F - std::exp(-smooth_dt * 24.0F)) : 1.0F;
+    sandbox.smoothed_mouse_dx +=
+        (raw_mouse_dx - sandbox.smoothed_mouse_dx) * mouse_blend;
+    sandbox.smoothed_mouse_dy +=
+        (raw_mouse_dy - sandbox.smoothed_mouse_dy) * mouse_blend;
+    if (!std::isfinite(sandbox.smoothed_mouse_dx) ||
+        std::fabs(sandbox.smoothed_mouse_dx) < 1e-4F)
+    {
+        sandbox.smoothed_mouse_dx = 0.0F;
+    }
+    if (!std::isfinite(sandbox.smoothed_mouse_dy) ||
+        std::fabs(sandbox.smoothed_mouse_dy) < 1e-4F)
+    {
+        sandbox.smoothed_mouse_dy = 0.0F;
+    }
+    const float mouse_yaw =
+        sandbox.smoothed_mouse_dx * kSandboxMouseLookRadiansPerPixel;
+    const float mouse_pitch =
+        -sandbox.smoothed_mouse_dy * kSandboxMouseLookRadiansPerPixel;
 
     if (input.toggle_camera_mode)
     {
@@ -10582,7 +11226,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             const asset::Float3IR eye = ComputeClippedSandboxFollowEye(
                 sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
                 sandbox.player_params.radius, sandbox.follow_distance,
-                sandbox.follow_height);
+                sandbox.follow_height, nullptr, sandbox.follow_pitch_offset);
             const asset::Float3IR target = SandboxFollowTarget(
                 sandbox.player_state.position, sandbox.player_params.radius);
             sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(eye, target);
@@ -10609,15 +11253,25 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             .forward = move_forward,
             .strafe = move_strafe,
             .vertical = camera_vertical,
-            .yaw_delta = yaw_delta,
-            .pitch_delta = pitch_delta,
+            .yaw_delta = yaw_delta + mouse_yaw,
+            .pitch_delta = pitch_delta + mouse_pitch,
         };
         sandbox.free_fly_pose = AdvanceSandboxFreeFly(
             sandbox.free_fly_pose, ff_input, sandbox.free_fly_move_speed * dt);
     }
     else
     {
-        sandbox.player_yaw = WrapSandboxRadians(sandbox.player_yaw + yaw_delta);
+        // In Z-up left-handed LookAtViewMatrix (world_up = +Z), screen-right is -X at yaw=0.
+        // SandboxPlayerForward uses (+sin(yaw), +cos(yaw), 0), so subtracting mouse_yaw
+        // rotates the camera screen-right on +dx, matching FreeFly's (-sin(yaw), +cos(yaw))
+        // while keeping keyboard yaw_delta unchanged for backwards compatibility.
+        sandbox.player_yaw =
+            WrapSandboxRadians(sandbox.player_yaw + yaw_delta - mouse_yaw);
+        const auto [pitch_min, pitch_max] = SandboxFollowPitchOffsetBounds(
+            sandbox.follow_distance, sandbox.follow_height);
+        sandbox.follow_pitch_offset = std::clamp(
+            SanitizeFiniteOrZero(sandbox.follow_pitch_offset) + pitch_delta + mouse_pitch,
+            pitch_min, pitch_max);
         const asset::Float3IR forward = SandboxPlayerForward(sandbox.player_yaw);
         const asset::Float3IR right{
             .x = forward.y,
@@ -11772,7 +12426,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         resolved_eye = ComputeClippedSandboxFollowEye(
             sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
             sandbox.player_params.radius, sandbox.follow_distance,
-            sandbox.follow_height, &resolved_clipped);
+            sandbox.follow_height, &resolved_clipped, sandbox.follow_pitch_offset);
         const asset::Float3IR target = SandboxFollowTarget(
             sandbox.player_state.position, sandbox.player_params.radius);
         world_to_view = runtime::LookAtViewMatrix(
@@ -12480,27 +13134,27 @@ std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
     if (!sandbox.mission_graph)
         return std::unexpected(std::string{"3D sandbox mission graph is unavailable"});
 
-    sandbox.saved_checkpoint = Sandbox3DState::Checkpoint{
-        .mission_checkpoint = sandbox.mission_graph->CaptureCheckpoint(),
-        .camera_mode = sandbox.camera_mode,
-        .free_fly_pose = sandbox.free_fly_pose,
-        .player_yaw = sandbox.player_yaw,
-        .player_anim_time = sandbox.player_anim_time,
-        .player_walk_blend = sandbox.player_walk_blend,
-        .player_crouch_blend = sandbox.player_crouch_blend,
-        .player_aim_blend = sandbox.player_aim_blend,
-        .player_state = sandbox.player_state,
-        .player_health = sandbox.player_health,
-        .player_weapon = sandbox.player_weapon,
-        .loadout = sandbox.loadout,
-        .player_in_cover = sandbox.player_in_cover,
-        .active_cover_segment_index = sandbox.active_cover_segment_index,
-        .active_cover_height = sandbox.active_cover_height,
-        .triggers = sandbox.triggers,
-        .trigger_count = sandbox.trigger_count,
-        .npcs = sandbox.npcs,
-        .npc_count = sandbox.npc_count,
-    };
+    Sandbox3DState::Checkpoint& chk = sandbox.saved_checkpoint.emplace();
+    chk.mission_checkpoint = sandbox.mission_graph->CaptureCheckpoint();
+    chk.camera_mode = sandbox.camera_mode;
+    chk.free_fly_pose = sandbox.free_fly_pose;
+    chk.player_yaw = sandbox.player_yaw;
+    chk.follow_pitch_offset = sandbox.follow_pitch_offset;
+    chk.player_anim_time = sandbox.player_anim_time;
+    chk.player_walk_blend = sandbox.player_walk_blend;
+    chk.player_crouch_blend = sandbox.player_crouch_blend;
+    chk.player_aim_blend = sandbox.player_aim_blend;
+    chk.player_state = sandbox.player_state;
+    chk.player_health = sandbox.player_health;
+    chk.player_weapon = sandbox.player_weapon;
+    chk.loadout = sandbox.loadout;
+    chk.player_in_cover = sandbox.player_in_cover;
+    chk.active_cover_segment_index = sandbox.active_cover_segment_index;
+    chk.active_cover_height = sandbox.active_cover_height;
+    chk.triggers = sandbox.triggers;
+    chk.trigger_count = sandbox.trigger_count;
+    chk.npcs = sandbox.npcs;
+    chk.npc_count = sandbox.npc_count;
     ++sandbox.checkpoint_capture_count;
     static_cast<void>(QueueCoopEventIfInMatch(sandbox,
         multiplayer::CoopGameplayEvent{
@@ -12536,6 +13190,13 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
     sandbox.camera_mode = chk.camera_mode;
     sandbox.free_fly_pose = chk.free_fly_pose;
     sandbox.player_yaw = chk.player_yaw;
+    const auto [restore_pitch_min, restore_pitch_max] =
+        SandboxFollowPitchOffsetBounds(sandbox.follow_distance, sandbox.follow_height);
+    sandbox.follow_pitch_offset = std::clamp(
+        SanitizeFiniteOrZero(chk.follow_pitch_offset),
+        restore_pitch_min, restore_pitch_max);
+    sandbox.smoothed_mouse_dx = 0.0F;
+    sandbox.smoothed_mouse_dy = 0.0F;
     sandbox.player_anim_time = chk.player_anim_time;
     sandbox.player_walk_blend = chk.player_walk_blend;
     sandbox.player_crouch_blend = chk.player_crouch_blend;

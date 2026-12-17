@@ -33,6 +33,7 @@
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -277,6 +278,55 @@ struct OmegaAppTestAccess final
     [[nodiscard]] static std::uint32_t SandboxJumpAction() noexcept
     {
         return OmegaApp::kSandboxJumpAction;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxMouseLookToggleAction() noexcept
+    {
+        return OmegaApp::kSandboxMouseLookToggleAction;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxNpcCount(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->sandbox->npc_count;
+    }
+
+    [[nodiscard]] static std::optional<gameplay::CharacterState> SandboxNpcState(
+        const OmegaApp& app, const std::size_t index) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return std::nullopt;
+        }
+        const auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        if (index >= sb.npc_count)
+            return std::nullopt;
+        return sb.npcs[index].character;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxNpcPatrolWaypointCount(
+        const OmegaApp& app, const std::size_t index) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return 0U;
+        }
+        const auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        if (index >= sb.npc_count)
+            return 0U;
+        return sb.npcs[index].patrol_waypoint_count;
+    }
+
+    [[nodiscard]] static bool HostRelativeMouseMode(const OmegaApp& app) noexcept
+    {
+        return app.host_ != nullptr && app.host_->RelativeMouseMode();
     }
 
     [[nodiscard]] static bool HasInputBinding(
@@ -7301,6 +7351,936 @@ void TestWave15JumpVertexLightingAndHighCapacityVum(
     std::error_code rm_ec;
     std::filesystem::remove_all(work_dir, rm_ec);
 }
+
+[[nodiscard]] std::vector<std::byte> MakeIsoPopMultiNpcAndNav()
+{
+    std::vector<std::byte> bytes;
+    AppendIsoU32(bytes, 70U);
+    AppendIsoText(bytes, "TER:");
+    AppendIsoU32(bytes, 1U);
+    AppendIsoU32(bytes, 4U);
+    AppendIsoU32(bytes, 10U);
+    AppendIsoText(bytes, "CELLA.VUM");
+    bytes.push_back(std::byte{0U});
+    while ((bytes.size() % 4U) != 0U)
+        bytes.push_back(std::byte{0U});
+    AppendIsoText(bytes, "GOB:");
+
+    // 9 NPC records: 6 valid distinct walkable spawns + 1 too close to player
+    // (< 5 units) + 1 duplicate overlap (< 2 units from NPC 1) + 1 out-of-bounds outlier.
+    AppendIsoText(bytes, "NPC:");
+    AppendIsoU32(bytes, 9U);
+    auto append_npc = [&](const std::uint32_t id, const std::string_view model,
+                          const float x, const float y, const float z) {
+        const std::size_t record_start = bytes.size();
+        AppendIsoU32(bytes, 12U);
+        AppendIsoU32(bytes, id);
+        AppendIsoText(bytes, model);
+        bytes.push_back(std::byte{0U});
+        while (((bytes.size() - record_start) % 4U) != 0U)
+            bytes.push_back(std::byte{0U});
+        AppendIsoU32(bytes, 0xFFFFFF00U);
+        AppendIsoU32(bytes, 200U);
+        AppendIsoU32(bytes, 100U);
+        AppendIsoF32(bytes, x);
+        AppendIsoF32(bytes, y);
+        AppendIsoF32(bytes, z);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 1.0F);
+    };
+    append_npc(0x2001U, "guard_1.mdl", 12.0F, 12.0F, 0.0F);
+    append_npc(0x2002U, "guard_2.mdl", -14.0F, 16.0F, 0.0F);
+    append_npc(0x2003U, "guard_3.mdl", 20.0F, -14.0F, 0.0F);
+    append_npc(0x2004U, "guard_4.mdl", -20.0F, -14.0F, 0.0F);
+    append_npc(0x2005U, "guard_5.mdl", 0.0F, 26.0F, 0.0F);
+    append_npc(0x2006U, "guard_6.mdl", 0.0F, -24.0F, 0.0F);
+    append_npc(0x2007U, "guard_close.mdl", 1.5F, 1.5F, 0.0F);
+    append_npc(0x2008U, "guard_dup.mdl", 12.5F, 12.5F, 0.0F);
+    append_npc(0x2009U, "guard_oob.mdl", 250.0F, 250.0F, 0.0F);
+
+    AppendIsoText(bytes, "WPN:");
+    AppendIsoU32(bytes, 0U);
+
+    // 8 NOD: nav nodes: nodes 0..4 have explicit adjacency links; nodes 5..7 have
+    // zero links so unlinked greedy proximity fallback is also exercised end-to-end.
+    AppendIsoText(bytes, "NOD:");
+    AppendIsoU32(bytes, 8U);
+    auto append_nod = [&](const std::uint32_t id, const float x, const float y,
+                          const std::initializer_list<std::pair<std::uint32_t, std::uint32_t>> links) {
+        AppendIsoU32(bytes, 12U);
+        AppendIsoU32(bytes, id);
+        AppendIsoU32(bytes, 0U);
+        AppendIsoU32(bytes, 0U);
+        AppendIsoF32(bytes, x);
+        AppendIsoF32(bytes, y);
+        AppendIsoF32(bytes, 0.0F);
+        for (int i = 0; i < 6; ++i)
+            AppendIsoF32(bytes, 0.0F);
+        AppendIsoU32(bytes, static_cast<std::uint32_t>(links.size()));
+        for (const auto& [neighbor, weight] : links)
+        {
+            AppendIsoU32(bytes, neighbor);
+            AppendIsoU32(bytes, weight);
+        }
+    };
+    append_nod(300U, 14.0F, 12.0F, {{1U, 10U}});
+    append_nod(301U, 22.0F, 12.0F, {{2U, 10U}, {0U, 10U}});
+    append_nod(302U, 22.0F, 22.0F, {{0U, 10U}, {1U, 10U}});
+    append_nod(303U, -16.0F, 16.0F, {{4U, 10U}});
+    append_nod(304U, -24.0F, 24.0F, {{3U, 10U}});
+    append_nod(305U, 22.0F, -18.0F, {});
+    append_nod(306U, 14.0F, -24.0F, {});
+    append_nod(307U, -10.0F, -20.0F, {});
+
+    AppendIsoText(bytes, "GEN:");
+    AppendIsoU32(bytes, 0U);
+    AppendIsoText(bytes, "BOX:");
+    AppendIsoU32(bytes, 1U);
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeIsoIndexed8CutoutOrZeroAlphaTdx16x16(
+    const bool all_zero_alpha)
+{
+    constexpr std::uint16_t kWidth = 16U;
+    constexpr std::uint16_t kHeight = 16U;
+    constexpr std::uint32_t kDescriptorBytes = 128U;
+    constexpr std::uint32_t kPrimaryBase = 0xA0U;
+    constexpr std::uint32_t kSecondaryBase = 0x20U;
+    constexpr std::uint32_t kPaletteTarget = kSecondaryBase + kDescriptorBytes + 128U;
+    constexpr std::uint32_t kPrimaryStart = kPrimaryBase + kDescriptorBytes + 0x400U;
+    constexpr std::uint32_t kPrimaryBytes = static_cast<std::uint32_t>(kWidth) * kHeight;
+    constexpr std::uint32_t kStride = kPrimaryStart + kPrimaryBytes;
+
+    std::vector<std::byte> bytes(64U, std::byte{0U});
+    WriteFixtureU16(bytes, 0x00U, 5U);
+    WriteFixtureU16(bytes, 0x02U, 1U);
+    WriteFixtureU16(bytes, 0x04U, kWidth);
+    WriteFixtureU16(bytes, 0x06U, kHeight);
+    WriteFixtureU16(bytes, 0x08U, 8U);
+    WriteFixtureU16(bytes, 0x0AU, 0x13U);
+    WriteFixtureU16(bytes, 0x0CU, 2U);
+    WriteFixtureU16(bytes, 0x0EU, 1U);
+    WriteFixtureU16(bytes, 0x10U, 16U);
+    WriteFixtureU16(bytes, 0x12U, 16U);
+    WriteFixtureU16(bytes, 0x14U, 32U);
+    WriteFixtureU16(bytes, 0x18U, 1U);
+    WriteFixtureU16(bytes, 0x1AU, 4U);
+    WriteFixtureU16(bytes, 0x22U, 1U);
+    WriteFixtureU16(bytes, 0x24U, 1U);
+    WriteFixtureU16(bytes, 0x26U, 1U);
+    WriteFixtureU16(bytes, 0x34U, static_cast<std::uint16_t>(kDescriptorBytes));
+    WriteFixtureU16(bytes, 0x36U, 128U);
+    WriteFixtureU32(bytes, 0x38U, kStride);
+
+    std::vector<std::byte> block(kStride, std::byte{0U});
+    WriteFixtureU32(block, 0x00U, 0x20U);
+    WriteFixtureU32(block, 0x14U, 0x20U);
+    WriteFixtureU32(block, 0x18U, kPrimaryBase);
+    WriteFixtureU32(block, 0x1CU, kSecondaryBase);
+
+    constexpr std::size_t kPrimaryObj = kPrimaryBase + 0x20U;
+    WriteFixtureU32(block, kPrimaryObj + 0x04U, 0x13U << 24U);
+    WriteFixtureU32(block, kPrimaryObj + 0x20U, kWidth);
+    WriteFixtureU32(block, kPrimaryObj + 0x24U, kHeight);
+    WriteFixtureU32(block, kPrimaryObj + 0x40U, kPrimaryBytes / 4U);
+    WriteFixtureU32(block, kPrimaryObj + 0x54U, 0U);
+
+    constexpr std::size_t kPaletteObj = kSecondaryBase + 0x20U;
+    WriteFixtureU32(block, kPaletteObj + 0x04U, 0U);
+    WriteFixtureU32(block, kPaletteObj + 0x20U, 16U);
+    WriteFixtureU32(block, kPaletteObj + 0x24U, 16U);
+    WriteFixtureU32(block, kPaletteObj + 0x40U, 256U);
+    WriteFixtureU32(block, kPaletteObj + 0x54U, 0U);
+
+    for (std::uint32_t entry = 0U; entry < 256U; ++entry)
+    {
+        const std::size_t off = kPaletteTarget + static_cast<std::size_t>(entry) * 4U;
+        if (all_zero_alpha)
+        {
+            // All-zero alpha palette with distinct magenta hues so safety net
+            // must lift alpha -> 255 for the surface to survive clip(a - 0.25).
+            block[off + 0U] = std::byte{entry == 0U ? static_cast<std::uint8_t>(220U)
+                                                    : static_cast<std::uint8_t>(185U)};
+            block[off + 1U] = std::byte{20U};
+            block[off + 2U] = std::byte{entry == 0U ? static_cast<std::uint8_t>(220U)
+                                                    : static_cast<std::uint8_t>(205U)};
+            block[off + 3U] = std::byte{0x00U};
+        }
+        else if (entry == 0U)
+        {
+            // Transparent cutout entry (alpha == 0x00).
+            block[off + 0U] = std::byte{0U};
+            block[off + 1U] = std::byte{0U};
+            block[off + 2U] = std::byte{0U};
+            block[off + 3U] = std::byte{0x00U};
+        }
+        else
+        {
+            // PS2 GS opaque red entry (0x80 -> Ps2GsDoubleClamped -> 255).
+            block[off + 0U] = std::byte{240U};
+            block[off + 1U] = std::byte{20U};
+            block[off + 2U] = std::byte{20U};
+            block[off + 3U] = std::byte{0x80U};
+        }
+    }
+    for (std::uint32_t y = 0U; y < kHeight; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kWidth; ++x)
+        {
+            // Two large horizontal bands (top half = index 0, bottom half = index 1)
+            // so linear filtering keeps crisp cutout and opaque regions.
+            block[kPrimaryStart + y * kWidth + x] =
+                std::byte{y < (kHeight / 2U) ? static_cast<std::uint8_t>(0U)
+                                             : static_cast<std::uint8_t>(1U)};
+        }
+    }
+
+    bytes.insert(bytes.end(), block.begin(), block.end());
+    return bytes;
+}
+
+void TestWave16MouseLookPopNpcsAndGsAlpha(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 29. Wave 16:
+    //     (1) Smooth third-person mouse-look yaw & pitch, clamp bounds, NaN/Inf
+    //         rejection, capture toggle/release, Tab Follow->FreeFly continuity
+    //         with nonzero follow_pitch_offset, F6/F7 checkpoint save/restore,
+    //         and M-key / focus-loss handling.
+    //     (2) Real POP multi-NPC placement (filtering out-of-bounds, overlap,
+    //         and too-close spawns), .COL floor snapping, explicit NOD: link
+    //         chains + unlinked proximity fallback patrolling, and full draw list.
+    //     (3) PS2 GS alpha scaling (Ps2GsDoubleClamped) + all-zero-alpha safety
+    //         net rendering cleanly under live D3D12 with zero GPU leaks.
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-w16-mouselook-pop-alpha-" + std::to_string(stamp));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(work_dir, dir_ec);
+    Check(!dir_ec, "W16 temp directory creates cleanly");
+    if (dir_ec)
+        return;
+
+    // Part 1: Smooth third-person mouse-look, pitch clamp, Tab continuity, F6/F7.
+    {
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(cfg.has_value(), "W16-1 sandbox config parses");
+        if (cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(), "W16-1 synthetic sandbox boots cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                Check(Access::HasInputBinding(app,
+                          omega::runtime::InputDevice::Keyboard,
+                          static_cast<std::uint16_t>(SDL_SCANCODE_M),
+                          Access::SandboxMouseLookToggleAction()),
+                    "W16-1 sandbox binds 'M' strictly to kSandboxMouseLookToggleAction");
+
+                const auto snap0 = app.sandbox_3d_snapshot();
+                Check(snap0.has_value() &&
+                          !snap0->mouse_look_captured &&
+                          std::fabs(snap0->follow_pitch_offset) < 1e-6F &&
+                          !Access::HostRelativeMouseMode(app),
+                    "W16-1 mouse_look_captured defaults false and follow_pitch_offset defaults 0");
+
+                auto enter_play = app.Run(1, -1,
+                    omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                Check(enter_play.has_value() &&
+                          !app.sandbox_3d_snapshot()->mouse_look_captured &&
+                          !Access::HostRelativeMouseMode(app),
+                    "W16-1 entering DiagnosticPlay keeps relative mouse mode disengaged by default");
+
+                constexpr float kDt = 1.0F / 60.0F;
+                Check(app.StepSandbox3D({.toggle_mouse_look_capture = true}, kDt).has_value() &&
+                          app.sandbox_3d_snapshot()->mouse_look_captured,
+                    "W16-1 toggle_mouse_look_capture engages mouse_look_captured");
+                Check(app.StepSandbox3D({.release_mouse_look_capture = true}, kDt).has_value() &&
+                          !app.sandbox_3d_snapshot()->mouse_look_captured,
+                    "W16-1 release_mouse_look_capture disengages mouse_look_captured");
+
+                const auto before_nan = app.sandbox_3d_snapshot();
+                Check(app.StepSandbox3D(
+                          {.mouse_delta_x = std::numeric_limits<float>::quiet_NaN(),
+                              .mouse_delta_y = std::numeric_limits<float>::infinity()},
+                          kDt)
+                          .has_value(),
+                    "W16-1 StepSandbox3D ignores non-finite mouse deltas safely");
+                const auto after_nan = app.sandbox_3d_snapshot();
+                Check(before_nan && after_nan &&
+                          std::fabs(after_nan->player_yaw - before_nan->player_yaw) < 1e-6F &&
+                          std::fabs(after_nan->follow_pitch_offset -
+                                    before_nan->follow_pitch_offset) < 1e-6F,
+                    "W16-1 NaN/Inf mouse deltas leave yaw and follow_pitch_offset unchanged");
+
+                // Smooth yaw & pitch response in ThirdPersonFollow: +dx turns right, -dy looks up.
+                const float base_elev = std::atan2(8.0F, 16.0F);
+                const float expected_pitch_max = base_elev - 0.08F;
+                const float expected_pitch_min = base_elev - 1.25F;
+                const float yaw_start = after_nan->player_yaw;
+                const float eye_z_start = after_nan->active_camera_eye.z;
+                for (int i = 0; i < 6; ++i)
+                {
+                    Check(app.StepSandbox3D(
+                              {.mouse_delta_x = 30.0F, .mouse_delta_y = -25.0F}, kDt)
+                              .has_value(),
+                        "W16-1 mouse-look step succeeds");
+                }
+                const auto after_look = app.sandbox_3d_snapshot();
+                Check(after_look.has_value() &&
+                          after_look->player_yaw < yaw_start - 0.10F &&
+                          after_look->follow_pitch_offset > 0.10F &&
+                          after_look->follow_pitch_offset <= expected_pitch_max + 1e-5F &&
+                          after_look->active_camera_eye.z < eye_z_start - 0.5F,
+                    "W16-1 mouse +dx/-dy smoothly turns right and tilts follow camera upward");
+
+                // Pitch clamps cleanly to zero-deadzone elevation-matched bounds
+                // [atan2(8,16)-1.25, atan2(8,16)-0.08] with immediate downward reversal response.
+                for (int i = 0; i < 25; ++i)
+                    static_cast<void>(app.StepSandbox3D({.mouse_delta_y = -400.0F}, kDt));
+                const auto at_max_pitch = app.sandbox_3d_snapshot();
+                Check(at_max_pitch.has_value() &&
+                          std::fabs(at_max_pitch->follow_pitch_offset - expected_pitch_max) < 1e-4F,
+                    "W16-1 upward mouse pitch clamps cleanly at zero-deadzone max elevation offset");
+
+                // Reset smoothing velocity and prove the VERY FIRST downward step moves eye.z
+                // immediately with zero reversal deadzone/backlash.
+                static_cast<void>(
+                    app.StepSandbox3D({.release_mouse_look_capture = true}, kDt));
+                Check(app.StepSandbox3D({.mouse_delta_y = 25.0F}, kDt).has_value(),
+                    "W16-1 single downward step from max pitch succeeds");
+                const auto after_first_down = app.sandbox_3d_snapshot();
+                Check(after_first_down.has_value() &&
+                          after_first_down->follow_pitch_offset <
+                              at_max_pitch->follow_pitch_offset - 0.01F &&
+                          after_first_down->active_camera_eye.z >
+                              at_max_pitch->active_camera_eye.z + 0.15F,
+                    "W16-1 first downward mouse step from max upward pitch immediately raises camera eye with zero deadzone");
+
+                static_cast<void>(
+                    app.StepSandbox3D({.release_mouse_look_capture = true}, kDt));
+                for (int i = 0; i < 40; ++i)
+                    static_cast<void>(app.StepSandbox3D({.mouse_delta_y = 400.0F}, kDt));
+                const auto at_min_pitch = app.sandbox_3d_snapshot();
+                Check(at_min_pitch.has_value() &&
+                          std::fabs(at_min_pitch->follow_pitch_offset - expected_pitch_min) < 1e-4F,
+                    "W16-1 downward mouse pitch clamps cleanly at zero-deadzone min elevation offset");
+
+                // Move to an interior nonzero follow_pitch_offset, save F6 checkpoint,
+                // then verify Tab Follow->FreeFly view matrix continuity (<= 1e-4F).
+                static_cast<void>(
+                    app.StepSandbox3D({.release_mouse_look_capture = true}, kDt));
+                for (int i = 0; i < 4; ++i)
+                    static_cast<void>(app.StepSandbox3D({.mouse_delta_y = -30.0F}, kDt));
+                const auto before_tab = app.sandbox_3d_snapshot();
+                const auto view_before_tab = Access::ActiveCameraWorldToView(app);
+                Check(before_tab.has_value() &&
+                          std::fabs(before_tab->follow_pitch_offset) > 0.05F &&
+                          app.CaptureSandbox3DCheckpoint().has_value(),
+                    "W16-1 F6 checkpoint captures nonzero follow_pitch_offset cleanly");
+
+                const float saved_pitch = before_tab->follow_pitch_offset;
+                const float saved_yaw = before_tab->player_yaw;
+                auto toggled_ff = app.ToggleSandbox3DCameraMode();
+                const auto view_after_tab = Access::ActiveCameraWorldToView(app);
+                bool tab_continuous = view_before_tab.has_value() && view_after_tab.has_value();
+                if (tab_continuous)
+                {
+                    for (std::size_t m = 0U; m < 16U; ++m)
+                    {
+                        if (std::fabs(view_before_tab->row_major[m] -
+                                      view_after_tab->row_major[m]) > 1e-4F)
+                        {
+                            tab_continuous = false;
+                            break;
+                        }
+                    }
+                }
+                Check(toggled_ff.has_value() &&
+                          *toggled_ff == omega::app::Sandbox3DCameraMode::FreeFly &&
+                          tab_continuous,
+                    "W16-1 Tab Follow->FreeFly preserves world_to_view within 1e-4F with nonzero follow_pitch_offset");
+
+                // FreeFly mouse-look updates FreeFlyPose without moving player.
+                const auto ff_before = app.sandbox_3d_snapshot();
+                static_cast<void>(
+                    app.StepSandbox3D({.release_mouse_look_capture = true}, kDt));
+                for (int i = 0; i < 5; ++i)
+                {
+                    static_cast<void>(app.StepSandbox3D(
+                        {.mouse_delta_x = 30.0F, .mouse_delta_y = -20.0F}, kDt));
+                }
+                const auto ff_after = app.sandbox_3d_snapshot();
+                Check(ff_before && ff_after &&
+                          ff_after->free_fly_pose.yaw > ff_before->free_fly_pose.yaw + 0.05F &&
+                          ff_after->free_fly_pose.pitch > ff_before->free_fly_pose.pitch + 0.03F &&
+                          std::fabs(ff_after->player_state.position.x -
+                                    ff_before->player_state.position.x) < 1e-4F &&
+                          std::fabs(ff_after->player_state.position.y -
+                                    ff_before->player_state.position.y) < 1e-4F,
+                    "W16-1 FreeFly mouse-look updates yaw and pitch without moving player");
+
+                // Mutate follow camera and verify F7 checkpoint restores follow_pitch_offset & yaw.
+                Check(app.ToggleSandbox3DCameraMode().has_value(),
+                    "W16-1 returns to ThirdPersonFollow before F7 restore");
+                for (int i = 0; i < 6; ++i)
+                {
+                    static_cast<void>(app.StepSandbox3D(
+                        {.mouse_delta_x = -80.0F, .mouse_delta_y = 80.0F}, kDt));
+                }
+                Check(app.RestoreSandbox3DCheckpoint().has_value(),
+                    "W16-1 F7 checkpoint restore succeeds");
+                const auto after_f7 = app.sandbox_3d_snapshot();
+                Check(after_f7.has_value() &&
+                          after_f7->camera_mode ==
+                              omega::app::Sandbox3DCameraMode::ThirdPersonFollow &&
+                          std::fabs(after_f7->follow_pitch_offset - saved_pitch) < 1e-5F &&
+                          std::fabs(after_f7->player_yaw - saved_yaw) < 1e-5F,
+                    "W16-1 F7 checkpoint restores exact follow_pitch_offset and player_yaw");
+
+                // Live Run() M-key toggle & window focus-loss release.
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                Check(PushKey(SDL_SCANCODE_M, true) && PushKey(SDL_SCANCODE_M, false),
+                    "W16-1 M keydown+keyup enqueues");
+                Check(app.Run(1).has_value(), "W16-1 Run(1) consumes M toggle");
+                Check(app.sandbox_3d_snapshot()->mouse_look_captured &&
+                          !Access::HostRelativeMouseMode(app),
+                    "W16-1 M key toggles mouse_look_captured on while RunLoop exit releases OS relative mouse mode");
+
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                SDL_Event focus_lost{};
+                focus_lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+                Check(SDL_PushEvent(&focus_lost), "W16-1 focus loss enqueues");
+                Check(app.Run(1).has_value() &&
+                          !app.sandbox_3d_snapshot()->mouse_look_captured &&
+                          !Access::HostRelativeMouseMode(app),
+                    "W16-1 window focus loss releases mouse_look_captured cleanly");
+
+                // Re-engage capture via M and verify Escape releases mouse_look_captured cleanly.
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                Check(PushKey(SDL_SCANCODE_M, true) && PushKey(SDL_SCANCODE_M, false),
+                    "W16-1 second M toggle enqueues");
+                Check(app.Run(1).has_value() &&
+                          app.sandbox_3d_snapshot()->mouse_look_captured,
+                    "W16-1 second M toggle re-engages mouse_look_captured");
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                Check(PushKey(SDL_SCANCODE_ESCAPE, true) &&
+                          PushKey(SDL_SCANCODE_ESCAPE, false),
+                    "W16-1 Escape keydown+keyup enqueues");
+                Check(app.Run(1).has_value() &&
+                          !app.sandbox_3d_snapshot()->mouse_look_captured &&
+                          !Access::HostRelativeMouseMode(app),
+                    "W16-1 Escape releases mouse_look_captured cleanly");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 2U ==
+                              gpu_before.textures.resident_slots,
+                    "W16-1 mouse-look test tears down with zero GPU leaks");
+            }
+        }
+    }
+
+    // Part 1b: BVH wall-clipping with nonzero follow_pitch_offset keeps camera eye in front of wall.
+    {
+        omega::asset::SpatialMeshIR pitched_wall_mesh{};
+        // Floor [-40, 40]^2 at z=0 plus solid rear wall at y=-6 spanning z=[-2, 24].
+        pitched_wall_mesh.vertices = {
+            {.x = -40.0F, .y = -40.0F, .z = 0.0F},
+            {.x = 40.0F, .y = -40.0F, .z = 0.0F},
+            {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+            {.x = -40.0F, .y = 40.0F, .z = 0.0F},
+            {.x = -40.0F, .y = -6.0F, .z = -2.0F},
+            {.x = 40.0F, .y = -6.0F, .z = -2.0F},
+            {.x = 40.0F, .y = -6.0F, .z = 24.0F},
+            {.x = -40.0F, .y = -6.0F, .z = 24.0F},
+        };
+        pitched_wall_mesh.triangles = {
+            {.vertex_indices = {0U, 1U, 2U}},
+            {.vertex_indices = {0U, 2U, 3U}},
+            {.vertex_indices = {4U, 5U, 6U}},
+            {.vertex_indices = {4U, 6U, 7U}},
+        };
+        omega::asset::CookedAssetPackage wall_pkg{};
+        wall_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "meshes/pitched_wall/arena",
+            .payload = std::move(pitched_wall_mesh),
+        });
+        auto wall_scene = omega::runtime::LoadCookedSandboxSceneFromPackage(wall_pkg);
+        auto wall_cfg = omega::runtime::ParseConfigText("");
+        Check(wall_scene.has_value() && wall_cfg.has_value(),
+            "W16-1b pitched wall-clip cooked scene initializes");
+        if (wall_scene && wall_cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*wall_cfg), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                false, std::nullopt, std::move(*wall_scene));
+            Check(created.has_value(), "W16-1b pitched wall-clip sandbox creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                constexpr float kDt = 1.0F / 60.0F;
+                for (int i = 0; i < 6; ++i)
+                    static_cast<void>(app.StepSandbox3D({.mouse_delta_y = -40.0F}, kDt));
+                const auto pitched_snap = app.sandbox_3d_snapshot();
+                Check(pitched_snap.has_value() &&
+                          pitched_snap->follow_pitch_offset > 0.15F &&
+                          pitched_snap->follow_camera_clipped &&
+                          pitched_snap->active_camera_eye.y > -6.0F,
+                    "W16-1b BVH wall-clip keeps pitched ThirdPersonFollow eye strictly in front of rear wall");
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 2U ==
+                              gpu_before.textures.resident_slots,
+                    "W16-1b pitched wall-clip sandbox releases GPU slots cleanly");
+            }
+        }
+    }
+
+    // Part 2: Multi-NPC POP placement & patrol routes (explicit links + unlinked fallback).
+    {
+        const std::vector<std::byte> col_floor = MakeIsoWalkableFloorCol(40.0F, 0.0F);
+        const std::vector<std::byte> vum_visual = MakeIsoVumWithVisualGeometry("WALL.TDX");
+        const std::array<IsoHogMember, 2U> cell_members{
+            IsoHogMember{.name = "CELLA.VUM", .payload = vum_visual},
+            IsoHogMember{.name = "FLOOR.COL", .payload = col_floor},
+        };
+        const std::vector<std::byte> cell_hog = MakeIsoMultiMemberHog(cell_members, 11U);
+        const std::array<IsoHogMember, 1U> data_members{
+            IsoHogMember{.name = "CELLA.HOG", .payload = cell_hog},
+        };
+        const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+        const std::vector<std::byte> pop_bytes = MakeIsoPopMultiNpcAndNav();
+        const std::array<IsoHogMember, 1U> tex_members{
+            IsoHogMember{.name = "WALL.TDX", .payload = MakeIsoDirect24Tdx8x8()},
+        };
+        const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+        const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+
+        SyntheticIsoDir iso_root{
+            .name = "",
+            .files = {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = IsoBytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = IsoBytes("synthetic boot placeholder"),
+                },
+            },
+            .subdirs = {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs = {
+                        SyntheticIsoDir{
+                            .name = "MINSK",
+                            .files = {
+                                SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                                SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                                SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                                SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                            },
+                            .subdirs = {},
+                        },
+                    },
+                },
+            },
+        };
+
+        const std::filesystem::path iso_path = work_dir / "synthetic_w16_pop_multi_npc.iso";
+        Check(WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)),
+            "W16-2 multi-NPC POP synthetic ISO writes cleanly");
+
+        omega::runtime::LaunchOptions start_opts{};
+        start_opts.data_root = iso_path;
+        start_opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(start_opts);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(started.has_value() && cfg.has_value(),
+            "W16-2 multi-NPC POP ISO StartContent and config initialize cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(),
+                "W16-2 OmegaApp --3d-sandbox boots live with 6 valid POP NPCs");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto snap = app.sandbox_3d_snapshot();
+                Check(snap.has_value() &&
+                          snap->provisional_pop_npc_spawn_count == 9U &&
+                          snap->provisional_pop_nav_node_count == 8U &&
+                          snap->active_pop_npc_count == 6U &&
+                          snap->npc_count == 6U &&
+                          snap->alive_npc_count == 6U &&
+                          snap->active_pop_patrol_waypoint_count >= 12U,
+                    "W16-2 POP placement spawns 6 valid NPCs (filtering out-of-bounds, overlap, and too-close) with >= 12 nav patrol waypoints");
+
+                std::array<omega::asset::Float3IR, 6U> initial_npc_positions{};
+                bool all_grounded_with_patrols = (Access::SandboxNpcCount(app) == 6U);
+                for (std::size_t i = 0U; all_grounded_with_patrols && i < 6U; ++i)
+                {
+                    const auto state = Access::SandboxNpcState(app, i);
+                    const std::uint32_t wp_count =
+                        Access::SandboxNpcPatrolWaypointCount(app, i);
+                    if (!state.has_value() || !state->grounded ||
+                        std::fabs(state->position.z - 2.0F) > 0.25F ||
+                        wp_count < 2U)
+                    {
+                        all_grounded_with_patrols = false;
+                        break;
+                    }
+                    initial_npc_positions[i] = state->position;
+                }
+                Check(all_grounded_with_patrols,
+                    "W16-2 all 6 POP NPCs settle grounded on the .COL floor with >= 2 patrol waypoints (both explicit links and unlinked fallback)");
+
+                auto run2 = app.Run(2, -1,
+                    omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                const auto& draw_list = Access::ActiveMeshDrawList(app);
+                const auto npc_mesh = Access::SandboxNpcMeshHandle(app);
+                std::uint32_t rendered_npc_draws = 0U;
+                for (const auto& cmd : draw_list.commands())
+                {
+                    if (cmd.mesh == npc_mesh)
+                        ++rendered_npc_draws;
+                }
+                Check(run2.has_value() && run2->rendered_frames == 2 &&
+                          rendered_npc_draws == 6U,
+                    "W16-2 ActiveMeshDrawList renders all 6 POP NPCs cleanly");
+
+                constexpr float kDt = 1.0F / 60.0F;
+                for (int tick = 0; tick < 20; ++tick)
+                {
+                    Check(app.StepSandbox3D({}, kDt).has_value(),
+                        "W16-2 multi-NPC patrol step succeeds");
+                }
+                std::uint32_t moved_npcs = 0U;
+                bool all_still_grounded = true;
+                for (std::size_t i = 0U; i < 6U; ++i)
+                {
+                    const auto state = Access::SandboxNpcState(app, i);
+                    if (!state.has_value() || !state->grounded ||
+                        !std::isfinite(state->position.x) ||
+                        !std::isfinite(state->position.y) ||
+                        !std::isfinite(state->position.z))
+                    {
+                        all_still_grounded = false;
+                        break;
+                    }
+                    const float dist = std::hypot(
+                        state->position.x - initial_npc_positions[i].x,
+                        state->position.y - initial_npc_positions[i].y);
+                    if (dist > 1.0F)
+                        ++moved_npcs;
+                }
+                Check(all_still_grounded && moved_npcs >= 4U,
+                    "W16-2 multiple POP NPCs actively patrol along their nav waypoints while staying grounded");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 2U ==
+                              gpu_before.textures.resident_slots,
+                    "W16-2 multi-NPC POP sandbox tears down with zero GPU leaks");
+            }
+        }
+    }
+
+    // Part 2b: All-invalid POP spawns (OOB / too-close) gracefully fall back to 1 synthetic NPC.
+    {
+        std::vector<std::byte> bad_pop;
+        AppendIsoText(bad_pop, "TER:");
+        AppendIsoU32(bad_pop, 1U);
+        AppendIsoU32(bad_pop, 0U);
+        AppendIsoText(bad_pop, "CELLA.VUM");
+        bad_pop.push_back(std::byte{0U});
+        while ((bad_pop.size() % 4U) != 0U)
+            bad_pop.push_back(std::byte{0U});
+        AppendIsoText(bad_pop, "NPC:");
+        AppendIsoU32(bad_pop, 2U);
+        auto append_bad_npc = [&](const std::uint32_t id, const std::string_view model,
+                                  const float x, const float y) {
+            AppendIsoU32(bad_pop, 12U);
+            AppendIsoU32(bad_pop, id);
+            AppendIsoText(bad_pop, model);
+            bad_pop.push_back(std::byte{0U});
+            while ((bad_pop.size() % 4U) != 0U)
+                bad_pop.push_back(std::byte{0U});
+            AppendIsoU32(bad_pop, 0U);
+            AppendIsoU32(bad_pop, 0U);
+            AppendIsoU32(bad_pop, 0U);
+            AppendIsoF32(bad_pop, x);
+            AppendIsoF32(bad_pop, y);
+            AppendIsoF32(bad_pop, 0.0F);
+        };
+        append_bad_npc(0x3001U, "too_close.mdl", 0.5F, 0.5F);
+        append_bad_npc(0x3002U, "way_oob.mdl", 400.0F, 400.0F);
+        AppendIsoText(bad_pop, "WPN:");
+        AppendIsoU32(bad_pop, 0U);
+        AppendIsoText(bad_pop, "NOD:");
+        AppendIsoU32(bad_pop, 0U);
+        AppendIsoText(bad_pop, "GEN:");
+        AppendIsoU32(bad_pop, 0U);
+        AppendIsoText(bad_pop, "BOX:");
+        AppendIsoU32(bad_pop, 0U);
+
+        const std::vector<std::byte> col_floor = MakeIsoWalkableFloorCol(40.0F, 0.0F);
+        const std::vector<std::byte> vum_visual = MakeIsoVumWithVisualGeometry("WALL.TDX");
+        const std::array<IsoHogMember, 2U> cell_members{
+            IsoHogMember{.name = "CELLA.VUM", .payload = vum_visual},
+            IsoHogMember{.name = "FLOOR.COL", .payload = col_floor},
+        };
+        const std::vector<std::byte> cell_hog = MakeIsoMultiMemberHog(cell_members, 11U);
+        const std::array<IsoHogMember, 1U> data_members{
+            IsoHogMember{.name = "CELLA.HOG", .payload = cell_hog},
+        };
+        const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+        const std::array<IsoHogMember, 1U> tex_members{
+            IsoHogMember{.name = "WALL.TDX", .payload = MakeIsoDirect24Tdx8x8()},
+        };
+        const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+        const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+        SyntheticIsoDir iso_root{
+            .name = "",
+            .files = {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = IsoBytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = IsoBytes("synthetic boot placeholder"),
+                },
+            },
+            .subdirs = {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs = {
+                        SyntheticIsoDir{
+                            .name = "MINSK",
+                            .files = {
+                                SyntheticIsoFile{.name = "DATA.POP", .payload = bad_pop},
+                                SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                                SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                                SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                            },
+                            .subdirs = {},
+                        },
+                    },
+                },
+            },
+        };
+        const std::filesystem::path iso_path = work_dir / "synthetic_w16_pop_all_invalid.iso";
+        Check(WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)),
+            "W16-2b all-invalid POP ISO writes cleanly");
+        omega::runtime::LaunchOptions start_opts{};
+        start_opts.data_root = iso_path;
+        start_opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(start_opts);
+        auto cfg = omega::runtime::ParseConfigText("");
+        if (started && cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(), "W16-2b all-invalid POP sandbox boots cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto snap = app.sandbox_3d_snapshot();
+                Check(snap.has_value() &&
+                          snap->provisional_pop_npc_spawn_count == 2U &&
+                          snap->active_pop_npc_count == 0U &&
+                          snap->npc_count == 1U &&
+                          snap->alive_npc_count == 1U,
+                    "W16-2b all-invalid POP spawns fall back cleanly to 1 synthetic NPC");
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 2U ==
+                              gpu_before.textures.resident_slots,
+                    "W16-2b all-invalid POP fallback releases GPU slots cleanly");
+            }
+        }
+    }
+
+    // Part 3: PS2 GS alpha scaling (Ps2GsDoubleClamped) + all-zero-alpha safety net.
+    {
+        auto run_alpha_iso = [&](const std::string_view tag,
+                                 const std::string_view tex_tga_name,
+                                 const std::string_view tex_tdx_name,
+                                 const bool all_zero_alpha,
+                                 std::size_t& out_matching_color_pixels,
+                                 std::size_t& out_non_clear_pixels) -> bool {
+            out_matching_color_pixels = 0U;
+            out_non_clear_pixels = 0U;
+            const std::vector<std::byte> col_floor = MakeIsoWalkableFloorCol(40.0F, 0.0F);
+            const std::vector<std::byte> vum_left = MakeIsoVumMaterialMatchedUsn1(
+                tex_tga_name, -40.0F, 0.0F, -40.0F, 40.0F);
+            const std::vector<std::byte> vum_right = MakeIsoVumMaterialMatchedUsn1(
+                tex_tga_name, 0.0F, 40.0F, -40.0F, 40.0F);
+            const std::array<IsoHogMember, 2U> cell0_members{
+                IsoHogMember{.name = "CELL0.VUM", .payload = vum_left},
+                IsoHogMember{.name = "FLOOR0.COL", .payload = col_floor},
+            };
+            const std::array<IsoHogMember, 2U> cell1_members{
+                IsoHogMember{.name = "CELL1.VUM", .payload = vum_right},
+                IsoHogMember{.name = "FLOOR1.COL", .payload = col_floor},
+            };
+            const std::vector<std::byte> cell0_hog = MakeIsoMultiMemberHog(cell0_members, 11U);
+            const std::vector<std::byte> cell1_hog = MakeIsoMultiMemberHog(cell1_members, 12U);
+            const std::array<IsoHogMember, 2U> data_members{
+                IsoHogMember{.name = "CELL0.HOG", .payload = cell0_hog},
+                IsoHogMember{.name = "CELL1.HOG", .payload = cell1_hog},
+            };
+            const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+            const std::vector<std::byte> pop_bytes =
+                MakeIsoMultiCellPopWithObjects({"CELL0.VUM", "CELL1.VUM"});
+            const std::vector<std::byte> tdx_bytes =
+                MakeIsoIndexed8CutoutOrZeroAlphaTdx16x16(all_zero_alpha);
+            const std::array<IsoHogMember, 1U> tex_members{
+                IsoHogMember{.name = tex_tdx_name, .payload = tdx_bytes},
+            };
+            const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+            const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+
+            SyntheticIsoDir iso_root{
+                .name = "",
+                .files = {
+                    SyntheticIsoFile{
+                        .name = "SYSTEM.CNF",
+                        .payload = IsoBytes(
+                            "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                    },
+                    SyntheticIsoFile{
+                        .name = "SCUS_972.64",
+                        .payload = IsoBytes("synthetic boot placeholder"),
+                    },
+                },
+                .subdirs = {
+                    SyntheticIsoDir{
+                        .name = "GAMEDATA",
+                        .files = {},
+                        .subdirs = {
+                            SyntheticIsoDir{
+                                .name = "MINSK",
+                                .files = {
+                                    SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                                    SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                                    SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                                    SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                                },
+                                .subdirs = {},
+                            },
+                        },
+                    },
+                },
+            };
+
+            const std::filesystem::path iso_path =
+                work_dir / ("synthetic_w16_alpha_" + std::string(tag) + ".iso");
+            if (!WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)))
+                return false;
+
+            omega::runtime::LaunchOptions start_opts{};
+            start_opts.data_root = iso_path;
+            start_opts.level_code = "MINSK";
+            auto started = omega::runtime::StartContent(start_opts);
+            auto cfg = omega::runtime::ParseConfigText("");
+            if (!started || !cfg)
+                return false;
+
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            if (!created)
+                return false;
+
+            auto app = std::move(*created);
+            const auto gpu_before = Access::HostGpuSnapshot(app);
+            const auto snap = app.sandbox_3d_snapshot();
+            const bool snap_ok = snap.has_value() &&
+                                 snap->uses_loaded_level_geometry &&
+                                 snap->uses_loaded_level_texture &&
+                                 snap->uses_provisional_vum_visual_meshes;
+
+            auto run2 = app.Run(2, -1,
+                omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+            auto frame = Access::CaptureCurrentFrame(app);
+            const bool frame_ok = run2.has_value() && run2->rendered_frames == 2 &&
+                                  frame.has_value() && !frame->empty();
+            if (frame_ok)
+            {
+                out_non_clear_pixels = CountNonClearPixels(*frame);
+                for (const auto& px : *frame)
+                {
+                    if (!all_zero_alpha)
+                    {
+                        if (px.red > 130U && px.green < 90U && px.blue < 90U)
+                            ++out_matching_color_pixels;
+                    }
+                    else
+                    {
+                        if (px.red > 100U && px.blue > 100U && px.green < 80U)
+                            ++out_matching_color_pixels;
+                    }
+                }
+            }
+
+            Access::ReleaseDiagnosticScene(app);
+            const auto gpu_after = Access::HostGpuSnapshot(app);
+            const bool leak_free =
+                Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                gpu_after.textures.resident_slots + 2U ==
+                    gpu_before.textures.resident_slots;
+            return snap_ok && frame_ok && leak_free;
+        };
+
+        std::size_t cutout_red_pixels = 0U;
+        std::size_t cutout_non_clear = 0U;
+        const bool cutout_ok = run_alpha_iso(
+            "cutout", "CUTOUT.TGA", "CUTOUT.TDX", false,
+            cutout_red_pixels, cutout_non_clear);
+        Check(cutout_ok && cutout_non_clear > 0U && cutout_red_pixels > 0U,
+            "W16-3 Ps2GsDoubleClamped Indexed8 cutout .TDX (0x00 transparent / 0x80 opaque red) renders live D3D12 foreground texels with zero GPU leaks");
+
+        std::size_t zero_alpha_magenta_pixels = 0U;
+        std::size_t zero_alpha_non_clear = 0U;
+        const bool zero_alpha_ok = run_alpha_iso(
+            "zeroalpha", "ZEROA.TGA", "ZEROA.TDX", true,
+            zero_alpha_magenta_pixels, zero_alpha_non_clear);
+        Check(zero_alpha_ok && zero_alpha_non_clear > 0U &&
+                  zero_alpha_magenta_pixels > 0U &&
+                  cutout_non_clear < zero_alpha_non_clear,
+            "W16-3 defensive all-zero-alpha safety net lifts degenerate alpha==0 .TDX textures to opaque while cutout alpha==0 stays clipped");
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove_all(work_dir, rm_ec);
+}
 } // namespace
 
 int main()
@@ -7349,6 +8329,7 @@ int main()
     TestWave13AllCellBatchingAndPsmct32IsoTextures(settings);
     TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(settings);
     TestWave15JumpVertexLightingAndHighCapacityVum(settings);
+    TestWave16MouseLookPopNpcsAndGsAlpha(settings);
 
     if (failures != 0)
     {

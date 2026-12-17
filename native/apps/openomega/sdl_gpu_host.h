@@ -125,6 +125,11 @@ public:
         std::vector<runtime::RenderClearColorRgba8>, std::string>
     CaptureFrameRgba8(const runtime::RenderFramePacket& packet);
 
+    // [main/render thread] Enables or disables SDL relative mouse mode on the host window.
+    // Returns false cleanly when headless or moved-from (no window).
+    bool SetRelativeMouseMode(bool enabled) noexcept;
+    [[nodiscard]] bool RelativeMouseMode() const noexcept;
+
     // [main/render thread] Aggregate-only snapshots; neither exposes a resource identity.
     [[nodiscard]] runtime::RenderTexturePoolSnapshot TextureSnapshot() const noexcept;
     [[nodiscard]] runtime::RenderMeshPoolSnapshot MeshSnapshot() const noexcept;

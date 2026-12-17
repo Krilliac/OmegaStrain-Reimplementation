@@ -599,6 +599,7 @@ struct SdlInputService::Impl
     runtime::InputBindingProfile binding_profile = DefaultProfile();
     bool uses_default_profile = true;
     bool pending_control_reset = false;
+    bool right_mouse_down = false;
 };
 
 std::expected<SdlInputService, std::string> SdlInputService::Create(
@@ -661,6 +662,7 @@ InputPumpResult SdlInputService::PumpEvents(
     if (impl_->pending_control_reset)
     {
         input.ResetAllControls();
+        impl_->right_mouse_down = false;
         impl_->pending_control_reset = false;
     }
     SDL_Event event{};
@@ -688,6 +690,8 @@ InputPumpResult SdlInputService::PumpEvents(
         {
             input.ResetAllControls();
             input.ClearPointerPosition();
+            impl_->right_mouse_down = false;
+            result.window_focus_lost = true;
         }
         else if (impl_->gamepad_enabled &&
                  event.type == SDL_EVENT_GAMEPAD_ADDED &&
@@ -712,12 +716,25 @@ InputPumpResult SdlInputService::PumpEvents(
         std::optional<runtime::PointerPositionQ16> pointer_position;
         if (event.type == SDL_EVENT_MOUSE_MOTION)
         {
+            constexpr float kMaxMouseDeltaPerEvent = 250.0F;
+            if (std::isfinite(event.motion.xrel))
+            {
+                result.mouse_delta_x += std::clamp(
+                    event.motion.xrel, -kMaxMouseDeltaPerEvent, kMaxMouseDeltaPerEvent);
+            }
+            if (std::isfinite(event.motion.yrel))
+            {
+                result.mouse_delta_y += std::clamp(
+                    event.motion.yrel, -kMaxMouseDeltaPerEvent, kMaxMouseDeltaPerEvent);
+            }
             pointer_position = TranslatePointerPosition(
                 event.motion.windowID, event.motion.x, event.motion.y);
         }
         else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                  event.type == SDL_EVENT_MOUSE_BUTTON_UP)
         {
+            if (event.button.button == SDL_BUTTON_RIGHT)
+                impl_->right_mouse_down = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
             pointer_position = TranslatePointerPosition(
                 event.button.windowID, event.button.x, event.button.y);
         }
@@ -742,6 +759,7 @@ InputPumpResult SdlInputService::PumpEvents(
             }
         }
     }
+    result.right_mouse_held = impl_->right_mouse_down;
     return result;
 }
 } // namespace omega::app
