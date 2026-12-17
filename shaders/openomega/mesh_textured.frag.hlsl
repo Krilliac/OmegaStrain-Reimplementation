@@ -6,9 +6,9 @@
 // and modulates the sampled albedo by the interpolated per-vertex RGB color on
 // attribute location 3 (uniform white (1, 1, 1) when omitted on upload).
 //
-// The surface normal is derived from screen-space derivatives of the object-space
-// position and feeds only a gentle readability key light with a high ambient
-// floor, followed by subtle deterministic distance fog toward the diagnostic
+// Prelit geometry uses its interpolated tint directly. Other surfaces use
+// a key light derived from screen-space derivatives of object-space position.
+// Both receive deterministic distance fog toward the diagnostic
 // dark-navy clear color over linear view depth [95, 360]. Degenerate derivatives
 // fall back cleanly to +Z without producing NaN. This is project-authored
 // diagnostic shading and depth-readability fog, not a claim of retail lighting,
@@ -24,6 +24,7 @@ struct VSOutput
     float2 Uv : TEXCOORD2;
     float3 VertexColor : TEXCOORD3;
     float4 FadeOffset : TEXCOORD4;
+    nointerpolation float VertexOnly : TEXCOORD5;
     float4 Position : SV_Position;
 };
 
@@ -61,7 +62,9 @@ float4 main(VSOutput input) : SV_Target0
     const float3 key_light = normalize(float3(0.4f, 0.9f, 0.3f));
     float lambert = saturate(dot(face_normal, key_light)) * 0.45f + 0.6f;
 
-    float3 lit_rgb = albedo.rgb * input.VertexColor * lambert;
+    float3 lit_rgb = albedo.rgb * input.VertexColor;
+    if (input.VertexOnly == 0.0f)
+        lit_rgb *= lambert;
 
     // Project-authored diagnostic depth-readability fog (not retail fog curves
     // or parameters). In D3D12 HLSL pixel shaders, SV_Position.w carries

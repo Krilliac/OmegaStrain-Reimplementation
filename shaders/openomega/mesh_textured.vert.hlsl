@@ -20,6 +20,7 @@ cbuffer UBO : register(b0, space1)
 {
     float4x4 ModelViewProj;
     float4 CutoutFade; // xyz object-space focus, w radius. Zero disables it.
+    float4 MeshLighting; // x = 1 for prelit vertex colors, zero for the diagnostic light.
 };
 
 struct VSInput
@@ -37,6 +38,7 @@ struct VSOutput
     float2 Uv : TEXCOORD2;
     float3 VertexColor : TEXCOORD3;
     float4 FadeOffset : TEXCOORD4;
+    nointerpolation float VertexOnly : TEXCOORD5;
     float4 Position : SV_Position;
 };
 
@@ -47,6 +49,7 @@ VSOutput main(VSInput input)
     output.Color = input.Color;
     output.Uv = input.Uv;
     output.VertexColor = input.VertexColor;
+    output.VertexOnly = MeshLighting.x;
     output.Position = mul(ModelViewProj, float4(input.Position, 1.0f));
     output.FadeOffset = float4(0.0f, 0.0f, 0.0f, -1.0f);
     if (CutoutFade.w > 0.0f)

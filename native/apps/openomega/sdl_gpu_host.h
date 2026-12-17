@@ -21,6 +21,14 @@ namespace detail
 struct SdlGpuHostTestAccess;
 }
 
+// Textured fills normally receive a diagnostic key light. A mesh whose
+// vertex stream already supplies lighting can request just that modulation.
+enum class TexturedMeshLighting : std::uint8_t
+{
+    Directional,
+    VertexOnly,
+};
+
 // Aggregate-only main/render-thread diagnostics. Counters saturate instead of wrapping and expose
 // no backend pointer, pool identity, texture identity, input identity, or source metadata.
 struct GpuHostSnapshot
@@ -97,7 +105,8 @@ public:
     // borrowed span remains caller-owned and is retained only through command submission. The UV
     // span is optional (see RenderMeshUploadView) and must otherwise match the position count.
     [[nodiscard]] std::expected<runtime::RenderMeshHandle, std::string> UploadRenderMesh(
-        runtime::RenderMeshUploadView upload);
+        runtime::RenderMeshUploadView upload,
+        TexturedMeshLighting lighting = TexturedMeshLighting::Directional);
 
     // [main/render thread] Thin owned-IR convenience. No parsing or source metadata crosses the
     // backend boundary; the RenderMeshIR storage is borrowed only by the synchronous upload above.

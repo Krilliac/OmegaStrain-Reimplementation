@@ -491,6 +491,7 @@ struct MeshBackendSlot
     std::uint32_t triangle_index_count = 0U;
     // Uploaded UV count: zero when the mesh carried none (backed by the zero-filled buffer above).
     std::uint32_t uv_count = 0U;
+    TexturedMeshLighting lighting = TexturedMeshLighting::Directional;
 };
 
 struct MeshUvF
@@ -520,6 +521,7 @@ struct ResolvedMeshDraw
     SDL_GPUBuffer* vertex_colors = nullptr;
     std::uint32_t triangle_index_count = 0U;
     ResolvedAlbedo albedo{};
+    TexturedMeshLighting lighting = TexturedMeshLighting::Directional;
 };
 
 static_assert(sizeof(asset::Float3IR) == sizeof(float) * 3U);
@@ -835,11 +837,13 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         {
             std::array<float, 16U> matrix;
             std::array<float, 4U> cutout_fade;
+            std::array<float, 4U> lighting;
         };
-        static_assert(sizeof(Uniforms) == 80U);
+        static_assert(sizeof(Uniforms) == 96U);
         const auto& fade = draw.cutout_fade;
         const Uniforms uniforms{ToShaderMatrix(draw.object_to_clip),
-            {fade.center.x, fade.center.y, fade.center.z, fade.radius}};
+            {fade.center.x, fade.center.y, fade.center.z, fade.radius},
+            {resolved.lighting == TexturedMeshLighting::VertexOnly ? 1.0F : 0.0F, 0.0F, 0.0F, 0.0F}};
         SDL_PushGPUVertexUniformData(commands, 0U, &uniforms,
             static_cast<std::uint32_t>(use_textured ? sizeof(uniforms) : sizeof(uniforms.matrix)));
         SDL_GPUGraphicsPipeline* pipeline =
@@ -1709,10 +1713,12 @@ std::expected<void, std::string> SdlGpuHost::ReleaseTexture(
 }
 
 std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMesh(
-    const runtime::RenderMeshUploadView upload)
+    const runtime::RenderMeshUploadView upload, const TexturedMeshLighting lighting)
 {
     try
     {
+        if (lighting == TexturedMeshLighting::VertexOnly && upload.vertex_colors.empty())
+            return std::unexpected("vertex-only lighting requires a color stream");
         auto reservation = impl_->mesh_pool.Reserve(upload);
         if (!reservation)
             return std::unexpected(PoolError("render mesh reserve", reservation.error()));
@@ -1916,6 +1922,7 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             .triangle_index_count =
                 static_cast<std::uint32_t>(reservation->triangle_index_count),
             .uv_count = static_cast<std::uint32_t>(reservation->uv_count),
+            .lighting = lighting,
         };
         position_guard.Dismiss();
         index_guard.Dismiss();
@@ -2474,6 +2481,7 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
                 .vertex_colors = mesh.vertex_colors,
                 .triangle_index_count = mesh.triangle_index_count,
                 .albedo = impl_->ResolveTextureSlot(draw.texture),
+                .lighting = mesh.lighting,
             });
             colors.push_back(ToMeshColor(draw.color));
             switch (draw.raster_mode)
@@ -2880,6 +2888,7 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                 .vertex_colors = mesh.vertex_colors,
                 .triangle_index_count = mesh.triangle_index_count,
                 .albedo = impl_->ResolveTextureSlot(draw.texture),
+                .lighting = mesh.lighting,
             });
             mesh_colors.push_back(ToMeshColor(draw.color));
             switch (draw.raster_mode)

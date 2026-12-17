@@ -677,6 +677,12 @@ enum class CheckerSwatch
 
     // Reject mismatched vertex_colors count and non-finite components without mutating residency.
     const omega::app::GpuHostSnapshot before_rejections = host.Snapshot();
+    if (host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+            .positions = quad_positions,
+            .triangle_indices = quad_indices,
+            .uvs = quad_uvs,
+        }, omega::app::TexturedMeshLighting::VertexOnly))
+        return Fail("vertex-only mesh without a color stream was accepted");
     constexpr std::array<omega::asset::Float3IR, 2U> short_colors{
         omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
         omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
@@ -859,6 +865,58 @@ enum class CheckerSwatch
         return Fail("white-default quad release failed", released.error());
     if (auto released = host.ReleaseRenderMesh(*dim_quad); !released)
         return Fail("dim vertex-color quad release failed", released.error());
+
+    // Reuse the slots. Vertex-only lighting must retain the exact RGB
+    // modulation, then switch back to the directional light in the same pass.
+    std::array<omega::asset::Float3IR, 4U> baked_colors{};
+    // Use exact byte targets. A green value of 0.5 sits on the 127/128
+    // quantization boundary and can round either way after interpolation.
+    baked_colors.fill({64.0F / 255.0F, 128.0F / 255.0F, 191.0F / 255.0F});
+    const omega::runtime::RenderMeshUploadView shaded_view{
+        .positions = quad_positions, .triangle_indices = quad_indices,
+        .uvs = quad_uvs, .vertex_colors = baked_colors,
+    };
+    const auto prelit = host.UploadRenderMesh(shaded_view, omega::app::TexturedMeshLighting::VertexOnly);
+    const auto ordinary = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = quad_positions, .triangle_indices = quad_indices, .uvs = quad_uvs,
+    });
+    if (!prelit || !ordinary)
+        return Fail("mixed vertex lighting upload failed");
+    auto mixed = split_cmds;
+    mixed[0].mesh = *prelit;
+    mixed[1].mesh = *ordinary;
+    if (!assign_mesh_list(packet.mesh_draw_list, mixed))
+        return Fail("mixed vertex lighting draw-list creation failed");
+    auto shaded = omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+    if (!shaded)
+        return Fail("mixed vertex lighting readback failed", shaded.error());
+    for (std::size_t i = 0U; i < shaded->size(); ++i)
+    {
+        const auto px = (*shaded)[i];
+        if (i % kTextureExtent < kTextureExtent / 2U)
+        {
+            if (px.red != 64U || px.green != 128U || px.blue != 191U || px.alpha != 255U)
+            {
+                std::cerr << "prelit readback pixel " << i << " rgba "
+                          << static_cast<unsigned>(px.red) << ' ' << static_cast<unsigned>(px.green)
+                          << ' ' << static_cast<unsigned>(px.blue) << ' '
+                          << static_cast<unsigned>(px.alpha) << '\n';
+                return Fail("prelit mesh received a second light or lost its RGB tint");
+            }
+        }
+        else if (px != (*white_readback)[i])
+            return Fail("prelit mesh changed a later diagnostic draw");
+    }
+    if (!host.ReleaseRenderMesh(*prelit) || !host.ReleaseRenderMesh(*ordinary))
+        return Fail("mixed vertex lighting release failed");
+    const auto reused = host.UploadRenderMesh(shaded_view);
+    if (!reused)
+        return Fail("reused lighting slot upload failed");
+    auto relit = readback_single(*reused);
+    if (!relit || (*relit)[0].red != (*dim_readback)[0].red)
+        return Fail("vertex-only lighting leaked across mesh generations");
+    if (!host.ReleaseRenderMesh(*reused))
+        return Fail("reused lighting slot release failed");
     if (auto released = host.ReleaseTexture(*white_texture); !released)
         return Fail("vertex-color white texture release failed", released.error());
 
@@ -868,7 +926,7 @@ enum class CheckerSwatch
         after_release.meshes.resident_triangle_indices != 0U ||
         after_release.meshes.resident_uvs != 0U ||
         after_release.meshes.resident_logical_bytes != 0U ||
-        after_release.successful_mesh_releases != 2U ||
+        after_release.successful_mesh_releases != 5U ||
         !TexturePoolIsEmpty(after_release.textures))
     {
         return Fail("vertex-color teardown left residual GPU residency");

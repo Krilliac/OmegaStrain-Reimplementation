@@ -4894,12 +4894,17 @@ OmegaApp::BuildSandbox3DScenePresentation(
                         }
                         fallback_meshes += batch.source_mesh_count;
                     }
+                    // The mounted tint already describes the scene's light
+                    // variation. Avoid applying the diagnostic key a second
+                    // time. Keep ordinary lighting for the neutral fallback.
+                    const auto lighting = !missing && !batch.vertex_colors.empty()
+                        ? TexturedMeshLighting::VertexOnly : TexturedMeshLighting::Directional;
                     auto uploaded = host.UploadRenderMesh(runtime::RenderMeshUploadView{
                         .positions = batch.positions,
                         .triangle_indices = batch.indices,
                         .uvs = missing ? neutral_uvs : batch.uvs,
                         .vertex_colors = batch.vertex_colors,
-                    });
+                    }, lighting);
                     if (!uploaded)
                     {
                         if (log != nullptr)

@@ -3377,3 +3377,25 @@ profile. Confirm that Continue and F7 agree across both sources, that a
 second F7 keeps the same layout, and that an earlier build can load a
 rooftop save written again after reaching the zone. The automatic start
 is a PC viewer choice. It does not identify a scripted mission entrance.
+
+## W60 · Vertex lighting on mounted scenery
+
+Mapped visual batches that carry a color stream now use
+`TexturedMeshLighting::VertexOnly`. The host retains this choice with
+the resident mesh and passes it to both frame submission and readback.
+The textured shader skips its directional multiplier for those draws
+only. The viewer retains its existing vertex tint curve. Other draws
+keep the diagnostic light. See E-0203.
+
+After editing either shader run `powershell -NoProfile -File tools/compile_shaders.ps1`.
+Verify both generated headers and run `omega_sdl_gpu_mesh_smoke` on
+Direct3D 12. Its mixed pass checks an exact RGB tint, the neighboring
+directionally lit draw and reuse of a released mesh slot. Check the
+driver output for a skip before claiming GPU coverage.
+
+The local comparison sampled four headings in each of 18 levels. Two
+distinct clear colors identified the covered pixels in each scenery
+pass. A full frame then checked the actor and HUD composite. The disc
+image and directory produced identical results in the 216 captures.
+These checks measure PC shading and coverage. A retail lighting match
+would require independently aligned reference frames.
