@@ -1179,9 +1179,23 @@ void CheckPcProfileLabels()
     Check(labeled && expected && labeled->pixels == expected->pixels,
         "PC label final display text renders exactly like the same static text");
     Check(diagnostics.pc_labels_resolved == 1U &&
+              diagnostics.pc_labels_emitted == 1U &&
               diagnostics.strings_resolved == 0U && diagnostics.strings_missing == 0U &&
               diagnostics.glyph_quads_emitted == 3U,
         "PC label resolution is counted separately and preserves display spaces");
+
+    for (const bool offscreen : {false, true})
+    {
+        auto hidden = MakePcLabelRow();
+        if (offscreen)
+            hidden.rectangle.left = 2000.0F;
+        const auto result = ComposeRetailFrontEndFrame(
+            MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {hidden}, {}, offscreen),
+            {}, &diagnostics, {}, 0U, {}, labels);
+        Check(result && diagnostics.pc_labels_resolved == 1U &&
+                  diagnostics.pc_labels_emitted == 0U,
+            "a resolved PC row without an on-canvas glyph cannot become an action");
+    }
 
     const auto selected = ComposeRetailFrontEndFrame(
         MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),

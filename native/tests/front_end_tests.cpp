@@ -1,4 +1,5 @@
 #include "front_end.h"
+#include "pc_agent_menu.h"
 
 #include <algorithm>
 #include <array>
@@ -6,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -788,6 +790,182 @@ void CheckRasterContract()
           "repeated profile-card builds own distinct byte-identical storage");
 }
 
+void CheckPcAgentRowsContract()
+{
+    using omega::app::PcAgentMenu;
+    using omega::app::PcAgentPage;
+    using omega::app::ProjectPcAgentRows;
+    static_assert(noexcept(ProjectPcAgentRows(PcAgentMenu{}, FrontEndStartupModel{})));
+    static_assert(std::is_trivially_copyable_v<omega::app::PcAgentRows>);
+    const auto labels_are = [](const auto &rows, const std::initializer_list<std::string_view> expected)
+    {
+        if (rows.count != expected.size())
+            return false;
+        std::size_t index = 0U;
+        for (const auto label : expected)
+            if (rows.Label(index++) != label)
+                return false;
+        return rows.Label(index).empty();
+    };
+    const std::array summaries{Summary(10U, "ALPHA"), Summary(20U, "BRAVO"),
+                               Summary(30U, "CHARLIE"), Summary(40U, "HIDDEN")};
+    const auto projected = omega::app::MakeFrontEndStartupModel(summaries);
+    Check(projected.has_value(), "PC row fixture has an ID-sorted profile projection");
+    if (!projected)
+        return;
+    auto profiles = *projected;
+    PcAgentMenu menu{};
+    Check(labels_are(ProjectPcAgentRows(menu, profiles), {"PC 1 ALPHA", "PC 2 BRAVO", "PC 3 CHARLIE"}),
+          "PC rows preserve catalog order and expose only the three visible profile ordinals");
+    Check(labels_are(ProjectPcAgentRows(menu, {}), {"PC CREATE AGENT"}),
+          "a fresh install offers creation without inventing a profile");
+
+    menu.page = PcAgentPage::Characters;
+    for (std::uint32_t owner_slot = 0U; owner_slot < 3U; ++owner_slot)
+    {
+        menu.profile_slot = owner_slot;
+        menu.owner = profiles.profiles[owner_slot].id;
+        menu.characters.total_characters = 4U;
+        menu.characters.visible_characters = 3U;
+        for (std::size_t i = 0U; i < 3U; ++i)
+        {
+            auto bytes = summaries[i].id.bytes();
+            bytes[0] = static_cast<std::uint8_t>(owner_slot);
+            menu.characters.characters[i].id = omega::profiles::CharacterId::FromBytes(bytes);
+            menu.characters.characters[i].label = profiles.profiles[i].label;
+            menu.characters.characters[i].label.cells[0] = static_cast<char>('X' + owner_slot);
+        }
+        const auto before = menu;
+        const auto rows = ProjectPcAgentRows(menu, profiles);
+        const char owner_initial = static_cast<char>('X' + owner_slot);
+        Check(rows.count == 3U && rows.Label(0U) == std::string("AGENT 1 ") + owner_initial + "LPHA" &&
+                  rows.Label(1U) == std::string("AGENT 2 ") + owner_initial + "RAVO" &&
+                  rows.Label(2U) == std::string("AGENT 3 ") + owner_initial + "HARLIE" && menu == before,
+              "each selected owner projects its supplied character snapshot without changing IDs or ordinals");
+    }
+    menu.character_slot = 2U;
+    menu.page = PcAgentPage::Confirm;
+    Check(labels_are(ProjectPcAgentRows(menu, profiles), {"BACK", "PLAY ZHARLIE"}),
+          "play confirmation puts Back first and names the exact selected character ordinal");
+    auto copied_menu = menu;
+    menu.characters.characters[2].label.cells[0] = 'Q';
+    Check(copied_menu.characters.characters[2].label.cells[0] == 'Z' && copied_menu.owner == menu.owner &&
+              copied_menu.character_slot == 2U,
+          "menu copies independently own labels while preserving owner and selection IDs");
+    auto rows = ProjectPcAgentRows(copied_menu, profiles);
+    auto copied_rows = rows;
+    rows.cells[1][5] = 'Q';
+    Check(copied_rows.Label(1U) == "PLAY ZHARLIE" && copied_rows.Label(1U).data() != rows.Label(1U).data(),
+          "row copies borrow their own cell storage independently of the source rows");
+    auto moved_rows = std::move(copied_rows);
+    Check(moved_rows.Label(1U) == "PLAY ZHARLIE", "moving rows preserves the selected row label");
+
+    for (const auto page : {PcAgentPage::Characters, PcAgentPage::Confirm})
+    {
+        menu = copied_menu;
+        menu.page = page;
+        menu.owner = profiles.profiles[0].id;
+        Check(ProjectPcAgentRows(menu, profiles).count == 0U, "mismatched profile ownership fails closed");
+        menu.owner.reset();
+        Check(ProjectPcAgentRows(menu, profiles).count == 0U, "missing selected ownership fails closed");
+        menu.owner = copied_menu.owner;
+        for (const auto slot : {3U, 4U, std::numeric_limits<std::uint32_t>::max()})
+        {
+            menu.profile_slot = slot;
+            Check(ProjectPcAgentRows(menu, profiles).count == 0U,
+                  "hidden and out-of-range owner ordinals never clamp to another profile");
+        }
+    }
+    menu = copied_menu;
+    for (const auto slot : {3U, 4U, std::numeric_limits<std::uint32_t>::max()})
+    {
+        menu.character_slot = slot;
+        Check(ProjectPcAgentRows(menu, profiles).count == 0U,
+              "hidden and out-of-range character ordinals never move to another character");
+    }
+    menu.characters = {};
+    menu.character_slot = 0U;
+    Check(labels_are(ProjectPcAgentRows(menu, profiles), {"BACK", "CREATE AND PLAY"}),
+          "an owned empty character catalog confirms creation with Back first");
+    menu.page = PcAgentPage::Characters;
+    Check(labels_are(ProjectPcAgentRows(menu, profiles), {"PC CREATE AGENT"}),
+          "an existing owner with no characters offers agent creation");
+    menu = {};
+    menu.page = PcAgentPage::Confirm;
+    Check(labels_are(ProjectPcAgentRows(menu, {}), {"BACK", "CREATE AND PLAY"}),
+          "fresh-install creation confirmation puts Back first");
+    menu.character_slot = 1U;
+    Check(ProjectPcAgentRows(menu, {}).count == 0U, "empty creation accepts only ordinal zero");
+
+    profiles.profiles[0].label.cells.fill('A');
+    profiles.profiles[0].label.length = 24U;
+    menu = {};
+    Check(ProjectPcAgentRows(menu, profiles).Label(0U) == "PC 1 AAAAAAAAAAAAAAAAAAAAAAAA",
+          "an exact 24-cell profile label is retained without ellipsis");
+    profiles.profiles[0].label.truncated = true;
+    auto long_rows = ProjectPcAgentRows(menu, profiles);
+    Check(long_rows.Label(0U) == "PC 1 AAAAAAAAAAAAAAAAAAAAAAAA..." && long_rows.lengths[0] == 32U,
+          "profile truncation uses the exact 32-cell row boundary including ellipsis");
+    menu = copied_menu;
+    menu.page = PcAgentPage::Characters;
+    menu.characters.characters[0].label = profiles.profiles[0].label;
+    long_rows = ProjectPcAgentRows(menu, profiles);
+    Check(long_rows.Label(0U) == "AGENT 1 AAAAAAAAAAAAAAAAAAAAA..." && long_rows.lengths[0] == 32U,
+          "character prefixes reserve ellipsis space before copying a truncated label");
+    menu.characters.characters[0].label.truncated = false;
+    Check(ProjectPcAgentRows(menu, profiles).Label(0U) == "AGENT 1 AAAAAAAAAAAAAAAAAAAAAAAA",
+          "an exact fitting character row needs no ellipsis");
+    menu.page = PcAgentPage::Confirm;
+    menu.character_slot = 0U;
+    menu.characters.characters[0].label.truncated = true;
+    Check(ProjectPcAgentRows(menu, profiles).Label(1U) == "PLAY AAAAAAAAAAAAAAAAAAAAAAAA...",
+          "play confirmation preserves the truncation indicator");
+
+    // Both snapshot types must reject the same externally malformed shapes.
+    const auto rejects = [&menu, &profiles](const auto corrupt)
+    {
+        auto bad_profiles = profiles;
+        corrupt(bad_profiles.profiles, bad_profiles.total_profiles, bad_profiles.visible_profiles);
+        auto bad_menu = menu;
+        corrupt(bad_menu.characters.characters, bad_menu.characters.total_characters,
+                bad_menu.characters.visible_characters);
+        return ProjectPcAgentRows(menu, bad_profiles).count == 0U &&
+               ProjectPcAgentRows(bad_menu, profiles).count == 0U;
+    };
+    Check(rejects([](auto &, auto &total, auto &) { total = 1'025U; }),
+          "profile and character counts above the snapshot maximum fail closed");
+    Check(rejects([](auto &, auto &, auto &visible) { visible = 4U; }) &&
+              rejects([](auto &, auto &, auto &visible) { visible = 2U; }) &&
+              rejects([](auto &, auto &total, auto &) { total = 0U; }),
+          "oversized, short, and empty-total visible counts fail closed");
+    Check(rejects([](auto &entries, auto &, auto &) { entries[0].id.reset(); }) &&
+              rejects([](auto &entries, auto &, auto &) { entries[1].id = entries[0].id; }) &&
+              rejects([](auto &entries, auto &, auto &) { std::swap(entries[0].id, entries[1].id); }),
+          "missing, duplicate, and descending snapshot IDs fail closed without renumbering");
+    for (const std::uint8_t length : {std::uint8_t{0U}, std::uint8_t{25U}, std::uint8_t{255U}})
+        Check(rejects([length](auto &entries, auto &, auto &) { entries[0].label.length = length; }),
+              "empty and oversized label lengths fail closed before reading cells");
+    for (const auto cell : std::array<unsigned char, 4U>{0U, 0x1fU, 0x7fU, 0xffU})
+        Check(rejects([cell](auto &entries, auto &, auto &) { entries[0].label.cells[0] = static_cast<char>(cell); }),
+              "control and non-ASCII snapshot cells fail closed");
+    menu.page = static_cast<PcAgentPage>(255U);
+    Check(ProjectPcAgentRows(menu, profiles).count == 0U, "unknown menu pages return no actionable rows");
+    menu.page = PcAgentPage::Unavailable;
+    profiles.visible_profiles = 255U;
+    Check(labels_are(ProjectPcAgentRows(menu, profiles), {"ERROR - BACK"}),
+          "the unavailable page retains only its fixed Back row even for invalid snapshots");
+    omega::app::PcAgentRows malformed_rows{};
+    malformed_rows.count = 1U;
+    malformed_rows.lengths[0] = 33U;
+    Check(malformed_rows.Label(0U).empty(), "row borrowing rejects oversized lengths");
+    malformed_rows.lengths[0] = 32U;
+    Check(malformed_rows.Label(0U).size() == 32U && malformed_rows.Label(1U).empty() &&
+              malformed_rows.Label(std::numeric_limits<std::size_t>::max()).empty(),
+          "row borrowing accepts the exact cell extent and rejects indices outside count");
+    malformed_rows.count = 4U;
+    Check(malformed_rows.Label(0U).empty(), "row borrowing rejects a malformed row count");
+}
+
 void CheckInputAliasProjection()
 {
     constexpr FrontEndInputEdges direct{
@@ -975,6 +1153,7 @@ int main()
     CheckExplicitProfileOwnerSelection();
     CheckActiveProfileGateContract();
     CheckRasterContract();
+    CheckPcAgentRowsContract();
     CheckInputAliasProjection();
     CheckBriefingAndInteractiveControlsCards();
 

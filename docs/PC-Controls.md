@@ -366,8 +366,9 @@ For a controller, include `--set=input.gamepad_enabled=true` on the preview
 command line. Move with the D-pad, press South to enter Options and East to
 return to the title while browsing.
 
-The agent subpages show the decoded layout.
-They do not create an agent or load a save. The preview draws the leading
+In this preview the agent subpages show the decoded layout. For playable
+PC profiles, use [the separate offline launch](#play-with-pc-agents).
+The preview draws the leading
 shared background behind the animated title artwork, interface panels and
 control icons. It estimates the layer order from canvas coverage. Character
 display and some dynamic labels remain incomplete. Recorded runs retain logical
@@ -379,6 +380,50 @@ Only empty button captions can receive a name. Long names end with three
 dots. The remaining rows stay empty. These rows are read-only. Highlighting
 or accepting one leaves the active profile and the saved data unchanged.
 Private screenshots of this page may show your PC profile names.
+
+## Play with PC agents
+
+Use this launch to choose a PC profile and character from **Load Agent**
+on the decoded title. Set `OPENOMEGA_DATA_ROOT` to your ISO or extracted
+disc folder. Choose the level with `--level`. Leave out
+`--start-diagnostic-play` so the title opens first.
+
+```powershell
+$priorMenu = $env:OPENOMEGA_ENABLE_RETAIL_FRONT_END
+$priorAgents = $env:OPENOMEGA_ENABLE_PC_AGENTS
+try {
+    $env:OPENOMEGA_ENABLE_RETAIL_FRONT_END = '1'
+    $env:OPENOMEGA_ENABLE_PC_AGENTS = '1'
+    & .\build\msvc\products\game\Release\openomega.exe `
+        --developer-diagnostics --3d-sandbox --level=TORONTO1 `
+        "--data-root=$env:OPENOMEGA_DATA_ROOT"
+} finally {
+    $env:OPENOMEGA_ENABLE_PC_AGENTS = $priorAgents
+    $env:OPENOMEGA_ENABLE_RETAIL_FRONT_END = $priorMenu
+}
+```
+
+1. Choose **Load Agent**, including on the first launch. **New Agent**
+   still shows a layout preview.
+2. Choose a **PC** profile and then an **AGENT**. Each list shows up to
+   three entries. An empty list offers **PC CREATE AGENT**.
+3. The next page starts on **BACK**. Move to **PLAY** followed by the
+   character name or **CREATE AND PLAY**, then confirm. Use the arrow
+   keys and Enter, or click a row. Backspace steps back.
+4. During play, press **F6** to save and **F7** to load. Select the same
+   character and level before loading after a restart. With
+   `--set=input.gamepad_enabled=true`, use the D-pad and South to select,
+   East to go back and [R3 for checkpoints](#resume-offline-play-on-pc).
+
+This route requires an interactive offline session with a mounted 3D
+level and PC storage. The memory card heading comes from the disc menu.
+All writes use the local PC catalog and checkpoint store. Browsing and
+canceling leave them alone. On confirmation, the viewer checks the
+displayed catalogs again. If you see **ERROR - BACK**, return and check
+the list. Restart to refresh an outdated profile list. Creating and
+confirming records are separate operations. A completed step can survive
+a later failure. The viewer uses a diagnostic figure and supplies names
+for the first records. Appearance editing and PS2 saves are unsupported.
 
 ## Choose a local agent in the native diagnostic menu
 

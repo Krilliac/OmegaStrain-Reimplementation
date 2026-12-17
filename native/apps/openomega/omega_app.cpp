@@ -9679,8 +9679,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             // Explicit screenshot and recorded runs retain frame-indexed
             // sampling. Normal interactive animation follows measured time.
             const bool frame_indexed = screenshot_frame > 0 || capture_session || fixed_capture_step;
-            const bool options = UpdateRetailFrontEndPresentation(
-                command, mouse_press && !fire_pressed ? nullptr : pointer,
+            const auto* const menu_pointer = mouse_press && !fire_pressed ? nullptr : pointer;
+            const bool handled = local_controls && pc_agents_enabled_ &&
+                retail_nav_.screen == content::FrontEndScreenKey::LoadAgent &&
+                HandlePcAgentInput(command, menu_pointer);
+            const bool options = !handled && UpdateRetailFrontEndPresentation(
+                command, menu_pointer,
                 frame_indexed ? std::nullopt : std::optional{elapsed});
             if (options && title_controls && !events.window_focus_lost)
             {
@@ -11089,11 +11093,17 @@ void OmegaApp::LoadRetailFrontEndBundleIfEnabled() noexcept
 #endif
     const char* const retail_front_end_opt_in =
         std::getenv("OPENOMEGA_ENABLE_RETAIL_FRONT_END");
+    const char* const pc_agents = std::getenv("OPENOMEGA_ENABLE_PC_AGENTS");
+    const bool enable_agents = pc_agents != nullptr && std::string_view{pc_agents} == "1";
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
     if (retail_front_end_opt_in == nullptr)
         return;
+
+    pc_agents_enabled_ = enable_agents && native_persistence_ && sandbox_3d_active() &&
+        !project_diagnostic_launch_consumed_ && !mp_host_port_ && !mp_join_target_ &&
+        diagnostic_scene_presentation_->sandbox->HasMountedGeometry();
 
     if (!content_ || !content_->game_data.has_value())
     {
@@ -11316,6 +11326,201 @@ std::optional<std::uint32_t> OmegaApp::RetailButtonAtPointer(
     return std::nullopt;
 }
 
+bool OmegaApp::PublishPcAgentMenu(const PcAgentMenu& page, const std::uint32_t selection)
+{
+    constexpr auto screen = content::FrontEndScreenKey::LoadAgent;
+    const auto* const bundle = CachedRetailBundleForScreen(screen);
+    const auto rows = ProjectPcAgentRows(page, front_end_startup_model_);
+    if (!bundle || selection >= rows.count)
+        return false;
+    const auto buttons = RetailScreenSelectableButtons(*bundle);
+    if (buttons.size() < rows.count || buttons[selection].identifier.empty())
+        return false;
+
+    bool animated = false;
+    if (ComposeRetailScreenPresentation(*bundle, buttons[selection].identifier,
+            retail_animation_tick_, animated, &page) !=
+        frontend::presentation::RetailFrontEndPresentOutcome::Published)
+        return false;
+    pc_agent_menu_ = page;
+    retail_screen_has_animation_ = animated;
+    retail_nav_ = {.screen = screen, .selected = selection};
+    retail_composed_nav_ = retail_nav_;
+    return true;
+}
+
+bool OmegaApp::HandlePcAgentInput(
+    const frontend::presentation::RetailFrontEndNavInput& input,
+    const PreviewPointerSample* const pointer) noexcept
+{
+    const bool click = pointer && pointer->pressed &&
+        input == frontend::presentation::RetailFrontEndNavInput{};
+    if (!input.accept && !input.back && !click)
+        return false; // Hover, directional input and animation stay with the compositor.
+    if (input.back && pc_agent_menu_.page == PcAgentPage::Profiles)
+        return false; // Back to the title.
+
+    try
+    {
+        auto next = pc_agent_menu_;
+        auto row = retail_nav_.selected;
+        if (click)
+        {
+            const auto* bundle = CachedRetailBundleForScreen(retail_nav_.screen);
+            if (!bundle)
+                return true;
+            const auto hit = RetailButtonAtPointer(RetailScreenSelectableButtons(*bundle), *pointer);
+            if (!hit)
+                return true;
+            row = *hit;
+        }
+        if (row >= ProjectPcAgentRows(next, front_end_startup_model_).count)
+            return true;
+
+        std::uint32_t selected = 0U;
+        if (input.back || next.page == PcAgentPage::Unavailable ||
+            (next.page == PcAgentPage::Confirm && row == 0U))
+        {
+            if (next.page == PcAgentPage::Confirm && next.owner)
+            {
+                selected = next.character_slot;
+                next.page = PcAgentPage::Characters;
+            }
+            else
+            {
+                selected = next.profile_slot;
+                next = {};
+            }
+        }
+        else if (next.page == PcAgentPage::Profiles)
+        {
+            next.profile_slot = row;
+            if (front_end_startup_model_.total_profiles == 0U)
+                next.page = PcAgentPage::Confirm;
+            else
+            {
+                next.owner = front_end_startup_model_.profiles[row].id;
+                const auto catalog = native_persistence_->characters().ListBounded(
+                    *next.owner, kFrontEndMaximumCharacters);
+                next.page = PcAgentPage::Unavailable;
+                if (catalog)
+                {
+                    if (const auto projected = MakeFrontEndCharacterStartupModel(*catalog))
+                    {
+                        next.characters = *projected;
+                        next.page = PcAgentPage::Characters;
+                    }
+                }
+            }
+        }
+        else if (next.page == PcAgentPage::Characters)
+        {
+            next.character_slot = row;
+            next.page = PcAgentPage::Confirm; // Always open on Back.
+        }
+        else if (next.page == PcAgentPage::Confirm && row == 1U)
+        {
+            if (StartPcAgent(next))
+                return true;
+            next = {.page = PcAgentPage::Unavailable};
+        }
+        if (!PublishPcAgentMenu(next, selected) && log_)
+            log_->Warning("presentation", "PC agent page unavailable");
+    }
+    catch (...)
+    {
+        // Do not retry a failed command on an idle frame or expose identities.
+        try
+        {
+            static_cast<void>(PublishPcAgentMenu({.page = PcAgentPage::Unavailable}, 0U));
+        }
+        catch (...)
+        {
+        }
+    }
+    return true;
+}
+
+bool OmegaApp::ResetPcAgentScene(const std::string_view level)
+{
+    // Reject a fallback before it can replace the mounted scene. The switch
+    // copies the code before changing any of the caller's scene storage.
+    return SwitchSandboxLevel(level, true).has_value();
+}
+
+bool OmegaApp::StartPcAgent(const PcAgentMenu& confirmed)
+{
+    if (!pc_agents_enabled_ || !RetailPreviewActive() || !sandbox_3d_active() ||
+        !diagnostic_scene_presentation_->sandbox->HasMountedGeometry() ||
+        !native_persistence_ || mp_host_port_ || mp_join_target_ ||
+        confirmed.page != PcAgentPage::Confirm ||
+        ProjectPcAgentRows(confirmed, front_end_startup_model_).count != 2U)
+        return false;
+
+    // Check the catalog again. Never apply a previous page's ordinal to a
+    // changed list or let a missing slot turn into an implicit creation.
+    const auto owners = native_persistence_->profiles().ListBounded(kFrontEndMaximumProfiles);
+    if (!owners)
+        return false;
+    const auto model = MakeFrontEndStartupModel(*owners);
+    if (!model || *model != front_end_startup_model_)
+        return false;
+    if (confirmed.owner)
+    {
+        const auto records = native_persistence_->characters().ListBounded(
+            *confirmed.owner, kFrontEndMaximumCharacters);
+        if (!records)
+            return false;
+        const auto current = MakeFrontEndCharacterStartupModel(*records);
+        if (!current || *current != confirmed.characters)
+            return false;
+    }
+
+    // Stage a safe return page before changing owners. A subsequent player
+    // must start from a fresh scene, not from the previous owner's inventory.
+    if (!TryAdoptRetailScreen(content::FrontEndScreenKey::Title))
+        return false;
+    pc_agent_menu_ = {};
+    if (pc_agent_has_played_ &&
+        !ResetPcAgentScene(diagnostic_scene_presentation_->sandbox->active_level_code))
+        return false;
+
+    const auto owner = static_cast<FrontEndProfileSlot>(confirmed.profile_slot);
+    const auto character = static_cast<FrontEndCharacterSlot>(confirmed.character_slot);
+    using Command = FrontEndCommandType;
+    if (!confirmed.owner && !ApplyFrontEndCommand({.type = Command::CreateProfileOwner}))
+        return false;
+    if (!ApplyFrontEndCommand({.type = Command::ConfirmProfileOwner, .profile_slot = owner}) ||
+        !ActiveProfileIsConfirmed() || (confirmed.owner && active_profile_id_ != confirmed.owner) ||
+        front_end_character_startup_model_ != confirmed.characters)
+        return false;
+    const bool create = confirmed.characters.total_characters == 0U;
+    if (create && !ApplyFrontEndCommand({.type = Command::CreateAgent, .profile_slot = owner}))
+        return false;
+    if (!ApplyFrontEndCommand({.type = Command::ConfirmAgent, .profile_slot = owner,
+            .character_slot = character}) || !ActiveCharacterIsConfirmed())
+        return false;
+
+    const FrontEndState briefing{
+        .mode = FrontEndMode::BriefingRoom,
+        .selected_main_row = create ? FrontEndMainRow::CreateAgent : FrontEndMainRow::LoadAgent,
+        .selected_profile_slot = owner,
+        .selected_character_slot = character,
+    };
+    const auto deployment = ReduceFrontEnd(briefing, {.primary_pressed = true},
+        front_end_startup_model_.visible_profiles, CurrentFrontEndCapabilities(),
+        ActiveProfileIsConfirmed(), front_end_character_startup_model_.visible_characters,
+        ActiveCharacterIsConfirmed());
+    if (deployment.command.type != Command::StartCampaign ||
+        deployment.state.mode != FrontEndMode::DiagnosticPlay ||
+        !ApplyFrontEndCommand(deployment.command))
+        return false;
+    front_end_state_ = deployment.state;
+    pc_agent_has_played_ = true;
+    sdl_input_->RequestControlReset();
+    return true;
+}
+
 bool OmegaApp::UpdateRetailFrontEndPresentation(
     const frontend::presentation::RetailFrontEndNavInput& input,
     const PreviewPointerSample* const pointer,
@@ -11338,9 +11543,15 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
         {
             const auto buttons = RetailScreenSelectableButtons(*current);
             button_count = static_cast<std::uint32_t>(buttons.size());
+            if (pc_agents_enabled_ && proposed.screen == content::FrontEndScreenKey::LoadAgent)
+            {
+                const auto rows = ProjectPcAgentRows(pc_agent_menu_, front_end_startup_model_);
+                button_count = std::min(button_count, rows.count);
+            }
             if (pointer && input == frontend::presentation::RetailFrontEndNavInput{})
             {
-                if (const auto hit = RetailButtonAtPointer(buttons, *pointer))
+                if (const auto hit = RetailButtonAtPointer(buttons, *pointer);
+                    hit && *hit < button_count)
                 {
                     proposed.selected = *hit;
                     command.accept = pointer->pressed;
@@ -11439,6 +11650,8 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
             retail_screen_has_animation_ = candidate_has_animation;
             retail_nav_ = commit.nav;
             retail_composed_nav_ = commit.nav;
+            if (commit.nav.screen != content::FrontEndScreenKey::LoadAgent)
+                pc_agent_menu_ = {};
         }
 
         const bool warn_now = load_attempt_failed || commit.warn;
@@ -11468,7 +11681,8 @@ frontend::presentation::RetailFrontEndPresentOutcome
 OmegaApp::ComposeRetailScreenPresentation(
     const content::FrontEndScreenBundle& bundle,
     const std::string_view selected_identifier,
-    const std::uint32_t animation_tick, bool& out_has_animation) noexcept
+    const std::uint32_t animation_tick, bool& out_has_animation,
+    const PcAgentMenu* const candidate_page) noexcept
 {
     if (!host_)
         return frontend::presentation::RetailFrontEndPresentOutcome::PublishFailed;
@@ -11517,7 +11731,17 @@ OmegaApp::ComposeRetailScreenPresentation(
     static_assert(prefix.size() + kFrontEndLabelCells + 3U <= row_size);
     std::array<std::array<char, row_size>, kFrontEndVisibleProfiles> pc_rows{};
     std::array<std::string_view, kFrontEndVisibleProfiles> pc_profile_labels{};
-    if (bundle.key() == content::FrontEndScreenKey::LoadAgent)
+    PcAgentRows choices{};
+    if (pc_agents_enabled_ && bundle.key() == content::FrontEndScreenKey::LoadAgent)
+    {
+        choices = ProjectPcAgentRows(candidate_page ? *candidate_page : pc_agent_menu_,
+            front_end_startup_model_);
+        if (!choices.count || choices.count > pc_profile_labels.size())
+            return frontend::presentation::RetailFrontEndPresentOutcome::ComposeFailed;
+        for (std::size_t slot = 0; slot < choices.count; ++slot)
+            pc_profile_labels[slot] = choices.Label(slot);
+    }
+    else if (bundle.key() == content::FrontEndScreenKey::LoadAgent)
     {
         const auto& model = front_end_startup_model_;
         const auto count = std::min<std::size_t>(
@@ -11594,6 +11818,10 @@ OmegaApp::ComposeRetailScreenPresentation(
         return frontend::presentation::RetailFrontEndPresentOutcome::ComposeFailed;
     }
 
+    // A text substitution alone is insufficient. Every actionable row must
+    // also have produced on-canvas glyph geometry in this candidate frame.
+    if (choices.count && diagnostics.pc_labels_emitted != choices.count)
+        return frontend::presentation::RetailFrontEndPresentOutcome::ComposeFailed;
     const runtime::Rgba8TextureUploadView upload{
         .width = frame->width,
         .height = frame->height,
@@ -15820,7 +16048,7 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandboxLevel(
             "3D sandbox level switch presentation failed: " + candidate.error());
     }
 
-    // A diagnostic fallback arena has no coordinates in the saved level.
+    // A saved view or agent reset requires the requested mounted geometry.
     // Reject it before replacing any part of the current presentation.
     if (require_mounted_view && (!(*candidate)->sandbox ||
             !(*candidate)->sandbox->uses_loaded_level_geometry ||

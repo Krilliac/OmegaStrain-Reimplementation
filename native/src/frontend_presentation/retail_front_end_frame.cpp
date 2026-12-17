@@ -926,13 +926,27 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
                 *font, std::u32string_view(codepoints), options);
             if (layout)
             {
+                bool emitted = false;
                 for (const auto& glyph : layout->glyphs)
                 {
+                    const auto prior = out.size();
                     if (!AppendGlyphQuad(glyph, atlas, color, budget, out))
                         return;
+                    if (supplied_by_pc && glyph.source_index && color.alpha > 0.0F &&
+                        out.size() == prior + 2U)
+                    {
+                        const auto& a = out[prior].vertices[0U];
+                        const auto& b = out[prior].vertices[2U];
+                        emitted |= std::min(a.x, b.x) < kCanonicalRasterWidth &&
+                            std::max(a.x, b.x) > 0.0F &&
+                            std::min(a.y, b.y) < kCanonicalRasterHeight &&
+                            std::max(a.y, b.y) > 0.0F;
+                    }
                     if (diag != nullptr)
                         ++diag->glyph_quads_emitted;
                 }
+                if (diag != nullptr && emitted)
+                    ++diag->pc_labels_emitted;
             }
             else if (diag != nullptr)
             {

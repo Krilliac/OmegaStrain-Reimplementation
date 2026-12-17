@@ -152,6 +152,11 @@ struct OmegaAppTestAccess final
             app.mp_host_port_.reset();
     }
 
+    static bool ResetAgentScene(OmegaApp& app, const std::string_view code)
+    {
+        return app.ResetPcAgentScene(code);
+    }
+
     static void SetMountedCheckpointDynamicValues(OmegaApp& app, const bool changed)
     {
         auto& sb = *app.diagnostic_scene_presentation_->sandbox;
@@ -10747,10 +10752,31 @@ void TestWave17LevelSwitcherAudioAndStancePolish(
             [&](const std::string_view code, const std::string_view tex_tga,
                 const std::string_view tex_tdx, const std::vector<std::byte>& tdx_bytes,
                 const float floor_z, const std::uint32_t npc_tag,
-                const std::initializer_list<std::pair<float, float>> npc_xy)
+                const std::initializer_list<std::pair<float, float>> npc_xy,
+                const bool empty_collision = false)
                 -> SyntheticIsoDir {
-            const std::vector<std::byte> col_floor =
+            auto col_floor =
                 MakeIsoWalkableFloorCol(40.0F, floor_z);
+            if (empty_collision)
+            {
+                // Same leafless sentinel as MakeEmptyCol in the decoder tests.
+                // Keep the COL5 magic and write one empty node with no leaves.
+                col_floor.resize(128U);
+                std::fill(col_floor.begin() + 4, col_floor.end(), std::byte{});
+                WriteFixtureU32(col_floor, 4U, 1U);
+                WriteFixtureU32(col_floor, 8U, 48U);
+                for (const auto off : {16U, 24U, 32U, 36U, 44U})
+                    WriteFixtureU32(col_floor, off, 112U);
+                WriteFixtureU32(col_floor, 40U, 1U);
+                for (const auto off : {48U, 52U, 56U})
+                {
+                    WriteFixtureU32(col_floor, off, 0x7F7FFFFFU);
+                    WriteFixtureU32(col_floor, off + 16U, 0xFF7FFFFFU);
+                }
+                WriteIsoF32(col_floor, 60U, 1.0F);
+                WriteIsoF32(col_floor, 76U, 1.0F);
+                std::fill(col_floor.begin() + 112, col_floor.end(), std::byte{0x3C});
+            }
             const std::vector<std::byte> vum0 =
                 MakeIsoVumMaterialMatchedUsn1(tex_tga, -40.0F, 0.0F, -40.0F, 40.0F);
             const std::vector<std::byte> vum1 =
@@ -11206,6 +11232,47 @@ void TestWave17LevelSwitcherAudioAndStancePolish(
                           gpu_clean.textures.resident_slots + 2U ==
                               gpu_initial.textures.resident_slots,
                     "W17-1 multi-switch teardown releases 100% of GPU mesh and texture slots cleanly");
+            }
+        }
+
+        // Verify that a failed PC agent restart cannot replace a mounted
+        // scene with an arena and leave the next attempt without a level.
+        iso_root.subdirs[0].subdirs[1] =
+            build_level_dir("BETA", "TEX_B.TGA", "TEX_B.TDX", tex_b, 4.0F, 7U, {}, true);
+        start_opts.data_root = work_dir / "agent-reset.iso";
+        Check(WriteFixtureBytes(*start_opts.data_root, BuildSyntheticIso9660Image(iso_root)),
+            "agent reset fixture writes a valid level with empty collision");
+        auto reset_content = omega::runtime::StartContent(start_opts);
+        auto reset_config = omega::runtime::ParseConfigText("");
+        Check(reset_content && reset_config, "agent reset fixture mounts");
+        if (reset_content && reset_config)
+        {
+            auto created = Access::CreateSandbox(std::move(*reset_config), settings,
+                std::move(*reset_content), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(), "agent reset fixture starts in ALPHA");
+            if (created)
+            {
+                auto& app = *created;
+                const auto before = Access::HostGpuSnapshot(app);
+                const bool refused = !Access::ResetAgentScene(app, "BETA");
+                const auto after = Access::HostGpuSnapshot(app);
+                const auto kept = app.sandbox_3d_snapshot();
+                Check(refused && kept && kept->uses_loaded_level_geometry &&
+                          kept->active_level_code == "ALPHA" && kept->level_switch_count == 0U &&
+                          before.meshes.resident_slots == after.meshes.resident_slots &&
+                          before.textures.resident_slots == after.textures.resident_slots,
+                    "a fallback during owner change preserves the mounted level and GPU residency");
+                const bool retried = Access::ResetAgentScene(app, "ALPHA");
+                const auto fresh = app.sandbox_3d_snapshot();
+                Check(retried && fresh && fresh->uses_loaded_level_geometry &&
+                          fresh->active_level_code == "ALPHA" && fresh->level_switch_count == 1U,
+                    "an agent can retry from the retained level");
+                const auto fallback = app.SwitchSandbox3DLevel("BETA");
+                const auto arena = app.sandbox_3d_snapshot();
+                Check(fallback && arena && !arena->uses_loaded_level_geometry,
+                    "the ordinary permissive switch actually accepts this fallback arena");
+                Access::ReleaseDiagnosticScene(app);
             }
         }
     }

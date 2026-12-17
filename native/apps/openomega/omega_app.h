@@ -8,6 +8,7 @@
 #include "native_persistence.h"
 #include "opening_movie_audio_clock.h"
 #include "opening_movie_audio_fault.h"
+#include "pc_agent_menu.h"
 #include "pc_controls_view.h"
 #include "run_capture.h"
 #include "sandbox_checkpoint.h"
@@ -643,7 +644,16 @@ private:
     ComposeRetailScreenPresentation(
         const content::FrontEndScreenBundle& bundle,
         std::string_view selected_identifier, std::uint32_t animation_tick,
-        bool& out_has_animation) noexcept;
+        bool& out_has_animation, const PcAgentMenu* candidate_page = nullptr) noexcept;
+    // Separate PC commands are available only in the opt-in offline viewer.
+    // The decoded navigation reducer stays independent of native persistence.
+    [[nodiscard]] bool HandlePcAgentInput(
+        const frontend::presentation::RetailFrontEndNavInput& input,
+        const PreviewPointerSample* pointer) noexcept;
+    [[nodiscard]] bool PublishPcAgentMenu(const PcAgentMenu& page,
+        std::uint32_t selection);
+    [[nodiscard]] bool StartPcAgent(const PcAgentMenu& confirmed);
+    [[nodiscard]] bool ResetPcAgentScene(std::string_view level);
     // [game/main thread; no concurrent use] Publishes fixed-size compositor
     // pixels. The first call creates the texture/draw list; later calls update
     // the resident texture without replacing either resource. True means the
@@ -1498,6 +1508,9 @@ private:
     std::optional<frontend::presentation::RetailFrontEndNavState> retail_composed_nav_{};
     std::optional<content::FrontEndScreenBundle> retail_create_agent_bundle_;
     std::optional<content::FrontEndScreenBundle> retail_load_agent_bundle_;
+    bool pc_agents_enabled_ = false;
+    bool pc_agent_has_played_ = false;
+    PcAgentMenu pc_agent_menu_{};
     FrontEndStartupModel front_end_startup_model_{};
     FrontEndCharacterStartupModel front_end_character_startup_model_{};
     std::optional<CharacterPresentation> character_presentation_;

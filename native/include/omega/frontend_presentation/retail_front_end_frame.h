@@ -83,6 +83,9 @@ struct RetailFrontEndFrameDiagnostics final
     std::uint32_t shared_backdrop_triangles = 0U;
     // Runtime substitutions are distinct from disc string-table matches.
     std::uint32_t pc_labels_resolved = 0U;
+    // Resolved rows that also submitted an on-canvas source glyph. A missing
+    // font, an empty layout or an ellipsis alone cannot count as a choice.
+    std::uint32_t pc_labels_emitted = 0U;
 };
 
 // [any thread; stateless/reentrant] Composes one decoded front-end screen into a

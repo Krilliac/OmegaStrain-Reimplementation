@@ -3257,3 +3257,23 @@ for a fresh confirmation on the profile list before changing owners.
 Single-owner input sequences are unchanged. Older multi-owner input
 traces that confirmed the first owner on entry require an extra press
 and release. The trace format is unchanged. See E-0195.
+
+## W53 · PC agents on the decoded title
+
+For the offline mounted viewer, follow [Play with PC agents](PC-Controls.md#play-with-pc-agents).
+The separate `OPENOMEGA_ENABLE_PC_AGENTS=1` opt-in enables a PC route
+through Load Agent. New Agent remains a preview. Direct diagnostic play
+keeps its guest slot. See E-0196.
+
+The menu holds value snapshots and projects up to three labels into
+empty caption cells. Each label needs a visible glyph. The confirmation
+page opens on Back. Play rechecks the visible catalogs and IDs before
+using the native profile, character and campaign commands. Subsequent
+launches reset the level with the strict mounted switch. Individual
+catalog operations can persist independently of a later failure.
+
+Run `omega_front_end_tests`, `omega_retail_front_end_frame_tests` and
+`omega_3d_sandbox_app_tests`. The private interactive check used
+synthetic PC names and both mounted sources. It compared the world
+below the status strip after fresh-process checkpoint restores and
+verified a different owner started without that checkpoint.
