@@ -3101,3 +3101,19 @@ using both local source types. The three trials produced 21 captures.
 All seven frames in the two controller trials matched in opposite mount
 directions. No physical gamepad was tested. See [PC controls](PC-Controls.md)
 for the distinction between a persistent view and a session checkpoint.
+
+## W43 · Command lengths inside model chunks
+
+See [the fixed stream checks](Model-Stream-Coverage.md) and E-0185.
+The SDK now checks a complete command sequence from the start of each
+validated model chunk and repeats the check after skipping one word or
+one block. The test requires two complete UNPACKs. It never interprets
+the attributes or executes the commands. A partial read fails that trial.
+
+The first-byte check passed for every chunk observed across the mounted
+scopes. Both later starts passed for fewer chunks. Agreement between the
+secondary count and at least two UNPACK lengths was uncommon. The table
+count is therefore unsuitable as a general shared array length. The
+underlying format descriptor remains passive. Vertex fields, skinning,
+transforms, timing and even the association with particular characters
+remain unverified. The private aggregate results stay outside this tree.

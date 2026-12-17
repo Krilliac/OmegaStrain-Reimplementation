@@ -197,9 +197,33 @@ enum class ModelNameError : std::uint8_t
 
 using ModelNameResult = std::expected<std::optional<ModelNameCoverage>, ModelNameError>;
 
+// Both fixed-corpus checks have the same failure contract. Keep the existing
+// name-report type intact for its consumers.
+using ModelCoverageError = ModelNameError;
+
+struct ModelStreamCoverage
+{
+    std::uint64_t members = 0;
+    std::uint64_t chunks = 0;
+    std::uint64_t direct = 0;
+    std::uint64_t after_word = 0;
+    std::uint64_t after_block = 0;
+    std::uint64_t count_agreement = 0;
+
+    bool operator==(const ModelStreamCoverage&) const = default;
+};
+
+using ModelStreamResult = std::expected<std::optional<ModelStreamCoverage>, ModelCoverageError>;
+
 // [any thread after Freeze; reentrant] Every scope gets its own tightened
 // limits under one 512 MiB read ceiling. An empty success withholds the
 // entire result for small cohorts. See docs/Model-Name-Coverage.md.
 [[nodiscard]] ModelNameResult InspectMountedModelNames(
+    const vfs::VirtualFileSystem& files, ModelMemberDiscoveryLimits limits = {});
+
+// [any thread after Freeze; reentrant] Passive whole-source counts only.
+// A length match is not a geometry decode. See docs/Model-Stream-Coverage.md
+// for the fixed starts, hard ceilings and all-or-nothing disclosure rule.
+[[nodiscard]] ModelStreamResult InspectMountedModelStreams(
     const vfs::VirtualFileSystem& files, ModelMemberDiscoveryLimits limits = {});
 } // namespace omega::content

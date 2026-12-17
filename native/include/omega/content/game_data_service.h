@@ -211,6 +211,10 @@ public:
     // Small cohorts return an empty success rather than partial statistics.
     [[nodiscard]] ModelNameResult InspectModelNameCoverage() const;
 
+    // [any worker thread after Open; reentrant] Fixed model stream check.
+    // No commands are executed and no member details survive in the result.
+    [[nodiscard]] ModelStreamResult InspectModelStreamCoverage() const;
+
     // [any worker thread after Open(); thread-safe] Lists normalized member names and byte sizes
     // from the mounted opening-movie archive without materializing the archive payload.
     [[nodiscard]] std::expected<std::vector<OpeningMovieMemberInfo>, GameDataError>

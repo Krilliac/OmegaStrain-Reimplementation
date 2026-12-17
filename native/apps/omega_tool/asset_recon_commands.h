@@ -84,4 +84,8 @@ namespace omega::tool
 // CLI-thread only (stdout/stderr), with no ownership transfer or shared mutable state.
 // Emits only fixed coverage schema fields or a fixed failure category; contains exceptions.
 [[nodiscard]] int ModelNameCoverage(const std::filesystem::path& source);
+
+// Same borrowed-source ownership, CLI-thread output and exception contract;
+// emits only whole-source stream counts after the service's cohort checks.
+[[nodiscard]] int ModelStreamCoverage(const std::filesystem::path& source);
 } // namespace omega::tool

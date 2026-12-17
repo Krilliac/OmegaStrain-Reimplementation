@@ -14,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace omega::content
@@ -150,8 +151,116 @@ struct Query
     bool first_in_list = false;
 };
 
-struct ScopeNames
+enum class StreamMatch : std::uint8_t { None, Complete, CountAgreement };
+
+// A strict, non-executing length check for the command subset used by the
+// provisional level reader. No command may consume a subsequent chunk, and a
+// valid prefix never rescues an unsupported or truncated suffix.
+[[nodiscard]] StreamMatch CheckStream(std::span<const std::byte> bytes,
+    const std::uint8_t secondary) noexcept
 {
+    std::size_t unpacks = 0;
+    std::size_t agreements = 0;
+    while (!bytes.empty())
+    {
+        if (bytes.size() < 4U)
+            return StreamMatch::None;
+        const auto command = std::to_integer<unsigned>(bytes[3]) & 0x7FU;
+        std::size_t extra = 0;
+        if (command >= 0x60U)
+        {
+            const auto width = command & 3U;
+            if (width == 3U)
+                return StreamMatch::None;
+            const auto components = ((command >> 2U) & 3U) + 1U;
+            const auto encoded = std::to_integer<unsigned>(bytes[2]);
+            const auto count = encoded ? encoded : 256U;
+            // At most 256 elements of four 32-bit components.
+            extra = (count * components * (4U >> width) + 3U) & ~3U;
+            ++unpacks;
+            if (count == secondary)
+                ++agreements;
+        }
+        else if (command == 0x01U)
+        {
+            const auto cycle = std::to_integer<unsigned>(bytes[0]);
+            const auto write = std::to_integer<unsigned>(bytes[1]);
+            if ((write ? write : 256U) > (cycle ? cycle : 256U))
+                return StreamMatch::None;
+        }
+        else if (command == 0x20U)
+            extra = 4U;
+        else if (command == 0x30U || command == 0x31U)
+            extra = 16U;
+        else if (command > 0x07U && command != 0x10U && command != 0x11U &&
+                 command != 0x13U && command != 0x14U && command != 0x15U && command != 0x17U)
+            return StreamMatch::None;
+
+        if (extra > bytes.size() - 4U)
+            return StreamMatch::None;
+        bytes = bytes.subspan(4U + extra);
+    }
+    if (unpacks < 2U)
+        return StreamMatch::None;
+    return agreements >= 2U ? StreamMatch::CountAgreement : StreamMatch::Complete;
+}
+
+struct StreamTotals
+{
+    ModelStreamCoverage counts{};
+    std::array<std::uint64_t, 4> matching_members{};
+    std::array<std::uint64_t, 4> other_members{};
+    std::uint64_t direct_only_members = 0;
+
+    // The validated spans contain 4..55 blocks of 16 bytes. Walk only the
+    // three fixed starts. Keep local hits so one member with repeated chunks
+    // can contribute at most once per side of each disclosure test.
+    void Observe(const std::span<const std::byte> bytes,
+        const retail::SkmContainerDescriptor& descriptor) noexcept
+    {
+        std::array<std::uint64_t, 4> hits{};
+        for (const auto& chunk : descriptor.chunks)
+        {
+            const auto region = chunk.payload_region;
+            const auto data = bytes.subspan(static_cast<std::size_t>(region.offset),
+                static_cast<std::size_t>(region.size));
+            const auto n = chunk.observed_secondary_count;
+            const auto direct = CheckStream(data, n);
+            hits[0] += direct != StreamMatch::None;
+            hits[1] += CheckStream(data.subspan(4U), n) != StreamMatch::None;
+            hits[2] += CheckStream(data.subspan(16U), n) != StreamMatch::None;
+            hits[3] += direct == StreamMatch::CountAgreement;
+        }
+        const auto size = descriptor.chunks.size();
+        for (std::size_t i = 0; i < hits.size(); ++i)
+        {
+            matching_members[i] += hits[i] != 0U;
+            other_members[i] += hits[i] < size;
+        }
+        direct_only_members += hits[0] > hits[3];
+        ++counts.members;
+        counts.chunks += size;
+        counts.direct += hits[0];
+        counts.after_word += hits[1];
+        counts.after_block += hits[2];
+        counts.count_agreement += hits[3];
+    }
+
+    [[nodiscard]] bool Suppress() const noexcept
+    {
+        constexpr std::uint64_t minimum = 32U;
+        const auto small = [](const std::uint64_t n) { return n != 0U && n < minimum; };
+        return counts.members < minimum || small(direct_only_members) ||
+            std::ranges::any_of(matching_members, small) ||
+            std::ranges::any_of(other_members, small);
+    }
+};
+
+// During a stream check the key vectors stay empty. The borrowed counter
+// belongs to the current operation and outlives each scope walk.
+struct ScopeProbe
+{
+    StreamTotals* streams = nullptr;
     std::vector<NameKey> models;
     std::vector<Query> queries;
     bool present = false;
@@ -187,7 +296,7 @@ struct ScopeNames
 
 [[nodiscard]] std::expected<DecodedMember, ModelMemberError> DecodeMember(
     const ModelMemberKind kind, const std::vector<std::byte>& bytes,
-    const asset::DecodeLimits& limits, ScopeNames* names = nullptr,
+    const asset::DecodeLimits& limits, ScopeProbe* probe = nullptr,
     std::string_view basename = {})
 {
     switch (kind)
@@ -206,7 +315,9 @@ struct ScopeNames
                 return std::unexpected(Error(ModelMemberErrorCode::LimitExceeded));
             }
             Usage usage{1U + result->chunks.size(), output_bytes};
-            if (names && basename.size() > 4U)
+            if (probe && probe->streams)
+                probe->streams->Observe(bytes, *result);
+            else if (probe && basename.size() > 4U)
             {
                 // ClassifySuffix already established the terminal extension.
                 const auto slash = basename.rfind('/');
@@ -217,7 +328,7 @@ struct ScopeNames
                 {
                     if (!ChargeKeys(1U, sizeof(NameKey), limits, usage))
                         return std::unexpected(Error(ModelMemberErrorCode::LimitExceeded));
-                    names->models.push_back(*key);
+                    probe->models.push_back(*key);
                 }
             }
             return DecodedMember{
@@ -269,7 +380,7 @@ struct ScopeNames
             for (const auto& record : result->records)
                 blank_records += record.token_region.size == 0 ? 1U : 0U;
             Usage usage{1U + result->records.size(), output_bytes};
-            if (names)
+            if (probe && !probe->streams)
             {
                 const auto eligible = result->records.size() - blank_records - 1U;
                 if (!ChargeKeys(eligible, sizeof(Query), limits, usage))
@@ -289,7 +400,7 @@ struct ScopeNames
                     const auto key = FoldKey(token);
                     if (!key)
                         return std::unexpected(Error(ModelMemberErrorCode::DecodeFailed));
-                    names->queries.push_back({*key, first});
+                    probe->queries.push_back({*key, first});
                     first = false;
                 }
             }
@@ -352,7 +463,7 @@ public:
 
     const vfs::VirtualFileSystem& files;
     const ModelMemberDiscoveryLimits& limits;
-    ScopeNames* names = nullptr;
+    ScopeProbe* probe = nullptr;
     MountedModelInventory result;
     std::uint64_t read_bytes = 0;
     std::uint64_t output_bytes = sizeof(MountedModelInventory);
@@ -370,12 +481,13 @@ public:
         std::string_view path;
     };
 
-    // Only the two participating families are inputs to a name comparison.
-    // Preserve the existing four-family behavior for ordinary inventories.
+    // Inventories use all four families. Coverage checks only validate
+    // participating members, so unrelated formats cannot abort a check.
     [[nodiscard]] std::optional<ModelMemberKind> Candidate(const std::string& name) const
     {
         const auto kind = ClassifySuffix(name);
-        if (names && kind != ModelMemberKind::Skm && kind != ModelMemberKind::Skl)
+        if (probe && kind != ModelMemberKind::Skm &&
+            (probe->streams || kind != ModelMemberKind::Skl))
             return std::nullopt;
         return kind;
     }
@@ -478,7 +590,7 @@ public:
             std::vector<std::byte> payload(static_cast<std::size_t>(size));
             if (!Read(source, offset, payload))
                 return;
-            const auto decoded = DecodeMember(*kind, payload, decoder_limits, names, normalized_name);
+            const auto decoded = DecodeMember(*kind, payload, decoder_limits, probe, normalized_name);
             if (!decoded)
             {
                 if (decoded.error().code == ModelMemberErrorCode::LimitExceeded ||
@@ -740,7 +852,7 @@ namespace
 {
 std::expected<MountedModelInventory, vfs::VfsListingFailure> WalkScope(
     const vfs::VirtualFileSystem& files, const std::string_view prefix,
-    ModelMemberDiscoveryLimits limits, ScopeNames* names, std::uint64_t& remaining_reads)
+    ModelMemberDiscoveryLimits limits, ScopeProbe* probe, std::uint64_t& remaining_reads)
 {
     if (!files.frozen())
         return std::unexpected(vfs::VfsListingFailure::Source);
@@ -759,10 +871,12 @@ std::expected<MountedModelInventory, vfs::VfsListingFailure> WalkScope(
         std::min(limits.maximum_hog_directory_bytes, kMaximumModelMemberReadBytesPerCandidate);
     limits.maximum_nested_hog_bytes =
         std::min(limits.maximum_nested_hog_bytes, kMaximumModelMemberReadBytesPerCandidate);
-    MountedInventoryWalker walker{.files = files, .limits = limits, .names = names};
-    if (names)
+    MountedInventoryWalker walker{.files = files, .limits = limits, .probe = probe};
+    if (probe)
     {
-        walker.output_bytes += sizeof(ScopeNames);
+        walker.output_bytes += sizeof(ScopeProbe);
+        if (probe->streams)
+            walker.output_bytes += sizeof(StreamTotals);
         ++walker.items;
     }
     if (limits.maximum_total_output_bytes < walker.output_bytes ||
@@ -779,13 +893,13 @@ std::expected<MountedModelInventory, vfs::VfsListingFailure> WalkScope(
             return std::unexpected(entries.error().code);
         for (const auto& entry : *entries)
         {
-            if (names)
+            if (probe)
             {
                 // A file exactly equal to the directory prefix is not a scope.
                 if (entry.game_path.size() <= prefix.size() ||
                     entry.game_path[prefix.size()] != '/')
                     continue;
-                names->present = true;
+                probe->present = true;
             }
             if (!walker.Visit(entry.game_path))
             {
@@ -798,13 +912,13 @@ std::expected<MountedModelInventory, vfs::VfsListingFailure> WalkScope(
     }
     catch (const std::bad_alloc&)
     {
-        if (names)
+        if (probe)
             throw;
         walker.result.truncated = true;
     }
     catch (const std::length_error&)
     {
-        if (names)
+        if (probe)
             throw;
         walker.result.truncated = true;
     }
@@ -827,7 +941,7 @@ struct NameTotals
             [](std::uint32_t n) { return n != 0U && n < minimum; });
     }
 
-    void Resolve(const ScopeNames& scope, std::span<const NameKey> shared)
+    void Resolve(const ScopeProbe& scope, std::span<const NameKey> shared)
     {
         const auto matches = [](std::span<const NameKey> keys, const NameKey& query) {
             const auto [begin, end] = std::equal_range(keys.begin(), keys.end(), query);
@@ -872,47 +986,57 @@ std::expected<MountedModelInventory, ModelMemberError> InspectMountedModels(
     return *report;
 }
 
-ModelNameResult InspectMountedModelNames(
+namespace
+{
+// The two reports must walk exactly the same source scopes, under the same
+// ceilings, with identical failure handling and no partial publication.
+template <typename Totals>
+auto InspectCoverage(
     const vfs::VirtualFileSystem& files, const ModelMemberDiscoveryLimits limits)
+    -> std::expected<std::optional<decltype(Totals::counts)>, ModelCoverageError>
 {
     if (!files.frozen())
-        return std::unexpected(ModelNameError::Incomplete);
+        return std::unexpected(ModelCoverageError::Incomplete);
     try
     {
-        // Fixed corpus order, one local workspace at a time. Keep only the
-        // sorted shared model keys after evaluating the shared lists once.
         auto remaining = kMaximumModelMemberReadBytes;
-        NameTotals total;
+        Totals total;
         std::vector<NameKey> shared;
-        const auto scan = [&](std::string_view prefix, bool library)
-            -> std::expected<void, ModelNameError> {
-            ScopeNames local;
+        constexpr std::string_view library = "GAMEDATA/COMMON";
+        const auto scan = [&](std::string_view prefix)
+            -> std::expected<void, ModelCoverageError> {
+            ScopeProbe local;
+            if constexpr (std::is_same_v<Totals, StreamTotals>)
+                local.streams = &total;
             const auto report = WalkScope(files, prefix, limits, &local, remaining);
             if (!report)
             {
                 if (report.error() == vfs::VfsListingFailure::EntryLimit)
-                    return std::unexpected(ModelNameError::LimitExceeded);
+                    return std::unexpected(ModelCoverageError::LimitExceeded);
                 if (report.error() == vfs::VfsListingFailure::Unavailable)
-                    return std::unexpected(ModelNameError::Unavailable);
-                return std::unexpected(ModelNameError::Incomplete);
+                    return std::unexpected(ModelCoverageError::Unavailable);
+                return std::unexpected(ModelCoverageError::Incomplete);
             }
             if (report->truncated)
-                return std::unexpected(ModelNameError::LimitExceeded);
+                return std::unexpected(ModelCoverageError::LimitExceeded);
             if (!local.present)
-                return std::unexpected(ModelNameError::MissingScope);
+                return std::unexpected(ModelCoverageError::MissingScope);
             if (report->failed || report->archive_failures || report->archive_skipped)
-                return std::unexpected(ModelNameError::Incomplete);
-            std::sort(local.models.begin(), local.models.end());
-            total.Resolve(local, shared);
-            if (library)
-                shared = std::move(local.models);
+                return std::unexpected(ModelCoverageError::Incomplete);
+            if constexpr (std::is_same_v<Totals, NameTotals>)
+            {
+                std::sort(local.models.begin(), local.models.end());
+                total.Resolve(local, shared);
+                if (prefix == library)
+                    shared = std::move(local.models);
+            }
             return {};
         };
-        if (const auto result = scan("GAMEDATA/COMMON", true); !result)
+        if (const auto result = scan(library); !result)
             return std::unexpected(result.error());
         for (const auto code : RetailLevelCodes())
         {
-            const auto result = scan("GAMEDATA/" + std::string(code), false);
+            const auto result = scan("GAMEDATA/" + std::string(code));
             if (!result)
                 return std::unexpected(result.error());
         }
@@ -922,11 +1046,24 @@ ModelNameResult InspectMountedModelNames(
     }
     catch (const std::bad_alloc&)
     {
-        return std::unexpected(ModelNameError::Unavailable);
+        return std::unexpected(ModelCoverageError::Unavailable);
     }
     catch (const std::length_error&)
     {
-        return std::unexpected(ModelNameError::Unavailable);
+        return std::unexpected(ModelCoverageError::Unavailable);
     }
+}
+} // namespace
+
+ModelNameResult InspectMountedModelNames(
+    const vfs::VirtualFileSystem& files, const ModelMemberDiscoveryLimits limits)
+{
+    return InspectCoverage<NameTotals>(files, limits);
+}
+
+ModelStreamResult InspectMountedModelStreams(
+    const vfs::VirtualFileSystem& files, const ModelMemberDiscoveryLimits limits)
+{
+    return InspectCoverage<StreamTotals>(files, limits);
 }
 } // namespace omega::content

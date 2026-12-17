@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <initializer_list>
 #include <limits>
 #include <span>
 #include <string>
@@ -439,6 +440,310 @@ void RunModelNameCoverageTests(const std::filesystem::path& root)
         Check(!limited && limited.error() == ModelNameError::LimitExceeded,
             "tightened resource and archive limits fail without partial name counts");
     }
+}
+// Synthetic command values and lengths follow docs/Model-Stream-Coverage.md,
+// Fixed experiment. These exercise framing only, without inferred attributes.
+void StreamCommand(std::vector<std::byte>& bytes, const std::size_t offset,
+    const std::uint8_t command, const std::uint8_t count = 0,
+    const std::uint8_t low = 0, const std::uint8_t high = 0)
+{
+    WriteU8(bytes, offset, low);
+    WriteU8(bytes, offset + 1, high);
+    WriteU8(bytes, offset + 2, count);
+    WriteU8(bytes, offset + 3, command);
+}
+
+[[nodiscard]] std::vector<std::byte> MakeStreamSkm(
+    const std::vector<std::vector<std::byte>>& chunks, const std::uint8_t secondary = 1)
+{
+    const auto header = ((2U + chunks.size() * 2U + 15U) / 16U) * 16U;
+    // Noncommand header padding must never participate in a trial.
+    std::vector<std::byte> bytes(header, std::byte{0xFF});
+    WriteU8(bytes, 0, static_cast<std::uint8_t>(chunks.size()));
+    WriteU8(bytes, 1, 3);
+    for (std::size_t index = 0; index < chunks.size(); ++index)
+    {
+        WriteU8(bytes, 2 + index * 2, static_cast<std::uint8_t>(chunks[index].size() / 16));
+        WriteU8(bytes, 3 + index * 2, secondary);
+        bytes.insert(bytes.end(), chunks[index].begin(), chunks[index].end());
+    }
+    return bytes;
+}
+
+void RunModelStreamCoverageTests(const std::filesystem::path& root)
+{
+    using omega::content::InspectMountedModelStreams;
+    using omega::content::ModelCoverageError;
+    const auto source = root / "STREAM_SCOPED";
+    const auto common = std::filesystem::path("GAMEDATA") / "COMMON";
+    WriteNameScopes(source);
+    const auto archive = source / common / "MODELS.HOG";
+    const auto inspect = [&](const ModelMemberDiscoveryLimits limits = {}) {
+        omega::vfs::VirtualFileSystem files;
+        Check(files.MountDirectory(source).has_value(), "stream fixture source mounts");
+        files.Freeze();
+        return InspectMountedModelStreams(files, limits);
+    };
+    const auto write_members = [&](const std::vector<std::byte>& model,
+                                   const std::size_t count = 32) {
+        std::vector<std::pair<std::string, std::vector<std::byte>>> members;
+        for (std::size_t index = 0; index < count; ++index)
+            members.emplace_back("MODEL" + std::to_string(index) + ".sKm", model);
+        WriteFile(archive, MakeInventoryHog(members));
+    };
+    const auto expect = [&](const std::uint64_t members, const std::uint64_t chunks,
+                            const std::uint64_t direct, const std::uint64_t word,
+                            const std::uint64_t block, const std::uint64_t agreement,
+                            const std::string_view message) {
+        const auto result = inspect();
+        Check(result && *result, message);
+        if (result && *result)
+        {
+            const auto& value = **result;
+            Check(value.members == members && value.chunks == chunks && value.direct == direct &&
+                      value.after_word == word && value.after_block == block &&
+                      value.count_agreement == agreement, message);
+        }
+    };
+    std::vector<std::byte> all(64, std::byte{0});
+    StreamCommand(all, 48, 0x62, 1); // S-8: one byte plus three bytes of inline padding.
+    StreamCommand(all, 56, 0x62, 1);
+    const auto trial = [&](const std::vector<std::byte>& chunk,
+                           const std::uint64_t direct, const std::uint64_t word,
+                           const std::uint64_t block, const std::uint64_t agreement,
+                           const std::string_view message, const std::uint8_t secondary = 1) {
+        write_members(MakeStreamSkm({chunk}, secondary));
+        expect(32, 32, direct, word, block, agreement, message);
+    };
+    trial(all, 32, 32, 32, 32, "all fixed offsets consume exactly two UNPACKs");
+    auto word_only = all;
+    StreamCommand(word_only, 0, 0x08);
+    trial(word_only, 0, 32, 32, 0, "unsupported first word leaves the two later starts independent");
+    auto block_only = all;
+    StreamCommand(block_only, 12, 0x08);
+    trial(block_only, 0, 0, 32, 0, "unsupported fourth word leaves only the block start valid");
+    auto direct_only = std::vector<std::byte>(64, std::byte{0});
+    StreamCommand(direct_only, 0, 0x62, 1);
+    StreamCommand(direct_only, 8, 0x62, 1);
+    trial(direct_only, 32, 0, 0, 32, "later offsets cannot count an UNPACK before their start");
+    trial(all, 32, 32, 32, 0, "descriptor secondary count is compared to elements", 2);
+    auto mixed_counts = all;
+    StreamCommand(mixed_counts, 16, 0x62, 2);
+    trial(mixed_counts, 32, 32, 32, 32,
+        "two agreeing UNPACKs suffice even when another count differs");
+    auto interrupted = all;
+    StreamCommand(interrupted, 48, 0xE2, 1);
+    StreamCommand(interrupted, 56, 0xE2, 1);
+    trial(interrupted, 32, 32, 32, 32, "UNPACK interrupt bit is masked");
+
+    // Every accepted immediate has no inline bytes, including masked interrupts.
+    for (const std::uint8_t command : std::initializer_list<std::uint8_t>{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+             0x07, 0x10, 0x11, 0x13, 0x14, 0x15, 0x17})
+    {
+        auto chunk = all;
+        StreamCommand(chunk, 16, static_cast<std::uint8_t>(command | 0x80U));
+        trial(chunk, 32, 32, 32, 32, "documented immediate command consumes exactly one word");
+    }
+    for (const auto lengths : {std::pair{std::uint8_t{0}, std::uint8_t{1}},
+             std::pair{std::uint8_t{0}, std::uint8_t{0}},
+             std::pair{std::uint8_t{4}, std::uint8_t{4}}})
+    {
+        auto chunk = all;
+        StreamCommand(chunk, 16, 0x01, 0, lengths.first, lengths.second);
+        trial(chunk, 32, 32, 32, 32, "STCYCL zero normalization and equal lengths are accepted");
+    }
+    for (const auto lengths : {std::pair{std::uint8_t{1}, std::uint8_t{0}},
+             std::pair{std::uint8_t{1}, std::uint8_t{2}}})
+    {
+        auto chunk = all;
+        StreamCommand(chunk, 16, 0x81, 0, lengths.first, lengths.second);
+        trial(chunk, 0, 0, 0, 0, "STCYCL fill mode is rejected after zero normalization");
+    }
+    for (const std::uint8_t command : std::initializer_list<std::uint8_t>{0x20, 0x30, 0x31})
+    {
+        auto chunk = all;
+        StreamCommand(chunk, 16, command);
+        const auto payload = command == 0x20 ? 4U : 16U;
+        for (std::size_t index = 20; index < 20U + payload; ++index)
+            chunk[index] = std::byte{0xFF};
+        trial(chunk, 32, 32, 32, 32, "inline immediate payload is skipped at its exact length");
+    }
+    for (unsigned components = 1; components <= 4; ++components)
+        for (unsigned width = 0; width < 3; ++width)
+        {
+            std::vector<std::byte> chunk(16, std::byte{0});
+            // Three elements force rounding for 8/16-bit scalar and vector widths.
+            const auto payload = ((components * (4U >> width) * 3U + 3U) / 4U) * 4U;
+            for (unsigned unpack = 0; unpack < 2; ++unpack)
+            {
+                const auto offset = chunk.size();
+                chunk.resize(offset + 4U + payload, std::byte{0xFF});
+                StreamCommand(chunk, offset,
+                    static_cast<std::uint8_t>(0x60U + 4U * (components - 1U) + width), 3);
+            }
+            chunk.resize(((chunk.size() + 15U) / 16U) * 16U, std::byte{0});
+            if (chunk.size() < 64) chunk.resize(64, std::byte{0});
+            trial(chunk, 32, 32, 32, 32, "UNPACK component widths and four-byte padding", 3);
+        }
+    std::vector<std::byte> zero_count(16, std::byte{0});
+    for (unsigned unpack = 0; unpack < 2; ++unpack)
+    {
+        const auto offset = zero_count.size();
+        zero_count.resize(offset + 260, std::byte{0xFF});
+        StreamCommand(zero_count, offset, 0x62, 0);
+    }
+    zero_count.resize(544, std::byte{0});
+    trial(zero_count, 32, 32, 32, 0, "zero UNPACK count means 256, never descriptor count zero");
+
+    for (const std::uint8_t command : std::initializer_list<std::uint8_t>{0x08, 0x12, 0x16, 0x18, 0x40, 0x50, 0x63, 0x6F, 0x7F, 0xFF})
+    {
+        auto chunk = all;
+        StreamCommand(chunk, 16, command);
+        trial(chunk, 0, 0, 0, 0, "unsupported commands and packed widths are nonmatches");
+    }
+    for (const std::uint8_t command : std::initializer_list<std::uint8_t>{0x20, 0x30, 0x31, 0x60})
+    {
+        auto chunk = std::vector<std::byte>(64, std::byte{0});
+        StreamCommand(chunk, 32, 0x62, 1);
+        StreamCommand(chunk, 40, 0x62, 1);
+        StreamCommand(chunk, 60, command, 1);
+        trial(chunk, 0, 0, 0, 0, "inline command at chunk end cannot overrun");
+    }
+    auto partial = direct_only;
+    StreamCommand(partial, 60, 0x08);
+    trial(partial, 0, 0, 0, 0, "two UNPACKs followed by an invalid word are not an exact walk");
+    auto one_unpack = all;
+    StreamCommand(one_unpack, 48, 0x00);
+    trial(one_unpack, 0, 0, 0, 0, "one complete UNPACK cannot satisfy the minimum");
+    std::vector<std::byte> none(64, std::byte{0});
+    trial(none, 0, 0, 0, 0, "NOP-only chunks are nonmatches");
+    auto crossing = std::vector<std::byte>(64, std::byte{0});
+    StreamCommand(crossing, 32, 0x62, 1);
+    StreamCommand(crossing, 40, 0x62, 1);
+    StreamCommand(crossing, 60, 0x60, 1);
+    write_members(MakeStreamSkm({crossing, all}));
+    expect(32, 64, 32, 32, 32, 32, "a command cannot borrow bytes from the following chunk");
+    auto padded = MakeStreamSkm({crossing});
+    padded.resize(padded.size() + 16, std::byte{0});
+    write_members(padded);
+    expect(32, 32, 0, 0, 0, 0, "a command cannot borrow bytes from descriptor tail padding");
+
+    for (const std::size_t count : {std::size_t{1}, std::size_t{31}, std::size_t{32}})
+    {
+        const std::vector<std::vector<std::byte>> chunks(count == 1 ? 32 : 2, all);
+        write_members(MakeStreamSkm(chunks), count);
+        if (count < 32)
+        {
+            const auto result = inspect();
+            Check(result && !*result, "repeated chunks cannot replace distinct contributing members");
+        }
+        else expect(32, 64, 64, 64, 64, 64, "32 members publish repeated chunks exactly once per trial");
+    }
+    const auto good_model = MakeStreamSkm({all});
+    const auto bad_model = MakeStreamSkm({none});
+    // Both agreeing and nonmatching chunks in every member already support all
+    // four ordinary cohorts; only the direct-minus-agreement cohort is small.
+    const auto mixed_model = MakeStreamSkm({all, none});
+    const auto disagreement = MakeStreamSkm({all, none}, 2);
+    for (const bool difference : {false, true})
+        for (const std::size_t minority : {std::size_t{1}, std::size_t{31}, std::size_t{32}})
+        {
+            std::vector<std::pair<std::string, std::vector<std::byte>>> members;
+            for (std::size_t index = 0; index < 32; ++index)
+                members.emplace_back("GOOD" + std::to_string(index) + ".SKM",
+                    difference ? mixed_model : good_model);
+            for (std::size_t index = 0; index < minority; ++index)
+                members.emplace_back("OTHER" + std::to_string(index) + ".SKM",
+                    difference ? disagreement : bad_model);
+            WriteFile(archive, MakeInventoryHog(members));
+            if (minority < 32)
+            {
+                const auto result = inspect();
+                Check(result && !*result, "small complements and direct-only differences suppress denominators");
+            }
+            else expect(64, difference ? 128 : 64, difference ? 64 : 32, difference ? 64 : 32,
+                difference ? 64 : 32, 32, "both sides become reportable at 32 member occurrences");
+        }
+    // Same model names in two nested archive occurrences remain separate members.
+    std::vector<std::pair<std::string, std::vector<std::byte>>> nested_members;
+    for (unsigned index = 0; index < 32; ++index)
+        nested_members.emplace_back("MODEL" + std::to_string(index) + ".SKM", good_model);
+    const auto inner = MakeInventoryHog(nested_members);
+    WriteFile(archive, MakeInventoryHog({{"ONE.HOG", inner}, {"TWO.HOG", inner},
+        {"IGNORE.SKA", {std::byte{0}}}, {"IGNORE.SKAS", {std::byte{0}}},
+        {"IGNORE.SKL", {std::byte{0}}}}));
+    expect(64, 64, 64, 64, 64, 64, "nested occurrences count separately and non-SKM payloads are ignored");
+
+    write_members(good_model);
+    for (unsigned axis = 0; axis < 12; ++axis)
+    {
+        ModelMemberDiscoveryLimits limits;
+        if (axis == 0) limits.maximum_candidates = 0;
+        if (axis == 1) limits.maximum_total_read_bytes = 0;
+        if (axis == 2) limits.maximum_total_items = 0;
+        if (axis == 3) limits.maximum_total_output_bytes = 0;
+        if (axis == 4) limits.maximum_total_path_bytes = 0;
+        if (axis == 5) limits.maximum_read_bytes_per_candidate = 0;
+        if (axis == 6) limits.maximum_hog_directory_bytes = 0;
+        if (axis >= 7)
+        {
+            limits.decoder_limits = omega::asset::DecodeLimits{};
+            if (axis == 7) limits.decoder_limits->maximum_items = 0;
+            if (axis == 8) limits.decoder_limits->maximum_nesting_depth = 0;
+            if (axis == 9) limits.decoder_limits->maximum_input_bytes = 0;
+            if (axis == 10) limits.decoder_limits->maximum_output_bytes = 0;
+            if (axis == 11) limits.maximum_nested_hog_bytes = 0;
+        }
+        if (axis == 11)
+            WriteFile(archive, MakeInventoryHog({{"NEST.HOG", inner}}));
+        const auto result = inspect(limits);
+        Check(!result && result.error() == ModelCoverageError::LimitExceeded,
+            "each independently tightened stream resource limit fails without counts");
+    }
+    for (unsigned defect = 0; defect < 5; ++defect)
+    {
+        auto bytes = good_model;
+        if (defect == 0) WriteU8(bytes, 1, 2);
+        if (defect == 1) WriteU8(bytes, 2, 3);
+        if (defect == 2) WriteU8(bytes, 3, 0);
+        if (defect == 3) bytes.resize(bytes.size() - 16);
+        if (defect == 4) bytes.push_back(std::byte{0});
+        write_members(bytes);
+        const auto result = inspect();
+        Check(!result && result.error() == ModelCoverageError::Incomplete,
+            "descriptor validation precedes stream observations and disclosure");
+    }
+    WriteFile(archive, std::vector<std::byte>{std::byte{0}});
+    const auto invalid_archive = inspect();
+    Check(!invalid_archive && invalid_archive.error() == ModelCoverageError::Incomplete,
+        "malformed archives cannot produce partial stream counts");
+    std::filesystem::remove(archive);
+    const auto empty = inspect();
+    Check(empty && !*empty, "complete fixed scopes without models suppress successfully");
+    std::vector<std::filesystem::path> scopes{common};
+    for (const auto code : omega::content::RetailLevelCodes())
+        scopes.push_back(std::filesystem::path("GAMEDATA") / code);
+    for (const auto& scope : scopes)
+    {
+        std::filesystem::remove(source / scope / "INDEX.BIN");
+        const auto missing = inspect();
+        Check(!missing && missing.error() == ModelCoverageError::MissingScope,
+            "every fixed scope independently requires an indexed file");
+        WriteFile(source / scope / "INDEX.BIN", {});
+    }
+    omega::vfs::VirtualFileSystem unfrozen;
+    const auto not_frozen = InspectMountedModelStreams(unfrozen);
+    Check(!not_frozen && not_frozen.error() == ModelCoverageError::Incomplete,
+        "unfrozen stream inspection fails without partial counts");
+    const auto removed = source / common / "REMOVED.SKM";
+    WriteFile(removed, good_model);
+    omega::vfs::VirtualFileSystem files;
+    Check(files.MountDirectory(source).has_value(), "stream read-failure source mounts");
+    files.Freeze();
+    Check(std::filesystem::remove(removed), "indexed stream model removed after freeze");
+    const auto failed_read = InspectMountedModelStreams(files);
+    Check(!failed_read && failed_read.error() == ModelCoverageError::Incomplete,
+        "indexed member read failure cannot publish partial stream counts");
 }
 } // namespace
 
@@ -939,6 +1244,7 @@ void RunModelMemberSourceTests()
     }
 
     RunModelNameCoverageTests(root);
+    RunModelStreamCoverageTests(root);
 
     std::filesystem::remove_all(root, error);
     Check(!error, "temporary test directory is removed");

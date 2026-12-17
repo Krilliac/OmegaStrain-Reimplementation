@@ -3730,6 +3730,13 @@ ModelNameResult GameDataService::InspectModelNameCoverage() const
     return InspectMountedModelNames(impl_->files, ModelInspectionLimits(impl_->config));
 }
 
+ModelStreamResult GameDataService::InspectModelStreamCoverage() const
+{
+    if (!impl_)
+        return std::unexpected(ModelCoverageError::Unavailable);
+    return InspectMountedModelStreams(impl_->files, ModelInspectionLimits(impl_->config));
+}
+
 std::expected<MountedModelInventory, GameDataError> GameDataService::InspectCommonModels() const
 {
     if (!impl_)

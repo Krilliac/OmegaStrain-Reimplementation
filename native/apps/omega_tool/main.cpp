@@ -59,6 +59,7 @@ void PrintUsage()
               << "  omega_tool level-model-inventory <source> <level>\n"
               << "  omega_tool common-model-inventory <source>\n"
               << "  omega_tool model-name-coverage <source>\n"
+              << "  omega_tool model-stream-coverage <source>\n"
               << "  omega_tool vum-visual-inspect-file <path>\n"
               << "  omega_tool vum-visual-export-glb <path> --out-dir <dir>\n"
               << "  omega_tool pop-objects-inspect-file <path>\n"
@@ -418,20 +419,23 @@ int HogVerifyNestedTree(const std::filesystem::path& root)
 // functions. main() below is this process's true top-level containment boundary.
 int RunMain(const int argc, char** argv)
 {
-    if (argc >= 2 && std::string_view(argv[1]) == "model-name-coverage")
+    const std::string_view command = argc >= 2 ? argv[1] : "";
+    if (command == "model-name-coverage" || command == "model-stream-coverage")
     {
         if (argc != 3 || argv[2][0] == '\0')
         {
-            std::cerr << "model-name-coverage [invalid_args]\n";
+            std::cerr << command << " [invalid_args]\n";
             return 64;
         }
         try
         {
-            return omega::tool::ModelNameCoverage(std::filesystem::path(argv[2]));
+            const auto inspect = command == "model-name-coverage"
+                ? omega::tool::ModelNameCoverage : omega::tool::ModelStreamCoverage;
+            return inspect(std::filesystem::path(argv[2]));
         }
         catch (...)
         {
-            std::cerr << "model-name-coverage [unavailable]\n";
+            std::cerr << command << " [unavailable]\n";
             return 2;
         }
     }
@@ -441,7 +445,6 @@ int RunMain(const int argc, char** argv)
         return 64;
     }
 
-    const std::string_view command(argv[1]);
     if (command == "level-model-inventory")
     {
         if (argc == 4)

@@ -1200,15 +1200,38 @@ int CommonModelInventory(const std::filesystem::path& source)
     return ModelInventory(source, std::nullopt);
 }
 
-int ModelNameCoverage(const std::filesystem::path& source)
+namespace
 {
+// Owns no state; enum passed by value and fixed static text returned by view.
+// Reentrant on any thread, with no allocation or ownership transfer.
+[[nodiscard]] std::string_view ModelCoverageErrorCode(const content::ModelCoverageError error) noexcept
+{
+    using Error = content::ModelCoverageError;
+    switch (error)
+    {
+    case Error::MissingScope: return "missing_scope";
+    case Error::Incomplete: return "incomplete";
+    case Error::LimitExceeded: return "limit_exceeded";
+    case Error::Unavailable:
+    default: return "unavailable";
+    }
+}
+
+// Borrows immutable source/command and a stateless formatter; owns service and
+// temporary output. CLI-thread only, no transfers or shared mutable state.
+// Path/mount/format allocations stay inside containment; no payload is printed.
+template <auto Inspect, typename Format>
+[[nodiscard]] int RunModelCoverage(const std::filesystem::path& source,
+    const std::string_view command, const Format format)
+{
+    const auto fail = [command](const std::string_view code, const int exit_code) {
+        std::cerr << command << " [" << code << "]\n";
+        return exit_code;
+    };
     try
     {
         if (source.empty())
-        {
-            std::cerr << "model-name-coverage [invalid_args]\n";
-            return 64;
-        }
+            return fail("invalid_args", 64);
         bool contained_exception = false;
         const bool safe_directory = VerifyPathChain(source, /*allow_missing_leaf=*/false,
             /*expect_directory_if_exists=*/true, &contained_exception);
@@ -1216,60 +1239,53 @@ int ModelNameCoverage(const std::filesystem::path& source)
             VerifyPathChain(source, /*allow_missing_leaf=*/false,
                 /*expect_directory_if_exists=*/false, &contained_exception);
         if (contained_exception)
-        {
-            std::cerr << "model-name-coverage [unavailable]\n";
-            return 2;
-        }
+            return fail("unavailable", 2);
         if (!safe_directory && !safe_file)
-        {
-            std::cerr << "model-name-coverage [unsafe_root]\n";
-            return 1;
-        }
+            return fail("unsafe_root", 1);
         const auto service = content::GameDataService::Open({.root = source});
         if (!service)
-        {
-            std::cerr << "model-name-coverage [mount_failed]\n";
-            return 2;
-        }
-        const auto coverage = service->InspectModelNameCoverage();
+            return fail("mount_failed", 2);
+        const auto coverage = ((*service).*Inspect)();
         if (!coverage)
-        {
-            switch (coverage.error())
-            {
-            case content::ModelNameError::MissingScope:
-                std::cerr << "model-name-coverage [missing_scope]\n";
-                break;
-            case content::ModelNameError::Incomplete:
-                std::cerr << "model-name-coverage [incomplete]\n";
-                break;
-            case content::ModelNameError::LimitExceeded:
-                std::cerr << "model-name-coverage [limit_exceeded]\n";
-                break;
-            case content::ModelNameError::Unavailable:
-            default:
-                std::cerr << "model-name-coverage [unavailable]\n";
-                break;
-            }
-            return 2;
-        }
+            return fail(ModelCoverageErrorCode(coverage.error()), 2);
         if (!coverage->has_value())
         {
             std::cout << "{\"schema_version\":1,\"status\":\"suppressed\"}\n";
             return 0;
         }
-        const auto& counts = coverage->value();
-        const std::string output = std::format(
-            "{{\"schema_version\":1,\"status\":\"complete\",\"queries\":{},"
-            "\"unique\":{},\"ambiguous\":{},\"unmatched\":{}}}\n",
-            counts.queries, counts.unique, counts.ambiguous, counts.unmatched);
+        const std::string output = format(coverage->value());
         std::cout << output;
         return 0;
     }
     catch (...)
     {
-        std::cerr << "model-name-coverage [unavailable]\n";
-        return 2;
+        return fail("unavailable", 2);
     }
+}
+} // namespace
+
+int ModelNameCoverage(const std::filesystem::path& source)
+{
+    return RunModelCoverage<&content::GameDataService::InspectModelNameCoverage>(
+        source, "model-name-coverage", [](const content::ModelNameCoverage& counts) {
+            return std::format(
+                "{{\"schema_version\":1,\"status\":\"complete\",\"queries\":{},"
+                "\"unique\":{},\"ambiguous\":{},\"unmatched\":{}}}\n",
+                counts.queries, counts.unique, counts.ambiguous, counts.unmatched);
+        });
+}
+
+int ModelStreamCoverage(const std::filesystem::path& source)
+{
+    return RunModelCoverage<&content::GameDataService::InspectModelStreamCoverage>(
+        source, "model-stream-coverage", [](const content::ModelStreamCoverage& counts) {
+            return std::format(
+                "{{\"schema_version\":1,\"status\":\"complete\",\"members\":{},"
+                "\"chunks\":{},\"direct\":{},\"after_word\":{},\"after_block\":{},"
+                "\"count_agreement\":{}}}\n",
+                counts.members, counts.chunks, counts.direct, counts.after_word,
+                counts.after_block, counts.count_agreement);
+        });
 }
 
 int IsoListLevels(const std::filesystem::path& iso_path)

@@ -333,8 +333,22 @@ supply a candidate. Only the entire source is inspected. Small cohorts return
 `suppressed` with no counts. Failure returns a fixed category on stderr.
 These comparisons cannot establish model roles or skeletal relationships.
 
-These checks establish mounted diagnostic rendering. The earlier `--probe-only`
-command establishes headless content loading. Original mission behavior, camera
+To check the fixed stream command subset across those same mounted scopes,
+run the following in the same shell.
+
+```powershell
+& $tool model-stream-coverage $env:OPENOMEGA_DATA_ROOT
+```
+
+The [stream check contract](Model-Stream-Coverage.md) specifies the exact JSON
+forms. Complete results count members, chunks and successful walks starting
+at the first byte, after one word and after one block, plus first-byte walks
+with count agreement. Small matching, nonmatching or direct-only cohorts
+suppress the entire result. Failure returns a fixed category on stderr.
+These bounded length checks establish no geometry or runtime behavior.
+
+The viewer captures above verify mounted diagnostic rendering. The earlier
+`--probe-only` command verifies headless loading. Original mission behavior, camera
 framing, character presentation and HUD fidelity require separate reference
 comparison. Inspect every capture for obstruction and placement errors. Keep
 owner-derived captures local and exclude them from commits, issues and CI uploads.
