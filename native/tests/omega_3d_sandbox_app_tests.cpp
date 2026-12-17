@@ -11551,6 +11551,19 @@ void TestSandboxStartView()
     Check(near_yaw(clear_yaw, 0.3F) && calls.size() == 1U,
         "start view preserves clear initial yaw with a single camera evaluation");
 
+    calls.clear();
+    const float walkable = omega::app::ChooseSandboxStartYaw(
+        0.0F, player, 8.0F, empty, recorded_camera,
+        [](const float yaw) { return yaw < 0.0F; });
+    Check(near_yaw(walkable, -kYawStep) && calls.size() == 1U &&
+              near_yaw(calls.front(), -kYawStep),
+        "blocked forward walks are rejected before scanning visible geometry");
+    calls.clear();
+    const float no_route = omega::app::ChooseSandboxStartYaw(
+        0.3F, player, 8.0F, empty, recorded_camera, [](float) { return false; });
+    Check(near_yaw(no_route, 0.3F) && calls.empty(),
+        "no supported route preserves the starting heading");
+
     const std::array blocked{wall_y(-8.0F, 2.0F, -1.0F, 10.0F)};
     calls.clear();
     const float diagonal = omega::app::ChooseSandboxStartYaw(

@@ -3,6 +3,7 @@
 #include "inspection_bookmark.h"
 #include "level_browser_view.h"
 #include "level_details_view.h"
+#include "mounted_start.h"
 #include "opening_movie_player.h"
 #include "opening_movie_safety.h"
 #include "pc_controls_view.h"
@@ -5315,10 +5316,58 @@ OmegaApp::BuildSandbox3DScenePresentation(
     if (loaded_assets && sandbox.HasMountedGeometry() &&
         sandbox.uses_provisional_vum_visual_meshes && !sandbox.uses_scene_manifest)
     {
+        const auto previous = sandbox.player_state;
+        const float radius = sandbox.player_params.radius;
+        if (const auto alternative = FindSupportedMountedStart(sandbox.collision_bvh,
+                previous.position, loaded_assets->provisional_pop_nav_nodes,
+                loaded_assets->provisional_pop_npc_spawns, radius,
+                sandbox.player_params.walkable_normal_dot))
+        {
+            SettleSandboxPlayer(sandbox, *alternative, kSettleDt);
+            const auto& settled = sandbox.player_state.position;
+            const auto rig = ComputeClippedSandboxFollowRig(sandbox);
+            const auto distance = [](const asset::Float3IR& a, const asset::Float3IR& b) {
+                return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+            };
+            // Character collision and the live camera have the final say.
+            if (!sandbox.player_state.grounded || !IsFinitePoint(settled) ||
+                distance(settled, *alternative) > radius ||
+                !(distance(rig.eye, rig.target) >= sandbox.follow_distance * 0.5F))
+                sandbox.player_state = previous;
+        }
+        // Test a quarter-second forward move on a copy. Use the same
+        // controller and broad phase as play, without advancing actors, cues,
+        // triggers or the simulation clock. Keep supported shallow slopes.
+        const auto can_walk = [&](const float yaw) {
+            if (loaded_assets->provisional_pop_nav_nodes.empty())
+                return true;
+            const auto& params = sandbox.player_params;
+            const auto forward = SandboxPlayerForward(yaw);
+            auto trial = sandbox.player_state;
+            for (int step = 0; step < 15; ++step)
+            {
+                QuerySandboxNearbyTriangles(sandbox.collision_bvh, trial.position,
+                    radius + params.move_speed * kSettleDt + 2.0F,
+                    sandbox.bvh_query_scratch, sandbox.player_nearby_scratch);
+                trial = gameplay::StepCharacter(trial, gameplay::CharacterInput{.move = forward},
+                    params, sandbox.player_nearby_scratch, kSettleDt);
+            }
+            const auto& start = sandbox.player_state.position;
+            const float progress = (trial.position.x - start.x) * forward.x +
+                (trial.position.y - start.y) * forward.y;
+            if (!(progress >= 0.9F * params.move_speed * 15.0F * kSettleDt))
+                return false;
+            if (trial.grounded)
+                return true;
+            const auto floor = sandbox.collision_bvh.Raycast(trial.position,
+                {0.0F, 0.0F, -1.0F}, radius * 1.25F);
+            return floor && floor->normal.z >= params.walkable_normal_dot;
+        };
         sandbox.player_yaw = ChooseSandboxStartYaw(sandbox.player_yaw,
             sandbox.player_state.position, sandbox.follow_distance * 0.5F,
             loaded_assets->vum_render_batches,
-            [&](const float yaw) { return ComputeClippedSandboxFollowRig(sandbox, yaw); });
+            [&](const float yaw) { return ComputeClippedSandboxFollowRig(sandbox, yaw); },
+            can_walk);
     }
 
     // Initialize project-authored multi-phase MissionGraphRuntime DAG from the

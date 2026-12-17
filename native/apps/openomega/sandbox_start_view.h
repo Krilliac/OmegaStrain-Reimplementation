@@ -15,16 +15,18 @@ namespace omega::app
 // the borrowed, world-space triangle batches already validated for upload.
 // No retained copy or per-frame work. Each of at most eight camera poses
 // scans the bounded batches at most once.
-template <class BatchRange, class CameraAtYaw>
+template <class BatchRange, class CameraAtYaw, class CanWalk>
 [[nodiscard]] float ChooseSandboxStartYaw(const float original_yaw,
     const asset::Float3IR& player, const float min_distance,
-    const BatchRange& batches, CameraAtYaw camera_at_yaw)
+    const BatchRange& batches, CameraAtYaw camera_at_yaw, CanWalk can_walk)
 {
     constexpr float turn = std::numbers::pi_v<float> / 4.0F;
     constexpr std::array<int, 8U> offsets{0, 1, -1, 2, -2, 3, -3, 4};
     for (const int offset : offsets)
     {
         const float yaw = original_yaw + static_cast<float>(offset) * turn;
+        if (!can_walk(yaw))
+            continue;
         const auto rig = camera_at_yaw(yaw);
         const auto& eye = rig.eye;
         const auto& target = rig.target;
@@ -80,5 +82,14 @@ template <class BatchRange, class CameraAtYaw>
             return yaw;
     }
     return original_yaw;
+}
+
+template <class BatchRange, class CameraAtYaw>
+[[nodiscard]] float ChooseSandboxStartYaw(const float original_yaw,
+    const asset::Float3IR& player, const float min_distance,
+    const BatchRange& batches, CameraAtYaw camera_at_yaw)
+{
+    return ChooseSandboxStartYaw(original_yaw, player, min_distance, batches,
+        camera_at_yaw, [](float) noexcept { return true; });
 }
 } // namespace omega::app

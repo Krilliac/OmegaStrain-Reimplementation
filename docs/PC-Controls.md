@@ -122,12 +122,18 @@ is inactive during inspection. F8/F9 retain the view mode while starting
 the next level at its own camera position. Switching levels replaces the
 current scene. F11 has no effect in a standalone arena or cooked scene.
 
-On automatic starts, the viewer checks the settled camera against the visual
-geometry as well as collision. When both the camera target and the player's
-center are hidden, it tries seven other headings in 45-degree increments.
-It keeps the same player position and retains the original heading if no
-alternative clears both lines of sight at a usable distance. This is a startup
-heuristic. Foliage, ledges and off-center obstructions can still affect the view.
+On automatic starts in mounted visual levels, the viewer checks for nearby
+floor support and surrounding structure. If the original position is on a
+narrow surface or unusually exposed, it checks nearby navigation points
+against collision, headroom, nearby actors and camera clearance. The viewer
+keeps the original position if no suitable alternative settles on the floor.
+
+For levels with navigation data, the viewer tests a quarter-second forward
+walk on a copy of the character state. It also checks the settled camera
+against the visual geometry. It can try seven other headings in 45-degree
+increments and retains the original heading if no suitable alternative is
+found. This startup heuristic leaves explicit scene placements alone.
+Foliage, ledges and off-center obstructions can still affect the view.
 
 The mounted briefing selection is a preview. When persistence is available,
 diagnostic scores and checkpoint masks for recognized levels follow the active

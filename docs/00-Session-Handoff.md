@@ -2886,3 +2886,19 @@ TORONTO2 started on a narrow elevated surface after F4 and on a direct
 launch. The initial placement came from the same automatic floor search.
 This is an inspection and diagnostic path, with authored mission starts
 still unverified.
+
+## Wave 30 supported starts in mounted scenes (E-0173, 2026-12-17)
+
+The [automatic start check](PC-Controls.md#inspect-a-mounted-level-with-f11)
+uses loaded provisional navigation points as candidates for a diagnostic
+viewer start. It rejects unsuitable surfaces and takes a short trial walk
+on copied controller state before evaluating camera sightlines. This does
+not establish any mission's intended starting point.
+
+The owner-local checks compared the previous viewer with the new one on
+18 levels. Each trial walked straight forward for 15 steps at 60 Hz. The
+minimum planar displacement increased from 2.031 to 5.987 units out of six.
+The number reporting ground contact on the last step increased from 13 to
+16. ITALY and MYANMAR still ended the short test off the floor. All 18
+source pairs matched on movement, scene counters and the sampled image.
+Five changed positions and three changed headings affected seven images.

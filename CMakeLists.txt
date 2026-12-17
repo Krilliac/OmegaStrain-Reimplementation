@@ -1971,6 +1971,19 @@ if(BUILD_TESTING)
         COMMAND omega_spatial_bvh_tests)
     set_tests_properties(omega_spatial_bvh_tests PROPERTIES TIMEOUT 10)
 
+    add_executable(omega_mounted_start_tests native/tests/mounted_start_tests.cpp)
+    target_include_directories(omega_mounted_start_tests PRIVATE native/apps/openomega)
+    target_link_libraries(omega_mounted_start_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_mounted_start_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(omega_mounted_start_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME omega_mounted_start_tests COMMAND omega_mounted_start_tests)
+    set_tests_properties(omega_mounted_start_tests PROPERTIES TIMEOUT 10)
+
     add_executable(omega_stealth_cover_tests
         native/tests/stealth_cover_tests.cpp
     )
