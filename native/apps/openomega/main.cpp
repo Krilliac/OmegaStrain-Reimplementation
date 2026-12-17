@@ -1009,7 +1009,7 @@ int main(const int argc, char** argv)
             ? omega::app::OmegaAppStartMode::ProjectDiagnosticPlay
             : omega::app::OmegaAppStartMode::CurrentFrontEnd;
     auto run = app->Run(
-        options->frame_limit, options->screenshot_frame, start_mode);
+        options->frame_limit, options->screenshot_frame, start_mode, options->fixed_capture_step);
     if (!run)
     {
         std::cerr << "runtime loop: " << run.error() << '\n';
@@ -1024,6 +1024,14 @@ int main(const int argc, char** argv)
     if (options->frame_limit >= 0 && run->rendered_frames != options->frame_limit)
     {
         std::cerr << "runtime loop ended before the requested frame limit\n";
+        return EXIT_FAILURE;
+    }
+    if (options->fixed_capture_step &&
+        (run->executed_simulation_steps != static_cast<std::uint64_t>(options->frame_limit) ||
+            run->planned_simulation_steps != run->executed_simulation_steps ||
+            run->input_frames != run->executed_simulation_steps))
+    {
+        std::cerr << "fixed capture did not advance exactly once per frame\n";
         return EXIT_FAILURE;
     }
     return EXIT_SUCCESS;

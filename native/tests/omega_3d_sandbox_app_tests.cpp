@@ -3,6 +3,7 @@
 #include "omega_app.h"
 #include "run_replay_session.h"
 #include "sandbox_start_view.h"
+#include "screenshot_capture.h"
 
 #include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/level_ir.h"
@@ -31,6 +32,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <filesystem>
 #include <fstream>
@@ -508,6 +510,18 @@ struct OmegaAppTestAccess final
         app.next_run_elapsed_override_for_testing_ = elapsed;
     }
 
+    [[nodiscard]] static runtime::FrameSchedulerState SchedulerSnapshot(
+        const OmegaApp& app) noexcept
+    {
+        return app.frame_scheduler_->Snapshot();
+    }
+
+    [[nodiscard]] static std::optional<std::chrono::nanoseconds> ElapsedOverride(
+        const OmegaApp& app) noexcept
+    {
+        return app.next_run_elapsed_override_for_testing_;
+    }
+
     [[nodiscard]] static std::expected<void, std::string> AdoptLevelContent(
         OmegaApp& app, std::unique_ptr<runtime::ContentStartupState> content)
     {
@@ -956,6 +970,161 @@ void TestCreateRejectsCanonicalOverlap(const omega::runtime::RuntimeSettings& se
                       "3D sandbox cannot be combined with canonical level viewer",
             "OmegaApp::Create rejects combining --3d-sandbox and --canonical-level-view");
     }
+}
+
+void TestFixedCaptureStep(const omega::runtime::RuntimeSettings& settings)
+{
+    // Keep the real screenshot writer inside this test's owned temporary tree.
+    GeneratedSandboxContentTree tree;
+    class ScopedScreenshotRoot final
+    {
+    public:
+        explicit ScopedScreenshotRoot(const std::filesystem::path& root)
+        {
+#if defined(_WIN32)
+            wchar_t* previous = nullptr;
+            std::size_t size = 0;
+            if (_wdupenv_s(&previous, &size, L"LOCALAPPDATA") != 0)
+                return;
+            if (previous != nullptr)
+                previous_ = previous;
+            std::free(previous);
+            ready = _wputenv_s(L"LOCALAPPDATA", root.c_str()) == 0;
+#else
+            if (const char* previous = std::getenv(name))
+                previous_ = previous;
+            ready = setenv(name, root.c_str(), 1) == 0;
+#endif
+        }
+        ~ScopedScreenshotRoot()
+        {
+            if (!ready)
+                return;
+#if defined(_WIN32)
+            Check(_wputenv_s(L"LOCALAPPDATA", previous_ ? previous_->c_str() : L"") == 0,
+                "fixed capture restores the original screenshot environment");
+#else
+            Check((previous_ ? setenv(name, previous_->c_str(), 1) : unsetenv(name)) == 0,
+                "fixed capture restores the original screenshot environment");
+#endif
+        }
+        bool ready = false;
+    private:
+#if defined(_WIN32)
+        std::optional<std::wstring> previous_;
+#else
+#if defined(__APPLE__)
+        const char* name = "HOME";
+#else
+        const char* name = "XDG_DATA_HOME";
+#endif
+        std::optional<std::string> previous_;
+#endif
+    } screenshot_root(tree.root());
+    Check(tree.ready() && screenshot_root.ready,
+        "fixed capture screenshot root is isolated before any Run call");
+    if (!tree.ready() || !screenshot_root.ready)
+        return;
+
+    using Start = omega::app::OmegaAppStartMode;
+    {
+        auto plain_config = omega::runtime::ParseConfigText("");
+        Check(plain_config.has_value(), "non-sandbox fixed capture config parses");
+        if (plain_config)
+        {
+            auto plain = Access::CreateNonSandbox(std::move(*plain_config), settings, {});
+            Check(plain.has_value(), "non-sandbox fixed capture fixture creates");
+            if (plain)
+            {
+                const auto scheduler = Access::SchedulerSnapshot(*plain);
+                const auto mode = plain->front_end_state().mode;
+                Check(!plain->Run(1, 1, Start::ProjectDiagnosticPlay, true) &&
+                          Access::SchedulerSnapshot(*plain) == scheduler &&
+                          plain->front_end_state().mode == mode,
+                    "fixed capture rejects apps without explicit sandbox before startup mutation");
+            }
+        }
+    }
+    {
+        auto config = omega::runtime::ParseConfigText("");
+        Check(config.has_value(), "fixed capture config parses");
+        if (!config)
+            return;
+        auto created = Access::CreateSandbox(std::move(*config), settings, {}, false);
+        Check(created.has_value(), "fixed capture synthetic sandbox creates");
+        if (!created)
+            return;
+        auto& app = *created;
+        const auto rejected = [&](const int frames, const int screenshot, const Start start) {
+            Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+            const auto scheduler = Access::SchedulerSnapshot(app);
+            const auto mode = app.front_end_state().mode;
+            const auto sandbox = app.sandbox_3d_snapshot();
+            const auto run = app.Run(frames, screenshot, start, true);
+            Check(!run, "fixed capture rejects settings outside its finite explicit sandbox contract");
+            Check(Access::SchedulerSnapshot(app) == scheduler &&
+                      app.front_end_state().mode == mode && sandbox &&
+                      app.sandbox_3d_snapshot() &&
+                      sandbox->player_state == app.sandbox_3d_snapshot()->player_state &&
+                      Access::ElapsedOverride(app) == std::chrono::nanoseconds::zero(),
+                "fixed capture rejection preserves scheduler, front end, player and elapsed override");
+        };
+        rejected(0, 1, Start::ProjectDiagnosticPlay);
+        rejected(-1, 1, Start::ProjectDiagnosticPlay);
+        rejected(1, -1, Start::ProjectDiagnosticPlay);
+        rejected(1, 0, Start::ProjectDiagnosticPlay);
+        rejected(1, 2, Start::ProjectDiagnosticPlay);
+        rejected(1, 1, Start::CurrentFrontEnd);
+        const auto normal_after_rejection = app.Run(1);
+        Check(normal_after_rejection && normal_after_rejection->rendered_frames == 1 &&
+                  normal_after_rejection->input_frames == 1U &&
+                  normal_after_rejection->planned_simulation_steps == 0U &&
+                  normal_after_rejection->executed_simulation_steps == 0U,
+            "normal Run still consumes the elapsed override retained by rejected fixed capture");
+    }
+
+    // An explicit diagnostic launch can only be consumed once per app.
+    for (const int frames : {1, 4})
+    {
+        auto config = omega::runtime::ParseConfigText("");
+        Check(config.has_value(), "fixed capture config parses");
+        if (!config)
+            return;
+        auto created = Access::CreateSandbox(std::move(*config), settings, {}, false);
+        Check(created.has_value(), "fixed capture synthetic sandbox creates");
+        if (!created)
+            return;
+        auto& app = *created;
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+        const auto run = app.Run(frames, frames, Start::ProjectDiagnosticPlay, true);
+        Check(run && run->rendered_frames == frames &&
+                  run->input_frames == static_cast<std::uint64_t>(frames) &&
+                  run->planned_simulation_steps == static_cast<std::uint64_t>(frames) &&
+                  run->executed_simulation_steps == static_cast<std::uint64_t>(frames) &&
+                  run->clamped_frame_count == 0U && run->dropped_time_frame_count == 0U &&
+                  !run->quit_requested,
+            "fixed capture advances exactly one simulation and input step per rendered frame");
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+        const auto normal = app.Run(1);
+        Check(normal && normal->rendered_frames == 1 && normal->input_frames == 1U &&
+                  normal->planned_simulation_steps == 0U && normal->executed_simulation_steps == 0U,
+            "fixed capture clock does not leak into subsequent normal Run");
+        Access::ReleaseDiagnosticScene(app);
+    }
+    omega::app::ScreenshotSearchRoots roots;
+    roots.local_app_data = tree.root();
+    roots.xdg_data_home = tree.root();
+    roots.home = tree.root();
+    const auto directory = omega::app::ResolveDefaultScreenshotDirectory(
+        omega::app::HostScreenshotPlatform(), roots);
+    std::error_code error;
+    Check(directory &&
+              std::filesystem::file_size(*directory / "screenshot-000001.bmp", error) ==
+                  omega::app::kScreenshotBmpByteCount && !error &&
+              std::filesystem::file_size(*directory / "screenshot-000002.bmp", error) ==
+                  omega::app::kScreenshotBmpByteCount && !error &&
+              !std::filesystem::exists(*directory / "screenshot-000003.bmp"),
+        "fixed captures write exactly two bounded screenshots in the temporary root");
 }
 
 void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settings)
@@ -11467,6 +11636,7 @@ int main(int argc, char** argv)
 
     TestCreateRejectsRetailRequired(settings);
     TestCreateRejectsCanonicalOverlap(settings);
+    TestFixedCaptureStep(settings);
     TestSyntheticSandboxLifecycle(settings);
     TestSandboxActorFacing(settings);
     TestLoadedLevelAndAdopt(settings);

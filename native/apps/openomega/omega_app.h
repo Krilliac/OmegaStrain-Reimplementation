@@ -321,10 +321,12 @@ public:
     // screenshots directory, using the same capture path as the interactive
     // screenshot key. A non-positive value disables headless capture. start_mode
     // is an explicit, launch-local request; the default preserves the current
-    // front-end and performs no startup transition.
+    // front-end and performs no startup transition. fixed_capture_step opts
+    // into one configured simulation step per offline 3D screenshot frame.
     [[nodiscard]] std::expected<RunResult, std::string> Run(
         int frame_limit, int screenshot_frame = -1,
-        OmegaAppStartMode start_mode = OmegaAppStartMode::CurrentFrontEnd);
+        OmegaAppStartMode start_mode = OmegaAppStartMode::CurrentFrontEnd,
+        bool fixed_capture_step = false);
 
     // [game/main/render thread] Runs one finite diagnostic capture. Pre-loop validation and
     // backing-allocation failures return unexpected without mutating app services; operational
@@ -540,7 +542,7 @@ private:
     [[nodiscard]] RunLoopResult RunLoop(
         int frame_limit, runtime::RunCaptureSession* capture_session,
         std::optional<std::chrono::nanoseconds> first_elapsed_override,
-        int screenshot_frame, OmegaAppStartMode start_mode);
+        int screenshot_frame, OmegaAppStartMode start_mode, bool fixed_capture_step = false);
     // [game/main thread, before frame input] Transactionally prepares the one
     // explicit project diagnostic launch. It publishes neither mode nor launch
     // authorization until typed command preparation succeeds.

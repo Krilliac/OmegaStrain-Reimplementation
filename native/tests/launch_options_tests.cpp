@@ -61,7 +61,7 @@ int LaunchOptionsFailureCount()
               !defaults->config_path &&
               !defaults->input_profile_path &&
               defaults->config_overrides.empty() && !defaults->capture_run &&
-              !defaults->replay_capture && !defaults->probe_only &&
+              !defaults->replay_capture && !defaults->fixed_capture_step && !defaults->probe_only &&
               !defaults->start_diagnostic_play &&
               !defaults->canonical_level_view &&
               !defaults->sandbox_3d &&
@@ -109,6 +109,77 @@ int LaunchOptionsFailureCount()
               diagnostic_screenshot->screenshot_frame == 1 &&
               diagnostic_screenshot->frame_limit == 1,
         "the typed diagnostic start composes with its intended headless screenshot route");
+
+    const std::vector<std::string_view> fixed_arguments{
+        "--developer-diagnostics", "--3d-sandbox", "--start-diagnostic-play",
+        "--frames=3", "--screenshot-frame=2", "--fixed-capture-step"};
+    const auto fixed = omega::runtime::ParseLaunchOptions(fixed_arguments);
+    Check(fixed && fixed->fixed_capture_step && fixed->sandbox_3d &&
+              fixed->start_diagnostic_play && fixed->frame_limit == 3 &&
+              fixed->screenshot_frame == 2 && !fixed->data_root &&
+              !fixed->capture_run && !fixed->replay_capture,
+        "explicit offline synthetic sandbox capture accepts fixed stepping");
+    const auto mounted_fixed = Parse({"--fixed-capture-step", "--data-root=OwnedData",
+        "--level=minsk", "--screenshot-frame=1", "--frames=1",
+        "--start-diagnostic-play", "--3d-sandbox", "--developer-diagnostics"});
+    Check(mounted_fixed && mounted_fixed->fixed_capture_step &&
+              mounted_fixed->data_root && mounted_fixed->level_code == "MINSK",
+        "mounted fixed stepping accepts the first and final screenshot frame");
+    constexpr std::array<std::string_view, 5U> missing_fixed_errors{
+        "--start-diagnostic-play requires --developer-diagnostics",
+        "--fixed-capture-step requires --3d-sandbox",
+        "--fixed-capture-step requires --start-diagnostic-play",
+        "--fixed-capture-step requires --frames",
+        "--fixed-capture-step requires --screenshot-frame"};
+    for (std::size_t index = 0U; index < missing_fixed_errors.size(); ++index)
+    {
+        auto missing_arguments = fixed_arguments;
+        missing_arguments.erase(missing_arguments.begin() +
+            static_cast<std::vector<std::string_view>::difference_type>(index));
+        CheckError(omega::runtime::ParseLaunchOptions(missing_arguments),
+            missing_fixed_errors[index],
+            "fixed stepping requires every prerequisite explicitly without enabling it");
+    }
+    CheckError(Parse({"--fixed-capture-step"}),
+        "--fixed-capture-step requires --developer-diagnostics",
+        "fixed stepping alone does not enable developer diagnostics");
+    auto ordinary_arguments = fixed_arguments;
+    ordinary_arguments.pop_back();
+    const auto ordinary = omega::runtime::ParseLaunchOptions(ordinary_arguments);
+    Check(ordinary && !ordinary->fixed_capture_step,
+        "existing finite sandbox screenshots retain ordinary stepping by default");
+    constexpr std::array<std::string_view, 8U> fixed_conflicts{
+        "--mp-host", "--mp-join=127.0.0.1:27960", "--capture-run",
+        "--replay-capture", "--opening-movie=Owned.pss",
+        "--opening-movie-member=Owned.pss", "--probe-only", "--canonical-level-view"};
+    for (const std::string_view conflict : fixed_conflicts)
+    {
+        auto conflicting_arguments = fixed_arguments;
+        conflicting_arguments.push_back(conflict);
+        Check(!omega::runtime::ParseLaunchOptions(conflicting_arguments),
+            "fixed stepping rejects multiplayer, capture, movies, probes and canonical views");
+    }
+    CheckError(Parse({"--fixed-capture-step", "--fixed-capture-step"}),
+        "--fixed-capture-step may be specified only once",
+        "fixed stepping is once-only before prerequisite validation");
+    Check(!Parse({"--fixed-capture-step=true"}),
+        "fixed stepping accepts only the exact boolean flag");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--start-diagnostic-play", "--frames=1", "--screenshot-frame=2",
+        "--fixed-capture-step"}),
+        "--fixed-capture-step requires --screenshot-frame <= --frames",
+        "fixed stepping cannot request a screenshot beyond the final frame");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--start-diagnostic-play", "--frames=0", "--screenshot-frame=1",
+        "--fixed-capture-step"}), diagnostic_zero_frame_error,
+        "fixed stepping preserves the existing zero-frame diagnostic error");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--start-diagnostic-play", "--frames=1", "--screenshot-frame=0",
+        "--fixed-capture-step"}), "--screenshot-frame requires a positive integer",
+        "fixed stepping preserves the existing positive screenshot requirement");
+    CheckError(Parse({"--help", "--fixed-capture-step"}),
+        "--help cannot be combined with other options",
+        "standalone help validation precedes fixed-step prerequisites");
 
     auto canonical_view =
         Parse({"--developer-diagnostics", "--canonical-level-view"});
@@ -909,7 +980,7 @@ int LaunchOptionsFailureCount()
     Check(usage == "usage: openomega [-h|--help]\n"
                    "       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] "
                    "[--frames=N [--capture-run [--replay-capture]]] "
-                   "[--screenshot-frame=N] "
+                   "[--screenshot-frame=N] [--fixed-capture-step] "
                    "[--data-root=PATH [--level=CODE]] [--probe-only] "
                    "[--opening-movie=PATH | --opening-movie-member=NAME] "
                    "[--developer-diagnostics [--start-diagnostic-play] "

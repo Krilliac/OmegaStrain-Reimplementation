@@ -32,6 +32,7 @@ NATIVE_LEVEL_LOG = (
     "executed_simulation_steps=9 input_frames=48 audio_callbacks=17 "
     "audio_frames_provided=8160\n"
 )
+NATIVE_FIXED_LEVEL_LOG = NATIVE_LEVEL_LOG.replace("simulation_steps=9", "simulation_steps=48")
 NATIVE_READY_LOG = (
     "[1] +123ns INFO sandbox_3d: project-authored 3D sandbox ready: "
     "env_meshes=361 cells=226/226 collision_tris=90329 bvh_nodes=32767 "
@@ -428,6 +429,109 @@ class NativeLevelSmokeTests(unittest.TestCase):
                 self.assertTrue(capture.is_file())
                 verify_png_bytes(capture.read_bytes(), 32, 32)
             self.assertNotIn(str(root), output)
+
+    def test_fixed_capture_is_opt_in_and_reports_validated_timing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            for fixed, stdout in ((False, NATIVE_LEVEL_LOG), (False, NATIVE_FIXED_LEVEL_LOG),
+                    (True, NATIVE_FIXED_LEVEL_LOG)):
+                calls = []
+                out = root / f"out-{fixed}-{len(stdout)}"
+                with mock.patch.object(smoke.subprocess, "run", side_effect=self._runner(
+                        calls, stdout=stdout)):
+                    rc, output = self._invoke(["--exe", str(exe), "--out-dir", str(out),
+                        "--mode", "native-level", "--data-root", str(root), "--level", "MINSK",
+                        "--frames", "48", "--screenshot-frame", "40"] +
+                        (["--fixed-capture-step"] if fixed else []))
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(calls[0]["argv"].count("--fixed-capture-step"), int(fixed))
+                result = json.loads(output)["modes"][0]
+                if fixed:
+                    self.assertEqual(result["scene"]["timing"], {
+                        "fixed_capture_step": True, "rendered_frames": 48,
+                        "planned_simulation_steps": 48, "executed_simulation_steps": 48,
+                        "input_frames": 48, "audio_callbacks": 17, "audio_frames_provided": 8160})
+                    self.assertIs(type(result["scene"]["timing"]["fixed_capture_step"]), bool)
+                else:
+                    self.assertNotIn("timing", result["scene"])
+                self.assertTrue((out / "native-level-MINSK.png").is_file())
+                self.assertNotIn(str(root), output)
+                self.assertNotIn("OpenOmega native shell:", output)
+        short = NATIVE_FIXED_LEVEL_LOG.replace("=48", "=4")
+        scene = smoke._validate_native_launch(short.encode(), NATIVE_READY_LOG.encode(),
+            "MINSK", 4, fixed_capture_step=True)
+        self.assertEqual(scene["timing"]["executed_simulation_steps"], 4)
+
+    def test_fixed_capture_distinguishes_device_header_from_frame_counters(self) -> None:
+        header = ("OpenOmega native shell: GPU driver=direct3d12 audio_driver=dummy "
+                  "audio_format=f32/48000Hz/2ch\n")
+        stdout = header + NATIVE_FIXED_LEVEL_LOG
+        scene = smoke._validate_native_launch(stdout.encode(), NATIVE_READY_LOG.encode(),
+            "MINSK", 48, fixed_capture_step=True)
+        self.assertEqual(scene["timing"]["executed_simulation_steps"], 48)
+        self.assertNotIn("direct3d12", json.dumps(scene))
+        with self.assertRaises(smoke.SmokeHarnessError):
+            smoke._validate_native_launch((stdout + NATIVE_FIXED_LEVEL_LOG.splitlines()[1]).encode(),
+                NATIVE_READY_LOG.encode(), "MINSK", 48, fixed_capture_step=True)
+
+    def test_fixed_capture_rejects_missing_duplicate_and_wrong_timing_before_publication(self) -> None:
+        fields = ("rendered_frames", "planned_simulation_steps", "executed_simulation_steps",
+            "input_frames", "audio_callbacks", "audio_frames_provided")
+        cases = [NATIVE_LEVEL_LOG, NATIVE_FIXED_LEVEL_LOG.splitlines()[0] + "\n",
+            NATIVE_FIXED_LEVEL_LOG + NATIVE_FIXED_LEVEL_LOG.splitlines()[1] + "\n",
+            NATIVE_FIXED_LEVEL_LOG.rstrip() + " private=host-path\n"]
+        for field in fields:
+            value = "48" if field in fields[:4] else ("17" if field == "audio_callbacks" else "8160")
+            token = f"{field}={value}"
+            cases.extend(NATIVE_FIXED_LEVEL_LOG.replace(token, replacement) for replacement in (
+                "", f"{field}=-1", f"{field}=99999999999", f"{token} {token}"))
+            if field in fields[:4]:
+                cases.append(NATIVE_FIXED_LEVEL_LOG.replace(token, f"{field}=47"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            for index, stdout in enumerate(cases):
+                out = root / str(index)
+                with self.subTest(index=index), mock.patch.object(smoke.subprocess, "run",
+                        side_effect=self._runner([], stdout=stdout.replace("host-path", str(root)))):
+                    result = smoke.run_mode_smoke(exe, "native-level", out, data_root=root,
+                        level="MINSK", frames=48, screenshot_frame=40, fixed_capture_step=True)
+                    self.assertFalse(result.ok)
+                    self.assertNotIn("scene", smoke.asdict(result))
+                    self.assertFalse(list(out.glob("*.png")))
+                    report = json.dumps(smoke.asdict(result))
+                    self.assertNotIn(str(root), report)
+                    self.assertNotIn("OpenOmega native shell:", report)
+
+    def test_fixed_capture_disallows_other_and_mixed_modes_before_launch(self) -> None:
+        selections = ([], ["--mode", "menu"], ["--mode", "sandbox"],
+            ["--mode", "cooked-sandbox"], ["--mode", "native-level", "--mode", "menu"],
+            ["--mode", "sandbox", "--mode", "native-level"])
+        with mock.patch.object(smoke.subprocess, "run") as run:
+            for modes in selections:
+                with self.subTest(modes=modes):
+                    rc, _ = self._invoke(["--exe", "unused.exe", "--out-dir", "unused",
+                        "--fixed-capture-step", *modes])
+                    self.assertNotEqual(rc, 0)
+            run.assert_not_called()
+        for mode in ("menu", "sandbox", "cooked-sandbox"):
+            with self.subTest(mode=mode), self.assertRaises(smoke.SmokeHarnessError):
+                smoke.build_mode_args(mode, frames=48, screenshot_frame=40, fixed_capture_step=True)
+
+    def test_fixed_capture_failed_image_omits_timing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            with mock.patch.object(smoke.subprocess, "run", side_effect=self._runner(
+                    [], stdout=NATIVE_FIXED_LEVEL_LOG, hud_only=True)):
+                result = smoke.run_mode_smoke(exe, "native-level", root / "out", data_root=root,
+                    level="MINSK", frames=48, screenshot_frame=40, fixed_capture_step=True)
+            self.assertFalse(result.ok)
+            self.assertNotIn("scene", smoke.asdict(result))
 
     def test_native_level_partial_draw_counts_are_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

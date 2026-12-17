@@ -2789,3 +2789,13 @@ Running the binary directly without arguments exercises both groups.
 The normal presentation gate is unchanged. Gameplay progression, sourced
 character animation, authored mission starts and complete front-end rendering
 remain open. All captures and model reports remain outside the repository.
+
+## Wave 23 repeatable mounted captures (E-0166, 2026-12-17)
+
+The previous comparison found four different animated pairs at the same render
+index. The [native screenshot harness](DEBUGGING.md#capture-mounted-native-levels)
+now accepts `--fixed-capture-step` for offline mounted captures. Both sources
+ran for 48 steps per level, with screenshots at frame 40. The 18 matched pairs
+produced identical PNGs. Ordinary interactive timing is unchanged. The
+comparison covers the sampled input-free views only. It does not synchronize
+live input, device callbacks, movies or network activity.

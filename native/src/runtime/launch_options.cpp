@@ -394,6 +394,14 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
             result.probe_only = true;
             continue;
         }
+        if (argument == "--fixed-capture-step")
+        {
+            if (result.fixed_capture_step)
+                return std::unexpected(
+                    "--fixed-capture-step may be specified only once");
+            result.fixed_capture_step = true;
+            continue;
+        }
         if (argument == "--developer-diagnostics")
         {
             if (saw_developer_diagnostics)
@@ -666,6 +674,30 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.start_diagnostic_play && saw_frames && result.frame_limit == 0)
         return std::unexpected(
             "--start-diagnostic-play cannot be combined with --frames=0");
+    if (result.fixed_capture_step)
+    {
+        if (result.probe_only)
+            return std::unexpected("--fixed-capture-step cannot be combined with --probe-only");
+        if (result.opening_movie_path || result.opening_movie_member)
+            return std::unexpected("--fixed-capture-step cannot be combined with opening movies");
+        if (result.capture_run || result.replay_capture)
+            return std::unexpected(
+                "--fixed-capture-step cannot be combined with capture or replay");
+        if (result.mp_host_port || result.mp_join_target || result.mp_player_name)
+            return std::unexpected("--fixed-capture-step requires offline play");
+        if (!saw_developer_diagnostics)
+            return std::unexpected("--fixed-capture-step requires --developer-diagnostics");
+        if (!result.sandbox_3d)
+            return std::unexpected("--fixed-capture-step requires --3d-sandbox");
+        if (!result.start_diagnostic_play)
+            return std::unexpected("--fixed-capture-step requires --start-diagnostic-play");
+        if (!saw_frames)
+            return std::unexpected("--fixed-capture-step requires --frames");
+        if (!saw_screenshot_frame)
+            return std::unexpected("--fixed-capture-step requires --screenshot-frame");
+        if (result.screenshot_frame > result.frame_limit)
+            return std::unexpected("--fixed-capture-step requires --screenshot-frame <= --frames");
+    }
     return result;
 }
 
@@ -674,7 +706,7 @@ std::string_view LaunchUsage() noexcept
     return "usage: openomega [-h|--help]\n"
            "       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] "
            "[--frames=N [--capture-run [--replay-capture]]] "
-           "[--screenshot-frame=N] "
+           "[--screenshot-frame=N] [--fixed-capture-step] "
            "[--data-root=PATH [--level=CODE]] [--probe-only] "
            "[--opening-movie=PATH | --opening-movie-member=NAME] "
            "[--developer-diagnostics [--start-diagnostic-play] "

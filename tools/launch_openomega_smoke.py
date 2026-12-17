@@ -105,7 +105,7 @@ def _checked_data_root(data_root: Path | None) -> Path:
 
 
 def _validate_native_launch(
-    stdout: bytes, stderr: bytes, level: str, frames: int
+    stdout: bytes, stderr: bytes, level: str, frames: int, *, fixed_capture_step: bool = False
 ) -> dict[str, object]:
     """Validate borrowed logs without returning paths, payloads or raw diagnostics.
 
@@ -124,11 +124,35 @@ def _validate_native_launch(
     if (identity is None or identity[1] != level or int(identity[2]) <= 0
             or int(identity[2]) != int(identity[3])):
         raise SmokeHarnessError("native level identity or terrain count mismatch")
-    rendered = [line for line in out_lines
-                if line.startswith("OpenOmega native shell: rendered_frames=")]
-    expected = f"OpenOmega native shell: rendered_frames={frames}"
-    if len(rendered) != 1 or rendered[0].split(" ", 4)[:4] != expected.split(" "):
-        raise SmokeHarnessError("native rendered frame count mismatch")
+    timing = None
+    if fixed_capture_step:
+        # The startup device report shares this prefix. Only the terminal
+        # frame-count report carries simulation and input timing.
+        rendered = [line for line in out_lines
+                    if line.startswith("OpenOmega native shell: rendered_frames=")]
+        if len(rendered) != 1:
+            raise SmokeHarnessError("native fixed capture timing summary missing or ambiguous")
+        fixed = re.fullmatch(
+            r"OpenOmega native shell: rendered_frames=(?P<rendered_frames>[0-9]{1,10}) "
+            r"planned_simulation_steps=(?P<planned_simulation_steps>[0-9]{1,10}) "
+            r"executed_simulation_steps=(?P<executed_simulation_steps>[0-9]{1,10}) "
+            r"input_frames=(?P<input_frames>[0-9]{1,10}) "
+            r"audio_callbacks=(?P<audio_callbacks>[0-9]{1,10}) "
+            r"audio_frames_provided=(?P<audio_frames_provided>[0-9]{1,10})", rendered[0]
+        )
+        if fixed is None:
+            raise SmokeHarnessError("native fixed capture timing summary malformed")
+        timing = {key: int(value) for key, value in fixed.groupdict().items()}
+        if any(timing[key] != frames for key in (
+                "rendered_frames", "planned_simulation_steps", "executed_simulation_steps", "input_frames")):
+            raise SmokeHarnessError("native fixed capture timing count mismatch")
+        timing["fixed_capture_step"] = True
+    else:
+        rendered = [line for line in out_lines
+                    if line.startswith("OpenOmega native shell: rendered_frames=")]
+        expected = f"OpenOmega native shell: rendered_frames={frames}"
+        if len(rendered) != 1 or rendered[0].split(" ", 4)[:4] != expected.split(" "):
+            raise SmokeHarnessError("native rendered frame count mismatch")
     prefix = " INFO sandbox_3d: project-authored 3D sandbox ready: "
     ready = [line.split(prefix, 1)[1] for line in err_lines if prefix in line]
     if len(ready) != 1:
@@ -152,6 +176,8 @@ def _validate_native_launch(
         "patrol_waypoints": int(match[7]), "triggers": int(match[8]),
         "vertex_lit": match[10] == "yes",
     }
+    if timing is not None:
+        scene["timing"] = timing
     coverage_prefix = " INFO sandbox_3d: level cell coverage: "
     coverage_lines = [line.split(coverage_prefix, 1)[1] for line in err_lines if coverage_prefix in line]
     if len(coverage_lines) > 1:
@@ -423,12 +449,15 @@ def build_mode_args(
     cooked_package: Path | None = None,
     data_root: Path | None = None,
     level: str | None = None,
+    fixed_capture_step: bool = False,
 ) -> list[str]:
     """Construct openomega CLI arguments for one smoke mode."""
     if mode not in SUPPORTED_MODES:
         raise SmokeHarnessError(f"unsupported smoke mode: {mode!r}")
     if frames < 1 or screenshot_frame < 1 or screenshot_frame > frames:
         raise SmokeHarnessError("require 1 <= screenshot_frame <= frames")
+    if fixed_capture_step and mode != "native-level":
+        raise SmokeHarnessError("--fixed-capture-step requires native-level mode")
 
     if mode != "native-level" and (data_root is not None or level is not None):
         raise SmokeHarnessError("--data-root and --level require native-level mode")
@@ -441,6 +470,7 @@ def build_mode_args(
             "--developer-diagnostics", "--3d-sandbox", "--start-diagnostic-play",
             f"--data-root={safe_root}", f"--level={safe_level}",
             f"--frames={frames}", f"--screenshot-frame={screenshot_frame}",
+            *(["--fixed-capture-step"] if fixed_capture_step else []),
         ]
 
     common = [f"--frames={frames}", f"--screenshot-frame={screenshot_frame}"]
@@ -496,6 +526,7 @@ def run_mode_smoke(
     cooked_package: Path | None = None,
     data_root: Path | None = None,
     level: str | None = None,
+    fixed_capture_step: bool = False,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     min_distinct_colors: int = 2,
     min_luma_stddev: float = 1.0,
@@ -535,6 +566,7 @@ def run_mode_smoke(
             cooked_package=cooked_package,
             data_root=data_root,
             level=level,
+            fixed_capture_step=fixed_capture_step,
         )
         if native:
             safe_level = _checked_level(level)
@@ -586,7 +618,8 @@ def run_mode_smoke(
 
             if native:
                 assert safe_level is not None
-                scene = _validate_native_launch(proc.stdout, proc.stderr, safe_level, frames)
+                scene = _validate_native_launch(proc.stdout, proc.stderr, safe_level, frames,
+                    fixed_capture_step=fixed_capture_step)
 
             bmp_path = _find_captured_bmp(tmp_root)
             if bmp_path.stat().st_size > MAX_BMP_BYTES:
@@ -698,6 +731,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-root", type=Path, help="Owner-supplied native data file or directory.")
     parser.add_argument("--level", action="append", dest="levels",
                         help="Native level code (case-insensitive, repeatable with --mode native-level).")
+    parser.add_argument("--fixed-capture-step", action="store_true",
+                        help="Require one simulation step per captured frame (native-level only).")
     parser.add_argument(
         "--frames",
         type=int,
@@ -735,6 +770,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     modes = args.modes if args.modes else ["menu", "sandbox"]
+    if args.fixed_capture_step and modes != ["native-level"]:
+        parser.error("--fixed-capture-step requires only --mode native-level")
     native = "native-level" in modes
     levels = args.levels or []
     if native:
@@ -770,6 +807,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cooked_package=args.cooked_package,
             data_root=args.data_root if mode == "native-level" else None,
             level=level,
+            fixed_capture_step=args.fixed_capture_step,
             timeout_seconds=args.timeout,
             min_distinct_colors=args.min_distinct_colors,
             min_luma_stddev=args.min_luma_stddev,

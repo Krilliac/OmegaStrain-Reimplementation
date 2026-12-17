@@ -8709,13 +8709,22 @@ OmegaApp::OmegaApp(OmegaApp&&) noexcept = default;
 
 std::expected<RunResult, std::string> OmegaApp::Run(
     const int frame_limit, const int screenshot_frame,
-    const OmegaAppStartMode start_mode)
+    const OmegaAppStartMode start_mode, const bool fixed_capture_step)
 {
+    if (fixed_capture_step &&
+        (frame_limit <= 0 || screenshot_frame <= 0 || screenshot_frame > frame_limit ||
+            start_mode != OmegaAppStartMode::ProjectDiagnosticPlay || !sandbox_3d_active() ||
+            presentation_mode_ != runtime::FrontEndPresentationMode::DeveloperDiagnostics ||
+            mp_host_port_ || mp_join_target_ || IsBootSequenceActive(boot_sequence_state_)))
+    {
+        return std::unexpected(std::string{
+            "fixed capture requires a finite offline 3D diagnostic screenshot run"});
+    }
     auto first_elapsed_override =
         std::exchange(next_run_elapsed_override_for_testing_, std::nullopt);
     RunLoopResult loop = RunLoop(
         frame_limit, nullptr, std::move(first_elapsed_override), screenshot_frame,
-        start_mode);
+        start_mode, fixed_capture_step);
     if (loop.operational_error)
         return std::unexpected(std::move(*loop.operational_error));
     return loop.result;
@@ -8895,7 +8904,7 @@ void OmegaApp::ConsumeProjectDiagnosticLaunchIfInactive() noexcept
 OmegaApp::RunLoopResult OmegaApp::RunLoop(
     const int frame_limit, runtime::RunCaptureSession* const capture_session,
     std::optional<std::chrono::nanoseconds> first_elapsed_override,
-    const int screenshot_frame, const OmegaAppStartMode start_mode)
+    const int screenshot_frame, const OmegaAppStartMode start_mode, const bool fixed_capture_step)
 {
     using Clock = std::chrono::steady_clock;
 
@@ -8961,7 +8970,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         }
 
         const bool movie_was_active = IsBootSequenceActive(boot_sequence_state_);
-        const bool editor_available = capture_session == nullptr && !movie_was_active &&
+        const bool editor_available = !fixed_capture_step && capture_session == nullptr && !movie_was_active &&
             !mp_host_port_ && !mp_join_target_ && sandbox_3d_active() &&
             front_end_state_.mode == FrontEndMode::DiagnosticPlay && !RetailPreviewActive() &&
             telemetry_and_panel_state_ != nullptr;
@@ -9112,7 +9121,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
             current_frame - previous_frame);
         previous_frame = current_frame;
-        if (first_elapsed_override)
+        if (fixed_capture_step)
+        {
+            // Keep frame-indexed evidence independent of GPU and disc loading
+            // latency. This is run-local and does not alter audio or replay clocks.
+            elapsed = frame_scheduler_->Snapshot().config.simulation_step;
+        }
+        else if (first_elapsed_override)
         {
             elapsed = *first_elapsed_override;
             first_elapsed_override.reset();

@@ -166,6 +166,22 @@ The 128-color threshold in this example catches a specific obstructed
 `TORONTO1` view at frame 40. A less colorful scene can legitimately fail it.
 The default threshold is two colors. The metric saturates at 256.
 
+For repeatable comparisons of a moving scene, add `--fixed-capture-step`
+to the capture command. Use the same frame count, screenshot index and
+simulation settings for both sources. The flag is opt-in. Normal interactive
+play and captures without it continue to use elapsed wall time.
+
+The native executable accepts the flag for finite, offline
+`--developer-diagnostics --3d-sandbox --start-diagnostic-play` launches
+with `--frames=N` and `--screenshot-frame=M` where 1 ≤ M ≤ N.
+The Python harness accepts it only with `--mode native-level`. Each rendered
+frame advances the configured simulation clock once. The harness validates
+rendered, planned, executed and input counts against N before publishing a PNG.
+Successful runs include `scene.timing`. Audio callback counts and the number
+of samples supplied still depend on the audio device. Do not compare those
+fields as simulation state. The flag does not record input or synchronize an
+external source of live events.
+
 Each successful native capture records `world_distinct_colors` and
 `world_luma_stddev` below the strip. Its `scene` object includes the terrain,
 collision, texture and NPC counters. With the current executable, `renderer`
