@@ -25,6 +25,7 @@ using omega::app::BriefingRoomSession;
 using omega::app::BriefingSceneEntry;
 using omega::app::BriefingSceneErrorCode;
 using omega::app::BriefingSceneErrorCodeName;
+using omega::app::BuildMountedLevelBriefingScenes;
 using omega::app::DefaultProjectBriefingScenes;
 using omega::app::FormatBindingDisplayToken;
 using omega::app::InteractiveControlsEditor;
@@ -332,7 +333,9 @@ void TestBriefingRoomSetScenesValidation()
               "SetScenes rejects empty roster");
     }
 
-    // 2. Too many scenes (> kMaxBriefingScenes) rejected.
+    // 2. Too many scenes (> kMaxBriefingScenes == 32U) rejected.
+    Check(kMaxBriefingScenes == 32U,
+          "kMaxBriefingScenes is 32U to support full mounted level rosters");
     {
         std::vector<BriefingSceneEntry> too_many;
         for (std::size_t i = 0U; i <= kMaxBriefingScenes; ++i)
@@ -454,6 +457,174 @@ void TestBriefingRoomSetScenesValidation()
     Check(valid.has_value() && session.scenes().size() == 2U && session.selected_index() == 0U &&
               session.IsSceneUnlocked(0U) && !session.IsSceneUnlocked(1U),
           "valid SetScenes replaces roster and resets selection to index 0");
+}
+
+void TestBuildMountedLevelBriefingScenes()
+{
+    // 1. Empty input produces an empty roster.
+    {
+        const std::vector<std::string> empty_codes;
+        const std::vector<BriefingSceneEntry> empty_scenes =
+            BuildMountedLevelBriefingScenes(empty_codes);
+        Check(empty_scenes.empty(), "BuildMountedLevelBriefingScenes returns empty for empty span");
+    }
+
+    // 2. Synthetic 18-level roster (LVL01..LVL18): unlocked, contiguous slots, full navigation.
+    {
+        std::vector<std::string> codes;
+        codes.reserve(18U);
+        for (std::size_t i = 1U; i <= 18U; ++i)
+        {
+            const std::string suffix = (i < 10U ? "0" : "") + std::to_string(i);
+            codes.push_back("LVL" + suffix);
+        }
+
+        const std::vector<BriefingSceneEntry> scenes = BuildMountedLevelBriefingScenes(codes);
+        Check(scenes.size() == 18U, "18-level synthetic roster builds 18 briefing scene entries");
+
+        bool metadata_ok = (scenes.size() == 18U);
+        for (std::size_t i = 0U; i < scenes.size(); ++i)
+        {
+            const std::size_t num = i + 1U;
+            const std::string suffix = (num < 10U ? "0" : "") + std::to_string(num);
+            const std::string expected_id = "lvl" + suffix;
+            const std::string expected_label = "LEVEL LVL" + suffix;
+            const std::string expected_path = "level/lvl" + suffix + ".oocook";
+            if (scenes[i].mission_slot != static_cast<std::uint16_t>(i) ||
+                scenes[i].scene_id != expected_id || scenes[i].display_label != expected_label ||
+                scenes[i].relative_package_path != expected_path || scenes[i].prereq_count != 0U)
+            {
+                metadata_ok = false;
+                break;
+            }
+        }
+        Check(metadata_ok,
+              "18-level synthetic roster populates contiguous slots, labels, paths, and 0 prereqs");
+
+        BriefingRoomSession session;
+        const auto set_res = session.SetScenes(scenes);
+        Check(set_res.has_value() && session.scenes().size() == 18U &&
+                  session.selected_index() == 0U,
+              "BriefingRoomSession::SetScenes accepts 18-level synthetic roster");
+
+        bool forward_ok = true;
+        for (std::size_t i = 0U; i < 18U; ++i)
+        {
+            const std::size_t num = i + 1U;
+            const std::string suffix = (num < 10U ? "0" : "") + std::to_string(num);
+            const std::string expected_hud =
+                "SCENE " + std::to_string(num) + "/18 LEVEL LVL" + suffix + " - READY";
+            if (session.selected_index() != i || !session.IsSceneUnlocked(i) ||
+                !session.CanDeploySelectedScene() || session.selected_scene() == nullptr ||
+                session.selected_scene()->scene_id != ("lvl" + suffix) ||
+                session.FormatSelectedSceneHudLine() != expected_hud)
+            {
+                forward_ok = false;
+                break;
+            }
+            if (i + 1U < 18U)
+                session.SelectNextScene();
+        }
+        Check(forward_ok,
+              "forward traversal across all 18 entries reports unlocked, deployable, and valid HUD");
+
+        session.SelectNextScene();
+        Check(session.selected_index() == 17U, "SelectNextScene clamps at final 18th scene");
+
+        bool backward_ok = true;
+        for (std::size_t step = 0U; step < 18U; ++step)
+        {
+            const std::size_t expected_idx = 17U - step;
+            if (session.selected_index() != expected_idx || !session.CanDeploySelectedScene())
+            {
+                backward_ok = false;
+                break;
+            }
+            if (expected_idx > 0U)
+                session.SelectPreviousScene();
+        }
+        Check(backward_ok && session.selected_index() == 0U,
+              "backward traversal across all 18 entries returns cleanly to index 0");
+
+        session.SelectPreviousScene();
+        Check(session.selected_index() == 0U, "SelectPreviousScene clamps at index 0 on 18-level roster");
+        Check(!session.brief_line().empty() &&
+                  session.brief_line() == FormatCampaignBriefLine(CampaignProgressState{}),
+              "18-level roster preserves valid campaign summary brief line");
+    }
+
+    // 3. Filtering invalid codes, path traversal, Windows reserved names, overlong labels, and duplicates.
+    {
+        const std::vector<std::string> mixed_codes{
+            "",
+            "alpha_01",
+            "ALPHA_01",
+            "Alpha_01",
+            "../evil",
+            "sector/sub",
+            "bad code",
+            "bad.ext",
+            "CON",
+            "nul",
+            "COM1",
+            "lpt9",
+            std::string(60U, 'x'),
+            "Zone-B2",
+        };
+        const std::vector<BriefingSceneEntry> filtered =
+            BuildMountedLevelBriefingScenes(mixed_codes);
+        Check(filtered.size() == 2U && filtered[0].mission_slot == 0U &&
+                  filtered[0].scene_id == "alpha_01" &&
+                  filtered[0].display_label == "LEVEL ALPHA_01" &&
+                  filtered[0].relative_package_path == "level/alpha_01.oocook" &&
+                  filtered[0].prereq_count == 0U && filtered[1].mission_slot == 1U &&
+                  filtered[1].scene_id == "zone-b2" &&
+                  filtered[1].display_label == "LEVEL ZONE-B2" &&
+                  filtered[1].relative_package_path == "level/zone-b2.oocook" &&
+                  filtered[1].prereq_count == 0U,
+              "BuildMountedLevelBriefingScenes skips invalid, reserved, overlong, and duplicate codes");
+
+        BriefingRoomSession session;
+        const auto res = session.SetScenes(filtered);
+        Check(res.has_value() && session.scenes().size() == 2U,
+              "filtered BuildMountedLevelBriefingScenes output always passes SetScenes");
+    }
+
+    // 4. Deterministic cap at kMaxBriefingScenes (32) when 40 valid codes are provided.
+    {
+        std::vector<std::string> forty_codes;
+        forty_codes.reserve(40U);
+        for (std::size_t i = 1U; i <= 40U; ++i)
+        {
+            const std::string suffix = (i < 10U ? "0" : "") + std::to_string(i);
+            forty_codes.push_back("SECTOR_" + suffix);
+        }
+
+        std::vector<BriefingSceneEntry> capped = BuildMountedLevelBriefingScenes(forty_codes);
+        Check(capped.size() == kMaxBriefingScenes && capped.size() == 32U &&
+                  capped.front().mission_slot == 0U && capped.front().scene_id == "sector_01" &&
+                  capped.back().mission_slot == 31U && capped.back().scene_id == "sector_32",
+              "BuildMountedLevelBriefingScenes deterministically caps 40 valid codes at 32");
+
+        BriefingRoomSession session;
+        const auto accepted = session.SetScenes(capped);
+        Check(accepted.has_value() && session.scenes().size() == 32U &&
+                  session.SelectScene(31U) && session.CanDeploySelectedScene() &&
+                  session.FormatSelectedSceneHudLine() == "SCENE 32/32 LEVEL SECTOR_32 - READY",
+              "SetScenes accepts 32 capped entries and formats 32nd scene HUD cleanly");
+
+        capped.push_back(BriefingSceneEntry{
+            .mission_slot = 32U,
+            .scene_id = "sector_33",
+            .display_label = "LEVEL SECTOR_33",
+            .relative_package_path = "level/sector_33.oocook",
+            .prereq_slots = {},
+            .prereq_count = 0U,
+        });
+        const auto rejected = session.SetScenes(std::move(capped));
+        Check(!rejected && rejected.error().code == BriefingSceneErrorCode::TooManyScenes,
+              "SetScenes still rejects 33 scenes with TooManyScenes");
+    }
 }
 
 void TestInteractiveControlsEditorCyclingAndReset()
@@ -650,6 +821,7 @@ int main()
     TestBriefingRoomDefaultsGatingAndNavigation();
     TestBriefingRoomRefreshFromStore();
     TestBriefingRoomSetScenesValidation();
+    TestBuildMountedLevelBriefingScenes();
     TestInteractiveControlsEditorCyclingAndReset();
     TestInteractiveControlsEditorFilePersistenceAndSecurity();
 

@@ -210,6 +210,20 @@ constexpr std::array<runtime::NeutralKeyCode, 27U> kCycleableKeys{{
     }
     return out;
 }
+
+[[nodiscard]] std::string LowercaseAscii(const std::string_view input)
+{
+    std::string out;
+    out.reserve(input.size());
+    for (const char ch : input)
+    {
+        if (ch >= 'A' && ch <= 'Z')
+            out.push_back(static_cast<char>(ch - 'A' + 'a'));
+        else
+            out.push_back(ch);
+    }
+    return out;
+}
 } // namespace
 
 std::string_view BriefingSceneErrorCodeName(const BriefingSceneErrorCode code) noexcept
@@ -266,6 +280,59 @@ std::vector<BriefingSceneEntry> DefaultProjectBriefingScenes()
             .prereq_count = 1U,
         },
     };
+}
+
+std::vector<BriefingSceneEntry> BuildMountedLevelBriefingScenes(
+    const std::span<const std::string> level_codes)
+{
+    const std::size_t max_entries =
+        std::min<std::size_t>(kMaxBriefingScenes, profiles::kCampaignProgressMaxMissions);
+
+    std::vector<BriefingSceneEntry> out;
+    out.reserve(std::min<std::size_t>(level_codes.size(), max_entries));
+
+    for (const std::string &raw_code : level_codes)
+    {
+        if (out.size() >= max_entries)
+            break;
+
+        if (!IsValidSceneId(raw_code))
+            continue;
+
+        std::string scene_id = LowercaseAscii(raw_code);
+        if (!IsValidSceneId(scene_id))
+            continue;
+
+        const bool already_present = std::any_of(
+            out.begin(), out.end(),
+            [&scene_id](const BriefingSceneEntry &existing) {
+                return existing.scene_id == scene_id;
+            });
+        if (already_present)
+            continue;
+
+        std::string display_label = "LEVEL ";
+        display_label += UppercaseAscii(raw_code);
+        if (!IsValidDisplayLabel(display_label))
+            continue;
+
+        std::string relative_package_path = "level/";
+        relative_package_path += scene_id;
+        relative_package_path += ".oocook";
+        if (!IsSafeRelativePackagePath(relative_package_path))
+            continue;
+
+        out.push_back(BriefingSceneEntry{
+            .mission_slot = static_cast<std::uint16_t>(out.size()),
+            .scene_id = std::move(scene_id),
+            .display_label = std::move(display_label),
+            .relative_package_path = std::move(relative_package_path),
+            .prereq_slots = {},
+            .prereq_count = 0U,
+        });
+    }
+
+    return out;
 }
 
 BriefingRoomSession::BriefingRoomSession()

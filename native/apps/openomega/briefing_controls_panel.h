@@ -15,7 +15,7 @@
 
 namespace omega::app
 {
-inline constexpr std::size_t kMaxBriefingScenes = 16U;
+inline constexpr std::size_t kMaxBriefingScenes = 32U;
 inline constexpr std::size_t kMaxBriefingScenePrereqs = 4U;
 
 // Project-owned clean-room briefing scene metadata entry. Asserts no retail
@@ -67,6 +67,18 @@ struct BriefingSceneError final
 // (training_courtyard, dockyard_infiltration requiring slot 0, and
 // research_facility requiring slot 1). Strictly project-owned; zero retail IDs.
 [[nodiscard]] std::vector<BriefingSceneEntry> DefaultProjectBriefingScenes();
+
+// [any thread; reentrant] Builds clean-room unlocked briefing scene entries
+// for up to kMaxBriefingScenes valid, unique mounted level codes
+// (case-insensitive deduplication). Invalid or duplicate codes are skipped
+// deterministically; each valid code produces mission_slot = output index
+// (0..N-1), scene_id = lowercased ASCII level code,
+// display_label = "LEVEL " + uppercased ASCII level code,
+// relative_package_path = "level/" + lowercased ASCII level code + ".oocook",
+// and prereq_count = 0U (always unlocked). Strictly clean-room; asserts no
+// retail mission names, campaign order, or host filesystem layout.
+[[nodiscard]] std::vector<BriefingSceneEntry> BuildMountedLevelBriefingScenes(
+    std::span<const std::string> level_codes);
 
 // Owned UI/application session model for the Briefing Room campaign summary and
 // clean-room scene selector. Externally serialized on the owning game/UI thread;
