@@ -2636,6 +2636,40 @@ which needs no additional owner-side observation to design.
   x64 shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package contracts**, **577/577 Python
   tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
 
+## Wave 15 512-Draw / 480-Texture 1:1 VUM Residency, Slot-3 Per-Vertex Lighting & Grounded Jump (E-0154, 2026-12-17)
+
+- **512-Draw Render Capacity, Slot-3 Vertex-Color Pipeline, 480-Texture 1:1 VUM Lighting & Grounded Jump (`E-0154`):**
+  - Raises `kMaximumRenderMeshDrawsPerFrame` from `64` to `512` (keeping `RenderMeshDrawList` trivially
+    copyable and standard layout while pinning `kMaximumCanonicalLevelMeshesPerPage` at `63`;
+    `omega_render_mesh_draw_list_tests`, `omega_canonical_level_render_pages_tests`).
+  - Adds optional `std::span<const asset::Float3IR> vertex_colors{}` to `RenderMeshUploadView` with finite
+    and length validation plus overflow-safe logical-byte accounting (`0` extra bytes when empty;
+    `omega_render_mesh_pool_tests`), propagates `VumVisualMeshIR::colors` through `LevelRenderBridge`
+    (`BuildLevelRenderMeshes` and `BuildLevelVisualPreviewBatch`; `omega_level_render_bridge_tests`), adds a
+    slot-3 `float3 VertexColor : TEXCOORD3` vertex buffer and recompiled DXIL `mesh_textured.{vert,frag}`
+    shaders (`albedo.rgb * input.VertexColor * lambert`, default `{1,1,1}` when omitted) to `SdlGpuHost` with
+    pre-reserved `Impl` scratch buffers (`omega_sdl_gpu_mesh_smoke`, `omega_sdl_gpu_texture_smoke`).
+  - Adds opt-in grounded jump physics (`CharacterInput::jump_requested`, `CharacterControllerParams::jump_speed`
+    default `0.0F` with finite/non-negative validation, `dt > 0` launch guard, and mid-air double-jump
+    rejection) to `CharacterController` (`omega_character_controller_tests`).
+  - Updates `OmegaApp --3d-sandbox` to widen live ISO texture residency to `480` textures (default sandbox
+    pools `1024` meshes and `576` textures / `128 MiB`, preserving caller-tightened configs and keeping `.COL`
+    direct upload threshold at `40`), pipe provisional PS2 GS `VUM` per-vertex lighting colors through a
+    CRT-gamma ambient lift (`clamp(sqrt(c)*0.92 + 0.14, 0, 1.25)`) into slot-3 `vertex_colors` only for batches
+    that actually carry vertex colors, bind Spacebar -> Jump (`kSandboxJumpAction = 36`) and `F` / Left Click
+    -> Fire strictly inside `--3d-sandbox` (preserving non-sandbox 26-binding / 9-action Spacebar-fire contracts
+    and gating cover snap-in on `grounded`), and heap-box large `RenderMeshDrawList` / `RenderFramePacket`
+    scratch in `OmegaApp` and GPU smoke harnesses to keep MSVC Debug stack frames well within Windows thread
+    limits (`omega_3d_sandbox_app_tests`, `omega_app_capture_smoke`, `omega_canonical_level_viewer_app_tests`,
+    `omega_app_retail_presentation_smoke`).
+- **Wave 15 verification:** Independent adversarial review caught and closed 2 blocking, 3 important, and 4 nit
+  findings (including Debug stack-frame reduction verified via `dumpbin /UNWINDINFO`). Verified on
+  `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings), **162/162 Debug
+  CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror
+  -Wno-missing-field-initializers` syntax checks (7/7 modified portable C++ units pass), MSVC Release x64
+  shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package contracts**, **577/577 Python
+  tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
+
 
 
 
