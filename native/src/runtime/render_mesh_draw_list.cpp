@@ -161,6 +161,11 @@ std::expected<void, RenderMeshDrawListError> RenderMeshDrawList::Assign(
             return std::unexpected(Error(RenderMeshDrawListErrorCode::NonFiniteTransform));
         if (!IsValidRasterMode(command.raster_mode))
             return std::unexpected(Error(RenderMeshDrawListErrorCode::InvalidRasterMode));
+        if (!IsFinite(command.cutout_fade.center) ||
+            !std::isfinite(command.cutout_fade.radius) || command.cutout_fade.radius < 0.0F)
+        {
+            return std::unexpected(Error(RenderMeshDrawListErrorCode::InvalidCutoutFade));
+        }
     }
     // Commands are trivially copyable. Move before clearing the tail so a
     // self-referential subspan can still supply its last active command.

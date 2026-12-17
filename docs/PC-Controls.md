@@ -199,6 +199,21 @@ diagnostic scores and checkpoint masks for recognized levels follow the active
 level's stable slot. Existing standalone progress stays at slot 0. Unknown level
 codes and fallback arenas for failed mounts cannot overwrite mounted progress.
 
+### Visibility in follow mode
+
+Some visible surfaces are missing from the collision mesh. The follow
+camera first respects physical walls, then checks the sight lines to
+the focus point and the player's body. If scenery blocks both, the camera
+can move closer along the same line. The checks use the base texture's
+transparency. Fine detail can differ from the filtered image on screen.
+
+When foliage touches the player, moving closer can make the obstruction
+worse. In offline mounted follow mode, the PC renderer fades nearby
+foreground cutout materials within two player radii. The effect also
+applies to other cutout materials such as grates. It leaves solid
+materials, free flight and inspection alone. Some partial obstructions
+remain visible. Neither adjustment changes the player's collision mesh.
+
 ### Resume offline play on PC
 
 With an enabled controller and PC storage, click **R3** while playing.

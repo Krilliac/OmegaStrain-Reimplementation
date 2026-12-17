@@ -228,6 +228,107 @@ void TestGridParityAgainstBruteForce()
         "BVH Raycast matches brute-force reference 100% across 120 rays with unit normals");
 }
 
+void TestFilteredRaycastAcceptanceAndBarycentrics()
+{
+    // Deliberately unsorted depths, including two coincident triangles: original indices
+    // must survive BVH ordering, and rejected foreground hits must not shorten the ray.
+    constexpr std::array<float, 5U> distances{9.0F, 2.0F, 5.0F, 5.0F, 7.0F};
+    std::vector<CollisionTriangle> triangles;
+    for (const float distance : distances)
+    {
+        const float z = 10.0F - distance;
+        triangles.push_back(CollisionTriangle{
+            .a = {0.0F, 0.0F, z}, .b = {4.0F, 0.0F, z}, .c = {0.0F, 2.0F, z}});
+    }
+
+    struct FilterContext
+    {
+        std::uint32_t accepted_mask;
+        float expected_u = 0.25F;
+        float expected_v = 0.5F;
+        mutable std::uint32_t calls = 0U;
+        mutable bool barycentrics_match = true;
+    };
+    const omega::gameplay::SpatialHitFilter filter =
+        [](const void* raw, const std::uint32_t index, const float u, const float v) noexcept {
+            const auto& context = *static_cast<const FilterContext*>(raw);
+            ++context.calls;
+            context.barycentrics_match = context.barycentrics_match &&
+                Near(u, context.expected_u) && Near(v, context.expected_v);
+            return index < 5U && (context.accepted_mask & (1U << index)) != 0U;
+        };
+
+    for (const std::uint32_t leaf_size : {1U, 4U, 64U})
+    {
+        const auto built = BuildSpatialBvh(triangles, SpatialBvhBuildOptions{.leaf_size = leaf_size});
+        Check(built.has_value(), "filtered layered triangle fixture builds");
+        if (!built)
+            continue;
+        const Float3IR origin{1.0F, 1.0F, 10.0F};
+        const Float3IR direction{0.0F, 0.0F, -2.0F};
+        const auto ordinary = built->Raycast(origin, direction, 10.0F);
+        Check(ordinary && ordinary->triangle_index == 1U && Near(ordinary->distance, 2.0F),
+            "ordinary raycast selects foreground despite unsorted input");
+        Check(built->RaycastFiltered(origin, direction, 10.0F, nullptr, nullptr) == ordinary,
+            "null filter exactly matches ordinary raycast");
+
+        const FilterContext opaque{.accepted_mask = 0x1FU};
+        Check(built->RaycastFiltered(origin, direction, 10.0F, filter, &opaque) == ordinary,
+            "accept-all filter exactly matches ordinary raycast");
+        Check(opaque.calls > 0U && opaque.barycentrics_match,
+            "filter receives b and c weights u=1/4, v=1/2");
+
+        const FilterContext behind{.accepted_mask = 0x1DU}; // Reject index 1 only.
+        const auto hit = built->RaycastFiltered(origin, direction, 10.0F, filter, &behind);
+        Check(hit && hit->triangle_index == 2U && Near(hit->distance, 5.0F) &&
+                  Near(hit->normal.x, 0.0F) && Near(hit->normal.y, 0.0F) && Near(hit->normal.z, 1.0F),
+            "rejected foreground exposes nearest accepted hit with lowest-index tie and unit normal");
+        Check(behind.calls > 0U && behind.barycentrics_match,
+            "accepted and rejected hits receive correct barycentrics");
+
+        const FilterContext second_tie{.accepted_mask = 1U << 3U};
+        const auto tied = built->RaycastFiltered(origin, direction, 5.0F, filter, &second_tie);
+        Check(tied && tied->triangle_index == 3U && Near(tied->distance, 5.0F),
+            "rejecting lower-index tie allows accepted coincident triangle at inclusive distance limit");
+        Check(!built->RaycastFiltered(origin, direction, 4.75F, filter, &second_tie),
+            "accepted triangle beyond distance limit misses despite rejected foreground");
+
+        const FilterContext transparent{.accepted_mask = 0U};
+        Check(!built->RaycastFiltered(origin, direction, 10.0F, filter, &transparent) &&
+                  transparent.calls > 0U && transparent.barycentrics_match,
+            "reject-all transparent layers produce a miss");
+        Check(built->Raycast(origin, direction, 10.0F) == ordinary,
+            "filtered queries preserve subsequent ordinary raycast");
+
+        // Exact triangle vertices independently identify the callback's b/c weight order.
+        for (const auto& sample : std::array<std::array<float, 4U>, 3U>{{
+                 {0.0F, 0.0F, 0.0F, 0.0F},
+                 {4.0F, 0.0F, 1.0F, 0.0F},
+                 {0.0F, 2.0F, 0.0F, 1.0F}}})
+        {
+            const FilterContext vertex{
+                .accepted_mask = 1U, .expected_u = sample[2], .expected_v = sample[3]};
+            const auto vertex_hit = built->RaycastFiltered(
+                {sample[0], sample[1], 10.0F}, direction, 10.0F, filter, &vertex);
+            Check(vertex_hit && vertex_hit->triangle_index == 0U && Near(vertex_hit->distance, 9.0F) &&
+                      vertex.calls > 0U && vertex.barycentrics_match,
+                "filtered raycast includes vertices with exact a/b/c barycentric weights");
+        }
+
+        const FilterContext unused{.accepted_mask = 0x1FU};
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        Check(!built->RaycastFiltered({8.0F, 8.0F, 10.0F}, direction, 10.0F, filter, &unused) &&
+                  !built->RaycastFiltered(origin, {0.0F, 0.0F, 0.0F}, 10.0F, filter, &unused) &&
+                  !built->RaycastFiltered(origin, direction, nan, filter, &unused) && unused.calls == 0U,
+            "geometric miss and invalid rays do not invoke acceptance filter");
+    }
+
+    const FilterContext unused{.accepted_mask = 0x1FU};
+    Check(!SpatialBvh{}.RaycastFiltered(
+              {1.0F, 1.0F, 10.0F}, {0.0F, 0.0F, -1.0F}, 10.0F, filter, &unused) && unused.calls == 0U,
+        "empty filtered BVH misses without invoking callback");
+}
+
 void TestEdgeCasesSpatialMeshAndValidation()
 {
     // Empty BVH: builds cleanly and returns empty/miss.
@@ -368,6 +469,7 @@ void TestEdgeCasesSpatialMeshAndValidation()
 int main()
 {
     TestGridParityAgainstBruteForce();
+    TestFilteredRaycastAcceptanceAndBarycentrics();
     TestEdgeCasesSpatialMeshAndValidation();
 
     if (g_failures != 0)

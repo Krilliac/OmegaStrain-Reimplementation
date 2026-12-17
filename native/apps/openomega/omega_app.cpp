@@ -4061,19 +4061,24 @@ OmegaApp::SandboxFollowCameraRig OmegaApp::ComputeClippedSandboxFollowRig(
     };
     probe_ray(torso_origin);
 
-    if (!(best_frac < 1.0))
-        return rig;
-
-    const float hit_dist = static_cast<float>(best_frac * dist);
-    const float safe_margin = std::min(0.75F, hit_dist * 0.5F);
-    const float pulled_dist =
-        (hit_dist > 1e-4F) ? std::max(0.0F, hit_dist - safe_margin) : 1e-3F;
-    rig.clipped = true;
-    rig.eye = asset::Float3IR{
-        .x = target.x + ray_dir.x * pulled_dist,
-        .y = target.y + ray_dir.y * pulled_dist,
-        .z = target.z + ray_dir.z * pulled_dist,
-    };
+    if (best_frac < 1.0)
+    {
+        const float hit_dist = static_cast<float>(best_frac * dist);
+        const float safe_margin = std::min(0.75F, hit_dist * 0.5F);
+        const float pulled_dist =
+            (hit_dist > 1e-4F) ? std::max(0.0F, hit_dist - safe_margin) : 1e-3F;
+        rig.clipped = true;
+        rig.eye = asset::Float3IR{
+            .x = target.x + ray_dir.x * pulled_dist,
+            .y = target.y + ray_dir.y * pulled_dist,
+            .z = target.z + ray_dir.z * pulled_dist,
+        };
+    }
+    if (const auto closer = sb.camera_geometry.ShortenArm(target, player_pos, rig.eye))
+    {
+        rig.eye = *closer;
+        rig.clipped = true;
+    }
     return rig;
 }
 
@@ -5387,6 +5392,16 @@ OmegaApp::BuildSandbox3DScenePresentation(
             loaded_assets->vum_render_batches,
             [&](const float yaw) { return ComputeClippedSandboxFollowRig(sandbox, yaw); },
             can_walk);
+    }
+
+    // Keep the automatic heading selection independent of the follow camera's
+    // extra visibility probes. Use only successfully published visual batches.
+    if (loaded_assets && sandbox.HasMountedGeometry() && sandbox.uses_provisional_vum_visual_meshes)
+    {
+        sandbox.camera_geometry = MountedCameraGeometry::Build(loaded_assets->vum_render_batches,
+            loaded_assets->environment_textures, sandbox.loaded_level_texture_count);
+        if (sandbox.camera_geometry.empty() && log != nullptr)
+            log->Warning("sandbox_3d", "visual camera probes unavailable, using collision geometry");
     }
 
     // Initialize project-authored multi-phase MissionGraphRuntime DAG from the
@@ -14473,6 +14488,11 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 std::string{"3D sandbox draw-command scratch allocation failed"});
         }
     }
+    // Mounted visual batches are already in world space. Keep the near
+    // cutaway off inspection, free flight, co-op and all actor draws.
+    const bool fade_foreground = sandbox.view_mode == Sandbox3DViewMode::Diagnostics &&
+        sandbox.camera_mode == Sandbox3DCameraMode::ThirdPersonFollow &&
+        !mp_host_port_ && !mp_join_target_ && !sandbox.camera_geometry.empty();
     for (std::size_t i = 0U; i < sandbox.environment_mesh_count; ++i)
     {
         const auto composed = runtime::ComposeObjectToClip(
@@ -14498,6 +14518,10 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             .color = sandbox.environment_colors[i],
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
             .texture = draw_tex,
+            .cutout_fade = fade_foreground && sandbox.camera_geometry.IsCutout(tex_idx)
+                ? runtime::RenderMeshCutoutFade{sandbox.player_state.position,
+                      2.0F * sandbox.player_params.radius}
+                : runtime::RenderMeshCutoutFade{},
         });
     }
 

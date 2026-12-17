@@ -825,14 +825,23 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
     {
         const runtime::RenderMeshDrawCommand& draw = draw_commands[index];
         const ResolvedMeshDraw& resolved = resolved_draws[index];
-        const std::array<float, 16U> matrix = ToShaderMatrix(draw.object_to_clip);
-        SDL_PushGPUVertexUniformData(
-            commands, 0U, matrix.data(), static_cast<std::uint32_t>(sizeof(matrix)));
-
         const bool use_textured =
             draw.raster_mode == runtime::RenderMeshRasterMode::Fill &&
             resolved.albedo.texture != nullptr && textured_pipeline != nullptr &&
             sampler != nullptr;
+        // The flat pipeline still reads just the matrix. Always send the
+        // complete textured block, including zero radius on ordinary draws.
+        struct Uniforms
+        {
+            std::array<float, 16U> matrix;
+            std::array<float, 4U> cutout_fade;
+        };
+        static_assert(sizeof(Uniforms) == 80U);
+        const auto& fade = draw.cutout_fade;
+        const Uniforms uniforms{ToShaderMatrix(draw.object_to_clip),
+            {fade.center.x, fade.center.y, fade.center.z, fade.radius}};
+        SDL_PushGPUVertexUniformData(commands, 0U, &uniforms,
+            static_cast<std::uint32_t>(use_textured ? sizeof(uniforms) : sizeof(uniforms.matrix)));
         SDL_GPUGraphicsPipeline* pipeline =
             use_textured ? textured_pipeline
                          : (draw.raster_mode == runtime::RenderMeshRasterMode::Fill

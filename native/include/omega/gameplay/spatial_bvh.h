@@ -85,6 +85,11 @@ struct SpatialRaycastHit final
         const SpatialRaycastHit&, const SpatialRaycastHit&) noexcept = default;
 };
 
+// Borrowed callback/context; neither is retained or owned by the BVH. u and v are the
+// barycentric weights of triangle vertices b and c (not texture coordinates).
+using SpatialHitFilter = bool (*)(const void* context, std::uint32_t triangle_index,
+    float u, float v) noexcept;
+
 class SpatialBvh final
 {
 public:
@@ -113,9 +118,24 @@ public:
     [[nodiscard]] std::optional<SpatialRaycastHit> Raycast(const asset::Float3IR& origin,
         const asset::Float3IR& direction, float max_distance) const noexcept;
 
+    // [any thread; reentrant] Allocation-free Raycast with a borrowed synchronous filter.
+    // Rejected hits do not shorten the search. nullptr accept is equivalent to Raycast.
+    // The caller keeps context alive during the query and synchronizes any callback state;
+    // the callback may issue nested queries but must not mutate or destroy this BVH.
+    [[nodiscard]] std::optional<SpatialRaycastHit> RaycastFiltered(const asset::Float3IR& origin,
+        const asset::Float3IR& direction, float max_distance, SpatialHitFilter accept,
+        const void* context) const noexcept;
+
 private:
     friend std::expected<SpatialBvh, SpatialBvhError> BuildSpatialBvh(
         std::span<const CollisionTriangle>, const SpatialBvhBuildOptions&) noexcept;
+
+    // Borrows all inputs; owns only local query state. No allocation, retained state, or moves.
+    // [any thread; reentrant] Compile-time specialization removes filter dispatch from Raycast.
+    template <bool Filtered>
+    [[nodiscard]] std::optional<SpatialRaycastHit> RaycastImpl(const asset::Float3IR& origin,
+        const asset::Float3IR& direction, float max_distance, SpatialHitFilter accept,
+        const void* context) const noexcept;
 
     std::vector<CollisionTriangle> triangles_;
     std::vector<std::uint32_t> ordered_indices_;

@@ -1131,6 +1131,132 @@ enum class CheckerSwatch
     return 0;
 }
 
+// Reuse the fog case's resident z=0 textured quad and unfogged perspective
+// control. W=z+10 is constant across this quad but varies with object depth:
+// a center at z=+1/8 is behind it, while z=-1/8 is in front of it.
+[[nodiscard]] int RunNearForegroundFadeReadbacks(omega::app::SdlGpuHost& host,
+    omega::runtime::RenderFramePacket& packet,
+    const omega::asset::Matrix4x4IR& transform,
+    const omega::runtime::RenderMeshHandle mesh,
+    const omega::runtime::RenderTextureHandle texture,
+    const std::array<omega::runtime::RenderClearColorRgba8, 64U>& baseline)
+{
+    auto projection = transform;
+    const auto readback = [&](const omega::runtime::RenderMeshCutoutFade fade)
+        -> std::expected<std::array<omega::runtime::RenderClearColorRgba8, 64U>, std::string>
+    {
+        const std::array commands{
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = mesh,
+                .object_to_clip = projection,
+                .color = {.red = 255U, .green = 0U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = texture,
+                .cutout_fade = fade,
+            },
+        };
+        // Assign directly into the heap-owned packet; another capacity-sized
+        // draw list temporary can exhaust the MSVC Debug stack.
+        if (!packet.mesh_draw_list.Assign(commands))
+            return std::unexpected(std::string("foreground fade draw-list assignment failed"));
+        const auto before = host.Snapshot();
+        auto result =
+            omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+        if (result && host.Snapshot() != before)
+            return std::unexpected(std::string("foreground fade readback mutated production state"));
+        return result;
+    };
+
+    constexpr omega::runtime::RenderMeshCutoutFade kForegroundFade{
+        .center = {.x = 0.0F, .y = 0.0F, .z = 0.125F}, .radius = 0.8F,
+    };
+    auto faded = readback(kForegroundFade);
+    if (!faded)
+        return Fail("foreground fade enabled readback failed", faded.error());
+    // At 8x8 pixel centers the four innermost samples are (+/-1/8,+/-1/8,0),
+    // distance sqrt(3)/8 < radius/2 from the center. The 28 outermost samples
+    // have |x| or |y| = 7/8 > radius. These assertions avoid feather/dither
+    // thresholds and triangle edges; clear color proves actual pixel discard.
+    for (std::size_t y = 0U; y < 8U; ++y)
+    {
+        for (std::size_t x = 0U; x < 8U; ++x)
+        {
+            const std::size_t index = y * 8U + x;
+            if ((x == 3U || x == 4U) && (y == 3U || y == 4U) &&
+                (*faded)[index] != packet.clear_color)
+                return Fail("foreground fade inner pixels did not expose the clear color");
+            if ((x == 0U || x == 7U || y == 0U || y == 7U) &&
+                (*faded)[index] != baseline[index])
+                return Fail("foreground fade changed pixels outside its sphere");
+        }
+    }
+
+    // These four samples have the same object-space distance in the feather.
+    // Ordered coverage must leave a stable mixture of holes and solid texels.
+    unsigned clear_samples = 0U;
+    for (const auto index : {18U, 21U, 42U, 45U})
+    {
+        if ((*faded)[index] == packet.clear_color)
+            ++clear_samples;
+        else if ((*faded)[index] != baseline[index])
+            return Fail("foreground fade blended a surviving texel");
+    }
+    const auto repeat = readback(kForegroundFade);
+    if (!repeat || *repeat != *faded || clear_samples == 0U || clear_samples == 4U)
+        return Fail("foreground fade did not produce stable partial coverage");
+
+    const std::array unaffected_fades{
+        // Disable immediately after the active draw to catch stale fade uniforms.
+        omega::runtime::RenderMeshCutoutFade{
+            .center = kForegroundFade.center, .radius = 0.0F},
+        omega::runtime::RenderMeshCutoutFade{},
+        // Geometry behind the center and geometry at exactly its depth stay opaque.
+        omega::runtime::RenderMeshCutoutFade{
+            .center = {.x = 0.0F, .y = 0.0F, .z = -0.125F}, .radius = 0.8F},
+        omega::runtime::RenderMeshCutoutFade{
+            .center = {.x = 0.0F, .y = 0.0F, .z = 0.0F}, .radius = 0.8F},
+        omega::runtime::RenderMeshCutoutFade{
+            .center = {.x = 3.0F, .y = 0.0F, .z = 0.125F}, .radius = 0.8F},
+    };
+    constexpr std::array<std::string_view, 5U> phases{
+        "radius-zero", "default-restored", "behind", "equal-depth", "outside"};
+    for (std::size_t index = 0U; index < unaffected_fades.size(); ++index)
+    {
+        auto unchanged = readback(unaffected_fades[index]);
+        if (!unchanged)
+            return Fail("foreground fade control readback failed", unchanged.error());
+        if (*unchanged != baseline)
+        {
+            std::cerr << "omega_sdl_gpu_mesh_smoke: foreground fade " << phases[index]
+                      << " control changed default-disabled pixels\n";
+            return 1;
+        }
+    }
+    // Shear view depth by x, so w = z + 10 + x crosses the focus depth
+    // within the quad. Inner samples stay well inside the fade sphere.
+    projection.row_major[8U] = projection.row_major[10U];
+    projection.row_major[12U] = 1.0F;
+    const auto sloped_control = readback({});
+    const auto sloped = readback({.center = {}, .radius = 1.0F});
+    if (!sloped || !sloped_control)
+        return Fail("sloped foreground fade readback failed");
+    for (const auto row : {3U, 4U})
+    {
+        const auto left = row * 8U + 3U;
+        const auto right = left + 1U;
+        if ((*sloped_control)[left] == packet.clear_color ||
+            (*sloped_control)[right] == packet.clear_color ||
+            (*sloped)[left] != packet.clear_color ||
+            (*sloped)[right] != (*sloped_control)[right])
+            return Fail("sloped foreground fade failed the per-pixel depth boundary");
+    }
+    std::cout << "omega_sdl_gpu_mesh_smoke: foreground cutout fade passed driver=direct3d12"
+                 " sloped=passed feather=passed"
+                 " inner=4 exterior=28 behind=passed equal_depth=passed outside=passed"
+                 " radius_zero=passed default_restored=passed\n";
+    return 0;
+}
+
 // Atmospheric depth fog readback proof.
 //
 // Renders the same bright white textured quad under three transforms against a solid white 8x8
@@ -1342,6 +1468,11 @@ enum class CheckerSwatch
             return Fail("far perspective quad did not match expected linear depth-fog blend");
         }
     }
+
+    if (const int fade_result = RunNearForegroundFadeReadbacks(
+            host, packet, near_mvp, *quad, *white_texture, *near_readback);
+        fade_result != 0)
+        return fade_result;
 
     if (auto released = host.ReleaseRenderMesh(*quad); !released)
         return Fail("atmospheric depth fog quad release failed", released.error());

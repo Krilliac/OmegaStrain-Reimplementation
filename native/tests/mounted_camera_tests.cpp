@@ -1,0 +1,280 @@
+#include "camera_alpha.h"
+#include "mounted_camera_geometry.h"
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace
+{
+using omega::app::CameraAlphaCovers;
+using omega::app::MountedCameraGeometry;
+using omega::asset::Float3IR;
+int failures = 0;
+
+void Check(bool condition, std::string_view message)
+{
+    if (!condition)
+    {
+        std::cerr << "FAILED: " << message << '\n';
+        ++failures;
+    }
+}
+
+struct Batch
+{
+    std::vector<Float3IR> positions;
+    std::vector<std::array<float, 2>> uvs;
+    std::vector<std::uint32_t> indices;
+    std::size_t texture_slot{};
+};
+
+struct Surface
+{
+    struct Base
+    {
+        std::uint32_t width{}, height{};
+        std::span<const std::uint8_t> rgba8_pixels;
+    } base;
+};
+
+Batch Face(float z, std::size_t slot = 0U, float u = 0.25F)
+{
+    return {{{-2.0F, -2.0F, z}, {2.0F, -2.0F, z}, {0.0F, 2.0F, z}},
+        {{u, 0.5F}, {u, 0.5F}, {u, 0.5F}}, {0U, 1U, 2U}, slot};
+}
+
+void CheckDistance(const MountedCameraGeometry& geometry, float expected,
+    std::string_view message, Float3IR from = {}, Float3IR to = {0.0F, 0.0F, 10.0F})
+{
+    const auto distance = geometry.Distance(from, to);
+    Check(distance && std::isfinite(*distance) && std::fabs(*distance - expected) <= 1e-5F,
+        message);
+}
+
+void AlphaCentersSeamsAndWrap()
+{
+    const std::array<std::uint8_t, 4> diagonal{255U, 0U, 0U, 255U};
+    Check(CameraAlphaCovers(diagonal, 2U, 2U, 0.25, 0.25), "top-left texel center");
+    Check(!CameraAlphaCovers(diagonal, 2U, 2U, 0.75, 0.25), "top-right transparent center");
+    Check(!CameraAlphaCovers(diagonal, 2U, 2U, 0.25, 0.75), "bottom-left transparent center");
+    Check(CameraAlphaCovers(diagonal, 2U, 2U, 0.75, 0.75), "bottom-right texel center");
+    for (double coordinate : {-100.0, -1.0, 0.0, 1.0, 100.0})
+    {
+        Check(CameraAlphaCovers(diagonal, 2U, 2U, coordinate, 0.25), "horizontal repeat seam");
+        Check(CameraAlphaCovers(diagonal, 2U, 2U, 0.25, coordinate), "vertical repeat seam");
+    }
+    Check(CameraAlphaCovers(diagonal, 2U, 2U, -0.75, 1.25), "negative and positive center wrap");
+    Check(!CameraAlphaCovers(diagonal, 2U, 2U, -0.25, -0.75), "transparent wrapped center");
+    Check(CameraAlphaCovers(diagonal, 2U, 2U,
+        std::numeric_limits<double>::max(), -std::numeric_limits<double>::max()),
+        "largest finite coordinates reduce before scaling");
+    const std::array<std::uint8_t, 4> corner{255U, 0U, 0U, 0U};
+    Check(CameraAlphaCovers(corner, 2U, 2U, 0.0, 0.0), "four-way seam averages to exactly 63.75");
+    Check(CameraAlphaCovers(corner, 2U, 2U, -std::numeric_limits<double>::denorm_min(), 0.0),
+        "tiny negative coordinate rounding to repeat seam stays in bounds");
+}
+
+void AlphaThresholdAndInvalidInputs()
+{
+    const std::array<std::uint8_t, 2> ramp{0U, 255U};
+    // The quarter interpolation is exactly 255 / 4, the coverage boundary.
+    Check(CameraAlphaCovers(ramp, 2U, 1U, 0.375, 0.5), "inclusive bilinear threshold");
+    Check(!CameraAlphaCovers(ramp, 2U, 1U, std::nextafter(0.375, 0.0), 0.5),
+        "one double step below threshold remains transparent");
+    Check(CameraAlphaCovers(ramp, 2U, 1U, std::nextafter(0.375, 1.0), 0.5),
+        "one double step above threshold covers");
+    const std::array<std::uint8_t, 1> below{63U}, above{64U};
+    Check(!CameraAlphaCovers(below, 1U, 1U, -25.5, 40.0), "one-pixel alpha 63 rejected");
+    Check(CameraAlphaCovers(above, 1U, 1U, -25.5, 40.0), "one-pixel alpha 64 accepted");
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    for (double coordinate : {nan, inf, -inf})
+    {
+        Check(!CameraAlphaCovers(above, 1U, 1U, coordinate, 0.5), "nonfinite u rejected");
+        Check(!CameraAlphaCovers(above, 1U, 1U, 0.5, coordinate), "nonfinite v rejected");
+    }
+    Check(!CameraAlphaCovers({}, 1U, 1U, 0.5, 0.5), "empty alpha span rejected");
+    Check(!CameraAlphaCovers(ramp, 1U, 1U, 0.5, 0.5), "oversized alpha span rejected");
+    Check(!CameraAlphaCovers(above, 2U, 1U, 0.5, 0.5), "short alpha span rejected");
+    for (std::uint32_t invalid : {0U, 513U, std::numeric_limits<std::uint32_t>::max()})
+    {
+        Check(!CameraAlphaCovers(above, invalid, 1U, 0.5, 0.5), "invalid alpha width rejected");
+        Check(!CameraAlphaCovers(above, 1U, invalid, 0.5, 0.5), "invalid alpha height rejected");
+    }
+    const std::vector<std::uint8_t> maximum(512U * 512U, 64U);
+    Check(CameraAlphaCovers(maximum, 512U, 512U, 0.5, 0.5), "maximum alpha dimensions accepted");
+}
+
+void GeometryCoverageAndDistance()
+{
+    const std::array<std::uint8_t, 8> cutout{0U, 0U, 0U, 0U, 0U, 0U, 0U, 255U};
+    const std::array<std::uint8_t, 4> solid{0U, 0U, 0U, 255U};
+    const std::array<Surface, 2> surfaces{{{{2U, 1U, cutout}}, {{1U, 1U, solid}}}};
+    std::array batches{Face(2.0F), Face(6.0F, 1U)};
+    const auto gap = MountedCameraGeometry::Build(batches, surfaces, 2U);
+    Check(!gap.empty(), "visual triangles produce a camera index");
+    CheckDistance(gap, 6.0F, "transparent foreground continues to solid behind");
+    CheckDistance(gap, 4.0F, "reverse segment hits solid first", {0.0F, 0.0F, 10.0F}, {});
+    Check(!gap.Distance({}, {0.0F, 0.0F, 5.0F}), "solid beyond segment is excluded");
+    batches = {Face(6.0F), Face(2.0F, 1U)};
+    CheckDistance(MountedCameraGeometry::Build(batches, surfaces, 2U), 2.0F,
+        "solid foreground wins over transparent background");
+    batches = {Face(2.0F, 0U, 0.75F), Face(6.0F, 1U)};
+    CheckDistance(MountedCameraGeometry::Build(batches, surfaces, 2U), 2.0F,
+        "opaque texel in mixed cutout occludes");
+    batches[0].uvs = {{0.25F, 0.5F}, {0.25F, 0.5F}, {0.75F, 0.5F}};
+    CheckDistance(MountedCameraGeometry::Build(batches, surfaces, 2U), 2.0F,
+        "barycentric UV interpolation reaches covered half-alpha texel blend");
+    batches = {Face(2.0F), Face(6.0F)};
+    Check(!MountedCameraGeometry::Build(batches, surfaces, 2U).Distance({}, {0.0F, 0.0F, 10.0F}),
+        "all transparent faces leave the segment clear");
+    for (std::size_t missing : std::array<std::size_t, 2>{2U, std::numeric_limits<std::size_t>::max()})
+    {
+        batches[0].texture_slot = missing;
+        CheckDistance(MountedCameraGeometry::Build(batches, surfaces, 2U), 2.0F,
+            "unresident texture slot uses solid neutral fallback");
+    }
+    Check(!gap.Distance({}, {}), "zero-length segment misses");
+    Check(!gap.Distance({10.0F, 0.0F, 0.0F}, {10.0F, 0.0F, 10.0F}), "off-triangle ray misses");
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for (float value : {nan, inf, -inf})
+    {
+        Check(!gap.Distance({value, 0.0F, 0.0F}, {0.0F, 0.0F, 10.0F}), "nonfinite origin misses");
+        Check(!gap.Distance({}, {0.0F, 0.0F, value}), "nonfinite endpoint misses");
+        auto bad = std::array{Face(2.0F)};
+        bad[0].uvs[0][0] = value;
+        Check(!MountedCameraGeometry::Build(bad, surfaces, 2U).Distance({}, {0.0F, 0.0F, 10.0F}),
+            "nonfinite cutout UV cannot cover a hit");
+    }
+    CheckDistance(gap, 1.0F, "distance measured from nonzero origin",
+        {0.0F, 0.0F, 5.0F}, {0.0F, 0.0F, 6.0F});
+    const std::array fractional{Face(1.234375F, 1U)};
+    CheckDistance(MountedCameraGeometry::Build(fractional, surfaces, 2U), 1.234375F,
+        "fractional world distance keeps precision");
+}
+
+void GeometryInvalidInputsAndBounds()
+{
+    const std::array<std::uint8_t, 4> solid{0U, 0U, 0U, 255U};
+    const std::array<Surface, 1> surfaces{{{{1U, 1U, solid}}}};
+    const std::array batches{Face(2.0F)};
+    const MountedCameraGeometry empty;
+    Check(empty.empty() && !empty.Distance({}, {0.0F, 0.0F, 10.0F}), "default index requests fallback");
+    Check(MountedCameraGeometry::Build(std::vector<Batch>{}, surfaces, 1U).empty(), "no batches fallback");
+    Check(MountedCameraGeometry::Build(batches, surfaces, 0U).empty(), "zero resident fallback");
+    Check(MountedCameraGeometry::Build(batches, surfaces, 2U).empty(), "resident exceeds surfaces fallback");
+    std::vector<Surface> many(1025U, surfaces[0]);
+    Check(!MountedCameraGeometry::Build(batches, many, 1024U).empty(), "maximum resident slots accepted");
+    Check(MountedCameraGeometry::Build(batches, many, 1025U).empty(), "too many resident slots fallback");
+    for (int mode = 0; mode < 5; ++mode)
+    {
+        auto bad = batches;
+        if (mode == 0) bad[0].indices.clear();
+        if (mode == 1) bad[0].indices.push_back(0U);
+        if (mode == 2) bad[0].uvs.pop_back();
+        if (mode == 3) bad[0].indices[2] = 3U;
+        if (mode == 4) bad[0].indices[0] = std::numeric_limits<std::uint32_t>::max();
+        Check(MountedCameraGeometry::Build(bad, surfaces, 1U).empty(), "invalid batch requests fallback");
+    }
+    for (float value : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()})
+    {
+        auto bad = batches;
+        bad[0].positions[0].x = value;
+        Check(MountedCameraGeometry::Build(bad, surfaces, 1U).empty(), "nonfinite geometry fallback");
+    }
+    for (int mode = 0; mode < 6; ++mode)
+    {
+        auto bad = surfaces;
+        if (mode == 0) bad[0].base.width = 0U;
+        if (mode == 1) bad[0].base.height = 0U;
+        if (mode == 2) bad[0].base.width = 513U;
+        if (mode == 3) bad[0].base.height = 513U;
+        if (mode == 4) bad[0].base.rgba8_pixels = std::span(solid).first(3U);
+        if (mode == 5) bad[0].base.width = 2U;
+        Check(MountedCameraGeometry::Build(batches, bad, 1U).empty(), "invalid surface fallback");
+    }
+    auto too_many_faces = batches;
+    too_many_faces[0].indices.resize((512U * 1024U + 1U) * 3U);
+    Check(MountedCameraGeometry::Build(too_many_faces, surfaces, 1U).empty(), "triangle count bound fallback");
+
+    // Reuse one source image: only the owned alpha copies consume the mask budget.
+    std::vector<std::uint8_t> rgba(512U * 512U * 4U, 255U);
+    rgba[3] = 0U;
+    std::vector<Surface> masks(65U, Surface{{512U, 512U, rgba}});
+    Check(!MountedCameraGeometry::Build(batches, masks, 64U).empty(), "exact 16 MiB alpha budget accepted");
+    Check(MountedCameraGeometry::Build(batches, masks, 65U).empty(), "excess alpha budget fallback");
+}
+
+void VisualFollowArm()
+{
+    const std::array<std::uint8_t, 8> alpha{0U, 0U, 0U, 0U, 0U, 0U, 0U, 255U};
+    const std::array<Surface, 1> surfaces{{{{2U, 1U, alpha}}}};
+    const auto index = [&](const Batch& batch) {
+        return MountedCameraGeometry::Build(std::array{batch}, surfaces, 1U);
+    };
+    const Float3IR target{}, body{0.0F, -0.5F, 0.0F}, eye{0.0F, 0.0F, 10.0F};
+    auto solid = index(Face(8.0F, 0U, 0.75F));
+    const auto corrected = solid.ShortenArm(target, body, eye);
+    Check(corrected && *corrected == Float3IR{0.0F, 0.0F, 7.25F} &&
+            !solid.Distance(body, *corrected) && !solid.Distance(target, *corrected),
+        "a foreground visual obstruction shortens the arm without turning it");
+    Check(!solid.ShortenArm(target, body, {0.0F, 0.0F, 5.0F}),
+        "visual probing never extends a collision-shortened arm");
+    Check(!index(Face(8.0F)).ShortenArm(target, body, eye),
+        "a clear texel leaves the original camera in place");
+    Check(!index(Face(2.0F, 0U, 0.75F)).ShortenArm(target, body, eye),
+        "surfaces touching the actor cannot pull the eye inside the character");
+    auto narrow = Face(8.0F, 0U, 0.75F);
+    for (auto& point : narrow.positions)
+        point.y *= 0.01F;
+    const auto post = index(narrow);
+    Check(post.Distance(target, eye) && !post.Distance(body, eye) &&
+            !post.ShortenArm(target, body, eye),
+        "a narrow post across only the focus point leaves the camera in place");
+}
+
+void GeometryOwnsSources()
+{
+    MountedCameraGeometry geometry;
+    {
+        std::vector<std::uint8_t> pixels{0U, 0U, 0U, 0U, 0U, 0U, 0U, 255U};
+        std::vector<Surface> surfaces{{{2U, 1U, pixels}}};
+        std::vector<Batch> batches{Face(2.0F)};
+        // At x = 0, barycentric u is .25 (transparent texel center).
+        // At x = .5, u is .375 (the inclusive coverage threshold).
+        batches[0].uvs = {{0.0F, 0.5F}, {1.0F, 0.5F}, {0.0F, 0.5F}};
+        geometry = MountedCameraGeometry::Build(batches, surfaces, 1U);
+        pixels[3] = 255U;
+        pixels[7] = 0U;
+        batches[0].positions.clear();
+        batches[0].uvs.clear();
+        batches[0].indices.clear();
+    }
+    Check(!geometry.empty(), "index survives released batch and image storage");
+    Check(!geometry.Distance({}, {0.0F, 0.0F, 10.0F}), "owned transparent alpha survives source mutation");
+    CheckDistance(geometry, 2.0F, "owned opaque alpha and geometry survive source release",
+        {0.5F, 0.0F, 0.0F}, {0.5F, 0.0F, 10.0F});
+}
+} // namespace
+
+int main()
+{
+    AlphaCentersSeamsAndWrap();
+    AlphaThresholdAndInvalidInputs();
+    GeometryCoverageAndDistance();
+    GeometryInvalidInputsAndBounds();
+    VisualFollowArm();
+    GeometryOwnsSources();
+    if (failures != 0)
+        return EXIT_FAILURE;
+    std::cout << "mounted camera tests passed\n";
+    return EXIT_SUCCESS;
+}

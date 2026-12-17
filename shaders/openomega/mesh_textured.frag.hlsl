@@ -23,6 +23,7 @@ struct VSOutput
     float3 Color : TEXCOORD1;
     float2 Uv : TEXCOORD2;
     float3 VertexColor : TEXCOORD3;
+    float4 FadeOffset : TEXCOORD4;
     float4 Position : SV_Position;
 };
 
@@ -42,6 +43,20 @@ float4 main(VSOutput input) : SV_Target0
     // transparent regions reveal geometry behind them instead of writing opaque
     // black or occluding farther surfaces.
     clip(albedo.a - 0.25f);
+
+    // Only selected cutout draws in front of the focus point participate.
+    // Ordered coverage keeps the outer edge soft without blending, sorting
+    // distant geometry, or leaving depth behind a discarded foreground pixel.
+    if (input.FadeOffset.w > 0.0f)
+    {
+        static const uint bayer[16] = {
+            0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5
+        };
+        uint2 p = uint2(input.Position.xy) & 3u;
+        float threshold = (float(bayer[p.y * 4u + p.x]) + 0.5f) / 16.0f;
+        float distanceSq = dot(input.FadeOffset.xyz, input.FadeOffset.xyz);
+        clip(smoothstep(0.25f, 1.0f, distanceSq) - threshold);
+    }
 
     const float3 key_light = normalize(float3(0.4f, 0.9f, 0.3f));
     float lambert = saturate(dot(face_normal, key_light)) * 0.45f + 0.6f;

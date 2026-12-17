@@ -182,9 +182,13 @@ struct Vec3D final
 
 // Möller–Trumbore ray-triangle intersection for unit `dir`, t in [0, max_t].
 // Returns (distance, unit normal oriented against `dir`) on hit.
+// [any thread; reentrant] Borrows all inputs and callback state; no allocation or moves.
+// Filtered requires a non-null accept callback, invoked before the hit can affect pruning.
+template <bool Filtered>
 [[nodiscard]] std::optional<std::pair<float, Float3IR>> IntersectRayTriangle(
     const Float3IR& origin, const Float3IR& dir, const CollisionTriangle& tri,
-    const float max_t) noexcept
+    const float max_t, const SpatialHitFilter accept, const void* context,
+    const std::uint32_t triangle_index) noexcept
 {
     const Vec3D e1 = SubD(tri.b, tri.a);
     const Vec3D e2 = SubD(tri.c, tri.a);
@@ -222,6 +226,12 @@ struct Vec3D final
     const float t = static_cast<float>(t_d);
     if (!std::isfinite(t))
         return std::nullopt;
+
+    if constexpr (Filtered)
+    {
+        if (!accept(context, triangle_index, static_cast<float>(u), static_cast<float>(v)))
+            return std::nullopt;
+    }
 
     const double inv_norm = 1.0 / area2;
     Float3IR normal{
@@ -482,6 +492,23 @@ void SpatialBvh::QueryAabb(const Float3IR& minimum, const Float3IR& maximum,
 std::optional<SpatialRaycastHit> SpatialBvh::Raycast(
     const Float3IR& origin, const Float3IR& direction, const float max_distance) const noexcept
 {
+    return RaycastImpl<false>(origin, direction, max_distance, nullptr, nullptr);
+}
+
+std::optional<SpatialRaycastHit> SpatialBvh::RaycastFiltered(
+    const Float3IR& origin, const Float3IR& direction, const float max_distance,
+    const SpatialHitFilter accept, const void* context) const noexcept
+{
+    if (accept == nullptr)
+        return Raycast(origin, direction, max_distance);
+    return RaycastImpl<true>(origin, direction, max_distance, accept, context);
+}
+
+template <bool Filtered>
+std::optional<SpatialRaycastHit> SpatialBvh::RaycastImpl(
+    const Float3IR& origin, const Float3IR& direction, const float max_distance,
+    const SpatialHitFilter accept, const void* context) const noexcept
+{
     if (nodes_.empty() || !IsFiniteVec3(origin) || !IsFiniteVec3(direction) ||
         !std::isfinite(max_distance) || max_distance < 0.0F)
     {
@@ -522,7 +549,8 @@ std::optional<SpatialRaycastHit> SpatialBvh::Raycast(
             for (std::uint32_t i = 0U; i < node.count; ++i)
             {
                 const std::uint32_t tri_idx = ordered_indices_[node.left_or_first + i];
-                const auto hit = IntersectRayTriangle(origin, unit_dir, triangles_[tri_idx], best_t);
+                const auto hit = IntersectRayTriangle<Filtered>(
+                    origin, unit_dir, triangles_[tri_idx], best_t, accept, context, tri_idx);
                 if (!hit)
                     continue;
                 const bool strictly_nearer = !best.has_value() || hit->first < best_t;

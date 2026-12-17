@@ -4,6 +4,7 @@
 #include "briefing_controls_panel.h"
 #include "front_end.h"
 #include "level_browser_view.h"
+#include "mounted_camera_geometry.h"
 #include "native_persistence.h"
 #include "opening_movie_audio_clock.h"
 #include "opening_movie_audio_fault.h"
@@ -884,6 +885,7 @@ private:
 
         std::vector<gameplay::CollisionTriangle> collision_triangles{};
         gameplay::SpatialBvh collision_bvh{};
+        MountedCameraGeometry camera_geometry{};
         // Retained per-step broadphase scratch buffers so player, NPC, and hitscan
         // steps do not reallocate collision candidate vectors every frame.
         std::vector<std::uint32_t> bvh_query_scratch{};

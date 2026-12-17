@@ -31,6 +31,7 @@ using omega::asset::Float3IR;
 using omega::asset::Matrix4x4IR;
 using omega::runtime::IsBoxPossiblyVisible;
 using omega::runtime::RenderMeshColorRgba8;
+using omega::runtime::RenderMeshCutoutFade;
 using omega::runtime::RenderMeshDrawCommand;
 using omega::runtime::RenderMeshDrawList;
 using omega::runtime::RenderMeshDrawListError;
@@ -141,6 +142,12 @@ void CheckContractAndErrors()
     static_assert(std::is_trivially_copyable_v<RenderMeshColorRgba8>);
     static_assert(std::is_standard_layout_v<RenderMeshColorRgba8>);
     static_assert(sizeof(RenderMeshRasterMode) == 1U);
+    static_assert(std::is_trivially_copyable_v<RenderMeshCutoutFade>);
+    static_assert(std::is_standard_layout_v<RenderMeshCutoutFade>);
+    static_assert(static_cast<int>(RenderMeshDrawListErrorCode::CapacityExceeded) == 0);
+    static_assert(static_cast<int>(RenderMeshDrawListErrorCode::InvalidMeshHandle) == 1);
+    static_assert(static_cast<int>(RenderMeshDrawListErrorCode::NonFiniteTransform) == 2);
+    static_assert(static_cast<int>(RenderMeshDrawListErrorCode::InvalidRasterMode) == 3);
     static_assert(std::is_trivially_copyable_v<RenderMeshDrawCommand>);
     static_assert(std::is_standard_layout_v<RenderMeshDrawCommand>);
     static_assert(std::is_trivially_copyable_v<RenderMeshDrawList>);
@@ -169,6 +176,8 @@ void CheckContractAndErrors()
             "render mesh draw list transform is non-finite"},
         ExpectedError{RenderMeshDrawListErrorCode::InvalidRasterMode, "invalid-raster-mode",
             "render mesh draw list raster mode is invalid"},
+        ExpectedError{RenderMeshDrawListErrorCode::InvalidCutoutFade, "invalid-cutout-fade",
+            "render mesh draw list cutout fade is invalid"},
     };
     for (const ExpectedError& error : errors)
     {
@@ -176,6 +185,67 @@ void CheckContractAndErrors()
             "every mesh draw-list error has a fixed name");
         Check(omega::runtime::RenderMeshDrawListErrorMessage(error.code) == error.message,
             "every mesh draw-list error has a fixed message");
+    }
+}
+
+void CheckCutoutFade()
+{
+    Check(RenderMeshDrawCommand{}.cutout_fade == RenderMeshCutoutFade{} &&
+              RenderMeshCutoutFade{}.center == Float3IR{} &&
+              RenderMeshCutoutFade{}.radius == 0.0F,
+        "default draw commands disable cutout fade with a zero center and radius");
+
+    auto enabled = Command(1U);
+    enabled.texture = {.pool_identity = 3U, .generation = 5U, .slot_index = 9U};
+    enabled.cutout_fade = {.center = {.x = -2.0F, .y = 3.0F, .z = 4.0F}, .radius = 5.0F};
+    auto disabled = Command(2U);
+    disabled.cutout_fade.center = {.x = 1.0F, .y = -2.0F, .z = 3.0F};
+    auto wireframe = Command(3U, RenderMeshRasterMode::Wireframe);
+    wireframe.cutout_fade = enabled.cutout_fade;
+    const std::array original{enabled, disabled, wireframe};
+    auto caller = original;
+    auto created = RenderMeshDrawList::Create(caller);
+    caller.fill({});
+    Check(created && std::ranges::equal(created->commands(), original),
+        "creation owns cutout values, including disabled centers and unused wireframe values");
+
+    auto list = std::make_unique<RenderMeshDrawList>();
+    Check(list->Assign(original).has_value() && std::ranges::equal(list->commands(), original),
+        "assignment round-trips finite cutout values without pipeline restrictions");
+    // Stack-owned input and exclusive access to this local list; each rejected update changes
+    // an earlier command too, proving validation cannot leave a partially replaced active list.
+    const auto reject = [&](const RenderMeshCutoutFade& fade)
+    {
+        auto broken = original;
+        broken[0] = Command(7U);
+        broken.back().cutout_fade = fade;
+        CheckError(list->Assign(broken), RenderMeshDrawListErrorCode::InvalidCutoutFade,
+            "assignment rejects an invalid cutout fade");
+        Check(std::ranges::equal(list->commands(), original),
+            "invalid cutout assignment preserves the entire prior active list");
+        CheckError(RenderMeshDrawList::Create(broken),
+            RenderMeshDrawListErrorCode::InvalidCutoutFade,
+            "creation validates cutout fade through assignment");
+    };
+    for (const float radius : std::array{-1.0F, std::numeric_limits<float>::infinity(),
+             -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()})
+    {
+        reject(RenderMeshCutoutFade{.radius = radius});
+    }
+    constexpr std::array components{&Float3IR::x, &Float3IR::y, &Float3IR::z};
+    for (const float radius : std::array{0.0F, 1.0F})
+    {
+        for (const auto component : components)
+        {
+            for (const float nonfinite : std::array{std::numeric_limits<float>::infinity(),
+                     -std::numeric_limits<float>::infinity(),
+                     std::numeric_limits<float>::quiet_NaN()})
+            {
+                RenderMeshCutoutFade fade{.radius = radius};
+                fade.center.*component = nonfinite;
+                reject(fade);
+            }
+        }
     }
 }
 
@@ -434,6 +504,7 @@ int main()
     CheckValidation();
     CheckTransactionalAssignment();
     CheckOptionalTexture();
+    CheckCutoutFade();
     CheckFrustumPredicate();
     if (failures == 0)
         std::cout << "omega_render_mesh_draw_list_tests: all checks passed\n";

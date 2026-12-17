@@ -37,6 +37,18 @@ enum class RenderMeshRasterMode : std::uint8_t
     Wireframe = 1U,
 };
 
+// Owned renderer-neutral value; copying and moving preserve all fields. No thread affinity;
+// mutation requires exclusive access. Radius zero disables the effect; a positive radius uses
+// the object-space center and radius on textured fills only. All components must be finite.
+struct RenderMeshCutoutFade
+{
+    asset::Float3IR center{};
+    float radius = 0.0F;
+
+    friend constexpr bool operator==(
+        const RenderMeshCutoutFade&, const RenderMeshCutoutFade&) noexcept = default;
+};
+
 struct RenderMeshDrawCommand
 {
     RenderMeshHandle mesh;
@@ -49,6 +61,7 @@ struct RenderMeshDrawCommand
     // flat when unavailable). The caller keeps the referenced texture generation
     // resident through synchronous consumption, matching mesh lifetime rules.
     RenderTextureHandle texture{};
+    RenderMeshCutoutFade cutout_fade{};
 
     friend constexpr bool operator==(
         const RenderMeshDrawCommand&, const RenderMeshDrawCommand&) noexcept = default;
@@ -60,6 +73,7 @@ enum class RenderMeshDrawListErrorCode
     InvalidMeshHandle,
     NonFiniteTransform,
     InvalidRasterMode,
+    InvalidCutoutFade,
 };
 
 [[nodiscard]] constexpr std::string_view RenderMeshDrawListErrorCodeName(
@@ -75,6 +89,8 @@ enum class RenderMeshDrawListErrorCode
         return "non-finite-transform";
     case RenderMeshDrawListErrorCode::InvalidRasterMode:
         return "invalid-raster-mode";
+    case RenderMeshDrawListErrorCode::InvalidCutoutFade:
+        return "invalid-cutout-fade";
     }
     return "unknown";
 }
@@ -92,6 +108,8 @@ enum class RenderMeshDrawListErrorCode
         return "render mesh draw list transform is non-finite";
     case RenderMeshDrawListErrorCode::InvalidRasterMode:
         return "render mesh draw list raster mode is invalid";
+    case RenderMeshDrawListErrorCode::InvalidCutoutFade:
+        return "render mesh draw list cutout fade is invalid";
     }
     return "render mesh draw list error is unknown";
 }
@@ -156,6 +174,8 @@ static_assert(sizeof(RenderMeshColorRgba8) == 4U);
 static_assert(std::is_trivially_copyable_v<RenderMeshColorRgba8>);
 static_assert(std::is_standard_layout_v<RenderMeshColorRgba8>);
 static_assert(sizeof(RenderMeshRasterMode) == 1U);
+static_assert(std::is_trivially_copyable_v<RenderMeshCutoutFade>);
+static_assert(std::is_standard_layout_v<RenderMeshCutoutFade>);
 static_assert(std::is_trivially_copyable_v<RenderMeshDrawCommand>);
 static_assert(std::is_standard_layout_v<RenderMeshDrawCommand>);
 static_assert(std::is_trivially_copyable_v<RenderMeshDrawList>);

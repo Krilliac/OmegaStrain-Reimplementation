@@ -3206,3 +3206,31 @@ The SDL and app tests use virtual controllers. Local trials exercised
 both mount directions with fresh processes and separate PC data
 directories. Physical controller behavior remains unverified. See
 E-0191 and [PC controls](PC-Controls.md#resume-offline-play-on-pc).
+
+## W49 and W50 · Follow camera visibility
+
+The original camera traced against physical collision. A separate
+visual index now considers uploaded world triangles after the starting
+heading has been chosen. A filtered ray uses the hit's barycentric
+weights to sample the base alpha plane with repeat addressing and
+bilinear filtering. A rejected hit leaves the remaining ray intact.
+This is an approximation of the renderer's filtered coverage.
+
+The optional index accepts up to 524,288 faces, 1,024 resident slots
+and 16 MiB of copied alpha. Invalid or over-budget input falls back to
+physical camera clipping. The visual pass never extends a shortened
+camera or moves it inside the four-unit close range.
+
+For close cutouts in offline follow mode, textured draws carry a focus
+and radius. The vertex shader derives signed depth relative to the
+focus. The fragment shader uses ordered coverage on the foreground
+side, leaving surviving color and normal depth tests intact. The
+ordinary draw uses radius zero. See E-0192 and E-0193.
+
+Run `omega_spatial_bvh_tests`, `omega_mounted_camera_tests`,
+`omega_render_mesh_draw_list_tests` and `omega_sdl_gpu_mesh_smoke`.
+The GPU case must report a Direct3D 12 foreground cutout fade pass.
+The local motion checks compared rendered frames with and without the
+diagnostic player. The resulting pixel count measures screen coverage.
+It depends on camera distance and cannot establish retail camera
+behavior or visibility on untested routes.

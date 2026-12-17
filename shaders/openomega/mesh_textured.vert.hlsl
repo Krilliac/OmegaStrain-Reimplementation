@@ -19,6 +19,7 @@
 cbuffer UBO : register(b0, space1)
 {
     float4x4 ModelViewProj;
+    float4 CutoutFade; // xyz object-space focus, w radius. Zero disables it.
 };
 
 struct VSInput
@@ -35,6 +36,7 @@ struct VSOutput
     float3 Color : TEXCOORD1;
     float2 Uv : TEXCOORD2;
     float3 VertexColor : TEXCOORD3;
+    float4 FadeOffset : TEXCOORD4;
     float4 Position : SV_Position;
 };
 
@@ -46,5 +48,12 @@ VSOutput main(VSInput input)
     output.Uv = input.Uv;
     output.VertexColor = input.VertexColor;
     output.Position = mul(ModelViewProj, float4(input.Position, 1.0f));
+    output.FadeOffset = float4(0.0f, 0.0f, 0.0f, -1.0f);
+    if (CutoutFade.w > 0.0f)
+    {
+        float focusDepth = mul(ModelViewProj, float4(CutoutFade.xyz, 1.0f)).w;
+        output.FadeOffset = float4((input.Position - CutoutFade.xyz) / CutoutFade.w,
+            focusDepth - output.Position.w);
+    }
     return output;
 }
