@@ -1485,10 +1485,109 @@ int main()
                 const auto result = profile_input.PumpEvents(profile_tracker, log, mode);
                 const auto frame = profile_tracker.EndFrame();
                 Check(!frame.WasPressed(kPrimaryFireAction) && !frame.IsHeld(kPrimaryFireAction) &&
-                          !frame.WasPressed(kConfirmAction) && !result.keyboard_or_mouse_pressed,
+                          !frame.WasPressed(kConfirmAction) && !frame.IsHeld(kConfirmAction) &&
+                          !result.keyboard_or_mouse_pressed,
                     "controller capture never leaks into gameplay or menu acceptance");
                 return result;
             };
+            const auto editor_button = [&](const SDL_JoystickID id,
+                                           const SDL_GamepadButton button, const bool down) {
+                SDL_Event event{};
+                event.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+                event.gbutton.which = id;
+                event.gbutton.button = static_cast<Uint8>(button);
+                event.gbutton.down = down;
+                Check(PushEvent(event), "controller editor button queues");
+            };
+            const std::array editor_buttons{
+                std::pair{SDL_GAMEPAD_BUTTON_DPAD_UP, ControlsCommand::Previous},
+                std::pair{SDL_GAMEPAD_BUTTON_DPAD_DOWN, ControlsCommand::Next},
+                std::pair{SDL_GAMEPAD_BUTTON_DPAD_LEFT, ControlsCommand::OtherColumn},
+                std::pair{SDL_GAMEPAD_BUTTON_DPAD_RIGHT, ControlsCommand::OtherColumn},
+                std::pair{SDL_GAMEPAD_BUTTON_NORTH, ControlsCommand::OtherSlot},
+                std::pair{SDL_GAMEPAD_BUTTON_SOUTH, ControlsCommand::Capture},
+                std::pair{SDL_GAMEPAD_BUTTON_EAST, ControlsCommand::Close},
+                std::pair{SDL_GAMEPAD_BUTTON_WEST, ControlsCommand::Clear},
+                std::pair{SDL_GAMEPAD_BUTTON_START, ControlsCommand::Save},
+            };
+            (void)capture_pump(ControlsInputMode::Browsing);
+            for (const auto& [button, command] : editor_buttons)
+            {
+                editor_button(secondary_id, button, true);
+                const auto navigation = capture_pump(ControlsInputMode::Browsing);
+                Check(navigation.controls_command == command &&
+                          !navigation.captured_binding.IsBound() && navigation.move_x == 0.0F &&
+                          navigation.move_y == 0.0F,
+                    "fresh primary controller button selects its physical editor command");
+                Check(capture_pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::None,
+                    "holding a controller button across frames does not repeat navigation");
+                editor_button(secondary_id, button, true);
+                Check(capture_pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::None,
+                    "held controller button cannot repeat an editor command");
+                editor_button(secondary_id, button, false);
+                Check(capture_pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::None,
+                    "controller release never selects an editor command");
+                editor_button(secondary_id, button, true);
+                Check(capture_pump(ControlsInputMode::Browsing).controls_command == command,
+                    "release rearms the next controller editor press");
+                editor_button(secondary_id, button, false);
+                (void)capture_pump(ControlsInputMode::Browsing);
+            }
+            for (const auto& [button, command] : editor_buttons)
+            {
+                (void)command;
+                editor_button(primary_id, button, true);
+                editor_button(primary_id, button, false);
+            }
+            for (const auto button : {SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_GUIDE,
+                     SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK,
+                     SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER})
+            {
+                editor_button(secondary_id, button, true);
+                editor_button(secondary_id, button, false);
+            }
+            capture_axis(secondary_id, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 32767);
+            capture_axis(secondary_id, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0);
+            Check(capture_pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::None,
+                "browser ignores nonprimary buttons, unrelated buttons and trigger motion");
+
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_SOUTH, true);
+            Check(capture_pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::Next,
+                "first controller command wins a browser event batch");
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_DPAD_DOWN, false);
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_SOUTH, false);
+            (void)capture_pump(ControlsInputMode::Browsing);
+            Check(PushKey(true, false, SDL_SCANCODE_UP), "keyboard-first editor batch queues");
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_START, true);
+            Check(capture_pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::Previous,
+                "earlier keyboard command wins over a later controller command");
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_START, false);
+            Check(PushKey(false, false, SDL_SCANCODE_UP), "keyboard-first editor key releases");
+            (void)capture_pump(ControlsInputMode::Browsing);
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_WEST, true);
+            Check(PushKey(true, false, SDL_SCANCODE_DOWN), "controller-first editor batch queues");
+            Check(capture_pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::Clear,
+                "earlier controller command wins over a later keyboard command");
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_WEST, false);
+            Check(PushKey(false, false, SDL_SCANCODE_DOWN), "controller-first editor key releases");
+            (void)capture_pump(ControlsInputMode::Browsing);
+
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_SOUTH, true);
+            Check(capture_pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::Capture,
+                "South requests capture while browsing");
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_SOUTH, true);
+            Check(capture_pump(ControlsInputMode::Capturing).controls_command == ControlsCommand::None,
+                "holding the capture opener cannot bind it on capture entry");
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_SOUTH, false);
+            Check(capture_pump(ControlsInputMode::Capturing).controls_command == ControlsCommand::None,
+                "releasing the capture opener does not bind it");
+            const auto after_browser = profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Gameplay);
+            const auto after_browser_frame = profile_tracker.EndFrame();
+            Check(after_browser.controls_command == ControlsCommand::None &&
+                      !after_browser_frame.IsHeld(kConfirmAction) &&
+                      !after_browser_frame.WasPressed(kConfirmAction),
+                "controller editor input leaves no delayed gameplay acceptance");
             (void)capture_pump(ControlsInputMode::Browsing);
             Check(PushGamepadButton(primary_id, true), "nonprimary capture button queues");
             capture_axis(primary_id, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767);
@@ -1499,7 +1598,14 @@ int main()
                 "capture ignores a nonprimary controller and stick motion");
             for (const auto& [button, neutral] : std::array{
                      std::pair{SDL_GAMEPAD_BUTTON_SOUTH, NeutralGamepadButton::South},
-                     std::pair{SDL_GAMEPAD_BUTTON_WEST, NeutralGamepadButton::West}})
+                     std::pair{SDL_GAMEPAD_BUTTON_WEST, NeutralGamepadButton::West},
+                     std::pair{SDL_GAMEPAD_BUTTON_EAST, NeutralGamepadButton::East},
+                     std::pair{SDL_GAMEPAD_BUTTON_NORTH, NeutralGamepadButton::North},
+                     std::pair{SDL_GAMEPAD_BUTTON_START, NeutralGamepadButton::Start},
+                     std::pair{SDL_GAMEPAD_BUTTON_DPAD_UP, NeutralGamepadButton::DpadUp},
+                     std::pair{SDL_GAMEPAD_BUTTON_DPAD_DOWN, NeutralGamepadButton::DpadDown},
+                     std::pair{SDL_GAMEPAD_BUTTON_DPAD_LEFT, NeutralGamepadButton::DpadLeft},
+                     std::pair{SDL_GAMEPAD_BUTTON_DPAD_RIGHT, NeutralGamepadButton::DpadRight}})
             {
                 SDL_Event event{};
                 event.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
@@ -1573,6 +1679,39 @@ int main()
             Check(disarmed.window_focus_lost && disarmed.controls_command == ControlsCommand::Cancel &&
                       !disarmed.captured_binding.IsBound(),
                 "focus loss disarms a pending capture and ignores later keys");
+
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_START, true);
+            Check(PushEvent(lost), "focus loss interrupts controller save");
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_SOUTH, true);
+            const auto interrupted = capture_pump(ControlsInputMode::Browsing);
+            Check(interrupted.window_focus_lost &&
+                      interrupted.controls_command == ControlsCommand::None,
+                "focus loss drops save and suppresses later controller actions in the pump");
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_SOUTH, true);
+            Check(capture_pump(ControlsInputMode::Capturing).controls_command == ControlsCommand::None,
+                "the held button after focus loss cannot bind on a repeated down");
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_START, false);
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_SOUTH, false);
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_START, true);
+            Check(PushEvent(lost), "focus loss interrupts controller capture");
+            const auto interrupted_capture = capture_pump(ControlsInputMode::Capturing);
+            Check(interrupted_capture.controls_command == ControlsCommand::Cancel &&
+                      !interrupted_capture.captured_binding.IsBound(),
+                "a controller binding pending at focus loss is discarded");
+
+            // Simulate removal with Start held. SDL will immediately reopen
+            // the still-attached virtual device, just as in the ownership test.
+            SDL_Event remove_held{};
+            remove_held.type = SDL_EVENT_GAMEPAD_REMOVED;
+            remove_held.gdevice.which = secondary_id;
+            Check(PushEvent(remove_held), "editor controller removal queues");
+            Check(capture_pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::None,
+                "controller removal does not activate the editor");
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_START, true);
+            Check(capture_pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::Save,
+                "a reopened controller starts without a stale held-button latch");
+            editor_button(secondary_id, SDL_GAMEPAD_BUTTON_START, false);
+            (void)capture_pump(ControlsInputMode::Browsing);
 
             for (std::size_t i = 0U; i <= InputTracker::kMaxEventsPerFrameLimit; ++i)
                 Check(PushKey((i % 2U) == 0U, false, SDL_SCANCODE_A),

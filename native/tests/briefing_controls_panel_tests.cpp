@@ -934,6 +934,34 @@ void TestPcControlsRaster()
     auto second = image;
     omega::app::RasterizePcControls(second, profile, 0U, false, false, "READY", glyph);
     Check(second == image, "controls raster is deterministic for identical state");
+    constexpr std::size_t grid_begin = 640U * 72U * 4U;
+    constexpr std::size_t footer_begin = 640U * 400U * 4U;
+    auto pad_browsing = image;
+    omega::app::RasterizePcControls(pad_browsing, profile, 0U, false, false,
+        "READY", glyph, false, true);
+    Check(!std::equal(image.begin(), image.begin() + grid_begin, pad_browsing.begin()),
+        "pad browsing changes the slot and close hints above the action grid");
+    Check(std::equal(image.begin() + grid_begin, image.begin() + footer_begin,
+              pad_browsing.begin() + grid_begin),
+        "pad browsing guidance leaves the action grid and status unchanged");
+    Check(!std::equal(image.begin() + footer_begin, image.begin() + bytes,
+              pad_browsing.begin() + footer_begin),
+        "pad-enabled browsing renders distinct footer guidance below row 399");
+    auto pad_repeat = pad_browsing;
+    omega::app::RasterizePcControls(pad_repeat, profile, 0U, false, false,
+        "READY", glyph, false, true);
+    Check(pad_repeat == pad_browsing, "pad browsing guidance is deterministic");
+    auto pad_capturing = image;
+    omega::app::RasterizePcControls(pad_capturing, profile, 0U, true, false,
+        "READY", glyph, false, true);
+    Check(!std::equal(pad_browsing.begin() + footer_begin, pad_browsing.begin() + bytes,
+              pad_capturing.begin() + footer_begin),
+        "capture mode retains distinct cancel guidance in the footer");
+    Check(std::all_of(pad_browsing.begin() + bytes, pad_browsing.end(),
+              [](const auto b) { return b == std::byte{0xA5U}; }) &&
+              std::all_of(pad_capturing.begin() + bytes, pad_capturing.end(),
+                  [](const auto b) { return b == std::byte{0xA5U}; }),
+        "pad browsing and capture guidance preserve bytes beyond the 640 by 448 frame");
     omega::app::RasterizePcControls(second, profile, 999U, true, true, "READY", glyph);
     auto clamped = image;
     omega::app::RasterizePcControls(clamped, profile, 15U, true, true, "READY", glyph);

@@ -81,8 +81,8 @@ void Text(const std::span<std::byte> pixels, const std::string_view text,
 // Main-thread, allocation-free RGBA8 panel. Only the first 640x448 pixels are
 // written. Selected is an index into kPcControlsActions, with outliers clamped.
 // Glyph supplies seven rows of five-bit uppercase glyphs. Status is caller-owned.
-// Secondary selects the displayed and edited binding slot. Pad-enabled only
-// changes capture guidance, with supported device tokens supplied by the profile.
+// Secondary selects the displayed and edited binding slot. Pad-enabled adds
+// browsing and capture guidance; supported device tokens come from the profile.
 template <class Glyph>
 void RasterizePcControls(const std::span<std::byte> pixels,
     const runtime::InputBindingProfile& profile, const std::size_t selected,
@@ -107,10 +107,16 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     Rectangle(pixels, 216U, 36U, 3U, 25U, capturing ? kAmber : kIce);
     Text(pixels, secondary ? "SECONDARY" : "PRIMARY", 227U, 42U,
         capturing ? kAmber : kIce, 2U, 9U, glyph);
-    Text(pixels, "TAB", 377U, 45U, capturing ? kMuted : kInk, 1U, 3U, glyph);
+    if (!pad_enabled)
+        Text(pixels, "TAB", 377U, 45U, capturing ? kMuted : kInk, 1U, 3U, glyph);
+    else if (!capturing)
+        Text(pixels, "NORTH/TAB", 347U, 45U, kInk, 1U, 9U, glyph);
     Text(pixels, dirty ? "UNSAVED CHANGES" : "ACTIVE BINDINGS", 438U, 21U,
         dirty ? kAmber : kMuted, 1U, 25U, glyph);
-    Text(pixels, capturing ? "ESC  CANCEL" : "F2 / ESC  CLOSE",
+    const std::string_view close_hint = pad_enabled
+        ? (capturing ? "ESC/F2 CANCEL" : (dirty ? "EAST DISCARD" : "EAST CLOSE"))
+        : (capturing ? "ESC  CANCEL" : "F2 / ESC  CLOSE");
+    Text(pixels, close_hint,
         438U, 39U, kInk, 2U, 15U, glyph);
     Rectangle(pixels, 24U, 71U, 592U, 1U, {44U, 68U, 87U, 255U});
     Text(pixels, "MOVEMENT AND AIM", 30U, 86U, kMuted, 1U, 25U, glyph);
@@ -155,7 +161,21 @@ void RasterizePcControls(const std::span<std::byte> pixels,
         : "PRESS A KEY OR MOUSE BUTTON";
     Text(pixels, capturing ? capture_hint : status,
         37U, 381U, warning ? kAmber : kIce, 2U, 40U, glyph);
-    if (capturing)
+    if (pad_enabled && capturing)
+    {
+        Text(pixels, "PAD BUTTONS BIND IN CAPTURE", 24U, 407U, kAmber, 2U, 48U, glyph);
+        Text(pixels, "ESC / F2  CANCEL INPUT", 24U, 429U, kInk, 2U, 48U, glyph);
+    }
+    else if (pad_enabled)
+    {
+        Text(pixels, "D-PAD SELECT  NORTH SLOT  SOUTH REBIND",
+            24U, 400U, kIce, 2U, 48U, glyph);
+        Text(pixels, "WEST CLEAR  START SAVE  EAST CLOSE / DISCARD",
+            24U, 420U, kInk, 2U, 48U, glyph);
+        Text(pixels, "KEYS  ARROWS SELECT  TAB SLOT  ENTER REBIND  DEL CLEAR  F8 SAVE  F9 RESET DRAFT  ESC/F2 DISCARD",
+            24U, 439U, kMuted, 1U, 98U, glyph);
+    }
+    else if (capturing)
     {
         Text(pixels, "ESC / F2  CANCEL INPUT", 24U, 414U, kInk, 2U, 48U, glyph);
     }

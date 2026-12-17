@@ -3006,3 +3006,19 @@ the secondary Move Forward key in an isolated profile, saved it with F8,
 then relaunched on the opposite mount using the same file. The active
 binding and the file agreed in both directions. A separate virtual gamepad
 trial reached the panel but did not move through it. See E-0179.
+
+## W38 · Controller support in the PC editor
+
+With controller input enabled, the primary device can now browse and close
+the editor, switch slots and save. The first command in a pump wins. A
+physical release rearms a button, and removing a controller clears its held
+buttons. The capture phase still treats these buttons as possible bindings.
+See [PC controls](PC-Controls.md#change-pc-controls) for the layout.
+
+A virtual controller opened the panel from the mounted title, navigated
+between columns, assigned West as secondary Jump and saved. It then cleared
+that slot in the draft and closed without saving again. The active binding
+remained West, and title navigation resumed. Seven image pairs matched
+between data sources. The keyboard-only sequence stayed identical in ten
+comparisons with the previous build. Hardware testing remains open. See
+E-0180.

@@ -728,6 +728,9 @@ struct SdlInputService::Impl
     // Track physical threshold crossings through modal pumps. Clearing logical
     // controls must not turn a still-squeezed trigger into another fresh press.
     std::array<bool, 2U> physical_triggers{};
+    // Unlike mapped actions, physical edges span the browsing/capture
+    // transition. Holding the button that armed capture cannot bind itself.
+    std::array<bool, SDL_GAMEPAD_BUTTON_COUNT> physical_buttons{};
 
     void ClearStickSamples() noexcept
     {
@@ -1067,6 +1070,7 @@ InputPumpResult SdlInputService::PumpEvents(
             impl_->gamepad_id = 0;
             impl_->ClearStickSamples();
             impl_->physical_triggers.fill(false);
+            impl_->physical_buttons.fill(false);
             if (mode == ControlsInputMode::Gameplay && !impl_->uses_default_profile)
             {
                 // Reconcile ownership in event order after modal filtering. A
@@ -1099,9 +1103,18 @@ InputPumpResult SdlInputService::PumpEvents(
 
         const bool fresh_key = event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat;
         const bool fresh_mouse = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
-        const bool fresh_button = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+        bool fresh_button = false;
+        if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+                event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
             impl_->gamepad_enabled && impl_->gamepad_id != 0U &&
-            event.gbutton.which == impl_->gamepad_id;
+            event.gbutton.which == impl_->gamepad_id &&
+            event.gbutton.button < impl_->physical_buttons.size())
+        {
+            const bool pressed = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+            auto& held = impl_->physical_buttons[event.gbutton.button];
+            fresh_button = pressed && !held;
+            held = pressed;
+        }
         const auto trigger = impl_->TriggerEdge(event);
         if (mode != ControlsInputMode::Disabled && result.window_focus_lost)
         {
@@ -1136,6 +1149,41 @@ InputPumpResult SdlInputService::PumpEvents(
                 case SDL_SCANCODE_DELETE: result.controls_command = ControlsCommand::Clear; break;
                 case SDL_SCANCODE_F8: result.controls_command = ControlsCommand::Save; break;
                 case SDL_SCANCODE_F9: result.controls_command = ControlsCommand::Defaults; break;
+                default: break;
+                }
+            }
+            else if (mode == ControlsInputMode::Browsing && fresh_button)
+            {
+                // Physical commands keep the editor reachable even if the
+                // draft clears a gameplay binding. During capture every
+                // button still goes through the ordinary binding path below.
+                switch (event.gbutton.button)
+                {
+                case SDL_GAMEPAD_BUTTON_DPAD_UP:
+                    result.controls_command = ControlsCommand::Previous;
+                    break;
+                case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+                    result.controls_command = ControlsCommand::Next;
+                    break;
+                case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+                case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
+                    result.controls_command = ControlsCommand::OtherColumn;
+                    break;
+                case SDL_GAMEPAD_BUTTON_NORTH:
+                    result.controls_command = ControlsCommand::OtherSlot;
+                    break;
+                case SDL_GAMEPAD_BUTTON_SOUTH:
+                    result.controls_command = ControlsCommand::Capture;
+                    break;
+                case SDL_GAMEPAD_BUTTON_EAST:
+                    result.controls_command = ControlsCommand::Close;
+                    break;
+                case SDL_GAMEPAD_BUTTON_WEST:
+                    result.controls_command = ControlsCommand::Clear;
+                    break;
+                case SDL_GAMEPAD_BUTTON_START:
+                    result.controls_command = ControlsCommand::Save;
+                    break;
                 default: break;
                 }
             }

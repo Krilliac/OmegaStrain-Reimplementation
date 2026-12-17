@@ -77,6 +77,21 @@ two slots.
 - F9 restores defaults in the draft. F8 is required to apply that reset.
 - Escape or F2 while browsing closes the panel and discards unsaved changes.
 
+With controller input enabled, the D-pad moves between actions and columns.
+Use the face buttons according to their position on the controller.
+
+| While browsing | Action |
+| --- | --- |
+| North (top) | Switch between primary and secondary |
+| South (bottom) | Start listening for a new binding |
+| West (left) | Clear the current slot in the draft |
+| East (right) | Close and discard unsaved changes |
+| Start | Save and apply the draft |
+
+When the panel is listening, release the button that started capture before
+pressing the control to bind. The D-pad and face buttons can now be bound,
+including East. Use Escape or F2 to cancel capture without changing a slot.
+
 A conflict message names the action that already uses the key or button.
 Clear or rebind that existing slot first. For example, to keep Space for Jump
 and add a controller shortcut, select Jump, press Tab to select Secondary,
@@ -240,6 +255,10 @@ the native [PC controls editor](#change-pc-controls). Save with F8. Escape
 returns to the selected title row. The navigation keys follow the same
 bindings as movement. For example, replacing the secondary Move Forward key
 also replaces the Up arrow shortcut for moving to the previous row.
+
+For a controller, include `--set=input.gamepad_enabled=true` on the preview
+command line. Move with the D-pad, press South to enter Options and East to
+return to the title while browsing.
 
 The agent subpages show the decoded layout.
 They do not create an agent or load a save. The preview draws the leading
