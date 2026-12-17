@@ -32,6 +32,11 @@ and I/K change pitch. F also fires, and T or V also targets/aims.
 Assigning a shortcut such as Q to another action takes precedence over its
 original shortcut. Changing one slot leaves the other active.
 
+While a mounted player walks downhill, the viewer checks for shallow ground
+just under the player's center. This keeps small downhill gaps from briefly
+disabling Jump. The correction requires prior ground contact and horizontal
+movement. It does not apply on jump input or over an unsupported edge.
+
 ## Use a controller
 
 Add `--set=input.gamepad_enabled=true` at startup to enable the first available

@@ -2902,3 +2902,18 @@ The number reporting ground contact on the last step increased from 13 to
 16. ITALY and MYANMAR still ended the short test off the floor. All 18
 source pairs matched on movement, scene counters and the sampled image.
 Five changed positions and three changed headings affected seven images.
+
+## Wave 31 shallow downhill movement (E-0174, 2026-12-17)
+
+The [mounted walk](PC-Controls.md#default-controls) checks for a shallow floor
+directly under the player when a normal movement step would lose contact.
+The correction is capped at the smaller of 7.5 percent of the radius and
+30 percent of the horizontal distance travelled. It does not change the
+general character controller or arm jumping during an actual fall.
+
+On both mounted sources the 18-level, 90-tick movement test produced the same
+sampled states. Four levels had previously lost contact on 23 walking or
+stopping ticks in total. The new pass lost none before the jump. A separate
+check requested a jump on the very next tick after the 15-step walk. All
+18 mounted starts launched and landed. These results cover the sampled
+paths only.

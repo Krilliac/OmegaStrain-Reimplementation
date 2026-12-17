@@ -1,4 +1,5 @@
 #include "mounted_start.h"
+#include "mounted_ground.h"
 #include "omega/gameplay/spatial_bvh.h"
 
 #include <algorithm>
@@ -193,6 +194,177 @@ void TestFarSupportedCandidatesAreNotPickedUp()
     Check(!Find(*built, kLedgeStart, nodes, kNoActors),
         "supported candidates beyond 128 units cannot relocate the start");
 }
+
+omega::gameplay::CharacterControllerParams GroundParams()
+{
+    omega::gameplay::CharacterControllerParams params;
+    params.radius = kRadius;
+    params.gravity = 30.0F;
+    params.move_speed = 24.0F;
+    params.jump_speed = 10.0F;
+    return params;
+}
+
+SpatialBvh MakeSlope(const float gradient = 0.1F, const float end_y = 40.0F)
+{
+    std::vector<CollisionTriangle> triangles;
+    AddQuad(triangles, {-40.0F, -40.0F, 40.0F * gradient},
+        {40.0F, -40.0F, 40.0F * gradient},
+        {40.0F, end_y, -end_y * gradient},
+        {-40.0F, end_y, -end_y * gradient});
+    auto built = omega::gameplay::BuildSpatialBvh(triangles);
+    Check(built.has_value(), "authored downhill slope builds successfully");
+    return built ? std::move(*built) : SpatialBvh{};
+}
+
+void TestDownhillContactAndJump()
+{
+    const auto bvh = MakeSlope();
+    const auto params = GroundParams();
+    const omega::gameplay::CharacterInput moving{{0.0F, 1.0F, 0.0F}, false};
+    // A sphere tangent to z=-0.1*y has this center height at y=0.
+    omega::gameplay::CharacterState state{
+        {0.0F, 0.0F, kRadius * std::sqrt(1.01F)}, {}, true};
+    constexpr float dt = 1.0F / 60.0F;
+    const auto uncorrected = omega::gameplay::StepCharacter(
+        state, moving, params, bvh.triangles(), dt);
+    Check(!uncorrected.grounded,
+        "fixture reproduces lost ground contact on the first raw downhill step");
+    for (int step = 0; step < 24; ++step)
+    {
+        const auto raw = omega::gameplay::StepCharacter(
+            state, moving, params, bvh.triangles(), dt);
+        const auto corrected = omega::app::KeepMountedGroundContact(
+            bvh, state, raw, moving, params, bvh.triangles());
+        Check(corrected.grounded, "each of 24 downhill steps retains grounded contact");
+        Check(Near(corrected.position.x, raw.position.x) &&
+            Near(corrected.position.y, raw.position.y),
+            "ground contact correction preserves horizontal movement");
+        Check(corrected.position.y - state.position.y > 0.39F &&
+            corrected.position.y - state.position.y < 0.41F,
+            "downhill movement advances smoothly at the requested speed");
+        Check(corrected.position.z < state.position.z &&
+            state.position.z - corrected.position.z < 0.075F,
+            "each downhill step descends smoothly without a fall-sized snap");
+        Check(std::fabs(corrected.position.z + 0.1F * corrected.position.y -
+            kRadius * std::sqrt(1.01F)) < 0.025F,
+            "downhill sphere stays close to analytic slope contact height");
+        Check(Near(corrected.velocity.z, 0.0F),
+            "retained contact cancels downward velocity");
+        state = corrected;
+    }
+    auto jumping = moving;
+    jumping.jump_requested = true;
+    const auto launched = omega::gameplay::StepCharacter(
+        state, jumping, params, bvh.triangles(), dt);
+    const auto corrected_jump = omega::app::KeepMountedGroundContact(
+        bvh, state, launched, jumping, params, bvh.triangles());
+    Check(!launched.grounded && launched.velocity.z > 9.0F &&
+        launched.position.z > state.position.z,
+        "jump launches immediately from retained downhill contact");
+    Check(corrected_jump == launched, "contact correction preserves the entire jump state");
+}
+
+void TestGroundContactGuards()
+{
+    const auto bvh = MakeSlope();
+    const auto params = GroundParams();
+    const omega::gameplay::CharacterInput moving{{0.0F, 1.0F, 0.0F}, false};
+    const omega::gameplay::CharacterState before{
+        {0.0F, 0.0F, kRadius * std::sqrt(1.01F)}, {}, true};
+    const auto stepped = omega::gameplay::StepCharacter(
+        before, moving, params, bvh.triangles(), 1.0F / 60.0F);
+    Check(omega::app::KeepMountedGroundContact(
+        bvh, before, stepped, moving, params, bvh.triangles()).grounded,
+        "guard fixture is eligible for downhill correction");
+    auto airborne = before;
+    airborne.grounded = false;
+    Check(omega::app::KeepMountedGroundContact(
+        bvh, airborne, stepped, moving, params, bvh.triangles()) == stepped,
+        "a previously airborne character cannot acquire synthetic landing");
+    Check(omega::app::KeepMountedGroundContact(
+        bvh, before, stepped, {}, params, bvh.triangles()) == stepped,
+        "idle input cannot acquire ground contact");
+    auto jumping = moving;
+    jumping.jump_requested = true;
+    Check(omega::app::KeepMountedGroundContact(
+        bvh, before, stepped, jumping, params, bvh.triangles()) == stepped,
+        "jump request prevents snapping even with descending stepped state");
+    auto ascending = stepped;
+    ascending.velocity.z = 1.0F;
+    Check(omega::app::KeepMountedGroundContact(
+        bvh, before, ascending, moving, params, bvh.triangles()) == ascending,
+        "ascending velocity cannot be snapped to ground");
+    auto fall = before;
+    fall.position.z += 1.0F;
+    Check(omega::app::KeepMountedGroundContact(
+        bvh, fall, stepped, moving, params, bvh.triangles()) == stepped,
+        "a real fall from above cannot acquire synthetic landing");
+    auto short_move = stepped;
+    short_move.position.y = 0.01F;
+    Check(omega::app::KeepMountedGroundContact(
+        bvh, before, short_move, moving, params, bvh.triangles()) == short_move,
+        "horizontal displacement also limits allowable downward correction");
+    auto invalid_params = params;
+    invalid_params.radius = std::numeric_limits<float>::quiet_NaN();
+    Check(omega::app::KeepMountedGroundContact(
+        bvh, before, stepped, moving, invalid_params, bvh.triangles()) == stepped,
+        "nonfinite radius cannot produce ground contact");
+    auto invalid_before = before;
+    invalid_before.position.z = std::numeric_limits<float>::infinity();
+    Check(omega::app::KeepMountedGroundContact(
+        bvh, invalid_before, stepped, moving, params, bvh.triangles()) == stepped,
+        "nonfinite prior position cannot produce ground contact");
+    auto invalid_input = moving;
+    invalid_input.move.y = std::numeric_limits<float>::infinity();
+    Check(omega::app::KeepMountedGroundContact(
+        bvh, before, stepped, invalid_input, params, bvh.triangles()) == stepped,
+        "nonfinite movement cannot produce ground contact");
+    auto restrictive_params = params;
+    restrictive_params.walkable_normal_dot = 0.9999F;
+    Check(omega::app::KeepMountedGroundContact(
+        bvh, before, stepped, moving, restrictive_params, bvh.triangles()) == stepped,
+        "contact respects a stricter caller walkable-normal threshold");
+    auto other_up = params;
+    other_up.up = {0.0F, 1.0F, 0.0F};
+    Check(omega::app::KeepMountedGroundContact(
+        bvh, before, stepped, moving, other_up, bvh.triangles()) == stepped,
+        "mounted Z-up correction does not change another up-axis controller");
+    Check(omega::app::KeepMountedGroundContact(
+        SpatialBvh{}, before, stepped, moving, params, {}) == stepped,
+        "empty geometry cannot produce ground contact");
+    const auto cliff = MakeSlope(0.1F, 0.2F);
+    Check(!cliff.Raycast(stepped.position, {0.0F, 0.0F, -1.0F}, 4.0F),
+        "cliff fixture lacks support directly below the stepped center");
+    Check(omega::app::KeepMountedGroundContact(
+        cliff, before, stepped, moving, params, cliff.triangles()) == stepped,
+        "a nearby cliff edge cannot bridge missing center support");
+    // The center is over a narrow crack; triangle edges remain within the sphere.
+    std::vector<CollisionTriangle> crack_triangles;
+    for (const auto bounds : {std::pair{-40.0F, -0.25F}, std::pair{0.25F, 40.0F}})
+        AddQuad(crack_triangles, {bounds.first, -40.0F, 4.0F},
+            {bounds.second, -40.0F, 4.0F}, {bounds.second, 40.0F, -4.0F},
+            {bounds.first, 40.0F, -4.0F});
+    auto crack = omega::gameplay::BuildSpatialBvh(crack_triangles);
+    Check(crack.has_value(), "crack geometry builds successfully");
+    if (crack)
+        Check(omega::app::KeepMountedGroundContact(
+            *crack, before, stepped, moving, params, crack->triangles()) == stepped,
+            "sphere overlap on both sides of a crack cannot bridge missing center support");
+    const auto steep = MakeSlope(2.0F);
+    auto steep_params = params;
+    steep_params.walkable_normal_dot = 0.9F;
+    auto high = before;
+    high.position.z = kRadius * std::sqrt(5.0F);
+    auto high_step = high;
+    high_step.position.y = 0.1F;
+    high_step.position.z -= 0.005F;
+    high_step.velocity.z = -0.5F;
+    high_step.grounded = false;
+    Check(omega::app::KeepMountedGroundContact(
+        steep, high, high_step, moving, steep_params, steep.triangles()) == high_step,
+        "steep nonwalkable slope cannot acquire ground contact");
+}
 } // namespace
 
 int main()
@@ -202,6 +374,8 @@ int main()
     TestEmptyAndMalformedNodes();
     TestFloorHeadroomDistanceAndActorGuards();
     TestFarSupportedCandidatesAreNotPickedUp();
+    TestDownhillContactAndJump();
+    TestGroundContactGuards();
     if (failures != 0)
     {
         std::cerr << failures << " mounted start test(s) failed\n";

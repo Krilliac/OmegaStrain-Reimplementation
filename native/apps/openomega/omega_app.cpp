@@ -3,6 +3,7 @@
 #include "inspection_bookmark.h"
 #include "level_browser_view.h"
 #include "level_details_view.h"
+#include "mounted_ground.h"
 #include "mounted_start.h"
 #include "opening_movie_player.h"
 #include "opening_movie_safety.h"
@@ -5349,8 +5350,11 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 QuerySandboxNearbyTriangles(sandbox.collision_bvh, trial.position,
                     radius + params.move_speed * kSettleDt + 2.0F,
                     sandbox.bvh_query_scratch, sandbox.player_nearby_scratch);
-                trial = gameplay::StepCharacter(trial, gameplay::CharacterInput{.move = forward},
-                    params, sandbox.player_nearby_scratch, kSettleDt);
+                const gameplay::CharacterInput move{.move = forward};
+                const auto stepped = gameplay::StepCharacter(trial, move, params,
+                    sandbox.player_nearby_scratch, kSettleDt);
+                trial = KeepMountedGroundContact(sandbox.collision_bvh, trial, stepped,
+                    move, params, sandbox.player_nearby_scratch);
             }
             const auto& start = sandbox.player_state.position;
             const float progress = (trial.position.x - start.x) * forward.x +
@@ -12780,8 +12784,12 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
     QuerySandboxNearbyTriangles(sandbox.collision_bvh,
         sandbox.player_state.position, player_cull_radius,
         sandbox.bvh_query_scratch, sandbox.player_nearby_scratch);
-    sandbox.player_state = gameplay::StepCharacter(sandbox.player_state,
+    const auto stepped_player = gameplay::StepCharacter(sandbox.player_state,
         player_move_input, step_params, sandbox.player_nearby_scratch, dt);
+    sandbox.player_state = sandbox.HasMountedGeometry()
+        ? KeepMountedGroundContact(sandbox.collision_bvh, sandbox.player_state,
+              stepped_player, player_move_input, step_params, sandbox.player_nearby_scratch)
+        : stepped_player;
 
     const double move_dx = static_cast<double>(sandbox.player_state.position.x) -
                            static_cast<double>(player_pos_before.x);
