@@ -311,6 +311,12 @@ sampling at a distance. It excludes the base textures. An amber count means
 some valid smaller images could not be uploaded. The viewer prioritizes
 base textures when the available memory is tight.
 
+An empty layer can still have a resident texture and a draw call. When
+every channel in the mounted material and its loaded lower images is
+zero, the layer stays transparent so it cannot obscure detail behind
+it. Opaque black remains visible. If an image has color but no usable
+alpha, the viewer keeps its fallback that makes the color visible.
+
 The audio section counts the last successful search. The viewer tries eight
 clips first, then up to 32 and finally up to 128. The search widens only
 when more entries exist and fewer than two clips qualify. Each wider search

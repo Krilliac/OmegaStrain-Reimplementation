@@ -35,6 +35,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <ranges>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -2678,6 +2679,7 @@ struct SandboxSurface final
 {
     content::OwnedRgba8Texture base;
     std::vector<content::OwnedRgba8Texture> lower;
+    bool blank_layer = false;
 };
 
 [[nodiscard]] std::optional<SandboxSurface> TryExpandTextureForSandbox(
@@ -2710,9 +2712,8 @@ struct SandboxSurface final
         surface.lower = content::ExpandDiagnosticMipLevels(
             storage, kSandboxTexturePolicy, surface.base, limits);
 
-    // The existing diagnostic fallback treats a wholly sub-threshold base
-    // as opaque. Apply it consistently to the whole chain. For true cutouts
-    // retain the supplied alpha, stopping before an entirely invisible level.
+    // Recover color from images with unusable alpha, but do not turn a
+    // completely empty mounted layer into a solid black depth writer.
     const auto visible = [](const content::OwnedRgba8Texture& image) {
         for (std::size_t a = 3U; a < image.rgba8_pixels.size(); a += 4U)
             if (image.rgba8_pixels[a] >= 64U)
@@ -2721,6 +2722,16 @@ struct SandboxSurface final
     };
     if (!visible(surface.base))
     {
+        const auto blank = [](const content::OwnedRgba8Texture& image) {
+            return std::all_of(image.rgba8_pixels.begin(), image.rgba8_pixels.end(),
+                [](std::uint8_t channel) { return channel == 0U; });
+        };
+        if (mounted_material && blank(surface.base) &&
+            std::all_of(surface.lower.begin(), surface.lower.end(), blank))
+        {
+            surface.blank_layer = true;
+            return surface;
+        }
         const auto opaque = [](content::OwnedRgba8Texture& image) {
             for (std::size_t a = 3U; a < image.rgba8_pixels.size(); a += 4U)
                 image.rgba8_pixels[a] = 255U;
@@ -5387,9 +5398,17 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 {0.0F, 0.0F, -1.0F}, radius * 1.25F);
             return floor && floor->normal.z >= params.walkable_normal_dot;
         };
+        // The initial line-of-sight check uses the upload batches directly.
+        // A blank layer cannot block the view. Missing slots still draw the
+        // opaque fallback, so retain those in the check.
+        auto visible_batches = loaded_assets->vum_render_batches |
+            std::views::filter([&](const auto& batch) {
+                return batch.texture_slot >= sandbox.loaded_level_texture_count ||
+                    !loaded_assets->environment_textures[batch.texture_slot].blank_layer;
+            });
         sandbox.player_yaw = ChooseSandboxStartYaw(sandbox.player_yaw,
             sandbox.player_state.position, sandbox.follow_distance * 0.5F,
-            loaded_assets->vum_render_batches,
+            std::ranges::subrange(visible_batches),
             [&](const float yaw) { return ComputeClippedSandboxFollowRig(sandbox, yaw); },
             can_walk);
     }

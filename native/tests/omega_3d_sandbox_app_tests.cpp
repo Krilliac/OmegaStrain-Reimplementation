@@ -9730,7 +9730,7 @@ void TestWave15JumpVertexLightingAndHighCapacityVum(
 }
 
 [[nodiscard]] std::vector<std::byte> MakeIsoIndexed8CutoutOrZeroAlphaTdx16x16(
-    const bool all_zero_alpha)
+    const bool all_zero_alpha, const bool solid_black = false)
 {
     constexpr std::uint16_t kWidth = 16U;
     constexpr std::uint16_t kHeight = 16U;
@@ -9786,7 +9786,16 @@ void TestWave15JumpVertexLightingAndHighCapacityVum(
     for (std::uint32_t entry = 0U; entry < 256U; ++entry)
     {
         const std::size_t off = kPaletteTarget + static_cast<std::size_t>(entry) * 4U;
-        if (all_zero_alpha)
+        if (solid_black)
+        {
+            // Reuse the established Indexed8/GS layout for both a blank layer
+            // (RGBA all zero) and its opaque-black control (GS alpha 0x80).
+            block[off + 0U] = std::byte{0U};
+            block[off + 1U] = std::byte{0U};
+            block[off + 2U] = std::byte{0U};
+            block[off + 3U] = all_zero_alpha ? std::byte{0U} : std::byte{0x80U};
+        }
+        else if (all_zero_alpha)
         {
             // All-zero alpha palette with distinct magenta hues so safety net
             // must lift alpha -> 255 for the surface to survive clip(a - 0.25).
@@ -10422,9 +10431,14 @@ void TestWave16MouseLookPopNpcsAndGsAlpha(
                                  const std::string_view tex_tdx_name,
                                  const bool all_zero_alpha,
                                  std::size_t& out_matching_color_pixels,
-                                 std::size_t& out_non_clear_pixels) -> bool {
+                                 std::size_t& out_non_clear_pixels,
+                                 std::vector<omega::runtime::RenderClearColorRgba8>*
+                                     out_frame = nullptr,
+                                 const bool solid_black = false) -> bool {
             out_matching_color_pixels = 0U;
             out_non_clear_pixels = 0U;
+            if (out_frame)
+                out_frame->clear();
             const std::vector<std::byte> col_floor = MakeIsoWalkableFloorCol(40.0F, 0.0F);
             const std::vector<std::byte> vum_left = MakeIsoVumMaterialMatchedUsn1(
                 tex_tga_name, -40.0F, 0.0F, -40.0F, 40.0F);
@@ -10448,7 +10462,7 @@ void TestWave16MouseLookPopNpcsAndGsAlpha(
             const std::vector<std::byte> pop_bytes =
                 MakeIsoMultiCellPopWithObjects({"CELL0.VUM", "CELL1.VUM"});
             const std::vector<std::byte> tdx_bytes =
-                MakeIsoIndexed8CutoutOrZeroAlphaTdx16x16(all_zero_alpha);
+                MakeIsoIndexed8CutoutOrZeroAlphaTdx16x16(all_zero_alpha, solid_black);
             const std::array<IsoHogMember, 1U> tex_members{
                 IsoHogMember{.name = tex_tdx_name, .payload = tdx_bytes},
             };
@@ -10513,7 +10527,14 @@ void TestWave16MouseLookPopNpcsAndGsAlpha(
             const bool snap_ok = snap.has_value() &&
                                  snap->uses_loaded_level_geometry &&
                                  snap->uses_loaded_level_texture &&
-                                 snap->uses_provisional_vum_visual_meshes;
+                                 snap->uses_provisional_vum_visual_meshes &&
+                                 snap->loaded_level_texture_count == 1U &&
+                                 snap->loaded_level_texture_width == 16U &&
+                                 snap->loaded_level_texture_height == 16U &&
+                                 snap->provisional_visual_mesh_count == 2U &&
+                                 snap->loaded_level_rendered_cell_count == 2U &&
+                                 snap->level_mesh_count == 1U && // One shared material batch.
+                                 snap->fallback_visual_mesh_count == 0U;
 
             auto run2 = app.Run(2, -1,
                 omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
@@ -10536,6 +10557,8 @@ void TestWave16MouseLookPopNpcsAndGsAlpha(
                             ++out_matching_color_pixels;
                     }
                 }
+                if (out_frame)
+                    *out_frame = std::move(*frame);
             }
 
             Access::ReleaseDiagnosticScene(app);
@@ -10557,13 +10580,62 @@ void TestWave16MouseLookPopNpcsAndGsAlpha(
 
         std::size_t zero_alpha_magenta_pixels = 0U;
         std::size_t zero_alpha_non_clear = 0U;
+        std::vector<omega::runtime::RenderClearColorRgba8> magenta_frame;
         const bool zero_alpha_ok = run_alpha_iso(
             "zeroalpha", "ZEROA.TGA", "ZEROA.TDX", true,
-            zero_alpha_magenta_pixels, zero_alpha_non_clear);
+            zero_alpha_magenta_pixels, zero_alpha_non_clear, &magenta_frame);
         Check(zero_alpha_ok && zero_alpha_non_clear > 0U &&
                   zero_alpha_magenta_pixels > 0U &&
                   cutout_non_clear < zero_alpha_non_clear,
             "W16-3 defensive all-zero-alpha safety net lifts degenerate alpha==0 .TDX textures to opaque while cutout alpha==0 stays clipped");
+
+        // W51: sample only positions proven to belong to the mounted material
+        // by the magenta control above, excluding clear color, HUD and actors.
+        // Pixel buffers stay on the heap; the ISO/VUM/TDX loading path is shared.
+        std::vector<omega::runtime::RenderClearColorRgba8> blank_frame;
+        std::vector<omega::runtime::RenderClearColorRgba8> black_frame;
+        std::size_t ignored_color_pixels = 0U;
+        std::size_t blank_non_clear = 0U;
+        std::size_t black_non_clear = 0U;
+        const bool blank_ok = run_alpha_iso(
+            "blank", "BLANK.TGA", "BLANK.TDX", true,
+            ignored_color_pixels, blank_non_clear, &blank_frame, true);
+        const bool black_ok = run_alpha_iso(
+            "black", "BLACK.TGA", "BLACK.TDX", false,
+            ignored_color_pixels, black_non_clear, &black_frame, true);
+        std::size_t material_pixels = 0U;
+        std::size_t blank_black_pixels = 0U;
+        std::size_t opaque_black_pixels = 0U;
+        const bool matching_frames = blank_frame.size() == magenta_frame.size() &&
+                                     black_frame.size() == magenta_frame.size();
+        if (matching_frames)
+        {
+            for (std::size_t i = 0U; i < magenta_frame.size(); ++i)
+            {
+                const auto& material = magenta_frame[i];
+                if (material.red <= 100U || material.blue <= 100U ||
+                    material.green >= 80U)
+                    continue;
+                ++material_pixels;
+                const auto& blank = blank_frame[i];
+                const auto& black = black_frame[i];
+                if (blank.red == 0U && blank.green == 0U && blank.blue == 0U)
+                    ++blank_black_pixels;
+                if (black.red == 0U && black.green == 0U && black.blue == 0U)
+                    ++opaque_black_pixels;
+            }
+        }
+        // Allow small actor-edge changes between independently booted scenes;
+        // a promoted blank layer instead covers essentially the whole material.
+        Check(zero_alpha_ok && blank_ok && black_ok && matching_frames &&
+                  material_pixels > 100U &&
+                  opaque_black_pixels > material_pixels / 2U,
+            "W51 opaque solid-black mounted TDX remains visible on real VUM meshes and releases all scene GPU slots");
+        Check(zero_alpha_ok && blank_ok && black_ok && matching_frames &&
+                  material_pixels > 100U &&
+                  blank_black_pixels <= material_pixels / 100U &&
+                  blank_black_pixels < opaque_black_pixels,
+            "W51 all-zero RGBA mounted TDX stays transparent instead of becoming an opaque black material under the W16 alpha safety net");
     }
 
     std::error_code rm_ec;

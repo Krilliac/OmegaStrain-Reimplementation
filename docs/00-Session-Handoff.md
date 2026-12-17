@@ -3234,3 +3234,16 @@ The local motion checks compared rendered frames with and without the
 diagnostic player. The resulting pixel count measures screen coverage.
 It depends on camera distance and cannot establish retail camera
 behavior or visibility on untested routes.
+
+## W51 · Empty mounted layers
+
+The previous alpha fallback promoted an empty layer to opaque black.
+When all projected RGBA bytes in the mounted base and its lower images
+are zero, the viewer now preserves them. The draw remains present and
+the existing cutout shader discards its fragments. The starting camera
+also skips those batches when testing sight lines. An unbound texture
+slot still uses the opaque fallback.
+
+The generated scene in `omega_3d_sandbox_app_tests` verifies this case
+against an opaque black material, a colored image with zero alpha and a
+mixed cutout. Two source meshes share one uploaded batch. See E-0194.
