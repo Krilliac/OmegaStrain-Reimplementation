@@ -76,11 +76,12 @@ Other scene decoders remain incomplete.
   grounded jump physics in `CharacterController` (`E-0154`), and fail-soft live ISO/cooked
   multi-texture `.TDX` (up to 464 live ISO / 28 cooked textures with `Ps2GsDoubleClamped` alpha
   cutouts and all-zero-alpha safety net) + vertex-lit material-batched `VUM` world rendering &
-  all-cell static `.COL` fallback + Spacebar jump + smooth RMB/`M`-toggle third-person mouse-look +
-  provisional `.POP` multi-NPC (up to 24) floor-snapped patrol routes + short-cue-gated `.VAG`
-  audio (`<= 0.45s`) & synthesized gunshot/chime/detonation SFX into `--3d-sandbox` (`E-0151`,
-  `E-0152`, `E-0153`, `E-0154`, `E-0155`, verified on synthetic ISO9660 fixtures; retail parity
-  remains unclaimed).
+  all-cell static `.COL` fallback + Spacebar jump + `LShift` sprint / `LCtrl` crouch camera offsets
+  + smooth RMB/`M`-toggle third-person mouse-look + transactional `F8`/`F9` multi-level ISO
+  switching + per-section-tag provisional `.POP` multi-NPC (up to 24) floor-snapped patrol routes +
+  short-cue-gated `.VAG` audio (`<= 0.45s`) & synthesized gunshot/chime/detonation/jump/land/footstep
+  SFX into `--3d-sandbox` (`E-0151`, `E-0152`, `E-0153`, `E-0154`, `E-0155`, `E-0156`, verified on
+  synthetic ISO9660 fixtures; retail parity remains unclaimed).
 - Owned level-manifest, spatial-mesh, and texture-storage IR plus bounded COL/VUM/TDX structural
   descriptors. The VUM render-payload descriptor remains retail-only and is not canonical IR.
 - Native aggregate validation: 18/18 level manifests, 7,036/7,036 semantic COL meshes, and all
