@@ -42,6 +42,10 @@ struct InputPumpResult
 {
     // Opt-in, current-pump only: latest motion or the first profile Fire press.
     std::optional<PreviewPointerSample> preview_pointer;
+    // Browsing only: latest valid motion or first physical left press. A press
+    // shares first-command-wins ordering with keyboard/controller commands;
+    // zero dimensions preserve an invalid press as a consumed miss.
+    std::optional<PreviewPointerSample> controls_pointer;
     // Fresh non-repeat F1 only while Gameplay browser collection is armed.
     // Pair with logical Confirm to distinguish the browser Back key from Enter.
     bool level_browser_back_key = false;

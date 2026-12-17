@@ -3022,3 +3022,17 @@ remained West, and title navigation resumed. Seven image pairs matched
 between data sources. The keyboard-only sequence stayed identical in ten
 comparisons with the previous build. Hardware testing remains open. See
 E-0180.
+
+## W39 · Mouse operation in PC controls
+
+The editor and hit test share the action rectangles and the four controls
+for slot, clear, save and close. Hovering over a different row leaves the
+selection in place. A click on an action name selects it. Clicking its key
+starts listening. Capture still receives raw mouse buttons. The first
+press or keyboard or controller command in a pump wins. Focus loss disarms
+a pending click. A failed save keeps the active bindings and draft.
+
+In a resized window the native click sequence rejected the letterbox and
+column gap, changed the secondary Jump binding, wrote a private test file
+and discarded a subsequent clear. All 19 images agreed between the two
+mounts. See E-0181 and [PC controls](PC-Controls.md#change-pc-controls).

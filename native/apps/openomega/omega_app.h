@@ -6,6 +6,7 @@
 #include "native_persistence.h"
 #include "opening_movie_audio_clock.h"
 #include "opening_movie_audio_fault.h"
+#include "pc_controls_view.h"
 #include "run_capture.h"
 #include "sdl_audio_service.h"
 #include "sdl_gpu_host.h"
@@ -1182,7 +1183,7 @@ private:
         }
     };
 
-    // Allocated only while F2 is open. Editing a draft keeps failed saves and
+    // Allocated only while the editor is open. A draft keeps failed saves and
     // discarded changes separate from the live SDL bindings.
     struct PcControlsPanel final
     {
@@ -1190,6 +1191,7 @@ private:
         std::size_t selected = 0U;
         bool secondary = false;
         bool capturing = false;
+        PcControlHit hover{};
         std::string status;
         std::vector<std::byte> pixels;
         runtime::RenderTextureHandle texture{};

@@ -975,6 +975,7 @@ InputPumpResult SdlInputService::PumpEvents(
     std::size_t pending_count = 0U;
     bool suppress = mode == ControlsInputMode::Browsing || mode == ControlsInputMode::Capturing;
     bool disarmed = false;
+    bool controls_pointer_disarmed = mode != ControlsInputMode::Browsing;
     bool preview_disarmed = !((collect_preview_pointer && mode == ControlsInputMode::Disabled) ||
         (browser_collection && !browser_reset));
     if (suppress)
@@ -992,6 +993,8 @@ InputPumpResult SdlInputService::PumpEvents(
             event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
         {
             result.preview_pointer.reset();
+            result.controls_pointer.reset();
+            controls_pointer_disarmed = true;
             result.level_browser_back_key = false;
             preview_disarmed = true;
         }
@@ -1025,6 +1028,24 @@ InputPumpResult SdlInputService::PumpEvents(
                     result.preview_pointer = TranslatePreviewPointer(
                         event.button.windowID, event.button.x, event.button.y, true);
                 }
+            }
+        }
+        if (!controls_pointer_disarmed &&
+            result.controls_command == ControlsCommand::None &&
+            (!result.controls_pointer || !result.controls_pointer->pressed))
+        {
+            if (event.type == SDL_EVENT_MOUSE_MOTION)
+            {
+                const auto sample = TranslatePreviewPointer(
+                    event.motion.windowID, event.motion.x, event.motion.y, false);
+                if (sample.width_pixels != 0U && sample.height_pixels != 0U)
+                    result.controls_pointer = sample;
+            }
+            else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+                     event.button.button == SDL_BUTTON_LEFT)
+            {
+                result.controls_pointer = TranslatePreviewPointer(
+                    event.button.windowID, event.button.x, event.button.y, true);
             }
         }
         const bool screenshot_key_event = IsScreenshotKeyEvent(event);
@@ -1126,6 +1147,7 @@ InputPumpResult SdlInputService::PumpEvents(
             result.captured_binding = {};
         }
         if (!disarmed && !screenshot_key_event &&
+            (!result.controls_pointer || !result.controls_pointer->pressed) &&
             result.controls_command == ControlsCommand::None)
         {
             if (mode == ControlsInputMode::Gameplay && fresh_key &&
@@ -1203,6 +1225,8 @@ InputPumpResult SdlInputService::PumpEvents(
                 }
             }
         }
+        if (result.controls_command != ControlsCommand::None)
+            result.controls_pointer.reset();
         if (suppress)
             continue;
 

@@ -22,8 +22,43 @@ inline constexpr std::array<runtime::LogicalInputAction, 16U> kPcControlsActions
     runtime::LogicalInputAction::SelectPrimary, runtime::LogicalInputAction::SelectSidearm,
 }};
 
+enum class PcControlRegion { None, Row, Binding, Slot, Clear, Save, Close };
+
+struct PcControlHit final
+{
+    PcControlRegion region = PcControlRegion::None;
+    std::size_t action = 0U;
+    bool operator==(const PcControlHit&) const = default;
+};
+
 namespace pc_controls_detail
 {
+struct Rect final
+{
+    std::size_t x, y, width, height;
+
+    [[nodiscard]] constexpr bool Contains(double px, double py) const noexcept
+    {
+        return px >= static_cast<double>(x) && py >= static_cast<double>(y) &&
+            px < static_cast<double>(x + width) && py < static_cast<double>(y + height);
+    }
+};
+
+inline constexpr Rect kSlot{216U, 36U, 195U, 25U};
+inline constexpr Rect kClose{430U, 34U, 186U, 28U};
+inline constexpr Rect kClear{444U, 374U, 80U, 24U};
+inline constexpr Rect kSave{532U, 374U, 84U, 24U};
+
+[[nodiscard]] constexpr Rect ActionRow(const std::size_t index) noexcept
+{
+    return {24U + (index / 8U) * 308U, 104U + (index % 8U) * 32U, 284U, 28U};
+}
+
+[[nodiscard]] constexpr Rect Keycap(const Rect row) noexcept
+{
+    return {row.x + 171U, row.y + 3U, 106U, 22U};
+}
+
 using Color = std::array<std::uint8_t, 4U>;
 inline constexpr std::size_t kWidth = 640U;
 inline constexpr std::size_t kHeight = 448U;
@@ -78,6 +113,25 @@ void Text(const std::span<std::byte> pixels, const std::string_view text,
 }
 } // namespace pc_controls_detail
 
+// Coordinates are already mapped through the same aspect-preserving blit as
+// the editor. Half-open tests reject padding, gaps and non-finite positions.
+[[nodiscard]] constexpr PcControlHit PcControlsHitAt(double x, double y) noexcept
+{
+    using namespace pc_controls_detail;
+    if (kSlot.Contains(x, y)) return {PcControlRegion::Slot};
+    if (kClose.Contains(x, y)) return {PcControlRegion::Close};
+    if (kClear.Contains(x, y)) return {PcControlRegion::Clear};
+    if (kSave.Contains(x, y)) return {PcControlRegion::Save};
+    for (std::size_t i = 0; i < kPcControlsActions.size(); ++i)
+    {
+        const auto row = ActionRow(i);
+        if (row.Contains(x, y))
+            return {Keycap(row).Contains(x, y) ? PcControlRegion::Binding :
+                                               PcControlRegion::Row, i};
+    }
+    return {};
+}
+
 // Main-thread, allocation-free RGBA8 panel. Only the first 640x448 pixels are
 // written. Selected is an index into kPcControlsActions, with outliers clamped.
 // Glyph supplies seven rows of five-bit uppercase glyphs. Status is caller-owned.
@@ -87,11 +141,21 @@ template <class Glyph>
 void RasterizePcControls(const std::span<std::byte> pixels,
     const runtime::InputBindingProfile& profile, const std::size_t selected,
     const bool capturing, const bool dirty, const std::string_view status, Glyph glyph,
-    const bool secondary = false, const bool pad_enabled = false) noexcept
+    const bool secondary = false, const bool pad_enabled = false,
+    const PcControlHit hover = {}) noexcept
 {
     using namespace pc_controls_detail;
     if (pixels.size() < kWidth * kHeight * 4U)
         return;
+    const auto fill = [&](const Rect rect, const Color color) {
+        Rectangle(pixels, rect.x, rect.y, rect.width, rect.height, color);
+    };
+    const auto button = [&](const Rect rect, const PcControlRegion region,
+                            const Color background) {
+        fill(rect, hover.region == region ? Color{44U, 84U, 104U, 255U} : background);
+        if (hover.region == region)
+            Rectangle(pixels, rect.x, rect.y + rect.height - 2U, rect.width, 2U, kIce);
+    };
     Rectangle(pixels, 0U, 0U, kWidth, kHeight, {9U, 16U, 25U, 255U});
     // Quiet blue depth and a single bright edge keep the controls readable over
     // every scene without requiring alpha compositing or another draw pass.
@@ -103,7 +167,7 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     Rectangle(pixels, 24U, 22U, 3U, 34U, kIce);
     Text(pixels, "OPENOMEGA  /  PC INPUT", 38U, 21U, kIce, 1U, 32U, glyph);
     Text(pixels, "CONTROLS", 36U, 35U, kInk, 3U, 20U, glyph);
-    Rectangle(pixels, 216U, 36U, 195U, 25U, {27U, 53U, 70U, 255U});
+    button(kSlot, PcControlRegion::Slot, {27U, 53U, 70U, 255U});
     Rectangle(pixels, 216U, 36U, 3U, 25U, capturing ? kAmber : kIce);
     Text(pixels, secondary ? "SECONDARY" : "PRIMARY", 227U, 42U,
         capturing ? kAmber : kIce, 2U, 9U, glyph);
@@ -116,30 +180,36 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     const std::string_view close_hint = pad_enabled
         ? (capturing ? "ESC/F2 CANCEL" : (dirty ? "EAST DISCARD" : "EAST CLOSE"))
         : (capturing ? "ESC  CANCEL" : "F2 / ESC  CLOSE");
-    Text(pixels, close_hint,
-        438U, 39U, kInk, 2U, 15U, glyph);
+    if (!capturing)
+        button(kClose, PcControlRegion::Close, {22U, 40U, 55U, 255U});
+    Text(pixels, close_hint, kClose.x + (kClose.width - close_hint.size() * 12U) / 2U,
+        kClose.y + 7U, kInk, 2U, 15U, glyph);
     Rectangle(pixels, 24U, 71U, 592U, 1U, {44U, 68U, 87U, 255U});
     Text(pixels, "MOVEMENT AND AIM", 30U, 86U, kMuted, 1U, 25U, glyph);
     Text(pixels, "ACTIONS AND EQUIPMENT", 338U, 86U, kMuted, 1U, 32U, glyph);
     const auto active = std::min(selected, kPcControlsActions.size() - 1U);
     for (std::size_t i = 0U; i < kPcControlsActions.size(); ++i)
     {
-        const auto x = 24U + (i / 8U) * 308U;
-        const auto y = 104U + (i % 8U) * 32U;
+        const auto row = ActionRow(i);
+        const auto x = row.x;
+        const auto y = row.y;
         const bool focused = i == active;
+        const bool hovered = hover.action == i &&
+            (hover.region == PcControlRegion::Binding || hover.region == PcControlRegion::Row);
         const Color accent = capturing && focused ? kAmber : kIce;
-        Rectangle(pixels, x, y, 284U, 28U, focused
-            ? Color{27U, 53U, 70U, 255U} : Color{15U, 27U, 39U, 255U});
+        fill(row, focused ? Color{27U, 53U, 70U, 255U} :
+            hovered ? Color{21U, 41U, 55U, 255U} : Color{15U, 27U, 39U, 255U});
         Rectangle(pixels, x, y, 3U, 28U, focused ? accent : Color{33U, 49U, 65U, 255U});
         if (focused)
         {
             Rectangle(pixels, x + 3U, y, 281U, 1U, {55U, 89U, 108U, 255U});
             Rectangle(pixels, x + 3U, y + 27U, 281U, 1U, {55U, 89U, 108U, 255U});
         }
-        Text(pixels, kLabels[i], x + 13U, y + 7U, focused ? kInk : kMuted,
+        Text(pixels, kLabels[i], x + 13U, y + 7U, focused || hovered ? kInk : kMuted,
             2U, 13U, glyph);
-        Rectangle(pixels, x + 171U, y + 3U, 106U, 22U, focused && capturing
-            ? Color{79U, 59U, 35U, 255U} : Color{22U, 40U, 55U, 255U});
+        fill(Keycap(row), focused && capturing ? Color{79U, 59U, 35U, 255U} :
+            hovered && hover.region == PcControlRegion::Binding ?
+                Color{44U, 84U, 104U, 255U} : Color{22U, 40U, 55U, 255U});
         const auto& pair = profile.actions[static_cast<std::size_t>(kPcControlsActions[i])];
         // Existing GP SOUTH / GP LT / GP RIGHT tokens fit the keycap at 2x.
         // Keep their device marker visible when browsing controller bindings.
@@ -159,8 +229,19 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     const std::string_view capture_hint = pad_enabled
         ? "PRESS KEY / MOUSE / PAD BUTTON / TRIGGER"
         : "PRESS A KEY OR MOUSE BUTTON";
-    Text(pixels, capturing ? capture_hint : status,
-        37U, 381U, warning ? kAmber : kIce, 2U, 40U, glyph);
+    const auto message = capturing ? capture_hint : status;
+    const bool compact = !capturing && message.size() > 33U;
+    Text(pixels, message, 37U, compact ? 384U : 380U, warning ? kAmber : kIce,
+        compact ? 1U : 2U, compact ? 66U : 40U, glyph);
+    if (!capturing)
+    {
+        button(kClear, PcControlRegion::Clear, {28U, 49U, 66U, 255U});
+        button(kSave, PcControlRegion::Save, dirty ? Color{72U, 52U, 27U, 255U} :
+            Color{23U, 56U, 72U, 255U});
+        Text(pixels, "CLEAR", kClear.x + 10U, kClear.y + 5U, kInk, 2U, 5U, glyph);
+        Text(pixels, "SAVE", kSave.x + 18U, kSave.y + 5U, dirty ? kAmber : kIce,
+            2U, 4U, glyph);
+    }
     if (pad_enabled && capturing)
     {
         Text(pixels, "PAD BUTTONS BIND IN CAPTURE", 24U, 407U, kAmber, 2U, 48U, glyph);

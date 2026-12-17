@@ -266,6 +266,18 @@ struct OmegaAppTestAccess final
                app.telemetry_and_panel_state_->pc_controls != nullptr;
     }
 
+    [[nodiscard]] static const auto* Controls(const OmegaApp& app) noexcept
+    {
+        return app.telemetry_and_panel_state_->pc_controls.get();
+    }
+
+    // Exercise the actual panel reducer without access to a writable profile.
+    static void EditControls(OmegaApp& app, const InputPumpResult& input)
+    {
+        app.telemetry_and_panel_state_->resolved_input_profile_path.reset();
+        app.HandlePcControls(input);
+    }
+
     [[nodiscard]] static bool PcControlsOwnPresentation(const OmegaApp& app) noexcept
     {
         if (!PcControlsOpen(app))
@@ -1003,6 +1015,72 @@ void CheckPreviewOptionsModal()
     }
 }
 
+void CheckPreviewOptionsPointer()
+{
+    using omega::app::ControlsCommand;
+    using omega::app::InputPumpResult;
+    using omega::app::PcControlRegion;
+    using omega::app::PreviewPointerSample;
+    using omega::content::FrontEndScreenKey;
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "host for the PC editor pointer fixture starts");
+    if (!app)
+        return;
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, MakeOptionsBundle());
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+    InputPumpResult command{};
+    command.controls_command = ControlsCommand::Open;
+    OmegaAppTestAccess::EditControls(*app, command);
+    const auto before = app->active_input_binding_profile();
+    const auto panel = [&] { return OmegaAppTestAccess::Controls(*app); };
+    // The 640x448 editor occupies x=[0,1280), y=[64,960) in this window.
+    const auto point = [&](std::uint32_t x, std::uint32_t y, bool press = true) {
+        constexpr auto edge = omega::runtime::kNormalizedInputExtent;
+        InputPumpResult event{};
+        event.controls_pointer = PreviewPointerSample{
+            .position = {.x = x * edge / 1280U, .y = y * edge / 1024U},
+            .width_pixels = 1280U, .height_pixels = 1024U, .pressed = press};
+        OmegaAppTestAccess::EditControls(*app, event);
+    };
+    point(740U, 300U);
+    Check(panel() && panel()->selected == 8U && !panel()->capturing,
+        "clicking a right-column action selects it without starting capture");
+    point(80U, 300U, false);
+    Check(panel() && panel()->selected == 8U && panel()->hover.region == PcControlRegion::Row &&
+              panel()->hover.action == 0U, "hover does not retarget Clear");
+    const auto updates = OmegaAppTestAccess::Gpu(*app).successful_updates;
+    point(81U, 300U, false);
+    Check(OmegaAppTestAccess::Gpu(*app).successful_updates == updates,
+        "motion within the same region does not upload another texture");
+    point(500U, 30U);
+    Check(panel() && panel()->selected == 8U && !panel()->secondary &&
+              panel()->hover.region == PcControlRegion::None,
+        "pressing the letterbox leaves the selected action and slot unchanged");
+    point(540U, 155U);
+    point(440U, 750U);
+    Check(panel() && panel()->selected == 7U && panel()->secondary && panel()->capturing,
+        "slot and keycap clicks arm the requested secondary");
+    command.controls_command = ControlsCommand::Bind;
+    command.captured_binding = omega::runtime::NeutralControlBinding::Mouse(
+        omega::runtime::NeutralMouseButton::Middle);
+    OmegaAppTestAccess::EditControls(*app, command);
+    auto draft = before;
+    draft.actions[static_cast<std::size_t>(omega::runtime::LogicalInputAction::Jump)].secondary =
+        command.captured_binding;
+    point(1140U, 830U);
+    Check(panel() && panel()->draft == draft && panel()->status.starts_with("SAVE FAILED") &&
+              app->active_input_binding_profile() == before,
+        "a failed mouse save leaves the draft intact and the active profile unchanged");
+    point(80U, 300U, false);
+    point(940U, 830U);
+    Check(panel() && panel()->selected == 7U && panel()->draft == before,
+        "Clear removes the chosen secondary after moving across another action");
+    point(1000U, 155U);
+    Check(!panel() && OmegaAppTestAccess::RetailPreviewActive(*app),
+        "Close releases the editor and keeps the live preview");
+}
+
 void CheckPreviewOptionsRoutingBoundary()
 {
     using omega::content::FrontEndScreenKey;
@@ -1672,6 +1750,7 @@ int main(int argc, char** argv)
     if (group.empty() || group == "--options")
     {
         CheckPreviewOptionsModal();
+        CheckPreviewOptionsPointer();
         CheckPreviewOptionsRoutingBoundary();
     }
 

@@ -914,6 +914,104 @@ void TestLevelBrowserRowAtInvalidCoordinates()
         "two nonfinite coordinates cannot produce a card index");
 }
 
+void TestPcControlsHitActionBounds()
+{
+    using omega::app::PcControlRegion;
+    using omega::app::PcControlsHitAt;
+    static_assert(noexcept(PcControlsHitAt(24.0, 104.0)));
+    for (std::size_t action = 0U; action < 16U; ++action)
+    {
+        const double x = action < 8U ? 24.0 : 332.0;
+        const double y = 104.0 + static_cast<double>(action % 8U) * 32.0;
+        const auto matches = [action](const double px, const double py,
+                                 const PcControlRegion region) {
+            const auto hit = PcControlsHitAt(px, py);
+            return hit.region == region && hit.action == action;
+        };
+        Check(matches(x, y, PcControlRegion::Row) &&
+                  matches(std::nextafter(x + 284.0, x),
+                      std::nextafter(y + 28.0, y), PcControlRegion::Row),
+            "every controls row includes top-left and inner bottom-right with its action index");
+        Check(matches(x + 171.0, y + 3.0, PcControlRegion::Binding) &&
+                  matches(x + 224.0, y + 14.0, PcControlRegion::Binding) &&
+                  matches(std::nextafter(x + 277.0, x),
+                      std::nextafter(y + 25.0, y), PcControlRegion::Binding),
+            "every binding keycap includes top-left, center and inner bottom-right");
+        Check(matches(std::nextafter(x + 171.0, x), y + 14.0, PcControlRegion::Row) &&
+                  matches(x + 277.0, y + 14.0, PcControlRegion::Row) &&
+                  matches(x + 224.0, std::nextafter(y + 3.0, y), PcControlRegion::Row) &&
+                  matches(x + 224.0, y + 25.0, PcControlRegion::Row),
+            "keycap edges distinguish binding capture from surrounding row selection");
+        Check(PcControlsHitAt(std::nextafter(x, 0.0), y).region == PcControlRegion::None &&
+                  PcControlsHitAt(x + 284.0, y).region == PcControlRegion::None &&
+                  PcControlsHitAt(x, std::nextafter(y, 0.0)).region == PcControlRegion::None &&
+                  PcControlsHitAt(x, y + 28.0).region == PcControlRegion::None &&
+                  PcControlsHitAt(x, y + 30.0).region == PcControlRegion::None &&
+                  PcControlsHitAt(x, std::nextafter(y + 32.0, y)).region == PcControlRegion::None,
+            "row rectangles exclude outer edges and the complete four-pixel vertical gutter");
+    }
+    for (const double x : {0.0, 23.0, 308.0, 320.0, 331.0, 616.0, 639.0, 640.0})
+        Check(PcControlsHitAt(x, 118.0).region == PcControlRegion::None,
+            "controls column gutter and horizontal margins do not select an action");
+    for (const double y : {0.0, 72.0, 103.0, 356.0, 370.0, 400.0, 447.0, 448.0})
+        Check(PcControlsHitAt(38.0, y).region == PcControlRegion::None,
+            "controls headers, status, footer and vertical margins have no action hit");
+}
+
+void TestPcControlsHitButtons()
+{
+    using omega::app::PcControlRegion;
+    using omega::app::PcControlsHitAt;
+    struct Button final
+    {
+        double x;
+        double y;
+        double width;
+        double height;
+        PcControlRegion region;
+    };
+    constexpr std::array<Button, 4U> buttons{{
+        {216.0, 36.0, 195.0, 25.0, PcControlRegion::Slot},
+        {430.0, 34.0, 186.0, 28.0, PcControlRegion::Close},
+        {444.0, 374.0, 80.0, 24.0, PcControlRegion::Clear},
+        {532.0, 374.0, 84.0, 24.0, PcControlRegion::Save},
+    }};
+    for (const auto &button : buttons)
+    {
+        Check(PcControlsHitAt(button.x, button.y).region == button.region &&
+                  PcControlsHitAt(button.x + button.width / 2.0,
+                      button.y + button.height / 2.0).region == button.region &&
+                  PcControlsHitAt(std::nextafter(button.x + button.width, button.x),
+                      std::nextafter(button.y + button.height, button.y)).region == button.region,
+            "slot, close, clear and save buttons include top-left, center and inner bottom-right");
+        Check(PcControlsHitAt(std::nextafter(button.x, 0.0), button.y).region == PcControlRegion::None &&
+                  PcControlsHitAt(button.x + button.width, button.y).region == PcControlRegion::None &&
+                  PcControlsHitAt(button.x, std::nextafter(button.y, 0.0)).region == PcControlRegion::None &&
+                  PcControlsHitAt(button.x, button.y + button.height).region == PcControlRegion::None,
+            "button rectangles use half-open bounds on both axes");
+    }
+    Check(PcControlsHitAt(420.0, 48.0).region == PcControlRegion::None &&
+              PcControlsHitAt(528.0, 386.0).region == PcControlRegion::None,
+        "gaps between top controls and bottom buttons do not activate adjacent controls");
+}
+
+void TestPcControlsHitInvalidCoordinates()
+{
+    using omega::app::PcControlRegion;
+    using omega::app::PcControlsHitAt;
+    const double infinity = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double maximum = std::numeric_limits<double>::max();
+    for (const double invalid : {-0.25, -1.0, -maximum, maximum, -infinity, infinity, nan})
+        Check(PcControlsHitAt(invalid, 118.0).region == PcControlRegion::None &&
+                  PcControlsHitAt(38.0, invalid).region == PcControlRegion::None &&
+                  PcControlsHitAt(invalid, 386.0).region == PcControlRegion::None &&
+                  PcControlsHitAt(550.0, invalid).region == PcControlRegion::None,
+            "negative, nonfinite and extreme finite coordinates reject on either axis");
+    Check(PcControlsHitAt(nan, nan).region == PcControlRegion::None,
+        "two NaN coordinates cannot select a controls region");
+}
+
 void TestPcControlsRaster()
 {
     constexpr std::size_t bytes = 640U * 448U * 4U;
@@ -1191,6 +1289,9 @@ int main()
     TestLevelBrowserRowAtBounds();
     TestLevelBrowserRowAtPagination();
     TestLevelBrowserRowAtInvalidCoordinates();
+    TestPcControlsHitActionBounds();
+    TestPcControlsHitButtons();
+    TestPcControlsHitInvalidCoordinates();
     TestPcControlsRaster();
     TestInteractiveControlsEditorCyclingAndReset();
     TestInteractiveControlsEditorFilePersistenceAndSecurity();

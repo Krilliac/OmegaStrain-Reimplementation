@@ -67,6 +67,22 @@ capture/replay runs, fixed-step runs and multiplayer sessions. Gameplay or
 title animation pauses while the panel is open. Each of the 16 actions has
 two slots.
 
+With a mouse, click an action name to select it. Click **Primary** or
+**Secondary** at the top to switch slots. Click the binding beside an
+action to start listening, then press the new key or mouse button.
+The editor uses the **physical left button** for these clicks even if you
+remapped Fire. Moving the pointer highlights the item under it and leaves
+the selected action in place.
+
+- **Clear** removes the selected binding from the draft.
+- **Save** writes and applies your changes.
+- **Close** discards any changes made since the last save.
+
+While listening, mouse buttons are binding inputs. Use Escape or F2 to
+cancel. The Save and Clear buttons are hidden until listening ends.
+
+With a keyboard, use these shortcuts.
+
 - Up/Down selects an action. Left/Right switches columns at the same row.
 - Tab switches between primary and secondary slots on the selected action.
 - Enter listens for a key, mouse button or an enabled controller button or trigger.

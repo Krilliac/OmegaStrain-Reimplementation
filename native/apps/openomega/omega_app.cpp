@@ -9118,7 +9118,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         const InputPumpResult events = sdl_input_->PumpEvents(
             *input_, *log_, controls_mode, pointer_preview, browser_input);
         if ((editor_available || title_panel_open) && !events.quit_requested &&
-            events.controls_command != ControlsCommand::None)
+            (events.controls_command != ControlsCommand::None ||
+                events.controls_pointer || (events.window_focus_lost &&
+                    controls_mode == ControlsInputMode::Browsing)))
             HandlePcControls(events);
         const bool controls_modal = controls_mode == ControlsInputMode::Browsing ||
             controls_mode == ControlsInputMode::Capturing ||
@@ -16094,7 +16096,7 @@ bool OmegaApp::RefreshPcControls()
     panel.pixels.resize(kScreenshotRgba8ByteCount);
     RasterizePcControls(panel.pixels, panel.draft, panel.selected, panel.capturing,
         panel.draft != sdl_input_->BindingProfile(), panel.status, SandboxHudGlyph5x7,
-        panel.secondary, sdl_input_->GamepadEnabled());
+        panel.secondary, sdl_input_->GamepadEnabled(), panel.hover);
     const runtime::Rgba8TextureUploadView upload{
         .width = kScreenshotWidth,
         .height = kScreenshotHeight,
@@ -16125,25 +16127,62 @@ bool OmegaApp::RefreshPcControls()
 void OmegaApp::HandlePcControls(const InputPumpResult& events)
 {
     auto& state = *telemetry_and_panel_state_;
-    if (events.controls_command == ControlsCommand::Close)
-    {
-        ClosePcControls();
-        return;
-    }
+    auto command = events.controls_command;
     try
     {
         if (!state.pc_controls)
         {
-            if (events.controls_command != ControlsCommand::Open)
+            if (command != ControlsCommand::Open)
                 return;
             state.pc_controls = std::make_unique<PcControlsPanel>();
             state.pc_controls->draft = sdl_input_->BindingProfile();
         }
         auto& panel = *state.pc_controls;
+        if (command == ControlsCommand::None)
+        {
+            const auto& pointer = events.controls_pointer;
+            const auto point = pointer && !events.window_focus_lost
+                ? MapPanelPointer(*pointer, kScreenshotWidth, kScreenshotHeight)
+                : std::nullopt;
+            const auto hit = point ? PcControlsHitAt(point->x, point->y) : PcControlHit{};
+            if (!pointer || !pointer->pressed || hit.region == PcControlRegion::None)
+            {
+                // Moving to Clear or Save must not select the intervening rows.
+                // Keep the draft, selected action and feedback intact.
+                if (panel.hover == hit)
+                    return;
+                panel.hover = hit;
+                if (RefreshPcControls())
+                    return;
+                ClosePcControls();
+                log_->Warning("input_bindings", "PC controls panel unavailable");
+                return;
+            }
+            switch (hit.region)
+            {
+            case PcControlRegion::Row:
+            case PcControlRegion::Binding:
+                panel.selected = hit.action;
+                if (hit.region == PcControlRegion::Binding)
+                    command = ControlsCommand::Capture;
+                break;
+            case PcControlRegion::Slot: command = ControlsCommand::OtherSlot; break;
+            case PcControlRegion::Clear: command = ControlsCommand::Clear; break;
+            case PcControlRegion::Save: command = ControlsCommand::Save; break;
+            case PcControlRegion::Close: command = ControlsCommand::Close; break;
+            case PcControlRegion::None: return;
+            }
+        }
+        if (command == ControlsCommand::Close)
+        {
+            ClosePcControls();
+            return;
+        }
+        panel.hover = {};
         const auto action = kPcControlsActions[panel.selected];
         panel.status.clear();
         panel.capturing = false;
-        switch (events.controls_command)
+        switch (command)
         {
         case ControlsCommand::Previous:
             panel.selected = (panel.selected + kPcControlsActions.size() - 1U) %
@@ -16175,7 +16214,7 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
         case ControlsCommand::Bind:
         case ControlsCommand::Clear:
         {
-            const auto key = events.controls_command == ControlsCommand::Clear
+            const auto key = command == ControlsCommand::Clear
                 ? runtime::NeutralControlBinding::Unbound() : events.captured_binding;
             const auto changed = runtime::RebindAction(panel.draft, action,
                 panel.secondary ? runtime::BindingSlot::Secondary : runtime::BindingSlot::Primary,

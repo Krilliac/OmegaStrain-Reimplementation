@@ -1428,6 +1428,142 @@ int main()
                           !modal.keyboard_or_mouse_pressed,
                     "browser reports one physical editor command and blocks gameplay");
             }
+            // Controls pointer routing is physical, independent of preview opt-in
+            // and the gameplay Fire profile. All samples are owned by this pump.
+            {
+                int width = 0;
+                int height = 0;
+                int pixel_width = 0;
+                int pixel_height = 0;
+                Check(SDL_GetWindowSize(pointer_window, &width, &height) &&
+                          SDL_GetWindowSizeInPixels(pointer_window, &pixel_width, &pixel_height) &&
+                          width > 0 && height > 0 && pixel_width > 0 && pixel_height > 0,
+                    "controls pointer fixture exposes logical and drawable dimensions");
+                const float x = static_cast<float>(width) / 4.0F;
+                const float y = static_cast<float>(height) / 4.0F;
+                const auto pump_controls = [&](const bool preview = false) {
+                    const auto result = profile_input.PumpEvents(
+                        profile_tracker, log, ControlsInputMode::Browsing, preview);
+                    const auto frame = profile_tracker.EndFrame();
+                    Check(frame.accepted_event_count() == 0U &&
+                              !frame.IsHeld(kPrimaryFireAction) &&
+                              !frame.IsHeld(kSecondaryTargetAction) &&
+                              !frame.pointer_position() && !result.preview_pointer &&
+                              !result.keyboard_or_mouse_pressed && !result.right_mouse_held &&
+                              result.mouse_delta_x == 0.0F && result.mouse_delta_y == 0.0F,
+                        "controls pointer events never leak into gameplay or preview");
+                    return result;
+                };
+                auto remapped_fire = DefaultInputBindingProfile();
+                Check(RebindAction(remapped_fire, LogicalInputAction::PrimaryFire,
+                          BindingSlot::Primary,
+                          NeutralControlBinding::Mouse(NeutralMouseButton::Right),
+                          RebindConflictPolicy::SwapWithConflictingSlot).has_value() &&
+                          profile_input.SetBindingProfile(remapped_fire),
+                    "controls pointer fixture remaps Fire away from physical left");
+                (void)pump_controls();
+                for (const bool preview : {false, true})
+                {
+                    Check(PushMouseMotion(pointer_window_id, x / 2.0F, y / 2.0F) &&
+                              PushMouseMotion(pointer_window_id, x, y) &&
+                              PushMouseMotion(pointer_window_id, -1.0F, y),
+                        "controls latest-valid hover batch queues");
+                    const auto hover = pump_controls(preview);
+                    Check(hover.controls_pointer && !hover.controls_pointer->pressed &&
+                              hover.controls_pointer->position == PointerPositionQ16{16'384U, 16'384U} &&
+                              hover.controls_pointer->width_pixels == static_cast<std::uint32_t>(pixel_width) &&
+                              hover.controls_pointer->height_pixels == static_cast<std::uint32_t>(pixel_height),
+                        "controls keeps latest valid motion regardless of preview opt-in");
+                    Check(!pump_controls(preview).controls_pointer,
+                        "controls hover does not persist to an empty pump");
+                    Check(PushMouseMotion(pointer_window_id, x / 2.0F, y / 2.0F) &&
+                              PushMouseButton(true, pointer_window_id, x, y) &&
+                              PushMouseButton(false, pointer_window_id, x, y) &&
+                              PushMouseMotion(pointer_window_id, x * 2.0F, y * 2.0F) &&
+                              PushMouseButton(true, pointer_window_id, x * 2.0F, y * 2.0F) &&
+                              PushMouseButton(false, pointer_window_id),
+                        "controls first physical left press batch queues");
+                    const auto click = pump_controls(preview);
+                    Check(click.controls_command == ControlsCommand::None && click.controls_pointer &&
+                              click.controls_pointer->pressed &&
+                              click.controls_pointer->position == PointerPositionQ16{16'384U, 16'384U},
+                        "first physical left press wins over hover, releases and later presses despite Fire remap");
+                    Check(!pump_controls(preview).controls_pointer,
+                        "controls press does not persist to an empty pump");
+                }
+                Check(PushMouseButton(true, pointer_window_id, x, y, SDL_BUTTON_RIGHT) &&
+                          PushMouseButton(false, pointer_window_id, x, y, SDL_BUTTON_RIGHT),
+                    "remapped Fire button queues in controls");
+                Check(!pump_controls().controls_pointer,
+                    "right Fire button cannot select a controls row");
+                for (const bool click_first : {false, true})
+                {
+                    const auto press = [&] {
+                        return PushMouseButton(true, pointer_window_id, x, y) &&
+                               PushMouseButton(false, pointer_window_id);
+                    };
+                    Check(PushMouseMotion(pointer_window_id, x, y) &&
+                              (click_first ? press() : PushKey(true, false, SDL_SCANCODE_DOWN)) &&
+                              (click_first ? PushKey(true, false, SDL_SCANCODE_DOWN) : press()) &&
+                              PushKey(false, false, SDL_SCANCODE_DOWN) &&
+                              PushMouseMotion(pointer_window_id, x * 2.0F, y * 2.0F),
+                        "controls key and click arbitration batch queues");
+                    const auto elected = pump_controls();
+                    Check(click_first
+                              ? elected.controls_command == ControlsCommand::None &&
+                                    elected.controls_pointer && elected.controls_pointer->pressed
+                              : elected.controls_command == ControlsCommand::Next && !elected.controls_pointer,
+                        "keyboard command and physical click win in event order while motion cannot block a command");
+                }
+                for (const float invalid_x : {-1.0F, static_cast<float>(width),
+                         std::numeric_limits<float>::quiet_NaN(),
+                         std::numeric_limits<float>::infinity()})
+                {
+                    Check(PushMouseButton(true, pointer_window_id, invalid_x, y) &&
+                              PushMouseButton(false, pointer_window_id) &&
+                              PushKey(true, false, SDL_SCANCODE_DOWN) &&
+                              PushKey(false, false, SDL_SCANCODE_DOWN) &&
+                              PushMouseMotion(pointer_window_id, x, y),
+                        "invalid controls press precedes later useful input");
+                    const auto miss = pump_controls();
+                    Check(miss.controls_command == ControlsCommand::None && miss.controls_pointer &&
+                              miss.controls_pointer->pressed && miss.controls_pointer->width_pixels == 0U &&
+                              miss.controls_pointer->height_pixels == 0U,
+                        "invalid first controls press remains a consumed miss instead of activating later input");
+                }
+                for (const auto terminal : {SDL_EVENT_WINDOW_FOCUS_LOST,
+                         SDL_EVENT_QUIT, SDL_EVENT_WINDOW_CLOSE_REQUESTED})
+                {
+                    SDL_Event event{};
+                    event.type = terminal;
+                    event.window.windowID = pointer_window_id;
+                    Check(PushMouseButton(true, pointer_window_id, x, y) &&
+                              PushEvent(event) && PushMouseMotion(pointer_window_id, x, y) &&
+                              PushMouseButton(false, pointer_window_id) &&
+                              PushMouseButton(true, pointer_window_id, x, y) &&
+                              PushMouseButton(false, pointer_window_id),
+                        "controls lifecycle event interrupts pointer input");
+                    Check(!pump_controls().controls_pointer,
+                        "focus loss or quit clears controls pointer and disarms later events in the pump");
+                }
+                Check(profile_input.SetBindingProfile(DefaultInputBindingProfile()),
+                    "controls pointer fixture restores default bindings");
+                profile_input.RequestControlReset();
+                (void)pump_controls();
+                for (const auto mode : {ControlsInputMode::Disabled, ControlsInputMode::Gameplay})
+                {
+                    Check(PushMouseMotion(pointer_window_id, x, y) &&
+                              PushMouseButton(true, pointer_window_id, x, y) &&
+                              PushMouseButton(false, pointer_window_id),
+                        "non-controls pointer events queue");
+                    const auto result = profile_input.PumpEvents(profile_tracker, log, mode, true, true);
+                    (void)profile_tracker.EndFrame();
+                    Check(!result.controls_pointer,
+                        "controls pointer collection stays absent outside Browsing even with other opt-ins");
+                }
+                profile_input.RequestControlReset();
+                (void)pump_controls();
+            }
             Check(PushKey(true, true, SDL_SCANCODE_DOWN) &&
                       PushKey(true, false, SDL_SCANCODE_F12), "repeat and screenshot queue in editor");
             const auto screen = profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Capturing);
@@ -1455,19 +1591,21 @@ int main()
                           captured.captured_binding == NeutralControlBinding::Key(key),
                     "extended keys round-trip through physical capture");
             }
-            constexpr std::array<Uint8, 5U> mouse_buttons{
-                static_cast<Uint8>(SDL_BUTTON_LEFT), static_cast<Uint8>(SDL_BUTTON_RIGHT),
-                static_cast<Uint8>(SDL_BUTTON_MIDDLE), static_cast<Uint8>(SDL_BUTTON_X1),
-                static_cast<Uint8>(SDL_BUTTON_X2)};
-            for (const Uint8 button : mouse_buttons)
+            constexpr std::array mouse_buttons{
+                std::pair{static_cast<Uint8>(SDL_BUTTON_LEFT), NeutralMouseButton::Left},
+                std::pair{static_cast<Uint8>(SDL_BUTTON_RIGHT), NeutralMouseButton::Right},
+                std::pair{static_cast<Uint8>(SDL_BUTTON_MIDDLE), NeutralMouseButton::Middle},
+                std::pair{static_cast<Uint8>(SDL_BUTTON_X1), NeutralMouseButton::X1},
+                std::pair{static_cast<Uint8>(SDL_BUTTON_X2), NeutralMouseButton::X2}};
+            for (const auto& [button, neutral_button] : mouse_buttons)
             {
                 Check(PushMouseButton(true, pointer_window_id, 20.0F, 20.0F, button),
                     "mouse button queues for capture");
                 const auto captured = profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Capturing);
                 (void)profile_tracker.EndFrame();
                 Check(captured.controls_command == ControlsCommand::Bind &&
-                          captured.captured_binding.device == NeutralControlDevice::MouseButton &&
-                          !captured.right_mouse_held,
+                          captured.captured_binding == NeutralControlBinding::Mouse(neutral_button) &&
+                          !captured.controls_pointer && !captured.right_mouse_held,
                     "mouse capture publishes a neutral button without gameplay drag");
             }
             // The remaining virtual pad is primary after the earlier removal.
@@ -1499,6 +1637,28 @@ int main()
                 event.gbutton.down = down;
                 Check(PushEvent(event), "controller editor button queues");
             };
+            for (const bool click_first : {false, true})
+            {
+                Check(PushMouseMotion(pointer_window_id, 10.0F, 10.0F),
+                    "controls hover precedes controller and click arbitration");
+                if (click_first)
+                    Check(PushMouseButton(true, pointer_window_id, 20.0F, 20.0F),
+                        "physical left press precedes controller command");
+                editor_button(secondary_id, SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
+                if (!click_first)
+                    Check(PushMouseButton(true, pointer_window_id, 20.0F, 20.0F),
+                        "physical left press follows controller command");
+                editor_button(secondary_id, SDL_GAMEPAD_BUTTON_DPAD_DOWN, false);
+                Check(PushMouseButton(false, pointer_window_id) &&
+                          PushMouseMotion(pointer_window_id, 30.0F, 30.0F),
+                    "controls arbitration release and later motion queue");
+                const auto elected = capture_pump(ControlsInputMode::Browsing);
+                Check(click_first
+                          ? elected.controls_command == ControlsCommand::None &&
+                                elected.controls_pointer && elected.controls_pointer->pressed
+                          : elected.controls_command == ControlsCommand::Next && !elected.controls_pointer,
+                    "controller command and physical click win in event order while motion cannot block commands");
+            }
             const std::array editor_buttons{
                 std::pair{SDL_GAMEPAD_BUTTON_DPAD_UP, ControlsCommand::Previous},
                 std::pair{SDL_GAMEPAD_BUTTON_DPAD_DOWN, ControlsCommand::Next},
