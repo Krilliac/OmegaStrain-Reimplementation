@@ -74,6 +74,19 @@ class NativeLevelSmokeResult(ModeSmokeResult):
     level: str | None
 
 
+@dataclass(frozen=True)
+class NativeLevelEvidenceResult(NativeLevelSmokeResult):
+    """Validated counts describe this diagnostic launch, not geometry completeness.
+
+    World colors use the same 256-color saturation as the full-frame metric.
+    Failed launches retain the earlier categorical result schema.
+    """
+
+    scene: dict[str, object]
+    world_distinct_colors: int
+    world_luma_stddev: float
+
+
 def _checked_level(level: str | None) -> str:
     """Pure, reentrant validation before a level becomes an argument or filename."""
     if level is None or re.fullmatch(r"[A-Za-z0-9]{1,16}", level) is None:
@@ -91,7 +104,9 @@ def _checked_data_root(data_root: Path | None) -> Path:
     return safe_root
 
 
-def _validate_native_launch(stdout: bytes, stderr: bytes, level: str, frames: int) -> None:
+def _validate_native_launch(
+    stdout: bytes, stderr: bytes, level: str, frames: int
+) -> dict[str, object]:
     """Validate borrowed logs without returning paths, payloads or raw diagnostics.
 
     This synchronous launch check allocates line/field lists outside the renderer.
@@ -121,13 +136,75 @@ def _validate_native_launch(stdout: bytes, stderr: bytes, level: str, frames: in
     match = re.fullmatch(
         r"env_meshes=([0-9]{1,10}) cells=([0-9]{1,10})/([0-9]{1,10}) "
         r"collision_tris=([0-9]{1,10}) bvh_nodes=([0-9]{1,10}) "
-        r"npcs=[0-9]{1,10} active_pop_npcs=[0-9]{1,10} "
-        r"pop_patrol_waypoints=[0-9]{1,10} triggers=[0-9]{1,10} "
-        r"textured=yes textures=([0-9]{1,10}) vum_vertex_lit=(?:yes|no) "
+        r"npcs=[0-9]{1,10} active_pop_npcs=([0-9]{1,10}) "
+        r"pop_patrol_waypoints=([0-9]{1,10}) triggers=([0-9]{1,10}) "
+        r"textured=yes textures=([0-9]{1,10}) vum_vertex_lit=(yes|no) "
         r"hud=yes source=loaded-level", ready[0]
     )
-    if match is None or any(int(value) <= 0 for value in match.groups()) or int(match[2]) > int(match[3]):
+    if (match is None or any(int(match[i]) <= 0 for i in (1, 3, 4, 5, 9))
+            or int(match[2]) > int(match[3])):
         raise SmokeHarnessError("native level geometry or texture readiness failed")
+    scene: dict[str, object] = {
+        "terrain_cells": int(identity[2]), "spatial_meshes": int(identity[3]),
+        "environment_meshes": int(match[1]),
+        "spatial_cells": int(match[3]), "collision_triangles": int(match[4]),
+        "textures": int(match[9]), "active_npcs": int(match[6]),
+        "patrol_waypoints": int(match[7]), "triggers": int(match[8]),
+        "vertex_lit": match[10] == "yes",
+    }
+    coverage_prefix = " INFO sandbox_3d: level cell coverage: "
+    coverage_lines = [line.split(coverage_prefix, 1)[1] for line in err_lines if coverage_prefix in line]
+    if len(coverage_lines) > 1:
+        raise SmokeHarnessError("native cell coverage summary ambiguous")
+    if coverage_lines:
+        coverage = re.fullmatch(
+            r"renderer=(visual|spatial) drawn=([0-9]{1,10}) shared=([0-9]{1,10})",
+            coverage_lines[0],
+        )
+        if coverage is None:
+            raise SmokeHarnessError("native cell coverage summary malformed")
+        drawn, shared = int(coverage[2]), int(coverage[3])
+        spatial, terrain = int(match[3]), int(identity[2])
+        if (shared != int(match[2]) or shared > min(drawn, spatial)
+                or not 0 < drawn <= terrain or spatial > terrain
+                or drawn + spatial - shared > terrain
+                or (coverage[1] == "spatial" and drawn != shared)):
+            raise SmokeHarnessError("native cell coverage counts inconsistent")
+        scene.update(renderer=coverage[1], displayed_cells=drawn, shared_cells=shared,
+            partial_spatial_coverage=shared < spatial)
+    elif int(match[2]) == 0:
+        raise SmokeHarnessError("native displayed cell count is zero")
+    else:
+        # Previous executables capped the visual count at the spatial count.
+        # Neither the published set size nor its intersection is recoverable.
+        scene["legacy_cell_numerator"] = int(match[2])
+    # This is a separate decoder/bridge aggregate, before GPU publication.
+    # Counts here need not equal the renderer's non-empty spatial cell count.
+    visual_prefix = " INFO sandbox_3d: loaded live level sandbox assets: "
+    visual_lines = [line.split(visual_prefix, 1)[1] for line in err_lines if visual_prefix in line]
+    if len(visual_lines) > 1:
+        raise SmokeHarnessError("native visual summary ambiguous")
+    if visual_lines:
+        visual = re.fullmatch(
+            r"textures=(?P<textures>[0-9]{1,10}) primary_texture=(?:[0-9]{1,10}x[0-9]{1,10}|none) "
+            r"audio_clips=(?P<audio_clips>[0-9]{1,10}) provisional_vum_meshes=(?P<meshes>[0-9]{1,10}) "
+            r"\((?P<decoded_cells>[0-9]{1,10})/(?P<total_cells>[0-9]{1,10}) cells, "
+            r"empty=(?P<empty_cells>[0-9]{1,10}), unsupported=(?P<unsupported_cells>[0-9]{1,10}), "
+            r"malformed=(?P<malformed_cells>[0-9]{1,10}), "
+            r"limit_skipped=(?P<limit_skipped_cells>[0-9]{1,10}), rejected=(?P<rejected_cells>[0-9]{1,10})\) "
+            r"vum_render_batches=(?P<render_batches>[0-9]{1,10}) "
+            r"vum_matched_textures=(?P<matched_textures>[0-9]{1,10}) "
+            r"vum_matched_meshes=(?P<matched_meshes>[0-9]{1,10}) vum_vertex_lit=(?P<vertex_lit>yes|no) "
+            r"provisional_pop_npcs=(?P<npc_candidates>[0-9]{1,10}) "
+            r"provisional_pop_nav_nodes=(?P<nav_nodes>[0-9]{1,10})", visual_lines[0]
+        )
+        if visual is None:
+            raise SmokeHarnessError("native visual summary malformed")
+        counts = {key: int(value) for key, value in visual.groupdict().items() if key != "vertex_lit"}
+        if counts["decoded_cells"] > counts["total_cells"]:
+            raise SmokeHarnessError("native visual cell counts inconsistent")
+        scene["visual"] = {**counts, "vertex_lit": visual["vertex_lit"] == "yes"}
+    return scene
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
@@ -392,10 +469,15 @@ def run_mode_smoke(
     exit_code: int | None = None
     native = mode == "native-level"
     safe_level: str | None = None
+    scene: dict[str, object] | None = None
+    world: FrameMetrics | None = None
 
     def result(**values: object) -> ModeSmokeResult:
         # Results own their fields. Invalid input never becomes a JSON identity.
         if native:
+            if values["ok"] and scene is not None and world is not None:
+                return NativeLevelEvidenceResult(**values, level=safe_level, scene=scene,
+                    world_distinct_colors=world.distinct_colors, world_luma_stddev=world.luma_stddev)
             return NativeLevelSmokeResult(**values, level=safe_level)
         return ModeSmokeResult(**values)
 
@@ -468,7 +550,7 @@ def run_mode_smoke(
 
             if native:
                 assert safe_level is not None
-                _validate_native_launch(proc.stdout, proc.stderr, safe_level, frames)
+                scene = _validate_native_launch(proc.stdout, proc.stderr, safe_level, frames)
 
             bmp_path = _find_captured_bmp(tmp_root)
             if bmp_path.stat().st_size > MAX_BMP_BYTES:

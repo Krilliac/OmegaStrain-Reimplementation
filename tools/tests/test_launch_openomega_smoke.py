@@ -38,6 +38,13 @@ NATIVE_READY_LOG = (
     "npcs=24 active_pop_npcs=24 pop_patrol_waypoints=113 triggers=1 "
     "textured=yes textures=361 vum_vertex_lit=yes hud=yes source=loaded-level\n"
 )
+NATIVE_VISUAL_LOG = (
+    "[2] +456ns INFO sandbox_3d: loaded live level sandbox assets: textures=124 "
+    "primary_texture=256x256 audio_clips=8 provisional_vum_meshes=5191 "
+    "(135/135 cells, empty=31, unsupported=0, malformed=0, limit_skipped=0, rejected=0) "
+    "vum_render_batches=124 vum_matched_textures=124 vum_matched_meshes=5191 "
+    "vum_vertex_lit=yes provisional_pop_npcs=28 provisional_pop_nav_nodes=561\n"
+)
 
 
 def make_synthetic_bmp(
@@ -423,6 +430,172 @@ class NativeLevelSmokeTests(unittest.TestCase):
                     frames=48, screenshot_frame=40, data_root=root, level="MINSK")
             self.assertTrue(result.ok, result.errors)
             self.assertEqual(len(calls), 1)
+            self.assertEqual(result.scene, {
+                "terrain_cells": 299, "spatial_meshes": 299,
+                "environment_meshes": 361, "legacy_cell_numerator": 104,
+                "spatial_cells": 119, "collision_triangles": 90329,
+                "textures": 361, "active_npcs": 24, "patrol_waypoints": 113,
+                "triggers": 1, "vertex_lit": True,
+            })
+            self.assertGreater(result.world_distinct_colors, 2)
+            self.assertLessEqual(result.world_distinct_colors, 256)
+            self.assertGreater(result.world_luma_stddev, 1.0)
+
+    def test_native_visual_evidence_is_optional_numeric_and_separate(self) -> None:
+        scene = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+            (NATIVE_READY_LOG + NATIVE_VISUAL_LOG).encode(), "MINSK", 48)
+        self.assertEqual(scene["legacy_cell_numerator"], 226)
+        for unmeasured in ("displayed_cells", "partial_spatial_coverage", "shared_cells"):
+            self.assertNotIn(unmeasured, scene)
+        self.assertEqual(scene["visual"], {
+            "textures": 124, "audio_clips": 8, "meshes": 5191,
+            "decoded_cells": 135, "total_cells": 135, "empty_cells": 31,
+            "unsupported_cells": 0, "malformed_cells": 0,
+            "limit_skipped_cells": 0, "rejected_cells": 0,
+            "render_batches": 124, "matched_textures": 124, "matched_meshes": 5191,
+            "vertex_lit": True, "npc_candidates": 28, "nav_nodes": 561,
+        })
+        self.assertTrue(all(type(value) in (int, bool) for value in scene["visual"].values()))
+        absent = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+            NATIVE_READY_LOG.encode(), "MINSK", 48)
+        self.assertNotIn("visual", absent)
+
+    def test_native_coverage_distinguishes_drawn_and_shared_cells(self) -> None:
+        ready = NATIVE_READY_LOG.replace("cells=226/226", "cells=200/226")
+        coverage = "[3] +789ns INFO sandbox_3d: level cell coverage: renderer=visual drawn=240 shared=200\n"
+        scene = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+            (ready + coverage).encode(), "MINSK", 48)
+        self.assertEqual(scene["renderer"], "visual")
+        self.assertEqual(scene["displayed_cells"], 240)
+        self.assertEqual(scene["shared_cells"], 200)
+        self.assertEqual(scene["spatial_cells"], 226)
+        self.assertTrue(scene["partial_spatial_coverage"])
+        older = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(), ready.encode(), "MINSK", 48)
+        self.assertEqual(older["legacy_cell_numerator"], 200)
+        self.assertNotIn("legacy_cell_numerator", scene)
+        self.assertNotIn("displayed_cells", older)
+        self.assertNotIn("partial_spatial_coverage", older)
+        self.assertNotIn("shared_cells", older)
+        self.assertNotIn("renderer", older)
+        spatial = coverage.replace("renderer=visual drawn=240", "renderer=spatial drawn=200")
+        fallback = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+            (ready + spatial).encode(), "MINSK", 48)
+        self.assertEqual((fallback["renderer"], fallback["displayed_cells"], fallback["shared_cells"]),
+            ("spatial", 200, 200))
+        full = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+            (NATIVE_READY_LOG + coverage.replace("shared=200", "shared=226")).encode(), "MINSK", 48)
+        self.assertFalse(full["partial_spatial_coverage"])
+        self.assertEqual(full["displayed_cells"], 240)
+        boundary = coverage.replace("drawn=240", "drawn=273")
+        union_at_terrain = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+            (ready + boundary).encode(), "MINSK", 48)
+        self.assertEqual(union_at_terrain["displayed_cells"] + union_at_terrain["spatial_cells"] -
+            union_at_terrain["shared_cells"], union_at_terrain["terrain_cells"])
+
+    def test_native_coverage_json_and_failure_do_not_publish_unverified_counts(self) -> None:
+        coverage = "[3] +789ns INFO sandbox_3d: level cell coverage: renderer=visual drawn=240 shared=200\n"
+        ready = NATIVE_READY_LOG.replace("cells=226/226", "cells=200/226")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            for valid in (True, False):
+                out = root / str(valid)
+                evidence = coverage if valid else coverage.replace("shared=200", "shared=201")
+                with mock.patch.object(smoke.subprocess, "run", side_effect=self._runner(
+                        [], stderr=ready + evidence)):
+                    rc, output = self._invoke(["--exe", str(exe), "--out-dir", str(out),
+                        "--mode", "native-level", "--data-root", str(root), "--level", "MINSK",
+                        "--frames", "48", "--screenshot-frame", "40"])
+                result = json.loads(output)["modes"][0]
+                if valid:
+                    self.assertEqual(rc, 0, output)
+                    self.assertEqual(result["scene"]["renderer"], "visual")
+                    self.assertEqual(result["scene"]["shared_cells"], 200)
+                    self.assertEqual(result["scene"]["displayed_cells"], 240)
+                    self.assertTrue((out / "native-level-MINSK.png").is_file())
+                else:
+                    self.assertNotEqual(rc, 0)
+                    self.assertNotIn("scene", result)
+                    self.assertFalse(list(out.glob("*.png")))
+                self.assertNotIn(str(root), output)
+                self.assertNotIn("+789ns", output)
+
+    def test_native_coverage_allows_disjoint_nonempty_cell_sets(self) -> None:
+        ready = NATIVE_READY_LOG.replace("cells=226/226", "cells=0/100")
+        coverage = "[3] +789ns INFO sandbox_3d: level cell coverage: renderer=visual drawn=100 shared=0\n"
+        scene = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+            (ready + coverage).encode(), "MINSK", 48)
+        self.assertEqual(scene["displayed_cells"], 100)
+        self.assertEqual(scene["shared_cells"], 0)
+        self.assertTrue(scene["partial_spatial_coverage"])
+        with self.assertRaises(smoke.SmokeHarnessError):
+            smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(), ready.encode(), "MINSK", 48)
+
+    def test_native_coverage_rejects_inconsistent_or_ambiguous_counts(self) -> None:
+        line = "[3] +789ns INFO sandbox_3d: level cell coverage: renderer=visual drawn=240 shared=200\n"
+        ready = NATIVE_READY_LOG.replace("cells=226/226", "cells=200/226")
+        cases = [(ready, line * 2),
+            (ready, line.replace("renderer=visual", "renderer=unknown")),
+            (ready, line.replace("shared=200", "shared=199")),
+            (ready, line.replace("drawn=240", "drawn=199")),
+            (ready, line.replace("drawn=240", "drawn=0")),
+            (ready, line.replace("drawn=240", "drawn=300")),
+            (ready, line.replace("drawn=240", "drawn=280")),  # union 306 > terrain 299
+            (ready, line.replace("renderer=visual", "renderer=spatial")),
+            (ready, line.replace("drawn=240", "drawn=-1")),
+            (ready, line.replace("drawn=240", "drawn=99999999999")),
+            (ready, line.rstrip() + " extra=untrusted\n"),
+            (ready.replace("cells=200/226", "cells=200/300"), line),
+            (ready.replace("cells=200/226", "cells=200/199"), line)]
+        for summary, coverage in cases:
+            with self.subTest(coverage=coverage), self.assertRaises(smoke.SmokeHarnessError):
+                smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+                    (summary + coverage).encode(), "MINSK", 48)
+
+    def test_native_scene_json_contains_only_validated_numeric_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            calls = []
+            with mock.patch.object(smoke.subprocess, "run", side_effect=self._runner(
+                    calls, stderr=NATIVE_READY_LOG + NATIVE_VISUAL_LOG)):
+                rc, output = self._invoke(["--exe", str(exe), "--out-dir", str(root / "out"),
+                    "--mode", "native-level", "--data-root", str(root), "--level", "MINSK",
+                    "--frames", "48", "--screenshot-frame", "40"])
+            self.assertEqual(rc, 0, output)
+            result = json.loads(output)["modes"][0]
+            scene = result["scene"]
+            self.assertEqual(scene["visual"]["decoded_cells"], 135)
+            self.assertEqual(scene["spatial_meshes"], 299)
+            self.assertGreater(result["world_distinct_colors"], 2)
+            self.assertGreater(result["world_luma_stddev"], 1.0)
+            self.assertTrue(all(type(v) in (int, bool) for k, v in scene.items() if k != "visual"))
+            self.assertNotIn(str(root), output)
+            self.assertNotIn("+456ns", output)
+            self.assertNotIn("primary_texture", output)
+
+    def test_native_scene_accepts_zero_optional_activity_counts(self) -> None:
+        ready = NATIVE_READY_LOG.replace("active_pop_npcs=24", "active_pop_npcs=0")
+        ready = ready.replace("pop_patrol_waypoints=113", "pop_patrol_waypoints=0")
+        ready = ready.replace("triggers=1", "triggers=0").replace("vum_vertex_lit=yes", "vum_vertex_lit=no")
+        scene = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(), ready.encode(), "MINSK", 48)
+        self.assertEqual((scene["active_npcs"], scene["patrol_waypoints"], scene["triggers"]), (0, 0, 0))
+        self.assertFalse(scene["vertex_lit"])
+
+    def test_native_visual_rejects_ambiguous_or_malformed_evidence(self) -> None:
+        cases = [NATIVE_VISUAL_LOG * 2,
+            NATIVE_VISUAL_LOG.replace("(135/135", "(136/135"),
+            NATIVE_VISUAL_LOG.replace("empty=31", "empty=-1"),
+            NATIVE_VISUAL_LOG.replace("unsupported=0", "unsupported=unknown"),
+            NATIVE_VISUAL_LOG.replace("malformed=0", "malformed=99999999999"),
+            NATIVE_VISUAL_LOG.replace("textures=124", "textures=private-path"),
+            NATIVE_VISUAL_LOG.replace("nav_nodes=561", "nav_nodes=561 extra=untrusted")]
+        for extra in cases:
+            with self.subTest(extra=extra), self.assertRaises(smoke.SmokeHarnessError):
+                smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+                    (NATIVE_READY_LOG + extra).encode(), "MINSK", 48)
 
     def test_native_level_preserves_existing_capture_and_rejects_duplicate_levels(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -467,6 +640,8 @@ class NativeLevelSmokeTests(unittest.TestCase):
             "zero-textures": (NATIVE_LEVEL_LOG, NATIVE_READY_LOG.replace("textures=361", "textures=0"), False),
             "zero-meshes": (NATIVE_LEVEL_LOG, NATIVE_READY_LOG.replace("env_meshes=361", "env_meshes=0"), False),
             "zero-cells": (NATIVE_LEVEL_LOG.replace("terrain_cells=299 spatial_meshes=299", "terrain_cells=0 spatial_meshes=0"), NATIVE_READY_LOG, False),
+            "duplicate-visual": (NATIVE_LEVEL_LOG, NATIVE_READY_LOG + NATIVE_VISUAL_LOG * 2, False),
+            "malformed-visual": (NATIVE_LEVEL_LOG, NATIVE_READY_LOG + NATIVE_VISUAL_LOG.replace("empty=31", "empty=bad"), False),
             "hud-only": (NATIVE_LEVEL_LOG, NATIVE_READY_LOG, True),
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -487,6 +662,8 @@ class NativeLevelSmokeTests(unittest.TestCase):
                     summary = json.loads(output)
                     self.assertFalse(summary["ok"])
                     self.assertTrue(summary["modes"][0]["errors"])
+                    self.assertNotIn("scene", summary["modes"][0])
+                    self.assertNotIn("world_distinct_colors", summary["modes"][0])
                     self.assertNotIn(str(root), output)
                     self.assertNotIn("+123ns", output)
                     if name != "hud-only":

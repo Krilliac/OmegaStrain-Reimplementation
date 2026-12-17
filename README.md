@@ -1459,6 +1459,11 @@ python -B .\tools\probe_native_levels.py .\build\msvc\products\game\Debug\openom
 .\build\msvc\products\game\Debug\openomega.exe --config=.\openomega.cfg --set=log.minimum_severity=debug --frames=120 --developer-diagnostics
 ```
 
+For the offline mounted-level viewer, see [PC controls](docs/PC-Controls.md)
+and [native capture checks](docs/DEBUGGING.md#capture-mounted-native-levels).
+F2 edits primary and secondary bindings. F11 cycles between the level inspector,
+an unobstructed scenery view and the diagnostic scene.
+
 `openomega` is the pure-native SDL3/SDL_GPU host shell. Normal launch is fail-closed after the
 opening movie until an evidenced retail-data presentation is available; it never substitutes the
 project-authored diagnostic menus or gameplay. The exact `--developer-diagnostics` flag enables

@@ -135,7 +135,8 @@ issue text, or logs intended for publication.
 ## Capture mounted native levels
 
 For interactive input setup, see [PC controls](PC-Controls.md). F2 opens the
-binding editor during offline play in the diagnostic viewer.
+binding editor during offline play in the diagnostic viewer. F11 cycles through
+level information, clean scenery and normal diagnostics on a mounted level.
 
 Build the Release executable with the `msvc` preset before capturing. From the
 repository root, set `OPENOMEGA_DATA_ROOT` locally to your owned ISO file for an
@@ -164,6 +165,21 @@ files are preserved, so use a new output folder for every run.
 The 128-color threshold in this example catches a specific obstructed
 `TORONTO1` view at frame 40. A less colorful scene can legitimately fail it.
 The default threshold is two colors. The metric saturates at 256.
+
+Each successful native capture records `world_distinct_colors` and
+`world_luma_stddev` below the strip. Its `scene` object includes the terrain,
+collision, texture and NPC counters. With the current executable, `renderer`
+identifies the active geometry path. `displayed_cells` counts distinct source
+positions contributing meshes to the published scene. `spatial_cells` counts
+nonempty collision cells. `shared_cells` counts the intersection by source
+position. The ready line prints shared/spatial, while the coverage line gives
+the renderer and raw published count. A partial intersection is common when
+the visual and collision layers occupy different source positions. These
+counts say nothing about visibility from one camera or missing textures.
+
+The optional `scene.visual` counters describe decoding and preparation before
+GPU publication. Older logs without a coverage line yield only a capped
+`legacy_cell_numerator`. The published count and overlap remain unknown.
 
 These checks establish mounted diagnostic rendering. The earlier `--probe-only`
 command establishes headless content loading. Original mission behavior, camera

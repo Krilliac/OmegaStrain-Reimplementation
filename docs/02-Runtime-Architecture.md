@@ -225,6 +225,12 @@ handles fail closed at resident lookup.
   Choosing one primary is a synthetic host-shell policy, not a retail behavior claim. A
   deterministic headless virtual-gamepad regression covers attach/open, filtered button edges,
   disconnect reconciliation, and promotion without a window or physical controller.
+  In offline diagnostic play the same primary supplies both normalized sticks
+  and two thresholded triggers. Trigger edges travel through the button binding
+  table. Physical trigger state survives modal input suppression so a held
+  trigger must release before a new capture or gameplay press. Stick input is
+  sampled per pump and applied on fixed simulation steps. These analog samples
+  are outside the capture/replay format. See [PC controls](PC-Controls.md).
 - `AudioService` owns a system-default SDL playback stream. Its callback supplies bounded,
   frame-aligned project-owned silence while idle and consumes opening-movie samples from one fixed
   single-producer ring when active. The main thread applies the project-defined provisional PSS PCM

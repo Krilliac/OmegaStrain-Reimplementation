@@ -266,6 +266,28 @@ int main()
         Check(SDL_GetGamepadFromID(primary_id) == nullptr &&
                   SDL_GetGamepadFromID(secondary_id) == nullptr,
             "default input construction does not open an attached gamepad");
+        SDL_Event disabled_axis{};
+        disabled_axis.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        disabled_axis.gaxis.which = primary_id;
+        disabled_axis.gaxis.axis = static_cast<Uint8>(SDL_GAMEPAD_AXIS_LEFTX);
+        disabled_axis.gaxis.value = 32767;
+        Check(PushEvent(disabled_axis), "disabled controller axis event queues");
+        const auto disabled_sample = keyboard_mouse_only->PumpEvents(
+            tracker, log, omega::app::ControlsInputMode::Gameplay);
+        (void)tracker.EndFrame();
+        Check(disabled_sample.move_x == 0.0F && disabled_sample.look_y == 0.0F,
+            "keyboard-only service ignores axis input even in Gameplay mode");
+        disabled_axis.gaxis.axis = static_cast<Uint8>(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+        Check(PushGamepadButton(primary_id, true) && PushEvent(disabled_axis),
+            "disabled controller capture events queue");
+        const auto disabled_capture = keyboard_mouse_only->PumpEvents(
+            tracker, log, omega::app::ControlsInputMode::Capturing);
+        (void)tracker.EndFrame();
+        Check(disabled_capture.controls_command == omega::app::ControlsCommand::None &&
+                  !disabled_capture.captured_binding.IsBound(),
+            "keyboard-only capture ignores controller buttons and triggers");
+
+
         Check(PushKey(true) && PushMouseButton(true),
             "keyboard and mouse presses enter the default input queue");
         const auto keyboard_mouse_press_pump =
@@ -507,6 +529,170 @@ int main()
             "Create selects the first enumerated preattached gamepad");
         Check(SDL_GetGamepadFromID(secondary_id) == nullptr,
             "Create owns only one primary gamepad");
+
+        // Real gamepad axis events use the fixture's primary virtual controller.
+        {
+            using omega::app::ControlsInputMode;
+            using omega::runtime::DefaultInputBindingProfile;
+            using omega::runtime::LogicalInputAction;
+            using omega::runtime::NeutralControlBinding;
+            using omega::runtime::NeutralKeyCode;
+            const std::array axis_bindings{
+                InputBinding{InputDevice::GamepadButton, SdlInputService::kLeftTriggerCode, 301U},
+                InputBinding{InputDevice::GamepadButton, SdlInputService::kRightTriggerCode, 302U},
+                InputBinding{InputDevice::MouseButton, SDL_BUTTON_LEFT, 302U},
+                InputBinding{InputDevice::Keyboard, SDL_SCANCODE_SPACE, 303U},
+            };
+            auto axis_table = InputBindingTable::FromBindings(axis_bindings);
+            auto axis_tracker = InputTracker::Create(std::move(*axis_table), 64U);
+            Check(axis_tracker.has_value(), "axis input tracker creates");
+            if (!axis_tracker)
+                return 1;
+            const auto axis = [&](SDL_JoystickID id, SDL_GamepadAxis kind, Sint16 value) {
+                SDL_Event event{};
+                event.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+                event.gaxis.which = id;
+                event.gaxis.axis = static_cast<Uint8>(kind);
+                event.gaxis.value = value;
+                Check(PushEvent(event), "virtual controller axis event queues");
+            };
+            const auto pump = [&](ControlsInputMode mode = ControlsInputMode::Gameplay) {
+                return input.PumpEvents(*axis_tracker, log, mode);
+            };
+            axis(secondary_id, SDL_GAMEPAD_AXIS_LEFTX, 32767);
+            auto sample = pump();
+            (void)axis_tracker->EndFrame();
+            Check(sample.move_x == 0.0F && sample.move_y == 0.0F,
+                "secondary controller axes cannot move the primary");
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFTX, 4000);
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFTY, -4000);
+            axis(primary_id, SDL_GAMEPAD_AXIS_RIGHTX, 2000);
+            sample = pump();
+            (void)axis_tracker->EndFrame();
+            Check(sample.move_x == 0.0F && sample.move_y == 0.0F && sample.look_x == 0.0F,
+                "radial dead zone removes small stick drift");
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFTX, 32767);
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFTY, -32768);
+            axis(primary_id, SDL_GAMEPAD_AXIS_RIGHTX, -32768);
+            axis(primary_id, SDL_GAMEPAD_AXIS_RIGHTY, 32767);
+            sample = pump();
+            (void)axis_tracker->EndFrame();
+            Check(sample.move_x > 0.7F && sample.move_y > 0.7F &&
+                      sample.look_x < -0.7F && sample.look_y < -0.7F &&
+                      std::hypot(sample.move_x, sample.move_y) <= 1.00001F &&
+                      std::hypot(sample.look_x, sample.look_y) <= 1.00001F,
+                "both sticks normalize diagonal magnitude and invert SDL Y");
+            auto carried = pump();
+            (void)axis_tracker->EndFrame();
+            Check(carried.move_x == sample.move_x && carried.look_y == sample.look_y,
+                "stick positions persist between event pumps");
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 18021);
+            axis(primary_id, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 18022);
+            (void)pump();
+            auto triggers = axis_tracker->EndFrame();
+            Check(!triggers.IsHeld(301U) && triggers.WasPressed(302U),
+                "trigger threshold presses only the correct side at 55 percent");
+            axis(primary_id, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 15000);
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 32767);
+            (void)pump();
+            triggers = axis_tracker->EndFrame();
+            Check(triggers.IsHeld(301U) && triggers.IsHeld(302U) && !triggers.WasPressed(302U),
+                "trigger hysteresis retains a hold above the release threshold");
+            axis(primary_id, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 13107);
+            (void)pump();
+            triggers = axis_tracker->EndFrame();
+            Check(triggers.WasReleased(302U) && triggers.IsHeld(301U),
+                "trigger release threshold clears only the released side");
+            axis(primary_id, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767);
+            (void)pump();
+            Check(axis_tracker->EndFrame().IsHeld(302U), "budget test starts with Fire held");
+            for (std::size_t n = 0U; n < axis_tracker->max_events_per_frame(); ++n)
+                Check(PushKey((n % 2U) == 0U), "trigger release budget fixture queues keys");
+            axis(primary_id, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
+            (void)pump();
+            triggers = axis_tracker->EndFrame();
+            Check(triggers.rejected_event_count() == 1U && !triggers.IsHeld(302U) &&
+                      triggers.WasReleased(302U) && triggers.IsHeld(301U),
+                "budget rejection reconciles the released trigger without dropping the other one");
+            sample = pump(ControlsInputMode::Browsing);
+            triggers = axis_tracker->EndFrame();
+            Check(sample.move_x == 0.0F && sample.look_y == 0.0F && !triggers.IsHeld(301U),
+                "entering the editor releases trigger input and stick samples");
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFTX, -32768);
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 32767);
+            sample = pump(ControlsInputMode::Disabled);
+            triggers = axis_tracker->EndFrame();
+            Check(sample.move_x == 0.0F && !triggers.IsHeld(301U),
+                "menu and movie input modes ignore controller axes");
+            sample = pump();
+            (void)axis_tracker->EndFrame();
+            Check(sample.move_x == 0.0F, "inactive axes cannot resume on entering gameplay");
+            auto custom = DefaultInputBindingProfile();
+            custom.actions[static_cast<std::size_t>(LogicalInputAction::PrimaryFire)].primary =
+                NeutralControlBinding::Key(NeutralKeyCode::B);
+            Check(input.SetBindingProfile(custom), "controller profile with keyboard fire applies");
+            (void)pump(); (void)axis_tracker->EndFrame();
+            Check(PushKey(true, false, SDL_SCANCODE_B), "keyboard fire owner presses");
+            axis(primary_id, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767);
+            (void)pump();
+            Check(axis_tracker->EndFrame().IsHeld(302U), "keyboard and trigger both hold Fire");
+            axis(primary_id, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
+            (void)pump();
+            Check(axis_tracker->EndFrame().IsHeld(302U), "trigger release preserves keyboard Fire");
+            Check(PushKey(false, false, SDL_SCANCODE_B), "keyboard fire owner releases");
+            (void)pump();
+            Check(!axis_tracker->EndFrame().IsHeld(302U), "final Fire owner releases");
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFTX, 32767);
+            SDL_Event focus{};
+            focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+            Check(PushEvent(focus), "axis focus reset queues");
+            sample = pump();
+            (void)axis_tracker->EndFrame();
+            Check(sample.move_x == 0.0F && sample.window_focus_lost,
+                "focus loss zeroes all stick samples");
+            // The same trigger token can be reassigned to another logical action.
+            auto trigger_jump = DefaultInputBindingProfile();
+            trigger_jump.actions[static_cast<std::size_t>(LogicalInputAction::PrimaryFire)].secondary = {};
+            trigger_jump.actions[static_cast<std::size_t>(LogicalInputAction::Jump)].primary =
+                NeutralControlBinding::Gamepad(omega::runtime::NeutralGamepadButton::RightTrigger);
+            Check(input.SetBindingProfile(trigger_jump), "trigger can be rebound to Jump");
+            (void)pump(); (void)axis_tracker->EndFrame();
+            axis(primary_id, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767);
+            (void)pump();
+            triggers = axis_tracker->EndFrame();
+            Check(triggers.WasPressed(303U) && !triggers.IsHeld(302U),
+                "rebound trigger reaches Jump instead of its previous Fire action");
+            axis(primary_id, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
+            (void)pump(); (void)axis_tracker->EndFrame();
+
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFTX, 16384);
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFTY, 0);
+            sample = pump(); (void)axis_tracker->EndFrame();
+            Check(sample.move_x > 0.37F && sample.move_x < 0.38F && sample.move_y == 0.0F,
+                "stick response smoothly rescales the range outside the dead zone");
+            for (std::size_t n = 0U; n <= InputTracker::kMaxEventsPerFrameLimit; ++n)
+                Check(PushKey((n % 2U) == 0U), "axis overflow fixture queues events");
+            sample = pump(); (void)axis_tracker->EndFrame();
+            Check(sample.move_x == 0.0F && sample.look_x == 0.0F,
+                "digital queue overflow also clears the retained axis samples");
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFTX, 32767);
+            sample = pump(); (void)axis_tracker->EndFrame();
+            Check(sample.move_x == 1.0F, "stick reaches its full endpoint");
+            Check(input.SetBindingProfile(custom), "profile replacement clears retained controller input");
+            sample = pump(); (void)axis_tracker->EndFrame();
+            Check(sample.move_x == 0.0F, "profile changes discard held axis samples");
+            SDL_Event removed{};
+            removed.type = SDL_EVENT_GAMEPAD_REMOVED;
+            removed.gdevice.which = primary_id;
+            axis(primary_id, SDL_GAMEPAD_AXIS_LEFTX, 32767);
+            Check(PushEvent(removed), "axis disconnect event queues");
+            sample = pump(); (void)axis_tracker->EndFrame();
+            Check(sample.move_x == 0.0F && sample.look_y == 0.0F,
+                "primary disconnect clears both controller sticks");
+            Check(input.SetBindingProfile(DefaultInputBindingProfile()), "axis test restores defaults");
+            (void)pump(ControlsInputMode::Disabled);
+            (void)axis_tracker->EndFrame();
+        }
 
         Check(SetVirtualButton(primary_id, true), "the primary virtual button presses");
         SDL_UpdateJoysticks();
@@ -943,6 +1129,7 @@ int main()
                 std::pair{SDL_SCANCODE_DOWN, ControlsCommand::Next},
                 std::pair{SDL_SCANCODE_LEFT, ControlsCommand::OtherColumn},
                 std::pair{SDL_SCANCODE_RIGHT, ControlsCommand::OtherColumn},
+                std::pair{SDL_SCANCODE_TAB, ControlsCommand::OtherSlot},
                 std::pair{SDL_SCANCODE_RETURN, ControlsCommand::Capture},
                 std::pair{SDL_SCANCODE_DELETE, ControlsCommand::Clear},
                 std::pair{SDL_SCANCODE_F8, ControlsCommand::Save},
@@ -972,7 +1159,7 @@ int main()
                 NeutralKeyCode::T, NeutralKeyCode::U, NeutralKeyCode::X, NeutralKeyCode::Y,
                 NeutralKeyCode::Z, NeutralKeyCode::Key3, NeutralKeyCode::Key4, NeutralKeyCode::Key5,
                 NeutralKeyCode::Key6, NeutralKeyCode::Key7, NeutralKeyCode::Key8, NeutralKeyCode::Key9,
-                NeutralKeyCode::LeftCtrl,
+                NeutralKeyCode::LeftCtrl, NeutralKeyCode::Tab,
             };
             for (const auto key : extra_keys)
             {
@@ -1000,6 +1187,90 @@ int main()
                           !captured.right_mouse_held,
                     "mouse capture publishes a neutral button without gameplay drag");
             }
+            // The remaining virtual pad is primary after the earlier removal.
+            // Editor capture publishes neutral controls without running gameplay.
+            const auto capture_axis = [&](const SDL_JoystickID id, const SDL_GamepadAxis axis,
+                                          const Sint16 value) {
+                SDL_Event event{};
+                event.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+                event.gaxis.which = id;
+                event.gaxis.axis = static_cast<Uint8>(axis);
+                event.gaxis.value = value;
+                Check(PushEvent(event), "controller capture axis queues");
+            };
+            const auto capture_pump = [&](const ControlsInputMode mode) {
+                const auto result = profile_input.PumpEvents(profile_tracker, log, mode);
+                const auto frame = profile_tracker.EndFrame();
+                Check(!frame.WasPressed(kPrimaryFireAction) && !frame.IsHeld(kPrimaryFireAction) &&
+                          !frame.WasPressed(kConfirmAction) && !result.keyboard_or_mouse_pressed,
+                    "controller capture never leaks into gameplay or menu acceptance");
+                return result;
+            };
+            (void)capture_pump(ControlsInputMode::Browsing);
+            Check(PushGamepadButton(primary_id, true), "nonprimary capture button queues");
+            capture_axis(primary_id, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767);
+            capture_axis(secondary_id, SDL_GAMEPAD_AXIS_LEFTX, 32767);
+            auto pad_capture = capture_pump(ControlsInputMode::Capturing);
+            Check(pad_capture.controls_command == ControlsCommand::None &&
+                      !pad_capture.captured_binding.IsBound() && pad_capture.move_x == 0.0F,
+                "capture ignores a nonprimary controller and stick motion");
+            for (const auto& [button, neutral] : std::array{
+                     std::pair{SDL_GAMEPAD_BUTTON_SOUTH, NeutralGamepadButton::South},
+                     std::pair{SDL_GAMEPAD_BUTTON_WEST, NeutralGamepadButton::West}})
+            {
+                SDL_Event event{};
+                event.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+                event.gbutton.which = secondary_id;
+                event.gbutton.button = static_cast<Uint8>(button);
+                event.gbutton.down = true;
+                Check(PushEvent(event), "primary capture button queues");
+                pad_capture = capture_pump(ControlsInputMode::Capturing);
+                Check(pad_capture.controls_command == ControlsCommand::Bind &&
+                          pad_capture.captured_binding == NeutralControlBinding::Gamepad(neutral),
+                    "primary controller buttons capture their canonical neutral binding");
+                event.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+                event.gbutton.down = false;
+                Check(PushEvent(event), "captured controller button releases");
+                (void)capture_pump(ControlsInputMode::Browsing);
+            }
+            for (const auto& [axis, neutral] : std::array{
+                     std::pair{SDL_GAMEPAD_AXIS_LEFT_TRIGGER, NeutralGamepadButton::LeftTrigger},
+                     std::pair{SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, NeutralGamepadButton::RightTrigger}})
+            {
+                capture_axis(secondary_id, axis, 0);
+                (void)capture_pump(ControlsInputMode::Browsing);
+                capture_axis(secondary_id, axis, 18021);
+                pad_capture = capture_pump(ControlsInputMode::Capturing);
+                Check(pad_capture.controls_command == ControlsCommand::None,
+                    "subthreshold trigger motion cannot select a binding");
+                capture_axis(secondary_id, axis, 18022);
+                pad_capture = capture_pump(ControlsInputMode::Capturing);
+                Check(pad_capture.controls_command == ControlsCommand::Bind &&
+                          pad_capture.captured_binding == NeutralControlBinding::Gamepad(neutral),
+                    "fresh trigger threshold captures the correct canonical side");
+                capture_axis(secondary_id, axis, 32767);
+                (void)capture_pump(ControlsInputMode::Browsing);
+                capture_axis(secondary_id, axis, 32767);
+                pad_capture = capture_pump(ControlsInputMode::Capturing);
+                Check(pad_capture.controls_command == ControlsCommand::None,
+                    "held trigger on capture entry cannot immediately bind");
+                capture_axis(secondary_id, axis, 13108);
+                pad_capture = capture_pump(ControlsInputMode::Capturing);
+                Check(pad_capture.controls_command == ControlsCommand::None,
+                    "trigger must reach its release threshold before capture rearms");
+                capture_axis(secondary_id, axis, 13107);
+                pad_capture = capture_pump(ControlsInputMode::Capturing);
+                Check(pad_capture.controls_command == ControlsCommand::None,
+                    "release alone does not capture a trigger");
+                capture_axis(secondary_id, axis, 18022);
+                pad_capture = capture_pump(ControlsInputMode::Capturing);
+                Check(pad_capture.controls_command == ControlsCommand::Bind &&
+                          pad_capture.captured_binding == NeutralControlBinding::Gamepad(neutral),
+                    "released held trigger rearms and captures a subsequent press");
+                capture_axis(secondary_id, axis, 0);
+                (void)capture_pump(ControlsInputMode::Browsing);
+            }
+
             Check(PushKey(true, false, SDL_SCANCODE_F11), "unsupported key queues");
             Check(profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Capturing)
                       .controls_command == ControlsCommand::Unsupported,

@@ -91,6 +91,14 @@ enum class Sandbox3DCameraMode : std::uint8_t
     FreeFly = 1U,
 };
 
+// Offline inspection has its own free camera and leaves the diagnostic scene paused.
+enum class Sandbox3DViewMode : std::uint8_t
+{
+    Diagnostics,
+    LevelInfo,
+    Scenery,
+};
+
 // Per-step developer control input for the project-authored --3d-sandbox mode.
 struct Sandbox3DInput
 {
@@ -171,6 +179,8 @@ struct Sandbox3DSnapshot
     bool uses_loaded_level_geometry = false;
     bool uses_cooked_package_geometry = false;
     bool uses_scene_manifest = false;
+    bool uses_manifest_objectives = false;
+    Sandbox3DViewMode view_mode = Sandbox3DViewMode::Diagnostics;
     std::size_t cover_segment_count = 0U;
     bool player_in_cover = false;
     std::optional<gameplay::CoverHeight> active_cover_height{};
@@ -237,6 +247,7 @@ struct Sandbox3DSnapshot
     std::uint32_t loaded_level_texture_height = 0U;
     std::uint32_t loaded_level_cell_count = 0U;
     std::uint32_t loaded_level_rendered_cell_count = 0U;
+    std::uint32_t loaded_level_shared_cell_count = 0U;
     std::uint32_t loaded_level_texture_count = 0U;
     bool uses_loaded_level_audio = false;
     std::uint32_t loaded_level_audio_clip_count = 0U;
@@ -459,6 +470,7 @@ private:
     static constexpr std::uint32_t kSandboxBriefingPrevAction = 43U;
     static constexpr std::uint32_t kSandboxBriefingNextAction = 44U;
     static constexpr std::uint32_t kSandboxBriefingDeployAction = 45U;
+    static constexpr std::uint32_t kSandboxCycleViewAction = 46U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -844,6 +856,9 @@ private:
         };
 
         std::optional<gameplay::MissionGraphRuntime> mission_graph{};
+        bool uses_manifest_objectives = false;
+        Sandbox3DViewMode view_mode = Sandbox3DViewMode::Diagnostics;
+        runtime::FreeFlyPose inspection_pose{};
         gameplay::MissionGraphDefinition mission_graph_definition{};
         std::uint32_t last_published_objective_mask = 0U;
         std::uint32_t mission_total_phases = 2U;
@@ -998,6 +1013,7 @@ private:
         std::uint32_t loaded_level_texture_height = 0U;
         std::uint32_t loaded_level_cell_count = 0U;
         std::uint32_t loaded_level_rendered_cell_count = 0U;
+        std::uint32_t loaded_level_shared_cell_count = 0U;
         std::uint32_t loaded_level_texture_count = 0U;
         bool uses_loaded_level_audio = false;
         std::uint32_t loaded_level_audio_clip_count = 0U;
@@ -1011,6 +1027,11 @@ private:
         std::uint32_t active_pop_npc_count = 0U;
         std::uint32_t active_pop_patrol_waypoint_count = 0U;
         std::string active_level_code{};
+        [[nodiscard]] bool HasMountedGeometry() const noexcept
+        {
+            return uses_loaded_level_geometry && !uses_cooked_package_geometry &&
+                !active_level_code.empty();
+        }
         std::vector<std::string> available_level_codes{};
         std::uint32_t active_level_index = 0U;
         std::uint32_t level_switch_count = 0U;
@@ -1099,6 +1120,7 @@ private:
     {
         runtime::InputBindingProfile draft{};
         std::size_t selected = 0U;
+        bool secondary = false;
         bool capturing = false;
         std::string status;
         std::vector<std::byte> pixels;
@@ -1193,7 +1215,7 @@ private:
     [[nodiscard]] static float EffectiveSandboxFollowLateralOffset(
         const Sandbox3DState& sb) noexcept;
     [[nodiscard]] static SandboxFollowCameraRig ComputeClippedSandboxFollowRig(
-        const Sandbox3DState& sb) noexcept;
+        const Sandbox3DState& sb, std::optional<float> start_yaw = std::nullopt) noexcept;
     // [game thread, initialization] Settle one spawn, probing bounded alternatives
     // only when a mounted diagnostic level starts with a severely clipped camera.
     static void SettleSandboxPlayer(Sandbox3DState& sandbox,

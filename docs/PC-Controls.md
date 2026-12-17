@@ -11,8 +11,8 @@ and gameplay. These controls describe the current PC viewer.
 | Move back | S | Down arrow |
 | Move left | A | Left arrow |
 | Move right | D | Right arrow |
-| Fire | Left mouse | Controller right trigger* |
-| Target / aim | Right mouse | Controller left trigger* |
+| Fire | Left mouse | Controller right trigger |
+| Target / aim | Right mouse | Controller left trigger |
 | Follow / free camera | Tab | Controller North button |
 | Jump | Space | Unbound |
 | Sprint | Left Shift | Unbound |
@@ -30,29 +30,45 @@ overrides sprint. Free camera uses E/Q for vertical movement. J/L turn the view
 and I/K change pitch. F also fires, and T or V also targets/aims.
 
 Assigning a shortcut such as Q to another action takes precedence over its
-original shortcut. Rebinding a primary removes its old profile binding, while an
-unchanged secondary remains active. The profile stores the starred controller
-trigger defaults, but the current SDL button path does not translate trigger
-axes. Controller buttons require `--set=input.gamepad_enabled=true`.
+original shortcut. Changing one slot leaves the other active.
+
+## Use a controller
+
+Add `--set=input.gamepad_enabled=true` at startup to enable the first available
+SDL gamepad. Controller discovery is off by default. In offline 3D play the left
+stick moves and the right stick turns and tilts the camera. Each stick has a
+20% radial dead zone. Movement speed scales with deflection. A directional key
+takes priority over left-stick movement, and a turn or pitch key takes priority
+over that right-stick axis. The triggers engage at about 55% and release at 40%.
+Both camera modes use screen-relative left and right.
+
+Opening the controls panel, changing profiles, losing focus or disconnecting
+clears gameplay input from the sticks and triggers. Release a held trigger
+before assigning or pressing it again. Capture/replay and multiplayer sessions
+do not consume the new analog controls.
 
 ## Change controls with F2
 
 F2 opens the panel during offline `--3d-sandbox` DiagnosticPlay. It is unavailable
 in menus, movies, retail previews, capture/replay runs and multiplayer sessions.
-Gameplay pauses while the panel is open. The panel edits the 16 primary bindings
-listed above. Secondary bindings are retained and can be edited in the file.
+Gameplay pauses while the panel is open. Each of the 16 actions has two slots.
 
 - Up/Down selects an action. Left/Right switches columns at the same row.
-- Enter starts listening for a key or mouse button.
+- Tab switches between primary and secondary slots on the selected action.
+- Enter listens for a key, mouse button or an enabled controller button or trigger.
+  While listening, Tab is a bindable key. Stick motion is ignored.
 - Escape or F2 while listening cancels that capture and keeps the panel open.
-- Delete clears the selected primary in the draft.
+- Delete clears the selected slot in the draft.
 - F8 saves the draft and applies it immediately, keeping the panel open.
 - F9 restores defaults in the draft. F8 is required to apply that reset.
 - Escape or F2 while browsing closes the panel and discards unsaved changes.
 
 A conflict message names the action that already uses the key or button.
-Clear or rebind that existing slot first. Supported
-captures are letters, digits, navigation/modifier keys and the five mouse buttons.
+Clear or rebind that existing slot first. For example, to keep Space for Jump
+and add a controller shortcut, select Jump, press Tab to select Secondary,
+press Enter, press the controller's west face button, then press F8.
+Supported keyboard and mouse inputs include letters, digits, navigation and
+modifier keys, and five mouse buttons.
 Function keys and unsupported inputs cannot become bindings. F12 still captures
 a screenshot. A failed save preserves the active bindings and the editable draft.
 
@@ -60,6 +76,36 @@ Outside the panel, F8/F9 cycle mounted levels, brackets select a briefing level,
 and F4 deploys it. F5 reloads a cooked package when one is active. F6/F7 save and
 restore an in-memory diagnostic checkpoint. F3 toggles telemetry, F12 captures
 a screenshot, and F10 quits. Backspace/Escape perform the viewer's back action.
+
+## Inspect a mounted level with F11
+
+During offline mounted play, F11 cycles through three views.
+
+1. **Level information** hides the diagnostic characters, markers and projectiles.
+   The strip shows the level code, visual (VIS) or collision (COL) geometry,
+   the number of source cells contributing to the scene, and the texture count.
+   TEST OBJ identifies the built-in diagnostic objectives. MANIFEST OBJ indicates
+   that a project scene manifest supplied an accepted objective graph.
+2. **Scenery** hides the strip too. F12 captures the unobstructed view.
+3. **Diagnostics** resumes the player and the original follow or free camera.
+
+Both inspection views pause the diagnostic simulation. Use WASD, E/Q and
+mouse look or the controller to move the separate inspection camera. F6/F7
+and Tab are inactive during inspection. F8/F9 retain the view while starting
+the next level at its own camera position. Switching levels replaces the
+current scene. F11 has no effect in a standalone arena or cooked scene.
+
+On automatic starts, the viewer checks the settled camera against the visual
+geometry as well as collision. When both the camera target and the player's
+center are hidden, it tries seven other headings in 45-degree increments.
+It keeps the same player position and retains the original heading if no
+alternative clears both lines of sight at a usable distance. This is a startup
+heuristic. Foliage, ledges and off-center obstructions can still affect the view.
+
+The mounted briefing selection is a preview. When persistence is available,
+diagnostic scores and checkpoint masks for recognized levels follow the active
+level's stable slot. Existing standalone progress stays at slot 0. Unknown level
+codes and fallback arenas for failed mounts cannot overwrite mounted progress.
 
 ## Keep a private profile
 

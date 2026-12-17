@@ -2,6 +2,7 @@
 #include "native_persistence.h"
 #include "omega_app.h"
 #include "run_replay_session.h"
+#include "sandbox_start_view.h"
 
 #include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/level_ir.h"
@@ -271,6 +272,25 @@ struct OmegaAppTestAccess final
         return app.native_persistence_ ? &app.native_persistence_->database() : nullptr;
     }
 
+    static void SetDiagnosticProgressLevel(OmegaApp& app,
+        const std::string_view active_code,
+        const std::span<const std::string> mounted_codes,
+        const std::uint32_t hits, const bool cooked = false, const bool fallback = false)
+    {
+        auto& sandbox = *app.diagnostic_scene_presentation_->sandbox;
+        sandbox.active_level_code = active_code;
+        sandbox.uses_cooked_package_geometry = cooked;
+        sandbox.uses_loaded_level_geometry = cooked || (!fallback && !active_code.empty());
+        sandbox.player_hits_landed = hits;
+        if (!mounted_codes.empty())
+            app.SyncBriefingRoomToMountedLevels(mounted_codes, active_code);
+    }
+
+    static void PersistDiagnosticProgress(OmegaApp& app) noexcept
+    {
+        app.TryPersistSandboxCampaignProgress();
+    }
+
     [[nodiscard]] static runtime::CookedGenerationId CookedCacheActiveGeneration(
         const OmegaApp& app) noexcept
     {
@@ -313,6 +333,26 @@ struct OmegaAppTestAccess final
     [[nodiscard]] static std::uint32_t SandboxJumpAction() noexcept
     {
         return OmegaApp::kSandboxJumpAction;
+    }
+
+    [[nodiscard]] static std::optional<std::pair<asset::Matrix4x4IR, asset::Matrix4x4IR>>
+    SandboxActorFacingMatrices(const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+            return std::nullopt;
+        const auto& presentation = *app.diagnostic_scene_presentation_;
+        const auto world_to_clip = runtime::ComposeObjectToClip(
+            presentation.camera, asset::kIdentityMatrix4x4IR);
+        if (!world_to_clip)
+            return std::nullopt;
+        const auto player_mesh = presentation.sandbox->player_mesh_handle;
+        for (const auto& command : app.CurrentFrontEndMeshDrawList().commands())
+        {
+            if (command.mesh == player_mesh)
+                return std::pair{command.object_to_clip, *world_to_clip};
+        }
+        return std::nullopt;
     }
 
     [[nodiscard]] static std::uint32_t SandboxMouseLookToggleAction() noexcept
@@ -2310,10 +2350,86 @@ void TestSandboxCampaignProgressWideDb(const omega::runtime::RuntimeSettings& se
                 auto loaded2 = store.Load(*app.active_profile_id(), *app.active_character_id());
                 Check(loaded2.has_value() && loaded2->has_value() &&
                           (*loaded2)->progress.missions.size() == 1U &&
+                          (*loaded2)->progress.missions[0U].mission_slot == 0U &&
                           (*loaded2)->progress.missions[0U].checkpoint_mask == 3U &&
                           (*loaded2)->progress.missions[0U].status ==
                               omega::profiles::MissionProgressStatus::Completed,
                     "CampaignProgressStore reads back full completion checkpoint_mask=3 Completed");
+
+                if (loaded2 && *loaded2)
+                {
+                    // Synthetic identities exercise the application mapping and the
+                    // real database without loading any owner game data. Existing
+                    // standalone progress must survive both mounted level writes.
+                    const auto legacy_progress = (*loaded2)->progress.missions;
+                    const std::array<std::string, 3U> codes{"MINSK", "CUSTOM", "TORONTO1"};
+                    Access::SetDiagnosticProgressLevel(app, "toronto1", codes, 11U);
+                    const auto& initial_scenes = app.briefing_room_session().scenes();
+                    Check(initial_scenes.size() == 3U &&
+                              initial_scenes[0U].mission_slot == 41U &&
+                              initial_scenes[1U].mission_slot == 1U &&
+                              initial_scenes[2U].mission_slot == 32U &&
+                              app.briefing_room_session().selected_index() == 2U,
+                        "mounted briefing uses stable known slots with case-insensitive active selection");
+                    // Selection is just a preview. Persistence follows the active
+                    // loaded level even when the user browses another scene.
+                    app.SelectNextBriefingScene();
+                    Access::PersistDiagnosticProgress(app);
+                    Access::SetDiagnosticProgressLevel(app, "MINSK", codes, 22U);
+                    Access::PersistDiagnosticProgress(app);
+                    auto mounted = store.Load(*app.active_profile_id(), *app.active_character_id());
+                    Check(mounted && *mounted && (*mounted)->progress.missions.size() == 3U,
+                        "two mounted levels preserve separate progress beside legacy slot zero");
+                    if (mounted && *mounted)
+                    {
+                        const auto& records = (*mounted)->progress.missions;
+                        const auto find_slot = [&records](const std::uint16_t slot) {
+                            return std::find_if(records.begin(), records.end(),
+                                [slot](const auto& record) { return record.mission_slot == slot; });
+                        };
+                        const auto legacy = find_slot(0U);
+                        const auto toronto = find_slot(32U);
+                        const auto minsk = find_slot(41U);
+                        Check(legacy != records.end() && !legacy_progress.empty() &&
+                                  *legacy == legacy_progress.front() &&
+                                  toronto != records.end() && toronto->best_score == 1600U &&
+                                  toronto->checkpoint_mask == 3U &&
+                                  minsk != records.end() && minsk->best_score == 2700U &&
+                                  minsk->checkpoint_mask == 3U,
+                            "active mounted codes retain independent scores and checkpoints while legacy progress survives");
+                        const auto saves_before_unknown = app.sandbox_3d_snapshot()->campaign_progress_saves;
+                        Access::SetDiagnosticProgressLevel(app, "CUSTOM", codes, 99U);
+                        Access::PersistDiagnosticProgress(app);
+                        auto unknown = store.Load(*app.active_profile_id(), *app.active_character_id());
+                        Check(unknown && *unknown &&
+                                  (*unknown)->progress == (*mounted)->progress &&
+                                  (*unknown)->revision == (*mounted)->revision &&
+                                  app.sandbox_3d_snapshot()->campaign_progress_saves == saves_before_unknown,
+                            "unknown mounted code never overwrites a diagnostic campaign record");
+                        Access::SetDiagnosticProgressLevel(app, "MINSK", codes, 99U, false, true);
+                        Access::PersistDiagnosticProgress(app);
+                        const auto fallback = store.Load(*app.active_profile_id(), *app.active_character_id());
+                        Check(fallback && *fallback && (*fallback)->revision == (*mounted)->revision &&
+                                  (*fallback)->progress == (*mounted)->progress,
+                            "synthetic fallback cannot claim progress on the requested mounted level");
+                        Access::SetDiagnosticProgressLevel(app, "", {}, 33U, true);
+                        Access::PersistDiagnosticProgress(app);
+                        const auto cooked = store.Load(*app.active_profile_id(), *app.active_character_id());
+                        Check(cooked && *cooked && (*cooked)->progress.missions.size() == 3U &&
+                                  std::any_of((*cooked)->progress.missions.begin(),
+                                      (*cooked)->progress.missions.end(), [](const auto& record) {
+                                          return record.mission_slot == 0U && record.best_score == 3800U;
+                                      }),
+                            "cooked geometry still saves to the standalone diagnostic slot");
+                    }
+                    const std::array<std::string, 2U> reordered{"TORONTO1", "MINSK"};
+                    Access::SetDiagnosticProgressLevel(app, "MINSK", reordered, 22U);
+                    const auto& reordered_scenes = app.briefing_room_session().scenes();
+                    Check(reordered_scenes.size() == 2U &&
+                              reordered_scenes[0U].mission_slot == 32U &&
+                              reordered_scenes[1U].mission_slot == 41U,
+                        "mounted progress slots survive changed discovery order and filtered rosters");
+                }
             }
             Access::ReleaseDiagnosticScene(app);
         }
@@ -6494,6 +6610,7 @@ void TestWave13AllCellBatchingAndPsmct32IsoTextures(
                           snap->uses_loaded_level_geometry &&
                           snap->loaded_level_cell_count == 2U &&
                           snap->loaded_level_rendered_cell_count == 2U &&
+                          snap->loaded_level_shared_cell_count == 2U &&
                           snap->level_mesh_count == 2U &&
                           snap->environment_textured &&
                           snap->uses_loaded_level_texture &&
@@ -7145,6 +7262,8 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
             MakeIsoVumMaterialMatchedUsn1("TEX_A.TGA", -40.0F, 0.0F, -40.0F, 40.0F);
         const std::vector<std::byte> vum1 =
             MakeIsoVumMaterialMatchedUsn1("TEX_B.TGA", 0.0F, 40.0F, -40.0F, 40.0F);
+        const std::vector<std::byte> vum2 = MakeIsoVumWithUnsupportedStcycl("SKIP.TGA");
+        Check(!vum2.empty(), "W14-B unsupported visual fixture has a valid eight-character name");
 
         const std::array<IsoHogMember, 2U> cell0_members{
             IsoHogMember{.name = "CELL0.VUM", .payload = vum0},
@@ -7156,13 +7275,19 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
         };
         const std::vector<std::byte> cell0_hog = MakeIsoMultiMemberHog(cell0_members, 11U);
         const std::vector<std::byte> cell1_hog = MakeIsoMultiMemberHog(cell1_members, 11U);
-        const std::array<IsoHogMember, 2U> data_members{
+        const std::array<IsoHogMember, 2U> cell2_members{
+            IsoHogMember{.name = "CELL2.VUM", .payload = vum2},
+            IsoHogMember{.name = "FLOOR2.COL", .payload = col1},
+        };
+        const std::vector<std::byte> cell2_hog = MakeIsoMultiMemberHog(cell2_members, 11U);
+        const std::array<IsoHogMember, 3U> data_members{
             IsoHogMember{.name = "CELL0.HOG", .payload = cell0_hog},
             IsoHogMember{.name = "CELL1.HOG", .payload = cell1_hog},
+            IsoHogMember{.name = "CELL2.HOG", .payload = cell2_hog},
         };
         const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
         const std::vector<std::byte> pop_bytes =
-            MakeIsoMultiCellPopWithObjects({"CELL0.VUM", "CELL1.VUM"});
+            MakeIsoMultiCellPopWithObjects({"CELL0.VUM", "CELL1.VUM", "CELL2.VUM"});
 
         const std::vector<std::byte> tdx_a = MakeIsoSwizzledIndexed8Tdx32x32();
         const std::vector<std::byte> tdx_b = MakeIsoSwizzledIndexed4Tdx32x32();
@@ -7219,6 +7344,14 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
             "W14-B material-matched VUM ISO StartContent and config initialize cleanly");
         if (started && cfg)
         {
+            // Visual source ordinals {0,1}, spatial nonempty ordinals {1,2}.
+            // Equal cardinalities must not imply that both cells are shared.
+            Check(started->level_content &&
+                      started->level_content->spatial.terrain_cells.size() == 3U,
+                "W14-B coverage fixture preserves three manifest source ordinals");
+            if (started->level_content &&
+                started->level_content->spatial.terrain_cells.size() == 3U)
+                started->level_content->spatial.terrain_cells[0U] = {};
             auto created = Access::CreateSandbox(std::move(*cfg), settings,
                 std::move(*started), false,
                 omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
@@ -7237,6 +7370,10 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                           snap->level_mesh_count >= 2U &&
                           snap->player_state.grounded,
                     "W14-B sandbox activates material-matched VUM visual meshes with 2 distinct matched TDX textures and COL collision");
+                Check(snap && snap->loaded_level_rendered_cell_count == 2U &&
+                          snap->loaded_level_cell_count == 2U &&
+                          snap->loaded_level_shared_cell_count == 1U,
+                    "W14-B published visual and spatial cell counts use exact source ordinal intersection");
 
                 auto run2 = app.Run(2, -1,
                     omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
@@ -9239,6 +9376,99 @@ void TestWave17LevelSwitcherAudioAndStancePolish(
                               gpu_initial.textures.resident_slots,
                     "W17-1 CycleSandbox3DLevel handles INT_MIN and negative wraparound cleanly with zero GPU leaks");
 
+                // Inspect the mounted scene independently of the diagnostic actor.
+                // Deterministic elapsed overrides keep input checks independent of GPU timing.
+                const auto inspection_frame = [&](const int milliseconds) {
+                    Access::SetNextRunElapsedOverride(app,
+                        std::chrono::milliseconds(milliseconds));
+                    Check(app.Run(1).has_value(), "mounted inspection event frame runs");
+                    return app.sandbox_3d_snapshot();
+                };
+                const auto inspection_tap = [&](const SDL_Scancode key) {
+                    Check(PushKey(key, true) && PushKey(key, false),
+                        "mounted inspection key tap enqueues");
+                    return inspection_frame(0);
+                };
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                const auto before_inspection = app.sandbox_3d_snapshot();
+                const auto info = inspection_tap(SDL_SCANCODE_F11);
+                Check(info && before_inspection &&
+                          info->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+                          info->player_state == before_inspection->player_state &&
+                          info->hud_active &&
+                          info->hud_text.find("ALPHA") != std::string::npos &&
+                          info->hud_text.find("CELLS") != std::string::npos &&
+                          info->hud_text.find("TEX") != std::string::npos &&
+                          info->hud_text.find("F11") != std::string::npos &&
+                          Access::ActiveMeshDrawList(app).size() == info->level_mesh_count &&
+                          Access::ActiveOverlayDrawList(app).size() == 1U,
+                    "F11 shows mounted-level metadata over environment geometry alone");
+                Check(PushKey(SDL_SCANCODE_W, true) &&
+                          PushKey(SDL_SCANCODE_F, true) &&
+                          PushKey(SDL_SCANCODE_TAB, true) && PushKey(SDL_SCANCODE_TAB, false) &&
+                          PushKey(SDL_SCANCODE_F6, true) && PushKey(SDL_SCANCODE_F6, false) &&
+                          PushKey(SDL_SCANCODE_F7, true) && PushKey(SDL_SCANCODE_F7, false),
+                    "inspection camera movement and diagnostic actions enqueue together");
+                const auto inspected_move = inspection_frame(17);
+                Check(info && inspected_move &&
+                          inspected_move->active_camera_eye != info->active_camera_eye,
+                    "W moves the independent inspection camera");
+                Check(info && inspected_move &&
+                          inspected_move->player_state == info->player_state &&
+                          inspected_move->player_health.hitpoints == info->player_health.hitpoints &&
+                          inspected_move->active_magazine_ammo == info->active_magazine_ammo &&
+                          inspected_move->player_shots_fired == info->player_shots_fired &&
+                          inspected_move->npc_shots_fired == info->npc_shots_fired &&
+                          inspected_move->mission_graph_checkpoint_mask == info->mission_graph_checkpoint_mask &&
+                          inspected_move->checkpoint_capture_count == info->checkpoint_capture_count &&
+                          inspected_move->checkpoint_restore_count == info->checkpoint_restore_count &&
+                          inspected_move->camera_mode == info->camera_mode,
+                    "inspection freezes player and mission state while suppressing fire, Tab and checkpoints");
+                Check(PushKey(SDL_SCANCODE_W, false) && PushKey(SDL_SCANCODE_F, false),
+                    "inspection held controls release");
+                const auto scenery = inspection_tap(SDL_SCANCODE_F11);
+                Check(scenery && scenery->view_mode == omega::app::Sandbox3DViewMode::Scenery &&
+                          !scenery->hud_active && scenery->hud_text.empty() &&
+                          Access::ActiveMeshDrawList(app).size() == scenery->level_mesh_count &&
+                          Access::ActiveOverlayDrawList(app).empty(),
+                    "second F11 displays scenery without diagnostic actors or overlays");
+                const auto inspection_beta = inspection_tap(SDL_SCANCODE_F8);
+                Check(inspection_beta &&
+                          inspection_beta->view_mode == omega::app::Sandbox3DViewMode::Scenery &&
+                          inspection_beta->active_level_code == "BETA" &&
+                          Access::ActiveMeshDrawList(app).size() == inspection_beta->level_mesh_count &&
+                          Access::ActiveOverlayDrawList(app).empty(),
+                    "F8 preserves scenery inspection mode when switching mounted levels");
+                const auto inspection_alpha = inspection_tap(SDL_SCANCODE_F9);
+                Check(inspection_alpha &&
+                          inspection_alpha->view_mode == omega::app::Sandbox3DViewMode::Scenery &&
+                          inspection_alpha->active_level_code == "ALPHA" &&
+                          Access::ActiveOverlayDrawList(app).empty(),
+                    "F9 preserves scenery inspection mode when returning to ALPHA");
+                Check(PushKey(SDL_SCANCODE_W, true) && PushKey(SDL_SCANCODE_F, true),
+                    "hold movement and fire through the return to diagnostics");
+                (void)inspection_frame(17);
+                const auto diagnostics = inspection_tap(SDL_SCANCODE_F11);
+                const auto gpu_after_inspection = Access::HostGpuSnapshot(app);
+                Check(diagnostics && inspection_alpha &&
+                          diagnostics->view_mode == omega::app::Sandbox3DViewMode::Diagnostics &&
+                          diagnostics->hud_active &&
+                          diagnostics->player_state == inspection_alpha->player_state &&
+                          Access::ActiveMeshDrawList(app).size() > diagnostics->level_mesh_count &&
+                          Access::ActiveOverlayDrawList(app).size() == 1U &&
+                          gpu_after_inspection.meshes.resident_slots == gpu_initial.meshes.resident_slots &&
+                          gpu_after_inspection.textures.resident_slots == gpu_initial.textures.resident_slots,
+                    "third F11 restores diagnostics after mounted-level inspection without GPU residency growth");
+                const auto resumed = inspection_frame(17);
+                Check(resumed && diagnostics &&
+                          resumed->player_state.position.x == diagnostics->player_state.position.x &&
+                          resumed->player_state.position.y == diagnostics->player_state.position.y &&
+                          resumed->player_shots_fired == diagnostics->player_shots_fired,
+                    "held inspection movement and fire do not transfer into the first resumed step");
+                Check(PushKey(SDL_SCANCODE_W, false) && PushKey(SDL_SCANCODE_F, false),
+                    "release held inspection keys after diagnostics resume");
+                (void)inspection_frame(0);
+
                 Access::ReleaseDiagnosticScene(app);
                 const auto gpu_clean = Access::HostGpuSnapshot(app);
                 Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
@@ -10255,11 +10485,428 @@ void TestWave18AtmosphereBriefingAndCombatFeel(
     std::error_code rm_ec;
     std::filesystem::remove_all(work_dir, rm_ec);
 }
+void TestSandboxStartView()
+{
+    using Point = omega::asset::Float3IR;
+    struct Batch
+    {
+        std::vector<Point> positions;
+        std::vector<std::uint32_t> indices;
+    };
+    struct Camera
+    {
+        Point eye;
+        Point target;
+    };
+    constexpr float kPi = 3.14159265358979323846F;
+    constexpr float kYawStep = kPi / 4.0F;
+    const Point player{0.0F, 0.0F, 0.0F};
+    const auto camera_at_yaw = [](const float yaw)
+    {
+        return Camera{
+            .eye = {-16.0F * std::sin(yaw), -16.0F * std::cos(yaw), 8.0F},
+            .target = {0.0F, 0.0F, 1.0F},
+        };
+    };
+    const auto wall_y = [](const float y, const float half_width,
+                            const float low_z, const float high_z)
+    {
+        return Batch{
+            .positions = {
+                {-half_width, y, low_z}, {half_width, y, low_z},
+                {half_width, y, high_z}, {-half_width, y, high_z},
+            },
+            .indices = {0U, 1U, 2U, 0U, 2U, 3U},
+        };
+    };
+    const auto near_yaw = [](const float actual, const float expected)
+    {
+        return std::fabs(actual - expected) < 1e-5F;
+    };
+
+    std::vector<float> calls;
+    const auto recorded_camera = [&](const float yaw)
+    {
+        calls.push_back(yaw);
+        return camera_at_yaw(yaw);
+    };
+    const std::array<Batch, 0U> empty{};
+    const float clear_yaw = omega::app::ChooseSandboxStartYaw(
+        0.3F, player, 8.0F, empty, recorded_camera);
+    Check(near_yaw(clear_yaw, 0.3F) && calls.size() == 1U,
+        "start view preserves clear initial yaw with a single camera evaluation");
+
+    const std::array blocked{wall_y(-8.0F, 2.0F, -1.0F, 10.0F)};
+    calls.clear();
+    const float diagonal = omega::app::ChooseSandboxStartYaw(
+        0.0F, player, 8.0F, blocked, recorded_camera);
+    Check(near_yaw(diagonal, kYawStep) && calls.size() == 2U &&
+              near_yaw(calls[0U], 0.0F) && near_yaw(calls[1U], kYawStep),
+        "wall blocking both initial sightlines selects the first clear +45 degree view");
+
+    // At y=-8 the player ray has z=4, while the target ray has z=4.5.
+    // Either clear ray is enough to retain the initial authored heading.
+    for (const float center_z : {4.0F, 4.5F})
+    {
+        const std::array partial{
+            wall_y(-8.0F, 2.0F, center_z - 0.1F, center_z + 0.1F)};
+        calls.clear();
+        const float retained = omega::app::ChooseSandboxStartYaw(
+            0.0F, player, 8.0F, partial, recorded_camera);
+        Check(near_yaw(retained, 0.0F) && calls.size() == 1U,
+            "one unobstructed initial sightline preserves the initial start yaw");
+    }
+
+    calls.clear();
+    const auto first_clipped_camera = [&](const float yaw)
+    {
+        calls.push_back(yaw);
+        if (near_yaw(yaw, kYawStep))
+            return Camera{.eye = {0.0F, -2.0F, 1.0F}, .target = {0.0F, 0.0F, 1.0F}};
+        return camera_at_yaw(yaw);
+    };
+    const float second = omega::app::ChooseSandboxStartYaw(
+        0.0F, player, 8.0F, blocked, first_clipped_camera);
+    Check(near_yaw(second, -kYawStep) && calls.size() == 3U &&
+              near_yaw(calls[1U], kYawStep) && near_yaw(calls[2U], -kYawStep),
+        "start view skips a clipped +45 candidate and considers -45 next");
+
+    calls.clear();
+    const auto clipped_alternatives = [&](const float yaw)
+    {
+        calls.push_back(yaw);
+        return near_yaw(yaw, 0.0F) ? camera_at_yaw(yaw) :
+            Camera{.eye = {0.0F, -2.0F, 1.0F}, .target = {0.0F, 0.0F, 1.0F}};
+    };
+    const float clipped_fallback = omega::app::ChooseSandboxStartYaw(
+        0.0F, player, 8.0F, blocked, clipped_alternatives);
+    Check(near_yaw(clipped_fallback, 0.0F) && calls.size() == 8U,
+        "all clear but too-near alternate views preserve the initial yaw within eight calls");
+
+    Batch left_wall{
+        .positions = {{-8.0F, -20.0F, -1.0F}, {-8.0F, 20.0F, -1.0F},
+            {-8.0F, 20.0F, 10.0F}, {-8.0F, -20.0F, 10.0F}},
+        .indices = {0U, 1U, 2U, 0U, 2U, 3U},
+    };
+    Batch right_wall = left_wall;
+    for (auto& point : right_wall.positions)
+        point.x = 8.0F;
+    const std::array enclosed{
+        wall_y(-8.0F, 20.0F, -1.0F, 10.0F),
+        wall_y(8.0F, 20.0F, -1.0F, 10.0F), left_wall, right_wall};
+    calls.clear();
+    const float enclosed_fallback = omega::app::ChooseSandboxStartYaw(
+        0.0F, player, 8.0F, enclosed, recorded_camera);
+    const std::array expected_offsets{
+        0.0F, kYawStep, -kYawStep, 2.0F * kYawStep,
+        -2.0F * kYawStep, 3.0F * kYawStep, -3.0F * kYawStep, kPi};
+    bool ordered = calls.size() == expected_offsets.size();
+    for (std::size_t i = 0U; ordered && i < expected_offsets.size(); ++i)
+        ordered = near_yaw(calls[i], expected_offsets[i]);
+    Check(near_yaw(enclosed_fallback, 0.0F) && ordered,
+        "fully enclosed start preserves initial yaw after seven candidates in bounded order");
+}
+
+void TestSandboxActorFacing(const omega::runtime::RuntimeSettings& settings)
+{
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "actor facing synthetic configuration parses");
+    if (!config)
+        return;
+    auto created = Access::CreateSandbox(std::move(*config), settings,
+        omega::runtime::ContentStartupState{}, false);
+    Check(created.has_value(), "actor facing synthetic sandbox initializes");
+    if (!created)
+        return;
+    auto app = std::move(*created);
+    Access::SetFrontEndMode(app, omega::app::FrontEndMode::DiagnosticPlay);
+    Access::NeutralizeAllSandboxNpcs(app);
+
+    const auto check_facing = [&]()
+    {
+        const auto snapshot = app.sandbox_3d_snapshot();
+        const auto matrices = Access::SandboxActorFacingMatrices(app);
+        Check(snapshot.has_value() && matrices.has_value(),
+            "actor facing obtains actual player draw and active camera matrices");
+        if (!snapshot || !matrices)
+            return;
+        // The diagnostic rig's aim and crouch poses extend along local -Y.
+        // Compare that direction in the submitted draw with player forward in
+        // world space after both pass through the same active camera. Using
+        // direction vectors (w=0) excludes actor translation from the assertion.
+        const auto& actor = matrices->first.row_major;
+        const auto& world = matrices->second.row_major;
+        const float forward_x = std::sin(snapshot->player_yaw);
+        const float forward_y = std::cos(snapshot->player_yaw);
+        double dot = 0.0;
+        double actor_length_squared = 0.0;
+        double forward_length_squared = 0.0;
+        for (std::size_t row = 0U; row < 4U; ++row)
+        {
+            const double actual = -actor[row * 4U + 1U];
+            const double expected = world[row * 4U] * forward_x +
+                world[row * 4U + 1U] * forward_y;
+            dot += actual * expected;
+            actor_length_squared += actual * actual;
+            forward_length_squared += expected * expected;
+        }
+        Check(actor_length_squared > 1e-10 && forward_length_squared > 1e-10 &&
+                  dot > 0.99999 * std::sqrt(
+                      actor_length_squared * forward_length_squared),
+            "rendered diagnostic actor -Y front faces the player's world forward");
+    };
+
+    check_facing(); // Initial presentation must obey the same convention as updates.
+    for (const float yaw_delta : {0.65F, -1.8F, 0.9F})
+    {
+        const auto step = app.StepSandbox3D({.yaw_delta = yaw_delta}, 1.0F / 60.0F);
+        Check(step.has_value(), "actor facing yaw update succeeds");
+        if (!step)
+            break;
+        check_facing();
+    }
+    Access::ReleaseDiagnosticScene(app);
+}
+
+void TestSandboxGamepadAxes(const omega::runtime::RuntimeSettings& base_settings)
+{
+    // Filter enumeration before SDL starts so this fixture never opens a physical pad.
+    struct VirtualPadFixture
+    {
+        std::optional<std::string> previous_filter;
+        std::optional<std::string> previous_background;
+        std::filesystem::path profile_dir;
+        bool profile_ready = false;
+        SDL_JoystickID id = 0U;
+        bool initialized = false;
+        VirtualPadFixture()
+        {
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            profile_dir = std::filesystem::temp_directory_path() /
+                ("omega-pad-controls-" + std::to_string(stamp));
+            std::error_code ec;
+            profile_ready = std::filesystem::create_directory(profile_dir, ec) && !ec;
+            if (const char* value = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT))
+                previous_filter = value;
+            if (const char* value = SDL_GetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS))
+                previous_background = value;
+            SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
+                "0xF00D/0x0001", SDL_HINT_OVERRIDE);
+            SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1", SDL_HINT_OVERRIDE);
+            initialized = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+            if (!initialized)
+                return;
+            SDL_VirtualJoystickDesc desc;
+            SDL_INIT_INTERFACE(&desc);
+            desc.type = static_cast<Uint16>(SDL_JOYSTICK_TYPE_GAMEPAD);
+            desc.vendor_id = static_cast<Uint16>(0xF00DU);
+            desc.product_id = static_cast<Uint16>(0x0001U);
+            desc.naxes = static_cast<Uint16>(SDL_GAMEPAD_AXIS_COUNT);
+            desc.nbuttons = static_cast<Uint16>(SDL_GAMEPAD_BUTTON_COUNT);
+            desc.name = "OpenOmega application axis fixture";
+            id = SDL_AttachVirtualJoystick(&desc);
+        }
+        ~VirtualPadFixture()
+        {
+            // OmegaApp ends SDL's global lifetime before this outer fixture.
+            if (SDL_WasInit(SDL_INIT_GAMEPAD) != 0U)
+            {
+                if (id != 0U && SDL_IsJoystickVirtual(id))
+                    SDL_DetachVirtualJoystick(id);
+                if (initialized)
+                    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+            }
+            if (previous_filter)
+                SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
+                    previous_filter->c_str(), SDL_HINT_OVERRIDE);
+            else
+                SDL_ResetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);
+            if (previous_background)
+                SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,
+                    previous_background->c_str(), SDL_HINT_OVERRIDE);
+            else
+                SDL_ResetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
+            if (profile_ready)
+            {
+                std::error_code ec;
+                std::filesystem::remove_all(profile_dir, ec);
+            }
+        }
+    } pad;
+    Check(pad.profile_ready && pad.initialized && pad.id != 0U,
+        "application virtual gamepad and private controls directory initialize");
+    if (!pad.profile_ready || !pad.initialized || pad.id == 0U)
+        return;
+    auto cfg = omega::runtime::ParseConfigText("input.gamepad_enabled=true\n");
+    Check(cfg.has_value(), "application controller opt-in configuration parses");
+    if (!cfg)
+        return;
+    auto settings = base_settings;
+    settings.gamepad_enabled = true;
+    const auto profile_path = pad.profile_dir / "bindings.cfg";
+    auto created = Access::CreateSandbox(std::move(*cfg), settings, {}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+        std::nullopt, std::nullopt, profile_path);
+    Check(created.has_value(), "controller-enabled synthetic sandbox starts");
+    if (!created)
+        return;
+    auto& app = *created;
+    Check(SDL_GetGamepadFromID(pad.id) != nullptr, "application owns the isolated primary pad");
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "controller fixture enters diagnostic play");
+    const auto frame = [&]() {
+        Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+        Check(app.Run(1).has_value(), "controller application event frame runs");
+        return app.sandbox_3d_snapshot();
+    };
+    const auto axis = [&](const SDL_GamepadAxis control, const Sint16 value,
+                          const SDL_JoystickID device) {
+        SDL_Event event{};
+        event.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        event.gaxis.which = device;
+        event.gaxis.axis = static_cast<Uint8>(control);
+        event.gaxis.value = value;
+        Check(SDL_PushEvent(&event), "controller axis event enqueues");
+    };
+    const auto tap = [&](const SDL_Scancode key) {
+        Check(PushKey(key, true), "controller fixture keyboard press enqueues");
+        (void)frame();
+        Check(PushKey(key, false), "controller fixture keyboard release enqueues");
+        (void)frame();
+    };
+    const auto initial = app.sandbox_3d_snapshot();
+    axis(SDL_GAMEPAD_AXIS_LEFTY, static_cast<Sint16>(-3000), pad.id);
+    const auto dead = frame();
+    Check(initial && dead && initial->player_state.position == dead->player_state.position,
+        "left stick dead zone prevents application movement");
+    axis(SDL_GAMEPAD_AXIS_LEFTY, static_cast<Sint16>(-32767), pad.id + 1U);
+    const auto wrong = frame();
+    Check(dead && wrong && dead->player_state.position == wrong->player_state.position,
+        "a nonprimary axis cannot move the application player");
+    axis(SDL_GAMEPAD_AXIS_LEFTY, static_cast<Sint16>(-19660), pad.id);
+    const auto partial = frame();
+    axis(SDL_GAMEPAD_AXIS_LEFTY, static_cast<Sint16>(-32767), pad.id);
+    const auto full = frame();
+    Check(wrong && partial && full &&
+              partial->player_state.position.y > wrong->player_state.position.y &&
+              full->player_state.position.y - partial->player_state.position.y >
+                  (partial->player_state.position.y - wrong->player_state.position.y) * 1.5F,
+        "partial stick travel moves more slowly than full travel in native gameplay");
+    axis(SDL_GAMEPAD_AXIS_LEFTY, static_cast<Sint16>(0), pad.id);
+    axis(SDL_GAMEPAD_AXIS_LEFTX, static_cast<Sint16>(32767), pad.id);
+    const auto right = frame();
+    Check(full && right && right->player_state.position.x < full->player_state.position.x,
+        "stick-right moves toward screen-right in the follow camera");
+    axis(SDL_GAMEPAD_AXIS_LEFTX, static_cast<Sint16>(0), pad.id);
+    Check(PushKey(SDL_SCANCODE_D, true), "keyboard screen-right press queues");
+    const auto keyboard_right = frame();
+    Check(PushKey(SDL_SCANCODE_D, false), "keyboard screen-right release queues");
+    Check(right && keyboard_right &&
+              keyboard_right->player_state.position.x < right->player_state.position.x,
+        "keyboard and controller agree on screen-right in follow mode");
+    axis(SDL_GAMEPAD_AXIS_RIGHTX, static_cast<Sint16>(32767), pad.id);
+    const auto turn = frame();
+    Check(right && turn && turn->player_yaw < right->player_yaw,
+        "right stick turns the follow camera toward screen-right");
+    axis(SDL_GAMEPAD_AXIS_RIGHTX, static_cast<Sint16>(0), pad.id);
+    axis(SDL_GAMEPAD_AXIS_RIGHTY, static_cast<Sint16>(-32767), pad.id);
+    const auto pitch = frame();
+    Check(turn && pitch && pitch->follow_pitch_offset > turn->follow_pitch_offset,
+        "right stick up raises the follow view");
+    axis(SDL_GAMEPAD_AXIS_RIGHTY, static_cast<Sint16>(0), pad.id);
+    tap(SDL_SCANCODE_TAB);
+    const auto free_before = app.sandbox_3d_snapshot();
+    axis(SDL_GAMEPAD_AXIS_RIGHTX, static_cast<Sint16>(32767), pad.id);
+    const auto free_after = frame();
+    Check(free_before && free_after &&
+              free_after->free_fly_pose.yaw > free_before->free_fly_pose.yaw,
+        "right stick screen direction is consistent after switching to free camera");
+    axis(SDL_GAMEPAD_AXIS_RIGHTX, static_cast<Sint16>(0), pad.id);
+    tap(SDL_SCANCODE_TAB);
+    axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, static_cast<Sint16>(20000), pad.id);
+    const auto aimed = frame();
+    Check(aimed && aimed->player_aiming, "left trigger reaches native aiming");
+    axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, static_cast<Sint16>(15000), pad.id);
+    const auto held = frame();
+    Check(held && held->player_aiming, "left trigger hysteresis holds aim above release threshold");
+    axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, static_cast<Sint16>(10000), pad.id);
+    const auto released = frame();
+    Check(released && !released->player_aiming, "left trigger below release threshold ends aim");
+    axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, static_cast<Sint16>(20000), pad.id);
+    const auto fired = frame();
+    Check(released && fired && fired->player_shots_fired == released->player_shots_fired + 1U,
+        "right trigger reaches the native firing action");
+    axis(SDL_GAMEPAD_AXIS_LEFTY, static_cast<Sint16>(-32767), pad.id);
+    tap(SDL_SCANCODE_F2);
+    const auto paused = app.sandbox_3d_snapshot();
+    axis(SDL_GAMEPAD_AXIS_LEFTY, static_cast<Sint16>(-32767), pad.id);
+    axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, static_cast<Sint16>(32767), pad.id);
+    const auto blocked = frame();
+    Check(paused && blocked && paused->player_state == blocked->player_state &&
+              paused->player_shots_fired == blocked->player_shots_fired &&
+              Access::ActiveMeshDrawList(app).empty(),
+        "F2 suppresses controller movement and fire while editing");
+    tap(SDL_SCANCODE_ESCAPE);
+    const auto resumed = app.sandbox_3d_snapshot();
+    const auto idle = frame();
+    Check(resumed && idle && resumed->player_state.position == idle->player_state.position &&
+              resumed->player_shots_fired == idle->player_shots_fired,
+        "closing F2 does not replay controller axes or a held trigger");
+
+    const auto original_profile = app.active_input_binding_profile();
+    const auto jump_index = static_cast<std::size_t>(omega::runtime::LogicalInputAction::Jump);
+    const auto pad_button = [&](const bool down) {
+        SDL_Event event{};
+        event.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+        event.gbutton.which = pad.id;
+        event.gbutton.button = static_cast<Uint8>(SDL_GAMEPAD_BUTTON_WEST);
+        event.gbutton.down = down;
+        Check(SDL_PushEvent(&event), "secondary Jump controller button enqueues");
+    };
+    tap(SDL_SCANCODE_F2);
+    tap(SDL_SCANCODE_TAB); // Edit the secondary slot without leaving the paused view.
+    for (int i = 0; i < 7; ++i)
+        tap(SDL_SCANCODE_DOWN);
+    tap(SDL_SCANCODE_RETURN);
+    pad_button(true);
+    (void)frame();
+    pad_button(false);
+    (void)frame();
+    Check(app.active_input_binding_profile() == original_profile,
+        "capturing a controller secondary edits only the unsaved draft");
+    tap(SDL_SCANCODE_F8);
+    const auto saved_profile = app.active_input_binding_profile();
+    const auto loaded_profile = omega::runtime::LoadInputBindingProfileFromFile(profile_path);
+    Check(loaded_profile && *loaded_profile == saved_profile &&
+              saved_profile.actions[jump_index].primary == original_profile.actions[jump_index].primary &&
+              saved_profile.actions[jump_index].secondary ==
+                  omega::runtime::NeutralControlBinding::Gamepad(omega::runtime::NeutralGamepadButton::West),
+        "F2 secondary capture saves controller Jump while retaining its keyboard primary");
+    tap(SDL_SCANCODE_ESCAPE);
+    const auto before_jump = app.sandbox_3d_snapshot();
+    Check(before_jump && before_jump->player_state.grounded && idle &&
+              before_jump->camera_mode == idle->camera_mode &&
+              before_jump->player_state.position == idle->player_state.position &&
+              !Access::ActiveMeshDrawList(app).empty(),
+        "Tab in the editor cannot switch cameras and captured Jump cannot leak into gameplay");
+    pad_button(true);
+    const auto jumped = frame();
+    pad_button(false);
+    (void)frame();
+    Check(before_jump && jumped && !jumped->player_state.grounded &&
+              jumped->player_state.velocity.z > 0.0F &&
+              jumped->audio_jump_cues_triggered == before_jump->audio_jump_cues_triggered + 1U &&
+              jumped->camera_mode == before_jump->camera_mode,
+        "a fresh controller secondary press reaches gameplay Jump after saving and release");
+    Access::ReleaseDiagnosticScene(app);
+}
 } // namespace
 
 int main()
 {
     TestCliFlagGating();
+    TestSandboxStartView();
     TestBoxProjectedVerticalWallUvs();
 
     auto base_config = omega::runtime::ParseConfigText("");
@@ -10275,6 +10922,7 @@ int main()
     TestCreateRejectsRetailRequired(settings);
     TestCreateRejectsCanonicalOverlap(settings);
     TestSyntheticSandboxLifecycle(settings);
+    TestSandboxActorFacing(settings);
     TestLoadedLevelAndAdopt(settings);
     TestTightPoolRollback(settings);
     TestCookedPackageBoot(settings);
@@ -10300,6 +10948,7 @@ int main()
     TestLiveBriefingRoomAndInteractiveControlsEditor(settings);
     TestPcControlsModal(settings);
     TestBufferedPcPressEdges(settings);
+    TestSandboxGamepadAxes(settings);
     TestRemoteThrowableDetonationDoesNotEcho(settings);
     TestSyntheticIsoAndCookedLevelLiveAssets(settings);
     TestWave13AllCellBatchingAndPsmct32IsoTextures(settings);

@@ -81,10 +81,13 @@ void Text(const std::span<std::byte> pixels, const std::string_view text,
 // Main-thread, allocation-free RGBA8 panel. Only the first 640x448 pixels are
 // written. Selected is an index into kPcControlsActions, with outliers clamped.
 // Glyph supplies seven rows of five-bit uppercase glyphs. Status is caller-owned.
+// Secondary selects the displayed and edited binding slot. Pad-enabled only
+// changes capture guidance, with supported device tokens supplied by the profile.
 template <class Glyph>
 void RasterizePcControls(const std::span<std::byte> pixels,
     const runtime::InputBindingProfile& profile, const std::size_t selected,
-    const bool capturing, const bool dirty, const std::string_view status, Glyph glyph) noexcept
+    const bool capturing, const bool dirty, const std::string_view status, Glyph glyph,
+    const bool secondary = false, const bool pad_enabled = false) noexcept
 {
     using namespace pc_controls_detail;
     if (pixels.size() < kWidth * kHeight * 4U)
@@ -100,6 +103,11 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     Rectangle(pixels, 24U, 22U, 3U, 34U, kIce);
     Text(pixels, "OPENOMEGA  /  PC INPUT", 38U, 21U, kIce, 1U, 32U, glyph);
     Text(pixels, "CONTROLS", 36U, 35U, kInk, 3U, 20U, glyph);
+    Rectangle(pixels, 216U, 36U, 195U, 25U, {27U, 53U, 70U, 255U});
+    Rectangle(pixels, 216U, 36U, 3U, 25U, capturing ? kAmber : kIce);
+    Text(pixels, secondary ? "SECONDARY" : "PRIMARY", 227U, 42U,
+        capturing ? kAmber : kIce, 2U, 9U, glyph);
+    Text(pixels, "TAB", 377U, 45U, capturing ? kMuted : kInk, 1U, 3U, glyph);
     Text(pixels, dirty ? "UNSAVED CHANGES" : "ACTIVE BINDINGS", 438U, 21U,
         dirty ? kAmber : kMuted, 1U, 25U, glyph);
     Text(pixels, capturing ? "ESC  CANCEL" : "F2 / ESC  CLOSE",
@@ -127,7 +135,9 @@ void RasterizePcControls(const std::span<std::byte> pixels,
         Rectangle(pixels, x + 171U, y + 3U, 106U, 22U, focused && capturing
             ? Color{79U, 59U, 35U, 255U} : Color{22U, 40U, 55U, 255U});
         const auto& pair = profile.actions[static_cast<std::size_t>(kPcControlsActions[i])];
-        auto token = FormatBindingDisplayToken(pair.primary);
+        // Existing GP SOUTH / GP LT / GP RIGHT tokens fit the keycap at 2x.
+        // Keep their device marker visible when browsing controller bindings.
+        auto token = FormatBindingDisplayToken(secondary ? pair.secondary : pair.primary);
         if (token.starts_with("KEY "))
             token.remove_prefix(4U);
         if (focused && capturing)
@@ -140,7 +150,10 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     const bool warning = capturing || status.starts_with("IN USE") ||
         status.starts_with("SAVE FAILED") || status.starts_with("UNSUPPORTED");
     Rectangle(pixels, 24U, 380U, 3U, 17U, warning ? kAmber : kIce);
-    Text(pixels, capturing ? "PRESS A KEY OR MOUSE BUTTON" : status,
+    const std::string_view capture_hint = pad_enabled
+        ? "PRESS KEY / MOUSE / PAD BUTTON / TRIGGER"
+        : "PRESS A KEY OR MOUSE BUTTON";
+    Text(pixels, capturing ? capture_hint : status,
         37U, 381U, warning ? kAmber : kIce, 2U, 40U, glyph);
     if (capturing)
     {
@@ -148,7 +161,7 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     }
     else
     {
-        Text(pixels, "ARROWS  SELECT     ENTER  REBIND     DEL  CLEAR",
+        Text(pixels, "ARROWS SELECT  TAB SLOT  ENTER REBIND  DEL CLEAR",
             24U, 404U, kMuted, 2U, 48U, glyph);
         Text(pixels, "F8  SAVE     F9  RESET DRAFT     ESC  DISCARD",
             24U, 426U, kInk, 2U, 48U, glyph);

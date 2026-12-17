@@ -2731,3 +2731,34 @@ captures remain outside version control.
 The viewer still uses diagnostic actor proxies and a project-authored HUD.
 The level checks do not prove mission placement, full visual coverage or
 controller-axis support. Those require separate runtime evidence.
+
+## Wave 21 mounted inspection and PC controls (E-0160 through E-0162, 2026-12-17)
+
+Use the [PC controls guide](PC-Controls.md) and
+[mounted capture procedure](DEBUGGING.md#capture-mounted-native-levels) to
+reproduce this pass. Source images, saves, controller profiles and screenshots
+stay on the owner's machine. The normal launch boundary is unchanged.
+
+| Area | Verified in the native viewer | Remaining work |
+| --- | --- | --- |
+| Input | F2 edits both slots of 16 actions. SDL virtual devices exercised both sticks, triggers and a saved secondary Jump binding. | Check real devices, hot-plug behavior and feel. Analog input remains outside multiplayer and capture/replay. |
+| Character | The diagnostic skeleton aims along its actual local forward axis. Body regions use existing skin weights and the same atlas allocation. | Mounted character mesh, skin and animation playback remain unverified. The visible proxy is project-authored. |
+| Camera and HUD | F11 shows source counts, then clean scenery, then resumes the previous camera. Inspection freezes the diagnostic scene. The mounted start check also tests visual triangles. | Some foliage still obscures the player. Automatic starts and the diagnostic HUD are independent of mission placement and original UI behavior. |
+| Progress | Known mounted level codes use stable slots 32–49, separate from standalone slot 0. Synthetic tests verified the active level wins over a briefing preview. | Mission scripts, objective placement, AI, progression and save compatibility with the original game remain open. |
+| Loading | The viewer distinguishes published and spatial cells from their source-order intersection. The capture harness distinguishes current and legacy logs. | Check texture assignments, lighting and placement against the supplied material. A successful load alone cannot establish visual coverage. |
+
+The owner's 18 ISO launches and 18 extracted-directory launches all loaded
+visual geometry. Each pair agreed on scene counters. The 48-frame runs sampled
+frame 40. In the final comparison, 17 image pairs were byte-identical. One
+pair differed in a small animated proxy region. Two additional runs per source
+for that level matched. A second comparison used F11 and F8 to cycle all 18
+levels in one session per source. All 18 scenery-only pairs were byte-identical.
+Both sessions wrapped back to the starting level and returned to diagnostics.
+
+The captures also exposed an obstructed camera that
+passed the color threshold. Inspect the actual frames alongside the counters.
+
+The synthetic coverage regression uses equal-sized visual and collision sets
+with different members. The old clamp would report full coverage. The new
+check correctly finds one shared position out of two. Legacy logs expose
+only their capped numerator.

@@ -380,6 +380,8 @@ SdlGamepadButtonToNeutralGamepad(const std::uint16_t button) noexcept
 {
     switch (button)
     {
+    case SdlInputService::kLeftTriggerCode: return runtime::NeutralGamepadButton::LeftTrigger;
+    case SdlInputService::kRightTriggerCode: return runtime::NeutralGamepadButton::RightTrigger;
     case static_cast<std::uint16_t>(SDL_GAMEPAD_BUTTON_SOUTH):
         return runtime::NeutralGamepadButton::South;
     case static_cast<std::uint16_t>(SDL_GAMEPAD_BUTTON_EAST):
@@ -419,9 +421,11 @@ SdlGamepadButtonToNeutralGamepad(const std::uint16_t button) noexcept
     switch (button)
     {
     case runtime::NeutralGamepadButton::None:
-    case runtime::NeutralGamepadButton::LeftTrigger:
-    case runtime::NeutralGamepadButton::RightTrigger:
         return std::nullopt;
+    case runtime::NeutralGamepadButton::LeftTrigger:
+        return SdlInputService::kLeftTriggerCode;
+    case runtime::NeutralGamepadButton::RightTrigger:
+        return SdlInputService::kRightTriggerCode;
     case runtime::NeutralGamepadButton::South:
         return static_cast<std::uint16_t>(SDL_GAMEPAD_BUTTON_SOUTH);
     case runtime::NeutralGamepadButton::East:
@@ -689,6 +693,54 @@ struct SdlInputService::Impl
         }
     }
 
+    std::array<float, 4U> sticks{};
+    // Track physical threshold crossings through modal pumps. Clearing logical
+    // controls must not turn a still-squeezed trigger into another fresh press.
+    std::array<bool, 2U> physical_triggers{};
+
+    void ClearStickSamples() noexcept
+    {
+        sticks.fill(0.0F);
+    }
+
+    [[nodiscard]] std::optional<runtime::InputEvent> TriggerEdge(const SDL_Event& event) noexcept
+    {
+        if (event.type != SDL_EVENT_GAMEPAD_AXIS_MOTION || !gamepad_enabled ||
+            gamepad_id == 0U || event.gaxis.which != gamepad_id ||
+            (event.gaxis.axis != SDL_GAMEPAD_AXIS_LEFT_TRIGGER &&
+             event.gaxis.axis != SDL_GAMEPAD_AXIS_RIGHT_TRIGGER))
+            return std::nullopt;
+        const bool left = event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
+        auto& down = physical_triggers[left ? 0U : 1U];
+        const bool next = down ? event.gaxis.value > 13107 : event.gaxis.value >= 18022;
+        if (next == down)
+            return std::nullopt;
+        down = next;
+        return runtime::InputEvent{runtime::InputDevice::GamepadButton,
+            left ? SdlInputService::kLeftTriggerCode : SdlInputService::kRightTriggerCode, next};
+    }
+
+    void ReleaseTriggers(runtime::InputTracker& input)
+    {
+        for (const auto code : {SdlInputService::kLeftTriggerCode, SdlInputService::kRightTriggerCode})
+            if (const auto release = RemapOwned({runtime::InputDevice::GamepadButton, code, false}))
+                input.ResetControl(release->device, release->code);
+        ClearStickSamples();
+    }
+
+    [[nodiscard]] std::array<float, 2U> Stick(const std::size_t offset) const noexcept
+    {
+        const float x = sticks[offset];
+        const float y = sticks[offset + 1U];
+        const float length = std::hypot(x, y);
+        constexpr float dead_zone = 0.20F;
+        if (length <= dead_zone)
+            return {};
+        const float gain = (std::min(length, 1.0F) - dead_zone) /
+                           ((1.0F - dead_zone) * length);
+        return {x * gain, -y * gain};
+    }
+
     // Keep modal filtering scratch off the event-pump stack and cover the
     // entire configurable input budget. Only the populated prefix is read.
     std::array<runtime::InputEvent, runtime::InputTracker::kMaxEventsPerFrameLimit> pending{};
@@ -741,14 +793,14 @@ struct SdlInputService::Impl
     void Deliver(runtime::InputTracker& input, const runtime::InputEvent& raw)
     {
         const auto mapped = RemapOwned(raw);
-        if (!mapped || input.PushEvent(*mapped) || uses_default_profile)
+        if (!mapped || input.PushEvent(*mapped))
             return;
-        // Keep the host's slot accounting aligned with a budget-limited tracker.
-        // Undo an unaccepted press or reconcile the last rejected release.
-        if (raw.pressed)
-            (void)RemapOwned({raw.device, raw.code, false});
-        else
+        // Reconcile a dropped release on both paths. A held trigger generates
+        // no further button edges until it crosses the opposite threshold.
+        if (!raw.pressed)
             input.ResetControl(mapped->device, mapped->code);
+        else if (!uses_default_profile)
+            (void)RemapOwned({raw.device, raw.code, false});
     }
 
     void RemoveGamepadControls(runtime::InputTracker& input)
@@ -828,11 +880,23 @@ bool SdlInputService::SetBindingProfile(
     if (profile != impl_->binding_profile)
     {
         impl_->ClearMappedControls();
+        impl_->ClearStickSamples();
         impl_->binding_profile = profile;
         impl_->uses_default_profile = (profile == DefaultProfile());
         impl_->pending_control_reset = true;
     }
     return true;
+}
+
+void SdlInputService::RequestControlReset() noexcept
+{
+    if (impl_)
+        impl_->pending_control_reset = true;
+}
+
+bool SdlInputService::GamepadEnabled() const noexcept
+{
+    return impl_ && impl_->gamepad_enabled;
 }
 
 const runtime::InputBindingProfile& SdlInputService::BindingProfile()
@@ -858,10 +922,13 @@ InputPumpResult SdlInputService::PumpEvents(
     if (impl_->pending_control_reset)
     {
         impl_->ClearMappedControls();
+        impl_->ClearStickSamples();
         input.ResetAllControls();
         impl_->right_mouse_down = false;
         impl_->pending_control_reset = false;
     }
+    if (mode != ControlsInputMode::Gameplay)
+        impl_->ReleaseTriggers(input);
     // Gameplay mode defers neutral events until F2 has been ruled out for this
     // entire pump. Reuse startup scratch. Overflow drops the batch and
     // resets held controls instead of publishing a partially ordered frame.
@@ -873,6 +940,7 @@ InputPumpResult SdlInputService::PumpEvents(
     if (suppress)
     {
         impl_->ClearMappedControls();
+        impl_->ClearStickSamples();
         input.ResetAllControls();
         input.ClearPointerPosition();
         impl_->right_mouse_down = false;
@@ -901,6 +969,7 @@ InputPumpResult SdlInputService::PumpEvents(
         else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST)
         {
             impl_->ClearMappedControls();
+            impl_->ClearStickSamples();
             input.ResetAllControls();
             input.ClearPointerPosition();
             impl_->right_mouse_down = false;
@@ -920,6 +989,8 @@ InputPumpResult SdlInputService::PumpEvents(
             SDL_CloseGamepad(impl_->gamepad);
             impl_->gamepad = nullptr;
             impl_->gamepad_id = 0;
+            impl_->ClearStickSamples();
+            impl_->physical_triggers.fill(false);
             if (mode == ControlsInputMode::Gameplay && !impl_->uses_default_profile)
             {
                 // Reconcile ownership in event order after modal filtering. A
@@ -952,6 +1023,10 @@ InputPumpResult SdlInputService::PumpEvents(
 
         const bool fresh_key = event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat;
         const bool fresh_mouse = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+        const bool fresh_button = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+            impl_->gamepad_enabled && impl_->gamepad_id != 0U &&
+            event.gbutton.which == impl_->gamepad_id;
+        const auto trigger = impl_->TriggerEdge(event);
         if (mode != ControlsInputMode::Disabled && result.window_focus_lost)
         {
             disarmed = true;
@@ -980,6 +1055,7 @@ InputPumpResult SdlInputService::PumpEvents(
                 case SDL_SCANCODE_DOWN: result.controls_command = ControlsCommand::Next; break;
                 case SDL_SCANCODE_LEFT:
                 case SDL_SCANCODE_RIGHT: result.controls_command = ControlsCommand::OtherColumn; break;
+                case SDL_SCANCODE_TAB: result.controls_command = ControlsCommand::OtherSlot; break;
                 case SDL_SCANCODE_RETURN: result.controls_command = ControlsCommand::Capture; break;
                 case SDL_SCANCODE_DELETE: result.controls_command = ControlsCommand::Clear; break;
                 case SDL_SCANCODE_F8: result.controls_command = ControlsCommand::Save; break;
@@ -987,14 +1063,15 @@ InputPumpResult SdlInputService::PumpEvents(
                 default: break;
                 }
             }
-            else if (mode == ControlsInputMode::Capturing && (fresh_key || fresh_mouse))
+            else if (mode == ControlsInputMode::Capturing &&
+                     (fresh_key || fresh_mouse || fresh_button || (trigger && trigger->pressed)))
             {
                 if (fresh_key && (event.key.scancode == SDL_SCANCODE_ESCAPE ||
                                     event.key.scancode == SDL_SCANCODE_F2))
                     result.controls_command = ControlsCommand::Cancel;
                 else
                 {
-                    const auto raw = TranslateInputEvent(event, impl_->gamepad_id);
+                    const auto raw = trigger ? trigger : TranslateInputEvent(event, impl_->gamepad_id);
                     const auto binding = raw ? InputEventToNeutralControl(*raw) : std::nullopt;
                     result.controls_command = binding ? ControlsCommand::Bind : ControlsCommand::Unsupported;
                     if (binding)
@@ -1004,6 +1081,22 @@ InputPumpResult SdlInputService::PumpEvents(
         }
         if (suppress)
             continue;
+
+        if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
+        {
+            if (mode != ControlsInputMode::Gameplay || !impl_->gamepad_enabled ||
+                impl_->gamepad_id == 0U || event.gaxis.which != impl_->gamepad_id)
+                continue;
+            const auto axis = static_cast<SDL_GamepadAxis>(event.gaxis.axis);
+            if (axis >= SDL_GAMEPAD_AXIS_LEFTX && axis <= SDL_GAMEPAD_AXIS_RIGHTY)
+            {
+                const float value = static_cast<float>(event.gaxis.value);
+                impl_->sticks[static_cast<std::size_t>(axis)] =
+                    value / (value < 0.0F ? 32768.0F : 32767.0F);
+            }
+            if (!trigger)
+                continue;
+        }
 
         std::optional<runtime::PointerPositionQ16> pointer_position;
         if (event.type == SDL_EVENT_MOUSE_MOTION)
@@ -1039,7 +1132,7 @@ InputPumpResult SdlInputService::PumpEvents(
         if (!screenshot_key_event)
         {
             if (const auto translated =
-                    TranslateInputEvent(event, impl_->gamepad_id))
+                    trigger ? trigger : TranslateInputEvent(event, impl_->gamepad_id))
             {
                 if (mode == ControlsInputMode::Gameplay)
                 {
@@ -1064,6 +1157,7 @@ InputPumpResult SdlInputService::PumpEvents(
     if (suppress)
     {
         impl_->ClearMappedControls();
+        impl_->ClearStickSamples();
         input.ResetAllControls();
         input.ClearPointerPosition();
         impl_->right_mouse_down = false;
@@ -1082,6 +1176,15 @@ InputPumpResult SdlInputService::PumpEvents(
             }
             impl_->Deliver(input, pending[i]);
         }
+    }
+    if (!suppress && mode == ControlsInputMode::Gameplay)
+    {
+        const auto move = impl_->Stick(0U);
+        const auto look = impl_->Stick(2U);
+        result.move_x = move[0U];
+        result.move_y = move[1U];
+        result.look_x = look[0U];
+        result.look_y = look[1U];
     }
     result.right_mouse_held = impl_->right_mouse_down;
     return result;

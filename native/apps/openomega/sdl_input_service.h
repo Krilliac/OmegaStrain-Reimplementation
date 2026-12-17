@@ -23,7 +23,7 @@ class SdlPlatformService;
 enum class ControlsInputMode { Disabled, Gameplay, Browsing, Capturing };
 enum class ControlsCommand
 {
-    None, Open, Close, Previous, Next, OtherColumn, Capture, Clear, Save, Defaults,
+    None, Open, Close, Previous, Next, OtherColumn, OtherSlot, Capture, Clear, Save, Defaults,
     Cancel, Bind, Unsupported,
 };
 
@@ -49,6 +49,12 @@ struct InputPumpResult
     bool right_mouse_held = false;
     // True when SDL_EVENT_WINDOW_FOCUS_LOST was observed during this pump.
     bool window_focus_lost = false;
+    // Primary controller sticks after radial dead-zone normalization. Y is up-positive.
+    // Available only in Gameplay mode, independent of render-frame duration.
+    float move_x = 0.0F;
+    float move_y = 0.0F;
+    float look_x = 0.0F;
+    float look_y = 0.0F;
 };
 
 // Non-hot-reloadable main-thread SDL event owner with opt-in primary-gamepad
@@ -57,6 +63,10 @@ struct InputPumpResult
 class SdlInputService final
 {
 public:
+    // Canonical axis-trigger controls are disjoint from SDL gamepad button ordinals.
+    static constexpr std::uint16_t kLeftTriggerCode = 0x100U;
+    static constexpr std::uint16_t kRightTriggerCode = 0x101U;
+
     // [main thread, startup] Keyboard/mouse-only construction is the default and
     // does not initialize SDL's gamepad subsystem. When explicitly enabled, the
     // service initializes that subsystem and selects the first openable attached
@@ -76,6 +86,13 @@ public:
     // invalid, if any two bound slots conflict, or if this service was moved from.
     [[nodiscard]] bool SetBindingProfile(
         const runtime::InputBindingProfile& profile) noexcept;
+
+    // [main thread] Drain held inputs at the next pump before dispatching
+    // fresh events, so camera controls cannot leak into resumed play.
+    void RequestControlReset() noexcept;
+
+    // [main thread] True when controller discovery was requested at startup.
+    [[nodiscard]] bool GamepadEnabled() const noexcept;
 
     // [main thread] Returns the currently active validated input binding profile
     // (initialized to DefaultInputBindingProfile()).
