@@ -417,6 +417,87 @@ void CheckReducerAndViewContract()
           "profile snapshot");
 }
 
+void CheckExplicitProfileOwnerSelection()
+{
+    constexpr FrontEndCapabilities routes{
+        .can_create_first_profile = true,
+        .can_start_diagnostic_campaign = true,
+        .requires_active_profile_for_diagnostic_play = true,
+        .supports_character_selection = true,
+        .requires_active_character_for_diagnostic_play = true,
+    };
+    for (const auto row : {FrontEndMainRow::CreateAgent, FrontEndMainRow::LoadAgent})
+    {
+        const FrontEndState title{.mode = FrontEndMode::Title, .selected_main_row = row};
+        for (const bool active : {false, true})
+        {
+            for (const std::uint8_t visible : std::array<std::uint8_t, 3U>{2U, 3U, 255U})
+            {
+                FrontEndState staging = title;
+                staging.mode = FrontEndMode::ProfileOwnerStaging;
+                const auto entered = omega::app::ReduceFrontEnd(
+                    title, {.primary_pressed = true}, visible, routes, active, 3U, true);
+                Check(entered == FrontEndReduction{.state = staging} &&
+                          !omega::app::FrontEndAllowsSimulation(entered.state, routes, active, true),
+                      "multi-owner Title input stages explicitly without a command, even for an active owner");
+                Check(omega::app::ReduceFrontEnd(staging, {}, visible, routes, active) ==
+                          FrontEndReduction{.state = staging} &&
+                          omega::app::ReduceFrontEnd(staging, {.previous_pressed = true}, visible, routes, active) ==
+                          FrontEndReduction{.state = staging},
+                      "owner staging is inert without input and clamps previous at the first slot");
+                for (unsigned index = 0U; index < 4U; ++index)
+                {
+                    const auto next = omega::app::ReduceFrontEnd(
+                        staging, {.next_pressed = true}, visible, routes, active);
+                    Check(next.command == FrontEndCommand{} &&
+                              next.state.mode == FrontEndMode::ProfileOwnerStaging,
+                          "owner navigation publishes no command and stays modal");
+                    staging = next.state;
+                }
+                const auto last_slot = visible == 2U ? FrontEndProfileSlot::Second : FrontEndProfileSlot::Third;
+                Check(staging.selected_profile_slot == last_slot,
+                      "owner navigation clamps to the visible count and the three-slot bound");
+                const auto previous = omega::app::ReduceFrontEnd(
+                    staging, {.previous_pressed = true}, visible, routes, active);
+                Check(previous.command == FrontEndCommand{} &&
+                          static_cast<unsigned>(previous.state.selected_profile_slot) + 1U ==
+                              static_cast<unsigned>(last_slot),
+                      "previous owner navigation returns exactly one visible slot");
+                const auto canceled = omega::app::ReduceFrontEnd(
+                    staging, {.primary_pressed = true, .cancel_pressed = true}, visible, routes, active);
+                Check(canceled == FrontEndReduction{.state = title},
+                      "owner cancel outranks confirm and restores the requested Title row without a command");
+                FrontEndState destination = staging;
+                destination.mode = row == FrontEndMainRow::CreateAgent
+                                       ? FrontEndMode::AgentCreation : FrontEndMode::AgentSelection;
+                const auto confirmed = omega::app::ReduceFrontEnd(
+                    staging, {.primary_pressed = true}, visible, routes, active);
+                Check(confirmed == FrontEndReduction{
+                          .state = destination,
+                          .command = {.type = FrontEndCommandType::ConfirmProfileOwner, .profile_slot = last_slot}} &&
+                          !omega::app::FrontEndAllowsSimulation(confirmed.state, routes, true, true),
+                      "only explicit owner confirmation publishes the selected slot and requested agent route");
+            }
+            const auto single = omega::app::ReduceFrontEnd(
+                title, {.primary_pressed = true}, 1U, routes, active);
+            Check(single.state.mode == (row == FrontEndMainRow::CreateAgent
+                                            ? FrontEndMode::AgentCreation : FrontEndMode::AgentSelection) &&
+                      single.command.type == (active ? FrontEndCommandType::None
+                                                      : FrontEndCommandType::ConfirmProfileOwner),
+                  "single-owner Title routing retains its direct confirmation behavior");
+        }
+        auto closed = routes;
+        closed.supports_character_selection = false;
+        Check(omega::app::ReduceFrontEnd(title, {.primary_pressed = true}, 2U, closed) ==
+                  FrontEndReduction{.state = title},
+              "multiple owners cannot bypass disabled character selection");
+    }
+    const FrontEndState quit{.mode = FrontEndMode::Title, .selected_main_row = FrontEndMainRow::Quit};
+    Check(omega::app::ReduceFrontEnd(quit, {.primary_pressed = true}, 3U, routes) ==
+              FrontEndReduction{.state = quit, .command = {.type = FrontEndCommandType::RequestQuit}},
+          "multiple owners leave Title Quit unchanged");
+}
+
 void CheckActiveProfileGateContract()
 {
     const std::array summaries{Summary(1U, "ALPHA"), Summary(2U, "BETA"), Summary(3U, "GAMMA"),
@@ -591,14 +672,24 @@ void CheckRasterContract()
               PixelAt(main_none, 8U, 58U) == kCyanColor && PixelAt(main_none, 13U, 58U) == kSlateColor,
           "main-card probes cover the opaque frame, header, and all four-row "
           "geometry");
-    Check(PixelAt(main_none, 56U, 11U) == kCyanColor &&
-              PixelAt(main_none, 57U, 11U) == kCyanColor &&
-              PixelAt(main_none, 58U, 11U) == kAmberColor &&
-              PixelAt(main_none, 16U, 29U) == kCyanColor &&
-              PixelAt(main_none, 17U, 29U) == kSlateColor &&
+    Check(PixelAt(main_none, 48U, 11U) == kCyanColor &&
+              PixelAt(main_none, 49U, 11U) == kCyanColor &&
+              PixelAt(main_none, 50U, 11U) == kBackgroundColor &&
+              PixelAt(main_none, 16U, 29U) == kSlateColor &&
+              PixelAt(main_none, 17U, 29U) == kCyanColor &&
               PixelAt(main_none, 18U, 29U) == kCyanColor &&
-              PixelAt(main_none, 20U, 29U) == kCyanColor,
-        "main-card semantic probes distinguish the BRIEFING ROOM title and MISSION SELECT first row");
+              PixelAt(main_none, 20U, 29U) == kCyanColor &&
+              PixelAt(main_none, 16U, 39U) == kCyanColor &&
+              PixelAt(main_none, 17U, 39U) == kSlateColor &&
+              PixelAt(main_none, 16U, 49U) == kSlateColor &&
+              PixelAt(main_none, 17U, 49U) == kCyanColor &&
+              PixelAt(main_none, 18U, 49U) == kSlateColor &&
+              PixelAt(main_none, 16U, 59U) == kCyanColor,
+        "PC diagnostic title labels match Create Agent, Load Agent, Quit and the Enter hint");
+    for (std::uint32_t y = 10U; y < 16U; ++y)
+        for (std::uint32_t x = 36U; x < 44U; ++x)
+            Check(PixelAt(main_none, x, y) == kAmberColor,
+                "the title cursor samples a solid swatch without text");
     Check(PixelAt(main_none, 41U, 23U) == kCyanColor &&
               PixelAt(main_data, 41U, 22U) == kCyanColor &&
               PixelAt(main_level, 42U, 23U) == kBackgroundColor,
@@ -651,11 +742,11 @@ void CheckRasterContract()
     // were checked by a separate Python FNV-1a implementation, SHA-256, four-
     // color histograms, and the independently selected semantic probes above.
     constexpr std::array<std::uint64_t, 7U> expected_hashes{
-        0x270ea18399817f81ULL,
-        0x7a315522b1ed32e5ULL,
-        0x10d5b8366f1d4ba5ULL,
-        0xea15c2933b6cfffdULL,
-        0xe26182d60b0bd82dULL,
+        0x52c80b71aa2e3c8eULL,
+        0x0a9173126b10c9e2ULL,
+        0xe290183d108e6062ULL,
+        0x3efa36fde006b3d9ULL,
+        0x01faa841a73d4a09ULL,
         0x35ba044580a8be52ULL,
         0x11fbb806ab0dd626ULL,
     };
@@ -674,9 +765,9 @@ void CheckRasterContract()
     }
     std::cout << std::dec << '\n';
     constexpr std::array<std::uint64_t, 3U> expected_new_hashes{
-        0x29eb2cd1d30e624dULL,
-        0xca45b40c018f0de6ULL,
-        0x6889eb81d787f146ULL,
+        0xd6f1506c759dac6aULL,
+        0x4dad9660e5cdc452ULL,
+        0x5a7a2ea8b0344542ULL,
     };
     Check(new_hashes == expected_new_hashes,
           "count-one, creatable-empty, and one-profile cards match their independently frozen hashes");
@@ -881,6 +972,7 @@ int main()
     CheckModelContract();
     CheckStartupStatePlannerContract();
     CheckReducerAndViewContract();
+    CheckExplicitProfileOwnerSelection();
     CheckActiveProfileGateContract();
     CheckRasterContract();
     CheckInputAliasProjection();

@@ -380,6 +380,22 @@ dots. The remaining rows stay empty. These rows are read-only. Highlighting
 or accepting one leaves the active profile and the saved data unchanged.
 Private screenshots of this page may show your PC profile names.
 
+## Choose a local agent in the native diagnostic menu
+
+Start the mounted diagnostic viewer without `--start-diagnostic-play`
+and with the decoded preview disabled. The title offers **Create Agent**,
+**Load Agent** and **Quit**. Move with the arrow keys and confirm with
+Enter. Escape returns to the previous menu.
+
+With multiple PC profiles, choose an owner before choosing a character.
+The list shows up to three profiles. Highlighting a row or leaving this
+list does not change the saved owner. A single owner keeps the direct
+route. The creation path supports the first character for an empty owner.
+
+After selecting a character, press Enter again to deploy. F6 and F7
+then use the checkpoint for this character and level. Direct
+diagnostic play without a character still uses its separate guest slot.
+
 ## Keep a private profile
 
 Set `OPENOMEGA_DATA_ROOT` locally to your owned ISO or extracted disc root. From

@@ -7090,10 +7090,12 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         .right = 26624U,
         .bottom = 15872U,
     };
+    // Only the solid swatch at x = [36,44) is suitable for stretching
+    // into a cursor. The rest of this band carries the menu heading.
     constexpr runtime::RenderSourceRectQ16 menu_selection_source{
         .left = 18432U,
         .top = 9103U,
-        .right = 59392U,
+        .right = 22528U,
         .bottom = 14563U,
     };
     // Project-owned solid cyan sample from the already-uploaded Profiles card

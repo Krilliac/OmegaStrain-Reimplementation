@@ -3359,6 +3359,8 @@ void CheckCharacterFlowReplay()
         ScriptedElapsedFrame{.elapsed = std::chrono::seconds{4}, .transitions = primary_down},
         ScriptedElapsedFrame{.elapsed = std::chrono::seconds{4}, .transitions = primary_up},
         ScriptedElapsedFrame{.elapsed = std::chrono::seconds{4}, .transitions = primary_down},
+        ScriptedElapsedFrame{.elapsed = std::chrono::seconds{4}, .transitions = primary_up},
+        ScriptedElapsedFrame{.elapsed = std::chrono::seconds{4}, .transitions = primary_down},
     };
     RunReplaySessionConfig load_config = ValidConfig();
     load_config.initial_front_end_state = FrontEndState{
@@ -3375,10 +3377,20 @@ void CheckCharacterFlowReplay()
         BuildScriptedPair(actions, load_frames), load_config);
     RunReplaySession load = TakeSession(
         load_created, "the profile-scoped Load Agent replay is created");
+    auto load_staging = load.Next();
+    Check(load_staging && load_staging->front_end_command() == FrontEndCommand{} &&
+              !load.front_end_active_profile_is_confirmed() &&
+              load.front_end_state() == FrontEndState{
+                  .mode = FrontEndMode::ProfileOwnerStaging,
+                  .selected_main_row = FrontEndMainRow::LoadAgent,
+                  .selected_profile_slot = FrontEndProfileSlot::Second,
+              },
+        "Load Agent stages its selected owner before publishing confirmation");
+    auto load_staging_release = load.Next();
     auto load_owner = load.Next();
     auto load_release = load.Next();
     auto load_agent = load.Next();
-    Check(load_owner && load_owner->front_end_command() == FrontEndCommand{
+    Check(load_staging_release && load_owner && load_owner->front_end_command() == FrontEndCommand{
                   .type = FrontEndCommandType::ConfirmProfileOwner,
                   .profile_slot = FrontEndProfileSlot::Second,
               } &&
@@ -3396,6 +3408,105 @@ void CheckCharacterFlowReplay()
               load.front_end_active_profile_is_confirmed() &&
               load.front_end_active_character_is_confirmed(),
         "Load Agent resolves only the selected profile's bounded character snapshot");
+}
+
+void CheckExplicitOwnerNavigationReplay()
+{
+    constexpr std::array actions{omega::app::kFrontEndNextAction, omega::app::kFrontEndPrimaryAction};
+    constexpr std::array primary_down{InputTransition{.code = 1U, .pressed = true}};
+    constexpr std::array primary_up{InputTransition{.code = 1U, .pressed = false}};
+    constexpr std::array next_down{InputTransition{.code = 0U, .pressed = true}};
+    constexpr std::array next_up{InputTransition{.code = 0U, .pressed = false}};
+    const std::array frames{
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = primary_down},
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = primary_up},
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = next_down},
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = next_up},
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = primary_down},
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = primary_up},
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = next_down},
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = next_up},
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = next_down},
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = next_up},
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = primary_down},
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = primary_up},
+        ScriptedElapsedFrame{.elapsed = milliseconds{15}, .transitions = primary_down},
+    };
+    RunReplaySessionConfig config = ValidConfig();
+    config.initial_front_end_state = FrontEndState{
+        .mode = FrontEndMode::Title, .selected_main_row = FrontEndMainRow::LoadAgent};
+    config.front_end_visible_profile_slots = 2U;
+    config.front_end_total_profile_count = 2U;
+    config.front_end_visible_character_slots_by_profile[0U] = 1U;
+    config.front_end_total_character_counts_by_profile[0U] = 1U;
+    config.front_end_visible_character_slots_by_profile[1U] = 2U;
+    config.front_end_total_character_counts_by_profile[1U] = 2U;
+    config.front_end_capabilities = FrontEndCapabilities{
+        .can_start_diagnostic_campaign = true,
+        .requires_active_profile_for_diagnostic_play = true,
+        .supports_character_selection = true,
+        .requires_active_character_for_diagnostic_play = true,
+    };
+    auto created = RunReplaySession::Create(BuildScriptedPair(actions, frames), config);
+    RunReplaySession replay = TakeSession(created, "the explicit two-owner navigation replay is created");
+    const auto scheduler_origin = replay.scheduler_state();
+    const auto simulation_origin = replay.simulation_state();
+    for (std::size_t index = 0U; index < frames.size(); ++index)
+    {
+        auto frame = replay.Next();
+        Check(frame && frame->frame_plan(), "every explicit owner navigation frame publishes a plan");
+        if (!frame || !frame->frame_plan())
+            return;
+        const FrontEndCommand expected = index == 4U
+            ? FrontEndCommand{.type = FrontEndCommandType::ConfirmProfileOwner,
+                              .profile_slot = FrontEndProfileSlot::Second}
+            : index == 10U
+                ? FrontEndCommand{.type = FrontEndCommandType::ConfirmAgent,
+                                  .profile_slot = FrontEndProfileSlot::Second,
+                                  .character_slot = FrontEndCharacterSlot::Second}
+                : index == 12U
+                    ? FrontEndCommand{.type = FrontEndCommandType::StartCampaign}
+                    : FrontEndCommand{};
+        Check(frame->front_end_command() == expected,
+              "navigation and release publish no command; explicit confirmations use the chosen owner and agent");
+        if (index < 12U)
+            Check(frame->frame_plan()->simulation_steps == 0U &&
+                      replay.scheduler_state() == scheduler_origin &&
+                      SameSimulation(replay.simulation_state(), simulation_origin),
+                  "owner selection, agent selection, and briefing cannot advance simulation");
+        if (index == 0U)
+            Check(replay.front_end_state() == FrontEndState{
+                      .mode = FrontEndMode::ProfileOwnerStaging,
+                      .selected_main_row = FrontEndMainRow::LoadAgent} &&
+                      !replay.front_end_active_profile_is_confirmed(),
+                  "Title enters owner staging without granting authorization");
+        if (index == 2U || index == 4U)
+            Check(replay.front_end_state() == FrontEndState{
+                      .mode = index == 2U ? FrontEndMode::ProfileOwnerStaging : FrontEndMode::AgentSelection,
+                      .selected_main_row = FrontEndMainRow::LoadAgent,
+                      .selected_profile_slot = FrontEndProfileSlot::Second} &&
+                      !replay.front_end_active_character_is_confirmed(),
+                  "owner navigation chooses the second profile before its agent route is authorized");
+        if (index == 6U || index == 8U)
+            Check(replay.front_end_state() == FrontEndState{
+                      .mode = FrontEndMode::AgentSelection,
+                      .selected_main_row = FrontEndMainRow::LoadAgent,
+                      .selected_profile_slot = FrontEndProfileSlot::Second,
+                      .selected_character_slot = FrontEndCharacterSlot::Second},
+                  "agent navigation uses the chosen owner's two agents and clamps at its second slot");
+        if (index == 10U)
+            Check(replay.front_end_state() && replay.front_end_state()->mode == FrontEndMode::BriefingRoom &&
+                      replay.front_end_active_profile_is_confirmed() &&
+                      replay.front_end_active_character_is_confirmed(),
+                  "the chosen owner's selected agent opens Briefing Room only after explicit confirmation");
+        if (index == 12U)
+            Check(replay.front_end_state() && replay.front_end_state()->mode == FrontEndMode::Gameplay &&
+                      replay.front_end_state()->selected_profile_slot == FrontEndProfileSlot::Second &&
+                      replay.front_end_state()->selected_character_slot == FrontEndCharacterSlot::Second &&
+                      frame->frame_plan()->simulation_steps == 1U &&
+                      replay.state() == RunReplaySessionState::Complete,
+                  "deployment retains the chosen owner and agent and opens simulation only on mission confirmation");
+    }
 }
 
 void CheckMoveLifecycle()
@@ -3534,6 +3645,7 @@ int main()
     CheckDiagnosticPlayGateReplay();
     CheckFrontEndActionAliasReplay();
     CheckCharacterFlowReplay();
+    CheckExplicitOwnerNavigationReplay();
     CheckMoveLifecycle();
     CheckReplayAllocationRetry();
 

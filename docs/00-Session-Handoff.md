@@ -3247,3 +3247,13 @@ slot still uses the opaque fallback.
 The generated scene in `omega_3d_sandbox_app_tests` verifies this case
 against an opaque black material, a colored image with zero alpha and a
 mixed cutout. Two source meshes share one uploaded batch. See E-0194.
+
+## W52 · Explicit PC owner selection
+
+The native diagnostic title now identifies its three actions and shows
+the profile list when several owners are available. The selection cursor
+uses a solid part of the header. Both Create Agent and Load Agent wait
+for a fresh confirmation on the profile list before changing owners.
+Single-owner input sequences are unchanged. Older multi-owner input
+traces that confirmed the first owner on entry require an extra press
+and release. The trace format is unchanged. See E-0195.

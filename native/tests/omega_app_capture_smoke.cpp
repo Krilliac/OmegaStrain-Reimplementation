@@ -5337,10 +5337,31 @@ int main()
                 Check(PushKey(SDL_SCANCODE_F1, false) &&
                           run_plain_profile_frame(),
                     "the terminal Create Agent action releases before a fresh explicit confirmation");
+                constexpr omega::app::FrontEndState owner_picker{
+                    .mode = omega::app::FrontEndMode::ProfileOwnerStaging,
+                    .selected_main_row = omega::app::FrontEndMainRow::CreateAgent,
+                    .selected_profile_slot = omega::app::FrontEndProfileSlot::First,
+                };
+                Check(PushKey(SDL_SCANCODE_F1, true) && run_plain_profile_frame() &&
+                          ProfileAccess::FrontEnd(*profile_app) == owner_picker &&
+                          DrawListsEqual(ProfileAccess::CurrentFrontEndDrawList(*profile_app),
+                              ProfileAccess::FrontEndProfileSelectionDrawLists(*profile_app)[0]) &&
+                          !ProfileAccess::ActiveProfile(*profile_app) &&
+                          !ProfileAccess::PersistedConfirmedProfile(*profile_app) &&
+                          ProfileAccess::PersistenceGeneration(*profile_app) ==
+                              persistence_generation_before_terminal &&
+                          ProfileAccess::PersistenceRecordCount(*profile_app) ==
+                              persistence_records_before_terminal &&
+                          ProfileAccess::PersistenceLogicalValueBytes(*profile_app) ==
+                              persistence_bytes_before_terminal,
+                    "Create Agent shows the first owner without confirming it or changing storage");
+                Check(PushKey(SDL_SCANCODE_F1, false) && run_plain_profile_frame() &&
+                          ProfileAccess::FrontEnd(*profile_app) == owner_picker,
+                    "releasing Create Agent leaves the owner picker open");
                 const auto gpu_before_selection =
                     ProfileAccess::GpuSnapshot(*profile_app);
                 Check(PushKey(SDL_SCANCODE_F1, true),
-                    "a fresh explicit Create Agent edge enters alone");
+                    "a fresh explicit owner confirmation enters alone");
                 auto selected = profile_app->RunWithCapture(1);
                 Check(selected && selected_id && character_id &&
                           selected->completion() ==
@@ -5379,7 +5400,7 @@ int main()
                 omega::app::RunReplaySessionConfig replay_config{};
                 replay_config.scheduler = settings.frame;
                 replay_config.maximum_entities = 1U;
-                replay_config.initial_front_end_state = kTitleCreateAgent;
+                replay_config.initial_front_end_state = owner_picker;
                 replay_config.front_end_visible_profile_slots = 3U;
                 replay_config.front_end_total_profile_count = 4U;
                 replay_config.front_end_capabilities =
@@ -5779,7 +5800,7 @@ int main()
     constexpr omega::runtime::RenderSourceRectQ16 kMenuSelectionSource{
         .left = 18432U,
         .top = 9103U,
-        .right = 59392U,
+        .right = 22528U,
         .bottom = 14563U,
     };
     constexpr omega::runtime::RenderSourceRectQ16 kProfileSelectionSource{

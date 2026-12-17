@@ -298,6 +298,15 @@ void DrawOpenOmegaHeader(runtime::DebugImage &image) noexcept
     FillRectangle(image, 36U, 10U, 116U, 16U, kAmberColor);
 }
 
+template <std::size_t Size>
+void DrawPcMenuHeader(runtime::DebugImage &image, const char (&title)[Size]) noexcept
+{
+    static_assert(Size <= 18U);
+    DrawOpenOmegaHeader(image);
+    FillRectangle(image, 44U, 10U, 116U, 16U, kBackgroundColor);
+    DrawLabel(image, title, 48U, 11U);
+}
+
 [[nodiscard]] std::size_t TopologyPayloadSize(const std::uint32_t width, const std::uint32_t height,
                                               const asset::TextureTransferElementEncoding encoding) noexcept
 {
@@ -520,8 +529,7 @@ runtime::DebugImage BuildProjectFrontEndMainImage(const runtime::ContentStartupS
 {
     runtime::DebugImage image = BuildDiagnosticCardBase();
 
-    DrawOpenOmegaHeader(image);
-    DrawLabel(image, "BRIEFING ROOM", 56U, 11U);
+    DrawPcMenuHeader(image, "PC DIAGNOSTIC");
     DrawLabel(image, "CONTENT", 8U, 22U);
     switch (content_stage)
     {
@@ -540,8 +548,9 @@ runtime::DebugImage BuildProjectFrontEndMainImage(const runtime::ContentStartupS
     DrawUnsigned(image, profile_count, 104U, 22U);
 
     constexpr std::array row_tops{28U, 38U, 48U, 58U};
-    constexpr std::array<std::string_view, kFrontEndMainRowCount> row_labels{"MISSION SELECT", "PROFILES", "CONTROLS",
-                                                                             "ASSET TOPOLOGY"};
+    // The fourth band is a hint. Only the first three rows are selectable.
+    constexpr std::array<std::string_view, kFrontEndMainRowCount> row_labels{
+        "CREATE AGENT", "LOAD AGENT", "QUIT", "ENTER SELECT  ESC BACK"};
     for (std::size_t row = 0U; row < row_tops.size(); ++row)
     {
         FillRectangle(image, 8U, row_tops[row], 120U, row_tops[row] + 8U, kSlateColor);
@@ -556,8 +565,7 @@ runtime::DebugImage BuildProjectFrontEndProfilesImage(const FrontEndStartupModel
                                                       const FrontEndCapabilities capabilities)
 {
     runtime::DebugImage image = BuildDiagnosticCardBase();
-    DrawOpenOmegaHeader(image);
-    DrawLabel(image, "NATIVE PROFILES", 38U, 11U);
+    DrawPcMenuHeader(image, "PC PROFILES");
 
     FillRectangle(image, 8U, 24U, 120U, 57U, kSlateColor);
     if (profiles.visible_profiles == 0U || profiles.total_profiles == 0U)
@@ -610,8 +618,7 @@ runtime::DebugImage BuildProjectFrontEndCharactersImage(const FrontEndCharacterS
                                                         const FrontEndCapabilities capabilities)
 {
     runtime::DebugImage image = BuildDiagnosticCardBase();
-    DrawOpenOmegaHeader(image);
-    DrawLabel(image, "NATIVE CHARACTERS", 30U, 11U);
+    DrawPcMenuHeader(image, "PC CHARACTERS");
 
     FillRectangle(image, 8U, 24U, 120U, 57U, kSlateColor);
     if (characters.visible_characters == 0U || characters.total_characters == 0U)
