@@ -62,6 +62,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -111,6 +112,7 @@ struct Sandbox3DInput
     bool release_mouse_look_capture = false;
     bool sprint_held = false;
     bool crouch_held = false;
+    bool aim_held = false;
 };
 
 // Owned diagnostic snapshot of the project-authored --3d-sandbox simulation.
@@ -161,9 +163,11 @@ struct Sandbox3DSnapshot
     bool mouse_look_captured = false;
     bool player_crouching = false;
     bool player_sprinting = false;
+    bool player_aiming = false;
     float camera_stance_height_offset = 0.0F;
     float camera_sprint_distance_offset = 0.0F;
     float camera_air_height_offset = 0.0F;
+    float camera_aim_blend = 0.0F;
     bool uses_loaded_level_geometry = false;
     bool uses_cooked_package_geometry = false;
     bool uses_scene_manifest = false;
@@ -186,6 +190,7 @@ struct Sandbox3DSnapshot
     std::uint32_t audio_jump_cues_triggered = 0U;
     std::uint32_t audio_land_cues_triggered = 0U;
     std::uint32_t audio_footstep_cues_triggered = 0U;
+    std::uint32_t audio_hit_cues_triggered = 0U;
     bool uses_cooked_audio_clip = false;
     bool realtime_audio_attached = false;
     std::uint64_t realtime_audio_enqueued = 0U;
@@ -203,12 +208,15 @@ struct Sandbox3DSnapshot
     std::uint32_t cooked_animation_clip_count = 0U;
     asset::Float3IR player_skinned_sample_vertex{};
     std::uint64_t actor_skin_uploads = 0U;
+    bool npc_alert_mesh_active = false;
     std::uint32_t stealth_noise_alerts_triggered = 0U;
     std::size_t active_projectile_count = 0U;
     std::uint32_t projectiles_spawned = 0U;
     std::uint32_t projectile_bounces = 0U;
     std::uint32_t projectile_detonations = 0U;
     std::uint32_t projectile_splash_hits = 0U;
+    std::uint32_t active_tracer_count = 0U;
+    std::uint32_t tracers_spawned = 0U;
     bool mp_session_active = false;
     bool mp_is_host = false;
     std::uint16_t mp_bound_port = 0U;
@@ -400,6 +408,11 @@ public:
     [[nodiscard]] const InteractiveControlsEditor& controls_editor() const noexcept;
     void SelectNextBriefingScene() noexcept;
     void SelectPreviousBriefingScene() noexcept;
+    // [game/main/render thread; no concurrent use] Deploys the currently
+    // selected BriefingRoomSession scene into the live --3d-sandbox via
+    // SwitchSandbox3DLevel when sandbox mode is active and the selected scene
+    // is unlocked and matches an available mounted level code.
+    [[nodiscard]] std::expected<std::string, std::string> DeploySelectedBriefingLevel();
     void SelectNextControlsAction() noexcept;
     void SelectPreviousControlsAction() noexcept;
     [[nodiscard]] std::expected<void, std::string> CycleActiveControlsBinding();
@@ -442,6 +455,10 @@ private:
     static constexpr std::uint32_t kSandboxPrevLevelAction = 39U;
     static constexpr std::uint32_t kSandboxSprintAction = 40U;
     static constexpr std::uint32_t kSandboxCrouchAction = 41U;
+    static constexpr std::uint32_t kSandboxAimAction = 42U;
+    static constexpr std::uint32_t kSandboxBriefingPrevAction = 43U;
+    static constexpr std::uint32_t kSandboxBriefingNextAction = 44U;
+    static constexpr std::uint32_t kSandboxBriefingDeployAction = 45U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -721,9 +738,11 @@ private:
         bool mouse_look_captured = false;
         bool player_crouching = false;
         bool player_sprinting = false;
+        bool player_aiming = false;
         float camera_stance_height_offset = 0.0F;
         float camera_sprint_distance_offset = 0.0F;
         float camera_air_height_offset = 0.0F;
+        float camera_aim_blend = 0.0F;
         float aspect_ratio = 640.0F / 448.0F;
         float fov_radians = 1.0471976F;
         float near_plane = 0.25F;
@@ -748,6 +767,7 @@ private:
         runtime::AudioClipHandle jump_cue_clip{};
         runtime::AudioClipHandle land_cue_clip{};
         runtime::AudioClipHandle footstep_cue_clip{};
+        runtime::AudioClipHandle hit_cue_clip{};
         std::array<std::int16_t, 2048U> audio_mix_scratch{};
         std::uint32_t audio_voices_triggered = 0U;
         std::uint64_t audio_mixed_frames = 0U;
@@ -755,6 +775,7 @@ private:
         std::uint32_t audio_jump_cues_triggered = 0U;
         std::uint32_t audio_land_cues_triggered = 0U;
         std::uint32_t audio_footstep_cues_triggered = 0U;
+        std::uint32_t audio_hit_cues_triggered = 0U;
         float footstep_distance_accum = 0.0F;
         bool footstep_left_next = true;
         bool uses_cooked_audio_clip = false;
@@ -770,6 +791,7 @@ private:
         runtime::AudioClipHandle rt_jump_cue_clip{};
         runtime::AudioClipHandle rt_land_cue_clip{};
         runtime::AudioClipHandle rt_footstep_cue_clip{};
+        runtime::AudioClipHandle rt_hit_cue_clip{};
         bool realtime_audio_attached = false;
         std::uint64_t realtime_audio_enqueued = 0U;
 
@@ -779,6 +801,7 @@ private:
             asset::Float3IR position{};
             float radius = 0.0F;
             bool fired = false;
+            float visual_floor_z = 0.0F;
         };
         struct Checkpoint
         {
@@ -789,9 +812,11 @@ private:
             float follow_pitch_offset = 0.0F;
             bool player_crouching = false;
             bool player_sprinting = false;
+            bool player_aiming = false;
             float camera_stance_height_offset = 0.0F;
             float camera_sprint_distance_offset = 0.0F;
             float camera_air_height_offset = 0.0F;
+            float camera_aim_blend = 0.0F;
             float player_anim_time = 0.0F;
             float player_walk_blend = 0.0F;
             float player_crouch_blend = 0.0F;
@@ -876,6 +901,13 @@ private:
         std::size_t player_mesh_slot_index = 0U;
         runtime::RenderMeshHandle npc_mesh_handle{};
         std::size_t npc_mesh_slot_index = 0U;
+        // Distinct combat-ready alert/chasing NPC mesh posed with raised weapon
+        // (aim_blend = 1.0F) in Band 2 (crimson), lazily allocated while any
+        // living NPC is Alerted or Chasing and re-posed at a capped ~15 Hz rate
+        // while moving (static when standing still).
+        runtime::RenderMeshHandle npc_alert_mesh_handle{};
+        float npc_alert_mesh_last_anim_time = -1.0F;
+        float npc_alert_mesh_last_walk_blend = -1.0F;
         // Distinct neutralized NPC mesh shaded in Band 3 (slate) so neutralized
         // and living NPCs never share the wrong albedo band simultaneously.
         runtime::RenderMeshHandle npc_neutralized_mesh_handle{};
@@ -934,6 +966,18 @@ private:
         std::uint32_t projectile_bounces = 0U;
         std::uint32_t projectile_detonations = 0U;
         std::uint32_t projectile_splash_hits = 0U;
+
+        struct SandboxTracerBeam
+        {
+            asset::Float3IR start{};
+            asset::Float3IR end{};
+            float remaining_seconds = 0.0F;
+            bool hit_target = false;
+        };
+        static constexpr std::size_t kMaximumSandboxTracers = 4U;
+        std::array<SandboxTracerBeam, kMaximumSandboxTracers> tracers{};
+        std::uint32_t tracer_count = 0U;
+        std::uint32_t tracers_spawned = 0U;
 
         std::uint32_t player_shots_fired = 0U;
         std::uint32_t player_hits_landed = 0U;
@@ -1107,15 +1151,25 @@ private:
         runtime::LogService* log,
         const asset::CookedAssetPackage* cooked_package = nullptr);
 
+    struct SandboxFollowCameraRig
+    {
+        asset::Float3IR eye{};
+        asset::Float3IR target{};
+        bool clipped = false;
+    };
+
     // [any thread; reentrant] Shared ThirdPersonFollow effective camera offsets
-    // used identically across initial build, camera-mode toggle, simulation, and
-    // draw-list refresh so Tab Follow->FreeFly continuity stays <= 1e-4F in all
-    // stances while remaining bit-identical when standing and grounded.
+    // and unified BVH-clipped rig used identically across initial build,
+    // camera-mode toggle, simulation, and draw-list refresh so Tab
+    // Follow->FreeFly continuity stays <= 1e-4F in all stances and under wall
+    // clipping while remaining bit-identical when standing, grounded, and un-aimed.
     [[nodiscard]] static float EffectiveSandboxFollowDistance(
         const Sandbox3DState& sb) noexcept;
     [[nodiscard]] static float EffectiveSandboxFollowHeight(
         const Sandbox3DState& sb) noexcept;
-    [[nodiscard]] static asset::Float3IR EffectiveSandboxFollowTarget(
+    [[nodiscard]] static float EffectiveSandboxFollowLateralOffset(
+        const Sandbox3DState& sb) noexcept;
+    [[nodiscard]] static SandboxFollowCameraRig ComputeClippedSandboxFollowRig(
         const Sandbox3DState& sb) noexcept;
 
     // [game/main/render thread; no concurrent use] Builds the developer-only
@@ -1155,6 +1209,15 @@ private:
     // BriefingRoomSession from CampaignProgressStore when an active confirmed
     // profile+character exists on a wide-key database.
     void TryRefreshBriefingRoomFromPersistence() noexcept;
+    // [game/main thread; no concurrent use] Fail-soft synchronization of the
+    // live BriefingRoomSession scene roster to mounted GameDataService level
+    // codes (keeping DefaultProjectBriefingScenes intact when empty) and
+    // selection sync to the active level code.
+    void SyncBriefingRoomToMountedLevels(
+        std::span<const std::string> level_codes,
+        std::string_view active_level_code) noexcept;
+    void SyncBriefingRoomSelectionToLevelCode(
+        std::string_view level_code) noexcept;
     // [game/main thread; no concurrent use] Queues one clean-room OOCOOP01
     // gameplay event when the sandbox MP session is running and InMatch.
     [[nodiscard]] static bool QueueCoopEventIfInMatch(

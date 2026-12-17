@@ -122,6 +122,18 @@ constexpr runtime::RenderMeshColorRgba8 kSandboxProjectileMeshColor{
     .blue = 48U,
     .alpha = 255U,
 };
+constexpr runtime::RenderMeshColorRgba8 kSandboxTracerHitColor{
+    .red = 255U,
+    .green = 212U,
+    .blue = 72U,
+    .alpha = 255U,
+};
+constexpr runtime::RenderMeshColorRgba8 kSandboxTracerMissColor{
+    .red = 196U,
+    .green = 244U,
+    .blue = 255U,
+    .alpha = 255U,
+};
 constexpr runtime::RenderMeshColorRgba8 kSandboxRemotePeerMeshColor{
     .red = 48U,
     .green = 224U,
@@ -630,6 +642,141 @@ constexpr float kSandboxFreeFlyPitchLimit = 1.55F;
     };
 }
 
+[[nodiscard]] float ResolveSandboxTriggerVisualPadZ(
+    const gameplay::SpatialBvh& bvh,
+    const asset::Float3IR& trigger_position,
+    const float player_radius) noexcept
+{
+    constexpr float kPadCenterAboveFloor = 0.09F; // 0.08F half-height + 0.01F clearance
+    const float fallback_z =
+        SanitizeFiniteOrZero(trigger_position.z) -
+        SanitizeFiniteOrZero(player_radius) + kPadCenterAboveFloor;
+    if (bvh.empty() || !std::isfinite(trigger_position.x) ||
+        !std::isfinite(trigger_position.y) || !std::isfinite(trigger_position.z))
+    {
+        return fallback_z;
+    }
+    const asset::Float3IR ray_origin{
+        .x = trigger_position.x,
+        .y = trigger_position.y,
+        .z = trigger_position.z + 1.0F,
+    };
+    if (!std::isfinite(ray_origin.z))
+        return fallback_z;
+    const auto hit = bvh.Raycast(
+        ray_origin, asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = -1.0F}, 8.0F);
+    if (hit && std::isfinite(hit->distance) && hit->distance >= 0.0F)
+    {
+        const float hit_z = ray_origin.z - hit->distance;
+        if (std::isfinite(hit_z))
+            return std::min(trigger_position.z, hit_z + kPadCenterAboveFloor);
+    }
+    return fallback_z;
+}
+
+[[nodiscard]] asset::Matrix4x4IR MakeSandboxTriggerPadTransform(
+    const asset::Float3IR& trigger_position,
+    const float visual_floor_z,
+    const float trigger_radius) noexcept
+{
+    const asset::Float3IR pad_position{
+        .x = trigger_position.x,
+        .y = trigger_position.y,
+        .z = std::isfinite(visual_floor_z) ? visual_floor_z : trigger_position.z,
+    };
+    const float xy_scale = SanitizeFiniteOrZero(trigger_radius) * 0.5F;
+    return MakeSandboxTranslationScale(pad_position, xy_scale, xy_scale, 1.0F);
+}
+
+// Orients and stretches the unit-centered sandbox projectile box ([-0.45, 0.45]^3)
+// into a thin tracer beam spanning from `start` to `end` in world space.
+[[nodiscard]] std::optional<asset::Matrix4x4IR> MakeSandboxTracerTransform(
+    const asset::Float3IR& start, const asset::Float3IR& end) noexcept
+{
+    if (!std::isfinite(start.x) || !std::isfinite(start.y) || !std::isfinite(start.z) ||
+        !std::isfinite(end.x) || !std::isfinite(end.y) || !std::isfinite(end.z))
+    {
+        return std::nullopt;
+    }
+    const double dx = static_cast<double>(end.x) - static_cast<double>(start.x);
+    const double dy = static_cast<double>(end.y) - static_cast<double>(start.y);
+    const double dz = static_cast<double>(end.z) - static_cast<double>(start.z);
+    const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(len) || !(len > 1e-3))
+        return std::nullopt;
+
+    const double ux = dx / len;
+    const double uy = dy / len;
+    const double uz = dz / len;
+
+    // Pick a non-collinear reference axis to construct an orthonormal basis (u, v, w).
+    const bool use_z_ref = std::fabs(uz) < 0.9;
+    const double rx = use_z_ref ? 0.0 : 1.0;
+    const double ry = 0.0;
+    const double rz = use_z_ref ? 1.0 : 0.0;
+
+    double vx = ry * uz - rz * uy;
+    double vy = rz * ux - rx * uz;
+    double vz = rx * uy - ry * ux;
+    const double vlen = std::sqrt(vx * vx + vy * vy + vz * vz);
+    if (!std::isfinite(vlen) || !(vlen > 1e-6))
+        return std::nullopt;
+    vx /= vlen;
+    vy /= vlen;
+    vz /= vlen;
+
+    const double wx = uy * vz - uz * vy;
+    const double wy = uz * vx - ux * vz;
+    const double wz = ux * vy - uy * vx;
+
+    // Projectile box half-extent is 0.45F -> scale_u = (len * 0.5) / 0.45 = len / 0.90.
+    const double scale_u = len / 0.90;
+    constexpr double kScalePerp = 0.075 / 0.45;
+    const float mx = static_cast<float>(
+        0.5 * (static_cast<double>(start.x) + static_cast<double>(end.x)));
+    const float my = static_cast<float>(
+        0.5 * (static_cast<double>(start.y) + static_cast<double>(end.y)));
+    const float mz = static_cast<float>(
+        0.5 * (static_cast<double>(start.z) + static_cast<double>(end.z)));
+
+    const asset::Matrix4x4IR xform{
+        .row_major = {
+            static_cast<float>(ux * scale_u), static_cast<float>(vx * kScalePerp),
+            static_cast<float>(wx * kScalePerp), mx,
+            static_cast<float>(uy * scale_u), static_cast<float>(vy * kScalePerp),
+            static_cast<float>(wy * kScalePerp), my,
+            static_cast<float>(uz * scale_u), static_cast<float>(vz * kScalePerp),
+            static_cast<float>(wz * kScalePerp), mz,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    for (const float elem : xform.row_major)
+    {
+        if (!std::isfinite(elem))
+            return std::nullopt;
+    }
+    return xform;
+}
+
+[[nodiscard]] bool AsciiEqualIgnoreCase(
+    const std::string_view a, const std::string_view b) noexcept
+{
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0U; i < a.size(); ++i)
+    {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z')
+            ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z')
+            cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+        if (ca != cb)
+            return false;
+    }
+    return true;
+}
+
 constexpr float kSandboxHumanoidScale = 2.2F;
 constexpr std::size_t kSandboxSkinnedSampleVertexIndex = 200U;
 
@@ -1011,32 +1158,57 @@ constexpr float kSandboxMouseLookRadiansPerPixel = 0.0035F;
     };
 }
 
+// Left-handed Z-up screen-right vector matching LookAtViewMatrix(..., {0, 0, 1}):
+// Cross({0, 0, 1}, SandboxPlayerForward(yaw)) = (-cos(yaw), sin(yaw), 0).
+[[nodiscard]] asset::Float3IR SandboxFollowRight(const float player_yaw) noexcept
+{
+    const float yaw = SanitizeFiniteOrZero(player_yaw);
+    return asset::Float3IR{
+        .x = -std::cos(yaw),
+        .y = std::sin(yaw),
+        .z = 0.0F,
+    };
+}
+
 [[nodiscard]] asset::Float3IR SandboxFollowEye(
     const asset::Float3IR& player_pos, const float player_yaw,
     const float follow_distance, const float follow_height,
-    const float follow_pitch_offset = 0.0F) noexcept
+    const float follow_pitch_offset = 0.0F,
+    const float lateral_offset = 0.0F) noexcept
 {
     const asset::Float3IR forward = SandboxPlayerForward(player_yaw);
     const float pitch_offset = SanitizeFiniteOrZero(follow_pitch_offset);
+    const float safe_lateral = SanitizeFiniteOrZero(lateral_offset);
+    asset::Float3IR eye{};
     if (std::fabs(pitch_offset) <= 1e-6F)
     {
-        return asset::Float3IR{
+        eye = asset::Float3IR{
             .x = player_pos.x - forward.x * follow_distance,
             .y = player_pos.y - forward.y * follow_distance,
             .z = player_pos.z + follow_height,
         };
     }
-    const float orbit_radius = std::hypot(follow_distance, follow_height);
-    const float base_elev = std::atan2(follow_height, follow_distance);
-    const float elev = std::clamp(
-        base_elev - pitch_offset, kSandboxFollowElevMin, kSandboxFollowElevMax);
-    const float horiz = orbit_radius * std::cos(elev);
-    const float vert = orbit_radius * std::sin(elev);
-    return asset::Float3IR{
-        .x = player_pos.x - forward.x * horiz,
-        .y = player_pos.y - forward.y * horiz,
-        .z = player_pos.z + vert,
-    };
+    else
+    {
+        const float orbit_radius = std::hypot(follow_distance, follow_height);
+        const float base_elev = std::atan2(follow_height, follow_distance);
+        const float elev = std::clamp(
+            base_elev - pitch_offset, kSandboxFollowElevMin, kSandboxFollowElevMax);
+        const float horiz = orbit_radius * std::cos(elev);
+        const float vert = orbit_radius * std::sin(elev);
+        eye = asset::Float3IR{
+            .x = player_pos.x - forward.x * horiz,
+            .y = player_pos.y - forward.y * horiz,
+            .z = player_pos.z + vert,
+        };
+    }
+    if (safe_lateral != 0.0F)
+    {
+        const asset::Float3IR right = SandboxFollowRight(player_yaw);
+        eye.x += right.x * safe_lateral;
+        eye.y += right.y * safe_lateral;
+    }
+    return eye;
 }
 
 [[nodiscard]] asset::Float3IR SandboxFollowTarget(
@@ -1046,91 +1218,6 @@ constexpr float kSandboxMouseLookRadiansPerPixel = 0.0035F;
         .x = player_pos.x,
         .y = player_pos.y,
         .z = player_pos.z + player_radius * 0.5F,
-    };
-}
-
-[[nodiscard]] asset::Float3IR ComputeClippedSandboxFollowEye(
-    const gameplay::SpatialBvh& bvh, const asset::Float3IR& player_pos,
-    const float player_yaw, const float player_radius,
-    const float follow_distance, const float follow_height,
-    bool* const out_clipped = nullptr,
-    const float follow_pitch_offset = 0.0F,
-    const float target_z_offset = 0.0F) noexcept
-{
-    if (out_clipped != nullptr)
-        *out_clipped = false;
-    asset::Float3IR target = SandboxFollowTarget(player_pos, player_radius);
-    const float safe_target_z_offset = SanitizeFiniteOrZero(target_z_offset);
-    if (safe_target_z_offset != 0.0F)
-        target.z += safe_target_z_offset;
-    const asset::Float3IR desired_eye = SandboxFollowEye(
-        player_pos, player_yaw, follow_distance, follow_height,
-        follow_pitch_offset);
-    if (bvh.empty() || !IsFinitePoint(target) || !IsFinitePoint(desired_eye))
-        return desired_eye;
-
-    const double dx = static_cast<double>(desired_eye.x) - static_cast<double>(target.x);
-    const double dy = static_cast<double>(desired_eye.y) - static_cast<double>(target.y);
-    const double dz = static_cast<double>(desired_eye.z) - static_cast<double>(target.z);
-    const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (!std::isfinite(dist) || !(dist > 1e-4))
-        return desired_eye;
-
-    const asset::Float3IR ray_dir{
-        .x = static_cast<float>(dx / dist),
-        .y = static_cast<float>(dy / dist),
-        .z = static_cast<float>(dz / dist),
-    };
-
-    // Cast both target -> desired_eye and torso -> desired_eye against the BVH
-    // so elevated follow cameras do not skim over lower perimeter walls while
-    // leaving open-room and low-cover sightlines unaffected.
-    double best_frac = 2.0;
-    auto probe_ray = [&](const asset::Float3IR& origin) noexcept {
-        if (!IsFinitePoint(origin))
-            return;
-        const double ox = static_cast<double>(desired_eye.x) - static_cast<double>(origin.x);
-        const double oy = static_cast<double>(desired_eye.y) - static_cast<double>(origin.y);
-        const double oz = static_cast<double>(desired_eye.z) - static_cast<double>(origin.z);
-        const double odist = std::sqrt(ox * ox + oy * oy + oz * oz);
-        if (!std::isfinite(odist) || !(odist > 1e-4))
-            return;
-        const asset::Float3IR odir{
-            .x = static_cast<float>(ox / odist),
-            .y = static_cast<float>(oy / odist),
-            .z = static_cast<float>(oz / odist),
-        };
-        const auto hit = bvh.Raycast(origin, odir, static_cast<float>(odist));
-        if (hit && std::isfinite(hit->distance) && hit->distance >= 0.0F &&
-            hit->distance < static_cast<float>(odist))
-        {
-            const double frac = static_cast<double>(hit->distance) / odist;
-            if (std::isfinite(frac) && frac < best_frac)
-                best_frac = frac;
-        }
-    };
-
-    probe_ray(target);
-    const asset::Float3IR torso_origin{
-        .x = player_pos.x,
-        .y = player_pos.y,
-        .z = (player_pos.z - player_radius) + 1.4F,
-    };
-    probe_ray(torso_origin);
-
-    if (!(best_frac < 1.0))
-        return desired_eye;
-
-    const float hit_dist = static_cast<float>(best_frac * dist);
-    const float safe_margin = std::min(0.75F, hit_dist * 0.5F);
-    const float pulled_dist =
-        (hit_dist > 1e-4F) ? std::max(0.0F, hit_dist - safe_margin) : 1e-3F;
-    if (out_clipped != nullptr)
-        *out_clipped = true;
-    return asset::Float3IR{
-        .x = target.x + ray_dir.x * pulled_dist,
-        .y = target.y + ray_dir.y * pulled_dist,
-        .z = target.z + ray_dir.z * pulled_dist,
     };
 }
 
@@ -1677,7 +1764,8 @@ BuildShadedHumanoidGeometry(
     const bool in_cover = false,
     const std::string_view active_level_code = {},
     const std::string_view stance_badge = {},
-    const bool mouse_look_captured = false)
+    const bool mouse_look_captured = false,
+    const bool player_aiming = false)
 {
     int slot_num = 1;
     switch (slot)
@@ -1765,6 +1853,8 @@ BuildShadedHumanoidGeometry(
         }
     }
     append_if_fits(stance_badge);
+    if (player_aiming)
+        append_if_fits(" AIM");
     if (mouse_look_captured)
         append_if_fits(" MLK");
     return line;
@@ -1889,9 +1979,17 @@ static_assert(SandboxDetonationSampleCount(48000U) == 11520U);
         (static_cast<std::uint64_t>(sample_rate_hz) * 3ULL) / 50ULL);
 }
 
+[[nodiscard]] constexpr std::size_t SandboxHitConfirmCueSampleCount(
+    const std::uint32_t sample_rate_hz) noexcept
+{
+    return static_cast<std::size_t>(
+        (static_cast<std::uint64_t>(sample_rate_hz) * 9ULL) / 200ULL);
+}
+
 static_assert(SandboxJumpCueSampleCount(48000U) == 4320U);
 static_assert(SandboxLandCueSampleCount(48000U) == 5280U);
 static_assert(SandboxFootstepCueSampleCount(48000U) == 2880U);
+static_assert(SandboxHitConfirmCueSampleCount(48000U) == 2160U);
 
 [[nodiscard]] asset::MonoPcm16IR BuildSandboxGunshotAudioClip(
     const std::uint32_t sample_rate_hz)
@@ -2124,6 +2222,38 @@ static_assert(SandboxFootstepCueSampleCount(48000U) == 2880U);
                 : 1.0;
         const double clamped =
             std::clamp((tap + grit) * tail_fade, -24000.0, 24000.0);
+        clip.samples[i] = static_cast<std::int16_t>(clamped);
+    }
+    return clip;
+}
+
+[[nodiscard]] asset::MonoPcm16IR BuildSandboxHitConfirmAudioClip(
+    const std::uint32_t sample_rate_hz)
+{
+    asset::MonoPcm16IR clip;
+    clip.sample_rate_hz = sample_rate_hz;
+    const std::size_t sample_count = SandboxHitConfirmCueSampleCount(sample_rate_hz);
+    if (sample_rate_hz == 0U || sample_count == 0U)
+        return clip;
+    clip.samples.resize(sample_count);
+    const double rate = static_cast<double>(sample_rate_hz);
+    const std::size_t fade_samples = std::max<std::size_t>(1U, sample_count / 10U);
+    for (std::size_t i = 0U; i < sample_count; ++i)
+    {
+        const double t = static_cast<double>(i) / rate;
+        const double attack = std::min(1.0, t / 0.0015);
+        const double env = attack * std::exp(-t * 58.0);
+        const double ping =
+            (std::sin(kSandboxTwoPi * 2400.0 * t) * 0.65 +
+             std::sin(kSandboxTwoPi * 3600.0 * t) * 0.35) *
+            env * 20000.0;
+        const double tail_fade =
+            (i + fade_samples > sample_count)
+                ? (static_cast<double>(sample_count - i) /
+                   static_cast<double>(fade_samples))
+                : 1.0;
+        const double clamped =
+            std::clamp(ping * tail_fade, -28000.0, 28000.0);
         clip.samples[i] = static_cast<std::int16_t>(clamped);
     }
     return clip;
@@ -3640,8 +3770,12 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
 float OmegaApp::EffectiveSandboxFollowDistance(
     const Sandbox3DState& sb) noexcept
 {
-    const float offset = SanitizeFiniteOrZero(sb.camera_sprint_distance_offset);
-    return (offset == 0.0F) ? sb.follow_distance : (sb.follow_distance + offset);
+    const float sprint_offset = SanitizeFiniteOrZero(sb.camera_sprint_distance_offset);
+    const float aim_blend =
+        std::clamp(SanitizeFiniteOrZero(sb.camera_aim_blend), 0.0F, 1.0F);
+    if (sprint_offset == 0.0F && aim_blend == 0.0F)
+        return sb.follow_distance;
+    return std::max(4.0F, sb.follow_distance + sprint_offset - 4.5F * aim_blend);
 }
 
 float OmegaApp::EffectiveSandboxFollowHeight(
@@ -3649,20 +3783,164 @@ float OmegaApp::EffectiveSandboxFollowHeight(
 {
     const float stance_offset = SanitizeFiniteOrZero(sb.camera_stance_height_offset);
     const float air_offset = SanitizeFiniteOrZero(sb.camera_air_height_offset);
-    if (stance_offset == 0.0F && air_offset == 0.0F)
+    const float aim_blend =
+        std::clamp(SanitizeFiniteOrZero(sb.camera_aim_blend), 0.0F, 1.0F);
+    if (stance_offset == 0.0F && air_offset == 0.0F && aim_blend == 0.0F)
         return sb.follow_height;
-    return sb.follow_height + stance_offset + air_offset;
+    return sb.follow_height + stance_offset + air_offset - 0.8F * aim_blend;
 }
 
-asset::Float3IR OmegaApp::EffectiveSandboxFollowTarget(
+float OmegaApp::EffectiveSandboxFollowLateralOffset(
     const Sandbox3DState& sb) noexcept
 {
-    asset::Float3IR target =
-        SandboxFollowTarget(sb.player_state.position, sb.player_params.radius);
+    const float aim_blend =
+        std::clamp(SanitizeFiniteOrZero(sb.camera_aim_blend), 0.0F, 1.0F);
+    return (aim_blend == 0.0F) ? 0.0F : (1.65F * aim_blend);
+}
+
+OmegaApp::SandboxFollowCameraRig OmegaApp::ComputeClippedSandboxFollowRig(
+    const Sandbox3DState& sb) noexcept
+{
+    const asset::Float3IR& player_pos = sb.player_state.position;
+    const float player_yaw = sb.player_yaw;
+    const float player_radius = sb.player_params.radius;
+    const float follow_distance = EffectiveSandboxFollowDistance(sb);
+    const float follow_height = EffectiveSandboxFollowHeight(sb);
+    const float lateral_offset = EffectiveSandboxFollowLateralOffset(sb);
     const float stance_offset = SanitizeFiniteOrZero(sb.camera_stance_height_offset);
+
+    asset::Float3IR base_target = SandboxFollowTarget(player_pos, player_radius);
     if (stance_offset != 0.0F)
-        target.z += stance_offset * 0.7F;
-    return target;
+        base_target.z += stance_offset * 0.7F;
+
+    // When aiming laterally over the right shoulder, probe from the player's
+    // center along screen-right first so a right-hand wall scales the shoulder
+    // offset down cleanly before casting the backward clip ray from the shifted
+    // shoulder target -> desired_eye (keeping eye -> target parallel to player
+    // forward with zero yaw whip even when backed against cover or a wall).
+    float effective_lateral = 0.0F;
+    bool shoulder_clipped = false;
+    const asset::Float3IR right = SandboxFollowRight(player_yaw);
+    if (lateral_offset > 1e-4F)
+    {
+        effective_lateral = lateral_offset;
+        if (!sb.collision_bvh.empty() && IsFinitePoint(base_target))
+        {
+            constexpr float kShoulderMargin = 0.35F;
+            const float probe_dist = lateral_offset + kShoulderMargin;
+            auto probe_shoulder = [&](const asset::Float3IR& origin) noexcept {
+                if (!IsFinitePoint(origin))
+                    return;
+                if (const auto hit =
+                        sb.collision_bvh.Raycast(origin, right, probe_dist))
+                {
+                    if (std::isfinite(hit->distance) && hit->distance >= 0.0F)
+                    {
+                        const float clamped = std::clamp(
+                            hit->distance - kShoulderMargin, 0.0F, lateral_offset);
+                        if (clamped < effective_lateral)
+                        {
+                            effective_lateral = clamped;
+                            shoulder_clipped = true;
+                        }
+                    }
+                }
+            };
+            probe_shoulder(base_target);
+            const asset::Float3IR torso_base{
+                .x = player_pos.x,
+                .y = player_pos.y,
+                .z = (player_pos.z - player_radius) + 1.4F,
+            };
+            probe_shoulder(torso_base);
+        }
+    }
+
+    asset::Float3IR target = base_target;
+    if (effective_lateral != 0.0F)
+    {
+        target.x += right.x * effective_lateral;
+        target.y += right.y * effective_lateral;
+    }
+
+    const asset::Float3IR desired_eye = SandboxFollowEye(
+        player_pos, player_yaw, follow_distance, follow_height,
+        sb.follow_pitch_offset, effective_lateral);
+    SandboxFollowCameraRig rig{
+        .eye = desired_eye,
+        .target = target,
+        .clipped = shoulder_clipped,
+    };
+    if (sb.collision_bvh.empty() || !IsFinitePoint(target) || !IsFinitePoint(desired_eye))
+        return rig;
+
+    const double dx = static_cast<double>(desired_eye.x) - static_cast<double>(target.x);
+    const double dy = static_cast<double>(desired_eye.y) - static_cast<double>(target.y);
+    const double dz = static_cast<double>(desired_eye.z) - static_cast<double>(target.z);
+    const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(dist) || !(dist > 1e-4))
+        return rig;
+
+    const asset::Float3IR ray_dir{
+        .x = static_cast<float>(dx / dist),
+        .y = static_cast<float>(dy / dist),
+        .z = static_cast<float>(dz / dist),
+    };
+
+    // Cast both shifted target -> desired_eye and shifted torso -> desired_eye
+    // against the BVH so elevated follow cameras do not skim over lower
+    // perimeter walls while preserving exact player-forward camera yaw.
+    double best_frac = 2.0;
+    auto probe_ray = [&](const asset::Float3IR& origin) noexcept {
+        if (!IsFinitePoint(origin))
+            return;
+        const double ox = static_cast<double>(desired_eye.x) - static_cast<double>(origin.x);
+        const double oy = static_cast<double>(desired_eye.y) - static_cast<double>(origin.y);
+        const double oz = static_cast<double>(desired_eye.z) - static_cast<double>(origin.z);
+        const double odist = std::sqrt(ox * ox + oy * oy + oz * oz);
+        if (!std::isfinite(odist) || !(odist > 1e-4))
+            return;
+        const asset::Float3IR odir{
+            .x = static_cast<float>(ox / odist),
+            .y = static_cast<float>(oy / odist),
+            .z = static_cast<float>(oz / odist),
+        };
+        const auto hit = sb.collision_bvh.Raycast(origin, odir, static_cast<float>(odist));
+        if (hit && std::isfinite(hit->distance) && hit->distance >= 0.0F &&
+            hit->distance < static_cast<float>(odist))
+        {
+            const double frac = static_cast<double>(hit->distance) / odist;
+            if (std::isfinite(frac) && frac < best_frac)
+                best_frac = frac;
+        }
+    };
+
+    probe_ray(target);
+    const asset::Float3IR torso_origin{
+        .x = (effective_lateral != 0.0F)
+            ? (player_pos.x + right.x * effective_lateral)
+            : player_pos.x,
+        .y = (effective_lateral != 0.0F)
+            ? (player_pos.y + right.y * effective_lateral)
+            : player_pos.y,
+        .z = (player_pos.z - player_radius) + 1.4F,
+    };
+    probe_ray(torso_origin);
+
+    if (!(best_frac < 1.0))
+        return rig;
+
+    const float hit_dist = static_cast<float>(best_frac * dist);
+    const float safe_margin = std::min(0.75F, hit_dist * 0.5F);
+    const float pulled_dist =
+        (hit_dist > 1e-4F) ? std::max(0.0F, hit_dist - safe_margin) : 1e-3F;
+    rig.clipped = true;
+    rig.eye = asset::Float3IR{
+        .x = target.x + ray_dir.x * pulled_dist,
+        .y = target.y + ray_dir.y * pulled_dist,
+        .z = target.z + ray_dir.z * pulled_dist,
+    };
+    return rig;
 }
 
 std::expected<std::unique_ptr<OmegaApp::DiagnosticScenePresentation>, std::string>
@@ -3860,10 +4138,12 @@ OmegaApp::BuildSandbox3DScenePresentation(
             !load_mandatory_dual_cue(BuildSandboxLandAudioClip(48000U),
                 sandbox.land_cue_clip, sandbox.rt_land_cue_clip) ||
             !load_mandatory_dual_cue(BuildSandboxFootstepAudioClip(48000U),
-                sandbox.footstep_cue_clip, sandbox.rt_footstep_cue_clip))
+                sandbox.footstep_cue_clip, sandbox.rt_footstep_cue_clip) ||
+            !load_mandatory_dual_cue(BuildSandboxHitConfirmAudioClip(48000U),
+                sandbox.hit_cue_clip, sandbox.rt_hit_cue_clip))
         {
             return std::unexpected(
-                std::string{"3D sandbox locomotion procedural audio cue load failed"});
+                std::string{"3D sandbox procedural audio cue load failed"});
         }
 
         auto try_load_into_both =
@@ -4716,7 +4996,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
     sandbox.npc_mesh_handle = *uploaded_npc;
 
     auto uploaded_trigger = host.UploadRenderMesh(
-        BuildSandboxBoxMesh(-1.2F, 1.2F, -1.2F, 1.2F, -0.5F, 0.5F));
+        BuildSandboxBoxMesh(-0.9F, 0.9F, -0.9F, 0.9F, -0.08F, 0.08F));
     if (!uploaded_trigger)
     {
         return std::unexpected(
@@ -4814,21 +5094,27 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 .position = src.position,
                 .radius = std::max(0.5F, SanitizeFiniteOrZero(src.radius)),
                 .fired = false,
+                .visual_floor_z = ResolveSandboxTriggerVisualPadZ(
+                    sandbox.collision_bvh, src.position, sandbox.player_params.radius),
             };
         }
         sandbox.trigger_count = valid_triggers;
     }
     else
     {
+        const asset::Float3IR default_trigger_pos{
+            .x = settled_spawn.x,
+            .y = settled_spawn.y + 10.0F,
+            .z = settled_spawn.z,
+        };
         sandbox.triggers[0U] = Sandbox3DState::ZoneTrigger{
             .zone_id = kSandboxPrimaryZoneId,
-            .position = {
-                .x = settled_spawn.x,
-                .y = settled_spawn.y + 10.0F,
-                .z = settled_spawn.z,
-            },
+            .position = default_trigger_pos,
             .radius = 4.0F,
             .fired = false,
+            .visual_floor_z = ResolveSandboxTriggerVisualPadZ(
+                sandbox.collision_bvh, default_trigger_pos,
+                sandbox.player_params.radius),
         };
         sandbox.trigger_count = 1U;
     }
@@ -5267,17 +5553,11 @@ OmegaApp::BuildSandbox3DScenePresentation(
         sandbox.npc_count = 1U;
     }
 
-    bool initial_clipped = false;
-    const asset::Float3IR follow_eye = ComputeClippedSandboxFollowEye(
-        sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
-        sandbox.player_params.radius,
-        EffectiveSandboxFollowDistance(sandbox),
-        EffectiveSandboxFollowHeight(sandbox),
-        &initial_clipped, sandbox.follow_pitch_offset,
-        SanitizeFiniteOrZero(sandbox.camera_stance_height_offset) * 0.7F);
+    const SandboxFollowCameraRig follow_rig = ComputeClippedSandboxFollowRig(sandbox);
+    const asset::Float3IR follow_eye = follow_rig.eye;
+    const asset::Float3IR follow_target = follow_rig.target;
     sandbox.active_camera_eye = follow_eye;
-    sandbox.follow_camera_clipped = initial_clipped;
-    const asset::Float3IR follow_target = EffectiveSandboxFollowTarget(sandbox);
+    sandbox.follow_camera_clipped = follow_rig.clipped;
     sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(follow_eye, follow_target);
 
     // Rasterize initial HUD text + 4-band actor Lambertian palette rows into
@@ -5299,7 +5579,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
         false, false, 0U, false, sandbox.active_level_code,
         SandboxStanceHudBadge(sandbox.player_state.grounded,
             sandbox.player_crouching, sandbox.player_sprinting),
-        sandbox.mouse_look_captured);
+        sandbox.mouse_look_captured, sandbox.player_aiming);
     RasterizeSandboxHudRgba8(sandbox.hud_last_text, sandbox.hud_pixels);
     auto updated_hud = host.UpdateRgba8Texture(
         sandbox.hud_texture_handle,
@@ -5431,9 +5711,10 @@ OmegaApp::BuildSandbox3DScenePresentation(
     for (std::uint32_t i = 0U; i < sandbox.trigger_count; ++i)
     {
         const auto trigger_clip = runtime::ComposeObjectToClip(initial_camera,
-            MakeSandboxTranslationScale(sandbox.triggers[i].position,
-                sandbox.triggers[i].radius * 0.5F,
-                sandbox.triggers[i].radius * 0.5F, 1.0F));
+            MakeSandboxTriggerPadTransform(
+                sandbox.triggers[i].position,
+                sandbox.triggers[i].visual_floor_z,
+                sandbox.triggers[i].radius));
         if (!trigger_clip)
         {
             return std::unexpected(
@@ -6028,7 +6309,7 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                 runtime::InputBinding{
                     .device = runtime::InputDevice::Keyboard,
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_V),
-                    .action = kSandboxToggleCameraAction,
+                    .action = kSandboxAimAction,
                 },
                 runtime::InputBinding{
                     .device = runtime::InputDevice::Keyboard,
@@ -6134,6 +6415,21 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     .device = runtime::InputDevice::Keyboard,
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_LCTRL),
                     .action = kSandboxCrouchAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_LEFTBRACKET),
+                    .action = kSandboxBriefingPrevAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_RIGHTBRACKET),
+                    .action = kSandboxBriefingNextAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_F4),
+                    .action = kSandboxBriefingDeployAction,
                 },
             };
             for (const runtime::InputBinding& binding : sandbox_3d_bindings)
@@ -7387,6 +7683,7 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
             {
             }
         };
+        release_sandbox_mesh(presentation->sandbox->npc_alert_mesh_handle);
         release_sandbox_mesh(presentation->sandbox->npc_neutralized_mesh_handle);
         for (runtime::RenderMeshHandle& peer_handle :
              presentation->sandbox->mp_remote_peer_mesh_handles)
@@ -7709,6 +8006,8 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
             sb.active_level_index = FindSandboxLevelCodeIndex(
                 sb.available_level_codes, sb.active_level_code);
             sb.level_switch_count = 0U;
+            SyncBriefingRoomToMountedLevels(
+                sb.available_level_codes, sb.active_level_code);
         }
         if (sdl_input_ != nullptr && diagnostic_scene_presentation_->sandbox)
         {
@@ -7732,6 +8031,25 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
         // 3D sandbox uses its own project-authored 2D HUD strip (overlay_draw_list),
         // never the legacy 2D DiagnosticPlay magenta actor marker overlay.
         return {};
+    }
+
+    if (content_ && content_->game_data.has_value())
+    {
+        try
+        {
+            const std::vector<std::string> mounted_codes =
+                CollectAvailableSandboxLevelCodes(*content_->game_data);
+            std::string_view active_code{};
+            if (content_->level_manifest.has_value())
+            {
+                active_code = ExtractLevelCodeFromDataHogPath(
+                    content_->level_manifest->data_hog_source.game_path);
+            }
+            SyncBriefingRoomToMountedLevels(mounted_codes, active_code);
+        }
+        catch (const std::bad_alloc&)
+        {
+        }
     }
 
     if (!content_->level_content)
@@ -9048,6 +9366,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 input_snapshot.IsHeld(kSandboxSprintAction);
             sandbox_frame_input.crouch_held =
                 input_snapshot.IsHeld(kSandboxCrouchAction);
+            sandbox_frame_input.aim_held =
+                input_snapshot.IsHeld(kSandboxAimAction) ||
+                input_snapshot.IsHeld(kDebugTargetAction);
             sandbox_frame_input.mouse_delta_x = pending_sandbox_mouse_dx;
             sandbox_frame_input.mouse_delta_y = pending_sandbox_mouse_dy;
             if (plan.simulation_steps > 0U)
@@ -9111,6 +9432,37 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 {
                     log_->Warning("sandbox_3d",
                         "3D sandbox F9 previous-level switch failed; preserving live level");
+                }
+            }
+            if (input_snapshot.WasPressed(kSandboxBriefingPrevAction))
+            {
+                SelectPreviousBriefingScene();
+                if (log_ != nullptr)
+                {
+                    log_->Info("briefing",
+                        briefing_room_session().FormatSelectedSceneHudLine());
+                }
+            }
+            else if (input_snapshot.WasPressed(kSandboxBriefingNextAction))
+            {
+                SelectNextBriefingScene();
+                if (log_ != nullptr)
+                {
+                    log_->Info("briefing",
+                        briefing_room_session().FormatSelectedSceneHudLine());
+                }
+            }
+            if (input_snapshot.WasPressed(kSandboxBriefingDeployAction))
+            {
+                auto deployed_briefing = DeploySelectedBriefingLevel();
+                pending_sandbox_mouse_dx = 0.0F;
+                pending_sandbox_mouse_dy = 0.0F;
+                sandbox_frame_input.mouse_delta_x = 0.0F;
+                sandbox_frame_input.mouse_delta_y = 0.0F;
+                if (!deployed_briefing && log_ != nullptr)
+                {
+                    log_->Warning("sandbox_3d",
+                        "3D sandbox F4 briefing deploy failed; preserving live level");
                 }
             }
             if (input_snapshot.WasPressed(kToggleTelemetryHudAction))
@@ -11428,9 +11780,11 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .mouse_look_captured = s.mouse_look_captured,
         .player_crouching = s.player_crouching,
         .player_sprinting = s.player_sprinting,
+        .player_aiming = s.player_aiming,
         .camera_stance_height_offset = s.camera_stance_height_offset,
         .camera_sprint_distance_offset = s.camera_sprint_distance_offset,
         .camera_air_height_offset = s.camera_air_height_offset,
+        .camera_aim_blend = s.camera_aim_blend,
         .uses_loaded_level_geometry = s.uses_loaded_level_geometry,
         .uses_cooked_package_geometry = s.uses_cooked_package_geometry,
         .uses_scene_manifest = s.uses_scene_manifest,
@@ -11458,6 +11812,7 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .audio_jump_cues_triggered = s.audio_jump_cues_triggered,
         .audio_land_cues_triggered = s.audio_land_cues_triggered,
         .audio_footstep_cues_triggered = s.audio_footstep_cues_triggered,
+        .audio_hit_cues_triggered = s.audio_hit_cues_triggered,
         .uses_cooked_audio_clip = s.uses_cooked_audio_clip,
         .realtime_audio_attached =
             s.realtime_audio_attached && audio_snap.realtime_mix_attached,
@@ -11476,12 +11831,15 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .cooked_animation_clip_count = s.cooked_animation_clip_count,
         .player_skinned_sample_vertex = s.player_skinned_sample_vertex,
         .actor_skin_uploads = s.actor_skin_uploads,
+        .npc_alert_mesh_active = s.npc_alert_mesh_handle.valid(),
         .stealth_noise_alerts_triggered = s.stealth_noise_alerts_triggered,
         .active_projectile_count = s.projectiles.ActiveCount(),
         .projectiles_spawned = s.projectiles_spawned,
         .projectile_bounces = s.projectile_bounces,
         .projectile_detonations = s.projectile_detonations,
         .projectile_splash_hits = s.projectile_splash_hits,
+        .active_tracer_count = s.tracer_count,
+        .tracers_spawned = s.tracers_spawned,
         .mp_session_active = mp_running,
         .mp_is_host = mp_running && s.mp_host_mode,
         .mp_bound_port = mp_running ? s.mp_bound_port : std::uint16_t{0U},
@@ -11539,15 +11897,9 @@ std::expected<void, std::string> OmegaApp::SetSandbox3DCameraMode(
     if (mode == Sandbox3DCameraMode::FreeFly &&
         prior_mode != Sandbox3DCameraMode::FreeFly)
     {
-        const asset::Float3IR eye = ComputeClippedSandboxFollowEye(
-            sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
-            sandbox.player_params.radius,
-            EffectiveSandboxFollowDistance(sandbox),
-            EffectiveSandboxFollowHeight(sandbox),
-            nullptr, sandbox.follow_pitch_offset,
-            SanitizeFiniteOrZero(sandbox.camera_stance_height_offset) * 0.7F);
-        const asset::Float3IR target = EffectiveSandboxFollowTarget(sandbox);
-        sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(eye, target);
+        const SandboxFollowCameraRig follow_rig = ComputeClippedSandboxFollowRig(sandbox);
+        sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(
+            follow_rig.eye, follow_rig.target);
     }
     sandbox.camera_mode = mode;
     auto refreshed = RefreshSandbox3DDrawList();
@@ -11642,15 +11994,10 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
     {
         if (sandbox.camera_mode == Sandbox3DCameraMode::ThirdPersonFollow)
         {
-            const asset::Float3IR eye = ComputeClippedSandboxFollowEye(
-                sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
-                sandbox.player_params.radius,
-                EffectiveSandboxFollowDistance(sandbox),
-                EffectiveSandboxFollowHeight(sandbox),
-                nullptr, sandbox.follow_pitch_offset,
-                SanitizeFiniteOrZero(sandbox.camera_stance_height_offset) * 0.7F);
-            const asset::Float3IR target = EffectiveSandboxFollowTarget(sandbox);
-            sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(eye, target);
+            const SandboxFollowCameraRig follow_rig =
+                ComputeClippedSandboxFollowRig(sandbox);
+            sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(
+                follow_rig.eye, follow_rig.target);
             sandbox.camera_mode = Sandbox3DCameraMode::FreeFly;
         }
         else
@@ -11669,16 +12016,20 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         sandbox.player_skin_dirty = true;
     }
     const float input_move_mag = std::hypot(move_forward, move_strafe);
+    const bool is_aiming =
+        in_follow_mode && sandbox.player_health.alive && input.aim_held;
     const bool manual_crouch =
         in_follow_mode && sandbox.player_health.alive && input.crouch_held;
     const bool is_crouching =
         sandbox.player_health.alive && (manual_crouch || sandbox.player_in_cover);
     const bool is_sprinting =
         in_follow_mode && sandbox.player_health.alive &&
-        input.sprint_held && !input.crouch_held && !sandbox.player_in_cover &&
+        input.sprint_held && !is_aiming && !input.crouch_held &&
+        !sandbox.player_in_cover &&
         sandbox.player_state.grounded && (input_move_mag > 0.05F);
     sandbox.player_crouching = is_crouching;
     sandbox.player_sprinting = is_sprinting;
+    sandbox.player_aiming = is_aiming;
 
     gameplay::CharacterInput player_move_input{};
     if (sandbox.camera_mode == Sandbox3DCameraMode::FreeFly)
@@ -11794,15 +12145,18 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
 
     // Helper to enqueue a lock-free SPSC sound cue onto the live SDL audio stream.
     auto enqueue_rt_cue = [&](const runtime::AudioClipHandle clip,
-                              const float gain, const float pan = 0.0F) noexcept {
+                              const float gain,
+                              const float pan = 0.0F) noexcept -> bool {
         if (sandbox.realtime_audio_stream && !clip.IsNull())
         {
             if (sandbox.realtime_audio_stream->TryEnqueuePlay(
                     clip, runtime::AudioPlayParams{.gain = gain, .pan = pan}))
             {
                 ++sandbox.realtime_audio_enqueued;
+                return true;
             }
         }
+        return false;
     };
 
     // Procedural locomotion audio cues: jump launch, landing impact, and
@@ -11958,14 +12312,16 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
 
     sandbox.player_crouching =
         sandbox.player_health.alive && (manual_crouch || sandbox.player_in_cover);
+    sandbox.player_aiming =
+        in_follow_mode && sandbox.player_health.alive && input.aim_held;
     if (!sandbox.player_state.grounded || !sandbox.player_health.alive ||
-        sandbox.player_crouching)
+        sandbox.player_crouching || sandbox.player_aiming)
     {
         sandbox.player_sprinting = false;
     }
 
-    // Smoothly approach stance, sprint, and airborne follow-camera offsets while
-    // keeping standing/grounded default state bit-identical (exact 0.0F).
+    // Smoothly approach stance, sprint, airborne, and tactical aim follow-camera
+    // offsets while keeping standing/grounded un-aimed default state bit-identical (0.0F).
     {
         const float cam_alpha =
             (safe_anim_dt > 0.0F) ? (1.0F - std::exp(-safe_anim_dt * 10.0F)) : 0.0F;
@@ -11982,6 +12338,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                       SanitizeFiniteOrZero(sandbox.player_state.velocity.z) * 0.035F,
                       -0.45F, 0.55F)
                 : 0.0F;
+        const float target_aim_blend = sandbox.player_aiming ? 1.0F : 0.0F;
         auto approach_offset = [&](float& value, const float target) noexcept {
             const float current = SanitizeFiniteOrZero(value);
             if (current == target)
@@ -11995,6 +12352,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         approach_offset(sandbox.camera_stance_height_offset, target_stance_height);
         approach_offset(sandbox.camera_sprint_distance_offset, target_sprint_distance);
         approach_offset(sandbox.camera_air_height_offset, target_air_height);
+        approach_offset(sandbox.camera_aim_blend, target_aim_blend);
         const auto [eff_pitch_min, eff_pitch_max] = SandboxFollowPitchOffsetBounds(
             EffectiveSandboxFollowDistance(sandbox),
             EffectiveSandboxFollowHeight(sandbox));
@@ -12003,7 +12361,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             eff_pitch_min, eff_pitch_max);
     }
 
-    // Smoothly ramp tactical crouch and aim animation blends toward live cover/crouch/fire state.
+    // Smoothly ramp tactical crouch and aim animation blends toward live cover/crouch/fire/aim state.
     if (sandbox.skinned_actors_active)
     {
         const float blend_step = std::min(1.0F, safe_anim_dt * 8.0F);
@@ -12013,7 +12371,9 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                 ? 1.0F
                 : 0.0F;
         const float aim_target =
-            (input.fire_held && sandbox.player_health.alive) ? 1.0F : 0.0F;
+            ((input.fire_held || sandbox.player_aiming) && sandbox.player_health.alive)
+                ? 1.0F
+                : 0.0F;
         auto ramp_blend = [&](float& value, const float target) noexcept {
             const float current = std::clamp(SanitizeFiniteOrZero(value), 0.0F, 1.0F);
             float next = current;
@@ -12219,6 +12579,42 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     };
 
+    // Decay and compact active hitscan tracer beams before emitting new shots.
+    if (sandbox.tracer_count > 0U)
+    {
+        std::uint32_t kept_tracers = 0U;
+        for (std::uint32_t t = 0U; t < sandbox.tracer_count; ++t)
+        {
+            Sandbox3DState::SandboxTracerBeam beam = sandbox.tracers[t];
+            beam.remaining_seconds =
+                SanitizeFiniteOrZero(beam.remaining_seconds) - safe_anim_dt;
+            if (beam.remaining_seconds > 0.0F)
+                sandbox.tracers[kept_tracers++] = beam;
+        }
+        sandbox.tracer_count = kept_tracers;
+    }
+    auto spawn_tracer = [&](const asset::Float3IR& start,
+                            const asset::Float3IR& end,
+                            const bool hit_target) noexcept {
+        if (!IsFinitePoint(start) || !IsFinitePoint(end))
+            return;
+        constexpr float kSandboxTracerDurationSeconds = 0.09F;
+        if (sandbox.tracer_count >= Sandbox3DState::kMaximumSandboxTracers)
+        {
+            for (std::size_t t = 1U; t < Sandbox3DState::kMaximumSandboxTracers; ++t)
+                sandbox.tracers[t - 1U] = sandbox.tracers[t];
+            sandbox.tracer_count =
+                static_cast<std::uint32_t>(Sandbox3DState::kMaximumSandboxTracers - 1U);
+        }
+        sandbox.tracers[sandbox.tracer_count++] = Sandbox3DState::SandboxTracerBeam{
+            .start = start,
+            .end = end,
+            .remaining_seconds = kSandboxTracerDurationSeconds,
+            .hit_target = hit_target,
+        };
+        ++sandbox.tracers_spawned;
+    };
+
     // Step player hitscan weapon gated by InventoryLoadout magazine ammo.
     const gameplay::WeaponStep player_shot = gameplay::StepPlayerWeapon(
         sandbox.player_weapon, input.fire_held && sandbox.player_health.alive,
@@ -12287,9 +12683,57 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                 std::span<const bool>{target_alive.data(), sandbox.npc_count},
                 sandbox.player_params.radius * 1.25F, 60.0F,
                 sandbox.hitscan_occluder_scratch);
-            if (hit.hit && hit.target < sandbox.npc_count)
+            const bool landed_hit = hit.hit && hit.target < sandbox.npc_count;
+            {
+                float effective_dist = 48.0F;
+                if (landed_hit && std::isfinite(hit.distance) && hit.distance > 0.05F)
+                {
+                    effective_dist = hit.distance;
+                }
+                else if (!sandbox.collision_bvh.empty())
+                {
+                    if (const auto wall_hit = sandbox.collision_bvh.Raycast(
+                            sandbox.player_state.position, aim_direction, 60.0F))
+                    {
+                        if (std::isfinite(wall_hit->distance) &&
+                            wall_hit->distance > 0.05F)
+                        {
+                            effective_dist = wall_hit->distance;
+                        }
+                    }
+                }
+                const float muzzle_offset =
+                    (effective_dist <= 1.35F) ? (effective_dist * 0.25F) : 1.1F;
+                const float tracer_z = sandbox.player_state.position.z + 0.55F;
+                const asset::Float3IR tracer_start{
+                    .x = sandbox.player_state.position.x + aim_direction.x * muzzle_offset,
+                    .y = sandbox.player_state.position.y + aim_direction.y * muzzle_offset,
+                    .z = tracer_z,
+                };
+                const asset::Float3IR tracer_end{
+                    .x = sandbox.player_state.position.x + aim_direction.x * effective_dist,
+                    .y = sandbox.player_state.position.y + aim_direction.y * effective_dist,
+                    .z = tracer_z,
+                };
+                spawn_tracer(tracer_start, tracer_end, landed_hit);
+            }
+            if (landed_hit)
             {
                 ++sandbox.player_hits_landed;
+                bool hit_cue_played = false;
+                if (sandbox.audio_mixer && !sandbox.hit_cue_clip.IsNull())
+                {
+                    if (sandbox.audio_mixer->Play(sandbox.hit_cue_clip,
+                            runtime::AudioPlayParams{.gain = 0.72F, .pan = 0.0F}))
+                    {
+                        ++sandbox.audio_voices_triggered;
+                        hit_cue_played = true;
+                    }
+                }
+                if (enqueue_rt_cue(sandbox.rt_hit_cue_clip, 0.72F))
+                    hit_cue_played = true;
+                if (hit_cue_played)
+                    ++sandbox.audio_hit_cues_triggered;
                 const float hp_before = sandbox.npcs[hit.target].health.hitpoints;
                 sandbox.npcs[hit.target].health = gameplay::ApplyDamageToHealth(
                     sandbox.npcs[hit.target].health, ammo_fire->damage);
@@ -12620,6 +13064,17 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         if (npc_shot.fired)
         {
             ++sandbox.npc_shots_fired;
+            const asset::Float3IR npc_muzzle{
+                .x = npc.character.position.x + npc.facing.x * 1.1F,
+                .y = npc.character.position.y + npc.facing.y * 1.1F,
+                .z = npc.character.position.z + 0.55F,
+            };
+            const asset::Float3IR player_target_pt{
+                .x = sandbox.player_state.position.x,
+                .y = sandbox.player_state.position.y,
+                .z = sandbox.player_state.position.z + 0.55F,
+            };
+            spawn_tracer(npc_muzzle, player_target_pt, true);
             sandbox.player_health = gameplay::ApplyDamageToHealth(
                 sandbox.player_health, npc.weapon_params.damage);
             if (!sandbox.player_health.alive && sandbox.mission_graph)
@@ -12724,7 +13179,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         if ((sandbox.player_in_cover || sandbox.player_crouching) &&
             sandbox.player_health.alive)
             pose_flags |= multiplayer::kSandboxPoseFlagCrouching;
-        if (input.fire_held && sandbox.player_health.alive)
+        if ((input.fire_held || sandbox.player_aiming) && sandbox.player_health.alive)
             pose_flags |= multiplayer::kSandboxPoseFlagFiring;
         if (!sandbox.player_health.alive)
             pose_flags |= multiplayer::kSandboxPoseFlagNeutralized;
@@ -12996,16 +13451,13 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
     bool resolved_clipped = false;
     if (sandbox.camera_mode == Sandbox3DCameraMode::ThirdPersonFollow)
     {
-        resolved_eye = ComputeClippedSandboxFollowEye(
-            sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
-            sandbox.player_params.radius,
-            EffectiveSandboxFollowDistance(sandbox),
-            EffectiveSandboxFollowHeight(sandbox),
-            &resolved_clipped, sandbox.follow_pitch_offset,
-            SanitizeFiniteOrZero(sandbox.camera_stance_height_offset) * 0.7F);
-        const asset::Float3IR target = EffectiveSandboxFollowTarget(sandbox);
+        const SandboxFollowCameraRig follow_rig =
+            ComputeClippedSandboxFollowRig(sandbox);
+        resolved_eye = follow_rig.eye;
+        resolved_clipped = follow_rig.clipped;
         world_to_view = runtime::LookAtViewMatrix(
-            resolved_eye, target, asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F});
+            resolved_eye, follow_rig.target,
+            asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F});
     }
     else
     {
@@ -13122,20 +13574,55 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 &sandbox.player_skinned_sample_vertex);
             sandbox.player_skin_dirty = false;
         }
+        if (!sandbox.npc_skin_dirty && sandbox.npc_alert_mesh_handle.valid())
+        {
+            bool any_alert_alive = false;
+            for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
+            {
+                if (sandbox.npcs[i].health.alive &&
+                    (sandbox.npcs[i].awareness.state == gameplay::NpcState::Alerted ||
+                     sandbox.npcs[i].awareness.state == gameplay::NpcState::Chasing))
+                {
+                    any_alert_alive = true;
+                    break;
+                }
+            }
+            if (!any_alert_alive)
+                sandbox.npc_skin_dirty = true;
+        }
         if (sandbox.npc_skin_dirty && sandbox.npc_count > 0U)
         {
-            // Select the first living NPC (falling back to index 0 only if all
-            // are neutralized) so neutralizing NPC 0 never freezes living NPC 1.
+            // Select the first living NPC (preferring a patrolling/searching NPC
+            // when alert and patrolling NPCs coexist) so patrolling guards stay
+            // on Band 1 amber while alerted/chasing guards use the raised-weapon
+            // Band 2 crimson alert mesh.
             std::uint32_t active_npc_index = 0U;
             bool any_living_npc = false;
+            bool any_patrol_living_npc = false;
+            bool any_alert_or_chasing_npc = false;
+            std::uint32_t alert_npc_index = 0U;
             bool any_neutralized_npc = false;
             for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
             {
                 if (sandbox.npcs[i].health.alive)
                 {
+                    const bool is_alert =
+                        (sandbox.npcs[i].awareness.state == gameplay::NpcState::Alerted ||
+                         sandbox.npcs[i].awareness.state == gameplay::NpcState::Chasing);
                     if (!any_living_npc)
                         active_npc_index = i;
                     any_living_npc = true;
+                    if (is_alert)
+                    {
+                        if (!any_alert_or_chasing_npc)
+                            alert_npc_index = i;
+                        any_alert_or_chasing_npc = true;
+                    }
+                    else if (!any_patrol_living_npc)
+                    {
+                        active_npc_index = i;
+                        any_patrol_living_npc = true;
+                    }
                 }
                 else
                 {
@@ -13152,6 +13639,67 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             replace_skinned_mesh(sandbox.npc_mesh_slot_index,
                 sandbox.npc_mesh_handle, anim_npc.anim_time,
                 anim_npc.walk_blend, 0.0F, 0.0F, npc_band, false, nullptr);
+
+            // Lazily upload a distinct combat-ready Band 2 (crimson) raised-weapon
+            // mesh whenever any living NPC is Alerted or Chasing, throttled to ~15 Hz
+            // while walking/chasing (and static when standing still) so chasing NPCs
+            // keep their leg cycle without 60 Hz upload churn.
+            if (any_alert_or_chasing_npc)
+            {
+                const Sandbox3DNpcRuntime& alert_npc = sandbox.npcs[alert_npc_index];
+                constexpr float kAlertReskinMinIntervalSeconds = 1.0F / 15.0F;
+                const bool needs_alert_upload =
+                    !sandbox.npc_alert_mesh_handle.valid() ||
+                    std::fabs(alert_npc.walk_blend -
+                              sandbox.npc_alert_mesh_last_walk_blend) > 0.10F ||
+                    (alert_npc.walk_blend > 0.05F &&
+                        std::fabs(alert_npc.anim_time -
+                                  sandbox.npc_alert_mesh_last_anim_time) >=
+                            kAlertReskinMinIntervalSeconds);
+                if (needs_alert_upload)
+                {
+                    auto alert_frame = runtime::EvaluateTacticalActorMesh(
+                        sandbox.humanoid_actor, sandbox.humanoid_idle_clip,
+                        sandbox.humanoid_walk_clip, sandbox.humanoid_crouch_clip,
+                        sandbox.humanoid_aim_clip, alert_npc.anim_time,
+                        alert_npc.walk_blend, 0.0F, 1.0F);
+                    if (alert_frame && !alert_frame->positions.empty() &&
+                        !alert_frame->indices.empty())
+                    {
+                        if (auto alert_shaded =
+                                BuildShadedHumanoidGeometry(*alert_frame, 2U))
+                        {
+                            if (auto uploaded_alert = host_->UploadRenderMesh(
+                                    runtime::RenderMeshUploadView{
+                                        .positions = alert_shaded->positions,
+                                        .triangle_indices = alert_shaded->indices,
+                                        .uvs = alert_shaded->uvs,
+                                    }))
+                            {
+                                const runtime::RenderMeshHandle prior =
+                                    sandbox.npc_alert_mesh_handle;
+                                sandbox.npc_alert_mesh_handle = *uploaded_alert;
+                                sandbox.npc_alert_mesh_last_anim_time =
+                                    alert_npc.anim_time;
+                                sandbox.npc_alert_mesh_last_walk_blend =
+                                    alert_npc.walk_blend;
+                                ++sandbox.actor_skin_uploads;
+                                if (prior.valid())
+                                    static_cast<void>(host_->ReleaseRenderMesh(prior));
+                            }
+                        }
+                    }
+                }
+            }
+            else if (sandbox.npc_alert_mesh_handle.valid())
+            {
+                const runtime::RenderMeshHandle released =
+                    sandbox.npc_alert_mesh_handle;
+                sandbox.npc_alert_mesh_handle = {};
+                sandbox.npc_alert_mesh_last_anim_time = -1.0F;
+                sandbox.npc_alert_mesh_last_walk_blend = -1.0F;
+                static_cast<void>(host_->ReleaseRenderMesh(released));
+            }
 
             // When both living and neutralized NPCs coexist, maintain a distinct
             // Band 3 (slate) neutralized mesh so living (amber/crimson) and
@@ -13315,10 +13863,15 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             return std::unexpected(
                 std::string{"3D sandbox NPC transform is non-finite"});
         }
+        const bool npc_alert_or_chasing = npc.health.alive &&
+            (npc.awareness.state == gameplay::NpcState::Alerted ||
+             npc.awareness.state == gameplay::NpcState::Chasing);
         const runtime::RenderMeshHandle npc_draw_mesh =
             (!npc.health.alive && sandbox.npc_neutralized_mesh_handle.valid())
                 ? sandbox.npc_neutralized_mesh_handle
-                : sandbox.npc_mesh_handle;
+                : ((npc_alert_or_chasing && sandbox.npc_alert_mesh_handle.valid())
+                      ? sandbox.npc_alert_mesh_handle
+                      : sandbox.npc_mesh_handle);
         commands.push_back(runtime::RenderMeshDrawCommand{
             .mesh = npc_draw_mesh,
             .object_to_clip = *npc_clip,
@@ -13371,9 +13924,10 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         if (sandbox.triggers[i].fired)
             continue;
         const auto trigger_clip = runtime::ComposeObjectToClip(next_camera,
-            MakeSandboxTranslationScale(sandbox.triggers[i].position,
-                sandbox.triggers[i].radius * 0.5F,
-                sandbox.triggers[i].radius * 0.5F, 1.0F));
+            MakeSandboxTriggerPadTransform(
+                sandbox.triggers[i].position,
+                sandbox.triggers[i].visual_floor_z,
+                sandbox.triggers[i].radius));
         if (!trigger_clip)
         {
             return std::unexpected(
@@ -13389,7 +13943,11 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
 
     if (sandbox.projectile_mesh_handle.valid())
     {
-        for (std::size_t p = 0U; p < sandbox.tracked_projectile_count; ++p)
+        std::size_t emitted_proj_and_tracers = 0U;
+        for (std::size_t p = 0U;
+             p < sandbox.tracked_projectile_count &&
+             emitted_proj_and_tracers < Sandbox3DState::kMaxVisibleSandboxProjectiles;
+             ++p)
         {
             if (commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
                 break;
@@ -13407,6 +13965,33 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 .color = kSandboxProjectileMeshColor,
                 .raster_mode = runtime::RenderMeshRasterMode::Fill,
             });
+            ++emitted_proj_and_tracers;
+        }
+        for (std::uint32_t t = 0U;
+             t < sandbox.tracer_count &&
+             emitted_proj_and_tracers < Sandbox3DState::kMaxVisibleSandboxProjectiles;
+             ++t)
+        {
+            if (commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+                break;
+            const Sandbox3DState::SandboxTracerBeam& beam = sandbox.tracers[t];
+            if (!(beam.remaining_seconds > 0.0F))
+                continue;
+            const auto beam_xform = MakeSandboxTracerTransform(beam.start, beam.end);
+            if (!beam_xform)
+                continue;
+            const auto tracer_clip =
+                runtime::ComposeObjectToClip(next_camera, *beam_xform);
+            if (!tracer_clip)
+                continue;
+            commands.push_back(runtime::RenderMeshDrawCommand{
+                .mesh = sandbox.projectile_mesh_handle,
+                .object_to_clip = *tracer_clip,
+                .color = beam.hit_target ? kSandboxTracerHitColor
+                                         : kSandboxTracerMissColor,
+                .raster_mode = runtime::RenderMeshRasterMode::Fill,
+            });
+            ++emitted_proj_and_tracers;
         }
     }
 
@@ -13475,7 +14060,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 sandbox.player_in_cover, sandbox.active_level_code,
                 SandboxStanceHudBadge(sandbox.player_state.grounded,
                     sandbox.player_crouching, sandbox.player_sprinting),
-                sandbox.mouse_look_captured);
+                sandbox.mouse_look_captured, sandbox.player_aiming);
         }
         if (next_hud_text != sandbox.hud_last_text)
         {
@@ -13720,9 +14305,11 @@ std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
     chk.follow_pitch_offset = sandbox.follow_pitch_offset;
     chk.player_crouching = sandbox.player_crouching;
     chk.player_sprinting = sandbox.player_sprinting;
+    chk.player_aiming = sandbox.player_aiming;
     chk.camera_stance_height_offset = sandbox.camera_stance_height_offset;
     chk.camera_sprint_distance_offset = sandbox.camera_sprint_distance_offset;
     chk.camera_air_height_offset = sandbox.camera_air_height_offset;
+    chk.camera_aim_blend = sandbox.camera_aim_blend;
     chk.player_anim_time = sandbox.player_anim_time;
     chk.player_walk_blend = sandbox.player_walk_blend;
     chk.player_crouch_blend = sandbox.player_crouch_blend;
@@ -13775,12 +14362,15 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
     sandbox.player_yaw = chk.player_yaw;
     sandbox.player_crouching = chk.player_crouching;
     sandbox.player_sprinting = chk.player_sprinting;
+    sandbox.player_aiming = chk.player_aiming;
     sandbox.camera_stance_height_offset = std::clamp(
         SanitizeFiniteOrZero(chk.camera_stance_height_offset), -1.0F, 0.5F);
     sandbox.camera_sprint_distance_offset = std::clamp(
         SanitizeFiniteOrZero(chk.camera_sprint_distance_offset), 0.0F, 3.0F);
     sandbox.camera_air_height_offset = std::clamp(
         SanitizeFiniteOrZero(chk.camera_air_height_offset), -1.0F, 1.0F);
+    sandbox.camera_aim_blend = std::clamp(
+        SanitizeFiniteOrZero(chk.camera_aim_blend), 0.0F, 1.0F);
     const auto [restore_pitch_min, restore_pitch_max] =
         SandboxFollowPitchOffsetBounds(
             EffectiveSandboxFollowDistance(sandbox),
@@ -13812,6 +14402,7 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
         static_cast<void>(sandbox.realtime_audio_stream->TryEnqueueStopAll());
     sandbox.projectiles.Clear();
     sandbox.tracked_projectile_count = 0U;
+    sandbox.tracer_count = 0U;
     sandbox.last_published_objective_mask = sandbox.mission_graph->CheckpointMask();
     sandbox.player_skin_dirty = true;
     sandbox.npc_skin_dirty = true;
@@ -14087,6 +14678,11 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandbox3DLevel(
         std::move(diagnostic_scene_presentation_);
     diagnostic_scene_presentation_ = std::move(*candidate);
     ReleaseDiagnosticScenePresentation(prior_presentation);
+    if (diagnostic_scene_presentation_->sandbox)
+    {
+        SyncBriefingRoomSelectionToLevelCode(
+            diagnostic_scene_presentation_->sandbox->active_level_code);
+    }
 
     if (sdl_input_ != nullptr && diagnostic_scene_presentation_->sandbox)
     {
@@ -14266,6 +14862,104 @@ void OmegaApp::SelectPreviousBriefingScene() noexcept
 {
     if (telemetry_and_panel_state_ != nullptr)
         telemetry_and_panel_state_->briefing_room_session.SelectPreviousScene();
+}
+
+std::expected<std::string, std::string> OmegaApp::DeploySelectedBriefingLevel()
+{
+    if (!sandbox_3d_active() || host_ == nullptr)
+    {
+        return std::unexpected(
+            std::string{"briefing level deploy requires active 3D sandbox"});
+    }
+    if (telemetry_and_panel_state_ == nullptr)
+    {
+        return std::unexpected(
+            std::string{"briefing room session is unavailable"});
+    }
+    const BriefingRoomSession& session =
+        telemetry_and_panel_state_->briefing_room_session;
+    const BriefingSceneEntry* const selected = session.selected_scene();
+    if (selected == nullptr)
+    {
+        return std::unexpected(
+            std::string{"no briefing scene is currently selected"});
+    }
+    if (!session.CanDeploySelectedScene())
+    {
+        return std::unexpected(
+            std::string{"selected briefing scene is locked"});
+    }
+    const Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
+    if (cooked_sandbox_path_.has_value() || sandbox.uses_cooked_package_geometry)
+    {
+        return std::unexpected(
+            std::string{"briefing level deploy is unavailable in cooked-package mode"});
+    }
+    if (sandbox.available_level_codes.empty())
+    {
+        return std::unexpected(
+            std::string{"no mounted levels are available for briefing deploy"});
+    }
+    std::string matched_level_code;
+    for (const std::string& code : sandbox.available_level_codes)
+    {
+        if (AsciiEqualIgnoreCase(code, selected->scene_id))
+        {
+            matched_level_code = code;
+            break;
+        }
+    }
+    if (matched_level_code.empty())
+    {
+        return std::unexpected(
+            std::string{"selected briefing scene does not match any mounted level"});
+    }
+    if (AsciiEqualIgnoreCase(matched_level_code, sandbox.active_level_code))
+        return sandbox.active_level_code;
+    return SwitchSandbox3DLevel(matched_level_code);
+}
+
+void OmegaApp::SyncBriefingRoomSelectionToLevelCode(
+    const std::string_view level_code) noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr || level_code.empty())
+        return;
+    BriefingRoomSession& session =
+        telemetry_and_panel_state_->briefing_room_session;
+    const auto& scenes = session.scenes();
+    for (std::size_t i = 0U; i < scenes.size(); ++i)
+    {
+        if (AsciiEqualIgnoreCase(scenes[i].scene_id, level_code))
+        {
+            static_cast<void>(session.SelectScene(i));
+            return;
+        }
+    }
+}
+
+void OmegaApp::SyncBriefingRoomToMountedLevels(
+    const std::span<const std::string> level_codes,
+    const std::string_view active_level_code) noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr || level_codes.empty())
+        return;
+    try
+    {
+        std::vector<BriefingSceneEntry> mounted_scenes =
+            BuildMountedLevelBriefingScenes(level_codes);
+        if (mounted_scenes.empty())
+            return;
+        if (telemetry_and_panel_state_->briefing_room_session
+                .SetScenes(std::move(mounted_scenes))
+                .has_value())
+        {
+            SyncBriefingRoomSelectionToLevelCode(active_level_code);
+        }
+    }
+    catch (...)
+    {
+        // Fail-soft: preserve prior briefing scenes on allocation failure.
+    }
 }
 
 void OmegaApp::SelectNextControlsAction() noexcept

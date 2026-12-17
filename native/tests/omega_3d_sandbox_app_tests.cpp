@@ -49,6 +49,17 @@ namespace omega::app::detail
 {
 struct OmegaAppTestAccess final
 {
+    [[nodiscard]] static std::expected<OmegaApp, std::string> CreateNonSandbox(
+        runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
+        runtime::ContentStartupState content, const bool debug_device = false,
+        const runtime::FrontEndPresentationMode presentation_mode =
+            runtime::FrontEndPresentationMode::DeveloperDiagnostics)
+    {
+        return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
+            std::move(content), nullptr, debug_device, {}, std::nullopt,
+            presentation_mode, false, std::nullopt, false);
+    }
+
     [[nodiscard]] static std::expected<OmegaApp, std::string> CreateSandbox(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, const bool debug_device,
@@ -199,6 +210,15 @@ struct OmegaAppTestAccess final
         return app.diagnostic_scene_presentation_->sandbox->npc_mesh_handle;
     }
 
+    [[nodiscard]] static runtime::RenderMeshHandle SandboxNpcAlertMeshHandle(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+            return {};
+        return app.diagnostic_scene_presentation_->sandbox->npc_alert_mesh_handle;
+    }
+
     [[nodiscard]] static runtime::RenderMeshHandle SandboxNpcNeutralizedMeshHandle(
         const OmegaApp& app) noexcept
     {
@@ -318,6 +338,61 @@ struct OmegaAppTestAccess final
     [[nodiscard]] static std::uint32_t SandboxCrouchAction() noexcept
     {
         return OmegaApp::kSandboxCrouchAction;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxAimAction() noexcept
+    {
+        return OmegaApp::kSandboxAimAction;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxBriefingPrevAction() noexcept
+    {
+        return OmegaApp::kSandboxBriefingPrevAction;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxBriefingNextAction() noexcept
+    {
+        return OmegaApp::kSandboxBriefingNextAction;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxBriefingDeployAction() noexcept
+    {
+        return OmegaApp::kSandboxBriefingDeployAction;
+    }
+
+    [[nodiscard]] static std::optional<float> SandboxTriggerVisualFloorZ(
+        const OmegaApp& app, const std::size_t index) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return std::nullopt;
+        }
+        const auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        if (index >= sb.trigger_count)
+            return std::nullopt;
+        return sb.triggers[index].visual_floor_z;
+    }
+
+    [[nodiscard]] static bool SetBriefingScenesForTesting(
+        OmegaApp& app, std::vector<BriefingSceneEntry> scenes)
+    {
+        if (app.telemetry_and_panel_state_ == nullptr)
+            return false;
+        return app.telemetry_and_panel_state_->briefing_room_session
+            .SetScenes(std::move(scenes))
+            .has_value();
+    }
+
+    [[nodiscard]] static std::pair<std::size_t, std::size_t> InputBindingCounts(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.input_)
+            return {0U, 0U};
+        return {
+            app.input_->bindings().bindings().size(),
+            app.input_->bindings().actions().size(),
+        };
     }
 
     [[nodiscard]] static std::uint32_t SandboxNpcCount(
@@ -1511,7 +1586,10 @@ void TestCookedPackageBoot(const omega::runtime::RuntimeSettings& settings)
                     const auto after_shot = app.sandbox_3d_snapshot();
                     Check(shot_step.has_value() && after_shot &&
                               after_shot->player_shots_fired == 1U &&
-                              after_shot->audio_voices_triggered == 1U &&
+                              after_shot->audio_hit_cues_triggered ==
+                                  after_shot->player_hits_landed &&
+                              after_shot->audio_voices_triggered ==
+                                  (1U + after_shot->audio_hit_cues_triggered) &&
                               after_shot->audio_active_voices >= 1U &&
                               after_shot->audio_mixed_frames > 0U &&
                               after_shot->audio_nonzero_samples > 0U,
@@ -1600,7 +1678,10 @@ void TestCookedOversizedAudioFallback(const omega::runtime::RuntimeSettings& set
                     Check(snap && snap->uses_cooked_package_geometry &&
                               !snap->uses_cooked_audio_clip &&
                               shot.has_value() && after_shot &&
-                              after_shot->audio_voices_triggered == 1U &&
+                              after_shot->audio_hit_cues_triggered ==
+                                  after_shot->player_hits_landed &&
+                              after_shot->audio_voices_triggered ==
+                                  (1U + after_shot->audio_hit_cues_triggered) &&
                               after_shot->audio_nonzero_samples > 0U,
                         "oversized cooked audio fallback keeps cooked geometry and plays procedural fire cue cleanly");
                     Access::ReleaseDiagnosticScene(app);
@@ -2327,15 +2408,19 @@ void TestStealthAuditoryAlertAndThrowableBallistics(
         const auto after_npc1_step = app.sandbox_3d_snapshot();
         const auto& mixed_draws = Access::ActiveMeshDrawList(app);
         const auto neut_handle = Access::SandboxNpcNeutralizedMeshHandle(app);
+        const auto alert_handle = Access::SandboxNpcAlertMeshHandle(app);
         const auto live_handle = Access::SandboxNpcMeshHandle(app);
+        const auto expected_npc1_mesh =
+            alert_handle.valid() ? alert_handle : live_handle;
+        const std::size_t expected_slots = alert_handle.valid() ? 8U : 7U;
         bool saw_distinct_npc_meshes = false;
         if (mixed_draws.size() >= 5U)
         {
-            // Env(2) + Player(1) + NPC0(neutralized) + NPC1(alive)
+            // Env(2) + Player(1) + NPC0(neutralized) + NPC1(alive/alert)
             saw_distinct_npc_meshes =
                 mixed_draws.commands()[3U].mesh == neut_handle &&
-                mixed_draws.commands()[4U].mesh == live_handle &&
-                neut_handle != live_handle;
+                mixed_draws.commands()[4U].mesh == expected_npc1_mesh &&
+                neut_handle != expected_npc1_mesh;
         }
         Check(after_npc1_step &&
                   after_npc1_step->npc_count == 2U &&
@@ -2344,7 +2429,7 @@ void TestStealthAuditoryAlertAndThrowableBallistics(
                   neut_handle.valid() &&
                   saw_distinct_npc_meshes &&
                   after_npc1_step->actor_skin_uploads >= uploads_before + 2U &&
-                  Access::HostMeshSnapshot(app).resident_slots == 7U,
+                  Access::HostMeshSnapshot(app).resident_slots == expected_slots,
             "neutralizing NPC 0 gives it a distinct Band-3 slate mesh while living NPC 1 keeps animating Band-1/2 mesh with 0 leaks");
     }
 
@@ -5012,8 +5097,8 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                               snap->loaded_level_texture_height == 8U &&
                               snap->uses_loaded_level_audio &&
                               snap->loaded_level_audio_clip_count == 2U &&
-                              clip_counts.first == 5U &&
-                              clip_counts.second == 8U &&
+                              clip_counts.first == 6U &&
+                              clip_counts.second == 9U &&
                               snap->provisional_visual_mesh_count >= 1U &&
                               snap->provisional_pop_npc_spawn_count == 1U &&
                               snap->provisional_pop_nav_node_count == 2U,
@@ -5120,8 +5205,8 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                               snap->loaded_level_texture_width == 8U &&
                               snap->loaded_level_texture_height == 8U &&
                               snap->uses_cooked_audio_clip &&
-                              cooked_clip_counts.first == 5U &&
-                              cooked_clip_counts.second == 8U,
+                              cooked_clip_counts.first == 6U &&
+                              cooked_clip_counts.second == 9U,
                         "W12-5 cooked-level sandbox reports cooked geometry, 8x8 cooked texture, and cooked audio clip (zero leaked clip slots)");
 
                     auto run2 = app.Run(2, -1,
@@ -6495,8 +6580,8 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                 Check(snap.has_value() &&
                           !snap->uses_loaded_level_audio &&
                           snap->loaded_level_audio_clip_count == 0U &&
-                          clip_counts.first == 5U &&
-                          clip_counts.second == 8U,
+                          clip_counts.first == 6U &&
+                          clip_counts.second == 9U,
                     "W14-A raw-ISO multi-second dialogue VAG clips are rejected for cue binding with procedural fallbacks and zero leaked clip slots");
 
                 auto fired = app.StepSandbox3D({.fire_held = true}, 1.0F / 60.0F);
@@ -6554,8 +6639,8 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                 Check(snap.has_value() &&
                           snap->uses_loaded_level_audio &&
                           snap->loaded_level_audio_clip_count == 1U &&
-                          clip_counts.first == 5U &&
-                          clip_counts.second == 8U,
+                          clip_counts.first == 6U &&
+                          clip_counts.second == 9U,
                     "W14-A mixed archive skips long dialogue VAG and binds only the short <=0.45s SFX clip");
                 Access::ReleaseDiagnosticScene(app);
             }
@@ -8546,9 +8631,9 @@ void TestWave17LevelSwitcherAudioAndStancePolish(
                           snap_alpha->player_state.grounded &&
                           std::fabs(snap_alpha->player_state.position.z - 2.0F) < 0.25F &&
                           snap_alpha->hud_text.find("LVL ALPHA") != std::string::npos &&
-                          clip_counts.first == 5U &&
-                          clip_counts.second == 8U,
-                    "W17-1 initial ALPHA boot reports level metadata, 1 POP NPC, z=0 floor, LVL ALPHA HUD, and 5/8 audio clips");
+                          clip_counts.first == 6U &&
+                          clip_counts.second == 9U,
+                    "W17-1 initial ALPHA boot reports level metadata, 1 POP NPC, z=0 floor, LVL ALPHA HUD, and 6/9 audio clips");
 
                 auto run_alpha = app.Run(2, -1,
                     omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
@@ -8693,8 +8778,8 @@ void TestWave17LevelSwitcherAudioAndStancePolish(
                 const auto clip_counts = Access::SandboxAudioClipCounts(app);
                 const auto snap0 = app.sandbox_3d_snapshot();
                 Check(snap0.has_value() &&
-                          clip_counts.first == 5U &&
-                          clip_counts.second == 8U &&
+                          clip_counts.first == 6U &&
+                          clip_counts.second == 9U &&
                           snap0->audio_jump_cues_triggered == 0U &&
                           snap0->audio_land_cues_triggered == 0U &&
                           snap0->audio_footstep_cues_triggered == 0U &&
@@ -8705,7 +8790,7 @@ void TestWave17LevelSwitcherAudioAndStancePolish(
                           snap0->camera_stance_height_offset == 0.0F &&
                           snap0->camera_sprint_distance_offset == 0.0F &&
                           snap0->camera_air_height_offset == 0.0F,
-                    "W17-2 synthetic sandbox initializes with 5/8 audio clips and zero stance/camera offsets");
+                    "W17-2 synthetic sandbox initializes with 6/9 audio clips and zero stance/camera offsets");
 
                 // Synthetic sandbox cleanly rejects level switching without mutating state.
                 Check(!app.SwitchSandbox3DLevel("ALPHA").has_value() &&
@@ -8950,6 +9035,736 @@ void TestWave17LevelSwitcherAudioAndStancePolish(
     std::error_code rm_ec;
     std::filesystem::remove_all(work_dir, rm_ec);
 }
+
+void TestWave18AtmosphereBriefingAndCombatFeel(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 31. Wave 18:
+    //     (1) Unobstructed sleek floor-pad objective beacon preserving trigger physics.
+    //     (2) Tactical over-the-shoulder aim mode (V / aim_held): camera_aim_blend,
+    //         player_aim_blend, closer + right-shoulder active_camera_eye shift,
+    //         Tab Follow->FreeFly world_to_view continuity <= 1e-4F, sprint override,
+    //         AIM HUD badge (<= 73 chars, 1 overlay blit), F6/F7 round-trip, and
+    //         non-sandbox 26-binding / 9-action isolation.
+    //     (3) Visual hitscan weapon tracers (spawn + decay to 0 after > 0.12s) and
+    //         crisp procedural hit-confirm audio cue (6/9 clips, audio_hit_cues_triggered,
+    //         nonzero mixed PCM).
+    //     (4) Distinct raised-weapon alert NPC mesh pose (npc_alert_mesh_active)
+    //         lazily uploaded on alert and released cleanly on neutralize/restore/teardown.
+    //     (5) Mounted multi-level ISO -> BriefingRoomSession population via
+    //         BuildMountedLevelBriefingScenes, SelectNextBriefingScene +
+    //         DeploySelectedBriefingLevel transactional switch with zero GPU leaks,
+    //         and fail-closed rejection when sandbox inactive or scene locked.
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-w18-combat-feel-briefing-" + std::to_string(stamp));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(work_dir, dir_ec);
+    Check(!dir_ec, "W18 temp directory creates cleanly");
+    if (dir_ec)
+        return;
+
+    // Part A: Tactical OTS aim, tracers, hit-confirm audio cue, alert NPC mesh,
+    //         and locked-scene fail-closed rejection in synthetic --3d-sandbox.
+    {
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(cfg.has_value(), "W18-A synthetic sandbox config parses");
+        if (cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(), "W18-A synthetic sandbox boots cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto clip_counts = Access::SandboxAudioClipCounts(app);
+                const auto snap0 = app.sandbox_3d_snapshot();
+                const auto trig0_floor_z = Access::SandboxTriggerVisualFloorZ(app, 0U);
+                Check(snap0.has_value() &&
+                          trig0_floor_z.has_value() &&
+                          std::fabs(*trig0_floor_z - 0.09F) < 0.05F &&
+                          clip_counts.first == 6U &&
+                          clip_counts.second == 9U &&
+                          Access::HasInputBinding(app,
+                              omega::runtime::InputDevice::Keyboard,
+                              static_cast<std::uint16_t>(SDL_SCANCODE_V),
+                              Access::SandboxAimAction()) &&
+                          Access::HasInputBinding(app,
+                              omega::runtime::InputDevice::Keyboard,
+                              static_cast<std::uint16_t>(SDL_SCANCODE_LEFTBRACKET),
+                              Access::SandboxBriefingPrevAction()) &&
+                          Access::HasInputBinding(app,
+                              omega::runtime::InputDevice::Keyboard,
+                              static_cast<std::uint16_t>(SDL_SCANCODE_RIGHTBRACKET),
+                              Access::SandboxBriefingNextAction()) &&
+                          Access::HasInputBinding(app,
+                              omega::runtime::InputDevice::Keyboard,
+                              static_cast<std::uint16_t>(SDL_SCANCODE_F4),
+                              Access::SandboxBriefingDeployAction()) &&
+                          !snap0->player_aiming &&
+                          snap0->camera_aim_blend == 0.0F &&
+                          snap0->active_tracer_count == 0U &&
+                          snap0->tracers_spawned == 0U &&
+                          snap0->audio_hit_cues_triggered == 0U &&
+                          !snap0->npc_alert_mesh_active &&
+                          !Access::SandboxNpcAlertMeshHandle(app).valid() &&
+                          snap0->hud_text.find("AMMO 6/18") != std::string::npos &&
+                          snap0->hud_text.find("SLOT 1") != std::string::npos &&
+                          snap0->hud_text.find("CAM FOLLOW") != std::string::npos &&
+                          snap0->hud_text.find("OBJ 0/2") != std::string::npos &&
+                          snap0->hud_text.find("PH 1/2") != std::string::npos &&
+                          snap0->hud_text.find("HP 100") != std::string::npos &&
+                          snap0->hud_text.find("NPC PATROL") != std::string::npos &&
+                          snap0->hud_text.find("AIM") == std::string::npos,
+                    "W18-A synthetic sandbox boots with V->Aim binding, 6/9 clips, zero aim/tracer/alert state, and untouched default HUD");
+
+                // Default SDK-6 briefing roster stays intact when no content is mounted:
+                // locked slot 1 fails closed on DeploySelectedBriefingLevel(), and unlocked
+                // slot 0 fails closed with no mounted levels.
+                Check(app.briefing_room_session().scenes().size() == 3U &&
+                          app.briefing_room_session().selected_index() == 0U,
+                    "W18-A synthetic sandbox keeps 3 default SDK-6 briefing scenes");
+                const auto deploy_unmounted = app.DeploySelectedBriefingLevel();
+                Check(!deploy_unmounted.has_value(),
+                    "W18-A DeploySelectedBriefingLevel rejects unmounted synthetic sandbox");
+                app.SelectNextBriefingScene();
+                Check(app.briefing_room_session().selected_index() == 1U &&
+                          !app.briefing_room_session().CanDeploySelectedScene(),
+                    "W18-A slot 1 in default briefing roster is locked");
+                const auto deploy_locked = app.DeploySelectedBriefingLevel();
+                Check(!deploy_locked.has_value(),
+                    "W18-A DeploySelectedBriefingLevel fails closed when selected briefing scene is locked");
+                app.SelectPreviousBriefingScene();
+
+                Access::SetFrontEndMode(app, omega::app::FrontEndMode::DiagnosticPlay);
+                constexpr float kDt = 1.0F / 60.0F;
+                Access::SetSandboxPlayerPosition(
+                    app, omega::asset::Float3IR{.x = 0.0F, .y = -25.0F, .z = 2.0F});
+                for (int i = 0; i < 10; ++i)
+                    static_cast<void>(app.StepSandbox3D({}, kDt));
+                const auto idle_snap = app.sandbox_3d_snapshot();
+                Check(idle_snap.has_value() && idle_snap->camera_aim_blend == 0.0F,
+                    "W18-A un-aimed baseline settles at exact 0.0F camera_aim_blend");
+
+                // Hold aim_held + sprint_held + move_forward: aim overrides sprint,
+                // ramps camera_aim_blend and player_aim_blend, shifts eye closer and
+                // laterally to right shoulder (-X at yaw=0), shows AIM HUD <= 73 chars.
+                for (int i = 0; i < 30; ++i)
+                {
+                    Check(app.StepSandbox3D(
+                              {.move_forward = 1.0F,
+                               .sprint_held = true,
+                               .aim_held = true},
+                              kDt)
+                              .has_value(),
+                        "W18-A tactical aim step succeeds");
+                }
+                const auto aim_snap = app.sandbox_3d_snapshot();
+                const float idle_dist_y = idle_snap
+                    ? (idle_snap->player_state.position.y - idle_snap->active_camera_eye.y)
+                    : 0.0F;
+                const float aim_dist_y = aim_snap
+                    ? (aim_snap->player_state.position.y - aim_snap->active_camera_eye.y)
+                    : 0.0F;
+                const float aim_lateral_x = aim_snap
+                    ? (aim_snap->active_camera_eye.x - aim_snap->player_state.position.x)
+                    : 0.0F;
+                Check(idle_snap.has_value() && aim_snap.has_value() &&
+                          aim_snap->player_aiming &&
+                          !aim_snap->player_sprinting &&
+                          aim_snap->camera_aim_blend > 0.90F &&
+                          aim_snap->player_aim_blend > 0.90F &&
+                          aim_dist_y < idle_dist_y - 3.5F &&
+                          aim_snap->active_camera_eye.z <
+                              idle_snap->active_camera_eye.z - 0.5F &&
+                          aim_lateral_x < -1.2F &&
+                          aim_snap->hud_text.find("AIM") != std::string::npos &&
+                          aim_snap->hud_text.size() <= 73U &&
+                          Access::ActiveOverlayDrawList(app).size() == 1U,
+                    "W18-A tactical aim overrides sprint, tightens follow distance/height with right-shoulder offset, raises weapon blend, and shows AIM HUD badge within 73 chars");
+
+                // Tab Follow->FreeFly continuity <= 1e-4F while aiming over the shoulder.
+                const auto view_before_tab = Access::ActiveCameraWorldToView(app);
+                const auto toggled_ff = app.ToggleSandbox3DCameraMode();
+                const auto view_after_tab = Access::ActiveCameraWorldToView(app);
+                bool tab_aim_continuous =
+                    view_before_tab.has_value() && view_after_tab.has_value();
+                if (tab_aim_continuous)
+                {
+                    for (std::size_t m = 0U; m < 16U; ++m)
+                    {
+                        if (std::fabs(view_before_tab->row_major[m] -
+                                      view_after_tab->row_major[m]) > 1e-4F)
+                        {
+                            tab_aim_continuous = false;
+                            break;
+                        }
+                    }
+                }
+                Check(toggled_ff.has_value() &&
+                          *toggled_ff == omega::app::Sandbox3DCameraMode::FreeFly &&
+                          tab_aim_continuous,
+                    "W18-A Tab Follow->FreeFly preserves world_to_view within 1e-4F while aiming over-the-shoulder");
+                Check(app.ToggleSandbox3DCameraMode().has_value(),
+                    "W18-A returns cleanly to ThirdPersonFollow after aim Tab check");
+
+                // B1 regression: aiming backed directly against a BVH wall (y=12 face
+                // behind player at (-18, 14.05, 2) facing +Y) must clip camera while
+                // keeping view forward yaw within <= 2 deg of player_yaw (zero yaw whip!)
+                // and preserving Tab FreeFly world_to_view continuity <= 1e-4F.
+                {
+                    Access::SetSandboxPlayerPosition(
+                        app, omega::asset::Float3IR{.x = -18.0F, .y = 14.05F, .z = 2.0F});
+                    for (int i = 0; i < 10; ++i)
+                    {
+                        Check(app.StepSandbox3D({.aim_held = true}, kDt).has_value(),
+                            "W18-A back-to-wall aim step succeeds");
+                    }
+                    const auto wall_aim_snap = app.sandbox_3d_snapshot();
+                    const auto wall_view_before = Access::ActiveCameraWorldToView(app);
+                    float back_wall_yaw_err = 99.0F;
+                    if (wall_aim_snap && wall_view_before)
+                    {
+                        const float fx = wall_view_before->row_major[8U];
+                        const float fy = wall_view_before->row_major[9U];
+                        const float cam_yaw = std::atan2(fx, fy);
+                        back_wall_yaw_err = std::fabs(cam_yaw - wall_aim_snap->player_yaw);
+                    }
+                    const auto wall_tab_ff = app.ToggleSandbox3DCameraMode();
+                    const auto wall_view_after = Access::ActiveCameraWorldToView(app);
+                    bool wall_tab_continuous =
+                        wall_view_before.has_value() && wall_view_after.has_value();
+                    if (wall_tab_continuous)
+                    {
+                        for (std::size_t m = 0U; m < 16U; ++m)
+                        {
+                            if (std::fabs(wall_view_before->row_major[m] -
+                                          wall_view_after->row_major[m]) > 1e-4F)
+                            {
+                                wall_tab_continuous = false;
+                                break;
+                            }
+                        }
+                    }
+                    Check(wall_aim_snap.has_value() &&
+                              wall_aim_snap->player_aiming &&
+                              wall_aim_snap->follow_camera_clipped &&
+                              back_wall_yaw_err <= 0.035F &&
+                              wall_tab_ff.has_value() &&
+                              *wall_tab_ff == omega::app::Sandbox3DCameraMode::FreeFly &&
+                              wall_tab_continuous,
+                        "W18-A B1 back-to-wall aim clips cleanly with <=2 deg yaw deviation and <=1e-4F Tab continuity");
+                    Check(app.ToggleSandbox3DCameraMode().has_value(),
+                        "W18-A returns cleanly to ThirdPersonFollow after back-to-wall check");
+
+                    // Right-hand shoulder probe: place player 0.9u from the x=-14 wall
+                    // along screen-right (-X at yaw=0) and refresh camera directly ->
+                    // shoulder probe clamps lateral shift so eye never penetrates x=-14,
+                    // yaw stays <= 2 deg of player_yaw, and Tab continuity <= 1e-4F.
+                    Access::SetSandboxPlayerPosition(
+                        app, omega::asset::Float3IR{.x = -13.1F, .y = 10.0F, .z = 2.0F});
+                    Check(app.SetSandbox3DCameraMode(
+                                 omega::app::Sandbox3DCameraMode::ThirdPersonFollow)
+                              .has_value(),
+                        "W18-A right-wall shoulder-probe refresh succeeds");
+                    const auto right_wall_snap = app.sandbox_3d_snapshot();
+                    const auto right_view_before = Access::ActiveCameraWorldToView(app);
+                    float right_wall_yaw_err = 99.0F;
+                    if (right_wall_snap && right_view_before)
+                    {
+                        const float fx = right_view_before->row_major[8U];
+                        const float fy = right_view_before->row_major[9U];
+                        right_wall_yaw_err =
+                            std::fabs(std::atan2(fx, fy) - right_wall_snap->player_yaw);
+                    }
+                    const auto right_tab_ff = app.ToggleSandbox3DCameraMode();
+                    const auto right_view_after = Access::ActiveCameraWorldToView(app);
+                    bool right_tab_continuous =
+                        right_view_before.has_value() && right_view_after.has_value();
+                    if (right_tab_continuous)
+                    {
+                        for (std::size_t m = 0U; m < 16U; ++m)
+                        {
+                            if (std::fabs(right_view_before->row_major[m] -
+                                          right_view_after->row_major[m]) > 1e-4F)
+                            {
+                                right_tab_continuous = false;
+                                break;
+                            }
+                        }
+                    }
+                    Check(right_wall_snap.has_value() &&
+                              right_wall_snap->follow_camera_clipped &&
+                              right_wall_snap->active_camera_eye.x > -14.0F &&
+                              right_wall_snap->active_camera_eye.x > -13.8F &&
+                              right_wall_yaw_err <= 0.035F &&
+                              right_tab_ff.has_value() &&
+                              right_tab_continuous,
+                        "W18-A B1 right-hand wall shoulder probe scales lateral aim offset without wall penetration or yaw whip");
+                    Check(app.ToggleSandbox3DCameraMode().has_value(),
+                        "W18-A returns cleanly to ThirdPersonFollow after right-wall check");
+
+                    // Restore open-space position & aiming blend for F6/F7 checkpoint test.
+                    Access::SetSandboxPlayerPosition(
+                        app, omega::asset::Float3IR{.x = 0.0F, .y = -13.0F, .z = 2.0F});
+                    for (int i = 0; i < 10; ++i)
+                        static_cast<void>(app.StepSandbox3D({.aim_held = true}, kDt));
+                }
+
+                // F6/F7 checkpoint round-trips player_aiming and camera_aim_blend accurately.
+                const auto aim_before_chk = app.sandbox_3d_snapshot();
+                const float saved_aim_blend =
+                    aim_before_chk ? aim_before_chk->camera_aim_blend : 0.0F;
+                Check(app.CaptureSandbox3DCheckpoint().has_value(),
+                    "W18-A F6 checkpoint capture succeeds while aiming");
+                for (int i = 0; i < 35; ++i)
+                    static_cast<void>(app.StepSandbox3D({}, kDt));
+                const auto released_aim = app.sandbox_3d_snapshot();
+                Check(released_aim.has_value() &&
+                          !released_aim->player_aiming &&
+                          released_aim->camera_aim_blend < 0.10F &&
+                          released_aim->hud_text.find("AIM") == std::string::npos,
+                    "W18-A releasing aim decays camera_aim_blend and clears AIM HUD badge");
+                Check(app.RestoreSandbox3DCheckpoint().has_value(),
+                    "W18-A F7 checkpoint restore succeeds");
+                const auto restored_aim = app.sandbox_3d_snapshot();
+                Check(restored_aim.has_value() &&
+                          restored_aim->player_aiming &&
+                          std::fabs(restored_aim->camera_aim_blend - saved_aim_blend) < 1e-5F,
+                    "W18-A F7 checkpoint restores player_aiming and camera_aim_blend accurately");
+
+                // Live interactive 'V' hotkey hold activates tactical aim via Run(1).
+                for (int i = 0; i < 35; ++i)
+                    static_cast<void>(app.StepSandbox3D({}, kDt));
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                Check(PushKey(SDL_SCANCODE_V, true), "W18-A V aim keydown enqueues");
+                Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+                auto v_aim_run = app.Run(1);
+                Check(PushKey(SDL_SCANCODE_V, false), "W18-A V aim keyup enqueues");
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                const auto after_v_aim = app.sandbox_3d_snapshot();
+                Check(v_aim_run.has_value() && after_v_aim.has_value() &&
+                          after_v_aim->player_aiming &&
+                          after_v_aim->camera_aim_blend > 0.0F,
+                    "W18-A interactive V key activates tactical over-the-shoulder aim");
+
+                // Capture clean pre-alert checkpoint at (0, 0, 2) (>20u outside NPC vision),
+                // then step closer to (0, 5, 2) (outside trigger r=4 at y=10; shot intensity >= 0.268 > 0.25).
+                Access::SetSandboxPlayerPosition(
+                    app, omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 2.0F});
+                for (int i = 0; i < 5; ++i)
+                    static_cast<void>(app.StepSandbox3D({}, kDt));
+                Check(app.CaptureSandbox3DCheckpoint().has_value(),
+                    "W18-A pre-combat F6 checkpoint captures cleanly");
+
+                // Fire hitscan shot straight into NPC 0: spawns tracer beam, triggers
+                // crisp hit-confirm audio cue with nonzero PCM, and alerts NPC 0 ->
+                // activates distinct raised-weapon npc_alert_mesh_handle!
+                Access::SetSandboxPlayerPosition(
+                    app, omega::asset::Float3IR{.x = 0.0F, .y = 5.0F, .z = 2.0F});
+                const auto before_fire = app.sandbox_3d_snapshot();
+                const std::uint64_t nonzero_before =
+                    before_fire ? before_fire->audio_nonzero_samples : 0ULL;
+                Check(app.StepSandbox3D({.fire_held = true}, kDt).has_value(),
+                    "W18-A combat fire step succeeds");
+                const auto after_fire = app.sandbox_3d_snapshot();
+                Check(after_fire.has_value() &&
+                          after_fire->player_shots_fired >= 1U &&
+                          after_fire->player_hits_landed >= 1U &&
+                          after_fire->tracers_spawned >= 1U &&
+                          after_fire->active_tracer_count >= 1U &&
+                          after_fire->audio_hit_cues_triggered >= 1U &&
+                          after_fire->audio_nonzero_samples > nonzero_before &&
+                          after_fire->alerted_or_chasing_npc_count >= 1U &&
+                          after_fire->npc_alert_mesh_active &&
+                          Access::SandboxNpcAlertMeshHandle(app).valid(),
+                    "W18-A hitscan hit spawns active tracer, triggers crisp hit-confirm audio cue with nonzero PCM, and activates distinct alert NPC mesh pose");
+
+                // Decay > 0.12s (10 ticks @ 60Hz = 0.167s < 0.40s NPC aim_up) clears active tracers cleanly
+                // while throttled (~15 Hz) alert-NPC re-skinning keeps chasing leg cycles animated without
+                // 60 Hz per-frame alert mesh churn (<= 4 alert handle replacements across 10 ticks).
+                std::uint32_t alert_handle_changes = 0U;
+                auto prev_alert_handle = Access::SandboxNpcAlertMeshHandle(app);
+                for (int i = 0; i < 10; ++i)
+                {
+                    static_cast<void>(app.StepSandbox3D({}, kDt));
+                    const auto cur_alert_handle = Access::SandboxNpcAlertMeshHandle(app);
+                    if (cur_alert_handle != prev_alert_handle)
+                    {
+                        ++alert_handle_changes;
+                        prev_alert_handle = cur_alert_handle;
+                    }
+                }
+                const auto after_decay = app.sandbox_3d_snapshot();
+                Check(after_decay.has_value() &&
+                          after_decay->active_tracer_count == 0U &&
+                          after_decay->tracers_spawned >= 1U &&
+                          after_decay->npc_alert_mesh_active &&
+                          Access::SandboxNpcAlertMeshHandle(app).valid() &&
+                          alert_handle_changes <= 4U,
+                    "W18-A weapon tracer decays to 0 after > 0.12s and npc_alert_mesh_handle stays throttled");
+
+                // Restoring pre-alert checkpoint releases npc_alert_mesh_handle cleanly.
+                Check(app.RestoreSandbox3DCheckpoint().has_value(),
+                    "W18-A F7 restore to un-alerted patrol state succeeds");
+                const auto after_restore_patrol = app.sandbox_3d_snapshot();
+                Check(after_restore_patrol.has_value() &&
+                          after_restore_patrol->alerted_or_chasing_npc_count == 0U &&
+                          !after_restore_patrol->npc_alert_mesh_active &&
+                          !Access::SandboxNpcAlertMeshHandle(app).valid() &&
+                          after_restore_patrol->active_tracer_count == 0U,
+                    "W18-A restoring un-alerted checkpoint releases npc_alert_mesh_handle cleanly");
+
+                // Alert again, then neutralize NPC 0 -> releases npc_alert_mesh_handle cleanly.
+                Access::SetSandboxPlayerPosition(
+                    app, omega::asset::Float3IR{.x = 0.0F, .y = 5.0F, .z = 2.0F});
+                Check(app.StepSandbox3D({.fire_held = true}, kDt).has_value(),
+                    "W18-A re-alert fire step succeeds");
+                const auto realert_snap = app.sandbox_3d_snapshot();
+                Check(realert_snap.has_value() && realert_snap->npc_alert_mesh_active,
+                    "W18-A re-alerting NPC reactivates npc_alert_mesh_active");
+                for (int i = 0; i < 40; ++i)
+                    static_cast<void>(app.StepSandbox3D({.fire_held = true}, kDt));
+                const auto after_neutralize = app.sandbox_3d_snapshot();
+                Check(after_neutralize.has_value() &&
+                          after_neutralize->alive_npc_count == 0U &&
+                          !after_neutralize->npc_alert_mesh_active &&
+                          !Access::SandboxNpcAlertMeshHandle(app).valid(),
+                    "W18-A neutralizing alerted NPC releases npc_alert_mesh_handle cleanly");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 2U ==
+                              gpu_before.textures.resident_slots,
+                    "W18-A teardown releases 100% of GPU mesh and texture slots with zero leaks");
+            }
+        }
+    }
+
+    // Part B: Mounted 3-level clean-room ISO9660 image (ZONEA, ZONEB, ZONEC) ->
+    //         BriefingRoomSession populated via BuildMountedLevelBriefingScenes,
+    //         non-sandbox 26-binding / 9-action isolation + fail-closed deploy,
+    //         and live SelectNextBriefingScene() + DeploySelectedBriefingLevel()
+    //         transactional level switching with zero GPU leaks.
+    {
+        auto build_clean_level_dir =
+            [](const std::string_view code, const std::string_view tex_tga,
+               const std::string_view tex_tdx, const std::vector<std::byte>& tdx_bytes,
+               const float floor_z) -> SyntheticIsoDir {
+            const std::vector<std::byte> col_floor =
+                MakeIsoWalkableFloorCol(40.0F, floor_z);
+            const std::vector<std::byte> vum0 =
+                MakeIsoVumMaterialMatchedUsn1(tex_tga, -40.0F, 0.0F, -40.0F, 40.0F);
+            const std::array<IsoHogMember, 2U> cell0_members{
+                IsoHogMember{.name = "CELL0.VUM", .payload = vum0},
+                IsoHogMember{.name = "FLOOR0.COL", .payload = col_floor},
+            };
+            const std::vector<std::byte> cell0_hog =
+                MakeIsoMultiMemberHog(cell0_members, 11U);
+            const std::array<IsoHogMember, 1U> data_members{
+                IsoHogMember{.name = "CELL0.HOG", .payload = cell0_hog},
+            };
+            const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+            std::vector<std::byte> pop_bytes;
+            AppendIsoU32(pop_bytes, 70U);
+            AppendIsoText(pop_bytes, "TER:");
+            AppendIsoU32(pop_bytes, 1U);
+            AppendIsoU32(pop_bytes, 4U);
+            AppendIsoU32(pop_bytes, 10U);
+            AppendIsoText(pop_bytes, "CELL0.VUM");
+            pop_bytes.push_back(std::byte{0U});
+            while ((pop_bytes.size() % 4U) != 0U)
+                pop_bytes.push_back(std::byte{0U});
+            AppendIsoText(pop_bytes, "GOB:");
+            AppendIsoText(pop_bytes, "NPC:");
+            AppendIsoU32(pop_bytes, 0U);
+            AppendIsoText(pop_bytes, "WPN:");
+            AppendIsoU32(pop_bytes, 0U);
+            AppendIsoText(pop_bytes, "NOD:");
+            AppendIsoU32(pop_bytes, 0U);
+            AppendIsoText(pop_bytes, "GEN:");
+            AppendIsoU32(pop_bytes, 0U);
+            AppendIsoText(pop_bytes, "BOX:");
+            AppendIsoU32(pop_bytes, 0U);
+
+            const std::array<IsoHogMember, 1U> tex_members{
+                IsoHogMember{.name = tex_tdx, .payload = tdx_bytes},
+            };
+            const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+            const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+            return SyntheticIsoDir{
+                .name = std::string(code),
+                .files = {
+                    SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                    SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                    SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                    SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                },
+                .subdirs = {},
+            };
+        };
+
+        const std::vector<std::byte> tex_a = MakeIsoSwizzledIndexed8Tdx32x32();
+        const std::vector<std::byte> tex_b = MakeIsoSwizzledIndexed4Tdx32x32();
+        SyntheticIsoDir iso_root{
+            .name = "",
+            .files = {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = IsoBytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = IsoBytes("synthetic boot placeholder"),
+                },
+            },
+            .subdirs = {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs = {
+                        build_clean_level_dir("ZONEA", "TEX_A.TGA", "TEX_A.TDX", tex_a, 0.0F),
+                        build_clean_level_dir("ZONEB", "TEX_B.TGA", "TEX_B.TDX", tex_b, 4.0F),
+                        build_clean_level_dir("ZONEC", "TEX_A.TGA", "TEX_A.TDX", tex_a, 8.0F),
+                    },
+                },
+            },
+        };
+
+        const std::filesystem::path iso_path = work_dir / "synthetic_w18_briefing_levels.iso";
+        Check(WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)),
+            "W18-B synthetic 3-level ISO writes cleanly");
+
+        // Non-sandbox startup: preserves EXACTLY 26 bindings / 9 actions, populates
+        // BriefingRoomSession with mounted levels, and rejects DeploySelectedBriefingLevel().
+        {
+            omega::runtime::LaunchOptions non_sb_opts{};
+            non_sb_opts.data_root = iso_path;
+            non_sb_opts.level_code = "ZONEA";
+            auto non_sb_started = omega::runtime::StartContent(non_sb_opts);
+            auto non_sb_cfg = omega::runtime::ParseConfigText("");
+            Check(non_sb_started.has_value() && non_sb_cfg.has_value(),
+                "W18-B non-sandbox StartContent mounts 3-level ISO");
+            if (non_sb_started && non_sb_cfg)
+            {
+                auto non_sb_created = Access::CreateNonSandbox(
+                    std::move(*non_sb_cfg), settings, std::move(*non_sb_started));
+                Check(non_sb_created.has_value(),
+                    "W18-B non-sandbox OmegaApp creates cleanly with mounted 3-level ISO");
+                if (non_sb_created)
+                {
+                    auto non_sb_app = std::move(*non_sb_created);
+                    const auto counts = Access::InputBindingCounts(non_sb_app);
+                    const auto deploy_inactive = non_sb_app.DeploySelectedBriefingLevel();
+                    Check(!non_sb_app.sandbox_3d_active() &&
+                              counts.first == 26U &&
+                              counts.second == 9U &&
+                              non_sb_app.briefing_room_session().scenes().size() == 3U &&
+                              !deploy_inactive.has_value(),
+                        "W18-B non-sandbox preserves exact 26 bindings / 9 actions, loads 3 mounted briefing scenes, and fails closed on DeploySelectedBriefingLevel");
+                    Access::ReleaseDiagnosticScene(non_sb_app);
+                }
+            }
+        }
+
+        // Sandbox startup: BriefingRoomSession populated via BuildMountedLevelBriefingScenes,
+        // SelectNextBriefingScene() + DeploySelectedBriefingLevel() switches cleanly across
+        // ZONEA -> ZONEB -> ZONEC with zero GPU leaks.
+        {
+            omega::runtime::LaunchOptions sb_opts{};
+            sb_opts.data_root = iso_path;
+            sb_opts.level_code = "ZONEA";
+            auto started = omega::runtime::StartContent(sb_opts);
+            auto cfg = omega::runtime::ParseConfigText("");
+            Check(started.has_value() && cfg.has_value(),
+                "W18-B sandbox StartContent mounts 3-level ISO on ZONEA");
+            if (started && cfg)
+            {
+                auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                    std::move(*started), false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+                Check(created.has_value(),
+                    "W18-B sandbox boots cleanly on ZONEA");
+                if (created)
+                {
+                    auto app = std::move(*created);
+                    const auto gpu_initial = Access::HostGpuSnapshot(app);
+                    const auto& briefing0 = app.briefing_room_session();
+                    const auto* sel0 = briefing0.selected_scene();
+                    Check(briefing0.scenes().size() == 3U &&
+                              briefing0.selected_index() == 0U &&
+                              briefing0.CanDeploySelectedScene() &&
+                              sel0 != nullptr &&
+                              sel0->scene_id == "zonea" &&
+                              sel0->display_label == "LEVEL ZONEA",
+                        "W18-B mounted 3-level ISO populates BriefingRoomSession via BuildMountedLevelBriefingScenes");
+
+                    // N9: Deploying the already-active level is a clean no-op (no reload).
+                    const auto noop_deploy = app.DeploySelectedBriefingLevel();
+                    const auto snap_after_noop = app.sandbox_3d_snapshot();
+                    const auto gpu_after_noop = Access::HostGpuSnapshot(app);
+                    Check(noop_deploy.has_value() && *noop_deploy == "ZONEA" &&
+                              snap_after_noop.has_value() &&
+                              snap_after_noop->active_level_code == "ZONEA" &&
+                              snap_after_noop->level_switch_count == 0U &&
+                              gpu_after_noop.meshes.resident_slots == gpu_initial.meshes.resident_slots &&
+                              gpu_after_noop.textures.resident_slots == gpu_initial.textures.resident_slots,
+                        "W18-B DeploySelectedBriefingLevel on already-active level is a zero-reload no-op");
+
+                    // I1: Live interactive ']' + 'F4' + '[' hotkeys wired through RunLoop.
+                    auto play_run = app.Run(1, -1,
+                        omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                    Check(play_run.has_value() &&
+                              app.front_end_state().mode ==
+                                  omega::app::FrontEndMode::DiagnosticPlay,
+                        "W18-B enters DiagnosticPlay for live briefing hotkey verification");
+
+                    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                    Check(PushKey(SDL_SCANCODE_RIGHTBRACKET, true) &&
+                              PushKey(SDL_SCANCODE_RIGHTBRACKET, false),
+                        "W18-B ']' briefing next hotkey enqueues");
+                    auto next_key_run = app.Run(1);
+                    const auto* sel1 = app.briefing_room_session().selected_scene();
+                    Check(next_key_run.has_value() &&
+                              app.briefing_room_session().selected_index() == 1U &&
+                              sel1 != nullptr && sel1->scene_id == "zoneb",
+                        "W18-B live ']' hotkey advances BriefingRoomSession to zoneb");
+
+                    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                    Check(PushKey(SDL_SCANCODE_F4, true) && PushKey(SDL_SCANCODE_F4, false),
+                        "W18-B F4 briefing deploy hotkey enqueues");
+                    auto f4_deploy_run = app.Run(1);
+                    const auto snap_b = app.sandbox_3d_snapshot();
+                    const auto gpu_b = Access::HostGpuSnapshot(app);
+                    Check(f4_deploy_run.has_value() &&
+                              snap_b.has_value() &&
+                              snap_b->active_level_code == "ZONEB" &&
+                              snap_b->active_level_index == 1U &&
+                              snap_b->level_switch_count == 1U &&
+                              std::fabs(snap_b->player_state.position.z - 6.0F) < 0.25F &&
+                              app.briefing_room_session().selected_index() == 1U &&
+                              gpu_b.meshes.resident_slots == gpu_initial.meshes.resident_slots &&
+                              gpu_b.textures.resident_slots == gpu_initial.textures.resident_slots,
+                        "W18-B live F4 hotkey deploys ZONEB (z=4 floor) through RunLoop with zero GPU leaks");
+
+                    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                    Check(PushKey(SDL_SCANCODE_LEFTBRACKET, true) &&
+                              PushKey(SDL_SCANCODE_LEFTBRACKET, false),
+                        "W18-B '[' briefing previous hotkey enqueues");
+                    auto prev_key_run = app.Run(1);
+                    Check(prev_key_run.has_value() &&
+                              app.briefing_room_session().selected_index() == 0U,
+                        "W18-B live '[' hotkey moves BriefingRoomSession selection back to zonea");
+
+                    app.SelectNextBriefingScene();
+                    app.SelectNextBriefingScene();
+                    const auto deployed_c = app.DeploySelectedBriefingLevel();
+                    const auto snap_c = app.sandbox_3d_snapshot();
+                    const auto gpu_c = Access::HostGpuSnapshot(app);
+                    Check(deployed_c.has_value() && *deployed_c == "ZONEC" &&
+                              snap_c.has_value() &&
+                              snap_c->active_level_code == "ZONEC" &&
+                              snap_c->active_level_index == 2U &&
+                              snap_c->level_switch_count == 2U &&
+                              std::fabs(snap_c->player_state.position.z - 10.0F) < 0.25F &&
+                              app.briefing_room_session().selected_index() == 2U &&
+                              gpu_c.meshes.resident_slots == gpu_initial.meshes.resident_slots &&
+                              gpu_c.textures.resident_slots == gpu_initial.textures.resident_slots,
+                        "W18-B DeploySelectedBriefingLevel switches cleanly to ZONEC (z=8 floor) with zero GPU leaks");
+
+                    // Direct SwitchSandbox3DLevel keeps BriefingRoomSession selection synced.
+                    const auto switched_a = app.SwitchSandbox3DLevel("ZONEA");
+                    Check(switched_a.has_value() && *switched_a == "ZONEA" &&
+                              app.briefing_room_session().selected_index() == 0U,
+                        "W18-B SwitchSandbox3DLevel keeps BriefingRoomSession selected_index synced");
+
+                    // N9: Unmatched briefing scene fails closed without mutating live level or leaking GPU slots.
+                    Check(Access::SetBriefingScenesForTesting(app,
+                              std::vector<omega::app::BriefingSceneEntry>{
+                                  omega::app::BriefingSceneEntry{
+                                      .mission_slot = 0U,
+                                      .scene_id = "unmatched_zone",
+                                      .display_label = "LEVEL UNMATCHED_ZONE",
+                                      .relative_package_path = "level/unmatched_zone.oocook",
+                                      .prereq_slots = {},
+                                      .prereq_count = 0U,
+                                  },
+                              }),
+                        "W18-B custom unmatched briefing scene sets cleanly for fail-closed check");
+                    const auto unmatched_deploy = app.DeploySelectedBriefingLevel();
+                    const auto snap_after_unmatched = app.sandbox_3d_snapshot();
+                    const auto gpu_after_unmatched = Access::HostGpuSnapshot(app);
+                    Check(!unmatched_deploy.has_value() &&
+                              snap_after_unmatched.has_value() &&
+                              snap_after_unmatched->active_level_code == "ZONEA" &&
+                              snap_after_unmatched->level_switch_count == 3U &&
+                              gpu_after_unmatched.meshes.resident_slots == gpu_initial.meshes.resident_slots &&
+                              gpu_after_unmatched.textures.resident_slots == gpu_initial.textures.resident_slots,
+                        "W18-B unmatched briefing scene fails closed without mutating ZONEA or leaking GPU slots");
+
+                    Access::ReleaseDiagnosticScene(app);
+                    const auto gpu_clean = Access::HostGpuSnapshot(app);
+                    Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                              gpu_clean.textures.resident_slots + 2U ==
+                                  gpu_initial.textures.resident_slots,
+                        "W18-B briefing-deploy teardown releases 100% of GPU mesh and texture slots cleanly");
+                }
+            }
+        }
+
+        // N9: Cooked-package mode rejects DeploySelectedBriefingLevel fail-closed.
+        {
+            omega::asset::CookedAssetPackage cooked_pkg{};
+            cooked_pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+                .key = "levels/w18_cooked_floor",
+                .payload = omega::asset::SpatialMeshIR{
+                    .vertices = {
+                        {.x = -40.0F, .y = -40.0F, .z = 0.0F},
+                        {.x = 40.0F, .y = -40.0F, .z = 0.0F},
+                        {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+                        {.x = -40.0F, .y = 40.0F, .z = 0.0F},
+                    },
+                    .triangles = {
+                        {.vertex_indices = {0U, 1U, 2U}},
+                        {.vertex_indices = {0U, 2U, 3U}},
+                    },
+                },
+            });
+            auto cooked_scene = omega::runtime::LoadCookedSandboxSceneFromPackage(cooked_pkg);
+            auto cooked_cfg = omega::runtime::ParseConfigText("");
+            Check(cooked_scene.has_value() && cooked_cfg.has_value(),
+                "W18-B cooked-package fixture loads for deploy fail-closed check");
+            if (cooked_scene && cooked_cfg)
+            {
+                auto cooked_created = Access::CreateSandbox(std::move(*cooked_cfg), settings,
+                    omega::runtime::ContentStartupState{}, false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    false, std::nullopt, std::move(*cooked_scene));
+                Check(cooked_created.has_value(),
+                    "W18-B cooked-package sandbox boots cleanly");
+                if (cooked_created)
+                {
+                    auto cooked_app = std::move(*cooked_created);
+                    const auto cooked_deploy = cooked_app.DeploySelectedBriefingLevel();
+                    Check(!cooked_deploy.has_value(),
+                        "W18-B cooked-package mode rejects DeploySelectedBriefingLevel fail-closed");
+                    Access::ReleaseDiagnosticScene(cooked_app);
+                    Check(Access::HostMeshSnapshot(cooked_app).resident_slots == 0U,
+                        "W18-B cooked-package sandbox tears down with 0 resident meshes");
+                }
+            }
+        }
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove_all(work_dir, rm_ec);
+}
 } // namespace
 
 int main()
@@ -9000,6 +9815,7 @@ int main()
     TestWave15JumpVertexLightingAndHighCapacityVum(settings);
     TestWave16MouseLookPopNpcsAndGsAlpha(settings);
     TestWave17LevelSwitcherAudioAndStancePolish(settings);
+    TestWave18AtmosphereBriefingAndCombatFeel(settings);
 
     if (failures != 0)
     {
