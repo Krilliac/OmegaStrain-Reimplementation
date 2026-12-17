@@ -87,13 +87,14 @@ During offline mounted play, F11 cycles through three views.
    TEST OBJ identifies the built-in diagnostic objectives. MANIFEST OBJ indicates
    that a project scene manifest supplied an accepted objective graph.
    Press **F1** on this strip to open the details panel. The panel pauses
-   camera movement and hides the world until you return.
+   camera movement and hides the world until you return. With the strip
+   visible, **F6** saves your view and **F7** returns to it.
 2. **Scenery** hides the strip too. F12 captures the unobstructed view.
 3. **Diagnostics** resumes the player and the original follow or free camera.
 
 Both inspection views pause the diagnostic simulation. Use WASD, E/Q and
-mouse look or the controller to move the separate inspection camera. F6/F7
-and Tab are inactive during inspection. F8/F9 retain the view while starting
+mouse look or the controller to move the separate inspection camera. Tab
+is inactive during inspection. F8/F9 retain the view mode while starting
 the next level at its own camera position. Switching levels replaces the
 current scene. F11 has no effect in a standalone arena or cooked scene.
 
@@ -108,6 +109,27 @@ The mounted briefing selection is a preview. When persistence is available,
 diagnostic scores and checkpoint masks for recognized levels follow the active
 level's stable slot. Existing standalone progress stays at slot 0. Unknown level
 codes and fallback arenas for failed mounts cannot overwrite mounted progress.
+
+### Save an inspection view
+
+Press **F11** in an offline mounted level to show its information strip.
+Move to the desired angle and press **F6**. Wait for **VIEW SAVED**.
+After moving away or restarting the viewer, open that level again, show
+the strip and press **F7**. **VIEW LOADED** confirms the camera moved to
+the saved position and orientation.
+
+Each recognized level has one bookmark in the local PC database. A new
+save replaces that level's previous view. Bookmarks are shared between
+the local folder and ISO for the same level in the same data directory.
+They require no character profile. **NO VIEW** means that level has no
+bookmark. **VIEW UNAVAILABLE** or **VIEW SAVE FAILED** means the viewer
+could not read or save the record. An invalid record or an unsupported
+version is preserved.
+
+F6 and F7 are inactive on the details panel and in clean scenery. During
+normal diagnostic play they still capture and restore the in-memory
+gameplay checkpoint. A bookmarked view contains no player, mission or
+inventory state.
 
 ### Read level details
 

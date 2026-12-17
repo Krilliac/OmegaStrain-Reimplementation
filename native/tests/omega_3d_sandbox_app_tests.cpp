@@ -7227,6 +7227,79 @@ void TestWave13AllCellBatchingAndPsmct32IsoTextures(
     return bytes;
 }
 
+// Exercise the same mounted inspector and persistence path as a real launch.
+// No profile or character is confirmed in this private test database.
+void TestMountedInspectionBookmark(const omega::runtime::RuntimeSettings& settings,
+    const omega::runtime::LaunchOptions& options, const std::filesystem::path& save_dir)
+{
+    auto storage = omega::app::NativePersistence::Bootstrap(save_dir);
+    auto config = omega::runtime::ParseConfigText("");
+    auto content = omega::runtime::StartContent(options);
+    Check(storage && config && content, "inspection bookmark fixture starts");
+    if (!storage || !config || !content)
+        return;
+    auto created = Access::CreateSandbox(std::move(*config), settings,
+        std::move(*content), false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        false, std::nullopt, std::nullopt, std::nullopt,
+        std::make_unique<omega::app::NativePersistence>(std::move(*storage)));
+    Check(created.has_value(), "mounted bookmark application initializes");
+    if (!created)
+        return;
+    auto& app = *created;
+    auto* const db = Access::PersistenceDatabase(app);
+    Check(db && app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay),
+        "mounted bookmark application starts in the sandbox");
+    if (!db)
+        return;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    const auto frame = [&](const int milliseconds = 0) {
+        Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(milliseconds));
+        Check(app.Run(1).has_value(), "inspection bookmark input frame succeeds");
+        return app.sandbox_3d_snapshot();
+    };
+    const auto tap = [&](const SDL_Scancode key) {
+        Check(PushKey(key, true) && PushKey(key, false), "bookmark key tap enqueues");
+        return frame();
+    };
+    const auto info = tap(SDL_SCANCODE_F11);
+    const auto initial = db->generation();
+    const auto missing = tap(SDL_SCANCODE_F7);
+    Check(info && missing && info->hud_text.find("F6 SAVE F7 LOAD") != std::string::npos &&
+              missing->hud_text.find("NO VIEW") != std::string::npos &&
+              info->active_camera_eye == missing->active_camera_eye && db->generation() == initial,
+        "an empty level bookmark leaves the camera and database alone");
+    const auto saved = tap(SDL_SCANCODE_F6);
+    Check(saved && saved->hud_text.find("VIEW SAVED") != std::string::npos &&
+              db->generation() == initial + 1U, "F6 stores a private inspection view");
+    Check(PushKey(SDL_SCANCODE_W, true), "bookmark move starts");
+    const auto moved = frame(34);
+    Check(PushKey(SDL_SCANCODE_W, false), "bookmark move stops");
+    const auto loaded = tap(SDL_SCANCODE_F7);
+    Check(saved && moved && loaded && moved->active_camera_eye != saved->active_camera_eye &&
+              loaded->active_camera_eye == saved->active_camera_eye &&
+              loaded->hud_text.find("VIEW LOADED") != std::string::npos &&
+              loaded->checkpoint_capture_count == 0U && loaded->checkpoint_restore_count == 0U &&
+              loaded->player_state == saved->player_state && db->generation() == initial + 1U,
+        "F7 reapplies the exact view without changing gameplay checkpoints or player state");
+    const std::array bad{omega::persistence::SaveMutation::Put(
+        "viewer/bookmarks/minsk", 2U, {std::byte{1}})};
+    Check(db->Commit(bad).has_value(), "a newer bookmark schema is placed in private storage");
+    const auto generation = db->generation();
+    const auto invalid = tap(SDL_SCANCODE_F7);
+    const auto blocked = tap(SDL_SCANCODE_F6);
+    Check(invalid && loaded && blocked && db->generation() == generation &&
+              invalid->active_camera_eye == loaded->active_camera_eye &&
+              invalid->hud_text.find("VIEW UNAVAILABLE") != std::string::npos &&
+              blocked->hud_text.find("VIEW SAVE FAILED") != std::string::npos,
+        "a future bookmark cannot change the camera or be overwritten by F6");
+    const auto clean = tap(SDL_SCANCODE_F11);
+    const auto ignored = tap(SDL_SCANCODE_F6);
+    Check(clean && ignored && !ignored->hud_active && db->generation() == generation &&
+              ignored->checkpoint_capture_count == 0U,
+        "clean scenery ignores save requests and remains free of overlays");
+    Access::ReleaseDiagnosticScene(app);
+}
+
 void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
     const omega::runtime::RuntimeSettings& settings)
 {
@@ -7324,6 +7397,7 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
         omega::runtime::LaunchOptions start_opts{};
         start_opts.data_root = iso_path;
         start_opts.level_code = "MINSK";
+        TestMountedInspectionBookmark(settings, start_opts, work_dir / "inspection-save");
         auto started = omega::runtime::StartContent(start_opts);
         auto cfg = omega::runtime::ParseConfigText("");
         Check(started.has_value() && cfg.has_value(),

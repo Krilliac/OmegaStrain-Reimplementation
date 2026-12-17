@@ -2858,3 +2858,17 @@ matched exactly. Local loop throughput changed as follows.
 These Windows observations include native drawing and presentation on one
 machine with 24 logical processors. They do not measure gameplay or input
 latency. The preview animation still advances once per rendered frame.
+
+## Wave 28 inspection camera bookmarks (E-0171, 2026-12-17)
+
+Use [F6 and F7 in the level information strip](PC-Controls.md#save-an-inspection-view)
+to save and recall a mounted-level view. The private viewer record contains
+the level code, position, yaw, pitch and format checks. It is independent of
+a selected profile. It never restores a gameplay session or writes to the
+mounted game data.
+
+The local check saved a moved camera, moved again, restored the view, and
+tried a different level without a saved view. After reopening the viewer,
+the same level restored the same pixels. A new process mounting the directory
+also read the ISO-created bookmark and produced an identical frame without
+changing any of the local database files.

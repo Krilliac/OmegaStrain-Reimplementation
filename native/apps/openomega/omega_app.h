@@ -891,6 +891,9 @@ private:
         runtime::RenderTextureHandle details_texture{};
         runtime::RenderDrawList details_draw_list{};
         runtime::FreeFlyPose inspection_pose{};
+        // The status borrows a static message and expires in inspection time.
+        std::string_view bookmark_status{};
+        float bookmark_seconds = 0.0F;
         gameplay::MissionGraphDefinition mission_graph_definition{};
         std::uint32_t last_published_objective_mask = 0U;
         std::uint32_t mission_total_phases = 2U;
@@ -1310,6 +1313,7 @@ private:
     // [game/render thread] The mounted level owns its cached descriptor counts.
     // The full-frame texture lives only while the panel is visible.
     [[nodiscard]] bool ShowLevelDetails(Sandbox3DState& sandbox);
+    void HandleInspectionBookmark(Sandbox3DState& sandbox, bool save) noexcept;
     void HideLevelDetails(Sandbox3DState& sandbox) noexcept;
     // [game/main thread; no concurrent use] Fail-soft persistence of project-owned
     // sandbox objective progress when a confirmed profile+character exists and the

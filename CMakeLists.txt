@@ -697,6 +697,7 @@ if(OMEGA_BUILD_RUNTIME)
     endif()
 
     add_library(omega_app_host STATIC
+        native/apps/openomega/inspection_bookmark.cpp
         native/apps/openomega/opening_movie_safety.cpp
         native/apps/openomega/opening_movie_player.cpp
         native/apps/openomega/omega_app.cpp
@@ -2622,6 +2623,18 @@ if(BUILD_TESTING)
         # snapshot publications; hosted Windows write-through latency can transiently
         # exceed 30 seconds.
         set_tests_properties(omega_native_persistence_tests PROPERTIES TIMEOUT 60)
+
+        add_executable(omega_inspection_bookmark_tests native/tests/inspection_bookmark_tests.cpp)
+        target_link_libraries(omega_inspection_bookmark_tests PRIVATE omega_app_host)
+        if(MSVC)
+            target_compile_options(omega_inspection_bookmark_tests PRIVATE
+                /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+        else()
+            target_compile_options(omega_inspection_bookmark_tests PRIVATE
+                -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+        endif()
+        add_test(NAME omega_inspection_bookmark_tests COMMAND omega_inspection_bookmark_tests)
+        set_tests_properties(omega_inspection_bookmark_tests PROPERTIES TIMEOUT 30)
 
         add_executable(omega_native_character_session_tests
             native/tests/native_character_session_tests.cpp

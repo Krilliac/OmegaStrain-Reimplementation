@@ -1,5 +1,6 @@
 #include "omega_app.h"
 #include "diagnostic_actor_marker.h"
+#include "inspection_bookmark.h"
 #include "level_details_view.h"
 #include "opening_movie_player.h"
 #include "opening_movie_safety.h"
@@ -9742,6 +9743,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     switch (sb.view_mode)
                     {
                     case Sandbox3DViewMode::Diagnostics:
+                        sb.bookmark_seconds = 0.0F;
                         sb.inspection_pose = sb.free_fly_pose;
                         if (sb.camera_mode == Sandbox3DCameraMode::ThirdPersonFollow)
                         {
@@ -9783,7 +9785,27 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             }
             const bool inspecting = diagnostic_scene_presentation_->sandbox->view_mode !=
                 Sandbox3DViewMode::Diagnostics;
-            if (!inspecting && !changed_view && input_snapshot.WasPressed(kSandboxCaptureCheckpointAction))
+            const bool save_view = input_snapshot.WasPressed(kSandboxCaptureCheckpointAction);
+            const bool load_view = input_snapshot.WasPressed(kSandboxRestoreCheckpointAction);
+            if (inspecting && editor_available && !changed_view && !controls_modal &&
+                !events.window_focus_lost && !inspection_accept && save_view != load_view &&
+                !input_snapshot.WasPressed(kSandboxNextLevelAction) &&
+                !input_snapshot.WasPressed(kSandboxPrevLevelAction) &&
+                !input_snapshot.WasPressed(kSandboxBriefingDeployAction))
+            {
+                auto& sb = *diagnostic_scene_presentation_->sandbox;
+                if (sb.view_mode == Sandbox3DViewMode::LevelInfo &&
+                    !sb.level_details_open && sb.HasMountedGeometry())
+                {
+                    HandleInspectionBookmark(sb, save_view);
+                    // Save the view the user saw, or publish the restored view
+                    // before held inputs and pending mouse movement can move it.
+                    sb.smoothed_mouse_dx = sb.smoothed_mouse_dy = 0.0F;
+                    pending_sandbox_mouse_dx = pending_sandbox_mouse_dy = 0.0F;
+                    sandbox_frame_input = {};
+                }
+            }
+            if (!inspecting && !changed_view && save_view)
             {
                 auto captured_chk = CaptureSandbox3DCheckpoint();
                 if (!captured_chk && log_ != nullptr)
@@ -9792,7 +9814,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         "3D sandbox F6 checkpoint capture failed");
                 }
             }
-            if (!inspecting && !changed_view && input_snapshot.WasPressed(kSandboxRestoreCheckpointAction))
+            if (!inspecting && !changed_view && load_view)
             {
                 auto restored_chk = RestoreSandbox3DCheckpoint();
                 if (!restored_chk && log_ != nullptr)
@@ -12533,6 +12555,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
 
     if (sandbox.view_mode != Sandbox3DViewMode::Diagnostics)
     {
+        sandbox.bookmark_seconds = std::max(0.0F, sandbox.bookmark_seconds - dt);
         const runtime::FreeFlyInput inspection_input{
             .forward = move_forward,
             .strafe = move_strafe,
@@ -14135,11 +14158,20 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         for (auto& ch : line)
             if (ch >= 'a' && ch <= 'z')
                 ch = static_cast<char>(ch - ('a' - 'A'));
-        line += sandbox.uses_provisional_vum_visual_meshes ? " | VIS CELLS " : " | COL CELLS ";
-        line += std::to_string(sandbox.loaded_level_rendered_cell_count);
-        line += " | TEX " + std::to_string(sandbox.loaded_level_texture_count);
-        line += sandbox.uses_manifest_objectives ? " | MANIFEST OBJ" : " | TEST OBJ";
-        line += " | F1 DETAILS | F11 CLEAN";
+        const bool bookmarks = native_persistence_ && content::IsRetailLevelCode(line);
+        if (sandbox.bookmark_seconds > 0.0F)
+        {
+            line += " | ";
+            line += sandbox.bookmark_status;
+        }
+        else
+        {
+            line += sandbox.uses_provisional_vum_visual_meshes ? " VIS CELLS " : " COL CELLS ";
+            line += std::to_string(sandbox.loaded_level_rendered_cell_count);
+            line += " TEX " + std::to_string(sandbox.loaded_level_texture_count);
+            line += sandbox.uses_manifest_objectives ? " MANIFEST OBJ" : " TEST OBJ";
+        }
+        line += bookmarks ? " | F1 INFO F6 SAVE F7 LOAD F11 CLEAN" : " | F1 DETAILS | F11 CLEAN";
         return update_hud(std::move(line));
     }
 
@@ -15605,6 +15637,33 @@ void OmegaApp::SyncBriefingRoomToMountedLevels(
     {
         // Fail-soft: preserve prior briefing scenes on allocation failure.
     }
+}
+
+void OmegaApp::HandleInspectionBookmark(Sandbox3DState& sb, const bool save) noexcept
+{
+    sb.bookmark_seconds = 2.0F;
+    sb.bookmark_status = "VIEW UNAVAILABLE";
+    const auto index = content::FindRetailLevelIndex(sb.active_level_code);
+    if (!native_persistence_ || !index)
+        return;
+    const auto level = content::RetailLevelCodeAt(*index);
+    auto& database = native_persistence_->database();
+    if (save)
+    {
+        const auto result = WriteInspectionBookmark(database, level, sb.inspection_pose);
+        sb.bookmark_status = result ? "VIEW SAVED" : "VIEW SAVE FAILED";
+        return;
+    }
+    const auto saved = ReadInspectionBookmark(database, level);
+    if (!saved)
+        return;
+    if (!*saved)
+    {
+        sb.bookmark_status = "NO VIEW";
+        return;
+    }
+    sb.inspection_pose = **saved;
+    sb.bookmark_status = "VIEW LOADED";
 }
 
 bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
