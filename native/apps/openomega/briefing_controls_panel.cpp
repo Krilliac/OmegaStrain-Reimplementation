@@ -598,6 +598,54 @@ std::string_view FormatBindingDisplayToken(const runtime::NeutralControlBinding 
             return "KEY 1";
         case runtime::NeutralKeyCode::Key2:
             return "KEY 2";
+        case runtime::NeutralKeyCode::B:
+            return "KEY B";
+        case runtime::NeutralKeyCode::C:
+            return "KEY C";
+        case runtime::NeutralKeyCode::G:
+            return "KEY G";
+        case runtime::NeutralKeyCode::H:
+            return "KEY H";
+        case runtime::NeutralKeyCode::I:
+            return "KEY I";
+        case runtime::NeutralKeyCode::J:
+            return "KEY J";
+        case runtime::NeutralKeyCode::K:
+            return "KEY K";
+        case runtime::NeutralKeyCode::L:
+            return "KEY L";
+        case runtime::NeutralKeyCode::M:
+            return "KEY M";
+        case runtime::NeutralKeyCode::N:
+            return "KEY N";
+        case runtime::NeutralKeyCode::O:
+            return "KEY O";
+        case runtime::NeutralKeyCode::P:
+            return "KEY P";
+        case runtime::NeutralKeyCode::T:
+            return "KEY T";
+        case runtime::NeutralKeyCode::U:
+            return "KEY U";
+        case runtime::NeutralKeyCode::X:
+            return "KEY X";
+        case runtime::NeutralKeyCode::Y:
+            return "KEY Y";
+        case runtime::NeutralKeyCode::Z:
+            return "KEY Z";
+        case runtime::NeutralKeyCode::Key3:
+            return "KEY 3";
+        case runtime::NeutralKeyCode::Key4:
+            return "KEY 4";
+        case runtime::NeutralKeyCode::Key5:
+            return "KEY 5";
+        case runtime::NeutralKeyCode::Key6:
+            return "KEY 6";
+        case runtime::NeutralKeyCode::Key7:
+            return "KEY 7";
+        case runtime::NeutralKeyCode::Key8:
+            return "KEY 8";
+        case runtime::NeutralKeyCode::Key9:
+            return "KEY 9";
         }
         return "INVALID";
     case runtime::NeutralControlDevice::MouseButton:

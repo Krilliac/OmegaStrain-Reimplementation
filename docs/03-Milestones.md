@@ -89,6 +89,10 @@ Other scene decoders remain incomplete.
   automatic start can select a supported alternative below a roof. The local capture
   tool verifies the requested level, geometry, textures and the scene below the HUD.
   See [Capture mounted native levels](DEBUGGING.md#capture-mounted-native-levels).
+- [Native PC controls](PC-Controls.md) (`E-0159`). In offline diagnostic play,
+  F2 edits 16 primary keyboard or mouse bindings. The profile accepts nine more
+  actions and retains older saved mappings. Input tests include rapid presses
+  between fixed updates, concurrent bindings and failed saves.
 - Owned level-manifest, spatial-mesh, and texture-storage IR plus bounded COL/VUM/TDX structural
   descriptors. The VUM render-payload descriptor remains retail-only and is not canonical IR.
 - Native aggregate validation: 18/18 level manifests, 7,036/7,036 semantic COL meshes, and all

@@ -134,6 +134,9 @@ issue text, or logs intended for publication.
 
 ## Capture mounted native levels
 
+For interactive input setup, see [PC controls](PC-Controls.md). F2 opens the
+binding editor during offline play in the diagnostic viewer.
+
 Build the Release executable with the `msvc` preset before capturing. From the
 repository root, set `OPENOMEGA_DATA_ROOT` locally to your owned ISO file for an
 ISO run, or to the extracted disc directory containing `GAMEDATA` for a directory

@@ -1,5 +1,6 @@
 #include "omega/runtime/input_bindings.h"
 
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -139,8 +140,8 @@ void TestRebindConflictPoliciesAndReset()
         "invalid policy rejected");
 
     // Manual conflict injection is detected deterministically.
-    profile.actions[0].primary = NeutralControlBinding::Key(NeutralKeyCode::Space);
-    profile.actions[1].secondary = NeutralControlBinding::Key(NeutralKeyCode::Space);
+    profile.actions[0].primary = NeutralControlBinding::Key(NeutralKeyCode::B);
+    profile.actions[1].secondary = NeutralControlBinding::Key(NeutralKeyCode::B);
     const auto conflicts = DetectConflicts(profile);
     Check(conflicts.size() == 1U && conflicts[0].first_action == LogicalInputAction::MoveForward &&
               conflicts[0].first_slot == BindingSlot::Primary &&
@@ -273,6 +274,100 @@ void TestSerializeAndParseRoundTripAndErrors()
         "file I/O error code names are stable");
 }
 
+void TestExtendedActionsKeysAndLegacyProfiles()
+{
+    static_assert(static_cast<unsigned>(LogicalInputAction::PauseQuit) == 12U);
+    static_assert(static_cast<unsigned>(LogicalInputAction::Jump) == 13U);
+    static_assert(static_cast<unsigned>(NeutralKeyCode::Key2) == 27U);
+    constexpr std::array actions{
+        LogicalInputAction::Jump, LogicalInputAction::Sprint, LogicalInputAction::Crouch,
+        LogicalInputAction::Reload, LogicalInputAction::ToggleCover,
+        LogicalInputAction::ThrowProjectile, LogicalInputAction::ToggleMouseLook,
+        LogicalInputAction::SelectPrimary, LogicalInputAction::SelectSidearm,
+    };
+    constexpr std::array keys{
+        NeutralKeyCode::Space, NeutralKeyCode::LeftShift, NeutralKeyCode::LeftCtrl,
+        NeutralKeyCode::R, NeutralKeyCode::C, NeutralKeyCode::G, NeutralKeyCode::M,
+        NeutralKeyCode::Key1, NeutralKeyCode::Key2,
+    };
+    constexpr std::array<std::string_view, 9U> names{
+        "jump", "sprint", "crouch", "reload", "toggle_cover", "throw_projectile",
+        "toggle_mouse_look", "select_primary", "select_sidearm",
+    };
+    const auto defaults = DefaultInputBindingProfile();
+    Check(kLogicalInputActionCount == 22U, "extended profile has 22 stable actions");
+    for (std::size_t i = 0U; i < actions.size(); ++i)
+    {
+        const auto& pair = defaults.actions[static_cast<std::size_t>(actions[i])];
+        Check(pair.primary == NeutralControlBinding::Key(keys[i]) &&
+                  !pair.secondary.IsBound() && LogicalInputActionName(actions[i]) == names[i],
+            "each new gameplay action has its expected name and default key");
+
+        // An old custom key takes precedence over a newly introduced default.
+        auto legacy_profile = defaults;
+        const auto rebound = RebindAction(legacy_profile, LogicalInputAction::MoveForward,
+            BindingSlot::Primary, pair.primary, RebindConflictPolicy::ClearConflictingSlot);
+        const auto text = SerializeInputBindingProfile(legacy_profile);
+        Check(rebound && text.has_value(), "legacy profile fixture serializes");
+        if (!text)
+            continue;
+        const auto new_actions = text->find("jump.primary=");
+        Check(new_actions != std::string::npos, "new bindings follow the legacy schema");
+        if (new_actions == std::string::npos)
+            continue;
+        const auto loaded = ParseInputBindingProfile(std::string_view(*text).substr(0U, new_actions));
+        Check(loaded && loaded->actions[0U].primary == pair.primary &&
+                  !loaded->actions[static_cast<std::size_t>(actions[i])].primary.IsBound(),
+            "a full legacy document preserves an old custom binding and clears the new default");
+        if (loaded)
+        {
+            auto expected = defaults;
+            expected.actions[0U].primary = pair.primary;
+            expected.actions[static_cast<std::size_t>(actions[i])].primary =
+                NeutralControlBinding::Unbound();
+            Check(*loaded == expected, "legacy migration changes only the colliding new default");
+        }
+    }
+
+    const auto partial = ParseInputBindingProfile("move_forward.primary=key:Space\n");
+    Check(partial && partial->actions[0U].primary == NeutralControlBinding::Key(NeutralKeyCode::Space) &&
+              !partial->actions[static_cast<std::size_t>(LogicalInputAction::Jump)].primary.IsBound(),
+        "legacy partial overrides also retain their original controls");
+    const auto empty = ParseInputBindingProfile("");
+    Check(empty && *empty == defaults, "empty legacy document gets all current defaults");
+    for (const std::string_view invalid : {
+             "move_forward.primary=key:Space\njump.primary=key:Space\n",
+             "move_forward.primary=key:Space\nsprint.secondary=none\n",
+             "move_forward.primary=key:Space\nmove_back.primary=key:Space\n",
+             "jump.primary=key:R\n",
+             "reload.primary=mouse:X1\njump.primary=mouse:X1\n"})
+    {
+        const auto rejected = ParseInputBindingProfile(invalid);
+        Check(!rejected && rejected.error().code == InputBindingErrorCode::BindingConflict,
+            "explicit new bindings and legacy internal conflicts remain rejected");
+    }
+
+    constexpr std::array<std::string_view, 24U> tokens{
+        "B", "C", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "T", "U",
+        "X", "Y", "Z", "Key3", "Key4", "Key5", "Key6", "Key7", "Key8", "Key9",
+    };
+    for (std::size_t i = 0U; i < tokens.size(); ++i)
+    {
+        InputBindingProfile profile{};
+        const auto key = static_cast<NeutralKeyCode>(
+            static_cast<std::uint16_t>(NeutralKeyCode::B) + static_cast<std::uint16_t>(i));
+        profile.actions[0U].primary = NeutralControlBinding::Key(key);
+        const auto text = SerializeInputBindingProfile(profile);
+        Check(text && text->find("move_forward.primary=key:" + std::string(tokens[i]) + "\n") == 0U,
+            "every appended key serializes with its stable token");
+        if (text)
+        {
+            const auto loaded = ParseInputBindingProfile(*text);
+            Check(loaded && *loaded == profile, "every appended key round-trips identically");
+        }
+    }
+}
+
 void TestFilePersistenceRoundTripAndSecurity()
 {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -298,6 +393,12 @@ void TestFilePersistenceRoundTripAndSecurity()
               NeutralControlBinding::Gamepad(NeutralGamepadButton::West))
               .has_value(),
         "rebind Confirm secondary for file round-trip");
+
+    Check(RebindAction(custom, LogicalInputAction::Jump, BindingSlot::Primary,
+              NeutralControlBinding::Mouse(NeutralMouseButton::X1)).has_value() &&
+              RebindAction(custom, LogicalInputAction::Reload, BindingSlot::Secondary,
+                  NeutralControlBinding::Key(NeutralKeyCode::B)).has_value(),
+        "new gameplay actions accept custom mouse and keyboard controls for persistence");
 
     const auto saved = SaveInputBindingProfileToFile(profile_path, custom);
     Check(saved.has_value(), "SaveInputBindingProfileToFile writes custom profile");
@@ -483,6 +584,7 @@ int main()
     TestDefaultProfileAndNames();
     TestRebindConflictPoliciesAndReset();
     TestSerializeAndParseRoundTripAndErrors();
+    TestExtendedActionsKeysAndLegacyProfiles();
     TestFilePersistenceRoundTripAndSecurity();
 
     if (g_failures != 0)

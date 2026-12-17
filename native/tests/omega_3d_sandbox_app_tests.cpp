@@ -4331,6 +4331,357 @@ void TestLiveBriefingRoomAndInteractiveControlsEditor(
     std::filesystem::remove_all(work_dir, rm_ec);
 }
 
+void TestPcControlsModal(const omega::runtime::RuntimeSettings& settings)
+{
+    using Action = omega::runtime::LogicalInputAction;
+    using Binding = omega::runtime::NeutralControlBinding;
+    using Key = omega::runtime::NeutralKeyCode;
+    using Mouse = omega::runtime::NeutralMouseButton;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto work_dir = std::filesystem::temp_directory_path() /
+        ("omega-pc-controls-" + std::to_string(stamp));
+    const auto path = work_dir / "input_bindings.cfg";
+    std::error_code ec;
+    std::filesystem::create_directories(work_dir, ec);
+    Check(!ec, "PC controls isolated directory creates");
+    const auto defaults = omega::runtime::DefaultInputBindingProfile();
+    auto persisted = defaults;
+    bool saved_ok = false;
+    {
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(cfg.has_value(), "PC controls settings parse");
+        if (!cfg)
+            return;
+        auto created = Access::CreateSandbox(std::move(*cfg), settings, {}, false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+            std::nullopt, std::nullopt, path);
+        Check(created.has_value(), "PC controls sandbox creates with explicit profile path");
+        if (!created)
+            return;
+        auto& app = *created;
+        const auto menu_textures = Access::HostGpuSnapshot(app).textures.resident_slots;
+        Check(PushKey(SDL_SCANCODE_F2, true), "menu F2 press enqueues");
+        Check(app.Run(1).has_value(), "menu ignores controls shortcut");
+        Check(PushKey(SDL_SCANCODE_F2, false), "menu F2 release enqueues");
+        Check(app.Run(1).has_value() &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == menu_textures,
+            "F2 in the menu cannot allocate the DiagnosticPlay controls modal");
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "PC controls fixture enters DiagnosticPlay");
+        const auto baseline = Access::HostGpuSnapshot(app).textures;
+        const auto mesh_slots = Access::HostMeshSnapshot(app).resident_slots;
+        const auto step = [&]() {
+            Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(17));
+            Check(app.Run(1).has_value(), "PC controls event frame runs");
+        };
+        const auto tap = [&](const SDL_Scancode key) {
+            Check(PushKey(key, true), "PC controls keydown enqueues");
+            step();
+            Check(PushKey(key, false), "PC controls keyup enqueues");
+            step();
+        };
+        const auto modal = [&]() {
+            return Access::ActiveMeshDrawList(app).empty() &&
+                   Access::ActiveOverlayDrawList(app).commands().size() == 1U;
+        };
+        tap(SDL_SCANCODE_F2);
+        const auto opened = Access::HostGpuSnapshot(app).textures;
+        Check(modal() && opened.resident_slots == baseline.resident_slots + 1U &&
+                  opened.resident_logical_bytes == baseline.resident_logical_bytes +
+                      640ULL * 448ULL * 4ULL &&
+                  Access::HostMeshSnapshot(app).resident_slots == mesh_slots,
+            "F2 opens one full-screen controls texture without scene draws or mesh churn");
+        const auto before = app.sandbox_3d_snapshot();
+        tap(SDL_SCANCODE_W);
+        tap(SDL_SCANCODE_F8);
+        tap(SDL_SCANCODE_F9);
+        const auto paused = app.sandbox_3d_snapshot();
+        Check(before && paused && before->player_state == paused->player_state &&
+                  before->player_anim_time == paused->player_anim_time &&
+                  before->npc_shots_fired == paused->npc_shots_fired &&
+                  before->active_level_code == paused->active_level_code,
+            "modal movement and F8/F9 leave gameplay simulation and level unchanged");
+
+        tap(SDL_SCANCODE_RETURN);
+        tap(SDL_SCANCODE_S); // MoveBack owns S, so MoveForward cannot take it.
+        tap(SDL_SCANCODE_F8);
+        Check(modal() && app.active_input_binding_profile() == defaults &&
+                  omega::runtime::DetectConflicts(app.active_input_binding_profile()).empty(),
+            "capturing a conflicting key preserves the live conflict-free profile");
+        for (int i = 0; i < 7; ++i)
+            tap(SDL_SCANCODE_DOWN);
+        tap(SDL_SCANCODE_UP);
+        tap(SDL_SCANCODE_DOWN); // Navigate both ways, ending at Jump.
+        tap(SDL_SCANCODE_RETURN);
+        tap(SDL_SCANCODE_Z);
+        Check(app.active_input_binding_profile() == defaults,
+            "a fresh captured keyboard key edits only the draft");
+        tap(SDL_SCANCODE_DOWN); // Sprint.
+        tap(SDL_SCANCODE_RETURN);
+        SDL_Event mouse{};
+        mouse.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        mouse.button.button = SDL_BUTTON_MIDDLE;
+        mouse.button.down = true;
+        Check(SDL_PushEvent(&mouse), "controls mouse button down enqueues");
+        step();
+        mouse.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        mouse.button.down = false;
+        Check(SDL_PushEvent(&mouse), "controls mouse button release enqueues");
+        step();
+        Check(app.active_input_binding_profile() == defaults,
+            "captured mouse button remains in the draft until F8");
+        tap(SDL_SCANCODE_F8);
+        persisted = app.active_input_binding_profile();
+        const auto loaded = omega::runtime::LoadInputBindingProfileFromFile(path);
+        saved_ok = loaded && *loaded == persisted &&
+            persisted.actions[static_cast<std::size_t>(Action::Jump)].primary == Binding::Key(Key::Z) &&
+            persisted.actions[static_cast<std::size_t>(Action::Sprint)].primary == Binding::Mouse(Mouse::Middle);
+        Check(saved_ok && modal() && persisted == app.controls_editor().profile(),
+            "F8 saves and applies keyboard and mouse bindings while keeping the modal open");
+
+        tap(SDL_SCANCODE_F9);
+        Check(app.active_input_binding_profile() == persisted,
+            "F9 resets only the draft");
+        tap(SDL_SCANCODE_ESCAPE);
+        Check(!modal() && !Access::ActiveMeshDrawList(app).empty() &&
+                  app.active_input_binding_profile() == persisted &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == baseline.resident_slots &&
+                  Access::HostGpuSnapshot(app).textures.resident_logical_bytes == baseline.resident_logical_bytes,
+            "Escape discards draft reset and releases the controls texture");
+
+        tap(SDL_SCANCODE_F2);
+        for (int i = 0; i < 7; ++i)
+            tap(SDL_SCANCODE_DOWN);
+        tap(SDL_SCANCODE_DELETE);
+        tap(SDL_SCANCODE_ESCAPE);
+        Check(app.active_input_binding_profile() == persisted,
+            "closing after Delete discards the cleared draft binding");
+        tap(SDL_SCANCODE_F2);
+        for (int i = 0; i < 7; ++i)
+            tap(SDL_SCANCODE_DOWN);
+        tap(SDL_SCANCODE_DELETE);
+        tap(SDL_SCANCODE_F8);
+        Check(!app.active_input_binding_profile().actions[
+                  static_cast<std::size_t>(Action::Jump)].primary.IsBound(),
+            "Delete followed by F8 actually clears the selected primary binding");
+        tap(SDL_SCANCODE_RETURN);
+        tap(SDL_SCANCODE_Z);
+        tap(SDL_SCANCODE_F8);
+        Check(app.active_input_binding_profile() == persisted,
+            "a cleared binding can be recaptured and saved");
+        tap(SDL_SCANCODE_ESCAPE);
+        tap(SDL_SCANCODE_F2);
+        tap(SDL_SCANCODE_RETURN);
+        tap(SDL_SCANCODE_ESCAPE);
+        Check(modal(), "Escape while listening cancels capture without closing");
+        tap(SDL_SCANCODE_RETURN);
+        tap(SDL_SCANCODE_F2);
+        Check(modal(), "F2 while listening cancels capture without closing");
+        tap(SDL_SCANCODE_F2);
+        Check(!modal() && app.active_input_binding_profile() == persisted,
+            "F2 browsing closes without changing saved bindings");
+        // A directory at the explicit output path makes the writer reject the
+        // destination. Preserve the owned saved file beside it for the reload
+        // case, and restore it before this app's lifetime ends.
+        const auto backup = work_dir / "saved_bindings.cfg";
+        std::filesystem::rename(path, backup, ec);
+        Check(!ec, "save-failure fixture preserves the saved profile");
+        if (!ec)
+        {
+            const bool directory_created = std::filesystem::create_directory(path, ec);
+            Check(directory_created && !ec, "save-failure fixture creates directory destination");
+            if (directory_created && !ec)
+            {
+                tap(SDL_SCANCODE_F2);
+                tap(SDL_SCANCODE_RETURN);
+                tap(SDL_SCANCODE_B); // Free key for the first action, MoveForward.
+                tap(SDL_SCANCODE_F8);
+                Check(modal() && app.active_input_binding_profile() == persisted &&
+                          app.controls_editor().profile() == persisted &&
+                          std::filesystem::is_directory(path),
+                    "failed F8 save retains the live profile, draft modal and destination");
+                tap(SDL_SCANCODE_ESCAPE);
+                Check(!modal() && app.active_input_binding_profile() == persisted &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots == baseline.resident_slots,
+                    "Escape safely discards the draft after a failed save");
+                std::filesystem::remove(path, ec);
+                Check(!ec, "save-failure directory removes cleanly");
+            }
+            std::filesystem::rename(backup, path, ec);
+            Check(!ec, "saved profile restores for the next app lifetime");
+        }
+        Access::ReleaseDiagnosticScene(app);
+        Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots + 2U == baseline.resident_slots,
+            "controls modal and sandbox teardown leave no extra GPU resources");
+    }
+    if (saved_ok)
+    {
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(cfg.has_value(), "persisted PC controls settings parse");
+        if (cfg)
+        {
+            auto reloaded = Access::CreateSandbox(std::move(*cfg), settings, {}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+                std::nullopt, std::nullopt, path);
+            Check(reloaded && reloaded->input_profile_loaded_from_file() &&
+                      reloaded->active_input_binding_profile() == persisted,
+                "a fresh app lifetime reloads exactly the saved PC controls");
+            if (reloaded)
+            {
+                Check(reloaded->Run(1, -1,
+                          omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+                    "reloaded bindings enter DiagnosticPlay");
+                Check(PushKey(SDL_SCANCODE_SPACE, true), "old Jump key enqueues");
+                Access::SetNextRunElapsedOverride(*reloaded, std::chrono::milliseconds(17));
+                Check(reloaded->Run(1).has_value(), "old Jump key frame runs");
+                const auto no_jump = reloaded->sandbox_3d_snapshot();
+                Check(no_jump && no_jump->player_state.grounded &&
+                          no_jump->player_state.velocity.z <= 0.0F,
+                    "the previous Space binding no longer triggers Jump");
+                Check(PushKey(SDL_SCANCODE_SPACE, false), "old Jump release enqueues");
+                Check(reloaded->Run(1).has_value(), "old Jump release frame runs");
+
+                Check(PushKey(SDL_SCANCODE_W, true), "mouse Sprint movement enqueues");
+                SDL_Event sprint_mouse{};
+                sprint_mouse.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+                sprint_mouse.button.button = SDL_BUTTON_MIDDLE;
+                sprint_mouse.button.down = true;
+                Check(SDL_PushEvent(&sprint_mouse), "persisted Sprint mouse press enqueues");
+                Access::SetNextRunElapsedOverride(*reloaded, std::chrono::milliseconds(17));
+                Check(reloaded->Run(1).has_value(), "mouse Sprint frame runs");
+                const auto sprinting = reloaded->sandbox_3d_snapshot();
+                Check(sprinting && no_jump && sprinting->player_sprinting &&
+                          sprinting->player_state.position.y > no_jump->player_state.position.y,
+                    "persisted middle mouse binding sprints while moving");
+                sprint_mouse.type = SDL_EVENT_MOUSE_BUTTON_UP;
+                sprint_mouse.button.down = false;
+                Check(SDL_PushEvent(&sprint_mouse), "persisted Sprint mouse release enqueues");
+                Access::SetNextRunElapsedOverride(*reloaded, std::chrono::milliseconds(17));
+                Check(reloaded->Run(1).has_value(), "mouse Sprint release frame runs");
+                const auto walking = reloaded->sandbox_3d_snapshot();
+                Check(walking && !walking->player_sprinting,
+                    "releasing the mapped mouse button stops Sprint");
+                Check(PushKey(SDL_SCANCODE_W, false), "Sprint movement release enqueues");
+                Check(reloaded->Run(1).has_value(), "Sprint movement release frame runs");
+                Check(PushKey(SDL_SCANCODE_Z, true), "persisted Jump key enqueues");
+                Access::SetNextRunElapsedOverride(*reloaded, std::chrono::milliseconds(17));
+                Check(reloaded->Run(1).has_value(), "persisted Jump key frame runs");
+                const auto jumped = reloaded->sandbox_3d_snapshot();
+                Check(PushKey(SDL_SCANCODE_Z, false), "persisted Jump release enqueues");
+                Check(reloaded->Run(1).has_value() && jumped &&
+                          !jumped->player_state.grounded && jumped->player_state.velocity.z > 0.0F,
+                    "persisted Z binding reaches SDL gameplay input and jumps");
+                Access::ReleaseDiagnosticScene(*reloaded);
+            }
+        }
+    }
+    std::filesystem::remove_all(work_dir, ec);
+}
+
+void TestBufferedPcPressEdges(const omega::runtime::RuntimeSettings& settings)
+{
+    auto cfg = omega::runtime::ParseConfigText("");
+    Check(cfg.has_value(), "buffered PC edges settings parse");
+    if (!cfg)
+        return;
+    auto created = Access::CreateSandbox(std::move(*cfg), settings, {}, false);
+    Check(created.has_value(), "buffered PC edges synthetic sandbox creates");
+    if (!created)
+        return;
+    auto& app = *created;
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "buffered PC edges fixture enters gameplay");
+    const auto frame = [&](const int milliseconds, const std::uint64_t steps) {
+        Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(milliseconds));
+        const auto run = app.Run(1);
+        Check(run && run->executed_simulation_steps == steps,
+            "buffered PC edge frame executes the requested simulation steps");
+    };
+    const auto press = [&](const SDL_Scancode key) {
+        Check(PushKey(key, true), "buffered PC key press enqueues");
+        frame(0, 0U);
+        Check(PushKey(key, false), "buffered PC key release enqueues");
+        frame(0, 0U);
+    };
+    {
+        const auto original = app.sandbox_3d_snapshot();
+        Check(original.has_value(), "buffered Cover fixture has a settled player");
+        // Same south face of the synthetic cover box as the tactical blend test.
+        Access::SetSandboxPlayerPosition(app, {-18.0F, 6.0F, 2.0F});
+        frame(17, 1U);
+        press(SDL_SCANCODE_C);
+        const auto pending = app.sandbox_3d_snapshot();
+        Check(pending && !pending->player_in_cover,
+            "released Cover press waits during zero-step frames");
+        frame(34, 2U);
+        const auto covered = app.sandbox_3d_snapshot();
+        Check(covered && covered->player_in_cover,
+            "released Cover press is consumed once across two simulation steps");
+        frame(17, 1U);
+        const auto holding = app.sandbox_3d_snapshot();
+        Check(holding && holding->player_in_cover,
+            "the consumed Cover press cannot toggle again on a later frame");
+        press(SDL_SCANCODE_C);
+        frame(34, 2U);
+        const auto released = app.sandbox_3d_snapshot();
+        Check(released && !released->player_in_cover,
+            "a second buffered Cover press releases cover exactly once");
+        if (original)
+            Access::SetSandboxPlayerPosition(app, original->player_state.position);
+        frame(17, 1U);
+    }
+    const auto initial = app.sandbox_3d_snapshot();
+    press(SDL_SCANCODE_SPACE);
+    const auto pending_jump = app.sandbox_3d_snapshot();
+    Check(initial && pending_jump && pending_jump->player_state == initial->player_state,
+        "a released Jump press waits for a simulation step");
+    frame(34, 2U);
+    const auto jumped = app.sandbox_3d_snapshot();
+    Check(jumped && initial && !jumped->player_state.grounded &&
+              jumped->player_state.velocity.z > 0.0F &&
+              jumped->audio_jump_cues_triggered == initial->audio_jump_cues_triggered + 1U,
+        "a released Space press survives zero-step frames and jumps exactly once");
+    press(SDL_SCANCODE_F);
+    frame(34, 2U);
+    const auto fired = app.sandbox_3d_snapshot();
+    Check(fired && jumped && fired->player_shots_fired == jumped->player_shots_fired + 1U,
+        "a released Fire press survives zero-step frames and fires exactly one shot");
+    frame(34, 2U);
+    const auto after_fire = app.sandbox_3d_snapshot();
+    Check(fired && after_fire && after_fire->player_shots_fired == fired->player_shots_fired,
+        "the consumed Fire press cannot fire again on a later simulation frame");
+    press(SDL_SCANCODE_G);
+    frame(34, 2U);
+    const auto thrown = app.sandbox_3d_snapshot();
+    Check(thrown && jumped && thrown->projectiles_spawned == jumped->projectiles_spawned + 1U,
+        "a released Throw press survives zero-step frames and spawns exactly one projectile");
+
+    // Opening the modal consumes any pending gameplay action before its pause.
+    press(SDL_SCANCODE_G);
+    press(SDL_SCANCODE_F2);
+    Check(Access::ActiveMeshDrawList(app).empty(), "F2 enters modal with pending Throw");
+    frame(34, 0U);
+    press(SDL_SCANCODE_F2);
+    frame(17, 1U);
+    const auto closed = app.sandbox_3d_snapshot();
+    Check(closed && thrown && closed->projectiles_spawned == thrown->projectiles_spawned,
+        "closing the modal cannot replay Throw buffered before it opened");
+
+    press(SDL_SCANCODE_G);
+    SDL_Event lost{};
+    lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    Check(SDL_PushEvent(&lost), "focus loss with pending Throw enqueues");
+    frame(0, 0U);
+    frame(17, 1U);
+    const auto unfocused = app.sandbox_3d_snapshot();
+    Check(unfocused && closed && unfocused->projectiles_spawned == closed->projectiles_spawned,
+        "focus loss discards pending gameplay presses before simulation resumes");
+    Access::ReleaseDiagnosticScene(app);
+}
+
 void AppendIsoU32(std::vector<std::byte>& bytes, const std::uint32_t value)
 {
     for (unsigned shift = 0U; shift < 32U; shift += 8U)
@@ -9947,6 +10298,8 @@ int main()
     TestLiveTwoInstanceCoopEventsAndMissionConvergence(settings);
     TestLiveF3TelemetryHudOverlay(settings);
     TestLiveBriefingRoomAndInteractiveControlsEditor(settings);
+    TestPcControlsModal(settings);
+    TestBufferedPcPressEdges(settings);
     TestRemoteThrowableDetonationDoesNotEcho(settings);
     TestSyntheticIsoAndCookedLevelLiveAssets(settings);
     TestWave13AllCellBatchingAndPsmct32IsoTextures(settings);

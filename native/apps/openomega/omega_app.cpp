@@ -2,6 +2,7 @@
 #include "diagnostic_actor_marker.h"
 #include "opening_movie_player.h"
 #include "opening_movie_safety.h"
+#include "pc_controls_view.h"
 #include "run_replay_session.h"
 #include "screenshot_capture.h"
 
@@ -1430,7 +1431,7 @@ constexpr std::uint32_t kCanonicalViewerHudTextureHeight = 16U;
 }
 
 void RasterizeSandboxHudRgba8(
-    const std::string_view text, std::vector<std::byte>& pixels) noexcept
+    const std::string_view text, std::vector<std::byte>& pixels, const bool show_controls) noexcept
 {
     constexpr std::size_t kExpectedBytes =
         static_cast<std::size_t>(kSandboxHudTextureWidth) *
@@ -1489,6 +1490,32 @@ void RasterizeSandboxHudRgba8(
             }
         }
         cursor_x += kAdvanceX;
+    }
+
+    // Leave the status text intact, including long level names. Use only
+    // unused pixels at the right edge of the existing single-blit HUD.
+    if (show_controls && cursor_x + 22U <= kSandboxHudTextureWidth)
+    {
+        constexpr std::string_view hint = "F2";
+        constexpr std::uint32_t left = kSandboxHudTextureWidth - 20U;
+        for (std::uint32_t y = 0U; y < 11U; ++y)
+        {
+            for (std::uint32_t x = 0U; x < 18U; ++x)
+            {
+                bool ink = false;
+                if (x >= 3U && x < 15U && y >= 2U && y < 9U)
+                {
+                    const auto column = (x - 3U) % 6U;
+                    const auto glyph = SandboxHudGlyph5x7(hint[(x - 3U) / 6U]);
+                    ink = column < 5U && (glyph[y - 2U] & (1U << (4U - column))) != 0U;
+                }
+                const auto idx = ((y + 2U) * kSandboxHudTextureWidth + left + x) * 4U;
+                pixels[idx] = ink ? std::byte{14U} : std::byte{120U};
+                pixels[idx + 1U] = ink ? std::byte{22U} : std::byte{217U};
+                pixels[idx + 2U] = ink ? std::byte{34U} : std::byte{242U};
+                pixels[idx + 3U] = std::byte{255U};
+            }
+        }
     }
 
     // Rows 16..47: 5-band directional Lambertian albedo ramp (0.55 + 0.45 * t):
@@ -2259,71 +2286,6 @@ static_assert(SandboxHitConfirmCueSampleCount(48000U) == 2160U);
     return clip;
 }
 
-[[nodiscard]] std::optional<std::uint16_t> TranslateNeutralKeyToSdlScancode(
-    const runtime::NeutralKeyCode key) noexcept
-{
-    switch (key)
-    {
-    case runtime::NeutralKeyCode::None:
-        return std::nullopt;
-    case runtime::NeutralKeyCode::W:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_W);
-    case runtime::NeutralKeyCode::A:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_A);
-    case runtime::NeutralKeyCode::S:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_S);
-    case runtime::NeutralKeyCode::D:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_D);
-    case runtime::NeutralKeyCode::Q:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_Q);
-    case runtime::NeutralKeyCode::E:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_E);
-    case runtime::NeutralKeyCode::R:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_R);
-    case runtime::NeutralKeyCode::F:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_F);
-    case runtime::NeutralKeyCode::V:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_V);
-    case runtime::NeutralKeyCode::Up:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_UP);
-    case runtime::NeutralKeyCode::Down:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_DOWN);
-    case runtime::NeutralKeyCode::Left:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_LEFT);
-    case runtime::NeutralKeyCode::Right:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_RIGHT);
-    case runtime::NeutralKeyCode::Space:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_SPACE);
-    case runtime::NeutralKeyCode::Enter:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_RETURN);
-    case runtime::NeutralKeyCode::Escape:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_ESCAPE);
-    case runtime::NeutralKeyCode::Backspace:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_BACKSPACE);
-    case runtime::NeutralKeyCode::Tab:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_TAB);
-    case runtime::NeutralKeyCode::LeftShift:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_LSHIFT);
-    case runtime::NeutralKeyCode::LeftCtrl:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_LCTRL);
-    case runtime::NeutralKeyCode::BracketLeft:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_LEFTBRACKET);
-    case runtime::NeutralKeyCode::BracketRight:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_RIGHTBRACKET);
-    case runtime::NeutralKeyCode::PageUp:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_PAGEUP);
-    case runtime::NeutralKeyCode::PageDown:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_PAGEDOWN);
-    case runtime::NeutralKeyCode::Key0:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_0);
-    case runtime::NeutralKeyCode::Key1:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_1);
-    case runtime::NeutralKeyCode::Key2:
-        return static_cast<std::uint16_t>(SDL_SCANCODE_2);
-    }
-    return std::nullopt;
-}
-
 [[nodiscard]] std::optional<std::uint16_t> TranslateNeutralMouseToSdlButton(
     const runtime::NeutralMouseButton button) noexcept
 {
@@ -2398,7 +2360,7 @@ static_assert(SandboxHitConfirmCueSampleCount(48000U) == 2160U);
     case runtime::NeutralControlDevice::Unbound:
         return std::nullopt;
     case runtime::NeutralControlDevice::Keyboard:
-        if (const auto code = TranslateNeutralKeyToSdlScancode(
+        if (const auto code = SdlInputService::KeyboardScancode(
                 static_cast<runtime::NeutralKeyCode>(binding.code)))
         {
             return runtime::InputBinding{
@@ -5674,7 +5636,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
         SandboxStanceHudBadge(sandbox.player_state.grounded,
             sandbox.player_crouching, sandbox.player_sprinting),
         sandbox.mouse_look_captured, sandbox.player_aiming);
-    RasterizeSandboxHudRgba8(sandbox.hud_last_text, sandbox.hud_pixels);
+    RasterizeSandboxHudRgba8(sandbox.hud_last_text, sandbox.hud_pixels, true);
     auto updated_hud = host.UpdateRgba8Texture(
         sandbox.hud_texture_handle,
         runtime::Rgba8TextureUploadView{
@@ -6368,7 +6330,7 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
             // base menu/navigation/capture bindings.
             const runtime::InputBindingProfile profile =
                 runtime::DefaultInputBindingProfile();
-            constexpr std::array<std::pair<runtime::LogicalInputAction, std::uint32_t>, 7U>
+            constexpr std::array<std::pair<runtime::LogicalInputAction, std::uint32_t>, 16U>
                 kSandboxProfileActions{{
                     {runtime::LogicalInputAction::MoveForward, kDebugMoveForwardAction},
                     {runtime::LogicalInputAction::MoveBack, kDebugMoveBackwardAction},
@@ -6377,6 +6339,15 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     {runtime::LogicalInputAction::PrimaryFire, kDebugFireAction},
                     {runtime::LogicalInputAction::SecondaryTarget, kDebugTargetAction},
                     {runtime::LogicalInputAction::ToggleCamera, kSandboxToggleCameraAction},
+                    {runtime::LogicalInputAction::Jump, kSandboxJumpAction},
+                    {runtime::LogicalInputAction::Sprint, kSandboxSprintAction},
+                    {runtime::LogicalInputAction::Crouch, kSandboxCrouchAction},
+                    {runtime::LogicalInputAction::Reload, kSandboxReloadAction},
+                    {runtime::LogicalInputAction::ToggleCover, kSandboxToggleCoverAction},
+                    {runtime::LogicalInputAction::ThrowProjectile, kSandboxThrowProjectileAction},
+                    {runtime::LogicalInputAction::ToggleMouseLook, kSandboxMouseLookToggleAction},
+                    {runtime::LogicalInputAction::SelectPrimary, kSandboxSelectPrimaryAction},
+                    {runtime::LogicalInputAction::SelectSidearm, kSandboxSelectSidearmAction},
                 }};
             for (const auto& [logical_action, app_action] : kSandboxProfileActions)
             {
@@ -6395,11 +6366,6 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
             }
 
             constexpr std::array sandbox_3d_bindings{
-                runtime::InputBinding{
-                    .device = runtime::InputDevice::Keyboard,
-                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_C),
-                    .action = kSandboxToggleCoverAction,
-                },
                 runtime::InputBinding{
                     .device = runtime::InputDevice::Keyboard,
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_V),
@@ -6437,28 +6403,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                 },
                 runtime::InputBinding{
                     .device = runtime::InputDevice::Keyboard,
-                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_R),
-                    .action = kSandboxReloadAction,
-                },
-                runtime::InputBinding{
-                    .device = runtime::InputDevice::Keyboard,
-                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_1),
-                    .action = kSandboxSelectPrimaryAction,
-                },
-                runtime::InputBinding{
-                    .device = runtime::InputDevice::Keyboard,
-                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_2),
-                    .action = kSandboxSelectSidearmAction,
-                },
-                runtime::InputBinding{
-                    .device = runtime::InputDevice::Keyboard,
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_F5),
                     .action = kSandboxReloadCookedPackageAction,
-                },
-                runtime::InputBinding{
-                    .device = runtime::InputDevice::Keyboard,
-                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_G),
-                    .action = kSandboxThrowProjectileAction,
                 },
                 runtime::InputBinding{
                     .device = runtime::InputDevice::Keyboard,
@@ -6472,11 +6418,6 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                 },
                 runtime::InputBinding{
                     .device = runtime::InputDevice::Keyboard,
-                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_SPACE),
-                    .action = kSandboxJumpAction,
-                },
-                runtime::InputBinding{
-                    .device = runtime::InputDevice::Keyboard,
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_F),
                     .action = kDebugFireAction,
                 },
@@ -6487,11 +6428,6 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                 },
                 runtime::InputBinding{
                     .device = runtime::InputDevice::Keyboard,
-                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_M),
-                    .action = kSandboxMouseLookToggleAction,
-                },
-                runtime::InputBinding{
-                    .device = runtime::InputDevice::Keyboard,
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_F8),
                     .action = kSandboxNextLevelAction,
                 },
@@ -6499,16 +6435,6 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     .device = runtime::InputDevice::Keyboard,
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_F9),
                     .action = kSandboxPrevLevelAction,
-                },
-                runtime::InputBinding{
-                    .device = runtime::InputDevice::Keyboard,
-                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_LSHIFT),
-                    .action = kSandboxSprintAction,
-                },
-                runtime::InputBinding{
-                    .device = runtime::InputDevice::Keyboard,
-                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_LCTRL),
-                    .action = kSandboxCrouchAction,
                 },
                 runtime::InputBinding{
                     .device = runtime::InputDevice::Keyboard,
@@ -7606,6 +7532,7 @@ OmegaApp::~OmegaApp() noexcept
 
 void OmegaApp::ReleaseDiagnosticScenePresentation() noexcept
 {
+    ClosePcControls();
     ReleaseDiagnosticScenePresentation(diagnostic_scene_presentation_);
     if (host_ != nullptr && host_->RelativeMouseMode())
         host_->SetRelativeMouseMode(false);
@@ -8795,9 +8722,30 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             };
         }
 
-        const InputPumpResult events = sdl_input_->PumpEvents(*input_, *log_);
-        const runtime::InputSnapshot input_snapshot = input_->EndFrame();
         const bool movie_was_active = IsBootSequenceActive(boot_sequence_state_);
+        const bool editor_available = capture_session == nullptr && !movie_was_active &&
+            !mp_host_port_ && !mp_join_target_ && sandbox_3d_active() &&
+            front_end_state_.mode == FrontEndMode::DiagnosticPlay && !RetailPreviewActive() &&
+            telemetry_and_panel_state_ != nullptr;
+        ControlsInputMode controls_mode = ControlsInputMode::Disabled;
+        if (editor_available)
+        {
+            const auto& panel = telemetry_and_panel_state_->pc_controls;
+            controls_mode = !panel ? ControlsInputMode::Gameplay
+                : panel->capturing ? ControlsInputMode::Capturing : ControlsInputMode::Browsing;
+        }
+        else
+        {
+            ClosePcControls();
+        }
+        const InputPumpResult events = sdl_input_->PumpEvents(*input_, *log_, controls_mode);
+        if (editor_available && !events.quit_requested &&
+            events.controls_command != ControlsCommand::None)
+            HandlePcControls(events);
+        const bool controls_modal = controls_mode == ControlsInputMode::Browsing ||
+            controls_mode == ControlsInputMode::Capturing ||
+            events.controls_command == ControlsCommand::Open;
+        const runtime::InputSnapshot input_snapshot = input_->EndFrame();
         if (!movie_was_active)
         {
             if (auto presentation_error = front_end_gate_failure())
@@ -9259,7 +9207,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 gameplay::DiagnosticMissionStatus::Active &&
             front_end_state_.mode != FrontEndMode::DiagnosticPlay;
         const bool simulation_allowed =
-            !movie_was_active && FrontEndAllowsSimulation(front_end_state_,
+            !controls_modal && !movie_was_active && FrontEndAllowsSimulation(front_end_state_,
                                      CurrentFrontEndCapabilities(), ActiveProfileIsConfirmed(),
                                      ActiveCharacterIsConfirmed());
         debug_target_held_ = simulation_allowed && diagnostic_play_input_context &&
@@ -9338,6 +9286,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         {
             pending_sandbox_mouse_dx = 0.0F;
             pending_sandbox_mouse_dy = 0.0F;
+            if (sandbox_3d_active())
+                diagnostic_scene_presentation_->sandbox->pending_presses = {};
             if (diagnostic_scene_presentation_ &&
                 diagnostic_scene_presentation_->sandbox &&
                 diagnostic_scene_presentation_->sandbox->mouse_look_captured)
@@ -9354,6 +9304,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             }
         }
         Sandbox3DInput sandbox_frame_input{};
+        bool fire_pressed = false;
         if (sandbox_play_active)
         {
             if (diagnostic_scene_presentation_ &&
@@ -9362,6 +9313,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 Sandbox3DState& sb = *diagnostic_scene_presentation_->sandbox;
                 if (sb.mouse_look_captured && host_ != nullptr && !host_->RelativeMouseMode())
                     host_->SetRelativeMouseMode(true);
+                // Drag follows the logical target action, including remapped mouse buttons.
+                const bool target_drag = input_snapshot.IsHeld(kDebugTargetAction);
                 bool suppress_mouse_deltas = false;
                 if (events.window_focus_lost ||
                     input_snapshot.WasPressed(kFrontEndCancelAction))
@@ -9394,7 +9347,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     {
                         sb.smoothed_mouse_dx = 0.0F;
                         sb.smoothed_mouse_dy = 0.0F;
-                        if (!events.right_mouse_held)
+                        if (!target_drag)
                         {
                             pending_sandbox_mouse_dx = 0.0F;
                             pending_sandbox_mouse_dy = 0.0F;
@@ -9404,7 +9357,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         host_->SetRelativeMouseMode(sb.mouse_look_captured);
                 }
                 if (!suppress_mouse_deltas &&
-                    (sb.mouse_look_captured || events.right_mouse_held))
+                    (sb.mouse_look_captured || target_drag))
                 {
                     if (std::isfinite(events.mouse_delta_x))
                     {
@@ -9443,19 +9396,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 ((input_snapshot.IsHeld(kSandboxPitchUpAction) ? 1.0F : 0.0F) -
                     (input_snapshot.IsHeld(kSandboxPitchDownAction) ? 1.0F : 0.0F)) *
                 kSandboxLookRateRadiansPerStep;
-            sandbox_frame_input.fire_held =
-                input_snapshot.IsHeld(kDebugFireAction) ||
-                input_snapshot.WasPressed(kDebugFireAction);
+            sandbox_frame_input.fire_held = input_snapshot.IsHeld(kDebugFireAction);
             sandbox_frame_input.toggle_camera_mode =
                 input_snapshot.WasPressed(kSandboxToggleCameraAction);
             sandbox_frame_input.reload_pressed =
                 input_snapshot.WasPressed(kSandboxReloadAction);
-            sandbox_frame_input.throw_pressed =
-                input_snapshot.WasPressed(kSandboxThrowProjectileAction);
-            sandbox_frame_input.toggle_cover_pressed =
-                input_snapshot.WasPressed(kSandboxToggleCoverAction);
-            sandbox_frame_input.jump_pressed =
-                input_snapshot.WasPressed(kSandboxJumpAction);
             sandbox_frame_input.sprint_held =
                 input_snapshot.IsHeld(kSandboxSprintAction);
             sandbox_frame_input.crouch_held =
@@ -9563,6 +9508,34 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             {
                 static_cast<void>(ToggleTelemetryHud());
             }
+            // The renderer may pump several input frames before the next
+            // simulation tick. Keep one edge per action, even across a release.
+            // Resolve the active presentation after any transactional switch.
+            auto& pending = diagnostic_scene_presentation_->sandbox->pending_presses;
+            if (events.window_focus_lost || sandbox_frame_input.toggle_camera_mode ||
+                input_snapshot.WasPressed(kSandboxRestoreCheckpointAction) ||
+                input_snapshot.WasPressed(kSandboxReloadCookedPackageAction) ||
+                input_snapshot.WasPressed(kSandboxNextLevelAction) ||
+                input_snapshot.WasPressed(kSandboxPrevLevelAction) ||
+                input_snapshot.WasPressed(kSandboxBriefingDeployAction))
+            {
+                pending = {};
+            }
+            else
+            {
+                pending.jump |= input_snapshot.WasPressed(kSandboxJumpAction);
+                pending.cover |= input_snapshot.WasPressed(kSandboxToggleCoverAction);
+                pending.throw_item |= input_snapshot.WasPressed(kSandboxThrowProjectileAction);
+                pending.fire |= input_snapshot.WasPressed(kDebugFireAction);
+            }
+            if (plan.simulation_steps != 0U)
+            {
+                sandbox_frame_input.jump_pressed = pending.jump;
+                sandbox_frame_input.toggle_cover_pressed = pending.cover;
+                sandbox_frame_input.throw_pressed = pending.throw_item;
+                fire_pressed = pending.fire;
+                pending = {};
+            }
             if (plan.simulation_steps == 0U)
             {
                 if (sandbox_frame_input.toggle_camera_mode)
@@ -9663,6 +9636,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             if (sandbox_play_active)
             {
                 Sandbox3DInput step_input = sandbox_frame_input;
+                step_input.fire_held = step_input.fire_held || (step == 0U && fire_pressed);
                 step_input.toggle_camera_mode =
                     (step == 0U) && sandbox_frame_input.toggle_camera_mode;
                 step_input.reload_pressed =
@@ -11332,6 +11306,8 @@ const runtime::RenderDrawList &OmegaApp::CurrentFrontEndDrawList() const noexcep
     case FrontEndMode::AssetTopology:
         return diagnostic_asset_topology_draw_list_;
     case FrontEndMode::DiagnosticPlay:
+        if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_controls)
+            return telemetry_and_panel_state_->pc_controls->draw_list;
         if (diagnostic_scene_presentation_ &&
             !diagnostic_scene_presentation_->draw_list.empty())
         {
@@ -11345,6 +11321,8 @@ const runtime::RenderDrawList &OmegaApp::CurrentFrontEndDrawList() const noexcep
 const runtime::RenderMeshDrawList& OmegaApp::CurrentFrontEndMeshDrawList() const noexcept
 {
     static const runtime::RenderMeshDrawList kEmpty{};
+    if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_controls)
+        return kEmpty;
     // A live full-frame preview owns the complete presentation.
     if (RetailPreviewActive())
         return kEmpty;
@@ -14158,7 +14136,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         }
         if (next_hud_text != sandbox.hud_last_text)
         {
-            RasterizeSandboxHudRgba8(next_hud_text, sandbox.hud_pixels);
+            RasterizeSandboxHudRgba8(next_hud_text, sandbox.hud_pixels,
+                !mp_host_port_ && !mp_join_target_);
             auto updated_hud = host_->UpdateRgba8Texture(
                 sandbox.hud_texture_handle,
                 runtime::Rgba8TextureUploadView{
@@ -14451,6 +14430,7 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
     }
 
     const Sandbox3DState::Checkpoint& chk = *sandbox.saved_checkpoint;
+    sandbox.pending_presses = {};
     sandbox.camera_mode = chk.camera_mode;
     sandbox.free_fly_pose = chk.free_fly_pose;
     sandbox.player_yaw = chk.player_yaw;
@@ -15054,6 +15034,174 @@ void OmegaApp::SyncBriefingRoomToMountedLevels(
     {
         // Fail-soft: preserve prior briefing scenes on allocation failure.
     }
+}
+
+void OmegaApp::ClosePcControls() noexcept
+{
+    if (!telemetry_and_panel_state_ || !telemetry_and_panel_state_->pc_controls)
+        return;
+    auto panel = std::move(telemetry_and_panel_state_->pc_controls);
+    if (host_ && panel->texture.valid())
+    {
+        try
+        {
+            static_cast<void>(host_->ReleaseTexture(panel->texture));
+        }
+        catch (...)
+        {
+            // The GPU host retains and releases any surviving slot at shutdown.
+        }
+    }
+}
+
+bool OmegaApp::RefreshPcControls()
+{
+    auto& panel = *telemetry_and_panel_state_->pc_controls;
+    panel.pixels.resize(kScreenshotRgba8ByteCount);
+    RasterizePcControls(panel.pixels, panel.draft, panel.selected, panel.capturing,
+        panel.draft != sdl_input_->BindingProfile(), panel.status, SandboxHudGlyph5x7);
+    const runtime::Rgba8TextureUploadView upload{
+        .width = kScreenshotWidth,
+        .height = kScreenshotHeight,
+        .pixels = panel.pixels,
+    };
+    if (panel.texture.valid())
+        return host_->UpdateRgba8Texture(panel.texture, upload).has_value();
+
+    auto texture = host_->UploadRgba8Texture(upload);
+    if (!texture)
+        return false;
+    panel.texture = *texture;
+    constexpr auto edge = runtime::kNormalizedRenderExtent;
+    const std::array commands{runtime::RenderTextureBlitCommand{
+        .texture = panel.texture,
+        .source = {0U, 0U, edge, edge},
+        .destination = {0U, 0U, edge, edge},
+        .fit_mode = runtime::RenderTextureFitMode::Contain,
+        .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+    }};
+    auto draw_list = runtime::RenderDrawList::Create(commands);
+    if (!draw_list)
+        return false;
+    panel.draw_list = std::move(*draw_list);
+    return true;
+}
+
+void OmegaApp::HandlePcControls(const InputPumpResult& events)
+{
+    auto& state = *telemetry_and_panel_state_;
+    if (events.controls_command == ControlsCommand::Close)
+    {
+        ClosePcControls();
+        return;
+    }
+    try
+    {
+        if (!state.pc_controls)
+        {
+            if (events.controls_command != ControlsCommand::Open)
+                return;
+            state.pc_controls = std::make_unique<PcControlsPanel>();
+            state.pc_controls->draft = sdl_input_->BindingProfile();
+        }
+        auto& panel = *state.pc_controls;
+        const auto action = kPcControlsActions[panel.selected];
+        panel.status.clear();
+        panel.capturing = false;
+        switch (events.controls_command)
+        {
+        case ControlsCommand::Previous:
+            panel.selected = (panel.selected + kPcControlsActions.size() - 1U) %
+                             kPcControlsActions.size();
+            break;
+        case ControlsCommand::Next:
+            panel.selected = (panel.selected + 1U) % kPcControlsActions.size();
+            break;
+        case ControlsCommand::OtherColumn:
+            panel.selected = (panel.selected + kPcControlsActions.size() / 2U) %
+                             kPcControlsActions.size();
+            break;
+        case ControlsCommand::Capture:
+            panel.capturing = true;
+            break;
+        case ControlsCommand::Unsupported:
+            panel.status = "UNSUPPORTED OR RESERVED KEY";
+            break;
+        case ControlsCommand::Cancel:
+            panel.status = "INPUT CANCELLED";
+            break;
+        case ControlsCommand::Defaults:
+            runtime::ResetToDefaults(panel.draft);
+            panel.status = "DEFAULTS READY / F8 TO APPLY";
+            break;
+        case ControlsCommand::Bind:
+        case ControlsCommand::Clear:
+        {
+            const auto key = events.controls_command == ControlsCommand::Clear
+                ? runtime::NeutralControlBinding::Unbound() : events.captured_binding;
+            const auto changed = runtime::RebindAction(panel.draft, action,
+                runtime::BindingSlot::Primary, key, runtime::RebindConflictPolicy::RejectOnConflict);
+            if (changed)
+            {
+                panel.status = key.IsBound() ? "BINDING UPDATED" : "PRIMARY CLEARED";
+                break;
+            }
+            panel.status = "BINDING UNAVAILABLE";
+            for (std::size_t i = 0U; key.IsBound() && i < panel.draft.actions.size(); ++i)
+            {
+                const auto& pair = panel.draft.actions[i];
+                if (pair.primary != key && pair.secondary != key)
+                    continue;
+                panel.status = "IN USE BY ";
+                for (const char ch : runtime::LogicalInputActionName(
+                         static_cast<runtime::LogicalInputAction>(i)))
+                {
+                    panel.status += ch == '_' ? ' ' : static_cast<char>(ch - 'a' + 'A');
+                }
+                break;
+            }
+            break;
+        }
+        case ControlsCommand::Save:
+        {
+            // Save the validated draft first. A rejected path or write leaves
+            // the live profile untouched and the draft available for retry.
+            InteractiveControlsEditor candidate = state.controls_editor;
+            if (!state.resolved_input_profile_path ||
+                !candidate.LoadFromProfile(panel.draft) ||
+                !candidate.SaveToFile(*state.resolved_input_profile_path))
+            {
+                panel.status = "SAVE FAILED / ACTIVE BINDINGS UNCHANGED";
+                break;
+            }
+            if (!sdl_input_->SetBindingProfile(panel.draft))
+            {
+                panel.status = "SAVED / RESTART TO APPLY";
+                break;
+            }
+            state.controls_editor = std::move(candidate);
+            auto& sandbox = *diagnostic_scene_presentation_->sandbox;
+            sandbox.input_profile = panel.draft;
+            sandbox.input_profile_conflict_free = true;
+            panel.status = "SAVED AND APPLIED";
+            break;
+        }
+        case ControlsCommand::Open:
+        case ControlsCommand::Close:
+        case ControlsCommand::None:
+            break;
+        }
+        if (panel.status.empty())
+            panel.status = "PRIMARY CONTROLS / F8 TO SAVE AND APPLY";
+        if (RefreshPcControls())
+            return;
+    }
+    catch (const std::bad_alloc&)
+    {
+        // If the optional overlay cannot be allocated, never trap input.
+    }
+    ClosePcControls();
+    log_->Warning("input_bindings", "PC controls panel unavailable");
 }
 
 void OmegaApp::SelectNextControlsAction() noexcept

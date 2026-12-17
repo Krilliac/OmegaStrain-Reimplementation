@@ -2875,6 +2875,23 @@ Waves 1–3 extended the architecture with the following verified, clean-room bo
     `CampaignSummary`, `ComputeCampaignSummary`, `IsMissionSlotUnlocked` / `IsMissionUnlocked`,
     and `FormatCampaignBriefLine` without any retail mission identifiers.
 
+### Native PC controls in the diagnostic viewer (E-0159)
+
+F2 opens an offline controls panel during 3D diagnostic play. SDL collects
+the frame's digital events before dispatch so the key that opens the editor
+cannot send an earlier gameplay action in the same frame. The panel owns an
+unsaved profile and one temporary 640×448 texture. F8 validates and saves
+the draft before activation. Escape releases the panel without applying
+uncommitted changes. The ordinary menu and movie paths do not enter this mode.
+
+The runtime stores physical bindings separately from the control identifiers
+used by the input tracker. When two slots share a destination, the first
+press and final release drive that destination. A device disconnect can
+release one control without spending the frame budget or releasing other
+controls. Jump, cover, throw and fire presses that arrive between fixed
+updates wait until the first simulation step. Focus loss and editor entry
+clear pending presses. See [PC controls](PC-Controls.md) for the profile format.
+
 Remaining architectural gaps: shipping non-diagnostic `OmegaApp` composition outside
 `--developer-diagnostics --3d-sandbox` (including `InventoryLoadout`, controls remapping UI, and
 non-diagnostic multiplayer/cooked boot), live crouch/aim animation blending and combat/objective

@@ -914,6 +914,341 @@ int main()
             (void)profile_input.PumpEvents(profile_tracker, log);
             (void)profile_tracker.EndFrame();
 
+            // Modal commands are physical controls and are never remapped into
+            // gameplay. Opening discards the entire batch, including earlier
+            // events, while screenshots and window lifecycle stay available.
+            using omega::app::ControlsCommand;
+            using omega::app::ControlsInputMode;
+            Check(PushKey(true, false, SDL_SCANCODE_A) &&
+                      PushMouseButton(true, pointer_window_id, 10.0F, 10.0F, SDL_BUTTON_RIGHT) &&
+                      PushMouseMotion(pointer_window_id, 15.0F, 15.0F, 5.0F, 5.0F) &&
+                      PushKey(true, false, SDL_SCANCODE_F2) &&
+                      PushKey(true, false, SDL_SCANCODE_D),
+                "opening controls batches gameplay and pointer events around F2");
+            const auto opened = profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Gameplay);
+            const auto opening_frame = profile_tracker.EndFrame();
+            Check(opened.controls_command == ControlsCommand::Open &&
+                      !opened.right_mouse_held && !opened.keyboard_or_mouse_pressed &&
+                      opened.mouse_delta_x == 0.0F && opened.mouse_delta_y == 0.0F &&
+                      !opening_frame.IsHeld(kLeftAction) && !opening_frame.WasPressed(kLeftAction) &&
+                      !opening_frame.WasPressed(kRightAction) &&
+                      !opening_frame.pointer_position().has_value(),
+                "F2 suppresses every same-pump gameplay edge, held button and pointer sample");
+            SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+            const std::array modal_keys{
+                std::pair{SDL_SCANCODE_F2, ControlsCommand::Close},
+                std::pair{SDL_SCANCODE_ESCAPE, ControlsCommand::Close},
+                std::pair{SDL_SCANCODE_UP, ControlsCommand::Previous},
+                std::pair{SDL_SCANCODE_DOWN, ControlsCommand::Next},
+                std::pair{SDL_SCANCODE_LEFT, ControlsCommand::OtherColumn},
+                std::pair{SDL_SCANCODE_RIGHT, ControlsCommand::OtherColumn},
+                std::pair{SDL_SCANCODE_RETURN, ControlsCommand::Capture},
+                std::pair{SDL_SCANCODE_DELETE, ControlsCommand::Clear},
+                std::pair{SDL_SCANCODE_F8, ControlsCommand::Save},
+                std::pair{SDL_SCANCODE_F9, ControlsCommand::Defaults},
+            };
+            for (const auto& [key, command] : modal_keys)
+            {
+                Check(PushKey(true, false, key) && PushKey(false, false, key) &&
+                          PushKey(true, false, SDL_SCANCODE_A), "browser command batch queues");
+                const auto modal = profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Browsing);
+                const auto frame = profile_tracker.EndFrame();
+                Check(modal.controls_command == command && !frame.WasPressed(kLeftAction) &&
+                          !modal.keyboard_or_mouse_pressed,
+                    "browser reports one physical editor command and blocks gameplay");
+            }
+            Check(PushKey(true, true, SDL_SCANCODE_DOWN) &&
+                      PushKey(true, false, SDL_SCANCODE_F12), "repeat and screenshot queue in editor");
+            const auto screen = profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Capturing);
+            (void)profile_tracker.EndFrame();
+            Check(screen.screenshot_requested && screen.controls_command == ControlsCommand::None,
+                "F12 stays screenshot-only and repeats cannot capture a key");
+
+            constexpr std::array extra_keys{
+                NeutralKeyCode::B, NeutralKeyCode::C, NeutralKeyCode::G, NeutralKeyCode::H,
+                NeutralKeyCode::I, NeutralKeyCode::J, NeutralKeyCode::K, NeutralKeyCode::L,
+                NeutralKeyCode::M, NeutralKeyCode::N, NeutralKeyCode::O, NeutralKeyCode::P,
+                NeutralKeyCode::T, NeutralKeyCode::U, NeutralKeyCode::X, NeutralKeyCode::Y,
+                NeutralKeyCode::Z, NeutralKeyCode::Key3, NeutralKeyCode::Key4, NeutralKeyCode::Key5,
+                NeutralKeyCode::Key6, NeutralKeyCode::Key7, NeutralKeyCode::Key8, NeutralKeyCode::Key9,
+                NeutralKeyCode::LeftCtrl,
+            };
+            for (const auto key : extra_keys)
+            {
+                const auto code = SdlInputService::KeyboardScancode(key);
+                Check(code && PushKey(true, false, static_cast<SDL_Scancode>(*code)),
+                    "extended key has an SDL scancode and queues for capture");
+                const auto captured = profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Capturing);
+                (void)profile_tracker.EndFrame();
+                Check(captured.controls_command == ControlsCommand::Bind &&
+                          captured.captured_binding == NeutralControlBinding::Key(key),
+                    "extended keys round-trip through physical capture");
+            }
+            constexpr std::array<Uint8, 5U> mouse_buttons{
+                static_cast<Uint8>(SDL_BUTTON_LEFT), static_cast<Uint8>(SDL_BUTTON_RIGHT),
+                static_cast<Uint8>(SDL_BUTTON_MIDDLE), static_cast<Uint8>(SDL_BUTTON_X1),
+                static_cast<Uint8>(SDL_BUTTON_X2)};
+            for (const Uint8 button : mouse_buttons)
+            {
+                Check(PushMouseButton(true, pointer_window_id, 20.0F, 20.0F, button),
+                    "mouse button queues for capture");
+                const auto captured = profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Capturing);
+                (void)profile_tracker.EndFrame();
+                Check(captured.controls_command == ControlsCommand::Bind &&
+                          captured.captured_binding.device == NeutralControlDevice::MouseButton &&
+                          !captured.right_mouse_held,
+                    "mouse capture publishes a neutral button without gameplay drag");
+            }
+            Check(PushKey(true, false, SDL_SCANCODE_F11), "unsupported key queues");
+            Check(profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Capturing)
+                      .controls_command == ControlsCommand::Unsupported,
+                "unsupported capture produces explicit feedback");
+            (void)profile_tracker.EndFrame();
+            Check(PushKey(true, false, SDL_SCANCODE_ESCAPE), "capture cancel queues");
+            Check(profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Capturing)
+                      .controls_command == ControlsCommand::Cancel,
+                "Escape cancels binding capture");
+            (void)profile_tracker.EndFrame();
+            SDL_Event lost{};
+            lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+            Check(PushKey(true, false, SDL_SCANCODE_B) && PushEvent(lost) &&
+                      PushKey(true, false, SDL_SCANCODE_C), "focus loss interrupts a capture batch");
+            const auto disarmed = profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Capturing);
+            (void)profile_tracker.EndFrame();
+            Check(disarmed.window_focus_lost && disarmed.controls_command == ControlsCommand::Cancel &&
+                      !disarmed.captured_binding.IsBound(),
+                "focus loss disarms a pending capture and ignores later keys");
+
+            for (std::size_t i = 0U; i <= InputTracker::kMaxEventsPerFrameLimit; ++i)
+                Check(PushKey((i % 2U) == 0U, false, SDL_SCANCODE_A),
+                    "bounded gameplay batch overflow queues alternating edges");
+            const auto overflow = profile_input.PumpEvents(profile_tracker, log, ControlsInputMode::Gameplay);
+            const auto overflow_frame = profile_tracker.EndFrame();
+            Check(overflow.controls_command == ControlsCommand::None &&
+                      !overflow_frame.WasPressed(kLeftAction) && !overflow_frame.IsHeld(kLeftAction),
+                "overflow drops the complete gameplay batch without partial pressed edges");
+
+            // Every newly exposed gameplay action remaps both to a new key and
+            // to a mouse button, and its old default no longer reaches a tracker.
+            constexpr std::array actions{
+                LogicalInputAction::Jump, LogicalInputAction::Sprint, LogicalInputAction::Crouch,
+                LogicalInputAction::Reload, LogicalInputAction::ToggleCover,
+                LogicalInputAction::ThrowProjectile, LogicalInputAction::ToggleMouseLook,
+                LogicalInputAction::SelectPrimary, LogicalInputAction::SelectSidearm,
+            };
+            for (const auto action : actions)
+            {
+                const auto defaults = DefaultInputBindingProfile();
+                const auto original = defaults.actions[static_cast<std::size_t>(action)].primary;
+                const auto code = SdlInputService::KeyboardScancode(static_cast<NeutralKeyCode>(original.code));
+                if (!code)
+                {
+                    Check(false, "gameplay action default is an SDL keyboard code");
+                    continue;
+                }
+                const std::array action_bindings{InputBinding{.device = InputDevice::Keyboard,
+                    .code = *code, .action = 201U}};
+                auto action_table = InputBindingTable::FromBindings(action_bindings);
+                auto action_tracker = action_table ? InputTracker::Create(std::move(*action_table), 64U)
+                    : std::unexpected(std::string("missing action table"));
+                Check(action_tracker.has_value(), "gameplay action tracker creates");
+                if (!action_tracker)
+                    continue;
+                for (const auto control : {NeutralControlBinding::Key(NeutralKeyCode::B),
+                         NeutralControlBinding::Mouse(NeutralMouseButton::Middle)})
+                {
+                    auto custom = defaults;
+                    Check(RebindAction(custom, action, BindingSlot::Primary, control).has_value() &&
+                              profile_input.SetBindingProfile(custom), "new gameplay action rebinds");
+                    Check(PushKey(true, false, static_cast<SDL_Scancode>(*code)), "old action key queues");
+                    (void)profile_input.PumpEvents(*action_tracker, log);
+                    const auto old = action_tracker->EndFrame();
+                    Check(!old.WasPressed(201U) && !old.IsHeld(201U), "old gameplay key is suppressed");
+                    if (control.device == NeutralControlDevice::Keyboard)
+                        Check(PushKey(true, false, SDL_SCANCODE_B), "new gameplay key queues");
+                    else
+                        Check(PushMouseButton(true, 0U, 0.0F, 0.0F, SDL_BUTTON_MIDDLE),
+                            "new gameplay mouse button queues");
+                    (void)profile_input.PumpEvents(*action_tracker, log);
+                    Check(action_tracker->EndFrame().WasPressed(201U),
+                        "new keyboard or mouse binding reaches original gameplay action");
+                }
+            }
+            Check(profile_input.SetBindingProfile(DefaultInputBindingProfile()),
+                "default profile restored after modal and action tests");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            (void)profile_tracker.EndFrame();
+
+            // Independent profile slots can share one emitted canonical key.
+            // Sprint's optional secondary control must not release the primary.
+            const std::array sprint_bindings{
+                InputBinding{.device = InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_LSHIFT), .action = 301U},
+                InputBinding{.device = InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_W), .action = 302U},
+            };
+            auto sprint_table = InputBindingTable::FromBindings(sprint_bindings);
+            auto sprint_tracker = sprint_table ? InputTracker::Create(std::move(*sprint_table), 64U)
+                : std::unexpected(std::string("missing sprint table"));
+            Check(sprint_tracker.has_value(), "dual-slot Sprint tracker creates");
+            if (sprint_tracker)
+            {
+                for (const bool mouse : {false, true})
+                {
+                    for (const bool secondary_first : {false, true})
+                    {
+                        auto dual = DefaultInputBindingProfile();
+                        dual.actions[static_cast<std::size_t>(LogicalInputAction::Sprint)].secondary = mouse
+                            ? NeutralControlBinding::Mouse(NeutralMouseButton::X1)
+                            : NeutralControlBinding::Key(NeutralKeyCode::B);
+                        Check(profile_input.SetBindingProfile(dual), "dual-slot Sprint profile applies");
+                        (void)profile_input.PumpEvents(*sprint_tracker, log);
+                        (void)sprint_tracker->EndFrame();
+                        const auto secondary = [&](const bool down) {
+                            return mouse ? PushMouseButton(down, 0U, 0.0F, 0.0F, SDL_BUTTON_X1)
+                                         : PushKey(down, false, SDL_SCANCODE_B);
+                        };
+                        Check(PushKey(true, false, SDL_SCANCODE_LSHIFT) && secondary(true),
+                            "both Sprint source slots press");
+                        (void)profile_input.PumpEvents(*sprint_tracker, log, ControlsInputMode::Gameplay);
+                        Check(sprint_tracker->EndFrame().IsHeld(301U), "both source slots hold Sprint");
+                        Check(secondary_first ? secondary(false) : PushKey(false, false, SDL_SCANCODE_LSHIFT),
+                            "first Sprint source releases");
+                        (void)profile_input.PumpEvents(*sprint_tracker, log, ControlsInputMode::Gameplay);
+                        const auto one = sprint_tracker->EndFrame();
+                        Check(one.IsHeld(301U) && !one.WasReleased(301U),
+                            "either Sprint slot alone retains canonical key ownership");
+                        Check(secondary_first ? PushKey(false, false, SDL_SCANCODE_LSHIFT) : secondary(false),
+                            "last Sprint source releases");
+                        (void)profile_input.PumpEvents(*sprint_tracker, log);
+                        const auto none = sprint_tracker->EndFrame();
+                        Check(!none.IsHeld(301U) && none.WasReleased(301U),
+                            "final source release releases Sprint exactly once");
+                        Check(PushKey(true, false, SDL_SCANCODE_LSHIFT) && secondary(true) && PushEvent(lost),
+                            "focus loss queues with both Sprint sources down");
+                        (void)profile_input.PumpEvents(*sprint_tracker, log, ControlsInputMode::Gameplay);
+                        Check(!sprint_tracker->EndFrame().IsHeld(301U), "focus loss clears source ownership");
+                        Check(secondary(true), "secondary source presses freshly after reset");
+                        (void)profile_input.PumpEvents(*sprint_tracker, log);
+                        Check(sprint_tracker->EndFrame().WasPressed(301U),
+                            "fresh source press after focus reset reaches Sprint");
+                        Check(secondary(false), "secondary source releases after reset");
+                        (void)profile_input.PumpEvents(*sprint_tracker, log);
+                        (void)sprint_tracker->EndFrame();
+                    }
+                }
+                // Removing a pad source mapped to Shift must preserve a real
+                // Shift owner and an unrelated movement control.
+                auto pad_profile = DefaultInputBindingProfile();
+                pad_profile.actions[static_cast<std::size_t>(LogicalInputAction::Sprint)].secondary =
+                    NeutralControlBinding::Gamepad(NeutralGamepadButton::LeftShoulder);
+                Check(profile_input.SetBindingProfile(pad_profile), "pad Sprint secondary applies");
+                (void)profile_input.PumpEvents(*sprint_tracker, log);
+                (void)sprint_tracker->EndFrame();
+                SDL_Event pad_down{};
+                pad_down.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+                pad_down.gbutton.which = secondary_id;
+                pad_down.gbutton.button = static_cast<Uint8>(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+                Check(PushEvent(pad_down) && PushKey(true, false, SDL_SCANCODE_W),
+                    "pad Sprint and unrelated keyboard movement press");
+                (void)profile_input.PumpEvents(*sprint_tracker, log);
+                Check(sprint_tracker->EndFrame().IsHeld(301U), "pad and keyboard Sprint both held");
+                SDL_Event remove_pad{};
+                remove_pad.type = SDL_EVENT_GAMEPAD_REMOVED;
+                remove_pad.gdevice.which = secondary_id;
+                Check(PushKey(true, false, SDL_SCANCODE_LSHIFT) && PushEvent(remove_pad),
+                    "keyboard Sprint presses in the same pump before pad removal");
+                (void)profile_input.PumpEvents(*sprint_tracker, log, ControlsInputMode::Gameplay);
+                const auto retained_keyboard = sprint_tracker->EndFrame();
+                Check(retained_keyboard.IsHeld(301U) && retained_keyboard.IsHeld(302U) &&
+                          !retained_keyboard.WasReleased(301U),
+                    "pad removal preserves keyboard Sprint and unrelated movement");
+                Check(PushKey(false, false, SDL_SCANCODE_LSHIFT), "keyboard Sprint releases after pad removal");
+                (void)profile_input.PumpEvents(*sprint_tracker, log);
+                Check(!sprint_tracker->EndFrame().IsHeld(301U), "removed pad cannot keep canonical Shift held");
+                Check(PushEvent(pad_down), "pad-only Sprint presses after promotion");
+                (void)profile_input.PumpEvents(*sprint_tracker, log);
+                Check(sprint_tracker->EndFrame().IsHeld(301U), "pad-only source owns canonical Shift");
+                Check(PushEvent(remove_pad), "pad-only removal queues");
+                (void)profile_input.PumpEvents(*sprint_tracker, log);
+                const auto pad_only_removed = sprint_tracker->EndFrame();
+                Check(!pad_only_removed.IsHeld(301U) && pad_only_removed.WasReleased(301U) &&
+                          pad_only_removed.IsHeld(302U),
+                    "pad-only removal releases canonical Shift and keeps unrelated keyboard movement");
+                Check(profile_input.SetBindingProfile(DefaultInputBindingProfile()), "restore defaults after ownership tests");
+                (void)profile_input.PumpEvents(*sprint_tracker, log);
+                (void)sprint_tracker->EndFrame();
+            }
+
+            // A full per-frame event budget must not desynchronize custom
+            // source-slot ownership from the canonical tracker destination.
+            for (const auto delivery_mode : {ControlsInputMode::Disabled, ControlsInputMode::Gameplay})
+            {
+                constexpr std::array limited_bindings{
+                    InputBinding{.device = InputDevice::Keyboard,
+                        .code = static_cast<std::uint16_t>(SDL_SCANCODE_LSHIFT), .action = 401U},
+                    InputBinding{.device = InputDevice::Keyboard,
+                        .code = static_cast<std::uint16_t>(SDL_SCANCODE_W), .action = 402U},
+                };
+                auto limited_table = InputBindingTable::FromBindings(limited_bindings);
+                auto limited_tracker = limited_table ? InputTracker::Create(std::move(*limited_table), 1U)
+                    : std::unexpected(std::string("missing limited table"));
+                Check(limited_tracker.has_value(), "one-event tracker for mapped delivery creates");
+                if (!limited_tracker)
+                    continue;
+                auto limited_profile = DefaultInputBindingProfile();
+                Check(RebindAction(limited_profile, LogicalInputAction::Sprint, BindingSlot::Primary,
+                          NeutralControlBinding::Key(NeutralKeyCode::B)).has_value() &&
+                          profile_input.SetBindingProfile(limited_profile),
+                    "one-event test assigns Sprint to B");
+                Check(PushEvent(lost), "reset ownership before one-event test");
+                (void)profile_input.PumpEvents(*limited_tracker, log, delivery_mode);
+                (void)limited_tracker->EndFrame();
+                Check(PushKey(true, false, SDL_SCANCODE_W), "unrelated movement presses");
+                (void)profile_input.PumpEvents(*limited_tracker, log, delivery_mode);
+                Check(limited_tracker->EndFrame().IsHeld(402U), "unrelated movement remains held across frames");
+
+                // F11 has no profile mapping or tracker action. It still uses
+                // the single event budget before the mapped B press arrives.
+                Check(PushKey(true, false, SDL_SCANCODE_F11) &&
+                          PushKey(true, false, SDL_SCANCODE_B), "queue budget debit then mapped press");
+                (void)profile_input.PumpEvents(*limited_tracker, log, delivery_mode);
+                const auto refused_press = limited_tracker->EndFrame();
+                Check(refused_press.accepted_event_count() == 1U &&
+                          refused_press.rejected_event_count() == 1U &&
+                          !refused_press.IsHeld(401U) && !refused_press.WasPressed(401U) &&
+                          refused_press.IsHeld(402U),
+                    "rejected mapped press rolls back source ownership and preserves movement");
+                Check(PushKey(true, false, SDL_SCANCODE_B), "retry mapped press in fresh budget");
+                (void)profile_input.PumpEvents(*limited_tracker, log, delivery_mode);
+                const auto retried = limited_tracker->EndFrame();
+                Check(retried.WasPressed(401U) && retried.IsHeld(401U) && retried.IsHeld(402U) &&
+                          retried.accepted_event_count() == 1U && retried.rejected_event_count() == 0U,
+                    "fresh mapped press succeeds after rejected ownership was rolled back");
+
+                Check(PushKey(false, false, SDL_SCANCODE_F11) &&
+                          PushKey(false, false, SDL_SCANCODE_B), "queue budget debit then final mapped release");
+                (void)profile_input.PumpEvents(*limited_tracker, log, delivery_mode);
+                const auto recovered_release = limited_tracker->EndFrame();
+                Check(recovered_release.accepted_event_count() == 1U &&
+                          recovered_release.rejected_event_count() == 1U &&
+                          recovered_release.WasReleased(401U) && !recovered_release.IsHeld(401U) &&
+                          recovered_release.IsHeld(402U) && !recovered_release.WasReleased(402U),
+                    "rejected final mapped release recovers only its exact destination");
+                Check(PushKey(true, false, SDL_SCANCODE_B), "mapped action presses after release recovery");
+                (void)profile_input.PumpEvents(*limited_tracker, log, delivery_mode);
+                Check(limited_tracker->EndFrame().WasPressed(401U),
+                    "recovered final release allows the next source press");
+                Check(PushEvent(lost), "clear one-event tracker sources");
+                (void)profile_input.PumpEvents(*limited_tracker, log, delivery_mode);
+                (void)limited_tracker->EndFrame();
+            }
+            Check(profile_input.SetBindingProfile(DefaultInputBindingProfile()),
+                "restore default profile after limited delivery tests");
+            (void)profile_input.PumpEvents(profile_tracker, log);
+            (void)profile_tracker.EndFrame();
+
             // Moved-from service fails closed on SetBindingProfile and exposes safe defaults.
             SdlInputService moved_profile_input = std::move(profile_input);
             Check(!profile_input.SetBindingProfile(DefaultInputBindingProfile()),

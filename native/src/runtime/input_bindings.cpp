@@ -80,7 +80,7 @@ struct KeyToken final
     std::string_view name;
 };
 
-constexpr std::array<KeyToken, 27U> kKeyTokens{{
+constexpr std::array<KeyToken, 51U> kKeyTokens{{
     {NeutralKeyCode::W, "W"},
     {NeutralKeyCode::A, "A"},
     {NeutralKeyCode::S, "S"},
@@ -108,6 +108,30 @@ constexpr std::array<KeyToken, 27U> kKeyTokens{{
     {NeutralKeyCode::Key0, "Key0"},
     {NeutralKeyCode::Key1, "Key1"},
     {NeutralKeyCode::Key2, "Key2"},
+    {NeutralKeyCode::B, "B"},
+    {NeutralKeyCode::C, "C"},
+    {NeutralKeyCode::G, "G"},
+    {NeutralKeyCode::H, "H"},
+    {NeutralKeyCode::I, "I"},
+    {NeutralKeyCode::J, "J"},
+    {NeutralKeyCode::K, "K"},
+    {NeutralKeyCode::L, "L"},
+    {NeutralKeyCode::M, "M"},
+    {NeutralKeyCode::N, "N"},
+    {NeutralKeyCode::O, "O"},
+    {NeutralKeyCode::P, "P"},
+    {NeutralKeyCode::T, "T"},
+    {NeutralKeyCode::U, "U"},
+    {NeutralKeyCode::X, "X"},
+    {NeutralKeyCode::Y, "Y"},
+    {NeutralKeyCode::Z, "Z"},
+    {NeutralKeyCode::Key3, "Key3"},
+    {NeutralKeyCode::Key4, "Key4"},
+    {NeutralKeyCode::Key5, "Key5"},
+    {NeutralKeyCode::Key6, "Key6"},
+    {NeutralKeyCode::Key7, "Key7"},
+    {NeutralKeyCode::Key8, "Key8"},
+    {NeutralKeyCode::Key9, "Key9"},
 }};
 
 struct MouseToken final
@@ -299,6 +323,24 @@ std::string_view LogicalInputActionName(const LogicalInputAction action) noexcep
         return "toggle_wireframe";
     case LogicalInputAction::PauseQuit:
         return "pause_quit";
+    case LogicalInputAction::Jump:
+        return "jump";
+    case LogicalInputAction::Sprint:
+        return "sprint";
+    case LogicalInputAction::Crouch:
+        return "crouch";
+    case LogicalInputAction::Reload:
+        return "reload";
+    case LogicalInputAction::ToggleCover:
+        return "toggle_cover";
+    case LogicalInputAction::ThrowProjectile:
+        return "throw_projectile";
+    case LogicalInputAction::ToggleMouseLook:
+        return "toggle_mouse_look";
+    case LogicalInputAction::SelectPrimary:
+        return "select_primary";
+    case LogicalInputAction::SelectSidearm:
+        return "select_sidearm";
     }
     return "unknown";
 }
@@ -391,6 +433,24 @@ InputBindingProfile DefaultInputBindingProfile() noexcept
         NeutralControlBinding::Gamepad(NeutralGamepadButton::Back));
     set(LogicalInputAction::PauseQuit, NeutralControlBinding::Key(NeutralKeyCode::Escape),
         NeutralControlBinding::Gamepad(NeutralGamepadButton::Start));
+    set(LogicalInputAction::Jump, NeutralControlBinding::Key(NeutralKeyCode::Space),
+        NeutralControlBinding::Unbound());
+    set(LogicalInputAction::Sprint, NeutralControlBinding::Key(NeutralKeyCode::LeftShift),
+        NeutralControlBinding::Unbound());
+    set(LogicalInputAction::Crouch, NeutralControlBinding::Key(NeutralKeyCode::LeftCtrl),
+        NeutralControlBinding::Unbound());
+    set(LogicalInputAction::Reload, NeutralControlBinding::Key(NeutralKeyCode::R),
+        NeutralControlBinding::Unbound());
+    set(LogicalInputAction::ToggleCover, NeutralControlBinding::Key(NeutralKeyCode::C),
+        NeutralControlBinding::Unbound());
+    set(LogicalInputAction::ThrowProjectile, NeutralControlBinding::Key(NeutralKeyCode::G),
+        NeutralControlBinding::Unbound());
+    set(LogicalInputAction::ToggleMouseLook, NeutralControlBinding::Key(NeutralKeyCode::M),
+        NeutralControlBinding::Unbound());
+    set(LogicalInputAction::SelectPrimary, NeutralControlBinding::Key(NeutralKeyCode::Key1),
+        NeutralControlBinding::Unbound());
+    set(LogicalInputAction::SelectSidearm, NeutralControlBinding::Key(NeutralKeyCode::Key2),
+        NeutralControlBinding::Unbound());
     return profile;
 }
 
@@ -632,6 +692,36 @@ std::expected<InputBindingProfile, InputBindingError> ParseInputBindingProfile(
                 "input profile control token is unrecognized"));
         }
         SlotRef(profile, *action, slot) = *control;
+    }
+
+    // The old 13-action schema could use controls now assigned to new actions.
+    // Only an entirely legacy document receives this compatibility treatment.
+    // Explicit new bindings always use the ordinary conflict validation below.
+    constexpr std::size_t kLegacyActions =
+        static_cast<std::size_t>(LogicalInputAction::PauseQuit) + 1U;
+    bool legacy = true;
+    for (std::size_t i = kLegacyActions * 2U; i < seen_keys.size(); ++i)
+        legacy = legacy && !seen_keys[i];
+    if (legacy)
+    {
+        for (std::size_t i = kLegacyActions; i < kLogicalInputActionCount; ++i)
+        {
+            for (const BindingSlot slot : {BindingSlot::Primary, BindingSlot::Secondary})
+            {
+                auto& added = SlotRef(profile, static_cast<LogicalInputAction>(i), slot);
+                if (!added.IsBound())
+                    continue;
+                for (std::size_t j = 0U; j < kLegacyActions; ++j)
+                {
+                    const auto& old = profile.actions[j];
+                    if (added == old.primary || added == old.secondary)
+                    {
+                        added = NeutralControlBinding::Unbound();
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     const auto valid = ValidateInputBindingProfile(profile);

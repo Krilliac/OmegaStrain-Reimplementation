@@ -8,6 +8,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -167,6 +168,54 @@ namespace
         return runtime::NeutralKeyCode::Key1;
     case static_cast<std::uint16_t>(SDL_SCANCODE_2):
         return runtime::NeutralKeyCode::Key2;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_B):
+        return runtime::NeutralKeyCode::B;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_C):
+        return runtime::NeutralKeyCode::C;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_G):
+        return runtime::NeutralKeyCode::G;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_H):
+        return runtime::NeutralKeyCode::H;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_I):
+        return runtime::NeutralKeyCode::I;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_J):
+        return runtime::NeutralKeyCode::J;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_K):
+        return runtime::NeutralKeyCode::K;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_L):
+        return runtime::NeutralKeyCode::L;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_M):
+        return runtime::NeutralKeyCode::M;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_N):
+        return runtime::NeutralKeyCode::N;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_O):
+        return runtime::NeutralKeyCode::O;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_P):
+        return runtime::NeutralKeyCode::P;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_T):
+        return runtime::NeutralKeyCode::T;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_U):
+        return runtime::NeutralKeyCode::U;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_X):
+        return runtime::NeutralKeyCode::X;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_Y):
+        return runtime::NeutralKeyCode::Y;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_Z):
+        return runtime::NeutralKeyCode::Z;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_3):
+        return runtime::NeutralKeyCode::Key3;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_4):
+        return runtime::NeutralKeyCode::Key4;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_5):
+        return runtime::NeutralKeyCode::Key5;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_6):
+        return runtime::NeutralKeyCode::Key6;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_7):
+        return runtime::NeutralKeyCode::Key7;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_8):
+        return runtime::NeutralKeyCode::Key8;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_9):
+        return runtime::NeutralKeyCode::Key9;
     default:
         return std::nullopt;
     }
@@ -233,6 +282,54 @@ namespace
         return static_cast<std::uint16_t>(SDL_SCANCODE_1);
     case runtime::NeutralKeyCode::Key2:
         return static_cast<std::uint16_t>(SDL_SCANCODE_2);
+    case runtime::NeutralKeyCode::B:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_B);
+    case runtime::NeutralKeyCode::C:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_C);
+    case runtime::NeutralKeyCode::G:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_G);
+    case runtime::NeutralKeyCode::H:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_H);
+    case runtime::NeutralKeyCode::I:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_I);
+    case runtime::NeutralKeyCode::J:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_J);
+    case runtime::NeutralKeyCode::K:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_K);
+    case runtime::NeutralKeyCode::L:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_L);
+    case runtime::NeutralKeyCode::M:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_M);
+    case runtime::NeutralKeyCode::N:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_N);
+    case runtime::NeutralKeyCode::O:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_O);
+    case runtime::NeutralKeyCode::P:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_P);
+    case runtime::NeutralKeyCode::T:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_T);
+    case runtime::NeutralKeyCode::U:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_U);
+    case runtime::NeutralKeyCode::X:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_X);
+    case runtime::NeutralKeyCode::Y:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_Y);
+    case runtime::NeutralKeyCode::Z:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_Z);
+    case runtime::NeutralKeyCode::Key3:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_3);
+    case runtime::NeutralKeyCode::Key4:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_4);
+    case runtime::NeutralKeyCode::Key5:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_5);
+    case runtime::NeutralKeyCode::Key6:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_6);
+    case runtime::NeutralKeyCode::Key7:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_7);
+    case runtime::NeutralKeyCode::Key8:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_8);
+    case runtime::NeutralKeyCode::Key9:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_9);
     }
     return std::nullopt;
 }
@@ -592,6 +689,98 @@ struct SdlInputService::Impl
         }
     }
 
+    // Keep modal filtering scratch off the event-pump stack and cover the
+    // entire configurable input budget. Only the populated prefix is read.
+    std::array<runtime::InputEvent, runtime::InputTracker::kMaxEventsPerFrameLimit> pending{};
+    std::array<bool, runtime::InputTracker::kMaxEventsPerFrameLimit> pending_removal{};
+
+    // Main-thread ownership for the two source slots of each custom action.
+    // Several slots may emit the same canonical physical control. Publish only
+    // its first press and final release. Default/raw paths retain event counts.
+    std::array<std::optional<runtime::InputEvent>, runtime::kLogicalInputActionCount * 2U>
+        mapped_down{};
+
+    void ClearMappedControls() noexcept { mapped_down.fill(std::nullopt); }
+
+    [[nodiscard]] bool OwnsDestination(const runtime::InputEvent& event) const noexcept
+    {
+        return std::any_of(mapped_down.begin(), mapped_down.end(), [&](const auto& held) {
+            return held && held->device == event.device && held->code == event.code;
+        });
+    }
+
+    [[nodiscard]] std::optional<runtime::InputEvent> RemapOwned(
+        const runtime::InputEvent& raw) noexcept
+    {
+        const auto mapped = RemapInputEvent(raw, binding_profile, uses_default_profile);
+        if (!mapped || uses_default_profile)
+            return mapped;
+        const auto neutral = InputEventToNeutralControl(raw);
+        const auto match = neutral ? FindControlInProfile(binding_profile, *neutral) : std::nullopt;
+        if (!match)
+            return mapped;
+        const auto index = static_cast<std::size_t>(match->action) * 2U +
+            (match->slot == runtime::BindingSlot::Primary ? 0U : 1U);
+        auto& held = mapped_down[index];
+        if (raw.pressed)
+        {
+            if (held)
+                return std::nullopt;
+            const bool already_down = OwnsDestination(*mapped);
+            held = *mapped;
+            return already_down ? std::nullopt : mapped;
+        }
+        if (!held)
+            return std::nullopt;
+        auto released = *held;
+        held.reset();
+        released.pressed = false;
+        return OwnsDestination(released) ? std::nullopt : std::optional{released};
+    }
+
+    void Deliver(runtime::InputTracker& input, const runtime::InputEvent& raw)
+    {
+        const auto mapped = RemapOwned(raw);
+        if (!mapped || input.PushEvent(*mapped) || uses_default_profile)
+            return;
+        // Keep the host's slot accounting aligned with a budget-limited tracker.
+        // Undo an unaccepted press or reconcile the last rejected release.
+        if (raw.pressed)
+            (void)RemapOwned({raw.device, raw.code, false});
+        else
+            input.ResetControl(mapped->device, mapped->code);
+    }
+
+    void RemoveGamepadControls(runtime::InputTracker& input)
+    {
+        if (uses_default_profile)
+        {
+            input.ResetDevice(runtime::InputDevice::GamepadButton);
+            return;
+        }
+        for (std::size_t i = 0U; i < mapped_down.size(); ++i)
+        {
+            if (!mapped_down[i])
+                continue;
+            const auto& source = ProfileSlotAt(binding_profile, i);
+            if (source.device != runtime::NeutralControlDevice::GamepadButton)
+                continue;
+            if (const auto raw = NeutralControlToInputEvent(source, false))
+            {
+                if (const auto release = RemapOwned(*raw))
+                    input.ResetControl(release->device, release->code);
+            }
+        }
+        // Release unmanaged physical pad controls without resetting canonical
+        // pad destinations still owned by a keyboard or mouse profile slot.
+        for (const auto& binding : input.bindings().bindings())
+        {
+            const runtime::InputEvent release{binding.device, binding.code, false};
+            if (binding.device == runtime::InputDevice::GamepadButton && !OwnsDestination(release))
+                input.ResetControl(binding.device, binding.code);
+        }
+    }
+
     bool subsystem_initialized = false;
     bool gamepad_enabled = false;
     SDL_Gamepad* gamepad = nullptr;
@@ -638,6 +827,7 @@ bool SdlInputService::SetBindingProfile(
         return false;
     if (profile != impl_->binding_profile)
     {
+        impl_->ClearMappedControls();
         impl_->binding_profile = profile;
         impl_->uses_default_profile = (profile == DefaultProfile());
         impl_->pending_control_reset = true;
@@ -653,17 +843,39 @@ const runtime::InputBindingProfile& SdlInputService::BindingProfile()
     return impl_->binding_profile;
 }
 
+std::optional<std::uint16_t> SdlInputService::KeyboardScancode(
+    const runtime::NeutralKeyCode key) noexcept
+{
+    return NeutralKeyToSdlScancode(key);
+}
+
 InputPumpResult SdlInputService::PumpEvents(
-    runtime::InputTracker& input, runtime::LogService& log)
+    runtime::InputTracker& input, runtime::LogService& log, const ControlsInputMode mode)
 {
     InputPumpResult result;
     if (!impl_)
         return result;
     if (impl_->pending_control_reset)
     {
+        impl_->ClearMappedControls();
         input.ResetAllControls();
         impl_->right_mouse_down = false;
         impl_->pending_control_reset = false;
+    }
+    // Gameplay mode defers neutral events until F2 has been ruled out for this
+    // entire pump. Reuse startup scratch. Overflow drops the batch and
+    // resets held controls instead of publishing a partially ordered frame.
+    auto& pending = impl_->pending;
+    auto& pending_removal = impl_->pending_removal;
+    std::size_t pending_count = 0U;
+    bool suppress = mode == ControlsInputMode::Browsing || mode == ControlsInputMode::Capturing;
+    bool disarmed = false;
+    if (suppress)
+    {
+        impl_->ClearMappedControls();
+        input.ResetAllControls();
+        input.ClearPointerPosition();
+        impl_->right_mouse_down = false;
     }
     SDL_Event event{};
     while (SDL_PollEvent(&event))
@@ -688,6 +900,7 @@ InputPumpResult SdlInputService::PumpEvents(
         }
         else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST)
         {
+            impl_->ClearMappedControls();
             input.ResetAllControls();
             input.ClearPointerPosition();
             impl_->right_mouse_down = false;
@@ -707,11 +920,90 @@ InputPumpResult SdlInputService::PumpEvents(
             SDL_CloseGamepad(impl_->gamepad);
             impl_->gamepad = nullptr;
             impl_->gamepad_id = 0;
-            input.ResetDevice(runtime::InputDevice::GamepadButton);
+            if (mode == ControlsInputMode::Gameplay && !impl_->uses_default_profile)
+            {
+                // Reconcile ownership in event order after modal filtering. A
+                // keyboard press earlier in this pump can own the destination
+                // before a pad sharing that destination is disconnected.
+                if (pending_count == pending.size())
+                {
+                    suppress = true;
+                    pending_count = 0U;
+                }
+                else
+                    pending_removal[pending_count++] = true;
+            }
+            else
+            {
+                impl_->RemoveGamepadControls(input);
+                if (mode == ControlsInputMode::Gameplay)
+                {
+                    auto end = std::remove_if(pending.begin(), pending.begin() + pending_count,
+                        [](const runtime::InputEvent& queued) {
+                            return queued.device == runtime::InputDevice::GamepadButton;
+                        });
+                    pending_count = static_cast<std::size_t>(end - pending.begin());
+                }
+            }
             log.Info("input",
                 "closed removed primary SDL gamepad " + std::to_string(removed_id));
             impl_->OpenFirstAvailable(&log);
         }
+
+        const bool fresh_key = event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat;
+        const bool fresh_mouse = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+        if (mode != ControlsInputMode::Disabled && result.window_focus_lost)
+        {
+            disarmed = true;
+            suppress = true;
+            pending_count = 0U;
+            result.controls_command = mode == ControlsInputMode::Capturing
+                ? ControlsCommand::Cancel : ControlsCommand::None;
+            result.captured_binding = {};
+        }
+        if (!disarmed && !screenshot_key_event &&
+            result.controls_command == ControlsCommand::None)
+        {
+            if (mode == ControlsInputMode::Gameplay && fresh_key &&
+                event.key.scancode == SDL_SCANCODE_F2)
+            {
+                result.controls_command = ControlsCommand::Open;
+                suppress = true;
+            }
+            else if (mode == ControlsInputMode::Browsing && fresh_key)
+            {
+                switch (event.key.scancode)
+                {
+                case SDL_SCANCODE_F2:
+                case SDL_SCANCODE_ESCAPE: result.controls_command = ControlsCommand::Close; break;
+                case SDL_SCANCODE_UP: result.controls_command = ControlsCommand::Previous; break;
+                case SDL_SCANCODE_DOWN: result.controls_command = ControlsCommand::Next; break;
+                case SDL_SCANCODE_LEFT:
+                case SDL_SCANCODE_RIGHT: result.controls_command = ControlsCommand::OtherColumn; break;
+                case SDL_SCANCODE_RETURN: result.controls_command = ControlsCommand::Capture; break;
+                case SDL_SCANCODE_DELETE: result.controls_command = ControlsCommand::Clear; break;
+                case SDL_SCANCODE_F8: result.controls_command = ControlsCommand::Save; break;
+                case SDL_SCANCODE_F9: result.controls_command = ControlsCommand::Defaults; break;
+                default: break;
+                }
+            }
+            else if (mode == ControlsInputMode::Capturing && (fresh_key || fresh_mouse))
+            {
+                if (fresh_key && (event.key.scancode == SDL_SCANCODE_ESCAPE ||
+                                    event.key.scancode == SDL_SCANCODE_F2))
+                    result.controls_command = ControlsCommand::Cancel;
+                else
+                {
+                    const auto raw = TranslateInputEvent(event, impl_->gamepad_id);
+                    const auto binding = raw ? InputEventToNeutralControl(*raw) : std::nullopt;
+                    result.controls_command = binding ? ControlsCommand::Bind : ControlsCommand::Unsupported;
+                    if (binding)
+                        result.captured_binding = *binding;
+                }
+            }
+        }
+        if (suppress)
+            continue;
 
         std::optional<runtime::PointerPositionQ16> pointer_position;
         if (event.type == SDL_EVENT_MOUSE_MOTION)
@@ -749,14 +1041,46 @@ InputPumpResult SdlInputService::PumpEvents(
             if (const auto translated =
                     TranslateInputEvent(event, impl_->gamepad_id))
             {
-                if (const auto remapped = RemapInputEvent(
-                        *translated, impl_->binding_profile,
-                        impl_->uses_default_profile))
+                if (mode == ControlsInputMode::Gameplay)
                 {
-                    const auto accepted = input.PushEvent(*remapped);
-                    (void)accepted;
+                    if (pending_count == pending.size())
+                    {
+                        suppress = true;
+                        pending_count = 0U;
+                    }
+                    else
+                    {
+                        pending_removal[pending_count] = false;
+                        pending[pending_count++] = *translated;
+                    }
+                }
+                else
+                {
+                    impl_->Deliver(input, *translated);
                 }
             }
+        }
+    }
+    if (suppress)
+    {
+        impl_->ClearMappedControls();
+        input.ResetAllControls();
+        input.ClearPointerPosition();
+        impl_->right_mouse_down = false;
+        result.mouse_delta_x = 0.0F;
+        result.mouse_delta_y = 0.0F;
+        result.keyboard_or_mouse_pressed = false;
+    }
+    else
+    {
+        for (std::size_t i = 0U; i < pending_count; ++i)
+        {
+            if (pending_removal[i])
+            {
+                impl_->RemoveGamepadControls(input);
+                continue;
+            }
+            impl_->Deliver(input, pending[i]);
         }
     }
     result.right_mouse_held = impl_->right_mouse_down;

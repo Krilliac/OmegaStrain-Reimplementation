@@ -2,8 +2,10 @@
 
 #include "omega/runtime/input_bindings.h"
 
+#include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace omega::runtime
@@ -16,8 +18,19 @@ namespace omega::app
 {
 class SdlPlatformService;
 
+// Main-thread modal policy and value-only editor command results. They own no
+// resources and remain valid after the event queue has been drained.
+enum class ControlsInputMode { Disabled, Gameplay, Browsing, Capturing };
+enum class ControlsCommand
+{
+    None, Open, Close, Previous, Next, OtherColumn, Capture, Clear, Save, Defaults,
+    Cancel, Bind, Unsupported,
+};
+
 struct InputPumpResult
 {
+    ControlsCommand controls_command = ControlsCommand::None;
+    runtime::NeutralControlBinding captured_binding{};
     bool quit_requested = false;
     // True only when this pump consumed a fresh physical keyboard or mouse
     // button press. Releases, key-repeat events, pointer motion, and gamepad
@@ -68,10 +81,15 @@ public:
     // (initialized to DefaultInputBindingProfile()).
     [[nodiscard]] const runtime::InputBindingProfile& BindingProfile() const noexcept;
 
+    // [any thread; reentrant] Pure lookup with no allocation or SDL calls.
+    [[nodiscard]] static std::optional<std::uint16_t> KeyboardScancode(
+        runtime::NeutralKeyCode key) noexcept;
+
     // [main thread] Owns the SDL event queue, translating neutral controls into the borrowed
     // tracker. OmegaApp owns frame closure and quit-action policy.
     [[nodiscard]] InputPumpResult PumpEvents(
-        runtime::InputTracker& input, runtime::LogService& log);
+        runtime::InputTracker& input, runtime::LogService& log,
+        ControlsInputMode mode = ControlsInputMode::Disabled);
 
 private:
     struct Impl;

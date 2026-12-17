@@ -2713,3 +2713,21 @@ frame 40 of 48 only the TORONTO1 view changed below the HUD in this comparison.
 The same TORONTO1 and MINSK captures matched between ISO and extracted-directory
 runs. Keep all images outside the repository. Automatic diagnostic starts, the
 proxy character and the diagnostic HUD are separate from original mission fidelity.
+
+## Wave 20 native PC input (E-0159, 2026-12-17)
+
+Open [PC controls](PC-Controls.md) for the default keys and profile example.
+During offline 3D diagnostic play, press F2, select an action using the arrow
+keys and press Enter to bind a key or mouse button. F8 saves and applies the
+draft. Binding conflicts and failed saves leave the active controls intact.
+Secondary bindings remain available through the profile file.
+
+MSVC Debug and Release builds passed 171 and 172 CTests respectively. Local
+Direct3D 12 launches on the owner's disc still passed all 18 level checks.
+An isolated SDL event run on the native app exercised conflict feedback,
+saving a new Jump key and returning to the mounted view. User settings and
+captures remain outside version control.
+
+The viewer still uses diagnostic actor proxies and a project-authored HUD.
+The level checks do not prove mission placement, full visual coverage or
+controller-axis support. Those require separate runtime evidence.

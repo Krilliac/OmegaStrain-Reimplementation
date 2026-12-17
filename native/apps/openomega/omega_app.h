@@ -760,6 +760,15 @@ private:
 
         runtime::InputBindingProfile input_profile{};
         bool input_profile_conflict_free = false;
+        // Coalesce taps between fixed simulation steps. These belong to this
+        // presentation only and never travel in a checkpoint or level switch.
+        struct PendingPresses
+        {
+            bool jump = false;
+            bool cover = false;
+            bool throw_item = false;
+            bool fire = false;
+        } pending_presses{};
 
         std::optional<runtime::AudioMixer> audio_mixer{};
         runtime::AudioClipHandle fire_cue_clip{};
@@ -1084,6 +1093,19 @@ private:
         }
     };
 
+    // Allocated only while F2 is open. Editing a draft keeps failed saves and
+    // discarded changes separate from the live SDL bindings.
+    struct PcControlsPanel final
+    {
+        runtime::InputBindingProfile draft{};
+        std::size_t selected = 0U;
+        bool capturing = false;
+        std::string status;
+        std::vector<std::byte> pixels;
+        runtime::RenderTextureHandle texture{};
+        runtime::RenderDrawList draw_list{};
+    };
+
     // Heap-owned telemetry, canonical-viewer HUD scratch, briefing-room session,
     // and interactive-controls editor state. Indirection keeps FrameTimeTracker
     // and panel models out of OmegaApp value/expected stack storage; allocated
@@ -1096,6 +1118,7 @@ private:
         std::vector<std::byte> canonical_viewer_hud_pixels{};
         BriefingRoomSession briefing_room_session{};
         InteractiveControlsEditor controls_editor{};
+        std::unique_ptr<PcControlsPanel> pc_controls;
         std::optional<std::filesystem::path> resolved_input_profile_path{};
         // Heap-owned per-frame packet scratch allocated once at startup so
         // RunLoop keeps the 60+ KB RenderFramePacket off the call stack while
@@ -1241,6 +1264,10 @@ private:
     // [game/main/render thread; no concurrent use] Clears commands before releasing exact resident
     // generations in reverse upload order. The host remains the final cleanup authority.
     void ReleaseDiagnosticScenePresentation() noexcept;
+    // [game thread] Local PC input editor. Never consumes replay or movie input.
+    [[nodiscard]] bool RefreshPcControls();
+    void HandlePcControls(const InputPumpResult& events);
+    void ClosePcControls() noexcept;
     void ReleaseDiagnosticScenePresentation(
         std::unique_ptr<DiagnosticScenePresentation>& presentation) noexcept;
 

@@ -437,6 +437,24 @@ void AppendClampedUnsigned(char *const dst, std::size_t &length, const std::size
         return "WIREFRAME";
     case runtime::LogicalInputAction::PauseQuit:
         return "PAUSE QUIT";
+    case runtime::LogicalInputAction::Jump:
+        return "JUMP";
+    case runtime::LogicalInputAction::Sprint:
+        return "SPRINT";
+    case runtime::LogicalInputAction::Crouch:
+        return "CROUCH";
+    case runtime::LogicalInputAction::Reload:
+        return "RELOAD";
+    case runtime::LogicalInputAction::ToggleCover:
+        return "TOGGLE COVER";
+    case runtime::LogicalInputAction::ThrowProjectile:
+        return "THROW";
+    case runtime::LogicalInputAction::ToggleMouseLook:
+        return "MOUSE LOOK";
+    case runtime::LogicalInputAction::SelectPrimary:
+        return "PRIMARY SLOT";
+    case runtime::LogicalInputAction::SelectSidearm:
+        return "SIDEARM SLOT";
     }
     return "UNKNOWN";
 }

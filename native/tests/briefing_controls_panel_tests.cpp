@@ -1,4 +1,7 @@
 #include "briefing_controls_panel.h"
+#include "pc_controls_view.h"
+
+#include <algorithm>
 
 #include "omega/persistence/save_database.h"
 #include "omega/profiles/campaign_progress.h"
@@ -627,6 +630,54 @@ void TestBuildMountedLevelBriefingScenes()
     }
 }
 
+void TestPcControlsRaster()
+{
+    constexpr std::size_t bytes = 640U * 448U * 4U;
+    const auto glyph = [](const char ch) noexcept {
+        return ch == ' ' ? std::array<std::uint8_t, 7U>{}
+                         : std::array<std::uint8_t, 7U>{31U, 17U, 17U, 17U, 17U, 17U, 31U};
+    };
+    const auto profile = DefaultInputBindingProfile();
+    std::vector<std::byte> image(bytes + 8U, std::byte{0xA5U});
+    omega::app::RasterizePcControls(image, profile, 0U, false, false, "READY", glyph);
+    Check(std::all_of(image.begin() + bytes, image.end(),
+              [](const auto b) { return b == std::byte{0xA5U}; }),
+        "controls raster preserves trailing bytes");
+    bool opaque = true;
+    for (std::size_t i = 3U; i < bytes; i += 4U)
+        opaque = opaque && image[i] == std::byte{255U};
+    Check(opaque, "controls panel writes a full opaque 640 by 448 frame");
+    auto second = image;
+    omega::app::RasterizePcControls(second, profile, 0U, false, false, "READY", glyph);
+    Check(second == image, "controls raster is deterministic for identical state");
+    omega::app::RasterizePcControls(second, profile, 999U, true, true, "READY", glyph);
+    auto clamped = image;
+    omega::app::RasterizePcControls(clamped, profile, 15U, true, true, "READY", glyph);
+    Check(second == clamped && second != image,
+        "controls capture state is distinct and selection clamps to the final action");
+    auto short_buffer = std::span<std::byte>{image}.first(bytes - 1U);
+    omega::app::RasterizePcControls(short_buffer, profile, 8U, true, true, "TEST", glyph);
+    auto original = image;
+    omega::app::RasterizePcControls(original, profile, 0U, false, false, "READY", glyph);
+    Check(original == image, "short controls buffers are unchanged");
+    const auto labels_ok = [](const NeutralKeyCode code) {
+        return FormatBindingDisplayToken(NeutralControlBinding::Key(code)) != "INVALID";
+    };
+    Check(labels_ok(NeutralKeyCode::B) && labels_ok(NeutralKeyCode::C) &&
+              labels_ok(NeutralKeyCode::G) && labels_ok(NeutralKeyCode::H) &&
+              labels_ok(NeutralKeyCode::I) && labels_ok(NeutralKeyCode::J) &&
+              labels_ok(NeutralKeyCode::K) && labels_ok(NeutralKeyCode::L) &&
+              labels_ok(NeutralKeyCode::M) && labels_ok(NeutralKeyCode::N) &&
+              labels_ok(NeutralKeyCode::O) && labels_ok(NeutralKeyCode::P) &&
+              labels_ok(NeutralKeyCode::T) && labels_ok(NeutralKeyCode::U) &&
+              labels_ok(NeutralKeyCode::X) && labels_ok(NeutralKeyCode::Y) &&
+              labels_ok(NeutralKeyCode::Z) && labels_ok(NeutralKeyCode::Key3) &&
+              labels_ok(NeutralKeyCode::Key4) && labels_ok(NeutralKeyCode::Key5) &&
+              labels_ok(NeutralKeyCode::Key6) && labels_ok(NeutralKeyCode::Key7) &&
+              labels_ok(NeutralKeyCode::Key8) && labels_ok(NeutralKeyCode::Key9),
+        "all appended keyboard codes have display tokens");
+}
+
 void TestInteractiveControlsEditorCyclingAndReset()
 {
     InteractiveControlsEditor editor;
@@ -655,11 +706,11 @@ void TestInteractiveControlsEditorCyclingAndReset()
     for (std::size_t step = 0U; step < kLogicalInputActionCount + 3U; ++step)
         editor.SelectNextAction();
     Check(editor.selected_action_index() == kLogicalInputActionCount - 1U &&
-              editor.selected_action() == LogicalInputAction::PauseQuit,
+              editor.selected_action() == LogicalInputAction::SelectSidearm,
           "SelectNextAction clamps at kLogicalInputActionCount - 1");
     editor.SelectPreviousAction();
     Check(editor.selected_action_index() == kLogicalInputActionCount - 2U &&
-              editor.selected_action() == LogicalInputAction::ToggleWireframe,
+              editor.selected_action() == LogicalInputAction::SelectPrimary,
           "SelectPreviousAction decrements from final action cleanly");
     editor.SelectNextAction();
     Check(!editor.SelectAction(kLogicalInputActionCount) &&
@@ -822,6 +873,7 @@ int main()
     TestBriefingRoomRefreshFromStore();
     TestBriefingRoomSetScenesValidation();
     TestBuildMountedLevelBriefingScenes();
+    TestPcControlsRaster();
     TestInteractiveControlsEditorCyclingAndReset();
     TestInteractiveControlsEditorFilePersistenceAndSecurity();
 

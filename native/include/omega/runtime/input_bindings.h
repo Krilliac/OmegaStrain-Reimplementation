@@ -34,10 +34,19 @@ enum class LogicalInputAction : std::uint8_t
     PrevPage,
     ToggleWireframe,
     PauseQuit,
+    Jump,
+    Sprint,
+    Crouch,
+    Reload,
+    ToggleCover,
+    ThrowProjectile,
+    ToggleMouseLook,
+    SelectPrimary,
+    SelectSidearm,
 };
 
 inline constexpr std::size_t kLogicalInputActionCount =
-    static_cast<std::size_t>(LogicalInputAction::PauseQuit) + 1U;
+    static_cast<std::size_t>(LogicalInputAction::SelectSidearm) + 1U;
 
 enum class BindingSlot : std::uint8_t
 {
@@ -83,6 +92,30 @@ enum class NeutralKeyCode : std::uint16_t
     Key0,
     Key1,
     Key2,
+    B,
+    C,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    T,
+    U,
+    X,
+    Y,
+    Z,
+    Key3,
+    Key4,
+    Key5,
+    Key6,
+    Key7,
+    Key8,
+    Key9,
 };
 
 enum class NeutralMouseButton : std::uint16_t
@@ -263,7 +296,8 @@ void ResetToDefaults(InputBindingProfile& profile) noexcept;
 // [any thread; reentrant] Strict fail-closed parser for canonical key=value input binding
 // profiles. Starts from DefaultInputBindingProfile() and applies every present key. Rejects
 // non-ASCII bytes, oversized input or lines, unknown keys or control tokens, duplicate keys,
-// malformed lines, and resulting binding conflicts.
+// malformed lines, and resulting binding conflicts. Legacy profiles with no new action keys
+// retain old custom controls by clearing only newly introduced default slots that collide.
 [[nodiscard]] std::expected<InputBindingProfile, InputBindingError> ParseInputBindingProfile(
     std::string_view text) noexcept;
 
