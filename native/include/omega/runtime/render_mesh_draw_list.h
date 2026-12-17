@@ -14,7 +14,9 @@
 
 namespace omega::runtime
 {
-inline constexpr std::size_t kMaximumRenderMeshDrawsPerFrame = 512U;
+// The largest measured mounted scene asks for 715 material batches before
+// local actors and overlays. Keep the per-frame packet bounded and inline.
+inline constexpr std::size_t kMaximumRenderMeshDrawsPerFrame = 768U;
 
 // Project-owned constant mesh color. All byte combinations are valid and assign no retail material,
 // lighting, blending, or color-space semantics.

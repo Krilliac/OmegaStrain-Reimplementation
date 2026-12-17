@@ -11,6 +11,7 @@
 #include "omega/retail/frontend_tdx_decoder.h"
 #include "omega/retail/pop_level_manifest_decoder.h"
 #include "omega/retail/retail_string_table_decoder.h"
+#include "omega/retail/skas_text_envelope_decoder.h"
 #include "omega/retail/vag_adpcm_decoder.h"
 #include "omega/retail/vum_material_catalog_decoder.h"
 #include "omega/vfs/virtual_file_system.h"
@@ -3671,6 +3672,80 @@ GameDataService::LoadLevelVisualGeometryDiagnostic(
     }
 
     return report;
+}
+
+namespace
+{
+[[nodiscard]] ModelMemberDiscoveryLimits ModelInspectionLimits(
+    const GameDataServiceConfig& config) noexcept
+{
+    ModelMemberDiscoveryLimits limits;
+    const auto& decode = config.decode_limits;
+    limits.maximum_total_read_bytes = std::min(limits.maximum_total_read_bytes, decode.maximum_input_bytes);
+    limits.maximum_total_output_bytes = std::min(limits.maximum_total_output_bytes, decode.maximum_output_bytes);
+    limits.maximum_total_items = std::min(limits.maximum_total_items, decode.maximum_items);
+    limits.maximum_read_bytes_per_candidate =
+        std::min(limits.maximum_read_bytes_per_candidate, decode.maximum_input_bytes);
+    limits.maximum_hog_directory_bytes = config.maximum_data_hog_bytes;
+    limits.maximum_nested_hog_bytes = config.maximum_nested_hog_bytes;
+    limits.decoder_limits = decode;
+    // Match the existing asset inventory policy. At the generic string
+    // default use each format's ordinary ceiling. SKAS alone needs a larger
+    // envelope, and TightenedDecoderLimits still clamps all other formats.
+    // Non-default caller limits remain explicit, including smaller ones.
+    if (decode.maximum_string_bytes == asset::DecodeLimits{}.maximum_string_bytes)
+    {
+        limits.decoder_limits->maximum_string_bytes =
+            retail::DefaultSkasDecodeLimits().maximum_string_bytes;
+    }
+    return limits;
+}
+} // namespace
+
+std::expected<MountedModelInventory, GameDataError> GameDataService::InspectLevelModels(
+    const std::string_view level_code) const
+{
+    if (!impl_)
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    auto normalized = NormalizeLevelCode(level_code);
+    if (!normalized)
+        return std::unexpected(normalized.error());
+    const std::string root = "GAMEDATA/" + *normalized;
+    if (!impl_->files.Contains(root + "/DATA.POP") && !impl_->files.Contains(root + "/DATA.HOG") &&
+        !impl_->files.Contains(root + "/TEX.HOG") && !impl_->files.Contains(root + "/MAPTEX.HOG"))
+        return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+            "level is unavailable for model inspection"));
+    auto inventory = InspectMountedModels(impl_->files, root, ModelInspectionLimits(impl_->config));
+    if (!inventory)
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "unable to inspect mounted level model containers"));
+    return *inventory;
+}
+
+std::expected<MountedModelInventory, GameDataError> GameDataService::InspectCommonModels() const
+{
+    if (!impl_)
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    constexpr std::string_view prefix = "GAMEDATA/COMMON/";
+    {
+        const auto entries = impl_->files.ListFileEntries("GAMEDATA/COMMON", 4096U);
+        if (!entries)
+            return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                "unable to enumerate common model scope"));
+        if (!std::ranges::any_of(*entries, [prefix](const vfs::VfsFileEntry& entry) {
+                return entry.game_path.starts_with(prefix) && entry.game_path.size() > prefix.size();
+            }))
+            return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+                "common model scope is unavailable"));
+    }
+    const auto inventory = InspectMountedModels(
+        impl_->files, "GAMEDATA/COMMON", ModelInspectionLimits(impl_->config));
+    if (!inventory)
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "unable to inspect mounted common model containers"));
+    return *inventory;
 }
 
 std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudioClips(

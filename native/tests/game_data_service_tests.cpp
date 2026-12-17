@@ -724,6 +724,159 @@ LoadContentWithLimits(const std::filesystem::path& root,
     return service->LoadLevelContent(manifest);
 }
 
+// Synchronous fixture owner: borrows root, owns each service and result, and removes only its
+// two synthetic subtrees before returning. No shared state or thread affinity beyond Check().
+void RunModelInspectionServiceLimitTests(const std::filesystem::path& root)
+{
+    using omega::content::GameDataErrorCode;
+    using omega::content::GameDataService;
+    using omega::content::GameDataServiceConfig;
+    const auto level_root = root / "GAMEDATA" / "MODTEST";
+    const auto common_root = root / "GAMEDATA" / "COMMON";
+    {
+        auto service = GameDataService::Open({.root = root});
+        Check(service.has_value(), "model scope absence fixture opens");
+        if (service)
+        {
+            CheckError(service->InspectCommonModels(), GameDataErrorCode::MissingRequiredFile,
+                "absent common scope is unavailable");
+            CheckError(service->InspectLevelModels("MODTEST"), GameDataErrorCode::MissingRequiredFile,
+                "absent level scope is unavailable");
+            CheckError(service->InspectLevelModels("../MODTEST"), GameDataErrorCode::InvalidLevelCode,
+                "model inspection rejects invalid level codes");
+        }
+    }
+    std::error_code error;
+    std::filesystem::create_directories(level_root, error);
+    Check(!error, "model level fixture directory is created");
+    std::filesystem::create_directories(common_root, error);
+    Check(!error && WriteText(level_root / "DATA.POP", "synthetic") &&
+              WriteText(common_root / "README.TXT", "synthetic"),
+        "present empty model scopes are created");
+    {
+        auto service = GameDataService::Open({.root = root});
+        Check(service.has_value(), "empty model scope fixture opens");
+        if (service)
+        {
+            const auto level = service->InspectLevelModels("modtest");
+            const auto common = service->InspectCommonModels();
+            Check(level && common && level->candidates == 0 && common->candidates == 0 &&
+                      !level->truncated && !common->truncated,
+                "present scopes with no models return complete empty inventories");
+        }
+    }
+    // Same deterministic structural SKM envelope as the standalone model-member tests.
+    std::vector<std::byte> model(160U, std::byte{0});
+    model[0] = std::byte{2};
+    model[1] = std::byte{3};
+    model[2] = std::byte{4};
+    model[3] = std::byte{1};
+    model[4] = std::byte{5};
+    model[5] = std::byte{2};
+    for (const auto& scope : {level_root, common_root})
+        Check(WriteBytes(scope / "A.SKM", model) && WriteBytes(scope / "B.SKM", model),
+            "two model members are created per service scope");
+    for (unsigned limit_case = 0; limit_case < 5U; ++limit_case)
+    {
+        GameDataServiceConfig config{.root = root};
+        if (limit_case == 1U)
+            config.decode_limits.maximum_input_bytes = model.size();
+        else if (limit_case == 2U)
+            config.decode_limits.maximum_input_bytes = 0;
+        else if (limit_case == 3U)
+            config.decode_limits.maximum_output_bytes = 0;
+        else if (limit_case == 4U)
+            config.decode_limits.maximum_items = 0;
+        auto service = GameDataService::Open(std::move(config));
+        Check(service.has_value(), "service with model inspection limits opens");
+        if (!service)
+            continue;
+        for (const auto& inventory :
+            {service->InspectLevelModels("MODTEST"), service->InspectCommonModels()})
+        {
+            Check(inventory.has_value(), "bounded model inspection returns an inventory");
+            if (!inventory)
+                continue;
+            const auto expected_models = limit_case == 0U ? 2U : limit_case == 1U ? 1U : 0U;
+            Check(inventory->skm == expected_models && inventory->truncated == (limit_case != 0U),
+                "both service scopes enforce zero and cumulative tighter model limits");
+        }
+    }
+    for (const auto& scope : {level_root, common_root})
+        Check(WriteBytes(scope / "DATA.HOG", MakeHog({HogMember{"C.SKM", model}})),
+            "nested model archive fixture is created");
+    for (const bool deny_nesting : {false, true})
+    {
+        GameDataServiceConfig config{.root = root};
+        config.maximum_nested_hog_bytes = 1U;
+        if (deny_nesting)
+            config.decode_limits.maximum_nesting_depth = 0;
+        auto service = GameDataService::Open(std::move(config));
+        Check(service.has_value(), "metadata-only archive inspection fixture opens");
+        if (!service)
+            continue;
+        for (const auto& inventory :
+            {service->InspectLevelModels("MODTEST"), service->InspectCommonModels()})
+            Check(inventory && inventory->skm == (deny_nesting ? 2U : 3U) &&
+                      inventory->truncated == deny_nesting &&
+                      inventory->archive_skipped == (deny_nesting ? 1U : 0U),
+                "service nesting limits tighten ranged inspection without a whole-HOG size cap");
+    }
+    const auto inner = MakeHog({HogMember{"N.SKM", model}});
+    const auto outer = MakeHog({HogMember{"CHILD.HOG", inner}});
+    const auto prefix_bytes = outer.size() - inner.size();
+    for (const auto& scope : {level_root, common_root})
+        Check(WriteBytes(scope / "DATA.HOG", outer), "nested inventory archive installed");
+    for (unsigned which = 0; which != 3U; ++which)
+    {
+        GameDataServiceConfig config{.root = root};
+        config.maximum_data_hog_bytes = prefix_bytes - (which == 1U ? 1U : 0U);
+        config.maximum_nested_hog_bytes = inner.size() - (which == 2U ? 1U : 0U);
+        auto service = GameDataService::Open(std::move(config));
+        Check(service.has_value(), "bounded model service opens for both archive scopes");
+        if (!service)
+            continue;
+        for (const auto& inventory :
+            {service->InspectLevelModels("MODTEST"), service->InspectCommonModels()})
+        {
+            Check(inventory && inventory->skm == (which == 0U ? 3U : 2U) &&
+                      inventory->truncated == (which != 0U) &&
+                      inventory->archives == (which == 1U ? 1U : 2U) &&
+                      inventory->archive_skipped == (which == 0U ? 0U : 1U) &&
+                      inventory->archive_failures == 0U,
+                "ranged model reads honor exact and one-short top directory and nested range limits");
+        }
+    }
+    // A structurally valid SKAS envelope is always larger than the generic
+    // 4096-byte per-string ceiling. Retain its fixed format limit by default.
+    std::string envelope(5129U - (67U * 5U + 5U * 2U), 'X');
+    for (unsigned line = 0; line < 67U; ++line)
+        envelope += "K:V\r\n";
+    for (unsigned blank = 0; blank < 5U; ++blank)
+        envelope += "\r\n";
+    envelope.append(3U, '\0');
+    Check(envelope.size() == 5132U && WriteBytes(common_root / "ANIM.SKAS", Bytes(envelope)),
+        "synthetic shared text envelope installed");
+    for (const std::uint32_t text_limit : {4096U, 4095U, 5128U, 5129U})
+    {
+        GameDataServiceConfig config{.root = root};
+        config.decode_limits.maximum_string_bytes = text_limit;
+        auto service = GameDataService::Open(std::move(config));
+        Check(service.has_value(), "shared model string budget fixture opens");
+        if (!service)
+            continue;
+        const auto inventory = service->InspectCommonModels();
+        const bool accepted = text_limit == 4096U || text_limit == 5129U;
+        Check(inventory && inventory->skas == (accepted ? 1U : 0U) &&
+                  inventory->truncated == !accepted && inventory->failed == (accepted ? 0U : 1U),
+            "shared model string budgets preserve SKAS defaults and honor tighter limits");
+    }
+    std::filesystem::remove_all(level_root, error);
+    Check(!error, "model level fixture is removed");
+    std::filesystem::remove_all(common_root, error);
+    Check(!error, "model common fixture is removed");
+}
+
 void RunSourceResolverTests(const std::filesystem::path& root)
 {
     using Access = omega::content::GameDataServiceTestAccess;
@@ -2989,6 +3142,7 @@ int GameDataServiceFailureCount()
     Check(MakeValidTree(root), "synthetic NTSC-U-like data tree is created");
 
     RunSourceResolverTests(root);
+    RunModelInspectionServiceLimitTests(root);
 
     auto service = omega::content::GameDataService::Open({.root = root});
     Check(service.has_value(), "valid owner-supplied data tree opens");

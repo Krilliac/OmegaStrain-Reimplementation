@@ -204,6 +204,42 @@ def _validate_native_launch(
         if counts["decoded_cells"] > counts["total_cells"]:
             raise SmokeHarnessError("native visual cell counts inconsistent")
         scene["visual"] = {**counts, "vertex_lit": visual["vertex_lit"] == "yes"}
+    audio_prefix = " INFO sandbox_3d: level audio coverage"
+    audio_lines = [line.split(audio_prefix, 1)[1] for line in err_lines if audio_prefix in line]
+    if len(audio_lines) > 1:
+        raise SmokeHarnessError("native audio coverage summary ambiguous")
+    if audio_lines:
+        audio = re.fullmatch(
+            r": examined=([0-9]{1,10}) eligible=([0-9]{1,10}) bound=([0-9]{1,10}) "
+            r"truncated=(yes|no) read_failed=(yes|no)", audio_lines[0]
+        )
+        if audio is None:
+            raise SmokeHarnessError("native audio coverage summary malformed")
+        examined, eligible, bound = (int(audio[i]) for i in (1, 2, 3))
+        if not (bound <= min(eligible, 2) and eligible <= examined <= 32):
+            raise SmokeHarnessError("native audio coverage counts inconsistent")
+        scene["audio"] = {"examined": examined, "eligible": eligible, "bound": bound,
+            "truncated": audio[4] == "yes", "read_failed": audio[5] == "yes"}
+    material_prefix = " INFO sandbox_3d: level material coverage"
+    material_lines = [line.split(material_prefix, 1)[1] for line in err_lines if material_prefix in line]
+    if len(material_lines) > 1:
+        raise SmokeHarnessError("native material coverage summary ambiguous")
+    if material_lines:
+        materials = re.fullmatch(
+            r": requested=([0-9]{1,10}) resident=([0-9]{1,10}) "
+            r"meshes=([0-9]{1,10}) fallback=([0-9]{1,10})", material_lines[0]
+        )
+        if materials is None:
+            raise SmokeHarnessError("native material coverage summary malformed")
+        requested, resident, meshes, fallback = (int(materials[i]) for i in (1, 2, 3, 4))
+        # Requested counts distinct IDs, while fallback counts meshes, including
+        # meshes without an ID. Their difference cannot determine fallback.
+        if (scene.get("renderer") != "visual" or not 0 < resident <= requested <= meshes
+                or fallback > meshes or resident != scene["textures"]
+                or (visual_lines and meshes != counts["meshes"])):
+            raise SmokeHarnessError("native material coverage counts inconsistent")
+        scene["materials"] = {"requested": requested, "resident": resident,
+            "meshes": meshes, "fallback": fallback}
     return scene
 
 

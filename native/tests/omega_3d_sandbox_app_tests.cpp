@@ -7190,6 +7190,10 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                           clip_counts.first == 6U &&
                           clip_counts.second == 9U,
                     "W14-A raw-ISO multi-second dialogue VAG clips are rejected for cue binding with procedural fallbacks and zero leaked clip slots");
+                Check(snap.has_value() && snap->mounted_audio_examined == 2U &&
+                          snap->mounted_audio_eligible == 0U &&
+                          !snap->mounted_audio_truncated && !snap->mounted_audio_read_failed,
+                    "W14-A long-only archive reports successful coverage without eligible cues");
 
                 auto fired = app.StepSandbox3D({.fire_held = true}, 1.0F / 60.0F);
                 const auto after_fire = app.sandbox_3d_snapshot();
@@ -7249,6 +7253,83 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                           clip_counts.first == 6U &&
                           clip_counts.second == 9U,
                     "W14-A mixed archive skips long dialogue VAG and binds only the short <=0.45s SFX clip");
+                Check(snap.has_value() && snap->mounted_audio_examined == 2U &&
+                          snap->mounted_audio_eligible == 1U &&
+                          !snap->mounted_audio_truncated && !snap->mounted_audio_read_failed,
+                    "W14-A mixed archive reports one eligible cue in its complete catalog");
+                Access::ReleaseDiagnosticScene(app);
+            }
+        }
+
+        // Independent bounded-discovery regressions: ten spoken clips sort before
+        // either one or two short cues, beyond the initial eight-clip window.
+        for (const std::uint32_t short_count : {1U, 2U})
+        {
+            constexpr std::array<std::string_view, 10U> voice_names{
+                "A_VOICE_00.VAG", "A_VOICE_01.VAG", "A_VOICE_02.VAG",
+                "A_VOICE_03.VAG", "A_VOICE_04.VAG", "A_VOICE_05.VAG",
+                "A_VOICE_06.VAG", "A_VOICE_07.VAG", "A_VOICE_08.VAG",
+                "A_VOICE_09.VAG"};
+            std::vector<IsoHogMember> late_sfx_members;
+            for (const std::string_view name : voice_names)
+            {
+                late_sfx_members.push_back(IsoHogMember{
+                    .name = name,
+                    .payload = MakeIsoSyntheticVag(0x00U, 0x31U, kLongVagFrames)});
+            }
+            late_sfx_members.push_back(IsoHogMember{
+                .name = "B_SHORT_01.VAG",
+                .payload = MakeIsoSyntheticVag(0x02U, 0x52U, 4U)});
+            if (short_count == 2U)
+            {
+                late_sfx_members.push_back(IsoHogMember{
+                    .name = "B_SHORT_02.VAG",
+                    .payload = MakeIsoSyntheticVag(0x02U, 0x42U, 5U)});
+            }
+            SyntheticIsoDir late_root = iso_root;
+            late_root.subdirs[0U].subdirs[0U].files[4U].payload =
+                MakeIsoMultiMemberHog(late_sfx_members);
+            const std::filesystem::path late_iso_path = work_dir /
+                (short_count == 1U ? "synthetic_w14a_late_one_vag.iso"
+                                   : "synthetic_w14a_late_two_vag.iso");
+            Check(WriteFixtureBytes(late_iso_path, BuildSyntheticIso9660Image(late_root)),
+                "W14-A late short-cue ISO writes cleanly");
+            omega::runtime::LaunchOptions late_opts{};
+            late_opts.data_root = late_iso_path;
+            late_opts.level_code = "MINSK";
+            auto late_started = omega::runtime::StartContent(late_opts);
+            auto late_cfg = omega::runtime::ParseConfigText("");
+            Check(late_started.has_value() && late_cfg.has_value(),
+                "W14-A late short-cue ISO content initializes");
+            if (!late_started || !late_cfg)
+                continue;
+            const auto initial_audio = late_started->game_data->LoadLevelAudioClips("MINSK", 8U);
+            Check(initial_audio.has_value() && initial_audio->clips.size() == 8U &&
+                      initial_audio->truncated_by_max_clips &&
+                      std::all_of(initial_audio->clips.begin(), initial_audio->clips.end(),
+                          [](const omega::content::LevelAudioClipEntry& entry) {
+                              return entry.pcm.samples.size() ==
+                                  static_cast<std::size_t>(kLongVagFrames) * 28U;
+                          }),
+                "W14-A initial eight-clip window contains only long spoken clips and is truncated");
+            auto late_created = Access::CreateSandbox(std::move(*late_cfg), settings,
+                std::move(*late_started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(late_created.has_value(), "W14-A late short-cue ISO boots cleanly");
+            if (late_created)
+            {
+                auto app = std::move(*late_created);
+                const auto snap = app.sandbox_3d_snapshot();
+                const auto clip_counts = Access::SandboxAudioClipCounts(app);
+                Check(snap.has_value() && snap->uses_loaded_level_audio &&
+                          snap->mounted_audio_examined == 10U + short_count &&
+                          snap->mounted_audio_eligible == short_count &&
+                          snap->loaded_level_audio_clip_count == short_count &&
+                          !snap->mounted_audio_truncated && !snap->mounted_audio_read_failed &&
+                          clip_counts.first == 6U && clip_counts.second == 9U,
+                    short_count == 1U
+                        ? "W14-A discovery binds one late short cue and preserves procedural fallback"
+                        : "W14-A discovery binds two late short cues without leaked mixer slots");
                 Access::ReleaseDiagnosticScene(app);
             }
         }
@@ -7342,6 +7423,7 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
         auto cfg = omega::runtime::ParseConfigText("");
         Check(started.has_value() && cfg.has_value(),
             "W14-B material-matched VUM ISO StartContent and config initialize cleanly");
+        std::uint64_t single_vum_texture_budget = 0ULL;
         if (started && cfg)
         {
             // Visual source ordinals {0,1}, spatial nonempty ordinals {1,2}.
@@ -7362,6 +7444,15 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                 auto app = std::move(*created);
                 const auto gpu_before = Access::HostGpuSnapshot(app);
                 const auto snap = app.sandbox_3d_snapshot();
+                // Measure startup + mandatory HUD + both 32x32 RGBA uploads, then
+                // remove exactly one texture's bytes for the constrained rerun.
+                constexpr std::uint64_t kVumTextureBytes = 32ULL * 32ULL * 4ULL;
+                if (gpu_before.textures.resident_logical_bytes > kVumTextureBytes)
+                    single_vum_texture_budget =
+                        gpu_before.textures.resident_logical_bytes - kVumTextureBytes;
+                Check(snap && snap->requested_texture_count == 2U &&
+                          snap->fallback_visual_mesh_count == 0U,
+                    "W14-B fully resident VUM world requests two unique textures with no source mesh fallback");
                 Check(snap.has_value() &&
                           snap->uses_loaded_level_geometry &&
                           snap->uses_provisional_vum_visual_meshes &&
@@ -7389,6 +7480,119 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                           CountNonClearPixels(*frame) > 0U,
                     "W14-B ActiveMeshDrawList binds distinct GPU texture handles across VUM batches and 2-frame D3D12 render produces non-clear pixels");
 
+                // Mounted visual geometry uses world +X as screen-right at yaw zero.
+                // Reuse this flat-floor app so collision and GPU startup cannot mask input signs.
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                const auto mounted_frame = [&](const int milliseconds) {
+                    Access::SetNextRunElapsedOverride(app,
+                        std::chrono::milliseconds(milliseconds));
+                    Check(app.Run(1).has_value(), "W14-B mounted camera event frame runs");
+                    return app.sandbox_3d_snapshot();
+                };
+                const auto mounted_tap = [&](const SDL_Scancode key) {
+                    Check(PushKey(key, true) && PushKey(key, false),
+                        "W14-B mounted camera key tap enqueues");
+                    return mounted_frame(0);
+                };
+                const auto initial_view = Access::ActiveCameraWorldToView(app);
+                Check(snap && std::fabs(snap->player_yaw) < 1e-5F &&
+                          initial_view && initial_view->row_major[0U] > 0.99F,
+                    "W14-B mounted initial view projects world +X to screen-right at yaw zero");
+                Check(app.StepSandbox3D({}, 1.0F / 60.0F).has_value(),
+                    "W14-B mounted idle camera refresh succeeds");
+                const auto refreshed_view = Access::ActiveCameraWorldToView(app);
+                Check(refreshed_view && refreshed_view->row_major[0U] > 0.99F,
+                    "W14-B mounted refreshed view keeps world +X on screen-right");
+
+                const auto before_d = app.sandbox_3d_snapshot();
+                Check(PushKey(SDL_SCANCODE_D, true), "W14-B mounted D press enqueues");
+                const auto after_d = mounted_frame(17);
+                Check(PushKey(SDL_SCANCODE_D, false), "W14-B mounted D release enqueues");
+                (void)mounted_frame(0);
+                Check(before_d && after_d &&
+                          after_d->player_state.position.x > before_d->player_state.position.x,
+                    "W14-B mounted D moves the follow player toward world +X and screen-right");
+
+                for (int i = 0; i < 30; ++i)
+                    Check(app.StepSandbox3D({.aim_held = true}, 1.0F / 60.0F).has_value(),
+                        "W14-B mounted shoulder aim step succeeds");
+                const auto aimed = app.sandbox_3d_snapshot();
+                const auto aim_view = Access::ActiveCameraWorldToView(app);
+                Check(aimed && aim_view && aimed->camera_aim_blend > 0.9F &&
+                          aimed->active_camera_eye.x > aimed->player_state.position.x + 1.0F &&
+                          aim_view->row_major[0U] > 0.99F,
+                    "W14-B mounted aiming places the shoulder camera on screen-right (+X)");
+                // Let aim fully decay before testing a zero-time Tab transition.
+                for (int i = 0; i < 45; ++i)
+                    Check(app.StepSandbox3D({}, 1.0F / 60.0F).has_value(),
+                        "W14-B mounted aim release step succeeds");
+
+                const auto before_l = app.sandbox_3d_snapshot();
+                Check(PushKey(SDL_SCANCODE_L, true), "W14-B mounted follow L press enqueues");
+                const auto after_l = mounted_frame(17);
+                Check(PushKey(SDL_SCANCODE_L, false), "W14-B mounted follow L release enqueues");
+                (void)mounted_frame(0);
+                const auto turned_view = Access::ActiveCameraWorldToView(app);
+                Check(before_l && after_l && turned_view &&
+                          after_l->player_yaw > before_l->player_yaw &&
+                          turned_view->row_major[8U] > 0.0F,
+                    "W14-B mounted L increases follow yaw and turns view toward screen-right");
+                Check(app.StepSandbox3D({.mouse_delta_x = 40.0F}, 1.0F / 60.0F).has_value(),
+                    "W14-B mounted follow mouse-right step succeeds");
+                const auto after_mouse = app.sandbox_3d_snapshot();
+                Check(after_l && after_mouse && after_mouse->player_yaw > after_l->player_yaw,
+                    "W14-B mounted positive mouse dx turns follow camera toward screen-right");
+                Check(app.StepSandbox3D({.release_mouse_look_capture = true},
+                          1.0F / 60.0F).has_value(),
+                    "W14-B mounted mouse smoothing resets before Tab");
+
+                const auto before_tab_view = Access::ActiveCameraWorldToView(app);
+                const auto free_start = mounted_tap(SDL_SCANCODE_TAB);
+                const auto after_tab_view = Access::ActiveCameraWorldToView(app);
+                bool mounted_tab_continuous = before_tab_view && after_tab_view;
+                if (mounted_tab_continuous)
+                {
+                    for (std::size_t m = 0U; m < 16U; ++m)
+                        mounted_tab_continuous = mounted_tab_continuous &&
+                            std::fabs(before_tab_view->row_major[m] -
+                                after_tab_view->row_major[m]) < 1e-4F;
+                }
+                Check(free_start &&
+                          free_start->camera_mode == omega::app::Sandbox3DCameraMode::FreeFly &&
+                          mounted_tab_continuous,
+                    "W14-B mounted SDL Tab Follow->FreeFly preserves all view matrix entries");
+                Check(PushKey(SDL_SCANCODE_D, true), "W14-B mounted free D press enqueues");
+                const auto free_right = mounted_frame(17);
+                Check(PushKey(SDL_SCANCODE_D, false), "W14-B mounted free D release enqueues");
+                (void)mounted_frame(0);
+                Check(free_start && free_right &&
+                          free_right->active_camera_eye.x > free_start->active_camera_eye.x,
+                    "W14-B mounted free D strafes toward screen-right (+X)");
+                Check(PushKey(SDL_SCANCODE_L, true), "W14-B mounted free L press enqueues");
+                const auto free_turn = mounted_frame(17);
+                Check(PushKey(SDL_SCANCODE_L, false), "W14-B mounted free L release enqueues");
+                (void)mounted_frame(0);
+                Check(free_right && free_turn &&
+                          free_turn->free_fly_pose.yaw < free_right->free_fly_pose.yaw,
+                    "W14-B mounted L decreases free yaw to turn toward screen-right");
+                Check(app.StepSandbox3D({.mouse_delta_x = 40.0F}, 1.0F / 60.0F).has_value(),
+                    "W14-B mounted free mouse-right step succeeds");
+                const auto free_mouse = app.sandbox_3d_snapshot();
+                Check(free_turn && free_mouse &&
+                          free_mouse->free_fly_pose.yaw < free_turn->free_fly_pose.yaw,
+                    "W14-B mounted positive mouse dx turns free camera toward screen-right");
+
+                const auto inspected = mounted_tap(SDL_SCANCODE_F11);
+                Check(PushKey(SDL_SCANCODE_D, true), "W14-B mounted inspection D press enqueues");
+                const auto inspection_right = mounted_frame(17);
+                Check(PushKey(SDL_SCANCODE_D, false), "W14-B mounted inspection D release enqueues");
+                (void)mounted_frame(0);
+                Check(inspected && inspection_right &&
+                          inspected->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+                          inspection_right->active_camera_eye.x > inspected->active_camera_eye.x &&
+                          inspection_right->player_state == inspected->player_state,
+                    "W14-B mounted F11 inspector D moves screen-right while preserving player state");
+
                 Access::ReleaseDiagnosticScene(app);
                 const auto gpu_after = Access::HostGpuSnapshot(app);
                 Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
@@ -7397,6 +7601,79 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                     "W14-B teardown releases 100% of VUM GPU meshes and both matched TDX + HUD textures with zero leaks");
             }
         }
+
+        const auto check_vum_material_fallback = [&](const bool constrain_residency) {
+            auto fallback_content = omega::runtime::StartContent(start_opts);
+            auto fallback_config = omega::runtime::ParseConfigText("");
+            Check(fallback_content.has_value() && fallback_config.has_value(),
+                "W14-B fallback fixture StartContent and config initialize cleanly");
+            if (!fallback_content || !fallback_config)
+                return;
+            omega::runtime::RenderTexturePoolConfig texture_config{};
+            if (constrain_residency)
+                texture_config.maximum_resident_logical_bytes = single_vum_texture_budget;
+            auto fallback_created = Access::CreateSandboxWithTextureConfig(
+                std::move(*fallback_config), settings, std::move(*fallback_content),
+                false, texture_config,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(fallback_created.has_value(), constrain_residency
+                    ? "W14-B constrained secondary VUM texture upload fails soft at boot"
+                    : "W14-B missing catalog material fails soft at boot");
+            if (!fallback_created)
+                return;
+            auto app = std::move(*fallback_created);
+            const auto gpu_before = Access::HostGpuSnapshot(app);
+            const auto snap = app.sandbox_3d_snapshot();
+            Check(snap && snap->uses_provisional_vum_visual_meshes &&
+                      snap->provisional_visual_mesh_count == 2U &&
+                      snap->loaded_level_rendered_cell_count == 2U &&
+                      snap->loaded_level_texture_count == 1U &&
+                      snap->fallback_visual_mesh_count == 1U && snap->hud_active,
+                constrain_residency
+                    ? "W14-B partial residency retains both visual source meshes and counts one material fallback"
+                    : "W14-B missing catalog material retains both visual source meshes and counts one material fallback");
+            if (constrain_residency)
+                Check(snap && snap->requested_texture_count == 2U,
+                    "W14-B failed secondary GPU upload remains in unique requested texture count");
+            const auto run = app.Run(2, -1,
+                omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+            const auto commands = Access::ActiveMeshDrawList(app).commands();
+            const auto hud = Access::SandboxHudTexture(app);
+            Check(run && run->rendered_frames == 2 && commands.size() >= 2U &&
+                      commands[0U].mesh.valid() && commands[1U].mesh.valid() &&
+                      commands[0U].mesh != commands[1U].mesh &&
+                      commands[0U].texture.valid() && commands[1U].texture.valid() &&
+                      commands[0U].texture != commands[1U].texture && hud.valid() &&
+                      ((commands[0U].texture == hud) != (commands[1U].texture == hud)),
+                constrain_residency
+                    ? "W14-B nonresident VUM batch binds shared HUD palette without aliasing the remaining resident texture"
+                    : "W14-B missing material VUM batch binds shared HUD palette without aliasing the mapped batch");
+            Access::ReleaseDiagnosticScene(app);
+            const auto gpu_after = Access::HostGpuSnapshot(app);
+            Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                      gpu_after.textures.resident_slots + 2U ==
+                          gpu_before.textures.resident_slots,
+                "W14-B fallback teardown releases both visual batches, resident material, and shared HUD exactly once");
+        };
+
+        Check(single_vum_texture_budget > 0ULL,
+            "W14-B baseline measures startup plus HUD plus one material texture budget");
+        if (single_vum_texture_budget > 0ULL)
+            check_vum_material_fallback(true);
+
+        // Keep both VUM material references, but remove TEX_B from the synthetic
+        // catalog. This exercises an unmapped source independently of GPU limits.
+        const std::array<IsoHogMember, 1U> missing_material_tex_members{
+            IsoHogMember{.name = "TEX_A.TDX", .payload = tdx_a},
+        };
+        iso_root.subdirs[0U].subdirs[0U].files[2U].payload =
+            MakeIsoMultiMemberHog(missing_material_tex_members);
+        const bool missing_material_written =
+            WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root));
+        Check(missing_material_written,
+            "W14-B synthetic missing material catalog writes cleanly");
+        if (missing_material_written)
+            check_vum_material_fallback(false);
     }
 
     std::error_code rm_ec;
@@ -7644,6 +7921,243 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
     std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
         std::byte{0xA5U});
     return bytes;
+}
+
+[[nodiscard]] SyntheticIsoDir MakeMaterialCatalogIso(const std::size_t texture_count)
+{
+    constexpr std::size_t kGridCols = 11U;
+    constexpr float kTileSize = 8.0F;
+
+    const std::vector<std::byte> base_tdx = MakeIsoSwizzledIndexed4Tdx32x32();
+    const std::vector<std::byte> col_full = MakeIsoWalkableFloorCol(48.0F, 0.0F);
+    const std::vector<std::byte> col_tile = MakeIsoWalkableFloorCol(12.0F, 0.0F);
+
+    std::vector<std::string> vum_names;
+    std::vector<std::string> cell_hog_names;
+    std::vector<std::vector<std::byte>> cell_hog_payloads;
+    std::vector<std::string> tex_names;
+    vum_names.reserve(texture_count);
+    cell_hog_names.reserve(texture_count);
+    cell_hog_payloads.reserve(texture_count);
+    tex_names.reserve(texture_count);
+
+    for (std::size_t idx = 0U; idx < texture_count; ++idx)
+    {
+        const std::string suffix =
+            (idx < 10U ? "0" : "") + std::to_string(idx);
+        const std::string vum_name = "CELL" + suffix + ".VUM";
+        const std::string col_name = "FLR" + suffix + ".COL";
+        const std::string hog_name = "CELL" + suffix + ".HOG";
+        const std::string tga_name = "TEX_" + suffix + ".TGA";
+        const std::string tdx_name = "TEX_" + suffix + ".TDX";
+        // Member and material names stay unique after the catalog's
+        // uppercase, extension-normalized matching (including 100+).
+        if (texture_count > 512U)
+            Check(vum_name.size() <= 12U && tdx_name.size() <= 12U &&
+                      std::find(vum_names.begin(), vum_names.end(), vum_name) ==
+                          vum_names.end() &&
+                      std::find(tex_names.begin(), tex_names.end(), tdx_name) ==
+                          tex_names.end(),
+                "W15-B2 generated large-fixture material and VUM names are unique 8.3 members");
+
+        const std::size_t col_i = idx % kGridCols;
+        const std::size_t row_i = idx / kGridCols;
+        const float x0 = (static_cast<float>(col_i) - 5.5F) * kTileSize;
+        const float x1 = x0 + kTileSize;
+        const float y0 = (static_cast<float>(row_i) - 2.0F) * kTileSize;
+        const float y1 = y0 + kTileSize;
+
+        const std::vector<std::byte> vum_bytes =
+            MakeIsoVumMaterialMatchedUsn1Ps2GsColored(
+                tga_name, x0, x1, y0, y1,
+                std::array<std::uint8_t, 3>{112U, 112U, 112U});
+        const std::array<IsoHogMember, 2U> cell_members{
+            IsoHogMember{.name = vum_name, .payload = vum_bytes},
+            IsoHogMember{
+                .name = col_name,
+                .payload = (idx == 0U) ? col_full : col_tile,
+            },
+        };
+        cell_hog_payloads.push_back(MakeIsoMultiMemberHog(cell_members, 11U));
+        vum_names.push_back(vum_name);
+        cell_hog_names.push_back(hog_name);
+        tex_names.push_back(tdx_name);
+    }
+
+    std::vector<IsoHogMember> data_members;
+    std::vector<IsoHogMember> tex_members;
+    data_members.reserve(texture_count);
+    tex_members.reserve(texture_count);
+    for (std::size_t idx = 0U; idx < texture_count; ++idx)
+    {
+        data_members.push_back(IsoHogMember{
+            .name = cell_hog_names[idx],
+            .payload = cell_hog_payloads[idx],
+        });
+        tex_members.push_back(IsoHogMember{
+            .name = tex_names[idx],
+            .payload = base_tdx,
+        });
+    }
+    const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+    const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+    const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+    const std::vector<std::byte> pop_bytes =
+        MakeIsoMultiCellPopWithObjectsSpan(vum_names);
+
+    SyntheticIsoDir iso_root{
+        .name = "",
+        .files = {
+            SyntheticIsoFile{
+                .name = "SYSTEM.CNF",
+                .payload = IsoBytes(
+                    "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+            },
+            SyntheticIsoFile{
+                .name = "SCUS_972.64",
+                .payload = IsoBytes("synthetic boot placeholder"),
+            },
+        },
+        .subdirs = {
+            SyntheticIsoDir{
+                .name = "GAMEDATA",
+                .files = {},
+                .subdirs = {
+                    SyntheticIsoDir{
+                        .name = "MINSK",
+                        .files = {
+                            SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                            SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                            SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                            SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                        },
+                        .subdirs = {},
+                    },
+                },
+            },
+        },
+    };
+
+    return iso_root;
+}
+
+// Use an independent CTest process for the large dual-resident scene swap.
+// This keeps the original GPU test timeout useful on shared workstations.
+void TestMaterialResidencyLimits(const omega::runtime::RuntimeSettings& settings)
+{
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto work_dir = std::filesystem::temp_directory_path() /
+        ("omega-material-limits-" + std::to_string(stamp));
+    std::error_code error;
+    if (!std::filesystem::create_directory(work_dir, error))
+    {
+        Check(false, "material residency fixture creates a private directory");
+        return;
+    }
+    // Reuse the exact same project-owned material encoding above to cross
+    // the previous 512-draw boundary without weakening the 44-material case.
+    constexpr std::size_t kLargeTextureCount = 720U;
+    SyntheticIsoDir large_iso_root = MakeMaterialCatalogIso(kLargeTextureCount);
+    auto overflow_source = MakeMaterialCatalogIso(kLargeTextureCount + 1U);
+    auto& overflow_level = overflow_source.subdirs[0U].subdirs[0U];
+    overflow_level.name = "ITALY";
+    large_iso_root.subdirs[0U].subdirs.push_back(std::move(overflow_level));
+    const auto& large_files = large_iso_root.subdirs[0U].subdirs[0U].files;
+    Check(large_files[0U].payload.size() > 0U &&
+              large_files[1U].payload.size() > 0U &&
+              large_files[2U].payload.size() > 0U &&
+              large_files[0U].payload.size() <
+                  std::numeric_limits<std::uint32_t>::max() &&
+              large_files[1U].payload.size() <
+                  std::numeric_limits<std::uint32_t>::max() &&
+              large_files[2U].payload.size() <
+                  std::numeric_limits<std::uint32_t>::max(),
+        "W15-B2 720-material POP and HOG fixtures fit their encoded 32-bit sizes");
+    const std::filesystem::path large_iso_path =
+        work_dir / "synthetic_w15b_720tex_vum.iso";
+    const bool large_written = WriteFixtureBytes(
+        large_iso_path, BuildSyntheticIso9660Image(large_iso_root));
+    Check(large_written, "W15-B2 720-texture VUM ISO9660 image writes cleanly");
+    if (large_written)
+    {
+        omega::runtime::LaunchOptions large_opts{};
+        large_opts.data_root = large_iso_path;
+        large_opts.level_code = "MINSK";
+        auto large_started = omega::runtime::StartContent(large_opts);
+        auto large_config = omega::runtime::ParseConfigText("");
+        Check(large_started.has_value() && large_config.has_value(),
+            "W15-B2 720-texture synthetic catalog and config initialize cleanly");
+        if (large_started && large_config)
+        {
+            auto large_created = Access::CreateSandbox(std::move(*large_config),
+                settings, std::move(*large_started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(large_created.has_value(),
+                "W15-B2 sandbox boots 720 distinct material bindings with default budgets");
+            if (large_created)
+            {
+                auto app = std::move(*large_created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto snap = app.sandbox_3d_snapshot();
+                Check(snap && snap->uses_provisional_vum_visual_meshes &&
+                          snap->uses_vum_vertex_lighting &&
+                          snap->requested_texture_count == kLargeTextureCount &&
+                          snap->loaded_level_texture_count == kLargeTextureCount &&
+                          snap->level_mesh_count == kLargeTextureCount &&
+                          snap->fallback_visual_mesh_count == 0U,
+                    "W15-B2 all 720 unique requested materials are resident in 720 visual batches without fallback");
+                const auto run = app.Run(2, -1,
+                    omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                const auto cmds = Access::ActiveMeshDrawList(app).commands();
+                std::vector<omega::runtime::RenderTextureHandle> unique_textures;
+                unique_textures.reserve(kLargeTextureCount);
+                bool all_valid = cmds.size() >= kLargeTextureCount;
+                const auto hud = Access::SandboxHudTexture(app);
+                for (std::size_t i = 0U; all_valid && i < kLargeTextureCount; ++i)
+                {
+                    all_valid = cmds[i].mesh.valid() && cmds[i].texture.valid() &&
+                        cmds[i].texture != hud;
+                    if (std::find(unique_textures.begin(), unique_textures.end(),
+                            cmds[i].texture) == unique_textures.end())
+                        unique_textures.push_back(cmds[i].texture);
+                }
+                const auto frame = Access::CaptureCurrentFrame(app);
+                Check(run && run->rendered_frames == 2 && all_valid &&
+                          unique_textures.size() == kLargeTextureCount &&
+                          frame && !frame->empty() && CountNonClearPixels(*frame) > 0U,
+                    "W15-B2 live frame publishes more than 512 distinct material handles and captures non-clear pixels");
+                const auto switched = app.SwitchSandbox3DLevel("ITALY");
+                const auto overflow = app.sandbox_3d_snapshot();
+                const auto overflow_draws = Access::ActiveMeshDrawList(app).commands();
+                Check(switched && overflow && overflow->active_level_code == "ITALY" &&
+                          overflow->requested_texture_count == kLargeTextureCount + 1U &&
+                          overflow->loaded_level_texture_count == kLargeTextureCount &&
+                          overflow->fallback_visual_mesh_count == 1U &&
+                          overflow->level_mesh_count == kLargeTextureCount + 1U &&
+                          overflow_draws.size() > kLargeTextureCount &&
+                          overflow_draws[kLargeTextureCount].texture == Access::SandboxHudTexture(app) &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots ==
+                              gpu_before.textures.resident_slots,
+                    "W15-B2 a full replacement scene can stage alongside the prior one and keep the overflow material neutral");
+                const auto restored = app.SwitchSandbox3DLevel("MINSK");
+                const auto after_restore = app.sandbox_3d_snapshot();
+                Check(restored && after_restore && after_restore->active_level_code == "MINSK" &&
+                          after_restore->fallback_visual_mesh_count == 0U &&
+                          after_restore->loaded_level_texture_count == kLargeTextureCount &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots ==
+                              gpu_before.textures.resident_slots,
+                    "W15-B2 returning to the full catalog restores all mappings without growing the texture pool");
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + (kLargeTextureCount + 1U) ==
+                              gpu_before.textures.resident_slots,
+                    "W15-B2 teardown releases all 720 VUM batches and 720 material plus HUD textures without leaks");
+            }
+        }
+    }
+    std::filesystem::remove_all(work_dir, error);
+    Check(!error, "material residency fixture releases temporary data");
 }
 
 void TestWave15JumpVertexLightingAndHighCapacityVum(
@@ -7928,109 +8442,7 @@ void TestWave15JumpVertexLightingAndHighCapacityVum(
     // Test W15-B2: 44-Texture 1:1 High-Capacity VUM ISO (exceeds old 36-texture / 40-mesh caps).
     {
         constexpr std::size_t kTextureCount = 44U;
-        constexpr std::size_t kGridCols = 11U;
-        constexpr float kTileSize = 8.0F;
-
-        const std::vector<std::byte> base_tdx = MakeIsoSwizzledIndexed4Tdx32x32();
-        const std::vector<std::byte> col_full = MakeIsoWalkableFloorCol(48.0F, 0.0F);
-        const std::vector<std::byte> col_tile = MakeIsoWalkableFloorCol(12.0F, 0.0F);
-
-        std::vector<std::string> vum_names;
-        std::vector<std::string> cell_hog_names;
-        std::vector<std::vector<std::byte>> cell_hog_payloads;
-        std::vector<std::string> tex_names;
-        vum_names.reserve(kTextureCount);
-        cell_hog_names.reserve(kTextureCount);
-        cell_hog_payloads.reserve(kTextureCount);
-        tex_names.reserve(kTextureCount);
-
-        for (std::size_t idx = 0U; idx < kTextureCount; ++idx)
-        {
-            const std::string suffix =
-                (idx < 10U ? "0" : "") + std::to_string(idx);
-            const std::string vum_name = "CELL" + suffix + ".VUM";
-            const std::string col_name = "FLR" + suffix + ".COL";
-            const std::string hog_name = "CELL" + suffix + ".HOG";
-            const std::string tga_name = "TEX_" + suffix + ".TGA";
-            const std::string tdx_name = "TEX_" + suffix + ".TDX";
-
-            const std::size_t col_i = idx % kGridCols;
-            const std::size_t row_i = idx / kGridCols;
-            const float x0 = (static_cast<float>(col_i) - 5.5F) * kTileSize;
-            const float x1 = x0 + kTileSize;
-            const float y0 = (static_cast<float>(row_i) - 2.0F) * kTileSize;
-            const float y1 = y0 + kTileSize;
-
-            const std::vector<std::byte> vum_bytes =
-                MakeIsoVumMaterialMatchedUsn1Ps2GsColored(
-                    tga_name, x0, x1, y0, y1,
-                    std::array<std::uint8_t, 3>{112U, 112U, 112U});
-            const std::array<IsoHogMember, 2U> cell_members{
-                IsoHogMember{.name = vum_name, .payload = vum_bytes},
-                IsoHogMember{
-                    .name = col_name,
-                    .payload = (idx == 0U) ? col_full : col_tile,
-                },
-            };
-            cell_hog_payloads.push_back(MakeIsoMultiMemberHog(cell_members, 11U));
-            vum_names.push_back(vum_name);
-            cell_hog_names.push_back(hog_name);
-            tex_names.push_back(tdx_name);
-        }
-
-        std::vector<IsoHogMember> data_members;
-        std::vector<IsoHogMember> tex_members;
-        data_members.reserve(kTextureCount);
-        tex_members.reserve(kTextureCount);
-        for (std::size_t idx = 0U; idx < kTextureCount; ++idx)
-        {
-            data_members.push_back(IsoHogMember{
-                .name = cell_hog_names[idx],
-                .payload = cell_hog_payloads[idx],
-            });
-            tex_members.push_back(IsoHogMember{
-                .name = tex_names[idx],
-                .payload = base_tdx,
-            });
-        }
-        const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
-        const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
-        const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
-        const std::vector<std::byte> pop_bytes =
-            MakeIsoMultiCellPopWithObjectsSpan(vum_names);
-
-        SyntheticIsoDir iso_root{
-            .name = "",
-            .files = {
-                SyntheticIsoFile{
-                    .name = "SYSTEM.CNF",
-                    .payload = IsoBytes(
-                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
-                },
-                SyntheticIsoFile{
-                    .name = "SCUS_972.64",
-                    .payload = IsoBytes("synthetic boot placeholder"),
-                },
-            },
-            .subdirs = {
-                SyntheticIsoDir{
-                    .name = "GAMEDATA",
-                    .files = {},
-                    .subdirs = {
-                        SyntheticIsoDir{
-                            .name = "MINSK",
-                            .files = {
-                                SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
-                                SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
-                                SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
-                                SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
-                            },
-                            .subdirs = {},
-                        },
-                    },
-                },
-            },
-        };
+        SyntheticIsoDir iso_root = MakeMaterialCatalogIso(kTextureCount);
 
         const std::filesystem::path iso_path = work_dir / "synthetic_w15b_44tex_vum.iso";
         Check(WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)),
@@ -9469,6 +9881,130 @@ void TestWave17LevelSwitcherAudioAndStancePolish(
                     "release held inspection keys after diagnostics resume");
                 (void)inspection_frame(0);
 
+                // Exercise the opaque details panel separately so its level switches
+                // cannot change the actor baselines used by the inspection checks.
+                const auto details_info = inspection_tap(SDL_SCANCODE_F11);
+                const auto gpu_before_details = Access::HostGpuSnapshot(app);
+                const auto details = inspection_tap(SDL_SCANCODE_F1);
+                const auto gpu_details = Access::HostGpuSnapshot(app);
+                Check(details_info && details &&
+                          details_info->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+                          !details_info->level_details_open &&
+                          details->level_details_open &&
+                          details->model_inventory_available &&
+                          details->model_inventory_candidates == 0U &&
+                          details->active_level_code == "ALPHA" &&
+                          Access::ActiveMeshDrawList(app).empty() &&
+                          Access::ActiveOverlayDrawList(app).size() == 1U &&
+                          gpu_details.meshes.resident_slots ==
+                              gpu_before_details.meshes.resident_slots &&
+                          gpu_details.textures.resident_slots ==
+                              gpu_before_details.textures.resident_slots + 1U,
+                    "F1 opens an opaque level details panel with a known-empty model inventory and exactly one extra texture slot");
+
+                const auto shared_details = inspection_tap(SDL_SCANCODE_F3);
+                Check(shared_details && shared_details->level_details_open &&
+                          shared_details->common_models_selected &&
+                          !shared_details->model_inventory_available &&
+                          shared_details->model_inventory_candidates == 0U &&
+                          !shared_details->telemetry_hud_enabled &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots ==
+                              gpu_details.textures.resident_slots,
+                    "F3 distinguishes a missing COMMON library from an empty level inventory");
+                const auto local_details = inspection_tap(SDL_SCANCODE_F3);
+                Check(local_details && local_details->level_details_open &&
+                          !local_details->common_models_selected &&
+                          local_details->model_inventory_available &&
+                          !local_details->telemetry_hud_enabled,
+                    "F3 restores local models and preserves diagnostic telemetry state");
+                const auto details_idle = inspection_frame(0);
+                const auto gpu_details_idle = Access::HostGpuSnapshot(app);
+                Check(details_idle && details_idle->level_details_open &&
+                          gpu_details_idle.textures.resident_slots ==
+                              gpu_details.textures.resident_slots &&
+                          Access::ActiveMeshDrawList(app).empty() &&
+                          Access::ActiveOverlayDrawList(app).size() == 1U,
+                    "idle details frames reuse the panel texture and keep geometry hidden");
+                Check(PushKey(SDL_SCANCODE_W, true),
+                    "details panel inspection movement enqueues");
+                const auto details_move = inspection_frame(17);
+                Check(details && details_move && details_move->level_details_open &&
+                          details_move->active_camera_eye == details->active_camera_eye &&
+                          details_move->player_state == details->player_state,
+                    "opaque details panel freezes the independent camera and player");
+                Check(PushKey(SDL_SCANCODE_W, false),
+                    "details panel inspection movement releases");
+                (void)inspection_frame(0);
+
+                const auto details_beta = inspection_tap(SDL_SCANCODE_F8);
+                const auto gpu_details_beta = Access::HostGpuSnapshot(app);
+                Check(details_beta && details_beta->level_details_open &&
+                          details_beta->active_level_code == "BETA" &&
+                          details_beta->active_pop_npc_count == 2U &&
+                          details_beta->model_inventory_available &&
+                          details_beta->model_inventory_candidates == 0U &&
+                          Access::ActiveMeshDrawList(app).empty() &&
+                          Access::ActiveOverlayDrawList(app).size() == 1U &&
+                          gpu_details_beta.textures.resident_slots ==
+                              gpu_details.textures.resident_slots,
+                    "F8 preserves the opaque panel while refreshing BETA metadata without texture growth");
+                const auto details_alpha = inspection_tap(SDL_SCANCODE_F9);
+                const auto gpu_details_alpha = Access::HostGpuSnapshot(app);
+                Check(details_alpha && details_alpha->level_details_open &&
+                          details_alpha->active_level_code == "ALPHA" &&
+                          details_alpha->active_pop_npc_count == 1U &&
+                          details_alpha->model_inventory_available &&
+                          details_alpha->model_inventory_candidates == 0U &&
+                          Access::ActiveMeshDrawList(app).empty() &&
+                          Access::ActiveOverlayDrawList(app).size() == 1U &&
+                          gpu_details_alpha.textures.resident_slots ==
+                              gpu_details.textures.resident_slots,
+                    "F9 preserves the opaque panel while refreshing ALPHA metadata without texture growth");
+
+                const auto details_closed = inspection_tap(SDL_SCANCODE_F1);
+                const auto gpu_details_closed = Access::HostGpuSnapshot(app);
+                Check(details_closed && !details_closed->level_details_open &&
+                          details_closed->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+                          Access::ActiveMeshDrawList(app).size() == details_closed->level_mesh_count &&
+                          Access::ActiveOverlayDrawList(app).size() == 1U &&
+                          gpu_details_closed.textures.resident_slots ==
+                              gpu_before_details.textures.resident_slots,
+                    "F1 returns to level info, restores geometry and releases the details texture");
+                Check(PushKey(SDL_SCANCODE_W, true),
+                    "inspection movement after closing details enqueues");
+                const auto details_resumed = inspection_frame(17);
+                Check(details_closed && details_resumed &&
+                          details_resumed->active_camera_eye != details_closed->active_camera_eye &&
+                          details_resumed->player_state == details_closed->player_state,
+                    "closing details resumes independent inspection camera movement");
+                Check(PushKey(SDL_SCANCODE_W, false),
+                    "inspection movement after closing details releases");
+                (void)inspection_frame(0);
+
+                const auto details_reopened = inspection_tap(SDL_SCANCODE_F1);
+                Check(details_reopened && details_reopened->level_details_open,
+                    "F1 can reopen details after inspection resumes");
+                const auto details_clean = inspection_tap(SDL_SCANCODE_F11);
+                const auto gpu_details_clean = Access::HostGpuSnapshot(app);
+                Check(details_clean && !details_clean->level_details_open &&
+                          details_clean->view_mode == omega::app::Sandbox3DViewMode::Scenery &&
+                          !details_clean->hud_active &&
+                          Access::ActiveOverlayDrawList(app).empty() &&
+                          Access::ActiveMeshDrawList(app).size() == details_clean->level_mesh_count &&
+                          gpu_details_clean.textures.resident_slots ==
+                              gpu_before_details.textures.resident_slots,
+                    "F11 from details enters clean scenery and releases the opaque panel");
+                (void)inspection_tap(SDL_SCANCODE_F11);
+                const auto details_info_again = inspection_tap(SDL_SCANCODE_F11);
+                Check(details_info_again && !details_info_again->level_details_open &&
+                          details_info_again->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+                          Access::ActiveOverlayDrawList(app).size() == 1U &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots ==
+                              gpu_before_details.textures.resident_slots,
+                    "cycling F11 returns to level info with details closed and no leaked texture");
+                (void)inspection_tap(SDL_SCANCODE_F11);
+                (void)inspection_tap(SDL_SCANCODE_F11);
+
                 Access::ReleaseDiagnosticScene(app);
                 const auto gpu_clean = Access::HostGpuSnapshot(app);
                 Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
@@ -10903,8 +11439,11 @@ void TestSandboxGamepadAxes(const omega::runtime::RuntimeSettings& base_settings
 }
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    const std::string_view group = argc == 2 ? argv[1] : "";
+    if (argc > 2 || (argc == 2 && group != "--standard" && group != "--material-limits"))
+        return 2;
     TestCliFlagGating();
     TestSandboxStartView();
     TestBoxProjectedVerticalWallUvs();
@@ -10918,6 +11457,13 @@ int main()
     if (!resolved_settings)
         return 1;
     const omega::runtime::RuntimeSettings settings = *resolved_settings;
+
+    if (group != "--standard")
+    {
+        TestMaterialResidencyLimits(settings);
+        if (group == "--material-limits")
+            return failures == 0 ? 0 : 1;
+    }
 
     TestCreateRejectsRetailRequired(settings);
     TestCreateRejectsCanonicalOverlap(settings);

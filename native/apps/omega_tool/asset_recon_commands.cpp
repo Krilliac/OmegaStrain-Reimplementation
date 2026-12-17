@@ -1116,6 +1116,84 @@ int ValidateGlbFile(const std::filesystem::path& glb_path)
     return 0;
 }
 
+namespace
+{
+// Borrows inputs; owns the mounted service and temporary output. CLI-thread only.
+// Mount/list/decode allocations are bounded by the existing service inventory limits.
+int ModelInventory(const std::filesystem::path& source,
+                   const std::optional<std::string_view> level_code)
+{
+    const std::string_view command = level_code.has_value()
+        ? "level-model-inventory" : "common-model-inventory";
+    if (source.empty())
+    {
+        std::cerr << command << ": invalid arguments [invalid_args]\n";
+        return 64;
+    }
+    if (!VerifyPathChain(source, /*allow_missing_leaf=*/false,
+                         /*expect_directory_if_exists=*/true) &&
+        !VerifyPathChain(source, /*allow_missing_leaf=*/false,
+                         /*expect_directory_if_exists=*/false))
+    {
+        std::cerr << command << ": input must be a plain directory or regular ISO9660 file [unsafe_root]\n";
+        return 1;
+    }
+    const auto service = content::GameDataService::Open({.root = source});
+    if (!service)
+    {
+        std::cerr << command << ": unable to open game data ["
+                  << content::GameDataErrorCodeName(service.error().code) << "]\n";
+        return 2;
+    }
+    const auto inventory = level_code.has_value()
+        ? service->InspectLevelModels(*level_code)
+        : service->InspectCommonModels();
+    if (!inventory)
+    {
+        std::cerr << command << (level_code.has_value()
+                      ? ": unable to inspect level models [" : ": unable to inspect common models [")
+                  << content::GameDataErrorCodeName(inventory.error().code) << "]\n";
+        return 2;
+    }
+    std::ostringstream out;
+    out << "{\"schema_version\":1,\"skm\":" << inventory->skm
+        << ",\"ska\":" << inventory->ska
+        << ",\"skas\":" << inventory->skas
+        << ",\"skl\":" << inventory->skl
+        << ",\"candidates\":" << inventory->candidates
+        << ",\"failed\":" << inventory->failed
+        << ",\"archives\":" << inventory->archives
+        << ",\"archive_failures\":" << inventory->archive_failures
+        << ",\"archive_skipped\":" << inventory->archive_skipped
+        << ",\"truncated\":" << (inventory->truncated ? "true" : "false") << "}\n";
+    std::cout << out.str();
+    return 0;
+}
+
+} // namespace
+
+int LevelModelInventory(
+    const std::filesystem::path& source, const std::string_view level_code)
+{
+    // Match GameDataService's level grammar before touching the mounted source.
+    if (source.empty() || level_code.empty() || level_code.size() > 32U ||
+        !std::ranges::all_of(level_code, [](const unsigned char value) {
+            return (value >= 'A' && value <= 'Z') ||
+                   (value >= 'a' && value <= 'z') ||
+                   (value >= '0' && value <= '9');
+        }))
+    {
+        std::cerr << "level-model-inventory: invalid arguments [invalid_args]\n";
+        return 64;
+    }
+    return ModelInventory(source, level_code);
+}
+
+int CommonModelInventory(const std::filesystem::path& source)
+{
+    return ModelInventory(source, std::nullopt);
+}
+
 int IsoListLevels(const std::filesystem::path& iso_path)
 {
     if (iso_path.empty())

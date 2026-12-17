@@ -181,6 +181,35 @@ The optional `scene.visual` counters describe decoding and preparation before
 GPU publication. Older logs without a coverage line yield only a capped
 `legacy_cell_numerator`. The published count and overlap remain unknown.
 
+The optional `scene.materials` section records distinct requested texture
+indices, GPU-resident textures, total visual mesh count and the number using
+neutral fallback shading. The optional `scene.audio` section records examined,
+eligible and bound clips, truncation and read failure status. A truncated
+audio search can still supply usable cues. See [level details](PC-Controls.md#read-level-details).
+
+### Count model containers without exporting data
+
+Use the same data root as the capture command. The two commands below read
+the selected level and the shared library independently.
+
+```powershell
+$tool = '.\build\msvc\products\sdk\Release\omega_tool.exe'
+& $tool level-model-inventory $env:OPENOMEGA_DATA_ROOT MINSK
+& $tool common-model-inventory $env:OPENOMEGA_DATA_ROOT
+```
+
+Both commands accept a local ISO or extracted directory and return aggregate
+JSON. Each candidate contributes to one format count or to `failed`. The
+archive count includes successful indexes, `archive_failures` and
+`archive_skipped`. Check `truncated` before treating a count as complete.
+An unavailable level or shared subtree returns an error. A subtree containing
+indexed files and no candidate models returns zero counts. Empty directories
+have no entries in the virtual filesystem.
+
+These commands inspect the existing structural descriptors. They neither
+identify character roles nor validate animation playback. Keep owner-derived
+reports with the local captures.
+
 These checks establish mounted diagnostic rendering. The earlier `--probe-only`
 command establishes headless content loading. Original mission behavior, camera
 framing, character presentation and HUD fidelity require separate reference

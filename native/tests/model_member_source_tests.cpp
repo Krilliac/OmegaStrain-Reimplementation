@@ -1,6 +1,7 @@
 #include "omega/content/model_member_source.h"
 
 #include "omega/retail/ska_container_descriptor.h"
+#include "omega/retail/skl_container_descriptor.h"
 
 #include <chrono>
 #include <cstddef>
@@ -12,12 +13,15 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace
 {
 using omega::content::DiscoverModelMembers;
+using omega::content::InspectMountedModels;
 using omega::content::kMaximumModelMemberCandidates;
 using omega::content::ModelMemberDiscoveryLimits;
 using omega::content::ModelMemberErrorCode;
@@ -25,6 +29,16 @@ using omega::content::ModelMemberResult;
 using omega::content::SkaMemberSummary;
 using omega::content::SkasMemberSummary;
 using omega::content::SkmMemberSummary;
+using omega::content::SklMemberSummary;
+
+static_assert(std::is_same_v<std::variant_alternative_t<0, omega::content::ModelMemberSummary>,
+    SkmMemberSummary>);
+static_assert(std::is_same_v<std::variant_alternative_t<1, omega::content::ModelMemberSummary>,
+    SkaMemberSummary>);
+static_assert(std::is_same_v<std::variant_alternative_t<2, omega::content::ModelMemberSummary>,
+    SkasMemberSummary>);
+static_assert(std::is_same_v<std::variant_alternative_t<3, omega::content::ModelMemberSummary>,
+    SklMemberSummary>);
 
 int failures = 0;
 
@@ -114,9 +128,69 @@ void WriteU32(std::vector<std::byte>& bytes, const std::size_t offset, const std
     return !result.outcome && result.outcome.error().code == code;
 }
 
+// Owns synthetic fixture bytes; no borrowed storage or thread affinity. The fourth token only
+// exercises the decoder's suffix grammar and assigns no reference semantics.
+[[nodiscard]] std::vector<std::byte> MakeValidSkl(const std::string_view delimiter,
+    const bool terminate_final_record = true, const std::size_t padding_bytes = 0)
+{
+    const std::vector<std::string_view> records{
+        "A", "B", "C  ", "D.SKEL", "E", "", "   ", "F", "G", "H"};
+    std::vector<std::byte> bytes;
+    for (std::size_t index = 0; index < records.size(); ++index)
+    {
+        for (const char value : records[index])
+            bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(value)));
+        if (terminate_final_record || index + 1U < records.size())
+        {
+            for (const char value : delimiter)
+                bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(value)));
+        }
+    }
+    bytes.resize(bytes.size() + padding_bytes, std::byte{0});
+    return bytes;
+}
+
+[[nodiscard]] bool HasDecodeError(
+    const ModelMemberResult& result, const omega::asset::DecodeErrorCode code)
+{
+    return HasError(result, ModelMemberErrorCode::DecodeFailed) &&
+           result.outcome.error().decode_failure.has_value() &&
+           result.outcome.error().decode_failure->code == code;
+}
+
 [[nodiscard]] std::uint64_t BaseOutputBytes(const std::size_t candidates)
 {
     return sizeof(std::vector<ModelMemberResult>) + candidates * sizeof(ModelMemberResult);
+}
+
+// Owns fixture bytes; called synchronously with borrowed member values. No retail payloads.
+[[nodiscard]] std::vector<std::byte> MakeInventoryHog(
+    const std::vector<std::pair<std::string, std::vector<std::byte>>>& members)
+{
+    const std::size_t names_offset = 0x14U + 4U * (members.size() + 1U);
+    std::size_t data_offset = names_offset;
+    for (const auto& member : members)
+        data_offset += member.first.size() + 1U;
+    std::vector<std::byte> bytes(data_offset, std::byte{0});
+    WriteU32(bytes, 0, 0x4052673D);
+    WriteU32(bytes, 4, static_cast<std::uint32_t>(members.size()));
+    WriteU32(bytes, 8, 0x14);
+    WriteU32(bytes, 12, static_cast<std::uint32_t>(names_offset));
+    WriteU32(bytes, 16, static_cast<std::uint32_t>(data_offset));
+    std::size_t name_cursor = names_offset;
+    std::uint32_t payload_cursor = 0;
+    for (std::size_t index = 0; index < members.size(); ++index)
+    {
+        WriteU32(bytes, 0x14U + 4U * index, payload_cursor);
+        for (const char value : members[index].first)
+            bytes[name_cursor++] = static_cast<std::byte>(static_cast<unsigned char>(value));
+        ++name_cursor;
+        payload_cursor += static_cast<std::uint32_t>(members[index].second.size());
+    }
+    WriteU32(bytes, 0x14U + 4U * members.size(), payload_cursor);
+    for (const auto& member : members)
+        bytes.insert(bytes.end(), member.second.begin(), member.second.end());
+    return bytes;
 }
 } // namespace
 
@@ -137,6 +211,73 @@ void RunModelMemberSourceTests()
     WriteFile(root / "MODELS" / "HERO.SKA", ska_bytes);
     WriteFile(root / "MODELS" / "HERO.SKAS", skas_bytes);
     WriteFile(root / "MODELS" / "BROKEN.SKM", std::vector<std::byte>{std::byte{0}});
+    const auto skl_bytes = MakeValidSkl("\r\n", true, 3);
+    const auto skl_cr_bytes = MakeValidSkl("\r", false);
+    WriteFile(root / "MODELS" / "HERO.SKL", skl_bytes);
+    WriteFile(root / "MODELS" / "CR.SKL", skl_cr_bytes);
+    WriteFile(root / "MODELS" / "LF.SKL", MakeValidSkl("\n"));
+    auto malformed_skl = skl_bytes;
+    malformed_skl[0] = std::byte{'/'};
+    WriteFile(root / "MODELS" / "TOKEN.SKL", malformed_skl);
+    malformed_skl = skl_bytes;
+    malformed_skl.back() = std::byte{'X'};
+    WriteFile(root / "MODELS" / "TAIL.SKL", malformed_skl);
+    malformed_skl = skl_bytes;
+    malformed_skl.erase(malformed_skl.begin() + 2); // first CRLF becomes CR
+    WriteFile(root / "MODELS" / "MIXED.SKL", malformed_skl);
+    WriteFile(root / "MODELS" / "COUNT.SKL", std::vector<std::byte>{std::byte{'A'}});
+    malformed_skl = skl_bytes;
+    malformed_skl.insert(malformed_skl.begin(), 30, std::byte{'A'});
+    WriteFile(root / "MODELS" / "LONG.SKL", malformed_skl);
+    // An oversized member tests the unchanged default input ceiling even when the caller
+    // requests wider decoder limits, without allocating the member in the test process.
+    {
+        std::ofstream oversized(root / "MODELS" / "OVERSIZED.SKL", std::ios::binary);
+        oversized.seekp(static_cast<std::streamoff>(omega::asset::DecodeLimits{}.maximum_input_bytes));
+        oversized.put('X');
+        Check(oversized.good(), "oversized synthetic SKL fixture is created");
+    }
+
+    std::filesystem::create_directories(root / "INVENTORY", error);
+    std::filesystem::create_directories(root / "CAPS", error);
+    std::filesystem::create_directories(root / "BUDGET", error);
+    WriteFile(root / "BUDGET" / "A.SKL", skl_bytes);
+    WriteFile(root / "BUDGET" / "B.SKL", skl_bytes);
+    WriteFile(root / "INVENTORY" / "DIRECT.SKL", skl_bytes);
+    const auto nested_inventory = MakeInventoryHog({{"m.sKm", skm_bytes},
+        {"unused.bin", std::vector<std::byte>(1024, std::byte{0})}});
+    const auto inventory_hog = MakeInventoryHog({{"a.sKa", ska_bytes},
+        {"b.sKaS", skas_bytes}, {"n.HoG", nested_inventory},
+        {"bad.sKl", std::vector<std::byte>{std::byte{0}}},
+        {"broken.HOG", std::vector<std::byte>{std::byte{0}}}});
+    WriteFile(root / "INVENTORY" / "DATA.HOG", inventory_hog);
+    auto deep_hog = MakeInventoryHog({{"m.skl", skl_bytes}});
+    for (unsigned depth = 0; depth < 4; ++depth)
+        deep_hog = MakeInventoryHog({{"n.hog", deep_hog}});
+    WriteFile(root / "CAPS" / "DEPTH.HOG", deep_hog);
+    auto excessive_count = MakeInventoryHog({});
+    WriteU32(excessive_count, 4, 65'537);
+    WriteFile(root / "CAPS" / "VISITS.HOG", excessive_count);
+    std::vector<std::pair<std::string, std::vector<std::byte>>> many_indexes;
+    for (unsigned index = 0; index < 900; ++index)
+        many_indexes.emplace_back(std::to_string(index) + ".hog", MakeInventoryHog({}));
+    many_indexes.emplace_back("target.skl", skl_bytes);
+    WriteFile(root / "CAPS" / "INDEXES.HOG", MakeInventoryHog(many_indexes));
+    many_indexes.clear();
+    for (unsigned index = 0; index < 2048; ++index)
+        many_indexes.emplace_back(std::to_string(index) + ".hog", MakeInventoryHog({}));
+    WriteFile(root / "CAPS" / "INDEXCAP.HOG", MakeInventoryHog(many_indexes));
+    auto padded_hog = MakeInventoryHog({});
+    padded_hog.resize(padded_hog.size() + 128, std::byte{0});
+    const auto padding_inventory_hog = MakeInventoryHog({{"padded.hog", padded_hog}});
+    WriteFile(root / "CAPS" / "PADDING.HOG", padding_inventory_hog);
+    WriteFile(root / "CAPS" / "NAMES.HOG", MakeInventoryHog({
+        {"../invalid.sKl", skl_bytes}, {"../invalid.HoG", MakeInventoryHog({})}}));
+    WriteFile(root / "CAPS" / "VISITSHORT.HOG", MakeInventoryHog({{"n.hog", MakeInventoryHog({})}}));
+    std::vector<std::pair<std::string, std::vector<std::byte>>> many_listed;
+    for (unsigned index = 0; index < 4097; ++index)
+        many_listed.emplace_back(std::to_string(index) + ".bin", std::vector<std::byte>{});
+    WriteFile(root / "LIST.HOG", MakeInventoryHog(many_listed));
 
     omega::vfs::VirtualFileSystem vfs;
     Check(vfs.MountDirectory(root).has_value(), "model member source test directory mounts");
@@ -308,6 +449,245 @@ void RunModelMemberSourceTests()
         const auto second = DiscoverModelMembers(vfs, single);
         Check(first.has_value() && second.has_value() && *first == *second,
             "model-member discovery is deterministic across identical calls");
+    }
+
+    {
+        const std::vector<std::string> paths{"models\\hero.skl", "MODELS/CR.SKL"};
+        const auto result = DiscoverModelMembers(vfs, paths);
+        Check(result.has_value() && result->size() == 2, "SKL candidates are discovered");
+        if (result && result->size() == 2)
+        {
+            const auto* crlf = (*result)[0].outcome
+                ? std::get_if<SklMemberSummary>(&*(*result)[0].outcome) : nullptr;
+            const auto* cr = (*result)[1].outcome
+                ? std::get_if<SklMemberSummary>(&*(*result)[1].outcome) : nullptr;
+            Check(crlf && crlf->record_count == 10 && crlf->blank_record_count == 2 &&
+                      crlf->padding_bytes == 3 && crlf->input_bytes == skl_bytes.size() &&
+                      crlf->logical_text_bytes == skl_bytes.size() - 3 &&
+                      (*result)[0].normalized_game_path == "MODELS/HERO.SKL",
+                "SKL CRLF and zero padding produce aggregate-only counts");
+            Check(cr && cr->record_count == 10 && cr->blank_record_count == 2 &&
+                      cr->padding_bytes == 0 && cr->input_bytes == skl_cr_bytes.size() &&
+                      cr->logical_text_bytes == skl_cr_bytes.size(),
+                "SKL CR and an unterminated final record retain exact byte counts");
+        }
+        const auto repeated = DiscoverModelMembers(vfs, paths);
+        Check(result && repeated && *result == *repeated, "SKL discovery is deterministic");
+    }
+    {
+        const std::vector<std::string> paths{"MODELS/LF.SKL", "MODELS/TOKEN.SKL",
+            "MODELS/TAIL.SKL", "MODELS/MIXED.SKL", "MODELS/COUNT.SKL", "MODELS/LONG.SKL",
+            "MODELS/HERO.SKL"};
+        const auto result = DiscoverModelMembers(vfs, paths);
+        Check(result && result->size() == paths.size(), "malformed SKL keeps one result per input");
+        if (result && result->size() == paths.size())
+        {
+            for (std::size_t index = 0; index < 4; ++index)
+                Check(HasDecodeError((*result)[index], omega::asset::DecodeErrorCode::Malformed),
+                    "invalid SKL text, delimiters and padding report sanitized decoder errors");
+            Check(HasDecodeError((*result)[4], omega::asset::DecodeErrorCode::UnsupportedVariant),
+                "SKL record count outside the supported family remains unsupported");
+            Check(HasDecodeError((*result)[5], omega::asset::DecodeErrorCode::UnsupportedVariant),
+                "SKL overlong records retain the decoder's supported-family ceiling");
+            Check((*result)[6].outcome.has_value(), "malformed SKL does not stop later discovery");
+        }
+    }
+    {
+        const std::vector<std::string> single{"MODELS/HERO.SKL"};
+        constexpr std::uint64_t descriptor_items = 11;
+        const std::uint64_t descriptor_bytes = sizeof(omega::retail::SklContainerDescriptor) +
+            10U * sizeof(omega::retail::SklRecordDescriptor);
+        // Each axis is tested independently so one exhausted budget cannot mask another.
+        for (unsigned axis = 0; axis < 3; ++axis)
+        {
+            ModelMemberDiscoveryLimits limits;
+            limits.decoder_limits = omega::asset::DecodeLimits{};
+            if (axis == 0)
+                limits.decoder_limits->maximum_input_bytes = skl_bytes.size();
+            else if (axis == 1)
+                limits.decoder_limits->maximum_items = descriptor_items;
+            else
+                limits.decoder_limits->maximum_output_bytes = descriptor_bytes;
+            const auto exact = DiscoverModelMembers(vfs, single, limits);
+            Check(exact && (*exact)[0].outcome.has_value(), "SKL accepts exact per-decoder budget");
+            if (axis == 0)
+                --limits.decoder_limits->maximum_input_bytes;
+            else if (axis == 1)
+                --limits.decoder_limits->maximum_items;
+            else
+                --limits.decoder_limits->maximum_output_bytes;
+            const auto below = DiscoverModelMembers(vfs, single, limits);
+            Check(below && (axis == 0
+                ? HasError((*below)[0], ModelMemberErrorCode::ReadFailed)
+                : HasDecodeError((*below)[0], omega::asset::DecodeErrorCode::LimitExceeded)),
+                "SKL rejects one below each per-decoder budget");
+        }
+        ModelMemberDiscoveryLimits per_file;
+        per_file.maximum_read_bytes_per_candidate = skl_bytes.size() - 1;
+        const auto below = DiscoverModelMembers(vfs, single, per_file);
+        Check(below && HasError((*below)[0], ModelMemberErrorCode::ReadFailed),
+            "SKL per-file read ceiling applies before allocation");
+        per_file.maximum_read_bytes_per_candidate = skl_bytes.size();
+        const auto exact = DiscoverModelMembers(vfs, single, per_file);
+        Check(exact && (*exact)[0].outcome.has_value(), "SKL exact per-file read ceiling succeeds");
+        ModelMemberDiscoveryLimits widened;
+        widened.maximum_read_bytes_per_candidate = std::numeric_limits<std::uint64_t>::max();
+        widened.decoder_limits = omega::asset::DecodeLimits{};
+        widened.decoder_limits->maximum_input_bytes = std::numeric_limits<std::uint64_t>::max();
+        const std::vector<std::string> oversized{"MODELS/OVERSIZED.SKL"};
+        const auto capped = DiscoverModelMembers(vfs, oversized, widened);
+        Check(capped && HasError((*capped)[0], ModelMemberErrorCode::ReadFailed),
+            "SKL input allocation ceiling cannot be widened by caller limits");
+
+        const std::vector<std::string> duplicate{single[0], single[0]};
+        for (unsigned axis = 0; axis < 3; ++axis)
+        {
+            ModelMemberDiscoveryLimits limits;
+            if (axis == 0)
+                limits.maximum_total_read_bytes = 2U * skl_bytes.size();
+            else if (axis == 1)
+                limits.maximum_total_items = 1U + duplicate.size() + 2U * descriptor_items;
+            else
+                limits.maximum_total_output_bytes = BaseOutputBytes(2) +
+                    2U * single[0].size() + 2U * descriptor_bytes;
+            const auto both = DiscoverModelMembers(vfs, duplicate, limits);
+            Check(both && (*both)[0].outcome && (*both)[1].outcome,
+                "SKL duplicates accept exact cumulative budget on each axis");
+            if (axis == 0)
+                --limits.maximum_total_read_bytes;
+            else if (axis == 1)
+                --limits.maximum_total_items;
+            else
+                --limits.maximum_total_output_bytes;
+            const auto shortfall = DiscoverModelMembers(vfs, duplicate, limits);
+            Check(shortfall && (*shortfall)[0].outcome && (axis == 0
+                ? HasError((*shortfall)[1], ModelMemberErrorCode::ReadFailed)
+                : HasDecodeError((*shortfall)[1], omega::asset::DecodeErrorCode::LimitExceeded)),
+                "SKL duplicates reject one below each cumulative budget");
+        }
+    }
+
+    {
+        const auto inventory = InspectMountedModels(vfs, "inventory");
+        Check(inventory && inventory->skm == 1 && inventory->ska == 1 && inventory->skas == 1 &&
+                  inventory->skl == 1 && inventory->candidates == 5 && inventory->failed == 1 &&
+                  inventory->archives == 3 && inventory->archive_failures == 1 &&
+                  inventory->archive_skipped == 0 &&
+                  !inventory->truncated,
+            "mounted inventory counts direct, mixed-case nested models and sanitized failures");
+        if (inventory)
+            Check(inventory->skm + inventory->ska + inventory->skas + inventory->skl +
+                      inventory->failed == inventory->candidates,
+                "inventory partitions every candidate into accepted or failed");
+        ModelMemberDiscoveryLimits ranged_limits;
+        ranged_limits.maximum_total_read_bytes = inventory_hog.size() + skl_bytes.size() - 512U;
+        const auto ranged = InspectMountedModels(vfs, "INVENTORY", ranged_limits);
+        Check(ranged && ranged->candidates == 5 && ranged->failed == 1 && !ranged->truncated,
+            "inventory reads model payloads and archive indexes while skipping unrelated payloads");
+        const auto invalid = InspectMountedModels(vfs, "../INVENTORY");
+        Check(!invalid && invalid.error().code == ModelMemberErrorCode::InvalidGamePath,
+            "inventory rejects invalid prefixes without exposing them");
+        omega::vfs::VirtualFileSystem unfrozen;
+        const auto unreadable = InspectMountedModels(unfrozen, "");
+        Check(!unreadable && unreadable.error().code == ModelMemberErrorCode::ReadFailed,
+            "inventory reports enumeration failure on an unfrozen VFS");
+        omega::vfs::VirtualFileSystem mounted;
+        Check(mounted.MountHog("MOUNTED", root / "INVENTORY" / "DATA.HOG").has_value(),
+            "inventory synthetic HOG mounts as a VFS subtree");
+        mounted.Freeze();
+        const auto mounted_inventory = InspectMountedModels(mounted, "mounted");
+        Check(mounted_inventory && mounted_inventory->skm == 1 && mounted_inventory->ska == 1 &&
+                  mounted_inventory->skas == 1 && mounted_inventory->candidates == 4 &&
+                  mounted_inventory->failed == 1 && mounted_inventory->archives == 2 &&
+                  mounted_inventory->archive_failures == 1 && mounted_inventory->archive_skipped == 0 &&
+                  !mounted_inventory->truncated,
+            "inventory also traverses HOGs exposed through an existing HOG mount");
+        omega::vfs::VirtualFileSystem listed;
+        Check(listed.MountHog("LISTED", root / "LIST.HOG").has_value(),
+            "inventory capped-list fixture mounts");
+        listed.Freeze();
+        const auto listing_cap = InspectMountedModels(listed, "LISTED");
+        Check(!listing_cap && listing_cap.error().code == ModelMemberErrorCode::ReadFailed,
+            "inventory reports the VFS listing cap without inventing partial results");
+    }
+    {
+        const std::vector<std::string> cap_paths{
+            "CAPS/DEPTH.HOG", "CAPS/VISITS.HOG", "CAPS/INDEXCAP.HOG"};
+        for (const auto& path : cap_paths)
+        {
+            const auto inventory = InspectMountedModels(vfs, path);
+            Check(inventory && inventory->truncated && inventory->archive_failures == 0 &&
+                      inventory->archive_skipped == 1,
+                "inventory marks fixed depth, entry and index caps as skipped rather than failed");
+        }
+        const auto large = InspectMountedModels(vfs, "CAPS/INDEXES.HOG");
+        Check(large && large->archives == 901 && large->archive_failures == 0 &&
+                  large->archive_skipped == 0 && large->skl == 1 && !large->truncated,
+            "inventory reaches a target after 900 valid nested indexes");
+        const auto index_cap = InspectMountedModels(vfs, "CAPS/INDEXCAP.HOG");
+        Check(index_cap && index_cap->archives == 2049 && index_cap->archive_skipped == 1 &&
+                  index_cap->archive_failures == 0,
+            "inventory partitions 2048 successful indexes and one skipped index");
+        ModelMemberDiscoveryLimits padding_limit;
+        padding_limit.maximum_total_read_bytes = padding_inventory_hog.size();
+        const auto padding = InspectMountedModels(vfs, "CAPS/PADDING.HOG", padding_limit);
+        Check(padding && padding->archives == 2 && padding->archive_skipped == 1 &&
+                  padding->archive_failures == 0 && padding->truncated,
+            "budget-denied reads inside HogIndex callbacks count as skipped indexes");
+        const auto bad_names = InspectMountedModels(vfs, "CAPS/NAMES.HOG");
+        Check(bad_names && bad_names->archives == 2 && bad_names->archive_failures == 1 &&
+                  bad_names->archive_skipped == 0 && bad_names->candidates == 1 &&
+                  bad_names->failed == 1 && !bad_names->truncated,
+            "invalid normalized model and archive names count as failures without payload reads");
+        ModelMemberDiscoveryLimits visit_limit;
+        visit_limit.maximum_total_items = 3;
+        const auto visit_shortfall = InspectMountedModels(vfs, "CAPS/VISITSHORT.HOG", visit_limit);
+        Check(visit_shortfall && visit_shortfall->archives == 2 &&
+                  visit_shortfall->archive_skipped == 1 && visit_shortfall->archive_failures == 0 &&
+                  visit_shortfall->truncated,
+            "encountered archive denied its visit is counted as skipped");
+        const auto direct = InspectMountedModels(vfs, "INVENTORY/DIRECT.SKL");
+        Check(direct && direct->skl == 1 && !direct->truncated,
+            "inventory accepts an exact mounted file prefix");
+        for (unsigned axis = 0; axis < 5; ++axis)
+        {
+            ModelMemberDiscoveryLimits limits;
+            if (axis == 0) limits.maximum_candidates = 0;
+            if (axis == 1) limits.maximum_total_read_bytes = skl_bytes.size() - 1;
+            if (axis == 2) limits.maximum_total_items = 2;
+            if (axis == 3) limits.maximum_total_output_bytes =
+                sizeof(omega::content::MountedModelInventory);
+            if (axis == 4) limits.maximum_total_path_bytes = 0;
+            const auto inventory = InspectMountedModels(vfs, "INVENTORY/DIRECT.SKL", limits);
+            Check(inventory && inventory->truncated && inventory->skl == 0 &&
+                      inventory->failed == inventory->candidates,
+                "inventory respects independently tightened count, read, item, output and path caps");
+        }
+        ModelMemberDiscoveryLimits depth_limits;
+        depth_limits.decoder_limits = omega::asset::DecodeLimits{};
+        depth_limits.decoder_limits->maximum_nesting_depth = 0;
+        const auto no_archives = InspectMountedModels(vfs, "INVENTORY/DATA.HOG", depth_limits);
+        Check(no_archives && no_archives->truncated && no_archives->archives == 1 &&
+                  no_archives->archive_failures == 0 && no_archives->archive_skipped == 1 &&
+                  no_archives->candidates == 0,
+            "caller can tighten inventory archive depth");
+        for (unsigned axis = 0; axis < 3; ++axis)
+        {
+            ModelMemberDiscoveryLimits limits;
+            if (axis == 0)
+                limits.maximum_total_read_bytes = skl_bytes.size();
+            if (axis == 1)
+                limits.maximum_total_items = 1U + 2U + 11U;
+            if (axis == 2)
+                limits.maximum_total_output_bytes = sizeof(omega::content::MountedModelInventory) +
+                    2U * std::string_view("BUDGET/A.SKL").size() +
+                    sizeof(omega::retail::SklContainerDescriptor) +
+                    10U * sizeof(omega::retail::SklRecordDescriptor);
+            const auto shared = InspectMountedModels(vfs, "BUDGET", limits);
+            Check(shared && shared->skl == 1 && shared->candidates == 2 && shared->failed == 1 &&
+                      shared->truncated,
+                "inventory candidates share cumulative read, decoder item and output budgets");
+        }
     }
 
     std::filesystem::remove_all(root, error);

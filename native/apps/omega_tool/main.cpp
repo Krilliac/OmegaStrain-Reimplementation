@@ -56,6 +56,8 @@ void PrintUsage()
               << "  omega_tool asset-recon-tree <root> [--private-jsonl <path>]\n"
               << "  omega_tool asset-recon-iso <iso> [--private-jsonl <path>]\n"
               << "  omega_tool iso-list-levels <iso>\n"
+              << "  omega_tool level-model-inventory <source> <level>\n"
+              << "  omega_tool common-model-inventory <source>\n"
               << "  omega_tool vum-visual-inspect-file <path>\n"
               << "  omega_tool vum-visual-export-glb <path> --out-dir <dir>\n"
               << "  omega_tool pop-objects-inspect-file <path>\n"
@@ -422,6 +424,13 @@ int RunMain(const int argc, char** argv)
     }
 
     const std::string_view command(argv[1]);
+    if (command == "level-model-inventory")
+    {
+        if (argc == 4)
+            return omega::tool::LevelModelInventory(argv[2], argv[3]);
+        PrintUsage();
+        return 64;
+    }
     if (command == "asset-recon-tree")
     {
         if (argc == 3)
@@ -471,6 +480,8 @@ int RunMain(const int argc, char** argv)
         return omega::tool::ValidateGlbFile(argv[2]);
     if (command == "iso-list-levels")
         return omega::tool::IsoListLevels(argv[2]);
+    if (command == "common-model-inventory")
+        return omega::tool::CommonModelInventory(argv[2]);
     if (command == "hog-info")
         return HogInfo(argv[2]);
     if (command == "hog-verify-tree")

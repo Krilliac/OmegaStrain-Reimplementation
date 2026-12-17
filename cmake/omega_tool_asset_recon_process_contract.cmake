@@ -355,6 +355,43 @@ game_iso = build_iso9660((
     ],
 ))
 (root / "canary_game_disc_secret.iso").write_bytes(game_iso)
+
+# Independent structural inventory fixture, shared by extracted and ISO sources.
+model_hog = make_hog([("CANARY_MODEL_SECRET.SKL", b"A\r\nB\r\nC  \r\nD.SKEL\r\nE\r\n\r\n   \r\nF\r\nG\r\nH\r\n")])
+model_tree = (
+    [("SYSTEM.CNF", b"BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+     ("SCUS_972.64", b"synthetic boot marker")],
+    [("GAMEDATA", ([], [("CANARY123", (
+        [("DATA.HOG", model_hog), ("CANARY_BAD.SKM", b"invalid model")], []))]))],
+)
+(root / "canary_models.iso").write_bytes(build_iso9660(model_tree))
+model_root = root / "canary_models_root"
+def extract_tree(target, node):
+    target.mkdir(parents=True, exist_ok=True)
+    for name, payload in node[0]:
+        (target / name).write_bytes(payload)
+    for name, child in node[1]:
+        extract_tree(target / name, child)
+extract_tree(model_root, model_tree)
+
+# Fixed shared scope with a valid synthetic SKA (same structural fixture as native tests).
+ska = bytearray(112 + 4 * 88)
+struct.pack_into("<III", ska, 0, 3, 1, 88)
+struct.pack_into("<I", ska, 16, 1)
+for offset in range(112, len(ska)):
+    ska[offset] = (offset * 29 + 7) & 0xFF
+common_hog = make_hog([("CANARY_MODEL_SECRET.SKA", bytes(ska))])
+common_tree = (model_tree[0], [("GAMEDATA", ([], [
+    ("COMMON", ([("SHARED.HOG", common_hog)], [])),
+    ("COMMONX", ([("CANARY_BAD.SKM", b"invalid model")], [])),
+]))])
+(root / "canary_common.iso").write_bytes(build_iso9660(common_tree))
+extract_tree(root / "canary_common_root", common_tree)
+common_zero_tree = (model_tree[0], [("GAMEDATA", ([], [
+    ("COMMON", ([("NOTICE.TXT", b"synthetic non-model marker")], [])),
+]))])
+(root / "canary_common_zero.iso").write_bytes(build_iso9660(common_zero_tree))
+extract_tree(root / "canary_common_zero_root", common_zero_tree)
 ]=])
 
 execute_process(
@@ -1551,5 +1588,84 @@ if(NOT rc_ill_empty STREQUAL "64" OR NOT out_ill_empty STREQUAL "")
     message(FATAL_ERROR "iso-list-levels empty <iso> expected rc=64 and empty stdout (got rc=${rc_ill_empty})")
 endif()
 assert_no_canary("${err_ill_empty}" "iso-list-levels empty iso stderr")
+
+# Read-only level-model inventory: identical aggregates for extracted and ISO sources.
+set(model_expected "{\"schema_version\":1,\"skm\":0,\"ska\":0,\"skas\":0,\"skl\":1,\"candidates\":2,\"failed\":1,\"archives\":1,\"archive_failures\":0,\"archive_skipped\":0,\"truncated\":false}\n")
+foreach(model_source IN ITEMS "canary_models_root" "canary_models.iso")
+    execute_process(
+        COMMAND "${OMEGA_TOOL_EXECUTABLE}" level-model-inventory "${OMEGA_TEST_WORK_ROOT}/${model_source}" canary123
+        RESULT_VARIABLE model_rc OUTPUT_VARIABLE model_out ERROR_VARIABLE model_err TIMEOUT 15)
+    normalize_text(model_out "${model_out}")
+    if(NOT model_rc STREQUAL "0" OR NOT model_out STREQUAL model_expected OR NOT model_err STREQUAL "")
+        message(FATAL_ERROR "level-model-inventory aggregate mismatch (rc=${model_rc}): ${model_out} ${model_err}")
+    endif()
+    assert_no_canary("${model_out}${model_err}" "level-model-inventory success")
+endforeach()
+
+function(check_model_rejection expected_rc)
+    execute_process(COMMAND "${OMEGA_TOOL_EXECUTABLE}" level-model-inventory ${ARGN}
+        RESULT_VARIABLE model_rc OUTPUT_VARIABLE model_out ERROR_VARIABLE model_err TIMEOUT 10)
+    if(NOT model_rc STREQUAL "${expected_rc}" OR NOT model_out STREQUAL "")
+        message(FATAL_ERROR "level-model-inventory rejection mismatch: rc=${model_rc}, expected=${expected_rc}, stdout=${model_out}")
+    endif()
+    assert_no_canary("${model_err}" "level-model-inventory rejection")
+endfunction()
+check_model_rejection(64)
+check_model_rejection(64 "${OMEGA_TEST_WORK_ROOT}/canary_models.iso")
+check_model_rejection(64 "${OMEGA_TEST_WORK_ROOT}/canary_models.iso" CANARY123 --extra)
+check_model_rejection(64 "${OMEGA_TEST_WORK_ROOT}/canary_models.iso" ../CANARY123)
+check_model_rejection(64 "${OMEGA_TEST_WORK_ROOT}/canary_models.iso" CANARY12345678901234567890123456789)
+check_model_rejection(1 "${OMEGA_TEST_WORK_ROOT}/canary_missing.iso" CANARY123)
+check_model_rejection(2 "${OMEGA_TEST_WORK_ROOT}/canary_corrupt_secret.iso" CANARY123)
+check_model_rejection(2 "${OMEGA_TEST_WORK_ROOT}/canary_models.iso" CANARY404)
+
+# COMMON is a fixed shared scope, distinct from level selection.
+set(common_expected "{\"schema_version\":1,\"skm\":0,\"ska\":1,\"skas\":0,\"skl\":0,\"candidates\":1,\"failed\":0,\"archives\":1,\"archive_failures\":0,\"archive_skipped\":0,\"truncated\":false}\n")
+set(common_zero_expected "{\"schema_version\":1,\"skm\":0,\"ska\":0,\"skas\":0,\"skl\":0,\"candidates\":0,\"failed\":0,\"archives\":0,\"archive_failures\":0,\"archive_skipped\":0,\"truncated\":false}\n")
+foreach(common_case IN ITEMS common common_zero)
+    foreach(common_form IN ITEMS root iso)
+        if(common_form STREQUAL "root")
+            set(common_source "${OMEGA_TEST_WORK_ROOT}/canary_${common_case}_root")
+        else()
+            set(common_source "${OMEGA_TEST_WORK_ROOT}/canary_${common_case}.iso")
+        endif()
+        execute_process(COMMAND "${OMEGA_TOOL_EXECUTABLE}" common-model-inventory "${common_source}"
+            RESULT_VARIABLE common_rc OUTPUT_VARIABLE common_out ERROR_VARIABLE common_err TIMEOUT 15)
+        normalize_text(common_out "${common_out}")
+        set(common_expected_name "${common_case}_expected")
+        if(NOT common_rc STREQUAL "0" OR NOT common_out STREQUAL "${${common_expected_name}}" OR NOT common_err STREQUAL "")
+            message(FATAL_ERROR "common-model-inventory aggregate mismatch (rc=${common_rc}): ${common_out} ${common_err}")
+        endif()
+        assert_no_canary("${common_out}${common_err}" "common-model-inventory success")
+    endforeach()
+endforeach()
+
+function(check_common_rejection expected_rc)
+    execute_process(COMMAND "${OMEGA_TOOL_EXECUTABLE}" common-model-inventory ${ARGN}
+        RESULT_VARIABLE common_rc OUTPUT_VARIABLE common_out ERROR_VARIABLE common_err TIMEOUT 10)
+    if(NOT common_rc STREQUAL "${expected_rc}" OR NOT common_out STREQUAL "")
+        message(FATAL_ERROR "common-model-inventory rejection mismatch: rc=${common_rc}, expected=${expected_rc}, stdout=${common_out}")
+    endif()
+    assert_no_canary("${common_err}" "common-model-inventory rejection")
+endfunction()
+check_common_rejection(64)
+check_common_rejection(64 "${OMEGA_TEST_WORK_ROOT}/canary_common.iso" CANARY123)
+check_common_rejection(64 "${OMEGA_TEST_WORK_ROOT}/canary_common.iso" --prefix GAMEDATA)
+check_common_rejection(1 "${OMEGA_TEST_WORK_ROOT}/canary_missing.iso")
+check_common_rejection(2 "${OMEGA_TEST_WORK_ROOT}/canary_corrupt_secret.iso")
+foreach(common_absent IN ITEMS "canary_models.iso" "canary_models_root")
+    execute_process(COMMAND "${OMEGA_TOOL_EXECUTABLE}" common-model-inventory "${OMEGA_TEST_WORK_ROOT}/${common_absent}"
+        RESULT_VARIABLE common_rc OUTPUT_VARIABLE common_out ERROR_VARIABLE common_err TIMEOUT 10)
+    if(NOT common_rc STREQUAL "2" OR NOT common_out STREQUAL "" OR NOT common_err MATCHES "missing-required-file")
+        message(FATAL_ERROR "absent COMMON scope must be reported unavailable")
+    endif()
+    assert_no_canary("${common_err}" "common-model-inventory unavailable")
+endforeach()
+execute_process(COMMAND "${OMEGA_TOOL_EXECUTABLE}" canary_unknown_inventory "${OMEGA_TEST_WORK_ROOT}/canary_common.iso"
+    RESULT_VARIABLE unknown_rc OUTPUT_VARIABLE unknown_out ERROR_VARIABLE unknown_err TIMEOUT 10)
+if(NOT unknown_rc STREQUAL "64" OR NOT unknown_out STREQUAL "")
+    message(FATAL_ERROR "unknown inventory command must reject with usage")
+endif()
+assert_no_canary("${unknown_err}" "unknown inventory command")
 
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

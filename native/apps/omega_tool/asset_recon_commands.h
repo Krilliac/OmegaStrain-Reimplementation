@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <string_view>
 
 namespace omega::tool
 {
@@ -67,4 +68,15 @@ namespace omega::tool
 // prints ONLY a deterministic identity-free JSON summary on stdout. Never
 // echoes arbitrary untrusted directory names or host paths.
 [[nodiscard]] int IsoListLevels(const std::filesystem::path& iso_path);
+
+// Read-only structural inventory from a plain directory or ISO9660 image.
+// Borrows both inputs for this call; owns its mounted service and temporary output.
+// CLI-thread only (stdout/stderr); no shared mutable state or ownership transfers.
+// Emits deterministic numeric/boolean counts, never source identities or payloads.
+[[nodiscard]] int LevelModelInventory(
+    const std::filesystem::path& source, std::string_view level_code);
+
+// Same borrowed-source ownership and CLI-thread output contract as LevelModelInventory;
+// inspects only the fixed shared COMMON scope, with no caller-selected prefix.
+[[nodiscard]] int CommonModelInventory(const std::filesystem::path& source);
 } // namespace omega::tool

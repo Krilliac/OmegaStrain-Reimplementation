@@ -2762,3 +2762,30 @@ The synthetic coverage regression uses equal-sized visual and collision sets
 with different members. The old clamp would report full coverage. The new
 check correctly finds one shared position out of two. Legacy logs expose
 only their capped numerator.
+
+## Wave 22 mounted compatibility (E-0163 through E-0165, 2026-12-17)
+
+Open [level details](PC-Controls.md#read-level-details) with F11 then F1.
+F3 changes the model scope inside the panel. The [inventory commands](DEBUGGING.md#count-model-containers-without-exporting-data)
+provide the same structural counts without opening a window.
+
+The visual renderer keeps the world-space asset coordinates and UVs intact.
+The camera's right vector now matches the orientation seen on multiple
+storefronts in the mounted data. Synthetic, cooked and canonical views retain
+their previous convention. The inline mesh list accepts 768 commands, leaving
+room for the visual batches and diagnostic entities. The 720-material case
+and a scene swap with one extra material run under their own serial GPU test.
+Run both tests with `ctest --test-dir build/msvc -C Release -R omega_3d_sandbox_app_tests`.
+Running the binary directly without arguments exercises both groups.
+
+| Owner-local check | Result | Remaining boundary |
+| --- | --- | --- |
+| Texture residency | 5,584 level-local slots requested and loaded over 18 levels. No mesh required fallback in these runs. | Matching a material index cannot establish exact lighting or filtering. |
+| Source agreement | All 18 scene summaries and clean F11 images matched. Four animated frame pairs differed. | Fixed rendered-frame numbers do not synchronize simulation clocks. |
+| Model containers | Both sources yielded 2,363 level-local and 2,759 shared candidates. No archive was skipped in these reports. | Descriptor recognition does not verify skeletal playback. The proxy remains visible in diagnostics. |
+| Short cues | Eight levels supplied 13 eligible bound cues. | Duration alone cannot establish a cue's intended event. |
+| Input | Mounted follow and free cameras, mouse look, shoulder aim, inspection movement and panel switching exercised. | A physical controller remains unverified. |
+
+The normal presentation gate is unchanged. Gameplay progression, sourced
+character animation, authored mission starts and complete front-end rendering
+remain open. All captures and model reports remain outside the repository.

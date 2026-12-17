@@ -13,6 +13,7 @@
 #include "sdl_platform_service.h"
 
 #include "omega/content/front_end_screen_bundle.h"
+#include "omega/content/model_member_source.h"
 #include "omega/frontend_presentation/retail_front_end_nav.h"
 #include "omega/gameplay/character_controller.h"
 #include "omega/gameplay/combat.h"
@@ -181,6 +182,10 @@ struct Sandbox3DSnapshot
     bool uses_scene_manifest = false;
     bool uses_manifest_objectives = false;
     Sandbox3DViewMode view_mode = Sandbox3DViewMode::Diagnostics;
+    bool level_details_open = false;
+    bool common_models_selected = false;
+    bool model_inventory_available = false;
+    std::uint32_t model_inventory_candidates = 0U;
     std::size_t cover_segment_count = 0U;
     bool player_in_cover = false;
     std::optional<gameplay::CoverHeight> active_cover_height{};
@@ -249,8 +254,14 @@ struct Sandbox3DSnapshot
     std::uint32_t loaded_level_rendered_cell_count = 0U;
     std::uint32_t loaded_level_shared_cell_count = 0U;
     std::uint32_t loaded_level_texture_count = 0U;
+    std::uint32_t requested_texture_count = 0U;
+    std::uint32_t fallback_visual_mesh_count = 0U;
     bool uses_loaded_level_audio = false;
     std::uint32_t loaded_level_audio_clip_count = 0U;
+    std::uint32_t mounted_audio_examined = 0U;
+    std::uint32_t mounted_audio_eligible = 0U;
+    bool mounted_audio_truncated = false;
+    bool mounted_audio_read_failed = false;
     std::uint32_t provisional_visual_mesh_count = 0U;
     std::uint32_t provisional_visual_decoded_cells = 0U;
     std::uint32_t provisional_visual_total_cells = 0U;
@@ -730,14 +741,16 @@ private:
         static constexpr std::size_t kMaximumSandboxTriggers = 8U;
         static constexpr std::size_t kMaxVisibleSandboxProjectiles = 8U;
         static constexpr std::size_t kMaximumSandboxRemotePeers = 3U;
-        static constexpr std::size_t kMaximumSandboxLevelTextures = 464U;
         static constexpr std::size_t kSandboxDynamicMeshReserve =
             1U + kMaximumSandboxNpcs + kMaximumSandboxTriggers +
             kMaxVisibleSandboxProjectiles + kMaximumSandboxRemotePeers;
         static constexpr std::size_t kMaximumSandboxEnvironmentMeshes =
             runtime::kMaximumRenderMeshDrawsPerFrame - kSandboxDynamicMeshReserve;
+        // Keep four spare environment draws for mesh splitting or unmapped UVs.
+        static constexpr std::size_t kMaximumSandboxLevelTextures =
+            kMaximumSandboxEnvironmentMeshes - 4U;
         static_assert(kMaximumSandboxLevelTextures <= 65535U);
-        static_assert(kMaximumSandboxEnvironmentMeshes >= kMaximumSandboxLevelTextures);
+        static_assert(kMaximumSandboxLevelTextures >= 715U);
 
         Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
         runtime::FreeFlyPose free_fly_pose{};
@@ -858,6 +871,18 @@ private:
         std::optional<gameplay::MissionGraphRuntime> mission_graph{};
         bool uses_manifest_objectives = false;
         Sandbox3DViewMode view_mode = Sandbox3DViewMode::Diagnostics;
+        bool level_details_open = false;
+        bool common_models_selected = false;
+        bool common_inventory_attempted = false;
+        std::optional<content::MountedModelInventory> common_inventory{};
+        bool model_inventory_attempted = false;
+        std::optional<content::MountedModelInventory> model_inventory{};
+        [[nodiscard]] const std::optional<content::MountedModelInventory>& SelectedModels() const noexcept
+        {
+            return common_models_selected ? common_inventory : model_inventory;
+        }
+        runtime::RenderTextureHandle details_texture{};
+        runtime::RenderDrawList details_draw_list{};
         runtime::FreeFlyPose inspection_pose{};
         gameplay::MissionGraphDefinition mission_graph_definition{};
         std::uint32_t last_published_objective_mask = 0U;
@@ -1015,8 +1040,14 @@ private:
         std::uint32_t loaded_level_rendered_cell_count = 0U;
         std::uint32_t loaded_level_shared_cell_count = 0U;
         std::uint32_t loaded_level_texture_count = 0U;
+        std::uint32_t requested_texture_count = 0U;
+        std::uint32_t fallback_visual_mesh_count = 0U;
         bool uses_loaded_level_audio = false;
         std::uint32_t loaded_level_audio_clip_count = 0U;
+        std::uint32_t mounted_audio_examined = 0U;
+        std::uint32_t mounted_audio_eligible = 0U;
+        bool mounted_audio_truncated = false;
+        bool mounted_audio_read_failed = false;
         std::uint32_t provisional_visual_mesh_count = 0U;
         std::uint32_t provisional_visual_decoded_cells = 0U;
         std::uint32_t provisional_visual_total_cells = 0U;
@@ -1031,6 +1062,25 @@ private:
         {
             return uses_loaded_level_geometry && !uses_cooked_package_geometry &&
                 !active_level_code.empty();
+        }
+
+        // The mounted visual layer uses +X to the right when facing +Y.
+        // Generic left-handed LookAt uses -X for that same Z-up camera.
+        [[nodiscard]] float ViewRightSign() const noexcept
+        {
+            return HasMountedGeometry() && uses_provisional_vum_visual_meshes ? -1.0F : 1.0F;
+        }
+
+        [[nodiscard]] asset::Matrix4x4IR OrientView(asset::Matrix4x4IR view) const noexcept
+        {
+            if (ViewRightSign() < 0.0F)
+            {
+                // Reflect the full view-space X row, including translation.
+                // Source positions, UVs, view depth and overlay blits stay intact.
+                for (std::size_t i = 0; i < 4U; ++i)
+                    view.row_major[i] = -view.row_major[i];
+            }
+            return view;
         }
         std::vector<std::string> available_level_codes{};
         std::uint32_t active_level_index = 0U;
@@ -1250,6 +1300,10 @@ private:
     // matrices, in-place 2D HUD texture updates, and mesh draw commands without
     // re-uploading any GPU meshes.
     [[nodiscard]] std::expected<void, std::string> RefreshSandbox3DDrawList();
+    // [game/render thread] The mounted level owns its cached descriptor counts.
+    // The full-frame texture lives only while the panel is visible.
+    [[nodiscard]] bool ShowLevelDetails(Sandbox3DState& sandbox);
+    void HideLevelDetails(Sandbox3DState& sandbox) noexcept;
     // [game/main thread; no concurrent use] Fail-soft persistence of project-owned
     // sandbox objective progress when a confirmed profile+character exists and the
     // database supports kCampaignProgressKeyBytes. Never fails sandbox play.

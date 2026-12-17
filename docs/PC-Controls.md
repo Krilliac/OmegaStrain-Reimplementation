@@ -86,6 +86,8 @@ During offline mounted play, F11 cycles through three views.
    the number of source cells contributing to the scene, and the texture count.
    TEST OBJ identifies the built-in diagnostic objectives. MANIFEST OBJ indicates
    that a project scene manifest supplied an accepted objective graph.
+   Press **F1** on this strip to open the details panel. The panel pauses
+   camera movement and hides the world until you return.
 2. **Scenery** hides the strip too. F12 captures the unobstructed view.
 3. **Diagnostics** resumes the player and the original follow or free camera.
 
@@ -106,6 +108,36 @@ The mounted briefing selection is a preview. When persistence is available,
 diagnostic scores and checkpoint masks for recognized levels follow the active
 level's stable slot. Existing standalone progress stays at slot 0. Unknown level
 codes and fallback arenas for failed mounts cannot overwrite mounted progress.
+
+### Read level details
+
+Use **F11**, then **F1**, in an offline mounted scene.
+
+| Key | While the panel is open |
+| --- | --- |
+| F1 | Return to the inspection strip |
+| F3 | Switch the model counts between this level and the shared library |
+| F8 / F9 | Change levels and keep the selected model scope |
+| F11 | Close the panel and show clean scenery |
+| F12 | Save a private screenshot |
+
+The visual counts show submitted geometry, the nonempty collision set and the
+overlap between their source positions. Requested textures are distinct resolved
+materials. Resident textures reached the GPU. A missing material or an upload
+that exceeded the GPU budget uses neutral shading without borrowing another
+surface's image. Fallback counts refer to source meshes, before batching.
+
+The audio section counts the last successful search. The viewer tries eight
+clips first. If the catalog has more entries and fewer than two clips qualify,
+it checks up to 32. Short clips last at most 0.45 seconds. At most two feed
+the project's diagnostic cues. The length check cannot identify a sound's
+intended use. A limited search may leave other suitable sounds unexamined.
+
+The model section shows successful structural inspections of SKM, SKL, SKA
+and SKAS files. The scope label applies only to those counts. A skipped archive
+hit an inspection budget, while an archive error means reading or parsing
+failed. An unavailable index has no counts. Character skinning and animation
+playback require additional interpretation of those formats.
 
 ## Keep a private profile
 

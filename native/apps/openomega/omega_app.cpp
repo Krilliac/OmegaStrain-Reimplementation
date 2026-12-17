@@ -1,5 +1,6 @@
 #include "omega_app.h"
 #include "diagnostic_actor_marker.h"
+#include "level_details_view.h"
 #include "opening_movie_player.h"
 #include "opening_movie_safety.h"
 #include "pc_controls_view.h"
@@ -1382,6 +1383,9 @@ constexpr std::uint32_t kSandboxActorPaletteBands = 8U;
 constexpr std::uint32_t kSandboxActorBandWidth =
     kSandboxHudTextureWidth / kSandboxActorPaletteCols; // 112 px per band
 constexpr std::uint32_t kSandboxActorBandMargin = 4U;
+constexpr auto kUnmappedTexture = std::numeric_limits<std::uint16_t>::max();
+// Keep vertex lighting without borrowing an unrelated albedo or a GPU slot.
+constexpr std::array<float, 2U> kNeutralMaterialUv{0.5F, 56.0F / kSandboxHudAtlasHeight};
 constexpr std::uint32_t kCanonicalViewerHudTextureHeight = 16U;
 
 [[nodiscard]] std::array<std::uint8_t, 7U> SandboxHudGlyph5x7(const char ch) noexcept
@@ -1554,16 +1558,18 @@ void RasterizeSandboxHudRgba8(
     //   row 0 (y=16..31): band 0 = Player cyan, band 1 = NPC patrol amber,
     //                     band 2 = NPC alerted crimson, band 3 = NPC neutralized slate.
     //   row 1 (y=32..47): remote emerald, dark legs, slate forearms, pale head.
-    //   rows 48..63: dark guard fill.
+    //   rows 48..63: dark guard fill with one isolated neutral swatch.
     for (std::uint32_t y = kSandboxHudBarHeight; y < kSandboxHudAtlasHeight; ++y)
     {
         for (std::uint32_t x = 0U; x < kSandboxHudTextureWidth; ++x)
         {
             const std::size_t idx =
                 (static_cast<std::size_t>(y) * kSandboxHudTextureWidth + x) * 4U;
-            pixels[idx + 0U] = std::byte{10U};
-            pixels[idx + 1U] = std::byte{15U};
-            pixels[idx + 2U] = std::byte{26U};
+            const bool neutral = y >= 52U && y < 60U &&
+                x >= kSandboxHudTextureWidth / 2U - 4U && x < kSandboxHudTextureWidth / 2U + 4U;
+            pixels[idx + 0U] = neutral ? std::byte{144U} : std::byte{10U};
+            pixels[idx + 1U] = neutral ? std::byte{144U} : std::byte{15U};
+            pixels[idx + 2U] = neutral ? std::byte{144U} : std::byte{26U};
             pixels[idx + 3U] = std::byte{255U};
         }
     }
@@ -3166,13 +3172,19 @@ struct OmegaApp::LoadedLevelSandboxAssets
         std::vector<asset::Float3IR> vertex_colors;
         std::vector<std::uint32_t> indices;
         std::uint16_t texture_slot = 0U;
+        std::uint32_t source_mesh_count = 0U;
     };
 
     std::vector<content::OwnedRgba8Texture> environment_textures;
     std::vector<asset::MonoPcm16IR> audio_clips;
+    std::uint32_t mounted_audio_examined = 0U;
+    std::uint32_t mounted_audio_eligible = 0U;
+    bool mounted_audio_truncated = false;
+    bool mounted_audio_read_failed = false;
     std::vector<BatchedVisualMesh> vum_render_batches;
     bool vum_has_vertex_lighting = false;
     std::uint32_t vum_matched_texture_count = 0U;
+    std::uint32_t requested_texture_count = 0U;
     std::uint32_t vum_matched_mesh_count = 0U;
     std::uint32_t vum_rendered_cell_count = 0U;
     // Source manifest ordinals of cells that contributed to the published
@@ -3215,12 +3227,50 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                 result->active_level_code.assign(level_code);
                 if (auto audio = game_data->LoadLevelAudioClips(level_code, 8U))
                 {
+                    // Level-load discovery owns its decoded catalogs. Count the last
+                    // successful catalog before moving PCM; a failed retry preserves it.
+                    const auto eligible_count = [](const content::LevelAudioCatalogIR& catalog) noexcept {
+                        return static_cast<std::uint32_t>(std::count_if(
+                            catalog.clips.begin(), catalog.clips.end(),
+                            [](const content::LevelAudioClipEntry& entry) noexcept {
+                                return IsEligibleShortRawIsoAudioCue(entry.pcm);
+                            }));
+                    };
+                    if (audio->truncated_by_max_clips && eligible_count(*audio) < 2U)
+                    {
+                        if (auto expanded = game_data->LoadLevelAudioClips(level_code))
+                            audio = std::move(expanded);
+                        else
+                            result->mounted_audio_read_failed = true;
+                    }
+                    result->mounted_audio_examined =
+                        static_cast<std::uint32_t>(audio->clips.size());
+                    result->mounted_audio_eligible = eligible_count(*audio);
+                    result->mounted_audio_truncated = audio->truncated_by_max_clips;
+                    if (audio->clips.size() > 8U)
+                    {
+                        // Stable filtering preserves first-eight cue precedence while
+                        // retaining later short candidates within the eight-clip budget.
+                        if (result->mounted_audio_eligible > 0U)
+                        {
+                            std::erase_if(audio->clips,
+                                [](const content::LevelAudioClipEntry& entry) noexcept {
+                                    return !IsEligibleShortRawIsoAudioCue(entry.pcm);
+                                });
+                        }
+                        if (audio->clips.size() > 8U)
+                            audio->clips.resize(8U);
+                    }
                     result->audio_clips.reserve(audio->clips.size());
                     for (content::LevelAudioClipEntry& entry : audio->clips)
                     {
                         if (!entry.pcm.samples.empty())
                             result->audio_clips.push_back(std::move(entry.pcm));
                     }
+                }
+                else
+                {
+                    result->mounted_audio_read_failed = true;
                 }
                 if (auto pop = game_data->LoadLevelGameObjects(level_code))
                 {
@@ -3383,15 +3433,14 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                 visual_rejected_cells = rejected_cells;
                 visual_limit_skipped_cells += bridge_limit_skipped_cells;
 
-                // Activation gate for material-matched VUM visual world batching:
-                // requires >= 2 distinct matched textures, or >= 1 matched texture
-                // spanning >= 2 decoded VUM cells and >= 2 matched meshes.
+                // Multiple decoded visual cells can include unresolved materials.
+                // Keep their geometry when there is at least one real match.
                 const bool activate_vum_rendering =
                     tex_store != nullptr && !collected_vum_meshes.empty() &&
                     (tex_triangle_weights.size() >= 2U ||
                      (tex_triangle_weights.size() >= 1U &&
                       diag->decoded_cells >= 2U &&
-                      matched_mesh_count >= 2U));
+                      collected_vum_meshes.size() >= 2U));
                 if (activate_vum_rendering)
                 {
                     struct RankedTextureEntry
@@ -3477,8 +3526,9 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                     if (!matched_textures.empty())
                     {
                         const std::size_t slot_count = matched_textures.size();
+                        // The final bucket is reserved for missing materials.
                         std::vector<std::vector<const content::OwnedTexturedMeshGeometry*>>
-                            buckets(slot_count);
+                            buckets(slot_count + 1U);
                         std::vector<std::uint8_t> published_source_cells(
                             manifest->terrain_cells.size(), std::uint8_t{0U});
                         for (std::size_t mesh_index = 0U;
@@ -3491,19 +3541,12 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             {
                                 continue;
                             }
-                            std::uint16_t slot = 0U;
+                            std::size_t slot = slot_count;
                             if (mesh.texture_index.has_value())
                             {
                                 const auto it = store_to_slot.find(*mesh.texture_index);
                                 if (it != store_to_slot.end())
-                                {
                                     slot = it->second;
-                                }
-                                else
-                                {
-                                    slot = static_cast<std::uint16_t>(
-                                        *mesh.texture_index % slot_count);
-                                }
                             }
                             buckets[slot].push_back(&mesh);
                             published_source_cells[collected_source_cells[mesh_index]] = 1U;
@@ -3546,12 +3589,14 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                 Sandbox3DState::kMaximumSandboxEnvironmentMeshes;
                         bool any_vertex_colors = false;
 
-                        for (std::size_t s = 0U; s < slot_count && batching_ok; ++s)
+                        for (std::size_t s = 0U; s < buckets.size() && batching_ok; ++s)
                         {
                             if (buckets[s].empty())
                                 continue;
                             LoadedLevelSandboxAssets::BatchedVisualMesh current{};
-                            current.texture_slot = static_cast<std::uint16_t>(s);
+                            const auto texture_slot = s == slot_count ? kUnmappedTexture :
+                                static_cast<std::uint16_t>(s);
+                            current.texture_slot = texture_slot;
                             bool batch_has_colors = false;
 
                             for (const content::OwnedTexturedMeshGeometry* const mesh_ptr :
@@ -3586,7 +3631,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                         batches.push_back(std::move(current));
                                         --extra_split_budget;
                                         current = LoadedLevelSandboxAssets::BatchedVisualMesh{};
-                                        current.texture_slot = static_cast<std::uint16_t>(s);
+                                        current.texture_slot = texture_slot;
                                         batch_has_colors = false;
                                     }
                                     else if (exceeds_hard_pos || exceeds_hard_idx)
@@ -3598,6 +3643,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
 
                                 const auto vertex_offset =
                                     static_cast<std::uint32_t>(current.positions.size());
+                                ++current.source_mesh_count;
                                 current.positions.insert(current.positions.end(),
                                     mesh.positions.begin(), mesh.positions.end());
                                 current.uvs.insert(current.uvs.end(),
@@ -3655,6 +3701,8 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             result->vum_matched_texture_count =
                                 static_cast<std::uint32_t>(
                                     result->environment_textures.size());
+                            result->requested_texture_count =
+                                static_cast<std::uint32_t>(tex_triangle_weights.size());
                             result->vum_matched_mesh_count = static_cast<std::uint32_t>(
                                 std::min<std::uint64_t>(
                                     matched_mesh_count,
@@ -3892,7 +3940,9 @@ OmegaApp::SandboxFollowCameraRig OmegaApp::ComputeClippedSandboxFollowRig(
     // forward with zero yaw whip even when backed against cover or a wall).
     float effective_lateral = 0.0F;
     bool shoulder_clipped = false;
-    const asset::Float3IR right = SandboxFollowRight(player_yaw);
+    asset::Float3IR right = SandboxFollowRight(player_yaw);
+    right.x *= sb.ViewRightSign();
+    right.y *= sb.ViewRightSign();
     if (lateral_offset > 1e-4F)
     {
         effective_lateral = lateral_offset;
@@ -3937,7 +3987,7 @@ OmegaApp::SandboxFollowCameraRig OmegaApp::ComputeClippedSandboxFollowRig(
 
     const asset::Float3IR desired_eye = SandboxFollowEye(
         player_pos, player_yaw, follow_distance, follow_height,
-        sb.follow_pitch_offset, effective_lateral);
+        sb.follow_pitch_offset, effective_lateral * sb.ViewRightSign());
     SandboxFollowCameraRig rig{
         .eye = desired_eye,
         .target = target,
@@ -4489,6 +4539,24 @@ OmegaApp::BuildSandbox3DScenePresentation(
         }
     }
 
+    if (cooked_scene == nullptr && loaded_assets != nullptr &&
+        !loaded_assets->active_level_code.empty())
+    {
+        sandbox.mounted_audio_examined = loaded_assets->mounted_audio_examined;
+        sandbox.mounted_audio_eligible = loaded_assets->mounted_audio_eligible;
+        sandbox.mounted_audio_truncated = loaded_assets->mounted_audio_truncated;
+        sandbox.mounted_audio_read_failed = loaded_assets->mounted_audio_read_failed;
+        if (log != nullptr)
+        {
+            log->Info("sandbox_3d",
+                "level audio coverage: examined=" + std::to_string(sandbox.mounted_audio_examined) +
+                    " eligible=" + std::to_string(sandbox.mounted_audio_eligible) +
+                    " bound=" + std::to_string(sandbox.loaded_level_audio_clip_count) +
+                    " truncated=" + (sandbox.mounted_audio_truncated ? "yes" : "no") +
+                    " read_failed=" + (sandbox.mounted_audio_read_failed ? "yes" : "no"));
+        }
+    }
+
     DiagnosticSceneRollbackGuard rollback(
         host, presentation->mesh_handles, presentation->mesh_count);
     SandboxTextureRollbackGuard hud_texture_rollback(
@@ -4502,7 +4570,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
     // Upload the mandatory compact project-authored 2D HUD + 4-band actor
     // Lambertian palette atlas (448x64 RGBA8) FIRST so its GPU texture slot and
     // logical byte budget are reserved before optional primary/extra level
-    // textures (0..463) are uploaded. Initial HUD text and actor palette rows are
+    // textures are uploaded. Initial HUD text and actor palette rows are
     // rasterized and pushed in-place via UpdateRgba8Texture once state is ready.
     try
     {
@@ -4530,7 +4598,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
 
     // Upload expanded level/cooked RGBA8 texture(s) when available (failing soft to
     // the 16x16 procedural checker if the primary texture upload fails, and failing
-    // soft on optional extra textures 1..463), otherwise upload the bounded 16x16
+    // soft on optional extra textures), otherwise upload the bounded 16x16
     // RGBA8 project-authored dev-checker albedo texture once for textured UV 3D
     // environment rendering (fail-soft to flat if DXIL unavailable).
     {
@@ -4675,6 +4743,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 const std::size_t mesh_count_before = presentation->mesh_count;
                 const std::size_t env_count_before = sandbox.environment_mesh_count;
                 bool all_vum_uploaded = true;
+                std::uint32_t fallback_meshes = 0U;
+                std::vector<std::array<float, 2U>> neutral_uvs;
                 for (const LoadedLevelSandboxAssets::BatchedVisualMesh& batch :
                      loaded_assets->vum_render_batches)
                 {
@@ -4686,10 +4756,24 @@ OmegaApp::BuildSandbox3DScenePresentation(
                         all_vum_uploaded = false;
                         break;
                     }
+                    const bool missing = batch.texture_slot >= total_tex_count;
+                    if (missing)
+                    {
+                        try
+                        {
+                            neutral_uvs.assign(batch.positions.size(), kNeutralMaterialUv);
+                        }
+                        catch (const std::bad_alloc&)
+                        {
+                            all_vum_uploaded = false;
+                            break;
+                        }
+                        fallback_meshes += batch.source_mesh_count;
+                    }
                     auto uploaded = host.UploadRenderMesh(runtime::RenderMeshUploadView{
                         .positions = batch.positions,
                         .triangle_indices = batch.indices,
-                        .uvs = batch.uvs,
+                        .uvs = missing ? neutral_uvs : batch.uvs,
                         .vertex_colors = batch.vertex_colors,
                     });
                     if (!uploaded)
@@ -4708,16 +4792,16 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     sandbox.environment_mesh_handles[slot] = *uploaded;
                     sandbox.environment_local_to_world[slot] = kIdentityMatrix;
                     sandbox.environment_colors[slot] = kSandboxLevelMeshColor;
-                    sandbox.environment_texture_indices[slot] = static_cast<std::uint16_t>(
-                        std::min<std::size_t>(
-                            static_cast<std::size_t>(batch.texture_slot),
-                            total_tex_count - 1U));
+                    sandbox.environment_texture_indices[slot] =
+                        missing ? kUnmappedTexture : batch.texture_slot;
                     ++sandbox.environment_mesh_count;
                 }
                 if (all_vum_uploaded &&
                     sandbox.environment_mesh_count > env_count_before)
                 {
                     sandbox.uses_provisional_vum_visual_meshes = true;
+                    sandbox.requested_texture_count = loaded_assets->requested_texture_count;
+                    sandbox.fallback_visual_mesh_count = fallback_meshes;
                     sandbox.uses_vum_vertex_lighting = loaded_assets->vum_has_vertex_lighting;
                     sandbox.loaded_level_rendered_cell_count =
                         loaded_assets->vum_rendered_cell_count;
@@ -5815,7 +5899,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
             std::string{"3D sandbox initial camera projection is invalid"});
     }
     const asset::SceneCameraIR initial_camera{
-        .world_to_view = *world_to_view,
+        .world_to_view = sandbox.OrientView(*world_to_view),
         .view_to_clip = *view_to_clip,
     };
 
@@ -5831,7 +5915,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 std::string{"3D sandbox environment transform is non-finite"});
         }
         const std::uint16_t tex_idx = sandbox.environment_texture_indices[i];
-        const runtime::RenderTextureHandle draw_tex =
+        const runtime::RenderTextureHandle draw_tex = tex_idx == kUnmappedTexture
+            ? sandbox.hud_texture_handle :
             (tex_idx > 0U &&
              static_cast<std::size_t>(tex_idx - 1U) <
                  sandbox.extra_environment_texture_count &&
@@ -5951,6 +6036,14 @@ OmegaApp::BuildSandbox3DScenePresentation(
                         ? "cooked-package"
                         : (sandbox.uses_loaded_level_geometry ? "loaded-level"
                                                               : "synthetic-arena")));
+        if (sandbox.uses_provisional_vum_visual_meshes && sandbox.HasMountedGeometry())
+        {
+            log->Info("sandbox_3d", "level material coverage: requested=" +
+                std::to_string(sandbox.requested_texture_count) +
+                " resident=" + std::to_string(sandbox.loaded_level_texture_count) +
+                " meshes=" + std::to_string(sandbox.provisional_visual_mesh_count) +
+                " fallback=" + std::to_string(sandbox.fallback_visual_mesh_count));
+        }
         if (sandbox.uses_loaded_level_geometry)
         {
             log->Info("sandbox_3d", std::string{"level cell coverage: renderer="} +
@@ -6778,7 +6871,9 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                 kDefaultTextureConfig.maximum_resident_logical_bytes)
         {
             runtime::RenderTexturePoolConfig widened = texture_config;
-            widened.slot_capacity = 1024U;
+            // Keep the live and replacement generations resident together.
+            // A larger table does not change the shared byte budget.
+            widened.slot_capacity = 2U * runtime::kMaximumRenderMeshDrawsPerFrame;
             widened.maximum_resident_logical_bytes = 256ULL * 1024ULL * 1024ULL;
             return widened;
         }
@@ -7899,6 +7994,9 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
                 }
             }
         };
+        presentation->sandbox->details_draw_list = {};
+        release_sandbox_texture(presentation->sandbox->details_texture,
+            "mounted level details");
         release_sandbox_texture(presentation->sandbox->hud_texture_handle,
             "3D sandbox HUD texture");
         while (presentation->sandbox->extra_environment_texture_count != 0U)
@@ -8958,6 +9056,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         // AppendElapsed closes that phase, after which MarkTerminal must reject
         // the request. Cache every non-terminal reduction for the normal
         // persistence/state-publication path later in this frame.
+        // F1 / accept is normally a front-end action. In the information
+        // strip it belongs to the inspector and must not also leave the level.
+        const bool inspection_accept = editor_available && !controls_modal &&
+            diagnostic_scene_presentation_->sandbox->view_mode == Sandbox3DViewMode::LevelInfo &&
+            input_snapshot.WasPressed(kFrontEndPrimaryAction);
         std::optional<FrontEndReduction> project_front_end;
         if (!movie_was_active && !RetailPreviewActive())
         {
@@ -8965,7 +9068,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 ResolveFrontEndInputEdges(front_end_state_.mode,
                     FrontEndInputEdges{
                         .primary_pressed =
-                            input_snapshot.WasPressed(kFrontEndPrimaryAction),
+                            !inspection_accept && input_snapshot.WasPressed(kFrontEndPrimaryAction),
                         .previous_pressed =
                             input_snapshot.WasPressed(kFrontEndPreviousAction),
                         .next_pressed =
@@ -9599,6 +9702,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         sb.view_mode = Sandbox3DViewMode::LevelInfo;
                         break;
                     case Sandbox3DViewMode::LevelInfo:
+                        HideLevelDetails(sb);
                         sb.view_mode = Sandbox3DViewMode::Scenery;
                         break;
                     case Sandbox3DViewMode::Scenery:
@@ -9611,6 +9715,21 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     sb.smoothed_mouse_dx = sb.smoothed_mouse_dy = 0.0F;
                     pending_sandbox_mouse_dx = pending_sandbox_mouse_dy = 0.0F;
                     sandbox_frame_input = {};
+                }
+            }
+            if (inspection_accept && !changed_view)
+            {
+                auto& sb = *diagnostic_scene_presentation_->sandbox;
+                if (sb.view_mode == Sandbox3DViewMode::LevelInfo)
+                {
+                    if (sb.level_details_open)
+                        HideLevelDetails(sb);
+                    else
+                        sb.level_details_open = true;
+                    sb.smoothed_mouse_dx = sb.smoothed_mouse_dy = 0.0F;
+                    pending_sandbox_mouse_dx = pending_sandbox_mouse_dy = 0.0F;
+                    sandbox_frame_input = {};
+                    sdl_input_->RequestControlReset();
                 }
             }
             const bool inspecting = diagnostic_scene_presentation_->sandbox->view_mode !=
@@ -9690,9 +9809,18 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         "3D sandbox F4 briefing deploy failed; preserving live level");
                 }
             }
-            if (!inspecting && input_snapshot.WasPressed(kToggleTelemetryHudAction))
+            if (input_snapshot.WasPressed(kToggleTelemetryHudAction))
             {
-                static_cast<void>(ToggleTelemetryHud());
+                auto& sb = *diagnostic_scene_presentation_->sandbox;
+                if (!inspecting)
+                    static_cast<void>(ToggleTelemetryHud());
+                else if (sb.level_details_open && !inspection_accept)
+                {
+                    const bool select_common = !sb.common_models_selected;
+                    HideLevelDetails(sb);
+                    sb.common_models_selected = select_common;
+                    sb.level_details_open = true;
+                }
             }
             // The renderer may pump several input frames before the next
             // simulation tick. Keep one edge per action, even across a release.
@@ -9827,14 +9955,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     (step == 0U) && sandbox_frame_input.toggle_camera_mode;
                 // The follow rig and free camera use opposite yaw conventions.
                 // Map screen-right after accounting for this step's Tab edge.
-                const bool was_following = diagnostic_scene_presentation_->sandbox->camera_mode ==
-                    Sandbox3DCameraMode::ThirdPersonFollow;
-                if (diagnostic_scene_presentation_->sandbox->view_mode == Sandbox3DViewMode::Diagnostics &&
-                    was_following != step_input.toggle_camera_mode)
-                {
-                    step_input.move_strafe = -step_input.move_strafe;
-                    step_input.yaw_delta = -step_input.yaw_delta;
-                }
+                const auto& scene = *diagnostic_scene_presentation_->sandbox;
+                const bool was_following = scene.camera_mode == Sandbox3DCameraMode::ThirdPersonFollow;
+                const bool follow = scene.view_mode == Sandbox3DViewMode::Diagnostics &&
+                    (was_following != step_input.toggle_camera_mode);
+                const float turn_sign = follow ? -scene.ViewRightSign() : scene.ViewRightSign();
+                step_input.move_strafe *= turn_sign;
+                step_input.yaw_delta *= turn_sign;
                 step_input.reload_pressed =
                     (step == 0U) && sandbox_frame_input.reload_pressed;
                 step_input.throw_pressed =
@@ -11514,6 +11641,8 @@ const runtime::RenderMeshDrawList& OmegaApp::CurrentFrontEndMeshDrawList() const
     static const runtime::RenderMeshDrawList kEmpty{};
     if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_controls)
         return kEmpty;
+    if (sandbox_3d_active() && diagnostic_scene_presentation_->sandbox->level_details_open)
+        return kEmpty;
     // A live full-frame preview owns the complete presentation.
     if (RetailPreviewActive())
         return kEmpty;
@@ -12053,6 +12182,10 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .uses_scene_manifest = s.uses_scene_manifest,
         .uses_manifest_objectives = s.uses_manifest_objectives,
         .view_mode = s.view_mode,
+        .level_details_open = s.level_details_open,
+        .common_models_selected = s.common_models_selected,
+        .model_inventory_available = s.SelectedModels().has_value(),
+        .model_inventory_candidates = s.SelectedModels() ? s.SelectedModels()->candidates : 0U,
         .cover_segment_count = s.cover_segments.size(),
         .player_in_cover = s.player_in_cover,
         .active_cover_height = s.player_in_cover
@@ -12128,8 +12261,14 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .loaded_level_rendered_cell_count = s.loaded_level_rendered_cell_count,
         .loaded_level_shared_cell_count = s.loaded_level_shared_cell_count,
         .loaded_level_texture_count = s.loaded_level_texture_count,
+        .requested_texture_count = s.requested_texture_count,
+        .fallback_visual_mesh_count = s.fallback_visual_mesh_count,
         .uses_loaded_level_audio = s.uses_loaded_level_audio,
         .loaded_level_audio_clip_count = s.loaded_level_audio_clip_count,
+        .mounted_audio_examined = s.mounted_audio_examined,
+        .mounted_audio_eligible = s.mounted_audio_eligible,
+        .mounted_audio_truncated = s.mounted_audio_truncated,
+        .mounted_audio_read_failed = s.mounted_audio_read_failed,
         .provisional_visual_mesh_count = s.provisional_visual_mesh_count,
         .provisional_visual_decoded_cells = s.provisional_visual_decoded_cells,
         .provisional_visual_total_cells = s.provisional_visual_total_cells,
@@ -12207,6 +12346,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
     }
 
     Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
+    if (sandbox.level_details_open)
+        return {};
     const float move_forward = SanitizeFiniteOrZero(input.move_forward);
     const float move_strafe = SanitizeFiniteOrZero(input.move_strafe);
     const float camera_vertical = SanitizeFiniteOrZero(input.camera_vertical);
@@ -12253,7 +12394,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         sandbox.smoothed_mouse_dy = 0.0F;
     }
     const float mouse_yaw =
-        sandbox.smoothed_mouse_dx * kSandboxMouseLookRadiansPerPixel;
+        sandbox.smoothed_mouse_dx * kSandboxMouseLookRadiansPerPixel * sandbox.ViewRightSign();
     const float mouse_pitch =
         -sandbox.smoothed_mouse_dy * kSandboxMouseLookRadiansPerPixel;
 
@@ -12327,10 +12468,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
     }
     else
     {
-        // In Z-up left-handed LookAtViewMatrix (world_up = +Z), screen-right is -X at yaw=0.
-        // SandboxPlayerForward uses (+sin(yaw), +cos(yaw), 0), so subtracting mouse_yaw
-        // rotates the camera screen-right on +dx, matching FreeFly's (-sin(yaw), +cos(yaw))
-        // while the input adapter has already mapped keyboard and stick directions.
+        // Follow uses +sin(yaw) while free fly uses -sin(yaw). The view
+        // convention is already accounted for in mouse_yaw and the input adapter.
         sandbox.player_yaw =
             WrapSandboxRadians(sandbox.player_yaw + yaw_delta - mouse_yaw);
         const auto [pitch_min, pitch_max] = SandboxFollowPitchOffsetBounds(
@@ -13762,7 +13901,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
     sandbox.active_camera_eye = resolved_eye;
     sandbox.follow_camera_clipped = resolved_clipped;
     const asset::SceneCameraIR next_camera{
-        .world_to_view = *world_to_view,
+        .world_to_view = sandbox.OrientView(*world_to_view),
         .view_to_clip = *view_to_clip,
     };
 
@@ -13790,7 +13929,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 std::string{"3D sandbox environment transform is non-finite"});
         }
         const std::uint16_t tex_idx = sandbox.environment_texture_indices[i];
-        const runtime::RenderTextureHandle draw_tex =
+        const runtime::RenderTextureHandle draw_tex = tex_idx == kUnmappedTexture
+            ? sandbox.hud_texture_handle :
             (tex_idx > 0U &&
              static_cast<std::size_t>(tex_idx - 1U) <
                  sandbox.extra_environment_texture_count &&
@@ -13847,6 +13987,17 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         }
         if (host_ == nullptr || !sandbox.hud_texture_handle.valid() || sandbox.hud_pixels.empty())
             return std::unexpected(std::string{"mounted level inspector has no HUD texture"});
+        if (sandbox.level_details_open)
+        {
+            if (ShowLevelDetails(sandbox))
+            {
+                diagnostic_scene_presentation_->overlay_draw_list = sandbox.details_draw_list;
+                return {};
+            }
+            HideLevelDetails(sandbox);
+            if (log_)
+                log_->Warning("sandbox_3d", "level details unavailable, keeping inspection strip");
+        }
         std::string line = sandbox.active_level_code.substr(0U, 16U);
         for (auto& ch : line)
             if (ch >= 'a' && ch <= 'z')
@@ -13855,7 +14006,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         line += std::to_string(sandbox.loaded_level_rendered_cell_count);
         line += " | TEX " + std::to_string(sandbox.loaded_level_texture_count);
         line += sandbox.uses_manifest_objectives ? " | MANIFEST OBJ" : " | TEST OBJ";
-        line += " | F11 CLEAN";
+        line += " | F1 DETAILS | F11 CLEAN";
         return update_hud(std::move(line));
     }
 
@@ -15002,6 +15153,11 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandbox3DLevel(
         {
             // A newly built level already seeds its free pose from its own spawn.
             next_sb.view_mode = prior_sandbox.view_mode;
+            next_sb.level_details_open = prior_sandbox.level_details_open;
+            // The level switch retains the same immutable data mount.
+            next_sb.common_models_selected = prior_sandbox.common_models_selected;
+            next_sb.common_inventory_attempted = prior_sandbox.common_inventory_attempted;
+            next_sb.common_inventory = prior_sandbox.common_inventory;
             next_sb.inspection_pose = next_sb.free_fly_pose;
         }
     }
@@ -15315,6 +15471,100 @@ void OmegaApp::SyncBriefingRoomToMountedLevels(
     catch (...)
     {
         // Fail-soft: preserve prior briefing scenes on allocation failure.
+    }
+}
+
+bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
+{
+    if (sb.details_texture.valid())
+        return !sb.details_draw_list.empty();
+    if (!host_ || !sb.HasMountedGeometry())
+        return false;
+
+    try
+    {
+        // Expensive archive reads happen once per level and only on request.
+        auto& attempted = sb.common_models_selected
+            ? sb.common_inventory_attempted : sb.model_inventory_attempted;
+        if (!attempted && content_ && content_->game_data)
+        {
+            attempted = true;
+            const auto result = sb.common_models_selected
+                ? content_->game_data->InspectCommonModels()
+                : content_->game_data->InspectLevelModels(sb.active_level_code);
+            if (result)
+                (sb.common_models_selected ? sb.common_inventory : sb.model_inventory) = *result;
+        }
+        const auto models = sb.SelectedModels().value_or(content::MountedModelInventory{});
+        const LevelDetailsData details{
+            .level = sb.active_level_code,
+            .visual = sb.uses_provisional_vum_visual_meshes,
+            .drawn = sb.loaded_level_rendered_cell_count,
+            .spatial = sb.loaded_level_cell_count,
+            .shared = sb.loaded_level_shared_cell_count,
+            .triangles = static_cast<std::uint32_t>(sb.collision_triangles.size()),
+            .textures = sb.loaded_level_texture_count,
+            .requested_textures = sb.requested_texture_count,
+            .fallback_meshes = sb.fallback_visual_mesh_count,
+            .total_meshes = sb.provisional_visual_mesh_count,
+            .audio_examined = sb.mounted_audio_examined,
+            .audio_eligible = sb.mounted_audio_eligible,
+            .audio_bound = sb.loaded_level_audio_clip_count,
+            .audio_truncated = sb.mounted_audio_truncated,
+            .audio_read_failed = sb.mounted_audio_read_failed,
+            .models_available = sb.SelectedModels().has_value(),
+            .models_truncated = models.truncated,
+            .common_models = sb.common_models_selected,
+            .skm = models.skm, .ska = models.ska, .skas = models.skas, .skl = models.skl,
+            .model_failures = models.failed, .archive_failures = models.archive_failures,
+            .archive_skipped = models.archive_skipped,
+            .manifest_objectives = sb.uses_manifest_objectives,
+        };
+        std::vector<std::byte> pixels(kScreenshotRgba8ByteCount);
+        RasterizeLevelDetails(pixels, details, SandboxHudGlyph5x7);
+        auto texture = host_->UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+            .width = kScreenshotWidth, .height = kScreenshotHeight, .pixels = pixels,
+        });
+        if (!texture)
+            return false;
+        sb.details_texture = *texture;
+        constexpr auto edge = runtime::kNormalizedRenderExtent;
+        const std::array commands{runtime::RenderTextureBlitCommand{
+            .texture = *texture,
+            .source = {0U, 0U, edge, edge},
+            .destination = {0U, 0U, edge, edge},
+            .fit_mode = runtime::RenderTextureFitMode::Contain,
+            .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+        }};
+        auto list = runtime::RenderDrawList::Create(commands);
+        if (!list)
+            return false;
+        sb.details_draw_list = std::move(*list);
+        return true;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return false;
+    }
+}
+
+void OmegaApp::HideLevelDetails(Sandbox3DState& sb) noexcept
+{
+    sb.level_details_open = false;
+    sb.common_models_selected = false;
+    sb.details_draw_list = {};
+    const auto texture = sb.details_texture;
+    sb.details_texture = {};
+    if (host_ && texture.valid())
+    {
+        try
+        {
+            static_cast<void>(host_->ReleaseTexture(texture));
+        }
+        catch (...)
+        {
+            // The GPU host releases any surviving slot at shutdown.
+        }
     }
 }
 

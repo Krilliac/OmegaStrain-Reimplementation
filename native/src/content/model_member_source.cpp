@@ -1,12 +1,17 @@
 #include "omega/content/model_member_source.h"
 
+#include "omega/archive/hog_archive.h"
 #include "omega/retail/ska_container_descriptor.h"
 #include "omega/retail/skas_text_envelope_decoder.h"
+#include "omega/retail/skl_container_descriptor.h"
 #include "omega/retail/skm_container_descriptor.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -19,6 +24,7 @@ enum class ModelMemberKind : std::uint8_t
     Skm,
     Ska,
     Skas,
+    Skl,
 };
 
 struct Usage
@@ -71,9 +77,17 @@ struct DecodedMember
 
 [[nodiscard]] bool HasSuffix(const std::string& normalized_path, const std::string_view suffix)
 {
-    return normalized_path.size() >= suffix.size() &&
-           normalized_path.compare(
-               normalized_path.size() - suffix.size(), suffix.size(), suffix) == 0;
+    if (normalized_path.size() < suffix.size())
+        return false;
+    for (std::size_t index = 0; index < suffix.size(); ++index)
+    {
+        char value = normalized_path[normalized_path.size() - suffix.size() + index];
+        if (value >= 'a' && value <= 'z')
+            value = static_cast<char>(value - 'a' + 'A');
+        if (value != suffix[index])
+            return false;
+    }
+    return true;
 }
 
 [[nodiscard]] std::optional<ModelMemberKind> ClassifySuffix(const std::string& normalized_path)
@@ -84,6 +98,8 @@ struct DecodedMember
         return ModelMemberKind::Skm;
     if (HasSuffix(normalized_path, ".SKA"))
         return ModelMemberKind::Ska;
+    if (HasSuffix(normalized_path, ".SKL"))
+        return ModelMemberKind::Skl;
     return std::nullopt;
 }
 
@@ -175,6 +191,39 @@ struct DecodedMember
                 },
             };
         }
+        case ModelMemberKind::Skl:
+        {
+            auto result = retail::InspectSklContainer(bytes, limits);
+            if (!result)
+                return std::unexpected(Error(ModelMemberErrorCode::DecodeFailed, result.error()));
+
+            std::uint64_t record_bytes = 0;
+            std::uint64_t output_bytes = sizeof(retail::SklContainerDescriptor);
+            if (!Multiply(result->records.size(), sizeof(retail::SklRecordDescriptor), record_bytes) ||
+                !Add(output_bytes, record_bytes, output_bytes))
+            {
+                return std::unexpected(Error(ModelMemberErrorCode::LimitExceeded));
+            }
+            // The decoder owns its bounded record vector only for this call. Reading its const
+            // ranges adds no allocations or payload copies; at most 60 scalar records are visited.
+            std::uint32_t blank_records = 0;
+            for (const auto& record : result->records)
+                blank_records += record.token_region.size == 0 ? 1U : 0U;
+            return DecodedMember{
+                .summary = SklMemberSummary{
+                    .record_count = static_cast<std::uint32_t>(result->records.size()),
+                    .blank_record_count = blank_records,
+                    .padding_bytes = result->logical_extent.input_bytes -
+                                     result->logical_extent.observed_bytes,
+                    .logical_text_bytes = result->logical_extent.observed_bytes,
+                    .input_bytes = result->logical_extent.input_bytes,
+                },
+                .usage = Usage{
+                    .items = 1U + result->records.size(),
+                    .output_bytes = output_bytes,
+                },
+            };
+        }
         case ModelMemberKind::Skas:
         {
             auto result = retail::DecodeSkasTextEnvelope(bytes, limits);
@@ -207,6 +256,272 @@ struct DecodedMember
     }
     return std::unexpected(Error(ModelMemberErrorCode::UnrecognizedSuffix));
 }
+// Per-call ownership of counters only; files and source paths are borrowed synchronously. No
+// thread affinity beyond the frozen VFS contract. Recursive indexes own their directories and
+// live at most four frames; model payloads are allocated one at a time after size preflight.
+class MountedInventoryWalker
+{
+public:
+    static constexpr std::size_t kMaximumListedEntries = 4096;
+    static constexpr std::uint64_t kMaximumVisits = 65'536;
+    static constexpr std::uint64_t kMaximumIndexes = 2048;
+    static constexpr std::uint64_t kMaximumReadOperations = 16'384;
+    static constexpr std::uint64_t kMaximumIndexBytes = 32ULL * 1024ULL * 1024ULL;
+    static constexpr std::uint32_t kMaximumDepth = 4;
+
+    const vfs::VirtualFileSystem& files;
+    const ModelMemberDiscoveryLimits& limits;
+    MountedModelInventory result;
+    std::uint64_t read_bytes = 0;
+    std::uint64_t output_bytes = sizeof(MountedModelInventory);
+    std::uint64_t items = 1;
+    std::uint64_t path_bytes = 0;
+    std::uint64_t visits = 0;
+    std::uint64_t indexes = 0;
+    std::uint64_t read_operations = 0;
+    std::uint64_t budget_denied_reads = 0;
+    std::uint64_t index_bytes = 0;
+
+    struct Source
+    {
+        MountedInventoryWalker& walker;
+        std::string_view path;
+    };
+
+    // The source/path are borrowed only through this synchronous operation; output belongs to
+    // the caller. Charge attempted reads as well as successes to bound failing-source work.
+    [[nodiscard]] bool Read(Source& source, const std::uint64_t offset,
+        const std::span<std::byte> output)
+    {
+        if (read_operations >= kMaximumReadOperations ||
+            output.size() > limits.maximum_read_bytes_per_candidate ||
+            output.size() > limits.maximum_total_read_bytes - read_bytes)
+        {
+            result.truncated = true;
+            ++budget_denied_reads;
+            return false;
+        }
+        ++read_operations;
+        read_bytes += output.size();
+        return files.ReadRange(source.path, offset, output).has_value();
+    }
+
+    [[nodiscard]] bool Visit(const std::string_view path)
+    {
+        if (visits >= kMaximumVisits || items >= limits.maximum_total_items ||
+            path.size() > limits.maximum_total_path_bytes - path_bytes ||
+            path.size() > limits.maximum_total_output_bytes - output_bytes)
+        {
+            result.truncated = true;
+            return false;
+        }
+        ++visits;
+        ++items;
+        path_bytes += path.size();
+        output_bytes += path.size();
+        return true;
+    }
+
+    // Allocation-free accounting for the encountered entry that could not be visited. Entries
+    // after it remain unknown; traversing them would defeat the visit ceiling.
+    void RecordUnvisited(const std::string& name)
+    {
+        if (HasSuffix(name, ".HOG"))
+        {
+            ++result.archives;
+            ++result.archive_skipped;
+        }
+    }
+
+    void RecordInvalidName(const std::string& name)
+    {
+        if (HasSuffix(name, ".HOG"))
+        {
+            ++result.archives;
+            ++result.archive_failures;
+        }
+        else if (ClassifySuffix(name))
+        {
+            if (result.candidates < limits.maximum_candidates)
+            {
+                ++result.candidates;
+                ++result.failed;
+            }
+            else
+                result.truncated = true;
+        }
+    }
+
+    void ArchiveFailed()
+    {
+        --result.archive_skipped;
+        ++result.archive_failures;
+    }
+
+    // All offsets remain relative to the root VFS file. HogIndex validates member ranges;
+    // checked addition below avoids wrapping the nested absolute offset (no unchecked indexing).
+    void Inspect(Source& source, const std::uint64_t root_size, const std::uint64_t offset,
+        const std::uint64_t size, const std::string& normalized_name, const std::uint32_t depth)
+    {
+        const auto kind = ClassifySuffix(normalized_name);
+        if (kind)
+        {
+            if (result.candidates >= limits.maximum_candidates)
+            {
+                result.truncated = true;
+                return;
+            }
+            ++result.candidates;
+            ++result.failed;
+            const auto decoder_limits = TightenedDecoderLimits(*kind, limits,
+                limits.maximum_total_read_bytes - read_bytes,
+                limits.maximum_total_output_bytes - output_bytes,
+                limits.maximum_total_items - items);
+            if (size > decoder_limits.maximum_input_bytes ||
+                size > std::numeric_limits<std::size_t>::max())
+            {
+                result.truncated = true;
+                return;
+            }
+            std::vector<std::byte> payload(static_cast<std::size_t>(size));
+            if (!Read(source, offset, payload))
+                return;
+            const auto decoded = DecodeMember(*kind, payload, decoder_limits);
+            if (!decoded)
+            {
+                if (decoded.error().code == ModelMemberErrorCode::LimitExceeded ||
+                    (decoded.error().decode_failure && decoded.error().decode_failure->code ==
+                        asset::DecodeErrorCode::LimitExceeded))
+                    result.truncated = true;
+                return;
+            }
+            if (decoded->usage.items > limits.maximum_total_items - items ||
+                decoded->usage.output_bytes > limits.maximum_total_output_bytes - output_bytes)
+            {
+                result.truncated = true;
+                return;
+            }
+            items += decoded->usage.items;
+            output_bytes += decoded->usage.output_bytes;
+            --result.failed;
+            switch (*kind)
+            {
+                case ModelMemberKind::Skm: ++result.skm; break;
+                case ModelMemberKind::Ska: ++result.ska; break;
+                case ModelMemberKind::Skas: ++result.skas; break;
+                case ModelMemberKind::Skl: ++result.skl; break;
+            }
+            return;
+        }
+        if (!HasSuffix(normalized_name, ".HOG"))
+            return;
+        ++result.archives;
+        // A bounded/exception-shortened attempt remains skipped until a read/parse failure or
+        // a completed index establishes its outcome. This preserves the aggregate partition.
+        ++result.archive_skipped;
+        const auto depth_limit = limits.decoder_limits
+            ? std::min(kMaximumDepth, limits.decoder_limits->maximum_nesting_depth)
+            : kMaximumDepth;
+        const auto archive_limit = depth == 0U ? limits.maximum_hog_directory_bytes :
+            limits.maximum_nested_hog_bytes;
+        if (depth >= depth_limit || indexes >= kMaximumIndexes ||
+            archive_limit < 0x14U || (depth != 0U && size > archive_limit))
+        {
+            result.truncated = true;
+            return;
+        }
+        ++indexes;
+        if (size < 0x14U)
+        {
+            ArchiveFailed();
+            return;
+        }
+        std::array<std::byte, 0x14> header{};
+        const auto denied_before_header = budget_denied_reads;
+        if (!Read(source, offset, header))
+        {
+            if (budget_denied_reads == denied_before_header)
+                ArchiveFailed();
+            return;
+        }
+        const auto word = [&header](const std::size_t start) {
+            std::uint32_t value = 0;
+            for (unsigned shift = 0; shift < 32; shift += 8)
+                value |= std::to_integer<std::uint32_t>(header[start + shift / 8U]) << shift;
+            return value;
+        };
+        const std::uint64_t count = word(4);
+        const std::uint64_t directory_bytes = word(16);
+        // Open/OpenRange rereads the header and then the directory. Reject known read shortfalls
+        // before its directory vector is allocated. Padding validation remains callback-bounded.
+        if (directory_bytes > archive_limit || directory_bytes > limits.maximum_read_bytes_per_candidate ||
+            directory_bytes + header.size() > limits.maximum_total_read_bytes - read_bytes ||
+            kMaximumReadOperations - read_operations < 2)
+        {
+            result.truncated = true;
+            return;
+        }
+        // Conservative cumulative index allocation accounting includes the directory prefix,
+        // temporary name/offset tables and final entry vector, before HogIndex allocates them.
+        const std::uint64_t index_cost = 2U * directory_bytes + count *
+            (sizeof(archive::HogEntry) + sizeof(std::string) + sizeof(std::uint32_t)) +
+            sizeof(archive::HogIndex) + sizeof(std::uint32_t);
+        if (count > kMaximumVisits - visits || count > limits.maximum_total_items - items ||
+            index_cost > kMaximumIndexBytes - index_bytes ||
+            index_cost > limits.maximum_total_output_bytes - output_bytes ||
+            directory_bytes > limits.maximum_total_path_bytes - path_bytes)
+        {
+            result.truncated = true;
+            return;
+        }
+        index_bytes += index_cost;
+        output_bytes += index_cost;
+        items += count;
+        const archive::HogReadSource read_source{
+            .size = root_size,
+            .context = &source,
+            .read_exact = [](void* raw, const std::uint64_t position,
+                             const std::span<std::byte> output) -> std::expected<void, std::string> {
+                auto& context = *static_cast<Source*>(raw);
+                if (!context.walker.Read(context, position, output))
+                    return std::unexpected("inventory range read failed");
+                return {};
+            },
+        };
+        const auto denied_before_index = budget_denied_reads;
+        auto index = depth == 0 ? archive::HogIndex::Open(read_source)
+            : archive::HogIndex::OpenRange(read_source,
+                archive::HogFileRange{.offset = offset, .size = size}, archive_limit);
+        if (!index)
+        {
+            if (budget_denied_reads == denied_before_index)
+                ArchiveFailed();
+            return;
+        }
+        --result.archive_skipped;
+        for (const auto& entry : index->entries())
+        {
+            if (!Visit(entry.name))
+            {
+                RecordUnvisited(entry.name);
+                break;
+            }
+            const auto normalized = vfs::NormalizeGamePath(entry.name);
+            if (!normalized)
+            {
+                RecordInvalidName(entry.name);
+                continue;
+            }
+            std::uint64_t member_offset = 0;
+            if (!Add(offset, entry.offset, member_offset))
+            {
+                result.truncated = true;
+                break;
+            }
+            Inspect(source, root_size, member_offset, entry.size, *normalized, depth + 1);
+        }
+    }
+};
 } // namespace
 
 std::expected<std::vector<ModelMemberResult>, ModelMemberError> DiscoverModelMembers(
@@ -327,5 +642,60 @@ std::expected<std::vector<ModelMemberResult>, ModelMemberError> DiscoverModelMem
         results.push_back(std::move(entry));
     }
     return results;
+}
+
+std::expected<MountedModelInventory, ModelMemberError> InspectMountedModels(
+    const vfs::VirtualFileSystem& files, const std::string_view prefix,
+    ModelMemberDiscoveryLimits limits)
+{
+    if (!files.frozen())
+        return std::unexpected(Error(ModelMemberErrorCode::ReadFailed));
+    if (!prefix.empty() && !vfs::NormalizeGamePath(prefix))
+        return std::unexpected(Error(ModelMemberErrorCode::InvalidGamePath));
+    limits.maximum_candidates = std::min(limits.maximum_candidates, kMaximumModelMemberCandidates);
+    limits.maximum_total_read_bytes =
+        std::min(limits.maximum_total_read_bytes, kMaximumModelMemberReadBytes);
+    limits.maximum_total_output_bytes =
+        std::min(limits.maximum_total_output_bytes, kMaximumModelMemberOutputBytes);
+    limits.maximum_total_path_bytes =
+        std::min(limits.maximum_total_path_bytes, kMaximumModelMemberPathBytes);
+    limits.maximum_total_items = std::min(limits.maximum_total_items, kMaximumModelMemberItems);
+    limits.maximum_read_bytes_per_candidate = std::min(
+        limits.maximum_read_bytes_per_candidate, kMaximumModelMemberReadBytesPerCandidate);
+    limits.maximum_hog_directory_bytes =
+        std::min(limits.maximum_hog_directory_bytes, kMaximumModelMemberReadBytesPerCandidate);
+    limits.maximum_nested_hog_bytes =
+        std::min(limits.maximum_nested_hog_bytes, kMaximumModelMemberReadBytesPerCandidate);
+    MountedInventoryWalker walker{.files = files, .limits = limits};
+    if (limits.maximum_total_output_bytes < walker.output_bytes || limits.maximum_total_items < 1)
+    {
+        walker.result.truncated = true;
+        return walker.result;
+    }
+    try
+    {
+        const auto entries = files.ListFileEntries(prefix, MountedInventoryWalker::kMaximumListedEntries);
+        if (!entries)
+            return std::unexpected(Error(ModelMemberErrorCode::ReadFailed));
+        for (const auto& entry : *entries)
+        {
+            if (!walker.Visit(entry.game_path))
+            {
+                walker.RecordUnvisited(entry.game_path);
+                break;
+            }
+            MountedInventoryWalker::Source source{.walker = walker, .path = entry.game_path};
+            walker.Inspect(source, entry.byte_size, 0, entry.byte_size, entry.game_path, 0);
+        }
+    }
+    catch (const std::bad_alloc&)
+    {
+        walker.result.truncated = true;
+    }
+    catch (const std::length_error&)
+    {
+        walker.result.truncated = true;
+    }
+    return walker.result;
 }
 } // namespace omega::content

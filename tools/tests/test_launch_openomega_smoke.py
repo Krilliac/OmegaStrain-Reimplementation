@@ -45,6 +45,17 @@ NATIVE_VISUAL_LOG = (
     "vum_render_batches=124 vum_matched_textures=124 vum_matched_meshes=5191 "
     "vum_vertex_lit=yes provisional_pop_npcs=28 provisional_pop_nav_nodes=561\n"
 )
+NATIVE_AUDIO_LOG = (
+    "[4] +890ns INFO sandbox_3d: level audio coverage: examined=32 eligible=3 "
+    "bound=2 truncated=yes read_failed=no\n"
+)
+NATIVE_MATERIAL_LOG = (
+    "[5] +901ns INFO sandbox_3d: level material coverage: requested=550 "
+    "resident=464 meshes=12300 fallback=111\n"
+)
+NATIVE_CELL_LOG = (
+    "[3] +789ns INFO sandbox_3d: level cell coverage: renderer=visual drawn=226 shared=226\n"
+)
 
 
 def make_synthetic_bmp(
@@ -491,6 +502,105 @@ class NativeLevelSmokeTests(unittest.TestCase):
             (ready + boundary).encode(), "MINSK", 48)
         self.assertEqual(union_at_terrain["displayed_cells"] + union_at_terrain["spatial_cells"] -
             union_at_terrain["shared_cells"], union_at_terrain["terrain_cells"])
+
+    def test_native_audio_evidence_is_optional_and_bounded(self) -> None:
+        for examined, eligible, bound, truncated, failed in (
+                (32, 3, 2, "yes", "no"), (0, 0, 0, "no", "yes"),
+                (32, 32, 2, "no", "no"), (1, 1, 1, "yes", "yes")):
+            line = (f"[4] +890ns INFO sandbox_3d: level audio coverage: examined={examined} "
+                f"eligible={eligible} bound={bound} truncated={truncated} read_failed={failed}\n")
+            scene = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+                (NATIVE_READY_LOG + line).encode(), "MINSK", 48)
+            self.assertEqual(scene["audio"], {"examined": examined, "eligible": eligible,
+                "bound": bound, "truncated": truncated == "yes", "read_failed": failed == "yes"})
+            self.assertIs(type(scene["audio"]["truncated"]), bool)
+            self.assertIs(type(scene["audio"]["read_failed"]), bool)
+            self.assertNotIn("materials", scene)
+        absent = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+            NATIVE_READY_LOG.encode(), "MINSK", 48)
+        self.assertNotIn("audio", absent)
+        self.assertNotIn("materials", absent)
+
+    def test_native_audio_rejects_partial_duplicate_and_invalid_evidence(self) -> None:
+        cases = [NATIVE_AUDIO_LOG * 2,
+            NATIVE_AUDIO_LOG.replace("examined=32", "examined=33"),
+            NATIVE_AUDIO_LOG.replace("examined=32", "examined=2"),
+            NATIVE_AUDIO_LOG.replace("bound=2", "bound=3"),
+            NATIVE_AUDIO_LOG.replace("eligible=3", "eligible=1"),
+            NATIVE_AUDIO_LOG.replace("eligible=3", "eligible=-1"),
+            NATIVE_AUDIO_LOG.replace("examined=32", "examined=99999999999"),
+            NATIVE_AUDIO_LOG.replace("truncated=yes", "truncated=true"),
+            NATIVE_AUDIO_LOG.replace("read_failed=no", "read_failed=unknown"),
+            NATIVE_AUDIO_LOG.replace(" read_failed=no", ""),
+            NATIVE_AUDIO_LOG.replace("coverage:", "coverage"),
+            NATIVE_AUDIO_LOG.rstrip() + " path=private\n"]
+        for line in cases:
+            with self.subTest(line=line), self.assertRaises(smoke.SmokeHarnessError):
+                smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+                    (NATIVE_READY_LOG + line).encode(), "MINSK", 48)
+
+    def test_native_material_evidence_matches_active_renderer_and_optional_meshes(self) -> None:
+        ready = NATIVE_READY_LOG.replace("textures=361", "textures=464")
+        for visual in ("", NATIVE_VISUAL_LOG.replace("meshes=5191", "meshes=12300")):
+            scene = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+                (ready + NATIVE_CELL_LOG + visual + NATIVE_MATERIAL_LOG).encode(), "MINSK", 48)
+            self.assertEqual(scene["materials"], {
+                "requested": 550, "resident": 464, "meshes": 12300, "fallback": 111})
+            self.assertNotIn("audio", scene)
+        # Fully resident IDs can coexist with fallback meshes that have no ID.
+        for fallback in (0, 12300):
+            line = NATIVE_MATERIAL_LOG.replace("requested=550", "requested=464")
+            line = line.replace("fallback=111", f"fallback={fallback}")
+            scene = smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+                (ready + NATIVE_CELL_LOG + line).encode(), "MINSK", 48)
+            self.assertEqual(scene["materials"]["fallback"], fallback)
+
+    def test_native_material_rejects_partial_duplicate_and_invalid_evidence(self) -> None:
+        ready = NATIVE_READY_LOG.replace("textures=361", "textures=464")
+        cases = [(NATIVE_CELL_LOG, NATIVE_MATERIAL_LOG * 2),
+            ("", NATIVE_MATERIAL_LOG),
+            (NATIVE_CELL_LOG.replace("renderer=visual", "renderer=spatial"), NATIVE_MATERIAL_LOG),
+            (NATIVE_CELL_LOG + NATIVE_VISUAL_LOG, NATIVE_MATERIAL_LOG)]
+        cases += [(NATIVE_CELL_LOG, NATIVE_MATERIAL_LOG.replace(old, new)) for old, new in (
+            ("resident=464", "resident=463"), ("resident=464", "resident=0"),
+            ("requested=550", "requested=463"), ("requested=550", "requested=12301"),
+            ("meshes=12300", "meshes=0"), ("fallback=111", "fallback=12301"),
+            ("fallback=111", "fallback=-1"), ("fallback=111", "fallback=99999999999"),
+            (" fallback=111", ""), ("coverage:", "coverage"),
+            ("fallback=111", "fallback=111 path=private"))]
+        for coverage, line in cases:
+            with self.subTest(line=line, coverage=coverage), self.assertRaises(smoke.SmokeHarnessError):
+                smoke._validate_native_launch(NATIVE_LEVEL_LOG.encode(),
+                    (ready + coverage + line).encode(), "MINSK", 48)
+
+    def test_native_audio_material_report_privacy_and_failed_capture_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            evidence = (NATIVE_READY_LOG.replace("textures=361", "textures=464") +
+                NATIVE_CELL_LOG + NATIVE_AUDIO_LOG + NATIVE_MATERIAL_LOG)
+            cases = (("valid", evidence, False), ("hud", evidence, True),
+                ("private", evidence.replace("fallback=111", f"fallback={root}"), False),
+                ("audio-invalid", evidence.replace("bound=2", "bound=3"), False))
+            for name, stderr, hud_only in cases:
+                with self.subTest(name=name), mock.patch.object(smoke.subprocess, "run",
+                        side_effect=self._runner([], stderr=stderr + f"private diagnostic {root}\n",
+                            hud_only=hud_only)):
+                    rc, output = self._invoke(["--exe", str(exe), "--out-dir", str(root / name),
+                        "--mode", "native-level", "--data-root", str(root), "--level", "MINSK",
+                        "--frames", "48", "--screenshot-frame", "40"])
+                result = json.loads(output)["modes"][0]
+                if name == "valid":
+                    self.assertEqual(rc, 0, output)
+                    self.assertEqual(result["scene"]["audio"]["bound"], 2)
+                    self.assertEqual(result["scene"]["materials"]["resident"], 464)
+                else:
+                    self.assertNotEqual(rc, 0)
+                    self.assertNotIn("scene", result)
+                for private in (str(root), "+890ns", "+901ns", "private diagnostic",
+                        "level audio coverage:", "level material coverage:"):
+                    self.assertNotIn(private, output)
 
     def test_native_coverage_json_and_failure_do_not_publish_unverified_counts(self) -> None:
         coverage = "[3] +789ns INFO sandbox_3d: level cell coverage: renderer=visual drawn=240 shared=200\n"

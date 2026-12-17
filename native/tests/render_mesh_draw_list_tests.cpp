@@ -123,7 +123,7 @@ void CheckContractAndErrors()
     static_assert(noexcept(RenderMeshDrawList::Create(
         std::declval<std::span<const RenderMeshDrawCommand>>())));
 
-    Check(omega::runtime::kMaximumRenderMeshDrawsPerFrame == 512U,
+    Check(omega::runtime::kMaximumRenderMeshDrawsPerFrame == 768U,
         "the fixed mesh draw capacity is explicit");
     struct ExpectedError
     {
@@ -171,7 +171,10 @@ void CheckCapacityOwnershipAndZeroTail()
             maximum[index] = Command(index);
         std::unique_ptr<std::expected<RenderMeshDrawList, RenderMeshDrawListError>> accepted(
             new auto(RenderMeshDrawList::Create(maximum)));
-        Check(*accepted && (*accepted)->size() == maximum.size(),
+        Check(*accepted && (*accepted)->size() == maximum.size() &&
+                  (*accepted)->commands()[511U] == maximum[511U] &&
+                  (*accepted)->commands()[512U] == maximum[512U] &&
+                  (*accepted)->commands().back() == maximum.back(),
             "the exact draw capacity is accepted");
     }
 

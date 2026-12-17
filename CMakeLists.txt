@@ -4218,8 +4218,11 @@ if(BUILD_TESTING)
             )
 
             add_test(NAME omega_3d_sandbox_app_tests
-                COMMAND omega_3d_sandbox_app_tests)
-            set_tests_properties(omega_3d_sandbox_app_tests PROPERTIES
+                COMMAND omega_3d_sandbox_app_tests --standard)
+            add_test(NAME omega_3d_sandbox_app_tests_material_limits
+                COMMAND omega_3d_sandbox_app_tests --material-limits)
+            set_tests_properties(omega_3d_sandbox_app_tests
+                omega_3d_sandbox_app_tests_material_limits PROPERTIES
                 ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
                 TIMEOUT 60
                 RUN_SERIAL TRUE

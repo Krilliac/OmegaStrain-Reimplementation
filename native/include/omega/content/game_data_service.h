@@ -9,6 +9,7 @@
 #include "omega/asset/opening_movie_source.h"
 #include "omega/asset/source_locator.h"
 #include "omega/content/front_end_screen_bundle.h"
+#include "omega/content/model_member_source.h"
 #include "omega/retail/pop_game_objects_decoder.h"
 #include "omega/retail/vum_visual_geometry_decoder.h"
 
@@ -190,6 +191,21 @@ public:
     // mounted ISO9660 images.
     [[nodiscard]] std::expected<std::vector<AvailableLevelInfo>, GameDataError>
     ListAvailableLevels() const;
+
+    // [any worker thread after Open(); reentrant] Passive model-container
+    // counts for one mounted level. Returns no member names or payloads.
+    // Both inventory methods use format-specific string ceilings at the
+    // generic default, including the 5155-byte SKAS envelope. A non-default
+    // string limit tightens those ceilings. Read and archive caps also apply.
+    [[nodiscard]] std::expected<MountedModelInventory, GameDataError>
+    InspectLevelModels(std::string_view level_code) const;
+
+    // [any worker thread after Open(); reentrant, immutable] Inspects only the fixed
+    // GAMEDATA/COMMON scope. MissingRequiredFile means no indexed files below that
+    // scope; non-model files establish availability even when model counts are zero.
+    // Returns scalar-owned counts by value; no names, payloads or ownership transfers.
+    [[nodiscard]] std::expected<MountedModelInventory, GameDataError>
+    InspectCommonModels() const;
 
     // [any worker thread after Open(); thread-safe] Lists normalized member names and byte sizes
     // from the mounted opening-movie archive without materializing the archive payload.
