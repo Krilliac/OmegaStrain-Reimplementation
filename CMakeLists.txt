@@ -4221,7 +4221,7 @@ if(BUILD_TESTING)
                 COMMAND omega_3d_sandbox_app_tests)
             set_tests_properties(omega_3d_sandbox_app_tests PROPERTIES
                 ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
-                TIMEOUT 20
+                TIMEOUT 60
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
             )

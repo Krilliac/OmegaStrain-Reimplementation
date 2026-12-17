@@ -113,6 +113,21 @@ struct OmegaAppTestAccess final
         app.diagnostic_scene_presentation_->sandbox->player_state.position = pos;
     }
 
+    static void SetSandboxPlayerDeadAirborne(
+        OmegaApp& app, const asset::Float3IR& pos,
+        const asset::Float3IR& vel) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+            return;
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        sb.player_health.hitpoints = 0.0F;
+        sb.player_health.alive = false;
+        sb.player_state.position = pos;
+        sb.player_state.velocity = vel;
+        sb.player_state.grounded = false;
+    }
+
     static void SetSandboxNpcEngagingAt(
         OmegaApp& app, const std::size_t index, const asset::Float3IR& pos,
         const asset::Float3IR& facing) noexcept
@@ -283,6 +298,26 @@ struct OmegaAppTestAccess final
     [[nodiscard]] static std::uint32_t SandboxMouseLookToggleAction() noexcept
     {
         return OmegaApp::kSandboxMouseLookToggleAction;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxNextLevelAction() noexcept
+    {
+        return OmegaApp::kSandboxNextLevelAction;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxPrevLevelAction() noexcept
+    {
+        return OmegaApp::kSandboxPrevLevelAction;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxSprintAction() noexcept
+    {
+        return OmegaApp::kSandboxSprintAction;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxCrouchAction() noexcept
+    {
+        return OmegaApp::kSandboxCrouchAction;
     }
 
     [[nodiscard]] static std::uint32_t SandboxNpcCount(
@@ -4977,8 +5012,8 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                               snap->loaded_level_texture_height == 8U &&
                               snap->uses_loaded_level_audio &&
                               snap->loaded_level_audio_clip_count == 2U &&
-                              clip_counts.first == 2U &&
-                              clip_counts.second == 5U &&
+                              clip_counts.first == 5U &&
+                              clip_counts.second == 8U &&
                               snap->provisional_visual_mesh_count >= 1U &&
                               snap->provisional_pop_npc_spawn_count == 1U &&
                               snap->provisional_pop_nav_node_count == 2U,
@@ -5000,6 +5035,12 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                               after_fire->audio_mixed_frames > 0U &&
                               after_fire->audio_nonzero_samples > 0U,
                         "W12-5 firing in ISO sandbox triggers loaded VAG fire cue and mixes nonzero audio");
+
+                    // W17-1 boundary: single-level ISO rejects CycleSandbox3DLevel cleanly.
+                    const auto single_cycle = app.CycleSandbox3DLevel(1);
+                    Check(!single_cycle.has_value() &&
+                              app.sandbox_3d_snapshot()->available_level_count == 1U,
+                        "W17-1 single-level ISO rejects CycleSandbox3DLevel cleanly without mutating live scene");
 
                     Access::ReleaseDiagnosticScene(app);
                     const auto gpu_after = Access::HostGpuSnapshot(app);
@@ -5079,8 +5120,8 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                               snap->loaded_level_texture_width == 8U &&
                               snap->loaded_level_texture_height == 8U &&
                               snap->uses_cooked_audio_clip &&
-                              cooked_clip_counts.first == 2U &&
-                              cooked_clip_counts.second == 5U,
+                              cooked_clip_counts.first == 5U &&
+                              cooked_clip_counts.second == 8U,
                         "W12-5 cooked-level sandbox reports cooked geometry, 8x8 cooked texture, and cooked audio clip (zero leaked clip slots)");
 
                     auto run2 = app.Run(2, -1,
@@ -6454,8 +6495,8 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                 Check(snap.has_value() &&
                           !snap->uses_loaded_level_audio &&
                           snap->loaded_level_audio_clip_count == 0U &&
-                          clip_counts.first == 2U &&
-                          clip_counts.second == 5U,
+                          clip_counts.first == 5U &&
+                          clip_counts.second == 8U,
                     "W14-A raw-ISO multi-second dialogue VAG clips are rejected for cue binding with procedural fallbacks and zero leaked clip slots");
 
                 auto fired = app.StepSandbox3D({.fire_held = true}, 1.0F / 60.0F);
@@ -6513,8 +6554,8 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                 Check(snap.has_value() &&
                           snap->uses_loaded_level_audio &&
                           snap->loaded_level_audio_clip_count == 1U &&
-                          clip_counts.first == 2U &&
-                          clip_counts.second == 5U,
+                          clip_counts.first == 5U &&
+                          clip_counts.second == 8U,
                     "W14-A mixed archive skips long dialogue VAG and binds only the short <=0.45s SFX clip");
                 Access::ReleaseDiagnosticScene(app);
             }
@@ -8281,6 +8322,634 @@ void TestWave16MouseLookPopNpcsAndGsAlpha(
     std::error_code rm_ec;
     std::filesystem::remove_all(work_dir, rm_ec);
 }
+
+void TestWave17LevelSwitcherAudioAndStancePolish(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 30. Wave 17:
+    //     (1) Multi-level ISO transactional live level switcher (SwitchSandbox3DLevel,
+    //         CycleSandbox3DLevel, live F8/F9 switching, fail-closed invalid level
+    //         preservation, non-12 POP NPC record tag 7U end-to-end, HUD LVL badge,
+    //         live D3D12 offscreen frames, and zero leaked GPU mesh/texture slots).
+    //     (2) Crisp procedural Jump / Land / Footstep audio cues on both AudioMixer
+    //         and AudioMixStream with stride accumulation and nonzero PCM output.
+    //     (3) Crouch (LCTRL) & Sprint (LSHIFT) speed scaling, smooth stance/sprint/air
+    //         camera offsets, Tab Follow->FreeFly continuity (<= 1e-4F) while crouched,
+    //         HUD badges (CRH/RUN/AIR/MLK), F6/F7 checkpoint round-trip, and
+    //         sandbox-only binding verification (F8/F9/LSHIFT/LCTRL).
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-w17-switcher-audio-stance-" + std::to_string(stamp));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(work_dir, dir_ec);
+    Check(!dir_ec, "W17 temp directory creates cleanly");
+    if (dir_ec)
+        return;
+
+    // Part 1: Synthetic 2-level ISO9660 image (ALPHA z=0 + 1 POP NPC tag 12,
+    //         BETA z=4 + 2 POP NPCs with non-12 section record tag 7U).
+    {
+        auto build_two_cell_pop =
+            [](const std::uint32_t npc_record_tag, const float floor_z,
+               const std::initializer_list<std::pair<float, float>> npc_xy)
+                -> std::vector<std::byte> {
+            std::vector<std::byte> bytes;
+            AppendIsoU32(bytes, 70U);
+            AppendIsoText(bytes, "TER:");
+            AppendIsoU32(bytes, 2U);
+            std::uint32_t observed_index = 10U;
+            for (const std::string_view cell_name : {"CELL0.VUM", "CELL1.VUM"})
+            {
+                AppendIsoU32(bytes, 4U);
+                AppendIsoU32(bytes, observed_index);
+                observed_index += 10U;
+                AppendIsoText(bytes, cell_name);
+                bytes.push_back(std::byte{0U});
+                while ((bytes.size() % 4U) != 0U)
+                    bytes.push_back(std::byte{0U});
+            }
+            AppendIsoText(bytes, "GOB:");
+            AppendIsoText(bytes, "NPC:");
+            AppendIsoU32(bytes, static_cast<std::uint32_t>(npc_xy.size()));
+            std::uint32_t next_id = 0x5100U;
+            for (const auto& [nx, ny] : npc_xy)
+            {
+                const std::size_t record_start = bytes.size();
+                AppendIsoU32(bytes, npc_record_tag);
+                AppendIsoU32(bytes, next_id);
+                const std::string model = "guard_" + std::to_string(next_id) + ".mdl";
+                ++next_id;
+                AppendIsoText(bytes, model);
+                bytes.push_back(std::byte{0U});
+                while (((bytes.size() - record_start) % 4U) != 0U)
+                    bytes.push_back(std::byte{0U});
+                AppendIsoU32(bytes, 0xFFFFFF00U);
+                AppendIsoU32(bytes, 200U);
+                AppendIsoU32(bytes, 100U);
+                AppendIsoF32(bytes, nx);
+                AppendIsoF32(bytes, ny);
+                AppendIsoF32(bytes, floor_z);
+                AppendIsoF32(bytes, 0.0F);
+                AppendIsoF32(bytes, 0.0F);
+                AppendIsoF32(bytes, 0.0F);
+                AppendIsoF32(bytes, 1.0F);
+            }
+            AppendIsoText(bytes, "WPN:");
+            AppendIsoU32(bytes, 0U);
+            AppendIsoText(bytes, "NOD:");
+            AppendIsoU32(bytes, 2U);
+            auto append_nod = [&](const std::uint32_t id, const float x, const float y,
+                                  const std::uint32_t neighbor) {
+                AppendIsoU32(bytes, 12U);
+                AppendIsoU32(bytes, id);
+                AppendIsoU32(bytes, 0U);
+                AppendIsoU32(bytes, 0U);
+                AppendIsoF32(bytes, x);
+                AppendIsoF32(bytes, y);
+                AppendIsoF32(bytes, floor_z);
+                for (int i = 0; i < 6; ++i)
+                    AppendIsoF32(bytes, 0.0F);
+                AppendIsoU32(bytes, 1U);
+                AppendIsoU32(bytes, neighbor);
+                AppendIsoU32(bytes, 10U);
+            };
+            append_nod(600U, 14.0F, 14.0F, 1U);
+            append_nod(601U, 22.0F, 14.0F, 0U);
+            AppendIsoText(bytes, "GEN:");
+            AppendIsoU32(bytes, 0U);
+            AppendIsoText(bytes, "BOX:");
+            AppendIsoU32(bytes, 1U);
+            return bytes;
+        };
+
+        auto build_level_dir =
+            [&](const std::string_view code, const std::string_view tex_tga,
+                const std::string_view tex_tdx, const std::vector<std::byte>& tdx_bytes,
+                const float floor_z, const std::uint32_t npc_tag,
+                const std::initializer_list<std::pair<float, float>> npc_xy)
+                -> SyntheticIsoDir {
+            const std::vector<std::byte> col_floor =
+                MakeIsoWalkableFloorCol(40.0F, floor_z);
+            const std::vector<std::byte> vum0 =
+                MakeIsoVumMaterialMatchedUsn1(tex_tga, -40.0F, 0.0F, -40.0F, 40.0F);
+            const std::vector<std::byte> vum1 =
+                MakeIsoVumMaterialMatchedUsn1(tex_tga, 0.0F, 40.0F, -40.0F, 40.0F);
+            const std::array<IsoHogMember, 2U> cell0_members{
+                IsoHogMember{.name = "CELL0.VUM", .payload = vum0},
+                IsoHogMember{.name = "FLOOR0.COL", .payload = col_floor},
+            };
+            const std::array<IsoHogMember, 2U> cell1_members{
+                IsoHogMember{.name = "CELL1.VUM", .payload = vum1},
+                IsoHogMember{.name = "FLOOR1.COL", .payload = col_floor},
+            };
+            const std::vector<std::byte> cell0_hog = MakeIsoMultiMemberHog(cell0_members, 11U);
+            const std::vector<std::byte> cell1_hog = MakeIsoMultiMemberHog(cell1_members, 12U);
+            const std::array<IsoHogMember, 2U> data_members{
+                IsoHogMember{.name = "CELL0.HOG", .payload = cell0_hog},
+                IsoHogMember{.name = "CELL1.HOG", .payload = cell1_hog},
+            };
+            const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+            const std::vector<std::byte> pop_bytes =
+                build_two_cell_pop(npc_tag, floor_z, npc_xy);
+            const std::array<IsoHogMember, 1U> tex_members{
+                IsoHogMember{.name = tex_tdx, .payload = tdx_bytes},
+            };
+            const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+            const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+            return SyntheticIsoDir{
+                .name = std::string(code),
+                .files = {
+                    SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                    SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                    SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                    SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                },
+                .subdirs = {},
+            };
+        };
+
+        const std::vector<std::byte> tex_a = MakeIsoSwizzledIndexed8Tdx32x32();
+        const std::vector<std::byte> tex_b = MakeIsoSwizzledIndexed4Tdx32x32();
+        SyntheticIsoDir iso_root{
+            .name = "",
+            .files = {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = IsoBytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = IsoBytes("synthetic boot placeholder"),
+                },
+            },
+            .subdirs = {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs = {
+                        build_level_dir("ALPHA", "TEX_A.TGA", "TEX_A.TDX", tex_a,
+                            0.0F, 12U, {{12.0F, 12.0F}}),
+                        build_level_dir("BETA", "TEX_B.TGA", "TEX_B.TDX", tex_b,
+                            4.0F, 7U, {{12.0F, 14.0F}, {-14.0F, 16.0F}}),
+                    },
+                },
+            },
+        };
+
+        const std::filesystem::path iso_path = work_dir / "synthetic_w17_two_levels.iso";
+        Check(WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)),
+            "W17-1 synthetic 2-level ISO writes cleanly");
+
+        omega::runtime::LaunchOptions start_opts{};
+        start_opts.data_root = iso_path;
+        start_opts.level_code = "ALPHA";
+        auto started = omega::runtime::StartContent(start_opts);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(started.has_value() && cfg.has_value(),
+            "W17-1 StartContent mounts 2-level ISO on ALPHA");
+        if (started && cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(), "W17-1 OmegaApp --3d-sandbox boots on ALPHA");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_initial = Access::HostGpuSnapshot(app);
+                const auto clip_counts = Access::SandboxAudioClipCounts(app);
+
+                Check(Access::HasInputBinding(app, omega::runtime::InputDevice::Keyboard,
+                          static_cast<std::uint16_t>(SDL_SCANCODE_F8),
+                          Access::SandboxNextLevelAction()) &&
+                          Access::HasInputBinding(app, omega::runtime::InputDevice::Keyboard,
+                              static_cast<std::uint16_t>(SDL_SCANCODE_F9),
+                              Access::SandboxPrevLevelAction()) &&
+                          Access::HasInputBinding(app, omega::runtime::InputDevice::Keyboard,
+                              static_cast<std::uint16_t>(SDL_SCANCODE_LSHIFT),
+                              Access::SandboxSprintAction()) &&
+                          Access::HasInputBinding(app, omega::runtime::InputDevice::Keyboard,
+                              static_cast<std::uint16_t>(SDL_SCANCODE_LCTRL),
+                              Access::SandboxCrouchAction()),
+                    "W17 sandbox binds F8/F9/LSHIFT/LCTRL strictly to sandbox actions");
+
+                const auto snap_alpha = app.sandbox_3d_snapshot();
+                Check(snap_alpha.has_value() &&
+                          snap_alpha->active_level_code == "ALPHA" &&
+                          snap_alpha->available_level_count == 2U &&
+                          snap_alpha->active_level_index == 0U &&
+                          snap_alpha->level_switch_count == 0U &&
+                          snap_alpha->active_pop_npc_count == 1U &&
+                          snap_alpha->player_state.grounded &&
+                          std::fabs(snap_alpha->player_state.position.z - 2.0F) < 0.25F &&
+                          snap_alpha->hud_text.find("LVL ALPHA") != std::string::npos &&
+                          clip_counts.first == 5U &&
+                          clip_counts.second == 8U,
+                    "W17-1 initial ALPHA boot reports level metadata, 1 POP NPC, z=0 floor, LVL ALPHA HUD, and 5/8 audio clips");
+
+                auto run_alpha = app.Run(2, -1,
+                    omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                auto frame_alpha = Access::CaptureCurrentFrame(app);
+                Check(run_alpha.has_value() && run_alpha->rendered_frames == 2 &&
+                          frame_alpha.has_value() && !frame_alpha->empty() &&
+                          CountNonClearPixels(*frame_alpha) > 0U,
+                    "W17-1 ALPHA renders 2 live D3D12 frames with non-clear pixels");
+
+                // Fail-closed invalid level switch preserves live ALPHA with zero GPU leaks.
+                const auto gpu_before_bad = Access::HostGpuSnapshot(app);
+                const auto handle_before_bad = Access::FirstResidentMeshHandle(app);
+                const auto bad_switch = app.SwitchSandbox3DLevel("NONEXISTENT");
+                const auto snap_after_bad = app.sandbox_3d_snapshot();
+                const auto gpu_after_bad = Access::HostGpuSnapshot(app);
+                Check(!bad_switch.has_value() &&
+                          snap_after_bad.has_value() &&
+                          snap_after_bad->active_level_code == "ALPHA" &&
+                          snap_after_bad->level_switch_count == 0U &&
+                          gpu_after_bad.meshes.resident_slots ==
+                              gpu_before_bad.meshes.resident_slots &&
+                          gpu_after_bad.textures.resident_slots ==
+                              gpu_before_bad.textures.resident_slots &&
+                          Access::FirstResidentMeshHandle(app) == handle_before_bad,
+                    "W17-1 invalid SwitchSandbox3DLevel fails closed and preserves ALPHA with zero GPU leaks");
+
+                // CycleSandbox3DLevel(0) is a no-op returning current level code.
+                const auto noop_cycle = app.CycleSandbox3DLevel(0);
+                Check(noop_cycle.has_value() && *noop_cycle == "ALPHA" &&
+                          app.sandbox_3d_snapshot()->level_switch_count == 0U,
+                    "W17-1 CycleSandbox3DLevel(0) is a clean no-op");
+
+                // CycleSandbox3DLevel(+1) switches transactionally to BETA (z=4, tag 7U 2 POP NPCs).
+                const auto to_beta = app.CycleSandbox3DLevel(1);
+                const auto snap_beta = app.sandbox_3d_snapshot();
+                const auto gpu_beta = Access::HostGpuSnapshot(app);
+                Check(to_beta.has_value() && *to_beta == "BETA" &&
+                          snap_beta.has_value() &&
+                          snap_beta->active_level_code == "BETA" &&
+                          snap_beta->active_level_index == 1U &&
+                          snap_beta->available_level_count == 2U &&
+                          snap_beta->level_switch_count == 1U &&
+                          snap_beta->active_pop_npc_count == 2U &&
+                          snap_beta->player_state.grounded &&
+                          std::fabs(snap_beta->player_state.position.z - 6.0F) < 0.25F &&
+                          snap_beta->hud_text.find("LVL BETA") != std::string::npos &&
+                          gpu_beta.meshes.resident_slots == gpu_initial.meshes.resident_slots &&
+                          gpu_beta.textures.resident_slots == gpu_initial.textures.resident_slots,
+                    "W17-1 CycleSandbox3DLevel(+1) switches live to BETA with 2 tag-7U POP NPCs, z=4 floor, LVL BETA HUD, and zero GPU leaks");
+
+                auto run_beta = app.Run(1);
+                auto frame_beta = Access::CaptureCurrentFrame(app);
+                Check(run_beta.has_value() && run_beta->rendered_frames == 1 &&
+                          frame_beta.has_value() && !frame_beta->empty() &&
+                          CountNonClearPixels(*frame_beta) > 0U,
+                    "W17-1 switched BETA level renders live D3D12 frame with non-clear pixels");
+
+                // Live F9 key switches backward from BETA -> ALPHA.
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                Check(PushKey(SDL_SCANCODE_F9, true) && PushKey(SDL_SCANCODE_F9, false),
+                    "W17-1 F9 keydown+keyup enqueues");
+                auto run_f9 = app.Run(1);
+                const auto snap_after_f9 = app.sandbox_3d_snapshot();
+                const auto gpu_after_f9 = Access::HostGpuSnapshot(app);
+                Check(run_f9.has_value() && snap_after_f9.has_value() &&
+                          snap_after_f9->active_level_code == "ALPHA" &&
+                          snap_after_f9->active_level_index == 0U &&
+                          snap_after_f9->level_switch_count == 2U &&
+                          snap_after_f9->active_pop_npc_count == 1U &&
+                          std::fabs(snap_after_f9->player_state.position.z - 2.0F) < 0.25F &&
+                          snap_after_f9->hud_text.find("LVL ALPHA") != std::string::npos &&
+                          gpu_after_f9.meshes.resident_slots ==
+                              gpu_initial.meshes.resident_slots &&
+                          gpu_after_f9.textures.resident_slots ==
+                              gpu_initial.textures.resident_slots,
+                    "W17-1 live F9 hotkey switches back to ALPHA with zero GPU leaks");
+
+                // Live F8 key switches forward from ALPHA -> BETA again.
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                Check(PushKey(SDL_SCANCODE_F8, true) && PushKey(SDL_SCANCODE_F8, false),
+                    "W17-1 F8 keydown+keyup enqueues");
+                auto run_f8 = app.Run(1);
+                const auto snap_after_f8 = app.sandbox_3d_snapshot();
+                const auto gpu_after_f8 = Access::HostGpuSnapshot(app);
+                Check(run_f8.has_value() && snap_after_f8.has_value() &&
+                          snap_after_f8->active_level_code == "BETA" &&
+                          snap_after_f8->active_level_index == 1U &&
+                          snap_after_f8->level_switch_count == 3U &&
+                          snap_after_f8->active_pop_npc_count == 2U &&
+                          snap_after_f8->hud_text.find("LVL BETA") != std::string::npos &&
+                          gpu_after_f8.meshes.resident_slots ==
+                              gpu_initial.meshes.resident_slots &&
+                          gpu_after_f8.textures.resident_slots ==
+                              gpu_initial.textures.resident_slots,
+                    "W17-1 live F8 hotkey switches forward to BETA with zero GPU leaks");
+
+                // Negative wraparound and INT_MIN delta safety (2-level ring: INT_MIN is even ->
+                // stays on BETA index 1; -3 is odd -> wraps to ALPHA index 0).
+                const auto int_min_cycle =
+                    app.CycleSandbox3DLevel(std::numeric_limits<int>::min());
+                const auto neg3_cycle = app.CycleSandbox3DLevel(-3);
+                const auto snap_after_neg = app.sandbox_3d_snapshot();
+                const auto gpu_after_neg = Access::HostGpuSnapshot(app);
+                Check(int_min_cycle.has_value() && *int_min_cycle == "BETA" &&
+                          neg3_cycle.has_value() && *neg3_cycle == "ALPHA" &&
+                          snap_after_neg.has_value() &&
+                          snap_after_neg->active_level_code == "ALPHA" &&
+                          snap_after_neg->active_level_index == 0U &&
+                          snap_after_neg->level_switch_count == 5U &&
+                          gpu_after_neg.meshes.resident_slots ==
+                              gpu_initial.meshes.resident_slots &&
+                          gpu_after_neg.textures.resident_slots ==
+                              gpu_initial.textures.resident_slots,
+                    "W17-1 CycleSandbox3DLevel handles INT_MIN and negative wraparound cleanly with zero GPU leaks");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_clean = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_clean.textures.resident_slots + 2U ==
+                              gpu_initial.textures.resident_slots,
+                    "W17-1 multi-switch teardown releases 100% of GPU mesh and texture slots cleanly");
+            }
+        }
+    }
+
+    // Part 2 & 3: Procedural Jump/Land/Footstep audio cues, Crouch/Sprint speed &
+    //             stance camera offsets, Tab continuity while crouched, HUD badges,
+    //             and F6/F7 checkpoint round-trip.
+    {
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(cfg.has_value(), "W17-2 synthetic sandbox config parses");
+        if (cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(), "W17-2 synthetic sandbox boots cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto clip_counts = Access::SandboxAudioClipCounts(app);
+                const auto snap0 = app.sandbox_3d_snapshot();
+                Check(snap0.has_value() &&
+                          clip_counts.first == 5U &&
+                          clip_counts.second == 8U &&
+                          snap0->audio_jump_cues_triggered == 0U &&
+                          snap0->audio_land_cues_triggered == 0U &&
+                          snap0->audio_footstep_cues_triggered == 0U &&
+                          snap0->active_level_code.empty() &&
+                          snap0->available_level_count == 0U &&
+                          !snap0->player_crouching &&
+                          !snap0->player_sprinting &&
+                          snap0->camera_stance_height_offset == 0.0F &&
+                          snap0->camera_sprint_distance_offset == 0.0F &&
+                          snap0->camera_air_height_offset == 0.0F,
+                    "W17-2 synthetic sandbox initializes with 5/8 audio clips and zero stance/camera offsets");
+
+                // Synthetic sandbox cleanly rejects level switching without mutating state.
+                Check(!app.SwitchSandbox3DLevel("ALPHA").has_value() &&
+                          !app.CycleSandbox3DLevel(1).has_value(),
+                    "W17-2 synthetic sandbox without mounted game data rejects level switch cleanly");
+
+                constexpr float kDt = 1.0F / 60.0F;
+                Access::SetSandboxPlayerPosition(
+                    app, omega::asset::Float3IR{.x = 0.0F, .y = -25.0F, .z = 2.0F});
+                Check(app.StepSandbox3D({}, kDt).has_value(), "W17-2 settle step succeeds");
+
+                // Walk forward 40 ticks -> triggers >= 2 alternating footstep cues with nonzero audio.
+                for (int i = 0; i < 40; ++i)
+                    static_cast<void>(app.StepSandbox3D({.move_forward = 1.0F}, kDt));
+                const auto after_walk = app.sandbox_3d_snapshot();
+                Check(after_walk.has_value() &&
+                          after_walk->audio_footstep_cues_triggered >= 2U &&
+                          after_walk->audio_mixed_frames > 0U &&
+                          after_walk->audio_nonzero_samples > 0U,
+                    "W17-2 grounded walking triggers >= 2 procedural footstep cues and mixes nonzero PCM");
+
+                // Jump launch -> audio_jump_cues_triggered == 1 and AIR badge; land -> land cue == 1.
+                Check(app.StepSandbox3D({.jump_pressed = true}, kDt).has_value(),
+                    "W17-2 jump step succeeds");
+                const auto after_jump = app.sandbox_3d_snapshot();
+                Check(after_jump.has_value() &&
+                          !after_jump->player_state.grounded &&
+                          after_jump->audio_jump_cues_triggered == 1U &&
+                          after_jump->audio_land_cues_triggered == 0U &&
+                          after_jump->hud_text.find("AIR") != std::string::npos,
+                    "W17-2 grounded jump triggers jump cue (1) and displays AIR HUD badge");
+
+                for (int i = 0; i < 100; ++i)
+                {
+                    static_cast<void>(app.StepSandbox3D({}, kDt));
+                    if (const auto s = app.sandbox_3d_snapshot(); s && s->player_state.grounded)
+                        break;
+                }
+                const auto after_land = app.sandbox_3d_snapshot();
+                Check(after_land.has_value() &&
+                          after_land->player_state.grounded &&
+                          after_land->audio_land_cues_triggered == 1U,
+                    "W17-2 landing triggers procedural land cue (1)");
+
+                // Measure baseline walking speed over 15 ticks from clear origin (0, -25, 2).
+                Access::SetSandboxPlayerPosition(
+                    app, omega::asset::Float3IR{.x = 0.0F, .y = -25.0F, .z = 2.0F});
+                for (int i = 0; i < 60; ++i)
+                    static_cast<void>(app.StepSandbox3D({}, kDt));
+                const auto stand_snap = app.sandbox_3d_snapshot();
+                const float eye_z_stand = stand_snap ? stand_snap->active_camera_eye.z : 0.0F;
+                const float walk_y0 = stand_snap ? stand_snap->player_state.position.y : 0.0F;
+                for (int i = 0; i < 15; ++i)
+                    static_cast<void>(app.StepSandbox3D({.move_forward = 1.0F}, kDt));
+                const float walk_dy =
+                    app.sandbox_3d_snapshot()->player_state.position.y - walk_y0;
+
+                // Crouch: slower speed, lowered stance offset & camera eye, CRH HUD, Tab continuity.
+                Access::SetSandboxPlayerPosition(
+                    app, omega::asset::Float3IR{.x = 0.0F, .y = -25.0F, .z = 2.0F});
+                static_cast<void>(app.StepSandbox3D({}, kDt));
+                const float crouch_y0 = app.sandbox_3d_snapshot()->player_state.position.y;
+                for (int i = 0; i < 15; ++i)
+                {
+                    static_cast<void>(app.StepSandbox3D(
+                        {.move_forward = 1.0F, .crouch_held = true}, kDt));
+                }
+                const auto crouch_snap = app.sandbox_3d_snapshot();
+                const float crouch_dy =
+                    crouch_snap ? (crouch_snap->player_state.position.y - crouch_y0) : 0.0F;
+                Check(crouch_snap.has_value() &&
+                          crouch_snap->player_crouching &&
+                          !crouch_snap->player_sprinting &&
+                          walk_dy > 4.0F &&
+                          crouch_dy > 1.0F &&
+                          crouch_dy < walk_dy * 0.70F &&
+                          crouch_snap->camera_stance_height_offset < -0.2F &&
+                          crouch_snap->active_camera_eye.z < eye_z_stand - 0.15F &&
+                          crouch_snap->player_crouch_blend > 0.5F &&
+                          crouch_snap->hud_text.find("CRH") != std::string::npos,
+                    "W17-2 crouch scales speed down (~0.55x), lowers camera stance offset & eye Z, blends skeleton, and shows CRH HUD badge");
+
+                const auto view_before_tab = Access::ActiveCameraWorldToView(app);
+                const auto toggled_ff = app.ToggleSandbox3DCameraMode();
+                const auto view_after_tab = Access::ActiveCameraWorldToView(app);
+                bool tab_crouch_continuous =
+                    view_before_tab.has_value() && view_after_tab.has_value();
+                if (tab_crouch_continuous)
+                {
+                    for (std::size_t m = 0U; m < 16U; ++m)
+                    {
+                        if (std::fabs(view_before_tab->row_major[m] -
+                                      view_after_tab->row_major[m]) > 1e-4F)
+                        {
+                            tab_crouch_continuous = false;
+                            break;
+                        }
+                    }
+                }
+                Check(toggled_ff.has_value() &&
+                          *toggled_ff == omega::app::Sandbox3DCameraMode::FreeFly &&
+                          tab_crouch_continuous,
+                    "W17-2 Tab Follow->FreeFly preserves world_to_view within 1e-4F while crouched");
+                Check(app.ToggleSandbox3DCameraMode().has_value(),
+                    "W17-2 returns to ThirdPersonFollow after crouched Tab test");
+
+                // Sprint: faster speed (~1.35x), widened camera distance offset, RUN HUD badge.
+                Access::SetSandboxPlayerPosition(
+                    app, omega::asset::Float3IR{.x = 0.0F, .y = -25.0F, .z = 2.0F});
+                for (int i = 0; i < 25; ++i)
+                    static_cast<void>(app.StepSandbox3D({}, kDt));
+                const float sprint_y0 = app.sandbox_3d_snapshot()->player_state.position.y;
+                for (int i = 0; i < 15; ++i)
+                {
+                    static_cast<void>(app.StepSandbox3D(
+                        {.move_forward = 1.0F, .sprint_held = true}, kDt));
+                }
+                const auto sprint_snap = app.sandbox_3d_snapshot();
+                const float sprint_dy =
+                    sprint_snap ? (sprint_snap->player_state.position.y - sprint_y0) : 0.0F;
+                Check(sprint_snap.has_value() &&
+                          sprint_snap->player_sprinting &&
+                          !sprint_snap->player_crouching &&
+                          sprint_dy > walk_dy * 1.20F &&
+                          sprint_snap->camera_sprint_distance_offset > 0.5F &&
+                          sprint_snap->hud_text.find("RUN") != std::string::npos,
+                    "W17-2 sprint scales speed up (~1.35x), pulls follow camera back, and shows RUN HUD badge");
+
+                // F6/F7 checkpoint round-trips sprint stance and camera offsets cleanly.
+                const float saved_sprint_offset =
+                    sprint_snap ? sprint_snap->camera_sprint_distance_offset : 0.0F;
+                const float saved_stance_offset =
+                    sprint_snap ? sprint_snap->camera_stance_height_offset : 0.0F;
+                Check(app.CaptureSandbox3DCheckpoint().has_value(),
+                    "W17-2 F6 checkpoint capture succeeds while sprinting");
+                for (int i = 0; i < 20; ++i)
+                    static_cast<void>(app.StepSandbox3D({.crouch_held = true}, kDt));
+                const auto diverged = app.sandbox_3d_snapshot();
+                Check(diverged.has_value() && diverged->player_crouching &&
+                          !diverged->player_sprinting &&
+                          diverged->camera_stance_height_offset < -0.2F,
+                    "W17-2 state diverges to crouching before F7 restore");
+                Check(app.RestoreSandbox3DCheckpoint().has_value(),
+                    "W17-2 F7 checkpoint restore succeeds");
+                const auto restored = app.sandbox_3d_snapshot();
+                Check(restored.has_value() &&
+                          restored->player_sprinting &&
+                          !restored->player_crouching &&
+                          std::fabs(restored->camera_sprint_distance_offset -
+                                    saved_sprint_offset) < 1e-5F &&
+                          std::fabs(restored->camera_stance_height_offset -
+                                    saved_stance_offset) < 1e-5F,
+                    "W17-2 F7 checkpoint restores sprint stance and camera offsets accurately");
+
+                // Mouse-look capture displays MLK badge when space permits and HUD stays
+                // within the 73-char 448px bar width with single-blit overlay_draw_list.
+                Access::SetFrontEndMode(app, omega::app::FrontEndMode::DiagnosticPlay);
+                Check(app.StepSandbox3D({.toggle_mouse_look_capture = true}, kDt).has_value(),
+                    "W17-2 toggle mouse_look_captured succeeds");
+                const auto hud_snap = app.sandbox_3d_snapshot();
+                Check(hud_snap.has_value() &&
+                          hud_snap->hud_text.find("MLK") != std::string::npos &&
+                          hud_snap->hud_text.size() <= 73U &&
+                          Access::ActiveOverlayDrawList(app).size() == 1U,
+                    "W17-2 mouse_look_captured displays MLK HUD badge within 73-char budget and single-blit overlay");
+
+                // Crouched pitch sweep hits zero-deadzone clamp and reverses immediately on first down step.
+                for (int i = 0; i < 20; ++i)
+                {
+                    static_cast<void>(app.StepSandbox3D(
+                        {.mouse_delta_y = -400.0F, .crouch_held = true}, kDt));
+                }
+                const auto crouch_max_pitch = app.sandbox_3d_snapshot();
+                static_cast<void>(app.StepSandbox3D(
+                    {.release_mouse_look_capture = true, .crouch_held = true}, kDt));
+                Check(app.StepSandbox3D({.mouse_delta_y = 25.0F, .crouch_held = true}, kDt)
+                          .has_value(),
+                    "W17-2 single downward step from crouched max pitch succeeds");
+                const auto crouch_first_down = app.sandbox_3d_snapshot();
+                Check(crouch_max_pitch.has_value() && crouch_first_down.has_value() &&
+                          crouch_first_down->follow_pitch_offset <
+                              crouch_max_pitch->follow_pitch_offset - 0.01F &&
+                          crouch_first_down->active_camera_eye.z >
+                              crouch_max_pitch->active_camera_eye.z + 0.10F,
+                    "W17-2 crouched follow-camera pitch clamp has zero reversal deadzone");
+
+                // FreeFly mode must NEVER launch player or fire jump/land/footstep audio cues.
+                Check(app.ToggleSandbox3DCameraMode().has_value(),
+                    "W17-2 switches to FreeFly for audio-isolation check");
+                const auto ff_cue_before = app.sandbox_3d_snapshot();
+                for (int i = 0; i < 15; ++i)
+                {
+                    static_cast<void>(app.StepSandbox3D(
+                        {.move_forward = 1.0F, .jump_pressed = (i == 0)}, kDt));
+                }
+                const auto ff_cue_after = app.sandbox_3d_snapshot();
+                Check(ff_cue_before.has_value() && ff_cue_after.has_value() &&
+                          ff_cue_after->audio_jump_cues_triggered ==
+                              ff_cue_before->audio_jump_cues_triggered &&
+                          ff_cue_after->audio_land_cues_triggered ==
+                              ff_cue_before->audio_land_cues_triggered &&
+                          ff_cue_after->audio_footstep_cues_triggered ==
+                              ff_cue_before->audio_footstep_cues_triggered &&
+                          std::fabs(ff_cue_after->player_state.position.z -
+                                    ff_cue_before->player_state.position.z) < 1e-4F,
+                    "W17-2 FreeFly mode never triggers player jump, landing, or footstep cues");
+
+                // Dead player must NEVER fire jump, landing, or footstep cues even when falling/sliding.
+                Check(app.ToggleSandbox3DCameraMode().has_value(),
+                    "W17-2 returns to ThirdPersonFollow for dead-state audio-isolation check");
+                Access::SetSandboxPlayerDeadAirborne(
+                    app, omega::asset::Float3IR{.x = 0.0F, .y = -10.0F, .z = 6.0F},
+                    omega::asset::Float3IR{.x = 6.0F, .y = 6.0F, .z = -2.0F});
+                const auto dead_cue_before = app.sandbox_3d_snapshot();
+                for (int i = 0; i < 40; ++i)
+                {
+                    static_cast<void>(app.StepSandbox3D(
+                        {.move_forward = 1.0F, .jump_pressed = (i == 20)}, kDt));
+                }
+                const auto dead_cue_after = app.sandbox_3d_snapshot();
+                Check(dead_cue_before.has_value() && dead_cue_after.has_value() &&
+                          !dead_cue_after->player_health.alive &&
+                          dead_cue_after->player_state.grounded &&
+                          dead_cue_after->audio_jump_cues_triggered ==
+                              dead_cue_before->audio_jump_cues_triggered &&
+                          dead_cue_after->audio_land_cues_triggered ==
+                              dead_cue_before->audio_land_cues_triggered &&
+                          dead_cue_after->audio_footstep_cues_triggered ==
+                              dead_cue_before->audio_footstep_cues_triggered,
+                    "W17-2 dead player landing or sliding never triggers jump, land, or footstep cues");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 2U ==
+                              gpu_before.textures.resident_slots,
+                    "W17-2 synthetic audio/stance test tears down with zero GPU leaks");
+            }
+        }
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove_all(work_dir, rm_ec);
+}
 } // namespace
 
 int main()
@@ -8330,6 +8999,7 @@ int main()
     TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(settings);
     TestWave15JumpVertexLightingAndHighCapacityVum(settings);
     TestWave16MouseLookPopNpcsAndGsAlpha(settings);
+    TestWave17LevelSwitcherAudioAndStancePolish(settings);
 
     if (failures != 0)
     {

@@ -109,6 +109,8 @@ struct Sandbox3DInput
     float mouse_delta_y = 0.0F;
     bool toggle_mouse_look_capture = false;
     bool release_mouse_look_capture = false;
+    bool sprint_held = false;
+    bool crouch_held = false;
 };
 
 // Owned diagnostic snapshot of the project-authored --3d-sandbox simulation.
@@ -157,6 +159,11 @@ struct Sandbox3DSnapshot
     bool follow_camera_clipped = false;
     float follow_pitch_offset = 0.0F;
     bool mouse_look_captured = false;
+    bool player_crouching = false;
+    bool player_sprinting = false;
+    float camera_stance_height_offset = 0.0F;
+    float camera_sprint_distance_offset = 0.0F;
+    float camera_air_height_offset = 0.0F;
     bool uses_loaded_level_geometry = false;
     bool uses_cooked_package_geometry = false;
     bool uses_scene_manifest = false;
@@ -176,6 +183,9 @@ struct Sandbox3DSnapshot
     std::uint32_t audio_voices_triggered = 0U;
     std::uint64_t audio_mixed_frames = 0U;
     std::uint64_t audio_nonzero_samples = 0U;
+    std::uint32_t audio_jump_cues_triggered = 0U;
+    std::uint32_t audio_land_cues_triggered = 0U;
+    std::uint32_t audio_footstep_cues_triggered = 0U;
     bool uses_cooked_audio_clip = false;
     bool realtime_audio_attached = false;
     std::uint64_t realtime_audio_enqueued = 0U;
@@ -231,6 +241,10 @@ struct Sandbox3DSnapshot
     std::uint32_t provisional_pop_nav_node_count = 0U;
     std::uint32_t active_pop_npc_count = 0U;
     std::uint32_t active_pop_patrol_waypoint_count = 0U;
+    std::string active_level_code{};
+    std::uint32_t active_level_index = 0U;
+    std::uint32_t available_level_count = 0U;
+    std::uint32_t level_switch_count = 0U;
     std::uint64_t completed_steps = 0U;
 };
 
@@ -356,6 +370,17 @@ public:
     // the active scene untouched on corruption or error.
     [[nodiscard]] std::expected<runtime::CookedGenerationId, std::string>
     ReloadCookedSandboxPackage();
+    // [game/main/render thread; no concurrent use] Transactionally loads, stages,
+    // and uploads the requested mounted-content level before swapping out the
+    // live --3d-sandbox presentation and releasing prior GPU/audio/asset state.
+    // On any failure the active level remains intact with zero leaked GPU slots.
+    [[nodiscard]] std::expected<std::string, std::string> SwitchSandbox3DLevel(
+        std::string_view level_code);
+    // [game/main/render thread; no concurrent use] Cycles through the sorted
+    // complete level catalog exposed by the mounted GameDataService (F8/F9) with
+    // overflow-safe wraparound, delegating to SwitchSandbox3DLevel.
+    [[nodiscard]] std::expected<std::string, std::string> CycleSandbox3DLevel(
+        int step_delta);
     // [game/main thread; no concurrent use] Reports whether an optional
     // platform-local or explicit input_bindings.cfg profile was loaded into
     // SdlInputService on startup, and returns the active validated profile.
@@ -413,6 +438,10 @@ private:
     static constexpr std::uint32_t kToggleTelemetryHudAction = 35U;
     static constexpr std::uint32_t kSandboxJumpAction = 36U;
     static constexpr std::uint32_t kSandboxMouseLookToggleAction = 37U;
+    static constexpr std::uint32_t kSandboxNextLevelAction = 38U;
+    static constexpr std::uint32_t kSandboxPrevLevelAction = 39U;
+    static constexpr std::uint32_t kSandboxSprintAction = 40U;
+    static constexpr std::uint32_t kSandboxCrouchAction = 41U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -690,6 +719,11 @@ private:
         float smoothed_mouse_dx = 0.0F;
         float smoothed_mouse_dy = 0.0F;
         bool mouse_look_captured = false;
+        bool player_crouching = false;
+        bool player_sprinting = false;
+        float camera_stance_height_offset = 0.0F;
+        float camera_sprint_distance_offset = 0.0F;
+        float camera_air_height_offset = 0.0F;
         float aspect_ratio = 640.0F / 448.0F;
         float fov_radians = 1.0471976F;
         float near_plane = 0.25F;
@@ -711,10 +745,18 @@ private:
         std::optional<runtime::AudioMixer> audio_mixer{};
         runtime::AudioClipHandle fire_cue_clip{};
         runtime::AudioClipHandle objective_cue_clip{};
+        runtime::AudioClipHandle jump_cue_clip{};
+        runtime::AudioClipHandle land_cue_clip{};
+        runtime::AudioClipHandle footstep_cue_clip{};
         std::array<std::int16_t, 2048U> audio_mix_scratch{};
         std::uint32_t audio_voices_triggered = 0U;
         std::uint64_t audio_mixed_frames = 0U;
         std::uint64_t audio_nonzero_samples = 0U;
+        std::uint32_t audio_jump_cues_triggered = 0U;
+        std::uint32_t audio_land_cues_triggered = 0U;
+        std::uint32_t audio_footstep_cues_triggered = 0U;
+        float footstep_distance_accum = 0.0F;
+        bool footstep_left_next = true;
         bool uses_cooked_audio_clip = false;
 
         // Live lock-free SPSC hardware playback stream attached to SdlAudioService
@@ -725,6 +767,9 @@ private:
         runtime::AudioClipHandle rt_throw_cue_clip{};
         runtime::AudioClipHandle rt_detonate_cue_clip{};
         runtime::AudioClipHandle rt_objective_cue_clip{};
+        runtime::AudioClipHandle rt_jump_cue_clip{};
+        runtime::AudioClipHandle rt_land_cue_clip{};
+        runtime::AudioClipHandle rt_footstep_cue_clip{};
         bool realtime_audio_attached = false;
         std::uint64_t realtime_audio_enqueued = 0U;
 
@@ -742,6 +787,11 @@ private:
             runtime::FreeFlyPose free_fly_pose{};
             float player_yaw = 0.0F;
             float follow_pitch_offset = 0.0F;
+            bool player_crouching = false;
+            bool player_sprinting = false;
+            float camera_stance_height_offset = 0.0F;
+            float camera_sprint_distance_offset = 0.0F;
+            float camera_air_height_offset = 0.0F;
             float player_anim_time = 0.0F;
             float player_walk_blend = 0.0F;
             float player_crouch_blend = 0.0F;
@@ -907,6 +957,10 @@ private:
         std::uint32_t provisional_pop_nav_node_count = 0U;
         std::uint32_t active_pop_npc_count = 0U;
         std::uint32_t active_pop_patrol_waypoint_count = 0U;
+        std::string active_level_code{};
+        std::vector<std::string> available_level_codes{};
+        std::uint32_t active_level_index = 0U;
+        std::uint32_t level_switch_count = 0U;
         runtime::CookedGenerationId cooked_cache_generation = 0U;
         std::uint32_t cooked_reload_count = 0U;
         std::uint32_t campaign_progress_saves = 0U;
@@ -1038,11 +1092,31 @@ private:
     // expanded level/cooked environment texture, decoded level audio clips, and
     // provisional VUM/POP diagnostic counts into heap-owned storage.
     [[nodiscard]] static std::unique_ptr<LoadedLevelSandboxAssets>
+    BuildLoadedLevelSandboxAssetsFromParts(
+        const content::GameDataService* game_data,
+        const asset::LevelManifestIR* manifest,
+        const content::LevelTextureStore* tex_store,
+        const runtime::CookedSandboxScene* cooked_scene,
+        runtime::LogService* log,
+        const asset::CookedAssetPackage* cooked_package = nullptr,
+        const asset::LevelContentIR* level_content = nullptr);
+    [[nodiscard]] static std::unique_ptr<LoadedLevelSandboxAssets>
     BuildLoadedLevelSandboxAssets(
         const runtime::ContentStartupState* content,
         const runtime::CookedSandboxScene* cooked_scene,
         runtime::LogService* log,
         const asset::CookedAssetPackage* cooked_package = nullptr);
+
+    // [any thread; reentrant] Shared ThirdPersonFollow effective camera offsets
+    // used identically across initial build, camera-mode toggle, simulation, and
+    // draw-list refresh so Tab Follow->FreeFly continuity stays <= 1e-4F in all
+    // stances while remaining bit-identical when standing and grounded.
+    [[nodiscard]] static float EffectiveSandboxFollowDistance(
+        const Sandbox3DState& sb) noexcept;
+    [[nodiscard]] static float EffectiveSandboxFollowHeight(
+        const Sandbox3DState& sb) noexcept;
+    [[nodiscard]] static asset::Float3IR EffectiveSandboxFollowTarget(
+        const Sandbox3DState& sb) noexcept;
 
     // [game/main/render thread; no concurrent use] Builds the developer-only
     // project-authored --3d-sandbox presentation over loaded spatial geometry or

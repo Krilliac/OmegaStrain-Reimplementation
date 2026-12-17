@@ -1054,11 +1054,15 @@ constexpr float kSandboxMouseLookRadiansPerPixel = 0.0035F;
     const float player_yaw, const float player_radius,
     const float follow_distance, const float follow_height,
     bool* const out_clipped = nullptr,
-    const float follow_pitch_offset = 0.0F) noexcept
+    const float follow_pitch_offset = 0.0F,
+    const float target_z_offset = 0.0F) noexcept
 {
     if (out_clipped != nullptr)
         *out_clipped = false;
-    const asset::Float3IR target = SandboxFollowTarget(player_pos, player_radius);
+    asset::Float3IR target = SandboxFollowTarget(player_pos, player_radius);
+    const float safe_target_z_offset = SanitizeFiniteOrZero(target_z_offset);
+    if (safe_target_z_offset != 0.0F)
+        target.z += safe_target_z_offset;
     const asset::Float3IR desired_eye = SandboxFollowEye(
         player_pos, player_yaw, follow_distance, follow_height,
         follow_pitch_offset);
@@ -1650,6 +1654,18 @@ BuildShadedHumanoidGeometry(
     return "PATROL";
 }
 
+[[nodiscard]] std::string_view SandboxStanceHudBadge(
+    const bool grounded, const bool crouching, const bool sprinting) noexcept
+{
+    if (!grounded)
+        return " AIR";
+    if (crouching)
+        return " CRH";
+    if (sprinting)
+        return " RUN";
+    return {};
+}
+
 [[nodiscard]] std::string FormatSandboxHudLine(
     const std::uint16_t mag, const std::uint16_t reserve,
     const gameplay::LoadoutSlot slot, const Sandbox3DCameraMode camera_mode,
@@ -1658,7 +1674,10 @@ BuildShadedHumanoidGeometry(
     const float player_hp, const std::string_view npc_label,
     const bool checkpoint_saved, const bool mp_active = false,
     const bool mp_is_host = false, const std::size_t mp_peer_count = 0U,
-    const bool in_cover = false)
+    const bool in_cover = false,
+    const std::string_view active_level_code = {},
+    const std::string_view stance_badge = {},
+    const bool mouse_look_captured = false)
 {
     int slot_num = 1;
     switch (slot)
@@ -1723,6 +1742,31 @@ BuildShadedHumanoidGeometry(
         line += mp_is_host ? " MP H:" : " MP C:";
         line += std::to_string(mp_peer_count);
     }
+
+    constexpr std::size_t kMaximumHudLineChars = 73U;
+    auto append_if_fits = [&](const std::string_view suffix) {
+        if (!suffix.empty() &&
+            line.size() <= kMaximumHudLineChars &&
+            suffix.size() <= kMaximumHudLineChars - line.size())
+        {
+            line += suffix;
+        }
+    };
+    if (!active_level_code.empty() &&
+        line.size() + 5U <= kMaximumHudLineChars &&
+        active_level_code.size() <= kMaximumHudLineChars - (line.size() + 5U))
+    {
+        line += " LVL ";
+        for (char ch : active_level_code)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                ch = static_cast<char>(ch - ('a' - 'A'));
+            line.push_back(ch);
+        }
+    }
+    append_if_fits(stance_badge);
+    if (mouse_look_captured)
+        append_if_fits(" MLK");
     return line;
 }
 
@@ -1823,6 +1867,31 @@ BuildShadedHumanoidGeometry(
 static_assert(SandboxGunshotSampleCount(48000U) == 7200U);
 static_assert(SandboxObjectiveChimeSampleCount(48000U) == 8640U);
 static_assert(SandboxDetonationSampleCount(48000U) == 11520U);
+
+[[nodiscard]] constexpr std::size_t SandboxJumpCueSampleCount(
+    const std::uint32_t sample_rate_hz) noexcept
+{
+    return static_cast<std::size_t>(
+        (static_cast<std::uint64_t>(sample_rate_hz) * 9ULL) / 100ULL);
+}
+
+[[nodiscard]] constexpr std::size_t SandboxLandCueSampleCount(
+    const std::uint32_t sample_rate_hz) noexcept
+{
+    return static_cast<std::size_t>(
+        (static_cast<std::uint64_t>(sample_rate_hz) * 11ULL) / 100ULL);
+}
+
+[[nodiscard]] constexpr std::size_t SandboxFootstepCueSampleCount(
+    const std::uint32_t sample_rate_hz) noexcept
+{
+    return static_cast<std::size_t>(
+        (static_cast<std::uint64_t>(sample_rate_hz) * 3ULL) / 50ULL);
+}
+
+static_assert(SandboxJumpCueSampleCount(48000U) == 4320U);
+static_assert(SandboxLandCueSampleCount(48000U) == 5280U);
+static_assert(SandboxFootstepCueSampleCount(48000U) == 2880U);
 
 [[nodiscard]] asset::MonoPcm16IR BuildSandboxGunshotAudioClip(
     const std::uint32_t sample_rate_hz)
@@ -1926,6 +1995,135 @@ static_assert(SandboxDetonationSampleCount(48000U) == 11520U);
                 : 1.0;
         const double clamped =
             std::clamp((rumble + thump) * tail_fade, -28000.0, 28000.0);
+        clip.samples[i] = static_cast<std::int16_t>(clamped);
+    }
+    return clip;
+}
+
+[[nodiscard]] asset::MonoPcm16IR BuildSandboxJumpAudioClip(
+    const std::uint32_t sample_rate_hz)
+{
+    asset::MonoPcm16IR clip;
+    clip.sample_rate_hz = sample_rate_hz;
+    const std::size_t sample_count = SandboxJumpCueSampleCount(sample_rate_hz);
+    if (sample_rate_hz == 0U || sample_count == 0U)
+        return clip;
+    clip.samples.resize(sample_count);
+    const double rate = static_cast<double>(sample_rate_hz);
+    const double duration = static_cast<double>(sample_count) / rate;
+    const std::size_t fade_samples = std::max<std::size_t>(1U, sample_count / 10U);
+    std::uint32_t rng = 0xB5297A4DU;
+    double phase = 0.0;
+    double lp_fast = 0.0;
+    double lp_slow = 0.0;
+    for (std::size_t i = 0U; i < sample_count; ++i)
+    {
+        rng ^= rng << 13U;
+        rng ^= rng >> 17U;
+        rng ^= rng << 5U;
+        const double white = (static_cast<double>(rng) / 2147483647.5) - 1.0;
+        lp_fast += 0.22 * (white - lp_fast);
+        lp_slow += 0.04 * (white - lp_slow);
+        const double band_whoosh = lp_fast - lp_slow;
+        const double t = static_cast<double>(i) / rate;
+        const double progress = (duration > 0.0) ? std::clamp(t / duration, 0.0, 1.0) : 1.0;
+        const double attack = std::min(1.0, t / 0.004);
+        const double freq_hz = 110.0 + 150.0 * progress;
+        phase += (kSandboxTwoPi * freq_hz) / rate;
+        const double thump = std::sin(phase) * attack * std::exp(-t * 28.0) * 18500.0;
+        const double whoosh = band_whoosh * attack * std::exp(-t * 24.0) * 9500.0;
+        const double tail_fade =
+            (i + fade_samples > sample_count)
+                ? (static_cast<double>(sample_count - i) /
+                   static_cast<double>(fade_samples))
+                : 1.0;
+        const double clamped =
+            std::clamp((thump + whoosh) * tail_fade, -28000.0, 28000.0);
+        clip.samples[i] = static_cast<std::int16_t>(clamped);
+    }
+    return clip;
+}
+
+[[nodiscard]] asset::MonoPcm16IR BuildSandboxLandAudioClip(
+    const std::uint32_t sample_rate_hz)
+{
+    asset::MonoPcm16IR clip;
+    clip.sample_rate_hz = sample_rate_hz;
+    const std::size_t sample_count = SandboxLandCueSampleCount(sample_rate_hz);
+    if (sample_rate_hz == 0U || sample_count == 0U)
+        return clip;
+    clip.samples.resize(sample_count);
+    const double rate = static_cast<double>(sample_rate_hz);
+    const double duration = static_cast<double>(sample_count) / rate;
+    const std::size_t fade_samples = std::max<std::size_t>(1U, sample_count / 10U);
+    std::uint32_t rng = 0x517CC1B7U;
+    double phase = 0.0;
+    double lp_crunch = 0.0;
+    for (std::size_t i = 0U; i < sample_count; ++i)
+    {
+        rng ^= rng << 13U;
+        rng ^= rng >> 17U;
+        rng ^= rng << 5U;
+        const double white = (static_cast<double>(rng) / 2147483647.5) - 1.0;
+        lp_crunch += 0.16 * (white - lp_crunch);
+        const double t = static_cast<double>(i) / rate;
+        const double progress = (duration > 0.0) ? std::clamp(t / duration, 0.0, 1.0) : 1.0;
+        const double attack = std::min(1.0, t / 0.002);
+        const double freq_hz = 90.0 - 48.0 * progress;
+        phase += (kSandboxTwoPi * freq_hz) / rate;
+        const double thud = std::sin(phase) * attack * std::exp(-t * 24.0) * 22000.0;
+        const double crunch = lp_crunch * attack * std::exp(-t * 58.0) * 14000.0;
+        const double tail_fade =
+            (i + fade_samples > sample_count)
+                ? (static_cast<double>(sample_count - i) /
+                   static_cast<double>(fade_samples))
+                : 1.0;
+        const double clamped =
+            std::clamp((thud + crunch) * tail_fade, -28000.0, 28000.0);
+        clip.samples[i] = static_cast<std::int16_t>(clamped);
+    }
+    return clip;
+}
+
+[[nodiscard]] asset::MonoPcm16IR BuildSandboxFootstepAudioClip(
+    const std::uint32_t sample_rate_hz)
+{
+    asset::MonoPcm16IR clip;
+    clip.sample_rate_hz = sample_rate_hz;
+    const std::size_t sample_count = SandboxFootstepCueSampleCount(sample_rate_hz);
+    if (sample_rate_hz == 0U || sample_count == 0U)
+        return clip;
+    clip.samples.resize(sample_count);
+    const double rate = static_cast<double>(sample_rate_hz);
+    const double duration = static_cast<double>(sample_count) / rate;
+    const std::size_t fade_samples = std::max<std::size_t>(1U, sample_count / 8U);
+    std::uint32_t rng = 0x27D4EB2DU;
+    double phase = 0.0;
+    double lp_fast = 0.0;
+    double lp_slow = 0.0;
+    for (std::size_t i = 0U; i < sample_count; ++i)
+    {
+        rng ^= rng << 13U;
+        rng ^= rng >> 17U;
+        rng ^= rng << 5U;
+        const double white = (static_cast<double>(rng) / 2147483647.5) - 1.0;
+        lp_fast += 0.25 * (white - lp_fast);
+        lp_slow += 0.06 * (white - lp_slow);
+        const double scuff = lp_fast - lp_slow;
+        const double t = static_cast<double>(i) / rate;
+        const double progress = (duration > 0.0) ? std::clamp(t / duration, 0.0, 1.0) : 1.0;
+        const double attack = std::min(1.0, t / 0.002);
+        const double freq_hz = 185.0 - 70.0 * progress;
+        phase += (kSandboxTwoPi * freq_hz) / rate;
+        const double tap = std::sin(phase) * attack * std::exp(-t * 52.0) * 14500.0;
+        const double grit = scuff * attack * std::exp(-t * 64.0) * 11000.0;
+        const double tail_fade =
+            (i + fade_samples > sample_count)
+                ? (static_cast<double>(sample_count - i) /
+                   static_cast<double>(fade_samples))
+                : 1.0;
+        const double clamped =
+            std::clamp((tap + grit) * tail_fade, -24000.0, 24000.0);
         clip.samples[i] = static_cast<std::int16_t>(clamped);
     }
     return clip;
@@ -2417,6 +2615,40 @@ TryExpandTextureForSandbox(const asset::TextureStorageIR& storage)
         return {};
     return rest.substr(0U, slash);
 }
+
+constexpr std::size_t kMaximumSandboxAvailableLevels = 128U;
+
+[[nodiscard]] std::vector<std::string> CollectAvailableSandboxLevelCodes(
+    const content::GameDataService& game_data)
+{
+    std::vector<std::string> codes;
+    auto listed = game_data.ListAvailableLevels();
+    if (!listed)
+        return codes;
+    codes.reserve(std::min(listed->size(), kMaximumSandboxAvailableLevels));
+    for (const content::AvailableLevelInfo& info : *listed)
+    {
+        if (info.is_complete() && !info.level_code.empty())
+            codes.push_back(info.level_code);
+    }
+    std::sort(codes.begin(), codes.end());
+    codes.erase(std::unique(codes.begin(), codes.end()), codes.end());
+    if (codes.size() > kMaximumSandboxAvailableLevels)
+        codes.resize(kMaximumSandboxAvailableLevels);
+    return codes;
+}
+
+[[nodiscard]] std::uint32_t FindSandboxLevelCodeIndex(
+    const std::vector<std::string>& available_codes,
+    const std::string_view active_code) noexcept
+{
+    for (std::size_t i = 0U; i < available_codes.size(); ++i)
+    {
+        if (available_codes[i] == active_code)
+            return static_cast<std::uint32_t>(i);
+    }
+    return 0U;
+}
 } // namespace
 
 std::expected<std::unique_ptr<OmegaApp::DiagnosticScenePresentation>, std::string>
@@ -2760,14 +2992,18 @@ struct OmegaApp::LoadedLevelSandboxAssets
     std::uint32_t provisional_pop_nav_node_count = 0U;
     std::vector<retail::PopNpcSpawn> provisional_pop_npc_spawns;
     std::vector<retail::PopNavNode> provisional_pop_nav_nodes;
+    std::string active_level_code;
 };
 
 std::unique_ptr<OmegaApp::LoadedLevelSandboxAssets>
-OmegaApp::BuildLoadedLevelSandboxAssets(
-    const runtime::ContentStartupState* const content,
+OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
+    const content::GameDataService* const game_data,
+    const asset::LevelManifestIR* const manifest,
+    const content::LevelTextureStore* const tex_store_arg,
     const runtime::CookedSandboxScene* const cooked_scene,
     runtime::LogService* const log,
-    const asset::CookedAssetPackage* const cooked_package)
+    const asset::CookedAssetPackage* const cooked_package,
+    const asset::LevelContentIR* const level_content)
 {
     try
     {
@@ -2777,14 +3013,14 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
             return nullptr;
 
         // Case A: Live GameDataService level content (mounted ISO9660 or directory).
-        if (cooked_scene == nullptr && content != nullptr &&
-            content->game_data.has_value() && content->level_manifest.has_value())
+        if (cooked_scene == nullptr && game_data != nullptr && manifest != nullptr)
         {
             const std::string_view level_code = ExtractLevelCodeFromDataHogPath(
-                content->level_manifest->data_hog_source.game_path);
+                manifest->data_hog_source.game_path);
             if (!level_code.empty())
             {
-                if (auto audio = content->game_data->LoadLevelAudioClips(level_code, 8U))
+                result->active_level_code.assign(level_code);
+                if (auto audio = game_data->LoadLevelAudioClips(level_code, 8U))
                 {
                     result->audio_clips.reserve(audio->clips.size());
                     for (content::LevelAudioClipEntry& entry : audio->clips)
@@ -2793,7 +3029,7 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                             result->audio_clips.push_back(std::move(entry.pcm));
                     }
                 }
-                if (auto pop = content->game_data->LoadLevelGameObjects(level_code))
+                if (auto pop = game_data->LoadLevelGameObjects(level_code))
                 {
                     result->provisional_pop_npc_spawn_count =
                         static_cast<std::uint32_t>(pop->npc_spawns.size());
@@ -2825,8 +3061,7 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
             std::uint32_t visual_malformed_cells = 0U;
             std::uint64_t visual_limit_skipped_cells = 0U;
             std::uint32_t visual_rejected_cells = 0U;
-            if (auto diag = content->game_data->LoadLevelVisualGeometryDiagnostic(
-                    *content->level_manifest))
+            if (auto diag = game_data->LoadLevelVisualGeometryDiagnostic(*manifest))
             {
                 result->provisional_visual_decoded_cells = diag->decoded_cells;
                 result->provisional_visual_total_cells = diag->total_manifest_cells;
@@ -2835,13 +3070,12 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                 visual_limit_skipped_cells = diag->limit_skipped_cells;
 
                 const auto* const catalogs =
-                    content->level_content.has_value()
-                        ? &content->level_content->material_catalogs.terrain_cells
+                    level_content != nullptr
+                        ? &level_content->material_catalogs.terrain_cells
                         : nullptr;
                 const auto* const tex_store =
-                    (content->level_texture_store.has_value() &&
-                     content->level_texture_store->size() > 0U)
-                        ? &*content->level_texture_store
+                    (tex_store_arg != nullptr && tex_store_arg->size() > 0U)
+                        ? tex_store_arg
                         : nullptr;
                 const std::optional<content::LevelTextureNameCandidatePolicy> lookup_policy =
                     tex_store != nullptr
@@ -3011,7 +3245,7 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                         auto handle = tex_store->HandleAt(entry.store_index);
                         if (!handle)
                             continue;
-                        auto loaded = tex_store->Load(*content->game_data, *handle);
+                        auto loaded = tex_store->Load(*game_data, *handle);
                         if (!loaded)
                             continue;
                         auto expanded = TryExpandTextureForSandbox(loaded->storage);
@@ -3232,11 +3466,11 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
             // prefer >= 32x32 non-uniform architectural textures, then fill any remaining
             // slots from smaller or flat textures so synthetic fixtures work identically.
             if (result->environment_textures.empty() &&
-                content->level_texture_store.has_value() &&
-                content->level_texture_store->size() > 0U)
+                tex_store_arg != nullptr &&
+                tex_store_arg->size() > 0U)
             {
                 const std::size_t max_probe =
-                    std::min<std::size_t>(content->level_texture_store->size(), 128U);
+                    std::min<std::size_t>(tex_store_arg->size(), 128U);
                 std::vector<content::OwnedRgba8Texture> preferred_textures;
                 std::vector<content::OwnedRgba8Texture> fallback_textures;
                 preferred_textures.reserve(std::min<std::size_t>(
@@ -3247,11 +3481,10 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                          Sandbox3DState::kMaximumSandboxLevelTextures;
                      ++i)
                 {
-                    auto handle = content->level_texture_store->HandleAt(i);
+                    auto handle = tex_store_arg->HandleAt(i);
                     if (!handle)
                         continue;
-                    auto loaded = content->level_texture_store->Load(
-                        *content->game_data, *handle);
+                    auto loaded = tex_store_arg->Load(*game_data, *handle);
                     if (!loaded)
                         continue;
                     if (auto expanded = TryExpandTextureForSandbox(loaded->storage))
@@ -3377,6 +3610,61 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
     }
 }
 
+std::unique_ptr<OmegaApp::LoadedLevelSandboxAssets>
+OmegaApp::BuildLoadedLevelSandboxAssets(
+    const runtime::ContentStartupState* const content,
+    const runtime::CookedSandboxScene* const cooked_scene,
+    runtime::LogService* const log,
+    const asset::CookedAssetPackage* const cooked_package)
+{
+    const content::GameDataService* const game_data =
+        (content != nullptr && content->game_data.has_value())
+            ? &*content->game_data
+            : nullptr;
+    const asset::LevelManifestIR* const manifest =
+        (content != nullptr && content->level_manifest.has_value())
+            ? &*content->level_manifest
+            : nullptr;
+    const content::LevelTextureStore* const tex_store =
+        (content != nullptr && content->level_texture_store.has_value())
+            ? &*content->level_texture_store
+            : nullptr;
+    const asset::LevelContentIR* const level_content =
+        (content != nullptr && content->level_content.has_value())
+            ? &*content->level_content
+            : nullptr;
+    return BuildLoadedLevelSandboxAssetsFromParts(
+        game_data, manifest, tex_store, cooked_scene, log, cooked_package, level_content);
+}
+
+float OmegaApp::EffectiveSandboxFollowDistance(
+    const Sandbox3DState& sb) noexcept
+{
+    const float offset = SanitizeFiniteOrZero(sb.camera_sprint_distance_offset);
+    return (offset == 0.0F) ? sb.follow_distance : (sb.follow_distance + offset);
+}
+
+float OmegaApp::EffectiveSandboxFollowHeight(
+    const Sandbox3DState& sb) noexcept
+{
+    const float stance_offset = SanitizeFiniteOrZero(sb.camera_stance_height_offset);
+    const float air_offset = SanitizeFiniteOrZero(sb.camera_air_height_offset);
+    if (stance_offset == 0.0F && air_offset == 0.0F)
+        return sb.follow_height;
+    return sb.follow_height + stance_offset + air_offset;
+}
+
+asset::Float3IR OmegaApp::EffectiveSandboxFollowTarget(
+    const Sandbox3DState& sb) noexcept
+{
+    asset::Float3IR target =
+        SandboxFollowTarget(sb.player_state.position, sb.player_params.radius);
+    const float stance_offset = SanitizeFiniteOrZero(sb.camera_stance_height_offset);
+    if (stance_offset != 0.0F)
+        target.z += stance_offset * 0.7F;
+    return target;
+}
+
 std::expected<std::unique_ptr<OmegaApp::DiagnosticScenePresentation>, std::string>
 OmegaApp::BuildSandbox3DScenePresentation(
     SdlGpuHost& host, const asset::LevelSpatialIR* const spatial,
@@ -3404,6 +3692,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
             loaded_assets->provisional_pop_npc_spawn_count;
         sandbox.provisional_pop_nav_node_count =
             loaded_assets->provisional_pop_nav_node_count;
+        sandbox.active_level_code = loaded_assets->active_level_code;
     }
     sandbox.player_params = gameplay::CharacterControllerParams{
         .radius = 2.0F,
@@ -3545,6 +3834,37 @@ OmegaApp::BuildSandbox3DScenePresentation(
         sandbox.rt_reload_cue_clip = *rt_reload;
         sandbox.rt_throw_cue_clip = *rt_throw;
         sandbox.rt_detonate_cue_clip = *rt_detonate;
+
+        // Load fixed procedural locomotion cues (jump, land, footstep) into BOTH
+        // the diagnostic AudioMixer and live AudioMixStream upfront so their
+        // sample cost is reflected in the shared remaining sample budget.
+        auto load_mandatory_dual_cue =
+            [&](const asset::MonoPcm16IR& clip,
+                runtime::AudioClipHandle& out_mixer,
+                runtime::AudioClipHandle& out_rt) -> bool {
+            auto loaded_mixer = sandbox.audio_mixer->LoadClip(clip);
+            if (!loaded_mixer)
+                return false;
+            auto loaded_rt = sandbox.realtime_audio_stream->LoadClip(clip);
+            if (!loaded_rt)
+            {
+                (void)sandbox.audio_mixer->UnloadClip(*loaded_mixer);
+                return false;
+            }
+            out_mixer = *loaded_mixer;
+            out_rt = *loaded_rt;
+            return true;
+        };
+        if (!load_mandatory_dual_cue(BuildSandboxJumpAudioClip(48000U),
+                sandbox.jump_cue_clip, sandbox.rt_jump_cue_clip) ||
+            !load_mandatory_dual_cue(BuildSandboxLandAudioClip(48000U),
+                sandbox.land_cue_clip, sandbox.rt_land_cue_clip) ||
+            !load_mandatory_dual_cue(BuildSandboxFootstepAudioClip(48000U),
+                sandbox.footstep_cue_clip, sandbox.rt_footstep_cue_clip))
+        {
+            return std::unexpected(
+                std::string{"3D sandbox locomotion procedural audio cue load failed"});
+        }
 
         auto try_load_into_both =
             [&](const asset::MonoPcm16IR& clip,
@@ -4950,12 +5270,14 @@ OmegaApp::BuildSandbox3DScenePresentation(
     bool initial_clipped = false;
     const asset::Float3IR follow_eye = ComputeClippedSandboxFollowEye(
         sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
-        sandbox.player_params.radius, sandbox.follow_distance, sandbox.follow_height,
-        &initial_clipped, sandbox.follow_pitch_offset);
+        sandbox.player_params.radius,
+        EffectiveSandboxFollowDistance(sandbox),
+        EffectiveSandboxFollowHeight(sandbox),
+        &initial_clipped, sandbox.follow_pitch_offset,
+        SanitizeFiniteOrZero(sandbox.camera_stance_height_offset) * 0.7F);
     sandbox.active_camera_eye = follow_eye;
     sandbox.follow_camera_clipped = initial_clipped;
-    const asset::Float3IR follow_target = SandboxFollowTarget(
-        sandbox.player_state.position, sandbox.player_params.radius);
+    const asset::Float3IR follow_target = EffectiveSandboxFollowTarget(sandbox);
     sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(follow_eye, follow_target);
 
     // Rasterize initial HUD text + 4-band actor Lambertian palette rows into
@@ -4973,7 +5295,11 @@ OmegaApp::BuildSandbox3DScenePresentation(
         sandbox.loadout.active_slot, sandbox.camera_mode, 0U,
         initial_required, 1U, sandbox.mission_total_phases,
         sandbox.player_health.hitpoints,
-        SandboxNpcHudLabel(sandbox.npcs[0U].awareness.state), false);
+        SandboxNpcHudLabel(sandbox.npcs[0U].awareness.state), false,
+        false, false, 0U, false, sandbox.active_level_code,
+        SandboxStanceHudBadge(sandbox.player_state.grounded,
+            sandbox.player_crouching, sandbox.player_sprinting),
+        sandbox.mouse_look_captured);
     RasterizeSandboxHudRgba8(sandbox.hud_last_text, sandbox.hud_pixels);
     auto updated_hud = host.UpdateRgba8Texture(
         sandbox.hud_texture_handle,
@@ -5789,6 +6115,26 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_M),
                     .action = kSandboxMouseLookToggleAction,
                 },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_F8),
+                    .action = kSandboxNextLevelAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_F9),
+                    .action = kSandboxPrevLevelAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_LSHIFT),
+                    .action = kSandboxSprintAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_LCTRL),
+                    .action = kSandboxCrouchAction,
+                },
             };
             for (const runtime::InputBinding& binding : sandbox_3d_bindings)
                 append_unique(binding);
@@ -5976,8 +6322,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                 kDefaultTextureConfig.maximum_resident_logical_bytes)
         {
             runtime::RenderTexturePoolConfig widened = texture_config;
-            widened.slot_capacity = 576U;
-            widened.maximum_resident_logical_bytes = 128ULL * 1024ULL * 1024ULL;
+            widened.slot_capacity = 1024U;
+            widened.maximum_resident_logical_bytes = 256ULL * 1024ULL * 1024ULL;
             return widened;
         }
         return texture_config;
@@ -7337,6 +7683,33 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
             }
         }
         diagnostic_scene_presentation_ = std::move(*created_sandbox);
+        bool level_hud_needs_refresh = false;
+        if (diagnostic_scene_presentation_->sandbox && content_->game_data.has_value())
+        {
+            Sandbox3DState& sb = *diagnostic_scene_presentation_->sandbox;
+            try
+            {
+                sb.available_level_codes =
+                    CollectAvailableSandboxLevelCodes(*content_->game_data);
+            }
+            catch (const std::bad_alloc&)
+            {
+                sb.available_level_codes.clear();
+            }
+            if (content_->level_manifest.has_value())
+            {
+                const std::string_view code = ExtractLevelCodeFromDataHogPath(
+                    content_->level_manifest->data_hog_source.game_path);
+                if (!code.empty() && sb.active_level_code != code)
+                {
+                    sb.active_level_code.assign(code);
+                    level_hud_needs_refresh = true;
+                }
+            }
+            sb.active_level_index = FindSandboxLevelCodeIndex(
+                sb.available_level_codes, sb.active_level_code);
+            sb.level_switch_count = 0U;
+        }
         if (sdl_input_ != nullptr && diagnostic_scene_presentation_->sandbox)
         {
             diagnostic_scene_presentation_->sandbox->input_profile =
@@ -7348,7 +7721,8 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
         }
         AttachSandbox3DRealtimeAudio();
         StartSandbox3DMultiplayerSession();
-        if ((diagnostic_scene_presentation_->sandbox->mp_session &&
+        if (level_hud_needs_refresh ||
+            (diagnostic_scene_presentation_->sandbox->mp_session &&
                 diagnostic_scene_presentation_->sandbox->mp_session->IsRunning()) ||
             diagnostic_scene_presentation_->sandbox->player_skin_dirty ||
             diagnostic_scene_presentation_->sandbox->npc_skin_dirty)
@@ -8670,6 +9044,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 input_snapshot.WasPressed(kSandboxToggleCoverAction);
             sandbox_frame_input.jump_pressed =
                 input_snapshot.WasPressed(kSandboxJumpAction);
+            sandbox_frame_input.sprint_held =
+                input_snapshot.IsHeld(kSandboxSprintAction);
+            sandbox_frame_input.crouch_held =
+                input_snapshot.IsHeld(kSandboxCrouchAction);
             sandbox_frame_input.mouse_delta_x = pending_sandbox_mouse_dx;
             sandbox_frame_input.mouse_delta_y = pending_sandbox_mouse_dy;
             if (plan.simulation_steps > 0U)
@@ -8707,6 +9085,32 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 {
                     log_->Warning("sandbox_3d",
                         "3D sandbox F7 checkpoint restore failed; preserving live state");
+                }
+            }
+            if (input_snapshot.WasPressed(kSandboxNextLevelAction))
+            {
+                auto switched_lvl = CycleSandbox3DLevel(1);
+                pending_sandbox_mouse_dx = 0.0F;
+                pending_sandbox_mouse_dy = 0.0F;
+                sandbox_frame_input.mouse_delta_x = 0.0F;
+                sandbox_frame_input.mouse_delta_y = 0.0F;
+                if (!switched_lvl && log_ != nullptr)
+                {
+                    log_->Warning("sandbox_3d",
+                        "3D sandbox F8 next-level switch failed; preserving live level");
+                }
+            }
+            else if (input_snapshot.WasPressed(kSandboxPrevLevelAction))
+            {
+                auto switched_lvl = CycleSandbox3DLevel(-1);
+                pending_sandbox_mouse_dx = 0.0F;
+                pending_sandbox_mouse_dy = 0.0F;
+                sandbox_frame_input.mouse_delta_x = 0.0F;
+                sandbox_frame_input.mouse_delta_y = 0.0F;
+                if (!switched_lvl && log_ != nullptr)
+                {
+                    log_->Warning("sandbox_3d",
+                        "3D sandbox F9 previous-level switch failed; preserving live level");
                 }
             }
             if (input_snapshot.WasPressed(kToggleTelemetryHudAction))
@@ -11022,6 +11426,11 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .follow_camera_clipped = s.follow_camera_clipped,
         .follow_pitch_offset = s.follow_pitch_offset,
         .mouse_look_captured = s.mouse_look_captured,
+        .player_crouching = s.player_crouching,
+        .player_sprinting = s.player_sprinting,
+        .camera_stance_height_offset = s.camera_stance_height_offset,
+        .camera_sprint_distance_offset = s.camera_sprint_distance_offset,
+        .camera_air_height_offset = s.camera_air_height_offset,
         .uses_loaded_level_geometry = s.uses_loaded_level_geometry,
         .uses_cooked_package_geometry = s.uses_cooked_package_geometry,
         .uses_scene_manifest = s.uses_scene_manifest,
@@ -11046,6 +11455,9 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .audio_voices_triggered = s.audio_voices_triggered,
         .audio_mixed_frames = s.audio_mixed_frames,
         .audio_nonzero_samples = s.audio_nonzero_samples,
+        .audio_jump_cues_triggered = s.audio_jump_cues_triggered,
+        .audio_land_cues_triggered = s.audio_land_cues_triggered,
+        .audio_footstep_cues_triggered = s.audio_footstep_cues_triggered,
         .uses_cooked_audio_clip = s.uses_cooked_audio_clip,
         .realtime_audio_attached =
             s.realtime_audio_attached && audio_snap.realtime_mix_attached,
@@ -11102,6 +11514,11 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .provisional_pop_nav_node_count = s.provisional_pop_nav_node_count,
         .active_pop_npc_count = s.active_pop_npc_count,
         .active_pop_patrol_waypoint_count = s.active_pop_patrol_waypoint_count,
+        .active_level_code = s.active_level_code,
+        .active_level_index = s.active_level_index,
+        .available_level_count =
+            static_cast<std::uint32_t>(s.available_level_codes.size()),
+        .level_switch_count = s.level_switch_count,
         .completed_steps = s.completed_steps,
     };
 }
@@ -11124,10 +11541,12 @@ std::expected<void, std::string> OmegaApp::SetSandbox3DCameraMode(
     {
         const asset::Float3IR eye = ComputeClippedSandboxFollowEye(
             sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
-            sandbox.player_params.radius, sandbox.follow_distance,
-            sandbox.follow_height, nullptr, sandbox.follow_pitch_offset);
-        const asset::Float3IR target = SandboxFollowTarget(
-            sandbox.player_state.position, sandbox.player_params.radius);
+            sandbox.player_params.radius,
+            EffectiveSandboxFollowDistance(sandbox),
+            EffectiveSandboxFollowHeight(sandbox),
+            nullptr, sandbox.follow_pitch_offset,
+            SanitizeFiniteOrZero(sandbox.camera_stance_height_offset) * 0.7F);
+        const asset::Float3IR target = EffectiveSandboxFollowTarget(sandbox);
         sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(eye, target);
     }
     sandbox.camera_mode = mode;
@@ -11225,10 +11644,12 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         {
             const asset::Float3IR eye = ComputeClippedSandboxFollowEye(
                 sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
-                sandbox.player_params.radius, sandbox.follow_distance,
-                sandbox.follow_height, nullptr, sandbox.follow_pitch_offset);
-            const asset::Float3IR target = SandboxFollowTarget(
-                sandbox.player_state.position, sandbox.player_params.radius);
+                sandbox.player_params.radius,
+                EffectiveSandboxFollowDistance(sandbox),
+                EffectiveSandboxFollowHeight(sandbox),
+                nullptr, sandbox.follow_pitch_offset,
+                SanitizeFiniteOrZero(sandbox.camera_stance_height_offset) * 0.7F);
+            const asset::Float3IR target = EffectiveSandboxFollowTarget(sandbox);
             sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(eye, target);
             sandbox.camera_mode = Sandbox3DCameraMode::FreeFly;
         }
@@ -11238,13 +11659,26 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     }
 
-    if (input.jump_pressed && sandbox.player_health.alive &&
+    const bool in_follow_mode =
+        sandbox.camera_mode == Sandbox3DCameraMode::ThirdPersonFollow;
+    if (in_follow_mode && input.jump_pressed && sandbox.player_health.alive &&
         sandbox.player_in_cover)
     {
         sandbox.player_in_cover = false;
         sandbox.active_cover_segment_index.reset();
         sandbox.player_skin_dirty = true;
     }
+    const float input_move_mag = std::hypot(move_forward, move_strafe);
+    const bool manual_crouch =
+        in_follow_mode && sandbox.player_health.alive && input.crouch_held;
+    const bool is_crouching =
+        sandbox.player_health.alive && (manual_crouch || sandbox.player_in_cover);
+    const bool is_sprinting =
+        in_follow_mode && sandbox.player_health.alive &&
+        input.sprint_held && !input.crouch_held && !sandbox.player_in_cover &&
+        sandbox.player_state.grounded && (input_move_mag > 0.05F);
+    sandbox.player_crouching = is_crouching;
+    sandbox.player_sprinting = is_sprinting;
 
     gameplay::CharacterInput player_move_input{};
     if (sandbox.camera_mode == Sandbox3DCameraMode::FreeFly)
@@ -11268,7 +11702,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         sandbox.player_yaw =
             WrapSandboxRadians(sandbox.player_yaw + yaw_delta - mouse_yaw);
         const auto [pitch_min, pitch_max] = SandboxFollowPitchOffsetBounds(
-            sandbox.follow_distance, sandbox.follow_height);
+            EffectiveSandboxFollowDistance(sandbox),
+            EffectiveSandboxFollowHeight(sandbox));
         sandbox.follow_pitch_offset = std::clamp(
             SanitizeFiniteOrZero(sandbox.follow_pitch_offset) + pitch_delta + mouse_pitch,
             pitch_min, pitch_max);
@@ -11288,13 +11723,28 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     }
     player_move_input.jump_requested =
-        input.jump_pressed && sandbox.player_health.alive;
+        in_follow_mode && input.jump_pressed && sandbox.player_health.alive;
+
+    // CharacterController::StepCharacter normalizes input.move to params.move_speed,
+    // so apply crouch (0.55x) / sprint (1.35x) scaling on a local CharacterControllerParams
+    // copy while leaving sandbox.player_params invariant.
+    float speed_scale = 1.0F;
+    if (in_follow_mode && sandbox.player_health.alive)
+    {
+        if (is_crouching)
+            speed_scale = 0.55F;
+        else if (is_sprinting)
+            speed_scale = 1.35F;
+    }
+    gameplay::CharacterControllerParams step_params = sandbox.player_params;
+    step_params.move_speed = sandbox.player_params.move_speed * speed_scale;
 
     // Step kinematic player character against SpatialBvh broadphase scratch.
+    const bool was_grounded = sandbox.player_state.grounded;
     const asset::Float3IR player_pos_before = sandbox.player_state.position;
     const double raw_player_cull =
-        static_cast<double>(sandbox.player_params.radius) +
-        static_cast<double>(sandbox.player_params.move_speed) *
+        static_cast<double>(step_params.radius) +
+        static_cast<double>(step_params.move_speed) *
             static_cast<double>(dt) +
         2.0;
     const float player_cull_radius =
@@ -11305,18 +11755,19 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         sandbox.player_state.position, player_cull_radius,
         sandbox.bvh_query_scratch, sandbox.player_nearby_scratch);
     sandbox.player_state = gameplay::StepCharacter(sandbox.player_state,
-        player_move_input, sandbox.player_params, sandbox.player_nearby_scratch, dt);
+        player_move_input, step_params, sandbox.player_nearby_scratch, dt);
+
+    const double move_dx = static_cast<double>(sandbox.player_state.position.x) -
+                           static_cast<double>(player_pos_before.x);
+    const double move_dy = static_cast<double>(sandbox.player_state.position.y) -
+                           static_cast<double>(player_pos_before.y);
+    const double horiz_dist = std::sqrt(move_dx * move_dx + move_dy * move_dy);
 
     // Advance player humanoid animation clock & Idle/Walk blend from horizontal speed.
     const float safe_anim_dt =
         static_cast<float>(std::clamp(static_cast<double>(dt), 0.0, 0.25));
     if (sandbox.skinned_actors_active)
     {
-        const double move_dx = static_cast<double>(sandbox.player_state.position.x) -
-                               static_cast<double>(player_pos_before.x);
-        const double move_dy = static_cast<double>(sandbox.player_state.position.y) -
-                               static_cast<double>(player_pos_before.y);
-        const double horiz_dist = std::sqrt(move_dx * move_dx + move_dy * move_dy);
         const double denom = std::max(
             1e-4, static_cast<double>(sandbox.player_params.move_speed) *
                       static_cast<double>(safe_anim_dt));
@@ -11353,6 +11804,77 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             }
         }
     };
+
+    // Procedural locomotion audio cues: jump launch, landing impact, and
+    // stride-accumulated left/right alternating footsteps (active only while
+    // alive in ThirdPersonFollow so FreeFly and dead states never leak cues).
+    if (!in_follow_mode || !sandbox.player_health.alive)
+    {
+        sandbox.footstep_distance_accum = 0.0F;
+    }
+    else if (was_grounded && !sandbox.player_state.grounded &&
+             sandbox.player_state.velocity.z > 0.0F)
+    {
+        if (sandbox.audio_mixer && !sandbox.jump_cue_clip.IsNull())
+        {
+            if (sandbox.audio_mixer->Play(
+                    sandbox.jump_cue_clip,
+                    runtime::AudioPlayParams{.gain = 0.45F, .pan = 0.0F}))
+            {
+                ++sandbox.audio_voices_triggered;
+            }
+        }
+        enqueue_rt_cue(sandbox.rt_jump_cue_clip, 0.45F, 0.0F);
+        ++sandbox.audio_jump_cues_triggered;
+        sandbox.footstep_distance_accum = 0.0F;
+    }
+    else if (!was_grounded && sandbox.player_state.grounded)
+    {
+        if (sandbox.audio_mixer && !sandbox.land_cue_clip.IsNull())
+        {
+            if (sandbox.audio_mixer->Play(
+                    sandbox.land_cue_clip,
+                    runtime::AudioPlayParams{.gain = 0.55F, .pan = 0.0F}))
+            {
+                ++sandbox.audio_voices_triggered;
+            }
+        }
+        enqueue_rt_cue(sandbox.rt_land_cue_clip, 0.55F, 0.0F);
+        ++sandbox.audio_land_cues_triggered;
+        sandbox.footstep_distance_accum = 0.0F;
+    }
+    else if (sandbox.player_state.grounded &&
+             std::isfinite(horiz_dist) && horiz_dist > 1e-4)
+    {
+        const float step_horiz = static_cast<float>(horiz_dist);
+        if (std::isfinite(step_horiz) && step_horiz > 1e-4F)
+        {
+            const float stride = is_sprinting ? 3.2F : (is_crouching ? 5.0F : 4.0F);
+            sandbox.footstep_distance_accum =
+                SanitizeFiniteOrZero(sandbox.footstep_distance_accum) + step_horiz;
+            if (sandbox.footstep_distance_accum >= stride)
+            {
+                sandbox.footstep_distance_accum =
+                    std::min(sandbox.footstep_distance_accum - stride, stride * 0.5F);
+                const float pan = sandbox.footstep_left_next ? -0.14F : 0.14F;
+                sandbox.footstep_left_next = !sandbox.footstep_left_next;
+                const float gain = is_crouching
+                    ? 0.18F
+                    : (is_sprinting ? 0.40F : 0.28F);
+                if (sandbox.audio_mixer && !sandbox.footstep_cue_clip.IsNull())
+                {
+                    if (sandbox.audio_mixer->Play(
+                            sandbox.footstep_cue_clip,
+                            runtime::AudioPlayParams{.gain = gain, .pan = pan}))
+                    {
+                        ++sandbox.audio_voices_triggered;
+                    }
+                }
+                enqueue_rt_cue(sandbox.rt_footstep_cue_clip, gain, pan);
+                ++sandbox.audio_footstep_cues_triggered;
+            }
+        }
+    }
 
     // Toggle tactical cover snap ('C' hotkey) against same-floor authored cover
     // volumes, and auto-disengage cover if player moves away from the snapped wall.
@@ -11434,12 +11956,62 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     }
 
-    // Smoothly ramp tactical crouch and aim animation blends toward live cover/fire state.
+    sandbox.player_crouching =
+        sandbox.player_health.alive && (manual_crouch || sandbox.player_in_cover);
+    if (!sandbox.player_state.grounded || !sandbox.player_health.alive ||
+        sandbox.player_crouching)
+    {
+        sandbox.player_sprinting = false;
+    }
+
+    // Smoothly approach stance, sprint, and airborne follow-camera offsets while
+    // keeping standing/grounded default state bit-identical (exact 0.0F).
+    {
+        const float cam_alpha =
+            (safe_anim_dt > 0.0F) ? (1.0F - std::exp(-safe_anim_dt * 10.0F)) : 0.0F;
+        const float target_stance_height =
+            ((sandbox.player_crouching || sandbox.player_in_cover) &&
+             sandbox.player_health.alive)
+                ? -0.55F
+                : 0.0F;
+        const float target_sprint_distance =
+            sandbox.player_sprinting ? 1.8F : 0.0F;
+        const float target_air_height =
+            !sandbox.player_state.grounded
+                ? std::clamp(
+                      SanitizeFiniteOrZero(sandbox.player_state.velocity.z) * 0.035F,
+                      -0.45F, 0.55F)
+                : 0.0F;
+        auto approach_offset = [&](float& value, const float target) noexcept {
+            const float current = SanitizeFiniteOrZero(value);
+            if (current == target)
+            {
+                value = target;
+                return;
+            }
+            const float next = current + (target - current) * cam_alpha;
+            value = (std::fabs(next - target) < 1e-4F) ? target : next;
+        };
+        approach_offset(sandbox.camera_stance_height_offset, target_stance_height);
+        approach_offset(sandbox.camera_sprint_distance_offset, target_sprint_distance);
+        approach_offset(sandbox.camera_air_height_offset, target_air_height);
+        const auto [eff_pitch_min, eff_pitch_max] = SandboxFollowPitchOffsetBounds(
+            EffectiveSandboxFollowDistance(sandbox),
+            EffectiveSandboxFollowHeight(sandbox));
+        sandbox.follow_pitch_offset = std::clamp(
+            SanitizeFiniteOrZero(sandbox.follow_pitch_offset),
+            eff_pitch_min, eff_pitch_max);
+    }
+
+    // Smoothly ramp tactical crouch and aim animation blends toward live cover/crouch/fire state.
     if (sandbox.skinned_actors_active)
     {
         const float blend_step = std::min(1.0F, safe_anim_dt * 8.0F);
         const float crouch_target =
-            (sandbox.player_in_cover && sandbox.player_health.alive) ? 1.0F : 0.0F;
+            ((sandbox.player_in_cover || sandbox.player_crouching) &&
+             sandbox.player_health.alive)
+                ? 1.0F
+                : 0.0F;
         const float aim_target =
             (input.fire_held && sandbox.player_health.alive) ? 1.0F : 0.0F;
         auto ramp_blend = [&](float& value, const float target) noexcept {
@@ -12149,7 +12721,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         std::uint8_t pose_flags = 0U;
         if (sandbox.player_walk_blend > 0.1F)
             pose_flags |= multiplayer::kSandboxPoseFlagMoving;
-        if (sandbox.player_in_cover && sandbox.player_health.alive)
+        if ((sandbox.player_in_cover || sandbox.player_crouching) &&
+            sandbox.player_health.alive)
             pose_flags |= multiplayer::kSandboxPoseFlagCrouching;
         if (input.fire_held && sandbox.player_health.alive)
             pose_flags |= multiplayer::kSandboxPoseFlagFiring;
@@ -12425,10 +12998,12 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
     {
         resolved_eye = ComputeClippedSandboxFollowEye(
             sandbox.collision_bvh, sandbox.player_state.position, sandbox.player_yaw,
-            sandbox.player_params.radius, sandbox.follow_distance,
-            sandbox.follow_height, &resolved_clipped, sandbox.follow_pitch_offset);
-        const asset::Float3IR target = SandboxFollowTarget(
-            sandbox.player_state.position, sandbox.player_params.radius);
+            sandbox.player_params.radius,
+            EffectiveSandboxFollowDistance(sandbox),
+            EffectiveSandboxFollowHeight(sandbox),
+            &resolved_clipped, sandbox.follow_pitch_offset,
+            SanitizeFiniteOrZero(sandbox.camera_stance_height_offset) * 0.7F);
+        const asset::Float3IR target = EffectiveSandboxFollowTarget(sandbox);
         world_to_view = runtime::LookAtViewMatrix(
             resolved_eye, target, asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F});
     }
@@ -12897,7 +13472,10 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 sandbox.mission_total_phases, sandbox.player_health.hitpoints,
                 npc_label, sandbox.saved_checkpoint.has_value(),
                 mp_active, sandbox.mp_host_mode, sandbox.mp_remote_peer_count,
-                sandbox.player_in_cover);
+                sandbox.player_in_cover, sandbox.active_level_code,
+                SandboxStanceHudBadge(sandbox.player_state.grounded,
+                    sandbox.player_crouching, sandbox.player_sprinting),
+                sandbox.mouse_look_captured);
         }
         if (next_hud_text != sandbox.hud_last_text)
         {
@@ -13140,6 +13718,11 @@ std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
     chk.free_fly_pose = sandbox.free_fly_pose;
     chk.player_yaw = sandbox.player_yaw;
     chk.follow_pitch_offset = sandbox.follow_pitch_offset;
+    chk.player_crouching = sandbox.player_crouching;
+    chk.player_sprinting = sandbox.player_sprinting;
+    chk.camera_stance_height_offset = sandbox.camera_stance_height_offset;
+    chk.camera_sprint_distance_offset = sandbox.camera_sprint_distance_offset;
+    chk.camera_air_height_offset = sandbox.camera_air_height_offset;
     chk.player_anim_time = sandbox.player_anim_time;
     chk.player_walk_blend = sandbox.player_walk_blend;
     chk.player_crouch_blend = sandbox.player_crouch_blend;
@@ -13190,13 +13773,24 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
     sandbox.camera_mode = chk.camera_mode;
     sandbox.free_fly_pose = chk.free_fly_pose;
     sandbox.player_yaw = chk.player_yaw;
+    sandbox.player_crouching = chk.player_crouching;
+    sandbox.player_sprinting = chk.player_sprinting;
+    sandbox.camera_stance_height_offset = std::clamp(
+        SanitizeFiniteOrZero(chk.camera_stance_height_offset), -1.0F, 0.5F);
+    sandbox.camera_sprint_distance_offset = std::clamp(
+        SanitizeFiniteOrZero(chk.camera_sprint_distance_offset), 0.0F, 3.0F);
+    sandbox.camera_air_height_offset = std::clamp(
+        SanitizeFiniteOrZero(chk.camera_air_height_offset), -1.0F, 1.0F);
     const auto [restore_pitch_min, restore_pitch_max] =
-        SandboxFollowPitchOffsetBounds(sandbox.follow_distance, sandbox.follow_height);
+        SandboxFollowPitchOffsetBounds(
+            EffectiveSandboxFollowDistance(sandbox),
+            EffectiveSandboxFollowHeight(sandbox));
     sandbox.follow_pitch_offset = std::clamp(
         SanitizeFiniteOrZero(chk.follow_pitch_offset),
         restore_pitch_min, restore_pitch_max);
     sandbox.smoothed_mouse_dx = 0.0F;
     sandbox.smoothed_mouse_dy = 0.0F;
+    sandbox.footstep_distance_accum = 0.0F;
     sandbox.player_anim_time = chk.player_anim_time;
     sandbox.player_walk_blend = chk.player_walk_blend;
     sandbox.player_crouch_blend = chk.player_crouch_blend;
@@ -13328,6 +13922,231 @@ OmegaApp::ReloadCookedSandboxPackage()
                     diagnostic_scene_presentation_->sandbox->collision_triangles.size()));
     }
     return *published;
+}
+
+std::expected<std::string, std::string> OmegaApp::SwitchSandbox3DLevel(
+    const std::string_view level_code)
+{
+    if (!sandbox_3d_active() || host_ == nullptr)
+        return std::unexpected(std::string{"3D sandbox is not active"});
+    if (cooked_sandbox_path_.has_value() ||
+        diagnostic_scene_presentation_->sandbox->uses_cooked_package_geometry)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox level switching is unavailable in cooked-package mode"});
+    }
+    if (!content_ || !content_->game_data.has_value())
+    {
+        return std::unexpected(
+            std::string{"3D sandbox level switching requires mounted game data"});
+    }
+    if (level_code.empty())
+    {
+        return std::unexpected(
+            std::string{"3D sandbox level code must not be empty"});
+    }
+
+    // Copy the requested code upfront so callers passing a view into the live
+    // Sandbox3DState can never alias memory swapped later.
+    const std::string requested_code(level_code);
+
+    // Stage 1: Load and decode ALL CPU-side level data before touching live
+    // content_, assets_, or GPU residency.
+    auto manifest = content_->game_data->LoadLevelManifest(requested_code);
+    if (!manifest)
+    {
+        return std::unexpected(
+            "3D sandbox level switch manifest failed: " + manifest.error().message);
+    }
+    auto level_content = content_->game_data->LoadLevelContent(*manifest);
+    if (!level_content)
+    {
+        return std::unexpected(
+            "3D sandbox level switch content failed: " + level_content.error().message);
+    }
+    auto tex_store = content::LevelTextureStore::Open(*content_->game_data, *manifest);
+    if (!tex_store)
+    {
+        return std::unexpected(
+            "3D sandbox level switch texture store failed: " + tex_store.error().message);
+    }
+    auto loaded_assets = BuildLoadedLevelSandboxAssetsFromParts(
+        &*content_->game_data, &*manifest, &*tex_store, nullptr, log_.get(),
+        nullptr, &*level_content);
+
+    // Pre-resolve level catalog, normalized code, return copy, and fallback
+    // debug image BEFORE Stage 2 GPU upload so Stage 4 commit is strictly
+    // noexcept / allocation-free and cannot throw after mutating assets_/content_.
+    const std::string_view resolved_view = ExtractLevelCodeFromDataHogPath(
+        manifest->data_hog_source.game_path);
+    std::string resolved_code =
+        !resolved_view.empty() ? std::string(resolved_view) : requested_code;
+    std::string return_code = resolved_code;
+    std::optional<runtime::DebugImage> fallback_debug_image;
+    if (!content_->debug_image.has_value())
+        fallback_debug_image = BuildProjectFrontEndDiagnosticPlayImage();
+    std::vector<std::string> fallback_available_codes;
+    if (diagnostic_scene_presentation_->sandbox->available_level_codes.empty())
+    {
+        try
+        {
+            fallback_available_codes =
+                CollectAvailableSandboxLevelCodes(*content_->game_data);
+        }
+        catch (const std::bad_alloc&)
+        {
+            fallback_available_codes.clear();
+        }
+    }
+
+    // Stage 2: Build and upload the complete candidate GPU presentation
+    // transactionally while the active level remains live. Any upload failure
+    // rolls back every candidate GPU handle with zero leaks.
+    auto candidate = BuildSandbox3DScenePresentation(
+        *host_, &level_content->spatial, nullptr, log_.get(), loaded_assets.get());
+    if (!candidate)
+    {
+        return std::unexpected(
+            "3D sandbox level switch presentation failed: " + candidate.error());
+    }
+
+    // Stage 3: Wait for idle workers, replace content_->level_texture_store at
+    // its stable address, and recreate AssetService pointing into *content_ with
+    // full rollback if AssetService::Create fails.
+    if (jobs_ != nullptr)
+        jobs_->WaitForIdle();
+
+    std::optional<content::LevelTextureStore> prior_tex_store;
+    const bool had_assets = (assets_ != nullptr);
+    assets_.reset();
+    if (content_->level_texture_store.has_value())
+        prior_tex_store.emplace(std::move(*content_->level_texture_store));
+    content_->level_texture_store.emplace(std::move(*tex_store));
+
+    std::unique_ptr<runtime::AssetService> next_assets;
+    if (jobs_ != nullptr)
+    {
+        auto created_assets = runtime::AssetService::Create(
+            *jobs_, *content_->game_data, *content_->level_texture_store);
+        if (!created_assets)
+        {
+            content_->level_texture_store.reset();
+            if (prior_tex_store.has_value())
+            {
+                content_->level_texture_store.emplace(std::move(*prior_tex_store));
+                if (had_assets)
+                {
+                    if (auto restored_assets = runtime::AssetService::Create(
+                            *jobs_, *content_->game_data,
+                            *content_->level_texture_store))
+                    {
+                        assets_ = std::move(*restored_assets);
+                    }
+                }
+            }
+            ReleaseDiagnosticScenePresentation(*candidate);
+            return std::unexpected(
+                "3D sandbox level switch asset service failed: " +
+                std::string(runtime::AssetServiceErrorCodeName(
+                    created_assets.error().code)));
+        }
+        next_assets = std::move(*created_assets);
+    }
+
+    // Stage 4: Commit ownership atomically and release the prior presentation
+    // cleanly (detaching old real-time audio, releasing OS mouse capture, and
+    // freeing every prior GPU mesh and texture with zero leaks).
+    assets_ = std::move(next_assets);
+    content_->level_manifest.emplace(std::move(*manifest));
+    content_->level_content.emplace(std::move(*level_content));
+    if (!content_->debug_image.has_value() && fallback_debug_image.has_value())
+        content_->debug_image.emplace(std::move(*fallback_debug_image));
+    content_stage_ = runtime::ContentStartupStage::LevelContent;
+
+    Sandbox3DState& prior_sandbox = *diagnostic_scene_presentation_->sandbox;
+    const std::uint32_t prior_switch_count = prior_sandbox.level_switch_count;
+    const std::uint32_t prior_campaign_saves = prior_sandbox.campaign_progress_saves;
+    std::vector<std::string> available_codes =
+        !prior_sandbox.available_level_codes.empty()
+            ? std::move(prior_sandbox.available_level_codes)
+            : std::move(fallback_available_codes);
+    const std::uint32_t resolved_index =
+        FindSandboxLevelCodeIndex(available_codes, resolved_code);
+
+    if ((*candidate)->sandbox)
+    {
+        Sandbox3DState& next_sb = *(*candidate)->sandbox;
+        next_sb.active_level_code = std::move(resolved_code);
+        next_sb.available_level_codes = std::move(available_codes);
+        next_sb.active_level_index = resolved_index;
+        next_sb.level_switch_count = prior_switch_count + 1U;
+        next_sb.campaign_progress_saves = prior_campaign_saves;
+    }
+
+    std::unique_ptr<DiagnosticScenePresentation> prior_presentation =
+        std::move(diagnostic_scene_presentation_);
+    diagnostic_scene_presentation_ = std::move(*candidate);
+    ReleaseDiagnosticScenePresentation(prior_presentation);
+
+    if (sdl_input_ != nullptr && diagnostic_scene_presentation_->sandbox)
+    {
+        diagnostic_scene_presentation_->sandbox->input_profile =
+            sdl_input_->BindingProfile();
+        diagnostic_scene_presentation_->sandbox->input_profile_conflict_free =
+            runtime::DetectConflicts(
+                diagnostic_scene_presentation_->sandbox->input_profile)
+                .empty();
+    }
+    AttachSandbox3DRealtimeAudio();
+    StartSandbox3DMultiplayerSession();
+    static_cast<void>(RefreshSandbox3DDrawList());
+
+    if (log_ != nullptr && diagnostic_scene_presentation_->sandbox)
+    {
+        const Sandbox3DState& sb = *diagnostic_scene_presentation_->sandbox;
+        log_->Info("sandbox_3d",
+            "switched live level -> " + sb.active_level_code +
+                " (level " + std::to_string(sb.active_level_index + 1U) + "/" +
+                std::to_string(
+                    std::max<std::size_t>(1U, sb.available_level_codes.size())) +
+                ", env_meshes=" + std::to_string(sb.environment_mesh_count) +
+                ", npcs=" + std::to_string(sb.npc_count) +
+                ", active_pop_npcs=" + std::to_string(sb.active_pop_npc_count) + ")");
+    }
+    return return_code;
+}
+
+std::expected<std::string, std::string> OmegaApp::CycleSandbox3DLevel(
+    const int step_delta)
+{
+    if (!sandbox_3d_active() || host_ == nullptr)
+        return std::unexpected(std::string{"3D sandbox is not active"});
+    if (cooked_sandbox_path_.has_value() ||
+        diagnostic_scene_presentation_->sandbox->uses_cooked_package_geometry)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox level cycling is unavailable in cooked-package mode"});
+    }
+    const Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
+    if (sandbox.available_level_codes.size() < 2U)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox level cycling requires at least 2 complete levels"});
+    }
+    if (step_delta == 0)
+        return sandbox.active_level_code;
+
+    const std::int64_t count =
+        static_cast<std::int64_t>(sandbox.available_level_codes.size());
+    const std::int64_t active =
+        static_cast<std::int64_t>(
+            sandbox.active_level_index %
+            static_cast<std::uint32_t>(sandbox.available_level_codes.size()));
+    const std::int64_t delta = static_cast<std::int64_t>(step_delta) % count;
+    const std::int64_t wrapped = ((active + delta) % count + count) % count;
+    const std::string target_code =
+        sandbox.available_level_codes[static_cast<std::size_t>(wrapped)];
+    return SwitchSandbox3DLevel(target_code);
 }
 
 bool OmegaApp::input_profile_loaded_from_file() const noexcept
