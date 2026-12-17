@@ -2872,3 +2872,17 @@ tried a different level without a saved view. After reopening the viewer,
 the same level restored the same pixels. A new process mounting the directory
 also read the ISO-created bookmark and produced an identical frame without
 changing any of the local database files.
+
+## Wave 29 mounted level selection (E-0172, 2026-12-17)
+
+Use [the bracket keys and F4](PC-Controls.md#choose-a-mounted-level)
+to choose a destination. The information strip and details panel share a
+single opaque browser with separate current and selected entries. The first
+page accommodates all 18 owner-local levels. The viewer reuses the panel
+texture when selection changes and releases it on cancellation or deployment.
+
+An eleven-frame interaction sequence matched across both source types.
+TORONTO2 started on a narrow elevated surface after F4 and on a direct
+launch. The initial placement came from the same automatic floor search.
+This is an inspection and diagnostic path, with authored mission starts
+still unverified.

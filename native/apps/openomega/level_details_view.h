@@ -81,6 +81,7 @@ void RasterizeLevelDetails(const std::span<std::byte> pixels,
     if (level.size() > 23U)
         Text(pixels, "...", 578U, 37U, kIce, 2U, 3U, glyph);
     Text(pixels, "MOUNTED DATA / INSPECTION ONLY", 24U, 73U, kMuted, 1U, 60U, glyph);
+    Text(pixels, "[ ] BROWSE LEVELS", 502U, 73U, kIce, 1U, 19U, glyph);
 
     // Local helpers borrow this invocation's arguments; no retained ownership or
     // moves. Coordinates and text lengths are fixed to their respective cards.

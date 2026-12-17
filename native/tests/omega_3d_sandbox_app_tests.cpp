@@ -11238,6 +11238,16 @@ void TestWave18AtmosphereBriefingAndCombatFeel(
                               app.briefing_room_session().selected_index() == 1U &&
                               sel1 != nullptr && sel1->scene_id == "zoneb",
                         "W18-B live ']' hotkey advances BriefingRoomSession to zoneb");
+                    const auto selected_hint = app.sandbox_3d_snapshot();
+                    Check(selected_hint &&
+                              selected_hint->view_mode == omega::app::Sandbox3DViewMode::Diagnostics &&
+                              !selected_hint->level_browser_open &&
+                              !selected_hint->level_details_open &&
+                              selected_hint->active_level_code == "ZONEA" &&
+                              selected_hint->level_switch_count == 0U &&
+                              selected_hint->hud_text.find("ZONEB") != std::string::npos &&
+                              selected_hint->hud_text.find("F4") != std::string::npos,
+                        "W29 diagnostic bracket selection advertises ZONEB and F4 without deploying or opening a panel");
 
                     SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
                     Check(PushKey(SDL_SCANCODE_F4, true) && PushKey(SDL_SCANCODE_F4, false),
@@ -11288,6 +11298,7 @@ void TestWave18AtmosphereBriefingAndCombatFeel(
                         "W18-B SwitchSandbox3DLevel keeps BriefingRoomSession selected_index synced");
 
                     // N9: Unmatched briefing scene fails closed without mutating live level or leaking GPU slots.
+                    const auto mounted_briefing_scenes = app.briefing_room_session().scenes();
                     Check(Access::SetBriefingScenesForTesting(app,
                               std::vector<omega::app::BriefingSceneEntry>{
                                   omega::app::BriefingSceneEntry{
@@ -11310,6 +11321,127 @@ void TestWave18AtmosphereBriefingAndCombatFeel(
                               gpu_after_unmatched.meshes.resident_slots == gpu_initial.meshes.resident_slots &&
                               gpu_after_unmatched.textures.resident_slots == gpu_initial.textures.resident_slots,
                         "W18-B unmatched briefing scene fails closed without mutating ZONEA or leaking GPU slots");
+
+                    // Reuse the mounted fixture after its original switch-count checks.
+                    Check(Access::SetBriefingScenesForTesting(app, mounted_briefing_scenes),
+                        "W29 restores mounted briefing scenes after fail-closed coverage");
+                    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                    const auto browser_frame = [&](const int milliseconds) {
+                        Access::SetNextRunElapsedOverride(app,
+                            std::chrono::milliseconds(milliseconds));
+                        Check(app.Run(1).has_value(), "W29 mounted browser event frame runs");
+                        return app.sandbox_3d_snapshot();
+                    };
+                    const auto browser_tap = [&](const SDL_Scancode key) {
+                        Check(PushKey(key, true) && PushKey(key, false),
+                            "W29 mounted browser key tap enqueues");
+                        return browser_frame(0);
+                    };
+                    const auto browser_info = browser_tap(SDL_SCANCODE_F11);
+                    const auto gpu_browser_info = Access::HostGpuSnapshot(app);
+                    Check(browser_info &&
+                              browser_info->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+                              !browser_info->level_browser_open && !browser_info->level_details_open,
+                        "W29 F11 enters level info before opening the mounted browser");
+                    const auto browser_b = browser_tap(SDL_SCANCODE_RIGHTBRACKET);
+                    const auto gpu_browser_b = Access::HostGpuSnapshot(app);
+                    Check(browser_b && browser_info && browser_b->level_browser_open &&
+                              browser_b->level_details_open &&
+                              browser_b->active_level_code == "ZONEA" &&
+                              browser_b->level_switch_count == browser_info->level_switch_count &&
+                              app.briefing_room_session().selected_index() == 1U &&
+                              Access::ActiveMeshDrawList(app).empty() &&
+                              Access::ActiveOverlayDrawList(app).size() == 1U &&
+                              gpu_browser_b.meshes.resident_slots == gpu_browser_info.meshes.resident_slots &&
+                              gpu_browser_b.textures.resident_slots == gpu_browser_info.textures.resident_slots + 1U,
+                        "W29 bracket opens an opaque browser on ZONEB without switching ZONEA and uses one panel texture");
+                    Check(PushKey(SDL_SCANCODE_W, true) && PushKey(SDL_SCANCODE_F, true),
+                        "W29 browser movement and fire inputs enqueue");
+                    const auto browser_paused = browser_frame(34);
+                    Check(browser_b && browser_paused && browser_paused->level_browser_open &&
+                              browser_paused->player_state == browser_b->player_state &&
+                              browser_paused->active_camera_eye == browser_b->active_camera_eye &&
+                              browser_paused->player_health.hitpoints == browser_b->player_health.hitpoints &&
+                              browser_paused->active_magazine_ammo == browser_b->active_magazine_ammo &&
+                              browser_paused->player_shots_fired == browser_b->player_shots_fired &&
+                              browser_paused->npc_shots_fired == browser_b->npc_shots_fired,
+                        "W29 open browser pauses actor simulation, fire and inspection camera movement");
+                    Check(PushKey(SDL_SCANCODE_W, false) && PushKey(SDL_SCANCODE_F, false),
+                        "W29 browser movement and fire inputs release");
+                    (void)browser_frame(0);
+                    const auto browser_c = browser_tap(SDL_SCANCODE_RIGHTBRACKET);
+                    Check(browser_c && browser_c->level_browser_open &&
+                              browser_c->active_level_code == "ZONEA" &&
+                              app.briefing_room_session().selected_index() == 2U,
+                        "W29 second bracket advances open browser to ZONEC without loading it");
+                    const auto browser_end = browser_tap(SDL_SCANCODE_RIGHTBRACKET);
+                    Check(browser_end && browser_end->level_browser_open &&
+                              app.briefing_room_session().selected_index() == 2U,
+                        "W29 browser keeps the last entry selected at the end of the list");
+                    const auto browser_previous = browser_tap(SDL_SCANCODE_LEFTBRACKET);
+                    Check(browser_previous && browser_previous->level_browser_open &&
+                              browser_previous->active_level_code == "ZONEA" &&
+                              app.briefing_room_session().selected_index() == 1U &&
+                              Access::HostGpuSnapshot(app).textures.resident_slots ==
+                                  gpu_browser_b.textures.resident_slots,
+                        "W29 browser moves back to ZONEB while reusing the panel texture");
+                    (void)browser_tap(SDL_SCANCODE_LEFTBRACKET);
+                    const auto browser_first = browser_tap(SDL_SCANCODE_LEFTBRACKET);
+                    Check(browser_first && browser_first->level_browser_open &&
+                              app.briefing_room_session().selected_index() == 0U,
+                        "W29 browser keeps the first entry selected at the start of the list");
+                    (void)browser_tap(SDL_SCANCODE_RIGHTBRACKET);
+                    const auto browser_before_cancel = browser_tap(SDL_SCANCODE_RIGHTBRACKET);
+                    Check(browser_before_cancel && browser_before_cancel->level_browser_open &&
+                              app.briefing_room_session().selected_index() == 2U &&
+                              Access::HostGpuSnapshot(app).textures.resident_slots ==
+                                  gpu_browser_b.textures.resident_slots,
+                        "W29 browsing all entries keeps the panel resident before cancel");
+                    const auto browser_cancel = browser_tap(SDL_SCANCODE_F1);
+                    Check(browser_cancel && browser_info && !browser_cancel->level_browser_open &&
+                              !browser_cancel->level_details_open &&
+                              browser_cancel->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+                              browser_cancel->active_level_code == "ZONEA" &&
+                              browser_cancel->level_switch_count == browser_info->level_switch_count &&
+                              app.briefing_room_session().selected_index() == 0U &&
+                              Access::ActiveMeshDrawList(app).size() == browser_cancel->level_mesh_count &&
+                              Access::HostGpuSnapshot(app).textures.resident_slots ==
+                                  gpu_browser_info.textures.resident_slots,
+                        "W29 F1 cancels browser, restores active selection and info geometry, and releases its texture");
+                    (void)browser_tap(SDL_SCANCODE_RIGHTBRACKET);
+                    const auto browser_loaded = browser_tap(SDL_SCANCODE_F4);
+                    const auto gpu_browser_loaded = Access::HostGpuSnapshot(app);
+                    Check(browser_loaded && browser_info && !browser_loaded->level_browser_open &&
+                              !browser_loaded->level_details_open &&
+                              browser_loaded->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+                              browser_loaded->active_level_code == "ZONEB" &&
+                              browser_loaded->active_level_index == 1U &&
+                              browser_loaded->level_switch_count == browser_info->level_switch_count + 1U &&
+                              app.briefing_room_session().selected_index() == 1U &&
+                              browser_loaded->hud_active &&
+                              browser_loaded->hud_text.find("ZONEB") != std::string::npos &&
+                              Access::ActiveMeshDrawList(app).size() == browser_loaded->level_mesh_count &&
+                              gpu_browser_loaded.meshes.resident_slots == gpu_browser_info.meshes.resident_slots &&
+                              gpu_browser_loaded.textures.resident_slots == gpu_browser_info.textures.resident_slots,
+                        "W29 F4 loads browser selection ZONEB and returns to the info strip without GPU residency growth");
+                    const auto browser_reopened = browser_tap(SDL_SCANCODE_RIGHTBRACKET);
+                    Check(browser_reopened && browser_reopened->level_browser_open &&
+                              app.briefing_room_session().selected_index() == 2U &&
+                              browser_reopened->active_level_code == "ZONEB",
+                        "W29 browser reopens relative to the newly active level");
+                    const auto browser_clean = browser_tap(SDL_SCANCODE_F11);
+                    Check(browser_clean && browser_loaded && !browser_clean->level_browser_open &&
+                              !browser_clean->level_details_open &&
+                              browser_clean->view_mode == omega::app::Sandbox3DViewMode::Scenery &&
+                              browser_clean->active_level_code == "ZONEB" &&
+                              browser_clean->level_switch_count == browser_loaded->level_switch_count &&
+                              !browser_clean->hud_active && browser_clean->hud_text.empty() &&
+                              Access::ActiveOverlayDrawList(app).empty() &&
+                              Access::ActiveMeshDrawList(app).size() == browser_clean->level_mesh_count &&
+                              Access::HostGpuSnapshot(app).textures.resident_slots ==
+                                  gpu_browser_info.textures.resident_slots,
+                        "W29 F11 dismisses the browser into clean scenery without deploying its selection or leaking a panel texture");
+                    (void)browser_tap(SDL_SCANCODE_F11);
 
                     Access::ReleaseDiagnosticScene(app);
                     const auto gpu_clean = Access::HostGpuSnapshot(app);

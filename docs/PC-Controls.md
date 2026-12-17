@@ -77,6 +77,30 @@ and F4 deploys it. F5 reloads a cooked package when one is active. F6/F7 save an
 restore an in-memory diagnostic checkpoint. F3 toggles telemetry, F12 captures
 a screenshot, and F10 quits. Backspace/Escape perform the viewer's back action.
 
+## Choose a mounted level
+
+During offline diagnostic play, press **[** or **]** to select a destination.
+The HUD shows the active level, the proposed destination and the F4 shortcut
+for four seconds. Press **F4** to load the selection. F8 and F9 still switch
+levels immediately.
+
+To see the whole list, press **F11** once to open the information strip,
+then press either bracket key. This also works from the details panel. The
+browser pauses the scene and its inspection camera. The border marks the
+selection and the green indicator marks the loaded level. The list shows
+18 entries per page in viewer order.
+
+| Key | While the level browser is open |
+| --- | --- |
+| `[` or `]` | Move to the previous or next entry, stopping at the ends |
+| F4 | Load the selection and return to the information strip |
+| F1 | Cancel and reselect the loaded level |
+| F11 | Cancel and switch to clean scenery |
+
+If loading fails, the current level stays active. Choose another entry or
+retry. The list describes mounted data. Its order and availability do not
+represent campaign progression.
+
 ## Inspect a mounted level with F11
 
 During offline mounted play, F11 cycles through three views.

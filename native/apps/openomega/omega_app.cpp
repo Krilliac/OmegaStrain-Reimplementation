@@ -1,6 +1,7 @@
 #include "omega_app.h"
 #include "diagnostic_actor_marker.h"
 #include "inspection_bookmark.h"
+#include "level_browser_view.h"
 #include "level_details_view.h"
 #include "opening_movie_player.h"
 #include "opening_movie_safety.h"
@@ -1434,6 +1435,9 @@ constexpr std::uint32_t kCanonicalViewerHudTextureHeight = 16U;
     case '-': return {0x00U, 0x00U, 0x00U, 0x1FU, 0x00U, 0x00U, 0x00U};
     case '.': return {0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x0CU, 0x0CU};
     case '|': return {0x04U, 0x04U, 0x04U, 0x04U, 0x04U, 0x04U, 0x04U};
+    case '[': return {0x0EU, 0x08U, 0x08U, 0x08U, 0x08U, 0x08U, 0x0EU};
+    case ']': return {0x0EU, 0x02U, 0x02U, 0x02U, 0x02U, 0x02U, 0x0EU};
+    case '=': return {0x00U, 0x00U, 0x1FU, 0x00U, 0x1FU, 0x00U, 0x00U};
     default:  return {0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
     }
 }
@@ -9744,6 +9748,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     {
                     case Sandbox3DViewMode::Diagnostics:
                         sb.bookmark_seconds = 0.0F;
+                        sb.level_preview_seconds = 0.0F;
                         sb.inspection_pose = sb.free_fly_pose;
                         if (sb.camera_mode == Sandbox3DCameraMode::ThirdPersonFollow)
                         {
@@ -9849,7 +9854,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         "3D sandbox F9 previous-level switch failed; preserving live level");
                 }
             }
-            if (input_snapshot.WasPressed(kSandboxBriefingPrevAction))
+            const bool previous_level = input_snapshot.WasPressed(kSandboxBriefingPrevAction);
+            const bool next_level = input_snapshot.WasPressed(kSandboxBriefingNextAction);
+            if (previous_level)
             {
                 SelectPreviousBriefingScene();
                 if (log_ != nullptr)
@@ -9858,7 +9865,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         briefing_room_session().FormatSelectedSceneHudLine());
                 }
             }
-            else if (input_snapshot.WasPressed(kSandboxBriefingNextAction))
+            else if (next_level)
             {
                 SelectNextBriefingScene();
                 if (log_ != nullptr)
@@ -9867,9 +9874,47 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         briefing_room_session().FormatSelectedSceneHudLine());
                 }
             }
+            if ((previous_level || next_level) && editor_available && !controls_modal &&
+                !events.window_focus_lost && !inspection_accept && !changed_view)
+            {
+                auto& sb = *diagnostic_scene_presentation_->sandbox;
+                if (sb.HasMountedGeometry() && !briefing_room_session().scenes().empty())
+                {
+                    sb.level_deploy_failed = false;
+                    if (sb.view_mode == Sandbox3DViewMode::LevelInfo)
+                    {
+                        sb.level_details_open = true;
+                        sb.level_browser_open = true;
+                        sb.level_browser_dirty = true;
+                        sb.bookmark_seconds = 0.0F;
+                        sb.smoothed_mouse_dx = sb.smoothed_mouse_dy = 0.0F;
+                        pending_sandbox_mouse_dx = pending_sandbox_mouse_dy = 0.0F;
+                        sandbox_frame_input = {};
+                    }
+                    else if (sb.view_mode == Sandbox3DViewMode::Diagnostics)
+                        sb.level_preview_seconds = 4.0F;
+                }
+            }
             if (input_snapshot.WasPressed(kSandboxBriefingDeployAction))
             {
                 auto deployed_briefing = DeploySelectedBriefingLevel();
+                // A successful deployment may have replaced the whole scene.
+                auto& current = *diagnostic_scene_presentation_->sandbox;
+                if (current.level_browser_open)
+                {
+                    if (deployed_briefing)
+                        HideLevelDetails(current);
+                    else
+                    {
+                        current.level_deploy_failed = true;
+                        current.level_browser_dirty = true;
+                    }
+                }
+                else if (editor_available && current.HasMountedGeometry())
+                {
+                    current.level_deploy_failed = !deployed_briefing;
+                    current.level_preview_seconds = deployed_briefing ? 0.0F : 4.0F;
+                }
                 pending_sandbox_mouse_dx = 0.0F;
                 pending_sandbox_mouse_dy = 0.0F;
                 sandbox_frame_input.mouse_delta_x = 0.0F;
@@ -9885,7 +9930,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 auto& sb = *diagnostic_scene_presentation_->sandbox;
                 if (!inspecting)
                     static_cast<void>(ToggleTelemetryHud());
-                else if (sb.level_details_open && !inspection_accept)
+                else if (sb.level_details_open && !sb.level_browser_open && !inspection_accept)
                 {
                     const bool select_common = !sb.common_models_selected;
                     HideLevelDetails(sb);
@@ -12338,6 +12383,7 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .uses_manifest_objectives = s.uses_manifest_objectives,
         .view_mode = s.view_mode,
         .level_details_open = s.level_details_open,
+        .level_browser_open = s.level_browser_open,
         .common_models_selected = s.common_models_selected,
         .model_inventory_available = s.SelectedModels().has_value(),
         .model_inventory_candidates = s.SelectedModels() ? s.SelectedModels()->candidates : 0U,
@@ -12503,6 +12549,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
     Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
     if (sandbox.level_details_open)
         return {};
+    sandbox.level_preview_seconds = std::max(0.0F, sandbox.level_preview_seconds - dt);
     const float move_forward = SanitizeFiniteOrZero(input.move_forward);
     const float move_strafe = SanitizeFiniteOrZero(input.move_strafe);
     const float camera_vertical = SanitizeFiniteOrZero(input.camera_vertical);
@@ -14678,7 +14725,18 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             telemetry_and_panel_state_ != nullptr &&
             telemetry_and_panel_state_->telemetry_hud_enabled;
         std::string next_hud_text;
-        if (telemetry_enabled)
+        const auto* selected = briefing_room_session().selected_scene();
+        if (sandbox.level_preview_seconds > 0.0F && selected)
+        {
+            std::string destination = selected->scene_id.substr(0U, 16U);
+            for (char& ch : destination)
+                if (ch >= 'a' && ch <= 'z')
+                    ch = static_cast<char>(ch - ('a' - 'A'));
+            next_hud_text = "LVL " + sandbox.active_level_code.substr(0U, 16U) +
+                " | " + (sandbox.level_deploy_failed ? "LOAD FAILED " : "SELECTED ") +
+                destination + " | [ ] SELECT F4 LOAD";
+        }
+        else if (telemetry_enabled)
         {
             next_hud_text = FormatSandboxTelemetryHudLine(
                 telemetry_and_panel_state_->frame_time_tracker.FormatHudSummary(),
@@ -15318,7 +15376,8 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandbox3DLevel(
         {
             // A newly built level already seeds its free pose from its own spawn.
             next_sb.view_mode = prior_sandbox.view_mode;
-            next_sb.level_details_open = prior_sandbox.level_details_open;
+            next_sb.level_details_open =
+                prior_sandbox.level_details_open && !prior_sandbox.level_browser_open;
             // The level switch retains the same immutable data mount.
             next_sb.common_models_selected = prior_sandbox.common_models_selected;
             next_sb.common_inventory_attempted = prior_sandbox.common_inventory_attempted;
@@ -15668,13 +15727,23 @@ void OmegaApp::HandleInspectionBookmark(Sandbox3DState& sb, const bool save) noe
 
 bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
 {
-    if (sb.details_texture.valid())
+    if (sb.details_texture.valid() && !sb.level_browser_dirty)
         return !sb.details_draw_list.empty();
     if (!host_ || !sb.HasMountedGeometry())
         return false;
 
     try
     {
+        if (sb.level_browser_open)
+        {
+            std::vector<std::byte> pixels(kScreenshotRgba8ByteCount);
+            RasterizeLevelBrowser(pixels, briefing_room_session(), sb.active_level_code,
+                sb.level_deploy_failed, SandboxHudGlyph5x7);
+            if (!PublishLevelPanel(sb, pixels))
+                return false;
+            sb.level_browser_dirty = false;
+            return true;
+        }
         // Expensive archive reads happen once per level and only on request.
         auto& attempted = sb.common_models_selected
             ? sb.common_inventory_attempted : sb.model_inventory_attempted;
@@ -15714,25 +15783,7 @@ bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
         };
         std::vector<std::byte> pixels(kScreenshotRgba8ByteCount);
         RasterizeLevelDetails(pixels, details, SandboxHudGlyph5x7);
-        auto texture = host_->UploadRgba8Texture(runtime::Rgba8TextureUploadView{
-            .width = kScreenshotWidth, .height = kScreenshotHeight, .pixels = pixels,
-        });
-        if (!texture)
-            return false;
-        sb.details_texture = *texture;
-        constexpr auto edge = runtime::kNormalizedRenderExtent;
-        const std::array commands{runtime::RenderTextureBlitCommand{
-            .texture = *texture,
-            .source = {0U, 0U, edge, edge},
-            .destination = {0U, 0U, edge, edge},
-            .fit_mode = runtime::RenderTextureFitMode::Contain,
-            .filter_mode = runtime::RenderTextureFilterMode::Nearest,
-        }};
-        auto list = runtime::RenderDrawList::Create(commands);
-        if (!list)
-            return false;
-        sb.details_draw_list = std::move(*list);
-        return true;
+        return PublishLevelPanel(sb, pixels);
     }
     catch (const std::bad_alloc&)
     {
@@ -15740,8 +15791,40 @@ bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
     }
 }
 
+bool OmegaApp::PublishLevelPanel(Sandbox3DState& sb, const std::span<const std::byte> pixels)
+{
+    const runtime::Rgba8TextureUploadView upload{
+        .width = kScreenshotWidth, .height = kScreenshotHeight, .pixels = pixels,
+    };
+    if (sb.details_texture.valid())
+        return !sb.details_draw_list.empty() &&
+            host_->UpdateRgba8Texture(sb.details_texture, upload).has_value();
+    auto texture = host_->UploadRgba8Texture(upload);
+    if (!texture)
+        return false;
+    sb.details_texture = *texture;
+    constexpr auto edge = runtime::kNormalizedRenderExtent;
+    const std::array commands{runtime::RenderTextureBlitCommand{
+        .texture = *texture,
+        .source = {0U, 0U, edge, edge},
+        .destination = {0U, 0U, edge, edge},
+        .fit_mode = runtime::RenderTextureFitMode::Contain,
+        .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+    }};
+    auto list = runtime::RenderDrawList::Create(commands);
+    if (!list)
+        return false;
+    sb.details_draw_list = std::move(*list);
+    return true;
+}
+
 void OmegaApp::HideLevelDetails(Sandbox3DState& sb) noexcept
 {
+    if (sb.level_browser_open)
+        SyncBriefingRoomSelectionToLevelCode(sb.active_level_code);
+    sb.level_browser_open = false;
+    sb.level_browser_dirty = false;
+    sb.level_deploy_failed = false;
     sb.level_details_open = false;
     sb.common_models_selected = false;
     sb.details_draw_list = {};

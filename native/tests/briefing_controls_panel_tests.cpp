@@ -1,5 +1,6 @@
 #include "briefing_controls_panel.h"
 #include "pc_controls_view.h"
+#include "level_browser_view.h"
 
 #include <algorithm>
 
@@ -630,6 +631,197 @@ void TestBuildMountedLevelBriefingScenes()
     }
 }
 
+// Synthetic glyphs exercise the raster without loading fonts or mounted media.
+struct BrowserGlyphTrace final
+{
+    std::array<char, 4096U> characters{};
+    std::size_t count = 0U;
+
+    std::array<std::uint8_t, 7U> operator()(const char ch) noexcept
+    {
+        if (count < characters.size())
+            characters[count] = ch;
+        ++count;
+        return ch == ' ' ? std::array<std::uint8_t, 7U>{}
+                         : std::array<std::uint8_t, 7U>{31U, 17U, 17U, 17U, 17U, 17U, 31U};
+    }
+
+    std::string_view text() const noexcept
+    {
+        return {characters.data(), std::min(count, characters.size())};
+    }
+};
+
+constexpr std::size_t kBrowserBytes = 640U * 448U * 4U;
+
+bool BrowserPixelIs(const std::vector<std::byte>& image, const std::size_t x,
+    const std::size_t y, const std::array<std::uint8_t, 4U> color)
+{
+    const auto offset = (y * 640U + x) * 4U;
+    for (std::size_t channel = 0U; channel < color.size(); ++channel)
+        if (image[offset + channel] != static_cast<std::byte>(color[channel]))
+            return false;
+    return true;
+}
+
+std::vector<BriefingSceneEntry> BrowserScenes(const std::size_t count)
+{
+    std::vector<BriefingSceneEntry> scenes;
+    for (std::size_t i = 0U; i < count; ++i)
+    {
+        const auto number = std::to_string(i + 1U);
+        scenes.push_back(BriefingSceneEntry{
+            .mission_slot = static_cast<std::uint16_t>(i),
+            .scene_id = "synthetic_" + number,
+            .display_label = "SYNTHETIC SLOT " + number + " END",
+            .relative_package_path = "level/synthetic_" + number + ".oocook",
+        });
+    }
+    return scenes;
+}
+
+void TestLevelBrowserRasterBounds()
+{
+    BriefingRoomSession session;
+    BrowserGlyphTrace trace;
+    const auto glyph = [&trace](const char ch) noexcept { return trace(ch); };
+    constexpr std::size_t guard = 16U;
+    std::vector<std::byte> guarded(kBrowserBytes + guard * 2U, std::byte{0xA5U});
+    auto frame = std::span<std::byte>{guarded}.subspan(guard, kBrowserBytes);
+    omega::app::RasterizeLevelBrowser(frame, session, "", false, glyph);
+    Check(std::all_of(guarded.begin(), guarded.begin() + guard,
+              [](const auto b) { return b == std::byte{0xA5U}; }) &&
+              std::all_of(guarded.end() - guard, guarded.end(),
+              [](const auto b) { return b == std::byte{0xA5U}; }),
+        "browser raster preserves guards before and after the supplied frame");
+    bool opaque = true;
+    for (std::size_t i = 3U; i < frame.size(); i += 4U)
+        opaque = opaque && frame[i] == std::byte{255U};
+    Check(opaque, "browser writes a complete opaque 640 by 448 frame");
+    Check(trace.text().find("CURRENT / LOADEDNONE") != std::string_view::npos,
+        "browser displays NONE when no active level is loaded");
+    const auto baseline = guarded;
+    omega::app::RasterizeLevelBrowser(frame, session, "", false, glyph);
+    Check(guarded == baseline, "browser rendering is deterministic");
+    trace.count = 0U;
+    omega::app::RasterizeLevelBrowser(frame.first(kBrowserBytes - 1U), session,
+        "changed", true, glyph);
+    omega::app::RasterizeLevelBrowser(std::span<std::byte>{}, session, "", true, glyph);
+    Check(guarded == baseline && trace.count == 0U,
+        "browser leaves short and empty buffers untouched without invoking glyphs");
+    const auto empty = session.SetScenes({});
+    Check(!empty.has_value(), "browser session rejects empty roster replacement");
+    omega::app::RasterizeLevelBrowser(frame, session, "", false, glyph);
+    Check(guarded == baseline, "rejected empty roster preserves the rendered session");
+}
+
+void TestLevelBrowserRasterSlotsAndStates()
+{
+    BriefingRoomSession session;
+    Check(session.SetScenes(BrowserScenes(18U)).has_value(),
+        "browser accepts eighteen synthetic scenes");
+    Check(session.SelectScene(17U), "browser selects eighteenth scene");
+    BrowserGlyphTrace trace;
+    const auto glyph = [&trace](const char ch) noexcept { return trace(ch); };
+    std::vector<std::byte> image(kBrowserBytes);
+    omega::app::RasterizeLevelBrowser(image, session, "SYNTHETIC_1", false, glyph);
+    Check(trace.count < trace.characters.size() &&
+              trace.text().find("PAGE 1 / 1") != std::string_view::npos,
+        "eighteen-scene roster fits one page within bounded glyph work");
+    for (std::size_t i = 0U; i < 18U; ++i)
+    {
+        const auto number = std::to_string(i + 1U);
+        const auto ordinal = (i + 1U < 10U ? "0" : "") + number;
+        Check(trace.text().find(ordinal + "SYNTHETIC SLOT " + number + " END") !=
+                  std::string_view::npos,
+            "browser renders each numbered synthetic roster entry");
+        const auto x = 24U + (i / 9U) * 308U;
+        const auto y = 164U + (i % 9U) * 23U;
+        Check(BrowserPixelIs(image, x, y, i == 17U
+                  ? std::array<std::uint8_t, 4U>{126U, 219U, 235U, 255U}
+                  : std::array<std::uint8_t, 4U>{44U, 68U, 87U, 255U}),
+            "all eighteen cards have borders and only selected card is bright");
+    }
+    Check(BrowserPixelIs(image, 30U, 168U, {151U, 224U, 176U, 255U}) &&
+              !BrowserPixelIs(image, 338U, 352U, {151U, 224U, 176U, 255U}) &&
+              trace.text().find("CURRENT") != std::string_view::npos &&
+              trace.text().find("READY TO LOAD SELECTED LEVEL") != std::string_view::npos,
+        "case-insensitive active marker remains separate from selected target");
+    const auto active = image;
+    omega::app::RasterizeLevelBrowser(image, session, "synthetic_10", false, glyph);
+    Check(!BrowserPixelIs(image, 30U, 168U, {151U, 224U, 176U, 255U}) &&
+              BrowserPixelIs(image, 338U, 168U, {151U, 224U, 176U, 255U}) && image != active &&
+              session.selected_index() == 17U,
+        "changing active level moves its marker without changing selection");
+
+    BriefingRoomSession locked;
+    Check(locked.SelectScene(1U), "select locked synthetic project scene");
+    trace.count = 0U;
+    omega::app::RasterizeLevelBrowser(image, locked, "training_courtyard", false, glyph);
+    Check(trace.text().find("LOCKED") != std::string_view::npos &&
+              trace.text().find("SELECTED LEVEL LOCKED") != std::string_view::npos &&
+              BrowserPixelIs(image, 24U, 382U, {255U, 204U, 123U, 255U}),
+        "locked selected level displays locked badges and amber status");
+    trace.count = 0U;
+    omega::app::RasterizeLevelBrowser(image, locked, "training_courtyard", true, glyph);
+    Check(trace.text().find("LOAD FAILED / SELECT AND RETRY") != std::string_view::npos &&
+              trace.text().find("SELECTED LEVEL LOCKED") == std::string_view::npos &&
+              !locked.CanDeploySelectedScene(),
+        "load failure status takes precedence while preserving locked gating");
+}
+
+void TestLevelBrowserRasterPagination()
+{
+    for (const auto count : {19U, 32U})
+    {
+        BriefingRoomSession session;
+        Check(session.SetScenes(BrowserScenes(count)).has_value(),
+            "browser installs synthetic paginated roster");
+        BrowserGlyphTrace trace;
+        const auto glyph = [&trace](const char ch) noexcept { return trace(ch); };
+        std::vector<std::byte> image(kBrowserBytes);
+        Check(session.SelectScene(17U), "select last entry of first browser page");
+        omega::app::RasterizeLevelBrowser(image, session, "synthetic_1", false, glyph);
+        Check(trace.text().find("PAGE 1 / 2") != std::string_view::npos &&
+                  trace.text().find("18SYNTHETIC SLOT 18 END") != std::string_view::npos &&
+                  trace.text().find("19SYNTHETIC SLOT 19 END") == std::string_view::npos,
+            "entry eighteen stays on page one and entry nineteen is hidden");
+        session.SelectNextScene();
+        trace.count = 0U;
+        omega::app::RasterizeLevelBrowser(image, session, "synthetic_19", false, glyph);
+        Check(session.selected_index() == 18U &&
+                  trace.text().find("PAGE 2 / 2") != std::string_view::npos &&
+                  trace.text().find("18SYNTHETIC SLOT 18 END") == std::string_view::npos &&
+                  BrowserPixelIs(image, 24U, 164U, {126U, 219U, 235U, 255U}),
+            "advancing from eighteen to nineteen selects the first card on page two");
+        for (std::size_t i = 18U; i < count; ++i)
+        {
+            const auto number = std::to_string(i + 1U);
+            Check(trace.text().find(number + "SYNTHETIC SLOT " + number + " END") !=
+                      std::string_view::npos,
+                "page two renders every remaining roster entry through capacity");
+        }
+        const auto unused = static_cast<std::size_t>(count) - 18U;
+        Check(BrowserPixelIs(image, 24U + (unused / 9U) * 308U,
+                  164U + (unused % 9U) * 23U, {9U, 16U, 25U, 255U}),
+            "unused page-two card is cleared instead of retaining a prior page row");
+        Check(session.SelectScene(count - 1U), "select final paginated entry");
+        trace.count = 0U;
+        omega::app::RasterizeLevelBrowser(image, session, "", false, glyph);
+        const auto final_slot = static_cast<std::size_t>(count) - 19U;
+        Check(BrowserPixelIs(image, 24U + (final_slot / 9U) * 308U,
+                  164U + (final_slot % 9U) * 23U, {126U, 219U, 235U, 255U}) &&
+                  trace.count < trace.characters.size(),
+            "last entry up to slot thirty-two is selectable with bounded raster work");
+        Check(session.SelectScene(18U), "return to first entry on page two");
+        session.SelectPreviousScene();
+        trace.count = 0U;
+        omega::app::RasterizeLevelBrowser(image, session, "", false, glyph);
+        Check(trace.text().find("PAGE 1 / 2") != std::string_view::npos,
+            "backward navigation crosses from page two to page one");
+    }
+}
+
 void TestPcControlsRaster()
 {
     constexpr std::size_t bytes = 640U * 448U * 4U;
@@ -873,6 +1065,9 @@ int main()
     TestBriefingRoomRefreshFromStore();
     TestBriefingRoomSetScenesValidation();
     TestBuildMountedLevelBriefingScenes();
+    TestLevelBrowserRasterBounds();
+    TestLevelBrowserRasterSlotsAndStates();
+    TestLevelBrowserRasterPagination();
     TestPcControlsRaster();
     TestInteractiveControlsEditorCyclingAndReset();
     TestInteractiveControlsEditorFilePersistenceAndSecurity();

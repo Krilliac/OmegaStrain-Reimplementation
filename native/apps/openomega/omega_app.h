@@ -183,6 +183,7 @@ struct Sandbox3DSnapshot
     bool uses_manifest_objectives = false;
     Sandbox3DViewMode view_mode = Sandbox3DViewMode::Diagnostics;
     bool level_details_open = false;
+    bool level_browser_open = false;
     bool common_models_selected = false;
     bool model_inventory_available = false;
     std::uint32_t model_inventory_candidates = 0U;
@@ -879,6 +880,10 @@ private:
         bool uses_manifest_objectives = false;
         Sandbox3DViewMode view_mode = Sandbox3DViewMode::Diagnostics;
         bool level_details_open = false;
+        bool level_browser_open = false;
+        bool level_browser_dirty = false;
+        bool level_deploy_failed = false;
+        float level_preview_seconds = 0.0F;
         bool common_models_selected = false;
         bool common_inventory_attempted = false;
         std::optional<content::MountedModelInventory> common_inventory{};
@@ -1313,6 +1318,8 @@ private:
     // [game/render thread] The mounted level owns its cached descriptor counts.
     // The full-frame texture lives only while the panel is visible.
     [[nodiscard]] bool ShowLevelDetails(Sandbox3DState& sandbox);
+    [[nodiscard]] bool PublishLevelPanel(Sandbox3DState& sandbox,
+        std::span<const std::byte> pixels);
     void HandleInspectionBookmark(Sandbox3DState& sandbox, bool save) noexcept;
     void HideLevelDetails(Sandbox3DState& sandbox) noexcept;
     // [game/main thread; no concurrent use] Fail-soft persistence of project-owned
