@@ -3399,3 +3399,21 @@ pass. A full frame then checked the actor and HUD composite. The disc
 image and directory produced identical results in the 216 captures.
 These checks measure PC shading and coverage. A retail lighting match
 would require independently aligned reference frames.
+
+## W61 · Color at cutout boundaries
+
+Linear sampling can mix an opaque surface with black RGB in fully
+transparent padding. Before upload, the mounted texture path fills a
+single ring of that padding in the base and each retained lower image.
+It averages the distinct neighboring texels with alpha at least 64,
+using their alpha values as weights. Coordinates wrap as they do in
+the GPU sampler. It never changes alpha or an existing nonzero color.
+Empty layers and unusable-alpha recovery keep their earlier behavior.
+See E-0204.
+
+Run `omega_mounted_camera_tests` and `omega_sdl_gpu_mesh_smoke`.
+For the mounted comparison, reproduce the W60 camera poses and check
+that both clear-color passes give identical coverage before and after.
+Compare changed samples to a separate filtered-alpha readback. Only
+partially covered texels should affect the frame. Include close views
+of fine cutouts, since a full-frame average can hide a thin fringe.

@@ -217,6 +217,12 @@ actors and fallback materials. Fog, transparent cutouts and the foreground
 fade still apply. The tint curve is a PC display choice. Its brightness
 has not been calibrated against a PS2 capture.
 
+The viewer reduces dark fringes around cutouts such as leaves and
+vehicle treads. Before filtering, it fills transparent black pixels
+along the edge with nearby surface color. This changes only the
+in-memory image. Alpha, camera visibility and the source files stay
+unchanged.
+
 The mounted briefing selection is a preview. When persistence is available,
 diagnostic scores and checkpoint masks for recognized levels follow the active
 level's stable slot. Existing standalone progress stays at slot 0. Unknown level

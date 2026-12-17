@@ -1,5 +1,6 @@
 #include "camera_alpha.h"
 #include "mounted_camera_geometry.h"
+#include "mounted_cutout.h"
 
 #include <array>
 #include <cmath>
@@ -56,6 +57,44 @@ void CheckDistance(const MountedCameraGeometry& geometry, float expected,
     const auto distance = geometry.Distance(from, to);
     Check(distance && std::isfinite(*distance) && std::fabs(*distance - expected) <= 1e-5F,
         message);
+}
+
+void CutoutEdgeColor()
+{
+    using omega::app::PadMountedCutoutEdges;
+    // Linear filtering halfway across this seam must retain the covered
+    // color. The invisible pixel itself still fails the same alpha test.
+    std::array<std::uint8_t, 20U> line{180, 100, 24, 255};
+    PadMountedCutoutEdges(5U, 1U, line);
+    const std::array<std::uint8_t, 20U> expected{
+        180, 100, 24, 255, 180, 100, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 180, 100, 24, 0};
+    Check(line == expected, "repeat seam receives edge RGB once without changing alpha");
+    PadMountedCutoutEdges(5U, 1U, line);
+    Check(line == expected, "padding does not grow on a second pass");
+    const std::array<std::uint8_t, 5U> alpha{line[3], line[7], line[11], line[15], line[19]};
+    Check(CameraAlphaCovers(alpha, 5U, 1U, 0.0, 0.5) &&
+              !CameraAlphaCovers(alpha, 5U, 1U, 0.9, 0.5),
+        "the camera still sees through the transparent center beside a covered seam");
+
+    // Four distinct texels in the smallest two-dimensional mip. Count
+    // each donor once even though opposite neighbors wrap to the same texel.
+    std::array<std::uint8_t, 16U> tiny{
+        192, 0, 0, 128, 0, 0, 0, 0, 0, 0, 192, 64, 20, 5, 8, 0};
+    PadMountedCutoutEdges(2U, 2U, tiny);
+    Check(tiny == std::array<std::uint8_t, 16U>{
+              192, 0, 0, 128, 128, 0, 64, 0, 0, 0, 192, 64, 20, 5, 8, 0},
+        "alpha-weighted diagonal and direct colors preserve supplied transparent RGB");
+    std::array<std::uint8_t, 8U> below_cut{255, 255, 255, 63, 0, 0, 0, 0};
+    const auto original = below_cut;
+    PadMountedCutoutEdges(1U, 2U, below_cut);
+    Check(below_cut == original, "subthreshold RGB never becomes a donor");
+    std::array<std::uint8_t, 8U> invalid{30, 60, 90, 255};
+    const auto intact = invalid;
+    PadMountedCutoutEdges(0U, 2U, invalid);
+    PadMountedCutoutEdges(2U, 2U, invalid);
+    PadMountedCutoutEdges(1U, 1U, invalid);
+    PadMountedCutoutEdges(513U, 1U, invalid);
+    Check(invalid == intact, "invalid extents and mismatched byte counts are untouched");
 }
 
 void AlphaCentersSeamsAndWrap()
@@ -297,6 +336,7 @@ void VisualRange()
 
 int main()
 {
+    CutoutEdgeColor();
     AlphaCentersSeamsAndWrap();
     AlphaThresholdAndInvalidInputs();
     GeometryCoverageAndDistance();

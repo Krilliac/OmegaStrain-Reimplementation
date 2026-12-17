@@ -4,6 +4,7 @@
 #include "level_details_view.h"
 #include "mounted_ground.h"
 #include "mounted_start.h"
+#include "mounted_cutout.h"
 #include "opening_movie_player.h"
 #include "opening_movie_safety.h"
 #include "pc_controls_view.h"
@@ -2799,6 +2800,12 @@ struct SandboxSurface final
     {
         surface.lower.erase(std::find_if_not(surface.lower.begin(), surface.lower.end(), visible),
             surface.lower.end());
+        if (mounted_material)
+        {
+            PadMountedCutoutEdges(surface.base.width, surface.base.height, surface.base.rgba8_pixels);
+            for (auto& level : surface.lower)
+                PadMountedCutoutEdges(level.width, level.height, level.rgba8_pixels);
+        }
     }
     return surface;
 }
