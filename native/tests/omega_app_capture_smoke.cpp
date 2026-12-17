@@ -51,15 +51,25 @@ struct SdlGpuHostTestAccess final
     }
 };
 
+struct HeapMeshDrawList final
+{
+    std::unique_ptr<runtime::RenderMeshDrawList> ptr;
+
+    [[nodiscard]] bool empty() const noexcept { return !ptr || ptr->empty(); }
+    [[nodiscard]] std::span<const runtime::RenderMeshDrawCommand> commands() const noexcept
+    {
+        return ptr ? ptr->commands() : std::span<const runtime::RenderMeshDrawCommand>{};
+    }
+};
+
 struct DiagnosticScenePresentationProbe final
 {
-    std::array<runtime::RenderMeshHandle,
-        runtime::kMaximumRenderMeshDrawsPerFrame> mesh_handles{};
+    std::vector<runtime::RenderMeshHandle> mesh_handles;
     std::size_t mesh_count = 0U;
     std::size_t environment_command_count = 0U;
     runtime::RenderMeshHandle actor_mesh_handle;
     asset::SceneCameraIR camera;
-    runtime::RenderMeshDrawList draw_list;
+    HeapMeshDrawList draw_list;
 };
 
 struct OmegaAppTestAccess final
@@ -126,13 +136,17 @@ struct OmegaAppTestAccess final
             return std::unexpected(std::move(built.error()));
         const auto& presentation = **built;
         return DiagnosticScenePresentationProbe{
-            .mesh_handles = presentation.mesh_handles,
+            .mesh_handles = std::vector<runtime::RenderMeshHandle>(
+                presentation.mesh_handles.begin(), presentation.mesh_handles.end()),
             .mesh_count = presentation.mesh_count,
             .environment_command_count =
                 presentation.environment_command_count,
             .actor_mesh_handle = presentation.actor_mesh_handle,
             .camera = presentation.camera,
-            .draw_list = presentation.draw_list,
+            .draw_list = HeapMeshDrawList{
+                .ptr = std::make_unique<runtime::RenderMeshDrawList>(
+                    presentation.draw_list),
+            },
         };
     }
 
@@ -442,19 +456,22 @@ struct OmegaAppTestAccess final
             distinct_second_command,
             combined_commands.back(),
         };
-        auto environment_draw_list =
-            runtime::RenderMeshDrawList::Create(duplicated_environment);
-        auto combined_draw_list =
-            runtime::RenderMeshDrawList::Create(duplicated_combined);
-        if (!environment_draw_list || !combined_draw_list)
+        auto assign_list = [](runtime::RenderMeshDrawList& target,
+                               const std::span<const runtime::RenderMeshDrawCommand> cmds) {
+            auto created = runtime::RenderMeshDrawList::Create(cmds);
+            if (!created)
+                return false;
+            target = *created;
+            return true;
+        };
+        if (!assign_list(presentation.environment_draw_list, duplicated_environment) ||
+            !assign_list(presentation.draw_list, duplicated_combined))
             return false;
         presentation.environment_command_count = duplicated_environment.size();
-        presentation.environment_draw_list = std::move(*environment_draw_list);
-        presentation.draw_list = std::move(*combined_draw_list);
         return true;
     }
 
-    [[nodiscard]] static runtime::RenderMeshDrawList CurrentFrontEndMeshDrawList(
+    [[nodiscard]] static const runtime::RenderMeshDrawList& CurrentFrontEndMeshDrawList(
         const OmegaApp& app) noexcept
     {
         return app.CurrentFrontEndMeshDrawList();
@@ -2233,13 +2250,12 @@ void CheckLevelContentPresentation(omega::app::OmegaApp& app)
         "the LevelContent sixteen one-pixel topology probes form a valid draw list");
     if (draw_list)
     {
-        omega::runtime::RenderFramePacket packet{
-            .clear_color = omega::runtime::kDefaultRenderClearColor,
-            .draw_list = *draw_list,
-        };
+        auto packet = std::make_unique<omega::runtime::RenderFramePacket>();
+        packet->clear_color = omega::runtime::kDefaultRenderClearColor;
+        packet->draw_list = *draw_list;
         auto readback =
             omega::app::detail::SdlGpuHostTestAccess::ReadbackBlitsForTesting(
-                OmegaAppTestAccess::Host(app), packet);
+                OmegaAppTestAccess::Host(app), *packet);
         Check(readback && *readback == expected,
             "the real first-texture 32x32 topology preserves all sixteen frozen GPU probes");
         Check(OmegaAppTestAccess::GpuSnapshot(app) == initial_gpu,
@@ -2316,13 +2332,12 @@ void CheckLevelContentPresentation(omega::app::OmegaApp& app)
         "the LevelContent transfer source-slot probes form a valid draw list");
     if (transfer_draw_list)
     {
-        omega::runtime::RenderFramePacket packet{
-            .clear_color = omega::runtime::kDefaultRenderClearColor,
-            .draw_list = *transfer_draw_list,
-        };
+        auto packet = std::make_unique<omega::runtime::RenderFramePacket>();
+        packet->clear_color = omega::runtime::kDefaultRenderClearColor;
+        packet->draw_list = *transfer_draw_list;
         auto readback =
             omega::app::detail::SdlGpuHostTestAccess::ReadbackBlitsForTesting(
-                OmegaAppTestAccess::Host(app), packet);
+                OmegaAppTestAccess::Host(app), *packet);
         Check(readback && *readback == transfer_expected,
             "the first strict Packed24 transfer preserves all twelve source slots and synthetic fourth slots on GPU");
         Check(OmegaAppTestAccess::GpuSnapshot(app) == initial_gpu,
@@ -3395,21 +3410,21 @@ void CheckDiagnosticSceneMissionActivation(
         Check(PushMouseButton(SDL_BUTTON_LEFT, false) && app->Run(1).has_value(),
             "the diagnostic-scene mission click releases in Gameplay");
 
-        const omega::runtime::RenderMeshDrawList before_movement =
-            Access::CurrentFrontEndMeshDrawList(*app);
+        const auto before_movement = std::make_unique<omega::runtime::RenderMeshDrawList>(
+            Access::CurrentFrontEndMeshDrawList(*app));
         const omega::app::GpuHostSnapshot movement_gpu_before =
             Access::GpuSnapshot(*app);
         const bool movement_queued =
             Access::ArmNextRunElapsed(*app, settings.frame.simulation_step) &&
             PushKey(SDL_SCANCODE_W, true);
         auto movement = app->RunWithCapture(1);
-        const omega::runtime::RenderMeshDrawList after_movement =
-            Access::CurrentFrontEndMeshDrawList(*app);
+        const auto after_movement = std::make_unique<omega::runtime::RenderMeshDrawList>(
+            Access::CurrentFrontEndMeshDrawList(*app));
         const auto moved_position = Access::DebugLocomotionPosition(*app);
         const omega::app::GpuHostSnapshot movement_gpu_after =
             Access::GpuSnapshot(*app);
-        const auto before_movement_commands = before_movement.commands();
-        const auto after_movement_commands = after_movement.commands();
+        const auto before_movement_commands = before_movement->commands();
+        const auto after_movement_commands = after_movement->commands();
         Check(movement_queued && movement && !movement->failure() &&
                   moved_position &&
                   *moved_position == omega::simulation::Position3{.z = 1} &&
@@ -3447,7 +3462,7 @@ void CheckDiagnosticSceneMissionActivation(
                   Access::ArmNextRunElapsed(
                       *app, std::chrono::nanoseconds::zero()) &&
                   app->Run(1).has_value() &&
-                  MeshDrawListsEqual(after_movement,
+                  MeshDrawListsEqual(*after_movement,
                       Access::CurrentFrontEndMeshDrawList(*app)),
             "a zero-step movement release reproduces the same combined mesh draw list");
 
@@ -3536,17 +3551,17 @@ void CheckDiagnosticSceneMissionActivation(
             Access::DuplicateDiagnosticSceneEnvironmentCommand(*app) &&
             Access::SetDiagnosticSceneCamera(*app, dynamic_camera) &&
             Access::ArmNextRunElapsed(*app, std::chrono::nanoseconds::zero());
-        const omega::runtime::RenderMeshDrawList before_dynamic_refresh =
-            Access::CurrentFrontEndMeshDrawList(*app);
+        const auto before_dynamic_refresh = std::make_unique<omega::runtime::RenderMeshDrawList>(
+            Access::CurrentFrontEndMeshDrawList(*app));
         const omega::app::GpuHostSnapshot dynamic_gpu_before =
             Access::GpuSnapshot(*app);
         auto dynamic_refresh = app->RunWithCapture(1);
-        const omega::runtime::RenderMeshDrawList after_dynamic_refresh =
-            Access::CurrentFrontEndMeshDrawList(*app);
+        const auto after_dynamic_refresh = std::make_unique<omega::runtime::RenderMeshDrawList>(
+            Access::CurrentFrontEndMeshDrawList(*app));
         const omega::app::GpuHostSnapshot dynamic_gpu_after =
             Access::GpuSnapshot(*app);
-        const auto dynamic_commands = after_dynamic_refresh.commands();
-        const auto before_dynamic_commands = before_dynamic_refresh.commands();
+        const auto dynamic_commands = after_dynamic_refresh->commands();
+        const auto before_dynamic_commands = before_dynamic_refresh->commands();
         std::optional<omega::asset::Matrix4x4IR> expected_dynamic_actor;
         if (moved_position)
         {
@@ -3591,8 +3606,9 @@ void CheckDiagnosticSceneMissionActivation(
             Access::DiagnosticActorDrawList(*app);
         const omega::runtime::RenderDrawList scene_overlay_before_invalid =
             Access::DiagnosticSceneOverlayDrawList(*app);
-        const omega::runtime::RenderMeshDrawList scene_meshes_before_invalid =
-            Access::DiagnosticSceneMeshDrawList(*app);
+        const auto scene_meshes_before_invalid =
+            std::make_unique<omega::runtime::RenderMeshDrawList>(
+                Access::DiagnosticSceneMeshDrawList(*app));
         const omega::app::GpuHostSnapshot invalid_state_gpu_before =
             Access::GpuSnapshot(*app);
 
@@ -3615,7 +3631,7 @@ void CheckDiagnosticSceneMissionActivation(
                   DrawListsEqual(Access::DiagnosticSceneOverlayDrawList(*app),
                       scene_overlay_before_invalid) &&
                   MeshDrawListsEqual(Access::DiagnosticSceneMeshDrawList(*app),
-                      scene_meshes_before_invalid),
+                      *scene_meshes_before_invalid),
             "an invalid retained actor handle fails before rendering and preserves every published list");
 
         const bool invalid_count_ready = retained_environment_count &&
@@ -3638,7 +3654,7 @@ void CheckDiagnosticSceneMissionActivation(
                   DrawListsEqual(Access::DiagnosticSceneOverlayDrawList(*app),
                       scene_overlay_before_invalid) &&
                   MeshDrawListsEqual(Access::DiagnosticSceneMeshDrawList(*app),
-                      scene_meshes_before_invalid),
+                      *scene_meshes_before_invalid),
             "a mismatched retained environment count fails atomically before rendering");
 
         omega::asset::SceneCameraIR invalid_camera = retained_camera
@@ -3665,7 +3681,7 @@ void CheckDiagnosticSceneMissionActivation(
                   DrawListsEqual(Access::DiagnosticSceneOverlayDrawList(*app),
                       scene_overlay_before_invalid) &&
                   MeshDrawListsEqual(Access::DiagnosticSceneMeshDrawList(*app),
-                      scene_meshes_before_invalid),
+                      *scene_meshes_before_invalid),
             "a non-finite retained camera fails before rendering and preserves every published list");
 
         Check(Access::ArmNextRunElapsed(*app, std::chrono::nanoseconds::zero()) &&
@@ -6152,13 +6168,12 @@ int main()
         "the sixteen one-texel no-level readback commands form a valid draw list");
     if (no_level_probe_draw_list)
     {
-        omega::runtime::RenderFramePacket no_level_probe_packet{
-            .clear_color = omega::runtime::kDefaultRenderClearColor,
-            .draw_list = *no_level_probe_draw_list,
-        };
+        auto no_level_probe_packet = std::make_unique<omega::runtime::RenderFramePacket>();
+        no_level_probe_packet->clear_color = omega::runtime::kDefaultRenderClearColor;
+        no_level_probe_packet->draw_list = *no_level_probe_draw_list;
         auto no_level_probe_readback =
             omega::app::detail::SdlGpuHostTestAccess::ReadbackBlitsForTesting(
-                OmegaAppTestAccess::Host(*app), no_level_probe_packet);
+                OmegaAppTestAccess::Host(*app), *no_level_probe_packet);
         Check(no_level_probe_readback &&
                   *no_level_probe_readback == expected_no_level_probe_readback,
             "the resident zero-file Gameplay placeholder preserves the exact sixteen-probe RGBA8 grid on GPU");
@@ -6184,13 +6199,13 @@ int main()
         "the full-target actor marker readback command forms a valid draw list");
     if (actor_marker_readback_draw_list)
     {
-        const omega::runtime::RenderFramePacket actor_marker_readback_packet{
-            .clear_color = omega::runtime::kDefaultRenderClearColor,
-            .draw_list = *actor_marker_readback_draw_list,
-        };
+        auto actor_marker_readback_packet =
+            std::make_unique<omega::runtime::RenderFramePacket>();
+        actor_marker_readback_packet->clear_color = omega::runtime::kDefaultRenderClearColor;
+        actor_marker_readback_packet->draw_list = *actor_marker_readback_draw_list;
         auto actor_marker_readback =
             omega::app::detail::SdlGpuHostTestAccess::ReadbackBlitsForTesting(
-                OmegaAppTestAccess::Host(*app), actor_marker_readback_packet);
+                OmegaAppTestAccess::Host(*app), *actor_marker_readback_packet);
         Check(actor_marker_readback &&
                   std::ranges::all_of(*actor_marker_readback,
                       [actor_marker_color](
@@ -6233,13 +6248,12 @@ int main()
         "the sixteen one-texel menu readback commands form a valid draw list");
     if (menu_probe_draw_list)
     {
-        omega::runtime::RenderFramePacket menu_probe_packet{
-            .clear_color = omega::runtime::kDefaultRenderClearColor,
-            .draw_list = *menu_probe_draw_list,
-        };
+        auto menu_probe_packet = std::make_unique<omega::runtime::RenderFramePacket>();
+        menu_probe_packet->clear_color = omega::runtime::kDefaultRenderClearColor;
+        menu_probe_packet->draw_list = *menu_probe_draw_list;
         auto menu_probe_readback =
             omega::app::detail::SdlGpuHostTestAccess::ReadbackBlitsForTesting(
-                OmegaAppTestAccess::Host(*app), menu_probe_packet);
+                OmegaAppTestAccess::Host(*app), *menu_probe_packet);
         Check(menu_probe_readback &&
                   *menu_probe_readback == expected_menu_probe_readback,
             "the resident zero-file Title texture preserves the generated sixteen-probe RGBA8 grid on GPU");
@@ -6291,13 +6305,12 @@ int main()
         "the sixteen one-texel controls readback commands form a valid draw list");
     if (controls_probe_draw_list)
     {
-        omega::runtime::RenderFramePacket controls_probe_packet{
-            .clear_color = omega::runtime::kDefaultRenderClearColor,
-            .draw_list = *controls_probe_draw_list,
-        };
+        auto controls_probe_packet = std::make_unique<omega::runtime::RenderFramePacket>();
+        controls_probe_packet->clear_color = omega::runtime::kDefaultRenderClearColor;
+        controls_probe_packet->draw_list = *controls_probe_draw_list;
         auto controls_probe_readback =
             omega::app::detail::SdlGpuHostTestAccess::ReadbackBlitsForTesting(
-                OmegaAppTestAccess::Host(*app), controls_probe_packet);
+                OmegaAppTestAccess::Host(*app), *controls_probe_packet);
         Check(controls_probe_readback &&
                   *controls_probe_readback == expected_controls_probe_readback,
             "the resident controls texture preserves the exact sixteen-probe RGBA8 grid on GPU");
@@ -6349,13 +6362,13 @@ int main()
         "the sixteen one-texel asset-topology readback commands form a valid draw list");
     if (asset_topology_probe_draw_list)
     {
-        omega::runtime::RenderFramePacket asset_topology_probe_packet{
-            .clear_color = omega::runtime::kDefaultRenderClearColor,
-            .draw_list = *asset_topology_probe_draw_list,
-        };
+        auto asset_topology_probe_packet =
+            std::make_unique<omega::runtime::RenderFramePacket>();
+        asset_topology_probe_packet->clear_color = omega::runtime::kDefaultRenderClearColor;
+        asset_topology_probe_packet->draw_list = *asset_topology_probe_draw_list;
         auto asset_topology_probe_readback =
             omega::app::detail::SdlGpuHostTestAccess::ReadbackBlitsForTesting(
-                OmegaAppTestAccess::Host(*app), asset_topology_probe_packet);
+                OmegaAppTestAccess::Host(*app), *asset_topology_probe_packet);
         Check(asset_topology_probe_readback &&
                   *asset_topology_probe_readback ==
                       expected_asset_topology_probe_readback,

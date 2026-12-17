@@ -206,7 +206,7 @@ struct OmegaAppTestAccess final
         return app.CurrentFrontEndDrawList().commands();
     }
 
-    [[nodiscard]] static runtime::RenderMeshDrawList
+    [[nodiscard]] static const runtime::RenderMeshDrawList&
     CurrentFrontEndMeshDrawList(const OmegaApp& app) noexcept
     {
         return app.CurrentFrontEndMeshDrawList();
@@ -580,11 +580,12 @@ void CheckAnimatedRetailFrameTextureReuse()
         static_cast<std::uint64_t>(omega::frontend::kCanonicalRasterWidth) *
         omega::frontend::kCanonicalRasterHeight * 4U;
 
-    auto app = CreateDiagnosticApp(nullptr);
-    Check(app.has_value(),
-        "retail-required host starts for animated texture-reuse coverage");
-    if (!app)
-        return;
+    {
+        auto app = CreateDiagnosticApp(nullptr);
+        Check(app.has_value(),
+            "retail-required host starts for animated texture-reuse coverage");
+        if (!app)
+            return;
 
     const FrontEndScreenBundle bundle = MakeAnimatedOpacityBundle();
     const GpuHostSnapshot before = OmegaAppTestAccess::Gpu(*app);
@@ -658,15 +659,54 @@ void CheckAnimatedRetailFrameTextureReuse()
               second_commands.size() == 1U &&
               second_commands.front() == sentinel_command,
         "the second animated compose preserves the handle and sentinel draw list");
-    Check(second.successful_uploads == first.successful_uploads &&
-              second.successful_upload_logical_bytes ==
-                  first.successful_upload_logical_bytes &&
-              second.successful_updates == first.successful_updates + 1U &&
-              second.successful_update_logical_bytes ==
-                  first.successful_update_logical_bytes + logical_bytes &&
-              second.successful_releases == first.successful_releases &&
-              second.textures == first.textures,
-        "the second animated compose updates in place without upload, release, or residency churn");
+        Check(second.successful_uploads == first.successful_uploads &&
+                  second.successful_upload_logical_bytes ==
+                      first.successful_upload_logical_bytes &&
+                  second.successful_updates == first.successful_updates + 1U &&
+                  second.successful_update_logical_bytes ==
+                      first.successful_update_logical_bytes + logical_bytes &&
+                  second.successful_releases == first.successful_releases &&
+                  second.textures == first.textures,
+            "the second animated compose updates in place without upload, release, or residency churn");
+    }
+
+    // Verify end-to-end UpdateRetailFrontEndPresentation advances animated ticks
+    // in place without uploading or releasing textures.
+    {
+        auto live = CreateDiagnosticApp(nullptr);
+        Check(live.has_value(),
+            "diagnostic host starts for live animated UpdateRetailFrontEndPresentation coverage");
+        if (live)
+        {
+            OmegaAppTestAccess::InstallRetailBundle(
+                *live, omega::content::FrontEndScreenKey::Title,
+                MakeAnimatedOpacityBundle());
+            OmegaAppTestAccess::BeginRetailFrontEndPresentation(
+                *live, std::nullopt, false);
+            const auto initial_handle =
+                OmegaAppTestAccess::RetailFrontEndTexture(*live);
+            const GpuHostSnapshot after_begin = OmegaAppTestAccess::Gpu(*live);
+            const std::uint32_t tick_before =
+                OmegaAppTestAccess::RetailAnimationTick(*live);
+            Check(OmegaAppTestAccess::RetailPreviewActive(*live) &&
+                      OmegaAppTestAccess::RetailScreenHasAnimation(*live) &&
+                      initial_handle.valid(),
+                "animated Title preview publishes cleanly via BeginRetailFrontEndPresentation");
+
+            OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+                *live, omega::frontend::presentation::RetailFrontEndNavInput{});
+            OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+                *live, omega::frontend::presentation::RetailFrontEndNavInput{});
+            const GpuHostSnapshot after_ticks = OmegaAppTestAccess::Gpu(*live);
+            Check(OmegaAppTestAccess::RetailFrontEndTexture(*live) == initial_handle &&
+                      OmegaAppTestAccess::RetailAnimationTick(*live) == tick_before + 2U &&
+                      after_ticks.successful_uploads == after_begin.successful_uploads &&
+                      after_ticks.successful_releases == after_begin.successful_releases &&
+                      after_ticks.successful_updates == after_begin.successful_updates + 2U &&
+                      after_ticks.textures == after_begin.textures,
+                "repeated UpdateRetailFrontEndPresentation ticks update the resident texture in place");
+        }
+    }
 }
 
 void CheckRetailNavigationCommitsOnlyAfterPublication()

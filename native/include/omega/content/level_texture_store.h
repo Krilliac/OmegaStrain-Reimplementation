@@ -81,6 +81,7 @@ enum class LevelTextureStoreErrorCode
     DecodeFailed,
     ForeignService,
     InvalidHandle,
+    NameNotFound,
 };
 
 [[nodiscard]] std::string_view LevelTextureStoreErrorCodeName(
@@ -128,12 +129,25 @@ struct LoadedLevelTexture
     LevelTextureOperationUsage usage;
 };
 
+// Project-owned lexical lookup policy. Neither policy asserts a retail material binding, alias
+// rule, container priority, or texture-selection behavior.
+enum class LevelTextureNameCandidatePolicy : std::uint8_t
+{
+    // Compare the normalized query to the complete normalized terminal member name.
+    NormalizedExactTerminalMember = 0U,
+    // Try complete normalized equality first. Only if it finds no candidate, remove at most one
+    // syntactic extension from the final component of both sides and compare once more. A leading
+    // dot, trailing dot, and extensionless component remain unchanged; directory components remain.
+    NormalizedExactThenOneTerminalExtensionElision,
+};
+
 // Non-hot-reloadable, immutable level-scoped locator store. It weakly binds to one
 // GameDataService source identity and owns neither the service nor source bytes. Open inventories
 // only direct TDX members of the manifest's explicit texture sources; it does not traverse DATA
 // cells or nested containers. It provides no cache, async scheduling, renderer/GPU upload,
-// material/name binding, display-pixel expansion, palette/channel/swizzle policy, placement,
-// visibility, or draw semantics.
+// retail material/name binding, display-pixel expansion, palette/channel/swizzle policy,
+// placement, visibility, or draw semantics. Optional name lookup is purely lexical under the
+// explicit caller-selected project policy above.
 class LevelTextureStore final
 {
 public:
@@ -159,6 +173,21 @@ public:
     [[nodiscard]] std::expected<LevelTextureHandle, LevelTextureStoreError> HandleAt(
         std::size_t index) const noexcept;
     [[nodiscard]] const LevelTextureOperationUsage& open_usage() const noexcept;
+
+    // [any thread after Open(); immutable] Returns the normalized terminal container-member name
+    // stored at index. The view remains valid until the owning store is destroyed. It is a source
+    // member identifier only and does not assert that a material or retail system uses this name.
+    [[nodiscard]] std::expected<std::string_view, LevelTextureStoreError> TerminalMemberNameAt(
+        std::size_t index) const noexcept;
+
+    // [any thread after Open(); immutable] Normalizes the bounded query, then scans at most size()
+    // immutable locators under the explicit project policy. No source I/O occurs. A policy must be
+    // supplied at every call site; there is deliberately no implicit candidate transformation.
+    // Ambiguity is rejected rather than resolved by source or handle order. Diagnostics never
+    // include the query or a stored member name.
+    [[nodiscard]] std::expected<LevelTextureHandle, LevelTextureStoreError>
+    FindHandleByNameCandidate(
+        std::string_view texture_name, LevelTextureNameCandidatePolicy policy) const;
 
     // [any worker thread after Open(); reentrant and thread-safe] Validates the service binding,
     // weak store identity, and handle index before source I/O, then returns independently owned

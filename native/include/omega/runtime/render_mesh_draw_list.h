@@ -2,6 +2,7 @@
 
 #include "omega/asset/geometry_ir.h"
 #include "omega/runtime/render_mesh.h"
+#include "omega/runtime/render_texture.h"
 
 #include <array>
 #include <cstddef>
@@ -13,7 +14,7 @@
 
 namespace omega::runtime
 {
-inline constexpr std::size_t kMaximumRenderMeshDrawsPerFrame = 64U;
+inline constexpr std::size_t kMaximumRenderMeshDrawsPerFrame = 512U;
 
 // Project-owned constant mesh color. All byte combinations are valid and assign no retail material,
 // lighting, blending, or color-space semantics.
@@ -40,6 +41,12 @@ struct RenderMeshDrawCommand
     asset::Matrix4x4IR object_to_clip;
     RenderMeshColorRgba8 color;
     RenderMeshRasterMode raster_mode = RenderMeshRasterMode::Fill;
+    // Optional albedo texture sampled with the mesh's per-vertex UV attribute.
+    // A default (invalid) handle selects the flat solid-color mesh pipeline; a
+    // valid handle selects the textured pipeline when available (fail-soft to
+    // flat when unavailable). The caller keeps the referenced texture generation
+    // resident through synchronous consumption, matching mesh lifetime rules.
+    RenderTextureHandle texture{};
 
     friend constexpr bool operator==(
         const RenderMeshDrawCommand&, const RenderMeshDrawCommand&) noexcept = default;

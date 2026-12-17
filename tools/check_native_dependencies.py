@@ -199,6 +199,7 @@ class ModuleRule:
     name: str
     allowed_omega_modules: frozenset[str]
     platform_neutral: bool = False
+    forbidden_external_prefixes: tuple[str, ...] = ()
 
 
 # Keep platform-header exceptions exact and local to the translation unit that
@@ -258,8 +259,15 @@ _ASSET_EDGES = frozenset({"omega_assets"})
 _FRONTEND_EDGES = frozenset({"omega_frontend", "omega_assets"})
 _MEDIA_EDGES = frozenset({"omega_media", "omega_assets"})
 _SIMULATION_EDGES = frozenset({"omega_simulation", "omega_assets", "omega_core"})
-_GAMEPLAY_EDGES = frozenset({"omega_gameplay", "omega_simulation"})
+_GAMEPLAY_EDGES = frozenset(
+    {"omega_gameplay", "omega_simulation", "omega_assets"}
+)
 _MULTIPLAYER_EDGES = frozenset({"omega_multiplayer"})
+_MULTIPLAYER_NET_EDGES = frozenset({"omega_multiplayer_net", "omega_multiplayer"})
+_MP_NODE_EDGES = frozenset(
+    {"omega_mp_node", "omega_multiplayer_net", "omega_multiplayer"}
+)
+_FORBIDDEN_SDL_EXTERNAL_PREFIXES = ("sdl/", "sdl2/", "sdl3/", "sdl.h", "sdl_")
 _PERSISTENCE_EDGES = frozenset({"omega_persistence"})
 _PROFILES_EDGES = frozenset({"omega_profiles", "omega_persistence"})
 _PS2_COMPAT_EDGES = frozenset({"omega_ps2_compat"})
@@ -283,6 +291,9 @@ _FRONTEND_PRESENTATION_EDGES = frozenset(
 _CONTENT_EDGES = frozenset(
     {"omega_content", "omega_retail_formats", "omega_assets", "omega_core"}
 )
+_ASSETC_EDGES = frozenset(
+    {"omega_assetc", "omega_content", "omega_assets", "omega_core"}
+)
 _RUNTIME_EDGES = frozenset(
     {"omega_runtime", "omega_content", "omega_assets", "omega_core"}
 )
@@ -302,6 +313,8 @@ _APP_CORE_EDGES = frozenset(
         "omega_runtime",
         "omega_simulation",
         "omega_gameplay",
+        "omega_multiplayer",
+        "omega_multiplayer_net",
     }
 )
 _APP_HOST_EDGES = frozenset(
@@ -318,6 +331,18 @@ _APP_HOST_EDGES = frozenset(
 # path, module-syntax, PCSX2, and filesystem safety checks, but intentionally do
 # not receive shipping-library module-edge restrictions.
 MODULE_RULES = (
+    ModuleRule(
+        "native/apps/omega_assetc/",
+        "omega_assetc",
+        _ASSETC_EDGES,
+        platform_neutral=True,
+    ),
+    ModuleRule(
+        "native/apps/omega_mp_node/",
+        "omega_mp_node",
+        _MP_NODE_EDGES,
+        platform_neutral=True,
+    ),
     ModuleRule("native/apps/openomega/sdl_", "omega_sdl_backend", _SDL_EDGES),
     ModuleRule("native/apps/openomega/", "openomega", _APP_CORE_EDGES),
     ModuleRule(
@@ -357,7 +382,26 @@ MODULE_RULES = (
         platform_neutral=True,
     ),
     ModuleRule(
+        "native/include/omega/multiplayer_net/",
+        "omega_multiplayer_net",
+        _MULTIPLAYER_NET_EDGES,
+        platform_neutral=True,
+    ),
+    ModuleRule(
+        "native/src/multiplayer_net/",
+        "omega_multiplayer_net",
+        _MULTIPLAYER_NET_EDGES,
+        platform_neutral=False,
+        forbidden_external_prefixes=_FORBIDDEN_SDL_EXTERNAL_PREFIXES,
+    ),
+    ModuleRule(
         "native/include/omega/multiplayer/",
+        "omega_multiplayer",
+        _MULTIPLAYER_EDGES,
+        platform_neutral=True,
+    ),
+    ModuleRule(
+        "native/src/multiplayer/",
         "omega_multiplayer",
         _MULTIPLAYER_EDGES,
         platform_neutral=True,
@@ -564,6 +608,7 @@ PROJECT_HEADER_MODULES = (
     ("omega/frontend_presentation/", "omega_frontend_presentation"),
     ("omega/frontend/", "omega_frontend"),
     ("omega/gameplay/", "omega_gameplay"),
+    ("omega/multiplayer_net/", "omega_multiplayer_net"),
     ("omega/multiplayer/", "omega_multiplayer"),
     ("omega/profiles/", "omega_profiles"),
     ("omega/persistence/", "omega_persistence"),
@@ -1029,6 +1074,17 @@ def check_include(
                 f"{rule.name} includes unresolved local header <{include}>",
             )
         return None
+
+    if rule is not None and rule.forbidden_external_prefixes:
+        if any(
+            include_lower.startswith(prefix)
+            for prefix in rule.forbidden_external_prefixes
+        ):
+            return _format_error(
+                relative_path,
+                line_number,
+                f"{rule.name} includes forbidden external header <{include}>",
+            )
 
     if rule is not None and rule.platform_neutral:
         if delimiter == "<" and normalized in STANDARD_LIBRARY_HEADERS:

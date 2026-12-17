@@ -1,6 +1,7 @@
 #include "omega/archive/hog_archive.h"
 
 #include "asset_commands.h"
+#include "asset_recon_commands.h"
 #include "front_end_screen_survey_commands.h"
 #include "frontend_envelope_commands.h"
 #include "level_texture_commands.h"
@@ -51,7 +52,16 @@ void PrintUsage()
               << "  omega_tool asset-service-verify-tree <root>\n"
               << "  omega_tool asset-metadata-verify-tree <root>\n"
               << "  omega_tool frontend-envelope-coverage-verify-tree <root>\n"
-              << "  omega_tool front-end-screen-survey <root>\n";
+              << "  omega_tool front-end-screen-survey <root>\n"
+              << "  omega_tool asset-recon-tree <root> [--private-jsonl <path>]\n"
+              << "  omega_tool asset-recon-iso <iso> [--private-jsonl <path>]\n"
+              << "  omega_tool iso-list-levels <iso>\n"
+              << "  omega_tool vum-visual-inspect-file <path>\n"
+              << "  omega_tool vum-visual-export-glb <path> --out-dir <dir>\n"
+              << "  omega_tool pop-objects-inspect-file <path>\n"
+              << "  omega_tool export-ooscene-glb <scene.ooscene> --out-dir <dir>\n"
+              << "  omega_tool inspect-ooscene <scene.ooscene>\n"
+              << "  omega_tool validate-glb <file.glb>\n";
 }
 
 [[nodiscard]] std::optional<std::uint64_t> CheckedAdd(
@@ -405,13 +415,62 @@ int HogVerifyNestedTree(const std::filesystem::path& root)
 // functions. main() below is this process's true top-level containment boundary.
 int RunMain(const int argc, char** argv)
 {
-    if (argc != 3)
+    if (argc < 3)
     {
         PrintUsage();
         return 64;
     }
 
     const std::string_view command(argv[1]);
+    if (command == "asset-recon-tree")
+    {
+        if (argc == 3)
+            return omega::tool::AssetReconTree(argv[2], std::nullopt);
+        if (argc == 5 && std::string_view(argv[3]) == "--private-jsonl")
+            return omega::tool::AssetReconTree(argv[2], std::filesystem::path(argv[4]));
+        PrintUsage();
+        return 64;
+    }
+    if (command == "asset-recon-iso")
+    {
+        if (argc == 3)
+            return omega::tool::AssetReconIso(argv[2], std::nullopt);
+        if (argc == 5 && std::string_view(argv[3]) == "--private-jsonl")
+            return omega::tool::AssetReconIso(argv[2], std::filesystem::path(argv[4]));
+        PrintUsage();
+        return 64;
+    }
+    if (command == "export-ooscene-glb")
+    {
+        if (argc == 5 && std::string_view(argv[3]) == "--out-dir")
+            return omega::tool::ExportOosceneGlb(argv[2], argv[4]);
+        PrintUsage();
+        return 64;
+    }
+    if (command == "vum-visual-export-glb")
+    {
+        if (argc == 5 && std::string_view(argv[3]) == "--out-dir")
+            return omega::tool::VumVisualExportGlb(argv[2], argv[4]);
+        PrintUsage();
+        return 64;
+    }
+
+    if (argc != 3)
+    {
+        PrintUsage();
+        return 64;
+    }
+
+    if (command == "vum-visual-inspect-file")
+        return omega::tool::VumVisualInspectFile(argv[2]);
+    if (command == "pop-objects-inspect-file")
+        return omega::tool::PopObjectsInspectFile(argv[2]);
+    if (command == "inspect-ooscene")
+        return omega::tool::InspectOosceneFile(argv[2]);
+    if (command == "validate-glb")
+        return omega::tool::ValidateGlbFile(argv[2]);
+    if (command == "iso-list-levels")
+        return omega::tool::IsoListLevels(argv[2]);
     if (command == "hog-info")
         return HogInfo(argv[2]);
     if (command == "hog-verify-tree")

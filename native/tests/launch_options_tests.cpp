@@ -57,10 +57,17 @@ int LaunchOptionsFailureCount()
               defaults->screenshot_frame == -1 && !defaults->data_root &&
               !defaults->level_code && !defaults->opening_movie_path &&
               !defaults->opening_movie_member &&
+              !defaults->cooked_package_path &&
               !defaults->config_path &&
+              !defaults->input_profile_path &&
               defaults->config_overrides.empty() && !defaults->capture_run &&
               !defaults->replay_capture && !defaults->probe_only &&
               !defaults->start_diagnostic_play &&
+              !defaults->canonical_level_view &&
+              !defaults->sandbox_3d &&
+              !defaults->mp_host_port &&
+              !defaults->mp_join_target &&
+              !defaults->mp_player_name &&
               defaults->front_end_presentation_mode ==
                   omega::runtime::FrontEndPresentationMode::RetailRequired &&
               !defaults->show_help,
@@ -102,6 +109,413 @@ int LaunchOptionsFailureCount()
               diagnostic_screenshot->screenshot_frame == 1 &&
               diagnostic_screenshot->frame_limit == 1,
         "the typed diagnostic start composes with its intended headless screenshot route");
+
+    auto canonical_view =
+        Parse({"--developer-diagnostics", "--canonical-level-view"});
+    Check(canonical_view && canonical_view->canonical_level_view &&
+              canonical_view->front_end_presentation_mode ==
+                  omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        "canonical level view requires and composes with developer diagnostics");
+    auto canonical_view_start = Parse({"--developer-diagnostics",
+        "--start-diagnostic-play", "--canonical-level-view", "--frames=1"});
+    Check(canonical_view_start && canonical_view_start->canonical_level_view &&
+              canonical_view_start->start_diagnostic_play &&
+              canonical_view_start->frame_limit == 1,
+        "canonical level view composes with direct diagnostic play launch");
+    CheckError(Parse({"--canonical-level-view", "--developer-diagnostics",
+                         "--canonical-level-view"}),
+        "--canonical-level-view may be specified only once",
+        "canonical level view is an exact once-only launch token");
+    CheckError(Parse({"--canonical-level-view"}),
+        "--canonical-level-view requires --developer-diagnostics",
+        "retail-required launch rejects canonical level view fail-closed");
+    CheckError(Parse({"--canonical-level-view=true", "--developer-diagnostics"}),
+        "unknown option: --canonical-level-view",
+        "canonical level view is an exact boolean token without an attached value");
+    CheckError(Parse({"--probe-only", "--canonical-level-view",
+                         "--developer-diagnostics"}),
+        "--probe-only cannot be combined with --canonical-level-view",
+        "headless probing cannot enable canonical level view");
+    CheckError(Parse({"--developer-diagnostics", "--canonical-level-view",
+                         "--probe-only"}),
+        "--probe-only cannot be combined with --canonical-level-view",
+        "canonical level view and probe remain mutually exclusive in reverse order");
+    CheckError(Parse({"--developer-diagnostics", "--canonical-level-view",
+                         "--capture-run", "--frames=1"}),
+        "--canonical-level-view cannot be combined with --capture-run",
+        "deterministic capture rejects canonical level view");
+    CheckError(Parse({"--replay-capture", "--frames=1", "--capture-run",
+                         "--canonical-level-view", "--developer-diagnostics"}),
+        "--canonical-level-view cannot be combined with --capture-run",
+        "capture replay rejects canonical level view in reverse option order");
+    CheckError(Parse({"--canonical-level-view", "--developer-diagnostics",
+                         "--help"}),
+        "--help cannot be combined with other options",
+        "standalone help cannot mask canonical level view");
+
+    auto sandbox_3d = Parse({"--developer-diagnostics", "--3d-sandbox"});
+    Check(sandbox_3d && sandbox_3d->sandbox_3d &&
+              !sandbox_3d->canonical_level_view &&
+              sandbox_3d->front_end_presentation_mode ==
+                  omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        "3D sandbox requires and composes with developer diagnostics");
+    auto sandbox_3d_start = Parse({"--developer-diagnostics",
+        "--start-diagnostic-play", "--3d-sandbox", "--frames=1"});
+    Check(sandbox_3d_start && sandbox_3d_start->sandbox_3d &&
+              sandbox_3d_start->start_diagnostic_play &&
+              sandbox_3d_start->frame_limit == 1,
+        "3D sandbox composes with direct diagnostic play launch");
+    CheckError(Parse({"--3d-sandbox", "--developer-diagnostics",
+                         "--3d-sandbox"}),
+        "--3d-sandbox may be specified only once",
+        "3D sandbox is an exact once-only launch token");
+    CheckError(Parse({"--3d-sandbox"}),
+        "--3d-sandbox requires --developer-diagnostics",
+        "retail-required launch rejects 3D sandbox fail-closed");
+    CheckError(Parse({"--3d-sandbox=true", "--developer-diagnostics"}),
+        "unknown option: --3d-sandbox",
+        "3D sandbox is an exact boolean token without an attached value");
+    CheckError(Parse({"--probe-only", "--3d-sandbox",
+                         "--developer-diagnostics"}),
+        "--probe-only cannot be combined with --3d-sandbox",
+        "headless probing cannot enable 3D sandbox");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--probe-only"}),
+        "--probe-only cannot be combined with --3d-sandbox",
+        "3D sandbox and probe remain mutually exclusive in reverse order");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--capture-run", "--frames=1"}),
+        "--3d-sandbox cannot be combined with --capture-run",
+        "deterministic capture rejects 3D sandbox");
+    CheckError(Parse({"--replay-capture", "--frames=1", "--capture-run",
+                         "--3d-sandbox", "--developer-diagnostics"}),
+        "--3d-sandbox cannot be combined with --capture-run",
+        "capture replay rejects 3D sandbox in reverse option order");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--canonical-level-view"}),
+        "--3d-sandbox cannot be combined with --canonical-level-view",
+        "3D sandbox and canonical level view are mutually exclusive");
+    CheckError(Parse({"--canonical-level-view", "--3d-sandbox",
+                         "--developer-diagnostics"}),
+        "--3d-sandbox cannot be combined with --canonical-level-view",
+        "canonical level view and 3D sandbox remain mutually exclusive in reverse order");
+    CheckError(Parse({"--3d-sandbox", "--developer-diagnostics", "--help"}),
+        "--help cannot be combined with other options",
+        "standalone help cannot mask 3D sandbox");
+
+    auto cooked_sandbox = Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--cooked-package=D:/Synthetic/sandbox.oocook"});
+    Check(cooked_sandbox && cooked_sandbox->sandbox_3d &&
+              cooked_sandbox->cooked_package_path &&
+              cooked_sandbox->cooked_package_path->generic_string() ==
+                  "D:/Synthetic/sandbox.oocook",
+        "cooked package composes with --developer-diagnostics --3d-sandbox");
+    CheckError(Parse({"--cooked-package="}),
+        "--cooked-package requires a path",
+        "empty cooked package path is rejected");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--cooked-package=a.oocook", "--cooked-package=b.oocook"}),
+        "--cooked-package may be specified only once",
+        "duplicate cooked package options are rejected");
+    CheckSanitizedError(
+        Parse({"--cooked-package=C:/Private/secret.oocook"}),
+        "--cooked-package requires --developer-diagnostics",
+        {"C:/Private/secret.oocook"},
+        "retail-required launch rejects cooked package without echoing path");
+    CheckSanitizedError(
+        Parse({"--developer-diagnostics", "--cooked-package=C:/Private/secret.oocook"}),
+        "--cooked-package requires --3d-sandbox",
+        {"C:/Private/secret.oocook"},
+        "cooked package requires --3d-sandbox without echoing path");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--probe-only",
+                         "--cooked-package=a.oocook"}),
+        "--probe-only cannot be combined with --3d-sandbox",
+        "probe-only rejects 3D sandbox with cooked package");
+    CheckError(Parse({"--probe-only", "--cooked-package=a.oocook"}),
+        "--probe-only cannot be combined with --cooked-package",
+        "probe-only rejects cooked package directly");
+    CheckError(Parse({"--developer-diagnostics", "--capture-run", "--frames=1",
+                         "--cooked-package=a.oocook"}),
+        "--cooked-package cannot be combined with --capture-run",
+        "capture-run rejects cooked package");
+    CheckError(Parse({"--developer-diagnostics", "--canonical-level-view",
+                         "--cooked-package=a.oocook"}),
+        "--cooked-package cannot be combined with --canonical-level-view",
+        "canonical-level-view rejects cooked package");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--data-root=A", "--cooked-package=a.oocook"}),
+        "--cooked-package cannot be combined with --data-root",
+        "cooked package is mutually exclusive with --data-root");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--data-root=A", "--level=minsk", "--cooked-package=a.oocook"}),
+        "--cooked-package cannot be combined with --level",
+        "cooked package is mutually exclusive with --level");
+
+    auto mp_host_default =
+        Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host"});
+    Check(mp_host_default && mp_host_default->sandbox_3d &&
+              mp_host_default->mp_host_port ==
+                  omega::runtime::kDefaultMpHostPort &&
+              !mp_host_default->mp_join_target,
+        "--mp-host defaults to UDP port 27960 inside --developer-diagnostics --3d-sandbox");
+    auto mp_host_custom = Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--mp-host=28123", "--cooked-package=D:/Synthetic/sandbox.oocook"});
+    Check(mp_host_custom && mp_host_custom->mp_host_port == 28123U &&
+              mp_host_custom->cooked_package_path.has_value(),
+        "--mp-host=PORT composes with --3d-sandbox and --cooked-package");
+    auto mp_host_min =
+        Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host=1"});
+    Check(mp_host_min && mp_host_min->mp_host_port == 1U,
+        "--mp-host accepts minimum port 1");
+    auto mp_host_max =
+        Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host=65535"});
+    Check(mp_host_max && mp_host_max->mp_host_port == 65535U,
+        "--mp-host accepts maximum port 65535");
+
+    auto mp_join_loopback = Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--mp-join=127.0.0.1:27960"});
+    Check(mp_join_loopback && !mp_join_loopback->mp_host_port &&
+              mp_join_loopback->mp_join_target &&
+              mp_join_loopback->mp_join_target->ipv4_octets ==
+                  std::array<std::uint8_t, 4U>{127U, 0U, 0U, 1U} &&
+              mp_join_loopback->mp_join_target->port == 27960U &&
+              mp_join_loopback->mp_join_target->CanonicalHost() == "127.0.0.1",
+        "--mp-join parses canonical loopback IPv4 and port");
+    auto mp_join_lan = Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--mp-join=192.168.10.42:65535"});
+    Check(mp_join_lan && mp_join_lan->mp_join_target &&
+              mp_join_lan->mp_join_target->ipv4_octets ==
+                  std::array<std::uint8_t, 4U>{192U, 168U, 10U, 42U} &&
+              mp_join_lan->mp_join_target->port == 65535U &&
+              mp_join_lan->mp_join_target->CanonicalHost() == "192.168.10.42",
+        "--mp-join parses canonical LAN IPv4 and port 65535");
+
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                         "--mp-host"}),
+        "--mp-host may be specified only once",
+        "duplicate bare --mp-host is rejected");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                         "--mp-host=28000"}),
+        "--mp-host may be specified only once",
+        "bare --mp-host followed by --mp-host=PORT is rejected");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--mp-host=28000", "--mp-host"}),
+        "--mp-host may be specified only once",
+        "--mp-host=PORT followed by bare --mp-host is rejected");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--mp-join=127.0.0.1:27960",
+                         "--mp-join=127.0.0.1:27961"}),
+        "--mp-join may be specified only once",
+        "duplicate --mp-join is rejected");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-join"}),
+        "unknown option: --mp-join",
+        "bare --mp-join without value is rejected");
+
+    constexpr std::string_view mp_host_port_error =
+        "--mp-host requires a port in the range 1..65535";
+    const std::array<std::string_view, 14U> invalid_mp_host_args = {
+        "--mp-host=",
+        "--mp-host=0",
+        "--mp-host=00",
+        "--mp-host=01",
+        "--mp-host=027960",
+        "--mp-host=65536",
+        "--mp-host=4294967297",
+        "--mp-host=99999999999999999999",
+        "--mp-host=-1",
+        "--mp-host=+27960",
+        "--mp-host= 27960",
+        "--mp-host=27960 ",
+        "--mp-host=27960\x7f",
+        "--mp-host=PrivateSecretPort",
+    };
+    for (const std::string_view bad_arg : invalid_mp_host_args)
+    {
+        CheckSanitizedError(
+            Parse({"--developer-diagnostics", "--3d-sandbox", bad_arg}),
+            mp_host_port_error, {"PrivateSecretPort", "4294967297"},
+            "invalid --mp-host port is rejected without echoing value");
+    }
+
+    constexpr std::string_view mp_join_error =
+        "--mp-join requires a valid IPv4 HOST:PORT with port in the range 1..65535";
+    const std::array<std::string_view, 22U> invalid_mp_join_args = {
+        "--mp-join=",
+        "--mp-join=:27960",
+        "--mp-join=127.0.0.1",
+        "--mp-join=127.0.0.1:",
+        "--mp-join=127.0.0.1:0",
+        "--mp-join=127.0.0.1:01",
+        "--mp-join=127.0.0.1:65536",
+        "--mp-join=127.0.0.1:4294967297",
+        "--mp-join=127.00.0.1:27960",
+        "--mp-join=01.0.0.1:27960",
+        "--mp-join=256.0.0.1:27960",
+        "--mp-join=127.0.1:27960",
+        "--mp-join=127.0.0.1.2:27960",
+        "--mp-join=127.0.0.1:27960:1",
+        "--mp-join= 127.0.0.1:27960",
+        "--mp-join=127.0.0.1:27960 ",
+        "--mp-join=127.0.0.1:27960\n",
+        "--mp-join=127.0.0.1:27960\x7f",
+        "--mp-join=PrivateHost.internal:27960",
+        "--mp-join=0.0.0.0:27960",
+        "--mp-join=255.255.255.255:27960",
+        "--mp-join=224.0.0.1:27960",
+    };
+    for (const std::string_view bad_arg : invalid_mp_join_args)
+    {
+        CheckSanitizedError(
+            Parse({"--developer-diagnostics", "--3d-sandbox", bad_arg}),
+            mp_join_error, {"PrivateHost.internal", "4294967297"},
+            "invalid --mp-join endpoint is rejected without echoing value");
+    }
+
+    CheckError(Parse({"--mp-host"}),
+        "--mp-host requires --developer-diagnostics",
+        "--mp-host requires --developer-diagnostics");
+    CheckError(Parse({"--developer-diagnostics", "--mp-host"}),
+        "--mp-host requires --3d-sandbox",
+        "--mp-host requires --3d-sandbox");
+    CheckError(Parse({"--mp-join=127.0.0.1:27960"}),
+        "--mp-join requires --developer-diagnostics",
+        "--mp-join requires --developer-diagnostics");
+    CheckError(
+        Parse({"--developer-diagnostics", "--mp-join=127.0.0.1:27960"}),
+        "--mp-join requires --3d-sandbox",
+        "--mp-join requires --3d-sandbox");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                         "--mp-join=127.0.0.1:27960"}),
+        "--mp-host and --mp-join are mutually exclusive",
+        "--mp-host and --mp-join are mutually exclusive");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--mp-join=127.0.0.1:27960", "--mp-host=28000"}),
+        "--mp-host and --mp-join are mutually exclusive",
+        "--mp-join and --mp-host remain mutually exclusive in reverse order");
+    CheckError(Parse({"--probe-only", "--mp-host"}),
+        "--probe-only cannot be combined with --mp-host",
+        "--probe-only rejects --mp-host");
+    CheckError(Parse({"--probe-only", "--mp-join=127.0.0.1:27960"}),
+        "--probe-only cannot be combined with --mp-join",
+        "--probe-only rejects --mp-join");
+    CheckError(Parse({"--developer-diagnostics", "--capture-run", "--frames=1",
+                         "--mp-host"}),
+        "--mp-host cannot be combined with --capture-run",
+        "--capture-run rejects --mp-host");
+    CheckError(Parse({"--developer-diagnostics", "--capture-run", "--frames=1",
+                         "--mp-join=127.0.0.1:27960"}),
+        "--mp-join cannot be combined with --capture-run",
+        "--capture-run rejects --mp-join");
+    CheckError(Parse({"--developer-diagnostics", "--canonical-level-view",
+                         "--mp-host"}),
+        "--mp-host cannot be combined with --canonical-level-view",
+        "--canonical-level-view rejects --mp-host");
+    CheckError(Parse({"--developer-diagnostics", "--canonical-level-view",
+                         "--mp-join=127.0.0.1:27960"}),
+        "--mp-join cannot be combined with --canonical-level-view",
+        "--canonical-level-view rejects --mp-join");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                         "--help"}),
+        "--help cannot be combined with other options",
+        "standalone help cannot mask --mp-host");
+
+    // --input-profile=PATH tests
+    auto with_input_profile =
+        Parse({"--input-profile=D:/Synthetic/input_bindings.cfg"});
+    Check(with_input_profile && with_input_profile->input_profile_path &&
+              with_input_profile->input_profile_path->generic_string() ==
+                  "D:/Synthetic/input_bindings.cfg",
+        "--input-profile preserves valid path without filesystem access");
+    auto sandbox_with_input_profile = Parse({"--developer-diagnostics",
+        "--3d-sandbox", "--input-profile=D:/Synthetic/custom.cfg",
+        "--mp-host=28123", "--mp-name=Agent_01-X"});
+    Check(sandbox_with_input_profile &&
+              sandbox_with_input_profile->input_profile_path &&
+              sandbox_with_input_profile->mp_host_port == 28123U &&
+              sandbox_with_input_profile->mp_player_name == "Agent_01-X",
+        "--input-profile and --mp-name compose with --mp-host");
+    auto join_with_mp_name = Parse({"--developer-diagnostics", "--3d-sandbox",
+        "--mp-join=127.0.0.1:27960", "--mp-name=Bravo24CharsMaxName_1234"});
+    Check(join_with_mp_name && join_with_mp_name->mp_join_target &&
+              join_with_mp_name->mp_player_name == "Bravo24CharsMaxName_1234",
+        "--mp-name accepts exact 24-character sanitized name with --mp-join");
+    CheckError(Parse({"--input-profile"}),
+        "unknown option: --input-profile",
+        "bare --input-profile without value is rejected");
+    CheckError(Parse({"--input-profile=a.cfg", "--input-profile=b.cfg"}),
+        "--input-profile may be specified only once",
+        "duplicate --input-profile is rejected");
+    CheckSanitizedError(Parse({"--input-profile="}),
+        "--input-profile requires a valid path", {},
+        "empty --input-profile is rejected");
+    CheckSanitizedError(
+        Parse({"--input-profile=C:/Private/secret\n.cfg"}),
+        "--input-profile requires a valid path", {"C:/Private/secret"},
+        "--input-profile rejects newline control char without echoing path");
+    CheckSanitizedError(
+        Parse({"--input-profile=C:/Private/secret\x7f.cfg"}),
+        "--input-profile requires a valid path", {"C:/Private/secret"},
+        "--input-profile rejects DEL control char without echoing path");
+    {
+        const std::string oversized_input_profile =
+            "--input-profile=" +
+            std::string(omega::runtime::kMaxLaunchInputProfilePathBytes + 1U, 'a');
+        const std::array oversized_args{std::string_view(oversized_input_profile)};
+        CheckSanitizedError(omega::runtime::ParseLaunchOptions(oversized_args),
+            "--input-profile requires a valid path", {"aaaaaaaa"},
+            "--input-profile rejects paths above 4096-byte ceiling without echo");
+    }
+    CheckError(Parse({"--probe-only", "--input-profile=custom.cfg"}),
+        "--probe-only cannot be combined with --input-profile",
+        "--probe-only rejects --input-profile");
+
+    // --mp-name=NAME tests
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                         "--mp-name"}),
+        "unknown option: --mp-name",
+        "bare --mp-name without value is rejected");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                         "--mp-name=Alpha", "--mp-name=Bravo"}),
+        "--mp-name may be specified only once",
+        "duplicate --mp-name is rejected");
+    constexpr std::string_view mp_name_error =
+        "--mp-name requires 1..24 characters from [A-Za-z0-9_-]";
+    const std::array<std::string_view, 8U> invalid_mp_name_args = {
+        "--mp-name=",
+        "--mp-name=TwentyFiveCharactersLong1",
+        "--mp-name=Bad Space",
+        "--mp-name=Bad.Dot",
+        "--mp-name=Bad/Slash",
+        "--mp-name=PrivateSecret!",
+        "--mp-name=Ctrl\nName",
+        "--mp-name=Del\x7fName",
+    };
+    for (const std::string_view bad_name : invalid_mp_name_args)
+    {
+        CheckSanitizedError(
+            Parse({"--developer-diagnostics", "--3d-sandbox", "--mp-host",
+                bad_name}),
+            mp_name_error, {"PrivateSecret", "TwentyFiveCharactersLong1"},
+            "invalid --mp-name is rejected without echoing value");
+    }
+    CheckError(Parse({"--mp-name=Alpha"}),
+        "--mp-name requires --mp-host or --mp-join",
+        "--mp-name alone requires --mp-host or --mp-join");
+    CheckError(Parse({"--developer-diagnostics", "--3d-sandbox",
+                         "--mp-name=Alpha"}),
+        "--mp-name requires --mp-host or --mp-join",
+        "--mp-name in 3d-sandbox still requires --mp-host or --mp-join");
+    CheckError(Parse({"--probe-only", "--mp-name=Alpha"}),
+        "--probe-only cannot be combined with --mp-name",
+        "--probe-only rejects --mp-name");
+    CheckError(Parse({"--developer-diagnostics", "--capture-run", "--frames=1",
+                         "--mp-name=Alpha"}),
+        "--mp-name cannot be combined with --capture-run",
+        "--capture-run rejects --mp-name");
+    CheckError(Parse({"--developer-diagnostics", "--canonical-level-view",
+                         "--mp-name=Alpha"}),
+        "--mp-name cannot be combined with --canonical-level-view",
+        "--canonical-level-view rejects --mp-name");
 
     auto content = Parse({"--data-root=D:/Owned Game", "--level=minsk", "--probe-only"});
     Check(content && content->frame_limit == -1 && content->data_root &&
@@ -493,12 +907,14 @@ int LaunchOptionsFailureCount()
 
     const std::string_view usage = omega::runtime::LaunchUsage();
     Check(usage == "usage: openomega [-h|--help]\n"
-                   "       openomega [--config=PATH] [--set=KEY=VALUE ...] "
+                   "       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] "
                    "[--frames=N [--capture-run [--replay-capture]]] "
                    "[--screenshot-frame=N] "
                    "[--data-root=PATH [--level=CODE]] [--probe-only] "
                    "[--opening-movie=PATH | --opening-movie-member=NAME] "
-                   "[--developer-diagnostics [--start-diagnostic-play]]\n",
-        "usage documents standalone help plus nested diagnostic, replay, and level dependencies");
+                   "[--developer-diagnostics [--start-diagnostic-play] "
+                   "[--canonical-level-view | --3d-sandbox [--cooked-package=PATH] "
+                   "[--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]\n",
+        "usage documents standalone help plus nested diagnostic, replay, level, input profile, and multiplayer dependencies");
     return failures;
 }

@@ -92,8 +92,9 @@ public:
     [[nodiscard]] std::expected<void, std::string> ReleaseTexture(
         const runtime::RenderTextureHandle& handle);
 
-    // [main/render thread] Synchronously uploads one renderer-neutral indexed triangle mesh. Both
-    // borrowed spans remain caller-owned and are retained only through command submission.
+    // [main/render thread] Synchronously uploads one renderer-neutral indexed triangle mesh. Every
+    // borrowed span remains caller-owned and is retained only through command submission. The UV
+    // span is optional (see RenderMeshUploadView) and must otherwise match the position count.
     [[nodiscard]] std::expected<runtime::RenderMeshHandle, std::string> UploadRenderMesh(
         runtime::RenderMeshUploadView upload);
 
@@ -123,6 +124,11 @@ public:
     [[nodiscard]] std::expected<
         std::vector<runtime::RenderClearColorRgba8>, std::string>
     CaptureFrameRgba8(const runtime::RenderFramePacket& packet);
+
+    // [main/render thread] Enables or disables SDL relative mouse mode on the host window.
+    // Returns false cleanly when headless or moved-from (no window).
+    bool SetRelativeMouseMode(bool enabled) noexcept;
+    [[nodiscard]] bool RelativeMouseMode() const noexcept;
 
     // [main/render thread] Aggregate-only snapshots; neither exposes a resource identity.
     [[nodiscard]] runtime::RenderTexturePoolSnapshot TextureSnapshot() const noexcept;

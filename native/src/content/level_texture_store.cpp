@@ -463,6 +463,41 @@ DirectoryWorkspaceUpperBound(
     }
     return {};
 }
+
+[[nodiscard]] std::string_view TerminalMemberName(
+    const asset::SourceLocator& locator) noexcept
+{
+    return locator.hog_entries.empty() ? std::string_view{}
+                                       : std::string_view(locator.hog_entries.back());
+}
+
+[[nodiscard]] std::string_view StripOneTerminalExtension(
+    const std::string_view value) noexcept
+{
+    const std::size_t separator = value.rfind('/');
+    const std::size_t component_begin =
+        separator == std::string_view::npos ? 0U : separator + 1U;
+    const std::string_view final_component = value.substr(component_begin);
+    const std::size_t extension = final_component.rfind('.');
+    if (extension == std::string_view::npos || extension == 0U ||
+        extension + 1U == final_component.size())
+    {
+        return value;
+    }
+    return value.substr(0U, component_begin + extension);
+}
+
+[[nodiscard]] bool IsKnownNameCandidatePolicy(
+    const LevelTextureNameCandidatePolicy policy) noexcept
+{
+    switch (policy)
+    {
+    case LevelTextureNameCandidatePolicy::NormalizedExactTerminalMember:
+    case LevelTextureNameCandidatePolicy::NormalizedExactThenOneTerminalExtensionElision:
+        return true;
+    }
+    return false;
+}
 } // namespace
 
 struct LevelTextureStore::Impl
@@ -496,6 +531,8 @@ std::string_view LevelTextureStoreErrorCodeName(const LevelTextureStoreErrorCode
         return "foreign-service";
     case LevelTextureStoreErrorCode::InvalidHandle:
         return "invalid-handle";
+    case LevelTextureStoreErrorCode::NameNotFound:
+        return "name-not-found";
     }
     return "unknown";
 }
@@ -699,6 +736,70 @@ std::expected<LevelTextureHandle, LevelTextureStoreError> LevelTextureStore::Han
             .code = LevelTextureStoreErrorCode::InvalidHandle,
         });
     return LevelTextureHandle(impl_->store_identity, index);
+}
+
+std::expected<std::string_view, LevelTextureStoreError>
+LevelTextureStore::TerminalMemberNameAt(const std::size_t index) const noexcept
+{
+    if (!impl_ || index >= impl_->locators.size())
+        return std::unexpected(LevelTextureStoreError{
+            .code = LevelTextureStoreErrorCode::InvalidHandle,
+        });
+    return TerminalMemberName(impl_->locators[index]);
+}
+
+std::expected<LevelTextureHandle, LevelTextureStoreError>
+LevelTextureStore::FindHandleByNameCandidate(const std::string_view texture_name,
+    const LevelTextureNameCandidatePolicy policy) const
+{
+    if (!impl_)
+        return std::unexpected(Error(LevelTextureStoreErrorCode::InvalidHandle,
+            "level texture store is unavailable"));
+    if (!IsKnownNameCandidatePolicy(policy))
+        return std::unexpected(Error(LevelTextureStoreErrorCode::InvalidConfiguration,
+            "level texture name candidate policy is invalid"));
+
+    auto normalized = NormalizeName(texture_name, impl_->limits);
+    if (!normalized)
+        return std::unexpected(normalized.error());
+
+    const auto find_unique = [this](const auto& matches)
+        -> std::expected<std::optional<std::size_t>, LevelTextureStoreError>
+    {
+        std::optional<std::size_t> candidate;
+        for (std::size_t index = 0; index < impl_->locators.size(); ++index)
+        {
+            if (!matches(TerminalMemberName(impl_->locators[index])))
+                continue;
+            if (candidate)
+                return std::unexpected(Error(LevelTextureStoreErrorCode::DuplicateReference,
+                    "level texture name has multiple candidates"));
+            candidate = index;
+        }
+        return candidate;
+    };
+
+    auto exact = find_unique(
+        [&normalized](const std::string_view member) { return member == *normalized; });
+    if (!exact)
+        return std::unexpected(exact.error());
+    if (*exact)
+        return HandleAt(**exact);
+
+    if (policy == LevelTextureNameCandidatePolicy::NormalizedExactThenOneTerminalExtensionElision)
+    {
+        const std::string_view elided_query = StripOneTerminalExtension(*normalized);
+        auto elided = find_unique([elided_query](const std::string_view member) {
+            return StripOneTerminalExtension(member) == elided_query;
+        });
+        if (!elided)
+            return std::unexpected(elided.error());
+        if (*elided)
+            return HandleAt(**elided);
+    }
+
+    return std::unexpected(Error(LevelTextureStoreErrorCode::NameNotFound,
+        "level texture name has no candidate"));
 }
 
 const LevelTextureOperationUsage& LevelTextureStore::open_usage() const noexcept

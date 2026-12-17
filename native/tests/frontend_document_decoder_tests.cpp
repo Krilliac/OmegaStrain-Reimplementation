@@ -448,6 +448,30 @@ int main() {
         "GUI decodes a generated recursive frontend document");
   if (gui_measured) {
     const auto &root = gui_measured->document.root;
+    const std::vector<omega::asset::FrontendWidgetActionIR> expected_root_actions{
+        {.identifier = "wake",
+         .mode = omega::asset::FrontendTimelineActionMode::Immediate,
+         .start_tick = 2,
+         .end_tick = 9},
+    };
+    const std::vector<omega::asset::FrontendWidgetActionIR>
+        expected_child0_actions{
+            {.identifier = "gain_focus",
+             .mode = omega::asset::FrontendTimelineActionMode::TransitionFlag1,
+             .start_tick = 10,
+             .end_tick = 20},
+            {.identifier = "activate",
+             .mode = omega::asset::FrontendTimelineActionMode::TransitionFlag0,
+             .start_tick = 0,
+             .end_tick = 42},
+        };
+    const std::vector<omega::asset::FrontendWidgetActionIR>
+        expected_child1_actions{
+            {.identifier = "refresh",
+             .mode = omega::asset::FrontendTimelineActionMode::Immediate,
+             .start_tick = 7,
+             .end_tick = 11},
+        };
     Check(
         root.kind == omega::asset::FrontendWidgetKind::Container &&
             root.identifier == "title_root" &&
@@ -464,14 +488,7 @@ int main() {
             root.binding->resource_reference == "root_visual" &&
             root.binding->transform_values[0] == 10.0F &&
             root.binding->transform_values[11] == 21.0F &&
-            root.binding->actions ==
-                std::vector<omega::asset::FrontendWidgetActionIR>{{
-                    .identifier = "wake",
-                    .mode =
-                        omega::asset::FrontendTimelineActionMode::Immediate,
-                    .start_tick = 2,
-                    .end_tick = 9,
-                }},
+            root.binding->actions == expected_root_actions,
         "GUI retains named rectangle, state, binding, finite transform, and "
         "source-order action fields");
     Check(
@@ -498,19 +515,7 @@ int main() {
             root.children[0].text_alignment ==
                 omega::asset::FrontendTextAlignment::Center &&
             root.children[0].binding &&
-            root.children[0].binding->actions ==
-                std::vector<omega::asset::FrontendWidgetActionIR>{
-                    {.identifier = "gain_focus",
-                     .mode =
-                         omega::asset::FrontendTimelineActionMode::
-                             TransitionFlag1,
-                     .start_tick = 10,
-                     .end_tick = 20},
-                    {.identifier = "activate",
-                     .mode = omega::asset::FrontendTimelineActionMode::
-                         TransitionFlag0,
-                     .start_tick = 0,
-                     .end_tick = 42}} &&
+            root.children[0].binding->actions == expected_child0_actions &&
             root.children[1].kind == omega::asset::FrontendWidgetKind::Text &&
             root.children[1].identifier == "agent_status" &&
             !root.children[1].visible && root.children[1].enabled &&
@@ -527,14 +532,7 @@ int main() {
                 omega::asset::FrontendTextAlignment::Right &&
             root.children[1].binding &&
             root.children[1].binding->resource_reference == "status_visual" &&
-            root.children[1].binding->actions ==
-                std::vector<omega::asset::FrontendWidgetActionIR>{{
-                    .identifier = "refresh",
-                    .mode =
-                        omega::asset::FrontendTimelineActionMode::Immediate,
-                    .start_tick = 7,
-                    .end_tick = 11,
-                }} &&
+            root.children[1].binding->actions == expected_child1_actions &&
             root.children[2].kind ==
                 omega::asset::FrontendWidgetKind::CharacterDisplay &&
             root.children[2].visible && !root.children[2].enabled &&

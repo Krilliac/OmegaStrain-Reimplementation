@@ -11,9 +11,9 @@
 
 namespace omega::runtime
 {
-inline constexpr std::uint64_t kMaximumCanonicalLevelMeshesPerPage =
-    static_cast<std::uint64_t>(kMaximumRenderMeshDrawsPerFrame - 1U);
+inline constexpr std::uint64_t kMaximumCanonicalLevelMeshesPerPage = 63U;
 static_assert(kMaximumCanonicalLevelMeshesPerPage == 63U);
+static_assert(kMaximumCanonicalLevelMeshesPerPage < kMaximumRenderMeshDrawsPerFrame);
 
 struct CanonicalLevelRenderPageLimits
 {

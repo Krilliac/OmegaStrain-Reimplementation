@@ -48,8 +48,11 @@ option(OMEGA_RUN_GPU_SMOKE_TEST
 
 add_library(omega_core STATIC
     native/src/archive/hog_archive.cpp
+    native/src/asset/cooked_asset_container.cpp
+    native/src/asset/interchange_exporters.cpp
     native/src/asset/model_ir_validate.cpp
     native/src/asset/pop_terrain_index.cpp
+    native/src/asset/project_scene_source.cpp
     native/src/vfs/virtual_file_system.cpp
 )
 
@@ -64,16 +67,27 @@ add_library(omega_persistence STATIC
     native/src/persistence/native_save_path.cpp
     native/src/persistence/save_database.cpp
 )
-target_include_directories(omega_persistence PUBLIC native/include)
+target_include_directories(omega_persistence
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+        $<INSTALL_INTERFACE:include>
+)
 target_compile_features(omega_persistence PUBLIC cxx_std_23)
+add_library(OpenOmega::omega_persistence ALIAS omega_persistence)
 
 add_library(omega_profiles STATIC
+    native/src/profiles/campaign_progress.cpp
     native/src/profiles/character_catalog.cpp
     native/src/profiles/profile_catalog.cpp
 )
-target_include_directories(omega_profiles PUBLIC native/include)
+target_include_directories(omega_profiles
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+        $<INSTALL_INTERFACE:include>
+)
 target_link_libraries(omega_profiles PUBLIC omega_persistence)
 target_compile_features(omega_profiles PUBLIC cxx_std_23)
+add_library(OpenOmega::omega_profiles ALIAS omega_profiles)
 
 add_library(omega_ps2_compat STATIC
     native/src/compat/ps2_memory_card_export.cpp
@@ -84,8 +98,13 @@ target_include_directories(omega_ps2_compat PUBLIC native/include)
 target_compile_features(omega_ps2_compat PUBLIC cxx_std_23)
 
 add_library(omega_assets INTERFACE)
-target_include_directories(omega_assets INTERFACE native/include)
+target_include_directories(omega_assets
+    INTERFACE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+        $<INSTALL_INTERFACE:include>
+)
 target_compile_features(omega_assets INTERFACE cxx_std_23)
+add_library(OpenOmega::omega_assets ALIAS omega_assets)
 
 add_library(omega_frontend STATIC
     native/src/frontend/compositor_math.cpp
@@ -112,18 +131,92 @@ add_library(omega_simulation STATIC
     native/src/simulation/entity_registry.cpp
     native/src/simulation/simulation_world.cpp
 )
-target_include_directories(omega_simulation PUBLIC native/include)
+target_include_directories(omega_simulation
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+        $<INSTALL_INTERFACE:include>
+)
 target_compile_features(omega_simulation PUBLIC cxx_std_23)
+add_library(OpenOmega::omega_simulation ALIAS omega_simulation)
+
+add_library(omega_multiplayer STATIC
+    native/src/multiplayer/mp_coop_events.cpp
+    native/src/multiplayer/mp_lobby_controller.cpp
+    native/src/multiplayer/mp_protocol.cpp
+    native/src/multiplayer/mp_sandbox_sync.cpp
+    native/src/multiplayer/mp_session.cpp
+)
+target_include_directories(omega_multiplayer PUBLIC native/include)
+target_compile_features(omega_multiplayer PUBLIC cxx_std_23)
+if(MSVC)
+    target_compile_options(omega_multiplayer PRIVATE
+        /W4
+        /WX
+        /permissive-
+        /Zc:__cplusplus
+        /Zc:preprocessor
+        /utf-8
+    )
+else()
+    target_compile_options(omega_multiplayer PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+    )
+endif()
+
+add_library(omega_multiplayer_net STATIC
+    native/src/multiplayer_net/mp_session_runner.cpp
+    native/src/multiplayer_net/mp_udp_transport.cpp
+)
+target_include_directories(omega_multiplayer_net PUBLIC native/include)
+target_link_libraries(omega_multiplayer_net PUBLIC omega_multiplayer)
+if(WIN32)
+    target_link_libraries(omega_multiplayer_net PRIVATE ws2_32)
+endif()
+target_compile_features(omega_multiplayer_net PUBLIC cxx_std_23)
+if(MSVC)
+    target_compile_options(omega_multiplayer_net PRIVATE
+        /W4
+        /WX
+        /permissive-
+        /Zc:__cplusplus
+        /Zc:preprocessor
+        /utf-8
+    )
+else()
+    target_compile_options(omega_multiplayer_net PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+    )
+endif()
 
 add_library(omega_gameplay STATIC
+    native/src/gameplay/character_controller.cpp
+    native/src/gameplay/combat.cpp
     native/src/gameplay/debug_locomotion.cpp
     native/src/gameplay/diagnostic_mission_lifecycle.cpp
     native/src/gameplay/diagnostic_proximity_trigger.cpp
     native/src/gameplay/diagnostic_target_fire.cpp
+    native/src/gameplay/inventory_loadout.cpp
+    native/src/gameplay/mission_graph.cpp
+    native/src/gameplay/mission_trigger.cpp
+    native/src/gameplay/npc_ai.cpp
+    native/src/gameplay/objective_tracker.cpp
+    native/src/gameplay/spatial_bvh.cpp
+    native/src/gameplay/stealth_cover.cpp
 )
-target_include_directories(omega_gameplay PUBLIC native/include)
-target_link_libraries(omega_gameplay PUBLIC omega_simulation)
+target_include_directories(omega_gameplay
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/native/include>
+        $<INSTALL_INTERFACE:include>
+)
+target_link_libraries(omega_gameplay PUBLIC omega_simulation omega_assets)
 target_compile_features(omega_gameplay PUBLIC cxx_std_23)
+add_library(OpenOmega::omega_gameplay ALIAS omega_gameplay)
 
 add_library(omega_retail_formats STATIC
     native/src/retail/col_spatial_mesh_decoder.cpp
@@ -136,6 +229,7 @@ add_library(omega_retail_formats STATIC
     native/src/retail/ie_envelope_descriptor.cpp
     native/src/retail/lpd_envelope_decoder.cpp
     native/src/retail/par_text_envelope_decoder.cpp
+    native/src/retail/pop_game_objects_decoder.cpp
     native/src/retail/pop_level_manifest_decoder.cpp
     native/src/retail/pop_post_terrain_hypothesis_descriptor.cpp
     native/src/retail/retail_string_table_decoder.cpp
@@ -151,6 +245,7 @@ add_library(omega_retail_formats STATIC
     native/src/retail/vum_layout_internal.cpp
     native/src/retail/vum_material_catalog_decoder.cpp
     native/src/retail/vum_render_payload_descriptor.cpp
+    native/src/retail/vum_visual_geometry_decoder.cpp
 )
 target_include_directories(omega_retail_formats PUBLIC native/include)
 target_link_libraries(omega_retail_formats PUBLIC omega_assets omega_core)
@@ -170,7 +265,10 @@ target_include_directories(omega_frontend_triangle_kernel PUBLIC native/include)
 target_compile_features(omega_frontend_triangle_kernel PUBLIC cxx_std_23)
 
 add_library(omega_content STATIC
+    native/src/content/asset_importer.cpp
+    native/src/content/asset_reconnaissance.cpp
     native/src/content/game_data_service.cpp
+    native/src/content/level_render_bridge.cpp
     native/src/content/level_texture_store.cpp
     native/src/content/model_member_source.cpp
     native/src/content/retail_level_table.cpp
@@ -186,6 +284,7 @@ add_library(omega_frontend_presentation STATIC
     native/src/frontend_presentation/retail_front_end_frame.cpp
     native/src/frontend_presentation/retail_frontend_timeline.cpp
     native/src/frontend_presentation/retail_frontend_texture_sampler.cpp
+    native/src/frontend_presentation/retail_mission_ring.cpp
     native/src/frontend_presentation/retail_title_compositor.cpp
 )
 target_include_directories(omega_frontend_presentation PUBLIC native/include)
@@ -196,19 +295,29 @@ target_link_libraries(omega_frontend_presentation
 target_compile_features(omega_frontend_presentation PUBLIC cxx_std_23)
 
 add_library(omega_runtime STATIC
+    native/src/runtime/animated_actor_mesh.cpp
+    native/src/runtime/animation_clip.cpp
     native/src/runtime/asset_service.cpp
+    native/src/runtime/audio_mix_stream.cpp
+    native/src/runtime/audio_mixer.cpp
+    native/src/runtime/cooked_sandbox_loader.cpp
     native/src/runtime/canonical_level_render_pages.cpp
     native/src/runtime/canonical_level_scene.cpp
     native/src/runtime/canonical_level_scene_materials.cpp
     native/src/runtime/canonical_level_view_camera.cpp
+    native/src/runtime/canonical_level_viewer.cpp
     native/src/runtime/diagnostic_actor_scene.cpp
     native/src/runtime/level_texture_topology_preview.cpp
     native/src/runtime/config_service.cpp
     native/src/runtime/content_startup.cpp
     native/src/runtime/content_startup_diagnostic.cpp
+    native/src/runtime/cooked_asset_cache.cpp
+    native/src/runtime/crash_recovery_sentinel.cpp
     native/src/runtime/frame_scheduler.cpp
+    native/src/runtime/frame_time_tracker.cpp
     native/src/runtime/front_end_presentation_gate.cpp
     native/src/runtime/input_trace.cpp
+    native/src/runtime/input_bindings.cpp
     native/src/runtime/input_tracker.cpp
     native/src/runtime/job_service.cpp
     native/src/runtime/launch_options.cpp
@@ -225,6 +334,7 @@ add_library(omega_runtime STATIC
     native/src/runtime/scheduler_elapsed_trace.cpp
     native/src/runtime/scene_structure_snapshot.cpp
     native/src/runtime/scene_transform.cpp
+    native/src/runtime/free_fly_camera.cpp
     native/src/runtime/spatial_diagnostic_scene.cpp
     native/src/runtime/spatial_debug_image.cpp
     native/src/runtime/tactical_menu_image.cpp
@@ -394,13 +504,20 @@ else()
 endif()
 
 add_library(omega_app_core STATIC
+    native/apps/openomega/briefing_controls_panel.cpp
     native/apps/openomega/front_end.cpp
     native/apps/openomega/run_capture.cpp
     native/apps/openomega/run_replay_session.cpp
 )
 target_include_directories(omega_app_core PUBLIC native/apps/openomega)
 target_link_libraries(omega_app_core
-    PUBLIC omega_profiles omega_runtime omega_simulation omega_gameplay)
+    PUBLIC
+        omega_profiles
+        omega_runtime
+        omega_simulation
+        omega_gameplay
+        omega_multiplayer_net
+)
 target_compile_features(omega_app_core PUBLIC cxx_std_23)
 if(MSVC)
     target_compile_options(omega_app_core PRIVATE
@@ -423,6 +540,7 @@ endif()
 
 add_executable(omega_tool
     native/apps/omega_tool/asset_commands.cpp
+    native/apps/omega_tool/asset_recon_commands.cpp
     native/apps/omega_tool/front_end_screen_survey_commands.cpp
     native/apps/omega_tool/front_end_screen_survey_report.cpp
     native/apps/omega_tool/frontend_envelope_commands.cpp
@@ -443,6 +561,48 @@ if(MSVC)
     target_compile_options(omega_tool PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
 else()
     target_compile_options(omega_tool PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+endif()
+
+add_executable(omega_assetc
+    native/apps/omega_assetc/assetc_commands.cpp
+    native/apps/omega_assetc/main.cpp
+)
+target_link_libraries(omega_assetc PRIVATE
+    omega_content
+    omega_core
+)
+target_compile_features(omega_assetc PRIVATE cxx_std_23)
+if(MSVC)
+    target_compile_options(omega_assetc PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+else()
+    target_compile_options(omega_assetc PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+endif()
+
+add_executable(omega_mp_node
+    native/apps/omega_mp_node/mp_node_cli.cpp
+    native/apps/omega_mp_node/main.cpp
+)
+target_link_libraries(omega_mp_node PRIVATE
+    omega_multiplayer_net
+    omega_multiplayer
+)
+target_compile_features(omega_mp_node PRIVATE cxx_std_23)
+if(MSVC)
+    target_compile_options(omega_mp_node PRIVATE
+        /W4
+        /WX
+        /permissive-
+        /Zc:__cplusplus
+        /Zc:preprocessor
+        /utf-8
+    )
+else()
+    target_compile_options(omega_mp_node PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+    )
 endif()
 
 if(OMEGA_BUILD_RUNTIME)
@@ -653,6 +813,96 @@ if(OMEGA_BUILD_RUNTIME)
         )
     endif()
 endif()
+
+# M10 External-Consumer SDK CMake Package & Install Contract (SDK-8).
+# Every SDK install rule carries COMPONENT OpenOmegaSDK EXCLUDE_FROM_ALL so
+# default `cmake --install` and CPack Windows portable packaging never include
+# SDK libraries, headers, or CMake config files and keep the Release-only guard.
+include(CMakePackageConfigHelpers)
+
+configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/OpenOmegaSDKConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/sdk-cmake/OpenOmegaSDKConfig.cmake"
+    INSTALL_DESTINATION lib/cmake/OpenOmegaSDK
+)
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/sdk-cmake/OpenOmegaSDKConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion
+)
+
+install(
+    TARGETS
+        omega_assets
+        omega_simulation
+        omega_gameplay
+        omega_persistence
+        omega_profiles
+    EXPORT OpenOmegaSDKTargets
+    ARCHIVE
+        DESTINATION lib
+        COMPONENT OpenOmegaSDK
+        EXCLUDE_FROM_ALL
+    LIBRARY
+        DESTINATION lib
+        COMPONENT OpenOmegaSDK
+        EXCLUDE_FROM_ALL
+    RUNTIME
+        DESTINATION bin
+        COMPONENT OpenOmegaSDK
+        EXCLUDE_FROM_ALL
+)
+install(
+    EXPORT OpenOmegaSDKTargets
+    FILE OpenOmegaSDKTargets.cmake
+    NAMESPACE OpenOmega::
+    DESTINATION lib/cmake/OpenOmegaSDK
+    COMPONENT OpenOmegaSDK
+    EXCLUDE_FROM_ALL
+)
+install(
+    FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/sdk-cmake/OpenOmegaSDKConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/sdk-cmake/OpenOmegaSDKConfigVersion.cmake"
+    DESTINATION lib/cmake/OpenOmegaSDK
+    COMPONENT OpenOmegaSDK
+    EXCLUDE_FROM_ALL
+)
+# Install only the five promoted header subtrees. For omega/asset, install an
+# explicit allowlist of pure header-only promoted semantic IR headers so neither
+# omega_core-backed declarations (cooked_asset_container.h, interchange_exporters.h,
+# model_ir_validate.h, pop_terrain_index.h, project_scene_source.h) nor
+# retail-envelope/source-locator headers leak into the standalone SDK prefix.
+install(
+    FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/audio_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/decode.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/geometry_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/indexed_image_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/level_content_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/level_material_catalogs_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/level_spatial_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/material_catalog_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/model_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/model_ir_result.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/render_mesh_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/scene_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/spatial_mesh_ir.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/asset/texture_storage_ir.h"
+    DESTINATION include/omega/asset
+    COMPONENT OpenOmegaSDK
+    EXCLUDE_FROM_ALL
+)
+foreach(_omega_sdk_header_subdir IN ITEMS simulation gameplay persistence profiles)
+    install(
+        DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/native/include/omega/${_omega_sdk_header_subdir}/"
+        DESTINATION "include/omega/${_omega_sdk_header_subdir}"
+        COMPONENT OpenOmegaSDK
+        EXCLUDE_FROM_ALL
+        FILES_MATCHING
+        PATTERN "*.h"
+    )
+endforeach()
 
 # Keep the hook opt-in at the target and configuration boundary.  The header
 # repeats these guards defensively, so Release, clang-cl, and non-Windows builds
@@ -881,6 +1131,156 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_mp_menu_tests COMMAND omega_mp_menu_tests)
     set_tests_properties(omega_mp_menu_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_mp_protocol_session_tests
+        native/tests/mp_protocol_session_tests.cpp
+    )
+    target_link_libraries(omega_mp_protocol_session_tests PRIVATE omega_multiplayer)
+    if(MSVC)
+        target_compile_options(omega_mp_protocol_session_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mp_protocol_session_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+        )
+    endif()
+    add_test(NAME omega_mp_protocol_session_tests COMMAND omega_mp_protocol_session_tests)
+    set_tests_properties(omega_mp_protocol_session_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_mp_lobby_controller_tests
+        native/tests/mp_lobby_controller_tests.cpp
+    )
+    target_link_libraries(omega_mp_lobby_controller_tests PRIVATE omega_multiplayer)
+    if(MSVC)
+        target_compile_options(omega_mp_lobby_controller_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mp_lobby_controller_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+        )
+    endif()
+    add_test(NAME omega_mp_lobby_controller_tests COMMAND omega_mp_lobby_controller_tests)
+    set_tests_properties(omega_mp_lobby_controller_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_mp_udp_transport_tests
+        native/tests/mp_udp_transport_tests.cpp
+    )
+    target_link_libraries(omega_mp_udp_transport_tests PRIVATE omega_multiplayer_net)
+    if(WIN32)
+        target_link_libraries(omega_mp_udp_transport_tests PRIVATE ws2_32)
+    endif()
+    if(MSVC)
+        target_compile_options(omega_mp_udp_transport_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mp_udp_transport_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+        )
+    endif()
+    add_test(NAME omega_mp_udp_transport_tests COMMAND omega_mp_udp_transport_tests)
+    set_tests_properties(omega_mp_udp_transport_tests PROPERTIES TIMEOUT 15)
+
+    add_executable(omega_mp_sandbox_sync_tests
+        native/tests/mp_sandbox_sync_tests.cpp
+    )
+    target_link_libraries(omega_mp_sandbox_sync_tests PRIVATE omega_multiplayer)
+    if(MSVC)
+        target_compile_options(omega_mp_sandbox_sync_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mp_sandbox_sync_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+        )
+    endif()
+    add_test(NAME omega_mp_sandbox_sync_tests COMMAND omega_mp_sandbox_sync_tests)
+    set_tests_properties(omega_mp_sandbox_sync_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_mp_coop_events_tests
+        native/tests/mp_coop_events_tests.cpp
+    )
+    target_link_libraries(omega_mp_coop_events_tests PRIVATE omega_multiplayer)
+    if(MSVC)
+        target_compile_options(omega_mp_coop_events_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mp_coop_events_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+        )
+    endif()
+    add_test(NAME omega_mp_coop_events_tests COMMAND omega_mp_coop_events_tests)
+    set_tests_properties(omega_mp_coop_events_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_mp_session_runner_tests
+        native/tests/mp_session_runner_tests.cpp
+    )
+    target_link_libraries(omega_mp_session_runner_tests PRIVATE omega_multiplayer_net)
+    if(WIN32)
+        target_link_libraries(omega_mp_session_runner_tests PRIVATE ws2_32)
+    endif()
+    if(MSVC)
+        target_compile_options(omega_mp_session_runner_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mp_session_runner_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+        )
+    endif()
+    add_test(NAME omega_mp_session_runner_tests COMMAND omega_mp_session_runner_tests)
+    set_tests_properties(omega_mp_session_runner_tests PROPERTIES TIMEOUT 15)
 
     # Independent, test-only C++ construction of the generated front-end phase
     # wire vector. It deliberately links no shipping OpenOmega target.
@@ -1491,6 +1891,396 @@ if(BUILD_TESTING)
     add_test(NAME omega_tbl_envelope_descriptor_tests
         COMMAND omega_tbl_envelope_descriptor_tests)
     set_tests_properties(omega_tbl_envelope_descriptor_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_animated_actor_mesh_tests
+        native/tests/animated_actor_mesh_tests.cpp
+    )
+    target_link_libraries(omega_animated_actor_mesh_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_animated_actor_mesh_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_animated_actor_mesh_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_animated_actor_mesh_tests
+        COMMAND omega_animated_actor_mesh_tests)
+    set_tests_properties(omega_animated_actor_mesh_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_animation_clip_tests
+        native/tests/animation_clip_tests.cpp
+    )
+    target_link_libraries(omega_animation_clip_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_animation_clip_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_animation_clip_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_animation_clip_tests
+        COMMAND omega_animation_clip_tests)
+    set_tests_properties(omega_animation_clip_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_spatial_bvh_tests
+        native/tests/spatial_bvh_tests.cpp
+    )
+    target_link_libraries(omega_spatial_bvh_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_spatial_bvh_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_spatial_bvh_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_spatial_bvh_tests
+        COMMAND omega_spatial_bvh_tests)
+    set_tests_properties(omega_spatial_bvh_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_stealth_cover_tests
+        native/tests/stealth_cover_tests.cpp
+    )
+    target_link_libraries(omega_stealth_cover_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_stealth_cover_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_stealth_cover_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_stealth_cover_tests
+        COMMAND omega_stealth_cover_tests)
+    set_tests_properties(omega_stealth_cover_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_mission_graph_tests
+        native/tests/mission_graph_tests.cpp
+    )
+    target_link_libraries(omega_mission_graph_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_mission_graph_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mission_graph_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_mission_graph_tests
+        COMMAND omega_mission_graph_tests)
+    set_tests_properties(omega_mission_graph_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_interchange_exporters_tests
+        native/tests/interchange_exporters_tests.cpp
+    )
+    target_link_libraries(omega_interchange_exporters_tests PRIVATE omega_core)
+    if(MSVC)
+        target_compile_options(omega_interchange_exporters_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_interchange_exporters_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_interchange_exporters_tests
+        COMMAND omega_interchange_exporters_tests)
+    set_tests_properties(omega_interchange_exporters_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_input_bindings_tests
+        native/tests/input_bindings_tests.cpp
+    )
+    target_link_libraries(omega_input_bindings_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_input_bindings_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_input_bindings_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_input_bindings_tests
+        COMMAND omega_input_bindings_tests)
+    set_tests_properties(omega_input_bindings_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_frame_time_tracker_tests
+        native/tests/frame_time_tracker_tests.cpp
+    )
+    target_link_libraries(omega_frame_time_tracker_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_frame_time_tracker_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_frame_time_tracker_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_frame_time_tracker_tests
+        COMMAND omega_frame_time_tracker_tests)
+    set_tests_properties(omega_frame_time_tracker_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_crash_recovery_sentinel_tests
+        native/tests/crash_recovery_sentinel_tests.cpp
+    )
+    target_link_libraries(omega_crash_recovery_sentinel_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_crash_recovery_sentinel_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_crash_recovery_sentinel_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_crash_recovery_sentinel_tests
+        COMMAND omega_crash_recovery_sentinel_tests)
+    set_tests_properties(omega_crash_recovery_sentinel_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_asset_importer_tests
+        native/tests/asset_importer_tests.cpp
+    )
+    target_link_libraries(omega_asset_importer_tests PRIVATE omega_content)
+    if(MSVC)
+        target_compile_options(omega_asset_importer_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_asset_importer_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_asset_importer_tests
+        COMMAND omega_asset_importer_tests)
+    set_tests_properties(omega_asset_importer_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_asset_recon_tests
+        native/tests/asset_recon_tests.cpp
+    )
+    target_link_libraries(omega_asset_recon_tests PRIVATE omega_content)
+    if(MSVC)
+        target_compile_options(omega_asset_recon_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_asset_recon_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_asset_recon_tests
+        COMMAND omega_asset_recon_tests)
+    set_tests_properties(omega_asset_recon_tests PROPERTIES TIMEOUT 15)
+
+    add_executable(omega_audio_mixer_tests
+        native/tests/audio_mixer_tests.cpp
+    )
+    target_link_libraries(omega_audio_mixer_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_audio_mixer_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_audio_mixer_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_audio_mixer_tests
+        COMMAND omega_audio_mixer_tests)
+    set_tests_properties(omega_audio_mixer_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_audio_mix_stream_tests
+        native/tests/audio_mix_stream_tests.cpp
+    )
+    target_link_libraries(omega_audio_mix_stream_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_audio_mix_stream_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_audio_mix_stream_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_audio_mix_stream_tests
+        COMMAND omega_audio_mix_stream_tests)
+    set_tests_properties(omega_audio_mix_stream_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_cooked_asset_cache_tests
+        native/tests/cooked_asset_cache_tests.cpp
+    )
+    target_link_libraries(omega_cooked_asset_cache_tests PRIVATE omega_runtime omega_core)
+    if(MSVC)
+        target_compile_options(omega_cooked_asset_cache_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_cooked_asset_cache_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_cooked_asset_cache_tests
+        COMMAND omega_cooked_asset_cache_tests)
+    set_tests_properties(omega_cooked_asset_cache_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_level_render_bridge_tests
+        native/tests/level_render_bridge_tests.cpp
+    )
+    target_link_libraries(omega_level_render_bridge_tests PRIVATE omega_content)
+    if(MSVC)
+        target_compile_options(omega_level_render_bridge_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_level_render_bridge_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_level_render_bridge_tests
+        COMMAND omega_level_render_bridge_tests)
+    set_tests_properties(omega_level_render_bridge_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_mpeg_program_stream_descriptor_tests
         native/tests/mpeg_program_stream_descriptor_tests.cpp
@@ -2261,6 +3051,282 @@ if(BUILD_TESTING)
         COMMAND omega_diagnostic_target_fire_tests)
     set_tests_properties(omega_diagnostic_target_fire_tests PROPERTIES TIMEOUT 5)
 
+    add_executable(omega_character_controller_tests
+        native/tests/character_controller_tests.cpp
+    )
+    target_link_libraries(omega_character_controller_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_character_controller_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_character_controller_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_character_controller_tests COMMAND omega_character_controller_tests)
+    set_tests_properties(omega_character_controller_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_objective_tracker_tests
+        native/tests/objective_tracker_tests.cpp
+    )
+    target_link_libraries(omega_objective_tracker_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_objective_tracker_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_objective_tracker_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_objective_tracker_tests COMMAND omega_objective_tracker_tests)
+    set_tests_properties(omega_objective_tracker_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_mission_trigger_tests
+        native/tests/mission_trigger_tests.cpp
+    )
+    target_link_libraries(omega_mission_trigger_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_mission_trigger_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mission_trigger_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_mission_trigger_tests COMMAND omega_mission_trigger_tests)
+    set_tests_properties(omega_mission_trigger_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_npc_ai_tests
+        native/tests/npc_ai_tests.cpp
+    )
+    target_link_libraries(omega_npc_ai_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_npc_ai_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_npc_ai_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_npc_ai_tests COMMAND omega_npc_ai_tests)
+    set_tests_properties(omega_npc_ai_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_combat_tests
+        native/tests/combat_tests.cpp
+    )
+    target_link_libraries(omega_combat_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_combat_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_combat_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_combat_tests COMMAND omega_combat_tests)
+    set_tests_properties(omega_combat_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_inventory_loadout_tests
+        native/tests/inventory_loadout_tests.cpp
+    )
+    target_link_libraries(omega_inventory_loadout_tests PRIVATE omega_gameplay)
+    if(MSVC)
+        target_compile_options(omega_inventory_loadout_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_inventory_loadout_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_inventory_loadout_tests COMMAND omega_inventory_loadout_tests)
+    set_tests_properties(omega_inventory_loadout_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_campaign_progress_tests
+        native/tests/campaign_progress_tests.cpp
+    )
+    target_link_libraries(omega_campaign_progress_tests PRIVATE omega_profiles)
+    if(MSVC)
+        target_compile_options(omega_campaign_progress_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_campaign_progress_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_campaign_progress_tests COMMAND omega_campaign_progress_tests)
+    set_tests_properties(omega_campaign_progress_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(omega_engine_proof_sample
+        native/tests/engine_proof_sample.cpp
+    )
+    target_link_libraries(omega_engine_proof_sample PRIVATE
+        omega_assets
+        omega_simulation
+        omega_gameplay
+        omega_persistence
+        omega_profiles
+    )
+    if(MSVC)
+        target_compile_options(omega_engine_proof_sample PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_engine_proof_sample PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_engine_proof_sample COMMAND omega_engine_proof_sample)
+    set_tests_properties(omega_engine_proof_sample PROPERTIES TIMEOUT 30)
+
+    # Walk direct + transitive CMake link libraries for omega_engine_proof_sample
+    # so omega_engine_proof_link_contract verifies retail independence mechanically.
+    set(_omega_proof_queue omega_engine_proof_sample)
+    set(_omega_proof_visited)
+    set(_omega_proof_link_graph)
+    while(_omega_proof_queue)
+        list(POP_FRONT _omega_proof_queue _cur)
+        list(FIND _omega_proof_visited "${_cur}" _seen_idx)
+        if(NOT _seen_idx EQUAL -1)
+            continue()
+        endif()
+        list(APPEND _omega_proof_visited "${_cur}")
+        if(TARGET "${_cur}")
+            get_target_property(_cur_type "${_cur}" TYPE)
+            if(NOT _cur_type STREQUAL "INTERFACE_LIBRARY")
+                get_target_property(_direct_libs "${_cur}" LINK_LIBRARIES)
+                if(_direct_libs)
+                    foreach(_lib IN LISTS _direct_libs)
+                        list(APPEND _omega_proof_link_graph "${_lib}")
+                        if(TARGET "${_lib}")
+                            list(APPEND _omega_proof_queue "${_lib}")
+                        endif()
+                    endforeach()
+                endif()
+            endif()
+            get_target_property(_iface_libs "${_cur}" INTERFACE_LINK_LIBRARIES)
+            if(_iface_libs)
+                foreach(_lib IN LISTS _iface_libs)
+                    list(APPEND _omega_proof_link_graph "${_lib}")
+                    if(TARGET "${_lib}")
+                        list(APPEND _omega_proof_queue "${_lib}")
+                    endif()
+                endforeach()
+            endif()
+        endif()
+    endwhile()
+    list(REMOVE_DUPLICATES _omega_proof_link_graph)
+    string(JOIN ";" _omega_proof_link_graph_arg ${_omega_proof_link_graph})
+
+    add_test(NAME omega_engine_proof_link_contract
+        COMMAND "${CMAKE_COMMAND}"
+            "-DOMEGA_PROOF_LINK_GRAPH=${_omega_proof_link_graph_arg}"
+            "-DOMEGA_PROOF_SOURCE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/native/tests/engine_proof_sample.cpp"
+            "-DOMEGA_PROOF_EXECUTABLE=$<TARGET_FILE:omega_engine_proof_sample>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_engine_proof_contract.cmake"
+    )
+    set_tests_properties(omega_engine_proof_link_contract PROPERTIES
+        TIMEOUT 30
+        LABELS "integration"
+    )
+
+    get_property(_omega_sdk_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    add_test(NAME omega_sdk_external_consumer_contract
+        COMMAND "${CMAKE_COMMAND}"
+            "-DOMEGA_BUILD_DIR=${CMAKE_BINARY_DIR}"
+            "-DOMEGA_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
+            "-DOMEGA_CONFIG=$<CONFIG>"
+            "-DOMEGA_CMAKE_GENERATOR=${CMAKE_GENERATOR}"
+            "-DOMEGA_CMAKE_GENERATOR_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+            "-DOMEGA_IS_MULTI_CONFIG=$<BOOL:${_omega_sdk_is_multi_config}>"
+            "-DOMEGA_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+            "-DOMEGA_CXX_COMPILER_ID=${CMAKE_CXX_COMPILER_ID}"
+            "-DOMEGA_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_sdk_external_consumer_contract.cmake"
+    )
+    set_tests_properties(omega_sdk_external_consumer_contract PROPERTIES
+        TIMEOUT 120
+        LABELS "integration"
+    )
+
     add_executable(omega_diagnostic_mission_lifecycle_tests
         native/tests/diagnostic_mission_lifecycle_tests.cpp
     )
@@ -2311,6 +3377,32 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_front_end_tests COMMAND omega_front_end_tests)
     set_tests_properties(omega_front_end_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_briefing_controls_panel_tests
+        native/tests/briefing_controls_panel_tests.cpp
+    )
+    target_link_libraries(omega_briefing_controls_panel_tests PRIVATE omega_app_core)
+    if(MSVC)
+        target_compile_options(omega_briefing_controls_panel_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_briefing_controls_panel_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_briefing_controls_panel_tests
+        COMMAND omega_briefing_controls_panel_tests)
+    set_tests_properties(omega_briefing_controls_panel_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_front_end_presentation_gate_tests
         native/tests/front_end_presentation_gate_tests.cpp
@@ -2506,6 +3598,31 @@ if(BUILD_TESTING)
     add_test(NAME omega_scene_transform_tests COMMAND omega_scene_transform_tests)
     set_tests_properties(omega_scene_transform_tests PROPERTIES TIMEOUT 5)
 
+    add_executable(omega_free_fly_camera_tests
+        native/tests/free_fly_camera_tests.cpp
+    )
+    target_link_libraries(omega_free_fly_camera_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_free_fly_camera_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_free_fly_camera_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_free_fly_camera_tests COMMAND omega_free_fly_camera_tests)
+    set_tests_properties(omega_free_fly_camera_tests PROPERTIES TIMEOUT 5)
+
     add_executable(omega_diagnostic_actor_scene_tests
         native/tests/diagnostic_actor_scene_tests.cpp
     )
@@ -2635,6 +3752,32 @@ if(BUILD_TESTING)
     add_test(NAME omega_canonical_level_view_camera_tests
         COMMAND omega_canonical_level_view_camera_tests)
     set_tests_properties(omega_canonical_level_view_camera_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_canonical_level_viewer_tests
+        native/tests/canonical_level_viewer_tests.cpp
+    )
+    target_link_libraries(omega_canonical_level_viewer_tests PRIVATE omega_runtime)
+    if(MSVC)
+        target_compile_options(omega_canonical_level_viewer_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_canonical_level_viewer_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_canonical_level_viewer_tests
+        COMMAND omega_canonical_level_viewer_tests)
+    set_tests_properties(omega_canonical_level_viewer_tests PROPERTIES TIMEOUT 5)
 
     add_executable(omega_scene_structure_snapshot_tests
         native/tests/scene_structure_snapshot_tests.cpp
@@ -2946,6 +4089,52 @@ if(BUILD_TESTING)
             )
         endif()
 
+        add_executable(omega_canonical_level_viewer_app_tests
+            native/tests/omega_canonical_level_viewer_app_tests.cpp
+        )
+        target_link_libraries(omega_canonical_level_viewer_app_tests PRIVATE omega_app_host)
+        if(MSVC)
+            target_compile_options(omega_canonical_level_viewer_app_tests PRIVATE
+                /W4
+                /WX
+                /permissive-
+                /Zc:__cplusplus
+                /Zc:preprocessor
+                /utf-8
+            )
+        else()
+            target_compile_options(omega_canonical_level_viewer_app_tests PRIVATE
+                -Wall
+                -Wextra
+                -Wpedantic
+                -Werror
+                -Wno-missing-field-initializers
+            )
+        endif()
+
+        add_executable(omega_3d_sandbox_app_tests
+            native/tests/omega_3d_sandbox_app_tests.cpp
+        )
+        target_link_libraries(omega_3d_sandbox_app_tests PRIVATE omega_app_host)
+        if(MSVC)
+            target_compile_options(omega_3d_sandbox_app_tests PRIVATE
+                /W4
+                /WX
+                /permissive-
+                /Zc:__cplusplus
+                /Zc:preprocessor
+                /utf-8
+            )
+        else()
+            target_compile_options(omega_3d_sandbox_app_tests PRIVATE
+                -Wall
+                -Wextra
+                -Wpedantic
+                -Werror
+                -Wno-missing-field-initializers
+            )
+        endif()
+
         add_executable(omega_app_opening_movie_smoke
             native/tests/omega_app_opening_movie_smoke.cpp
         )
@@ -3019,6 +4208,24 @@ if(BUILD_TESTING)
                 LABELS "gpu;integration"
             )
 
+            add_test(NAME omega_canonical_level_viewer_app_tests
+                COMMAND omega_canonical_level_viewer_app_tests)
+            set_tests_properties(omega_canonical_level_viewer_app_tests PROPERTIES
+                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+                TIMEOUT 20
+                RUN_SERIAL TRUE
+                LABELS "gpu;integration"
+            )
+
+            add_test(NAME omega_3d_sandbox_app_tests
+                COMMAND omega_3d_sandbox_app_tests)
+            set_tests_properties(omega_3d_sandbox_app_tests PROPERTIES
+                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+                TIMEOUT 60
+                RUN_SERIAL TRUE
+                LABELS "gpu;integration"
+            )
+
             add_test(NAME openomega_capture_cli_smoke
                 COMMAND "${CMAKE_COMMAND}"
                     "-DOPENOMEGA_EXECUTABLE=$<TARGET_FILE:openomega>"
@@ -3059,6 +4266,25 @@ if(BUILD_TESTING)
         set_tests_properties(omega_sdl_audio_tests PROPERTIES
             ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
             TIMEOUT 5
+        )
+
+        add_executable(omega_sdl_audio_mix_stream_tests
+            native/tests/sdl_audio_mix_stream_tests.cpp
+        )
+        target_link_libraries(omega_sdl_audio_mix_stream_tests PRIVATE
+            omega_sdl_backend
+            omega_runtime
+            Threads::Threads
+        )
+        if(MSVC)
+            target_compile_options(omega_sdl_audio_mix_stream_tests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+        else()
+            target_compile_options(omega_sdl_audio_mix_stream_tests PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+        endif()
+        add_test(NAME omega_sdl_audio_mix_stream_tests COMMAND omega_sdl_audio_mix_stream_tests)
+        set_tests_properties(omega_sdl_audio_mix_stream_tests PROPERTIES
+            ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+            TIMEOUT 15
         )
 
         add_executable(omega_sdl_input_tests
@@ -3157,6 +4383,60 @@ if(BUILD_TESTING)
     add_test(NAME omega_core_tests COMMAND omega_core_tests)
     set_tests_properties(omega_core_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(omega_cooked_asset_container_tests
+        native/tests/cooked_asset_container_tests.cpp
+    )
+    target_link_libraries(omega_cooked_asset_container_tests PRIVATE omega_core)
+    if(MSVC)
+        target_compile_options(omega_cooked_asset_container_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_cooked_asset_container_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_cooked_asset_container_tests
+        COMMAND omega_cooked_asset_container_tests
+    )
+    set_tests_properties(omega_cooked_asset_container_tests PROPERTIES TIMEOUT 5)
+
+    add_executable(omega_project_scene_source_tests
+        native/tests/project_scene_source_tests.cpp
+    )
+    target_link_libraries(omega_project_scene_source_tests PRIVATE omega_core)
+    if(MSVC)
+        target_compile_options(omega_project_scene_source_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_project_scene_source_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_project_scene_source_tests
+        COMMAND omega_project_scene_source_tests
+    )
+    set_tests_properties(omega_project_scene_source_tests PROPERTIES TIMEOUT 10)
+
     add_executable(omega_frontend_tdx_decoder_tests
         native/tests/frontend_tdx_decoder_tests.cpp
     )
@@ -3181,6 +4461,56 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_frontend_tdx_decoder_tests COMMAND omega_frontend_tdx_decoder_tests)
     set_tests_properties(omega_frontend_tdx_decoder_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_vum_visual_geometry_decoder_tests
+        native/tests/vum_visual_geometry_decoder_tests.cpp
+    )
+    target_link_libraries(omega_vum_visual_geometry_decoder_tests PRIVATE omega_retail_formats)
+    if(MSVC)
+        target_compile_options(omega_vum_visual_geometry_decoder_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_vum_visual_geometry_decoder_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_vum_visual_geometry_decoder_tests COMMAND omega_vum_visual_geometry_decoder_tests)
+    set_tests_properties(omega_vum_visual_geometry_decoder_tests PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_pop_game_objects_decoder_tests
+        native/tests/pop_game_objects_decoder_tests.cpp
+    )
+    target_link_libraries(omega_pop_game_objects_decoder_tests PRIVATE omega_retail_formats)
+    if(MSVC)
+        target_compile_options(omega_pop_game_objects_decoder_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_pop_game_objects_decoder_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_pop_game_objects_decoder_tests COMMAND omega_pop_game_objects_decoder_tests)
+    set_tests_properties(omega_pop_game_objects_decoder_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_front_end_screen_bundle_tests
         native/tests/front_end_screen_bundle_tests.cpp
@@ -3253,6 +4583,67 @@ if(BUILD_TESTING)
     )
     set_tests_properties(omega_tool_front_end_screen_survey_process PROPERTIES
         TIMEOUT 5
+        LABELS "integration"
+    )
+
+    add_test(NAME omega_tool_asset_recon_process_contract
+        COMMAND "${CMAKE_COMMAND}"
+            "-DOMEGA_TOOL_EXECUTABLE=$<TARGET_FILE:omega_tool>"
+            "-DOMEGA_TEST_WORK_ROOT=${CMAKE_CURRENT_BINARY_DIR}/omega-tool-asset-recon-process-contract"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_tool_asset_recon_process_contract.cmake"
+    )
+    set_tests_properties(omega_tool_asset_recon_process_contract PROPERTIES
+        TIMEOUT 20
+        LABELS "integration"
+    )
+
+    add_test(NAME omega_assetc_process_contract
+        COMMAND "${CMAKE_COMMAND}"
+            "-DOMEGA_ASSETC_EXECUTABLE=$<TARGET_FILE:omega_assetc>"
+            "-DOMEGA_TEST_WORK_ROOT=${CMAKE_CURRENT_BINARY_DIR}/omega-assetc-process-contract"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_assetc_process_contract.cmake"
+    )
+    set_tests_properties(omega_assetc_process_contract PROPERTIES
+        TIMEOUT 15
+        LABELS "integration"
+    )
+
+    if(OMEGA_RUN_GPU_SMOKE_TEST)
+        add_test(NAME omega_sdk6_cook_and_boot_contract
+            COMMAND "${CMAKE_COMMAND}"
+                "-DOMEGA_ASSETC_EXECUTABLE=$<TARGET_FILE:omega_assetc>"
+                "-DOMEGA_TRAINING_SCENE=${CMAKE_CURRENT_SOURCE_DIR}/samples/sdk6/training_courtyard.ooscene"
+                "-DOMEGA_DOCKYARD_SCENE=${CMAKE_CURRENT_SOURCE_DIR}/samples/sdk6/dockyard_infiltration.ooscene"
+                "-DOMEGA_TEST_WORK_ROOT=${CMAKE_CURRENT_BINARY_DIR}/omega-sdk6-cook-and-boot-contract"
+                "-DOMEGA_BOOT_OPENOMEGA=ON"
+                "-DOPENOMEGA_EXECUTABLE=$<TARGET_FILE:openomega>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_sdk6_cook_and_boot_contract.cmake"
+        )
+    else()
+        add_test(NAME omega_sdk6_cook_and_boot_contract
+            COMMAND "${CMAKE_COMMAND}"
+                "-DOMEGA_ASSETC_EXECUTABLE=$<TARGET_FILE:omega_assetc>"
+                "-DOMEGA_TRAINING_SCENE=${CMAKE_CURRENT_SOURCE_DIR}/samples/sdk6/training_courtyard.ooscene"
+                "-DOMEGA_DOCKYARD_SCENE=${CMAKE_CURRENT_SOURCE_DIR}/samples/sdk6/dockyard_infiltration.ooscene"
+                "-DOMEGA_TEST_WORK_ROOT=${CMAKE_CURRENT_BINARY_DIR}/omega-sdk6-cook-and-boot-contract"
+                "-DOMEGA_BOOT_OPENOMEGA=OFF"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_sdk6_cook_and_boot_contract.cmake"
+        )
+    endif()
+    set_tests_properties(omega_sdk6_cook_and_boot_contract PROPERTIES
+        TIMEOUT 30
+        LABELS "integration"
+        RUN_SERIAL TRUE
+    )
+
+    add_test(NAME omega_mp_node_process_contract
+        COMMAND "${CMAKE_COMMAND}"
+            "-DOMEGA_MP_NODE_EXECUTABLE=$<TARGET_FILE:omega_mp_node>"
+            "-DOMEGA_TEST_WORK_ROOT=${CMAKE_CURRENT_BINARY_DIR}/omega-mp-node-process-contract"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_mp_node_process_contract.cmake"
+    )
+    set_tests_properties(omega_mp_node_process_contract PROPERTIES
+        TIMEOUT 20
         LABELS "integration"
     )
 

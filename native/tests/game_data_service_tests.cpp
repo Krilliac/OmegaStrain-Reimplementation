@@ -8,6 +8,7 @@
 #include <barrier>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <initializer_list>
 #include <limits>
+#include <ranges>
 #include <span>
 #include <sstream>
 #include <string>
@@ -961,6 +963,1947 @@ void RunSourceResolverTests(const std::filesystem::path& root)
             "service move construction preserves source identity");
     }
 }
+
+void AppendS16(std::vector<std::byte>& bytes, const std::int16_t value)
+{
+    const auto raw = static_cast<std::uint16_t>(value);
+    bytes.push_back(static_cast<std::byte>(raw & 0xFFU));
+    bytes.push_back(static_cast<std::byte>((raw >> 8U) & 0xFFU));
+}
+
+void AppendF32(std::vector<std::byte>& bytes, const float value)
+{
+    AppendU32(bytes, std::bit_cast<std::uint32_t>(value));
+}
+
+void AppendVifCode(
+    std::vector<std::byte>& bytes, const std::uint8_t cmd, const std::uint8_t num)
+{
+    bytes.push_back(std::byte{0});
+    bytes.push_back(std::byte{0});
+    bytes.push_back(static_cast<std::byte>(num));
+    bytes.push_back(static_cast<std::byte>(cmd));
+}
+
+void PadBytesTo(std::vector<std::byte>& bytes, const std::size_t alignment)
+{
+    while ((bytes.size() % alignment) != 0U)
+        bytes.push_back(std::byte{0});
+}
+
+std::vector<std::byte> MakeVumWithVisualGeometry(const std::string_view first_name,
+    const float anchor_a_x, const float anchor_b_x, const std::uint8_t vertex_count)
+{
+    constexpr std::uint32_t names_end = 132U;
+    constexpr std::uint32_t materials_end = 316U;
+    constexpr std::uint32_t payload_a = 368U;
+    constexpr std::uint32_t payload_b = 384U;
+    constexpr std::uint32_t first_material = names_end;
+    constexpr std::uint32_t second_material = names_end + 92U;
+    constexpr std::uint32_t metadata_t = materials_end;
+    constexpr std::uint32_t metadata_q = materials_end + 16U;
+    constexpr std::uint32_t metadata_p = materials_end + 32U;
+
+    if (first_name.size() != 8U || vertex_count < 3U)
+        return {};
+
+    std::vector<std::byte> vif_bytes;
+    // V4-32 anchor box (cmd 0x6C, num=2)
+    AppendVifCode(vif_bytes, 0x6CU, 2U);
+    AppendF32(vif_bytes, anchor_a_x);
+    AppendF32(vif_bytes, -2.0F);
+    AppendF32(vif_bytes, -1.0F);
+    AppendF32(vif_bytes, 1.0F);
+    AppendF32(vif_bytes, anchor_b_x);
+    AppendF32(vif_bytes, 2.0F);
+    AppendF32(vif_bytes, 1.0F);
+    AppendF32(vif_bytes, 1.0F);
+
+    // V3-16 signed box-fraction positions (cmd 0x69)
+    AppendVifCode(vif_bytes, 0x69U, vertex_count);
+    for (std::uint8_t index = 0U; index < vertex_count; ++index)
+    {
+        std::int16_t sample = 0;
+        if (index == 1U)
+            sample = 32767;
+        else if (index == 2U)
+            sample = -32768;
+        else if (index == 3U)
+            sample = 16384;
+        AppendS16(vif_bytes, sample);
+        AppendS16(vif_bytes, sample);
+        AppendS16(vif_bytes, sample);
+    }
+    PadBytesTo(vif_bytes, 4U);
+
+    // V3-8 diffuse colors (cmd 0x6A)
+    AppendVifCode(vif_bytes, 0x6AU, vertex_count);
+    for (std::uint8_t index = 0U; index < vertex_count; ++index)
+    {
+        vif_bytes.push_back(std::byte{255});
+        vif_bytes.push_back(std::byte{128});
+        vif_bytes.push_back(std::byte{64});
+    }
+    PadBytesTo(vif_bytes, 4U);
+
+    // V2-16 UVs (cmd 0x65)
+    AppendVifCode(vif_bytes, 0x65U, vertex_count);
+    for (std::uint8_t index = 0U; index < vertex_count; ++index)
+    {
+        AppendS16(vif_bytes, static_cast<std::int16_t>(index == 0U ? 4096 : 2048));
+        AppendS16(vif_bytes, static_cast<std::int16_t>(index == 0U ? 2048 : 1024));
+    }
+    PadBytesTo(vif_bytes, 16U);
+
+    const std::uint32_t primary_end = payload_b + static_cast<std::uint32_t>(vif_bytes.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0});
+    WriteText(bytes, 0U, "VUMS");
+    WriteU32(bytes, 4U, 2U);
+    WriteU32(bytes, 12U, 3U);
+    WriteU32(bytes, 16U, 1U);
+    WriteU32(bytes, 20U, 2U);
+    WriteU32(bytes, 24U, 2U);
+    WriteU32(bytes, 28U, 1U);
+    WriteU32(bytes, 80U, names_end);
+    WriteU32(bytes, 84U, materials_end);
+    WriteU32(bytes, 88U, primary_end);
+    WriteU32(bytes, 92U, payload_a);
+    WriteU32(bytes, 96U, payload_b);
+    WriteText(bytes, 112U, first_name);
+    WriteText(bytes, 121U, "DETAIL.TDX");
+    WriteVumMaterial(bytes, first_material, {0U});
+    WriteVumMaterial(bytes, second_material, {1U, 0U, 1U});
+    WriteU32(bytes, metadata_t + 8U, metadata_q);
+    WriteU32(bytes, metadata_q + 4U, payload_a);
+    WriteU32(bytes, payload_a + 4U, payload_b + 16U);
+    WriteU32(bytes, metadata_q + 12U, primary_end - 16U);
+    WriteU32(bytes, metadata_p, primary_end - 12U);
+    WriteU32(bytes, metadata_p + 8U, primary_end - 8U);
+    WriteU32(bytes, metadata_p + 12U, primary_end - 4U);
+    std::ranges::copy(vif_bytes, bytes.begin() + static_cast<std::ptrdiff_t>(payload_b));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5});
+    return bytes;
+}
+
+std::vector<std::byte> MakeVumWithCustomVif(
+    const std::string_view first_name, std::vector<std::byte> vif_bytes)
+{
+    constexpr std::uint32_t names_end = 132U;
+    constexpr std::uint32_t materials_end = 316U;
+    constexpr std::uint32_t payload_a = 368U;
+    constexpr std::uint32_t payload_b = 384U;
+    constexpr std::uint32_t first_material = names_end;
+    constexpr std::uint32_t second_material = names_end + 92U;
+    constexpr std::uint32_t metadata_t = materials_end;
+    constexpr std::uint32_t metadata_q = materials_end + 16U;
+    constexpr std::uint32_t metadata_p = materials_end + 32U;
+
+    if (first_name.size() != 8U)
+        return {};
+    if (vif_bytes.size() < 48U)
+        vif_bytes.resize(48U, std::byte{0});
+    PadBytesTo(vif_bytes, 16U);
+
+    const std::uint32_t primary_end = payload_b + static_cast<std::uint32_t>(vif_bytes.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0});
+    WriteText(bytes, 0U, "VUMS");
+    WriteU32(bytes, 4U, 2U);
+    WriteU32(bytes, 12U, 3U);
+    WriteU32(bytes, 16U, 1U);
+    WriteU32(bytes, 20U, 2U);
+    WriteU32(bytes, 24U, 2U);
+    WriteU32(bytes, 28U, 1U);
+    WriteU32(bytes, 80U, names_end);
+    WriteU32(bytes, 84U, materials_end);
+    WriteU32(bytes, 88U, primary_end);
+    WriteU32(bytes, 92U, payload_a);
+    WriteU32(bytes, 96U, payload_b);
+    WriteText(bytes, 112U, first_name);
+    WriteText(bytes, 121U, "DETAIL.TDX");
+    WriteVumMaterial(bytes, first_material, {0U});
+    WriteVumMaterial(bytes, second_material, {1U, 0U, 1U});
+    WriteU32(bytes, metadata_t + 8U, metadata_q);
+    WriteU32(bytes, metadata_q + 4U, payload_a);
+    WriteU32(bytes, payload_a + 4U, payload_b + 16U);
+    WriteU32(bytes, metadata_q + 12U, primary_end - 16U);
+    WriteU32(bytes, metadata_p, primary_end - 12U);
+    WriteU32(bytes, metadata_p + 8U, primary_end - 8U);
+    WriteU32(bytes, metadata_p + 12U, primary_end - 4U);
+    std::ranges::copy(vif_bytes, bytes.begin() + static_cast<std::ptrdiff_t>(payload_b));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5});
+    return bytes;
+}
+
+std::vector<std::byte> MakeMultiCellPop(
+    const std::initializer_list<std::string_view> vum_names)
+{
+    std::vector<std::byte> bytes;
+    AppendU32(bytes, 70U);
+    AppendText(bytes, "TER:");
+    AppendU32(bytes, static_cast<std::uint32_t>(vum_names.size()));
+    std::uint32_t observed_index = 10U;
+    for (const std::string_view vum_name : vum_names)
+    {
+        AppendU32(bytes, 4U);
+        AppendU32(bytes, observed_index);
+        observed_index += 10U;
+        AppendText(bytes, vum_name);
+        bytes.push_back(std::byte{0});
+        while ((bytes.size() % 4U) != 0U)
+            bytes.push_back(std::byte{0});
+    }
+    AppendText(bytes, "GOB:");
+    return bytes;
+}
+
+void AppendPopNpcRecord(std::vector<std::byte>& bytes, const std::uint32_t id,
+    const std::string_view model, const float x, const float y, const float z)
+{
+    const std::size_t record_start = bytes.size();
+    AppendU32(bytes, 12U);
+    AppendU32(bytes, id);
+    AppendText(bytes, model);
+    bytes.push_back(std::byte{0});
+    while (((bytes.size() - record_start) % 4U) != 0U)
+        bytes.push_back(std::byte{0});
+    AppendU32(bytes, 0xFFFFFF00U);
+    AppendU32(bytes, 200U);
+    AppendU32(bytes, 100U);
+    AppendF32(bytes, x);
+    AppendF32(bytes, y);
+    AppendF32(bytes, z);
+    AppendF32(bytes, 0.0F);
+    AppendF32(bytes, 0.0F);
+    AppendF32(bytes, 0.0F);
+    AppendF32(bytes, 1.0F);
+}
+
+void AppendPopNodRecord(std::vector<std::byte>& bytes, const std::uint32_t id,
+    const float x, const float y, const float z,
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>>& links)
+{
+    AppendU32(bytes, 12U);
+    AppendU32(bytes, id);
+    AppendU32(bytes, 0U);
+    AppendU32(bytes, 0U);
+    AppendF32(bytes, x);
+    AppendF32(bytes, y);
+    AppendF32(bytes, z);
+    for (int index = 0; index < 6; ++index)
+        AppendF32(bytes, 0.0F);
+    AppendU32(bytes, static_cast<std::uint32_t>(links.size()));
+    for (const auto& [neighbor, weight] : links)
+    {
+        AppendU32(bytes, neighbor);
+        AppendU32(bytes, weight);
+    }
+}
+
+std::vector<std::byte> MakeIsoPopWithGameObjects()
+{
+    std::vector<std::byte> bytes = MakeSpatialPop();
+    AppendText(bytes, "NPC:");
+    AppendU32(bytes, 2U);
+    AppendPopNpcRecord(bytes, 0x1001U, "guard_a.mdl", 12.0F, 24.0F, 36.0F);
+    AppendPopNpcRecord(bytes, 0x1002U, "officer.mdl", -4.0F, 8.0F, -2.0F);
+    AppendText(bytes, "WPN:");
+    AppendU32(bytes, 0U);
+    AppendText(bytes, "NOD:");
+    AppendU32(bytes, 2U);
+    AppendPopNodRecord(bytes, 100U, 1.0F, 2.0F, 3.0F, {{1U, 50U}});
+    AppendPopNodRecord(bytes, 101U, 10.0F, 20.0F, 30.0F, {{0U, 75U}});
+    AppendText(bytes, "GEN:");
+    AppendU32(bytes, 0U);
+    AppendText(bytes, "BOX:");
+    AppendU32(bytes, 5U);
+    return bytes;
+}
+
+std::vector<std::byte> MakeSyntheticVag(
+    const std::uint8_t flags, const std::uint8_t nibble_byte)
+{
+    std::vector<std::byte> bytes(48U + 16U, std::byte{0});
+    bytes[0] = std::byte{'V'};
+    bytes[1] = std::byte{'A'};
+    bytes[2] = std::byte{'G'};
+    bytes[3] = std::byte{'p'};
+    bytes[0x0FU] = std::byte{16};
+    bytes[0x12U] = std::byte{0x56};
+    bytes[0x13U] = std::byte{0x22};
+    bytes[48U] = std::byte{0x04};
+    bytes[49U] = static_cast<std::byte>(flags);
+    for (std::size_t index = 0U; index < 14U; ++index)
+        bytes[50U + index] = static_cast<std::byte>(nibble_byte);
+    return bytes;
+}
+
+constexpr std::size_t kTestIsoSectorBytes = 2048U;
+
+struct SyntheticIsoFile
+{
+    std::string name;
+    std::vector<std::byte> payload;
+};
+
+struct SyntheticIsoDir
+{
+    std::string name;
+    std::vector<SyntheticIsoFile> files;
+    std::vector<SyntheticIsoDir> subdirs;
+};
+
+void WriteIsoBothEndianU16(
+    std::vector<std::byte>& bytes, const std::size_t offset, const std::uint16_t value)
+{
+    bytes[offset] = static_cast<std::byte>(value & 0xFFU);
+    bytes[offset + 1U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 2U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 3U] = static_cast<std::byte>(value & 0xFFU);
+}
+
+void WriteIsoBothEndianU32(
+    std::vector<std::byte>& bytes, const std::size_t offset, const std::uint32_t value)
+{
+    bytes[offset] = static_cast<std::byte>(value & 0xFFU);
+    bytes[offset + 1U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 2U] = static_cast<std::byte>((value >> 16U) & 0xFFU);
+    bytes[offset + 3U] = static_cast<std::byte>((value >> 24U) & 0xFFU);
+    bytes[offset + 4U] = static_cast<std::byte>((value >> 24U) & 0xFFU);
+    bytes[offset + 5U] = static_cast<std::byte>((value >> 16U) & 0xFFU);
+    bytes[offset + 6U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 7U] = static_cast<std::byte>(value & 0xFFU);
+}
+
+std::size_t IsoRecordLength(const std::size_t identifier_length) noexcept
+{
+    return 33U + identifier_length + ((identifier_length % 2U) == 0U ? 1U : 0U);
+}
+
+void AdvanceIsoDirectoryCursor(std::size_t& cursor, const std::size_t record_length) noexcept
+{
+    const std::size_t offset_in_sector = cursor % kTestIsoSectorBytes;
+    if (offset_in_sector + record_length > kTestIsoSectorBytes)
+        cursor += kTestIsoSectorBytes - offset_in_sector;
+}
+
+void WriteIsoDirectoryRecord(std::vector<std::byte>& image, std::size_t& cursor,
+    const std::uint32_t extent_sector, const std::uint32_t data_length,
+    const bool is_directory, const std::span<const std::byte> identifier)
+{
+    const std::size_t record_length = IsoRecordLength(identifier.size());
+    AdvanceIsoDirectoryCursor(cursor, record_length);
+    const std::size_t start = cursor;
+    image[start] = static_cast<std::byte>(record_length);
+    WriteIsoBothEndianU32(image, start + 2U, extent_sector);
+    WriteIsoBothEndianU32(image, start + 10U, data_length);
+    image[start + 25U] = is_directory ? std::byte{0x02} : std::byte{0};
+    WriteIsoBothEndianU16(image, start + 28U, 1U);
+    image[start + 32U] = static_cast<std::byte>(identifier.size());
+    std::ranges::copy(identifier, image.begin() + static_cast<std::ptrdiff_t>(start + 33U));
+    cursor += record_length;
+}
+
+std::vector<std::byte> BuildSyntheticIso9660Image(const SyntheticIsoDir& root)
+{
+    struct FlatDir
+    {
+        const SyntheticIsoDir* spec = nullptr;
+        std::size_t parent_index = 0U;
+        std::vector<std::size_t> child_dir_indices;
+        std::vector<std::size_t> child_file_indices;
+        std::uint32_t extent_sector = 0U;
+        std::uint32_t data_length = 0U;
+    };
+    struct FlatFile
+    {
+        const SyntheticIsoFile* spec = nullptr;
+        std::uint32_t extent_sector = 0U;
+    };
+
+    std::vector<FlatDir> dirs;
+    std::vector<FlatFile> files;
+    const auto flatten = [&](const auto& self, const SyntheticIsoDir& dir,
+                             const std::size_t parent_index) -> std::size_t {
+        const std::size_t my_index = dirs.size();
+        dirs.push_back(FlatDir{
+            .spec = &dir,
+            .parent_index = parent_index,
+            .child_dir_indices = {},
+            .child_file_indices = {},
+            .extent_sector = 0U,
+            .data_length = 0U,
+        });
+        for (const auto& file : dir.files)
+        {
+            const std::size_t file_index = files.size();
+            files.push_back(FlatFile{.spec = &file, .extent_sector = 0U});
+            dirs[my_index].child_file_indices.push_back(file_index);
+        }
+        for (const auto& sub : dir.subdirs)
+        {
+            const std::size_t sub_index = self(self, sub, my_index);
+            dirs[my_index].child_dir_indices.push_back(sub_index);
+        }
+        return my_index;
+    };
+    flatten(flatten, root, 0U);
+
+    std::uint32_t next_sector = 18U;
+    for (auto& dir : dirs)
+    {
+        std::size_t cursor = 0U;
+        cursor += IsoRecordLength(1U);
+        cursor += IsoRecordLength(1U);
+        for (const std::size_t file_index : dir.child_file_indices)
+        {
+            const std::size_t rec = IsoRecordLength(files[file_index].spec->name.size() + 2U);
+            AdvanceIsoDirectoryCursor(cursor, rec);
+            cursor += rec;
+        }
+        for (const std::size_t child_index : dir.child_dir_indices)
+        {
+            const std::size_t rec = IsoRecordLength(dirs[child_index].spec->name.size());
+            AdvanceIsoDirectoryCursor(cursor, rec);
+            cursor += rec;
+        }
+        const std::size_t sectors =
+            std::max<std::size_t>(1U, (cursor + kTestIsoSectorBytes - 1U) / kTestIsoSectorBytes);
+        dir.extent_sector = next_sector;
+        dir.data_length = static_cast<std::uint32_t>(sectors * kTestIsoSectorBytes);
+        next_sector += static_cast<std::uint32_t>(sectors);
+    }
+    for (auto& file : files)
+    {
+        const std::size_t sectors = std::max<std::size_t>(
+            1U, (file.spec->payload.size() + kTestIsoSectorBytes - 1U) / kTestIsoSectorBytes);
+        file.extent_sector = next_sector;
+        next_sector += static_cast<std::uint32_t>(sectors);
+    }
+
+    const std::uint32_t volume_sectors = next_sector;
+    std::vector<std::byte> image(
+        static_cast<std::size_t>(volume_sectors) * kTestIsoSectorBytes, std::byte{0});
+
+    constexpr std::array<std::byte, 5> signature{
+        std::byte{'C'}, std::byte{'D'}, std::byte{'0'}, std::byte{'0'}, std::byte{'1'}};
+    const std::size_t primary = 16U * kTestIsoSectorBytes;
+    image[primary] = std::byte{1};
+    std::ranges::copy(signature, image.begin() + static_cast<std::ptrdiff_t>(primary + 1U));
+    image[primary + 6U] = std::byte{1};
+    WriteIsoBothEndianU32(image, primary + 80U, volume_sectors);
+    WriteIsoBothEndianU16(image, primary + 120U, 1U);
+    WriteIsoBothEndianU16(image, primary + 124U, 1U);
+    WriteIsoBothEndianU16(image, primary + 128U, static_cast<std::uint16_t>(kTestIsoSectorBytes));
+    image[primary + 881U] = std::byte{1};
+    constexpr std::array<std::byte, 1> current_dir_id{std::byte{0}};
+    constexpr std::array<std::byte, 1> parent_dir_id{std::byte{1}};
+    std::size_t root_descriptor_cursor = primary + 156U;
+    WriteIsoDirectoryRecord(image, root_descriptor_cursor, dirs[0].extent_sector,
+        dirs[0].data_length, true, current_dir_id);
+
+    const std::size_t terminator = 17U * kTestIsoSectorBytes;
+    image[terminator] = std::byte{0xFF};
+    std::ranges::copy(signature, image.begin() + static_cast<std::ptrdiff_t>(terminator + 1U));
+    image[terminator + 6U] = std::byte{1};
+
+    for (const auto& dir : dirs)
+    {
+        std::size_t cursor = static_cast<std::size_t>(dir.extent_sector) * kTestIsoSectorBytes;
+        const auto& parent = dirs[dir.parent_index];
+        WriteIsoDirectoryRecord(
+            image, cursor, dir.extent_sector, dir.data_length, true, current_dir_id);
+        WriteIsoDirectoryRecord(
+            image, cursor, parent.extent_sector, parent.data_length, true, parent_dir_id);
+        for (const std::size_t file_index : dir.child_file_indices)
+        {
+            const std::string iso_name = files[file_index].spec->name + ";1";
+            WriteIsoDirectoryRecord(image, cursor, files[file_index].extent_sector,
+                static_cast<std::uint32_t>(files[file_index].spec->payload.size()), false,
+                std::as_bytes(std::span(iso_name.data(), iso_name.size())));
+        }
+        for (const std::size_t child_index : dir.child_dir_indices)
+        {
+            const std::string& sub_name = dirs[child_index].spec->name;
+            WriteIsoDirectoryRecord(image, cursor, dirs[child_index].extent_sector,
+                dirs[child_index].data_length, true,
+                std::as_bytes(std::span(sub_name.data(), sub_name.size())));
+        }
+    }
+    for (const auto& file : files)
+    {
+        if (!file.spec->payload.empty())
+        {
+            const std::size_t offset =
+                static_cast<std::size_t>(file.extent_sector) * kTestIsoSectorBytes;
+            std::ranges::copy(
+                file.spec->payload, image.begin() + static_cast<std::ptrdiff_t>(offset));
+        }
+    }
+    return image;
+}
+
+void RunRichIsoLoaderTests(const std::int64_t nonce)
+{
+    const std::string sentinel = "PrivateIsoOwnerVault";
+    const auto iso_dir = std::filesystem::temp_directory_path() /
+        ("openomega-" + sentinel + "-" + std::to_string(nonce));
+    std::error_code dir_error;
+    std::filesystem::create_directories(iso_dir, dir_error);
+    Check(!dir_error, "rich ISO test temporary directory is created");
+    if (dir_error)
+        return;
+
+    const auto check_no_host_path = [&](const omega::content::GameDataError& err,
+                                        const std::string_view label) {
+        Check(err.message.find(sentinel) == std::string::npos &&
+                  err.message.find(iso_dir.string()) == std::string::npos &&
+                  (!err.decode_error ||
+                      (err.decode_error->message.find(sentinel) == std::string::npos &&
+                          err.decode_error->message.find(iso_dir.string()) ==
+                              std::string::npos)),
+            label);
+    };
+
+    const auto vag_ambient = MakeSyntheticVag(0x02U, 0x21U);
+    const auto vag_alpha = MakeSyntheticVag(0x00U, 0x31U);
+    const auto vag_zebra = MakeSyntheticVag(0x01U, 0x42U);
+    const auto vum_a = MakeVumWithVisualGeometry("CELL.TDX", -10.0F, -6.0F, 4U);
+    const auto vum_b = MakeVumWithVisualGeometry("BASE.TDX", 2.0F, 6.0F, 3U);
+    const auto col_a = MakeDirectLeafCol(1.0F, 3);
+    const auto col_b = MakeDirectLeafCol(2.0F, 5);
+    const auto cell_a = MakeCellHog("CeLlA.vUm", vum_a,
+        {HogMember{.name = "aLpHa.CoL", .payload = col_a},
+            HogMember{.name = "Ambient.Vag", .payload = vag_ambient}});
+    const auto cell_b = MakeCellHog(
+        "cElLb.VuM", vum_b, {HogMember{.name = "BeTa.cOl", .payload = col_b}});
+    const auto data_hog = MakeSpatialDataHog(cell_a, cell_b);
+    const auto pop_with_objects = MakeIsoPopWithGameObjects();
+    const auto sfx_hog = MakeHog({
+        HogMember{.name = "Zebra.Vag", .payload = vag_zebra},
+        HogMember{.name = "alpha.vag", .payload = vag_alpha},
+    });
+    // Include malformed .VAG data inside TEX.HOG and MAPTEX.HOG to verify they are skipped.
+    const auto skipped_tex_hog =
+        MakeHog({HogMember{.name = "IGNORED.VAG", .payload = Bytes("bad-vag")}});
+    const auto movie_hog = MakeHog({
+        HogMember{.name = "Z_Outro.PSS", .payload = Bytes("outro-movie-payload-bytes")},
+        HogMember{.name = "a_intro.pss", .payload = Bytes("intro-bytes")},
+    });
+
+    SyntheticIsoDir iso_root{
+        .name = "",
+        .files =
+            {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = Bytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = Bytes("synthetic boot placeholder"),
+                },
+            },
+        .subdirs =
+            {
+                SyntheticIsoDir{
+                    .name = "ZMEDIA",
+                    .files = {SyntheticIsoFile{.name = "ZMOVIES.HOG", .payload = movie_hog}},
+                    .subdirs = {},
+                },
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs =
+                        {
+                            SyntheticIsoDir{
+                                .name = "MINSK",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{
+                                            .name = "DATA.POP", .payload = pop_with_objects},
+                                        SyntheticIsoFile{
+                                            .name = "DATA.HOG", .payload = data_hog},
+                                        SyntheticIsoFile{
+                                            .name = "TEX.HOG", .payload = skipped_tex_hog},
+                                        SyntheticIsoFile{
+                                            .name = "MAPTEX.HOG", .payload = skipped_tex_hog},
+                                        SyntheticIsoFile{
+                                            .name = "NPCTEX.HOG", .payload = skipped_tex_hog},
+                                        SyntheticIsoFile{
+                                            .name = "SFX.HOG", .payload = sfx_hog},
+                                    },
+                                .subdirs = {},
+                            },
+                            SyntheticIsoDir{
+                                .name = "CUSTOM1",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{.name = "DATA.POP", .payload = MakePop()},
+                                    },
+                                .subdirs = {},
+                            },
+                            SyntheticIsoDir{
+                                .name = "COMMON",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{
+                                            .name = "FONTS.HOG", .payload = MakeEmptyHog()},
+                                    },
+                                .subdirs = {},
+                            },
+                            SyntheticIsoDir{
+                                .name = "BAD_CODE",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{.name = "DATA.POP", .payload = MakePop()},
+                                    },
+                                .subdirs = {},
+                            },
+                        },
+                },
+            },
+    };
+
+    const auto iso_path = iso_dir / (sentinel + "-disc.iso");
+    const auto iso_bytes = BuildSyntheticIso9660Image(iso_root);
+    Check(WriteBytes(iso_path, iso_bytes), "rich synthetic ISO9660 disc image is written");
+
+    auto service = omega::content::GameDataService::Open({.root = iso_path});
+    Check(service.has_value(), "rich synthetic ISO9660 disc mounts in GameDataService");
+    if (service)
+    {
+        // 1. ListAvailableLevels()
+        auto levels = service->ListAvailableLevels();
+        Check(levels && levels->size() == 2U,
+            "ISO ListAvailableLevels enumerates valid level directories with canonical files");
+        if (levels && levels->size() == 2U)
+        {
+            const auto& custom = (*levels)[0];
+            Check(custom.level_code == "CUSTOM1" && !custom.is_known_retail_level &&
+                      custom.has_pop && !custom.has_data_hog && !custom.has_tex_hog &&
+                      !custom.has_maptex_hog && !custom.is_complete(),
+                "ISO ListAvailableLevels reports CUSTOM1 first as incomplete non-retail level");
+            const auto& minsk = (*levels)[1];
+            Check(minsk.level_code == "MINSK" && minsk.is_known_retail_level && minsk.has_pop &&
+                      minsk.has_data_hog && minsk.has_tex_hog && minsk.has_maptex_hog &&
+                      minsk.is_complete(),
+                "ISO ListAvailableLevels reports MINSK second as complete known retail level");
+        }
+
+        // 2. ListOpeningMovieMembers()
+        auto movies = service->ListOpeningMovieMembers();
+        Check(movies && movies->size() == 2U,
+            "ISO ListOpeningMovieMembers lists all members from mounted ZMOVIES.HOG");
+        if (movies && movies->size() == 2U)
+        {
+            Check((*movies)[0].member_name == "A_INTRO.PSS" &&
+                      (*movies)[0].byte_size == std::string_view("intro-bytes").size() &&
+                      (*movies)[1].member_name == "Z_OUTRO.PSS" &&
+                      (*movies)[1].byte_size ==
+                          std::string_view("outro-movie-payload-bytes").size(),
+                "ISO ListOpeningMovieMembers returns deterministically sorted names and exact sizes");
+        }
+
+        // 3. LoadLevelGameObjects("minsk")
+        auto objects = service->LoadLevelGameObjects("minsk");
+        Check(objects.has_value(), "ISO LoadLevelGameObjects decodes post-TER POP sections");
+        if (objects)
+        {
+            Check(objects->npc_section_count == 2U && objects->nav_node_count == 2U &&
+                      objects->hotbox_count == 5U,
+                "ISO LoadLevelGameObjects reports declared NPC/NOD/BOX section counts");
+            Check(objects->npc_spawns.size() == 2U &&
+                      objects->npc_spawns[0].id == 0x1001U &&
+                      objects->npc_spawns[0].model == "guard_a.mdl" &&
+                      objects->npc_spawns[0].position ==
+                          omega::asset::Float3IR{12.0F, 24.0F, 36.0F} &&
+                      objects->npc_spawns[1].id == 0x1002U &&
+                      objects->npc_spawns[1].model == "officer.mdl" &&
+                      objects->npc_spawns[1].position ==
+                          omega::asset::Float3IR{-4.0F, 8.0F, -2.0F},
+                "ISO LoadLevelGameObjects decodes exact NPC spawn records");
+            Check(objects->nav_nodes.size() == 2U &&
+                      objects->nav_nodes[0].id == 100U &&
+                      objects->nav_nodes[0].position ==
+                          omega::asset::Float3IR{1.0F, 2.0F, 3.0F} &&
+                      objects->nav_nodes[0].links.size() == 1U &&
+                      objects->nav_nodes[0].links[0] ==
+                          omega::retail::PopNavLink{.neighbor = 1U, .weight = 50U} &&
+                      objects->nav_nodes[1].id == 101U &&
+                      objects->nav_nodes[1].links.size() == 1U &&
+                      objects->nav_nodes[1].links[0] ==
+                          omega::retail::PopNavLink{.neighbor = 0U, .weight = 75U},
+                "ISO LoadLevelGameObjects decodes exact NOD nav nodes and adjacency links");
+        }
+
+        auto missing_objects = service->LoadLevelGameObjects("MISSING9");
+        CheckError(missing_objects, omega::content::GameDataErrorCode::MissingRequiredFile,
+            "ISO LoadLevelGameObjects fails closed on a missing level");
+        if (!missing_objects)
+            check_no_host_path(
+                missing_objects.error(), "missing-level game objects error omits host path");
+
+        auto invalid_objects = service->LoadLevelGameObjects("../MINSK");
+        CheckError(invalid_objects, omega::content::GameDataErrorCode::InvalidLevelCode,
+            "ISO LoadLevelGameObjects rejects invalid level codes");
+
+        // Tight maximum_input_bytes rejects DATA.POP with DecodeFailed(LimitExceeded).
+        {
+            auto tight_pop_config = omega::content::GameDataServiceConfig{.root = iso_path};
+            tight_pop_config.decode_limits.maximum_input_bytes = pop_with_objects.size() - 1U;
+            auto tight_pop_service =
+                omega::content::GameDataService::Open(std::move(tight_pop_config));
+            Check(tight_pop_service.has_value(), "tight POP input budget ISO service opens");
+            if (tight_pop_service)
+            {
+                auto limited_pop = tight_pop_service->LoadLevelGameObjects("minsk");
+                CheckDecodeError(limited_pop, omega::asset::DecodeErrorCode::LimitExceeded,
+                    "ISO LoadLevelGameObjects enforces decode_limits.maximum_input_bytes");
+                if (!limited_pop)
+                    check_no_host_path(
+                        limited_pop.error(), "tight POP input error omits host path");
+            }
+        }
+
+        // 4. LoadLevelVisualGeometry(manifest)
+        auto manifest = service->LoadLevelManifest("minsk");
+        Check(manifest && manifest->terrain_cells.size() == 2U,
+            "ISO LoadLevelManifest decodes two-cell manifest from ISO");
+        if (manifest)
+        {
+            auto visual = service->LoadLevelVisualGeometry(*manifest);
+            Check(visual && visual->terrain_cells.size() == 2U,
+                "ISO LoadLevelVisualGeometry decodes one visual-geometry container per cell");
+            if (visual && visual->terrain_cells.size() == 2U)
+            {
+                // Manifest order is CELLB (3 verts, anchor [2, 6]) then CELLA (4 verts, anchor [-10, -6]).
+                const auto& cell0 = visual->terrain_cells[0];
+                const auto& cell1 = visual->terrain_cells[1];
+                Check(cell0.meshes.size() == 1U && cell0.meshes[0].positions.size() == 3U &&
+                          cell0.meshes[0].triangle_indices.size() == 3U &&
+                          std::fabs(cell0.meshes[0].positions[0].x - 4.0F) < 0.02F,
+                    "ISO LoadLevelVisualGeometry preserves manifest order for cell 0 (CELLB)");
+                Check(cell1.meshes.size() == 1U && cell1.meshes[0].positions.size() == 4U &&
+                          cell1.meshes[0].triangle_indices.size() == 6U &&
+                          std::fabs(cell1.meshes[0].positions[0].x - (-8.0F)) < 0.02F,
+                    "ISO LoadLevelVisualGeometry preserves manifest order for cell 1 (CELLA)");
+            }
+
+            // Tight budget fails closed with DecodeFailed (LimitExceeded).
+            auto tight_visual_config = omega::content::GameDataServiceConfig{.root = iso_path};
+            tight_visual_config.decode_limits.maximum_output_bytes =
+                sizeof(omega::content::LevelVisualGeometryIR) +
+                2U * sizeof(omega::retail::VumVisualGeometryIR);
+            auto tight_visual_service =
+                omega::content::GameDataService::Open(std::move(tight_visual_config));
+            Check(tight_visual_service.has_value(),
+                "tight visual-geometry budget ISO service opens");
+            if (tight_visual_service)
+            {
+                auto over_budget = tight_visual_service->LoadLevelVisualGeometry(*manifest);
+                CheckDecodeError(over_budget, omega::asset::DecodeErrorCode::LimitExceeded,
+                    "ISO LoadLevelVisualGeometry enforces shared output budget without partial output");
+                if (!over_budget)
+                    check_no_host_path(over_budget.error(),
+                        "visual-geometry budget failure omits host path");
+            }
+        }
+
+        // 5. LoadLevelAudioClips("minsk")
+        auto audio = service->LoadLevelAudioClips("minsk");
+        Check(audio && !audio->truncated_by_max_clips && audio->clips.size() == 3U,
+            "ISO LoadLevelAudioClips decodes nested DATA.HOG and SFX.HOG clips while skipping TEX/MAPTEX");
+        if (audio && audio->clips.size() == 3U)
+        {
+            Check(audio->clips[0].normalized_member_name == "DATA.HOG/CELLA.HOG/AMBIENT.VAG" &&
+                      audio->clips[1].normalized_member_name == "SFX.HOG/ALPHA.VAG" &&
+                      audio->clips[2].normalized_member_name == "SFX.HOG/ZEBRA.VAG",
+                "ISO LoadLevelAudioClips returns deterministically sorted normalized member names");
+            Check(audio->clips[0].pcm.sample_rate_hz == 22050U &&
+                      audio->clips[0].pcm.samples.size() == 28U &&
+                      audio->clips[0].pcm.source_frames.size() == 1U &&
+                      audio->clips[0].pcm.source_frames[0].source_flags == 0x02U &&
+                      audio->clips[1].pcm.samples.size() == 28U &&
+                      audio->clips[2].pcm.samples.size() == 28U,
+                "ISO LoadLevelAudioClips decodes valid canonical mono PCM16 waveforms");
+        }
+
+        auto truncated_audio = service->LoadLevelAudioClips("minsk", 2U);
+        Check(truncated_audio && truncated_audio->truncated_by_max_clips &&
+                  truncated_audio->clips.size() == 2U &&
+                  truncated_audio->clips[0].normalized_member_name ==
+                      "DATA.HOG/CELLA.HOG/AMBIENT.VAG" &&
+                  truncated_audio->clips[1].normalized_member_name == "SFX.HOG/ALPHA.VAG",
+            "ISO LoadLevelAudioClips max_clips=2 stops early with truncated_by_max_clips=true");
+
+        auto exact_audio = service->LoadLevelAudioClips("minsk", 3U);
+        Check(exact_audio && !exact_audio->truncated_by_max_clips &&
+                  exact_audio->clips.size() == 3U,
+            "ISO LoadLevelAudioClips exact max_clips=3 reports truncated_by_max_clips=false");
+
+        auto empty_level_audio = service->LoadLevelAudioClips("custom1");
+        Check(empty_level_audio && empty_level_audio->clips.empty() &&
+                  !empty_level_audio->truncated_by_max_clips,
+            "ISO LoadLevelAudioClips succeeds with zero clips on a valid clip-free level");
+
+        CheckError(service->LoadLevelAudioClips("minsk", 0U),
+            omega::content::GameDataErrorCode::InvalidConfiguration,
+            "LoadLevelAudioClips rejects max_clips == 0 with InvalidConfiguration");
+        CheckError(service->LoadLevelAudioClips(
+                       "minsk", omega::content::kHardMaximumLevelAudioClips + 1U),
+            omega::content::GameDataErrorCode::InvalidConfiguration,
+            "LoadLevelAudioClips rejects max_clips > kHardMaximumLevelAudioClips");
+
+        auto missing_audio = service->LoadLevelAudioClips("MISSING9");
+        CheckError(missing_audio, omega::content::GameDataErrorCode::MissingRequiredFile,
+            "ISO LoadLevelAudioClips fails closed on a missing level");
+        if (!missing_audio)
+            check_no_host_path(
+                missing_audio.error(), "missing-level audio error omits host path");
+
+        // 6. Moved-from service fails closed with ForeignService on all 5 new loaders.
+        omega::content::GameDataService moved_target = std::move(*service);
+        (void)moved_target;
+        auto moved_levels = service->ListAvailableLevels();
+        CheckError(moved_levels, omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service ListAvailableLevels fails with ForeignService");
+        auto moved_movies = service->ListOpeningMovieMembers();
+        CheckError(moved_movies, omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service ListOpeningMovieMembers fails with ForeignService");
+        auto moved_objects = service->LoadLevelGameObjects("minsk");
+        CheckError(moved_objects, omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service LoadLevelGameObjects fails with ForeignService");
+        if (manifest)
+        {
+            auto moved_visual = service->LoadLevelVisualGeometry(*manifest);
+            CheckError(moved_visual, omega::content::GameDataErrorCode::ForeignService,
+                "moved-from service LoadLevelVisualGeometry fails with ForeignService");
+        }
+        auto moved_audio = service->LoadLevelAudioClips("minsk");
+        CheckError(moved_audio, omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service LoadLevelAudioClips fails with ForeignService");
+        if (!moved_audio)
+            check_no_host_path(moved_audio.error(), "moved-from service error omits host path");
+    }
+
+    // Malformed .VAG fails closed with DecodeFailed and omits host path.
+    SyntheticIsoDir malformed_vag_root{
+        .name = "",
+        .files =
+            {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = Bytes("synthetic boot placeholder"),
+                },
+            },
+        .subdirs =
+            {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs =
+                        {
+                            SyntheticIsoDir{
+                                .name = "MINSK",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{
+                                            .name = "DIRECT.VAG", .payload = vag_alpha},
+                                        SyntheticIsoFile{
+                                            .name = "SFX.HOG",
+                                            .payload = MakeHog({HogMember{
+                                                .name = "CORRUPT.VAG",
+                                                .payload = Bytes("not-a-valid-vag-file")}}),
+                                        },
+                                    },
+                                .subdirs = {},
+                            },
+                        },
+                },
+            },
+    };
+    const auto bad_vag_iso_path = iso_dir / (sentinel + "-bad-vag.iso");
+    Check(WriteBytes(bad_vag_iso_path, BuildSyntheticIso9660Image(malformed_vag_root)),
+        "malformed-VAG synthetic ISO image is written");
+    auto bad_vag_service = omega::content::GameDataService::Open({.root = bad_vag_iso_path});
+    Check(bad_vag_service.has_value(), "malformed-VAG ISO service opens");
+    if (bad_vag_service)
+    {
+        auto direct_only = bad_vag_service->LoadLevelAudioClips("minsk", 1U);
+        Check(direct_only && direct_only->truncated_by_max_clips &&
+                  direct_only->clips.size() == 1U &&
+                  direct_only->clips[0].normalized_member_name == "DIRECT.VAG",
+            "ISO LoadLevelAudioClips decodes direct .VAG files and stops honestly before malformed trailing clip when capped");
+
+        auto failed_audio = bad_vag_service->LoadLevelAudioClips("minsk");
+        CheckDecodeError(failed_audio, omega::asset::DecodeErrorCode::Truncated,
+            "ISO LoadLevelAudioClips fails closed with DecodeFailed on truncated .VAG");
+        if (!failed_audio)
+            check_no_host_path(failed_audio.error(), "truncated VAG error omits host path");
+    }
+
+    // 64-byte malformed .VAG (bad magic) also fails closed with DecodeFailed (Malformed).
+    std::vector<std::byte> bad_magic_vag = MakeSyntheticVag(0x00U, 0x11U);
+    bad_magic_vag[0] = std::byte{'X'};
+    SyntheticIsoDir bad_magic_root{
+        .name = "",
+        .files =
+            {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = Bytes("synthetic boot placeholder"),
+                },
+            },
+        .subdirs =
+            {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs =
+                        {
+                            SyntheticIsoDir{
+                                .name = "MINSK",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{
+                                            .name = "BADMAGIC.VAG", .payload = bad_magic_vag},
+                                    },
+                                .subdirs = {},
+                            },
+                        },
+                },
+            },
+    };
+    const auto bad_magic_iso_path = iso_dir / (sentinel + "-bad-magic.iso");
+    Check(WriteBytes(bad_magic_iso_path, BuildSyntheticIso9660Image(bad_magic_root)),
+        "bad-magic-VAG synthetic ISO image is written");
+    auto bad_magic_service = omega::content::GameDataService::Open({.root = bad_magic_iso_path});
+    Check(bad_magic_service.has_value(), "bad-magic-VAG ISO service opens");
+    if (bad_magic_service)
+    {
+        auto failed_magic = bad_magic_service->LoadLevelAudioClips("minsk");
+        CheckDecodeError(failed_magic, omega::asset::DecodeErrorCode::Malformed,
+            "ISO LoadLevelAudioClips fails closed with DecodeFailed on bad-magic .VAG");
+        if (!failed_magic)
+            check_no_host_path(failed_magic.error(), "bad-magic VAG error omits host path");
+    }
+
+    // Negative LoadLevelGameObjects tests: empty (0-byte), truncated, and bad-magic DATA.POP
+    // (including a bad-magic payload embedding fake NPC: records to prove TER:/GOB: validation).
+    {
+        std::vector<std::byte> truncated_pop;
+        AppendU32(truncated_pop, 70U);
+        AppendText(truncated_pop, "TER:");
+        AppendU32(truncated_pop, 1U);
+        AppendU32(truncated_pop, 4U);
+
+        std::vector<std::byte> bad_magic_pop = Bytes("BADMAGIC");
+        AppendText(bad_magic_pop, "NPC:");
+        AppendU32(bad_magic_pop, 1U);
+        AppendPopNpcRecord(bad_magic_pop, 0x1001U, "guard_a.mdl", 1.0F, 2.0F, 3.0F);
+        AppendText(bad_magic_pop, "WPN:");
+        AppendU32(bad_magic_pop, 0U);
+
+        SyntheticIsoDir bad_pop_root{
+            .name = "",
+            .files =
+                {
+                    SyntheticIsoFile{
+                        .name = "SYSTEM.CNF",
+                        .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                    },
+                    SyntheticIsoFile{
+                        .name = "SCUS_972.64",
+                        .payload = Bytes("synthetic boot placeholder"),
+                    },
+                },
+            .subdirs =
+                {
+                    SyntheticIsoDir{
+                        .name = "GAMEDATA",
+                        .files = {},
+                        .subdirs =
+                            {
+                                SyntheticIsoDir{
+                                    .name = "EMPTY1",
+                                    .files = {SyntheticIsoFile{.name = "DATA.POP", .payload = {}}},
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "TRUNC1",
+                                    .files = {SyntheticIsoFile{
+                                        .name = "DATA.POP", .payload = truncated_pop}},
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "BADMAG1",
+                                    .files = {SyntheticIsoFile{
+                                        .name = "DATA.POP", .payload = bad_magic_pop}},
+                                    .subdirs = {},
+                                },
+                            },
+                    },
+                },
+        };
+        const auto bad_pop_iso_path = iso_dir / (sentinel + "-bad-pop.iso");
+        Check(WriteBytes(bad_pop_iso_path, BuildSyntheticIso9660Image(bad_pop_root)),
+            "bad-POP synthetic ISO image is written");
+        auto bad_pop_service = omega::content::GameDataService::Open({.root = bad_pop_iso_path});
+        Check(bad_pop_service.has_value(), "bad-POP ISO service opens");
+        if (bad_pop_service)
+        {
+            auto empty_res = bad_pop_service->LoadLevelGameObjects("empty1");
+            CheckDecodeError(empty_res, omega::asset::DecodeErrorCode::Truncated,
+                "LoadLevelGameObjects rejects 0-byte DATA.POP with DecodeFailed(Truncated)");
+            if (!empty_res)
+                check_no_host_path(empty_res.error(), "empty DATA.POP error omits host path");
+
+            auto trunc_res = bad_pop_service->LoadLevelGameObjects("trunc1");
+            CheckDecodeError(trunc_res, omega::asset::DecodeErrorCode::Truncated,
+                "LoadLevelGameObjects rejects truncated DATA.POP with DecodeFailed(Truncated)");
+            if (!trunc_res)
+                check_no_host_path(trunc_res.error(), "truncated DATA.POP error omits host path");
+
+            auto bad_magic_res = bad_pop_service->LoadLevelGameObjects("badmag1");
+            CheckDecodeError(bad_magic_res, omega::asset::DecodeErrorCode::Malformed,
+                "LoadLevelGameObjects rejects bad-magic DATA.POP even with embedded NPC: tag");
+            if (!bad_magic_res)
+                check_no_host_path(
+                    bad_magic_res.error(), "bad-magic DATA.POP error omits host path");
+        }
+    }
+
+    // LoadLevelAudioClips budget, depth, preflight, probing, and malformed-archive tests.
+    {
+        // 1. Depth enforcement: depth 0 allows direct .VAG + skipped texture HOGs, rejects .HOG;
+        //    depth 1 allows top-level .HOG, rejects nested .HOG; depth 2 allows nested .HOG.
+        SyntheticIsoDir depth_root{
+            .name = "",
+            .files =
+                {
+                    SyntheticIsoFile{
+                        .name = "SYSTEM.CNF",
+                        .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                    },
+                    SyntheticIsoFile{
+                        .name = "SCUS_972.64",
+                        .payload = Bytes("synthetic boot placeholder"),
+                    },
+                },
+            .subdirs =
+                {
+                    SyntheticIsoDir{
+                        .name = "GAMEDATA",
+                        .files = {},
+                        .subdirs =
+                            {
+                                SyntheticIsoDir{
+                                    .name = "DIRECT0",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "A.VAG", .payload = vag_alpha},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = skipped_tex_hog},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = skipped_tex_hog},
+                                            SyntheticIsoFile{
+                                                .name = "NPCTEX.HOG", .payload = skipped_tex_hog},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "TOP1",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "SFX.HOG", .payload = sfx_hog},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "NESTED2",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG", .payload = data_hog},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "BADHOG1",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "SFX.HOG", .payload = Bytes("not-a-hog")},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "BADNEST",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = MakeHog({HogMember{
+                                                    .name = "BROKEN.HOG",
+                                                    .payload = Bytes("not-a-nested-hog")}}),
+                                            },
+                                        },
+                                    .subdirs = {},
+                                },
+                            },
+                    },
+                },
+        };
+        const auto depth_iso_path = iso_dir / (sentinel + "-audio-bounds.iso");
+        Check(WriteBytes(depth_iso_path, BuildSyntheticIso9660Image(depth_root)),
+            "audio bounds synthetic ISO image is written");
+
+        // Depth == 0
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.decode_limits.maximum_nesting_depth = 0U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "depth-0 audio ISO service opens");
+            if (svc)
+            {
+                auto direct_ok = svc->LoadLevelAudioClips("direct0");
+                Check(direct_ok && direct_ok->clips.size() == 1U &&
+                          !direct_ok->truncated_by_max_clips,
+                    "LoadLevelAudioClips depth 0 succeeds for direct .VAG plus skipped texture HOGs");
+                auto top_denied = svc->LoadLevelAudioClips("top1");
+                CheckDecodeError(top_denied, omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips depth 0 rejects top-level non-texture .HOG");
+                if (!top_denied)
+                    check_no_host_path(top_denied.error(), "depth-0 error omits host path");
+            }
+        }
+
+        // Depth == 1
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.decode_limits.maximum_nesting_depth = 1U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "depth-1 audio ISO service opens");
+            if (svc)
+            {
+                auto top_ok = svc->LoadLevelAudioClips("top1");
+                Check(top_ok && top_ok->clips.size() == 2U && !top_ok->truncated_by_max_clips,
+                    "LoadLevelAudioClips depth 1 succeeds for top-level .HOG without nested .HOG");
+                auto nested_denied = svc->LoadLevelAudioClips("nested2");
+                CheckDecodeError(nested_denied, omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips depth 1 rejects nested .HOG");
+                if (!nested_denied)
+                    check_no_host_path(nested_denied.error(), "depth-1 error omits host path");
+            }
+        }
+
+        // Depth == 2 + malformed top-level & nested HOG + tight budgets
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.decode_limits.maximum_nesting_depth = 2U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "depth-2 audio ISO service opens");
+            if (svc)
+            {
+                auto nested_ok = svc->LoadLevelAudioClips("nested2");
+                Check(nested_ok && nested_ok->clips.size() == 1U,
+                    "LoadLevelAudioClips depth 2 decodes nested .HOG clip");
+
+                auto bad_top = svc->LoadLevelAudioClips("badhog1");
+                CheckError(bad_top, omega::content::GameDataErrorCode::MalformedArchive,
+                    "LoadLevelAudioClips rejects malformed top-level .HOG with MalformedArchive");
+                if (!bad_top)
+                    check_no_host_path(bad_top.error(), "malformed top HOG omits host path");
+
+                auto bad_nested = svc->LoadLevelAudioClips("badnest");
+                CheckError(bad_nested, omega::content::GameDataErrorCode::MalformedArchive,
+                    "LoadLevelAudioClips rejects malformed nested .HOG with MalformedArchive");
+                if (!bad_nested)
+                    check_no_host_path(
+                        bad_nested.error(), "malformed nested HOG omits host path");
+            }
+        }
+
+        // Tight maximum_items (rejects HOG directory entry preflight, nested HOG preflight, and VFS entries)
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.decode_limits.maximum_items = 2U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "tight-items audio ISO service opens");
+            if (svc)
+            {
+                CheckDecodeError(svc->LoadLevelAudioClips("top1"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces tight maximum_items on HOG directory preflight");
+                CheckDecodeError(svc->LoadLevelAudioClips("direct0"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces tight maximum_items on VFS entries + clip items");
+            }
+
+            auto nested_items_cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            // DATA.HOG VFS entry (1) + DATA.HOG dir count (2) = 3; CELLA.HOG dir count (3) -> 6 > 4.
+            nested_items_cfg.decode_limits.maximum_items = 4U;
+            auto nested_items_svc =
+                omega::content::GameDataService::Open(std::move(nested_items_cfg));
+            Check(nested_items_svc.has_value(), "tight-nested-items audio ISO service opens");
+            if (nested_items_svc)
+            {
+                CheckDecodeError(nested_items_svc->LoadLevelAudioClips("nested2"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces tight maximum_items on nested HOG directory preflight");
+            }
+        }
+
+        // Tight maximum_input_bytes
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.decode_limits.maximum_input_bytes = 32U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "tight-input audio ISO service opens");
+            if (svc)
+            {
+                CheckDecodeError(svc->LoadLevelAudioClips("direct0"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces tight maximum_input_bytes on direct .VAG");
+                CheckDecodeError(svc->LoadLevelAudioClips("top1"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces tight maximum_input_bytes on .HOG archive");
+            }
+        }
+
+        // Tight maximum_output_bytes
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.decode_limits.maximum_output_bytes = sizeof(omega::content::LevelAudioCatalogIR);
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "tight-output audio ISO service opens");
+            if (svc)
+            {
+                CheckDecodeError(svc->LoadLevelAudioClips("direct0"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces tight maximum_output_bytes");
+            }
+        }
+
+        // Tight maximum_nested_hog_bytes
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.maximum_nested_hog_bytes = cell_a.size() - 1U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "tight-nested-hog audio ISO service opens");
+            if (svc)
+            {
+                CheckDecodeError(svc->LoadLevelAudioClips("nested2"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces maximum_nested_hog_bytes");
+            }
+        }
+
+        // Probing past max_clips uses HogIndex::Open via ReadRange without full-archive read
+        // or input-budget consumption.
+        {
+            const std::vector<std::byte> filler(4096U, std::byte{0x33});
+            const auto big_with_vag = MakeHog({
+                HogMember{.name = "FILLER.BIN", .payload = filler},
+                HogMember{.name = "TRAIL.VAG", .payload = vag_zebra},
+            });
+            const auto big_with_nested_vag = MakeHog({
+                HogMember{.name = "FILLER.BIN", .payload = filler},
+                HogMember{
+                    .name = "INNER.HOG",
+                    .payload = MakeHog({HogMember{.name = "DEEP.VAG", .payload = vag_zebra}}),
+                },
+            });
+            const auto big_without_vag = MakeHog({
+                HogMember{.name = "FILLER.BIN", .payload = filler},
+                HogMember{
+                    .name = "INNER.HOG",
+                    .payload = MakeHog({HogMember{.name = "NOAUDIO.BIN", .payload = Bytes("ok")}}),
+                },
+            });
+
+            SyntheticIsoDir probe_root{
+                .name = "",
+                .files =
+                    {
+                        SyntheticIsoFile{
+                            .name = "SYSTEM.CNF",
+                            .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                        },
+                        SyntheticIsoFile{
+                            .name = "SCUS_972.64",
+                            .payload = Bytes("synthetic boot placeholder"),
+                        },
+                    },
+                .subdirs =
+                    {
+                        SyntheticIsoDir{
+                            .name = "GAMEDATA",
+                            .files = {},
+                            .subdirs =
+                                {
+                                    SyntheticIsoDir{
+                                        .name = "PROBE1",
+                                        .files =
+                                            {
+                                                SyntheticIsoFile{
+                                                    .name = "A_FIRST.VAG", .payload = vag_alpha},
+                                                SyntheticIsoFile{
+                                                    .name = "Z_BIG.HOG", .payload = big_with_vag},
+                                            },
+                                        .subdirs = {},
+                                    },
+                                    SyntheticIsoDir{
+                                        .name = "PROBE2",
+                                        .files =
+                                            {
+                                                SyntheticIsoFile{
+                                                    .name = "A_FIRST.VAG", .payload = vag_alpha},
+                                                SyntheticIsoFile{.name = "Z_NESTED.HOG",
+                                                    .payload = big_with_nested_vag},
+                                            },
+                                        .subdirs = {},
+                                    },
+                                    SyntheticIsoDir{
+                                        .name = "PROBE3",
+                                        .files =
+                                            {
+                                                SyntheticIsoFile{
+                                                    .name = "A_FIRST.VAG", .payload = vag_alpha},
+                                                SyntheticIsoFile{.name = "Z_QUIET.HOG",
+                                                    .payload = big_without_vag},
+                                            },
+                                        .subdirs = {},
+                                    },
+                                },
+                        },
+                    },
+            };
+            const auto probe_iso_path = iso_dir / (sentinel + "-audio-probe.iso");
+            Check(WriteBytes(probe_iso_path, BuildSyntheticIso9660Image(probe_root)),
+                "audio probe synthetic ISO image is written");
+            auto cfg = omega::content::GameDataServiceConfig{.root = probe_iso_path};
+            // Enough for A_FIRST.VAG (64 bytes), far smaller than the 4 KiB trailing .HOGs!
+            cfg.decode_limits.maximum_input_bytes = 128U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "audio probe ISO service opens");
+            if (svc)
+            {
+                auto p1 = svc->LoadLevelAudioClips("probe1", 1U);
+                Check(p1 && p1->clips.size() == 1U && p1->truncated_by_max_clips,
+                    "probing trailing top-level .HOG past max_clips avoids full read and detects .VAG");
+                auto p2 = svc->LoadLevelAudioClips("probe2", 1U);
+                Check(p2 && p2->clips.size() == 1U && p2->truncated_by_max_clips,
+                    "probing trailing nested .HOG past max_clips avoids full read and detects .VAG");
+                auto p3 = svc->LoadLevelAudioClips("probe3", 1U);
+                Check(p3 && p3->clips.size() == 1U && !p3->truncated_by_max_clips,
+                    "probing trailing .HOG with no .VAG reports truncated_by_max_clips=false");
+            }
+        }
+
+        // Direct .VAG preflight cap (> 4 MiB + 48 + 2032 ceiling and > maximum_data_hog_bytes)
+        {
+            const auto oversized_vag_dir = iso_dir / "oversized-vag-tree";
+            std::error_code vag_dir_err;
+            std::filesystem::create_directories(
+                oversized_vag_dir / "GAMEDATA" / "MINSK", vag_dir_err);
+            Check(!vag_dir_err &&
+                      WriteText(oversized_vag_dir / "SYSTEM.CNF",
+                          "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+                      WriteText(oversized_vag_dir / "SCUS_972.64", "placeholder"),
+                "oversized direct-VAG fixture root created");
+            const auto huge_vag_path =
+                oversized_vag_dir / "GAMEDATA" / "MINSK" / "OVERSIZED.VAG";
+            constexpr std::uint64_t kOverVagCeiling =
+                48ULL + 4ULL * 1024ULL * 1024ULL + 2032ULL + 1ULL;
+            {
+                std::ofstream out(huge_vag_path, std::ios::binary | std::ios::trunc);
+                out.seekp(static_cast<std::streamoff>(kOverVagCeiling - 1U), std::ios::beg);
+                out.put('\0');
+                Check(out.good(), "sparse oversized direct .VAG file written");
+            }
+            auto svc = omega::content::GameDataService::Open({.root = oversized_vag_dir});
+            Check(svc.has_value(), "oversized direct-VAG service opens");
+            if (svc)
+            {
+                auto res = svc->LoadLevelAudioClips("minsk");
+                CheckDecodeError(res, omega::asset::DecodeErrorCode::LimitExceeded,
+                    "direct .VAG exceeding fixed VAG preflight ceiling is rejected pre-read");
+                if (!res)
+                    check_no_host_path(
+                        res.error(), "oversized direct .VAG error omits host path");
+            }
+
+            // Also verify direct .VAG capped by maximum_data_hog_bytes.
+            Check(WriteBytes(huge_vag_path, vag_alpha), "small direct .VAG replaces sparse file");
+            auto small_cap_cfg = omega::content::GameDataServiceConfig{.root = oversized_vag_dir};
+            small_cap_cfg.maximum_data_hog_bytes = vag_alpha.size() - 1U;
+            auto small_cap_svc =
+                omega::content::GameDataService::Open(std::move(small_cap_cfg));
+            Check(small_cap_svc.has_value(), "small maximum_data_hog_bytes service opens");
+            if (small_cap_svc)
+            {
+                CheckDecodeError(small_cap_svc->LoadLevelAudioClips("minsk"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "direct .VAG exceeding maximum_data_hog_bytes is rejected pre-read");
+            }
+        }
+    }
+
+    // LoadLevelVisualGeometryDiagnostic synthetic ISO tests.
+    {
+        const auto check_reconciled = [&](
+                                          const omega::content::LevelVisualGeometryDiagnosticReport&
+                                              report,
+                                          const std::string_view label) {
+            const std::uint64_t accounted =
+                static_cast<std::uint64_t>(report.decoded_cells) +
+                static_cast<std::uint64_t>(report.unsupported_variant_cells) +
+                static_cast<std::uint64_t>(report.malformed_cells) +
+                static_cast<std::uint64_t>(report.limit_skipped_cells);
+            Check(accounted == report.total_manifest_cells &&
+                      report.decoded_cells == report.geometry.terrain_cells.size() &&
+                      report.decoded_cells == report.decoded_cell_indices.size() &&
+                      report.truncated_by_budget == (report.limit_skipped_cells > 0U),
+                label);
+        };
+
+        const auto diag_vum0 = MakeVumWithVisualGeometry("BASE.TDX", 2.0F, 6.0F, 3U);
+        // Fill-mode STCYCL (CL=1, WL=2 -> WL > CL) returns DecodeErrorCode::UnsupportedVariant.
+        const std::vector<std::byte> fill_stcycl_vif{
+            std::byte{0x01}, std::byte{0x02}, std::byte{0x00}, std::byte{0x01}};
+        const auto diag_vum1_unsupported = MakeVumWithCustomVif("UNSP.TDX", fill_stcycl_vif);
+        const auto diag_vum2 = MakeVumWithVisualGeometry("CELL.TDX", -10.0F, -6.0F, 4U);
+
+        std::vector<std::byte> bad_anchor_vif;
+        AppendVifCode(bad_anchor_vif, 0x6CU, 2U);
+        AppendF32(bad_anchor_vif, 2.0e6F);
+        AppendF32(bad_anchor_vif, 0.0F);
+        AppendF32(bad_anchor_vif, 0.0F);
+        AppendF32(bad_anchor_vif, 1.0F);
+        AppendF32(bad_anchor_vif, 3.0e6F);
+        AppendF32(bad_anchor_vif, 0.0F);
+        AppendF32(bad_anchor_vif, 0.0F);
+        AppendF32(bad_anchor_vif, 1.0F);
+        const auto diag_vum_bad_anchor = MakeVumWithCustomVif("BAD0.TDX", bad_anchor_vif);
+        auto diag_vum_extreme_materials = diag_vum0;
+        WriteU32(diag_vum_extreme_materials, 24U, 0xFFFFFFFFU);
+
+        const auto diag_cell0 = MakeCellHog(
+            "CELL0.VUM", diag_vum0, {HogMember{.name = "C0.COL", .payload = col_a}});
+        const auto diag_cell1_unsupported = MakeCellHog(
+            "CELL1.VUM", diag_vum1_unsupported, {HogMember{.name = "C1.COL", .payload = col_a}});
+        const auto diag_cell2 = MakeCellHog(
+            "CELL2.VUM", diag_vum2, {HogMember{.name = "C2.COL", .payload = col_b}});
+
+        const auto diag_cell_truncated_vum = MakeCellHog(
+            "CELL1.VUM", Bytes("not-vum"), {HogMember{.name = "C1.COL", .payload = col_a}});
+        const auto diag_cell_bad_anchor = MakeCellHog(
+            "CELL2.VUM", diag_vum_bad_anchor, {HogMember{.name = "C2.COL", .payload = col_b}});
+        const auto diag_cell_extreme_materials = MakeCellHog(
+            "CELL1.VUM", diag_vum_extreme_materials, {HogMember{.name = "C1.COL", .payload = col_a}});
+        const auto diag_cell_no_vum = MakeHog(
+            {HogMember{.name = "C0.COL", .payload = col_a}}, 11U);
+
+        const auto diag_pop3 = MakeMultiCellPop({"CELL0.VUM", "CELL1.VUM", "CELL2.VUM"});
+        const auto diag_pop2 = MakeMultiCellPop({"CELL0.VUM", "CELL1.VUM"});
+        const auto diag_pop1 = MakeMultiCellPop({"CELL0.VUM"});
+
+        const auto diag_data_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
+            HogMember{.name = "CELL1.HOG", .payload = diag_cell1_unsupported},
+            HogMember{.name = "CELL2.HOG", .payload = diag_cell2},
+        });
+        const auto diag_malformed_vums_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
+            HogMember{.name = "CELL1.HOG", .payload = diag_cell_truncated_vum},
+            HogMember{.name = "CELL2.HOG", .payload = diag_cell_bad_anchor},
+        });
+        const auto diag_extreme_materials_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
+            HogMember{.name = "CELL1.HOG", .payload = diag_cell_extreme_materials},
+        });
+        const auto diag_corrupt_cell_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
+            HogMember{
+                .name = "CELL1.HOG",
+                .payload = Bytes("corrupt-nested-cell-hog-payload-over-24-bytes"),
+            },
+        });
+        const auto diag_no_vum_data_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell_no_vum},
+        });
+
+        SyntheticIsoDir diag_root{
+            .name = "",
+            .files =
+                {
+                    SyntheticIsoFile{
+                        .name = "SYSTEM.CNF",
+                        .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                    },
+                    SyntheticIsoFile{
+                        .name = "SCUS_972.64",
+                        .payload = Bytes("synthetic boot placeholder"),
+                    },
+                },
+            .subdirs =
+                {
+                    SyntheticIsoDir{
+                        .name = "GAMEDATA",
+                        .files = {},
+                        .subdirs =
+                            {
+                                SyntheticIsoDir{
+                                    .name = "MINSK",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop3},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG", .payload = diag_data_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "MALFORM1",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop3},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = diag_malformed_vums_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "MALFORM2",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop2},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = diag_extreme_materials_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "BADDATA",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = Bytes("not-a-valid-data-hog")},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "BADCELL",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop2},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = diag_corrupt_cell_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "NOVUM1",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop1},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = diag_no_vum_data_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                            },
+                    },
+                },
+        };
+
+        const auto diag_iso_path = iso_dir / (sentinel + "-visual-diag.iso");
+        Check(WriteBytes(diag_iso_path, BuildSyntheticIso9660Image(diag_root)),
+            "visual-geometry diagnostic synthetic ISO image is written");
+
+        auto diag_service = omega::content::GameDataService::Open({.root = diag_iso_path});
+        Check(diag_service.has_value(), "visual-geometry diagnostic ISO service opens");
+        if (diag_service)
+        {
+            auto manifest = diag_service->LoadLevelManifest("minsk");
+            Check(manifest && manifest->terrain_cells.size() == 3U,
+                "diagnostic 3-cell ISO manifest loads cleanly");
+            if (manifest)
+            {
+                // Strict loader fails closed on UnsupportedVariant in cell 1.
+                auto strict_res = diag_service->LoadLevelVisualGeometry(*manifest);
+                CheckDecodeError(strict_res, omega::asset::DecodeErrorCode::UnsupportedVariant,
+                    "strict LoadLevelVisualGeometry still fails closed on UnsupportedVariant cell");
+
+                // Fail-soft diagnostic loader returns cells 0 and 2 and counts cell 1 honestly.
+                auto diag_res = diag_service->LoadLevelVisualGeometryDiagnostic(*manifest);
+                Check(diag_res.has_value(),
+                    "LoadLevelVisualGeometryDiagnostic succeeds across mixed UnsupportedVariant cells");
+                if (diag_res)
+                {
+                    check_reconciled(*diag_res,
+                        "diagnostic report reconciles decoded + skipped counters to manifest total");
+                    Check(diag_res->total_manifest_cells == 3U &&
+                              diag_res->cells_attempted == 3U &&
+                              diag_res->decoded_cells == 2U &&
+                              diag_res->unsupported_variant_cells == 1U &&
+                              diag_res->malformed_cells == 0U &&
+                              diag_res->limit_skipped_cells == 0U &&
+                              !diag_res->truncated_by_budget &&
+                              diag_res->decoded_cell_indices ==
+                                  std::vector<std::uint32_t>{0U, 2U} &&
+                              diag_res->geometry.terrain_cells.size() == 2U,
+                        "diagnostic report records exact counts and preserves cell indices {0, 2}");
+                    if (diag_res->geometry.terrain_cells.size() == 2U)
+                    {
+                        const auto& c0 = diag_res->geometry.terrain_cells[0];
+                        const auto& c2 = diag_res->geometry.terrain_cells[1];
+                        Check(c0.meshes.size() == 1U && c0.meshes[0].positions.size() == 3U &&
+                                  c0.meshes[0].triangle_indices.size() == 3U &&
+                                  std::fabs(c0.meshes[0].positions[0].x - 4.0F) < 0.02F,
+                            "diagnostic cell 0 preserves expected decoded geometry");
+                        Check(c2.meshes.size() == 1U && c2.meshes[0].positions.size() == 4U &&
+                                  c2.meshes[0].triangle_indices.size() == 6U &&
+                                  std::fabs(c2.meshes[0].positions[0].x - (-8.0F)) < 0.02F,
+                            "diagnostic cell 2 preserves expected decoded geometry");
+                    }
+                }
+
+                // max_cells = 1 caps attempted cells and reconciles remaining cells to limit_skipped.
+                auto capped1 = diag_service->LoadLevelVisualGeometryDiagnostic(*manifest, 1U);
+                Check(capped1.has_value(),
+                    "LoadLevelVisualGeometryDiagnostic max_cells=1 succeeds");
+                if (capped1)
+                {
+                    check_reconciled(*capped1,
+                        "max_cells=1 diagnostic report reconciles to total_manifest_cells");
+                    Check(capped1->total_manifest_cells == 3U &&
+                              capped1->cells_attempted == 1U &&
+                              capped1->decoded_cells == 1U &&
+                              capped1->unsupported_variant_cells == 0U &&
+                              capped1->malformed_cells == 0U &&
+                              capped1->limit_skipped_cells == 2U &&
+                              capped1->truncated_by_budget &&
+                              capped1->decoded_cell_indices == std::vector<std::uint32_t>{0U} &&
+                              capped1->geometry.terrain_cells.size() == 1U,
+                        "max_cells=1 returns cell 0, skips 2 cells, and sets truncated_by_budget");
+                }
+
+                // Empty manifest succeeds with zero counts and no truncation.
+                auto empty_manifest = *manifest;
+                empty_manifest.terrain_cells.clear();
+                auto empty_diag =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(empty_manifest);
+                Check(empty_diag && empty_diag->total_manifest_cells == 0U &&
+                          empty_diag->cells_attempted == 0U &&
+                          empty_diag->decoded_cells == 0U &&
+                          empty_diag->unsupported_variant_cells == 0U &&
+                          empty_diag->malformed_cells == 0U &&
+                          empty_diag->limit_skipped_cells == 0U &&
+                          !empty_diag->truncated_by_budget &&
+                          empty_diag->decoded_cell_indices.empty() &&
+                          empty_diag->geometry.terrain_cells.empty(),
+                    "empty manifest produces clean zeroed diagnostic report");
+
+                // Tight decode_limits.maximum_output_bytes keeps cell 0 and skips over-budget cells.
+                constexpr std::uint64_t cell0_output_bytes =
+                    sizeof(omega::retail::VumVisualGeometryIR) +
+                    sizeof(omega::retail::VumVisualMeshIR) +
+                    3U * (sizeof(omega::asset::Float3IR) + sizeof(std::array<float, 2>) +
+                             sizeof(omega::asset::Float3IR)) +
+                    3U * sizeof(std::uint32_t);
+                {
+                    // Exact fit for cell 0 plus root struct for cell 1, too small for cell 2 mesh.
+                    auto tight_out_cfg =
+                        omega::content::GameDataServiceConfig{.root = diag_iso_path};
+                    tight_out_cfg.decode_limits.maximum_output_bytes =
+                        sizeof(omega::content::LevelVisualGeometryIR) + cell0_output_bytes +
+                        sizeof(omega::retail::VumVisualGeometryIR);
+                    auto tight_out_svc =
+                        omega::content::GameDataService::Open(std::move(tight_out_cfg));
+                    Check(tight_out_svc.has_value(),
+                        "tight output-budget diagnostic ISO service opens");
+                    if (tight_out_svc)
+                    {
+                        auto tight_res =
+                            tight_out_svc->LoadLevelVisualGeometryDiagnostic(*manifest);
+                        Check(tight_res.has_value(),
+                            "tight maximum_output_bytes diagnostic call succeeds with partial cells");
+                        if (tight_res)
+                        {
+                            check_reconciled(*tight_res,
+                                "tight output-budget report reconciles to total_manifest_cells");
+                            Check(tight_res->total_manifest_cells == 3U &&
+                                      tight_res->cells_attempted == 3U &&
+                                      tight_res->decoded_cells == 1U &&
+                                      tight_res->unsupported_variant_cells == 1U &&
+                                      tight_res->malformed_cells == 0U &&
+                                      tight_res->limit_skipped_cells == 1U &&
+                                      tight_res->truncated_by_budget &&
+                                      tight_res->decoded_cell_indices ==
+                                          std::vector<std::uint32_t>{0U} &&
+                                      tight_res->geometry.terrain_cells.size() == 1U,
+                                "tight output budget retains cell 0, classifies cell 1 unsupported, and skips cell 2");
+                        }
+                    }
+                }
+                {
+                    // Exact fit for cell 0 only (zero output headroom left after cell 0).
+                    auto exact_cell0_cfg =
+                        omega::content::GameDataServiceConfig{.root = diag_iso_path};
+                    exact_cell0_cfg.decode_limits.maximum_output_bytes =
+                        sizeof(omega::content::LevelVisualGeometryIR) + cell0_output_bytes;
+                    auto exact_cell0_svc =
+                        omega::content::GameDataService::Open(std::move(exact_cell0_cfg));
+                    Check(exact_cell0_svc.has_value(),
+                        "exact-cell0 output-budget diagnostic ISO service opens");
+                    if (exact_cell0_svc)
+                    {
+                        auto exact_res =
+                            exact_cell0_svc->LoadLevelVisualGeometryDiagnostic(*manifest);
+                        Check(exact_res.has_value(),
+                            "exact-cell0 output budget returns cell 0 and skips remaining cells");
+                        if (exact_res)
+                        {
+                            check_reconciled(*exact_res,
+                                "exact-cell0 report reconciles to total_manifest_cells");
+                            Check(exact_res->decoded_cells == 1U &&
+                                      exact_res->limit_skipped_cells == 2U &&
+                                      exact_res->truncated_by_budget &&
+                                      exact_res->decoded_cell_indices ==
+                                          std::vector<std::uint32_t>{0U},
+                                "zero remaining output bytes skips subsequent cells without error");
+                        }
+                    }
+                }
+
+                // Tight maximum_nested_hog_bytes skips oversized cell 2 while retaining cell 0.
+                {
+                    auto nested_cap_cfg =
+                        omega::content::GameDataServiceConfig{.root = diag_iso_path};
+                    nested_cap_cfg.maximum_nested_hog_bytes =
+                        std::max(diag_cell0.size(), diag_cell1_unsupported.size());
+                    Check(diag_cell2.size() > nested_cap_cfg.maximum_nested_hog_bytes,
+                        "diagnostic cell 2 exceeds nested-HOG cap chosen from cells 0 and 1");
+                    auto nested_cap_svc =
+                        omega::content::GameDataService::Open(std::move(nested_cap_cfg));
+                    Check(nested_cap_svc.has_value(),
+                        "nested-HOG cap diagnostic ISO service opens");
+                    if (nested_cap_svc)
+                    {
+                        auto nested_res =
+                            nested_cap_svc->LoadLevelVisualGeometryDiagnostic(*manifest);
+                        Check(nested_res.has_value(),
+                            "nested-HOG cap skips oversized cell and retains smaller cells");
+                        if (nested_res)
+                        {
+                            check_reconciled(*nested_res,
+                                "nested-HOG cap report reconciles to total_manifest_cells");
+                            Check(nested_res->decoded_cells == 1U &&
+                                      nested_res->unsupported_variant_cells == 1U &&
+                                      nested_res->limit_skipped_cells == 1U &&
+                                      nested_res->truncated_by_budget &&
+                                      nested_res->decoded_cell_indices ==
+                                          std::vector<std::uint32_t>{0U},
+                                "nested-HOG cap skips cell 2 atomically and counts it as limit_skipped");
+                        }
+                    }
+                }
+
+                // Caller-tightened maximum_items (< standalone default) remains enforced rather
+                // than being widened by the whole-level diagnostic default item allowance.
+                {
+                    auto tight_items_cfg =
+                        omega::content::GameDataServiceConfig{.root = diag_iso_path};
+                    tight_items_cfg.decode_limits.maximum_items = 30U;
+                    auto tight_items_svc =
+                        omega::content::GameDataService::Open(std::move(tight_items_cfg));
+                    Check(tight_items_svc.has_value(),
+                        "tight maximum_items diagnostic ISO service opens");
+                    if (tight_items_svc)
+                    {
+                        auto tight_items_res =
+                            tight_items_svc->LoadLevelVisualGeometryDiagnostic(*manifest);
+                        Check(tight_items_res.has_value(),
+                            "tight maximum_items diagnostic call succeeds with partial cells");
+                        if (tight_items_res)
+                        {
+                            check_reconciled(*tight_items_res,
+                                "tight maximum_items report reconciles to total_manifest_cells");
+                            Check(tight_items_res->decoded_cells == 1U &&
+                                      tight_items_res->unsupported_variant_cells == 1U &&
+                                      tight_items_res->limit_skipped_cells == 1U &&
+                                      tight_items_res->truncated_by_budget &&
+                                      tight_items_res->decoded_cell_indices ==
+                                          std::vector<std::uint32_t>{0U},
+                                "caller-tightened maximum_items retains cell 0 and skips cell 2");
+                        }
+                    }
+                }
+            }
+
+            // Malformed / truncated VUM payloads are counted under malformed_cells.
+            auto malform_manifest = diag_service->LoadLevelManifest("malform1");
+            Check(malform_manifest && malform_manifest->terrain_cells.size() == 3U,
+                "malformed-VUM 3-cell manifest loads");
+            if (malform_manifest)
+            {
+                auto malform_diag =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(*malform_manifest);
+                Check(malform_diag.has_value(),
+                    "diagnostic loader skips truncated and malformed VUM payloads");
+                if (malform_diag)
+                {
+                    check_reconciled(*malform_diag,
+                        "malformed-VUM diagnostic report reconciles to total_manifest_cells");
+                    Check(malform_diag->total_manifest_cells == 3U &&
+                              malform_diag->cells_attempted == 3U &&
+                              malform_diag->decoded_cells == 1U &&
+                              malform_diag->unsupported_variant_cells == 0U &&
+                              malform_diag->malformed_cells == 2U &&
+                              malform_diag->limit_skipped_cells == 0U &&
+                              !malform_diag->truncated_by_budget &&
+                              malform_diag->decoded_cell_indices ==
+                                  std::vector<std::uint32_t>{0U},
+                        "truncated and out-of-range-anchor VUM cells count as malformed_cells");
+                }
+            }
+
+            // Corrupt extreme header counts count as malformed_cells, never truncated_by_budget.
+            auto malform2_manifest = diag_service->LoadLevelManifest("malform2");
+            Check(malform2_manifest && malform2_manifest->terrain_cells.size() == 2U,
+                "corrupt-header VUM 2-cell manifest loads");
+            if (malform2_manifest)
+            {
+                auto malform2_diag =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(*malform2_manifest);
+                Check(malform2_diag.has_value(),
+                    "diagnostic loader skips corrupt-header VUM payload without aborting");
+                if (malform2_diag)
+                {
+                    check_reconciled(*malform2_diag,
+                        "corrupt-header VUM diagnostic report reconciles to total_manifest_cells");
+                    Check(malform2_diag->total_manifest_cells == 2U &&
+                              malform2_diag->cells_attempted == 2U &&
+                              malform2_diag->decoded_cells == 1U &&
+                              malform2_diag->unsupported_variant_cells == 0U &&
+                              malform2_diag->malformed_cells == 1U &&
+                              malform2_diag->limit_skipped_cells == 0U &&
+                              !malform2_diag->truncated_by_budget &&
+                              malform2_diag->decoded_cell_indices ==
+                                  std::vector<std::uint32_t>{0U},
+                        "corrupt-header VUM cell counts as malformed_cells with truncated_by_budget=false");
+                }
+            }
+
+            // Container/archive corruption and broken references still fail closed.
+            if (manifest)
+            {
+                auto bad_data_manifest = *manifest;
+                bad_data_manifest.data_hog_source.game_path = "GAMEDATA/BADDATA/DATA.HOG";
+                auto bad_data_res =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(bad_data_manifest);
+                CheckError(bad_data_res, omega::content::GameDataErrorCode::MalformedArchive,
+                    "diagnostic loader fails closed with MalformedArchive on corrupt DATA.HOG");
+                if (!bad_data_res)
+                    check_no_host_path(
+                        bad_data_res.error(), "corrupt DATA.HOG error omits host path");
+
+                auto missing_cell_manifest = *manifest;
+                missing_cell_manifest.terrain_cells[1].data_hog_entry = "MISSING.HOG";
+                auto missing_cell_res =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(missing_cell_manifest);
+                CheckDecodeError(missing_cell_res, omega::asset::DecodeErrorCode::InvalidReference,
+                    "diagnostic loader fails closed with DecodeFailed on missing cell entry");
+                if (!missing_cell_res)
+                    check_no_host_path(
+                        missing_cell_res.error(), "missing cell entry error omits host path");
+            }
+
+            auto bad_cell_manifest = diag_service->LoadLevelManifest("badcell");
+            Check(bad_cell_manifest.has_value(), "corrupt cell-HOG manifest loads");
+            if (bad_cell_manifest)
+            {
+                auto res = diag_service->LoadLevelVisualGeometryDiagnostic(*bad_cell_manifest);
+                CheckError(res, omega::content::GameDataErrorCode::MalformedArchive,
+                    "diagnostic loader fails closed with MalformedArchive on corrupt cell HOG");
+                if (!res)
+                    check_no_host_path(res.error(), "corrupt cell HOG error omits host path");
+            }
+
+            auto no_vum_manifest = diag_service->LoadLevelManifest("novum1");
+            Check(no_vum_manifest.has_value(), "missing VUM-member manifest loads");
+            if (no_vum_manifest)
+            {
+                auto res = diag_service->LoadLevelVisualGeometryDiagnostic(*no_vum_manifest);
+                CheckDecodeError(res, omega::asset::DecodeErrorCode::InvalidReference,
+                    "diagnostic loader fails closed with DecodeFailed when cell HOG lacks VUM");
+                if (!res)
+                    check_no_host_path(res.error(), "missing VUM member error omits host path");
+            }
+
+            // Moved-from service fails closed with ForeignService.
+            if (manifest)
+            {
+                omega::content::GameDataService moved_diag_service = std::move(*diag_service);
+                (void)moved_diag_service;
+                auto moved_res = diag_service->LoadLevelVisualGeometryDiagnostic(*manifest);
+                CheckError(moved_res, omega::content::GameDataErrorCode::ForeignService,
+                    "moved-from service LoadLevelVisualGeometryDiagnostic fails with ForeignService");
+                if (!moved_res)
+                    check_no_host_path(
+                        moved_res.error(), "moved-from diagnostic error omits host path");
+            }
+        }
+    }
+
+    std::filesystem::remove_all(iso_dir, dir_error);
+    Check(!dir_error, "rich ISO test temporary directory is removed");
+}
 } // namespace
 
 int GameDataServiceFailureCount()
@@ -1723,6 +3666,9 @@ int GameDataServiceFailureCount()
             CheckDecodeError(spatial_service->LoadLevelContent(*spatial_manifest),
                 omega::asset::DecodeErrorCode::InvalidReference,
                 "single-pass content requires exactly one VUM member per cell");
+            CheckDecodeError(spatial_service->LoadLevelVisualGeometry(*spatial_manifest),
+                omega::asset::DecodeErrorCode::InvalidReference,
+                "LoadLevelVisualGeometry rejects cell archive with zero VUM members");
             const auto failed_material_startup = omega::runtime::StartContent(startup_options);
             Check(!failed_material_startup &&
                       failed_material_startup.error().code ==
@@ -1752,6 +3698,9 @@ int GameDataServiceFailureCount()
             CheckDecodeError(spatial_service->LoadLevelContent(*spatial_manifest),
                 omega::asset::DecodeErrorCode::DuplicateReference,
                 "single-pass content rejects multiple VUM members per cell");
+            CheckDecodeError(spatial_service->LoadLevelVisualGeometry(*spatial_manifest),
+                omega::asset::DecodeErrorCode::DuplicateReference,
+                "LoadLevelVisualGeometry rejects cell archive with duplicate VUM members");
 
             const auto colliding_vum_names = MakeHog(
                 {HogMember{.name = "CeLlA.vUm", .payload = spatial_fixture.vum_a},
@@ -1776,6 +3725,9 @@ int GameDataServiceFailureCount()
             CheckDecodeError(spatial_service->LoadLevelContent(*spatial_manifest),
                 omega::asset::DecodeErrorCode::Truncated,
                 "typed VUM decoder failures survive the single-pass content boundary");
+            CheckDecodeError(spatial_service->LoadLevelVisualGeometry(*spatial_manifest),
+                omega::asset::DecodeErrorCode::Truncated,
+                "LoadLevelVisualGeometry rejects malformed/truncated VUM member");
 
             Check(WriteBytes(root / "GAMEDATA" / "MINSK" / "DATA.HOG",
                       spatial_fixture.data_hog),
@@ -2090,6 +4042,9 @@ int GameDataServiceFailureCount()
                   missing_archive.error().message.find("PrivateOwner") == std::string::npos &&
                   missing_archive.error().message.find("ZMEDIA") == std::string::npos,
             "missing movie-archive diagnostics contain no path or member identity");
+        CheckError(missing_movie_archive_service->ListOpeningMovieMembers(),
+            omega::content::GameDataErrorCode::MissingRequiredFile,
+            "ListOpeningMovieMembers reports MissingRequiredFile when ZMOVIES.HOG is absent");
     }
 
     Check(WriteText(movie_archive_path, "not a HOG"),
@@ -2110,6 +4065,9 @@ int GameDataServiceFailureCount()
                       std::string::npos &&
                   malformed_archive.error().message.find("ZMEDIA") == std::string::npos,
             "malformed movie-archive diagnostics contain no path or member identity");
+        CheckError(malformed_movie_archive_service->ListOpeningMovieMembers(),
+            omega::content::GameDataErrorCode::MalformedArchive,
+            "ListOpeningMovieMembers reports MalformedArchive when ZMOVIES.HOG is malformed");
     }
 
     constexpr std::uint64_t oversized_movie_bytes =
@@ -2125,6 +4083,11 @@ int GameDataServiceFailureCount()
         "an indexed archive with an oversized member does not block game-data startup");
     if (oversized_movie_archive_service)
     {
+        auto oversized_members = oversized_movie_archive_service->ListOpeningMovieMembers();
+        Check(oversized_members && oversized_members->size() == 1U &&
+                  (*oversized_members)[0].member_name == "SYNTHETIC-OVERSIZED.PSS" &&
+                  (*oversized_members)[0].byte_size == oversized_movie_bytes,
+            "ListOpeningMovieMembers enumerates a >512 MiB member without materializing it");
         auto oversized_member = oversized_movie_archive_service->LoadOpeningMovieSource(
             "synthetic-oversized.pss");
         CheckDecodeError(oversized_member,
@@ -2162,6 +4125,8 @@ int GameDataServiceFailureCount()
     CheckError(omega::content::GameDataService::Open({}),
         omega::content::GameDataErrorCode::InvalidConfiguration,
         "an empty service configuration is rejected before filesystem access");
+
+    RunRichIsoLoaderTests(nonce);
 
     std::filesystem::remove_all(root, error);
     Check(!error, "synthetic game-data test tree is removed");

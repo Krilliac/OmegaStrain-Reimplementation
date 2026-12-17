@@ -2200,3 +2200,504 @@ camera/placement/visibility, or PCSX2 equivalence. The strongest remaining block
 loaded canonical geometry into a rendered frame is not this camera — it is the missing project-owned
 page-selection policy over `CanonicalLevelRenderPages` that ADR 0007 already names as future work, and
 which needs no additional owner-side observation to design.
+
+## Developer canonical level viewer, asset-recon vertical slice, provisional decoders, and bounded gameplay core (E-0131, E-0132, 2026-12-16)
+
+- **Canonical level viewer (`E-0131`):** Closes the ADR 0007 / E-0130 page-selection and app-wiring gap
+  behind the explicit developer-only CLI flag `--canonical-level-view` (requiring
+  `--developer-diagnostics`, failing closed under `RetailRequired`, `--probe-only`, `--capture-run`, or
+  missing loaded level content). `omega::runtime::CanonicalLevelViewerModel` composes
+  `BuildCanonicalLevelScene`, `BuildCanonicalLevelDiagnosticViewCamera`, and
+  `BuildCanonicalLevelRenderPages` across every source-order page of at most 63 meshes without silent
+  truncation, carries path-free accounting (`total_source_cells == renderable_cells + non_renderable_cells`),
+  and provides bounded diagnostic orbit/pan/zoom/wireframe camera control whose clip depth stays within
+  `[0.1, 0.9]`. `OmegaApp` uses transactional page switching (128-slot mesh pool capacity so a target
+  page uploads completely before releasing the prior page, rolling back with zero leaks on failure) and
+  non-colliding `DiagnosticPlay`-only hotkeys. Verified with synthetic 67-cell (65 renderable + 2 empty
+  -> 2 pages: 63 + 2) GPU tests, transactional tight-pool rollback, offscreen `CaptureFrameRgba8`
+  readback, `RetailRequired`/menu isolation, and zero-resident teardown.
+- **Asset-reconnaissance vertical slice & front-end artifact-set preflight (`E-0131`):** Adds
+  `omega::content::RunAssetReconnaissance` / `RunAssetReconnaissanceOnDirectory` registering all 18
+  tracked format families (excluding `.pss`/`.pf`/`.tm2` from suffix-wide canonical decoding), all 12
+  terminal outcomes, nested HOG traversal, directory cycle detection, post-loop iterator error checks,
+  independent `enumerated_nodes == SumOutcomeCounts() + directories_traversed + skipped_by_limit`
+  reconciliation, identity-free public JSON reports, opt-in private record sinks, and bounded observer
+  drop accounting. Adds `tools/validate_frontend_artifact_set.py` (with 71 tests) for independent
+  phase-v2/scene-v1/frontend-trace-v1 preflight validation without inventing an unsupported join.
+- **Bounded texture name lookup, provisional retail decoders, free-fly camera, and native simulation
+  core (`E-0132`):** Adds caller-policy-explicit lexical texture name lookup to `LevelTextureStore`,
+  provisional `omega::retail` `DecodeVumVisualGeometry` and `DecodePopGameObjects` adapters (synced into
+  `analysis/formats/DECODER-COVERAGE.md`), pure retail navigation reducer tests, bounded project
+  `FreeFlyCamera`, and the project-owned `omega_gameplay` simulation core (`character_controller`,
+  `objective_tracker`, `mission_data`, `mission_trigger`, `npc_ai`, `combat`), with `_GAMEPLAY_EDGES`
+  extended strictly to `omega_assets` while still rejecting `omega_retail_formats`, `omega_content`, and
+  `omega_archive`.
+- **Still unclaimed:** Retail camera, placement, visibility, lighting, material/texture binding, retail
+  gameplay/AI/combat/objective parity, live production app wiring of `FreeFlyCamera` or the new
+  `omega_gameplay` modules, and PCSX2 equivalence remain unclaimed and pending future integration.
+
+## Wave 3 Full-Port Vertical Slices: Depth/Textured 3D GPU, `--3d-sandbox`, Mission Ring, AudioMixer, SDK-1/2/3/7, M6/M7/M8/M10, and Tooling (E-0133, E-0134, E-0135, 2026-12-16)
+
+- **3D GPU Depth Buffer, Textured UV Pipeline & `--3d-sandbox` (`E-0133`):**
+  - `SdlGpuHost` now creates a fail-soft 3D depth-stencil target (`D32_FLOAT` -> `D24_UNORM_S8_UINT` ->
+    `D16_UNORM`, resize-before-release, stencil load/store ops restricted to stencil formats, `cull_mode = NONE`
+    preserved pending winding evidence) and an in-house HLSL/DXIL textured mesh pipeline (`shaders/openomega/`,
+    `native/apps/openomega/sdl_shaders/`, portable `tools/compile_shaders.ps1`) with optional per-vertex UVs and
+    `RenderMeshDrawCommand::texture`. Verified on live Direct3D12 hardware with near-first/far-second depth
+    occlusion and 4-quadrant UV checker readback (`omega_sdl_gpu_mesh_smoke`).
+  - `OmegaApp` extracts transactional `AdoptLevelContent(...)`, adds `LogService::WouldWrite`, and wires the
+    developer-only `--3d-sandbox` mode (requiring `--developer-diagnostics`, mutually exclusive with
+    `RetailRequired`, `--probe-only`, `--capture-run`, and `--canonical-level-view`) composing Z-up
+    `ThirdPersonFollow`/`FreeFly` cameras with `CharacterController`, `MissionTrigger`, `ObjectiveTracker`,
+    `NpcAi`, and `Combat`, verified live in `omega_3d_sandbox_app_tests` and `openomega.exe`.
+  - Adds constrained observed-form `retail_mission_ring` + `analysis/formats/MISSION-RING.md` +
+    `tools/measure_mission_ring_state.py`, zero-allocation-on-mix bounded `omega::runtime::AudioMixer` / VAG
+    clip bank, and policy-explicit provisional `omega::content::LevelRenderBridge`.
+- **SDK-1/2/3/7 Asset Pipeline, `omega_tool` CLIs & RE/Bridge Tooling (`E-0134`):**
+  - Adds SDK-1 `AssetImporter` (`ImportAssetBytes` across all 8 canonical semantic decoders while classifying
+    envelope/passive families as `InspectionOnlyNotCookable`), SDK-2/3 deterministic `OOCOOK01`
+    `CookedAssetContainer` (FIPS 180-4 SHA-256, `ValidateModelIR` parity, pre-validation reserve bounds,
+    sibling-temp atomic writes across `SpatialMeshIR`, `MaterialCatalogIR`, `TextureStorageIR`, `MonoPcm16IR`,
+    and `ModelIR`), and SDK-7 self-contained GLB/WAV/PNG interchange exporters and validators.
+  - Adds verified native/launcher defect fixes, `omega_tool` `asset-recon-tree` / `vum-visual-inspect-file` /
+    `pop-objects-inspect-file` CLIs + process contract, clean-room hardened `tools/gs_dump_inspect.py`,
+    `tools/analyze_vum_strip_topology.py`, `tools/analyze_vum_batch_pair_alignment.py`, and turnkey
+    `tools/pcsx2_resymbol_bridge.py` (`preflight`, `probe-rsp`, `print-launch-plan`).
+- **M5/M6/M7/M8/M10 Engine Capabilities & Proof (`E-0135`):**
+  - Adds zero-heap fixed-capacity `omega::gameplay::InventoryLoadout`, durable versioned `OOCAMP01`
+    `omega::profiles::CampaignProgressStore` over `SaveDatabase`, clean-room M7 `OOMP0001` multiplayer binary
+    codec (IEEE 802.3 CRC-32) + transactional `MpLobbySession` (`native/src/multiplayer/` gated in
+    `tools/check_native_dependencies.py`), M8 `InputBindingProfile` remapper, and the **M10 retail-independent
+    engine proof** (`omega_engine_proof_sample` + `omega_engine_proof_link_contract` verifying link graph
+    `{omega_assets, omega_simulation, omega_gameplay, omega_persistence, omega_profiles}` with zero retail,
+    content, archive, frontend, SDL, or app-host edges).
+- **Independent adversarial review & verification:** All 5 blocking and 6 important findings from the Wave 3
+  adversarial review were resolved and re-verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX`
+  (569 objects, 0 errors/warnings), 141/141 CTests, 6/6 native GPU smokes, 566/566 Python tests, and all 6
+  repository gates pass. Retail visual/audio/gameplay/save/multiplayer/PCSX2 parity remains unclaimed.
+
+## Wave 4 End-to-End Integration: `omega_assetc`, Textured/Cooked `--3d-sandbox`, `CookedAssetCache`, `MpLobbyController`, `AnimationClip`/`SpatialBvh`, ADR 0013 & Release Package Proof (E-0136, E-0137, 2026-12-16)
+
+- **SDK-3/SDK-6/M9 End-to-End Cooked Asset & Sandbox Wiring (`E-0136`):**
+  - Adds standalone platform-neutral `omega_assetc` (`cook-tree`, single-read TOCTOU-free `verify-package`,
+    staged `export-package` to `.glb`/`.wav`, ancestor-chain symlink/junction checks, `check_native_dependencies.py`
+    rule blocking SDL/`openomega`/`omega_retail_formats`, and `omega_assetc_process_contract` CTest).
+  - Adds `omega::runtime::CookedAssetCache` (immutable generation snapshots, atomic frame-boundary hot-reload
+    with fail-closed rollback, `RetireOldGenerations()`) and `CookedDependencyGraph` (iterative Kahn's algorithm
+    with cycle/missing-dep detection).
+  - Wires textured UV 3D GPU rendering, `InventoryLoadout` ammo/reload/slot-swap, `DefaultInputBindingProfile`
+    action mapping, zero-allocation `AudioMixer` cues (with oversized cooked-clip procedural fallback), and
+    retail-free `--cooked-package=PATH` (`OOCOOK01`) boot directly into `OmegaApp --3d-sandbox` via
+    `omega_runtime::cooked_sandbox_loader`, syncing `LaunchUsage()` across all process and Windows portable
+    package contracts.
+- **M4 Animation/BVH, M7 Lobby Controller, PNG Hardening & SDK-0 Docs (`E-0137`):**
+  - Adds deterministic `AnimationClip` SLERP/pose-blend evaluation (verified end-to-end through `EvaluatePose`,
+    `ComposeSkinningMatrices`, and `SkinVertexPosition`), iterative `SpatialBvh` AABB/raycast broadphase
+    (100% agreement vs brute-force over a 1,152-triangle terrain mesh + double-precision wide-triangle math),
+    strict PNG validation (consecutive `IDAT`, `CINFO <= 7`, scanline filter bytes `0..4`), transport-agnostic
+    `MpLobbyController` bridging `MpMenu` to `MpLobbySession` over a fault-injecting 4-player `SimulatedPacketBus`,
+    unmocked binary GS-dump ↔ `measure_mission_ring_state` integration tests, and **ADR 0013** plus synced
+    `02-Runtime-Architecture.md`, `03-Milestones.md`, and `07-Engine-and-SDK-Roadmap.md`.
+- **Wave 4 review & full Debug + Release verification:** All 3 blocking, 6 important, and 9 nit findings from
+  the Wave 4 independent adversarial review were fixed and re-verified on `ag/omega-integration-20261216`:
+  MSVC Debug `/W4 /WX` (580 objects, 0 errors/warnings), 146/146 Debug CTests, 6/6 Direct3D12 native GPU
+  smokes, MSVC Release x64 shipping+SDK build (0 errors/warnings) + 4/4 Release process/portable-package
+  contracts (`openomega_windows_portable_package_contract`, `openomega_process_contract`,
+  `omega_assetc_process_contract`, `omega_tool_asset_recon_process_contract`), 569/569 Python tests, and all
+  6 repository gates pass. Retail parity remains unclaimed.
+
+## Wave 5 Live Visual Fixes, BVH, Skinned Humanoid, Real UDP Transport, Lock-Free Audio & SDK-6 `OOSCENE1` Authoring (E-0138, E-0139, 2026-12-16)
+
+- **3D Visual Polish, `SpatialBvh`, HUD, Transactional `F5` Hot-Reload & Skinned Actors (`E-0138`):**
+  - Suppresses the legacy 2D magenta actor overlay in `--canonical-level-view` and `--3d-sandbox` (preserving
+    legacy 2D `DiagnosticPlay`), replaces planar UVs with face-normal box-projected UVs across vertical walls,
+    wires `SpatialBvh` collision broadphase + raycast floor spawn + close-wall-safe follow camera pullback,
+    renders an in-place updated project-authored 2D HUD strip (`AMMO`, `SLOT`, `CAM`, `OBJ`, `HP`, `NPC`),
+    adds single-read transactional `F5` `CookedAssetCache` hot-reload with GPU rollback, and adds fail-soft
+    `CampaignProgressStore` objective persistence.
+  - Adds reusable `BuildBoxProjectedMeshGeometry`, frustum-cull visibility accounting, and pure RGBA8 HUD
+    rendering to `CanonicalLevelViewer`; adds the rigged 11-joint project-authored `AnimatedActorMesh`
+    (`Idle`/`Walk` SLERP skinning + pose blending); and adds multi-cell `BuildLevelVisualPreviewBatch` to
+    `LevelRenderBridge`.
+- **M7 Real UDP Transport, Stealth/Cover/Ballistics, Lock-Free SPSC Audio & SDK-6 Authoring (`E-0139`):**
+  - Adds `omega_multiplayer_net` (`MpUdpTransport`, platform-neutral public header enforced in
+    `tools/check_native_dependencies.py`, 1,200-byte ceiling, peer-slot reclamation on rejected `Hello`s, live
+    `127.0.0.1` loopback tests driving `MpLobbyController`), `omega::gameplay::stealth_cover` (auditory
+    detection, directional cover snapping/occlusion, zero-heap 64-slot `BallisticProjectilePool` with swept
+    `SpatialBvh` bounces & LOS-occluded splash), lock-free SPSC `AudioMixStream` (20,000-command concurrent
+    stress + zero-allocation proof), SDK-6 `OOSCENE1` `ProjectSceneSource` + `omega_assetc cook-scene` +
+    original `samples/sdk6/training_courtyard.ooscene` sample, and `tools/launch_openomega_smoke.py`.
+- **Wave 5 verification:** All 2 blocking and 5 important review findings fixed and re-verified on
+  `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (0 errors/warnings), 151/151 Debug CTests, 6/6
+  Direct3D12 native GPU smokes, MSVC Release x64 build (0 errors/warnings) + 4/4 Release process/portable
+  package contracts, live Release `openomega.exe` visual smoke (`menu`, `sandbox`, `cooked-sandbox` booting
+  cooked `training_courtyard.ooscene` 3/3 OK), 575/575 Python tests, and all 6 repo gates pass. Retail parity
+  remains unclaimed.
+
+## Wave 6 Skinned Humanoids, Stealth/Ballistics, Real-Time SDL Audio Mix, `MissionGraph`, `omega_mp_node` & Textured GLB (E-0140, E-0141, 2026-12-16)
+
+- **Skinned Humanoids, Stealth Noise/Ballistics, Shaded Viewer HUD, Real-Time Audio Mix & `MissionGraph` (`E-0140`):**
+  - Replaces static actor boxes in `OmegaApp --3d-sandbox` with rigged 11-joint `AnimatedActorMesh` player
+    and NPC humanoids animated with `Idle`/`Walk` SLERP blending and directional Lambertian 3D shading via
+    a 448x32 combined HUD/palette atlas (zero extra GPU texture slots; selects first living NPC so
+    neutralizing NPC 0 never freezes living NPC 1), wires `stealth_cover` auditory detection (`SpatialBvh`
+    acoustic occlusion) and `'G'`-key arcing throwables in zero-heap `BallisticProjectilePool` (live flight,
+    surface bounce, LOS-occluded splash), and upgrades `--canonical-level-view` to Lambertian-shaded
+    box-projected UV meshes with an in-place 448x16 HUD banner and `EvaluatePageFrustumVisibility` logging.
+  - Wires lock-free SPSC `AudioMixStream` real-time pull playback into `SdlAudioService`
+    (`AttachRealtimeMixStream` / `DetachRealtimeMixStream`, resume-before-publish rollback safety,
+    pause-before-clear detach, and opening-movie coexistence), adds zero-heap M5/SDK-6
+    `MissionGraphRuntime` objective DAG and validated checkpoint capture/restore (rejecting cycles,
+    `!required -> required` soft-lock dependencies, and tampered snapshots), and binds expected action
+    vectors as locals in `frontend_document_decoder_tests.cpp` to clear GCC `-Wdangling-pointer`.
+- **Standalone M7 `omega_mp_node` CLI, SDK-7 Textured GLB Export & Second SDK-6 Sample (`E-0141`):**
+  - Adds standalone platform-neutral `omega_mp_node` CLI (`host` / `join` over real OS `127.0.0.1` UDP via
+    `MpUdpTransport` + `MpLobbyController`, dedicated `tools/check_native_dependencies.py` rule, hardened
+    `ParseStrictU32` and top-level `catch (...)`, and 5-contract multi-process live loopback CTest), adds
+    SDK-7 textured UV + embedded PNG glTF 2.0 `.glb` export and bounded validator (`interchange_exporters`,
+    rejecting `byteStride` on `INDICES`, non-array resource fields, and out-of-range samplers) plus
+    `omega_tool export-ooscene-glb` and `vum-visual-export-glb` CLIs (with `..` rejection and pre-rename
+    path verification), adds a second original multi-level SDK-6 scene
+    `samples/sdk6/dockyard_infiltration.ooscene` + `omega_sdk6_cook_and_boot_contract`, and synchronizes
+    `docs/02-Runtime-Architecture.md`, `docs/03-Milestones.md`, and `docs/07-Engine-and-SDK-Roadmap.md`.
+- **Wave 6 verification:** Independent adversarial review closed all 3 blocking, 5 important, and 5 nit
+  findings with final `PASS`. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (0
+  errors/warnings), 155/155 Debug CTests, 7/7 Direct3D12 native GPU smoke executables, MSVC Release x64
+  shipping+SDK build (0 errors/warnings) + 6/6 Release process/portable package contracts
+  (`OpenOmega-0.1.0-windows-x86_64.zip`, 2,369,451 bytes), live Release `openomega.exe` visual smoke
+  (`menu`, `sandbox`, `training_courtyard.ooscene`, and `dockyard_infiltration.ooscene`, 4/4 OK), 577/577
+  Python tests, and all 6 repository gates pass. Retail parity remains unclaimed.
+
+## Wave 7 Live AudioMixStream, MissionGraph Checkpoints, `OOPOSE01` UDP Replication, `OOSCENE1` v2, Cooked Animation & `omega_assetc` Inspect (E-0142, E-0143, 2026-12-16)
+
+- **Live Hardware Audio, `MissionGraph` `F6`/`F7` Checkpoints, `OOPOSE01` UDP Replication & `--mp-host`/`--mp-join` (`E-0142`):**
+  - Wires lock-free SPSC `AudioMixStream` live into `OmegaApp --3d-sandbox` via
+    `SdlAudioService::AttachRealtimeMixStream` (pushing real-time gunfire, reload, throwable toss/detonation,
+    and objective PCM cues with UAF-safe detach on teardown/re-adoption/reload/rollback), replaces the flat
+    sandbox objective tracker with multi-phase `MissionGraphRuntime` + transactional `F6`/`F7` checkpoints
+    (stopping active voices and restoring player/NPC animation state cleanly), adds a subtle dark-navy 3D
+    atmospheric clear color, and deduplicates `MissionOutcome` / `kMaxMissionObjectives` in `mission_graph.h`.
+  - Adds the platform-neutral `OOPOSE01` binary actor-pose codec (`omega_multiplayer`, CRC-32, shortest-arc
+    `±pi` yaw interpolation, zero-heap `SandboxPeerPoseHistory`) and live OS `127.0.0.1` UDP `MpSessionRunner`
+    (`omega_multiplayer_net`, verified with 1 host + 2 clients plus authenticated cross-slot anti-spoof proofs),
+    adds strict `--mp-host[=PORT]` and `--mp-join=HOST:PORT` launch options and contracts, and removes the
+    unused `Near()` helper in `animated_actor_mesh_tests.cpp` to clear Linux GCC `-Werror=unused-function`.
+- **Cooked Animation Chunks, `OOSCENE1` `cover`/`objective`/`patrol`, `research_facility.ooscene`, `omega_assetc inspect-package` & M10 Expansion (`E-0143`):**
+  - Adds `CookedAnimationClipIR` (`CookedChunkKind::AnimationClip = 6`) to `OOCOOK01` `CookedAssetContainer`
+    and `CookedAssetCache` (with pre-reserve DoS guards, double-precision unit-quaternion and monotonic
+    keyframe checks, and transactional hot-reload rollback), extends `OOSCENE1` `ProjectSceneSource`
+    backward-compatibly with `cover`, `objective`, and `patrol` directives plus a third original multi-wing
+    scene `samples/sdk6/research_facility.ooscene` (3 scenes verified in `omega_sdk6_cook_and_boot_contract`,
+    floor/wall seams verified flush in live D3D12 renders), adds `omega_assetc inspect-package` (explicit
+    `AnimationClip` accounting) and `cook-scene --export-glb` (validated textured GLB export + Windows
+    case-folded collision guard), expands M10 `omega_engine_proof_sample` across `SpatialBvh`,
+    `ModelIR`/`SkeletonIR`/`PoseIR`/`ClipIR`, `MissionGraphRuntime`, and `stealth_cover` (zero retail/SDL
+    links), and syncs `docs/02-Runtime-Architecture.md`, `docs/03-Milestones.md`, and
+    `docs/07-Engine-and-SDK-Roadmap.md`.
+- **Wave 7 verification:** Independent adversarial review returned `PASS` (0 blocking; 1 important and all 5
+  nits resolved cleanly). Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (1,024 objects,
+  0 errors/warnings), 157/157 Debug CTests, 7/7 Direct3D12 native GPU smoke executables, MSVC Release x64
+  shipping+SDK build (0 errors/warnings) + 6/6 Release process/portable package contracts
+  (`OpenOmega-0.1.0-windows-x86_64.zip`, 2,386,080 bytes), live Release `openomega.exe` visual smoke across
+  all 5 modes/scenes (`menu`, `sandbox`, `training_courtyard.ooscene`, `dockyard_infiltration.ooscene`, and
+  `research_facility.ooscene`, 5/5 OK), 577/577 Python tests, and all 6 repository gates pass. Retail parity
+  remains unclaimed.
+
+## Wave 8 Live Co-op UDP Multiplayer in `openomega.exe`, Live `InputBindingProfile`, Round-Trip GLB Import & `CookedSceneManifestIR` (E-0144, E-0145, 2026-12-16)
+
+- **Live Co-op UDP Multiplayer in `openomega.exe` & Live Remappable Input (`E-0144`):**
+  - Links `omega_multiplayer_net` into `omega_app_core` (`_APP_CORE_EDGES` updated in
+    `tools/check_native_dependencies.py`; inbox `WS2_32.dll` allowlisted in
+    `cmake/openomega_windows_package_contract.cmake`), forwards `--mp-host` / `--mp-join` from `main.cpp`
+    into `OmegaApp::Create`, owns `MpSessionRunner` inside `Sandbox3DState` (clean `Stop()` on teardown,
+    re-adoption, reload), publishes local `SandboxActorPoseFrame` on each tick, and renders up to 3
+    connected remote co-op peers live in Direct3D 12 as Band-4 Emerald-Green Lambertian-shaded 11-joint
+    rigged humanoids via a `448x64` combined HUD/actor atlas (caching unchanged remote peer skin uploads,
+    separating Band-3 slate neutralized NPCs from living amber/crimson NPCs, and displaying `MP H:<n>` /
+    `MP C:<n>` in the HUD).
+  - Adds `--sync-ticks` live multi-process `OOPOSE01` pose replication to `omega_mp_node` (6/6 contracts
+    including live 3-process 1 Host + 2 Clients UDP pose sync, rejecting `--ticks` + `--sync-ticks`
+    conflict, and aligning standing Z height to `0.9m`), clears the final Linux GCC `-Werror=narrowing`
+    `std::byte` ternaries in `omega_app.cpp`, wires `InputBindingProfile` live into `SdlInputService`
+    (zero-allocation remapped keyboard/mouse/gamepad routing, `F12` reservation, and `pending_control_reset`
+    on mid-session rebind), and adds bounded `<= 8 KiB` single-read/atomic-write `InputBindingProfile` file
+    persistence.
+- **Round-Trip GLB Importer, `CookedSceneManifestIR` & `omega_tool inspect-ooscene` (`E-0145`):**
+  - Adds bounded `ImportSpatialMeshFromGlb` (pre-reserve DoS guards, pretty-printed whitespace-tolerant
+    `"version": "2.0"` support, bit-exact flat and textured GLB round-trip parity) in `interchange_exporters`,
+    adds `CookedChunkKind::SceneManifest = 7` (`CookedSceneManifestIR` carrying spawn, triggers, covers,
+    Kahn-validated objective DAGs, patrols, and waypoints) across `OOCOOK01`, `OOSCENE1`, `CookedAssetCache`,
+    `CookedSandboxScene`, and `omega_assetc` (explicit `scene_manifest` counts & wire-byte accounting),
+    adds `omega_tool inspect-ooscene`, and syncs `docs/02-Runtime-Architecture.md`, `docs/03-Milestones.md`,
+    and `docs/07-Engine-and-SDK-Roadmap.md`.
+- **Wave 8 verification:** Independent adversarial review returned `PASS` (0 blocking; 2 important and all 4
+  nits resolved cleanly). Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (1,026 objects,
+  0 errors/warnings), 157/157 Debug CTests, 7/7 Direct3D12 native GPU smoke executables (including live
+  loopback UDP co-op host+client), MSVC Release x64 shipping+SDK build (0 errors/warnings) + 6/6 Release
+  process/portable package contracts (`OpenOmega-0.1.0-windows-x86_64.zip`, 2,439,939 bytes), live Release
+  2-process `openomega.exe --mp-host` + `omega_mp_node.exe join` D3D12 capture visually confirming `MP H:1`
+  and mid-stride emerald co-op partner standing flush on the floor, 577/577 Python tests, and all 6
+  repository gates pass. Retail parity remains unclaimed.
+
+## Wave 9 Data-Driven Manifest Boot, Tactical Cover, Closed-Loop `.glb` Cooking, Cooked-Animation Bridge & Resilient Co-op Retry (E-0146, E-0147, 2026-12-16)
+
+- **Live `CookedSceneManifestIR` Sandbox Boot, Tactical Cover, Input Auto-Load & Resilient Co-op (`E-0146`):**
+  - Wires `CookedSceneManifestIR` directly into `OmegaApp --3d-sandbox`: boots authored BVH floor-snapped
+    spawns, multi-phase `MissionGraphRuntime` DAGs (with deferred trigger latching so early entry never
+    soft-locks downstream phases, plus `Survive -> Neutralize` and optional-`Neutralize` handling), up to 4
+    floor-snapped multi-waypoint patrolling 11-joint rigged NPCs, 8 triggers, and authored low/high
+    `CoverSegment`s with floor-isolated `'C'`-key `EvaluateCoverSnap()`, realistic eye/crouch
+    `IsFireBlockedByCover()` occlusion, `CVR` HUD badge, and `F6`/`F7` checkpoint persistence.
+  - Hardens `ComputeClippedSandboxFollowEye` with a dual torso+target BVH ray probe so spawns near perimeter
+    walls (e.g. `research_facility.ooscene`) pull cleanly inside the room without wall clipping.
+  - Adds `--input-profile=PATH` and `--mp-name=NAME` CLI options forwarded through `main.cpp` into
+    `OmegaApp::Create*` (auto-loading platform-local/explicit `input_bindings.cfg` fail-soft into
+    `SdlInputService`, applying custom host/client multiplayer names with deterministic FNV-1a nonces), and
+    adds bounded client `Hello` retry/backoff to `MpSessionRunner` so host and client processes connect
+    reliably in any startup order.
+- **Closed-Loop `.glb` Cooking, Cooked-Animation Runtime Bridge, M6 `CampaignSummary` & Docs Sync (`E-0147`):**
+  - Adds `omega_assetc cook-glb` and `.glb` source discovery in `cook-tree` (completing the closed DCC loop
+    `.ooscene -> .glb -> omega_tool validate-glb -> omega_assetc cook-glb -> OOCOOK01 -> openomega.exe`),
+    adds `omega_tool validate-glb`, adds bidirectional `ConvertCookedAnimationClipToRuntime` /
+    `ConvertRuntimeAnimationClipToCooked` plus `BuildDiagnosticCrouchClip` / `BuildDiagnosticAimClip`
+    (verified with bit-identical `OOCOOK01 -> SkinnedMeshFrame` round-trips), adds data-driven
+    `CampaignSummary` / `IsMissionUnlocked` / `FormatCampaignBriefLine` in `omega_profiles`, and syncs
+    `docs/02-Runtime-Architecture.md`, `docs/03-Milestones.md`, and `docs/07-Engine-and-SDK-Roadmap.md`.
+- **Wave 9 verification:** Independent adversarial review closed all 2 blocking, 3 important, and 4 nit
+  findings with final `PASS (0 blocking, 0 important, 0 nit)`. Verified on `ag/omega-integration-20261216`:
+  MSVC Debug `/W4 /WX` (1,026 objects, 0 errors/warnings), 157/157 Debug CTests, 7/7 Direct3D12 native GPU
+  smoke executables, MSVC Release x64 shipping+SDK build (0 errors/warnings) + 6/6 Release process/portable
+  package contracts (`OpenOmega-0.1.0-windows-x86_64.zip`, 2,459,775 bytes), live Release `openomega.exe`
+  visual smoke across 6 modes/scenes (`menu`, `sandbox`, `training_courtyard`, `dockyard_infiltration`,
+  `research_facility`, and `cook-glb` closed loop, 6/6 OK), 577/577 Python tests, and all 6 repository gates
+  pass (with PR #122 CI confirmed green across Public-tree, Linux x86-64, Windows x86-64, and Windows
+  portable package). Retail parity remains unclaimed.
+
+## Wave 10 Live Tactical Animation Blending, M7 Co-op Event Replication, Briefing/Controls UI, Multi-Primitive Textured GLB Import, M10 External SDK Package & M8 Telemetry/Recovery (E-0148, E-0149, 2026-12-16)
+
+- **Live Tactical Animation Blending, M7 `OOCOOP01` Co-op Event Sync & M6/M8 Briefing/Controls UI (`E-0148`):**
+  - Adds `EvaluateAnimatedActorPose` and multi-layer `EvaluateTacticalActorMesh` (`Idle`/`Walk` -> `Crouch` ->
+    `Aim`) in `animated_actor_mesh`, wired live into `OmegaApp --3d-sandbox` (cover crouch blend, fire aim
+    blend, `F6`/`F7` blend preservation, remote co-op peer stance skinning, and optional `OOCOOK01`
+    `CookedAnimationClipIR` overrides with transactional `F5` hot-reload and skeleton-mismatch fallback).
+  - Adds the clean-room platform-neutral `OOCOOP01` v1 binary event protocol (`WeaponShot`, `ThrowableToss`,
+    `NpcDamaged`, `ObjectiveCompleted`, `CheckpointSynced`, IEEE 802.3 CRC-32, `<= 916` B batches, zero-heap
+    `CoopEventJournal` deduplication) and wires `InMatch`-gated live UDP relay, anti-spoofing/disconnected-slot
+    replay defense, slot-reuse journal reset, per-peer overflow fairness, and shared objective/checkpoint mask
+    convergence into `MpSessionRunner` (`omega_mp_coop_events_tests`, `omega_mp_session_runner_tests`).
+  - Adds `BriefingRoomSession` (`CampaignSummary` + prerequisite-gated clean-room scene selector),
+    `InteractiveControlsEditor` (conflict-free binding cycling + atomic `input_bindings.cfg` persistence), and
+    additive 128x72 Briefing Summary and Interactive Controls cards in `omega_app_core`
+    (`omega_briefing_controls_panel_tests`, `omega_front_end_tests`).
+- **Multi-Primitive Textured GLB Import, M10 `OpenOmegaSDK` CMake Package & M8 Telemetry/Crash Recovery (`E-0149`):**
+  - Extends `interchange_exporters` to merge multi-mesh/multi-primitive `.glb` files, adds pure C++23
+    stored-block RGBA8 PNG decoding with aliased-slice deduplication and `ImportTexturedModelFromGlb`, and
+    wires textured GLB cooking (`SpatialMesh` + `MaterialCatalog` + `TextureStorage` chunks) into
+    `omega_assetc cook-glb` and `cook-tree` (`omega_interchange_exporters_tests`,
+    `omega_assetc_process_contract`).
+  - Adds `OpenOmegaSDK` CMake install/export rules (`COMPONENT OpenOmegaSDK EXCLUDE_FROM_ALL`, exporting only
+    the 5 promoted `OpenOmega::` M10 targets and a verified self-contained header-only allowlist excluding
+    `omega_core`-backed and retail headers while keeping the Windows portable package untouched) plus
+    out-of-tree `samples/sdk8_external_consumer/` and `omega_sdk_external_consumer_contract` verified in both
+    Debug and Release.
+  - Adds zero-heap rolling `FrameTimeTracker`, C++23 `noreplace` atomic `CrashRecoverySentinel` (zero-residual
+    clean shutdown + `ApplySafeModeDefaults`), and path-sanitized launcher recovery helpers
+    (`omega_frame_time_tracker_tests`, `omega_crash_recovery_sentinel_tests`, `omega_launcher_config_tests`).
+- **Wave 10 verification:** Two independent read-only adversarial reviews caught and closed all 4 blocking,
+  4 important, and 6 nit findings. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (1,034
+  objects, 0 errors/warnings), **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0
+  `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror` syntax check (**18/18 files pass**), MSVC Release x64
+  shipping+SDK build (1,038 objects, 0 errors/warnings) + **7/7 Release contracts** (including both
+  `openomega_windows_portable_package_contract` and Release `omega_sdk_external_consumer_contract`), live
+  Release `openomega.exe` D3D12 visual smokes across 5 modes/scenes (`menu`, `sandbox`, `training_courtyard`,
+  textured `cook-glb` closed loop, and `research_facility`, **5/5 OK**), **577/577 Python tests**, and all 6
+  repository gates pass (with PR #122 CI confirmed **4/4 GREEN** across Public-tree, Linux x86-64, Windows
+  x86-64, and Windows portable package). Retail parity remains unclaimed.
+
+## Wave 11 Live Co-op Event Replication, `F3` Telemetry HUD, Live Briefing/Controls & Crash-Recovery Wiring (E-0150, 2026-12-16)
+
+- **Live `OOCOOP01` Co-op Combat/Throwable/Objective Sync, `F3` Telemetry HUD & Live Controls/Briefing (`E-0150`):**
+  - Wires live `OOCOOP01` co-op event emission (`WeaponShot`, `ThrowableToss`, `NpcDamaged`,
+    `ObjectiveCompleted`, `CheckpointSynced`) and draining/application + fixed-point shared
+    `MissionGraphRuntime` objective convergence into `OmegaApp --3d-sandbox`, with strict `owner_id == 1U`
+    gating so remote throwable visual proxies never mutate local gameplay stats, trigger stealth noise, or
+    echo `ObjectiveCompleted` back over UDP.
+  - Wires `FrameTimeTracker` live into `OmegaApp::RunLoop` with `F3` HUD telemetry toggles in both
+    `--3d-sandbox` and `--canonical-level-view` formatted strictly within the 448-pixel HUD banner width (with
+    cached zero-allocation canonical-viewer rasterization), and wires live `BriefingRoomSession` +
+    transactional `InteractiveControlsEditor` (live `SdlInputService` rebind + host-path-free atomic
+    `input_bindings.cfg` save) while heap-boxing `AppTelemetryAndPanelState` and `OpeningMovieAudioScratchBuffer`
+    to preserve Debug stack headroom across `omega_app_capture_smoke` and `omega_app_opening_movie_smoke`.
+  - Adds `--coop-events` fail-closed 3-process `OOCOOP01` replication to `omega_mp_node` (`9/9` contracts
+    including host fail-closed verification when a peer omits `--coop-events`).
+  - Wires `CrashRecoverySentinel` live into `openomega/main.cpp` (strictly read-only `--frames=0` inspection
+    preserving zero-residual portable-package genesis; live `BeginCrashRecoverySession` safe-mode activation +
+    RAII `MarkCleanShutdown` cleanup on exit) and `openomega_launcher/launcher_window.cpp` via typed
+    `LauncherCrashRecoveryStatus` (zero prose parsing).
+- **Wave 11 verification:** Independent adversarial review caught and closed all 3 blocking, 3 important,
+  and 3 nit findings plus the Debug stack-overflow regression caught by `omega_app_capture_smoke`. Verified on
+  `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (1,038 objects, 0 errors/warnings), **162/162 Debug
+  CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror`
+  syntax check (3/3 pass), MSVC Release x64 shipping+SDK build (1,038 objects, 0 errors/warnings) + **7/7
+  Release contracts** (`openomega_windows_portable_package_contract`, Release
+  `omega_sdk_external_consumer_contract`, `omega_mp_node_process_contract` 9/9, `openomega_process_contract`
+  with headless cross-platform crash-recovery checks), live 2-process Release `openomega.exe --mp-host` +
+  `omega_mp_node.exe join --coop-events` D3D12 visual capture visually confirming `MP H:1`, emerald co-op ally,
+  and live mid-air remotely tossed orange projectile, live Release crash-recovery safe-mode activation +
+  zero-residual sentinel deletion verified, **577/577 Python tests**, and all 6 repository gates pass. Retail
+  parity remains unclaimed.
+
+## Wave 12 End-to-End ISO9660 Game Asset Loading, Inspection, Cooking & Live Runtime Streaming (E-0151, 2026-12-16)
+
+- **VFS ISO/HOG Enumeration & Streaming, `GameDataService` ISO Loaders, ISO Recon/CLI & Live `OmegaApp` ISO Asset Loading (`E-0151`):**
+  - Adds frozen `VirtualFileSystem::ListFileEntries`, `ListFiles`, and `ReadRange` uniformly across directory,
+    ISO9660, HOG, and ISO-backed `MountedHogMount` layers with segment-boundary prefix matching, top-mount
+    override deduplication, ISO/HOG identity revalidation, post-read mutation buffer zeroing, and OOM containment.
+  - Adds five thread-safe `GameDataService` ISO/directory loaders: `ListAvailableLevels`,
+    `ListOpeningMovieMembers` (non-materializing over ISO-backed `ZMEDIA/ZMOVIES.HOG`), provisional
+    `LoadLevelGameObjects` (gated by `PopTerrainIndex::Parse`), provisional `LoadLevelVisualGeometry` (under
+    shared `LevelDecodeBudget`), and canonical `LoadLevelAudioClips` (direct-`.VAG` preflight ceiling,
+    `maximum_nesting_depth` + HOG-directory `maximum_items` accounting, `TEX`/`MAPTEX`/`NPCTEX.HOG` skip, and
+    `ReadRange`-backed `HogIndex` truncation probing past `max_clips`).
+  - Adds `RunAssetReconnaissanceOnVfs` and `RunAssetReconnaissanceOnIso` with depth/node-bounded
+    `VfsTreeSource`, integrity-failure classification, and reconciled node-limit truncation; adds
+    `omega_tool asset-recon-iso <iso> [--private-jsonl <path>]` (same-file collision guard + atomic JSONL commit)
+    and identity-free `omega_tool iso-list-levels <iso>` (allowlist-filtered strictly to tracked public
+    `RetailLevelCodes()`).
+  - Adds `omega_assetc cook-level <data-root-or-iso> --level <CODE> --output <pkg.oocook> [--max-textures N] [--max-audio N]`
+    producing deterministic, synthetic-key `OOCOOK01` packages (`SpatialMesh`, `MaterialCatalog`,
+    `TextureStorage`, `MonoPcm16`) with fail-closed `.TDX` validation and directory-descendant overwrite
+    protection.
+  - Wires fail-soft live ISO/cooked `.TDX` texture expansion (`ExpandTextureStorageToRgba8` under explicit
+    caller-named `DiagnosticProjectionPolicy` for `Packed24`/`Indexed8`/`Indexed4` with tight-pool checker
+    fallback), shared-budget zero-leak `AudioMixer` + `AudioMixStream` `.VAG` loading, and provisional VUM/POP
+    diagnostics into `OmegaApp --3d-sandbox` (including `F5` live reload).
+- **Wave 12 verification:** Two independent adversarial reviews caught and closed all 6 blocking, 8 important,
+  and 7 nit findings. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0
+  errors/warnings), **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes** (including synthetic ISO9660
+  `Packed24` + `Indexed8` `.TDX`, `.VAG` audio, VUM/POP diagnostics, tight-pool fallback, and cooked `F5` reload
+  in `omega_3d_sandbox_app_tests`), GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers`
+  syntax checks (11/11 modified C++ units pass), MSVC Release x64 build (0 errors/warnings) + **9/9 Release
+  shipping/integration/package contracts**, live Release CLI (`iso-list-levels`, `asset-recon-iso`, `cook-level`)
+  + live Release `openomega.exe` Direct3D12 visual capture confirming identical 32x32 teal/gold synthetic ISO
+  `.TDX` rendering via both direct `--data-root=<iso> --level=MINSK` and `--cooked-package=<oocook>`, **577/577
+  Python tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
+
+## Wave 13 PS2 GS `PSMCT32` TDX Unswizzling, All-Cell Batching, Multi-Texture ISO Streaming & VUM Diagnostics (E-0152, 2026-12-16)
+
+- **PS2 GS `PSMCT32` TDX Unswizzling, Reconciled Diagnostic VUM Loader & Full-Level Multi-Texture Streaming (`E-0152`):**
+  - Extends `DiagnosticProjectionPolicy` and `LevelRenderBridge::ExpandTextureStorageToRgba8` to support
+    `Packed32+Packed32`, `Indexed8+Packed32` (`PSMT8` via `PSMCT32`), and `Indexed4+Packed32` (`PSMT4` via
+    `PSMCT32`) using bounded GS page scratch (`<= min(4 MiB, max_output_bytes)`), strict half-zero header
+    checks, and explicit caller-named swizzle/channel/alpha policies (`omega_level_render_bridge_tests`).
+  - Adds provisional `GameDataService::LoadLevelVisualGeometryDiagnostic` returning exact cell accounting
+    (`decoded + unsupported_variant + malformed + limit_skipped == total_manifest_cells`, classifying corrupt
+    `Overflow` under `malformed_cells` while failing closed on container corruption; `omega_core_tests`).
+  - Wires up to 8 real ISO/cooked `.TDX` textures per level into `OmegaApp --3d-sandbox` (pre-uploading the
+    mandatory `448x64` HUD texture before optional level textures so tight GPU byte budgets fail soft cleanly
+    and `F5` multi-texture reloads leak zero slots), batches static terrain cells in world space when
+    non-empty cell count exceeds 40 (preserving 1:1 uploads for `<= 40` cells while rendering all non-empty
+    cells of large multi-cell levels with zero dropped geometry), and performs linear `O(1-cell)` per-cell
+    VUM bridge validation (`omega_3d_sandbox_app_tests`).
+- **Wave 13 verification:** Independent adversarial review caught and closed all 3 blocking, 2 important,
+  and 5 nit findings. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0
+  errors/warnings), **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2
+  -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers` syntax checks (6/6 modified C++ units
+  pass), MSVC Release x64 shipping+SDK build (0 errors/warnings) + **9/9 Release shipping/integration/package
+  contracts**, **577/577 Python tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
+
+## Wave 14 Provisional VUM Visual Geometry, Material-Matched 36-Texture Rendering & Raw-ISO Audio Cue Gating (E-0153, 2026-12-16)
+
+- **Provisional VUM Visual Decoder, Material-to-Texture Bridge, Dialogue Audio Gate & Material-Batched World Rendering (`E-0153`):**
+  - Extends `DecodeVumVisualGeometryBatches` and `DecodeVumVisualGeometry` (provisional/experimental) with
+    leading 16-byte DMA-END sentinel skipping (`{0x70000000, 0, 0, 0}`), deferred `MSCL` (`0x4C43534D`) batch
+    flushes, exact empty-AABB sentinel skipping (`+FLT_MAX`/`-FLT_MAX` while still failing closed on NaN/Inf or
+    non-sentinel out-of-range anchors), `STMOD`/`STROW`/`USN` tracking for unsigned `V3-16` fixed-point
+    positions (header origin + `STROW 0x47000000` or AABB-min fallback with degenerate strip-stitch filtering),
+    unsigned `V2-16` UVs, PS2 GS `V3-8` color blocks, orphan pre-anchor attribute clearing, peak scratch
+    accounting for resident `T`-span tables, and provisional `T`-record `Q/P` span `material_index` recovery
+    (preserving span boundaries with `std::nullopt` on out-of-range indices; `omega_vum_visual_geometry_decoder_tests`).
+  - Updates `LevelRenderBridge::BuildLevelRenderMeshes` and `BuildLevelVisualPreviewBatch` to resolve
+    provisional `VumVisualMeshIR::material_index` -> `MaterialCatalogIR::materials[idx].name_indices[0]` ->
+    `LevelTextureStore` with `O(M+T)` per-call lookup caching while keeping `FindHandleByNameCandidate`
+    authoritative (`omega_level_render_bridge_tests`), and widens `GameDataService::LoadLevelVisualGeometryDiagnostic`
+    whole-level cumulative item budget to 8M only when caller leaves `decode_limits.maximum_items` at default
+    (`omega_core_tests`).
+  - Updates `OmegaApp --3d-sandbox` to gate raw-ISO `.VAG` trigger cues at `<= 0.45s` (blocking multi-second
+    dialogue lines from weapon/objective triggers), replace plain sine fallbacks with crisp synthesized gunshot,
+    chime, and detonation SFX, raise live ISO texture residency to 36 textures (capping cooked-package hot-reload
+    residency at 28 for double-buffered `F5` headroom within the 64-slot pool), prefer `>= 32x32` non-flat
+    fallback textures, and render frequency-ranked material-matched `VUM` visual batches with real per-vertex UVs
+    alongside canonical `.COL` `SpatialBvh` collision (`omega_3d_sandbox_app_tests`).
+- **Wave 14 verification:** Independent adversarial review caught and closed 1 blocking, 4 important, and 5 nit
+  findings. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings),
+  **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra
+  -Wpedantic -Werror` syntax checks clean on modified decoder, bridge, and `GameDataService` units, MSVC Release
+  x64 shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package contracts**, **577/577 Python
+  tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
+
+## Wave 15 512-Draw / 480-Texture 1:1 VUM Residency, Slot-3 Per-Vertex Lighting & Grounded Jump (E-0154, 2026-12-17)
+
+- **512-Draw Render Capacity, Slot-3 Vertex-Color Pipeline, 480-Texture 1:1 VUM Lighting & Grounded Jump (`E-0154`):**
+  - Raises `kMaximumRenderMeshDrawsPerFrame` from `64` to `512` (keeping `RenderMeshDrawList` trivially
+    copyable and standard layout while pinning `kMaximumCanonicalLevelMeshesPerPage` at `63`;
+    `omega_render_mesh_draw_list_tests`, `omega_canonical_level_render_pages_tests`).
+  - Adds optional `std::span<const asset::Float3IR> vertex_colors{}` to `RenderMeshUploadView` with finite
+    and length validation plus overflow-safe logical-byte accounting (`0` extra bytes when empty;
+    `omega_render_mesh_pool_tests`), propagates `VumVisualMeshIR::colors` through `LevelRenderBridge`
+    (`BuildLevelRenderMeshes` and `BuildLevelVisualPreviewBatch`; `omega_level_render_bridge_tests`), adds a
+    slot-3 `float3 VertexColor : TEXCOORD3` vertex buffer and recompiled DXIL `mesh_textured.{vert,frag}`
+    shaders (`albedo.rgb * input.VertexColor * lambert`, default `{1,1,1}` when omitted) to `SdlGpuHost` with
+    pre-reserved `Impl` scratch buffers (`omega_sdl_gpu_mesh_smoke`, `omega_sdl_gpu_texture_smoke`).
+  - Adds opt-in grounded jump physics (`CharacterInput::jump_requested`, `CharacterControllerParams::jump_speed`
+    default `0.0F` with finite/non-negative validation, `dt > 0` launch guard, and mid-air double-jump
+    rejection) to `CharacterController` (`omega_character_controller_tests`).
+  - Updates `OmegaApp --3d-sandbox` to widen live ISO texture residency to `480` textures (default sandbox
+    pools `1024` meshes and `576` textures / `128 MiB`, preserving caller-tightened configs and keeping `.COL`
+    direct upload threshold at `40`), pipe provisional PS2 GS `VUM` per-vertex lighting colors through a
+    CRT-gamma ambient lift (`clamp(sqrt(c)*0.92 + 0.14, 0, 1.25)`) into slot-3 `vertex_colors` only for batches
+    that actually carry vertex colors, bind Spacebar -> Jump (`kSandboxJumpAction = 36`) and `F` / Left Click
+    -> Fire strictly inside `--3d-sandbox` (preserving non-sandbox 26-binding / 9-action Spacebar-fire contracts
+    and gating cover snap-in on `grounded`), and heap-box large `RenderMeshDrawList` / `RenderFramePacket`
+    scratch in `OmegaApp` and GPU smoke harnesses to keep MSVC Debug stack frames well within Windows thread
+    limits (`omega_3d_sandbox_app_tests`, `omega_app_capture_smoke`, `omega_canonical_level_viewer_app_tests`,
+    `omega_app_retail_presentation_smoke`).
+- **Wave 15 verification:** Independent adversarial review caught and closed 2 blocking, 3 important, and 4 nit
+  findings (including Debug stack-frame reduction verified via `dumpbin /UNWINDINFO`). Verified on
+  `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings), **162/162 Debug
+  CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror
+  -Wno-missing-field-initializers` syntax checks (7/7 modified portable C++ units pass), MSVC Release x64
+  shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package contracts**, **577/577 Python
+  tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
+
+## Wave 16 VUM Sub-Strip Splits, PS2 GS Alpha Cutout, Smooth Mouse-Look & POP Multi-NPC Patrols (E-0155, 2026-12-17)
+
+- **VUM Strip-Break Sub-Strip Decoding, PS2 GS Alpha-Cutout Shader, Smooth Mouse-Look & POP Multi-NPC Patrols (`E-0155`):**
+  - Extends provisional `DecodeVumVisualGeometryBatches` / `DecodeVumVisualGeometry` (`vum_visual_geometry_decoder.{h,cpp}`) to decode self-consistent 6-quadword `V4-32` header strip-break topology slots (12 `uint32_t` slot words at bytes `32..79` congruent to `2 mod 3` with terminal sentinel `2`, contiguous strictly monotonic active prefix mapped to vertex start `(slot - 2) / 3` with every sub-strip having `>= 3` vertices, matching `0x8000 | vertex_count` marker at byte `80`, and anchor scanning capped to quadwords `0..1`), emitting detached sub-strips independently with local strip-parity winding and exact `DescribeBatch`/`FlushBatch` retained-budget accounting while failing closed to single-strip on any malformed header (`omega_vum_visual_geometry_decoder_tests`).
+  - Adds alpha-cutout discard (`clip(albedo.a - 0.25f)`) to `shaders/openomega/mesh_textured.frag.hlsl` (regenerating `native/apps/openomega/sdl_shaders/mesh_textured.frag.dxil.h` byte-identically via `tools/compile_shaders.ps1`) with near-first color and depth discard D3D12 pixel-readback proofs (`omega_sdl_gpu_mesh_smoke`), and switches `TryExpandTextureForSandbox` in `OmegaApp` to `DiagnosticAlphaScale::Ps2GsDoubleClamped` with a defensive all-zero-alpha safety net (lifting alpha to `255` only when no texel has `alpha >= 64`).
+  - Adds fail-soft `SetRelativeMouseMode` / `RelativeMouseMode` to `SdlGpuHost` (auto-released on shutdown) and finite clamped `xrel`/`yrel`, physical `right_mouse_held`, and `window_focus_lost` tracking to `SdlInputService` without triggering `keyboard_or_mouse_pressed` on mouse motion (`omega_sdl_input_tests`, `omega_app_opening_movie_smoke`).
+  - Wires smooth third-person/FreeFly mouse-look (RMB drag or sandbox-only `M`-key `kSandboxMouseLookToggleAction = 37`, preserving the 26-binding / 9-action non-sandbox contract, zero-deadzone elevation-matched `follow_pitch_offset` bounds `[atan2(h,d) - 1.25, atan2(h,d) - 0.08]`, same-frame delta suppression on focus-loss/Escape/`M`-toggle-on, `Tab` Follow->FreeFly `world_to_view` continuity, pitched BVH wall-clipping, and `F6`/`F7` checkpoint round-trip) and widens `Sandbox3DState` to up to `24` NPCs (`464` 1:1 live ISO textures within the `512`-draw cap) populated from bounded provisional `.POP` NPC spawns and `.POP` nav-node patrol routes (priority `manifest > POP > 1 synthetic fallback`, two-stage `.COL` `SpatialBvh` walkable-floor snapping, fail-closed finite chest-height BVH LOS checks, explicit nav-link chains plus greedy unlinked corridor fallback; `omega_3d_sandbox_app_tests`, `omega_app_capture_smoke`).
+- **Wave 16 verification:** Independent adversarial review caught and closed 1 blocking (upward pitch deadzone mismatch), 2 important (same-frame focus-loss/cancel/`M`-toggle delta leaks and fail-open non-finite LOS), and 5 nit findings, then issued `PASS`. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings) + `dumpbin /UNWINDINFO` Debug stack-frame check, **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers` syntax checks (**8/8** modified C++ units pass), byte-identical DXIL regeneration, MSVC Release x64 shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package contracts**, **577/577 Python tests**, and all **7/7** repository gates pass. Retail parity remains unclaimed.
+
+## Wave 17 Multi-Level POP Tag Generalization, Live F8/F9 Level Switcher, Locomotion Audio & Stance Polish (E-0156, 2026-12-17)
+
+- **Multi-Level POP Record Tag Generalization, Live Transactional Level Switcher, Procedural Locomotion Audio & Stance/HUD Polish (`E-0156`):**
+  - Generalizes provisional `DecodePopGameObjects` (`pop_game_objects_decoder.{h,cpp}`) from hardcoded class `12` to fail-closed per-section leading-word record tag resolution (`ResolveNpcSectionRecordTag` / `ResolveNavSectionRecordTag` validating offset-0 record headers for tags in `1..64` and falling back to `12` on invalid or out-of-range offset-0 bytes; `omega_pop_game_objects_decoder_tests`).
+  - Adds transactional zero-leak live multi-level switching to `OmegaApp --3d-sandbox` (`SwitchSandbox3DLevel` and overflow-safe `CycleSandbox3DLevel` wired to sandbox-only `F8`/`F9` hotkeys `kSandboxNextLevelAction = 38` / `kSandboxPrevLevelAction = 39`, raising default sandbox `RenderTexturePoolConfig` to `1024` slots / `256 MiB` without overriding caller-tightened configs, pre-staging CPU level content, return code, and fallback debug image before double-buffered GPU upload and allocation-free Stage 4 commit, and preserving the 26-binding / 9-action non-sandbox contract).
+  - Adds deterministic 48 kHz procedural Jump (`4320` samples), Land (`5280` samples), and Footstep (`2880` samples) audio cues loaded into both `AudioMixer` (`5/16` clips) and `AudioMixStream` (`8/16` clips), gated strictly on `ThirdPersonFollow && player_health.alive` with stride-accumulated alternating L/R footsteps (`footstep_distance_accum` clamped to `<= stride * 0.5F` on overshoot).
+  - Adds sandbox-only `LShift` Sprint (`1.35x`) and `LCtrl` Crouch (`0.55x`) scaling via local `CharacterControllerParams` + matching BVH cull radius, smooth stance/sprint/airborne follow-camera offsets consistent across all follow-camera call sites with zero-deadzone crouched pitch clamping, `Tab` Follow->FreeFly continuity (`<= 1e-4F`), `F6`/`F7` checkpoint round-trip, and uppercase `<= 73`-char `LVL <CODE>` / `CRH` / `RUN` / `AIR` / `MLK` HUD badges inside the single-blit overlay (`omega_3d_sandbox_app_tests`, `omega_app_capture_smoke`), plus raises `omega_3d_sandbox_app_tests` CTest `TIMEOUT` from `20` to `60` (`CMakeLists.txt`).
+- **Wave 17 verification:** Independent adversarial review caught and closed 2 blocking (FreeFly/dead locomotion audio/jump leakage and Stage 4 pre-transfer heap allocations in `SwitchSandbox3DLevel`), 2 important (`TIMEOUT 20` vs 28.6 s Debug runtime and boundary test coverage), and 4 nit findings, then issued `PASS`. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings) + `dumpbin /UNWINDINFO` Debug stack-frame audit, **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers` syntax checks (**4/4** modified C++ units pass), MSVC Release x64 shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package contracts**, **577/577 Python tests** (including `test_ci_timeout_contract`), and all **7/7** repository gates pass. Retail parity remains unclaimed.
+
+## Wave 18 Atmospheric Depth Fog, 32-Slot Briefing Level Picker & Tactical Combat Feel (E-0157, 2026-12-17)
+
+- **Atmospheric Depth Fog, 32-Slot Mounted-Level Briefing Picker & Combat Feel (`E-0157`):**
+  - Adds deterministic project-authored night-sky depth-readability fog to `shaders/openomega/mesh_textured.frag.hlsl` after `clip(albedo.a - 0.25f)` using Direct3D 12 `SV_Position.w` (`clip_w` directly, `fog_start = 95.0`, `fog_end = 360.0`, `max_fog = 0.65`, dark-navy `(0.047, 0.063, 0.094)` matching clear color `(12, 16, 24)`), preserving exact `fog_factor == 0.0` for ortho/near draws (`clip_w < 95`), regenerates `native/apps/openomega/sdl_shaders/mesh_textured.frag.dxil.h` (`5,104` bytes via DXC `ps_6_0`), and adds a 3-pass live Direct3D 12 analytical pixel-readback proof (`near_rgb=(153,153,153)`, `far_rgb=(75,77,82)`) in `omega_sdl_gpu_mesh_smoke`.
+  - Raises `kMaxBriefingScenes` from `16` to `32` (within `kCampaignProgressMaxMissions = 64`) and adds `BuildMountedLevelBriefingScenes(std::span<const std::string>)` in `briefing_controls_panel.{h,cpp}` enforcing every `SetScenes` invariant (ASCII alphanumeric/`_`/`-`, Windows reserved device-stem rejection, case-insensitive deduplication, contiguous `mission_slot` `0..N-1`, unlocked `prereq_count = 0`, deterministic 32-entry cap; `omega_briefing_controls_panel_tests`).
+  - Updates `OmegaApp --3d-sandbox` with: (1) a sleek low-profile objective floor-pad beacon placed flush on the walkable floor via downward `SpatialBvh` raycast (`ZoneTrigger::visual_floor_z`, leaving trigger proximity physics unchanged); (2) tactical over-the-shoulder aim (`V` key `kSandboxAimAction = 42` plus `kDebugTargetAction`, trailing `Sandbox3DInput::aim_held`, overriding sprint, unified `ComputeClippedSandboxFollowRig` with BVH right-shoulder lateral probe + shifted-target backward wall-clip pull across all 4 camera call sites keeping `<= 2` deg yaw alignment and `<= 1e-4F` `Tab` FreeFly continuity even when wall-clipped, `F6`/`F7` checkpoint persistence, and `AIM` HUD badge `<= 73` chars); (3) 4-slot decaying hitscan weapon tracers (reusing `projectile_mesh_handle` within the 8-slot dynamic budget with hitscan-aligned origin and point-blank forward guard) plus a 48 kHz procedural hit-confirm audio cue loaded into `AudioMixer` (`6/16`) and `AudioMixStream` (`9/16`) with guarded counters; (4) a distinct Band-2 crimson raised-weapon alert/chasing NPC mesh (`npc_alert_mesh_handle`) lazily uploaded with ~15 Hz throttled chasing leg cycles (static when standing still) and zero-leak cleanup on un-alert/neutralize/restore/switch/teardown; and (5) automatic mounted-level `BriefingRoomSession` population, `DeploySelectedBriefingLevel()` (zero-reload no-op when already active, fail-closed on inactive/cooked/locked/unmatched), and sandbox-only `[`/`]`/`F4` live briefing navigation/deploy hotkeys (logging `FormatSelectedSceneHudLine()`) while preserving the exact 26-binding / 9-action non-sandbox contract (`omega_3d_sandbox_app_tests`, `omega_app_capture_smoke`).
+- **Wave 18 verification:** Cross-model independent adversarial review caught and closed 1 blocking (lateral-aim BVH wall-clip yaw whip fixed via unified `ComputeClippedSandboxFollowRig` shoulder-probe + shifted-target back-clip rig), 2 important (live `[`/`]`/`F4` briefing hotkeys in `RunLoop` and downward-BVH floor-pad height), and 4 nit findings plus follow-up throttled 15 Hz alert-NPC leg-cycle animation and briefing-selection log output, issuing `PASS`. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings) + `dumpbin /UNWINDINFO` Debug stack-frame audit (`openomega.exe` `272.1 KB` max), **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers` syntax checks (**5/5** modified C++ units pass), MSVC Release x64 shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package/windows contracts**, **577/577 Python tests**, and all **7/7** repository gates pass. Retail parity remains unclaimed.
+
+
+
+
+
+

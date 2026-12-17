@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <expected>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -137,7 +138,17 @@ int main()
             return Fail("GPU driver name is empty");
 
         const omega::app::GpuHostSnapshot before_clear_readbacks = host.Snapshot();
-        omega::runtime::RenderFramePacket packet;
+        auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+        omega::runtime::RenderFramePacket& packet = *packet_storage;
+        const auto reset_packet = [](omega::runtime::RenderFramePacket& target) noexcept {
+            target.rendered_frame_index = 0U;
+            target.completed_simulation_steps = 0U;
+            target.simulated_time = std::chrono::nanoseconds::zero();
+            target.alive_entities = 0U;
+            target.clear_color = omega::runtime::kDefaultRenderClearColor;
+            target.draw_list = {};
+            target.mesh_draw_list = {};
+        };
         constexpr std::array endpoint_clear_colors{
             omega::runtime::RenderClearColorRgba8{
                 .red = 0U,
@@ -220,7 +231,7 @@ int main()
         if (host.Snapshot() != before_clear_readbacks)
             return Fail("rejected clear readback mutated production host state");
 
-        packet = omega::runtime::RenderFramePacket{};
+        reset_packet(packet);
         constexpr omega::runtime::RenderClearColorRgba8 clear_only_color{
             .red = 0U,
             .green = 128U,
@@ -268,7 +279,7 @@ int main()
             !PoolIsEmpty(after_clear.textures))
             return Fail("clear phase counters or residency are inconsistent");
 
-        packet = omega::runtime::RenderFramePacket{};
+        reset_packet(packet);
         const omega::app::GpuHostSnapshot before_empty_blit_readback = host.Snapshot();
         auto empty_blit_readback = omega::app::detail::SdlGpuHostTestAccess::
             ReadbackBlitsForTesting(host, packet);
@@ -502,7 +513,7 @@ int main()
         if (stale_probe_update || host.Snapshot() != expected_stale_probe_update)
             return Fail("stale resident probe update was accepted or mutated unrelated state");
 
-        packet = omega::runtime::RenderFramePacket{};
+        reset_packet(packet);
         std::array<std::byte, 8U * 8U * 4U> pixels_a{};
         FillOpaquePattern(pixels_a, 8U, 8U, 0U);
         auto uploaded_a = host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
@@ -577,7 +588,10 @@ int main()
         if (!distinct_resident_draw_list)
             return Fail("distinct-resident readback draw-list creation failed");
 
-        omega::runtime::RenderFramePacket distinct_resident_packet;
+        auto distinct_resident_packet_storage =
+            std::make_unique<omega::runtime::RenderFramePacket>();
+        omega::runtime::RenderFramePacket& distinct_resident_packet =
+            *distinct_resident_packet_storage;
         distinct_resident_packet.clear_color = opaque_black;
         distinct_resident_packet.draw_list = *distinct_resident_draw_list;
 
@@ -612,7 +626,7 @@ int main()
         if (host.Snapshot() != before_distinct_resident_readback)
             return Fail("distinct-resident blit readback mutated production host state");
 
-        packet = omega::runtime::RenderFramePacket{};
+        reset_packet(packet);
 
         constexpr std::uint32_t half_extent =
             omega::runtime::kNormalizedRenderExtent / 2U;

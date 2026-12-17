@@ -1,0 +1,712 @@
+#include "omega/profiles/campaign_progress.h"
+
+#include "omega/persistence/save_database.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace omega::profiles {
+namespace {
+using persistence::SaveDatabase;
+using persistence::SaveDatabaseConfig;
+using persistence::SaveDatabaseError;
+using persistence::SaveDatabaseErrorCode;
+using persistence::SaveMutation;
+using persistence::SaveRecord;
+using persistence::SaveWriteCondition;
+
+constexpr std::string_view kProfilesPrefix = "profiles/";
+constexpr std::string_view kCharactersSegment = "/characters/";
+constexpr std::string_view kCampaignProgressSuffix = "/campaign_progress";
+
+// OOCAMP01 (8 bytes)
+constexpr std::array<std::byte, 8U> kRecordMagic{
+    std::byte{0x4f}, std::byte{0x4f}, std::byte{0x43}, std::byte{0x41},
+    std::byte{0x4d}, std::byte{0x50}, std::byte{0x30}, std::byte{0x31},
+};
+
+constexpr std::size_t kRecordHeaderBytes = 24U;
+constexpr std::size_t kMissionEntryBytes = 16U;
+
+[[nodiscard]] CampaignProgressError
+MakeError(const CampaignProgressErrorCode code, std::string message) {
+  return {.code = code, .message = std::move(message)};
+}
+
+[[nodiscard]] CampaignProgressError
+MakeStorageError(const std::string_view operation,
+                 const SaveDatabaseError &error) {
+  std::string message(operation);
+  message += ": ";
+  message += error.message;
+  return MakeError(CampaignProgressErrorCode::StorageFailure,
+                   std::move(message));
+}
+
+[[nodiscard]] CampaignProgressError OutOfMemoryError() {
+  return MakeError(CampaignProgressErrorCode::ResourceExhausted,
+                   "campaign progress allocation failed");
+}
+
+[[nodiscard]] CampaignProgressError
+MapParentCharacterError(const CharacterCatalogError &error) {
+  CampaignProgressErrorCode code = CampaignProgressErrorCode::StorageFailure;
+  switch (error.code) {
+  case CharacterCatalogErrorCode::InvalidMetadata:
+    code = CampaignProgressErrorCode::InvalidProgress;
+    break;
+  case CharacterCatalogErrorCode::AlreadyExists:
+  case CharacterCatalogErrorCode::RevisionConflict:
+    code = CampaignProgressErrorCode::RevisionConflict;
+    break;
+  case CharacterCatalogErrorCode::NotFound:
+    code = CampaignProgressErrorCode::NotFound;
+    break;
+  case CharacterCatalogErrorCode::CorruptMetadata:
+    code = CampaignProgressErrorCode::CorruptRecord;
+    break;
+  case CharacterCatalogErrorCode::UnsupportedMetadata:
+    code = CampaignProgressErrorCode::UnsupportedVersion;
+    break;
+  case CharacterCatalogErrorCode::StorageFailure:
+    code = CampaignProgressErrorCode::StorageFailure;
+    break;
+  case CharacterCatalogErrorCode::ResourceExhausted:
+    code = CampaignProgressErrorCode::ResourceExhausted;
+    break;
+  }
+  std::string message("parent character validation failed: ");
+  message += error.message;
+  return MakeError(code, std::move(message));
+}
+
+[[nodiscard]] std::expected<void, CampaignProgressError>
+RequireParentCharacter(SaveDatabase &database, const ProfileId profile_id,
+                       const CharacterId character_id) {
+  CharacterCatalog characters(database);
+  auto parent = characters.Read(profile_id, character_id);
+  if (!parent) {
+    return std::unexpected(MapParentCharacterError(parent.error()));
+  }
+  if (!*parent) {
+    return std::unexpected(MakeError(CampaignProgressErrorCode::NotFound,
+                                     "parent character does not exist"));
+  }
+  return {};
+}
+
+[[nodiscard]] std::expected<void, CampaignProgressError>
+RequireKeyCapacity(const SaveDatabase &database) {
+  const SaveDatabaseConfig *cfg = database.config();
+  if (cfg == nullptr) {
+    return std::unexpected(MakeError(CampaignProgressErrorCode::StorageFailure,
+                                     "save database is not open"));
+  }
+  if (cfg->limits.max_key_bytes < kCampaignProgressKeyBytes) {
+    return std::unexpected(MakeError(
+        CampaignProgressErrorCode::StorageFailure,
+        "save database max_key_bytes is smaller than the 103-byte "
+        "campaign_progress key; configure limits.max_key_bytes >= 128"));
+  }
+  return {};
+}
+
+void AppendU16(std::vector<std::byte> &bytes, const std::uint16_t value) {
+  bytes.push_back(static_cast<std::byte>(value & 0xffU));
+  bytes.push_back(static_cast<std::byte>((value >> 8U) & 0xffU));
+}
+
+void AppendU32(std::vector<std::byte> &bytes, const std::uint32_t value) {
+  for (std::uint32_t shift = 0U; shift < 32U; shift += 8U) {
+    bytes.push_back(static_cast<std::byte>((value >> shift) & 0xffU));
+  }
+}
+
+void AppendU64(std::vector<std::byte> &bytes, const std::uint64_t value) {
+  for (std::uint32_t shift = 0U; shift < 64U; shift += 8U) {
+    bytes.push_back(static_cast<std::byte>((value >> shift) & 0xffU));
+  }
+}
+
+[[nodiscard]] std::uint16_t LoadU16(const std::span<const std::byte> bytes,
+                                    const std::size_t offset) noexcept {
+  return static_cast<std::uint16_t>(
+      std::to_integer<std::uint8_t>(bytes[offset]) |
+      (static_cast<std::uint16_t>(
+           std::to_integer<std::uint8_t>(bytes[offset + 1U]))
+       << 8U));
+}
+
+[[nodiscard]] std::uint32_t LoadU32(const std::span<const std::byte> bytes,
+                                    const std::size_t offset) noexcept {
+  std::uint32_t value = 0U;
+  for (std::uint32_t index = 0U; index < 4U; ++index) {
+    value |= static_cast<std::uint32_t>(
+                 std::to_integer<std::uint8_t>(bytes[offset + index]))
+             << (index * 8U);
+  }
+  return value;
+}
+
+[[nodiscard]] std::uint64_t LoadU64(const std::span<const std::byte> bytes,
+                                    const std::size_t offset) noexcept {
+  std::uint64_t value = 0U;
+  for (std::uint32_t index = 0U; index < 8U; ++index) {
+    value |= static_cast<std::uint64_t>(
+                 std::to_integer<std::uint8_t>(bytes[offset + index]))
+             << (index * 8U);
+  }
+  return value;
+}
+
+[[nodiscard]] std::expected<CampaignProgress, CampaignProgressError>
+ValidateAndCanonicalize(CampaignProgress progress) {
+  if (progress.updated_unix_milliseconds >
+      kCharacterTimestampMaxUnixMilliseconds) {
+    return std::unexpected(
+        MakeError(CampaignProgressErrorCode::InvalidProgress,
+                  "campaign progress timestamp exceeds supported UTC range"));
+  }
+  if (progress.missions.size() > kCampaignProgressMaxMissions) {
+    return std::unexpected(
+        MakeError(CampaignProgressErrorCode::InvalidProgress,
+                  "campaign progress mission count exceeds 64-mission ceiling"));
+  }
+  for (const MissionProgressRecord &record : progress.missions) {
+    if (record.mission_slot >= kCampaignProgressMaxMissions) {
+      return std::unexpected(
+          MakeError(CampaignProgressErrorCode::InvalidProgress,
+                    "mission_slot is out of bounds (must be < 64)"));
+    }
+    if (!IsValidMissionProgressStatus(record.status)) {
+      return std::unexpected(
+          MakeError(CampaignProgressErrorCode::InvalidProgress,
+                    "mission status is outside the supported enum range"));
+    }
+  }
+
+  std::sort(progress.missions.begin(), progress.missions.end(),
+            [](const MissionProgressRecord &lhs,
+               const MissionProgressRecord &rhs) {
+              return lhs.mission_slot < rhs.mission_slot;
+            });
+
+  for (std::size_t i = 1U; i < progress.missions.size(); ++i) {
+    if (progress.missions[i - 1U].mission_slot ==
+        progress.missions[i].mission_slot) {
+      return std::unexpected(
+          MakeError(CampaignProgressErrorCode::InvalidProgress,
+                    "duplicate mission_slot in campaign progress"));
+    }
+  }
+
+  return progress;
+}
+
+[[nodiscard]] std::vector<std::byte>
+EncodeProgress(const CampaignProgress &progress) {
+  std::vector<std::byte> bytes;
+  bytes.reserve(kRecordHeaderBytes +
+                progress.missions.size() * kMissionEntryBytes);
+  bytes.insert(bytes.end(), kRecordMagic.begin(), kRecordMagic.end());
+  AppendU32(bytes, kCampaignProgressSchemaVersion);
+  AppendU16(bytes, static_cast<std::uint16_t>(progress.missions.size()));
+  AppendU16(bytes, 0U); // reserved
+  AppendU64(bytes, progress.updated_unix_milliseconds);
+
+  for (const MissionProgressRecord &record : progress.missions) {
+    AppendU16(bytes, record.mission_slot);
+    bytes.push_back(static_cast<std::byte>(record.status));
+    bytes.push_back(std::byte{0x00}); // reserved
+    AppendU32(bytes, record.best_score);
+    AppendU32(bytes, record.best_time_milliseconds);
+    AppendU32(bytes, record.checkpoint_mask);
+  }
+  return bytes;
+}
+
+[[nodiscard]] std::expected<CampaignProgress, CampaignProgressError>
+DecodeProgress(const SaveRecord &record) {
+  if (record.schema_version != kCampaignProgressSchemaVersion) {
+    return std::unexpected(
+        MakeError(CampaignProgressErrorCode::UnsupportedVersion,
+                  "unsupported campaign_progress database schema version"));
+  }
+
+  const std::span<const std::byte> bytes(record.value);
+  if (bytes.size() < kRecordHeaderBytes) {
+    return std::unexpected(MakeError(CampaignProgressErrorCode::CorruptRecord,
+                                     "campaign_progress record is truncated"));
+  }
+
+  if (!std::equal(kRecordMagic.begin(), kRecordMagic.end(), bytes.begin())) {
+    return std::unexpected(
+        MakeError(CampaignProgressErrorCode::CorruptRecord,
+                  "campaign_progress record has invalid OOCAMP01 magic"));
+  }
+
+  const std::uint32_t payload_version = LoadU32(bytes, 8U);
+  if (payload_version != kCampaignProgressSchemaVersion) {
+    return std::unexpected(
+        MakeError(CampaignProgressErrorCode::UnsupportedVersion,
+                  "unsupported OOCAMP01 payload schema version"));
+  }
+
+  const std::uint16_t mission_count = LoadU16(bytes, 12U);
+  const std::uint16_t header_reserved = LoadU16(bytes, 14U);
+  if (header_reserved != 0U) {
+    return std::unexpected(
+        MakeError(CampaignProgressErrorCode::CorruptRecord,
+                  "campaign_progress header has non-zero reserved bytes"));
+  }
+  if (mission_count > kCampaignProgressMaxMissions) {
+    return std::unexpected(
+        MakeError(CampaignProgressErrorCode::CorruptRecord,
+                  "campaign_progress mission_count exceeds 64-mission ceiling"));
+  }
+
+  const std::size_t expected_bytes =
+      kRecordHeaderBytes +
+      static_cast<std::size_t>(mission_count) * kMissionEntryBytes;
+  if (bytes.size() != expected_bytes) {
+    return std::unexpected(MakeError(
+        CampaignProgressErrorCode::CorruptRecord,
+        "campaign_progress byte size does not match declared mission_count"));
+  }
+
+  const std::uint64_t updated_ms = LoadU64(bytes, 16U);
+  if (updated_ms > kCharacterTimestampMaxUnixMilliseconds) {
+    return std::unexpected(MakeError(
+        CampaignProgressErrorCode::CorruptRecord,
+        "campaign_progress timestamp exceeds supported UTC millisecond range"));
+  }
+
+  CampaignProgress decoded;
+  decoded.updated_unix_milliseconds = updated_ms;
+  decoded.missions.reserve(mission_count);
+
+  std::optional<std::uint16_t> previous_slot;
+  for (std::uint16_t i = 0U; i < mission_count; ++i) {
+    const std::size_t entry_offset =
+        kRecordHeaderBytes + static_cast<std::size_t>(i) * kMissionEntryBytes;
+    const std::uint16_t slot = LoadU16(bytes, entry_offset);
+    const std::uint8_t raw_status =
+        std::to_integer<std::uint8_t>(bytes[entry_offset + 2U]);
+    const std::uint8_t entry_reserved =
+        std::to_integer<std::uint8_t>(bytes[entry_offset + 3U]);
+    if (entry_reserved != 0U) {
+      return std::unexpected(
+          MakeError(CampaignProgressErrorCode::CorruptRecord,
+                    "campaign_progress entry has non-zero reserved byte"));
+    }
+    if (slot >= kCampaignProgressMaxMissions) {
+      return std::unexpected(
+          MakeError(CampaignProgressErrorCode::CorruptRecord,
+                    "campaign_progress entry mission_slot out of bounds"));
+    }
+    if (previous_slot.has_value() && slot <= *previous_slot) {
+      return std::unexpected(MakeError(
+          CampaignProgressErrorCode::CorruptRecord,
+          "campaign_progress mission slots are duplicated or unsorted"));
+    }
+    previous_slot = slot;
+
+    const auto status = static_cast<MissionProgressStatus>(raw_status);
+    if (!IsValidMissionProgressStatus(status)) {
+      return std::unexpected(
+          MakeError(CampaignProgressErrorCode::CorruptRecord,
+                    "campaign_progress entry has invalid status value"));
+    }
+
+    decoded.missions.push_back(MissionProgressRecord{
+        .mission_slot = slot,
+        .status = status,
+        .best_score = LoadU32(bytes, entry_offset + 4U),
+        .best_time_milliseconds = LoadU32(bytes, entry_offset + 8U),
+        .checkpoint_mask = LoadU32(bytes, entry_offset + 12U),
+    });
+  }
+
+  return decoded;
+}
+
+[[nodiscard]] std::optional<std::uint16_t>
+ParseCanonicalMissionSlotId(const std::string_view id) noexcept {
+  if (id.empty()) {
+    return std::nullopt;
+  }
+  std::string_view digits = id;
+  if (digits.starts_with("mission_")) {
+    digits.remove_prefix(8U);
+  } else if (digits.starts_with("slot_")) {
+    digits.remove_prefix(5U);
+  }
+  if (digits.empty() || digits.size() > 2U) {
+    return std::nullopt;
+  }
+  if (digits.size() == 2U && digits[0] == '0') {
+    return std::nullopt;
+  }
+  for (const char ch : digits) {
+    if (ch < '0' || ch > '9') {
+      return std::nullopt;
+    }
+  }
+  std::uint16_t slot = 0U;
+  const char *const begin = digits.data();
+  const char *const end = digits.data() + digits.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, slot);
+  if (ec != std::errc{} || ptr != end || slot >= kCampaignProgressMaxMissions) {
+    return std::nullopt;
+  }
+  return slot;
+}
+
+[[nodiscard]] std::optional<std::uint16_t>
+ResolveRosterMissionSlot(const std::string_view id,
+                         const std::span<const std::string_view> roster) noexcept {
+  if (id.empty() || roster.empty() ||
+      roster.size() > kCampaignProgressMaxMissions) {
+    return std::nullopt;
+  }
+  std::optional<std::uint16_t> matched;
+  for (std::size_t i = 0U; i < roster.size(); ++i) {
+    if (roster[i].empty()) {
+      return std::nullopt;
+    }
+    if (roster[i] == id) {
+      if (matched.has_value()) {
+        return std::nullopt;
+      }
+      matched = static_cast<std::uint16_t>(i);
+    }
+  }
+  return matched;
+}
+
+[[nodiscard]] const MissionProgressRecord *
+FindValidMissionRecord(const CampaignProgressState &progress,
+                       const std::uint16_t mission_slot) noexcept {
+  if (mission_slot >= kCampaignProgressMaxMissions) {
+    return nullptr;
+  }
+  for (const MissionProgressRecord &record : progress.missions) {
+    if (record.mission_slot == mission_slot &&
+        IsValidMissionProgressStatus(record.status)) {
+      return &record;
+    }
+  }
+  return nullptr;
+}
+} // namespace
+
+CampaignSummary
+ComputeCampaignSummary(const CampaignProgressState &progress) noexcept {
+  CampaignSummary summary{};
+  std::uint64_t seen_slots = 0ULL;
+  for (const MissionProgressRecord &record : progress.missions) {
+    if (record.mission_slot >= kCampaignProgressMaxMissions ||
+        !IsValidMissionProgressStatus(record.status)) {
+      continue;
+    }
+    const std::uint64_t slot_bit = std::uint64_t{1U} << record.mission_slot;
+    if ((seen_slots & slot_bit) != 0ULL) {
+      continue;
+    }
+    seen_slots |= slot_bit;
+
+    ++summary.total_missions_recorded;
+    switch (record.status) {
+    case MissionProgressStatus::Locked:
+      break;
+    case MissionProgressStatus::Unlocked:
+      ++summary.unlocked_missions;
+      break;
+    case MissionProgressStatus::Completed:
+      ++summary.completed_missions;
+      break;
+    }
+
+    const std::uint32_t bit_count =
+        static_cast<std::uint32_t>(std::popcount(record.checkpoint_mask));
+    summary.total_checkpoints_reached += bit_count;
+    summary.total_objectives_completed += bit_count;
+    summary.total_best_score += static_cast<std::uint64_t>(record.best_score);
+    summary.total_play_milliseconds +=
+        static_cast<std::uint64_t>(record.best_time_milliseconds);
+  }
+  summary.total_play_seconds = summary.total_play_milliseconds / 1000ULL;
+  return summary;
+}
+
+bool IsMissionSlotUnlocked(
+    const CampaignProgressState &progress, const std::uint16_t mission_slot,
+    const std::span<const std::uint16_t> required_prereq_slots) noexcept {
+  if (mission_slot >= kCampaignProgressMaxMissions) {
+    return false;
+  }
+
+  // Validate all prerequisites up front (reject out-of-range or self-prereq).
+  for (const std::uint16_t prereq_slot : required_prereq_slots) {
+    if (prereq_slot >= kCampaignProgressMaxMissions ||
+        prereq_slot == mission_slot) {
+      return false;
+    }
+  }
+
+  const MissionProgressRecord *const target =
+      FindValidMissionRecord(progress, mission_slot);
+  if (target != nullptr && (target->status == MissionProgressStatus::Unlocked ||
+                            target->status == MissionProgressStatus::Completed)) {
+    return true;
+  }
+
+  for (const std::uint16_t prereq_slot : required_prereq_slots) {
+    const MissionProgressRecord *const prereq =
+        FindValidMissionRecord(progress, prereq_slot);
+    if (prereq == nullptr ||
+        prereq->status != MissionProgressStatus::Completed) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsMissionUnlocked(
+    const CampaignProgressState &progress, const std::string_view mission_id,
+    const std::span<const std::string_view> required_prereq_ids) noexcept {
+  const auto target_slot = ParseCanonicalMissionSlotId(mission_id);
+  if (!target_slot.has_value()) {
+    return false;
+  }
+
+  std::array<std::uint16_t, kCampaignProgressMaxMissions> prereq_slots{};
+  if (required_prereq_ids.size() > prereq_slots.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < required_prereq_ids.size(); ++i) {
+    const auto slot = ParseCanonicalMissionSlotId(required_prereq_ids[i]);
+    if (!slot.has_value()) {
+      return false;
+    }
+    prereq_slots[i] = *slot;
+  }
+  return IsMissionSlotUnlocked(
+      progress, *target_slot,
+      std::span<const std::uint16_t>(prereq_slots.data(),
+                                     required_prereq_ids.size()));
+}
+
+bool IsMissionUnlocked(
+    const CampaignProgressState &progress, const std::string_view mission_id,
+    const std::span<const std::string_view> required_prereq_ids,
+    const std::span<const std::string_view> mission_roster) noexcept {
+  // Reject duplicate entries anywhere in the caller roster.
+  if (mission_roster.empty() ||
+      mission_roster.size() > kCampaignProgressMaxMissions) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < mission_roster.size(); ++i) {
+    if (mission_roster[i].empty()) {
+      return false;
+    }
+    for (std::size_t j = i + 1U; j < mission_roster.size(); ++j) {
+      if (mission_roster[i] == mission_roster[j]) {
+        return false;
+      }
+    }
+  }
+
+  const auto target_slot = ResolveRosterMissionSlot(mission_id, mission_roster);
+  if (!target_slot.has_value()) {
+    return false;
+  }
+
+  std::array<std::uint16_t, kCampaignProgressMaxMissions> prereq_slots{};
+  if (required_prereq_ids.size() > prereq_slots.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < required_prereq_ids.size(); ++i) {
+    const auto slot =
+        ResolveRosterMissionSlot(required_prereq_ids[i], mission_roster);
+    if (!slot.has_value()) {
+      return false;
+    }
+    prereq_slots[i] = *slot;
+  }
+  return IsMissionSlotUnlocked(
+      progress, *target_slot,
+      std::span<const std::uint16_t>(prereq_slots.data(),
+                                     required_prereq_ids.size()));
+}
+
+std::string FormatCampaignBriefLine(const CampaignProgressState &progress) {
+  const CampaignSummary summary = ComputeCampaignSummary(progress);
+  std::string line;
+  line.reserve(64U);
+  line += "CAMPAIGN ";
+  line += std::to_string(summary.completed_missions);
+  line += '/';
+  line += std::to_string(summary.total_missions_recorded);
+  line += " DONE  OBJ ";
+  line += std::to_string(summary.total_objectives_completed);
+  line += "  CHK ";
+  line += std::to_string(summary.total_checkpoints_reached);
+  line += "  TIME ";
+  line += std::to_string(summary.total_play_seconds);
+  line += 's';
+  return line;
+}
+
+std::string_view
+MissionProgressStatusName(const MissionProgressStatus status) noexcept {
+  switch (status) {
+  case MissionProgressStatus::Locked:
+    return "locked";
+  case MissionProgressStatus::Unlocked:
+    return "unlocked";
+  case MissionProgressStatus::Completed:
+    return "completed";
+  }
+  return "unknown";
+}
+
+std::string_view
+CampaignProgressErrorCodeName(const CampaignProgressErrorCode code) noexcept {
+  switch (code) {
+  case CampaignProgressErrorCode::InvalidProgress:
+    return "invalid_progress";
+  case CampaignProgressErrorCode::NotFound:
+    return "not_found";
+  case CampaignProgressErrorCode::RevisionConflict:
+    return "revision_conflict";
+  case CampaignProgressErrorCode::CorruptRecord:
+    return "corrupt_record";
+  case CampaignProgressErrorCode::UnsupportedVersion:
+    return "unsupported_version";
+  case CampaignProgressErrorCode::StorageFailure:
+    return "storage_failure";
+  case CampaignProgressErrorCode::ResourceExhausted:
+    return "resource_exhausted";
+  }
+  return "unknown";
+}
+
+std::string MakeCampaignProgressKey(const ProfileId profile_id,
+                                    const CharacterId character_id) {
+  std::string key;
+  key.reserve(kCampaignProgressKeyBytes);
+  key += kProfilesPrefix;
+  key += profile_id.ToString();
+  key += kCharactersSegment;
+  key += character_id.ToString();
+  key += kCampaignProgressSuffix;
+  return key;
+}
+
+CampaignProgressStore::CampaignProgressStore(SaveDatabase &database) noexcept
+    : database_(&database) {}
+
+std::expected<std::optional<CampaignProgressSnapshot>, CampaignProgressError>
+CampaignProgressStore::Load(const ProfileId profile_id,
+                            const CharacterId character_id) const {
+  try {
+    if (auto cap = RequireKeyCapacity(*database_); !cap) {
+      return std::unexpected(cap.error());
+    }
+    if (auto parent = RequireParentCharacter(*database_, profile_id, character_id);
+        !parent) {
+      return std::unexpected(parent.error());
+    }
+
+    const std::string key = MakeCampaignProgressKey(profile_id, character_id);
+    auto record = database_->Read(key);
+    if (!record) {
+      return std::unexpected(
+          MakeStorageError("read campaign progress failed", record.error()));
+    }
+    if (!*record) {
+      return std::optional<CampaignProgressSnapshot>{};
+    }
+
+    auto decoded = DecodeProgress(**record);
+    if (!decoded) {
+      return std::unexpected(decoded.error());
+    }
+    return std::optional<CampaignProgressSnapshot>{CampaignProgressSnapshot{
+        .profile_id = profile_id,
+        .character_id = character_id,
+        .progress = std::move(*decoded),
+        .revision = (*record)->revision,
+    }};
+  } catch (const std::bad_alloc &) {
+    return std::unexpected(OutOfMemoryError());
+  }
+}
+
+std::expected<CampaignProgressSnapshot, CampaignProgressError>
+CampaignProgressStore::Save(
+    const ProfileId profile_id, const CharacterId character_id,
+    CampaignProgress progress,
+    const std::optional<std::uint64_t> expected_revision) {
+  try {
+    if (auto cap = RequireKeyCapacity(*database_); !cap) {
+      return std::unexpected(cap.error());
+    }
+    if (auto parent = RequireParentCharacter(*database_, profile_id, character_id);
+        !parent) {
+      return std::unexpected(parent.error());
+    }
+
+    auto canonical = ValidateAndCanonicalize(std::move(progress));
+    if (!canonical) {
+      return std::unexpected(canonical.error());
+    }
+
+    const SaveWriteCondition condition =
+        expected_revision.has_value()
+            ? SaveWriteCondition::ExactRevision(*expected_revision)
+            : SaveWriteCondition::MustBeAbsent();
+
+    const std::string key = MakeCampaignProgressKey(profile_id, character_id);
+    const std::array<SaveMutation, 1U> mutations{
+        SaveMutation::Put(key, kCampaignProgressSchemaVersion,
+                          EncodeProgress(*canonical), condition),
+    };
+
+    auto committed = database_->Commit(mutations);
+    if (!committed) {
+      if (committed.error().code == SaveDatabaseErrorCode::PreconditionFailed) {
+        return std::unexpected(MakeError(
+            CampaignProgressErrorCode::RevisionConflict,
+            expected_revision.has_value()
+                ? "campaign_progress revision mismatch or record absent"
+                : "campaign_progress record already exists"));
+      }
+      return std::unexpected(
+          MakeStorageError("commit campaign progress failed", committed.error()));
+    }
+
+    return CampaignProgressSnapshot{
+        .profile_id = profile_id,
+        .character_id = character_id,
+        .progress = std::move(*canonical),
+        .revision = *committed,
+    };
+  } catch (const std::bad_alloc &) {
+    return std::unexpected(OutOfMemoryError());
+  }
+}
+} // namespace omega::profiles

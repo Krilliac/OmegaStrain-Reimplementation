@@ -1,8 +1,10 @@
 #pragma once
 
+#include "omega/profiles/campaign_progress.h"
 #include "omega/profiles/character_catalog.h"
 #include "omega/profiles/profile_catalog.h"
 #include "omega/runtime/content_startup.h"
+#include "omega/runtime/input_bindings.h"
 #include "omega/runtime/texture_storage_topology_debug_image.h"
 
 #include <array>
@@ -868,6 +870,10 @@ struct FrontEndView
                                                                       FrontEndCapabilities capabilities = {});
 [[nodiscard]] runtime::DebugImage BuildProjectFrontEndDiagnosticPlayImage();
 [[nodiscard]] runtime::DebugImage BuildProjectFrontEndControlsImage();
+[[nodiscard]] runtime::DebugImage BuildProjectFrontEndBriefingSummaryImage(
+    const profiles::CampaignSummary &summary, std::string_view selected_scene_label, bool scene_unlocked);
+[[nodiscard]] runtime::DebugImage BuildProjectFrontEndInteractiveControlsImage(
+    const runtime::InputBindingProfile &profile, std::size_t selected_action_index, bool dirty_unsaved);
 
 // Builds the exact project-owned E-0066 three-block topology fixture and
 // returns its fully owned metadata-only diagnostic image.

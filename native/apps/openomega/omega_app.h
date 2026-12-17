@@ -1,6 +1,7 @@
 #pragma once
 
 #include "boot_sequence.h"
+#include "briefing_controls_panel.h"
 #include "front_end.h"
 #include "native_persistence.h"
 #include "opening_movie_audio_clock.h"
@@ -13,18 +14,40 @@
 
 #include "omega/content/front_end_screen_bundle.h"
 #include "omega/frontend_presentation/retail_front_end_nav.h"
+#include "omega/gameplay/character_controller.h"
+#include "omega/gameplay/combat.h"
 #include "omega/gameplay/diagnostic_mission_lifecycle.h"
 #include "omega/gameplay/diagnostic_proximity_trigger.h"
 #include "omega/gameplay/diagnostic_target_fire.h"
+#include "omega/gameplay/inventory_loadout.h"
+#include "omega/gameplay/mission_graph.h"
+#include "omega/gameplay/npc_ai.h"
+#include "omega/gameplay/spatial_bvh.h"
+#include "omega/gameplay/stealth_cover.h"
+#include "omega/multiplayer/mp_coop_events.h"
+#include "omega/multiplayer/mp_sandbox_sync.h"
+#include "omega/multiplayer_net/mp_session_runner.h"
+#include "omega/profiles/campaign_progress.h"
+#include "omega/runtime/animated_actor_mesh.h"
 #include "omega/runtime/asset_service.h"
+#include "omega/runtime/audio_mix_stream.h"
+#include "omega/runtime/audio_mixer.h"
+#include "omega/runtime/canonical_level_viewer.h"
 #include "omega/runtime/config_service.h"
 #include "omega/runtime/content_startup.h"
+#include "omega/runtime/cooked_asset_cache.h"
+#include "omega/runtime/cooked_sandbox_loader.h"
 #include "omega/runtime/frame_scheduler.h"
+#include "omega/runtime/frame_time_tracker.h"
+#include "omega/runtime/free_fly_camera.h"
 #include "omega/runtime/front_end_presentation_gate.h"
+#include "omega/runtime/input_bindings.h"
 #include "omega/runtime/input_tracker.h"
 #include "omega/runtime/job_service.h"
+#include "omega/runtime/launch_options.h"
 #include "omega/runtime/log_service.h"
 #include "omega/runtime/render_draw_list.h"
+#include "omega/runtime/render_frame_packet.h"
 #include "omega/runtime/render_mesh_draw_list.h"
 #include "omega/runtime/render_texture.h"
 #include "omega/runtime/runtime_settings.h"
@@ -39,8 +62,10 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace omega::app
@@ -58,6 +83,179 @@ enum class OmegaAppStartMode : std::uint8_t
     ProjectDiagnosticPlay = 1U,
 };
 
+// Developer-only project-authored 3D sandbox camera mode. Asserts no retail
+// camera behavior or framing.
+enum class Sandbox3DCameraMode : std::uint8_t
+{
+    ThirdPersonFollow = 0U,
+    FreeFly = 1U,
+};
+
+// Per-step developer control input for the project-authored --3d-sandbox mode.
+struct Sandbox3DInput
+{
+    float move_forward = 0.0F;
+    float move_strafe = 0.0F;
+    float camera_vertical = 0.0F;
+    float yaw_delta = 0.0F;
+    float pitch_delta = 0.0F;
+    bool fire_held = false;
+    bool toggle_camera_mode = false;
+    bool reload_pressed = false;
+    bool throw_pressed = false;
+    bool toggle_cover_pressed = false;
+    std::optional<gameplay::LoadoutSlot> select_slot{};
+    bool jump_pressed = false;
+    float mouse_delta_x = 0.0F;
+    float mouse_delta_y = 0.0F;
+    bool toggle_mouse_look_capture = false;
+    bool release_mouse_look_capture = false;
+    bool sprint_held = false;
+    bool crouch_held = false;
+    bool aim_held = false;
+};
+
+// Owned diagnostic snapshot of the project-authored --3d-sandbox simulation.
+struct Sandbox3DSnapshot
+{
+    Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
+    runtime::FreeFlyPose free_fly_pose{};
+    float player_yaw = 0.0F;
+    gameplay::CharacterState player_state{};
+    gameplay::HealthState player_health{};
+    gameplay::WeaponState player_weapon{};
+    gameplay::LoadoutSlot active_loadout_slot = gameplay::LoadoutSlot::Primary;
+    std::uint16_t active_weapon_item_id = 0U;
+    std::uint16_t active_magazine_ammo = 0U;
+    std::uint16_t active_reserve_ammo = 0U;
+    std::uint32_t blocked_empty_shots = 0U;
+    std::uint32_t reload_count = 0U;
+    bool mission_graph_active = false;
+    std::array<gameplay::MissionObjectiveState, 3U> objective_states{};
+    std::uint32_t mission_graph_phase = 1U;
+    std::uint32_t mission_graph_total_phases = 2U;
+    std::uint32_t mission_graph_node_count = 0U;
+    std::uint32_t mission_graph_completed_required = 0U;
+    std::uint32_t mission_graph_total_required = 2U;
+    std::uint32_t mission_graph_checkpoint_mask = 0U;
+    bool mission_graph_bonus_completed = false;
+    gameplay::MissionOutcome mission_outcome = gameplay::MissionOutcome::InProgress;
+    gameplay::MissionFailureReason mission_failure_reason =
+        gameplay::MissionFailureReason::None;
+    bool checkpoint_saved = false;
+    std::uint32_t checkpoint_capture_count = 0U;
+    std::uint32_t checkpoint_restore_count = 0U;
+    std::uint32_t total_triggers = 0U;
+    std::uint32_t fired_triggers = 0U;
+    std::uint32_t npc_count = 0U;
+    std::uint32_t alive_npc_count = 0U;
+    std::uint32_t alerted_or_chasing_npc_count = 0U;
+    std::uint32_t player_shots_fired = 0U;
+    std::uint32_t player_hits_landed = 0U;
+    std::uint32_t npc_shots_fired = 0U;
+    std::uint32_t level_mesh_count = 0U;
+    std::size_t collision_triangle_count = 0U;
+    bool bvh_active = false;
+    std::size_t bvh_node_count = 0U;
+    asset::Float3IR active_camera_eye{};
+    bool follow_camera_clipped = false;
+    float follow_pitch_offset = 0.0F;
+    bool mouse_look_captured = false;
+    bool player_crouching = false;
+    bool player_sprinting = false;
+    bool player_aiming = false;
+    float camera_stance_height_offset = 0.0F;
+    float camera_sprint_distance_offset = 0.0F;
+    float camera_air_height_offset = 0.0F;
+    float camera_aim_blend = 0.0F;
+    bool uses_loaded_level_geometry = false;
+    bool uses_cooked_package_geometry = false;
+    bool uses_scene_manifest = false;
+    std::size_t cover_segment_count = 0U;
+    bool player_in_cover = false;
+    std::optional<gameplay::CoverHeight> active_cover_height{};
+    std::uint32_t cover_blocked_shots = 0U;
+    bool environment_textured = false;
+    bool hud_active = false;
+    std::uint64_t hud_update_count = 0U;
+    std::string hud_text{};
+    bool telemetry_hud_enabled = false;
+    std::string telemetry_hud_summary{};
+    bool input_profile_conflict_free = false;
+    bool input_profile_loaded_from_file = false;
+    std::uint32_t audio_active_voices = 0U;
+    std::uint32_t audio_voices_triggered = 0U;
+    std::uint64_t audio_mixed_frames = 0U;
+    std::uint64_t audio_nonzero_samples = 0U;
+    std::uint32_t audio_jump_cues_triggered = 0U;
+    std::uint32_t audio_land_cues_triggered = 0U;
+    std::uint32_t audio_footstep_cues_triggered = 0U;
+    std::uint32_t audio_hit_cues_triggered = 0U;
+    bool uses_cooked_audio_clip = false;
+    bool realtime_audio_attached = false;
+    std::uint64_t realtime_audio_enqueued = 0U;
+    std::uint64_t realtime_audio_commands_processed = 0U;
+    std::uint64_t realtime_audio_frames_pulled = 0U;
+    runtime::CookedGenerationId cooked_cache_generation = 0U;
+    std::uint32_t cooked_reload_count = 0U;
+    std::uint32_t campaign_progress_saves = 0U;
+    bool skinned_actors_active = false;
+    float player_anim_time = 0.0F;
+    float player_walk_blend = 0.0F;
+    float player_crouch_blend = 0.0F;
+    float player_aim_blend = 0.0F;
+    bool uses_cooked_animation_clips = false;
+    std::uint32_t cooked_animation_clip_count = 0U;
+    asset::Float3IR player_skinned_sample_vertex{};
+    std::uint64_t actor_skin_uploads = 0U;
+    bool npc_alert_mesh_active = false;
+    std::uint32_t stealth_noise_alerts_triggered = 0U;
+    std::size_t active_projectile_count = 0U;
+    std::uint32_t projectiles_spawned = 0U;
+    std::uint32_t projectile_bounces = 0U;
+    std::uint32_t projectile_detonations = 0U;
+    std::uint32_t projectile_splash_hits = 0U;
+    std::uint32_t active_tracer_count = 0U;
+    std::uint32_t tracers_spawned = 0U;
+    bool mp_session_active = false;
+    bool mp_is_host = false;
+    std::uint16_t mp_bound_port = 0U;
+    std::string mp_local_player_name{};
+    std::size_t mp_remote_peer_count = 0U;
+    std::size_t mp_remote_peers_with_pose = 0U;
+    std::array<asset::Float3IR, 3U> mp_remote_peer_positions{};
+    std::uint64_t mp_pose_packets_sent = 0U;
+    std::uint64_t mp_pose_packets_received = 0U;
+    std::uint64_t mp_coop_events_sent = 0U;
+    std::uint64_t mp_coop_events_received = 0U;
+    std::uint32_t mp_shared_objective_mask = 0U;
+    std::uint32_t mp_coop_objective_syncs = 0U;
+    std::uint32_t mp_remote_projectiles_spawned = 0U;
+    std::uint32_t mp_remote_npc_hits_applied = 0U;
+    bool uses_loaded_level_texture = false;
+    std::uint32_t loaded_level_texture_width = 0U;
+    std::uint32_t loaded_level_texture_height = 0U;
+    std::uint32_t loaded_level_cell_count = 0U;
+    std::uint32_t loaded_level_rendered_cell_count = 0U;
+    std::uint32_t loaded_level_texture_count = 0U;
+    bool uses_loaded_level_audio = false;
+    std::uint32_t loaded_level_audio_clip_count = 0U;
+    std::uint32_t provisional_visual_mesh_count = 0U;
+    std::uint32_t provisional_visual_decoded_cells = 0U;
+    std::uint32_t provisional_visual_total_cells = 0U;
+    bool uses_provisional_vum_visual_meshes = false;
+    bool uses_vum_vertex_lighting = false;
+    std::uint32_t provisional_pop_npc_spawn_count = 0U;
+    std::uint32_t provisional_pop_nav_node_count = 0U;
+    std::uint32_t active_pop_npc_count = 0U;
+    std::uint32_t active_pop_patrol_waypoint_count = 0U;
+    std::string active_level_code{};
+    std::uint32_t active_level_index = 0U;
+    std::uint32_t available_level_count = 0U;
+    std::uint32_t level_switch_count = 0U;
+    std::uint64_t completed_steps = 0U;
+};
+
 // Non-hot-reloadable native composition root. It is the sole owner of service lifetimes; SDL and
 // service dependencies receive only non-owning references whose lifetime is guaranteed here.
 class OmegaApp final
@@ -68,12 +266,26 @@ public:
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, NativePersistence native_persistence,
         bool debug_device, runtime::FrontEndPresentationMode presentation_mode,
-        std::optional<std::filesystem::path> opening_movie_path = std::nullopt);
+        std::optional<std::filesystem::path> opening_movie_path = std::nullopt,
+        bool canonical_level_view = false, bool sandbox_3d = false,
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
+        std::optional<std::uint16_t> mp_host_port = std::nullopt,
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt,
+        std::optional<std::string> mp_player_name = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string> Create(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, NativePersistence native_persistence,
         bool debug_device, runtime::FrontEndPresentationMode presentation_mode,
-        asset::OpeningMovieSource opening_movie_source);
+        asset::OpeningMovieSource opening_movie_source,
+        bool canonical_level_view = false, bool sandbox_3d = false,
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
+        std::optional<std::uint16_t> mp_host_port = std::nullopt,
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt,
+        std::optional<std::string> mp_player_name = std::nullopt);
 
     // [game/main thread, after all worker clients have stopped]
     ~OmegaApp() noexcept;
@@ -119,10 +331,134 @@ public:
     diagnostic_actor_position() const noexcept;
     [[nodiscard]] FrontEndState front_end_state() const noexcept;
 
+    // [game/main thread; no concurrent use] Developer-only canonical level viewer
+    // state and controls. Always inactive under RetailRequired and whenever no
+    // canonical level viewer session was requested.
+    [[nodiscard]] bool canonical_level_viewer_active() const noexcept;
+    [[nodiscard]] std::optional<runtime::CanonicalLevelViewerAccounting>
+    canonical_level_viewer_accounting() const noexcept;
+    [[nodiscard]] std::optional<runtime::CanonicalLevelViewerCameraControl>
+    canonical_level_viewer_camera_control() const noexcept;
+    // [game/main/render thread; no concurrent use] Transactionally builds and
+    // uploads the target canonical render page completely before swapping and
+    // releasing the prior page. On failure the prior page stays resident with
+    // zero leaked GPU handles.
+    [[nodiscard]] std::expected<void, std::string> SelectCanonicalLevelPage(
+        std::size_t page_index);
+    [[nodiscard]] std::expected<std::size_t, std::string> StepCanonicalLevelPage(
+        std::ptrdiff_t delta);
+    // [game/main/render thread; no concurrent use] Allocation-free per-frame
+    // developer camera update for the active canonical level page.
+    [[nodiscard]] std::expected<void, std::string>
+    ApplyCanonicalLevelViewerCameraDelta(
+        const runtime::CanonicalLevelViewerCameraDelta& delta);
+
+    // [game/main thread; no concurrent use] Project-authored developer-only
+    // --3d-sandbox inspection and controls. Always inactive under RetailRequired
+    // and whenever --3d-sandbox was not requested.
+    [[nodiscard]] bool sandbox_3d_active() const noexcept;
+    [[nodiscard]] std::optional<Sandbox3DSnapshot> sandbox_3d_snapshot() const noexcept;
+    [[nodiscard]] std::expected<void, std::string> SetSandbox3DCameraMode(
+        Sandbox3DCameraMode mode);
+    [[nodiscard]] std::expected<Sandbox3DCameraMode, std::string>
+    ToggleSandbox3DCameraMode();
+    [[nodiscard]] std::expected<void, std::string> StepSandbox3D(
+        const Sandbox3DInput& input, float dt);
+    // [game/main/render thread; no concurrent use] Captures an in-memory
+    // transactional checkpoint (MissionGraphRuntime snapshot + player/NPC/
+    // trigger/loadout state) for the active --3d-sandbox session (F6).
+    [[nodiscard]] std::expected<void, std::string> CaptureSandbox3DCheckpoint();
+    // [game/main/render thread; no concurrent use] Fail-closed transactional
+    // restore of the last captured --3d-sandbox checkpoint (F7). Validates and
+    // restores MissionGraphRuntime before mutating any sandbox state.
+    [[nodiscard]] std::expected<void, std::string> RestoreSandbox3DCheckpoint();
+    // [game/main/render thread; no concurrent use] Transactionally reloads the
+    // active --cooked-package OOCOOK01 file through CookedAssetCache::PublishFile,
+    // swapping the live 3D sandbox presentation only on full success and leaving
+    // the active scene untouched on corruption or error.
+    [[nodiscard]] std::expected<runtime::CookedGenerationId, std::string>
+    ReloadCookedSandboxPackage();
+    // [game/main/render thread; no concurrent use] Transactionally loads, stages,
+    // and uploads the requested mounted-content level before swapping out the
+    // live --3d-sandbox presentation and releasing prior GPU/audio/asset state.
+    // On any failure the active level remains intact with zero leaked GPU slots.
+    [[nodiscard]] std::expected<std::string, std::string> SwitchSandbox3DLevel(
+        std::string_view level_code);
+    // [game/main/render thread; no concurrent use] Cycles through the sorted
+    // complete level catalog exposed by the mounted GameDataService (F8/F9) with
+    // overflow-safe wraparound, delegating to SwitchSandbox3DLevel.
+    [[nodiscard]] std::expected<std::string, std::string> CycleSandbox3DLevel(
+        int step_delta);
+    // [game/main thread; no concurrent use] Reports whether an optional
+    // platform-local or explicit input_bindings.cfg profile was loaded into
+    // SdlInputService on startup, and returns the active validated profile.
+    [[nodiscard]] bool input_profile_loaded_from_file() const noexcept;
+    [[nodiscard]] runtime::InputBindingProfile active_input_binding_profile() const noexcept;
+
+    // [game/main/render thread; no concurrent use] Live M8 rolling frame-time
+    // telemetry and F3 HUD overlay controls (off by default).
+    void SetTelemetryHudEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool ToggleTelemetryHud() noexcept;
+    [[nodiscard]] bool telemetry_hud_enabled() const noexcept;
+    [[nodiscard]] runtime::FrameTimeSnapshot frame_time_snapshot() const noexcept;
+
+    // [game/main thread; no concurrent use] Live M6/M8 Briefing Room campaign
+    // session and interactive input-binding controls editor.
+    [[nodiscard]] const BriefingRoomSession& briefing_room_session() const noexcept;
+    [[nodiscard]] const InteractiveControlsEditor& controls_editor() const noexcept;
+    void SelectNextBriefingScene() noexcept;
+    void SelectPreviousBriefingScene() noexcept;
+    // [game/main/render thread; no concurrent use] Deploys the currently
+    // selected BriefingRoomSession scene into the live --3d-sandbox via
+    // SwitchSandbox3DLevel when sandbox mode is active and the selected scene
+    // is unlocked and matches an available mounted level code.
+    [[nodiscard]] std::expected<std::string, std::string> DeploySelectedBriefingLevel();
+    void SelectNextControlsAction() noexcept;
+    void SelectPreviousControlsAction() noexcept;
+    [[nodiscard]] std::expected<void, std::string> CycleActiveControlsBinding();
+    [[nodiscard]] std::expected<void, std::string> SaveActiveControlsProfile(
+        std::optional<std::filesystem::path> explicit_path = std::nullopt);
+
 private:
     friend struct detail::OmegaAppTestAccess;
 
     static constexpr std::uint32_t kQuitAction = 1U;
+    static constexpr std::uint32_t kCanonicalViewerPreviousPageAction = 10U;
+    static constexpr std::uint32_t kCanonicalViewerNextPageAction = 11U;
+    static constexpr std::uint32_t kCanonicalViewerYawLeftAction = 12U;
+    static constexpr std::uint32_t kCanonicalViewerYawRightAction = 13U;
+    static constexpr std::uint32_t kCanonicalViewerPitchUpAction = 14U;
+    static constexpr std::uint32_t kCanonicalViewerPitchDownAction = 15U;
+    static constexpr std::uint32_t kCanonicalViewerZoomInAction = 16U;
+    static constexpr std::uint32_t kCanonicalViewerZoomOutAction = 17U;
+    static constexpr std::uint32_t kCanonicalViewerToggleRasterModeAction = 18U;
+    static constexpr std::uint32_t kCanonicalViewerResetCameraAction = 19U;
+    static constexpr std::uint32_t kSandboxToggleCameraAction = 20U;
+    static constexpr std::uint32_t kSandboxCameraUpAction = 21U;
+    static constexpr std::uint32_t kSandboxCameraDownAction = 22U;
+    static constexpr std::uint32_t kSandboxYawLeftAction = 23U;
+    static constexpr std::uint32_t kSandboxYawRightAction = 24U;
+    static constexpr std::uint32_t kSandboxPitchUpAction = 25U;
+    static constexpr std::uint32_t kSandboxPitchDownAction = 26U;
+    static constexpr std::uint32_t kSandboxReloadAction = 27U;
+    static constexpr std::uint32_t kSandboxSelectPrimaryAction = 28U;
+    static constexpr std::uint32_t kSandboxSelectSidearmAction = 29U;
+    static constexpr std::uint32_t kSandboxReloadCookedPackageAction = 30U;
+    static constexpr std::uint32_t kSandboxThrowProjectileAction = 31U;
+    static constexpr std::uint32_t kSandboxCaptureCheckpointAction = 32U;
+    static constexpr std::uint32_t kSandboxRestoreCheckpointAction = 33U;
+    static constexpr std::uint32_t kSandboxToggleCoverAction = 34U;
+    static constexpr std::uint32_t kToggleTelemetryHudAction = 35U;
+    static constexpr std::uint32_t kSandboxJumpAction = 36U;
+    static constexpr std::uint32_t kSandboxMouseLookToggleAction = 37U;
+    static constexpr std::uint32_t kSandboxNextLevelAction = 38U;
+    static constexpr std::uint32_t kSandboxPrevLevelAction = 39U;
+    static constexpr std::uint32_t kSandboxSprintAction = 40U;
+    static constexpr std::uint32_t kSandboxCrouchAction = 41U;
+    static constexpr std::uint32_t kSandboxAimAction = 42U;
+    static constexpr std::uint32_t kSandboxBriefingPrevAction = 43U;
+    static constexpr std::uint32_t kSandboxBriefingNextAction = 44U;
+    static constexpr std::uint32_t kSandboxBriefingDeployAction = 45U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -134,7 +470,16 @@ private:
         runtime::RenderTexturePoolConfig texture_config,
         std::optional<std::filesystem::path> opening_movie_path = std::nullopt,
         runtime::FrontEndPresentationMode presentation_mode =
-            runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        bool canonical_level_view = false,
+        std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
+        bool sandbox_3d = false,
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
+        std::optional<std::uint16_t> mp_host_port = std::nullopt,
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt,
+        std::optional<std::string> mp_player_name = std::nullopt);
     [[nodiscard]] static std::expected<OmegaApp, std::string>
     CreateWithTextureConfigAndOpeningMoviePlayback(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
@@ -145,7 +490,16 @@ private:
         std::optional<asset::OpeningMovieSource> opening_movie_source,
         std::unique_ptr<OpeningMoviePlayback> opening_movie_playback,
         runtime::FrontEndPresentationMode presentation_mode =
-            runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        bool canonical_level_view = false,
+        std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
+        bool sandbox_3d = false,
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt,
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
+        std::optional<std::uint16_t> mp_host_port = std::nullopt,
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt,
+        std::optional<std::string> mp_player_name = std::nullopt);
 
     struct RunLoopResult
     {
@@ -302,7 +656,8 @@ private:
     RefreshDiagnosticActorDrawList(
         const std::optional<runtime::PointerPositionQ16>& pointer_position);
     [[nodiscard]] const runtime::RenderDrawList& CurrentFrontEndDrawList() const noexcept;
-    [[nodiscard]] runtime::RenderMeshDrawList CurrentFrontEndMeshDrawList() const noexcept;
+    [[nodiscard]] const runtime::RenderMeshDrawList& CurrentFrontEndMeshDrawList() const noexcept;
+    [[nodiscard]] runtime::RenderClearColorRgba8 CurrentRenderClearColor() const noexcept;
 
     using ProfileActiveDrawListMatrix =
         std::array<std::array<runtime::RenderDrawList, kFrontEndVisibleProfiles>,
@@ -338,6 +693,324 @@ private:
             selection_draw_lists;
     };
 
+    struct Sandbox3DNpcRuntime
+    {
+        gameplay::CharacterState character{};
+        asset::Float3IR facing{.x = 0.0F, .y = -1.0F, .z = 0.0F};
+        gameplay::NpcVisionParams vision{};
+        gameplay::NpcAwarenessParams awareness_params{};
+        gameplay::NpcAwarenessState awareness{};
+        gameplay::WeaponParams weapon_params{};
+        gameplay::WeaponState weapon{};
+        gameplay::HealthState health{};
+        std::array<asset::Float3IR, 8U> patrol_waypoints{};
+        std::uint32_t patrol_waypoint_count = 0U;
+        std::uint32_t current_waypoint = 0U;
+        float move_speed = 10.0F;
+        bool sees_player = false;
+        float anim_time = 0.0F;
+        float walk_blend = 0.0F;
+    };
+
+    struct Sandbox3DState
+    {
+        static constexpr std::size_t kMaximumSandboxNpcs = 24U;
+        static constexpr std::size_t kMaximumSandboxTriggers = 8U;
+        static constexpr std::size_t kMaxVisibleSandboxProjectiles = 8U;
+        static constexpr std::size_t kMaximumSandboxRemotePeers = 3U;
+        static constexpr std::size_t kMaximumSandboxLevelTextures = 464U;
+        static constexpr std::size_t kSandboxDynamicMeshReserve =
+            1U + kMaximumSandboxNpcs + kMaximumSandboxTriggers +
+            kMaxVisibleSandboxProjectiles + kMaximumSandboxRemotePeers;
+        static constexpr std::size_t kMaximumSandboxEnvironmentMeshes =
+            runtime::kMaximumRenderMeshDrawsPerFrame - kSandboxDynamicMeshReserve;
+        static_assert(kMaximumSandboxLevelTextures <= 65535U);
+        static_assert(kMaximumSandboxEnvironmentMeshes >= kMaximumSandboxLevelTextures);
+
+        Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
+        runtime::FreeFlyPose free_fly_pose{};
+        float free_fly_move_speed = 18.0F;
+        float follow_distance = 16.0F;
+        float follow_height = 8.0F;
+        float follow_pitch_offset = 0.0F;
+        float smoothed_mouse_dx = 0.0F;
+        float smoothed_mouse_dy = 0.0F;
+        bool mouse_look_captured = false;
+        bool player_crouching = false;
+        bool player_sprinting = false;
+        bool player_aiming = false;
+        float camera_stance_height_offset = 0.0F;
+        float camera_sprint_distance_offset = 0.0F;
+        float camera_air_height_offset = 0.0F;
+        float camera_aim_blend = 0.0F;
+        float aspect_ratio = 640.0F / 448.0F;
+        float fov_radians = 1.0471976F;
+        float near_plane = 0.25F;
+        float far_plane = 400.0F;
+
+        float player_yaw = 0.0F;
+        gameplay::CharacterState player_state{};
+        gameplay::CharacterControllerParams player_params{};
+        gameplay::HealthState player_health{};
+        gameplay::WeaponParams player_weapon_params{};
+        gameplay::WeaponState player_weapon{};
+        gameplay::InventoryLoadout loadout{};
+        std::uint32_t blocked_empty_shots = 0U;
+        std::uint32_t reload_count = 0U;
+
+        runtime::InputBindingProfile input_profile{};
+        bool input_profile_conflict_free = false;
+
+        std::optional<runtime::AudioMixer> audio_mixer{};
+        runtime::AudioClipHandle fire_cue_clip{};
+        runtime::AudioClipHandle objective_cue_clip{};
+        runtime::AudioClipHandle jump_cue_clip{};
+        runtime::AudioClipHandle land_cue_clip{};
+        runtime::AudioClipHandle footstep_cue_clip{};
+        runtime::AudioClipHandle hit_cue_clip{};
+        std::array<std::int16_t, 2048U> audio_mix_scratch{};
+        std::uint32_t audio_voices_triggered = 0U;
+        std::uint64_t audio_mixed_frames = 0U;
+        std::uint64_t audio_nonzero_samples = 0U;
+        std::uint32_t audio_jump_cues_triggered = 0U;
+        std::uint32_t audio_land_cues_triggered = 0U;
+        std::uint32_t audio_footstep_cues_triggered = 0U;
+        std::uint32_t audio_hit_cues_triggered = 0U;
+        float footstep_distance_accum = 0.0F;
+        bool footstep_left_next = true;
+        bool uses_cooked_audio_clip = false;
+
+        // Live lock-free SPSC hardware playback stream attached to SdlAudioService
+        // during --3d-sandbox play and detached cleanly before destruction/swap.
+        std::unique_ptr<runtime::AudioMixStream> realtime_audio_stream{};
+        runtime::AudioClipHandle rt_fire_cue_clip{};
+        runtime::AudioClipHandle rt_reload_cue_clip{};
+        runtime::AudioClipHandle rt_throw_cue_clip{};
+        runtime::AudioClipHandle rt_detonate_cue_clip{};
+        runtime::AudioClipHandle rt_objective_cue_clip{};
+        runtime::AudioClipHandle rt_jump_cue_clip{};
+        runtime::AudioClipHandle rt_land_cue_clip{};
+        runtime::AudioClipHandle rt_footstep_cue_clip{};
+        runtime::AudioClipHandle rt_hit_cue_clip{};
+        bool realtime_audio_attached = false;
+        std::uint64_t realtime_audio_enqueued = 0U;
+
+        struct ZoneTrigger
+        {
+            std::uint32_t zone_id = 0U;
+            asset::Float3IR position{};
+            float radius = 0.0F;
+            bool fired = false;
+            float visual_floor_z = 0.0F;
+        };
+        struct Checkpoint
+        {
+            gameplay::MissionCheckpointSnapshot mission_checkpoint{};
+            Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
+            runtime::FreeFlyPose free_fly_pose{};
+            float player_yaw = 0.0F;
+            float follow_pitch_offset = 0.0F;
+            bool player_crouching = false;
+            bool player_sprinting = false;
+            bool player_aiming = false;
+            float camera_stance_height_offset = 0.0F;
+            float camera_sprint_distance_offset = 0.0F;
+            float camera_air_height_offset = 0.0F;
+            float camera_aim_blend = 0.0F;
+            float player_anim_time = 0.0F;
+            float player_walk_blend = 0.0F;
+            float player_crouch_blend = 0.0F;
+            float player_aim_blend = 0.0F;
+            gameplay::CharacterState player_state{};
+            gameplay::HealthState player_health{};
+            gameplay::WeaponState player_weapon{};
+            gameplay::InventoryLoadout loadout{};
+            bool player_in_cover = false;
+            std::optional<std::uint32_t> active_cover_segment_index{};
+            gameplay::CoverHeight active_cover_height = gameplay::CoverHeight::LowCover;
+            std::array<ZoneTrigger, kMaximumSandboxTriggers> triggers{};
+            std::uint32_t trigger_count = 0U;
+            std::array<Sandbox3DNpcRuntime, kMaximumSandboxNpcs> npcs{};
+            std::uint32_t npc_count = 0U;
+        };
+
+        std::optional<gameplay::MissionGraphRuntime> mission_graph{};
+        gameplay::MissionGraphDefinition mission_graph_definition{};
+        std::uint32_t last_published_objective_mask = 0U;
+        std::uint32_t mission_total_phases = 2U;
+        std::array<std::uint32_t, gameplay::kMaxMissionObjectives> mission_node_phases{};
+        std::array<bool, gameplay::kMaxMissionObjectives> mission_node_required{};
+        std::array<std::uint32_t, gameplay::kMaxMissionObjectives>
+            mission_node_trigger_zone_ids{};
+        std::uint32_t mission_optional_node_id = 3U;
+        std::optional<Checkpoint> saved_checkpoint{};
+        std::uint32_t checkpoint_capture_count = 0U;
+        std::uint32_t checkpoint_restore_count = 0U;
+        std::array<ZoneTrigger, kMaximumSandboxTriggers> triggers{};
+        std::uint32_t trigger_count = 0U;
+
+        std::vector<gameplay::CoverSegment> cover_segments{};
+        std::vector<gameplay::CoverSegment> floor_cover_scratch{};
+        bool player_in_cover = false;
+        std::optional<std::uint32_t> active_cover_segment_index{};
+        gameplay::CoverHeight active_cover_height = gameplay::CoverHeight::LowCover;
+        std::uint32_t cover_blocked_shots = 0U;
+        bool uses_scene_manifest = false;
+
+        std::array<Sandbox3DNpcRuntime, kMaximumSandboxNpcs> npcs{};
+        std::uint32_t npc_count = 0U;
+
+        std::vector<gameplay::CollisionTriangle> collision_triangles{};
+        gameplay::SpatialBvh collision_bvh{};
+        // Retained per-step broadphase scratch buffers so player, NPC, and hitscan
+        // steps do not reallocate collision candidate vectors every frame.
+        std::vector<std::uint32_t> bvh_query_scratch{};
+        std::vector<gameplay::CollisionTriangle> player_nearby_scratch{};
+        std::vector<gameplay::CollisionTriangle> npc_nearby_scratch{};
+        std::vector<gameplay::CollisionTriangle> hitscan_occluder_scratch{};
+        asset::Float3IR active_camera_eye{};
+        bool follow_camera_clipped = false;
+
+        std::array<runtime::RenderMeshHandle,
+            runtime::kMaximumRenderMeshDrawsPerFrame>
+            environment_mesh_handles{};
+        std::array<asset::Matrix4x4IR,
+            runtime::kMaximumRenderMeshDrawsPerFrame>
+            environment_local_to_world{};
+        std::array<runtime::RenderMeshColorRgba8,
+            runtime::kMaximumRenderMeshDrawsPerFrame>
+            environment_colors{};
+        std::array<std::uint16_t, runtime::kMaximumRenderMeshDrawsPerFrame>
+            environment_texture_indices{};
+        std::size_t environment_mesh_count = 0U;
+        // Retained per-frame draw-command scratch pre-reserved to
+        // kMaximumRenderMeshDrawsPerFrame at scene creation so draw-list
+        // rebuilds avoid 60+ KB stack frames and perform zero per-frame allocations.
+        std::vector<runtime::RenderMeshDrawCommand> draw_command_scratch{};
+
+        runtime::RenderTextureHandle environment_texture_handle{};
+        std::array<runtime::RenderTextureHandle, kMaximumSandboxLevelTextures>
+            extra_environment_texture_handles{};
+        std::size_t extra_environment_texture_count = 0U;
+        runtime::RenderTextureHandle hud_texture_handle{};
+        runtime::RenderDrawList hud_draw_list{};
+        std::vector<std::byte> hud_pixels{};
+        std::string hud_last_text{};
+        std::uint64_t hud_update_count = 0U;
+        runtime::RenderMeshHandle player_mesh_handle{};
+        std::size_t player_mesh_slot_index = 0U;
+        runtime::RenderMeshHandle npc_mesh_handle{};
+        std::size_t npc_mesh_slot_index = 0U;
+        // Distinct combat-ready alert/chasing NPC mesh posed with raised weapon
+        // (aim_blend = 1.0F) in Band 2 (crimson), lazily allocated while any
+        // living NPC is Alerted or Chasing and re-posed at a capped ~15 Hz rate
+        // while moving (static when standing still).
+        runtime::RenderMeshHandle npc_alert_mesh_handle{};
+        float npc_alert_mesh_last_anim_time = -1.0F;
+        float npc_alert_mesh_last_walk_blend = -1.0F;
+        // Distinct neutralized NPC mesh shaded in Band 3 (slate) so neutralized
+        // and living NPCs never share the wrong albedo band simultaneously.
+        runtime::RenderMeshHandle npc_neutralized_mesh_handle{};
+        runtime::RenderMeshHandle trigger_mesh_handle{};
+        runtime::RenderMeshHandle projectile_mesh_handle{};
+        struct RemotePeerSkinCache
+        {
+            bool valid = false;
+            float anim_phase = 0.0F;
+            std::uint8_t flags = 0U;
+        };
+        std::array<runtime::RenderMeshHandle, kMaximumSandboxRemotePeers>
+            mp_remote_peer_mesh_handles{};
+        std::array<RemotePeerSkinCache, kMaximumSandboxRemotePeers>
+            mp_remote_peer_skin_cache{};
+
+        // Live UDP co-op session runner (M7, strictly clean-room OOPOSE01/OOMP0001).
+        std::unique_ptr<multiplayer_net::MpSessionRunner> mp_session{};
+        std::array<multiplayer_net::RemotePeerPoseSnapshot, kMaximumSandboxRemotePeers>
+            mp_remote_peers{};
+        std::size_t mp_remote_peer_count = 0U;
+        std::uint32_t mp_local_pose_tick = 0U;
+        bool mp_host_mode = false;
+        bool mp_client_mode = false;
+        std::uint16_t mp_bound_port = 0U;
+        std::uint64_t mp_coop_events_sent = 0U;
+        std::uint64_t mp_coop_events_received = 0U;
+        std::uint32_t mp_shared_objective_mask = 0U;
+        std::uint32_t mp_coop_objective_syncs = 0U;
+        std::uint32_t mp_remote_projectiles_spawned = 0U;
+        std::uint32_t mp_remote_npc_hits_applied = 0U;
+
+        runtime::DiagnosticActorAsset humanoid_actor{};
+        runtime::AnimationClip humanoid_idle_clip{};
+        runtime::AnimationClip humanoid_walk_clip{};
+        runtime::AnimationClip humanoid_crouch_clip{};
+        runtime::AnimationClip humanoid_aim_clip{};
+        bool skinned_actors_active = false;
+        float player_anim_time = 0.0F;
+        float player_walk_blend = 0.0F;
+        float player_crouch_blend = 0.0F;
+        float player_aim_blend = 0.0F;
+        bool uses_cooked_animation_clips = false;
+        std::uint32_t cooked_animation_clip_count = 0U;
+        asset::Float3IR player_skinned_sample_vertex{};
+        bool player_skin_dirty = false;
+        bool npc_skin_dirty = false;
+        std::uint64_t actor_skin_uploads = 0U;
+
+        gameplay::BallisticProjectilePool projectiles{};
+        std::array<gameplay::ProjectileHandle, kMaxVisibleSandboxProjectiles>
+            tracked_projectiles{};
+        std::size_t tracked_projectile_count = 0U;
+        std::uint32_t stealth_noise_alerts_triggered = 0U;
+        std::uint32_t projectiles_spawned = 0U;
+        std::uint32_t projectile_bounces = 0U;
+        std::uint32_t projectile_detonations = 0U;
+        std::uint32_t projectile_splash_hits = 0U;
+
+        struct SandboxTracerBeam
+        {
+            asset::Float3IR start{};
+            asset::Float3IR end{};
+            float remaining_seconds = 0.0F;
+            bool hit_target = false;
+        };
+        static constexpr std::size_t kMaximumSandboxTracers = 4U;
+        std::array<SandboxTracerBeam, kMaximumSandboxTracers> tracers{};
+        std::uint32_t tracer_count = 0U;
+        std::uint32_t tracers_spawned = 0U;
+
+        std::uint32_t player_shots_fired = 0U;
+        std::uint32_t player_hits_landed = 0U;
+        std::uint32_t npc_shots_fired = 0U;
+        bool uses_loaded_level_geometry = false;
+        bool uses_cooked_package_geometry = false;
+        bool uses_loaded_level_texture = false;
+        std::uint32_t loaded_level_texture_width = 0U;
+        std::uint32_t loaded_level_texture_height = 0U;
+        std::uint32_t loaded_level_cell_count = 0U;
+        std::uint32_t loaded_level_rendered_cell_count = 0U;
+        std::uint32_t loaded_level_texture_count = 0U;
+        bool uses_loaded_level_audio = false;
+        std::uint32_t loaded_level_audio_clip_count = 0U;
+        std::uint32_t provisional_visual_mesh_count = 0U;
+        std::uint32_t provisional_visual_decoded_cells = 0U;
+        std::uint32_t provisional_visual_total_cells = 0U;
+        bool uses_provisional_vum_visual_meshes = false;
+        bool uses_vum_vertex_lighting = false;
+        std::uint32_t provisional_pop_npc_spawn_count = 0U;
+        std::uint32_t provisional_pop_nav_node_count = 0U;
+        std::uint32_t active_pop_npc_count = 0U;
+        std::uint32_t active_pop_patrol_waypoint_count = 0U;
+        std::string active_level_code{};
+        std::vector<std::string> available_level_codes{};
+        std::uint32_t active_level_index = 0U;
+        std::uint32_t level_switch_count = 0U;
+        runtime::CookedGenerationId cooked_cache_generation = 0U;
+        std::uint32_t cooked_reload_count = 0U;
+        std::uint32_t campaign_progress_saves = 0U;
+        std::uint64_t completed_steps = 0U;
+    };
+
     struct DiagnosticScenePresentation
     {
         std::array<runtime::RenderMeshHandle,
@@ -348,7 +1021,86 @@ private:
         asset::SceneCameraIR camera;
         runtime::RenderMeshDrawList environment_draw_list;
         runtime::RenderMeshDrawList draw_list;
+        // Heap-owned staging draw list used by transactional canonical-viewer
+        // camera updates so two 60+ KB RenderMeshDrawList values never stack on
+        // the caller's frame.
+        runtime::RenderMeshDrawList staged_draw_list_scratch;
         runtime::RenderDrawList overlay_draw_list;
+        // Heap-owned command scratch pre-sized in BuildDiagnosticScenePresentation
+        // so canonical camera/actor draw-list rebuilds avoid 60+ KB stack frames
+        // and stay allocation-free in steady state.
+        std::vector<runtime::RenderMeshDrawCommand> draw_command_scratch{};
+        std::optional<Sandbox3DState> sandbox;
+    };
+
+    using OpeningMovieAudioScratch = std::array<std::int16_t,
+        static_cast<std::size_t>(SdlAudioService::kOpeningMovieQueueCapacityFrames) *
+            SdlAudioService::kChannelCount>;
+
+    // Heap-owned fixed producer scratch for one complete native audio-ring refill.
+    // Wraps std::unique_ptr<OpeningMovieAudioScratch> (pointer-sized inline) so the
+    // 16 KB PCM buffer stays out of OmegaApp value/expected stack storage while
+    // keeping zero-allocation playback and range accessors (begin/end/data/size).
+    struct OpeningMovieAudioScratchBuffer final
+    {
+        std::unique_ptr<OpeningMovieAudioScratch> storage;
+
+        OpeningMovieAudioScratchBuffer() noexcept = default;
+        explicit OpeningMovieAudioScratchBuffer(
+            std::unique_ptr<OpeningMovieAudioScratch> allocated) noexcept
+            : storage(std::move(allocated))
+        {
+        }
+        OpeningMovieAudioScratchBuffer(OpeningMovieAudioScratchBuffer&&) noexcept = default;
+        OpeningMovieAudioScratchBuffer& operator=(
+            OpeningMovieAudioScratchBuffer&&) noexcept = default;
+        OpeningMovieAudioScratchBuffer(const OpeningMovieAudioScratchBuffer&) = delete;
+        OpeningMovieAudioScratchBuffer& operator=(
+            const OpeningMovieAudioScratchBuffer&) = delete;
+        ~OpeningMovieAudioScratchBuffer() noexcept = default;
+
+        [[nodiscard]] bool valid() const noexcept { return storage != nullptr; }
+        [[nodiscard]] std::int16_t* data() noexcept
+        {
+            return storage ? storage->data() : nullptr;
+        }
+        [[nodiscard]] const std::int16_t* data() const noexcept
+        {
+            return storage ? storage->data() : nullptr;
+        }
+        [[nodiscard]] std::size_t size() const noexcept
+        {
+            return storage ? storage->size() : 0U;
+        }
+        [[nodiscard]] std::int16_t* begin() noexcept { return data(); }
+        [[nodiscard]] std::int16_t* end() noexcept
+        {
+            return storage ? (storage->data() + storage->size()) : nullptr;
+        }
+        [[nodiscard]] const std::int16_t* begin() const noexcept { return data(); }
+        [[nodiscard]] const std::int16_t* end() const noexcept
+        {
+            return storage ? (storage->data() + storage->size()) : nullptr;
+        }
+    };
+
+    // Heap-owned telemetry, canonical-viewer HUD scratch, briefing-room session,
+    // and interactive-controls editor state. Indirection keeps FrameTimeTracker
+    // and panel models out of OmegaApp value/expected stack storage; allocated
+    // once at startup before Run.
+    struct AppTelemetryAndPanelState final
+    {
+        runtime::FrameTimeTracker frame_time_tracker{};
+        bool telemetry_hud_enabled = false;
+        std::string canonical_viewer_hud_last_text{};
+        std::vector<std::byte> canonical_viewer_hud_pixels{};
+        BriefingRoomSession briefing_room_session{};
+        InteractiveControlsEditor controls_editor{};
+        std::optional<std::filesystem::path> resolved_input_profile_path{};
+        // Heap-owned per-frame packet scratch allocated once at startup so
+        // RunLoop keeps the 60+ KB RenderFramePacket off the call stack while
+        // preserving zero per-frame heap allocations.
+        runtime::RenderFramePacket render_frame_packet_scratch{};
     };
 
     // [game/main/render thread, startup] Validates the complete scene-to-command projection before
@@ -356,10 +1108,145 @@ private:
     // later upload or draw-list validation fails.
     [[nodiscard]] static std::expected<std::unique_ptr<DiagnosticScenePresentation>,
         std::string>
-    BuildDiagnosticScenePresentation(SdlGpuHost& host, const asset::SceneIR& scene);
+    BuildDiagnosticScenePresentation(
+        SdlGpuHost& host, const asset::SceneIR& scene,
+        runtime::RenderMeshRasterMode raster_mode =
+            runtime::RenderMeshRasterMode::Fill,
+        bool box_project_uvs = false,
+        runtime::RenderTextureHandle surface_texture = {});
+    struct SandboxBoxProjectedMesh
+    {
+        std::vector<asset::Float3IR> positions;
+        std::vector<std::array<float, 2>> uvs;
+        std::vector<std::uint32_t> triangle_indices;
+    };
+
+    // [any thread; reentrant] Unindexes triangle geometry and projects each
+    // face along the two non-dominant axes of its face normal so vertical walls
+    // and horizontal floors receive square checker UVs.
+    [[nodiscard]] static std::expected<SandboxBoxProjectedMesh, std::string>
+    BuildSandboxBoxProjectedMesh(
+        std::span<const asset::Float3IR> positions,
+        std::span<const std::uint32_t> triangle_indices,
+        float uv_scale = 0.125F);
+
+    struct LoadedLevelSandboxAssets;
+
+    // [game/main thread; no concurrent use] Fail-soft extraction of optional
+    // expanded level/cooked environment texture, decoded level audio clips, and
+    // provisional VUM/POP diagnostic counts into heap-owned storage.
+    [[nodiscard]] static std::unique_ptr<LoadedLevelSandboxAssets>
+    BuildLoadedLevelSandboxAssetsFromParts(
+        const content::GameDataService* game_data,
+        const asset::LevelManifestIR* manifest,
+        const content::LevelTextureStore* tex_store,
+        const runtime::CookedSandboxScene* cooked_scene,
+        runtime::LogService* log,
+        const asset::CookedAssetPackage* cooked_package = nullptr,
+        const asset::LevelContentIR* level_content = nullptr);
+    [[nodiscard]] static std::unique_ptr<LoadedLevelSandboxAssets>
+    BuildLoadedLevelSandboxAssets(
+        const runtime::ContentStartupState* content,
+        const runtime::CookedSandboxScene* cooked_scene,
+        runtime::LogService* log,
+        const asset::CookedAssetPackage* cooked_package = nullptr);
+
+    struct SandboxFollowCameraRig
+    {
+        asset::Float3IR eye{};
+        asset::Float3IR target{};
+        bool clipped = false;
+    };
+
+    // [any thread; reentrant] Shared ThirdPersonFollow effective camera offsets
+    // and unified BVH-clipped rig used identically across initial build,
+    // camera-mode toggle, simulation, and draw-list refresh so Tab
+    // Follow->FreeFly continuity stays <= 1e-4F in all stances and under wall
+    // clipping while remaining bit-identical when standing, grounded, and un-aimed.
+    [[nodiscard]] static float EffectiveSandboxFollowDistance(
+        const Sandbox3DState& sb) noexcept;
+    [[nodiscard]] static float EffectiveSandboxFollowHeight(
+        const Sandbox3DState& sb) noexcept;
+    [[nodiscard]] static float EffectiveSandboxFollowLateralOffset(
+        const Sandbox3DState& sb) noexcept;
+    [[nodiscard]] static SandboxFollowCameraRig ComputeClippedSandboxFollowRig(
+        const Sandbox3DState& sb) noexcept;
+
+    // [game/main/render thread; no concurrent use] Builds the developer-only
+    // project-authored --3d-sandbox presentation over loaded spatial geometry or
+    // synthetic walkable arena geometry. Rolls back partial GPU uploads on failure.
+    [[nodiscard]] static std::expected<std::unique_ptr<DiagnosticScenePresentation>,
+        std::string>
+    BuildSandbox3DScenePresentation(
+        SdlGpuHost& host, const asset::LevelSpatialIR* spatial,
+        const runtime::CookedSandboxScene* cooked_scene,
+        runtime::LogService* log,
+        const LoadedLevelSandboxAssets* loaded_assets = nullptr);
+    // [game/main/render thread; no concurrent use] Takes ownership of one complete
+    // content-startup state and builds every level-derived scene presentation from
+    // it (canonical level viewer, 3D developer sandbox, or spatial diagnostic
+    // scene). Releases any prior presentation first so no GPU generation is leaked.
+    // Moving the owning unique_ptr preserves pointee stability for AssetService on
+    // initial adoption; subsequent re-adoptions rebuild AssetService cleanly.
+    [[nodiscard]] std::expected<void, std::string> AdoptLevelContent(
+        std::unique_ptr<runtime::ContentStartupState> content,
+        runtime::RenderDrawList scene_overlay_draw_list = {},
+        std::optional<runtime::CookedSandboxScene> cooked_sandbox_scene = std::nullopt);
+    // [game/main/render thread; no concurrent use] Advances one fixed step of the
+    // project-authored --3d-sandbox simulation (camera, locomotion, triggers,
+    // objectives, NPC AI, combat) without allocating per step on the hot path.
+    [[nodiscard]] std::expected<void, std::string> StepSandbox3DSimulationOnly(
+        const Sandbox3DInput& input, float dt);
+    // [game/main/render thread; no concurrent use] Recomputes 3D sandbox camera
+    // matrices, in-place 2D HUD texture updates, and mesh draw commands without
+    // re-uploading any GPU meshes.
+    [[nodiscard]] std::expected<void, std::string> RefreshSandbox3DDrawList();
+    // [game/main thread; no concurrent use] Fail-soft persistence of project-owned
+    // sandbox objective progress when a confirmed profile+character exists and the
+    // database supports kCampaignProgressKeyBytes. Never fails sandbox play.
+    void TryPersistSandboxCampaignProgress() noexcept;
+    // [game/main thread; no concurrent use] Fail-soft refresh of the live
+    // BriefingRoomSession from CampaignProgressStore when an active confirmed
+    // profile+character exists on a wide-key database.
+    void TryRefreshBriefingRoomFromPersistence() noexcept;
+    // [game/main thread; no concurrent use] Fail-soft synchronization of the
+    // live BriefingRoomSession scene roster to mounted GameDataService level
+    // codes (keeping DefaultProjectBriefingScenes intact when empty) and
+    // selection sync to the active level code.
+    void SyncBriefingRoomToMountedLevels(
+        std::span<const std::string> level_codes,
+        std::string_view active_level_code) noexcept;
+    void SyncBriefingRoomSelectionToLevelCode(
+        std::string_view level_code) noexcept;
+    // [game/main thread; no concurrent use] Queues one clean-room OOCOOP01
+    // gameplay event when the sandbox MP session is running and InMatch.
+    [[nodiscard]] static bool QueueCoopEventIfInMatch(
+        Sandbox3DState& sandbox, multiplayer::CoopGameplayEvent ev) noexcept;
+    // [game/main thread; no concurrent use] Attaches the active sandbox's
+    // lock-free AudioMixStream to SdlAudioService (fail-soft if unavailable).
+    void AttachSandbox3DRealtimeAudio() noexcept;
+    // [game/main thread; no concurrent use] Starts the live UDP MpSessionRunner
+    // when --mp-host or --mp-join was configured for --3d-sandbox (fail-soft on
+    // socket/bind failure so local sandbox play continues cleanly).
+    void StartSandbox3DMultiplayerSession() noexcept;
+    // [game/main thread; no concurrent use] Applies optional cooked AnimationClip
+    // overrides ("idle", "walk", "crouch", "aim") from the active CookedAssetCache
+    // snapshot onto `sandbox`, failing soft to procedural clips on missing or
+    // skeleton-mismatched chunks and marking actor skins dirty when overrides apply.
+    void ApplyCookedSandboxAnimationClips(Sandbox3DState& sandbox) noexcept;
     // [game/main/render thread; no concurrent use] Clears commands before releasing exact resident
     // generations in reverse upload order. The host remains the final cleanup authority.
     void ReleaseDiagnosticScenePresentation() noexcept;
+    void ReleaseDiagnosticScenePresentation(
+        std::unique_ptr<DiagnosticScenePresentation>& presentation) noexcept;
+
+    // [game/main/render thread; no concurrent use] Refreshes the in-place
+    // 448x16 RGBA8 diagnostic HUD banner for --canonical-level-view.
+    void RefreshCanonicalLevelViewerHud() noexcept;
+    // [game/main/render thread; no concurrent use] Releases canonical viewer
+    // surface and HUD textures (called on full teardown / re-adoption, never on
+    // in-place page swaps).
+    void ReleaseCanonicalLevelViewerTextures() noexcept;
 
     // [game/main/render thread; no concurrent use] Builds a complete immutable
     // character card. The returned texture remains host-owned and must be
@@ -404,7 +1291,18 @@ private:
         runtime::RenderDrawList diagnostic_asset_topology_draw_list,
         runtime::ContentStartupStage content_stage,
         FrontEndStartupModel front_end_startup_model,
-        runtime::FrontEndPresentationMode presentation_mode) noexcept;
+        runtime::FrontEndPresentationMode presentation_mode,
+        bool canonical_level_viewer_enabled,
+        std::optional<runtime::CanonicalLevelViewerModel>
+            canonical_level_viewer_model,
+        bool sandbox_3d_enabled,
+        std::optional<std::filesystem::path> cooked_sandbox_path = std::nullopt,
+        std::optional<std::uint16_t> mp_host_port = std::nullopt,
+        std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
+        bool input_profile_loaded_from_file = false,
+        std::optional<std::string> mp_player_name = std::nullopt,
+        std::unique_ptr<OpeningMovieAudioScratch> opening_movie_audio_scratch = nullptr,
+        std::unique_ptr<AppTelemetryAndPanelState> telemetry_and_panel_state = nullptr) noexcept;
 
     // Declaration order is ownership order; destruction is the required reverse order.
     std::unique_ptr<NativePersistence> native_persistence_;
@@ -434,12 +1332,9 @@ private:
     // the host successfully. A later fresh keyboard/mouse press (or the
     // opt-in gamepad primary action) may then complete the modal boot sequence.
     bool opening_movie_skip_armed_ = false;
-    // Fixed producer scratch for one complete native audio-ring refill. It owns only decoded PCM
-    // and is never accessed by the SDL callback.
-    std::array<std::int16_t,
-        static_cast<std::size_t>(SdlAudioService::kOpeningMovieQueueCapacityFrames) *
-            SdlAudioService::kChannelCount>
-        opening_movie_audio_scratch_{};
+    // Heap-owned fixed producer scratch for one complete native audio-ring refill. It owns only
+    // decoded PCM, is allocated once before Run, and is never accessed by the SDL callback.
+    OpeningMovieAudioScratchBuffer opening_movie_audio_scratch_;
     OpeningMovieAudioClockState opening_movie_audio_clock_{};
     // Non-owning generation-scoped identity. The host remains the backend-resource owner and a
     // default-moved-from app cannot release this copied value because its host_ is null.
@@ -548,5 +1443,26 @@ private:
     // and no production API can populate it. Run and RunWithCapture consume it before validation
     // so every exit path is leak-free and at most the first elapsed-bearing host frame observes it.
     std::optional<std::chrono::nanoseconds> next_run_elapsed_override_for_testing_;
+    // Isolated developer-only canonical level viewer state. Active only when
+    // presentation_mode_ == DeveloperDiagnostics and explicitly requested.
+    bool canonical_level_viewer_enabled_ = false;
+    std::optional<runtime::CanonicalLevelViewerModel> canonical_level_viewer_model_;
+    runtime::RenderTextureHandle canonical_viewer_surface_texture_{};
+    runtime::RenderTextureHandle canonical_viewer_hud_texture_{};
+    runtime::RenderDrawList canonical_viewer_hud_draw_list_{};
+    std::uint64_t canonical_viewer_hud_update_count_ = 0U;
+    // Isolated developer-only project-authored 3D sandbox flag. Active only when
+    // presentation_mode_ == DeveloperDiagnostics and explicitly requested via --3d-sandbox.
+    bool sandbox_3d_enabled_ = false;
+    // Optional OOCOOK01 file path and transactional generation cache for --cooked-package
+    // F5 / ReloadCookedSandboxPackage hot-reload.
+    std::optional<std::filesystem::path> cooked_sandbox_path_;
+    std::optional<runtime::CookedAssetCache> cooked_asset_cache_;
+    // Optional clean-room --mp-host / --mp-join multiplayer sandbox endpoints.
+    std::optional<std::uint16_t> mp_host_port_;
+    std::optional<runtime::LaunchMpJoinTarget> mp_join_target_;
+    std::optional<std::string> mp_player_name_;
+    bool input_profile_loaded_from_file_ = false;
+    std::unique_ptr<AppTelemetryAndPanelState> telemetry_and_panel_state_;
 };
 } // namespace omega::app

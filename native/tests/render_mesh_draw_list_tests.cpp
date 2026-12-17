@@ -6,10 +6,12 @@
 #include <expected>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace omega::runtime::detail
 {
@@ -80,6 +82,30 @@ void CheckError(const std::expected<Value, RenderMeshDrawListError>& result,
     };
 }
 
+void CheckOptionalTexture()
+{
+    // The default draw command carries an invalid texture handle, selecting the
+    // flat pipeline; a valid handle round-trips through the draw list unchanged
+    // so the textured mesh pipeline can be selected per draw.
+    Check(!RenderMeshDrawCommand{}.texture.valid(),
+        "a default mesh draw command has no (flat) texture");
+
+    RenderMeshDrawCommand textured = Command(0U);
+    textured.texture = omega::runtime::RenderTextureHandle{
+        .pool_identity = 3U,
+        .generation = 5U,
+        .slot_index = 9U,
+    };
+    Check(textured.texture.valid(), "an assigned texture handle is valid");
+
+    const std::array<RenderMeshDrawCommand, 1U> caller{textured};
+    auto created = RenderMeshDrawList::Create(caller);
+    Check(created && created->size() == 1U &&
+              created->commands()[0].texture == textured.texture &&
+              created->commands()[0] == textured,
+        "a textured mesh draw command round-trips its texture handle");
+}
+
 void CheckContractAndErrors()
 {
     static_assert(sizeof(RenderMeshColorRgba8) == 4U);
@@ -97,7 +123,7 @@ void CheckContractAndErrors()
     static_assert(noexcept(RenderMeshDrawList::Create(
         std::declval<std::span<const RenderMeshDrawCommand>>())));
 
-    Check(omega::runtime::kMaximumRenderMeshDrawsPerFrame == 64U,
+    Check(omega::runtime::kMaximumRenderMeshDrawsPerFrame == 512U,
         "the fixed mesh draw capacity is explicit");
     struct ExpectedError
     {
@@ -126,51 +152,65 @@ void CheckContractAndErrors()
 
 void CheckCapacityOwnershipAndZeroTail()
 {
-    const RenderMeshDrawList empty;
-    Check(empty.empty() && empty.size() == 0U && empty.commands().empty(),
-        "a default mesh draw list is empty");
-    const auto& empty_storage =
-        omega::runtime::detail::RenderMeshDrawListTestAccess::Storage(empty);
-    for (const RenderMeshDrawCommand& command : empty_storage)
-        Check(command == RenderMeshDrawCommand{}, "default inactive commands are zero values");
-    for (const std::byte byte : std::as_bytes(std::span{empty_storage}))
-        Check(byte == std::byte{0}, "default inactive command bytes are zero");
-
-    std::array<RenderMeshDrawCommand, 64U> maximum{};
-    for (std::uint32_t index = 0U; index < maximum.size(); ++index)
-        maximum[index] = Command(index);
-    auto accepted = RenderMeshDrawList::Create(maximum);
-    Check(accepted && accepted->size() == maximum.size(), "the exact draw capacity is accepted");
-
-    std::array<RenderMeshDrawCommand, 65U> overflow{};
-    overflow.fill(Command());
-    overflow[0].mesh = {};
-    CheckError(RenderMeshDrawList::Create(overflow),
-        RenderMeshDrawListErrorCode::CapacityExceeded,
-        "capacity plus one is rejected before command validation");
-
-    const std::array original{
-        Command(1U, RenderMeshRasterMode::Fill),
-        Command(2U, RenderMeshRasterMode::Wireframe),
-        Command(1U, RenderMeshRasterMode::Fill),
-    };
-    auto caller = original;
-    auto created = RenderMeshDrawList::Create(caller);
-    caller.fill({});
-    Check(created && created->commands().size() == original.size() &&
-              created->commands()[0] == original[0] &&
-              created->commands()[1] == original[1] &&
-              created->commands()[2] == original[2],
-        "creation owns an ordered copy including duplicate handles, transforms, colors, and modes");
-    if (created)
     {
-        const auto& storage =
-            omega::runtime::detail::RenderMeshDrawListTestAccess::Storage(*created);
-        const auto tail = std::span{storage}.subspan(created->size());
-        for (const RenderMeshDrawCommand& command : tail)
-            Check(command == RenderMeshDrawCommand{}, "inactive tail commands remain zero values");
-        for (const std::byte byte : std::as_bytes(tail))
-            Check(byte == std::byte{0}, "inactive tail bytes remain zero");
+        auto empty = std::make_unique<RenderMeshDrawList>();
+        Check(empty->empty() && empty->size() == 0U && empty->commands().empty(),
+            "a default mesh draw list is empty");
+        const auto& empty_storage =
+            omega::runtime::detail::RenderMeshDrawListTestAccess::Storage(*empty);
+        for (const RenderMeshDrawCommand& command : empty_storage)
+            Check(command == RenderMeshDrawCommand{}, "default inactive commands are zero values");
+        for (const std::byte byte : std::as_bytes(std::span{empty_storage}))
+            Check(byte == std::byte{0}, "default inactive command bytes are zero");
+    }
+
+    {
+        std::vector<RenderMeshDrawCommand> maximum(
+            omega::runtime::kMaximumRenderMeshDrawsPerFrame);
+        for (std::uint32_t index = 0U; index < maximum.size(); ++index)
+            maximum[index] = Command(index);
+        std::unique_ptr<std::expected<RenderMeshDrawList, RenderMeshDrawListError>> accepted(
+            new auto(RenderMeshDrawList::Create(maximum)));
+        Check(*accepted && (*accepted)->size() == maximum.size(),
+            "the exact draw capacity is accepted");
+    }
+
+    {
+        std::vector<RenderMeshDrawCommand> overflow(
+            omega::runtime::kMaximumRenderMeshDrawsPerFrame + 1U, Command());
+        overflow[0].mesh = {};
+        std::unique_ptr<std::expected<RenderMeshDrawList, RenderMeshDrawListError>> rejected(
+            new auto(RenderMeshDrawList::Create(overflow)));
+        CheckError(*rejected,
+            RenderMeshDrawListErrorCode::CapacityExceeded,
+            "capacity plus one is rejected before command validation");
+    }
+
+    {
+        const std::array original{
+            Command(1U, RenderMeshRasterMode::Fill),
+            Command(2U, RenderMeshRasterMode::Wireframe),
+            Command(1U, RenderMeshRasterMode::Fill),
+        };
+        auto caller = original;
+        std::unique_ptr<std::expected<RenderMeshDrawList, RenderMeshDrawListError>> created(
+            new auto(RenderMeshDrawList::Create(caller)));
+        caller.fill({});
+        Check(*created && (*created)->commands().size() == original.size() &&
+                  (*created)->commands()[0] == original[0] &&
+                  (*created)->commands()[1] == original[1] &&
+                  (*created)->commands()[2] == original[2],
+            "creation owns an ordered copy including duplicate handles, transforms, colors, and modes");
+        if (*created)
+        {
+            const auto& storage =
+                omega::runtime::detail::RenderMeshDrawListTestAccess::Storage(**created);
+            const auto tail = std::span{storage}.subspan((*created)->size());
+            for (const RenderMeshDrawCommand& command : tail)
+                Check(command == RenderMeshDrawCommand{}, "inactive tail commands remain zero values");
+            for (const std::byte byte : std::as_bytes(tail))
+                Check(byte == std::byte{0}, "inactive tail bytes remain zero");
+        }
     }
 }
 
@@ -360,6 +400,7 @@ int main()
     CheckContractAndErrors();
     CheckCapacityOwnershipAndZeroTail();
     CheckValidation();
+    CheckOptionalTexture();
     CheckFrustumPredicate();
     if (failures == 0)
         std::cout << "omega_render_mesh_draw_list_tests: all checks passed\n";

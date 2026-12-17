@@ -1,5 +1,6 @@
 #include "sdl_audio_service.h"
 
+#include "omega/runtime/audio_mix_stream.h"
 #include "sdl_platform_service.h"
 
 #include <SDL3/SDL.h>
@@ -7,6 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -33,7 +36,9 @@ static_assert(kCallbackChunkBytes % kBytesPerFrame == 0);
 static_assert((SdlAudioService::kOpeningMovieQueueCapacityFrames &
                   (SdlAudioService::kOpeningMovieQueueCapacityFrames - 1U)) == 0U);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
 static_assert(std::atomic<bool>::is_always_lock_free);
+static_assert(std::atomic<runtime::AudioMixStream*>::is_always_lock_free);
 
 [[nodiscard]] std::string SdlError(const std::string_view operation)
 {
@@ -47,6 +52,8 @@ struct SdlAudioService::Impl
 {
     ~Impl()
     {
+        realtime_mix_stream.store(nullptr, std::memory_order_release);
+        realtime_mix_attached.store(false, std::memory_order_release);
         if (stream != nullptr)
             SDL_DestroyAudioStream(stream);
         if (subsystem_initialized)
@@ -69,6 +76,8 @@ struct SdlAudioService::Impl
 
         int remaining = additional_amount;
         std::array<float, kCallbackChunkSamples> samples{};
+        std::array<float, kCallbackChunkSamples> mix_scratch{};
+        float callback_peak = 0.0F;
         while (remaining > 0)
         {
             const int bounded = std::min(remaining, kCallbackChunkBytes);
@@ -76,6 +85,8 @@ struct SdlAudioService::Impl
                 ((bounded + kBytesPerFrame - 1) / kBytesPerFrame) * kBytesPerFrame;
             const std::uint64_t requested_frames =
                 static_cast<std::uint64_t>(aligned / kBytesPerFrame);
+            const std::size_t requested_samples =
+                static_cast<std::size_t>(requested_frames) * SdlAudioService::kChannelCount;
             std::fill(samples.begin(), samples.end(), 0.0F);
 
             std::uint64_t read_sequence =
@@ -101,8 +112,39 @@ struct SdlAudioService::Impl
                 samples[output_sample + 1U] = self.opening_movie_samples[ring_sample + 1U];
             }
 
+            // Lock-free, allocation-free real-time pull from attached AudioMixStream.
+            runtime::AudioMixStream* const mix_stream =
+                self.realtime_mix_stream.load(std::memory_order_acquire);
+            if (mix_stream != nullptr)
+            {
+                const std::size_t mixed_frames = std::min(
+                    mix_stream->ProcessAndMixStereoFloat(
+                        std::span<float>(mix_scratch.data(), requested_samples)),
+                    static_cast<std::size_t>(requested_frames));
+                const std::size_t mixed_samples =
+                    mixed_frames * static_cast<std::size_t>(SdlAudioService::kChannelCount);
+                for (std::size_t s = 0U; s < mixed_samples; ++s)
+                {
+                    const float raw_mix = mix_scratch[s];
+                    const float safe_mix = std::isfinite(raw_mix) ? raw_mix : 0.0F;
+                    const float abs_mix = std::abs(safe_mix);
+                    if (abs_mix > callback_peak)
+                        callback_peak = abs_mix;
+                    samples[s] = std::clamp(samples[s] + safe_mix, -1.0F, 1.0F);
+                }
+                self.realtime_mix_frames_pulled.fetch_add(
+                    static_cast<std::uint64_t>(mixed_frames), std::memory_order_relaxed);
+            }
+
             if (!SDL_PutAudioStreamData(stream, samples.data(), aligned))
             {
+                if (callback_peak > 0.0F)
+                {
+                    self.realtime_mix_non_silent_callbacks.fetch_add(
+                        1U, std::memory_order_relaxed);
+                    self.realtime_mix_last_peak_bits.store(
+                        std::bit_cast<std::uint32_t>(callback_peak), std::memory_order_relaxed);
+                }
                 self.callback_failures.fetch_add(1U, std::memory_order_relaxed);
                 return;
             }
@@ -126,6 +168,13 @@ struct SdlAudioService::Impl
             }
             remaining -= aligned;
         }
+        if (callback_peak > 0.0F)
+        {
+            self.realtime_mix_non_silent_callbacks.fetch_add(
+                1U, std::memory_order_relaxed);
+            self.realtime_mix_last_peak_bits.store(
+                std::bit_cast<std::uint32_t>(callback_peak), std::memory_order_relaxed);
+        }
     }
 
     [[nodiscard]] std::uint64_t ReadSequence() const noexcept
@@ -141,11 +190,20 @@ struct SdlAudioService::Impl
     [[nodiscard]] bool ContainOpeningMovieAudio(const bool count_discard) noexcept
     {
         bool contained = true;
-        const bool paused = SDL_PauseAudioStreamDevice(stream);
-        if (!paused)
+        const bool keep_device_running =
+            realtime_mix_attached.load(std::memory_order_acquire);
+        if (!keep_device_running)
         {
-            RecordControlFailure();
-            contained = false;
+            const bool paused = SDL_PauseAudioStreamDevice(stream);
+            if (!paused)
+            {
+                RecordControlFailure();
+                contained = false;
+            }
+            else
+            {
+                opening_movie_device_resumed.store(false, std::memory_order_release);
+            }
         }
         else
         {
@@ -159,11 +217,15 @@ struct SdlAudioService::Impl
             contained = false;
         }
 
-        const bool cleared = SDL_ClearAudioStream(stream);
-        if (!cleared)
+        bool cleared = true;
+        if (!keep_device_running)
         {
-            RecordControlFailure();
-            contained = false;
+            cleared = SDL_ClearAudioStream(stream);
+            if (!cleared)
+            {
+                RecordControlFailure();
+                contained = false;
+            }
         }
 
         bool unlocked = false;
@@ -209,6 +271,12 @@ struct SdlAudioService::Impl
     std::atomic<std::uint64_t> opening_movie_discard_count{0U};
     std::atomic<std::uint64_t> opening_movie_control_failures{0U};
     std::atomic<std::uint64_t> opening_movie_session_generation{0U};
+    std::atomic<runtime::AudioMixStream*> realtime_mix_stream{nullptr};
+    std::atomic<bool> realtime_mix_attached{false};
+    std::atomic<bool> realtime_mix_device_resumed{false};
+    std::atomic<std::uint64_t> realtime_mix_frames_pulled{0U};
+    std::atomic<std::uint64_t> realtime_mix_non_silent_callbacks{0U};
+    std::atomic<std::uint32_t> realtime_mix_last_peak_bits{0U};
 };
 
 std::expected<SdlAudioService, std::string> SdlAudioService::Create(
@@ -277,11 +345,19 @@ AudioServiceSnapshot SdlAudioService::Snapshot() const noexcept
             impl_->opening_movie_control_failures.load(std::memory_order_relaxed),
         .opening_movie_session_generation =
             impl_->opening_movie_session_generation.load(std::memory_order_relaxed),
+        .realtime_mix_frames_pulled =
+            impl_->realtime_mix_frames_pulled.load(std::memory_order_relaxed),
+        .realtime_mix_non_silent_callbacks =
+            impl_->realtime_mix_non_silent_callbacks.load(std::memory_order_relaxed),
+        .realtime_mix_last_peak_abs = std::bit_cast<float>(
+            impl_->realtime_mix_last_peak_bits.load(std::memory_order_relaxed)),
         .opening_movie_active = queued_frames != 0U || !producer_finished,
         .opening_movie_session_running =
             impl_->opening_movie_session_running.load(std::memory_order_acquire),
         .opening_movie_device_resumed =
             impl_->opening_movie_device_resumed.load(std::memory_order_acquire),
+        .realtime_mix_attached =
+            impl_->realtime_mix_attached.load(std::memory_order_acquire),
     };
 }
 
@@ -388,6 +464,97 @@ bool SdlAudioService::DiscardOpeningMovieAudio() noexcept
         return false;
     }
     return impl_->ContainOpeningMovieAudio(true);
+}
+
+bool SdlAudioService::AttachRealtimeMixStream(runtime::AudioMixStream* const stream) noexcept
+{
+    if (!impl_ || std::this_thread::get_id() != impl_->creator_thread ||
+        !impl_->containment_ready || stream == nullptr ||
+        stream->output_sample_rate_hz() != static_cast<std::uint32_t>(kSampleRate))
+    {
+        return false;
+    }
+
+    const bool previously_resumed =
+        impl_->realtime_mix_device_resumed.load(std::memory_order_acquire) ||
+        impl_->opening_movie_device_resumed.load(std::memory_order_acquire) ||
+        impl_->opening_movie_session_running.load(std::memory_order_acquire);
+
+    // Resume playback before publishing `stream` so resume failure can never
+    // leave a dangling raw pointer visible to ProvidePlayback.
+    if (!SDL_ResumeAudioStreamDevice(impl_->stream))
+    {
+        impl_->RecordControlFailure();
+        return false;
+    }
+
+    if (!SDL_LockAudioStream(impl_->stream))
+    {
+        impl_->RecordControlFailure();
+        if (!previously_resumed)
+            (void)SDL_PauseAudioStreamDevice(impl_->stream);
+        return false;
+    }
+
+    runtime::AudioMixStream* const previous_stream =
+        impl_->realtime_mix_stream.load(std::memory_order_relaxed);
+    const bool previously_attached =
+        impl_->realtime_mix_attached.load(std::memory_order_relaxed);
+    impl_->realtime_mix_stream.store(stream, std::memory_order_release);
+    impl_->realtime_mix_attached.store(true, std::memory_order_release);
+
+    if (!SDL_UnlockAudioStream(impl_->stream))
+    {
+        impl_->realtime_mix_stream.store(previous_stream, std::memory_order_release);
+        impl_->realtime_mix_attached.store(previously_attached, std::memory_order_release);
+        impl_->RecordControlFailure();
+        impl_->containment_ready = false;
+        return false;
+    }
+
+    impl_->realtime_mix_device_resumed.store(true, std::memory_order_release);
+    return true;
+}
+
+bool SdlAudioService::DetachRealtimeMixStream() noexcept
+{
+    if (!impl_ || std::this_thread::get_id() != impl_->creator_thread)
+        return false;
+
+    const bool movie_running =
+        impl_->opening_movie_session_running.load(std::memory_order_acquire) ||
+        impl_->opening_movie_device_resumed.load(std::memory_order_acquire);
+    bool paused_ok = true;
+    if (!movie_running)
+    {
+        paused_ok = SDL_PauseAudioStreamDevice(impl_->stream);
+        if (!paused_ok)
+            impl_->RecordControlFailure();
+        else
+            impl_->realtime_mix_device_resumed.store(false, std::memory_order_release);
+    }
+
+    if (!SDL_LockAudioStream(impl_->stream))
+    {
+        impl_->RecordControlFailure();
+        return false;
+    }
+    impl_->realtime_mix_stream.store(nullptr, std::memory_order_release);
+    impl_->realtime_mix_attached.store(false, std::memory_order_release);
+    bool cleared_ok = true;
+    if (!movie_running)
+    {
+        cleared_ok = SDL_ClearAudioStream(impl_->stream);
+        if (!cleared_ok)
+            impl_->RecordControlFailure();
+    }
+    if (!SDL_UnlockAudioStream(impl_->stream))
+    {
+        impl_->RecordControlFailure();
+        impl_->containment_ready = false;
+        return false;
+    }
+    return paused_ok && cleared_ok;
 }
 
 std::string_view SdlAudioService::driver_name() const noexcept

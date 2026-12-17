@@ -10,12 +10,15 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -59,8 +62,8 @@ using Clock = std::chrono::steady_clock;
            pool.retired_slots == 0U && pool.reserved_positions == 0U &&
            pool.resident_positions == 0U &&
            pool.reserved_triangle_indices == 0U &&
-           pool.resident_triangle_indices == 0U &&
-           pool.reserved_logical_bytes == 0U &&
+           pool.resident_triangle_indices == 0U && pool.reserved_uvs == 0U &&
+           pool.resident_uvs == 0U && pool.reserved_logical_bytes == 0U &&
            pool.resident_logical_bytes == 0U;
 }
 
@@ -156,6 +159,1032 @@ template <typename Predicate>
     }
     return true;
 }
+
+// Which texel of the 2x2 checker (each quadrant a solid 4x4 block of an 8x8 texture) a readback
+// pixel came from. The textured pixel shader multiplies the sampled albedo by a uniform key-light
+// term, so channel structure identifies the texel that was read.
+enum class CheckerSwatch
+{
+    Red,
+    Green,
+    Blue,
+    White,
+    Other,
+};
+
+[[nodiscard]] std::string_view CheckerSwatchName(const CheckerSwatch swatch) noexcept
+{
+    switch (swatch)
+    {
+    case CheckerSwatch::Red:
+        return "red";
+    case CheckerSwatch::Green:
+        return "green";
+    case CheckerSwatch::Blue:
+        return "blue";
+    case CheckerSwatch::White:
+        return "white";
+    case CheckerSwatch::Other:
+        return "other";
+    }
+    return "other";
+}
+
+[[nodiscard]] CheckerSwatch ClassifyCheckerPixel(
+    const omega::runtime::RenderClearColorRgba8 pixel) noexcept
+{
+    if (pixel.alpha != 255U)
+        return CheckerSwatch::Other;
+    const int red = static_cast<int>(pixel.red);
+    const int green = static_cast<int>(pixel.green);
+    const int blue = static_cast<int>(pixel.blue);
+    const int highest = std::max({red, green, blue});
+    const int lowest = std::min({red, green, blue});
+    if (highest < 48)
+        return CheckerSwatch::Other;
+    if (highest - lowest <= 24)
+        return CheckerSwatch::White;
+    const int dominance = 64;
+    if (red == highest && red - std::max(green, blue) >= dominance)
+        return CheckerSwatch::Red;
+    if (green == highest && green - std::max(red, blue) >= dominance)
+        return CheckerSwatch::Green;
+    if (blue == highest && blue - std::max(red, green) >= dominance)
+        return CheckerSwatch::Blue;
+    return CheckerSwatch::Other;
+}
+
+// Per-vertex UV and textured-pipeline readback proof.
+//
+// Draws a screen-filling quad carrying known per-vertex UVs (0,0)..(1,1) against an 8x8 texture
+// whose four 4x4 quadrants are four distinguishable colors, then reads back 8x8. All four 4x4
+// quadrants must appear as uniform distinct swatches (and not the magenta flat fallback color),
+// proving both that the textured DXIL pipeline bound and that per-vertex UVs addressed the texture.
+[[nodiscard]] int RunUvCheckerCase(const omega::app::SdlPlatformService& platform)
+{
+    constexpr std::uint32_t kCheckerExtent = 8U;
+    constexpr std::size_t kCheckerBytes =
+        static_cast<std::size_t>(kCheckerExtent) * kCheckerExtent * 4U;
+    constexpr std::uint64_t kQuadPositions = 4U;
+    constexpr std::uint64_t kQuadIndices = 6U;
+    // positions*12 + indices*4 + uvs*8.
+    constexpr std::uint64_t kQuadLogicalBytes = 4U * 12U + 6U * 4U + 4U * 8U;
+    static_assert(kQuadLogicalBytes == 104U);
+
+    auto created_host = omega::app::SdlGpuHost::Create(platform, false,
+        omega::runtime::RenderTexturePoolConfig{
+            .slot_capacity = 1U,
+            .maximum_resident_logical_bytes = kCheckerBytes,
+        },
+        omega::runtime::RenderMeshPoolConfig{
+            .slot_capacity = 1U,
+            .maximum_resident_positions = kQuadPositions,
+            .maximum_resident_triangle_indices = kQuadIndices,
+            .maximum_resident_logical_bytes = kQuadLogicalBytes,
+        });
+    if (!created_host)
+        return Fail("uv checker host creation failed", created_host.error());
+    auto host = std::move(*created_host);
+    const std::string driver(host.driver_name());
+    if (driver != "direct3d12")
+    {
+        std::cout << "omega_sdl_gpu_mesh_smoke: UV CHECKER CASE SKIPPED (driver=" << driver
+                  << " has no DXIL textured pipeline; the UV attribute is unverified here)\n";
+        return 0;
+    }
+
+    std::array<std::byte, kCheckerBytes> checker_pixels{};
+    for (std::uint32_t y = 0U; y < kCheckerExtent; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kCheckerExtent; ++x)
+        {
+            const bool right = x >= kCheckerExtent / 2U;
+            const bool lower = y >= kCheckerExtent / 2U;
+            const std::uint8_t red = (!right && !lower) || (right && lower) ? 255U : 0U;
+            const std::uint8_t green = (right && !lower) || (right && lower) ? 255U : 0U;
+            const std::uint8_t blue = (!right && lower) || (right && lower) ? 255U : 0U;
+            const std::size_t offset =
+                (static_cast<std::size_t>(y) * kCheckerExtent + x) * 4U;
+            checker_pixels[offset + 0U] = std::byte{red};
+            checker_pixels[offset + 1U] = std::byte{green};
+            checker_pixels[offset + 2U] = std::byte{blue};
+            checker_pixels[offset + 3U] = std::byte{255U};
+        }
+    }
+    auto checker_texture =
+        host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+            .width = kCheckerExtent,
+            .height = kCheckerExtent,
+            .pixels = checker_pixels,
+        });
+    if (!checker_texture)
+        return Fail("uv checker texture upload failed", checker_texture.error());
+
+    constexpr std::array<omega::asset::Float3IR, 4U> quad_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.5F},
+    };
+    constexpr std::array<std::array<float, 2U>, 4U> quad_uvs{
+        std::array<float, 2U>{{0.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 1.0F}},
+        std::array<float, 2U>{{0.0F, 1.0F}},
+    };
+    constexpr std::array<std::uint32_t, 6U> quad_indices{0U, 1U, 2U, 0U, 2U, 3U};
+
+    const std::array<std::array<float, 2U>, 2U> short_uvs{
+        std::array<float, 2U>{{0.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 0.0F}},
+    };
+    auto mismatched = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = quad_positions,
+        .triangle_indices = quad_indices,
+        .uvs = short_uvs,
+    });
+    if (mismatched)
+        return Fail("a uv count that does not match the position count was accepted");
+
+    auto quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = quad_positions,
+        .triangle_indices = quad_indices,
+        .uvs = quad_uvs,
+    });
+    if (!quad)
+        return Fail("uv quad upload failed", quad.error());
+    const omega::app::GpuHostSnapshot after_quad = host.Snapshot();
+    if (after_quad.meshes.resident_uvs != kQuadPositions ||
+        after_quad.meshes.resident_logical_bytes != kQuadLogicalBytes ||
+        after_quad.successful_mesh_upload_logical_bytes != kQuadLogicalBytes)
+    {
+        return Fail("uv quad residency did not charge the uv payload exactly");
+    }
+
+    const std::array quad_commands{
+        omega::runtime::RenderMeshDrawCommand{
+            .mesh = *quad,
+            .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+            // Magenta flat fallback color (not one of the four checker swatches): if the textured
+            // pipeline were bypassed, every pixel would classify as Other and fail.
+            .color = {
+                .red = 255U,
+                .green = 0U,
+                .blue = 255U,
+                .alpha = 255U,
+            },
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            .texture = *checker_texture,
+        },
+    };
+    auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+    omega::runtime::RenderFramePacket& packet = *packet_storage;
+    packet.clear_color = omega::runtime::RenderClearColorRgba8{
+        .red = 0U,
+        .green = 0U,
+        .blue = 0U,
+        .alpha = 255U,
+    };
+    {
+        auto quad_draw_list = omega::runtime::RenderMeshDrawList::Create(quad_commands);
+        if (!quad_draw_list)
+            return Fail("uv quad draw-list creation failed");
+        packet.mesh_draw_list = *quad_draw_list;
+    }
+    auto readback =
+        omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+    if (!readback)
+        return Fail("uv checker readback failed", readback.error());
+
+    std::array<CheckerSwatch, 4U> quadrant{CheckerSwatch::Other, CheckerSwatch::Other,
+        CheckerSwatch::Other, CheckerSwatch::Other};
+    for (std::size_t index = 0U; index < readback->size(); ++index)
+    {
+        const std::size_t row = index / kCheckerExtent;
+        const std::size_t column = index % kCheckerExtent;
+        const std::size_t block =
+            (row >= kCheckerExtent / 2U ? 2U : 0U) + (column >= kCheckerExtent / 2U ? 1U : 0U);
+        const CheckerSwatch swatch = ClassifyCheckerPixel((*readback)[index]);
+        if (swatch == CheckerSwatch::Other)
+        {
+            std::cerr << "omega_sdl_gpu_mesh_smoke: uv checker pixel (" << column << ',' << row
+                      << ") is neither a checker color nor covered\n";
+            return 1;
+        }
+        if (quadrant[block] == CheckerSwatch::Other)
+            quadrant[block] = swatch;
+        else if (quadrant[block] != swatch)
+        {
+            std::cerr << "omega_sdl_gpu_mesh_smoke: uv checker quadrant " << block
+                      << " is not uniform (" << CheckerSwatchName(quadrant[block]) << " vs "
+                      << CheckerSwatchName(swatch) << ")\n";
+            return 1;
+        }
+    }
+    for (std::size_t first = 0U; first < quadrant.size(); ++first)
+    {
+        for (std::size_t second = first + 1U; second < quadrant.size(); ++second)
+        {
+            if (quadrant[first] == quadrant[second])
+            {
+                std::cerr << "omega_sdl_gpu_mesh_smoke: uv checker quadrants " << first << " and "
+                          << second << " both sampled " << CheckerSwatchName(quadrant[first])
+                          << ": the per-vertex UVs did not address the texture\n";
+                return 1;
+            }
+        }
+    }
+
+    auto released_quad = host.ReleaseRenderMesh(*quad);
+    if (!released_quad)
+        return Fail("uv quad release failed", released_quad.error());
+    auto released_checker = host.ReleaseTexture(*checker_texture);
+    if (!released_checker)
+        return Fail("uv checker texture release failed", released_checker.error());
+    const omega::app::GpuHostSnapshot after_release = host.Snapshot();
+    if (after_release.meshes.resident_uvs != 0U ||
+        after_release.meshes.resident_logical_bytes != 0U ||
+        after_release.meshes.resident_slots != 0U)
+    {
+        return Fail("uv quad release left residual mesh residency");
+    }
+    auto idle = host.WaitForIdle();
+    if (!idle)
+        return Fail("uv checker idle wait failed", idle.error());
+
+    std::cout << "omega_sdl_gpu_mesh_smoke: uv checker passed driver=" << driver
+              << " quadrants=" << CheckerSwatchName(quadrant[0]) << ','
+              << CheckerSwatchName(quadrant[1]) << ',' << CheckerSwatchName(quadrant[2]) << ','
+              << CheckerSwatchName(quadrant[3]) << '\n';
+    return 0;
+}
+
+// Per-vertex RGB lighting/tint color (slot 3) readback proof.
+//
+// Uploads a white-default textured quad (empty vertex_colors) alongside a dim textured quad
+// ({0.25, 0.25, 0.25} per vertex) against a solid white texture, verifies mismatched/non-finite
+// vertex_colors rejection, confirms modulated luminance is ~1/4 of the white-default quad both
+// individually and when both quads share one pass, and proves zero-leak release.
+[[nodiscard]] int RunVertexColorModulationCase(const omega::app::SdlPlatformService& platform)
+{
+    constexpr std::uint32_t kTextureExtent = 8U;
+    constexpr std::size_t kTextureBytes =
+        static_cast<std::size_t>(kTextureExtent) * kTextureExtent * 4U;
+    constexpr std::uint64_t kQuadPositions = 4U;
+    constexpr std::uint64_t kQuadIndices = 6U;
+    // Empty vertex_colors: positions*12 + indices*4 + uvs*8 = 104B.
+    constexpr std::uint64_t kWhiteQuadLogicalBytes = 4U * 12U + 6U * 4U + 4U * 8U;
+    // Explicit vertex_colors: + vertex_colors*12 = 152B.
+    constexpr std::uint64_t kDimQuadLogicalBytes = kWhiteQuadLogicalBytes + 4U * 12U;
+    static_assert(kWhiteQuadLogicalBytes == 104U);
+    static_assert(kDimQuadLogicalBytes == 152U);
+
+    auto created_host = omega::app::SdlGpuHost::Create(platform, false,
+        omega::runtime::RenderTexturePoolConfig{
+            .slot_capacity = 1U,
+            .maximum_resident_logical_bytes = kTextureBytes,
+        },
+        omega::runtime::RenderMeshPoolConfig{
+            .slot_capacity = 2U,
+            .maximum_resident_positions = 2U * kQuadPositions,
+            .maximum_resident_triangle_indices = 2U * kQuadIndices,
+            .maximum_resident_logical_bytes = kWhiteQuadLogicalBytes + kDimQuadLogicalBytes,
+        });
+    if (!created_host)
+        return Fail("vertex color host creation failed", created_host.error());
+    auto host = std::move(*created_host);
+    const std::string driver(host.driver_name());
+    if (driver != "direct3d12")
+    {
+        std::cout << "omega_sdl_gpu_mesh_smoke: VERTEX COLOR CASE SKIPPED (driver=" << driver
+                  << " has no DXIL textured pipeline; slot-3 vertex color is unverified here)\n";
+        return 0;
+    }
+
+    std::array<std::byte, kTextureBytes> white_pixels{};
+    white_pixels.fill(std::byte{255U});
+    auto white_texture =
+        host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+            .width = kTextureExtent,
+            .height = kTextureExtent,
+            .pixels = white_pixels,
+        });
+    if (!white_texture)
+        return Fail("vertex color white texture upload failed", white_texture.error());
+
+    constexpr std::array<omega::asset::Float3IR, 4U> quad_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.5F},
+    };
+    constexpr std::array<std::array<float, 2U>, 4U> quad_uvs{
+        std::array<float, 2U>{{0.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 1.0F}},
+        std::array<float, 2U>{{0.0F, 1.0F}},
+    };
+    constexpr std::array<std::uint32_t, 6U> quad_indices{0U, 1U, 2U, 0U, 2U, 3U};
+    constexpr std::array<omega::asset::Float3IR, 4U> dim_colors{
+        omega::asset::Float3IR{.x = 0.25F, .y = 0.25F, .z = 0.25F},
+        omega::asset::Float3IR{.x = 0.25F, .y = 0.25F, .z = 0.25F},
+        omega::asset::Float3IR{.x = 0.25F, .y = 0.25F, .z = 0.25F},
+        omega::asset::Float3IR{.x = 0.25F, .y = 0.25F, .z = 0.25F},
+    };
+
+    // Reject mismatched vertex_colors count and non-finite components without mutating residency.
+    const omega::app::GpuHostSnapshot before_rejections = host.Snapshot();
+    constexpr std::array<omega::asset::Float3IR, 2U> short_colors{
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+    };
+    if (host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+            .positions = quad_positions,
+            .triangle_indices = quad_indices,
+            .uvs = quad_uvs,
+            .vertex_colors = short_colors,
+        }))
+    {
+        return Fail("mismatched vertex_colors length was accepted");
+    }
+    auto nan_colors = dim_colors;
+    nan_colors[1].y = std::numeric_limits<float>::quiet_NaN();
+    if (host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+            .positions = quad_positions,
+            .triangle_indices = quad_indices,
+            .uvs = quad_uvs,
+            .vertex_colors = nan_colors,
+        }))
+    {
+        return Fail("NaN vertex_colors component was accepted");
+    }
+    auto inf_colors = dim_colors;
+    inf_colors[3].z = std::numeric_limits<float>::infinity();
+    if (host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+            .positions = quad_positions,
+            .triangle_indices = quad_indices,
+            .uvs = quad_uvs,
+            .vertex_colors = inf_colors,
+        }))
+    {
+        return Fail("infinite vertex_colors component was accepted");
+    }
+    if (host.Snapshot() != before_rejections)
+        return Fail("rejected vertex_colors uploads mutated GPU host residency");
+
+    auto white_quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = quad_positions,
+        .triangle_indices = quad_indices,
+        .uvs = quad_uvs,
+    });
+    if (!white_quad)
+        return Fail("white-default textured quad upload failed", white_quad.error());
+    auto dim_quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = quad_positions,
+        .triangle_indices = quad_indices,
+        .uvs = quad_uvs,
+        .vertex_colors = dim_colors,
+    });
+    if (!dim_quad)
+        return Fail("dim vertex-color textured quad upload failed", dim_quad.error());
+
+    const omega::app::GpuHostSnapshot after_uploads = host.Snapshot();
+    if (after_uploads.meshes.resident_slots != 2U ||
+        after_uploads.meshes.resident_logical_bytes !=
+            kWhiteQuadLogicalBytes + kDimQuadLogicalBytes ||
+        after_uploads.successful_mesh_upload_logical_bytes !=
+            kWhiteQuadLogicalBytes + kDimQuadLogicalBytes)
+    {
+        return Fail("vertex-color quad residency did not account exact logical bytes");
+    }
+
+    auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+    omega::runtime::RenderFramePacket& packet = *packet_storage;
+    packet.clear_color = omega::runtime::RenderClearColorRgba8{
+        .red = 0U,
+        .green = 0U,
+        .blue = 0U,
+        .alpha = 255U,
+    };
+
+    const auto assign_mesh_list = [](omega::runtime::RenderMeshDrawList& target,
+                                      const std::span<const omega::runtime::RenderMeshDrawCommand> cmds) {
+        auto list = omega::runtime::RenderMeshDrawList::Create(cmds);
+        if (!list)
+            return false;
+        target = *list;
+        return true;
+    };
+
+    const auto readback_single = [&](const omega::runtime::RenderMeshHandle mesh)
+    {
+        const std::array cmds{
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = mesh,
+                .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+                .color = {.red = 255U, .green = 0U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *white_texture,
+            },
+        };
+        if (!assign_mesh_list(packet.mesh_draw_list, cmds))
+        {
+            return std::expected<std::array<omega::runtime::RenderClearColorRgba8, 64U>,
+                std::string>(std::unexpected(std::string("vertex-color draw-list creation failed")));
+        }
+        return omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+    };
+
+    auto white_readback = readback_single(*white_quad);
+    if (!white_readback)
+        return Fail("white-default textured quad readback failed", white_readback.error());
+    auto dim_readback = readback_single(*dim_quad);
+    if (!dim_readback)
+        return Fail("dim vertex-color textured quad readback failed", dim_readback.error());
+
+    for (std::size_t index = 0U; index < white_readback->size(); ++index)
+    {
+        const auto wp = (*white_readback)[index];
+        const auto dp = (*dim_readback)[index];
+        if (wp.alpha != 255U || dp.alpha != 255U)
+            return Fail("vertex-color textured readback produced non-opaque alpha");
+        const int w_lum = static_cast<int>(wp.red) + static_cast<int>(wp.green) +
+                          static_cast<int>(wp.blue);
+        const int d_lum = static_cast<int>(dp.red) + static_cast<int>(dp.green) +
+                          static_cast<int>(dp.blue);
+        if (wp.red < 120U || wp.green < 120U || wp.blue < 120U ||
+            dp.red < 20U || dp.green < 20U || dp.blue < 20U ||
+            d_lum * 3 > w_lum || d_lum * 5 < w_lum)
+        {
+            return Fail("dim vertex_colors quad did not modulate luminance to ~25% of white");
+        }
+    }
+
+    // Draw both quads in one pass (left half white-default, right half dim vertex_colors) to prove
+    // per-draw slot-3 vertex buffer binding switches cleanly within one render pass.
+    constexpr omega::asset::Matrix4x4IR kLeftHalf{
+        .row_major = {
+            0.5F, 0.0F, 0.0F, -0.5F,
+            0.0F, 1.0F, 0.0F, 0.0F,
+            0.0F, 0.0F, 1.0F, 0.0F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    constexpr omega::asset::Matrix4x4IR kRightHalf{
+        .row_major = {
+            0.5F, 0.0F, 0.0F, 0.5F,
+            0.0F, 1.0F, 0.0F, 0.0F,
+            0.0F, 0.0F, 1.0F, 0.0F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    const std::array split_cmds{
+        omega::runtime::RenderMeshDrawCommand{
+            .mesh = *white_quad,
+            .object_to_clip = kLeftHalf,
+            .color = {.red = 255U, .green = 0U, .blue = 255U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            .texture = *white_texture,
+        },
+        omega::runtime::RenderMeshDrawCommand{
+            .mesh = *dim_quad,
+            .object_to_clip = kRightHalf,
+            .color = {.red = 255U, .green = 0U, .blue = 255U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            .texture = *white_texture,
+        },
+    };
+    if (!assign_mesh_list(packet.mesh_draw_list, split_cmds))
+        return Fail("split vertex-color draw-list creation failed");
+    auto split_readback =
+        omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+    if (!split_readback)
+        return Fail("split vertex-color readback failed", split_readback.error());
+    for (std::size_t row = 0U; row < kTextureExtent; ++row)
+    {
+        const auto left_px = (*split_readback)[row * kTextureExtent + 1U];
+        const auto right_px = (*split_readback)[row * kTextureExtent + 6U];
+        const int left_lum = static_cast<int>(left_px.red) + static_cast<int>(left_px.green) +
+                             static_cast<int>(left_px.blue);
+        const int right_lum = static_cast<int>(right_px.red) + static_cast<int>(right_px.green) +
+                              static_cast<int>(right_px.blue);
+        if (right_lum < 60 || right_lum * 3 > left_lum || right_lum * 5 < left_lum)
+            return Fail("simultaneous white/dim textured quads did not switch slot-3 colors");
+    }
+
+    if (auto released = host.ReleaseRenderMesh(*white_quad); !released)
+        return Fail("white-default quad release failed", released.error());
+    if (auto released = host.ReleaseRenderMesh(*dim_quad); !released)
+        return Fail("dim vertex-color quad release failed", released.error());
+    if (auto released = host.ReleaseTexture(*white_texture); !released)
+        return Fail("vertex-color white texture release failed", released.error());
+
+    const omega::app::GpuHostSnapshot after_release = host.Snapshot();
+    if (after_release.meshes.free_slots != 2U || after_release.meshes.resident_slots != 0U ||
+        after_release.meshes.reserved_slots != 0U || after_release.meshes.resident_positions != 0U ||
+        after_release.meshes.resident_triangle_indices != 0U ||
+        after_release.meshes.resident_uvs != 0U ||
+        after_release.meshes.resident_logical_bytes != 0U ||
+        after_release.successful_mesh_releases != 2U ||
+        !TexturePoolIsEmpty(after_release.textures))
+    {
+        return Fail("vertex-color teardown left residual GPU residency");
+    }
+    if (auto idle = host.WaitForIdle(); !idle)
+        return Fail("vertex-color idle wait failed", idle.error());
+
+    std::cout << "omega_sdl_gpu_mesh_smoke: vertex color modulation passed driver=" << driver
+              << " white_r=" << static_cast<unsigned>((*white_readback)[0].red)
+              << " dim_r=" << static_cast<unsigned>((*dim_readback)[0].red) << '\n';
+    return 0;
+}
+
+// Alpha-cutout discard (clip(albedo.a - 0.25f)) and depth-write suppression readback proof.
+//
+// Submits two full-screen quads in NEAR-FIRST order (near cutout textured quad at z = 0.2F, then
+// far opaque flat green quad at z = 0.7F). Left-half texels below the 0.25 alpha threshold must
+// discard both color and depth writes so the far green quad shows through, while right-half texels
+// above 0.25 must write depth and occlude the far green quad with shaded red.
+[[nodiscard]] int RunAlphaCutoutRevealCase(const omega::app::SdlPlatformService& platform)
+{
+    constexpr std::uint32_t kTextureExtent = 8U;
+    constexpr std::size_t kTextureBytes =
+        static_cast<std::size_t>(kTextureExtent) * kTextureExtent * 4U;
+    constexpr std::uint64_t kQuadPositions = 4U;
+    constexpr std::uint64_t kQuadIndices = 6U;
+    // Near textured quad: positions*12 + indices*4 + uvs*8 = 104B.
+    constexpr std::uint64_t kNearQuadLogicalBytes = 4U * 12U + 6U * 4U + 4U * 8U;
+    // Far flat green quad: positions*12 + indices*4 = 72B.
+    constexpr std::uint64_t kFarQuadLogicalBytes = 4U * 12U + 6U * 4U;
+    static_assert(kNearQuadLogicalBytes == 104U);
+    static_assert(kFarQuadLogicalBytes == 72U);
+
+    auto created_host = omega::app::SdlGpuHost::Create(platform, false,
+        omega::runtime::RenderTexturePoolConfig{
+            .slot_capacity = 2U,
+            .maximum_resident_logical_bytes = 2U * kTextureBytes,
+        },
+        omega::runtime::RenderMeshPoolConfig{
+            .slot_capacity = 2U,
+            .maximum_resident_positions = 2U * kQuadPositions,
+            .maximum_resident_triangle_indices = 2U * kQuadIndices,
+            .maximum_resident_logical_bytes = kNearQuadLogicalBytes + kFarQuadLogicalBytes,
+        });
+    if (!created_host)
+        return Fail("alpha cutout host creation failed", created_host.error());
+    auto host = std::move(*created_host);
+    const std::string driver(host.driver_name());
+    if (driver != "direct3d12")
+    {
+        std::cout << "omega_sdl_gpu_mesh_smoke: ALPHA CUTOUT CASE SKIPPED (driver=" << driver
+                  << " has no DXIL textured pipeline; alpha cutout is unverified here)\n";
+        return 0;
+    }
+
+    const auto make_split_pixels = [](const std::uint8_t left_red, const std::uint8_t left_green,
+                                       const std::uint8_t left_blue, const std::uint8_t left_alpha,
+                                       const std::uint8_t right_red, const std::uint8_t right_green,
+                                       const std::uint8_t right_blue,
+                                       const std::uint8_t right_alpha)
+    {
+        std::array<std::byte, kTextureBytes> pixels{};
+        for (std::uint32_t y = 0U; y < kTextureExtent; ++y)
+        {
+            for (std::uint32_t x = 0U; x < kTextureExtent; ++x)
+            {
+                const bool right_half = x >= kTextureExtent / 2U;
+                const std::size_t offset =
+                    (static_cast<std::size_t>(y) * kTextureExtent + x) * 4U;
+                pixels[offset + 0U] = std::byte{right_half ? right_red : left_red};
+                pixels[offset + 1U] = std::byte{right_half ? right_green : left_green};
+                pixels[offset + 2U] = std::byte{right_half ? right_blue : left_blue};
+                pixels[offset + 3U] = std::byte{right_half ? right_alpha : left_alpha};
+            }
+        }
+        return pixels;
+    };
+
+    // Binary cutout texture: left (0,0,0,0) discards, right (255,0,0,255) renders red.
+    const auto cutout_pixels = make_split_pixels(0U, 0U, 0U, 0U, 255U, 0U, 0U, 255U);
+    auto cutout_texture = host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+        .width = kTextureExtent,
+        .height = kTextureExtent,
+        .pixels = cutout_pixels,
+    });
+    if (!cutout_texture)
+        return Fail("alpha cutout texture upload failed", cutout_texture.error());
+
+    // Threshold-boundary texture: left alpha=60 (60/255 ~= 0.235 < 0.25) must discard even with
+    // full red RGB; right alpha=72 (72/255 ~= 0.282 > 0.25) must pass clip and occlude in red.
+    const auto threshold_pixels = make_split_pixels(255U, 0U, 0U, 60U, 255U, 0U, 0U, 72U);
+    auto threshold_texture = host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+        .width = kTextureExtent,
+        .height = kTextureExtent,
+        .pixels = threshold_pixels,
+    });
+    if (!threshold_texture)
+        return Fail("alpha threshold texture upload failed", threshold_texture.error());
+
+    constexpr std::array<omega::asset::Float3IR, 4U> near_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.2F},
+    };
+    constexpr std::array<omega::asset::Float3IR, 4U> far_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.7F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.7F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.7F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.7F},
+    };
+    constexpr std::array<std::array<float, 2U>, 4U> quad_uvs{
+        std::array<float, 2U>{{0.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 1.0F}},
+        std::array<float, 2U>{{0.0F, 1.0F}},
+    };
+    constexpr std::array<std::uint32_t, 6U> quad_indices{0U, 1U, 2U, 0U, 2U, 3U};
+
+    auto near_quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = near_positions,
+        .triangle_indices = quad_indices,
+        .uvs = quad_uvs,
+    });
+    if (!near_quad)
+        return Fail("alpha cutout near quad upload failed", near_quad.error());
+
+    auto far_quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = far_positions,
+        .triangle_indices = quad_indices,
+    });
+    if (!far_quad)
+        return Fail("alpha cutout far quad upload failed", far_quad.error());
+
+    auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+    omega::runtime::RenderFramePacket& packet = *packet_storage;
+    packet.clear_color = omega::runtime::RenderClearColorRgba8{
+        .red = 0U,
+        .green = 0U,
+        .blue = 0U,
+        .alpha = 255U,
+    };
+
+    const auto assign_mesh_list =
+        [](omega::runtime::RenderMeshDrawList& target,
+            const std::span<const omega::runtime::RenderMeshDrawCommand> cmds)
+    {
+        auto list = omega::runtime::RenderMeshDrawList::Create(cmds);
+        if (!list)
+            return false;
+        target = *list;
+        return true;
+    };
+
+    constexpr std::array<std::size_t, 2U> kLeftCols{1U, 2U};
+    constexpr std::array<std::size_t, 2U> kRightCols{5U, 6U};
+
+    const auto verify_cutout_pass =
+        [&](const omega::runtime::RenderTextureHandle near_texture,
+            const std::string_view case_label) -> int
+    {
+        // Submit near cutout quad FIRST, far opaque green quad SECOND.
+        const std::array cmds{
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *near_quad,
+                .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+                .color = {.red = 255U, .green = 0U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = near_texture,
+            },
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *far_quad,
+                .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+                .color = {.red = 0U, .green = 255U, .blue = 0U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            },
+        };
+        if (!assign_mesh_list(packet.mesh_draw_list, cmds))
+            return Fail("alpha cutout draw-list creation failed", std::string(case_label));
+        const omega::app::GpuHostSnapshot before_readback = host.Snapshot();
+        auto readback =
+            omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+        if (!readback)
+            return Fail("alpha cutout readback failed", readback.error());
+        if (host.Snapshot() != before_readback)
+            return Fail("alpha cutout readback mutated production counters or residency");
+
+        // Sample interior block centers (columns 1..2 on left, 5..6 on right) so bilinear
+        // filtering has zero bleed across the u=0.5 seam or repeat wraparound at u=0/1.
+        for (std::size_t row = 0U; row < kTextureExtent; ++row)
+        {
+            for (const std::size_t left_col : kLeftCols)
+            {
+                const auto left_px = (*readback)[row * kTextureExtent + left_col];
+                const int red = static_cast<int>(left_px.red);
+                const int green = static_cast<int>(left_px.green);
+                if (green <= 100 || green <= red * 2 || left_px.alpha != 255U)
+                {
+                    return Fail(
+                        "cutout left half did not discard color/depth to reveal far green quad",
+                        std::string(case_label));
+                }
+            }
+            for (const std::size_t right_col : kRightCols)
+            {
+                const auto right_px = (*readback)[row * kTextureExtent + right_col];
+                const int red = static_cast<int>(right_px.red);
+                const int green = static_cast<int>(right_px.green);
+                if (red <= 100 || red <= green * 2 || right_px.alpha != 255U)
+                {
+                    return Fail(
+                        "opaque right half did not render red and occlude far green quad",
+                        std::string(case_label));
+                }
+            }
+        }
+        return 0;
+    };
+
+    if (const int binary_result = verify_cutout_pass(*cutout_texture, "alpha=0/255");
+        binary_result != 0)
+    {
+        return binary_result;
+    }
+    if (const int threshold_result = verify_cutout_pass(*threshold_texture, "alpha=60/72");
+        threshold_result != 0)
+    {
+        return threshold_result;
+    }
+
+    if (auto released = host.ReleaseRenderMesh(*near_quad); !released)
+        return Fail("alpha cutout near quad release failed", released.error());
+    if (auto released = host.ReleaseRenderMesh(*far_quad); !released)
+        return Fail("alpha cutout far quad release failed", released.error());
+    if (auto released = host.ReleaseTexture(*cutout_texture); !released)
+        return Fail("alpha cutout texture release failed", released.error());
+    if (auto released = host.ReleaseTexture(*threshold_texture); !released)
+        return Fail("alpha threshold texture release failed", released.error());
+
+    const omega::app::GpuHostSnapshot after_release = host.Snapshot();
+    if (after_release.meshes.free_slots != 2U || after_release.meshes.resident_slots != 0U ||
+        after_release.meshes.reserved_slots != 0U || after_release.meshes.retired_slots != 0U ||
+        after_release.meshes.resident_positions != 0U ||
+        after_release.meshes.resident_triangle_indices != 0U ||
+        after_release.meshes.resident_uvs != 0U ||
+        after_release.meshes.resident_logical_bytes != 0U ||
+        after_release.successful_mesh_releases != 2U ||
+        after_release.textures.free_slots != 2U || after_release.textures.resident_slots != 0U ||
+        after_release.textures.reserved_slots != 0U ||
+        after_release.textures.retired_slots != 0U ||
+        after_release.textures.resident_logical_bytes != 0U ||
+        after_release.successful_releases != 2U)
+    {
+        return Fail("alpha cutout teardown left residual GPU residency");
+    }
+    if (auto idle = host.WaitForIdle(); !idle)
+        return Fail("alpha cutout idle wait failed", idle.error());
+
+    std::cout << "omega_sdl_gpu_mesh_smoke: alpha cutout reveal passed driver=" << driver << '\n';
+    return 0;
+}
+
+// Atmospheric depth fog readback proof.
+//
+// Renders the same bright white textured quad under three transforms against a solid white 8x8
+// texture:
+// 1. Ortho/clip-space control (clip_w = 1.0 -> view_z = 1.0, fog_factor = 0.0).
+// 2. Near perspective depth (clip_w = 10.0 < 95.0 -> fog_factor = 0.0).
+// 3. Far perspective depth (clip_w = 320.0 in [95.0, 360.0] -> fog_factor ~= 0.5519).
+//
+// Proves near perspective geometry preserves exact un-fogged luminance while distant perspective
+// geometry attenuates and shifts toward the diagnostic dark-navy clear color (12, 16, 24).
+[[nodiscard]] int RunAtmosphericDepthFogCase(const omega::app::SdlPlatformService& platform)
+{
+    constexpr std::uint32_t kTextureExtent = 8U;
+    constexpr std::size_t kTextureBytes =
+        static_cast<std::size_t>(kTextureExtent) * kTextureExtent * 4U;
+    constexpr std::uint64_t kQuadPositions = 4U;
+    constexpr std::uint64_t kQuadIndices = 6U;
+    // positions*12 + indices*4 + uvs*8 = 104B.
+    constexpr std::uint64_t kQuadLogicalBytes = 4U * 12U + 6U * 4U + 4U * 8U;
+    static_assert(kQuadLogicalBytes == 104U);
+
+    auto created_host = omega::app::SdlGpuHost::Create(platform, false,
+        omega::runtime::RenderTexturePoolConfig{
+            .slot_capacity = 1U,
+            .maximum_resident_logical_bytes = kTextureBytes,
+        },
+        omega::runtime::RenderMeshPoolConfig{
+            .slot_capacity = 1U,
+            .maximum_resident_positions = kQuadPositions,
+            .maximum_resident_triangle_indices = kQuadIndices,
+            .maximum_resident_logical_bytes = kQuadLogicalBytes,
+        });
+    if (!created_host)
+        return Fail("atmospheric depth fog host creation failed", created_host.error());
+    auto host = std::move(*created_host);
+    const std::string driver(host.driver_name());
+    if (driver != "direct3d12")
+    {
+        std::cout << "omega_sdl_gpu_mesh_smoke: ATMOSPHERIC DEPTH FOG CASE SKIPPED (driver="
+                  << driver << " has no DXIL textured pipeline; depth fog is unverified here)\n";
+        return 0;
+    }
+
+    std::array<std::byte, kTextureBytes> white_pixels{};
+    white_pixels.fill(std::byte{255U});
+    auto white_texture = host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+        .width = kTextureExtent,
+        .height = kTextureExtent,
+        .pixels = white_pixels,
+    });
+    if (!white_texture)
+        return Fail("atmospheric depth fog texture upload failed", white_texture.error());
+
+    constexpr std::array<omega::asset::Float3IR, 4U> quad_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.0F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.0F},
+    };
+    constexpr std::array<std::array<float, 2U>, 4U> quad_uvs{
+        std::array<float, 2U>{{0.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 1.0F}},
+        std::array<float, 2U>{{0.0F, 1.0F}},
+    };
+    constexpr std::array<std::uint32_t, 6U> quad_indices{0U, 1U, 2U, 0U, 2U, 3U};
+
+    auto quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = quad_positions,
+        .triangle_indices = quad_indices,
+        .uvs = quad_uvs,
+    });
+    if (!quad)
+        return Fail("atmospheric depth fog quad upload failed", quad.error());
+
+    // Standard D3D12 left-handed perspective projection (near = 1, far = 400, 90-degree vertical
+    // FOV, aspect = 1) composed with a translation to view-space +depth and XY scale = depth so
+    // the unit quad covers full NDC [-1, 1]^2 with clip_w == depth and NDC z strictly in (0, 1).
+    const auto make_perspective_depth_mvp = [](const float depth) noexcept
+    {
+        constexpr float kNearPlane = 1.0F;
+        constexpr float kFarPlane = 400.0F;
+        constexpr float kZScale = kFarPlane / (kFarPlane - kNearPlane);
+        constexpr float kZOffset = -(kNearPlane * kFarPlane) / (kFarPlane - kNearPlane);
+        const float clip_z = kZScale * depth + kZOffset;
+        return omega::asset::Matrix4x4IR{
+            .row_major = {
+                depth, 0.0F, 0.0F, 0.0F,
+                0.0F, depth, 0.0F, 0.0F,
+                0.0F, 0.0F, kZScale, clip_z,
+                0.0F, 0.0F, 1.0F, depth,
+            },
+        };
+    };
+
+    constexpr omega::asset::Matrix4x4IR kOrthoMidDepth{
+        .row_major = {
+            1.0F, 0.0F, 0.0F, 0.0F,
+            0.0F, 1.0F, 0.0F, 0.0F,
+            0.0F, 0.0F, 1.0F, 0.5F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    constexpr float kNearDepth = 10.0F;
+    constexpr float kFarDepth = 320.0F;
+    const omega::asset::Matrix4x4IR near_mvp = make_perspective_depth_mvp(kNearDepth);
+    const omega::asset::Matrix4x4IR far_mvp = make_perspective_depth_mvp(kFarDepth);
+
+    auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+    omega::runtime::RenderFramePacket& packet = *packet_storage;
+    packet.clear_color = omega::runtime::RenderClearColorRgba8{
+        .red = 12U,
+        .green = 16U,
+        .blue = 24U,
+        .alpha = 255U,
+    };
+
+    const auto readback_with_transform =
+        [&](const omega::asset::Matrix4x4IR& transform)
+            -> std::expected<std::array<omega::runtime::RenderClearColorRgba8, 64U>, std::string>
+    {
+        const std::array cmds{
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *quad,
+                .object_to_clip = transform,
+                .color = {.red = 255U, .green = 0U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *white_texture,
+            },
+        };
+        auto list = omega::runtime::RenderMeshDrawList::Create(cmds);
+        if (!list)
+            return std::unexpected(std::string("atmospheric depth fog draw-list creation failed"));
+        packet.mesh_draw_list = *list;
+        const omega::app::GpuHostSnapshot before_readback = host.Snapshot();
+        auto result =
+            omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+        if (result && host.Snapshot() != before_readback)
+        {
+            return std::unexpected(
+                std::string("atmospheric depth fog readback mutated production state"));
+        }
+        return result;
+    };
+
+    auto ortho_readback = readback_with_transform(kOrthoMidDepth);
+    if (!ortho_readback)
+        return Fail("atmospheric depth fog ortho readback failed", ortho_readback.error());
+    auto near_readback = readback_with_transform(near_mvp);
+    if (!near_readback)
+        return Fail("atmospheric depth fog near readback failed", near_readback.error());
+    auto far_readback = readback_with_transform(far_mvp);
+    if (!far_readback)
+        return Fail("atmospheric depth fog far readback failed", far_readback.error());
+
+    constexpr auto abs_diff = [](const int lhs, const int rhs) noexcept -> int
+    {
+        return lhs >= rhs ? lhs - rhs : rhs - lhs;
+    };
+    constexpr float kExpectedFarFogFactor = ((kFarDepth - 95.0F) / (360.0F - 95.0F)) * 0.65F;
+    constexpr float kFogRed8 = 0.047F * 255.0F;
+    constexpr float kFogGreen8 = 0.063F * 255.0F;
+    constexpr float kFogBlue8 = 0.094F * 255.0F;
+
+    for (std::size_t index = 0U; index < near_readback->size(); ++index)
+    {
+        const auto ortho_px = (*ortho_readback)[index];
+        const auto near_px = (*near_readback)[index];
+        const auto far_px = (*far_readback)[index];
+        if (ortho_px.alpha != 255U || near_px.alpha != 255U || far_px.alpha != 255U)
+            return Fail("atmospheric depth fog readback produced non-opaque alpha");
+
+        // Near perspective depth (10 < 95) must match ortho (clip_w = 1) with fog_factor == 0.
+        if (near_px != ortho_px)
+            return Fail("near perspective quad did not match un-fogged ortho luminance");
+
+        const int near_r = static_cast<int>(near_px.red);
+        const int near_g = static_cast<int>(near_px.green);
+        const int near_b = static_cast<int>(near_px.blue);
+        const int far_r = static_cast<int>(far_px.red);
+        const int far_g = static_cast<int>(far_px.green);
+        const int far_b = static_cast<int>(far_px.blue);
+
+        if (near_r < 120 || near_g < 120 || near_b < 120)
+            return Fail("near perspective quad did not preserve high un-fogged luminance");
+
+        // Far perspective depth (320 in [95, 360]) must attenuate all channels and shift toward
+        // the blue-dominant dark-navy fog color (12, 16, 24).
+        if (far_r >= near_r || far_g >= near_g || far_b >= near_b)
+            return Fail("far perspective quad was not attenuated relative to near quad");
+        if (far_b <= far_g || far_g <= far_r || far_b - far_r < 4)
+        {
+            return Fail(
+                "far perspective quad did not shift toward the blue-dominant dark-navy fog ratio");
+        }
+
+        const int expected_far_r = static_cast<int>(
+            static_cast<float>(near_r) * (1.0F - kExpectedFarFogFactor) +
+            kFogRed8 * kExpectedFarFogFactor + 0.5F);
+        const int expected_far_g = static_cast<int>(
+            static_cast<float>(near_g) * (1.0F - kExpectedFarFogFactor) +
+            kFogGreen8 * kExpectedFarFogFactor + 0.5F);
+        const int expected_far_b = static_cast<int>(
+            static_cast<float>(near_b) * (1.0F - kExpectedFarFogFactor) +
+            kFogBlue8 * kExpectedFarFogFactor + 0.5F);
+        if (abs_diff(far_r, expected_far_r) > 3 || abs_diff(far_g, expected_far_g) > 3 ||
+            abs_diff(far_b, expected_far_b) > 3)
+        {
+            return Fail("far perspective quad did not match expected linear depth-fog blend");
+        }
+    }
+
+    if (auto released = host.ReleaseRenderMesh(*quad); !released)
+        return Fail("atmospheric depth fog quad release failed", released.error());
+    if (auto released = host.ReleaseTexture(*white_texture); !released)
+        return Fail("atmospheric depth fog texture release failed", released.error());
+
+    const omega::app::GpuHostSnapshot after_release = host.Snapshot();
+    if (!MeshPoolIsEmpty(after_release.meshes) || !TexturePoolIsEmpty(after_release.textures) ||
+        after_release.successful_mesh_releases != 1U || after_release.successful_releases != 1U)
+    {
+        return Fail("atmospheric depth fog teardown left residual GPU residency");
+    }
+    if (auto idle = host.WaitForIdle(); !idle)
+        return Fail("atmospheric depth fog idle wait failed", idle.error());
+
+    const auto near_sample = (*near_readback)[0];
+    const auto far_sample = (*far_readback)[0];
+    std::cout << "omega_sdl_gpu_mesh_smoke: atmospheric depth fog passed driver=" << driver
+              << " near_rgb=(" << static_cast<unsigned>(near_sample.red) << ','
+              << static_cast<unsigned>(near_sample.green) << ','
+              << static_cast<unsigned>(near_sample.blue) << ") far_rgb=("
+              << static_cast<unsigned>(far_sample.red) << ','
+              << static_cast<unsigned>(far_sample.green) << ','
+              << static_cast<unsigned>(far_sample.blue) << ")\n";
+    return 0;
+}
 } // namespace
 
 int main()
@@ -164,6 +1193,16 @@ int main()
     if (!created_platform)
         return Fail("platform creation failed", created_platform.error());
     auto platform = std::move(*created_platform);
+
+    // Runs first with its own host so only one GPU device is live at a time.
+    if (const int uv_result = RunUvCheckerCase(platform); uv_result != 0)
+        return uv_result;
+    if (const int vc_result = RunVertexColorModulationCase(platform); vc_result != 0)
+        return vc_result;
+    if (const int ac_result = RunAlphaCutoutRevealCase(platform); ac_result != 0)
+        return ac_result;
+    if (const int fog_result = RunAtmosphericDepthFogCase(platform); fog_result != 0)
+        return fog_result;
 
     auto created_host = omega::app::SdlGpuHost::Create(platform, false,
         omega::runtime::RenderTexturePoolConfig{
@@ -187,7 +1226,16 @@ int main()
     if (!MeshPoolIsEmpty(initial.meshes) || host.MeshSnapshot() != initial.meshes)
         return Fail("initial aggregate mesh residency is inconsistent");
 
-    omega::runtime::RenderFramePacket packet;
+    auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+    omega::runtime::RenderFramePacket& packet = *packet_storage;
+    const auto assign_mesh_list = [](omega::runtime::RenderMeshDrawList& target,
+                                      const std::span<const omega::runtime::RenderMeshDrawCommand> cmds) {
+        auto list = omega::runtime::RenderMeshDrawList::Create(cmds);
+        if (!list)
+            return false;
+        target = *list;
+        return true;
+    };
     auto empty_readback = omega::app::detail::SdlGpuHostTestAccess::
         ReadbackMeshesForTesting(host, packet);
     if (empty_readback || host.Snapshot() != initial)
@@ -257,8 +1305,8 @@ int main()
         .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
     };
     const std::array fill_commands{fill_command};
-    auto fill_draw_list = omega::runtime::RenderMeshDrawList::Create(fill_commands);
-    if (!fill_draw_list)
+    auto fill_draw_list = std::make_unique<omega::runtime::RenderMeshDrawList>();
+    if (!assign_mesh_list(*fill_draw_list, fill_commands))
         return Fail("fill mesh draw-list creation failed");
     packet.clear_color = opaque_black;
     packet.mesh_draw_list = *fill_draw_list;
@@ -308,11 +1356,8 @@ int main()
     auto transformed_command = fill_command;
     transformed_command.object_to_clip = asymmetric_transform;
     const std::array transformed_commands{transformed_command};
-    auto transformed_draw_list =
-        omega::runtime::RenderMeshDrawList::Create(transformed_commands);
-    if (!transformed_draw_list)
+    if (!assign_mesh_list(packet.mesh_draw_list, transformed_commands))
         return Fail("asymmetric transform draw-list creation failed");
-    packet.mesh_draw_list = *transformed_draw_list;
     auto transformed_readback = omega::app::detail::SdlGpuHostTestAccess::
         ReadbackMeshesForTesting(host, packet);
     if (!transformed_readback)
@@ -342,6 +1387,113 @@ int main()
         return Fail("asymmetric transform readback produced no colored pixels");
     if (host.Snapshot() != before_readback)
         return Fail("asymmetric transform readback mutated production counters or residency");
+
+    // Depth-occlusion proof: submit NEAR first, FAR second over identical XY coverage so
+    // submission order and depth order disagree. A far-only control pass first establishes the
+    // exact pixel set the far layer paints so the ordered pass cannot pass trivially.
+    constexpr omega::runtime::RenderClearColorRgba8 opaque_near_red{
+        .red = 255U,
+        .green = 0U,
+        .blue = 0U,
+        .alpha = 255U,
+    };
+    constexpr omega::runtime::RenderClearColorRgba8 opaque_far_blue{
+        .red = 0U,
+        .green = 0U,
+        .blue = 255U,
+        .alpha = 255U,
+    };
+    constexpr omega::asset::Matrix4x4IR near_depth_transform{
+        .row_major = {
+            1.0F, 0.0F, 0.0F, 0.0F,
+            0.0F, 1.0F, 0.0F, 0.0F,
+            0.0F, 0.0F, 1.0F, -0.25F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    constexpr omega::asset::Matrix4x4IR far_depth_transform{
+        .row_major = {
+            1.0F, 0.0F, 0.0F, 0.0F,
+            0.0F, 1.0F, 0.0F, 0.0F,
+            0.0F, 0.0F, 1.0F, 0.25F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    auto near_depth_command = fill_command;
+    near_depth_command.object_to_clip = near_depth_transform;
+    near_depth_command.color = omega::runtime::RenderMeshColorRgba8{
+        .red = 255U,
+        .green = 0U,
+        .blue = 0U,
+        .alpha = 255U,
+    };
+    auto far_depth_command = fill_command;
+    far_depth_command.object_to_clip = far_depth_transform;
+    far_depth_command.color = omega::runtime::RenderMeshColorRgba8{
+        .red = 0U,
+        .green = 0U,
+        .blue = 255U,
+        .alpha = 255U,
+    };
+
+    const std::array far_only_commands{far_depth_command};
+    if (!assign_mesh_list(packet.mesh_draw_list, far_only_commands))
+        return Fail("far-only depth control draw-list creation failed");
+    auto far_only_readback = omega::app::detail::SdlGpuHostTestAccess::
+        ReadbackMeshesForTesting(host, packet);
+    if (!far_only_readback)
+        return Fail("far-only depth control readback failed", far_only_readback.error());
+    std::array<bool, 64U> covered_by_far_layer{};
+    std::size_t far_control_pixels = 0U;
+    for (std::size_t index = 0U; index < far_only_readback->size(); ++index)
+    {
+        const omega::runtime::RenderClearColorRgba8 pixel = (*far_only_readback)[index];
+        if (pixel == opaque_far_blue)
+        {
+            covered_by_far_layer[index] = true;
+            ++far_control_pixels;
+        }
+        else if (pixel != opaque_black)
+            return Fail("far-only depth control readback contained an unexpected RGBA8 pixel");
+    }
+    if (far_control_pixels < 8U)
+        return Fail("far-only depth control covered too few pixels to prove depth ordering");
+    if (host.Snapshot() != before_readback)
+        return Fail("far-only depth control readback mutated production counters or residency");
+
+    const std::array depth_ordered_commands{near_depth_command, far_depth_command};
+    if (!assign_mesh_list(packet.mesh_draw_list, depth_ordered_commands))
+        return Fail("near-then-far depth draw-list creation failed");
+    auto depth_readback = omega::app::detail::SdlGpuHostTestAccess::
+        ReadbackMeshesForTesting(host, packet);
+    if (!depth_readback)
+        return Fail("near-then-far depth readback failed", depth_readback.error());
+    std::size_t depth_near_pixels = 0U;
+    for (std::size_t index = 0U; index < depth_readback->size(); ++index)
+    {
+        const omega::runtime::RenderClearColorRgba8 pixel = (*depth_readback)[index];
+        if (pixel == opaque_far_blue)
+        {
+            return Fail(
+                "the far mesh painted over the near mesh: the depth test or the depth-stencil "
+                "target is not active for the mesh pass");
+        }
+        if (covered_by_far_layer[index])
+        {
+            if (pixel != opaque_near_red)
+            {
+                return Fail(
+                    "a pixel covered by both depth layers did not keep the near mesh color");
+            }
+            ++depth_near_pixels;
+        }
+        else if (pixel != opaque_black && pixel != opaque_near_red)
+            return Fail("near-then-far depth readback contained an unexpected RGBA8 pixel");
+    }
+    if (depth_near_pixels != far_control_pixels)
+        return Fail("the near mesh did not cover the whole region the far mesh covers");
+    if (host.Snapshot() != before_readback)
+        return Fail("near-then-far depth readback mutated production counters or residency");
 
     packet.mesh_draw_list = *fill_draw_list;
 
@@ -446,9 +1598,8 @@ int main()
         .raster_mode = omega::runtime::RenderMeshRasterMode::Wireframe,
     };
     const std::array wireframe_commands{wireframe_command};
-    auto wireframe_draw_list =
-        omega::runtime::RenderMeshDrawList::Create(wireframe_commands);
-    if (!wireframe_draw_list)
+    auto wireframe_draw_list = std::make_unique<omega::runtime::RenderMeshDrawList>();
+    if (!assign_mesh_list(*wireframe_draw_list, wireframe_commands))
         return Fail("wireframe mesh draw-list creation failed");
     packet.mesh_draw_list = *wireframe_draw_list;
     if (!RenderUntil(host, packet,
@@ -519,6 +1670,7 @@ int main()
     std::cout << "omega_sdl_gpu_mesh_smoke: passed driver=" << driver
               << " uploads=2 releases=2 mesh_frames=66 mesh_draws=66 colored_pixels="
               << green_pixels << " transformed_pixels=" << transformed_green_pixels
+              << " depth_occluded_pixels=" << depth_near_pixels
               << " surviving_overlay_pixels=" << surviving_green_pixels
               << " unavailable="
               << final.unavailable_swapchain_submissions << '\n';
