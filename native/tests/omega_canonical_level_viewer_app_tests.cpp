@@ -98,7 +98,7 @@ struct OmegaAppTestAccess final
         app.RefreshCanonicalLevelViewerHud();
     }
 
-    [[nodiscard]] static runtime::RenderMeshDrawList ActiveMeshDrawList(
+    [[nodiscard]] static const runtime::RenderMeshDrawList& ActiveMeshDrawList(
         const OmegaApp& app) noexcept
     {
         return app.CurrentFrontEndMeshDrawList();
@@ -121,16 +121,15 @@ struct OmegaAppTestAccess final
     {
         if (!app.host_)
             return std::unexpected(std::string{"GPU host is unavailable"});
-        const runtime::RenderFramePacket packet{
-            .rendered_frame_index = 0U,
-            .completed_simulation_steps = 0U,
-            .simulated_time = std::chrono::nanoseconds::zero(),
-            .alive_entities = 1U,
-            .clear_color = runtime::kDefaultRenderClearColor,
-            .draw_list = app.CurrentFrontEndDrawList(),
-            .mesh_draw_list = app.CurrentFrontEndMeshDrawList(),
-        };
-        return app.host_->CaptureFrameRgba8(packet);
+        auto packet = std::make_unique<runtime::RenderFramePacket>();
+        packet->rendered_frame_index = 0U;
+        packet->completed_simulation_steps = 0U;
+        packet->simulated_time = std::chrono::nanoseconds::zero();
+        packet->alive_entities = 1U;
+        packet->clear_color = runtime::kDefaultRenderClearColor;
+        packet->draw_list = app.CurrentFrontEndDrawList();
+        packet->mesh_draw_list = app.CurrentFrontEndMeshDrawList();
+        return app.host_->CaptureFrameRgba8(*packet);
     }
 
     static void ReleaseDiagnosticScene(OmegaApp& app) noexcept
@@ -560,7 +559,7 @@ int main()
                           app.front_end_state().mode ==
                               omega::app::FrontEndMode::DiagnosticPlay,
                       "ProjectDiagnosticPlay enters DiagnosticPlay mode");
-                const auto page0_mesh_list = Access::ActiveMeshDrawList(app);
+                const auto& page0_mesh_list = Access::ActiveMeshDrawList(app);
                 const auto& page0_overlay = Access::ActiveOverlayDrawList(app);
                 Check(page0_mesh_list.size() == 64U &&
                           page0_mesh_list.commands()[0U].texture ==

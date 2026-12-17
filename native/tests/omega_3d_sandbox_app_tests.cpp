@@ -1,6 +1,7 @@
 #include "front_end.h"
 #include "native_persistence.h"
 #include "omega_app.h"
+#include "run_replay_session.h"
 
 #include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/level_ir.h"
@@ -267,10 +268,33 @@ struct OmegaAppTestAccess final
         return app.host_ ? app.host_->Snapshot() : GpuHostSnapshot{};
     }
 
-    [[nodiscard]] static runtime::RenderMeshDrawList ActiveMeshDrawList(
+    [[nodiscard]] static const runtime::RenderMeshDrawList& ActiveMeshDrawList(
         const OmegaApp& app) noexcept
     {
         return app.CurrentFrontEndMeshDrawList();
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxJumpAction() noexcept
+    {
+        return OmegaApp::kSandboxJumpAction;
+    }
+
+    [[nodiscard]] static bool HasInputBinding(
+        const OmegaApp& app, const runtime::InputDevice device,
+        const std::uint16_t code, const std::uint32_t action) noexcept
+    {
+        if (!app.input_)
+            return false;
+        for (const runtime::InputBinding& binding :
+             app.input_->bindings().bindings())
+        {
+            if (binding.device == device && binding.code == code &&
+                binding.action == action)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     static void SetFrontEndMode(OmegaApp& app, const FrontEndMode mode) noexcept
@@ -308,16 +332,15 @@ struct OmegaAppTestAccess final
     {
         if (!app.host_)
             return std::unexpected(std::string{"GPU host is unavailable"});
-        const runtime::RenderFramePacket packet{
-            .rendered_frame_index = 0U,
-            .completed_simulation_steps = 0U,
-            .simulated_time = std::chrono::nanoseconds::zero(),
-            .alive_entities = 1U,
-            .clear_color = app.CurrentRenderClearColor(),
-            .draw_list = app.CurrentFrontEndDrawList(),
-            .mesh_draw_list = app.CurrentFrontEndMeshDrawList(),
-        };
-        return app.host_->CaptureFrameRgba8(packet);
+        auto packet = std::make_unique<runtime::RenderFramePacket>();
+        packet->rendered_frame_index = 0U;
+        packet->completed_simulation_steps = 0U;
+        packet->simulated_time = std::chrono::nanoseconds::zero();
+        packet->alive_entities = 1U;
+        packet->clear_color = app.CurrentRenderClearColor();
+        packet->draw_list = app.CurrentFrontEndDrawList();
+        packet->mesh_draw_list = app.CurrentFrontEndMeshDrawList();
+        return app.host_->CaptureFrameRgba8(*packet);
     }
 
     static void ReleaseDiagnosticScene(OmegaApp& app) noexcept
@@ -838,7 +861,7 @@ void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settin
                           app.front_end_state().mode ==
                               omega::app::FrontEndMode::DiagnosticPlay,
                     "ProjectDiagnosticPlay enters DiagnosticPlay in 3D sandbox");
-                const auto initial_draw_list = Access::ActiveMeshDrawList(app);
+                const auto& initial_draw_list = Access::ActiveMeshDrawList(app);
                 const auto& initial_overlay = Access::ActiveOverlayDrawList(app);
                 Check(initial_draw_list.size() == 5U &&
                           initial_draw_list.commands()[0U].texture.valid() &&
@@ -2217,7 +2240,7 @@ void TestStealthAuditoryAlertAndThrowableBallistics(
         Check(app.StepSandbox3D({}, kDt).has_value(),
             "sandbox steps cleanly with NPC 0 neutralized and NPC 1 alive");
         const auto after_npc1_step = app.sandbox_3d_snapshot();
-        const auto mixed_draws = Access::ActiveMeshDrawList(app);
+        const auto& mixed_draws = Access::ActiveMeshDrawList(app);
         const auto neut_handle = Access::SandboxNpcNeutralizedMeshHandle(app);
         const auto live_handle = Access::SandboxNpcMeshHandle(app);
         bool saw_distinct_npc_meshes = false;
@@ -2574,7 +2597,7 @@ void TestLiveCoopUdpMultiplayerSandbox(
     }
 
     const auto synced_snap = host_app.sandbox_3d_snapshot();
-    const auto synced_draws = Access::ActiveMeshDrawList(host_app);
+    const auto& synced_draws = Access::ActiveMeshDrawList(host_app);
     const auto peer_mesh = Access::SandboxRemotePeerMeshHandle(host_app, 0U);
     bool found_peer_draw_cmd = false;
     for (std::size_t i = 0U; i < synced_draws.size(); ++i)
@@ -5818,7 +5841,7 @@ void TestWave13AllCellBatchingAndPsmct32IsoTextures(
 
                 auto run2 = app.Run(2, -1,
                     omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
-                const auto draw_list = Access::ActiveMeshDrawList(app);
+                const auto& draw_list = Access::ActiveMeshDrawList(app);
                 const auto cmds = draw_list.commands();
                 Check(cmds.size() >= 2U &&
                           cmds[0U].texture.valid() &&
@@ -5827,7 +5850,7 @@ void TestWave13AllCellBatchingAndPsmct32IsoTextures(
                     "W13-3 multi-texture sandbox binds distinct uploaded PS2 GS textures across environment cells");
 
                 auto stepped = app.StepSandbox3D({.move_forward = 1.0F}, 1.0F / 60.0F);
-                const auto draw_list_after_step = Access::ActiveMeshDrawList(app);
+                const auto& draw_list_after_step = Access::ActiveMeshDrawList(app);
                 const auto cmds_after = draw_list_after_step.commands();
                 auto frame = Access::CaptureCurrentFrame(app);
                 Check(run2.has_value() && run2->rendered_frames == 2 &&
@@ -5915,7 +5938,7 @@ void TestWave13AllCellBatchingAndPsmct32IsoTextures(
                 Access::SetFrontEndMode(app, omega::app::FrontEndMode::DiagnosticPlay);
                 const auto gpu_boot = Access::HostGpuSnapshot(app);
                 const auto snap_boot = app.sandbox_3d_snapshot();
-                const auto dl_boot = Access::ActiveMeshDrawList(app);
+                const auto& dl_boot = Access::ActiveMeshDrawList(app);
                 const auto cmds_boot = dl_boot.commands();
                 Check(snap_boot.has_value() &&
                           snap_boot->uses_loaded_level_texture &&
@@ -5941,7 +5964,7 @@ void TestWave13AllCellBatchingAndPsmct32IsoTextures(
                     const auto reloaded = app.ReloadCookedSandboxPackage();
                     const auto gpu_2to2 = Access::HostGpuSnapshot(app);
                     const auto snap_2to2 = app.sandbox_3d_snapshot();
-                    const auto dl_2to2 = Access::ActiveMeshDrawList(app);
+                    const auto& dl_2to2 = Access::ActiveMeshDrawList(app);
                     const auto cmds_2to2 = dl_2to2.commands();
                     Check(reloaded.has_value() && snap_2to2.has_value() &&
                               snap_2to2->cooked_reload_count == 1U &&
@@ -5971,7 +5994,7 @@ void TestWave13AllCellBatchingAndPsmct32IsoTextures(
                     const auto reloaded = app.ReloadCookedSandboxPackage();
                     const auto gpu_2to1 = Access::HostGpuSnapshot(app);
                     const auto snap_2to1 = app.sandbox_3d_snapshot();
-                    const auto dl_2to1 = Access::ActiveMeshDrawList(app);
+                    const auto& dl_2to1 = Access::ActiveMeshDrawList(app);
                     const auto cmds_2to1 = dl_2to1.commands();
                     resident_bytes_2to1 = gpu_2to1.textures.resident_logical_bytes;
                     resident_slots_2to1 =
@@ -6551,7 +6574,7 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
 
                 auto run2 = app.Run(2, -1,
                     omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
-                const auto draw_list = Access::ActiveMeshDrawList(app);
+                const auto& draw_list = Access::ActiveMeshDrawList(app);
                 const auto cmds = draw_list.commands();
                 auto frame = Access::CaptureCurrentFrame(app);
                 Check(run2.has_value() && run2->rendered_frames == 2 &&
@@ -6569,6 +6592,708 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                           gpu_after.textures.resident_slots + 3U ==
                               gpu_before.textures.resident_slots,
                     "W14-B teardown releases 100% of VUM GPU meshes and both matched TDX + HUD textures with zero leaks");
+            }
+        }
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove_all(work_dir, rm_ec);
+}
+
+[[nodiscard]] double AverageNonClearLuminance(
+    const std::span<const omega::runtime::RenderClearColorRgba8> pixels,
+    const omega::runtime::RenderClearColorRgba8 clear_color =
+        kExpectedTactical3DClearColor) noexcept
+{
+    double sum = 0.0;
+    std::size_t count = 0U;
+    for (const auto& pixel : pixels)
+    {
+        if (pixel != clear_color)
+        {
+            sum += (static_cast<double>(pixel.red) +
+                    static_cast<double>(pixel.green) +
+                    static_cast<double>(pixel.blue)) /
+                   3.0;
+            ++count;
+        }
+    }
+    return count > 0U ? (sum / static_cast<double>(count)) : 0.0;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeIsoMultiCellPopWithObjectsSpan(
+    const std::span<const std::string> vum_names)
+{
+    std::vector<std::byte> bytes;
+    AppendIsoU32(bytes, 70U);
+    AppendIsoText(bytes, "TER:");
+    AppendIsoU32(bytes, static_cast<std::uint32_t>(vum_names.size()));
+    std::uint32_t observed_index = 10U;
+    for (const std::string& vum_name : vum_names)
+    {
+        AppendIsoU32(bytes, 4U);
+        AppendIsoU32(bytes, observed_index);
+        observed_index += 10U;
+        AppendIsoText(bytes, vum_name);
+        bytes.push_back(std::byte{0U});
+        while ((bytes.size() % 4U) != 0U)
+            bytes.push_back(std::byte{0U});
+    }
+    AppendIsoText(bytes, "GOB:");
+
+    AppendIsoText(bytes, "NPC:");
+    AppendIsoU32(bytes, 1U);
+    {
+        const std::size_t record_start = bytes.size();
+        AppendIsoU32(bytes, 12U);
+        AppendIsoU32(bytes, 0x2001U);
+        AppendIsoText(bytes, "guard_b.mdl");
+        bytes.push_back(std::byte{0U});
+        while (((bytes.size() - record_start) % 4U) != 0U)
+            bytes.push_back(std::byte{0U});
+        AppendIsoU32(bytes, 0xFFFFFF00U);
+        AppendIsoU32(bytes, 200U);
+        AppendIsoU32(bytes, 100U);
+        AppendIsoF32(bytes, 10.0F);
+        AppendIsoF32(bytes, 18.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 0.0F);
+        AppendIsoF32(bytes, 1.0F);
+    }
+
+    AppendIsoText(bytes, "WPN:");
+    AppendIsoU32(bytes, 0U);
+    AppendIsoText(bytes, "NOD:");
+    AppendIsoU32(bytes, 0U);
+    AppendIsoText(bytes, "GEN:");
+    AppendIsoU32(bytes, 0U);
+    AppendIsoText(bytes, "BOX:");
+    AppendIsoU32(bytes, 1U);
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeIsoVumMaterialMatchedUsn1Ps2GsColored(
+    const std::string_view matched_tex_name,
+    const float min_x, const float max_x,
+    const float min_y, const float max_y,
+    const std::array<std::uint8_t, 3> gs_rgb)
+{
+    constexpr std::string_view kUnusedName = "UNUSED.TGA";
+    const std::size_t raw_names_bytes =
+        (kUnusedName.size() + 1U) + (matched_tex_name.size() + 1U);
+    const std::uint32_t names_end =
+        static_cast<std::uint32_t>(112U + ((raw_names_bytes + 3U) & ~std::size_t{3U}));
+    const std::uint32_t first_material = names_end;
+    const std::uint32_t second_material = names_end + 92U;
+    const std::uint32_t materials_end = names_end + 184U;
+    const std::uint32_t metadata_t = materials_end;
+    const std::uint32_t metadata_q = materials_end + 16U;
+    const std::uint32_t metadata_p = materials_end + 32U;
+    const std::uint32_t metadata_end = materials_end + 48U;
+    const std::uint32_t payload_a = (metadata_end + 15U) & ~std::uint32_t{15U};
+    const std::uint32_t payload_b = payload_a + 16U;
+
+    auto append_vif_code = [](std::vector<std::byte>& out,
+                              const std::uint8_t cmd,
+                              const std::uint8_t num,
+                              const std::uint16_t immediate) {
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(immediate & 0xFFU)));
+        out.push_back(
+            static_cast<std::byte>(static_cast<std::uint8_t>((immediate >> 8U) & 0xFFU)));
+        out.push_back(static_cast<std::byte>(num));
+        out.push_back(static_cast<std::byte>(cmd));
+    };
+    auto append_u16 = [](std::vector<std::byte>& out, const std::uint16_t value) {
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(value & 0xFFU)));
+        out.push_back(
+            static_cast<std::byte>(static_cast<std::uint8_t>((value >> 8U) & 0xFFU)));
+    };
+    auto pad_to = [](std::vector<std::byte>& out, const std::size_t align) {
+        while ((out.size() % align) != 0U)
+            out.push_back(std::byte{0U});
+    };
+
+    std::vector<std::byte> final_payload;
+    AppendIsoU32(final_payload, 0x70000000U);
+    AppendIsoU32(final_payload, 0U);
+    AppendIsoU32(final_payload, 0U);
+    AppendIsoU32(final_payload, 0U);
+
+    // V4-32 anchors (cmd 0x6C, num=2, imm=0).
+    append_vif_code(final_payload, 0x6CU, 2U, 0U);
+    AppendIsoF32(final_payload, min_x);
+    AppendIsoF32(final_payload, min_y);
+    AppendIsoF32(final_payload, 0.0F);
+    AppendIsoF32(final_payload, 1.0F);
+    AppendIsoF32(final_payload, max_x);
+    AppendIsoF32(final_payload, max_y);
+    AppendIsoF32(final_payload, 1.0F);
+    AppendIsoF32(final_payload, 1.0F);
+
+    // V3-16 positions with USN=1 (cmd 0x69, num=4, imm=0x4000).
+    constexpr std::uint8_t kVertexCount = 4U;
+    const auto dx_u16 = static_cast<std::uint16_t>((max_x - min_x) * 256.0F);
+    const auto dy_u16 = static_cast<std::uint16_t>((max_y - min_y) * 256.0F);
+    append_vif_code(final_payload, 0x69U, kVertexCount, 0x4000U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dx_u16);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dy_u16);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dx_u16);
+    append_u16(final_payload, dy_u16);
+    append_u16(final_payload, 0U);
+    pad_to(final_payload, 4U);
+
+    // Block-1 V3-8 non-GS stream (strow[3] == 0), superseded by Block-2 below.
+    append_vif_code(final_payload, 0x6AU, kVertexCount, 0x4000U);
+    for (std::uint8_t i = 0U; i < kVertexCount; ++i)
+    {
+        final_payload.push_back(std::byte{0x40U});
+        final_payload.push_back(std::byte{0x40U});
+        final_payload.push_back(std::byte{0x40U});
+    }
+    pad_to(final_payload, 4U);
+
+    // STMOD=0 + STROW{0, 0, 0, 0x80} marking Block-2 PS2 GS vertex color block.
+    append_vif_code(final_payload, 0x05U, 0U, 0U);
+    append_vif_code(final_payload, 0x30U, 0U, 0U);
+    AppendIsoU32(final_payload, 0U);
+    AppendIsoU32(final_payload, 0U);
+    AppendIsoU32(final_payload, 0U);
+    AppendIsoU32(final_payload, 0x80U);
+
+    // Block-2 V3-8 PS2 GS vertex colors (0..128 domain).
+    append_vif_code(final_payload, 0x6AU, kVertexCount, 0x4000U);
+    for (std::uint8_t i = 0U; i < kVertexCount; ++i)
+    {
+        final_payload.push_back(static_cast<std::byte>(gs_rgb[0U]));
+        final_payload.push_back(static_cast<std::byte>(gs_rgb[1U]));
+        final_payload.push_back(static_cast<std::byte>(gs_rgb[2U]));
+    }
+    pad_to(final_payload, 4U);
+
+    // V2-16 UVs with USN=1 (cmd 0x65, num=4, imm=0x4000).
+    append_vif_code(final_payload, 0x65U, kVertexCount, 0x4000U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 4096U);
+
+    AppendIsoU32(final_payload, 0x4C43534DU);
+    pad_to(final_payload, 16U);
+    final_payload.resize(final_payload.size() + 16U, std::byte{0U});
+
+    const std::uint32_t primary_end =
+        payload_b + static_cast<std::uint32_t>(final_payload.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0U});
+    WriteIsoText(bytes, 0U, "VUMS");
+    WriteFixtureU32(bytes, 4U, 2U);
+    WriteFixtureU32(bytes, 12U, 3U);
+    WriteFixtureU32(bytes, 16U, 1U);
+    WriteFixtureU32(bytes, 20U, 2U);
+    WriteFixtureU32(bytes, 24U, 2U);
+    WriteFixtureU32(bytes, 28U, 1U);
+    WriteFixtureU32(bytes, 80U, names_end);
+    WriteFixtureU32(bytes, 84U, materials_end);
+    WriteFixtureU32(bytes, 88U, primary_end);
+    WriteFixtureU32(bytes, 92U, payload_a);
+    WriteFixtureU32(bytes, 96U, payload_b);
+    WriteIsoText(bytes, 112U, kUnusedName);
+    WriteIsoText(bytes, 112U + kUnusedName.size() + 1U, matched_tex_name);
+
+    auto write_single_mtrl = [&](const std::size_t off, const std::uint32_t name_idx) {
+        constexpr std::uint32_t kInactive = 0xFFFFFFFFU;
+        WriteIsoText(bytes, off, "MTRL");
+        WriteFixtureU32(bytes, off + 56U, name_idx);
+        WriteFixtureU32(bytes, off + 60U, kInactive);
+        WriteFixtureU32(bytes, off + 64U, kInactive);
+        WriteFixtureU32(bytes, off + 68U, kInactive);
+        WriteFixtureU32(bytes, off + 72U, 2U);
+        WriteFixtureU32(bytes, off + 76U, kInactive);
+        WriteFixtureU32(bytes, off + 80U, kInactive);
+        WriteFixtureU32(bytes, off + 84U, kInactive);
+        WriteFixtureU32(bytes, off + 88U, 1U);
+    };
+    write_single_mtrl(first_material, 0U);
+    write_single_mtrl(second_material, 1U);
+
+    WriteFixtureU32(bytes, metadata_t + 8U, metadata_q);
+    WriteFixtureU32(bytes, metadata_t + 12U, 1U);
+    WriteFixtureU32(bytes, metadata_q + 4U, payload_a);
+    WriteFixtureU32(bytes, payload_a + 4U, payload_b + 16U);
+    WriteFixtureU32(bytes, metadata_q + 12U, primary_end - 16U);
+    WriteFixtureU32(bytes, metadata_p, primary_end - 12U);
+    WriteFixtureU32(bytes, metadata_p + 8U, primary_end - 8U);
+    WriteFixtureU32(bytes, metadata_p + 12U, primary_end - 4U);
+    std::copy(final_payload.begin(), final_payload.end(),
+        bytes.begin() + static_cast<std::ptrdiff_t>(payload_b));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5U});
+    return bytes;
+}
+
+void TestWave15JumpVertexLightingAndHighCapacityVum(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    // 28. Wave 15-2 end-to-end tests:
+    //     (W15-A) Dedicated Spacebar jump in --3d-sandbox (Space -> Jump, never Fire;
+    //             LMB/F -> Fire), grounded upward impulse, mid-air double-jump rejection,
+    //             clean landing, cover disengagement on jump, and zero-shot isolation.
+    //     (W15-B) PS2 GS V3-8 Block-2 per-vertex lighting modulation on live D3D12
+    //             (bright > shadowed non-clear luminance) and 44-texture 1:1 VUM
+    //             residency exceeding the old 36-texture / 40-mesh caps with zero leaks.
+
+    // Test W15-A: Spacebar Jump + Grounded Physics + Zero-Shot Isolation.
+    {
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(cfg.has_value(), "W15-A empty config parses cleanly");
+        if (cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                omega::runtime::ContentStartupState{}, false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(), "W15-A OmegaApp --3d-sandbox creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+
+                Check(!Access::HasInputBinding(app, omega::runtime::InputDevice::Keyboard,
+                          static_cast<std::uint16_t>(SDL_SCANCODE_SPACE),
+                          omega::app::kDebugFireAction) &&
+                          Access::HasInputBinding(app, omega::runtime::InputDevice::Keyboard,
+                              static_cast<std::uint16_t>(SDL_SCANCODE_SPACE),
+                              Access::SandboxJumpAction()) &&
+                          Access::HasInputBinding(app, omega::runtime::InputDevice::MouseButton,
+                              static_cast<std::uint16_t>(SDL_BUTTON_LEFT),
+                              omega::app::kDebugFireAction) &&
+                          Access::HasInputBinding(app, omega::runtime::InputDevice::Keyboard,
+                              static_cast<std::uint16_t>(SDL_SCANCODE_F),
+                              omega::app::kDebugFireAction),
+                    "W15-A --3d-sandbox binds Space to Jump (not Fire) while keeping LMB and F bound to Fire");
+
+                const auto initial = app.sandbox_3d_snapshot();
+                Check(initial.has_value() && initial->player_state.grounded,
+                    "W15-A player starts grounded before jump");
+                if (initial)
+                {
+                    const float spawn_z = initial->player_state.position.z;
+                    constexpr float kDt = 1.0F / 60.0F;
+
+                    auto jump_step = app.StepSandbox3D({.jump_pressed = true}, kDt);
+                    const auto after_jump = app.sandbox_3d_snapshot();
+                    Check(jump_step.has_value() && after_jump.has_value() &&
+                              after_jump->player_shots_fired == 0U &&
+                              !after_jump->player_state.grounded &&
+                              after_jump->player_state.velocity.z > 10.0F &&
+                              after_jump->player_state.position.z > spawn_z + 0.1F,
+                        "W15-A grounded jump launches player upward with zero shots fired");
+
+                    float peak_z = after_jump ? after_jump->player_state.position.z : spawn_z;
+                    bool steps_ok = true;
+                    for (int s = 0; s < 10; ++s)
+                    {
+                        if (!app.StepSandbox3D({}, kDt))
+                        {
+                            steps_ok = false;
+                            break;
+                        }
+                        if (const auto mid = app.sandbox_3d_snapshot())
+                            peak_z = std::max(peak_z, mid->player_state.position.z);
+                    }
+                    const auto before_midair_jump = app.sandbox_3d_snapshot();
+                    const auto midair_step = app.StepSandbox3D({.jump_pressed = true}, kDt);
+                    const auto after_midair_jump = app.sandbox_3d_snapshot();
+                    Check(steps_ok && midair_step.has_value() &&
+                              before_midair_jump.has_value() && after_midair_jump.has_value() &&
+                              !before_midair_jump->player_state.grounded &&
+                              !after_midair_jump->player_state.grounded &&
+                              after_midair_jump->player_state.velocity.z <
+                                  before_midair_jump->player_state.velocity.z &&
+                              after_midair_jump->player_shots_fired == 0U,
+                        "W15-A mid-air jump_pressed does not double-jump or fire");
+
+                    if (after_midair_jump)
+                        peak_z = std::max(peak_z, after_midair_jump->player_state.position.z);
+                    for (int s = 0; s < 90; ++s)
+                    {
+                        if (!app.StepSandbox3D({}, kDt))
+                        {
+                            steps_ok = false;
+                            break;
+                        }
+                        if (const auto cur = app.sandbox_3d_snapshot())
+                            peak_z = std::max(peak_z, cur->player_state.position.z);
+                    }
+                    const auto landed = app.sandbox_3d_snapshot();
+                    Check(steps_ok && landed.has_value() &&
+                              peak_z >= spawn_z + 3.0F &&
+                              landed->player_state.grounded &&
+                              std::fabs(landed->player_state.position.z - spawn_z) < 0.05F &&
+                              landed->player_shots_fired == 0U,
+                        "W15-A jump arc reaches >= +3.0 peak height and lands cleanly back on floor with zero shots");
+
+                    // Verify jump also exits tactical cover cleanly before launching.
+                    Access::SetSandboxPlayerPosition(app,
+                        omega::asset::Float3IR{.x = -18.0F, .y = 6.0F, .z = spawn_z});
+                    const auto snap_cover =
+                        app.StepSandbox3D({.toggle_cover_pressed = true}, kDt);
+                    const auto in_cover = app.sandbox_3d_snapshot();
+                    const auto cover_jump =
+                        app.StepSandbox3D({.jump_pressed = true}, kDt);
+                    const auto after_cover_jump = app.sandbox_3d_snapshot();
+                    Check(snap_cover.has_value() && in_cover.has_value() &&
+                              in_cover->player_in_cover &&
+                              cover_jump.has_value() && after_cover_jump.has_value() &&
+                              !after_cover_jump->player_in_cover &&
+                              !after_cover_jump->player_state.grounded &&
+                              after_cover_jump->player_state.velocity.z > 10.0F &&
+                              after_cover_jump->player_shots_fired == 0U,
+                        "W15-A jumping while in cover disengages cover cleanly and launches upward");
+                }
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + 2U ==
+                              gpu_before.textures.resident_slots,
+                    "W15-A teardown releases 100% of GPU meshes and textures cleanly");
+            }
+        }
+    }
+
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-w15-2-vum-lit-44tex-" + std::to_string(stamp));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(work_dir, dir_ec);
+    Check(!dir_ec, "W15-B temp directory creates cleanly");
+    if (dir_ec)
+        return;
+
+    // Test W15-B1: PS2 GS V3-8 Block-2 vertex lighting modulation (bright vs shadowed).
+    {
+        auto render_vum_lit_iso = [&](const std::string_view tag,
+                                      const std::array<std::uint8_t, 3> gs_rgb,
+                                      double& out_avg_luma,
+                                      std::size_t& out_non_clear) -> bool {
+            const std::vector<std::byte> col0 = MakeIsoWalkableFloorCol(40.0F, 0.0F);
+            const std::vector<std::byte> col1 = MakeIsoWalkableFloorCol(30.0F, 0.0F);
+            const std::vector<std::byte> vum0 = MakeIsoVumMaterialMatchedUsn1Ps2GsColored(
+                "TEX_A.TGA", -40.0F, 0.0F, -40.0F, 40.0F, gs_rgb);
+            const std::vector<std::byte> vum1 = MakeIsoVumMaterialMatchedUsn1Ps2GsColored(
+                "TEX_B.TGA", 0.0F, 40.0F, -40.0F, 40.0F, gs_rgb);
+
+            const std::array<IsoHogMember, 2U> cell0_members{
+                IsoHogMember{.name = "CELL0.VUM", .payload = vum0},
+                IsoHogMember{.name = "FLOOR0.COL", .payload = col0},
+            };
+            const std::array<IsoHogMember, 2U> cell1_members{
+                IsoHogMember{.name = "CELL1.VUM", .payload = vum1},
+                IsoHogMember{.name = "FLOOR1.COL", .payload = col1},
+            };
+            const std::vector<std::byte> cell0_hog = MakeIsoMultiMemberHog(cell0_members, 11U);
+            const std::vector<std::byte> cell1_hog = MakeIsoMultiMemberHog(cell1_members, 11U);
+            const std::array<IsoHogMember, 2U> data_members{
+                IsoHogMember{.name = "CELL0.HOG", .payload = cell0_hog},
+                IsoHogMember{.name = "CELL1.HOG", .payload = cell1_hog},
+            };
+            const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+            const std::vector<std::byte> pop_bytes =
+                MakeIsoMultiCellPopWithObjects({"CELL0.VUM", "CELL1.VUM"});
+
+            const std::vector<std::byte> tdx_a = MakeIsoSwizzledIndexed8Tdx32x32();
+            const std::vector<std::byte> tdx_b = MakeIsoSwizzledIndexed4Tdx32x32();
+            const std::array<IsoHogMember, 2U> tex_members{
+                IsoHogMember{.name = "TEX_A.TDX", .payload = tdx_a},
+                IsoHogMember{.name = "TEX_B.TDX", .payload = tdx_b},
+            };
+            const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+            const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+
+            SyntheticIsoDir iso_root{
+                .name = "",
+                .files = {
+                    SyntheticIsoFile{
+                        .name = "SYSTEM.CNF",
+                        .payload = IsoBytes(
+                            "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                    },
+                    SyntheticIsoFile{
+                        .name = "SCUS_972.64",
+                        .payload = IsoBytes("synthetic boot placeholder"),
+                    },
+                },
+                .subdirs = {
+                    SyntheticIsoDir{
+                        .name = "GAMEDATA",
+                        .files = {},
+                        .subdirs = {
+                            SyntheticIsoDir{
+                                .name = "MINSK",
+                                .files = {
+                                    SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                                    SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                                    SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                                    SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                                },
+                                .subdirs = {},
+                            },
+                        },
+                    },
+                },
+            };
+
+            const std::filesystem::path iso_path =
+                work_dir / ("synthetic_w15b_" + std::string(tag) + ".iso");
+            if (!WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)))
+                return false;
+
+            omega::runtime::LaunchOptions start_opts{};
+            start_opts.data_root = iso_path;
+            start_opts.level_code = "MINSK";
+            auto started = omega::runtime::StartContent(start_opts);
+            auto cfg = omega::runtime::ParseConfigText("");
+            if (!started || !cfg)
+                return false;
+
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            if (!created)
+                return false;
+
+            auto app = std::move(*created);
+            const auto gpu_before = Access::HostGpuSnapshot(app);
+            const auto snap = app.sandbox_3d_snapshot();
+            const bool snap_ok = snap.has_value() &&
+                                 snap->uses_loaded_level_geometry &&
+                                 snap->uses_provisional_vum_visual_meshes &&
+                                 snap->uses_vum_vertex_lighting &&
+                                 snap->loaded_level_texture_count == 2U &&
+                                 snap->player_state.grounded;
+
+            auto run2 = app.Run(2, -1,
+                omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+            auto frame = Access::CaptureCurrentFrame(app);
+            bool frame_ok = run2.has_value() && run2->rendered_frames == 2 &&
+                            frame.has_value() && !frame->empty();
+            if (frame_ok)
+            {
+                out_non_clear = CountNonClearPixels(*frame);
+                out_avg_luma = AverageNonClearLuminance(*frame);
+            }
+
+            Access::ReleaseDiagnosticScene(app);
+            const auto gpu_after = Access::HostGpuSnapshot(app);
+            const bool leak_free =
+                Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                gpu_after.textures.resident_slots + 3U ==
+                    gpu_before.textures.resident_slots;
+            return snap_ok && frame_ok && leak_free;
+        };
+
+        double bright_luma = 0.0;
+        double dim_luma = 0.0;
+        std::size_t bright_non_clear = 0U;
+        std::size_t dim_non_clear = 0U;
+        const bool bright_ok = render_vum_lit_iso(
+            "bright", std::array<std::uint8_t, 3>{128U, 128U, 128U},
+            bright_luma, bright_non_clear);
+        const bool dim_ok = render_vum_lit_iso(
+            "shadowed", std::array<std::uint8_t, 3>{12U, 12U, 12U},
+            dim_luma, dim_non_clear);
+        Check(bright_ok && dim_ok &&
+                  bright_non_clear > 0U && dim_non_clear > 0U &&
+                  bright_luma > dim_luma + 10.0,
+            "W15-B1 PS2 GS Block-2 VUM vertex colors modulate live D3D12 luminance (bright > shadowed) with zero GPU leaks");
+    }
+
+    // Test W15-B2: 44-Texture 1:1 High-Capacity VUM ISO (exceeds old 36-texture / 40-mesh caps).
+    {
+        constexpr std::size_t kTextureCount = 44U;
+        constexpr std::size_t kGridCols = 11U;
+        constexpr float kTileSize = 8.0F;
+
+        const std::vector<std::byte> base_tdx = MakeIsoSwizzledIndexed4Tdx32x32();
+        const std::vector<std::byte> col_full = MakeIsoWalkableFloorCol(48.0F, 0.0F);
+        const std::vector<std::byte> col_tile = MakeIsoWalkableFloorCol(12.0F, 0.0F);
+
+        std::vector<std::string> vum_names;
+        std::vector<std::string> cell_hog_names;
+        std::vector<std::vector<std::byte>> cell_hog_payloads;
+        std::vector<std::string> tex_names;
+        vum_names.reserve(kTextureCount);
+        cell_hog_names.reserve(kTextureCount);
+        cell_hog_payloads.reserve(kTextureCount);
+        tex_names.reserve(kTextureCount);
+
+        for (std::size_t idx = 0U; idx < kTextureCount; ++idx)
+        {
+            const std::string suffix =
+                (idx < 10U ? "0" : "") + std::to_string(idx);
+            const std::string vum_name = "CELL" + suffix + ".VUM";
+            const std::string col_name = "FLR" + suffix + ".COL";
+            const std::string hog_name = "CELL" + suffix + ".HOG";
+            const std::string tga_name = "TEX_" + suffix + ".TGA";
+            const std::string tdx_name = "TEX_" + suffix + ".TDX";
+
+            const std::size_t col_i = idx % kGridCols;
+            const std::size_t row_i = idx / kGridCols;
+            const float x0 = (static_cast<float>(col_i) - 5.5F) * kTileSize;
+            const float x1 = x0 + kTileSize;
+            const float y0 = (static_cast<float>(row_i) - 2.0F) * kTileSize;
+            const float y1 = y0 + kTileSize;
+
+            const std::vector<std::byte> vum_bytes =
+                MakeIsoVumMaterialMatchedUsn1Ps2GsColored(
+                    tga_name, x0, x1, y0, y1,
+                    std::array<std::uint8_t, 3>{112U, 112U, 112U});
+            const std::array<IsoHogMember, 2U> cell_members{
+                IsoHogMember{.name = vum_name, .payload = vum_bytes},
+                IsoHogMember{
+                    .name = col_name,
+                    .payload = (idx == 0U) ? col_full : col_tile,
+                },
+            };
+            cell_hog_payloads.push_back(MakeIsoMultiMemberHog(cell_members, 11U));
+            vum_names.push_back(vum_name);
+            cell_hog_names.push_back(hog_name);
+            tex_names.push_back(tdx_name);
+        }
+
+        std::vector<IsoHogMember> data_members;
+        std::vector<IsoHogMember> tex_members;
+        data_members.reserve(kTextureCount);
+        tex_members.reserve(kTextureCount);
+        for (std::size_t idx = 0U; idx < kTextureCount; ++idx)
+        {
+            data_members.push_back(IsoHogMember{
+                .name = cell_hog_names[idx],
+                .payload = cell_hog_payloads[idx],
+            });
+            tex_members.push_back(IsoHogMember{
+                .name = tex_names[idx],
+                .payload = base_tdx,
+            });
+        }
+        const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+        const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+        const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+        const std::vector<std::byte> pop_bytes =
+            MakeIsoMultiCellPopWithObjectsSpan(vum_names);
+
+        SyntheticIsoDir iso_root{
+            .name = "",
+            .files = {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = IsoBytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = IsoBytes("synthetic boot placeholder"),
+                },
+            },
+            .subdirs = {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs = {
+                        SyntheticIsoDir{
+                            .name = "MINSK",
+                            .files = {
+                                SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                                SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                                SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                                SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                            },
+                            .subdirs = {},
+                        },
+                    },
+                },
+            },
+        };
+
+        const std::filesystem::path iso_path = work_dir / "synthetic_w15b_44tex_vum.iso";
+        Check(WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)),
+            "W15-B2 44-texture high-capacity VUM ISO9660 image writes cleanly");
+
+        omega::runtime::LaunchOptions start_opts{};
+        start_opts.data_root = iso_path;
+        start_opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(start_opts);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(started.has_value() && cfg.has_value(),
+            "W15-B2 44-texture VUM ISO StartContent and config initialize cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateSandbox(std::move(*cfg), settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(),
+                "W15-B2 OmegaApp --3d-sandbox boots 44-texture 1:1 VUM world with default pool configs");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                const auto snap = app.sandbox_3d_snapshot();
+                Check(snap.has_value() &&
+                          snap->uses_loaded_level_geometry &&
+                          snap->uses_provisional_vum_visual_meshes &&
+                          snap->uses_vum_vertex_lighting &&
+                          snap->loaded_level_texture_count == kTextureCount &&
+                          snap->level_mesh_count == kTextureCount &&
+                          snap->player_state.grounded,
+                    "W15-B2 sandbox loads all 44 distinct TDX textures into 44 1:1 VUM batches (> old 36/40 cap)");
+
+                auto run2 = app.Run(2, -1,
+                    omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                const auto& draw_list = Access::ActiveMeshDrawList(app);
+                const auto cmds = draw_list.commands();
+                std::vector<omega::runtime::RenderTextureHandle> unique_textures;
+                unique_textures.reserve(kTextureCount);
+                bool all_valid = cmds.size() >= kTextureCount;
+                for (std::size_t i = 0U; all_valid && i < kTextureCount; ++i)
+                {
+                    if (!cmds[i].texture.valid())
+                    {
+                        all_valid = false;
+                        break;
+                    }
+                    if (std::find(unique_textures.begin(), unique_textures.end(),
+                            cmds[i].texture) == unique_textures.end())
+                    {
+                        unique_textures.push_back(cmds[i].texture);
+                    }
+                }
+                auto frame = Access::CaptureCurrentFrame(app);
+                Check(run2.has_value() && run2->rendered_frames == 2 &&
+                          all_valid && unique_textures.size() == kTextureCount &&
+                          frame.has_value() && !frame->empty() &&
+                          CountNonClearPixels(*frame) > 0U,
+                    "W15-B2 ActiveMeshDrawList binds 44 distinct GPU texture handles and live D3D12 frame is non-clear");
+
+                Access::ReleaseDiagnosticScene(app);
+                const auto gpu_after = Access::HostGpuSnapshot(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          gpu_after.textures.resident_slots + (kTextureCount + 1U) ==
+                              gpu_before.textures.resident_slots,
+                    "W15-B2 teardown releases all 44 VUM GPU meshes and 44 TDX + 1 HUD textures with zero leaks");
             }
         }
     }
@@ -6623,6 +7348,7 @@ int main()
     TestSyntheticIsoAndCookedLevelLiveAssets(settings);
     TestWave13AllCellBatchingAndPsmct32IsoTextures(settings);
     TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(settings);
+    TestWave15JumpVertexLightingAndHighCapacityVum(settings);
 
     if (failures != 0)
     {

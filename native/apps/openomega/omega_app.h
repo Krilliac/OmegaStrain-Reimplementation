@@ -47,6 +47,7 @@
 #include "omega/runtime/launch_options.h"
 #include "omega/runtime/log_service.h"
 #include "omega/runtime/render_draw_list.h"
+#include "omega/runtime/render_frame_packet.h"
 #include "omega/runtime/render_mesh_draw_list.h"
 #include "omega/runtime/render_texture.h"
 #include "omega/runtime/runtime_settings.h"
@@ -103,6 +104,7 @@ struct Sandbox3DInput
     bool throw_pressed = false;
     bool toggle_cover_pressed = false;
     std::optional<gameplay::LoadoutSlot> select_slot{};
+    bool jump_pressed = false;
 };
 
 // Owned diagnostic snapshot of the project-authored --3d-sandbox simulation.
@@ -218,6 +220,7 @@ struct Sandbox3DSnapshot
     std::uint32_t provisional_visual_decoded_cells = 0U;
     std::uint32_t provisional_visual_total_cells = 0U;
     bool uses_provisional_vum_visual_meshes = false;
+    bool uses_vum_vertex_lighting = false;
     std::uint32_t provisional_pop_npc_spawn_count = 0U;
     std::uint32_t provisional_pop_nav_node_count = 0U;
     std::uint64_t completed_steps = 0U;
@@ -400,6 +403,7 @@ private:
     static constexpr std::uint32_t kSandboxRestoreCheckpointAction = 33U;
     static constexpr std::uint32_t kSandboxToggleCoverAction = 34U;
     static constexpr std::uint32_t kToggleTelemetryHudAction = 35U;
+    static constexpr std::uint32_t kSandboxJumpAction = 36U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -597,7 +601,7 @@ private:
     RefreshDiagnosticActorDrawList(
         const std::optional<runtime::PointerPositionQ16>& pointer_position);
     [[nodiscard]] const runtime::RenderDrawList& CurrentFrontEndDrawList() const noexcept;
-    [[nodiscard]] runtime::RenderMeshDrawList CurrentFrontEndMeshDrawList() const noexcept;
+    [[nodiscard]] const runtime::RenderMeshDrawList& CurrentFrontEndMeshDrawList() const noexcept;
     [[nodiscard]] runtime::RenderClearColorRgba8 CurrentRenderClearColor() const noexcept;
 
     using ProfileActiveDrawListMatrix =
@@ -659,13 +663,13 @@ private:
         static constexpr std::size_t kMaximumSandboxTriggers = 8U;
         static constexpr std::size_t kMaxVisibleSandboxProjectiles = 8U;
         static constexpr std::size_t kMaximumSandboxRemotePeers = 3U;
-        static constexpr std::size_t kMaximumSandboxLevelTextures = 36U;
+        static constexpr std::size_t kMaximumSandboxLevelTextures = 480U;
         static constexpr std::size_t kSandboxDynamicMeshReserve =
             1U + kMaximumSandboxNpcs + kMaximumSandboxTriggers +
             kMaxVisibleSandboxProjectiles + kMaximumSandboxRemotePeers;
         static constexpr std::size_t kMaximumSandboxEnvironmentMeshes =
             runtime::kMaximumRenderMeshDrawsPerFrame - kSandboxDynamicMeshReserve;
-        static_assert(kMaximumSandboxLevelTextures <= 255U);
+        static_assert(kMaximumSandboxLevelTextures <= 65535U);
         static_assert(kMaximumSandboxEnvironmentMeshes >= kMaximumSandboxLevelTextures);
 
         Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
@@ -787,9 +791,13 @@ private:
         std::array<runtime::RenderMeshColorRgba8,
             runtime::kMaximumRenderMeshDrawsPerFrame>
             environment_colors{};
-        std::array<std::uint8_t, runtime::kMaximumRenderMeshDrawsPerFrame>
+        std::array<std::uint16_t, runtime::kMaximumRenderMeshDrawsPerFrame>
             environment_texture_indices{};
         std::size_t environment_mesh_count = 0U;
+        // Retained per-frame draw-command scratch pre-reserved to
+        // kMaximumRenderMeshDrawsPerFrame at scene creation so draw-list
+        // rebuilds avoid 60+ KB stack frames and perform zero per-frame allocations.
+        std::vector<runtime::RenderMeshDrawCommand> draw_command_scratch{};
 
         runtime::RenderTextureHandle environment_texture_handle{};
         std::array<runtime::RenderTextureHandle, kMaximumSandboxLevelTextures>
@@ -880,6 +888,7 @@ private:
         std::uint32_t provisional_visual_decoded_cells = 0U;
         std::uint32_t provisional_visual_total_cells = 0U;
         bool uses_provisional_vum_visual_meshes = false;
+        bool uses_vum_vertex_lighting = false;
         std::uint32_t provisional_pop_npc_spawn_count = 0U;
         std::uint32_t provisional_pop_nav_node_count = 0U;
         runtime::CookedGenerationId cooked_cache_generation = 0U;
@@ -898,7 +907,15 @@ private:
         asset::SceneCameraIR camera;
         runtime::RenderMeshDrawList environment_draw_list;
         runtime::RenderMeshDrawList draw_list;
+        // Heap-owned staging draw list used by transactional canonical-viewer
+        // camera updates so two 60+ KB RenderMeshDrawList values never stack on
+        // the caller's frame.
+        runtime::RenderMeshDrawList staged_draw_list_scratch;
         runtime::RenderDrawList overlay_draw_list;
+        // Heap-owned command scratch pre-sized in BuildDiagnosticScenePresentation
+        // so canonical camera/actor draw-list rebuilds avoid 60+ KB stack frames
+        // and stay allocation-free in steady state.
+        std::vector<runtime::RenderMeshDrawCommand> draw_command_scratch{};
         std::optional<Sandbox3DState> sandbox;
     };
 
@@ -966,6 +983,10 @@ private:
         BriefingRoomSession briefing_room_session{};
         InteractiveControlsEditor controls_editor{};
         std::optional<std::filesystem::path> resolved_input_profile_path{};
+        // Heap-owned per-frame packet scratch allocated once at startup so
+        // RunLoop keeps the 60+ KB RenderFramePacket off the call stack while
+        // preserving zero per-frame heap allocations.
+        runtime::RenderFramePacket render_frame_packet_scratch{};
     };
 
     // [game/main/render thread, startup] Validates the complete scene-to-command projection before

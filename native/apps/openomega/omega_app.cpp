@@ -2220,6 +2220,45 @@ TryExpandTextureForSandbox(const asset::TextureStorageIR& storage)
            tex.rgba8_pixels[last_off + 2U] == b0;
 }
 
+// Project-authored diagnostic CRT-gamma ambient lift for provisional PS2 GS
+// VUM per-vertex colors (0..1 domain). Preserves RGB tint and dark/bright
+// contrast without crushing shadowed indoor geometry on sRGB desktop displays.
+[[nodiscard]] asset::Float3IR LiftDiagnosticVertexLightingColor(
+    const asset::Float3IR& raw) noexcept
+{
+    const auto lift = [](const float v) noexcept -> float {
+        if (!std::isfinite(v))
+            return 1.0F;
+        const float clamped = std::clamp(v, 0.0F, 1.5F);
+        return std::clamp(std::sqrt(clamped) * 0.92F + 0.14F, 0.0F, 1.25F);
+    };
+    return asset::Float3IR{
+        .x = lift(raw.x),
+        .y = lift(raw.y),
+        .z = lift(raw.z),
+    };
+}
+
+// Validates and assigns a RenderMeshDrawList in a dedicated leaf stack frame so
+// callers that update multiple draw lists or call into GPU drivers do not keep
+// 60+ KB RenderMeshDrawList temporaries resident on their stack under Debug /Od.
+[[nodiscard]] std::expected<void, std::string> AssignValidatedRenderMeshDrawList(
+    runtime::RenderMeshDrawList& target,
+    const std::span<const runtime::RenderMeshDrawCommand> commands,
+    const std::string_view error_prefix)
+{
+    auto created = runtime::RenderMeshDrawList::Create(commands);
+    if (!created)
+    {
+        return std::unexpected(
+            std::string(error_prefix) +
+            std::string(runtime::RenderMeshDrawListErrorCodeName(
+                created.error().code)));
+    }
+    target = std::move(*created);
+    return {};
+}
+
 [[nodiscard]] std::optional<asset::Float3IR> TransformPointByRowMajorMatrix(
     const asset::Matrix4x4IR& m, const asset::Float3IR& p) noexcept
 {
@@ -2302,8 +2341,16 @@ OmegaApp::BuildDiagnosticScenePresentation(
             std::string{"diagnostic scene exceeds renderer command capacity"});
     }
 
-    std::array<asset::Matrix4x4IR,
-        runtime::kMaximumRenderMeshDrawsPerFrame> object_to_clip{};
+    std::vector<asset::Matrix4x4IR> object_to_clip;
+    try
+    {
+        object_to_clip.resize(scene.mesh_instances.size());
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string{"diagnostic scene transform scratch allocation failed"});
+    }
     for (std::size_t instance_index = 0U;
          instance_index < scene.mesh_instances.size(); ++instance_index)
     {
@@ -2389,8 +2436,16 @@ OmegaApp::BuildDiagnosticScenePresentation(
     const bool use_shaded_surface =
         box_project_uvs && surface_texture.valid() &&
         raster_mode == runtime::RenderMeshRasterMode::Fill;
-    std::array<runtime::RenderMeshDrawCommand,
-        runtime::kMaximumRenderMeshDrawsPerFrame> commands{};
+    try
+    {
+        presentation->draw_command_scratch.resize(scene.mesh_instances.size() + 1U);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string{"diagnostic scene draw-command scratch allocation failed"});
+    }
+    auto& commands = presentation->draw_command_scratch;
     for (std::size_t instance_index = 0U;
          instance_index < scene.mesh_instances.size(); ++instance_index)
     {
@@ -2417,18 +2472,16 @@ OmegaApp::BuildDiagnosticScenePresentation(
                                           : runtime::RenderTextureHandle{},
         };
     }
-    auto created_environment_draw_list = runtime::RenderMeshDrawList::Create(
+    auto created_environment_draw_list = AssignValidatedRenderMeshDrawList(
+        presentation->environment_draw_list,
         std::span<const runtime::RenderMeshDrawCommand>{
-            commands.data(), scene.mesh_instances.size()});
+            commands.data(), scene.mesh_instances.size()},
+        "diagnostic scene draw-list creation failed: ");
     if (!created_environment_draw_list)
     {
-        return std::unexpected("diagnostic scene draw-list creation failed: " +
-                               std::string(runtime::RenderMeshDrawListErrorCodeName(
-                                   created_environment_draw_list.error().code)));
+        return std::unexpected(std::move(created_environment_draw_list.error()));
     }
     presentation->environment_command_count = scene.mesh_instances.size();
-    presentation->environment_draw_list =
-        std::move(*created_environment_draw_list);
 
     auto uploaded_actor = host.UploadRenderMesh(*actor_mesh);
     if (!uploaded_actor)
@@ -2444,16 +2497,15 @@ OmegaApp::BuildDiagnosticScenePresentation(
         .color = kDiagnosticActorMeshColor,
         .raster_mode = runtime::RenderMeshRasterMode::Fill,
     };
-    auto created_draw_list = runtime::RenderMeshDrawList::Create(
+    auto created_draw_list = AssignValidatedRenderMeshDrawList(
+        presentation->draw_list,
         std::span<const runtime::RenderMeshDrawCommand>{
-            commands.data(), scene.mesh_instances.size() + 1U});
+            commands.data(), scene.mesh_instances.size() + 1U},
+        "diagnostic scene draw-list creation failed: ");
     if (!created_draw_list)
     {
-        return std::unexpected("diagnostic scene draw-list creation failed: " +
-                               std::string(runtime::RenderMeshDrawListErrorCodeName(
-                                   created_draw_list.error().code)));
+        return std::unexpected(std::move(created_draw_list.error()));
     }
-    presentation->draw_list = std::move(*created_draw_list);
     rollback.Dismiss();
     return std::expected<std::unique_ptr<DiagnosticScenePresentation>, std::string>{
         std::in_place, std::move(presentation)};
@@ -2582,13 +2634,15 @@ struct OmegaApp::LoadedLevelSandboxAssets
     {
         std::vector<asset::Float3IR> positions;
         std::vector<std::array<float, 2>> uvs;
+        std::vector<asset::Float3IR> vertex_colors;
         std::vector<std::uint32_t> indices;
-        std::uint8_t texture_slot = 0U;
+        std::uint16_t texture_slot = 0U;
     };
 
     std::vector<content::OwnedRgba8Texture> environment_textures;
     std::vector<asset::MonoPcm16IR> audio_clips;
     std::vector<BatchedVisualMesh> vum_render_batches;
+    bool vum_has_vertex_lighting = false;
     std::uint32_t vum_matched_texture_count = 0U;
     std::uint32_t vum_matched_mesh_count = 0U;
     std::uint32_t vum_rendered_cell_count = 0U;
@@ -2740,6 +2794,8 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                             v_count * static_cast<std::uint64_t>(sizeof(asset::Float3IR)) +
                             static_cast<std::uint64_t>(mesh.uvs.size()) *
                                 static_cast<std::uint64_t>(sizeof(std::array<float, 2>)) +
+                            static_cast<std::uint64_t>(mesh.colors.size()) *
+                                static_cast<std::uint64_t>(sizeof(asset::Float3IR)) +
                             i_count * static_cast<std::uint64_t>(sizeof(std::uint32_t)) +
                             static_cast<std::uint64_t>(mesh.material_name.size());
                         if (mesh.texture_index.has_value())
@@ -2812,7 +2868,7 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                         });
 
                     std::vector<content::OwnedRgba8Texture> matched_textures;
-                    std::unordered_map<std::size_t, std::uint8_t> store_to_slot;
+                    std::unordered_map<std::size_t, std::uint16_t> store_to_slot;
                     std::vector<SmallMatchedTexture> small_matched;
                     matched_textures.reserve(std::min<std::size_t>(
                         ranked_textures.size(),
@@ -2837,7 +2893,7 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                         if (expanded->width >= 32U && expanded->height >= 32U)
                         {
                             const auto slot =
-                                static_cast<std::uint8_t>(matched_textures.size());
+                                static_cast<std::uint16_t>(matched_textures.size());
                             store_to_slot.emplace(entry.store_index, slot);
                             matched_textures.push_back(std::move(*expanded));
                         }
@@ -2858,7 +2914,7 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                             break;
                         }
                         const auto slot =
-                            static_cast<std::uint8_t>(matched_textures.size());
+                            static_cast<std::uint16_t>(matched_textures.size());
                         store_to_slot.emplace(small_entry.store_index, slot);
                         matched_textures.push_back(std::move(small_entry.texture));
                     }
@@ -2877,7 +2933,7 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                             {
                                 continue;
                             }
-                            std::uint8_t slot = 0U;
+                            std::uint16_t slot = 0U;
                             if (mesh.texture_index.has_value())
                             {
                                 const auto it = store_to_slot.find(*mesh.texture_index);
@@ -2887,7 +2943,7 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                                 }
                                 else
                                 {
-                                    slot = static_cast<std::uint8_t>(
+                                    slot = static_cast<std::uint16_t>(
                                         *mesh.texture_index % slot_count);
                                 }
                             }
@@ -2929,13 +2985,15 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                             non_empty_buckets > 0U &&
                             non_empty_buckets <=
                                 Sandbox3DState::kMaximumSandboxEnvironmentMeshes;
+                        bool any_vertex_colors = false;
 
                         for (std::size_t s = 0U; s < slot_count && batching_ok; ++s)
                         {
                             if (buckets[s].empty())
                                 continue;
                             LoadedLevelSandboxAssets::BatchedVisualMesh current{};
-                            current.texture_slot = static_cast<std::uint8_t>(s);
+                            current.texture_slot = static_cast<std::uint16_t>(s);
+                            bool batch_has_colors = false;
 
                             for (const content::OwnedTexturedMeshGeometry* const mesh_ptr :
                                  buckets[s])
@@ -2964,10 +3022,13 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                                 {
                                     if (extra_split_budget > 0U)
                                     {
+                                        if (!batch_has_colors)
+                                            current.vertex_colors.clear();
                                         batches.push_back(std::move(current));
                                         --extra_split_budget;
                                         current = LoadedLevelSandboxAssets::BatchedVisualMesh{};
-                                        current.texture_slot = static_cast<std::uint8_t>(s);
+                                        current.texture_slot = static_cast<std::uint16_t>(s);
+                                        batch_has_colors = false;
                                     }
                                     else if (exceeds_hard_pos || exceeds_hard_idx)
                                     {
@@ -2982,6 +3043,22 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                                     mesh.positions.begin(), mesh.positions.end());
                                 current.uvs.insert(current.uvs.end(),
                                     mesh.uvs.begin(), mesh.uvs.end());
+                                current.vertex_colors.reserve(current.vertex_colors.size() + mp);
+                                if (mesh.colors.size() == mp)
+                                {
+                                    any_vertex_colors = true;
+                                    batch_has_colors = true;
+                                    for (const asset::Float3IR& raw_color : mesh.colors)
+                                    {
+                                        current.vertex_colors.push_back(
+                                            LiftDiagnosticVertexLightingColor(raw_color));
+                                    }
+                                }
+                                else
+                                {
+                                    current.vertex_colors.insert(current.vertex_colors.end(), mp,
+                                        asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F});
+                                }
                                 current.indices.reserve(current.indices.size() + mi);
                                 for (const std::uint32_t local_idx : mesh.indices)
                                 {
@@ -2999,6 +3076,8 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                             if (batching_ok &&
                                 !current.positions.empty() && !current.indices.empty())
                             {
+                                if (!batch_has_colors)
+                                    current.vertex_colors.clear();
                                 batches.push_back(std::move(current));
                             }
                         }
@@ -3009,6 +3088,7 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                         {
                             result->environment_textures = std::move(matched_textures);
                             result->vum_render_batches = std::move(batches);
+                            result->vum_has_vertex_lighting = any_vertex_colors;
                             result->vum_matched_texture_count =
                                 static_cast<std::uint32_t>(
                                     result->environment_textures.size());
@@ -3105,6 +3185,8 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
                         std::to_string(result->vum_matched_texture_count) +
                         " vum_matched_meshes=" +
                         std::to_string(result->vum_matched_mesh_count) +
+                        " vum_vertex_lit=" +
+                        (result->vum_has_vertex_lighting ? "yes" : "no") +
                         " provisional_pop_npcs=" +
                         std::to_string(result->provisional_pop_npc_spawn_count) +
                         " provisional_pop_nav_nodes=" +
@@ -3203,7 +3285,17 @@ OmegaApp::BuildSandbox3DScenePresentation(
         .move_speed = 24.0F,
         .walkable_normal_dot = 0.5F,
         .resolve_iterations = 4U,
+        .jump_speed = 16.0F,
     };
+    try
+    {
+        sandbox.draw_command_scratch.reserve(runtime::kMaximumRenderMeshDrawsPerFrame);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string{"3D sandbox draw-command scratch allocation failed"});
+    }
     sandbox.player_health = gameplay::HealthState{.hitpoints = 100.0F, .alive = true};
     sandbox.player_weapon_params = gameplay::WeaponParams{
         .damage = 12.0F,
@@ -3503,7 +3595,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
     // Upload the mandatory compact project-authored 2D HUD + 4-band actor
     // Lambertian palette atlas (448x64 RGBA8) FIRST so its GPU texture slot and
     // logical byte budget are reserved before optional primary/extra level
-    // textures (0..35) are uploaded. Initial HUD text and actor palette rows are
+    // textures (0..479) are uploaded. Initial HUD text and actor palette rows are
     // rasterized and pushed in-place via UpdateRgba8Texture once state is ready.
     try
     {
@@ -3531,7 +3623,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
 
     // Upload expanded level/cooked RGBA8 texture(s) when available (failing soft to
     // the 16x16 procedural checker if the primary texture upload fails, and failing
-    // soft on optional extra textures 1..35), otherwise upload the bounded 16x16
+    // soft on optional extra textures 1..479), otherwise upload the bounded 16x16
     // RGBA8 project-authored dev-checker albedo texture once for textured UV 3D
     // environment rendering (fail-soft to flat if DXIL unavailable).
     {
@@ -3680,7 +3772,9 @@ OmegaApp::BuildSandbox3DScenePresentation(
                      loaded_assets->vum_render_batches)
                 {
                     if (batch.positions.empty() || batch.indices.empty() ||
-                        batch.uvs.size() != batch.positions.size())
+                        batch.uvs.size() != batch.positions.size() ||
+                        (!batch.vertex_colors.empty() &&
+                         batch.vertex_colors.size() != batch.positions.size()))
                     {
                         all_vum_uploaded = false;
                         break;
@@ -3689,6 +3783,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                         .positions = batch.positions,
                         .triangle_indices = batch.indices,
                         .uvs = batch.uvs,
+                        .vertex_colors = batch.vertex_colors,
                     });
                     if (!uploaded)
                     {
@@ -3706,7 +3801,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     sandbox.environment_mesh_handles[slot] = *uploaded;
                     sandbox.environment_local_to_world[slot] = kIdentityMatrix;
                     sandbox.environment_colors[slot] = kSandboxLevelMeshColor;
-                    sandbox.environment_texture_indices[slot] = static_cast<std::uint8_t>(
+                    sandbox.environment_texture_indices[slot] = static_cast<std::uint16_t>(
                         std::min<std::size_t>(
                             static_cast<std::size_t>(batch.texture_slot),
                             total_tex_count - 1U));
@@ -3716,6 +3811,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     sandbox.environment_mesh_count > env_count_before)
                 {
                     sandbox.uses_provisional_vum_visual_meshes = true;
+                    sandbox.uses_vum_vertex_lighting = loaded_assets->vum_has_vertex_lighting;
                     sandbox.loaded_level_rendered_cell_count = std::min<std::uint32_t>(
                         loaded_assets->vum_rendered_cell_count,
                         sandbox.loaded_level_cell_count);
@@ -3749,11 +3845,13 @@ OmegaApp::BuildSandbox3DScenePresentation(
                         sandbox.environment_texture_indices[sandbox.environment_mesh_count] = 0U;
                     }
                     sandbox.uses_provisional_vum_visual_meshes = false;
+                    sandbox.uses_vum_vertex_lighting = false;
                 }
             }
 
+            constexpr std::size_t kColDirectUploadCellThreshold = 40U;
             if (!uploaded_vum_world &&
-                non_empty_cells.size() <= kMaximumSandboxEnvironmentMeshes)
+                non_empty_cells.size() <= kColDirectUploadCellThreshold)
             {
                 for (const runtime::CanonicalLevelSceneCell* const cell_ptr : non_empty_cells)
                 {
@@ -3781,8 +3879,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     sandbox.environment_colors[slot] = kSandboxLevelMeshColor;
                     sandbox.environment_texture_indices[slot] =
                         total_tex_count > 0U
-                            ? static_cast<std::uint8_t>(slot % total_tex_count)
-                            : std::uint8_t{0U};
+                            ? static_cast<std::uint16_t>(slot % total_tex_count)
+                            : std::uint16_t{0U};
                     ++sandbox.environment_mesh_count;
                     ++sandbox.loaded_level_rendered_cell_count;
                 }
@@ -3834,8 +3932,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     sandbox.environment_colors[slot] = kSandboxLevelMeshColor;
                     sandbox.environment_texture_indices[slot] =
                         total_tex_count > 0U
-                            ? static_cast<std::uint8_t>(slot % total_tex_count)
-                            : std::uint8_t{0U};
+                            ? static_cast<std::uint16_t>(slot % total_tex_count)
+                            : std::uint16_t{0U};
                     ++sandbox.environment_mesh_count;
                     sandbox.loaded_level_rendered_cell_count += batch_cell_count;
                     merged_positions.clear();
@@ -4469,9 +4567,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
         .view_to_clip = *view_to_clip,
     };
 
-    std::array<runtime::RenderMeshDrawCommand,
-        runtime::kMaximumRenderMeshDrawsPerFrame> commands{};
-    std::size_t command_count = 0U;
+    auto& commands = sandbox.draw_command_scratch;
+    commands.clear();
     for (std::size_t i = 0U; i < sandbox.environment_mesh_count; ++i)
     {
         const auto composed = runtime::ComposeObjectToClip(
@@ -4481,7 +4578,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
             return std::unexpected(
                 std::string{"3D sandbox environment transform is non-finite"});
         }
-        const std::uint8_t tex_idx = sandbox.environment_texture_indices[i];
+        const std::uint16_t tex_idx = sandbox.environment_texture_indices[i];
         const runtime::RenderTextureHandle draw_tex =
             (tex_idx > 0U &&
              static_cast<std::size_t>(tex_idx - 1U) <
@@ -4490,13 +4587,13 @@ OmegaApp::BuildSandbox3DScenePresentation(
                  .valid())
                 ? sandbox.extra_environment_texture_handles[static_cast<std::size_t>(tex_idx - 1U)]
                 : sandbox.environment_texture_handle;
-        commands[command_count++] = runtime::RenderMeshDrawCommand{
+        commands.push_back(runtime::RenderMeshDrawCommand{
             .mesh = sandbox.environment_mesh_handles[i],
             .object_to_clip = *composed,
             .color = sandbox.environment_colors[i],
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
             .texture = draw_tex,
-        };
+        });
     }
     const asset::Float3IR player_feet{
         .x = sandbox.player_state.position.x,
@@ -4511,13 +4608,13 @@ OmegaApp::BuildSandbox3DScenePresentation(
         return std::unexpected(
             std::string{"3D sandbox player transform is non-finite"});
     }
-    commands[command_count++] = runtime::RenderMeshDrawCommand{
+    commands.push_back(runtime::RenderMeshDrawCommand{
         .mesh = sandbox.player_mesh_handle,
         .object_to_clip = *player_clip,
         .color = kSandboxPlayerMeshColor,
         .raster_mode = runtime::RenderMeshRasterMode::Fill,
         .texture = sandbox.hud_texture_handle,
-    };
+    });
     for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
     {
         const asset::Float3IR npc_feet{
@@ -4535,13 +4632,13 @@ OmegaApp::BuildSandbox3DScenePresentation(
             return std::unexpected(
                 std::string{"3D sandbox NPC transform is non-finite"});
         }
-        commands[command_count++] = runtime::RenderMeshDrawCommand{
+        commands.push_back(runtime::RenderMeshDrawCommand{
             .mesh = sandbox.npc_mesh_handle,
             .object_to_clip = *npc_clip,
             .color = kSandboxNpcPatrolColor,
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
             .texture = sandbox.hud_texture_handle,
-        };
+        });
     }
     for (std::uint32_t i = 0U; i < sandbox.trigger_count; ++i)
     {
@@ -4554,26 +4651,24 @@ OmegaApp::BuildSandbox3DScenePresentation(
             return std::unexpected(
                 std::string{"3D sandbox trigger transform is non-finite"});
         }
-        commands[command_count++] = runtime::RenderMeshDrawCommand{
+        commands.push_back(runtime::RenderMeshDrawCommand{
             .mesh = sandbox.trigger_mesh_handle,
             .object_to_clip = *trigger_clip,
             .color = kSandboxTriggerMeshColor,
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
-        };
+        });
     }
 
-    auto created_draw_list = runtime::RenderMeshDrawList::Create(
-        std::span<const runtime::RenderMeshDrawCommand>{commands.data(), command_count});
+    auto created_draw_list = AssignValidatedRenderMeshDrawList(
+        presentation->draw_list, commands,
+        "3D sandbox draw-list creation failed: ");
     if (!created_draw_list)
     {
-        return std::unexpected("3D sandbox draw-list creation failed: " +
-                               std::string(runtime::RenderMeshDrawListErrorCodeName(
-                                   created_draw_list.error().code)));
+        return std::unexpected(std::move(created_draw_list.error()));
     }
 
     presentation->camera = initial_camera;
     presentation->environment_command_count = sandbox.environment_mesh_count;
-    presentation->draw_list = std::move(*created_draw_list);
     presentation->overlay_draw_list = sandbox.hud_draw_list;
     extra_textures_rollback.Dismiss();
     texture_rollback.Dismiss();
@@ -4593,6 +4688,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 " triggers=" + std::to_string(sandbox.trigger_count) +
                 " textured=" + (sandbox.environment_texture_handle.valid() ? "yes" : "no") +
                 " textures=" + std::to_string(sandbox.loaded_level_texture_count) +
+                " vum_vertex_lit=" + (sandbox.uses_vum_vertex_lighting ? "yes" : "no") +
                 " hud=" + (sandbox.hud_texture_handle.valid() ? "yes" : "no") +
                 " source=" +
                 (sandbox.uses_cooked_package_geometry
@@ -5079,6 +5175,15 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         {
             std::vector<runtime::InputBinding> combined_bindings(
                 bindings.begin(), bindings.end());
+            // In --3d-sandbox, Spacebar is dedicated to grounded jumping (never
+            // firing), while Left Mouse Button and F remain weapon fire controls.
+            std::erase_if(combined_bindings,
+                [](const runtime::InputBinding& binding) noexcept {
+                    return binding.device == runtime::InputDevice::Keyboard &&
+                           binding.code ==
+                               static_cast<std::uint16_t>(SDL_SCANCODE_SPACE) &&
+                           binding.action == kDebugFireAction;
+                });
             const auto append_unique = [&combined_bindings](
                                            const runtime::InputBinding& candidate) {
                 for (const runtime::InputBinding& existing : combined_bindings)
@@ -5198,6 +5303,16 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     .device = runtime::InputDevice::Keyboard,
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_F7),
                     .action = kSandboxRestoreCheckpointAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_SPACE),
+                    .action = kSandboxJumpAction,
+                },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_F),
+                    .action = kDebugFireAction,
                 },
                 runtime::InputBinding{
                     .device = runtime::InputDevice::Keyboard,
@@ -5375,16 +5490,30 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         if (mesh_config)
             return *mesh_config;
         runtime::RenderMeshPoolConfig defaults{};
-        if (canonical_level_view)
+        if (canonical_level_view || sandbox_3d)
         {
-            // Keep room for both the resident page and the candidate page during
-            // transactional page switching before the prior page is released.
+            // Keep room for both the resident page/scene and the candidate
+            // page/reload before the prior generation is released.
             defaults.slot_capacity = 2U * runtime::kMaximumRenderMeshDrawsPerFrame;
         }
         return defaults;
     }();
+    const runtime::RenderTexturePoolConfig effective_texture_config = [&]() {
+        constexpr runtime::RenderTexturePoolConfig kDefaultTextureConfig{};
+        if (sandbox_3d &&
+            texture_config.slot_capacity == kDefaultTextureConfig.slot_capacity &&
+            texture_config.maximum_resident_logical_bytes ==
+                kDefaultTextureConfig.maximum_resident_logical_bytes)
+        {
+            runtime::RenderTexturePoolConfig widened = texture_config;
+            widened.slot_capacity = 576U;
+            widened.maximum_resident_logical_bytes = 128ULL * 1024ULL * 1024ULL;
+            return widened;
+        }
+        return texture_config;
+    }();
     auto created_host = SdlGpuHost::Create(*platform, debug_device,
-        texture_config, effective_mesh_config, window_identity);
+        effective_texture_config, effective_mesh_config, window_identity);
     if (!created_host)
     {
         log->Error("startup", "SDL/GPU host: " + created_host.error());
@@ -6401,8 +6530,10 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
     if (!presentation)
         return;
 
-    presentation->draw_list = {};
-    presentation->environment_draw_list = {};
+    static const runtime::RenderMeshDrawList kEmptyMeshDrawList{};
+    presentation->draw_list = kEmptyMeshDrawList;
+    presentation->environment_draw_list = kEmptyMeshDrawList;
+    presentation->staged_draw_list_scratch = kEmptyMeshDrawList;
     presentation->overlay_draw_list = {};
     if (presentation->sandbox)
     {
@@ -7954,6 +8085,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 input_snapshot.WasPressed(kSandboxThrowProjectileAction);
             sandbox_frame_input.toggle_cover_pressed =
                 input_snapshot.WasPressed(kSandboxToggleCoverAction);
+            sandbox_frame_input.jump_pressed =
+                input_snapshot.WasPressed(kSandboxJumpAction);
             if (input_snapshot.WasPressed(kSandboxSelectPrimaryAction))
                 sandbox_frame_input.select_slot = gameplay::LoadoutSlot::Primary;
             else if (input_snapshot.WasPressed(kSandboxSelectSidearmAction))
@@ -8098,6 +8231,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     (step == 0U) && sandbox_frame_input.throw_pressed;
                 step_input.toggle_cover_pressed =
                     (step == 0U) && sandbox_frame_input.toggle_cover_pressed;
+                step_input.jump_pressed =
+                    (step == 0U) && sandbox_frame_input.jump_pressed;
                 if (step != 0U)
                     step_input.select_slot.reset();
                 auto stepped_sandbox =
@@ -8302,21 +8437,25 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             .blue = 0U,
             .alpha = 255U,
         };
-        const runtime::RenderFramePacket render_packet{
-            .rendered_frame_index = static_cast<std::uint64_t>(result.rendered_frames),
-            .completed_simulation_steps = simulation_snapshot.completed_steps,
-            .simulated_time = simulation_snapshot.simulated_time,
-            .alive_entities = simulation_snapshot.alive_entities,
-            .clear_color = movie_is_active
-                ? kOpeningMovieClearColor
-                : CurrentRenderClearColor(),
-            .draw_list = movie_is_active
-                ? opening_movie_draw_list_
-                : CurrentFrontEndDrawList(),
-            .mesh_draw_list = movie_is_active
-                ? runtime::RenderMeshDrawList{}
-                : CurrentFrontEndMeshDrawList(),
-        };
+        static const runtime::RenderMeshDrawList kEmptyMeshDrawList{};
+        if (!telemetry_and_panel_state_)
+            telemetry_and_panel_state_ = std::make_unique<AppTelemetryAndPanelState>();
+        runtime::RenderFramePacket& render_packet =
+            telemetry_and_panel_state_->render_frame_packet_scratch;
+        render_packet.rendered_frame_index =
+            static_cast<std::uint64_t>(result.rendered_frames);
+        render_packet.completed_simulation_steps = simulation_snapshot.completed_steps;
+        render_packet.simulated_time = simulation_snapshot.simulated_time;
+        render_packet.alive_entities = simulation_snapshot.alive_entities;
+        render_packet.clear_color = movie_is_active
+            ? kOpeningMovieClearColor
+            : CurrentRenderClearColor();
+        render_packet.draw_list = movie_is_active
+            ? opening_movie_draw_list_
+            : CurrentFrontEndDrawList();
+        render_packet.mesh_draw_list = movie_is_active
+            ? kEmptyMeshDrawList
+            : CurrentFrontEndMeshDrawList();
         auto rendered = host_->RenderFrame(render_packet);
         if (!rendered)
         {
@@ -9592,8 +9731,6 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
             std::string{"diagnostic scene overlay draw-list creation failed"});
     }
 
-    runtime::RenderMeshDrawList next_scene_draw_list;
-    bool refresh_scene_draw_list = false;
     if (diagnostic_scene_presentation_ &&
         diagnostic_scene_presentation_->sandbox.has_value())
     {
@@ -9625,28 +9762,35 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
                 std::string{"diagnostic scene transform is non-finite"});
         }
 
-        std::array<runtime::RenderMeshDrawCommand,
-            runtime::kMaximumRenderMeshDrawsPerFrame> mesh_commands{};
-        std::size_t mesh_command_count = 0U;
+        auto& mesh_commands = diagnostic_scene_presentation_->draw_command_scratch;
+        mesh_commands.clear();
+        if (mesh_commands.capacity() < environment_commands.size() + 1U)
+        {
+            try
+            {
+                mesh_commands.reserve(environment_commands.size() + 1U);
+            }
+            catch (const std::bad_alloc&)
+            {
+                return std::unexpected(
+                    std::string{"diagnostic scene draw-list allocation failed"});
+            }
+        }
         for (const runtime::RenderMeshDrawCommand& command : environment_commands)
-            mesh_commands[mesh_command_count++] = command;
-        mesh_commands[mesh_command_count++] = runtime::RenderMeshDrawCommand{
+            mesh_commands.push_back(command);
+        mesh_commands.push_back(runtime::RenderMeshDrawCommand{
             .mesh = diagnostic_scene_presentation_->actor_mesh_handle,
             .object_to_clip = *actor_object_to_clip,
             .color = kDiagnosticActorMeshColor,
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
-        };
-        auto created_scene_draw_list = runtime::RenderMeshDrawList::Create(
-            std::span<const runtime::RenderMeshDrawCommand>{
-                mesh_commands.data(), mesh_command_count});
+        });
+        auto created_scene_draw_list = AssignValidatedRenderMeshDrawList(
+            diagnostic_scene_presentation_->draw_list, mesh_commands,
+            "diagnostic scene draw-list creation failed: ");
         if (!created_scene_draw_list)
         {
-            return std::unexpected("diagnostic scene draw-list creation failed: " +
-                                   std::string(runtime::RenderMeshDrawListErrorCodeName(
-                                       created_scene_draw_list.error().code)));
+            return std::unexpected(std::move(created_scene_draw_list.error()));
         }
-        next_scene_draw_list = std::move(*created_scene_draw_list);
-        refresh_scene_draw_list = true;
     }
 
     diagnostic_actor_draw_list_ = std::move(*created);
@@ -9670,11 +9814,6 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
         {
             diagnostic_scene_presentation_->overlay_draw_list =
                 std::move(*created_scene_overlay);
-        }
-        if (refresh_scene_draw_list)
-        {
-            diagnostic_scene_presentation_->draw_list =
-                std::move(next_scene_draw_list);
         }
     }
     return {};
@@ -9757,21 +9896,22 @@ const runtime::RenderDrawList &OmegaApp::CurrentFrontEndDrawList() const noexcep
     return front_end_presentation_.main_draw_lists.front();
 }
 
-runtime::RenderMeshDrawList OmegaApp::CurrentFrontEndMeshDrawList() const noexcept
+const runtime::RenderMeshDrawList& OmegaApp::CurrentFrontEndMeshDrawList() const noexcept
 {
+    static const runtime::RenderMeshDrawList kEmpty{};
     // A live full-frame preview owns the complete presentation.
     if (RetailPreviewActive())
-        return {};
+        return kEmpty;
 
     const FrontEndView view = BuildFrontEndView(
         front_end_state_, content_stage_, front_end_startup_model_,
         active_profile_id_, front_end_character_startup_model_,
         active_character_id_);
     if (view.mode != FrontEndMode::DiagnosticPlay)
-        return {};
+        return kEmpty;
     return diagnostic_scene_presentation_
         ? diagnostic_scene_presentation_->draw_list
-        : runtime::RenderMeshDrawList{};
+        : kEmpty;
 }
 
 runtime::RenderClearColorRgba8 OmegaApp::CurrentRenderClearColor() const noexcept
@@ -10024,8 +10164,19 @@ std::expected<void, std::string> OmegaApp::ApplyCanonicalLevelViewerCameraDelta(
         const bool use_shaded_surface =
             canonical_viewer_surface_texture_.valid() &&
             next_control->raster_mode == runtime::RenderMeshRasterMode::Fill;
-        std::array<runtime::RenderMeshDrawCommand,
-            runtime::kMaximumRenderMeshDrawsPerFrame> commands{};
+        auto& commands = diagnostic_scene_presentation_->draw_command_scratch;
+        if (commands.size() < current_env.size() + 1U)
+        {
+            try
+            {
+                commands.resize(current_env.size() + 1U);
+            }
+            catch (const std::bad_alloc&)
+            {
+                return std::unexpected(
+                    std::string{"canonical level viewer draw-list allocation failed"});
+            }
+        }
         for (std::size_t index = 0U; index < current_env.size(); ++index)
         {
             const auto composed = runtime::ComposeObjectToClip(
@@ -10056,9 +10207,11 @@ std::expected<void, std::string> OmegaApp::ApplyCanonicalLevelViewerCameraDelta(
                   };
         }
 
-        auto next_env_draw_list = runtime::RenderMeshDrawList::Create(
+        auto next_env_draw_list = AssignValidatedRenderMeshDrawList(
+            diagnostic_scene_presentation_->staged_draw_list_scratch,
             std::span<const runtime::RenderMeshDrawCommand>{
-                commands.data(), current_env.size()});
+                commands.data(), current_env.size()},
+            "canonical level viewer draw-list update failed: ");
         if (!next_env_draw_list)
         {
             return std::unexpected(
@@ -10084,9 +10237,11 @@ std::expected<void, std::string> OmegaApp::ApplyCanonicalLevelViewerCameraDelta(
             .color = kDiagnosticActorMeshColor,
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
         };
-        auto next_draw_list = runtime::RenderMeshDrawList::Create(
+        auto next_draw_list = AssignValidatedRenderMeshDrawList(
+            diagnostic_scene_presentation_->draw_list,
             std::span<const runtime::RenderMeshDrawCommand>{
-                commands.data(), current_env.size() + 1U});
+                commands.data(), current_env.size() + 1U},
+            "canonical level viewer draw-list update failed: ");
         if (!next_draw_list)
         {
             return std::unexpected(
@@ -10095,8 +10250,7 @@ std::expected<void, std::string> OmegaApp::ApplyCanonicalLevelViewerCameraDelta(
 
         diagnostic_scene_presentation_->camera = *next_camera;
         diagnostic_scene_presentation_->environment_draw_list =
-            std::move(*next_env_draw_list);
-        diagnostic_scene_presentation_->draw_list = std::move(*next_draw_list);
+            diagnostic_scene_presentation_->staged_draw_list_scratch;
     }
     else if (diagnostic_scene_presentation_)
     {
@@ -10345,6 +10499,7 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .provisional_visual_decoded_cells = s.provisional_visual_decoded_cells,
         .provisional_visual_total_cells = s.provisional_visual_total_cells,
         .uses_provisional_vum_visual_meshes = s.uses_provisional_vum_visual_meshes,
+        .uses_vum_vertex_lighting = s.uses_vum_vertex_lighting,
         .provisional_pop_npc_spawn_count = s.provisional_pop_npc_spawn_count,
         .provisional_pop_nav_node_count = s.provisional_pop_nav_node_count,
         .completed_steps = s.completed_steps,
@@ -10439,6 +10594,14 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     }
 
+    if (input.jump_pressed && sandbox.player_health.alive &&
+        sandbox.player_in_cover)
+    {
+        sandbox.player_in_cover = false;
+        sandbox.active_cover_segment_index.reset();
+        sandbox.player_skin_dirty = true;
+    }
+
     gameplay::CharacterInput player_move_input{};
     if (sandbox.camera_mode == Sandbox3DCameraMode::FreeFly)
     {
@@ -10470,6 +10633,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             };
         }
     }
+    player_move_input.jump_requested =
+        input.jump_pressed && sandbox.player_health.alive;
 
     // Step kinematic player character against SpatialBvh broadphase scratch.
     const asset::Float3IR player_pos_before = sandbox.player_state.position;
@@ -10552,7 +10717,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             sandbox.active_cover_segment_index.reset();
             sandbox.player_skin_dirty = true;
         }
-        else if (!sandbox.cover_segments.empty())
+        else if (sandbox.player_state.grounded && !sandbox.cover_segments.empty())
         {
             sandbox.floor_cover_scratch.clear();
             for (const gameplay::CoverSegment& seg : sandbox.cover_segments)
@@ -11631,9 +11796,20 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         .view_to_clip = *view_to_clip,
     };
 
-    std::array<runtime::RenderMeshDrawCommand,
-        runtime::kMaximumRenderMeshDrawsPerFrame> commands{};
-    std::size_t command_count = 0U;
+    auto& commands = sandbox.draw_command_scratch;
+    commands.clear();
+    if (commands.capacity() < runtime::kMaximumRenderMeshDrawsPerFrame)
+    {
+        try
+        {
+            commands.reserve(runtime::kMaximumRenderMeshDrawsPerFrame);
+        }
+        catch (const std::bad_alloc&)
+        {
+            return std::unexpected(
+                std::string{"3D sandbox draw-command scratch allocation failed"});
+        }
+    }
     for (std::size_t i = 0U; i < sandbox.environment_mesh_count; ++i)
     {
         const auto composed = runtime::ComposeObjectToClip(
@@ -11643,7 +11819,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             return std::unexpected(
                 std::string{"3D sandbox environment transform is non-finite"});
         }
-        const std::uint8_t tex_idx = sandbox.environment_texture_indices[i];
+        const std::uint16_t tex_idx = sandbox.environment_texture_indices[i];
         const runtime::RenderTextureHandle draw_tex =
             (tex_idx > 0U &&
              static_cast<std::size_t>(tex_idx - 1U) <
@@ -11652,13 +11828,13 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                  .valid())
                 ? sandbox.extra_environment_texture_handles[static_cast<std::size_t>(tex_idx - 1U)]
                 : sandbox.environment_texture_handle;
-        commands[command_count++] = runtime::RenderMeshDrawCommand{
+        commands.push_back(runtime::RenderMeshDrawCommand{
             .mesh = sandbox.environment_mesh_handles[i],
             .object_to_clip = *composed,
             .color = sandbox.environment_colors[i],
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
             .texture = draw_tex,
-        };
+        });
     }
 
     // Transactional re-upload of rigged 11-joint skinned humanoid meshes when
@@ -11876,13 +12052,13 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         return std::unexpected(
             std::string{"3D sandbox player transform is non-finite"});
     }
-    commands[command_count++] = runtime::RenderMeshDrawCommand{
+    commands.push_back(runtime::RenderMeshDrawCommand{
         .mesh = sandbox.player_mesh_handle,
         .object_to_clip = *player_clip,
         .color = kSandboxPlayerMeshColor,
         .raster_mode = runtime::RenderMeshRasterMode::Fill,
         .texture = sandbox.hud_texture_handle,
-    };
+    });
 
     for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
     {
@@ -11914,20 +12090,20 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             (!npc.health.alive && sandbox.npc_neutralized_mesh_handle.valid())
                 ? sandbox.npc_neutralized_mesh_handle
                 : sandbox.npc_mesh_handle;
-        commands[command_count++] = runtime::RenderMeshDrawCommand{
+        commands.push_back(runtime::RenderMeshDrawCommand{
             .mesh = npc_draw_mesh,
             .object_to_clip = *npc_clip,
             .color = color,
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
             .texture = sandbox.hud_texture_handle,
-        };
+        });
     }
 
     for (std::size_t p = 0U; p < sandbox.mp_remote_peer_count &&
                              p < Sandbox3DState::kMaximumSandboxRemotePeers;
          ++p)
     {
-        if (command_count >= runtime::kMaximumRenderMeshDrawsPerFrame)
+        if (commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
             break;
         if (!sandbox.mp_remote_peers[p].has_pose ||
             !sandbox.mp_remote_peer_mesh_handles[p].valid())
@@ -11952,13 +12128,13 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 kSandboxHumanoidScale, peer_z_scale));
         if (!peer_clip)
             continue;
-        commands[command_count++] = runtime::RenderMeshDrawCommand{
+        commands.push_back(runtime::RenderMeshDrawCommand{
             .mesh = sandbox.mp_remote_peer_mesh_handles[p],
             .object_to_clip = *peer_clip,
             .color = peer_down ? kSandboxNpcNeutralizedColor : kSandboxRemotePeerMeshColor,
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
             .texture = sandbox.hud_texture_handle,
-        };
+        });
     }
 
     for (std::uint32_t i = 0U; i < sandbox.trigger_count; ++i)
@@ -11974,19 +12150,19 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             return std::unexpected(
                 std::string{"3D sandbox trigger transform is non-finite"});
         }
-        commands[command_count++] = runtime::RenderMeshDrawCommand{
+        commands.push_back(runtime::RenderMeshDrawCommand{
             .mesh = sandbox.trigger_mesh_handle,
             .object_to_clip = *trigger_clip,
             .color = kSandboxTriggerMeshColor,
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
-        };
+        });
     }
 
     if (sandbox.projectile_mesh_handle.valid())
     {
         for (std::size_t p = 0U; p < sandbox.tracked_projectile_count; ++p)
         {
-            if (command_count >= runtime::kMaximumRenderMeshDrawsPerFrame)
+            if (commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
                 break;
             const auto pos =
                 sandbox.projectiles.PositionOf(sandbox.tracked_projectiles[p]);
@@ -11996,25 +12172,23 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 MakeSandboxTranslationScale(*pos, 1.0F, 1.0F, 1.0F));
             if (!proj_clip)
                 continue;
-            commands[command_count++] = runtime::RenderMeshDrawCommand{
+            commands.push_back(runtime::RenderMeshDrawCommand{
                 .mesh = sandbox.projectile_mesh_handle,
                 .object_to_clip = *proj_clip,
                 .color = kSandboxProjectileMeshColor,
                 .raster_mode = runtime::RenderMeshRasterMode::Fill,
-            };
+            });
         }
     }
 
-    auto created_draw_list = runtime::RenderMeshDrawList::Create(
-        std::span<const runtime::RenderMeshDrawCommand>{commands.data(), command_count});
+    auto created_draw_list = AssignValidatedRenderMeshDrawList(
+        diagnostic_scene_presentation_->draw_list, commands,
+        "3D sandbox draw-list update failed: ");
     if (!created_draw_list)
     {
-        return std::unexpected("3D sandbox draw-list update failed: " +
-                               std::string(runtime::RenderMeshDrawListErrorCodeName(
-                                   created_draw_list.error().code)));
+        return std::unexpected(std::move(created_draw_list.error()));
     }
     diagnostic_scene_presentation_->camera = next_camera;
-    diagnostic_scene_presentation_->draw_list = std::move(*created_draw_list);
 
     // Update the project-authored 2D HUD strip texture in-place only when its
     // live state line changed, keeping zero resident leaks and zero idle churn.

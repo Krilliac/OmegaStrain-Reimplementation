@@ -206,7 +206,7 @@ struct OmegaAppTestAccess final
         return app.CurrentFrontEndDrawList().commands();
     }
 
-    [[nodiscard]] static runtime::RenderMeshDrawList
+    [[nodiscard]] static const runtime::RenderMeshDrawList&
     CurrentFrontEndMeshDrawList(const OmegaApp& app) noexcept
     {
         return app.CurrentFrontEndMeshDrawList();
