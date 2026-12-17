@@ -179,8 +179,10 @@ frame advances the configured simulation clock once. The harness validates
 rendered, planned, executed and input counts against N before publishing a PNG.
 Successful runs include `scene.timing`. Audio callback counts and the number
 of samples supplied still depend on the audio device. Do not compare those
-fields as simulation state. The flag does not record input or synchronize an
-external source of live events.
+fields as simulation state. Fixed captures drain live input and use neutral
+controls. Closing the window or pressing Quit still stops the run. Other
+actions, including F12, cannot change the scene or add screenshots. The
+requested screenshot frame remains the sole source of the image.
 
 Each successful native capture records `world_distinct_colors` and
 `world_luma_stddev` below the strip. Its `scene` object includes the terrain,

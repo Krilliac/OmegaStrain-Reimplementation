@@ -3132,3 +3132,16 @@ the suppression result on both source types in Debug and Release.
 Keep the cohort rule intact. This result supplies no counts or evidence
 for choosing a vertex layout, skeleton, pose or actor. The level renderer
 continues to use its existing geometry path.
+
+## W45 · Fixed capture input isolation
+
+A live menu action could leave diagnostic play during a fixed-step
+comparison. The resulting frames no longer advanced the simulation.
+The fixed screenshot mode now drains the normal event queue while
+feeding neutral controls to the simulation. It still honors Quit and
+window close. Interactive play, recorded input and replay retain their
+previous paths. See E-0187 and [debugging](DEBUGGING.md).
+
+The original intermittent failure did not record the triggering input.
+A separate injected-input test reproduced the same four frames with
+zero steps, then passed with four steps after isolation.

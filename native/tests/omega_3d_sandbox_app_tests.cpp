@@ -1084,7 +1084,9 @@ void TestFixedCaptureStep(const omega::runtime::RuntimeSettings& settings)
     }
 
     // An explicit diagnostic launch can only be consumed once per app.
-    for (const int frames : {1, 4})
+    std::optional<omega::gameplay::CharacterState> fixed_reference;
+    for (const auto& [frames, live_input] :
+        {std::pair{1, false}, std::pair{4, false}, std::pair{4, true}})
     {
         auto config = omega::runtime::ParseConfigText("");
         Check(config.has_value(), "fixed capture config parses");
@@ -1096,6 +1098,13 @@ void TestFixedCaptureStep(const omega::runtime::RuntimeSettings& settings)
             return;
         auto& app = *created;
         Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+        if (live_input)
+        {
+            for (const auto key : {SDL_SCANCODE_RETURN, SDL_SCANCODE_F6, SDL_SCANCODE_F12})
+                Check(PushKey(key, true) && PushKey(key, false),
+                    "fixed capture receives a live key tap");
+            Check(PushKey(SDL_SCANCODE_W, true), "fixed capture receives held movement");
+        }
         const auto run = app.Run(frames, frames, Start::ProjectDiagnosticPlay, true);
         Check(run && run->rendered_frames == frames &&
                   run->input_frames == static_cast<std::uint64_t>(frames) &&
@@ -1104,12 +1113,49 @@ void TestFixedCaptureStep(const omega::runtime::RuntimeSettings& settings)
                   run->clamped_frame_count == 0U && run->dropped_time_frame_count == 0U &&
                   !run->quit_requested,
             "fixed capture advances exactly one simulation and input step per rendered frame");
+        if (frames == 4 && !live_input && app.sandbox_3d_snapshot())
+            fixed_reference = app.sandbox_3d_snapshot()->player_state;
+        if (live_input)
+        {
+            const auto scene = app.sandbox_3d_snapshot();
+            Check(scene && fixed_reference && scene->player_state == *fixed_reference &&
+                      scene->checkpoint_capture_count == 0U &&
+                      app.front_end_state().mode == omega::app::FrontEndMode::DiagnosticPlay,
+                "fixed capture ignores live movement, menu and checkpoint commands");
+        }
         Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
         const auto normal = app.Run(1);
         Check(normal && normal->rendered_frames == 1 && normal->input_frames == 1U &&
                   normal->planned_simulation_steps == 0U && normal->executed_simulation_steps == 0U,
             "fixed capture clock does not leak into subsequent normal Run");
+        if (live_input)
+        {
+            Check(PushKey(SDL_SCANCODE_W, false) && PushKey(SDL_SCANCODE_F6, true) &&
+                      PushKey(SDL_SCANCODE_F6, false), "normal input follows fixed capture");
+            Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+            const auto interactive = app.Run(1);
+            const auto scene = app.sandbox_3d_snapshot();
+            Check(interactive && scene && scene->checkpoint_capture_count == 1U,
+                "ordinary play receives fresh actions after the fixed capture");
+        }
         Access::ReleaseDiagnosticScene(app);
+    }
+    // Termination must remain available even when live controls are ignored.
+    {
+        auto config = omega::runtime::ParseConfigText("");
+        Check(config.has_value(), "fixed capture quit config parses");
+        if (!config)
+            return;
+        auto created = Access::CreateSandbox(std::move(*config), settings, {}, false);
+        Check(created.has_value(), "fixed capture quit fixture creates");
+        if (!created)
+            return;
+        Check(PushKey(SDL_SCANCODE_F10, true) && PushKey(SDL_SCANCODE_F10, false),
+            "fixed capture quit event queues");
+        const auto quit = created->Run(4, 4, Start::ProjectDiagnosticPlay, true);
+        Check(quit && quit->quit_requested && quit->rendered_frames == 0,
+            "fixed capture respects explicit quit before rendering");
+        Access::ReleaseDiagnosticScene(*created);
     }
     omega::app::ScreenshotSearchRoots roots;
     roots.local_app_data = tree.root();
@@ -1123,8 +1169,10 @@ void TestFixedCaptureStep(const omega::runtime::RuntimeSettings& settings)
                   omega::app::kScreenshotBmpByteCount && !error &&
               std::filesystem::file_size(*directory / "screenshot-000002.bmp", error) ==
                   omega::app::kScreenshotBmpByteCount && !error &&
-              !std::filesystem::exists(*directory / "screenshot-000003.bmp"),
-        "fixed captures write exactly two bounded screenshots in the temporary root");
+              std::filesystem::file_size(*directory / "screenshot-000003.bmp", error) ==
+                  omega::app::kScreenshotBmpByteCount && !error &&
+              !std::filesystem::exists(*directory / "screenshot-000004.bmp"),
+        "three fixed captures write exactly three bounded screenshots despite live F12 and quit");
 }
 
 void TestSyntheticSandboxLifecycle(const omega::runtime::RuntimeSettings& settings)

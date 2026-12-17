@@ -9163,7 +9163,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         const bool browser_input = editor_available &&
             controls_mode == ControlsInputMode::Gameplay &&
             diagnostic_scene_presentation_->sandbox->level_browser_open;
-        const InputPumpResult events = sdl_input_->PumpEvents(
+        InputPumpResult events = sdl_input_->PumpEvents(
             *input_, *log_, controls_mode, pointer_preview, browser_input);
         if ((editor_available || title_panel_open) && !events.quit_requested &&
             (events.controls_command != ControlsCommand::None ||
@@ -9173,7 +9173,20 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         const bool controls_modal = controls_mode == ControlsInputMode::Browsing ||
             controls_mode == ControlsInputMode::Capturing ||
             events.controls_command == ControlsCommand::Open;
-        const runtime::InputSnapshot input_snapshot = input_->EndFrame();
+        const auto host_input = input_->EndFrame();
+        const runtime::InputSnapshot neutral_input;
+        const auto& input_snapshot = fixed_capture_step ? neutral_input : host_input;
+        if (fixed_capture_step)
+        {
+            // Drain SDL and close one tracker frame as usual. A live menu
+            // edge must never replace a fixed diagnostic frame with a menu.
+            // Keep close/quit independent of the neutral simulation input.
+            const bool quit = events.quit_requested || host_input.WasPressed(kQuitAction);
+            events = {};
+            events.quit_requested = quit;
+            input_->ClearPointerPosition();
+            sdl_input_->RequestControlReset();
+        }
         if (!movie_was_active)
         {
             if (auto presentation_error = front_end_gate_failure())
@@ -9203,10 +9216,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             }
         }
         ++result.input_frames;
-        if (input_snapshot.rejected_event_count() != 0U)
+        if (host_input.rejected_event_count() != 0U)
         {
             log_->Warning("input", "rejected " +
-                                       std::to_string(input_snapshot.rejected_event_count()) +
+                                       std::to_string(host_input.rejected_event_count()) +
                                        " host events in one frame");
         }
         if (capture_session != nullptr)
