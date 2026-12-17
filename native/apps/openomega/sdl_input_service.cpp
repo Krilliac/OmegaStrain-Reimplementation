@@ -731,6 +731,9 @@ struct SdlInputService::Impl
     // Unlike mapped actions, physical edges span the browsing/capture
     // transition. Holding the button that armed capture cannot bind itself.
     std::array<bool, SDL_GAMEPAD_BUTTON_COUNT> physical_buttons{};
+    // Main-thread latch owns no resources. Keep a browser shortcut's entire
+    // physical hold out of remapping, even after leaving the browser.
+    bool browser_west_consumed = false;
 
     void ClearStickSamples() noexcept
     {
@@ -975,6 +978,7 @@ InputPumpResult SdlInputService::PumpEvents(
     std::size_t pending_count = 0U;
     bool suppress = mode == ControlsInputMode::Browsing || mode == ControlsInputMode::Capturing;
     bool disarmed = false;
+    bool browser_view_disarmed = false;
     bool controls_pointer_disarmed = mode != ControlsInputMode::Browsing;
     bool preview_disarmed = !((collect_preview_pointer && mode == ControlsInputMode::Disabled) ||
         (browser_collection && !browser_reset));
@@ -996,6 +1000,8 @@ InputPumpResult SdlInputService::PumpEvents(
             result.controls_pointer.reset();
             controls_pointer_disarmed = true;
             result.level_browser_back_key = false;
+            result.level_browser_view_pressed = false;
+            browser_view_disarmed = true;
             preview_disarmed = true;
         }
         // Reset clears held controls before fresh keys are delivered. Keep
@@ -1092,6 +1098,9 @@ InputPumpResult SdlInputService::PumpEvents(
             impl_->ClearStickSamples();
             impl_->physical_triggers.fill(false);
             impl_->physical_buttons.fill(false);
+            impl_->browser_west_consumed = false;
+            result.level_browser_view_pressed = false;
+            browser_view_disarmed = true;
             if (mode == ControlsInputMode::Gameplay && !impl_->uses_default_profile)
             {
                 // Reconcile ownership in event order after modal filtering. A
@@ -1125,6 +1134,7 @@ InputPumpResult SdlInputService::PumpEvents(
         const bool fresh_key = event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat;
         const bool fresh_mouse = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
         bool fresh_button = false;
+        bool consume_browser_west = false;
         if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
                 event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
             impl_->gamepad_enabled && impl_->gamepad_id != 0U &&
@@ -1135,6 +1145,18 @@ InputPumpResult SdlInputService::PumpEvents(
             auto& held = impl_->physical_buttons[event.gbutton.button];
             fresh_button = pressed && !held;
             held = pressed;
+            if (event.gbutton.button == SDL_GAMEPAD_BUTTON_WEST)
+            {
+                if (fresh_button && browser_collection && !suppress && !browser_view_disarmed &&
+                    !result.window_focus_lost && !result.quit_requested)
+                {
+                    result.level_browser_view_pressed = true;
+                    impl_->browser_west_consumed = true;
+                }
+                consume_browser_west = impl_->browser_west_consumed;
+                if (!pressed)
+                    impl_->browser_west_consumed = false;
+            }
         }
         const auto trigger = impl_->TriggerEdge(event);
         if (mode != ControlsInputMode::Disabled && result.window_focus_lost)
@@ -1227,7 +1249,7 @@ InputPumpResult SdlInputService::PumpEvents(
         }
         if (result.controls_command != ControlsCommand::None)
             result.controls_pointer.reset();
-        if (suppress)
+        if (suppress || consume_browser_west)
             continue;
 
         if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
@@ -1308,6 +1330,7 @@ InputPumpResult SdlInputService::PumpEvents(
         {
             result.preview_pointer.reset();
             result.level_browser_back_key = false;
+            result.level_browser_view_pressed = false;
         }
         impl_->ClearMappedControls();
         impl_->ClearStickSamples();

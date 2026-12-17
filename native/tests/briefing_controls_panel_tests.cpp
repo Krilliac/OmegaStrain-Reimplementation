@@ -914,6 +914,162 @@ void TestLevelBrowserRowAtInvalidCoordinates()
         "two nonfinite coordinates cannot produce a card index");
 }
 
+void TestLevelBrowserViewHitBounds()
+{
+    using omega::app::LevelBrowserViewHit;
+    static_assert(noexcept(LevelBrowserViewHit(0U, 190.0, 166.0)));
+    BriefingRoomSession session;
+    Check(session.SetScenes(BrowserScenes(32U)).has_value(),
+        "view hit fixture spans two pages");
+    for (std::size_t row = 0U; row < 32U; ++row)
+    {
+        Check(session.SelectScene(row), "select view hit page");
+        const auto slot = row % 18U;
+        const double x = 24.0 + static_cast<double>(slot / 9U) * 308.0;
+        const double y = 164.0 + static_cast<double>(slot % 9U) * 23.0;
+        Check(LevelBrowserViewHit(row, x + 166.0, y + 2.0) &&
+                  LevelBrowserViewHit(row, x + 211.0, y + 18.0) &&
+                  LevelBrowserViewHit(row, std::nextafter(x + 212.0, x),
+                      std::nextafter(y + 19.0, y)) &&
+                  LevelBrowserViewHit(row, x + 188.0, y + 10.0) &&
+                  omega::app::LevelBrowserRowAt(session, x + 188.0, y + 10.0) == row,
+            "view badge includes both corners and agrees with page-relative row hit");
+        Check(!LevelBrowserViewHit(row, std::nextafter(x + 166.0, x), y + 10.0) &&
+                  !LevelBrowserViewHit(row, x + 212.0, y + 10.0) &&
+                  !LevelBrowserViewHit(row, x + 188.0, std::nextafter(y + 2.0, y)) &&
+                  !LevelBrowserViewHit(row, x + 188.0, y + 19.0) &&
+                  !LevelBrowserViewHit(row, x + 34.0, y + 10.0) &&
+                  !LevelBrowserViewHit(row, x + 225.0, y + 10.0),
+            "view hit excludes label, status badge and points outside the drawn pixels");
+    }
+    const double infinity = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (const double invalid : {-1.0, infinity, -infinity, nan,
+             std::numeric_limits<double>::max()})
+        Check(!LevelBrowserViewHit(0U, invalid, 174.0) &&
+                  !LevelBrowserViewHit(0U, 200.0, invalid),
+            "view hit rejects invalid coordinates on either axis");
+    Check(!LevelBrowserViewHit(std::numeric_limits<std::size_t>::max(), nan, nan),
+        "geometry remains bounded even for an unvalidated roster index");
+}
+
+void TestLevelBrowserBookmarkRaster()
+{
+    using omega::app::BrowserBookmark;
+    BriefingRoomSession session;
+    auto scenes = BrowserScenes(32U);
+    scenes[0].display_label = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    scenes[1].display_label = scenes[0].display_label;
+    Check(session.SetScenes(std::move(scenes)).has_value(), "install bookmark raster fixture");
+    std::array<BrowserBookmark, 32U> bookmarks{};
+    bookmarks[0] = BrowserBookmark::Saved;
+    bookmarks[2] = BrowserBookmark::Unavailable;
+    bookmarks[18] = BrowserBookmark::Saved;
+    bookmarks[31] = BrowserBookmark::Saved;
+    BrowserGlyphTrace trace;
+    const auto glyph = [&trace](const char ch) noexcept { return trace(ch); };
+    std::vector<std::byte> image(kBrowserBytes + 8U, std::byte{0xA5U});
+    omega::app::RasterizeLevelBrowser(image, session, "synthetic_1", false, glyph,
+        false, bookmarks);
+    Check(trace.text().find("01ABCDEFGHIJKLMNOPQR...VIEWCURRENT") != std::string_view::npos &&
+              trace.text().find("02ABCDEFGHIJKLMNOPQRSTUVWXYZ...READY") != std::string_view::npos,
+        "only saved rows shorten long labels while retaining CURRENT and READY badges");
+    Check(BrowserPixelIs(image, 190U, 166U, {26U, 54U, 43U, 255U}) &&
+              !BrowserPixelIs(image, 190U, 189U, {26U, 54U, 43U, 255U}) &&
+              !BrowserPixelIs(image, 190U, 212U, {26U, 54U, 43U, 255U}),
+        "Saved draws a separate view badge; None and Unavailable do not");
+    Check(trace.text().find("F7 OPEN VIEW") != std::string_view::npos &&
+              trace.text().find("ENTER LOAD") != std::string_view::npos &&
+              trace.text().find("[ ] SELECT") != std::string_view::npos &&
+              trace.text().find("F1 BACK") != std::string_view::npos &&
+              trace.text().find("F11 CLEAN") != std::string_view::npos,
+        "keyboard view hint preserves normal browser actions");
+    const auto keyboard = image;
+    trace.count = 0U;
+    omega::app::RasterizeLevelBrowser(image, session, "synthetic_1", false, glyph,
+        true, bookmarks);
+    Check(trace.text().find("WEST OPEN VIEW") != std::string_view::npos &&
+              trace.text().find("F7 OPEN VIEW") == std::string_view::npos &&
+              trace.text().find("LB/RB SELECT") != std::string_view::npos &&
+              trace.text().find("SOUTH LOAD") != std::string_view::npos &&
+              trace.text().find("EAST BACK") != std::string_view::npos &&
+              trace.text().find("L3 CLEAN") != std::string_view::npos,
+        "gamepad view hint preserves normal browser actions");
+    Check(std::equal(keyboard.begin(), keyboard.begin() + 388U * 640U * 4U, image.begin()),
+        "gamepad guidance leaves cards and status border unchanged");
+    for (std::size_t y = 388U; y < 408U; ++y)
+        Check(std::equal(keyboard.data() + y * 640U * 4U,
+                  keyboard.data() + (y * 640U + 436U) * 4U, image.data() + y * 640U * 4U),
+            "keyboard and controller hints stay clear of the status text");
+    Check(std::all_of(image.begin() + kBrowserBytes, image.end(),
+              [](const auto b) { return b == std::byte{0xA5U}; }),
+        "bookmark rendering preserves trailing bytes");
+    const auto full = image;
+    trace.count = 0U;
+    omega::app::RasterizeLevelBrowser(std::span<std::byte>{image}.first(kBrowserBytes - 1U),
+        session, "synthetic_1", false, glyph, true, bookmarks, true);
+    Check(image == full && trace.count == 0U, "bookmark rendering preserves short buffers");
+
+    Check(session.SelectScene(18U), "select saved bookmark on second page");
+    trace.count = 0U;
+    omega::app::RasterizeLevelBrowser(image, session, "synthetic_19", false, glyph,
+        false, bookmarks);
+    Check(trace.text().find("PAGE 2 / 2") != std::string_view::npos &&
+              trace.text().find("19SYNTHETIC SLOT 19 ENDVIEWCURRENT") != std::string_view::npos &&
+              trace.text().find("32SYNTHETIC SLOT 32 ENDVIEWREADY") != std::string_view::npos &&
+              BrowserPixelIs(image, 498U, 258U, {26U, 54U, 43U, 255U}),
+        "second page uses absolute bookmark indices including final roster entry");
+    trace.count = 0U;
+    omega::app::RasterizeLevelBrowser(image, session, "", false, glyph,
+        false, std::span<const BrowserBookmark>{bookmarks}.first(1U));
+    Check(trace.text().find("VIEW") == std::string_view::npos,
+        "short bookmark snapshots treat missing page-two indices as None");
+}
+
+void TestLevelBrowserBookmarkStatus()
+{
+    using omega::app::BrowserBookmark;
+    BriefingRoomSession session;
+    std::array<BrowserBookmark, 3U> bookmarks{};
+    BrowserGlyphTrace trace;
+    const auto glyph = [&trace](const char ch) noexcept { return trace(ch); };
+    std::vector<std::byte> image(kBrowserBytes);
+    omega::app::RasterizeLevelBrowser(image, session, "", false, glyph, false, {}, true);
+    Check(trace.text().find("NO SAVED VIEW") != std::string_view::npos &&
+              BrowserPixelIs(image, 24U, 382U, {255U, 204U, 123U, 255U}),
+        "missing view attempt reports amber NO SAVED VIEW");
+    bookmarks[0] = BrowserBookmark::Unavailable;
+    trace.count = 0U;
+    omega::app::RasterizeLevelBrowser(image, session, "", false, glyph, false, bookmarks, true);
+    Check(trace.text().find("VIEW UNAVAILABLE") != std::string_view::npos &&
+              trace.text().find("OPEN VIEW") == std::string_view::npos,
+        "unreadable view attempt reports VIEW UNAVAILABLE without open hint");
+    trace.count = 0U;
+    omega::app::RasterizeLevelBrowser(image, session, "", false, glyph, false, bookmarks);
+    Check(trace.text().find("READY TO LOAD SELECTED LEVEL") != std::string_view::npos,
+        "unavailable bookmark does not interfere with ordinary load readiness");
+    trace.count = 0U;
+    omega::app::RasterizeLevelBrowser(image, session, "", true, glyph, false, bookmarks, true);
+    Check(trace.text().find("LOAD FAILED / SELECT AND RETRY") != std::string_view::npos &&
+              trace.text().find("VIEW UNAVAILABLE") == std::string_view::npos,
+        "load failure retains precedence over view failure");
+    Check(session.SelectScene(1U), "select locked bookmark row");
+    bookmarks[1] = BrowserBookmark::Saved;
+    trace.count = 0U;
+    omega::app::RasterizeLevelBrowser(image, session, "", false, glyph, false, bookmarks, true);
+    Check(trace.text().find("VIEWLOCKED") != std::string_view::npos &&
+              trace.text().find("SELECTED LEVEL LOCKED") != std::string_view::npos &&
+              trace.text().find("OPEN VIEW") == std::string_view::npos &&
+              !session.CanDeploySelectedScene(),
+        "saved view badge preserves locked badge and lock status");
+    bookmarks[1] = BrowserBookmark::Unavailable;
+    trace.count = 0U;
+    omega::app::RasterizeLevelBrowser(image, session, "", false, glyph, false, bookmarks, true);
+    Check(trace.text().find("SELECTED LEVEL LOCKED") != std::string_view::npos &&
+              trace.text().find("VIEW UNAVAILABLE") == std::string_view::npos,
+        "locked status retains precedence over unavailable bookmark");
+}
+
 void TestPcControlsHitActionBounds()
 {
     using omega::app::PcControlRegion;
@@ -1289,6 +1445,9 @@ int main()
     TestLevelBrowserRowAtBounds();
     TestLevelBrowserRowAtPagination();
     TestLevelBrowserRowAtInvalidCoordinates();
+    TestLevelBrowserViewHitBounds();
+    TestLevelBrowserBookmarkRaster();
+    TestLevelBrowserBookmarkStatus();
     TestPcControlsHitActionBounds();
     TestPcControlsHitButtons();
     TestPcControlsHitInvalidCoordinates();

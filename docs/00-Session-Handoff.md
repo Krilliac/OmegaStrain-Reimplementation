@@ -3084,3 +3084,20 @@ The SDK withholds all counts when the sample is too small and never
 reports individual names. Enumeration over the entry limit yields a
 distinct failure even if none of the files are models. The older inventory
 API keeps its existing read error for that case.
+
+## W42 · Open saved inspection views from the browser
+
+Press F11 for level information and F6 to save the camera. Open the
+browser with a bracket or shoulder button. Click **VIEW** on a row or
+select it and use F7 or the controller's west button. The same-level
+path keeps the active scene. A switch to a different level requires
+that level's mounted geometry before the old scene can be released.
+Normal level loading does not apply saved views.
+
+A missing, unreadable or future-version record leaves the browser open
+and the simulation paused. E-0184 covers controller and keyboard routing,
+a changed record while the browser is open and cross-process checks
+using both local source types. The three trials produced 21 captures.
+All seven frames in the two controller trials matched in opposite mount
+directions. No physical gamepad was tested. See [PC controls](PC-Controls.md)
+for the distinction between a persistent view and a session checkpoint.

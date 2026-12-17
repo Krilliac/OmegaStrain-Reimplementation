@@ -1,7 +1,6 @@
 #include "omega_app.h"
 #include "diagnostic_actor_marker.h"
 #include "inspection_bookmark.h"
-#include "level_browser_view.h"
 #include "level_details_view.h"
 #include "mounted_ground.h"
 #include "mounted_start.h"
@@ -10066,9 +10065,17 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     sb.level_deploy_failed = false;
                     if (sb.view_mode == Sandbox3DViewMode::LevelInfo)
                     {
+                        if (!sb.level_browser_open)
+                        {
+                            const auto rows = std::min(briefing_room_session().scenes().size(),
+                                sb.level_bookmarks.size());
+                            for (std::size_t row = 0; row < rows; ++row)
+                                static_cast<void>(ReadBrowserView(sb, row));
+                        }
                         sb.level_details_open = true;
                         sb.level_browser_open = true;
                         sb.level_browser_dirty = true;
+                        sb.level_view_requested = false;
                         sb.bookmark_seconds = 0.0F;
                         if (sb.mouse_look_captured && host_)
                         {
@@ -10085,13 +10092,17 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             }
             bool deploy_level = input_snapshot.WasPressed(kSandboxBriefingDeployAction) &&
                 (!browser_input || browser_ready);
+            std::optional<runtime::FreeFlyPose> selected_view;
             if (browser_input && browser_ready && !previous_level && !next_level)
             {
                 deploy_level |= inspector_primary;
-                if (!deploy_level && events.preview_pointer &&
+                auto& sb = *diagnostic_scene_presentation_->sandbox;
+                auto& session = telemetry_and_panel_state_->briefing_room_session;
+                bool open_view = !deploy_level && !save_view &&
+                    (load_view || events.level_browser_view_pressed);
+                if (!deploy_level && !open_view && events.preview_pointer &&
                     (!events.preview_pointer->pressed || input_snapshot.WasPressed(kDebugFireAction)))
                 {
-                    auto& session = telemetry_and_panel_state_->briefing_room_session;
                     const auto point = MapPanelPointer(
                         *events.preview_pointer, kScreenshotWidth, kScreenshotHeight);
                     const auto row = point ? LevelBrowserRowAt(session, point->x, point->y)
@@ -10099,25 +10110,50 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     const auto prior_row = session.selected_index();
                     if (row && session.SelectScene(*row))
                     {
-                        auto& sb = *diagnostic_scene_presentation_->sandbox;
                         if (*row != prior_row)
                         {
                             sb.level_browser_dirty = true;
                             sb.level_deploy_failed = false;
+                            sb.level_view_requested = false;
                         }
-                        deploy_level = events.preview_pointer->pressed;
+                        if (events.preview_pointer->pressed)
+                        {
+                            open_view = session.CanDeploySelectedScene() &&
+                                sb.level_bookmarks[*row] == BrowserBookmark::Saved &&
+                                LevelBrowserViewHit(*row, point->x, point->y);
+                            deploy_level = !open_view;
+                        }
                     }
+                }
+                if (open_view)
+                {
+                    sb.level_view_requested = true;
+                    sb.level_browser_dirty = true;
+                    sb.level_deploy_failed = false;
+                    if (session.CanDeploySelectedScene())
+                        selected_view = ReadBrowserView(sb, session.selected_index());
+                    // A stale badge, absent view or unsupported record leaves the
+                    // browser and its paused scene untouched. Never fall back to
+                    // a normal level load for a request to open a saved view.
+                    deploy_level = selected_view.has_value();
                 }
             }
             if (deploy_level)
             {
-                auto deployed_briefing = DeploySelectedBriefingLevel();
+                auto deployed_briefing = DeployBriefingTarget(selected_view.has_value());
                 // A successful deployment may have replaced the whole scene.
                 auto& current = *diagnostic_scene_presentation_->sandbox;
                 if (browser_input && deployed_briefing)
                 {
                     sandbox_frame_input = {};
                     sdl_input_->RequestControlReset();
+                    if (selected_view)
+                    {
+                        current.inspection_pose = *selected_view;
+                        current.smoothed_mouse_dx = current.smoothed_mouse_dy = 0.0F;
+                        current.bookmark_status = "VIEW LOADED";
+                        current.bookmark_seconds = 2.0F;
+                    }
                 }
                 if (current.level_browser_open)
                 {
@@ -15499,6 +15535,12 @@ OmegaApp::ReloadCookedSandboxPackage()
 std::expected<std::string, std::string> OmegaApp::SwitchSandbox3DLevel(
     const std::string_view level_code)
 {
+    return SwitchSandboxLevel(level_code, false);
+}
+
+std::expected<std::string, std::string> OmegaApp::SwitchSandboxLevel(
+    const std::string_view level_code, const bool require_mounted_view)
+{
     if (!sandbox_3d_active() || host_ == nullptr)
         return std::unexpected(std::string{"3D sandbox is not active"});
     if (cooked_sandbox_path_.has_value() ||
@@ -15580,6 +15622,17 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandbox3DLevel(
     {
         return std::unexpected(
             "3D sandbox level switch presentation failed: " + candidate.error());
+    }
+
+    // A diagnostic fallback arena has no coordinates in the saved level.
+    // Reject it before replacing any part of the current presentation.
+    if (require_mounted_view && (!(*candidate)->sandbox ||
+            !(*candidate)->sandbox->uses_loaded_level_geometry ||
+            (*candidate)->sandbox->uses_cooked_package_geometry ||
+            !AsciiEqualIgnoreCase(requested_code, resolved_code)))
+    {
+        ReleaseDiagnosticScenePresentation(*candidate);
+        return std::unexpected(std::string{"saved view requires the selected mounted level"});
     }
 
     // Stage 3: Wait for idle workers, replace content_->level_texture_store at
@@ -15859,6 +15912,12 @@ void OmegaApp::SelectPreviousBriefingScene() noexcept
 
 std::expected<std::string, std::string> OmegaApp::DeploySelectedBriefingLevel()
 {
+    return DeployBriefingTarget(false);
+}
+
+std::expected<std::string, std::string> OmegaApp::DeployBriefingTarget(
+    const bool require_mounted_view)
+{
     if (!sandbox_3d_active() || host_ == nullptr)
     {
         return std::unexpected(
@@ -15909,7 +15968,7 @@ std::expected<std::string, std::string> OmegaApp::DeploySelectedBriefingLevel()
     }
     if (AsciiEqualIgnoreCase(matched_level_code, sandbox.active_level_code))
         return sandbox.active_level_code;
-    return SwitchSandbox3DLevel(matched_level_code);
+    return SwitchSandboxLevel(matched_level_code, require_mounted_view);
 }
 
 void OmegaApp::SyncBriefingRoomSelectionToLevelCode(
@@ -16006,6 +16065,25 @@ void OmegaApp::HandleInspectionBookmark(Sandbox3DState& sb, const bool save) noe
     sb.bookmark_status = "VIEW LOADED";
 }
 
+std::optional<runtime::FreeFlyPose> OmegaApp::ReadBrowserView(
+    Sandbox3DState& sb, const std::size_t row) noexcept
+{
+    const auto& scenes = briefing_room_session().scenes();
+    if (row >= sb.level_bookmarks.size() || row >= scenes.size())
+        return std::nullopt;
+    auto& status = sb.level_bookmarks[row];
+    status = BrowserBookmark::Unavailable;
+    const auto index = content::FindRetailLevelIndex(scenes[row].scene_id);
+    if (!native_persistence_ || !index)
+        return std::nullopt;
+    const auto saved = ReadInspectionBookmark(
+        native_persistence_->database(), content::RetailLevelCodeAt(*index));
+    if (!saved)
+        return std::nullopt;
+    status = *saved ? BrowserBookmark::Saved : BrowserBookmark::None;
+    return *saved;
+}
+
 bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
 {
     if (sb.details_texture.valid() && !sb.level_browser_dirty)
@@ -16020,7 +16098,8 @@ bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
             std::vector<std::byte> pixels(kScreenshotRgba8ByteCount);
             RasterizeLevelBrowser(pixels, briefing_room_session(), sb.active_level_code,
                 sb.level_deploy_failed, SandboxHudGlyph5x7,
-                sdl_input_ && sdl_input_->GamepadEnabled());
+                sdl_input_ && sdl_input_->GamepadEnabled(), sb.level_bookmarks,
+                sb.level_view_requested);
             if (!PublishLevelPanel(sb, pixels))
                 return false;
             sb.level_browser_dirty = false;
@@ -16108,6 +16187,8 @@ void OmegaApp::HideLevelDetails(Sandbox3DState& sb) noexcept
         SyncBriefingRoomSelectionToLevelCode(sb.active_level_code);
     sb.level_browser_open = false;
     sb.level_browser_dirty = false;
+    sb.level_view_requested = false;
+    sb.level_bookmarks = {};
     sb.level_deploy_failed = false;
     sb.level_details_open = false;
     sb.common_models_selected = false;

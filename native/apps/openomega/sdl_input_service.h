@@ -49,6 +49,9 @@ struct InputPumpResult
     // Fresh non-repeat F1 only while Gameplay browser collection is armed.
     // Pair with logical Confirm to distinguish the browser Back key from Enter.
     bool level_browser_back_key = false;
+    // Fresh physical primary-pad West, only while Gameplay browser collection
+    // is armed. Consumes that press independently of the active binding profile.
+    bool level_browser_view_pressed = false;
     ControlsCommand controls_command = ControlsCommand::None;
     runtime::NeutralControlBinding captured_binding{};
     bool quit_requested = false;

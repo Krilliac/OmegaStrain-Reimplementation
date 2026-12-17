@@ -6,6 +6,10 @@
 
 namespace omega::app
 {
+// Caller-owned bookmark availability snapshot; ordinary scalar copy/move, no
+// storage ownership or thread affinity. Concurrent mutation is caller-managed.
+enum class BrowserBookmark : std::uint8_t { None, Saved, Unavailable };
+
 namespace level_browser_detail
 {
 inline constexpr std::size_t kRows = 9U;
@@ -13,6 +17,10 @@ inline constexpr std::size_t kPageSize = kRows * 2U;
 struct Card { std::size_t x, y; };
 inline constexpr std::size_t kCardWidth = 284U;
 inline constexpr std::size_t kCardHeight = 21U;
+inline constexpr std::size_t kViewLeft = 166U;
+inline constexpr std::size_t kViewTop = 2U;
+inline constexpr std::size_t kViewWidth = 46U;
+inline constexpr std::size_t kViewHeight = 17U;
 
 [[nodiscard]] constexpr Card CardAt(const std::size_t slot) noexcept
 {
@@ -71,8 +79,22 @@ void Label(const std::span<std::byte> pixels, const std::string_view text,
     return std::nullopt;
 }
 
+// Geometry only: the caller validates the roster index, Saved state and unlock
+// gate. No storage, allocations or mutation; safe on any thread. Modulo uses the
+// same page slot as rendering and bounds all card arithmetic before conversion.
+[[nodiscard]] inline bool LevelBrowserViewHit(const std::size_t row,
+    const double x, const double y) noexcept
+{
+    using namespace level_browser_detail;
+    const auto card = CardAt(row % kPageSize);
+    return x >= static_cast<double>(card.x + kViewLeft) &&
+        x < static_cast<double>(card.x + kViewLeft + kViewWidth) &&
+        y >= static_cast<double>(card.y + kViewTop) &&
+        y < static_cast<double>(card.y + kViewTop + kViewHeight);
+}
+
 // Exclusive UI-thread RGBA8 render. Borrows writable pixels and const session /
-// active-level storage for this call; retains nothing. Glyph has ordinary value
+// active-level / bookmark storage for this call; retains nothing. Glyph has ordinary value
 // copy/move semantics and supplies seven five-bit rows without throwing. No heap
 // allocations, data I/O, or platform-specific code. Short buffers are untouched.
 // Fixed fills are sequential; bounded glyph branches and at most 18 roster rows
@@ -81,7 +103,9 @@ void Label(const std::span<std::byte> pixels, const std::string_view text,
 template <class Glyph>
 void RasterizeLevelBrowser(const std::span<std::byte> pixels,
     const BriefingRoomSession& session, const std::string_view active_level,
-    const bool deploy_failed, Glyph glyph, const bool gamepad = false) noexcept
+    const bool deploy_failed, Glyph glyph, const bool gamepad = false,
+    const std::span<const BrowserBookmark> bookmarks = {},
+    const bool view_requested = false) noexcept
 {
     using namespace pc_controls_detail;
     using level_browser_detail::Label;
@@ -101,6 +125,8 @@ void RasterizeLevelBrowser(const std::span<std::byte> pixels,
     const auto begin = page * kPageSize;
     const auto end = std::min(count, begin + kPageSize);
     const bool unlocked = count != 0U && session.IsSceneUnlocked(selected);
+    const auto selected_bookmark = selected < bookmarks.size()
+        ? bookmarks[selected] : BrowserBookmark::None;
 
     Rectangle(pixels, 0U, 0U, kWidth, kHeight, {9U, 16U, 25U, 255U});
     for (std::size_t y = 0U; y < 72U; ++y)
@@ -136,6 +162,7 @@ void RasterizeLevelBrowser(const std::span<std::byte> pixels,
         const bool focused = i == selected;
         const bool current = SameLevel(scenes[i].scene_id, active_level);
         const bool locked = !session.IsSceneUnlocked(i);
+        const bool saved = i < bookmarks.size() && bookmarks[i] == BrowserBookmark::Saved;
         const auto accent = locked ? kAmber : kIce;
         Rectangle(pixels, x, y, level_browser_detail::kCardWidth, level_browser_detail::kCardHeight,
             focused ? Color{27U, 53U, 70U, 255U} : kCard);
@@ -154,7 +181,16 @@ void RasterizeLevelBrowser(const std::span<std::byte> pixels,
             x + 13U, y + 7U, focused ? kIce : kMuted, 1U, 2U, glyph);
         const std::string_view label = scenes[i].display_label.empty()
             ? std::string_view{scenes[i].scene_id} : std::string_view{scenes[i].display_label};
-        Label(pixels, label, x + 34U, y + 7U, focused ? kInk : kMuted, 1U, 29U, glyph);
+        Label(pixels, label, x + 34U, y + 7U, focused ? kInk : kMuted,
+            1U, saved ? 21U : 29U, glyph);
+        if (saved)
+        {
+            using namespace level_browser_detail;
+            Rectangle(pixels, x + kViewLeft, y + kViewTop, kViewWidth, kViewHeight,
+                locked ? Color{22U, 40U, 55U, 255U} : Color{26U, 54U, 43U, 255U});
+            Text(pixels, "VIEW", x + 177U, y + 7U, locked ? kMuted : kGreen,
+                1U, 4U, glyph);
+        }
         Rectangle(pixels, x + 216U, y + 3U, 62U, 15U, locked
             ? Color{69U, 48U, 28U, 255U} : current
             ? Color{26U, 54U, 43U, 255U} : Color{22U, 40U, 55U, 255U});
@@ -171,10 +207,18 @@ void RasterizeLevelBrowser(const std::span<std::byte> pixels,
     const auto status = count == 0U ? "NO LEVEL AVAILABLE"
         : deploy_failed ? "LOAD FAILED / SELECT AND RETRY"
         : !unlocked ? "SELECTED LEVEL LOCKED"
+        : view_requested && selected_bookmark == BrowserBookmark::Unavailable ? "VIEW UNAVAILABLE"
+        : view_requested && selected_bookmark != BrowserBookmark::Saved ? "NO SAVED VIEW"
         : "READY TO LOAD SELECTED LEVEL";
-    const auto status_color = count == 0U || deploy_failed || !unlocked ? kAmber : kIce;
+    const auto status_color = count == 0U || deploy_failed || !unlocked ||
+        (view_requested && selected_bookmark != BrowserBookmark::Saved) ? kAmber : kIce;
     Rectangle(pixels, 24U, 382U, 3U, 26U, status_color);
     Text(pixels, status, 38U, 388U, status_color, 2U, 46U, glyph);
+    if (unlocked && selected_bookmark == BrowserBookmark::Saved)
+    {
+        const std::string_view hint = gamepad ? "WEST OPEN VIEW" : "F7 OPEN VIEW";
+        Text(pixels, hint, 604U - hint.size() * 12U, 388U, kGreen, 2U, 14U, glyph);
+    }
     Rectangle(pixels, 24U, 418U, 592U, 1U, kRule);
     Text(pixels, gamepad ? "LB/RB SELECT  SOUTH LOAD  EAST BACK  L3 CLEAN"
                          : "[ ] SELECT   ENTER LOAD   F1 BACK   F11 CLEAN",

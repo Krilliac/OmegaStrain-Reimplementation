@@ -3,6 +3,7 @@
 #include "boot_sequence.h"
 #include "briefing_controls_panel.h"
 #include "front_end.h"
+#include "level_browser_view.h"
 #include "native_persistence.h"
 #include "opening_movie_audio_clock.h"
 #include "opening_movie_audio_fault.h"
@@ -890,6 +891,8 @@ private:
         bool level_details_open = false;
         bool level_browser_open = false;
         bool level_browser_dirty = false;
+        bool level_view_requested = false;
+        std::array<BrowserBookmark, kMaxBriefingScenes> level_bookmarks{};
         bool level_deploy_failed = false;
         float level_preview_seconds = 0.0F;
         bool common_models_selected = false;
@@ -1334,6 +1337,14 @@ private:
     [[nodiscard]] bool PublishLevelPanel(Sandbox3DState& sandbox,
         std::span<const std::byte> pixels);
     void HandleInspectionBookmark(Sandbox3DState& sandbox, bool save) noexcept;
+    // [game thread] Cache only availability per browser visit. Re-read the
+    // selected row before switching, returning an owned and validated pose.
+    [[nodiscard]] std::optional<runtime::FreeFlyPose> ReadBrowserView(
+        Sandbox3DState& sandbox, std::size_t row) noexcept;
+    [[nodiscard]] std::expected<std::string, std::string> DeployBriefingTarget(
+        bool require_mounted_view);
+    [[nodiscard]] std::expected<std::string, std::string> SwitchSandboxLevel(
+        std::string_view level_code, bool require_mounted_view);
     void HideLevelDetails(Sandbox3DState& sandbox) noexcept;
     // [game/main thread; no concurrent use] Fail-soft persistence of project-owned
     // sandbox objective progress when a confirmed profile+character exists and the

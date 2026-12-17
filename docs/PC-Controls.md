@@ -56,7 +56,9 @@ For mounted offline play, click the **left stick** to cycle inspection
 views. With the information strip visible, press a **shoulder button**
 to open the level browser. Shoulders move the selection. Use the south
 face button to load or the east face button to cancel. Remapped gameplay
-actions take priority over these additional controller shortcuts.
+actions can take priority over these shortcuts. While the browser is open,
+the **west face button** is reserved for opening the selected saved view.
+Release it before using its gameplay binding again.
 
 ## Change PC controls
 
@@ -138,8 +140,9 @@ selection and the green indicator marks the loaded level. The list shows
 | Key | While the level browser is open |
 | --- | --- |
 | `[` or `]` | Move to the previous or next entry, stopping at the ends |
-| Mouse | Hover to select a row. Click it with the mouse button assigned to Fire to load it |
+| Mouse | Hover to select. Click **VIEW** to open a bookmark or click elsewhere on the row to load the level. Both use the mouse button assigned to Fire |
 | Enter or F4 | Load the selection and return to the information strip |
+| F7 | Go to the selected level's saved inspection view |
 | F1, Escape or Backspace | Cancel and reselect the loaded level |
 | F11 | Cancel and switch to clean scenery |
 
@@ -206,7 +209,17 @@ bookmark. **VIEW UNAVAILABLE** or **VIEW SAVE FAILED** means the viewer
 could not read or save the record. An invalid record or an unsupported
 version is preserved.
 
-F6 and F7 are inactive on the details panel and in clean scenery. During
+You can also open a saved view from another mounted level. With the
+information strip visible, press either bracket key to open the level
+browser. A green **VIEW** badge marks a saved camera. Click the badge,
+or select its row and press **F7** or the controller's **west face button**.
+The viewer checks the bookmark again before switching and keeps the
+simulation paused. **NO SAVED VIEW** or **VIEW UNAVAILABLE** keeps the
+current scene and camera in place. Regular level loading still uses Enter,
+F4 or the south face button. It never applies a bookmark.
+
+F6 only saves a view from the strip. Both bookmark keys are inactive on
+the details panel and in clean scenery. During
 normal diagnostic play they still capture and restore the in-memory
 gameplay checkpoint. A bookmarked view contains no player, mission or
 inventory state.

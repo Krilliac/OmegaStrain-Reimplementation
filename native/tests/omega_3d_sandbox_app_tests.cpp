@@ -7298,9 +7298,23 @@ void TestMountedInspectionBookmark(const omega::runtime::RuntimeSettings& settin
               missing->hud_text.find("NO VIEW") != std::string::npos &&
               info->active_camera_eye == missing->active_camera_eye && db->generation() == initial,
         "an empty level bookmark leaves the camera and database alone");
+    const auto missing_browser = tap(SDL_SCANCODE_RIGHTBRACKET);
+    const auto missing_resume = tap(SDL_SCANCODE_F7);
+    Check(missing_browser && missing_resume && missing_browser->level_browser_open &&
+              missing_resume->level_browser_open && missing_resume->level_details_open &&
+              missing_resume->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+              missing_resume->active_camera_eye == missing_browser->active_camera_eye &&
+              missing_resume->active_level_code == "MINSK" &&
+              missing_resume->level_switch_count == missing_browser->level_switch_count &&
+              missing_resume->checkpoint_restore_count == 0U && db->generation() == initial,
+        "browser F7 with no saved view keeps MINSK paused and does not deploy or write");
+    (void)tap(SDL_SCANCODE_F1);
     const auto saved = tap(SDL_SCANCODE_F6);
     Check(saved && saved->hud_text.find("VIEW SAVED") != std::string::npos &&
               db->generation() == initial + 1U, "F6 stores a private inspection view");
+    const auto saved_commands = Access::ActiveMeshDrawList(app).commands();
+    const std::vector<omega::runtime::RenderMeshDrawCommand> saved_geometry(
+        saved_commands.begin(), saved_commands.end());
     Check(PushKey(SDL_SCANCODE_W, true), "bookmark move starts");
     const auto moved = frame(34);
     Check(PushKey(SDL_SCANCODE_W, false), "bookmark move stops");
@@ -7311,10 +7325,105 @@ void TestMountedInspectionBookmark(const omega::runtime::RuntimeSettings& settin
               loaded->checkpoint_capture_count == 0U && loaded->checkpoint_restore_count == 0U &&
               loaded->player_state == saved->player_state && db->generation() == initial + 1U,
         "F7 reapplies the exact view without changing gameplay checkpoints or player state");
+    Check(app.StepSandbox3D({.yaw_delta = 0.25F, .pitch_delta = 0.1F}, 1.0F / 60.0F).has_value(),
+        "browser resume camera orientation diverges from the saved view");
+    Check(PushKey(SDL_SCANCODE_W, true), "browser resume camera divergence starts");
+    const auto resume_moved = frame(34);
+    Check(PushKey(SDL_SCANCODE_W, false), "browser resume camera divergence stops");
+    const auto chord = [&](const SDL_Scancode first, const SDL_Scancode second) {
+        Check(PushKey(first, true) && PushKey(second, true) &&
+                  PushKey(first, false) && PushKey(second, false),
+            "browser competing key chord enqueues");
+        return frame();
+    };
+    const auto both_info = chord(SDL_SCANCODE_F6, SDL_SCANCODE_F7);
+    Check(resume_moved && both_info &&
+              both_info->active_camera_eye == resume_moved->active_camera_eye &&
+              db->generation() == initial + 1U,
+        "simultaneous F6 and F7 in inspection neither saves nor loads a view");
+    const auto resume_browser = tap(SDL_SCANCODE_RIGHTBRACKET);
+    const auto both_browser = chord(SDL_SCANCODE_F6, SDL_SCANCODE_F7);
+    const auto competing = chord(SDL_SCANCODE_RIGHTBRACKET, SDL_SCANCODE_F7);
+    Check(resume_browser && both_browser && competing && both_browser->level_browser_open &&
+              competing->level_browser_open &&
+              both_browser->active_camera_eye == resume_browser->active_camera_eye &&
+              competing->active_camera_eye == resume_browser->active_camera_eye &&
+              competing->level_switch_count == resume_browser->level_switch_count &&
+              db->generation() == initial + 1U,
+        "browser F6 plus F7 and navigation plus F7 perform no bookmark action or deploy");
+    const auto cancelled = chord(SDL_SCANCODE_ESCAPE, SDL_SCANCODE_F7);
+    Check(cancelled && resume_moved && !cancelled->level_browser_open &&
+              cancelled->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+              cancelled->active_camera_eye == resume_moved->active_camera_eye &&
+              cancelled->level_switch_count == resume_moved->level_switch_count &&
+              cancelled->checkpoint_restore_count == 0U && db->generation() == initial + 1U,
+        "simultaneous browser cancel and F7 cancels without loading or deploying");
+    (void)tap(SDL_SCANCODE_RIGHTBRACKET);
+    const auto resumed = tap(SDL_SCANCODE_F7);
+    const auto resumed_commands = Access::ActiveMeshDrawList(app).commands();
+    Check(saved && resume_moved && resumed &&
+              resume_moved->active_camera_eye != saved->active_camera_eye &&
+              !resumed->level_browser_open && !resumed->level_details_open &&
+              resumed->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+              resumed->active_camera_eye == saved->active_camera_eye &&
+              resumed->active_level_code == "MINSK" &&
+              resumed->level_switch_count == saved->level_switch_count &&
+              resumed->player_state == resume_moved->player_state &&
+              resumed->active_magazine_ammo == resume_moved->active_magazine_ammo &&
+              resumed->hud_text.find("VIEW LOADED") != std::string::npos &&
+              !saved_geometry.empty() && saved_geometry.size() == resumed_commands.size() &&
+              std::equal(saved_geometry.begin(), saved_geometry.end(), resumed_commands.begin()) &&
+              resumed->checkpoint_capture_count == 0U && resumed->checkpoint_restore_count == 0U &&
+              db->generation() == initial + 1U,
+        "browser F7 resumes the saved pose and orientation on MINSK without switching, rebuilding or writing");
+    Check(PushKey(SDL_SCANCODE_F, true), "resumed inspection fire starts");
+    const auto still_paused = frame(34);
+    Check(PushKey(SDL_SCANCODE_F, false), "resumed inspection fire stops");
+    Check(resumed && still_paused &&
+              still_paused->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+              still_paused->active_camera_eye == resumed->active_camera_eye &&
+              still_paused->player_state == resumed->player_state &&
+              still_paused->player_health.hitpoints == resumed->player_health.hitpoints &&
+              still_paused->player_anim_time == resumed->player_anim_time &&
+              still_paused->active_magazine_ammo == resumed->active_magazine_ammo &&
+              still_paused->player_shots_fired == resumed->player_shots_fired &&
+              still_paused->npc_shots_fired == resumed->npc_shots_fired &&
+              still_paused->checkpoint_restore_count == 0U && db->generation() == initial + 1U,
+        "browser view resume leaves gameplay paused and ignores fire on subsequent simulation frames");
+    const auto record = db->Read("viewer/bookmarks/minsk");
+    Check(record && *record && !(*record)->value.empty(), "saved view record is available for truncation");
+    if (record && *record && !(*record)->value.empty())
+    {
+        const auto corrupt_browser = tap(SDL_SCANCODE_RIGHTBRACKET);
+        auto truncated = (*record)->value;
+        truncated.pop_back();
+        const std::array corrupt{omega::persistence::SaveMutation::Put(
+            (*record)->key, (*record)->schema_version, std::move(truncated))};
+        Check(db->Commit(corrupt).has_value(), "actual saved view is truncated in private storage");
+        const auto corrupt_generation = db->generation();
+        const auto corrupt_resume = tap(SDL_SCANCODE_F7);
+        Check(corrupt_browser && corrupt_resume && corrupt_resume->level_browser_open &&
+                  corrupt_resume->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+                  corrupt_resume->active_camera_eye == corrupt_browser->active_camera_eye &&
+                  corrupt_resume->level_switch_count == corrupt_browser->level_switch_count &&
+                  corrupt_resume->checkpoint_restore_count == 0U &&
+                  db->generation() == corrupt_generation,
+            "browser F7 rejects a truncated saved view without deploying, moving or writing");
+        (void)tap(SDL_SCANCODE_F1);
+    }
     const std::array bad{omega::persistence::SaveMutation::Put(
         "viewer/bookmarks/minsk", 2U, {std::byte{1}})};
     Check(db->Commit(bad).has_value(), "a newer bookmark schema is placed in private storage");
     const auto generation = db->generation();
+    const auto future_browser = tap(SDL_SCANCODE_RIGHTBRACKET);
+    const auto future_resume = tap(SDL_SCANCODE_F7);
+    Check(future_browser && future_resume && future_resume->level_browser_open &&
+              future_resume->view_mode == omega::app::Sandbox3DViewMode::LevelInfo &&
+              future_resume->active_camera_eye == future_browser->active_camera_eye &&
+              future_resume->level_switch_count == future_browser->level_switch_count &&
+              future_resume->checkpoint_restore_count == 0U && db->generation() == generation,
+        "browser F7 rejects a newer saved view without deploying, moving or writing");
+    (void)tap(SDL_SCANCODE_F1);
     const auto invalid = tap(SDL_SCANCODE_F7);
     const auto blocked = tap(SDL_SCANCODE_F6);
     Check(invalid && loaded && blocked && db->generation() == generation &&

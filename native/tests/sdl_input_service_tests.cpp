@@ -98,12 +98,13 @@ constexpr std::uint16_t kGamepadCode =
 }
 
 [[nodiscard]] bool PushGamepadButton(
-    const SDL_JoystickID id, const bool down)
+    const SDL_JoystickID id, const bool down,
+    const SDL_GamepadButton button = SDL_GAMEPAD_BUTTON_SOUTH)
 {
     SDL_Event event{};
     event.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
     event.gbutton.which = id;
-    event.gbutton.button = static_cast<Uint8>(SDL_GAMEPAD_BUTTON_SOUTH);
+    event.gbutton.button = static_cast<Uint8>(button);
     event.gbutton.down = down;
     return PushEvent(event);
 }
@@ -1005,6 +1006,14 @@ int main()
                   ignored_secondary.accepted_event_count() == 0U,
             "button events from the unopened secondary gamepad are ignored");
 
+        Check(PushGamepadButton(secondary_id, true, SDL_GAMEPAD_BUTTON_WEST) &&
+                  PushGamepadButton(secondary_id, false, SDL_GAMEPAD_BUTTON_WEST),
+            "the attached non-primary controller queues physical West");
+        Check(!input.PumpEvents(tracker, log, omega::app::ControlsInputMode::Gameplay,
+                   false, true).level_browser_view_pressed &&
+                  tracker.EndFrame().accepted_event_count() == 0U,
+            "browser View ignores the attached non-primary controller");
+
         Check(SetVirtualButton(primary_id, true) && PushKey(true) && PushMouseButton(true),
             "primary, keyboard, and mouse controls press before detach");
         SDL_UpdateJoysticks();
@@ -1273,6 +1282,159 @@ int main()
             Check(!remapped_pad_up.IsHeld(kConfirmAction) &&
                       remapped_pad_up.WasReleased(kConfirmAction),
                 "remapped gamepad West release reaches InputTracker");
+
+            // Browser View uses physical West regardless of the logical binding.
+            // These main-thread lambdas borrow the fixture; they own no resources.
+            {
+                using omega::app::ControlsInputMode;
+                constexpr std::array view_bindings{
+                    InputBinding{InputDevice::GamepadButton,
+                        static_cast<std::uint16_t>(SDL_GAMEPAD_BUTTON_SOUTH), 201U},
+                    InputBinding{InputDevice::GamepadButton,
+                        static_cast<std::uint16_t>(SDL_GAMEPAD_BUTTON_EAST), 202U},
+                    InputBinding{InputDevice::GamepadButton,
+                        SdlInputService::kRightTriggerCode, 203U},
+                    InputBinding{InputDevice::Keyboard,
+                        static_cast<std::uint16_t>(SDL_SCANCODE_LEFT), 204U}};
+                auto view_table = InputBindingTable::FromBindings(view_bindings);
+                auto view_tracker = view_table ? InputTracker::Create(std::move(*view_table), 64U)
+                                              : std::unexpected(std::string("missing View table"));
+                Check(view_tracker.has_value(), "browser View tracker initializes");
+                if (view_tracker)
+                {
+                    const auto west = [&](const bool down, const SDL_JoystickID id) {
+                        Check(PushGamepadButton(id, down, SDL_GAMEPAD_BUTTON_WEST),
+                            "browser View physical button queues");
+                    };
+                    const auto pump_view = [&](const ControlsInputMode mode = ControlsInputMode::Gameplay,
+                                               const bool browser = true) {
+                        return profile_input.PumpEvents(*view_tracker, log, mode, false, browser);
+                    };
+                    for (const auto action : {LogicalInputAction::Confirm, LogicalInputAction::CancelBack,
+                             LogicalInputAction::PrimaryFire, LogicalInputAction::MoveLeft})
+                    {
+                        auto collision = DefaultInputBindingProfile();
+                        Check(RebindAction(collision, action, BindingSlot::Secondary,
+                                  NeutralControlBinding::Gamepad(NeutralGamepadButton::West)).has_value() &&
+                                  profile_input.SetBindingProfile(collision),
+                            "West collision profile activates");
+                        Check(SetVirtualButton(secondary_id, true, SDL_GAMEPAD_BUTTON_WEST),
+                            "browser View presses on the virtual controller");
+                        SDL_UpdateJoysticks();
+                        const auto pressed = pump_view();
+                        const auto frame = view_tracker->EndFrame();
+                        Check(pressed.level_browser_view_pressed && !pressed.keyboard_or_mouse_pressed &&
+                                  frame.accepted_event_count() == 0U,
+                            "fresh browser West requests View without a remapped action");
+                        west(true, secondary_id);
+                        Check(!pump_view().level_browser_view_pressed,
+                            "duplicate held West cannot request another View");
+                        Check(view_tracker->EndFrame().accepted_event_count() == 0U,
+                            "held shortcut cannot leak a remapped action");
+                        profile_input.RequestControlReset();
+                        west(true, secondary_id);
+                        Check(!pump_view().level_browser_view_pressed,
+                            "control reset preserves physical West freshness");
+                        (void)view_tracker->EndFrame();
+                        Check(SetVirtualButton(secondary_id, false, SDL_GAMEPAD_BUTTON_WEST),
+                            "browser View releases on the virtual controller");
+                        SDL_UpdateJoysticks();
+                        Check(!pump_view(ControlsInputMode::Gameplay, false).level_browser_view_pressed,
+                            "shortcut release after leaving browser cannot request View");
+                        Check(view_tracker->EndFrame().accepted_event_count() == 0U,
+                            "consumed shortcut release cannot leak into remapping");
+                        west(true, secondary_id);
+                        Check(!pump_view(ControlsInputMode::Gameplay, false).level_browser_view_pressed,
+                            "normal gameplay West never requests View");
+                        Check(view_tracker->EndFrame().accepted_event_count() == 1U,
+                            "normal gameplay preserves the West remapped action");
+                        west(true, secondary_id);
+                        Check(!pump_view().level_browser_view_pressed,
+                            "entering browser with West held cannot request View");
+                        (void)view_tracker->EndFrame();
+                        west(false, secondary_id);
+                        (void)pump_view();
+                        (void)view_tracker->EndFrame();
+                    }
+                    west(true, primary_id);
+                    west(false, primary_id);
+                    Check(!pump_view().level_browser_view_pressed &&
+                              view_tracker->EndFrame().accepted_event_count() == 0U,
+                        "non-primary West is ignored by browser View");
+                    for (const auto mode : {ControlsInputMode::Disabled, ControlsInputMode::Browsing,
+                             ControlsInputMode::Capturing})
+                    {
+                        west(true, secondary_id);
+                        Check(!pump_view(mode).level_browser_view_pressed,
+                            "non-gameplay modes cannot request browser View");
+                        (void)view_tracker->EndFrame();
+                        west(false, secondary_id);
+                        (void)pump_view(mode);
+                        (void)view_tracker->EndFrame();
+                    }
+                    for (const auto terminal : {SDL_EVENT_WINDOW_FOCUS_LOST, SDL_EVENT_QUIT,
+                             SDL_EVENT_WINDOW_CLOSE_REQUESTED, SDL_EVENT_GAMEPAD_REMOVED})
+                    {
+                        for (const bool terminal_first : {false, true})
+                        {
+                            SDL_Event event{};
+                            event.type = terminal;
+                            event.gdevice.which = secondary_id;
+                            if (!terminal_first)
+                                west(true, secondary_id);
+                            Check(PushEvent(event), "browser View terminal event queues");
+                            if (terminal_first)
+                                west(true, secondary_id);
+                            const auto ended = pump_view();
+                            Check(!ended.level_browser_view_pressed,
+                                "terminal events suppress stale browser View requests");
+                            (void)view_tracker->EndFrame();
+                            if (terminal == SDL_EVENT_WINDOW_FOCUS_LOST)
+                            {
+                                west(true, secondary_id);
+                                Check(!pump_view().level_browser_view_pressed,
+                                    "focus reset cannot turn held West into a fresh View");
+                                (void)view_tracker->EndFrame();
+                            }
+                            west(false, secondary_id);
+                            (void)pump_view();
+                            (void)view_tracker->EndFrame();
+                        }
+                    }
+                    for (const bool f2_first : {false, true})
+                    {
+                        if (!f2_first)
+                            west(true, secondary_id);
+                        Check(PushKey(true, false, SDL_SCANCODE_F2), "browser View F2 queues");
+                        if (f2_first)
+                            west(true, secondary_id);
+                        Check(!pump_view().level_browser_view_pressed &&
+                                  view_tracker->EndFrame().accepted_event_count() == 0U,
+                            "F2 suppresses View in either event order");
+                        west(true, secondary_id);
+                        Check(!pump_view().level_browser_view_pressed,
+                            "F2 suppression preserves physical West freshness");
+                        (void)view_tracker->EndFrame();
+                        west(false, secondary_id);
+                        Check(PushKey(false, false, SDL_SCANCODE_F2), "browser View F2 releases");
+                        (void)pump_view();
+                        (void)view_tracker->EndFrame();
+                    }
+                    west(true, secondary_id);
+                    for (std::size_t i = 0U; i <= InputTracker::kMaxEventsPerFrameLimit; ++i)
+                        Check(PushKey((i % 2U) == 0U), "browser View overflow input queues");
+                    Check(!pump_view().level_browser_view_pressed &&
+                              view_tracker->EndFrame().accepted_event_count() == 0U,
+                        "overflow suppresses browser View and the complete logical batch");
+                    west(false, secondary_id);
+                    (void)pump_view();
+                    (void)view_tracker->EndFrame();
+                }
+                Check(profile_input.SetBindingProfile(custom_profile),
+                    "custom profile restores after browser View checks");
+                (void)profile_input.PumpEvents(profile_tracker, log);
+                (void)profile_tracker.EndFrame();
+            }
 
             // F12 remains strictly reserved for screenshots under custom profiles.
             Check(PushKey(true, false, SDL_SCANCODE_F12) &&
