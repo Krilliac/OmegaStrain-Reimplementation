@@ -3225,7 +3225,11 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
             if (!level_code.empty())
             {
                 result->active_level_code.assign(level_code);
-                if (auto audio = game_data->LoadLevelAudioClips(level_code, 8U))
+                constexpr std::size_t retained_clip_limit = 8U;
+                constexpr std::size_t search_limit = 128U;
+                static_assert(content::kDefaultMaximumLevelAudioClips < search_limit &&
+                    search_limit <= content::kHardMaximumLevelAudioClips);
+                if (auto audio = game_data->LoadLevelAudioClips(level_code, retained_clip_limit))
                 {
                     // Level-load discovery owns its decoded catalogs. Count the last
                     // successful catalog before moving PCM; a failed retry preserves it.
@@ -3236,18 +3240,32 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                 return IsEligibleShortRawIsoAudioCue(entry.pcm);
                             }));
                     };
-                    if (audio->truncated_by_max_clips && eligible_count(*audio) < 2U)
+                    auto examined = static_cast<std::uint32_t>(audio->clips.size());
+                    auto eligible = eligible_count(*audio);
+                    // Stop once both cue slots have candidates. Keep the last
+                    // successful counts and short clips on failure, releasing
+                    // long PCM before the next load to limit peak memory.
+                    for (const auto limit : {content::kDefaultMaximumLevelAudioClips, search_limit})
                     {
-                        if (auto expanded = game_data->LoadLevelAudioClips(level_code))
-                            audio = std::move(expanded);
-                        else
+                        if (!audio->truncated_by_max_clips || eligible >= 2U)
+                            break;
+                        std::erase_if(audio->clips, [](const content::LevelAudioClipEntry& entry) {
+                            return !IsEligibleShortRawIsoAudioCue(entry.pcm);
+                        });
+                        auto expanded = game_data->LoadLevelAudioClips(level_code, limit);
+                        if (!expanded)
+                        {
                             result->mounted_audio_read_failed = true;
+                            break;
+                        }
+                        audio = std::move(expanded);
+                        examined = static_cast<std::uint32_t>(audio->clips.size());
+                        eligible = eligible_count(*audio);
                     }
-                    result->mounted_audio_examined =
-                        static_cast<std::uint32_t>(audio->clips.size());
-                    result->mounted_audio_eligible = eligible_count(*audio);
+                    result->mounted_audio_examined = examined;
+                    result->mounted_audio_eligible = eligible;
                     result->mounted_audio_truncated = audio->truncated_by_max_clips;
-                    if (audio->clips.size() > 8U)
+                    if (audio->clips.size() > retained_clip_limit)
                     {
                         // Stable filtering preserves first-eight cue precedence while
                         // retaining later short candidates within the eight-clip budget.
@@ -3258,8 +3276,8 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                     return !IsEligibleShortRawIsoAudioCue(entry.pcm);
                                 });
                         }
-                        if (audio->clips.size() > 8U)
-                            audio->clips.resize(8U);
+                        if (audio->clips.size() > retained_clip_limit)
+                            audio->clips.resize(retained_clip_limit);
                     }
                     result->audio_clips.reserve(audio->clips.size());
                     for (content::LevelAudioClipEntry& entry : audio->clips)

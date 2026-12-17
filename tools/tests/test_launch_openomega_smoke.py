@@ -610,6 +610,8 @@ class NativeLevelSmokeTests(unittest.TestCase):
     def test_native_audio_evidence_is_optional_and_bounded(self) -> None:
         for examined, eligible, bound, truncated, failed in (
                 (32, 3, 2, "yes", "no"), (0, 0, 0, "no", "yes"),
+                (33, 2, 2, "no", "no"), (128, 128, 2, "yes", "no"),
+                (32, 1, 1, "yes", "yes"), (128, 0, 0, "yes", "no"),
                 (32, 32, 2, "no", "no"), (1, 1, 1, "yes", "yes")):
             line = (f"[4] +890ns INFO sandbox_3d: level audio coverage: examined={examined} "
                 f"eligible={eligible} bound={bound} truncated={truncated} read_failed={failed}\n")
@@ -627,7 +629,8 @@ class NativeLevelSmokeTests(unittest.TestCase):
 
     def test_native_audio_rejects_partial_duplicate_and_invalid_evidence(self) -> None:
         cases = [NATIVE_AUDIO_LOG * 2,
-            NATIVE_AUDIO_LOG.replace("examined=32", "examined=33"),
+            NATIVE_AUDIO_LOG.replace("examined=32", "examined=129"),
+            NATIVE_AUDIO_LOG.replace("examined=32 eligible=3", "examined=128 eligible=129"),
             NATIVE_AUDIO_LOG.replace("examined=32", "examined=2"),
             NATIVE_AUDIO_LOG.replace("bound=2", "bound=3"),
             NATIVE_AUDIO_LOG.replace("eligible=3", "eligible=1"),

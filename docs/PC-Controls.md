@@ -128,10 +128,13 @@ that exceeded the GPU budget uses neutral shading without borrowing another
 surface's image. Fallback counts refer to source meshes, before batching.
 
 The audio section counts the last successful search. The viewer tries eight
-clips first. If the catalog has more entries and fewer than two clips qualify,
-it checks up to 32. Short clips last at most 0.45 seconds. At most two feed
-the project's diagnostic cues. The length check cannot identify a sound's
-intended use. A limited search may leave other suitable sounds unexamined.
+clips first, then up to 32 and finally up to 128. The search widens only
+when more entries exist and fewer than two clips qualify. If the wider read
+fails, the panel keeps the last successful counts and the viewer can still
+use the short clips from that search. Short clips last at most 0.45 seconds.
+At most two feed the project's diagnostic cues. The length check cannot
+identify a sound's intended use. A limited search may leave other suitable
+sounds unexamined.
 
 The model section shows successful structural inspections of SKM, SKL, SKA
 and SKAS files. The scope label applies only to those counts. A skipped archive

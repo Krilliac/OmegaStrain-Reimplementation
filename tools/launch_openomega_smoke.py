@@ -242,7 +242,9 @@ def _validate_native_launch(
         if audio is None:
             raise SmokeHarnessError("native audio coverage summary malformed")
         examined, eligible, bound = (int(audio[i]) for i in (1, 2, 3))
-        if not (bound <= min(eligible, 2) and eligible <= examined <= 32):
+        # The viewer widens discovery from 8 to 32 and finally 128 entries.
+        # The mixer still accepts at most two short diagnostic cues.
+        if not (bound <= min(eligible, 2) and eligible <= examined <= 128):
             raise SmokeHarnessError("native audio coverage counts inconsistent")
         scene["audio"] = {"examined": examined, "eligible": eligible, "bound": bound,
             "truncated": audio[4] == "yes", "read_failed": audio[5] == "yes"}

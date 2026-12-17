@@ -7502,6 +7502,110 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                 Access::ReleaseDiagnosticScene(app);
             }
         }
+
+        // W25: Discovery widens 8 -> 32 -> 128 only while fewer than two
+        // usable short cues have been found. Reuse the single-cell scene so
+        // these catalog regressions do not require a large rendered level.
+        struct AudioWindowCase
+        {
+            const char* label;
+            std::uint32_t total;
+            std::uint32_t first_short;
+            std::uint32_t second_short;
+            std::uint32_t malformed;
+            std::uint32_t examined;
+            std::uint32_t eligible;
+            bool truncated;
+            bool read_failed;
+        };
+        constexpr std::uint32_t kNoMember = 999U;
+        constexpr std::array<AudioWindowCase, 6U> window_cases{{
+            {"W25 discovers two short cues beyond the 32-clip window",
+                40U, 34U, 35U, kNoMember, 40U, 2U, false, false},
+            {"W25 widens with one short cue in the first 32 and finds the second later",
+                40U, 10U, 35U, kNoMember, 40U, 2U, false, false},
+            {"W25 stops at 32 with two short cues without decoding malformed clip 33",
+                40U, 10U, 20U, 32U, 32U, 2U, true, false},
+            {"W25 caps discovery at 128 before two later short cues",
+                130U, 128U, 129U, kNoMember, 128U, 0U, true, false},
+            {"W25 caps discovery at 128 preserving one earlier short cue",
+                130U, 10U, 128U, kNoMember, 128U, 1U, true, false},
+            {"W25 failed 128-clip read preserves the successful 32-clip catalog and cue",
+                40U, 10U, kNoMember, 35U, 32U, 1U, true, true},
+        }};
+        for (std::size_t case_index = 0U; case_index < window_cases.size(); ++case_index)
+        {
+            const auto& test_case = window_cases[case_index];
+            // Own the names before creating string_views, including across
+            // vector growth. Zero padding keeps lexical and archive order equal.
+            std::vector<std::string> member_names;
+            member_names.reserve(test_case.total);
+            for (std::uint32_t i = 0U; i < test_case.total; ++i)
+            {
+                const std::string ordinal = std::to_string(1000U + i).substr(1U);
+                member_names.push_back("CUE_" + ordinal + ".VAG");
+            }
+            std::vector<IsoHogMember> window_members;
+            window_members.reserve(test_case.total);
+            for (std::uint32_t i = 0U; i < test_case.total; ++i)
+            {
+                const bool short_clip = i == test_case.first_short || i == test_case.second_short;
+                auto payload = MakeIsoSyntheticVag(0x02U, 0x52U,
+                    short_clip ? 4U : kLongVagFrames);
+                if (i == test_case.malformed)
+                    payload[0U] = std::byte{0U}; // Corrupt a valid fixture's VAG magic.
+                window_members.push_back(IsoHogMember{
+                    .name = member_names[i], .payload = std::move(payload)});
+            }
+            SyntheticIsoDir window_root = iso_root;
+            window_root.subdirs[0U].subdirs[0U].files[4U].payload =
+                MakeIsoMultiMemberHog(window_members);
+            const auto window_path = work_dir /
+                ("synthetic_w25_window_" + std::to_string(case_index) + ".iso");
+            Check(WriteFixtureBytes(window_path, BuildSyntheticIso9660Image(window_root)),
+                "W25 bounded audio search ISO writes cleanly");
+            omega::runtime::LaunchOptions window_opts{};
+            window_opts.data_root = window_path;
+            window_opts.level_code = "MINSK";
+            auto window_started = omega::runtime::StartContent(window_opts);
+            auto window_cfg = omega::runtime::ParseConfigText("");
+            Check(window_started.has_value() && window_cfg.has_value(),
+                "W25 bounded audio search content initializes");
+            if (!window_started || !window_cfg)
+                continue;
+            const auto first_window = window_started->game_data->LoadLevelAudioClips("MINSK", 8U);
+            Check(first_window.has_value() && first_window->clips.size() == 8U &&
+                      first_window->truncated_by_max_clips,
+                "W25 initial audio window is successful and truncated");
+            const auto middle_window = window_started->game_data->LoadLevelAudioClips("MINSK", 32U);
+            Check(middle_window.has_value() && middle_window->clips.size() == 32U &&
+                      middle_window->truncated_by_max_clips,
+                "W25 middle audio window is successful and truncated");
+            if (test_case.malformed != kNoMember)
+            {
+                Check(!window_started->game_data->LoadLevelAudioClips("MINSK", 128U),
+                    "W25 malformed later VAG makes the wider catalog fail");
+            }
+            auto window_created = Access::CreateSandbox(std::move(*window_cfg), settings,
+                std::move(*window_started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(window_created.has_value(), "W25 bounded audio search sandbox boots cleanly");
+            if (!window_created)
+                continue;
+            auto app = std::move(*window_created);
+            const auto snap = app.sandbox_3d_snapshot();
+            const auto clip_counts = Access::SandboxAudioClipCounts(app);
+            Check(snap.has_value() &&
+                      snap->mounted_audio_examined == test_case.examined &&
+                      snap->mounted_audio_eligible == test_case.eligible &&
+                      snap->mounted_audio_truncated == test_case.truncated &&
+                      snap->mounted_audio_read_failed == test_case.read_failed &&
+                      snap->uses_loaded_level_audio == (test_case.eligible != 0U) &&
+                      snap->loaded_level_audio_clip_count == test_case.eligible &&
+                      clip_counts.first == 6U && clip_counts.second == 9U,
+                test_case.label);
+            Access::ReleaseDiagnosticScene(app);
+        }
     }
 
     // Test W14-B: Material-matched VUM visual mesh multi-texture rendering.

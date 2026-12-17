@@ -2813,3 +2813,17 @@ subpage selection, two returns and a row with no destination. The ISO and
 directory produced identical images for the initial frame and all eight
 actions. The developer opt-in is unchanged. Partially rendered backgrounds,
 the missing character view and profile persistence remain separate work.
+
+## Wave 25 mounted audio coverage (E-0168, 2026-12-17)
+
+The [level details panel](PC-Controls.md#read-level-details) counts the last
+successful search. The two earlier search sizes remain the first choices.
+An extra search through 128 entries covers short sounds appearing later in
+directory order. A later error preserves the earlier usable clips and counts.
+
+Across all 18 owner-local level pairs, coverage increased from 13 bound clips
+in eight levels to 32 in sixteen levels. LORELEI and YEMEN2 supplied no clips
+within the duration limit. Reads succeeded on both sources. The fixed-time
+images still match those from Wave 23. These results demonstrate local data
+handling and mixer bindings. The intended sound for each action and audible
+output through a physical device are unverified.
