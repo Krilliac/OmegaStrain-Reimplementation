@@ -5400,6 +5400,59 @@ OmegaApp::BuildSandbox3DScenePresentation(
 
     constexpr float kSettleDt = 1.0F / 60.0F;
     SettleSandboxPlayer(sandbox, spawn_origin, kSettleDt);
+    // These initialization-only probes borrow the same controller, collision
+    // broad phase and shallow-slope correction as play. Only the copied
+    // character moves. No clock, objective, patrol or cue advances.
+    std::size_t long_walk_budget = 1U << 20U;
+    const auto can_walk = [&](const float yaw, const bool extended = false) {
+        if (!loaded_assets || loaded_assets->provisional_pop_nav_nodes.empty())
+            return true;
+        const auto& params = sandbox.player_params;
+        const auto forward = SandboxPlayerForward(yaw);
+        const gameplay::CharacterInput move{.move = forward};
+        const auto advance = [&](gameplay::CharacterState& trial) {
+            if (extended && long_walk_budget == 0U)
+                return false;
+            QuerySandboxNearbyTriangles(sandbox.collision_bvh, trial.position,
+                params.radius + params.move_speed * kSettleDt + 2.0F,
+                sandbox.bvh_query_scratch, sandbox.player_nearby_scratch);
+            if (extended)
+            {
+                // Bound the extra collision work across every direction.
+                const auto cost = sandbox.player_nearby_scratch.size();
+                if (cost > long_walk_budget)
+                {
+                    long_walk_budget = 0U;
+                    return false;
+                }
+                long_walk_budget -= cost;
+            }
+            const auto stepped = gameplay::StepCharacter(trial, move, params,
+                sandbox.player_nearby_scratch, kSettleDt);
+            trial = KeepMountedGroundContact(sandbox.collision_bvh, trial, stepped,
+                move, params, sandbox.player_nearby_scratch);
+            return true;
+        };
+        if (extended)
+            return HasSupportedStartWalk(sandbox.player_state, forward,
+                params.move_speed * kSettleDt, advance, yaw != sandbox.player_yaw);
+
+        // Preserve the short-probe policy for the original start selector.
+        auto trial = sandbox.player_state;
+        for (int step = 0; step < 15; ++step)
+            if (!advance(trial))
+                return false;
+        const auto& start = sandbox.player_state.position;
+        const float progress = (trial.position.x - start.x) * forward.x +
+            (trial.position.y - start.y) * forward.y;
+        if (!(progress >= 0.9F * params.move_speed * 15.0F * kSettleDt))
+            return false;
+        if (trial.grounded)
+            return true;
+        const auto floor = sandbox.collision_bvh.Raycast(trial.position,
+            {0.0F, 0.0F, -1.0F}, params.radius * 1.25F);
+        return floor && floor->normal.z >= params.walkable_normal_dot;
+    };
     if (loaded_assets && sandbox.HasMountedGeometry() &&
         sandbox.uses_provisional_vum_visual_meshes && !sandbox.uses_scene_manifest)
     {
@@ -5422,37 +5475,6 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 !(distance(rig.eye, rig.target) >= sandbox.follow_distance * 0.5F))
                 sandbox.player_state = previous;
         }
-        // Test a quarter-second forward move on a copy. Use the same
-        // controller and broad phase as play, without advancing actors, cues,
-        // triggers or the simulation clock. Keep supported shallow slopes.
-        const auto can_walk = [&](const float yaw) {
-            if (loaded_assets->provisional_pop_nav_nodes.empty())
-                return true;
-            const auto& params = sandbox.player_params;
-            const auto forward = SandboxPlayerForward(yaw);
-            auto trial = sandbox.player_state;
-            for (int step = 0; step < 15; ++step)
-            {
-                QuerySandboxNearbyTriangles(sandbox.collision_bvh, trial.position,
-                    radius + params.move_speed * kSettleDt + 2.0F,
-                    sandbox.bvh_query_scratch, sandbox.player_nearby_scratch);
-                const gameplay::CharacterInput move{.move = forward};
-                const auto stepped = gameplay::StepCharacter(trial, move, params,
-                    sandbox.player_nearby_scratch, kSettleDt);
-                trial = KeepMountedGroundContact(sandbox.collision_bvh, trial, stepped,
-                    move, params, sandbox.player_nearby_scratch);
-            }
-            const auto& start = sandbox.player_state.position;
-            const float progress = (trial.position.x - start.x) * forward.x +
-                (trial.position.y - start.y) * forward.y;
-            if (!(progress >= 0.9F * params.move_speed * 15.0F * kSettleDt))
-                return false;
-            if (trial.grounded)
-                return true;
-            const auto floor = sandbox.collision_bvh.Raycast(trial.position,
-                {0.0F, 0.0F, -1.0F}, radius * 1.25F);
-            return floor && floor->normal.z >= params.walkable_normal_dot;
-        };
         // The initial line-of-sight check uses the upload batches directly.
         // A blank layer cannot block the view. Missing slots still draw the
         // opaque fallback, so retain those in the check.
@@ -5468,14 +5490,31 @@ OmegaApp::BuildSandbox3DScenePresentation(
             can_walk);
     }
 
-    // Keep the automatic heading selection independent of the follow camera's
-    // extra visibility probes. Use only successfully published visual batches.
+    // Build the follow camera from successfully published visual batches.
     if (loaded_assets && sandbox.HasMountedGeometry() && sandbox.uses_provisional_vum_visual_meshes)
     {
         sandbox.camera_geometry = MountedCameraGeometry::Build(loaded_assets->vum_render_batches,
             loaded_assets->environment_textures, sandbox.loaded_level_texture_count);
         if (sandbox.camera_geometry.empty() && log != nullptr)
             log->Warning("sandbox_3d", "visual camera probes unavailable, using collision geometry");
+        if (!sandbox.uses_scene_manifest && !loaded_assets->provisional_pop_nav_nodes.empty() &&
+            !sandbox.camera_geometry.empty())
+        {
+            // Preserve the short-probe result if it already has a continuous
+            // two-second path. Use the final clipped rig and opaque visual
+            // faces for replacement views, including partially masked foliage.
+            const auto clear_arm = [&](const float yaw) {
+                const auto rig = ComputeClippedSandboxFollowRig(sandbox, yaw);
+                if (sandbox.camera_geometry.Distance(rig.target, rig.eye) ||
+                    sandbox.camera_geometry.Distance(sandbox.player_state.position, rig.eye))
+                    return 0.0F;
+                return std::hypot(rig.eye.x - rig.target.x, rig.eye.y - rig.target.y,
+                    rig.eye.z - rig.target.z);
+            };
+            sandbox.player_yaw = ChooseSupportedWalkYaw(sandbox.player_yaw,
+                sandbox.follow_distance * 0.5F, sandbox.player_params.radius * 2.5F,
+                [&](const float yaw) { return can_walk(yaw, true); }, clear_arm);
+        }
     }
 
     // Initialize project-authored multi-phase MissionGraphRuntime DAG from the

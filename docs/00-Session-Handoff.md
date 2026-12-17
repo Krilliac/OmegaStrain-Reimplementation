@@ -3310,3 +3310,18 @@ checks preview isolation. `omega_retail_front_end_pc_label_tests` checks
 that removing extra letter spacing can preserve a distinguishing digit
 without widening the selected button. An overlong PC label still uses
 the original ellipsis if the full string cannot fit.
+
+## W56 · Walking room at automatic starts
+
+The mounted viewer probes a copy of the settled player for 120 steps
+at 60 Hz. Each step must stay grounded. Every 15 steps, forward travel
+must reach 90 percent of the expected cumulative distance. A replacement
+heading must also meet that threshold over the last 15 steps alone.
+The extra search is limited to 24 headings and 1,048,576 candidate
+triangle visits passed to the controller. It leaves the player position,
+triggers and patrols in place. See E-0199.
+
+Run `omega_3d_sandbox_app_tests`. The private walk comparison checks
+ground contact, visibility and position every five steps. MINSK and
+CHECHNYA retained their earlier directions and fell short of the full
+distance threshold. These tests do not establish authored starts.

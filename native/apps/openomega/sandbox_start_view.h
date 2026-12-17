@@ -92,4 +92,74 @@ template <class BatchRange, class CameraAtYaw>
     return ChooseSandboxStartYaw(original_yaw, player, min_distance, batches,
         camera_at_yaw, [](float) noexcept { return true; });
 }
+
+// [initialization only] Advance a copy at 60 Hz. Reject any unsupported
+// step, even between distance checks. Each quarter-second sample must
+// retain at least 90 percent of the expected cumulative forward distance.
+// A replacement must still be moving forward in the final interval, so a
+// long approach cannot hide a late collision. Keep a working original view
+// even if it slows near the end. The borrowed step callback may decline if
+// its collision budget is spent.
+template <class Advance>
+[[nodiscard]] bool HasSupportedStartWalk(gameplay::CharacterState trial,
+    const asset::Float3IR& forward, const float step_length, Advance advance,
+    const bool replacement = false)
+{
+    if (!trial.grounded || !std::isfinite(step_length) || !(step_length > 0.0F))
+        return false;
+    const auto start = trial.position;
+    float previous = 0.0F;
+    for (int i = 1; i <= 120; ++i)
+    {
+        if (!advance(trial) || !trial.grounded || !std::isfinite(trial.position.x) ||
+            !std::isfinite(trial.position.y) || !std::isfinite(trial.position.z))
+            return false;
+        if (i % 15 != 0)
+            continue;
+        const float progress = (trial.position.x - start.x) * forward.x +
+            (trial.position.y - start.y) * forward.y;
+        if (!std::isfinite(progress) ||
+            !(progress >= 0.9F * step_length * static_cast<float>(i)))
+            return false;
+        if (replacement && i == 120 && progress - previous < 0.9F * step_length * 15.0F)
+            return false;
+        previous = progress;
+    }
+    return true;
+}
+
+// [initialization only, reentrant] Test the settled view first. When a
+// longer walk would run into an obstacle or leave the floor, prefer the
+// smallest turn with room behind the player. A closer but still usable
+// camera is a fallback only when there is no longer arm. At most 24 walks
+// and 23 sight checks, no ownership of the caller's scene or scratch.
+template <class CanWalk, class ClearArm>
+[[nodiscard]] float ChooseSupportedWalkYaw(const float settled_yaw,
+    const float preferred_arm, const float minimum_arm, CanWalk can_walk, ClearArm clear_arm)
+{
+    if (!std::isfinite(settled_yaw) || !std::isfinite(preferred_arm) ||
+        !std::isfinite(minimum_arm) || minimum_arm <= 0.0F || preferred_arm < minimum_arm ||
+        can_walk(settled_yaw))
+        return settled_yaw;
+
+    constexpr float pi = std::numbers::pi_v<float>;
+    float fallback = settled_yaw;
+    bool have_fallback = false;
+    for (int i = 1; i < 24; ++i)
+    {
+        // +15, -15, +30, -30, ... and one half-turn.
+        const int offset = i % 2 == 1 ? (i + 1) / 2 : -(i / 2);
+        const float yaw = std::remainder(settled_yaw +
+            static_cast<float>(offset) * (pi / 12.0F), 2.0F * pi);
+        const float arm = clear_arm(yaw);
+        if (!std::isfinite(arm) || arm < minimum_arm ||
+            (have_fallback && arm < preferred_arm) || !can_walk(yaw))
+            continue;
+        if (arm >= preferred_arm)
+            return yaw;
+        fallback = yaw;
+        have_fallback = true;
+    }
+    return fallback;
+}
 } // namespace omega::app

@@ -187,12 +187,16 @@ narrow surface or unusually exposed, it checks nearby navigation points
 against collision, headroom, nearby actors and camera clearance. The viewer
 keeps the original position if no suitable alternative settles on the floor.
 
-For levels with navigation data, the viewer tests a quarter-second forward
-walk on a copy of the character state. It also checks the settled camera
-against the visual geometry. It can try seven other headings in 45-degree
-increments and retains the original heading if no suitable alternative is
-found. This startup heuristic leaves explicit scene placements alone.
-Foliage, ledges and off-center obstructions can still affect the view.
+On levels with navigation data, the viewer first checks a quarter-second
+walk and camera visibility at up to eight headings. With a visual camera
+index, it then tests two seconds of forward travel on a copy of the player.
+If the route stalls or loses ground contact, it checks other directions
+in 15-degree steps, favoring smaller turns with room behind the player.
+If no alternative passes, the earlier heading stays in effect.
+
+Only the automatic starting direction can change during this second
+check. Explicit scene placements and restored camera angles keep their
+own settings. The viewer can still start on a narrow ledge or near a wall.
 
 The mounted briefing selection is a preview. When persistence is available,
 diagnostic scores and checkpoint masks for recognized levels follow the active

@@ -12603,6 +12603,125 @@ void TestSandboxStartView()
         ordered = near_yaw(calls[i], expected_offsets[i]);
     Check(near_yaw(enclosed_fallback, 0.0F) && ordered,
         "fully enclosed start preserves initial yaw after seven candidates in bounded order");
+
+    // Constant-speed fixtures isolate the walk checks from broad-phase geometry.
+    const omega::gameplay::CharacterState origin{.grounded = true};
+    const omega::asset::Float3IR ahead{0.0F, 1.0F, 0.0F};
+    const auto travel = [&](const int blocked, const int gap, const int limit,
+                            const bool sideways, const bool replacement = false) {
+        int calls_made = 0;
+        const bool valid = omega::app::HasSupportedStartWalk(origin, ahead, 1.0F,
+            [&](auto& state) {
+                ++calls_made;
+                if (calls_made > limit)
+                    return false;
+                if (calls_made <= blocked)
+                    (sideways ? state.position.x : state.position.y) += 1.0F;
+                state.grounded = calls_made != gap;
+                return true;
+            }, replacement);
+        return std::pair{valid, calls_made};
+    };
+    Check(travel(120, 0, 120, false) == std::pair{true, 120} &&
+              origin.position == omega::asset::Float3IR{} && origin.grounded,
+        "full forward trial advances exactly two seconds without changing its input state");
+    Check(travel(24, 0, 120, false) == std::pair{false, 30} &&
+              travel(120, 0, 120, true) == std::pair{false, 15},
+        "a wall after the first sample and pure lateral sliding do not count as forward travel");
+    Check(travel(120, 56, 120, false) == std::pair{false, 56} &&
+              travel(120, 0, 37, false) == std::pair{false, 38},
+        "intermediate loss of ground and depleted collision budget both stop a trial immediately");
+    Check(travel(110, 0, 120, false).first && !travel(110, 0, 120, false, true).first,
+        "a late collision disqualifies a replacement even when cumulative distance is adequate");
+
+    // Supported-walk selection uses a finer 15-degree search after settling.
+    constexpr float walk_step = kPi / 12.0F;
+    std::size_t walk_checks = 0U;
+    std::size_t arm_checks = 0U;
+    const auto clear_arm = [&](float)
+    {
+        ++arm_checks;
+        return 8.0F;
+    };
+    const float settled = 7.0F; // Preserve the exact input, even outside [-pi, pi].
+    const float preserved = omega::app::ChooseSupportedWalkYaw(
+        settled, 8.0F, 2.0F,
+        [&](float yaw) { ++walk_checks; return yaw == settled; }, clear_arm);
+    Check(preserved == settled && walk_checks == 1U && arm_checks == 0U,
+        "supported settled walk preserves exact yaw without checking camera arm");
+
+    const auto alternate_walk = [&](float yaw) { return !near_yaw(yaw, 0.0F); };
+    const float preferred = omega::app::ChooseSupportedWalkYaw(
+        0.0F, 8.0F, 2.0F, alternate_walk,
+        [&](float yaw) { return near_yaw(yaw, walk_step) ? 2.0F : 8.0F; });
+    Check(near_yaw(preferred, -walk_step),
+        "preferred arm outranks earlier minimum-arm fallback at the nearest angle");
+    const float tied = omega::app::ChooseSupportedWalkYaw(
+        0.0F, 8.0F, 2.0F, alternate_walk, [](float) { return 8.0F; });
+    Check(near_yaw(tied, walk_step),
+        "equal preferred-arm walks choose positive 15 degrees first");
+    const float farther = omega::app::ChooseSupportedWalkYaw(
+        0.0F, 8.0F, 2.0F, alternate_walk,
+        [&](float yaw) { return near_yaw(yaw, 2.0F * walk_step) ? 8.0F : 2.0F; });
+    Check(near_yaw(farther, 2.0F * walk_step),
+        "later preferred-arm walk outranks all nearer minimum-arm walks");
+    const float fallback = omega::app::ChooseSupportedWalkYaw(
+        0.0F, 8.0F, 2.0F, alternate_walk,
+        [&](float yaw) { return near_yaw(yaw, walk_step) ? 1.99F : 2.0F; });
+    Check(near_yaw(fallback, -walk_step),
+        "minimum-arm boundary selects earliest passing walk when no preferred arm exists");
+
+    const float wrapped = omega::app::ChooseSupportedWalkYaw(
+        kPi - walk_step / 2.0F, 8.0F, 2.0F,
+        [&](float yaw) { return near_yaw(yaw, -kPi + walk_step / 2.0F); },
+        [](float) { return 8.0F; });
+    Check(near_yaw(wrapped, -kPi + walk_step / 2.0F),
+        "supported-walk candidate wraps across positive pi in radians");
+
+    calls.clear();
+    arm_checks = 0U;
+    const float blocked_walk = omega::app::ChooseSupportedWalkYaw(
+        0.0F, 8.0F, 2.0F,
+        [&](float yaw) { calls.push_back(yaw); return false; }, clear_arm);
+    bool complete_candidates = calls.size() == 24U;
+    for (int step = -11; step <= 12; ++step)
+    {
+        std::size_t matches = 0U;
+        for (const float yaw : calls)
+            if (near_yaw(yaw, static_cast<float>(step) * walk_step) ||
+                (step == 12 && near_yaw(yaw, -kPi)))
+                ++matches;
+        complete_candidates = complete_candidates && matches == 1U;
+    }
+    Check(blocked_walk == 0.0F && complete_candidates && arm_checks == 23U,
+        "blocked search covers 24 unique headings including one half-turn and tests each replacement view");
+
+    for (const float unusable_arm : {0.0F, -1.0F,
+             std::numeric_limits<float>::quiet_NaN(),
+             std::numeric_limits<float>::infinity()})
+    {
+        walk_checks = 0U;
+        arm_checks = 0U;
+        const float rejected = omega::app::ChooseSupportedWalkYaw(
+            0.0F, 8.0F, 2.0F,
+            [&](float yaw) { ++walk_checks; return alternate_walk(yaw); },
+            [&](float) { ++arm_checks; return unusable_arm; });
+        Check(rejected == 0.0F && walk_checks == 1U && arm_checks == 23U,
+            "unusable alternate cameras skip expensive trial walks and preserve the settled yaw");
+    }
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for (const auto limits : {std::array{0.0F, 2.0F}, std::array{8.0F, 0.0F},
+             std::array{-1.0F, 2.0F}, std::array{8.0F, -1.0F},
+             std::array{2.0F, 8.0F}, std::array{nan, 2.0F},
+             std::array{8.0F, nan}, std::array{inf, 2.0F}, std::array{8.0F, inf}})
+    {
+        const float invalid = omega::app::ChooseSupportedWalkYaw(
+            settled, limits[0U], limits[1U], [](float) { return false; },
+            [](float) { return 8.0F; });
+        Check(invalid == settled, "invalid supported-walk arm thresholds preserve settled yaw");
+    }
 }
 
 void TestSandboxActorFacing(const omega::runtime::RuntimeSettings& settings)
