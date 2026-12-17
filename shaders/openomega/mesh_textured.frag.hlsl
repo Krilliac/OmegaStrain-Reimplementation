@@ -8,9 +8,11 @@
 //
 // The surface normal is derived from screen-space derivatives of the object-space
 // position and feeds only a gentle readability key light with a high ambient
-// floor. Degenerate derivatives fall back cleanly to +Z without producing NaN.
-// This is project-authored diagnostic shading, not a claim of retail lighting,
-// combiner, or material semantics.
+// floor, followed by subtle deterministic distance fog toward the diagnostic
+// dark-navy clear color over linear view depth [95, 360]. Degenerate derivatives
+// fall back cleanly to +Z without producing NaN. This is project-authored
+// diagnostic shading and depth-readability fog, not a claim of retail lighting,
+// combiner, material, or fog semantics.
 
 Texture2D<float4> t0 : register(t0, space2);
 SamplerState s0 : register(s0, space2);
@@ -44,5 +46,18 @@ float4 main(VSOutput input) : SV_Target0
     const float3 key_light = normalize(float3(0.4f, 0.9f, 0.3f));
     float lambert = saturate(dot(face_normal, key_light)) * 0.45f + 0.6f;
 
-    return float4(albedo.rgb * input.VertexColor * lambert, 1.0f);
+    float3 lit_rgb = albedo.rgb * input.VertexColor * lambert;
+
+    // Project-authored diagnostic depth-readability fog (not retail fog curves
+    // or parameters). In D3D12 HLSL pixel shaders, SV_Position.w carries
+    // clip-space w directly (unlike GLSL gl_FragCoord.w which is 1 / w), so
+    // ortho/clip-space draws (clip_w == 1) evaluate to view_z == 1 and get
+    // fog_factor == 0 while distant perspective geometry [95, 360] blends
+    // smoothly toward the dark-navy clear color (12, 16, 24) / 255.
+    float view_z = max(input.Position.w, 0.0f);
+    float fog_factor = saturate((view_z - 95.0f) / (360.0f - 95.0f)) * 0.65f;
+    const float3 kFogColor = float3(0.047f, 0.063f, 0.094f);
+    float3 final_rgb = lerp(lit_rgb, kFogColor, fog_factor);
+
+    return float4(final_rgb, 1.0f);
 }

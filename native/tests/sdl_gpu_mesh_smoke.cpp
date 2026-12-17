@@ -947,6 +947,244 @@ enum class CheckerSwatch
     std::cout << "omega_sdl_gpu_mesh_smoke: alpha cutout reveal passed driver=" << driver << '\n';
     return 0;
 }
+
+// Atmospheric depth fog readback proof.
+//
+// Renders the same bright white textured quad under three transforms against a solid white 8x8
+// texture:
+// 1. Ortho/clip-space control (clip_w = 1.0 -> view_z = 1.0, fog_factor = 0.0).
+// 2. Near perspective depth (clip_w = 10.0 < 95.0 -> fog_factor = 0.0).
+// 3. Far perspective depth (clip_w = 320.0 in [95.0, 360.0] -> fog_factor ~= 0.5519).
+//
+// Proves near perspective geometry preserves exact un-fogged luminance while distant perspective
+// geometry attenuates and shifts toward the diagnostic dark-navy clear color (12, 16, 24).
+[[nodiscard]] int RunAtmosphericDepthFogCase(const omega::app::SdlPlatformService& platform)
+{
+    constexpr std::uint32_t kTextureExtent = 8U;
+    constexpr std::size_t kTextureBytes =
+        static_cast<std::size_t>(kTextureExtent) * kTextureExtent * 4U;
+    constexpr std::uint64_t kQuadPositions = 4U;
+    constexpr std::uint64_t kQuadIndices = 6U;
+    // positions*12 + indices*4 + uvs*8 = 104B.
+    constexpr std::uint64_t kQuadLogicalBytes = 4U * 12U + 6U * 4U + 4U * 8U;
+    static_assert(kQuadLogicalBytes == 104U);
+
+    auto created_host = omega::app::SdlGpuHost::Create(platform, false,
+        omega::runtime::RenderTexturePoolConfig{
+            .slot_capacity = 1U,
+            .maximum_resident_logical_bytes = kTextureBytes,
+        },
+        omega::runtime::RenderMeshPoolConfig{
+            .slot_capacity = 1U,
+            .maximum_resident_positions = kQuadPositions,
+            .maximum_resident_triangle_indices = kQuadIndices,
+            .maximum_resident_logical_bytes = kQuadLogicalBytes,
+        });
+    if (!created_host)
+        return Fail("atmospheric depth fog host creation failed", created_host.error());
+    auto host = std::move(*created_host);
+    const std::string driver(host.driver_name());
+    if (driver != "direct3d12")
+    {
+        std::cout << "omega_sdl_gpu_mesh_smoke: ATMOSPHERIC DEPTH FOG CASE SKIPPED (driver="
+                  << driver << " has no DXIL textured pipeline; depth fog is unverified here)\n";
+        return 0;
+    }
+
+    std::array<std::byte, kTextureBytes> white_pixels{};
+    white_pixels.fill(std::byte{255U});
+    auto white_texture = host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+        .width = kTextureExtent,
+        .height = kTextureExtent,
+        .pixels = white_pixels,
+    });
+    if (!white_texture)
+        return Fail("atmospheric depth fog texture upload failed", white_texture.error());
+
+    constexpr std::array<omega::asset::Float3IR, 4U> quad_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.0F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.0F},
+    };
+    constexpr std::array<std::array<float, 2U>, 4U> quad_uvs{
+        std::array<float, 2U>{{0.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 1.0F}},
+        std::array<float, 2U>{{0.0F, 1.0F}},
+    };
+    constexpr std::array<std::uint32_t, 6U> quad_indices{0U, 1U, 2U, 0U, 2U, 3U};
+
+    auto quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = quad_positions,
+        .triangle_indices = quad_indices,
+        .uvs = quad_uvs,
+    });
+    if (!quad)
+        return Fail("atmospheric depth fog quad upload failed", quad.error());
+
+    // Standard D3D12 left-handed perspective projection (near = 1, far = 400, 90-degree vertical
+    // FOV, aspect = 1) composed with a translation to view-space +depth and XY scale = depth so
+    // the unit quad covers full NDC [-1, 1]^2 with clip_w == depth and NDC z strictly in (0, 1).
+    const auto make_perspective_depth_mvp = [](const float depth) noexcept
+    {
+        constexpr float kNearPlane = 1.0F;
+        constexpr float kFarPlane = 400.0F;
+        constexpr float kZScale = kFarPlane / (kFarPlane - kNearPlane);
+        constexpr float kZOffset = -(kNearPlane * kFarPlane) / (kFarPlane - kNearPlane);
+        const float clip_z = kZScale * depth + kZOffset;
+        return omega::asset::Matrix4x4IR{
+            .row_major = {
+                depth, 0.0F, 0.0F, 0.0F,
+                0.0F, depth, 0.0F, 0.0F,
+                0.0F, 0.0F, kZScale, clip_z,
+                0.0F, 0.0F, 1.0F, depth,
+            },
+        };
+    };
+
+    constexpr omega::asset::Matrix4x4IR kOrthoMidDepth{
+        .row_major = {
+            1.0F, 0.0F, 0.0F, 0.0F,
+            0.0F, 1.0F, 0.0F, 0.0F,
+            0.0F, 0.0F, 1.0F, 0.5F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    constexpr float kNearDepth = 10.0F;
+    constexpr float kFarDepth = 320.0F;
+    const omega::asset::Matrix4x4IR near_mvp = make_perspective_depth_mvp(kNearDepth);
+    const omega::asset::Matrix4x4IR far_mvp = make_perspective_depth_mvp(kFarDepth);
+
+    auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+    omega::runtime::RenderFramePacket& packet = *packet_storage;
+    packet.clear_color = omega::runtime::RenderClearColorRgba8{
+        .red = 12U,
+        .green = 16U,
+        .blue = 24U,
+        .alpha = 255U,
+    };
+
+    const auto readback_with_transform =
+        [&](const omega::asset::Matrix4x4IR& transform)
+            -> std::expected<std::array<omega::runtime::RenderClearColorRgba8, 64U>, std::string>
+    {
+        const std::array cmds{
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *quad,
+                .object_to_clip = transform,
+                .color = {.red = 255U, .green = 0U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *white_texture,
+            },
+        };
+        auto list = omega::runtime::RenderMeshDrawList::Create(cmds);
+        if (!list)
+            return std::unexpected(std::string("atmospheric depth fog draw-list creation failed"));
+        packet.mesh_draw_list = *list;
+        const omega::app::GpuHostSnapshot before_readback = host.Snapshot();
+        auto result =
+            omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+        if (result && host.Snapshot() != before_readback)
+        {
+            return std::unexpected(
+                std::string("atmospheric depth fog readback mutated production state"));
+        }
+        return result;
+    };
+
+    auto ortho_readback = readback_with_transform(kOrthoMidDepth);
+    if (!ortho_readback)
+        return Fail("atmospheric depth fog ortho readback failed", ortho_readback.error());
+    auto near_readback = readback_with_transform(near_mvp);
+    if (!near_readback)
+        return Fail("atmospheric depth fog near readback failed", near_readback.error());
+    auto far_readback = readback_with_transform(far_mvp);
+    if (!far_readback)
+        return Fail("atmospheric depth fog far readback failed", far_readback.error());
+
+    constexpr auto abs_diff = [](const int lhs, const int rhs) noexcept -> int
+    {
+        return lhs >= rhs ? lhs - rhs : rhs - lhs;
+    };
+    constexpr float kExpectedFarFogFactor = ((kFarDepth - 95.0F) / (360.0F - 95.0F)) * 0.65F;
+    constexpr float kFogRed8 = 0.047F * 255.0F;
+    constexpr float kFogGreen8 = 0.063F * 255.0F;
+    constexpr float kFogBlue8 = 0.094F * 255.0F;
+
+    for (std::size_t index = 0U; index < near_readback->size(); ++index)
+    {
+        const auto ortho_px = (*ortho_readback)[index];
+        const auto near_px = (*near_readback)[index];
+        const auto far_px = (*far_readback)[index];
+        if (ortho_px.alpha != 255U || near_px.alpha != 255U || far_px.alpha != 255U)
+            return Fail("atmospheric depth fog readback produced non-opaque alpha");
+
+        // Near perspective depth (10 < 95) must match ortho (clip_w = 1) with fog_factor == 0.
+        if (near_px != ortho_px)
+            return Fail("near perspective quad did not match un-fogged ortho luminance");
+
+        const int near_r = static_cast<int>(near_px.red);
+        const int near_g = static_cast<int>(near_px.green);
+        const int near_b = static_cast<int>(near_px.blue);
+        const int far_r = static_cast<int>(far_px.red);
+        const int far_g = static_cast<int>(far_px.green);
+        const int far_b = static_cast<int>(far_px.blue);
+
+        if (near_r < 120 || near_g < 120 || near_b < 120)
+            return Fail("near perspective quad did not preserve high un-fogged luminance");
+
+        // Far perspective depth (320 in [95, 360]) must attenuate all channels and shift toward
+        // the blue-dominant dark-navy fog color (12, 16, 24).
+        if (far_r >= near_r || far_g >= near_g || far_b >= near_b)
+            return Fail("far perspective quad was not attenuated relative to near quad");
+        if (far_b <= far_g || far_g <= far_r || far_b - far_r < 4)
+        {
+            return Fail(
+                "far perspective quad did not shift toward the blue-dominant dark-navy fog ratio");
+        }
+
+        const int expected_far_r = static_cast<int>(
+            static_cast<float>(near_r) * (1.0F - kExpectedFarFogFactor) +
+            kFogRed8 * kExpectedFarFogFactor + 0.5F);
+        const int expected_far_g = static_cast<int>(
+            static_cast<float>(near_g) * (1.0F - kExpectedFarFogFactor) +
+            kFogGreen8 * kExpectedFarFogFactor + 0.5F);
+        const int expected_far_b = static_cast<int>(
+            static_cast<float>(near_b) * (1.0F - kExpectedFarFogFactor) +
+            kFogBlue8 * kExpectedFarFogFactor + 0.5F);
+        if (abs_diff(far_r, expected_far_r) > 3 || abs_diff(far_g, expected_far_g) > 3 ||
+            abs_diff(far_b, expected_far_b) > 3)
+        {
+            return Fail("far perspective quad did not match expected linear depth-fog blend");
+        }
+    }
+
+    if (auto released = host.ReleaseRenderMesh(*quad); !released)
+        return Fail("atmospheric depth fog quad release failed", released.error());
+    if (auto released = host.ReleaseTexture(*white_texture); !released)
+        return Fail("atmospheric depth fog texture release failed", released.error());
+
+    const omega::app::GpuHostSnapshot after_release = host.Snapshot();
+    if (!MeshPoolIsEmpty(after_release.meshes) || !TexturePoolIsEmpty(after_release.textures) ||
+        after_release.successful_mesh_releases != 1U || after_release.successful_releases != 1U)
+    {
+        return Fail("atmospheric depth fog teardown left residual GPU residency");
+    }
+    if (auto idle = host.WaitForIdle(); !idle)
+        return Fail("atmospheric depth fog idle wait failed", idle.error());
+
+    const auto near_sample = (*near_readback)[0];
+    const auto far_sample = (*far_readback)[0];
+    std::cout << "omega_sdl_gpu_mesh_smoke: atmospheric depth fog passed driver=" << driver
+              << " near_rgb=(" << static_cast<unsigned>(near_sample.red) << ','
+              << static_cast<unsigned>(near_sample.green) << ','
+              << static_cast<unsigned>(near_sample.blue) << ") far_rgb=("
+              << static_cast<unsigned>(far_sample.red) << ','
+              << static_cast<unsigned>(far_sample.green) << ','
+              << static_cast<unsigned>(far_sample.blue) << ")\n";
+    return 0;
+}
 } // namespace
 
 int main()
@@ -963,6 +1201,8 @@ int main()
         return vc_result;
     if (const int ac_result = RunAlphaCutoutRevealCase(platform); ac_result != 0)
         return ac_result;
+    if (const int fog_result = RunAtmosphericDepthFogCase(platform); fog_result != 0)
+        return fog_result;
 
     auto created_host = omega::app::SdlGpuHost::Create(platform, false,
         omega::runtime::RenderTexturePoolConfig{
