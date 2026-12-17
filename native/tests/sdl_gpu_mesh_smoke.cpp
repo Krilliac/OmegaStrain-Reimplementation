@@ -698,6 +698,255 @@ enum class CheckerSwatch
               << " dim_r=" << static_cast<unsigned>((*dim_readback)[0].red) << '\n';
     return 0;
 }
+
+// Alpha-cutout discard (clip(albedo.a - 0.25f)) and depth-write suppression readback proof.
+//
+// Submits two full-screen quads in NEAR-FIRST order (near cutout textured quad at z = 0.2F, then
+// far opaque flat green quad at z = 0.7F). Left-half texels below the 0.25 alpha threshold must
+// discard both color and depth writes so the far green quad shows through, while right-half texels
+// above 0.25 must write depth and occlude the far green quad with shaded red.
+[[nodiscard]] int RunAlphaCutoutRevealCase(const omega::app::SdlPlatformService& platform)
+{
+    constexpr std::uint32_t kTextureExtent = 8U;
+    constexpr std::size_t kTextureBytes =
+        static_cast<std::size_t>(kTextureExtent) * kTextureExtent * 4U;
+    constexpr std::uint64_t kQuadPositions = 4U;
+    constexpr std::uint64_t kQuadIndices = 6U;
+    // Near textured quad: positions*12 + indices*4 + uvs*8 = 104B.
+    constexpr std::uint64_t kNearQuadLogicalBytes = 4U * 12U + 6U * 4U + 4U * 8U;
+    // Far flat green quad: positions*12 + indices*4 = 72B.
+    constexpr std::uint64_t kFarQuadLogicalBytes = 4U * 12U + 6U * 4U;
+    static_assert(kNearQuadLogicalBytes == 104U);
+    static_assert(kFarQuadLogicalBytes == 72U);
+
+    auto created_host = omega::app::SdlGpuHost::Create(platform, false,
+        omega::runtime::RenderTexturePoolConfig{
+            .slot_capacity = 2U,
+            .maximum_resident_logical_bytes = 2U * kTextureBytes,
+        },
+        omega::runtime::RenderMeshPoolConfig{
+            .slot_capacity = 2U,
+            .maximum_resident_positions = 2U * kQuadPositions,
+            .maximum_resident_triangle_indices = 2U * kQuadIndices,
+            .maximum_resident_logical_bytes = kNearQuadLogicalBytes + kFarQuadLogicalBytes,
+        });
+    if (!created_host)
+        return Fail("alpha cutout host creation failed", created_host.error());
+    auto host = std::move(*created_host);
+    const std::string driver(host.driver_name());
+    if (driver != "direct3d12")
+    {
+        std::cout << "omega_sdl_gpu_mesh_smoke: ALPHA CUTOUT CASE SKIPPED (driver=" << driver
+                  << " has no DXIL textured pipeline; alpha cutout is unverified here)\n";
+        return 0;
+    }
+
+    const auto make_split_pixels = [](const std::uint8_t left_red, const std::uint8_t left_green,
+                                       const std::uint8_t left_blue, const std::uint8_t left_alpha,
+                                       const std::uint8_t right_red, const std::uint8_t right_green,
+                                       const std::uint8_t right_blue,
+                                       const std::uint8_t right_alpha)
+    {
+        std::array<std::byte, kTextureBytes> pixels{};
+        for (std::uint32_t y = 0U; y < kTextureExtent; ++y)
+        {
+            for (std::uint32_t x = 0U; x < kTextureExtent; ++x)
+            {
+                const bool right_half = x >= kTextureExtent / 2U;
+                const std::size_t offset =
+                    (static_cast<std::size_t>(y) * kTextureExtent + x) * 4U;
+                pixels[offset + 0U] = std::byte{right_half ? right_red : left_red};
+                pixels[offset + 1U] = std::byte{right_half ? right_green : left_green};
+                pixels[offset + 2U] = std::byte{right_half ? right_blue : left_blue};
+                pixels[offset + 3U] = std::byte{right_half ? right_alpha : left_alpha};
+            }
+        }
+        return pixels;
+    };
+
+    // Binary cutout texture: left (0,0,0,0) discards, right (255,0,0,255) renders red.
+    const auto cutout_pixels = make_split_pixels(0U, 0U, 0U, 0U, 255U, 0U, 0U, 255U);
+    auto cutout_texture = host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+        .width = kTextureExtent,
+        .height = kTextureExtent,
+        .pixels = cutout_pixels,
+    });
+    if (!cutout_texture)
+        return Fail("alpha cutout texture upload failed", cutout_texture.error());
+
+    // Threshold-boundary texture: left alpha=60 (60/255 ~= 0.235 < 0.25) must discard even with
+    // full red RGB; right alpha=72 (72/255 ~= 0.282 > 0.25) must pass clip and occlude in red.
+    const auto threshold_pixels = make_split_pixels(255U, 0U, 0U, 60U, 255U, 0U, 0U, 72U);
+    auto threshold_texture = host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+        .width = kTextureExtent,
+        .height = kTextureExtent,
+        .pixels = threshold_pixels,
+    });
+    if (!threshold_texture)
+        return Fail("alpha threshold texture upload failed", threshold_texture.error());
+
+    constexpr std::array<omega::asset::Float3IR, 4U> near_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.2F},
+    };
+    constexpr std::array<omega::asset::Float3IR, 4U> far_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.7F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.7F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.7F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.7F},
+    };
+    constexpr std::array<std::array<float, 2U>, 4U> quad_uvs{
+        std::array<float, 2U>{{0.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 1.0F}},
+        std::array<float, 2U>{{0.0F, 1.0F}},
+    };
+    constexpr std::array<std::uint32_t, 6U> quad_indices{0U, 1U, 2U, 0U, 2U, 3U};
+
+    auto near_quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = near_positions,
+        .triangle_indices = quad_indices,
+        .uvs = quad_uvs,
+    });
+    if (!near_quad)
+        return Fail("alpha cutout near quad upload failed", near_quad.error());
+
+    auto far_quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = far_positions,
+        .triangle_indices = quad_indices,
+    });
+    if (!far_quad)
+        return Fail("alpha cutout far quad upload failed", far_quad.error());
+
+    auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+    omega::runtime::RenderFramePacket& packet = *packet_storage;
+    packet.clear_color = omega::runtime::RenderClearColorRgba8{
+        .red = 0U,
+        .green = 0U,
+        .blue = 0U,
+        .alpha = 255U,
+    };
+
+    const auto assign_mesh_list =
+        [](omega::runtime::RenderMeshDrawList& target,
+            const std::span<const omega::runtime::RenderMeshDrawCommand> cmds)
+    {
+        auto list = omega::runtime::RenderMeshDrawList::Create(cmds);
+        if (!list)
+            return false;
+        target = *list;
+        return true;
+    };
+
+    constexpr std::array<std::size_t, 2U> kLeftCols{1U, 2U};
+    constexpr std::array<std::size_t, 2U> kRightCols{5U, 6U};
+
+    const auto verify_cutout_pass =
+        [&](const omega::runtime::RenderTextureHandle near_texture,
+            const std::string_view case_label) -> int
+    {
+        // Submit near cutout quad FIRST, far opaque green quad SECOND.
+        const std::array cmds{
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *near_quad,
+                .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+                .color = {.red = 255U, .green = 0U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = near_texture,
+            },
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *far_quad,
+                .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+                .color = {.red = 0U, .green = 255U, .blue = 0U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            },
+        };
+        if (!assign_mesh_list(packet.mesh_draw_list, cmds))
+            return Fail("alpha cutout draw-list creation failed", std::string(case_label));
+        const omega::app::GpuHostSnapshot before_readback = host.Snapshot();
+        auto readback =
+            omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+        if (!readback)
+            return Fail("alpha cutout readback failed", readback.error());
+        if (host.Snapshot() != before_readback)
+            return Fail("alpha cutout readback mutated production counters or residency");
+
+        // Sample interior block centers (columns 1..2 on left, 5..6 on right) so bilinear
+        // filtering has zero bleed across the u=0.5 seam or repeat wraparound at u=0/1.
+        for (std::size_t row = 0U; row < kTextureExtent; ++row)
+        {
+            for (const std::size_t left_col : kLeftCols)
+            {
+                const auto left_px = (*readback)[row * kTextureExtent + left_col];
+                const int red = static_cast<int>(left_px.red);
+                const int green = static_cast<int>(left_px.green);
+                if (green <= 100 || green <= red * 2 || left_px.alpha != 255U)
+                {
+                    return Fail(
+                        "cutout left half did not discard color/depth to reveal far green quad",
+                        std::string(case_label));
+                }
+            }
+            for (const std::size_t right_col : kRightCols)
+            {
+                const auto right_px = (*readback)[row * kTextureExtent + right_col];
+                const int red = static_cast<int>(right_px.red);
+                const int green = static_cast<int>(right_px.green);
+                if (red <= 100 || red <= green * 2 || right_px.alpha != 255U)
+                {
+                    return Fail(
+                        "opaque right half did not render red and occlude far green quad",
+                        std::string(case_label));
+                }
+            }
+        }
+        return 0;
+    };
+
+    if (const int binary_result = verify_cutout_pass(*cutout_texture, "alpha=0/255");
+        binary_result != 0)
+    {
+        return binary_result;
+    }
+    if (const int threshold_result = verify_cutout_pass(*threshold_texture, "alpha=60/72");
+        threshold_result != 0)
+    {
+        return threshold_result;
+    }
+
+    if (auto released = host.ReleaseRenderMesh(*near_quad); !released)
+        return Fail("alpha cutout near quad release failed", released.error());
+    if (auto released = host.ReleaseRenderMesh(*far_quad); !released)
+        return Fail("alpha cutout far quad release failed", released.error());
+    if (auto released = host.ReleaseTexture(*cutout_texture); !released)
+        return Fail("alpha cutout texture release failed", released.error());
+    if (auto released = host.ReleaseTexture(*threshold_texture); !released)
+        return Fail("alpha threshold texture release failed", released.error());
+
+    const omega::app::GpuHostSnapshot after_release = host.Snapshot();
+    if (after_release.meshes.free_slots != 2U || after_release.meshes.resident_slots != 0U ||
+        after_release.meshes.reserved_slots != 0U || after_release.meshes.retired_slots != 0U ||
+        after_release.meshes.resident_positions != 0U ||
+        after_release.meshes.resident_triangle_indices != 0U ||
+        after_release.meshes.resident_uvs != 0U ||
+        after_release.meshes.resident_logical_bytes != 0U ||
+        after_release.successful_mesh_releases != 2U ||
+        after_release.textures.free_slots != 2U || after_release.textures.resident_slots != 0U ||
+        after_release.textures.reserved_slots != 0U ||
+        after_release.textures.retired_slots != 0U ||
+        after_release.textures.resident_logical_bytes != 0U ||
+        after_release.successful_releases != 2U)
+    {
+        return Fail("alpha cutout teardown left residual GPU residency");
+    }
+    if (auto idle = host.WaitForIdle(); !idle)
+        return Fail("alpha cutout idle wait failed", idle.error());
+
+    std::cout << "omega_sdl_gpu_mesh_smoke: alpha cutout reveal passed driver=" << driver << '\n';
+    return 0;
+}
 } // namespace
 
 int main()
@@ -712,6 +961,8 @@ int main()
         return uv_result;
     if (const int vc_result = RunVertexColorModulationCase(platform); vc_result != 0)
         return vc_result;
+    if (const int ac_result = RunAlphaCutoutRevealCase(platform); ac_result != 0)
+        return ac_result;
 
     auto created_host = omega::app::SdlGpuHost::Create(platform, false,
         omega::runtime::RenderTexturePoolConfig{

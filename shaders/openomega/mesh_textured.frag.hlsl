@@ -36,6 +36,10 @@ float4 main(VSOutput input) : SV_Target0
         normal_len_sq > 1e-12f ? raw_normal * rsqrt(normal_len_sq) : float3(0.0f, 0.0f, 1.0f);
 
     float4 albedo = t0.Sample(s0, input.Uv);
+    // Discard cutout texels (alpha < 0.25) before color and depth writes so
+    // transparent regions reveal geometry behind them instead of writing opaque
+    // black or occluding farther surfaces.
+    clip(albedo.a - 0.25f);
 
     const float3 key_light = normalize(float3(0.4f, 0.9f, 0.3f));
     float lambert = saturate(dot(face_normal, key_light)) * 0.45f + 0.6f;
