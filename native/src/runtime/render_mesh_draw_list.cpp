@@ -141,23 +141,36 @@ RenderMeshDrawList::RenderMeshDrawList() noexcept
 std::expected<RenderMeshDrawList, RenderMeshDrawListError> RenderMeshDrawList::Create(
     const std::span<const RenderMeshDrawCommand> commands) noexcept
 {
+    RenderMeshDrawList result;
+    if (const auto assigned = result.Assign(commands); !assigned)
+        return std::unexpected(assigned.error());
+    return result;
+}
+
+std::expected<void, RenderMeshDrawListError> RenderMeshDrawList::Assign(
+    const std::span<const RenderMeshDrawCommand> commands) noexcept
+{
     if (commands.size() > kMaximumRenderMeshDrawsPerFrame)
         return std::unexpected(Error(RenderMeshDrawListErrorCode::CapacityExceeded));
 
-    RenderMeshDrawList result;
-    for (std::size_t index = 0U; index < commands.size(); ++index)
+    for (const auto& command : commands)
     {
-        const RenderMeshDrawCommand& command = commands[index];
         if (!command.mesh.valid())
             return std::unexpected(Error(RenderMeshDrawListErrorCode::InvalidMeshHandle));
         if (!IsFinite(command.object_to_clip))
             return std::unexpected(Error(RenderMeshDrawListErrorCode::NonFiniteTransform));
         if (!IsValidRasterMode(command.raster_mode))
             return std::unexpected(Error(RenderMeshDrawListErrorCode::InvalidRasterMode));
-        result.commands_[index] = command;
     }
-    result.count_ = static_cast<std::uint32_t>(commands.size());
-    return result;
+    // Commands are trivially copyable. Move before clearing the tail so a
+    // self-referential subspan can still supply its last active command.
+    if (!commands.empty())
+        std::memmove(commands_.data(), commands.data(), commands.size_bytes());
+    if (commands.size() < commands_.size())
+        std::memset(static_cast<void*>(commands_.data() + commands.size()), 0,
+            (commands_.size() - commands.size()) * sizeof(RenderMeshDrawCommand));
+    count_ = static_cast<std::uint32_t>(commands.size());
+    return {};
 }
 
 bool IsBoxPossiblyVisible(const asset::Matrix4x4IR& object_to_clip,

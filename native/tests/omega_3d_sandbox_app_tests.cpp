@@ -142,6 +142,29 @@ struct OmegaAppTestAccess final
         sb.player_state.grounded = false;
     }
 
+    // Exercise the input-mode gate after startup without constructing a
+    // network session or binding a socket.
+    static void SetCheckpointHostMode(OmegaApp& app, const bool enabled)
+    {
+        if (enabled)
+            app.mp_host_port_ = std::uint16_t{12001};
+        else
+            app.mp_host_port_.reset();
+    }
+
+    static void SetMountedCheckpointDynamicValues(OmegaApp& app, const bool changed)
+    {
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        sb.player_state.position = {.x = changed ? 5.0F : 2.0F, .y = 3.0F, .z = 1.0F};
+        sb.player_state.velocity = {};
+        sb.player_state.grounded = true;
+        sb.player_health.hitpoints = changed ? 50.0F : 75.0F;
+        sb.player_health.alive = true;
+        sb.player_yaw = changed ? 0.75F : 0.25F;
+        sb.player_anim_time = changed ? 0.5F : 0.125F;
+        sb.player_walk_blend = changed ? 0.8F : 0.2F;
+    }
+
     static void SetSandboxNpcEngagingAt(
         OmegaApp& app, const std::size_t index, const asset::Float3IR& pos,
         const asset::Float3IR& facing) noexcept
@@ -7487,6 +7510,229 @@ void TestMountedInspectionBookmark(const omega::runtime::RuntimeSettings& settin
     Access::ReleaseDiagnosticScene(app);
 }
 
+void TestMountedPcCheckpoint(const omega::runtime::RuntimeSettings& settings,
+    const omega::runtime::LaunchOptions& options, const std::filesystem::path& save_dir)
+{
+    constexpr std::string_view key = "viewer/checkpoints/guest/minsk";
+    std::optional<omega::persistence::SaveRecord> saved_record;
+    std::optional<omega::persistence::SaveRecord> bookmark_record;
+    std::optional<omega::app::Sandbox3DSnapshot> saved;
+    const auto create = [&]() -> std::expected<omega::app::OmegaApp, std::string> {
+        auto storage = omega::app::NativePersistence::Bootstrap(save_dir);
+        auto config = omega::runtime::ParseConfigText("");
+        auto content = omega::runtime::StartContent(options);
+        if (!storage || !config || !content)
+            return std::unexpected("mounted checkpoint fixture startup failed");
+        return Access::CreateSandbox(std::move(*config), settings, std::move(*content),
+            false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            false, std::nullopt, std::nullopt, std::nullopt,
+            std::make_unique<omega::app::NativePersistence>(std::move(*storage)));
+    };
+    const auto same_dynamic = [](const auto& lhs, const auto& rhs) {
+        return lhs.player_state == rhs.player_state &&
+            lhs.player_health.hitpoints == rhs.player_health.hitpoints &&
+            lhs.player_health.alive == rhs.player_health.alive &&
+            lhs.player_yaw == rhs.player_yaw && lhs.player_anim_time == rhs.player_anim_time &&
+            lhs.player_walk_blend == rhs.player_walk_blend &&
+            lhs.active_magazine_ammo == rhs.active_magazine_ammo &&
+            lhs.objective_states == rhs.objective_states &&
+            lhs.mission_graph_checkpoint_mask == rhs.mission_graph_checkpoint_mask;
+    };
+    {
+        auto created = create();
+        Check(created.has_value(), "mounted PC checkpoint application initializes");
+        if (!created)
+            return;
+        auto& app = *created;
+        auto* db = Access::PersistenceDatabase(app);
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+        Check(db && app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay),
+            "mounted PC checkpoint application enters offline diagnostic play");
+        if (!db)
+            return;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        const auto frame = [&]() {
+            Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+            Check(app.Run(1).has_value(), "mounted checkpoint input frame succeeds");
+            return app.sandbox_3d_snapshot();
+        };
+        const auto tap = [&](const SDL_Scancode code) {
+            Check(PushKey(code, true) && PushKey(code, false), "mounted checkpoint key tap enqueues");
+            return frame();
+        };
+        const auto initial = app.sandbox_3d_snapshot();
+        const auto generation = db->generation();
+        const auto missing = tap(SDL_SCANCODE_F7);
+        Check(initial && missing && missing->uses_loaded_level_geometry &&
+                  missing->active_level_code == "MINSK" && !missing->mp_session_active &&
+                  same_dynamic(*initial, *missing) && !missing->checkpoint_saved &&
+                  missing->checkpoint_restore_count == 0U && db->generation() == generation &&
+                  missing->hud_text.find("NO PC CHECKPOINT") != std::string::npos,
+            "mounted F7 with no PC checkpoint preserves the live scene without writing");
+
+        // Inspection bookmarks share the database, but never the checkpoint slot.
+        (void)tap(SDL_SCANCODE_F11);
+        (void)tap(SDL_SCANCODE_F1);
+        const auto details = tap(SDL_SCANCODE_F6);
+        Check(details && details->level_details_open && db->generation() == generation,
+            "F6 does not write a bookmark or a checkpoint on the details panel");
+        (void)tap(SDL_SCANCODE_F1);
+        const auto view = tap(SDL_SCANCODE_F6);
+        const auto bookmark = db->Read("viewer/bookmarks/minsk");
+        const auto no_checkpoint = db->Read(key);
+        Check(view && bookmark && *bookmark && no_checkpoint && !*no_checkpoint &&
+                  view->hud_text.find("VIEW SAVED") != std::string::npos &&
+                  view->checkpoint_capture_count == 0U,
+            "inspection F6 writes only a view bookmark, leaving the guest checkpoint absent");
+        if (bookmark && *bookmark)
+            bookmark_record = **bookmark;
+        (void)tap(SDL_SCANCODE_F11); // Clean scenery.
+        (void)tap(SDL_SCANCODE_F11); // Diagnostics.
+
+        Access::SetMountedCheckpointDynamicValues(app, false);
+        const auto before_save = db->generation();
+        saved = tap(SDL_SCANCODE_F6);
+        const auto record = db->Read(key);
+        Check(saved && saved->checkpoint_saved && saved->checkpoint_capture_count == 1U &&
+                  saved->hud_text.find("PC CHECKPOINT SAVED") != std::string::npos &&
+                  db->generation() == before_save + 1U && record && *record &&
+                  !(*record)->value.empty(),
+            "ordinary mounted F6 persists the offline guest slot and displays PC CHECKPOINT SAVED");
+        if (!record || !*record || !saved)
+            return;
+        saved_record = **record;
+
+        // This is a real F6 record with a future outer schema, not fabricated bytes.
+        const std::array future{omega::persistence::SaveMutation::Put(
+            saved_record->key, saved_record->schema_version + 1U, saved_record->value)};
+        Check(db->Commit(future).has_value(), "actual mounted checkpoint receives a future schema");
+        const auto future_generation = db->generation();
+        Access::SetMountedCheckpointDynamicValues(app, true);
+        const auto changed = app.sandbox_3d_snapshot();
+        const auto session = tap(SDL_SCANCODE_F7);
+        Check(changed && session && !same_dynamic(*changed, *saved) &&
+                  same_dynamic(*session, *saved) && session->checkpoint_restore_count == 1U &&
+                  session->hud_text.find("SESSION CHECKPOINT LOADED") != std::string::npos &&
+                  db->generation() == future_generation,
+            "ordinary F7 prioritizes the session checkpoint over a future disk record without writing");
+
+        Access::SetMountedCheckpointDynamicValues(app, true);
+        const auto before_both = app.sandbox_3d_snapshot();
+        Check(PushKey(SDL_SCANCODE_F6, true) && PushKey(SDL_SCANCODE_F7, true) &&
+                  PushKey(SDL_SCANCODE_F6, false) && PushKey(SDL_SCANCODE_F7, false),
+            "mounted competing checkpoint keys enqueue in the same pump");
+        const auto both = frame();
+        Check(before_both && both && same_dynamic(*before_both, *both) &&
+                  both->checkpoint_capture_count == before_both->checkpoint_capture_count &&
+                  both->checkpoint_restore_count == before_both->checkpoint_restore_count &&
+                  db->generation() == future_generation,
+            "same-pump mounted F6 plus F7 neither captures nor restores nor writes");
+        const auto session_only = tap(SDL_SCANCODE_F6);
+        const auto protected_record = db->Read(key);
+        Check(session_only && session_only->hud_text.find("SAVED IN SESSION ONLY") != std::string::npos &&
+                  session_only->checkpoint_saved && db->generation() == future_generation &&
+                  protected_record && *protected_record &&
+                  (**protected_record).schema_version == saved_record->schema_version + 1U &&
+                  (**protected_record).value == saved_record->value,
+            "mounted F6 preserves the future slot and identifies its session-only fallback");
+        Access::ReleaseDiagnosticScene(app);
+    }
+
+    // Destruction closes the first app/database; bootstrap the same directory again.
+    auto restarted = create();
+    Check(restarted.has_value(), "mounted PC checkpoint app restarts on the same private database");
+    if (!restarted || !saved_record || !saved)
+        return;
+    auto& app = *restarted;
+    auto* db = Access::PersistenceDatabase(app);
+    Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+    Check(db && app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay),
+        "restarted mounted checkpoint app enters diagnostic play");
+    if (!db)
+        return;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    const auto tap = [&](const SDL_Scancode code) {
+        Check(PushKey(code, true) && PushKey(code, false), "restarted checkpoint key enqueues");
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+        Check(app.Run(1).has_value(), "restarted mounted checkpoint frame succeeds");
+        return app.sandbox_3d_snapshot();
+    };
+    Access::SetMountedCheckpointDynamicValues(app, true);
+    const auto live = app.sandbox_3d_snapshot();
+    const auto future_generation = db->generation();
+    const auto unavailable = tap(SDL_SCANCODE_F7);
+    Check(live && unavailable && !live->checkpoint_saved &&
+              same_dynamic(*live, *unavailable) && !unavailable->checkpoint_saved &&
+              unavailable->checkpoint_restore_count == 0U &&
+              unavailable->hud_text.find("CHECKPOINT UNAVAILABLE") != std::string::npos &&
+              db->generation() == future_generation,
+        "restart F7 rejects a future schema without a session fallback, mutation or database write");
+
+    const std::array valid{omega::persistence::SaveMutation::Put(
+        saved_record->key, saved_record->schema_version, saved_record->value)};
+    Check(db->Commit(valid).has_value(), "original F6 checkpoint record is restored for disk load");
+    const auto before_load = db->generation();
+    const auto loaded = tap(SDL_SCANCODE_F7);
+    Check(live && loaded && !same_dynamic(*live, *saved) && same_dynamic(*loaded, *saved) &&
+              loaded->checkpoint_saved && loaded->checkpoint_capture_count == 0U &&
+              loaded->checkpoint_restore_count == 1U &&
+              loaded->hud_text.find("PC CHECKPOINT LOADED") != std::string::npos &&
+              loaded->active_level_code == "MINSK" &&
+              loaded->level_switch_count == live->level_switch_count &&
+              db->generation() == before_load,
+        "fresh-app F7 loads disk dynamic state onto MINSK and displays PC CHECKPOINT LOADED without writing");
+    const auto bookmark = db->Read("viewer/bookmarks/minsk");
+    Check(bookmark_record && bookmark && *bookmark &&
+              (*bookmark)->value == bookmark_record->value &&
+              (*bookmark)->schema_version == bookmark_record->schema_version &&
+              (*bookmark)->revision == bookmark_record->revision,
+        "gameplay checkpoint save and restore leave the inspection bookmark record untouched");
+
+    // Changing owner must not silently pick up the guest's in-memory CHK
+    // or on-disk state. Use the real front-end commands and durable pointers.
+    using Command = omega::app::FrontEndCommandType;
+    const bool confirmed =
+        Access::ApplyCommand(app, {.type = Command::CreateFirstProfile}).has_value() &&
+        Access::ApplyCommand(app, {.type = Command::SetActiveProfile,
+            .profile_slot = omega::app::FrontEndProfileSlot::First}).has_value() &&
+        Access::ApplyCommand(app, {.type = Command::CreateFirstCharacter}).has_value() &&
+        Access::ApplyCommand(app, {.type = Command::SetActiveCharacter,
+            .character_slot = omega::app::FrontEndCharacterSlot::First}).has_value();
+    Check(confirmed && app.active_profile_id() && app.active_character_id(),
+        "a confirmed character can own a mounted checkpoint");
+    if (confirmed && app.active_profile_id() && app.active_character_id())
+    {
+        const auto owner_key = "viewer/checkpoints/" + app.active_profile_id()->ToString() +
+            "/" + app.active_character_id()->ToString() + "/minsk";
+        const auto prior_guest = db->Read(key);
+        const auto prior_generation = db->generation();
+        const auto empty_owner = tap(SDL_SCANCODE_F7);
+        Check(empty_owner && !empty_owner->checkpoint_saved &&
+                  empty_owner->hud_text.find("NO PC CHECKPOINT") != std::string::npos &&
+                  db->generation() == prior_generation,
+            "active character has no access to guest memory or guest disk slot");
+        Access::SetMountedCheckpointDynamicValues(app, true);
+        const auto owned = tap(SDL_SCANCODE_F6);
+        const auto owned_record = db->Read(owner_key);
+        const auto guest_after = db->Read(key);
+        Check(owned && owned->hud_text.find("PC CHECKPOINT SAVED") != std::string::npos &&
+                  db->generation() == prior_generation + 1U && owned_record && *owned_record &&
+                  prior_guest && *prior_guest && guest_after && *guest_after &&
+                  (**guest_after).value == (**prior_guest).value &&
+                  (**guest_after).revision == (**prior_guest).revision,
+            "F6 writes the selected profile and character slot, preserving guest data");
+        const auto before_host = db->generation();
+        Access::SetCheckpointHostMode(app, true);
+        Access::SetMountedCheckpointDynamicValues(app, false);
+        const auto host = tap(SDL_SCANCODE_F6);
+        Access::SetCheckpointHostMode(app, false);
+        Check(host && owned && host->checkpoint_capture_count == owned->checkpoint_capture_count + 1U &&
+                  db->generation() == before_host,
+            "a configured multiplayer host still captures session state without a disk write");
+    }
+    Access::ReleaseDiagnosticScene(app);
+}
+
 void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
     const omega::runtime::RuntimeSettings& settings)
 {
@@ -7585,6 +7831,7 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
         start_opts.data_root = iso_path;
         start_opts.level_code = "MINSK";
         TestMountedInspectionBookmark(settings, start_opts, work_dir / "inspection-save");
+        TestMountedPcCheckpoint(settings, start_opts, work_dir / "checkpoint-save");
         auto started = omega::runtime::StartContent(start_opts);
         auto cfg = omega::runtime::ParseConfigText("");
         Check(started.has_value() && cfg.has_value(),

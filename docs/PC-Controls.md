@@ -120,8 +120,9 @@ Function keys and unsupported inputs cannot become bindings. F12 still captures
 a screenshot. A failed save preserves the active bindings and the editable draft.
 
 Outside the panel, F8/F9 cycle mounted levels, brackets select a briefing level,
-and F4 deploys it. F5 reloads a cooked package when one is active. F6/F7 save and
-restore an in-memory diagnostic checkpoint. F3 toggles telemetry, F12 captures
+and F4 deploys it. F5 reloads a cooked package when one is active. F6/F7 save
+and restore a checkpoint during play or a camera view during inspection.
+F3 toggles telemetry, F12 captures
 a screenshot, and F10 quits. Backspace/Escape perform the viewer's back action.
 
 ## Choose a mounted level
@@ -193,6 +194,33 @@ diagnostic scores and checkpoint masks for recognized levels follow the active
 level's stable slot. Existing standalone progress stays at slot 0. Unknown level
 codes and fallback arenas for failed mounts cannot overwrite mounted progress.
 
+### Resume offline play on PC
+
+1. In a mounted level with the ammo and health display visible, press **F6**.
+   Wait for **PC CHECKPOINT SAVED** before closing the viewer.
+2. Open the same level again. The ISO and an equivalent extracted folder
+   share the same checkpoint when they use the same PC data directory.
+3. Press **F7**. **PC CHECKPOINT LOADED** confirms the restore. If the
+   level is still open, F7 uses the current session copy first and shows
+   **SESSION CHECKPOINT LOADED**.
+
+There is one PC slot per recognized level and confirmed profile/character
+pair. A direct diagnostic launch without an active profile has its own
+guest slot. The checkpoint includes the mission graph, player, camera,
+inventory, cover state, triggers and NPCs. Active projectiles, tracers,
+sounds, held inputs and diagnostic counters do not resume.
+
+**NO PC CHECKPOINT** means this slot is empty. **CHECKPOINT INCOMPATIBLE**
+or **CHECKPOINT UNAVAILABLE** leaves the scene in place. **SAVED IN SESSION
+ONLY** means F7 can still use the session copy until you change levels or
+exit. A damaged, newer or incompatible disk record is preserved. To try
+another scene revision without overwriting the old save, launch it with a
+separate [PC data directory](04-Native-Persistence.md#native-directory-and-startup-contract).
+
+Only local offline play on mounted geometry writes these records. The
+standalone arena, cooked packages and multiplayer retain session checkpoints.
+Fixed-step screenshots ignore live save and load commands.
+
 ### Save an inspection view
 
 Press **F11** in an offline mounted level to show its information strip.
@@ -219,10 +247,9 @@ current scene and camera in place. Regular level loading still uses Enter,
 F4 or the south face button. It never applies a bookmark.
 
 F6 only saves a view from the strip. Both bookmark keys are inactive on
-the details panel and in clean scenery. During
-normal diagnostic play they still capture and restore the in-memory
-gameplay checkpoint. A bookmarked view contains no player, mission or
-inventory state.
+the details panel and in clean scenery. A bookmarked view contains no
+player, mission or inventory state. Saving a view leaves the gameplay
+checkpoint untouched.
 
 ### Read level details
 

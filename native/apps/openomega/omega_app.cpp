@@ -2788,15 +2788,14 @@ struct SandboxSurface final
     };
 }
 
-// Validates and assigns a RenderMeshDrawList in a dedicated leaf stack frame so
-// callers that update multiple draw lists or call into GPU drivers do not keep
-// 60+ KB RenderMeshDrawList temporaries resident on their stack under Debug /Od.
+// Update the presentation's owned list directly. Constructing a temporary
+// fixed-capacity list and its expected return can exhaust a Debug thread stack.
 [[nodiscard]] std::expected<void, std::string> AssignValidatedRenderMeshDrawList(
     runtime::RenderMeshDrawList& target,
     const std::span<const runtime::RenderMeshDrawCommand> commands,
     const std::string_view error_prefix)
 {
-    auto created = runtime::RenderMeshDrawList::Create(commands);
+    const auto created = target.Assign(commands);
     if (!created)
     {
         return std::unexpected(
@@ -2804,7 +2803,6 @@ struct SandboxSurface final
             std::string(runtime::RenderMeshDrawListErrorCodeName(
                 created.error().code)));
     }
-    target = std::move(*created);
     return {};
 }
 
@@ -5970,6 +5968,27 @@ OmegaApp::BuildSandbox3DScenePresentation(
     sandbox.active_camera_eye = follow_eye;
     sandbox.follow_camera_clipped = follow_rig.clipped;
     sandbox.free_fly_pose = SeedFreeFlyPoseFromLookAt(follow_eye, follow_target);
+
+    // Bind a future PC checkpoint to the finalized collision and actor
+    // layout before simulation starts moving the player or patrols.
+    if (sandbox.HasMountedGeometry() && sandbox.mission_graph)
+    {
+        if (const auto index = content::FindRetailLevelIndex(sandbox.active_level_code))
+        {
+            const auto initial = SnapshotCheckpoint(sandbox);
+            sandbox.checkpoint_scene = ComputeSandboxSceneId({
+                .level = content::RetailLevelCodeAt(*index),
+                .initial = initial,
+                .player_params = sandbox.player_params,
+                .player_weapon_params = sandbox.player_weapon_params,
+                .collision = sandbox.collision_triangles,
+                .cover = sandbox.cover_segments,
+                .uses_scene_manifest = sandbox.uses_scene_manifest,
+                .uses_manifest_objectives = sandbox.uses_manifest_objectives,
+                .visual = sandbox.uses_provisional_vum_visual_meshes,
+            });
+        }
+    }
 
     // Rasterize initial HUD text + 4-band actor Lambertian palette rows into
     // sandbox.hud_pixels and push into the already-uploaded mandatory HUD
@@ -9995,7 +10014,22 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     sandbox_frame_input = {};
                 }
             }
-            if (!inspecting && !changed_view && save_view)
+            const bool mounted_checkpoint = !inspecting && !changed_view && editor_available &&
+                native_persistence_ && diagnostic_scene_presentation_->sandbox->HasMountedGeometry();
+            if (mounted_checkpoint && !controls_modal && !events.window_focus_lost &&
+                save_view != load_view && !input_snapshot.WasPressed(kSandboxNextLevelAction) &&
+                !input_snapshot.WasPressed(kSandboxPrevLevelAction) &&
+                !input_snapshot.WasPressed(kSandboxBriefingDeployAction))
+            {
+                HandleMountedCheckpoint(save_view);
+                if (load_view)
+                {
+                    sandbox_frame_input = {};
+                    pending_sandbox_mouse_dx = pending_sandbox_mouse_dy = 0.0F;
+                    sdl_input_->RequestControlReset();
+                }
+            }
+            if (!mounted_checkpoint && !inspecting && !changed_view && save_view)
             {
                 auto captured_chk = CaptureSandbox3DCheckpoint();
                 if (!captured_chk && log_ != nullptr)
@@ -10004,7 +10038,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         "3D sandbox F6 checkpoint capture failed");
                 }
             }
-            if (!inspecting && !changed_view && load_view)
+            if (!mounted_checkpoint && !inspecting && !changed_view && load_view)
             {
                 auto restored_chk = RestoreSandbox3DCheckpoint();
                 if (!restored_chk && log_ != nullptr)
@@ -11705,6 +11739,7 @@ std::expected<void, std::string> OmegaApp::ApplyFrontEndCommand(
         if (!confirmed)
             return std::unexpected(confirmation_failure(confirmed.error().code));
         active_character_id_ = *character_id;
+        DiscardOtherOwnerCheckpoint();
         TryRefreshBriefingRoomFromPersistence();
         return {};
     }
@@ -11863,6 +11898,7 @@ std::expected<void, std::string> OmegaApp::ApplyFrontEndCommand(
     can_create_first_character_ = can_create_first_character;
     active_profile_id_ = *profile_id;
     active_character_id_.reset();
+    DiscardOtherOwnerCheckpoint();
     try
     {
         if (telemetry_and_panel_state_ != nullptr)
@@ -12876,6 +12912,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
     if (sandbox.level_details_open)
         return {};
     sandbox.level_preview_seconds = std::max(0.0F, sandbox.level_preview_seconds - dt);
+    sandbox.checkpoint_seconds = std::max(0.0F, sandbox.checkpoint_seconds - dt);
     const float move_forward = SanitizeFiniteOrZero(input.move_forward);
     const float move_strafe = SanitizeFiniteOrZero(input.move_strafe);
     const float camera_vertical = SanitizeFiniteOrZero(input.camera_vertical);
@@ -15066,6 +15103,14 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 " | " + (sandbox.level_deploy_failed ? "LOAD FAILED " : "SELECTED ") +
                 destination + " | [ ] SELECT F4 LOAD";
         }
+        else if (sandbox.checkpoint_seconds > 0.0F)
+        {
+            const auto item = gameplay::GetActiveItem(sandbox.loadout);
+            next_hud_text = "LVL " + sandbox.active_level_code.substr(0U, 8U) + " | ";
+            next_hud_text += sandbox.checkpoint_status;
+            next_hud_text += " | AMMO " + std::to_string(item ? item->magazine_ammo : 0U);
+            next_hud_text += " | F6 SAVE F7 LOAD";
+        }
         else if (telemetry_enabled)
         {
             next_hud_text = FormatSandboxTelemetryHudLine(
@@ -15318,15 +15363,99 @@ void OmegaApp::ApplyCookedSandboxAnimationClips(Sandbox3DState& sandbox) noexcep
     }
 }
 
-std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
+void OmegaApp::DiscardOtherOwnerCheckpoint() noexcept
 {
     if (!sandbox_3d_active())
-        return std::unexpected(std::string{"3D sandbox is not active"});
-    Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
-    if (!sandbox.mission_graph)
-        return std::unexpected(std::string{"3D sandbox mission graph is unavailable"});
+        return;
+    auto& sandbox = *diagnostic_scene_presentation_->sandbox;
+    if (sandbox.checkpoint_owner != SandboxCheckpointOwner{active_profile_id_, active_character_id_})
+    {
+        sandbox.saved_checkpoint.reset();
+        sandbox.checkpoint_owner.reset();
+        sandbox.checkpoint_seconds = 0.0F;
+    }
+}
 
-    Sandbox3DState::Checkpoint& chk = sandbox.saved_checkpoint.emplace();
+std::optional<SandboxCheckpointOwner> OmegaApp::CurrentCheckpointOwner() const noexcept
+{
+    if (!native_persistence_)
+        return std::nullopt;
+    if (project_diagnostic_play_active_ && !active_profile_id_ && !active_character_id_)
+        return SandboxCheckpointOwner{};
+    if (!ActiveCharacterIsConfirmed() ||
+        native_persistence_->persisted_confirmed_profile_id() != active_profile_id_ ||
+        native_persistence_->persisted_confirmed_character_id() != active_character_id_)
+        return std::nullopt;
+    return SandboxCheckpointOwner{active_profile_id_, active_character_id_};
+}
+
+void OmegaApp::HandleMountedCheckpoint(const bool save)
+{
+    auto& sandbox = *diagnostic_scene_presentation_->sandbox;
+    sandbox.level_preview_seconds = 0.0F;
+    sandbox.checkpoint_seconds = 2.5F;
+    sandbox.checkpoint_status = save ? "SAVE FAILED" : "CHECKPOINT UNAVAILABLE";
+    if (!sandbox.mission_graph)
+        return;
+
+    // F6 always keeps its session copy, even with a read-only database.
+    // Memory has priority over a potentially older on-disk checkpoint.
+    if (save)
+    {
+        if (!CaptureSandbox3DCheckpoint())
+            return;
+        sandbox.checkpoint_status = "SAVED IN SESSION ONLY";
+    }
+    else if (sandbox.saved_checkpoint &&
+             sandbox.checkpoint_owner == SandboxCheckpointOwner{active_profile_id_, active_character_id_})
+    {
+        if (RestoreSandbox3DCheckpoint())
+            sandbox.checkpoint_status = "SESSION CHECKPOINT LOADED";
+        return;
+    }
+
+    const auto owner = CurrentCheckpointOwner();
+    const auto index = content::FindRetailLevelIndex(sandbox.active_level_code);
+    if (!owner || !index || !sandbox.checkpoint_scene)
+        return;
+    const auto current = save ? *sandbox.saved_checkpoint : SnapshotCheckpoint(sandbox);
+    const SandboxCheckpointContext context{
+        .level = content::RetailLevelCodeAt(*index),
+        .owner = *owner,
+        .scene = *sandbox.checkpoint_scene,
+        .live = current,
+        .graph = *sandbox.mission_graph,
+        .cover = sandbox.cover_segments,
+    };
+    auto& database = native_persistence_->database();
+    if (save)
+    {
+        if (WriteSandboxCheckpoint(database, context))
+            sandbox.checkpoint_status = "PC CHECKPOINT SAVED";
+        return;
+    }
+    const auto disk = ReadSandboxCheckpoint(database, context);
+    if (!disk)
+    {
+        if (disk.error() == SandboxCheckpointError::Incompatible)
+            sandbox.checkpoint_status = "CHECKPOINT INCOMPATIBLE";
+        return;
+    }
+    if (!*disk)
+    {
+        sandbox.checkpoint_status = "NO PC CHECKPOINT";
+        return;
+    }
+    if (!ApplySandboxCheckpoint(sandbox, **disk))
+        return;
+    sandbox.saved_checkpoint = **disk;
+    sandbox.checkpoint_owner = *owner;
+    sandbox.checkpoint_status = "PC CHECKPOINT LOADED";
+}
+
+SandboxCheckpoint OmegaApp::SnapshotCheckpoint(const Sandbox3DState& sandbox)
+{
+    SandboxCheckpoint chk;
     chk.mission_checkpoint = sandbox.mission_graph->CaptureCheckpoint();
     chk.camera_mode = sandbox.camera_mode;
     chk.free_fly_pose = sandbox.free_fly_pose;
@@ -15354,6 +15483,18 @@ std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
     chk.trigger_count = sandbox.trigger_count;
     chk.npcs = sandbox.npcs;
     chk.npc_count = sandbox.npc_count;
+    return chk;
+}
+
+std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
+{
+    if (!sandbox_3d_active())
+        return std::unexpected(std::string{"3D sandbox is not active"});
+    Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
+    if (!sandbox.mission_graph)
+        return std::unexpected(std::string{"3D sandbox mission graph is unavailable"});
+    sandbox.saved_checkpoint = SnapshotCheckpoint(sandbox);
+    sandbox.checkpoint_owner = SandboxCheckpointOwner{active_profile_id_, active_character_id_};
     ++sandbox.checkpoint_capture_count;
     static_cast<void>(QueueCoopEventIfInMatch(sandbox,
         multiplayer::CoopGameplayEvent{
@@ -15372,11 +15513,18 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
         return std::unexpected(std::string{"3D sandbox mission graph is unavailable"});
     if (!sandbox.saved_checkpoint)
         return std::unexpected(std::string{"no 3D sandbox checkpoint has been captured"});
+    if (sandbox.checkpoint_owner &&
+        *sandbox.checkpoint_owner != SandboxCheckpointOwner{active_profile_id_, active_character_id_})
+        return std::unexpected(std::string{"3D sandbox checkpoint belongs to another session"});
+    return ApplySandboxCheckpoint(sandbox, *sandbox.saved_checkpoint);
+}
 
+std::expected<void, std::string> OmegaApp::ApplySandboxCheckpoint(
+    Sandbox3DState& sandbox, const SandboxCheckpoint& chk)
+{
     // Validate and restore MissionGraphRuntime transactionally BEFORE mutating
     // any live sandbox entity state.
-    auto restored = sandbox.mission_graph->RestoreCheckpoint(
-        sandbox.saved_checkpoint->mission_checkpoint);
+    auto restored = sandbox.mission_graph->RestoreCheckpoint(chk.mission_checkpoint);
     if (!restored)
     {
         return std::unexpected(
@@ -15385,7 +15533,6 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
             "]: " + std::string(restored.error().message));
     }
 
-    const Sandbox3DState::Checkpoint& chk = *sandbox.saved_checkpoint;
     sandbox.pending_presses = {};
     sandbox.camera_mode = chk.camera_mode;
     sandbox.free_fly_pose = chk.free_fly_pose;

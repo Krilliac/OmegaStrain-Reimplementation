@@ -1,5 +1,6 @@
 #include "omega/runtime/render_mesh_draw_list.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -80,6 +81,34 @@ void CheckError(const std::expected<Value, RenderMeshDrawListError>& result,
         },
         .raster_mode = raster_mode,
     };
+}
+
+void CheckTransactionalAssignment()
+{
+    using omega::runtime::detail::RenderMeshDrawListTestAccess;
+    auto list = std::make_unique<RenderMeshDrawList>();
+    const std::array initial{Command(1), Command(2), Command(3)};
+    Check(list->Assign(initial).has_value(), "draws can be assigned into existing storage");
+    auto broken = initial;
+    broken[0] = Command(7);
+    broken[2].mesh = {};
+    CheckError(list->Assign(broken), RenderMeshDrawListErrorCode::InvalidMeshHandle,
+        "late invalid draw rejects the entire update");
+    Check(std::ranges::equal(list->commands(), initial), "no prefix survives failed assignment");
+    const std::vector<RenderMeshDrawCommand> overflow(
+        omega::runtime::kMaximumRenderMeshDrawsPerFrame + 1U, Command());
+    CheckError(list->Assign(overflow), RenderMeshDrawListErrorCode::CapacityExceeded,
+        "in-place update checks capacity");
+    Check(std::ranges::equal(list->commands(), initial), "overflow preserves previous commands");
+    Check(list->Assign(list->commands().subspan(1)).has_value() &&
+              std::ranges::equal(list->commands(), std::span{initial}.subspan(1)),
+        "overlapping subspan is copied before clearing inactive commands");
+    const auto storage = std::as_bytes(std::span{RenderMeshDrawListTestAccess::Storage(*list)});
+    const auto zero = [](const std::byte b) { return b == std::byte{0}; };
+    Check(std::ranges::all_of(storage.subspan(list->commands().size_bytes()), zero),
+        "shorter update clears retired handles, transforms and padding");
+    Check(list->Assign({}).has_value() && list->empty() && std::ranges::all_of(storage, zero),
+        "empty assignment retires every command");
 }
 
 void CheckOptionalTexture()
@@ -403,6 +432,7 @@ int main()
     CheckContractAndErrors();
     CheckCapacityOwnershipAndZeroTail();
     CheckValidation();
+    CheckTransactionalAssignment();
     CheckOptionalTexture();
     CheckFrustumPredicate();
     if (failures == 0)

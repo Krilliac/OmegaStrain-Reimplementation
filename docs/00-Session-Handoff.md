@@ -3145,3 +3145,25 @@ previous paths. See E-0187 and [debugging](DEBUGGING.md).
 The original intermittent failure did not record the triggering input.
 A separate injected-input test reproduced the same four frames with
 zero steps, then passed with four steps after isolation.
+
+## W46 · Native PC checkpoints during offline play
+
+With the gameplay HUD visible, use F6 to save. After a restart, open the
+same mounted level and use F7. The explicit diagnostic launch has a guest
+slot. A confirmed character uses a different slot. F7 prefers the current
+session copy when one exists. A session-only status means the disk record
+could not be replaced. F11 inspection bookmarks remain independent.
+See [PC controls](PC-Controls.md#resume-offline-play-on-pc) and
+[the record format](04-Native-Persistence.md#mounted-pc-diagnostic-checkpoints).
+
+A four-process check used both mount directions. The player moved and
+fired once before each save. All 36 session restores and 36 cold restores
+matched the dynamic payload and the rendered pixels below the status row
+area. The full frames also matched between the two source directions,
+including the save and load messages. These checks concern native
+diagnostic state. They do not establish PS2 save compatibility, character
+presentation or mission parity. No local records or images are committed.
+
+The new nested application test also exposed excessive Debug stack usage.
+The host now replaces draw commands in place after validation. The scene
+fingerprint uses bounded heap buffers. See E-0188 and E-0189.

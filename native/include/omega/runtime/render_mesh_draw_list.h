@@ -119,6 +119,12 @@ public:
     [[nodiscard]] static std::expected<RenderMeshDrawList, RenderMeshDrawListError> Create(
         std::span<const RenderMeshDrawCommand> commands) noexcept;
 
+    // [exclusive access] Validate the entire span before replacement. Failure
+    // leaves this list intact. Accepts a subspan of the current commands,
+    // owns the result, clears inactive slots and needs no second draw list.
+    [[nodiscard]] std::expected<void, RenderMeshDrawListError> Assign(
+        std::span<const RenderMeshDrawCommand> commands) noexcept;
+
     [[nodiscard]] std::span<const RenderMeshDrawCommand> commands() const noexcept
     {
         return {commands_.data(), static_cast<std::size_t>(count_)};

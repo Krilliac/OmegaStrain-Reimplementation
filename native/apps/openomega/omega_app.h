@@ -9,6 +9,7 @@
 #include "opening_movie_audio_fault.h"
 #include "pc_controls_view.h"
 #include "run_capture.h"
+#include "sandbox_checkpoint.h"
 #include "sdl_audio_service.h"
 #include "sdl_gpu_host.h"
 #include "sdl_input_service.h"
@@ -84,14 +85,6 @@ enum class OmegaAppStartMode : std::uint8_t
 {
     CurrentFrontEnd = 0U,
     ProjectDiagnosticPlay = 1U,
-};
-
-// Developer-only project-authored 3D sandbox camera mode. Asserts no retail
-// camera behavior or framing.
-enum class Sandbox3DCameraMode : std::uint8_t
-{
-    ThirdPersonFollow = 0U,
-    FreeFly = 1U,
 };
 
 // Offline inspection has its own free camera and leaves the diagnostic scene paused.
@@ -733,29 +726,12 @@ private:
             selection_draw_lists;
     };
 
-    struct Sandbox3DNpcRuntime
-    {
-        gameplay::CharacterState character{};
-        asset::Float3IR facing{.x = 0.0F, .y = -1.0F, .z = 0.0F};
-        gameplay::NpcVisionParams vision{};
-        gameplay::NpcAwarenessParams awareness_params{};
-        gameplay::NpcAwarenessState awareness{};
-        gameplay::WeaponParams weapon_params{};
-        gameplay::WeaponState weapon{};
-        gameplay::HealthState health{};
-        std::array<asset::Float3IR, 8U> patrol_waypoints{};
-        std::uint32_t patrol_waypoint_count = 0U;
-        std::uint32_t current_waypoint = 0U;
-        float move_speed = 10.0F;
-        bool sees_player = false;
-        float anim_time = 0.0F;
-        float walk_blend = 0.0F;
-    };
+    using Sandbox3DNpcRuntime = SandboxCheckpointNpc;
 
     struct Sandbox3DState
     {
-        static constexpr std::size_t kMaximumSandboxNpcs = 24U;
-        static constexpr std::size_t kMaximumSandboxTriggers = 8U;
+        static constexpr std::size_t kMaximumSandboxNpcs = SandboxCheckpoint::kMaximumSandboxNpcs;
+        static constexpr std::size_t kMaximumSandboxTriggers = SandboxCheckpoint::kMaximumSandboxTriggers;
         static constexpr std::size_t kMaxVisibleSandboxProjectiles = 8U;
         static constexpr std::size_t kMaximumSandboxRemotePeers = 3U;
         static constexpr std::size_t kSandboxDynamicMeshReserve =
@@ -846,44 +822,8 @@ private:
         bool realtime_audio_attached = false;
         std::uint64_t realtime_audio_enqueued = 0U;
 
-        struct ZoneTrigger
-        {
-            std::uint32_t zone_id = 0U;
-            asset::Float3IR position{};
-            float radius = 0.0F;
-            bool fired = false;
-            float visual_floor_z = 0.0F;
-        };
-        struct Checkpoint
-        {
-            gameplay::MissionCheckpointSnapshot mission_checkpoint{};
-            Sandbox3DCameraMode camera_mode = Sandbox3DCameraMode::ThirdPersonFollow;
-            runtime::FreeFlyPose free_fly_pose{};
-            float player_yaw = 0.0F;
-            float follow_pitch_offset = 0.0F;
-            bool player_crouching = false;
-            bool player_sprinting = false;
-            bool player_aiming = false;
-            float camera_stance_height_offset = 0.0F;
-            float camera_sprint_distance_offset = 0.0F;
-            float camera_air_height_offset = 0.0F;
-            float camera_aim_blend = 0.0F;
-            float player_anim_time = 0.0F;
-            float player_walk_blend = 0.0F;
-            float player_crouch_blend = 0.0F;
-            float player_aim_blend = 0.0F;
-            gameplay::CharacterState player_state{};
-            gameplay::HealthState player_health{};
-            gameplay::WeaponState player_weapon{};
-            gameplay::InventoryLoadout loadout{};
-            bool player_in_cover = false;
-            std::optional<std::uint32_t> active_cover_segment_index{};
-            gameplay::CoverHeight active_cover_height = gameplay::CoverHeight::LowCover;
-            std::array<ZoneTrigger, kMaximumSandboxTriggers> triggers{};
-            std::uint32_t trigger_count = 0U;
-            std::array<Sandbox3DNpcRuntime, kMaximumSandboxNpcs> npcs{};
-            std::uint32_t npc_count = 0U;
-        };
+        using ZoneTrigger = SandboxCheckpointTrigger;
+        using Checkpoint = SandboxCheckpoint;
 
         std::optional<gameplay::MissionGraphRuntime> mission_graph{};
         bool uses_manifest_objectives = false;
@@ -919,6 +859,10 @@ private:
             mission_node_trigger_zone_ids{};
         std::uint32_t mission_optional_node_id = 3U;
         std::optional<Checkpoint> saved_checkpoint{};
+        std::optional<SandboxSceneId> checkpoint_scene{};
+        std::optional<SandboxCheckpointOwner> checkpoint_owner{};
+        std::string_view checkpoint_status{};
+        float checkpoint_seconds = 0.0F;
         std::uint32_t checkpoint_capture_count = 0U;
         std::uint32_t checkpoint_restore_count = 0U;
         std::array<ZoneTrigger, kMaximumSandboxTriggers> triggers{};
@@ -1337,6 +1281,14 @@ private:
     [[nodiscard]] bool PublishLevelPanel(Sandbox3DState& sandbox,
         std::span<const std::byte> pixels);
     void HandleInspectionBookmark(Sandbox3DState& sandbox, bool save) noexcept;
+    // [game thread] Snapshot only in-memory values. Disk access is confined to
+    // the guarded input path for local offline mounted scenes.
+    [[nodiscard]] static SandboxCheckpoint SnapshotCheckpoint(const Sandbox3DState& sandbox);
+    [[nodiscard]] std::optional<SandboxCheckpointOwner> CurrentCheckpointOwner() const noexcept;
+    void DiscardOtherOwnerCheckpoint() noexcept;
+    void HandleMountedCheckpoint(bool save);
+    [[nodiscard]] std::expected<void, std::string> ApplySandboxCheckpoint(
+        Sandbox3DState& sandbox, const SandboxCheckpoint& checkpoint);
     // [game thread] Cache only availability per browser visit. Re-read the
     // selected row before switching, returning an owned and validated pose.
     [[nodiscard]] std::optional<runtime::FreeFlyPose> ReadBrowserView(

@@ -311,6 +311,7 @@ add_library(omega_runtime STATIC
     native/src/runtime/config_service.cpp
     native/src/runtime/content_startup.cpp
     native/src/runtime/content_startup_diagnostic.cpp
+    native/src/runtime/checkpoint_format.cpp
     native/src/runtime/cooked_asset_cache.cpp
     native/src/runtime/crash_recovery_sentinel.cpp
     native/src/runtime/frame_scheduler.cpp
@@ -701,6 +702,9 @@ if(OMEGA_BUILD_RUNTIME)
         native/apps/openomega/opening_movie_safety.cpp
         native/apps/openomega/opening_movie_player.cpp
         native/apps/openomega/omega_app.cpp
+        native/apps/openomega/sandbox_checkpoint_codec.cpp
+        native/apps/openomega/sandbox_checkpoint_scene.cpp
+        native/apps/openomega/sandbox_checkpoint_store.cpp
         native/apps/openomega/screenshot_capture.cpp
     )
     target_include_directories(omega_app_host PUBLIC native/apps/openomega)
@@ -4137,6 +4141,18 @@ if(BUILD_TESTING)
                 -Wno-missing-field-initializers
             )
         endif()
+
+        add_executable(omega_sandbox_checkpoint_tests native/tests/sandbox_checkpoint_tests.cpp)
+        target_link_libraries(omega_sandbox_checkpoint_tests PRIVATE omega_app_host)
+        if(MSVC)
+            target_compile_options(omega_sandbox_checkpoint_tests PRIVATE
+                /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+        else()
+            target_compile_options(omega_sandbox_checkpoint_tests PRIVATE
+                -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+        endif()
+        add_test(NAME omega_sandbox_checkpoint_tests COMMAND omega_sandbox_checkpoint_tests)
+        set_tests_properties(omega_sandbox_checkpoint_tests PROPERTIES TIMEOUT 15)
 
         add_executable(omega_3d_sandbox_app_tests
             native/tests/omega_3d_sandbox_app_tests.cpp
