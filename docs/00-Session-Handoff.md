@@ -3294,3 +3294,19 @@ and `omega_app_retail_presentation_smoke`. The generated movie test
 checks resource release, pending edits and timeout reporting. Successful
 in-app selections were exercised separately on the two local sources.
 Generated fixtures alone do not establish media compatibility.
+
+## W55 · Continue a PC checkpoint
+
+In [PC agents](PC-Controls.md#play-with-pc-agents), Continue uses the
+selected character's disk record for the current level. Back stays first,
+and Play keeps its original position. The menu retains a bounded level
+label only. Entering the confirmation page and selecting Continue each
+validate the stored record against the scene. Resetting after another
+player also requires validation against the fresh scene. See E-0198.
+
+`omega_front_end_tests` checks optional row validation.
+`omega_3d_sandbox_app_tests` compares disk and in-memory values and
+checks preview isolation. `omega_retail_front_end_pc_label_tests` checks
+that removing extra letter spacing can preserve a distinguishing digit
+without widening the selected button. An overlong PC label still uses
+the original ellipsis if the full string cannot fit.

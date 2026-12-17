@@ -864,6 +864,83 @@ void CheckPcAgentRowsContract()
     auto moved_rows = std::move(copied_rows);
     Check(moved_rows.Label(1U) == "PLAY ZHARLIE", "moving rows preserves the selected row label");
 
+    // Resume metadata is an owned, validated level token on an existing selection.
+    const auto resume_label = [](const std::string_view text)
+    {
+        FrontEndLabel label{};
+        label.length = static_cast<std::uint8_t>(text.size());
+        std::copy(text.begin(), text.end(), label.cells.begin());
+        return label;
+    };
+    auto resume_menu = copied_menu;
+    for (const auto level : {std::string_view{"A"}, std::string_view{"0"},
+                             std::string_view{"A0Z9B1Y8"}})
+    {
+        resume_menu.resume_level = resume_label(level);
+        const auto before = resume_menu;
+        const auto resume_rows = ProjectPcAgentRows(resume_menu, profiles);
+        Check(labels_are(resume_rows, {"BACK", "PLAY ZHARLIE", std::string("CONTINUE ") + std::string(level)}) &&
+                  resume_menu == before,
+              "resume appends the exact one-to-eight-cell uppercase alphanumeric level after unchanged Back and Play");
+    }
+    auto resume_copy = resume_menu;
+    resume_menu.resume_level->cells[0] = 'Q';
+    Check(resume_copy.resume_level->cells[0] == 'A', "copied resume metadata owns independent label storage");
+    auto resume_rows = ProjectPcAgentRows(resume_copy, profiles);
+    auto resume_rows_copy = resume_rows;
+    resume_rows.cells[2][9] = 'Q';
+    Check(resume_rows_copy.Label(2U) == "CONTINUE A0Z9B1Y8" &&
+              resume_rows_copy.Label(2U).data() != resume_rows.Label(2U).data(),
+          "continue row copies own their complete label independently");
+    resume_copy.resume_level.reset();
+    Check(labels_are(ProjectPcAgentRows(resume_copy, profiles), {"BACK", "PLAY ZHARLIE"}),
+          "clearing resume metadata restores exactly the original confirmation rows");
+    resume_menu = copied_menu;
+    resume_menu.resume_level = resume_label("A0Z9B1Y8");
+    const auto rejects_resume = [&resume_menu, &profiles](const auto corrupt)
+    {
+        auto bad_menu = resume_menu;
+        corrupt(bad_menu);
+        return ProjectPcAgentRows(bad_menu, profiles).count == 0U;
+    };
+    for (const auto page : {PcAgentPage::Profiles, PcAgentPage::Characters, static_cast<PcAgentPage>(255U)})
+        Check(rejects_resume([page](auto &bad) { bad.page = page; }),
+              "resume metadata on a non-confirmation page fails closed");
+    for (const std::uint8_t length : {std::uint8_t{0U}, std::uint8_t{9U}, std::uint8_t{24U},
+                                     std::uint8_t{25U}, std::uint8_t{255U}})
+        Check(rejects_resume([length](auto &bad) { bad.resume_level->length = length; }),
+              "resume rejects empty and oversized level lengths before reading cells");
+    Check(rejects_resume([](auto &bad) { bad.resume_level->truncated = true; }),
+          "resume rejects truncated level tokens instead of presenting an ambiguous continuation");
+    for (const auto cell : std::array<unsigned char, 10U>{0U, 0x1fU, 0x7fU, 0xffU, 'a', ' ', '-', '_', '/', '.'})
+        for (const std::size_t index : {std::size_t{0U}, std::size_t{7U}})
+            Check(rejects_resume([cell, index](auto &bad)
+                  { bad.resume_level->cells[index] = static_cast<char>(cell); }),
+                  "resume validates both ends of the token and rejects lowercase, punctuation, controls and non-ASCII");
+    Check(rejects_resume([](auto &bad) { bad.owner.reset(); }) &&
+              rejects_resume([&profiles](auto &bad) { bad.owner = profiles.profiles[0].id; }),
+          "resume rejects missing and stale selected owners");
+    for (const auto slot : {3U, 4U, std::numeric_limits<std::uint32_t>::max()})
+        Check(rejects_resume([slot](auto &bad) { bad.profile_slot = slot; }) &&
+                  rejects_resume([slot](auto &bad) { bad.character_slot = slot; }),
+              "resume rejects hidden and out-of-range owner and character slots");
+    Check(rejects_resume([](auto &bad) { bad.characters.characters[2].id.reset(); }),
+          "resume rejects a removed character in a stale selection snapshot");
+    Check(rejects_resume([](auto &bad) { bad.characters = {}; bad.character_slot = 0U; }),
+          "resume cannot be attached to existing-owner character creation");
+    auto fresh_resume = PcAgentMenu{};
+    fresh_resume.page = PcAgentPage::Confirm;
+    fresh_resume.resume_level = resume_label("A");
+    Check(ProjectPcAgentRows(fresh_resume, {}).count == 0U,
+          "resume cannot be attached to fresh-install profile and character creation");
+    resume_menu.page = PcAgentPage::Unavailable;
+    resume_menu.resume_level->length = 255U;
+    resume_menu.owner.reset();
+    auto invalid_resume_profiles = profiles;
+    invalid_resume_profiles.visible_profiles = 255U;
+    Check(labels_are(ProjectPcAgentRows(resume_menu, invalid_resume_profiles), {"ERROR - BACK"}),
+          "unavailable retains its error row even with malformed resume metadata and stale ownership");
+
     for (const auto page : {PcAgentPage::Characters, PcAgentPage::Confirm})
     {
         menu = copied_menu;

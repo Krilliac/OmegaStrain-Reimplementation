@@ -15,6 +15,8 @@ struct PcAgentMenu
     std::uint32_t character_slot = 0U;
     std::optional<profiles::ProfileId> owner{};
     FrontEndCharacterStartupModel characters{};
+    // Set by the app only after validating this character's stored checkpoint.
+    std::optional<FrontEndLabel> resume_level{};
 
     friend constexpr bool operator==(const PcAgentMenu &, const PcAgentMenu &) noexcept = default;
 };
@@ -39,7 +41,8 @@ struct PcAgentRows
 
 // [any thread; reentrant] Borrows immutable snapshots only for this call and
 // returns owned rows. No allocation, I/O, logging, or identity assignment.
-// Bounded scalar scans touch at most six 24-cell labels; no SIMD assumptions.
+// Bounded scalar scans touch at most six 24-cell labels and an eight-cell level;
+// no SIMD assumptions. Resume validation adds no allocation or external lookup.
 // Concurrent input mutation requires caller synchronization. All indices and
 // lengths are checked before access, including malformed externally built data.
 [[nodiscard]] inline PcAgentRows ProjectPcAgentRows(
@@ -95,6 +98,19 @@ struct PcAgentRows
         append("ERROR - BACK");
         return rows;
     }
+    if (menu.resume_level)
+    {
+        const auto &level = *menu.resume_level;
+        if (menu.page != PcAgentPage::Confirm || level.truncated || level.length == 0U ||
+            level.length > 8U || level.length > level.cells.size())
+            return {};
+        for (std::size_t i = 0U; i < level.length; ++i)
+        {
+            const auto cell = static_cast<unsigned char>(level.cells[i]);
+            if (!((cell >= 0x41U && cell <= 0x5aU) || (cell >= 0x30U && cell <= 0x39U)))
+                return {};
+        }
+    }
     if (!valid(profiles.profiles, profiles.total_profiles, profiles.visible_profiles, kFrontEndMaximumProfiles))
         return {};
     if (menu.page == PcAgentPage::Profiles)
@@ -130,6 +146,8 @@ struct PcAgentRows
     }
     if ((empty_profile || (selected_owner && characters.total_characters == 0U)) && menu.character_slot == 0U)
     {
+        if (menu.resume_level)
+            return {};
         append("BACK");
         append("CREATE AND PLAY");
         return rows;
@@ -138,6 +156,8 @@ struct PcAgentRows
         return {};
     append("BACK");
     append("PLAY ", &characters.characters[menu.character_slot].label);
+    if (menu.resume_level)
+        append("CONTINUE ", &*menu.resume_level);
     return rows;
 }
 } // namespace omega::app

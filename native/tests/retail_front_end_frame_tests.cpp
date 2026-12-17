@@ -1382,6 +1382,16 @@ void CheckPcProfileLabels()
               diagnostics.glyph_quads_emitted == 5U,
         "centered PC text leaves room for the moving selector at both edges");
 
+    // Six 25.6-pixel cells fit inside the selector at native spacing.
+    // The extra two pixels per glyph push the final digit out of the row.
+    bracketed.text_reference = "";
+    const std::array<std::string_view, 1U> numbered{"ABCDE3"};
+    const auto complete = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {bracketed}),
+        {}, &diagnostics, {}, 0U, {}, numbered);
+    Check(complete && diagnostics.glyph_quads_emitted == 6U && diagnostics.pc_labels_emitted == 1U,
+        "PC labels retain the distinguishing last digit when native glyph widths fit");
+
     const std::array<std::string_view, 1U> one_glyph{"A"};
     const auto exact = ComposeRetailFrontEndFrame(
         MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),

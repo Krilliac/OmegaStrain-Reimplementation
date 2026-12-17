@@ -654,7 +654,11 @@ private:
         const PreviewPointerSample* pointer) noexcept;
     [[nodiscard]] bool PublishPcAgentMenu(const PcAgentMenu& page,
         std::uint32_t selection);
-    [[nodiscard]] bool StartPcAgent(const PcAgentMenu& confirmed);
+    // [game/main thread] Validate a disk slot for the displayed owner,
+    // character and level without changing active IDs or applying the save.
+    [[nodiscard]] std::optional<SandboxCheckpoint> ReadPcAgentCheckpoint(
+        const PcAgentMenu& page) const;
+    [[nodiscard]] bool StartPcAgent(const PcAgentMenu& confirmed, bool resume);
     [[nodiscard]] bool ResetPcAgentScene(std::string_view level);
     // [game/main thread; no concurrent use] Publishes fixed-size compositor
     // pixels. The first call creates the texture/draw list; later calls update

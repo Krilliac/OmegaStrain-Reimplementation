@@ -11382,6 +11382,7 @@ bool OmegaApp::HandlePcAgentInput(
             {
                 selected = next.character_slot;
                 next.page = PcAgentPage::Characters;
+                next.resume_level.reset();
             }
             else
             {
@@ -11414,10 +11415,24 @@ bool OmegaApp::HandlePcAgentInput(
         {
             next.character_slot = row;
             next.page = PcAgentPage::Confirm; // Always open on Back.
+            if (next.characters.total_characters != 0U && sandbox_3d_active())
+            {
+                const auto level = runtime::checkpoint::CanonicalLevel(
+                    diagnostic_scene_presentation_->sandbox->active_level_code);
+                static_assert(content::kMaxRetailLevelCodeLength <= kFrontEndLabelCells);
+                if (!level.empty() && level.size() <= content::kMaxRetailLevelCodeLength)
+                {
+                    auto& label = next.resume_level.emplace();
+                    std::copy(level.begin(), level.end(), label.cells.begin());
+                    label.length = static_cast<std::uint8_t>(level.size());
+                    if (!ReadPcAgentCheckpoint(next))
+                        next.resume_level.reset();
+                }
+            }
         }
-        else if (next.page == PcAgentPage::Confirm && row == 1U)
+        else if (next.page == PcAgentPage::Confirm && (row == 1U || row == 2U))
         {
-            if (StartPcAgent(next))
+            if (StartPcAgent(next, row == 2U))
                 return true;
             next = {.page = PcAgentPage::Unavailable};
         }
@@ -11445,13 +11460,44 @@ bool OmegaApp::ResetPcAgentScene(const std::string_view level)
     return SwitchSandboxLevel(level, true).has_value();
 }
 
-bool OmegaApp::StartPcAgent(const PcAgentMenu& confirmed)
+std::optional<SandboxCheckpoint> OmegaApp::ReadPcAgentCheckpoint(const PcAgentMenu& page) const
+{
+    if (!pc_agents_enabled_ || !native_persistence_ || !sandbox_3d_active() ||
+        mp_host_port_ || mp_join_target_ || page.page != PcAgentPage::Confirm ||
+        !page.owner || !page.resume_level ||
+        ProjectPcAgentRows(page, front_end_startup_model_).count != 3U)
+        return std::nullopt;
+
+    const auto& sandbox = *diagnostic_scene_presentation_->sandbox;
+    const auto level = runtime::checkpoint::CanonicalLevel(sandbox.active_level_code);
+    const auto& label = *page.resume_level;
+    if (level.empty() || level != std::string_view{label.cells.data(), label.length} ||
+        !sandbox.HasMountedGeometry() || !sandbox.checkpoint_scene || !sandbox.mission_graph)
+        return std::nullopt;
+
+    // The validated catalog projection supplies both IDs. Never look at
+    // guest records or the previous player's in-memory session copy.
+    const auto live = SnapshotCheckpoint(sandbox);
+    auto disk = ReadSandboxCheckpoint(native_persistence_->database(), SandboxCheckpointContext{
+        .level = level,
+        .owner = {*page.owner, page.characters.characters[page.character_slot].id},
+        .scene = *sandbox.checkpoint_scene,
+        .live = live,
+        .graph = *sandbox.mission_graph,
+        .cover = sandbox.cover_segments,
+    });
+    if (!disk)
+        return std::nullopt;
+    return std::move(*disk);
+}
+
+bool OmegaApp::StartPcAgent(const PcAgentMenu& confirmed, const bool resume)
 {
     if (!pc_agents_enabled_ || !RetailPreviewActive() || !sandbox_3d_active() ||
         !diagnostic_scene_presentation_->sandbox->HasMountedGeometry() ||
         !native_persistence_ || mp_host_port_ || mp_join_target_ ||
         confirmed.page != PcAgentPage::Confirm ||
-        ProjectPcAgentRows(confirmed, front_end_startup_model_).count != 2U)
+        ProjectPcAgentRows(confirmed, front_end_startup_model_).count < (resume ? 3U : 2U))
         return false;
 
     // Check the catalog again. Never apply a previous page's ordinal to a
@@ -11473,14 +11519,29 @@ bool OmegaApp::StartPcAgent(const PcAgentMenu& confirmed)
             return false;
     }
 
+    // A slot can change after the list appeared. Refuse the request before
+    // switching scenes or confirming either record if it is no longer valid.
+    auto saved = resume ? ReadPcAgentCheckpoint(confirmed) : std::nullopt;
+    if (resume && !saved)
+        return false;
+
     // Stage a safe return page before changing owners. A subsequent player
     // must start from a fresh scene, not from the previous owner's inventory.
     if (!TryAdoptRetailScreen(content::FrontEndScreenKey::Title))
         return false;
     pc_agent_menu_ = {};
-    if (pc_agent_has_played_ &&
-        !ResetPcAgentScene(diagnostic_scene_presentation_->sandbox->active_level_code))
-        return false;
+    if (pc_agent_has_played_)
+    {
+        if (!ResetPcAgentScene(diagnostic_scene_presentation_->sandbox->active_level_code))
+            return false;
+        // Rebuild the candidate against this fresh scene and mission graph.
+        if (resume)
+        {
+            saved = ReadPcAgentCheckpoint(confirmed);
+            if (!saved)
+                return false;
+        }
+    }
 
     const auto owner = static_cast<FrontEndProfileSlot>(confirmed.profile_slot);
     const auto character = static_cast<FrontEndCharacterSlot>(confirmed.character_slot);
@@ -11509,8 +11570,27 @@ bool OmegaApp::StartPcAgent(const PcAgentMenu& confirmed)
         ActiveProfileIsConfirmed(), front_end_character_startup_model_.visible_characters,
         ActiveCharacterIsConfirmed());
     if (deployment.command.type != Command::StartCampaign ||
-        deployment.state.mode != FrontEndMode::DiagnosticPlay ||
-        !ApplyFrontEndCommand(deployment.command))
+        deployment.state.mode != FrontEndMode::DiagnosticPlay)
+        return false;
+    if (saved)
+    {
+        const SandboxCheckpointOwner expected{
+            confirmed.owner, confirmed.characters.characters[confirmed.character_slot].id};
+        if (CurrentCheckpointOwner() != expected)
+            return false;
+        // Any later failure must force the next launch through a fresh scene.
+        // Keep the title active until the restore and deployment both succeed.
+        pc_agent_has_played_ = true;
+        auto& sandbox = *diagnostic_scene_presentation_->sandbox;
+        sandbox.level_preview_seconds = 0.0F;
+        sandbox.checkpoint_seconds = 2.5F;
+        sandbox.checkpoint_status = "PC CHECKPOINT LOADED";
+        if (!ApplySandboxCheckpoint(sandbox, *saved))
+            return false;
+        sandbox.saved_checkpoint = *saved;
+        sandbox.checkpoint_owner = expected;
+    }
+    if (!ApplyFrontEndCommand(deployment.command))
         return false;
     front_end_state_ = deployment.state;
     pc_agent_has_played_ = true;

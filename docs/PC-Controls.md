@@ -435,9 +435,16 @@ try {
    still shows a layout preview.
 2. Choose a **PC** profile and then an **AGENT**. Each list shows up to
    three entries. An empty list offers **PC CREATE AGENT**.
-3. The next page starts on **BACK**. Move to **PLAY** followed by the
-   character name or **CREATE AND PLAY**, then confirm. Use the arrow
-   keys and Enter, or click a row. Backspace steps back.
+3. The next page starts on **BACK**. Use the arrow keys and Enter, or
+   click a row. Backspace steps back.
+   - **CREATE AND PLAY** creates the missing first entries.
+   - **PLAY** starts the displayed character at the viewer's initial
+     position for this level.
+   - **CONTINUE** restores the named level immediately. This row appears
+     only when the selected character has a compatible disk checkpoint
+     for the level you launched. If it is missing, check the profile,
+     character and `--level` selection. A guest or session-only save
+     cannot supply this row.
 4. During play, press **F6** to save and **F7** to load. Select the same
    character and level before loading after a restart. With
    `--set=input.gamepad_enabled=true`, use the D-pad and South to select,
@@ -447,7 +454,8 @@ This route requires an interactive offline session with a mounted 3D
 level and PC storage. The memory card heading comes from the disc menu.
 All writes use the local PC catalog and checkpoint store. Browsing and
 canceling leave them alone. On confirmation, the viewer checks the
-displayed catalogs again. If you see **ERROR - BACK**, return and check
+displayed catalogs again. Continue also checks the saved record again.
+If you see **ERROR - BACK**, return and check
 the list. Restart to refresh an outdated profile list. Creating and
 confirming records are separate operations. A completed step can survive
 a later failure. The viewer uses a diagnostic figure and supplies names

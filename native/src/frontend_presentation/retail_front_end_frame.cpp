@@ -922,8 +922,20 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
                 .vertical_origin = frontend::GlyphVerticalOrigin::LineOrigin,
             };
 
-            const auto layout = frontend::LayoutRetailText(
+            auto layout = frontend::LayoutRetailText(
                 *font, std::u32string_view(codepoints), options);
+            if (supplied_by_pc && layout && layout->ellipsized)
+            {
+                // Keep a distinguishing final digit when only the added
+                // tracking pushes a PC caption past the selector. Retain
+                // the original ellipsis if native spacing also falls short.
+                auto compact = options;
+                compact.glyph_tracking = 0.0F;
+                auto full = frontend::LayoutRetailText(
+                    *font, std::u32string_view(codepoints), compact);
+                if (full && !full->ellipsized)
+                    layout = std::move(full);
+            }
             if (layout)
             {
                 bool emitted = false;

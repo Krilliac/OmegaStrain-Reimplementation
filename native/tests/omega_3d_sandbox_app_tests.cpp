@@ -157,6 +157,27 @@ struct OmegaAppTestAccess final
         return app.ResetPcAgentScene(code);
     }
 
+    // Query the mounted fixture's first character without needing a disc
+    // menu. The normal activation and storage paths build its catalog.
+    static std::optional<SandboxCheckpoint> PreviewAgentSave(
+        OmegaApp& app, const std::string_view level, const bool opt_in = true)
+    {
+        if (level.size() > kFrontEndLabelCells)
+            return std::nullopt;
+        PcAgentMenu menu{};
+        menu.page = PcAgentPage::Confirm;
+        menu.owner = app.active_profile_id_;
+        menu.characters = app.front_end_character_startup_model_;
+        auto& label = menu.resume_level.emplace();
+        label.length = static_cast<std::uint8_t>(level.size());
+        std::copy(level.begin(), level.end(), label.cells.begin());
+        const auto previous = app.pc_agents_enabled_;
+        app.pc_agents_enabled_ = opt_in;
+        auto result = app.ReadPcAgentCheckpoint(menu);
+        app.pc_agents_enabled_ = previous;
+        return result;
+    }
+
     static void SetMountedCheckpointDynamicValues(OmegaApp& app, const bool changed)
     {
         auto& sb = *app.diagnostic_scene_presentation_->sandbox;
@@ -8032,6 +8053,8 @@ void TestMountedPcCheckpoint(const omega::runtime::RuntimeSettings& settings,
             "/" + app.active_character_id()->ToString() + "/minsk";
         const auto prior_guest = db->Read(key);
         const auto prior_generation = db->generation();
+        Check(!Access::PreviewAgentSave(app, "MINSK") && db->generation() == prior_generation,
+            "Continue cannot offer the guest slot to a newly confirmed character");
         const auto empty_owner = tap(SDL_SCANCODE_F7);
         Check(empty_owner && !empty_owner->checkpoint_saved &&
                   empty_owner->hud_text.find("NO PC CHECKPOINT") != std::string::npos &&
@@ -8048,13 +8071,26 @@ void TestMountedPcCheckpoint(const omega::runtime::RuntimeSettings& settings,
                   (**guest_after).revision == (**prior_guest).revision,
             "F6 writes the selected profile and character slot, preserving guest data");
         const auto before_host = db->generation();
+        Check(!Access::PreviewAgentSave(app, "TORONTO1") &&
+                  !Access::PreviewAgentSave(app, "MINSK", false),
+            "Continue rejects another level and an unrequested PC menu");
         Access::SetCheckpointHostMode(app, true);
+        Check(!Access::PreviewAgentSave(app, "MINSK"),
+            "Continue cannot select offline saves for a multiplayer host");
         Access::SetMountedCheckpointDynamicValues(app, false);
         const auto host = tap(SDL_SCANCODE_F6);
         Access::SetCheckpointHostMode(app, false);
         Check(host && owned && host->checkpoint_capture_count == owned->checkpoint_capture_count + 1U &&
                   db->generation() == before_host,
             "a configured multiplayer host still captures session state without a disk write");
+        const auto preview = Access::PreviewAgentSave(app, "MINSK");
+        const auto after_preview = app.sandbox_3d_snapshot();
+        Check(preview && preview->player_health.hitpoints == 50.0F &&
+                  preview->player_state.position.x == 5.0F && host && after_preview &&
+                  after_preview->checkpoint_restore_count == host->checkpoint_restore_count &&
+                  same_dynamic(*after_preview, *host) &&
+                  db->generation() == before_host,
+            "Continue reads the character disk snapshot without applying it or using session state");
     }
     Access::ReleaseDiagnosticScene(app);
 }
