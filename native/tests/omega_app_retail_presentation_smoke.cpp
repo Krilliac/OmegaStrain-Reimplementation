@@ -1,5 +1,6 @@
 #include "opening_movie_player.h"
 #include "omega_app.h"
+#include "sdl_input_service.h"
 
 #include "omega/asset/frontend_ir.h"
 #include "omega/content/front_end_screen_bundle.h"
@@ -107,9 +108,10 @@ struct OmegaAppTestAccess final
     }
 
     static void UpdateRetailFrontEndPresentation(OmegaApp& app,
-        const frontend::presentation::RetailFrontEndNavInput& input) noexcept
+        const frontend::presentation::RetailFrontEndNavInput& input,
+        const PreviewPointerSample* pointer = nullptr) noexcept
     {
-        app.UpdateRetailFrontEndPresentation(input);
+        app.UpdateRetailFrontEndPresentation(input, pointer);
     }
 
     [[nodiscard]] static frontend::presentation::RetailFrontEndNavState RetailNav(
@@ -508,7 +510,8 @@ private:
 // One composable screen with a visible button routing to CreateAgent. Moving
 // only the capability creates an otherwise identical uncomposable candidate.
 [[nodiscard]] FrontEndScreenBundle MakeRoutingBundle(
-    const bool valid_capability, const bool hidden_button_ancestor = false)
+    const bool valid_capability, const bool hidden_button_ancestor = false,
+    const bool pointer_routes = false)
 {
     FrontendVisualNodeIR root = MakeQuad("ROOT_root", 320.0F, 224.0F,
         FrontendColorRgba8IR{
@@ -524,8 +527,21 @@ private:
     scopes.emplace("TITLE", std::move(scope));
 
     FrontendWidgetIR root_widget = MakeWidget("ROOT");
+    if (pointer_routes)
+    {
+        // This full-screen button must acquire neither an ordinal nor a hit.
+        FrontendWidgetIR hidden = MakeWidget("hidden-pointer-parent");
+        hidden.visible = false;
+        FrontendWidgetIR hidden_button = MakeWidget("hidden-pointer-button");
+        hidden_button.kind = FrontendWidgetKind::Button;
+        hidden.children.push_back(std::move(hidden_button));
+        root_widget.children.push_back(std::move(hidden));
+    }
     FrontendWidgetIR button = MakeWidget("newagent");
     button.kind = FrontendWidgetKind::Button;
+    if (pointer_routes)
+        button.rectangle = {.left = -220.0F, .top = 100.0F,
+            .width = 160.0F, .height = 80.0F};
     if (hidden_button_ancestor)
     {
         FrontendWidgetIR hidden = MakeWidget("hidden");
@@ -536,6 +552,14 @@ private:
     else
     {
         root_widget.children.push_back(std::move(button));
+    }
+    if (pointer_routes)
+    {
+        FrontendWidgetIR load = MakeWidget("loadagent");
+        load.kind = FrontendWidgetKind::Button;
+        load.rectangle = {.left = 60.0F, .top = 100.0F,
+            .width = 160.0F, .height = 80.0F};
+        root_widget.children.push_back(std::move(load));
     }
     return FrontEndScreenBundleTestAccess::MakeBundle(
         omega::asset::FrontendWidgetDocumentIR{.root = std::move(root_widget)},
@@ -793,6 +817,156 @@ void CheckRetailNavigationCommitsOnlyAfterPublication()
     Check(OmegaAppTestAccess::RetailNav(*app).screen ==
               FrontEndScreenKey::Title,
         "Back priority prevents an Accept bundle probe");
+}
+
+void CheckRetailPointerNavigation()
+{
+    using omega::app::PreviewPointerSample;
+    using omega::content::FrontEndScreenKey;
+    using omega::frontend::presentation::RetailFrontEndNavInput;
+    using omega::frontend::presentation::RetailFrontEndNavState;
+
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(),
+        "diagnostic host starts for native preview pointer coverage");
+    if (!app)
+        return;
+
+    auto title = MakeRoutingBundle(true, false, true);
+    Check(OmegaAppTestAccess::SelectableButtonCount(title) == 2U,
+        "pointer fixture excludes the hidden ancestor's full-screen button");
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, std::move(title));
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::CreateAgent, MakeRoutingBundle(true));
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::LoadAgent, MakeRoutingBundle(true));
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(
+        *app, std::nullopt, false);
+
+    const auto check_nav = [&](const FrontEndScreenKey screen,
+                               const std::uint32_t selected,
+                               const std::string_view message) {
+        const RetailFrontEndNavState expected{.screen = screen,
+            .selected = selected};
+        Check(OmegaAppTestAccess::RetailNav(*app) == expected &&
+                  OmegaAppTestAccess::RetailComposedNav(*app) == expected &&
+                  OmegaAppTestAccess::RetailPreviewActive(*app),
+            message);
+    };
+    check_nav(FrontEndScreenKey::Title, 0U,
+        "pointer fixture starts with the first Title route published");
+    if (!OmegaAppTestAccess::RetailPreviewActive(*app))
+        return;
+
+    // Synthetic geometry: 640x448 Contain in 1280x1024 gives a 1280x896
+    // image at (0,64). Button centers are (360,392) and (920,392).
+    // All samples below are exact fractions of the normalized input extent.
+    constexpr auto extent = omega::runtime::kNormalizedInputExtent;
+    const PreviewPointerSample first{
+        .position = {.x = extent * 9U / 32U, .y = extent * 49U / 128U},
+        .width_pixels = 1280U, .height_pixels = 1024U};
+    const PreviewPointerSample second{
+        .position = {.x = extent * 23U / 32U, .y = extent * 49U / 128U},
+        .width_pixels = 1280U, .height_pixels = 1024U};
+    auto click_first = first;
+    click_first.pressed = true;
+    auto click_second = second;
+    click_second.pressed = true;
+
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &second);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "native hover inverse-maps the fitted image and publishes the second selection");
+
+    for (const auto y : {extent / 32U, extent * 31U / 32U,
+             extent * 3U / 4U})
+    {
+        const PreviewPointerSample miss{
+            .position = {.x = extent / 2U, .y = y},
+            .width_pixels = 1280U, .height_pixels = 1024U, .pressed = true};
+        OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &miss);
+        check_nav(FrontEndScreenKey::Title, 1U,
+            "top/bottom gutter and empty-image clicks never accept the highlighted route");
+    }
+    auto boundary_miss = click_second;
+    boundary_miss.position.x = extent * 27U / 32U; // x=1080: right edge.
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, {}, &boundary_miss);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "the second button's exclusive right edge is an inert click");
+    boundary_miss = click_second;
+    boundary_miss.position.y = extent * 59U / 128U; // y=472: bottom edge.
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, {}, &boundary_miss);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "the second button's exclusive bottom edge is an inert click");
+    auto invalid_extent = click_first;
+    invalid_extent.width_pixels = 0U;
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, {}, &invalid_extent);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "a zero-width pointer sample leaves selection and screen unchanged");
+    invalid_extent = click_first;
+    invalid_extent.height_pixels = 0U;
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, {}, &invalid_extent);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "a zero-height pointer sample leaves selection and screen unchanged");
+
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.previous = true}, &second);
+    check_nav(FrontEndScreenKey::Title, 0U,
+        "keyboard previous takes priority over a conflicting second-button hover");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.next = true}, &click_first);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "keyboard next takes priority over a conflicting first-button click");
+
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &click_first);
+    check_nav(FrontEndScreenKey::CreateAgent, 0U,
+        "clicking the first button follows its route rather than the hovered second route");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.back = true});
+    check_nav(FrontEndScreenKey::Title, 0U,
+        "Back republishes Title before the next pointer route");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &click_second);
+    check_nav(FrontEndScreenKey::LoadAgent, 0U,
+        "a direct second-button click selects and routes in the same frame");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.back = true});
+
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::LoadAgent, MakeRoutingBundle(false));
+    const auto texture = OmegaAppTestAccess::RetailFrontEndTexture(*app);
+    const auto commands = OmegaAppTestAccess::RetailFrontEndDrawCommands(*app);
+    if (commands.size() != 1U)
+    {
+        Check(false, "pointer failure fixture has one published draw command");
+        return;
+    }
+    const auto command = commands.front();
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &click_second);
+    check_nav(FrontEndScreenKey::Title, 0U,
+        "a refused pointer destination preserves the entire prior navigation state");
+    const auto refused_commands =
+        OmegaAppTestAccess::RetailFrontEndDrawCommands(*app);
+    Check(OmegaAppTestAccess::RetailFrontEndTexture(*app) == texture &&
+              refused_commands.size() == 1U && refused_commands.front() == command,
+        "a refused pointer destination preserves the published texture and draw command");
+
+    OmegaAppTestAccess::ForceRetailTextureUpdateFailure(*app);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &second);
+    // Restore the owned resident handle before observing/tearing down the app.
+    OmegaAppTestAccess::RestoreRetailTextureInvariant(*app, texture);
+    check_nav(FrontEndScreenKey::Title, 0U,
+        "a rejected hover publication preserves selection and composed navigation");
+    const auto failed_commands =
+        OmegaAppTestAccess::RetailFrontEndDrawCommands(*app);
+    Check(failed_commands.size() == 1U && failed_commands.front() == command,
+        "a rejected hover publication preserves the prior draw command");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &second);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "the same hover commits once texture publication succeeds");
 }
 
 void CheckStartScreenOverrideIsTransactional()
@@ -1076,6 +1250,7 @@ int main()
 {
     CheckAnimatedRetailFrameTextureReuse();
     CheckRetailNavigationCommitsOnlyAfterPublication();
+    CheckRetailPointerNavigation();
     CheckStartScreenOverrideIsTransactional();
     CheckPreviewProvenanceAndActivationBoundary();
     CheckBoundaryWithoutMovie();

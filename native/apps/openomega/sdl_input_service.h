@@ -1,6 +1,7 @@
 #pragma once
 
 #include "omega/runtime/input_bindings.h"
+#include "omega/runtime/input_tracker.h"
 
 #include <cstdint>
 #include <expected>
@@ -27,8 +28,20 @@ enum class ControlsCommand
     Cancel, Bind, Unsupported,
 };
 
+// Value-owned, freely copyable/movable sample; no resource or thread affinity.
+// Zero dimensions identify an invalid press that the preview consumes as a miss.
+struct PreviewPointerSample
+{
+    runtime::PointerPositionQ16 position{};
+    std::uint32_t width_pixels = 0U;
+    std::uint32_t height_pixels = 0U;
+    bool pressed = false;
+};
+
 struct InputPumpResult
 {
+    // Opt-in, current-pump only: latest motion or the first profile Fire press.
+    std::optional<PreviewPointerSample> preview_pointer;
     ControlsCommand controls_command = ControlsCommand::None;
     runtime::NeutralControlBinding captured_binding{};
     bool quit_requested = false;
@@ -103,10 +116,12 @@ public:
         runtime::NeutralKeyCode key) noexcept;
 
     // [main thread] Owns the SDL event queue, translating neutral controls into the borrowed
-    // tracker. OmegaApp owns frame closure and quit-action policy.
+    // tracker. OmegaApp owns frame closure and quit-action policy. Preview collection
+    // is allocation-free, enabled only in Disabled mode, and never reuses tracker state.
     [[nodiscard]] InputPumpResult PumpEvents(
         runtime::InputTracker& input, runtime::LogService& log,
-        ControlsInputMode mode = ControlsInputMode::Disabled);
+        ControlsInputMode mode = ControlsInputMode::Disabled,
+        bool collect_preview_pointer = false);
 
 private:
     struct Impl;

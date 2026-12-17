@@ -1419,6 +1419,27 @@ int main()
             "only the root quad remains after an invalid child transform");
     }
 
+    {
+        using omega::frontend::presentation::RetailWidgetContainsRasterPoint;
+        constexpr omega::asset::FrontendWidgetRectangleIR rect{
+            .left = -300.0F, .top = 204.0F, .width = 5.0F, .height = 10.0F};
+        Check(RetailWidgetContainsRasterPoint(rect, 20.0, 20.0) &&
+                RetailWidgetContainsRasterPoint(rect, 24.999, 29.999) &&
+                !RetailWidgetContainsRasterPoint(rect, 25.0, 22.0) &&
+                !RetailWidgetContainsRasterPoint(rect, 22.0, 30.0) &&
+                !RetailWidgetContainsRasterPoint(rect, 19.0, 22.0),
+            "decoded rectangles use half-open canonical raster bounds");
+        constexpr auto nan = std::numeric_limits<float>::quiet_NaN();
+        constexpr auto inf = std::numeric_limits<float>::infinity();
+        Check(!RetailWidgetContainsRasterPoint({nan, 204, 5, 10}, 22, 22) &&
+                !RetailWidgetContainsRasterPoint({-300, inf, 5, 10}, 22, 22) &&
+                !RetailWidgetContainsRasterPoint({-300, 204, inf, 10}, 22, 22) &&
+                !RetailWidgetContainsRasterPoint({-300, 204, 5, 0}, 22, 22) &&
+                !RetailWidgetContainsRasterPoint(rect, nan, 22) &&
+                !RetailWidgetContainsRasterPoint({-321, 224, 8, 8}, -1, 0),
+            "invalid rectangles and points outside the raster never take input");
+    }
+
     // The ownership walk is explicitly depth-bounded and fails closed instead
     // of emitting a partially inspected widget tree.
     {

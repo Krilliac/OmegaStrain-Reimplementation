@@ -636,6 +636,37 @@ struct ProfileBindingMatch final
         .y = normalize_axis(y, logical_height),
     };
 }
+// Main-thread SDL queries only; borrows the window, owns its returned value, and
+// allocates nothing. Check finite/range values before normalization and casts.
+[[nodiscard]] PreviewPointerSample TranslatePreviewPointer(
+    const SDL_WindowID window_id, const float x, const float y,
+    const bool pressed) noexcept
+{
+    PreviewPointerSample sample{.pressed = pressed};
+    if (!std::isfinite(x) || !std::isfinite(y))
+        return sample;
+    SDL_Window* window = SDL_GetWindowFromID(window_id);
+    int width = 0;
+    int height = 0;
+    int width_pixels = 0;
+    int height_pixels = 0;
+    if (window == nullptr || !SDL_GetWindowSize(window, &width, &height) ||
+        width <= 0 || height <= 0 || x < 0.0F || y < 0.0F ||
+        static_cast<double>(x) >= static_cast<double>(width) ||
+        static_cast<double>(y) >= static_cast<double>(height) ||
+        !SDL_GetWindowSizeInPixels(window, &width_pixels, &height_pixels) ||
+        width_pixels <= 0 || height_pixels <= 0)
+    {
+        return sample;
+    }
+    const auto position = TranslatePointerPosition(window_id, x, y);
+    if (!position)
+        return sample;
+    sample.position = *position;
+    sample.width_pixels = static_cast<std::uint32_t>(width_pixels);
+    sample.height_pixels = static_cast<std::uint32_t>(height_pixels);
+    return sample;
+}
 } // namespace
 
 struct SdlInputService::Impl
@@ -914,7 +945,8 @@ std::optional<std::uint16_t> SdlInputService::KeyboardScancode(
 }
 
 InputPumpResult SdlInputService::PumpEvents(
-    runtime::InputTracker& input, runtime::LogService& log, const ControlsInputMode mode)
+    runtime::InputTracker& input, runtime::LogService& log, const ControlsInputMode mode,
+    const bool collect_preview_pointer)
 {
     InputPumpResult result;
     if (!impl_)
@@ -937,6 +969,7 @@ InputPumpResult SdlInputService::PumpEvents(
     std::size_t pending_count = 0U;
     bool suppress = mode == ControlsInputMode::Browsing || mode == ControlsInputMode::Capturing;
     bool disarmed = false;
+    bool preview_disarmed = !collect_preview_pointer || mode != ControlsInputMode::Disabled;
     if (suppress)
     {
         impl_->ClearMappedControls();
@@ -948,6 +981,36 @@ InputPumpResult SdlInputService::PumpEvents(
     SDL_Event event{};
     while (SDL_PollEvent(&event))
     {
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
+            event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+        {
+            result.preview_pointer.reset();
+            preview_disarmed = true;
+        }
+        if (!preview_disarmed &&
+            (!result.preview_pointer || !result.preview_pointer->pressed))
+        {
+            if (event.type == SDL_EVENT_MOUSE_MOTION)
+            {
+                const auto sample = TranslatePreviewPointer(
+                    event.motion.windowID, event.motion.x, event.motion.y, false);
+                result.preview_pointer.reset();
+                if (sample.width_pixels != 0U && sample.height_pixels != 0U)
+                    result.preview_pointer = sample;
+            }
+            else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+            {
+                const auto button = SdlMouseButtonToNeutralMouse(event.button.button);
+                const auto& fire = impl_->binding_profile.actions[
+                    static_cast<std::size_t>(runtime::LogicalInputAction::PrimaryFire)];
+                if (button && (fire.primary == runtime::NeutralControlBinding::Mouse(*button) ||
+                                  fire.secondary == runtime::NeutralControlBinding::Mouse(*button)))
+                {
+                    result.preview_pointer = TranslatePreviewPointer(
+                        event.button.windowID, event.button.x, event.button.y, true);
+                }
+            }
+        }
         const bool screenshot_key_event = IsScreenshotKeyEvent(event);
         if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
             screenshot_key_event)

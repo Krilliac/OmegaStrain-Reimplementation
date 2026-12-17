@@ -661,16 +661,21 @@ private:
     {
         std::string identifier;
         std::optional<content::FrontEndScreenKey> target;
+        asset::FrontendWidgetRectangleIR rectangle;
     };
     // [game/main thread] Ordered (DFS-preorder) visible Button widgets of a screen.
     [[nodiscard]] static std::vector<RetailFrontEndButton>
     RetailScreenSelectableButtons(const content::FrontEndScreenBundle& bundle);
+    [[nodiscard]] static std::optional<std::uint32_t> RetailButtonAtPointer(
+        std::span<const RetailFrontEndButton> buttons,
+        const PreviewPointerSample& pointer) noexcept;
     // [game/main thread; no concurrent use] Phase 3: steps the retail navigation
     // from resolved input edges (select move / accept-switch-screen / back) and
     // recomposes the retail draw list when the navigation state changes. Never
     // throws.
     void UpdateRetailFrontEndPresentation(
-        const frontend::presentation::RetailFrontEndNavInput& input) noexcept;
+        const frontend::presentation::RetailFrontEndNavInput& input,
+        const PreviewPointerSample* pointer = nullptr) noexcept;
     // [game/main/render thread; no concurrent use] Atomically rebuilds fixed CPU
     // texture fallback/overlay commands and, when a scene is resident, the
     // environment-plus-actor mesh commands for the final post-step position.

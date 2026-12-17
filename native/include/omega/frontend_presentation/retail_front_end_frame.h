@@ -13,6 +13,15 @@ class FrontEndScreenBundle;
 
 namespace omega::frontend::presentation
 {
+inline constexpr std::uint32_t kRetailFrontEndFrameWidth = kCanonicalRasterWidth;
+inline constexpr std::uint32_t kRetailFrontEndFrameHeight = kCanonicalRasterHeight;
+
+// [any thread; reentrant] Test a point in composed-frame pixels against a
+// decoded GUI rectangle. Left and top are inclusive, right and bottom exclusive.
+// The caller handles the host viewport, inherited visibility and button order.
+[[nodiscard]] bool RetailWidgetContainsRasterPoint(
+    const asset::FrontendWidgetRectangleIR& rectangle, double x, double y) noexcept;
+
 // Identity-free failure categories. Safe to surface to a host log; they never
 // carry owner paths, member names, strings, or payloads.
 enum class RetailFrontEndFrameError : std::uint8_t

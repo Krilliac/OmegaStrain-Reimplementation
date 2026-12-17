@@ -828,6 +828,19 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
 }
 } // namespace
 
+bool RetailWidgetContainsRasterPoint(const asset::FrontendWidgetRectangleIR& rect,
+    const double x, const double y) noexcept
+{
+    if (!std::isfinite(rect.width) || !std::isfinite(rect.height) ||
+        rect.width <= 0.0F || rect.height <= 0.0F ||
+        !(x >= 0.0 && x < kRetailFrontEndFrameWidth &&
+          y >= 0.0 && y < kRetailFrontEndFrameHeight))
+        return false;
+    const auto origin = GuiToCanonicalRaster({rect.left, rect.top});
+    return origin && x >= origin->x && y >= origin->y &&
+        x - origin->x < rect.width && y - origin->y < rect.height;
+}
+
 RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
     const content::FrontEndScreenBundle& bundle,
     const RetailFrontEndRasterLimits limits,

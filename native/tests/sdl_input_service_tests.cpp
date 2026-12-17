@@ -356,6 +356,128 @@ int main()
                   screenshot_release.rejected_event_count() == 0U,
             "F12 release remains isolated from the logical input tracker");
 
+        {
+            using omega::app::ControlsInputMode;
+            using omega::runtime::BindingSlot;
+            using omega::runtime::LogicalInputAction;
+            using omega::runtime::NeutralControlBinding;
+            using omega::runtime::NeutralMouseButton;
+            const auto pump_preview = [&](const ControlsInputMode mode = ControlsInputMode::Disabled,
+                                          const bool collect = true) {
+                const auto result = keyboard_mouse_only->PumpEvents(tracker, log, mode, collect);
+                (void)tracker.EndFrame();
+                return result;
+            };
+            SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+            int pixel_width = 0;
+            int pixel_height = 0;
+            Check(SDL_GetWindowSizeInPixels(pointer_window, &pixel_width, &pixel_height) &&
+                      pixel_width > 0 && pixel_height > 0,
+                "preview fixture exposes positive drawable pixel dimensions");
+            Check(PushMouseMotion(pointer_window_id, 100.0F, 100.0F) &&
+                      PushMouseMotion(pointer_window_id, 200.0F, 150.0F),
+                "preview hover motions enter the queue");
+            const auto hover = pump_preview();
+            Check(hover.preview_pointer && !hover.preview_pointer->pressed &&
+                      hover.preview_pointer->position == PointerPositionQ16{16'384U, 16'384U} &&
+                      hover.preview_pointer->width_pixels == static_cast<std::uint32_t>(pixel_width) &&
+                      hover.preview_pointer->height_pixels == static_cast<std::uint32_t>(pixel_height),
+                "preview uses latest actual motion and drawable dimensions");
+            Check(!pump_preview().preview_pointer,
+                "preview hover does not persist across pumps");
+            Check(PushMouseMotion(pointer_window_id, 200.0F, 150.0F),
+                "opt-out preview motion enters the queue");
+            Check(!pump_preview(ControlsInputMode::Disabled, false).preview_pointer,
+                "preview collection is opt-in");
+            Check(PushMouseMotion(pointer_window_id, 100.0F, 100.0F) &&
+                      PushMouseButton(true, pointer_window_id, 200.0F, 150.0F) &&
+                      PushMouseMotion(pointer_window_id, 400.0F, 300.0F) &&
+                      PushMouseButton(false, pointer_window_id, 400.0F, 300.0F) &&
+                      PushMouseButton(true, pointer_window_id, 600.0F, 450.0F) &&
+                      PushMouseButton(false, pointer_window_id, 600.0F, 450.0F),
+                "preview press arbitration events enter the queue");
+            const auto press = pump_preview();
+            Check(press.preview_pointer && press.preview_pointer->pressed &&
+                      press.preview_pointer->position == PointerPositionQ16{16'384U, 16'384U},
+                "first Fire press wins over earlier hover, later motion, release and second press");
+            Check(!pump_preview().preview_pointer,
+                "preview press does not persist across pumps");
+
+            for (const float invalid_x : {-1.0F, 800.0F,
+                     std::numeric_limits<float>::quiet_NaN(),
+                     std::numeric_limits<float>::infinity()})
+            {
+                Check(PushMouseMotion(pointer_window_id, 200.0F, 150.0F) &&
+                          PushMouseMotion(pointer_window_id, invalid_x, 100.0F),
+                    "invalid preview hover enters the queue after valid hover");
+                Check(!pump_preview().preview_pointer,
+                    "latest invalid or outside hover clears earlier hover");
+                Check(PushMouseButton(true, pointer_window_id, invalid_x, 100.0F) &&
+                          PushMouseButton(false, pointer_window_id, invalid_x, 100.0F) &&
+                          PushMouseMotion(pointer_window_id, 200.0F, 150.0F),
+                    "invalid preview press enters the queue");
+                const auto invalid = pump_preview();
+                Check(invalid.preview_pointer && invalid.preview_pointer->pressed &&
+                          invalid.preview_pointer->width_pixels == 0U &&
+                          invalid.preview_pointer->height_pixels == 0U,
+                    "invalid Fire press is preserved as a miss despite later valid hover");
+            }
+            Check(PushMouseButton(true, std::numeric_limits<SDL_WindowID>::max()) &&
+                      PushMouseButton(false), "unknown-window preview press enters the queue");
+            const auto unknown_window = pump_preview();
+            Check(unknown_window.preview_pointer && unknown_window.preview_pointer->pressed &&
+                      unknown_window.preview_pointer->width_pixels == 0U &&
+                      unknown_window.preview_pointer->height_pixels == 0U,
+                "unknown-window Fire press is preserved as a miss");
+
+            auto remapped = omega::runtime::DefaultInputBindingProfile();
+            Check(omega::runtime::RebindAction(remapped, LogicalInputAction::PrimaryFire,
+                      BindingSlot::Primary, NeutralControlBinding::Mouse(NeutralMouseButton::Right),
+                      omega::runtime::RebindConflictPolicy::SwapWithConflictingSlot).has_value() &&
+                      keyboard_mouse_only->SetBindingProfile(remapped),
+                "preview Fire binding swaps to right mouse");
+            Check(PushMouseButton(true, pointer_window_id, 200.0F, 150.0F) &&
+                      PushMouseButton(false, pointer_window_id),
+                "rebound-away left preview press enters the queue");
+            Check(!pump_preview().preview_pointer,
+                "preview ignores rebound-away Fire button and releases");
+            Check(PushMouseButton(true, pointer_window_id, 400.0F, 300.0F, SDL_BUTTON_RIGHT) &&
+                      PushMouseButton(false, pointer_window_id, 400.0F, 300.0F, SDL_BUTTON_RIGHT),
+                "remapped preview Fire press enters the queue");
+            const auto remapped_press = pump_preview();
+            Check(remapped_press.preview_pointer && remapped_press.preview_pointer->pressed &&
+                      remapped_press.preview_pointer->position == PointerPositionQ16{32'768U, 32'768U},
+                "preview follows active Fire profile");
+            Check(keyboard_mouse_only->SetBindingProfile(omega::runtime::DefaultInputBindingProfile()),
+                "preview tests restore default bindings");
+            for (const auto mode : {ControlsInputMode::Gameplay,
+                     ControlsInputMode::Browsing, ControlsInputMode::Capturing})
+            {
+                Check(PushMouseButton(true, pointer_window_id, 200.0F, 150.0F) &&
+                          PushMouseMotion(pointer_window_id, 400.0F, 300.0F) &&
+                          PushMouseButton(false, pointer_window_id),
+                    "non-preview mode events enter the queue");
+                Check(!pump_preview(mode).preview_pointer,
+                    "preview collection remains disabled in gameplay and controls modal modes");
+            }
+            for (const auto terminal : {SDL_EVENT_WINDOW_FOCUS_LOST, SDL_EVENT_QUIT,
+                     SDL_EVENT_WINDOW_CLOSE_REQUESTED})
+            {
+                SDL_Event event{};
+                event.type = terminal;
+                event.window.windowID = pointer_window_id;
+                Check(PushMouseButton(true, pointer_window_id, 200.0F, 150.0F) &&
+                          PushEvent(event) &&
+                          PushMouseMotion(pointer_window_id, 400.0F, 300.0F) &&
+                          PushMouseButton(false, pointer_window_id),
+                    "preview terminal event enters the queue between pointer events");
+                Check(!pump_preview().preview_pointer,
+                    "focus loss or quit clears and disarms preview for the rest of the pump");
+            }
+            keyboard_mouse_only->RequestControlReset();
+            (void)pump_preview();
+        }
+
         Check(PushMouseMotion(pointer_window_id, 200.0F, 150.0F),
             "absolute mouse motion enters the default input queue");
         const auto mouse_motion_pump =

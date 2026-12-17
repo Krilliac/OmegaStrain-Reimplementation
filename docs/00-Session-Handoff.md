@@ -2799,3 +2799,17 @@ ran for 48 steps per level, with screenshots at frame 40. The 18 matched pairs
 produced identical PNGs. Ordinary interactive timing is unchanged. The
 comparison covers the sampled input-free views only. It does not synchronize
 live input, device callbacks, movies or network activity.
+
+## Wave 24 native pointer navigation (E-0167, 2026-12-17)
+
+[Mouse and keyboard controls](PC-Controls.md#navigate-the-decoded-menu-preview)
+now use the visible button list from the current screen. A direct click can
+switch rows and open a destination in one frame. Selection changes only
+after the corresponding image publishes. Empty space, letterboxing and
+invalid press coordinates leave the existing screen and selection alone.
+
+The owner-local sequence covered hover, margin click, both title routes,
+subpage selection, two returns and a row with no destination. The ISO and
+directory produced identical images for the initial frame and all eight
+actions. The developer opt-in is unchanged. Partially rendered backgrounds,
+the missing character view and profile persistence remain separate work.

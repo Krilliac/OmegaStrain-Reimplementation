@@ -8985,7 +8985,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         {
             ClosePcControls();
         }
-        const InputPumpResult events = sdl_input_->PumpEvents(*input_, *log_, controls_mode);
+        // Capture files store logical edges, not the event's drawable size or
+        // mouse-down position. Keep capture/replay on the shared edge path.
+        const bool pointer_preview = capture_session == nullptr && !fixed_capture_step &&
+            !movie_was_active && RetailPreviewActive();
+        const InputPumpResult events =
+            sdl_input_->PumpEvents(*input_, *log_, controls_mode, pointer_preview);
         if (editor_available && !events.quit_requested &&
             events.controls_command != ControlsCommand::None)
             HandlePcControls(events);
@@ -9404,6 +9409,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         {
             // The explicit decoded-data preview owns input only after a complete
             // frame is published and its navigation marker agrees with it.
+            const auto* pointer = events.preview_pointer ? &*events.preview_pointer : nullptr;
+            const bool fire_pressed = input_snapshot.WasPressed(kDebugFireAction);
+            const bool mouse_press = pointer && pointer->pressed;
+            // A miss must consume the mouse's Fire alias. Keyboard/controller
+            // Fire still accepts the highlighted button without a pointer.
             const auto retail_edges = ResolveFrontEndInputEdges(
                 FrontEndMode::Title,
                 FrontEndInputEdges{
@@ -9417,15 +9427,21 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 },
                 input_snapshot.WasPressed(kDebugMoveLeftAction),
                 input_snapshot.WasPressed(kDebugMoveRightAction),
-                input_snapshot.WasPressed(kDebugFireAction),
+                fire_pressed && !mouse_press,
                 input_snapshot.WasPressed(kDebugTargetAction));
+            frontend::presentation::RetailFrontEndNavInput command{
+                .previous = retail_edges.previous_pressed,
+                .next = retail_edges.next_pressed,
+                .accept = retail_edges.primary_pressed,
+                .back = retail_edges.cancel_pressed,
+            };
+            if (pointer_preview && events.window_focus_lost)
+            {
+                command = {};
+                pointer = nullptr;
+            }
             UpdateRetailFrontEndPresentation(
-                frontend::presentation::RetailFrontEndNavInput{
-                    .previous = retail_edges.previous_pressed,
-                    .next = retail_edges.next_pressed,
-                    .accept = retail_edges.primary_pressed,
-                    .back = retail_edges.cancel_pressed,
-                });
+                command, mouse_press && !fire_pressed ? nullptr : pointer);
         }
         else
         {
@@ -10862,8 +10878,11 @@ std::vector<OmegaApp::RetailFrontEndButton> OmegaApp::RetailScreenSelectableButt
                 target = content::FrontEndScreenKey::CreateAgent;
             else if (widget.identifier == "loadagent")
                 target = content::FrontEndScreenKey::LoadAgent;
-            buttons.push_back(
-                RetailFrontEndButton{.identifier = widget.identifier, .target = target});
+            buttons.push_back(RetailFrontEndButton{
+                .identifier = widget.identifier,
+                .target = target,
+                .rectangle = widget.rectangle,
+            });
         }
         for (const auto& child : widget.children)
             self(self, child);
@@ -10872,8 +10891,41 @@ std::vector<OmegaApp::RetailFrontEndButton> OmegaApp::RetailScreenSelectableButt
     return buttons;
 }
 
+std::optional<std::uint32_t> OmegaApp::RetailButtonAtPointer(
+    const std::span<const RetailFrontEndButton> buttons,
+    const PreviewPointerSample& pointer) noexcept
+{
+    // Invert the same half-open, aspect-preserving blit used for publication.
+    // Using pixel extents here also covers high-DPI and resized windows.
+    constexpr auto width = frontend::presentation::kRetailFrontEndFrameWidth;
+    constexpr auto height = frontend::presentation::kRetailFrontEndFrameHeight;
+    const auto plan = runtime::PlanTextureBlit(
+        {0U, 0U, width, height},
+        {0U, 0U, runtime::kNormalizedRenderExtent, runtime::kNormalizedRenderExtent},
+        runtime::RenderTextureFitMode::Contain, pointer.width_pixels, pointer.height_pixels);
+    if (!plan)
+        return std::nullopt;
+    const auto& area = plan->destination;
+    const double x = static_cast<double>(pointer.position.x) *
+        pointer.width_pixels / runtime::kNormalizedInputExtent;
+    const double y = static_cast<double>(pointer.position.y) *
+        pointer.height_pixels / runtime::kNormalizedInputExtent;
+    if (x < area.left || x >= area.right || y < area.top || y >= area.bottom)
+        return std::nullopt;
+    const double raster_x = (x - area.left) * width / (area.right - area.left);
+    const double raster_y = (y - area.top) * height / (area.bottom - area.top);
+    for (std::size_t i = 0U; i < buttons.size(); ++i)
+    {
+        if (frontend::presentation::RetailWidgetContainsRasterPoint(
+                buttons[i].rectangle, raster_x, raster_y))
+            return static_cast<std::uint32_t>(i);
+    }
+    return std::nullopt;
+}
+
 void OmegaApp::UpdateRetailFrontEndPresentation(
-    const frontend::presentation::RetailFrontEndNavInput& input) noexcept
+    const frontend::presentation::RetailFrontEndNavInput& input,
+    const PreviewPointerSample* const pointer) noexcept
 {
     if (!RetailPreviewActive() || !host_)
         return;
@@ -10882,6 +10934,8 @@ void OmegaApp::UpdateRetailFrontEndPresentation(
     try
     {
         // Keep all candidate state local until these exact pixels publish.
+        auto proposed = retail_nav_;
+        auto command = input;
         std::uint32_t button_count = 0U;
         std::optional<content::FrontEndScreenKey> button_target;
         if (const auto* const current =
@@ -10889,13 +10943,21 @@ void OmegaApp::UpdateRetailFrontEndPresentation(
         {
             const auto buttons = RetailScreenSelectableButtons(*current);
             button_count = static_cast<std::uint32_t>(buttons.size());
-            if (retail_nav_.selected < buttons.size())
-                button_target = buttons[retail_nav_.selected].target;
+            if (pointer && input == frontend::presentation::RetailFrontEndNavInput{})
+            {
+                if (const auto hit = RetailButtonAtPointer(buttons, *pointer))
+                {
+                    proposed.selected = *hit;
+                    command.accept = pointer->pressed;
+                }
+            }
+            if (proposed.selected < buttons.size())
+                button_target = buttons[proposed.selected].target;
         }
 
         const bool probe =
             frontend::presentation::ShouldProbeRetailAcceptTarget(
-                retail_nav_, input, button_target);
+                proposed, command, button_target);
         explicit_attempt = probe;
         bool target_bundle_is_loaded = false;
         if (probe)
@@ -10907,7 +10969,7 @@ void OmegaApp::UpdateRetailFrontEndPresentation(
 
         const frontend::presentation::RetailFrontEndNavState candidate =
             frontend::presentation::PlanRetailFrontEndNavCandidate(
-                retail_nav_, input, button_count, button_target,
+                load_attempt_failed ? retail_nav_ : proposed, command, button_count, button_target,
                 target_bundle_is_loaded);
 
         const bool nav_unchanged = retail_front_end_ready_ &&

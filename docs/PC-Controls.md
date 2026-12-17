@@ -139,6 +139,34 @@ hit an inspection budget, while an archive error means reading or parsing
 failed. An unavailable index has no counts. Character skinning and animation
 playback require additional interpretation of those formats.
 
+## Navigate the decoded menu preview
+
+To open the experimental preview, set `OPENOMEGA_DATA_ROOT` to your local ISO
+or disc directory, then run this from the checkout in PowerShell.
+
+```powershell
+$prior = $env:OPENOMEGA_ENABLE_RETAIL_FRONT_END
+try {
+    $env:OPENOMEGA_ENABLE_RETAIL_FRONT_END = '1'
+    & .\build\msvc\products\game\Release\openomega.exe `
+        --developer-diagnostics "--data-root=$env:OPENOMEGA_DATA_ROOT"
+} finally {
+    $env:OPENOMEGA_ENABLE_RETAIL_FRONT_END = $prior
+}
+```
+
+Move the mouse over a visible button to highlight it. Click with the mouse
+button assigned to Fire (left by default) to select that row and follow its
+route. Empty space and the margins around the image ignore clicks. Use the
+arrow keys to move, Enter to accept and Backspace to return. A stationary
+cursor leaves keyboard selection alone. F10 exits.
+
+The preview opens New Agent and Load Agent from the title. Options can be
+highlighted but has no destination. The subpages show the decoded layout.
+They do not create an agent or load a save. Some backgrounds and the character
+view remain incomplete. Recorded runs retain logical navigation without
+event-specific mouse positioning.
+
 ## Keep a private profile
 
 Set `OPENOMEGA_DATA_ROOT` locally to your owned ISO or extracted disc root. From
