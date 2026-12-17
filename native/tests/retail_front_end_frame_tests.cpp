@@ -685,6 +685,131 @@ struct PlacedChildOptions final
         RetailFrontEndPresentationCapabilityTestAccess::Make(true));
 }
 
+// Project preview-policy fixtures: these are synthetic decoded IR, not claims
+// about a retail format or a particular screen's authored render order.
+struct SharedBackdropOptions
+{
+    bool interior_primary = false;
+    bool late_full_overlay = false;
+    bool button_after = false;
+    bool button_candidate = false;
+    bool nested_candidate = false;
+    bool candidate_has_child = false;
+    bool same_scope = false;
+    bool partial = false;
+    bool border_only = false;
+    bool preceding_control = false;
+    std::uint8_t alpha = 255U;
+};
+
+[[nodiscard]] FrontEndScreenBundle MakeSharedBackdropBundle(
+    const SharedBackdropOptions options = {})
+{
+    constexpr FrontendColorRgba8IR primary_color{220U, 40U, 30U, 255U};
+    const FrontendColorRgba8IR backdrop_color{20U, 190U, 40U, options.alpha};
+    constexpr FrontendColorRgba8IR control_color{20U, 40U, 220U, 255U};
+    auto primary = MakeQuad("ROOT_root", options.interior_primary ? 160.0F : 320.0F,
+        options.interior_primary ? 112.0F : 224.0F, primary_color);
+    FrontendVisualNodeIR shared_root{
+        .identifier = "SHELL_root",
+        .transform_values = kIdentityAffineTransform12.column_vectors,
+    };
+    FrontendVisualNodeIR backdrop{
+        .identifier = "BACKDROP",
+        .transform_values = kIdentityAffineTransform12.column_vectors,
+    };
+    // Coverage is deliberately the union of several nodes/triangles. No
+    // individual strip can cover all 25 inset sample points.
+    const auto strip = [&](std::string name, const float half_width,
+                           const float half_height, const float x, const float y) {
+        auto node = MakeQuad(std::move(name), half_width, half_height, backdrop_color);
+        node.transform_values = TranslationTransform(x, y, 0.0F);
+        return node;
+    };
+    if (options.border_only)
+    {
+        backdrop.children.push_back(strip("TOP", 320.0F, 30.0F, 0.0F, 194.0F));
+        backdrop.children.push_back(strip("BOTTOM", 320.0F, 30.0F, 0.0F, -194.0F));
+        backdrop.children.push_back(strip("LEFT", 30.0F, 164.0F, -290.0F, 0.0F));
+        backdrop.children.push_back(strip("RIGHT", 30.0F, 164.0F, 290.0F, 0.0F));
+    }
+    else
+    {
+        backdrop.children.push_back(strip("LEFT", 160.0F, 224.0F, -160.0F, 0.0F));
+        if (!options.partial)
+        {
+            backdrop.children.push_back(strip("RIGHT", 160.0F, 224.0F, 160.0F, 0.0F));
+        }
+    }
+    if (options.same_scope)
+    {
+        primary.children.push_back(std::move(backdrop));
+    }
+    else
+    {
+        shared_root.children.push_back(std::move(backdrop));
+    }
+    shared_root.children.push_back(MakeQuad("CONTROL", 25.0F, 20.0F, control_color));
+    shared_root.children.push_back(MakeQuad("OVERLAY", 320.0F, 224.0F, control_color));
+    FrontEndScreenBundle::VisualScopeMap scopes;
+    scopes.emplace("TITLE", FrontEndScreenBundleTestAccess::MakeScope(
+        omega::asset::FrontendVisualDocumentIR{.root = std::move(primary)},
+        FrontEndVisualScope::ResourceSet{"ROOT_root", "BACKDROP"}, {}));
+    scopes.emplace("SHELL", FrontEndScreenBundleTestAccess::MakeScope(
+        omega::asset::FrontendVisualDocumentIR{.root = std::move(shared_root)},
+        FrontEndVisualScope::ResourceSet{"BACKDROP", "CONTROL", "OVERLAY"}, {}));
+    auto root = MakeWidget("ROOT");
+    const auto claim = [](std::string name, std::string resource) {
+        auto widget = MakeWidget(std::move(name));
+        widget.binding = FrontendWidgetBindingIR{
+            .scope_reference = "SHELL",
+            .resource_reference = std::move(resource),
+            .transform_values = kIdentityAffineTransform12.column_vectors,
+        };
+        return widget;
+    };
+    if (options.preceding_control)
+    {
+        root.children.push_back(claim("EARLY_CONTROL", "CONTROL"));
+    }
+    auto candidate = claim("BACKGROUND_INSTANCE", "BACKDROP");
+    if (options.same_scope)
+    {
+        candidate.binding->scope_reference = "TITLE";
+    }
+    if (options.button_candidate)
+    {
+        candidate.kind = FrontendWidgetKind::Button;
+    }
+    if (options.candidate_has_child)
+    {
+        candidate.children.push_back(claim("OWNED_CONTROL", "CONTROL"));
+    }
+    if (options.nested_candidate)
+    {
+        auto group = MakeWidget("GROUP_WITHOUT_ART");
+        group.children.push_back(std::move(candidate));
+        root.children.push_back(std::move(group));
+    }
+    else
+    {
+        root.children.push_back(std::move(candidate));
+    }
+    if (options.late_full_overlay)
+    {
+        root.children.push_back(claim("LATE_OVERLAY", "OVERLAY"));
+    }
+    if (options.button_after)
+    {
+        auto button = claim("SMALL_BUTTON", "CONTROL");
+        button.kind = FrontendWidgetKind::Button;
+        root.children.push_back(std::move(button));
+    }
+    return FrontEndScreenBundleTestAccess::MakeBundle(FrontEndScreenKey::Title,
+        omega::asset::FrontendWidgetDocumentIR{.root = std::move(root)}, "TITLE",
+        std::move(scopes), RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+}
+
 // A moderately heavy source node instanced by many claims. The synthetic
 // triangles intentionally overlap; this fixture measures bounded intermediate
 // materialization, not final image complexity.
@@ -1458,6 +1583,120 @@ int main()
         }
         Check(diagnostics.ie_triangles_emitted == 6U,
             "one shared node claimed twice emits two instances");
+    }
+
+    // Only the leading, stand-alone cross-scope Container may be treated as a
+    // backdrop. Its four triangles move together before the primary group.
+    for (const bool interior : {false, true})
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
+            SharedBackdropOptions{.interior_primary = interior}), {}, &diagnostics);
+        Check(frame.has_value(), "shared backdrop with full/interior primary composes");
+        if (frame)
+        {
+            const auto center_pixel = Pixel(*frame, 320U, 223U);
+            Check(center_pixel[0U] > 180U && center_pixel[1U] < 80U,
+                "primary remains visible over the leading shared backdrop");
+            const auto edge = Pixel(*frame, 32U, 32U);
+            Check(interior ? (edge[1U] > 150U && edge[0U] < 80U)
+                           : (edge[0U] > 180U && edge[1U] < 80U),
+                "backdrop fills exposed canvas while full primary stays in front");
+        }
+        Check(diagnostics.shared_backdrop_triangles == 4U &&
+                  diagnostics.ie_triangles_emitted == 6U && diagnostics.total_triangles == 6U,
+            "backdrop reordering neither duplicates nor drops IE triangles");
+    }
+
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
+            SharedBackdropOptions{.button_after = true}), {}, &diagnostics);
+        Check(frame.has_value(), "shared backdrop and later small button compose");
+        if (frame)
+        {
+            const auto button = Pixel(*frame, 320U, 223U);
+            const auto primary = Pixel(*frame, 400U, 223U);
+            Check(button[2U] > 180U && button[0U] < 80U &&
+                      primary[0U] > 180U && primary[1U] < 80U,
+                "later small button stays above primary after backdrop reordering");
+        }
+        Check(diagnostics.shared_backdrop_triangles == 4U &&
+                  diagnostics.ie_triangles_emitted == 8U,
+            "only backdrop triangles count when a later button is present");
+    }
+
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
+            SharedBackdropOptions{.late_full_overlay = true}), {}, &diagnostics);
+        Check(frame.has_value(), "two full-canvas shared groups compose");
+        if (frame)
+        {
+            const auto center_pixel = Pixel(*frame, 320U, 223U);
+            const auto corner_pixel = Pixel(*frame, 32U, 32U);
+            Check(center_pixel[2U] > 180U && corner_pixel[2U] > 180U &&
+                      center_pixel[0U] < 80U && corner_pixel[0U] < 80U,
+                "second full-canvas group retains its foreground painter order");
+        }
+        Check(diagnostics.shared_backdrop_triangles == 4U,
+            "only the first leading full-canvas shared group is reordered");
+    }
+
+    // 253/255 is above .99; 252/255 is below it. These are synthetic
+    // modulation-alpha boundary values for this preview policy.
+    for (const std::uint8_t alpha : {std::uint8_t{253U}, std::uint8_t{252U}, std::uint8_t{64U}})
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
+            SharedBackdropOptions{.alpha = alpha}), {}, &diagnostics);
+        Check(frame.has_value(), "shared-container alpha boundary composes");
+        const bool opaque_enough = alpha == 253U;
+        Check(diagnostics.shared_backdrop_triangles == (opaque_enough ? 4U : 0U),
+            "only strong modulation alpha qualifies as a shared backdrop");
+        if (frame && alpha != 64U)
+        {
+            const auto center_pixel = Pixel(*frame, 320U, 223U);
+            Check(opaque_enough ? center_pixel[0U] > 180U : center_pixel[1U] > 150U,
+                "alpha threshold changes actual primary/backdrop paint order");
+        }
+    }
+
+    for (const auto options : {
+             SharedBackdropOptions{.button_candidate = true},
+             SharedBackdropOptions{.nested_candidate = true},
+             SharedBackdropOptions{.candidate_has_child = true},
+             SharedBackdropOptions{.same_scope = true},
+             SharedBackdropOptions{.partial = true},
+             SharedBackdropOptions{.border_only = true},
+             SharedBackdropOptions{.preceding_control = true}})
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakeSharedBackdropBundle(options), {}, &diagnostics);
+        Check(frame.has_value(), "ineligible shared-container fixture composes");
+        Check(diagnostics.shared_backdrop_triangles == 0U,
+            "partial/border coverage and ordinary claims retain authored order");
+        if (frame)
+        {
+            const auto foreground = Pixel(*frame, 100U, 223U);
+            Check(options.border_only ? foreground[0U] > 180U : foreground[1U] > 150U,
+                "ineligible art retains visible foreground or uncovered interior");
+        }
+    }
+
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto exact = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(),
+            RetailFrontEndRasterLimits{.maximum_triangles = 6U}, &diagnostics);
+        Check(exact.has_value() && diagnostics.shared_backdrop_triangles == 4U &&
+                  diagnostics.total_triangles == 6U,
+            "backdrop reordering succeeds at the exact triangle budget");
+        const auto limited = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(),
+            RetailFrontEndRasterLimits{.maximum_triangles = 5U}, &diagnostics);
+        Check(!limited && limited.error() == RetailFrontEndFrameError::LimitExceeded &&
+                  diagnostics.ie_triangles_emitted == 5U && diagnostics.total_triangles == 0U,
+            "backdrop handling preserves fail-closed triangle-budget enforcement");
     }
 
     // Shared instancing multiplies source geometry. The compositor must stop at

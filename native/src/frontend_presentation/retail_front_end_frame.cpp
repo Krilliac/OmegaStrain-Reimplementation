@@ -6,6 +6,7 @@
 #include "omega/frontend_presentation/retail_frontend_timeline.h"
 #include "omega/frontend_text/text_layout.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -543,12 +544,56 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
     return complete;
 }
 
+// A large bounding box alone would also match a frame with an empty center.
+// Test the already validated triangles at the centers of 25 canvas cells.
+// This is a preview heuristic for geometry and vertex modulation only. It
+// neither samples textures nor claims the group is opaque at every pixel.
+[[nodiscard]] bool CoversPreviewCanvas(
+    std::span<const RetailFrontEndRasterTriangle> group) noexcept
+{
+    constexpr int grid = 5;
+    for (int row = 0; row < grid; ++row)
+    {
+        const double y = (row + 0.5) * kCanonicalRasterHeight / grid;
+        for (int column = 0; column < grid; ++column)
+        {
+            const double x = (column + 0.5) * kCanonicalRasterWidth / grid;
+            const auto edge = [x, y](const RetailFrontEndRasterVertex& a,
+                                  const RetailFrontEndRasterVertex& b) {
+                return (static_cast<double>(b.x) - a.x) * (y - a.y) -
+                    (static_cast<double>(b.y) - a.y) * (x - a.x);
+            };
+            const auto covers = [&](const RetailFrontEndRasterTriangle& t) {
+                const auto& [a, b, c] = t.vertices;
+                if (a.modulation.alpha < 0.99F || b.modulation.alpha < 0.99F ||
+                    c.modulation.alpha < 0.99F)
+                    return false;
+                const double ab = edge(a, b);
+                const double bc = edge(b, c);
+                const double ca = edge(c, a);
+                return (ab >= 0 && bc >= 0 && ca >= 0) ||
+                    (ab <= 0 && bc <= 0 && ca <= 0);
+            };
+            if (std::none_of(group.begin(), group.end(), covers))
+                return false;
+        }
+    }
+    return true;
+}
+
+struct PrimaryVisualGroup final
+{
+    const content::FrontEndVisualScope& scope;
+    std::size_t end = 0U;
+};
+
 // Emits claims unreachable from the primary IE root (for example, a shared
 // resource in another scope) in widget preorder. Claims reachable through the IE
 // walk have already been consumed in their authored IE sibling positions.
 void AppendWidgetVisualTriangles(const content::FrontEndScreenBundle& bundle,
     const asset::FrontendWidgetIR& widget, const std::uint32_t depth,
     const bool parentless, VisualNodeClaimMap& claims,
+    PrimaryVisualGroup& primary,
     const std::uint32_t animation_tick,
     TriangleAppendBudget& budget,
     RetailFrontEndFrameDiagnostics* const diag,
@@ -573,11 +618,30 @@ void AppendWidgetVisualTriangles(const content::FrontEndScreenBundle& bundle,
                     claim.emitted = true;
                     if (!claim.drawn || claim.scope == nullptr)
                         continue;
+                    const auto first = out.size();
                     AppendVisualNodeTriangles(*claim.scope, *node, claim.world,
                         0U, claim.owner, animation_tick, claims, budget, diag,
                         out);
                     if (budget.exceeded)
                         return;
+                    // Only consider the first nonempty group immediately
+                    // following the root. A later modal or button stays above
+                    // both layers. Rotate before submission ranks are assigned.
+                    if (parentless)
+                        primary.end = out.size();
+                    else if (depth == 1U && first != 0U && first == primary.end &&
+                        first < out.size() && claim.scope != &primary.scope &&
+                        widget.kind == asset::FrontendWidgetKind::Container &&
+                        widget.children.empty() &&
+                        CoversPreviewCanvas(std::span(out).subspan(first)))
+                    {
+                        std::rotate(out.begin(),
+                            out.begin() + static_cast<std::ptrdiff_t>(first),
+                            out.end());
+                        if (diag != nullptr)
+                            diag->shared_backdrop_triangles =
+                                static_cast<std::uint32_t>(out.size() - first);
+                    }
                 }
             }
         }
@@ -586,7 +650,7 @@ void AppendWidgetVisualTriangles(const content::FrontEndScreenBundle& bundle,
     for (const auto& child : widget.children)
     {
         AppendWidgetVisualTriangles(bundle, child, depth + 1U, false, claims,
-            animation_tick, budget, diag, out);
+            primary, animation_tick, budget, diag, out);
         if (budget.exceeded)
             return;
     }
@@ -880,6 +944,8 @@ RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
     const std::uint32_t animation_tick,
     const RetailFrontEndRasterExecutor executor) noexcept
 {
+    if (diagnostics != nullptr)
+        *diagnostics = {};
     if (!bundle.presentation_capability().valid())
         return std::unexpected(RetailFrontEndFrameError::InvalidRetailCapability);
     if (limits.maximum_triangles == 0U ||
@@ -937,8 +1003,9 @@ RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
         {
             return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
         }
+        PrimaryVisualGroup primary{*scope};
         AppendWidgetVisualTriangles(bundle, root_widget, 0U, true, claims,
-            animation_tick, triangle_budget, diagnostics, triangles);
+            primary, animation_tick, triangle_budget, diagnostics, triangles);
         if (triangle_budget.exceeded)
             return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
         // Phase 2 GUI text pass. The experimental PROJECT policy appends glyph

@@ -234,10 +234,11 @@ cursor leaves keyboard selection alone. F10 exits.
 
 The preview opens New Agent and Load Agent from the title. Options can be
 highlighted but has no destination. The subpages show the decoded layout.
-They do not create an agent or load a save. The preview now displays the
-decoded backdrop, interface panels and control icons. Layer order and the
-character view remain incomplete. Recorded runs retain logical navigation
-without event-specific mouse positioning.
+They do not create an agent or load a save. The preview draws the leading
+shared background behind the animated title artwork, interface panels and
+control icons. It estimates the layer order from canvas coverage. Character
+display and dynamic labels remain incomplete. Recorded runs retain logical
+navigation without event-specific mouse positioning.
 
 ## Keep a private profile
 

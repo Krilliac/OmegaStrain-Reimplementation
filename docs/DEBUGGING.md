@@ -219,6 +219,15 @@ keeps its original projection. The ordinary index, finite value, triangle
 area and sample budget checks still apply. Compare actual frames as well as
 the counts because submitted triangles may be transparent or covered.
 
+The `backdrop` value counts triangles moved behind the primary screen.
+The preview considers just the first group of separate geometry after the
+root. It must come from a direct child container in another scope and have
+no child widgets. To distinguish a canvas from an empty frame, triangles
+with vertex alpha of at least 0.99 at every corner must cover the centers of
+all 25 cells in a five-by-five grid. The test measures projected geometry.
+Texture transparency and gaps between samples can still affect the result.
+Later controls keep their order. This heuristic is specific to the preview.
+
 ### Compare serial and parallel menu rendering
 
 The interactive preview advances its animation according to elapsed time.

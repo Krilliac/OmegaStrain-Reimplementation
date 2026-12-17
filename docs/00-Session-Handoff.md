@@ -2949,3 +2949,22 @@ recovered source rate. Explicit screenshot runs keep their earlier sampling
 behavior. The nine images from the mounted navigation sequence remained
 identical after the change. F12 captures taken between animation ticks
 also matched across both sources and worker counts.
+
+## W35 · Shared menu background and title visibility
+
+The shared background previously covered the primary artwork on all three
+decoded screens. The preview now moves a leading childless container from
+a separate scope behind the primary group when strongly modulated triangles
+cover the centers of all 25 grid cells. The compositor counts the moved
+triangles once and resets its per-frame diagnostics even on a failed frame.
+The default presentation gate, projection, ordinal depth assignment and
+control and text ordering remain intact.
+
+The ISO and directory each produced 191 compositions on each screen with a
+consistent 108-triangle background. All nine pairs from the mouse sequence
+matched, as did frames 12 and 80 on all three screens. The title's upper
+left 380 by 240 region previously had no pixels with any channel above 32.
+It now has 37,142 at frame 12 and 46,312 at frame 80. The split-time test
+still produced four updates in both four and eight renders at equal elapsed
+time. The layer policy is a measured approximation. The character view
+and runtime data fields remain open. See E-0177 and DEBUGGING.md.

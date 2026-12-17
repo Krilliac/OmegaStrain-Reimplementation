@@ -67,6 +67,8 @@ struct RetailFrontEndFrameDiagnostics final
     std::uint32_t frame_height = 0U;
     // Subset of ie_triangles_emitted from nodes flat in the default projection.
     std::uint32_t alternate_plane_triangles = 0U;
+    // Subset of IE triangles moved behind the primary screen as one group.
+    std::uint32_t shared_backdrop_triangles = 0U;
 };
 
 // [any thread; stateless/reentrant] Composes one decoded front-end screen into a
@@ -82,6 +84,9 @@ struct RetailFrontEndFrameDiagnostics final
 // screen vertical. If every transformed point in a node has the same projected
 // height and the other vertical plane varies, the whole node uses that plane.
 // This preview policy leaves mixed geometry on the default projection.
+// A leading, separate shared-scope container covering the canvas at strong
+// vertex alpha is drawn behind the primary screen. Internal order is preserved
+// for both groups. Later controls retain their original submission order.
 // Submission order supplies depth because IE depth may exceed raster bounds.
 //
 // After the IE geometry, a GUI text pass (Phase 2) walks the widget tree and
