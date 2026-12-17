@@ -132,6 +132,42 @@ Remove `--probe-only` and add `--frames=<count>` to exercise bounded rendering.
 Do not put the real path in CMake, a checked-in `.vcxproj.user` file, screenshots,
 issue text, or logs intended for publication.
 
+## Capture mounted native levels
+
+Build the Release executable with the `msvc` preset before capturing. From the
+repository root, set `OPENOMEGA_DATA_ROOT` locally to your owned ISO file for an
+ISO run, or to the extracted disc directory containing `GAMEDATA` for a directory
+run. The same command accepts either source. Choose an output folder outside the
+checkout and keep its contents private.
+
+```powershell
+$captureRoot = Join-Path $env:LOCALAPPDATA 'OpenOmega/private-captures'
+$captureDir = Join-Path $captureRoot ([guid]::NewGuid().ToString())
+python -B tools/launch_openomega_smoke.py `
+  --exe build/msvc/products/game/Release/openomega.exe `
+  --out-dir $captureDir --mode native-level `
+  --data-root $env:OPENOMEGA_DATA_ROOT --level MINSK --level TORONTO1 `
+  --frames 48 --screenshot-frame 40 --min-distinct-colors 128
+if ($LASTEXITCODE -ne 0) { throw 'Native level capture failed' }
+```
+
+Each level runs in isolated temporary application data with dummy audio. The
+harness checks the requested level identity, positive matching terrain/spatial
+counts, loaded geometry and textures, 48 rendered frames, and pixel variation
+below the HUD. Successful captures produce `native-level-MINSK.png` and
+`native-level-TORONTO1.png` alongside a JSON summary on stdout. Existing capture
+files are preserved, so use a new output folder for every run.
+
+The 128-color threshold in this example catches a specific obstructed
+`TORONTO1` view at frame 40. A less colorful scene can legitimately fail it.
+The default threshold is two colors. The metric saturates at 256.
+
+These checks establish mounted diagnostic rendering. The earlier `--probe-only`
+command establishes headless content loading. Original mission behavior, camera
+framing, character presentation and HUD fidelity require separate reference
+comparison. Inspect every capture for obstruction and placement errors. Keep
+owner-derived captures local and exclude them from commits, issues and CI uploads.
+
 ## Debug a library project
 
 Build the complete Debug solution once before pressing F5 on a library project.

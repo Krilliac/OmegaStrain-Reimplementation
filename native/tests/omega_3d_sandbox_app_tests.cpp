@@ -1394,6 +1394,8 @@ void TestLoadedLevelAndAdopt(const omega::runtime::RuntimeSettings& settings)
                               snap->level_mesh_count == 1U &&
                               snap->collision_triangle_count == 2U &&
                               snap->player_state.grounded &&
+                              std::fabs(snap->player_state.position.x) < 1e-4F &&
+                              std::fabs(snap->player_state.position.y) < 1e-4F &&
                               gpu.resident_slots == 5U &&
                               gpu.reserved_slots == 0U,
                         "loaded-level 3D sandbox adopts canonical spatial geometry and grounds player (5 resident meshes)");
@@ -1447,6 +1449,143 @@ void TestLoadedLevelAndAdopt(const omega::runtime::RuntimeSettings& settings)
                             "re-entrant AdoptLevelContent swaps level geometry, re-grounds at new floor z=4, and leaks 0 GPU slots");
                     }
 
+                    // This level has a walkable center and ample headroom, but
+                    // the wall immediately behind it forces the camera into
+                    // the diagnostic player. Other points on the floor are open.
+                    for (const float wall_y : {-3.0F, -4.25F})
+                    {
+                        auto blocked = BuildWalkableSyntheticLevelContent(tree);
+                        Check(blocked.has_value(), "obstructed loaded-level fixture prepares");
+                        if (!blocked)
+                            continue;
+                        blocked->level_content->spatial.terrain_cells.push_back(
+                            omega::asset::SpatialMeshIR{
+                                .vertices = {{-40.0F, wall_y, 0.0F}, {40.0F, wall_y, 0.0F},
+                                    {40.0F, wall_y, 20.0F}, {-40.0F, wall_y, 20.0F}},
+                                .triangles = {{.vertex_indices = {0U, 1U, 2U}},
+                                    {.vertex_indices = {0U, 2U, 3U}}},
+                            });
+                        const auto adopted = Access::AdoptLevelContent(app,
+                            std::make_unique<omega::runtime::ContentStartupState>(
+                                std::move(*blocked)));
+                        const auto clear = app.sandbox_3d_snapshot();
+                        if (wall_y < -4.0F)
+                        {
+                            Check(adopted && clear && clear->follow_camera_clipped &&
+                                      std::fabs(clear->player_state.position.x) < 1e-4F &&
+                                      std::fabs(clear->player_state.position.y) < 1e-4F &&
+                                      clear->active_camera_eye.y > wall_y,
+                                "wall clipping that fits the player preserves the original start");
+                            continue;
+                        }
+                        Check(adopted && clear && clear->uses_loaded_level_geometry &&
+                                  clear->player_state.grounded &&
+                                  clear->player_state.position.y > 0.0F &&
+                                  clear->active_camera_eye.y > -3.0F &&
+                                  clear->player_state.position.y - clear->active_camera_eye.y >= 8.0F,
+                            "a blocked automatic spawn prefers a walkable view with camera clearance");
+                    }
+                    // A small platform has no supported alternate start. Adding
+                    // narrow strips supplies downward ray hits at the inner three
+                    // forward/backward rings, but no room for the player radius.
+                    // Both cases must retain the original settled player pose.
+                    for (const bool narrow_ledge : {false, true})
+                    {
+                        auto isolated = BuildWalkableSyntheticLevelContent(tree, 6.0F);
+                        Check(isolated.has_value(), "isolated automatic-start fixture prepares");
+                        if (!isolated)
+                            continue;
+                        auto& cells = isolated->level_content->spatial.terrain_cells;
+                        cells.push_back(omega::asset::SpatialMeshIR{
+                            .vertices = {{-6.0F, -3.0F, 0.0F}, {6.0F, -3.0F, 0.0F},
+                                {6.0F, -3.0F, 20.0F}, {-6.0F, -3.0F, 20.0F}},
+                            .triangles = {{.vertex_indices = {0U, 1U, 2U}},
+                                {.vertex_indices = {0U, 2U, 3U}}},
+                        });
+                        if (narrow_ledge)
+                        {
+                            for (const auto& [near_y, far_y] :
+                                 std::array<std::pair<float, float>, 2U>{{
+                                     {-70.0F, -6.0F}, {6.0F, 70.0F}}})
+                            {
+                                cells.push_back(omega::asset::SpatialMeshIR{
+                                    .vertices = {{-0.5F, near_y, 0.0F}, {0.5F, near_y, 0.0F},
+                                        {0.5F, far_y, 0.0F}, {-0.5F, far_y, 0.0F}},
+                                    .triangles = {{.vertex_indices = {0U, 1U, 2U}},
+                                        {.vertex_indices = {0U, 2U, 3U}}},
+                                });
+                            }
+                        }
+                        const auto adopted = Access::AdoptLevelContent(app,
+                            std::make_unique<omega::runtime::ContentStartupState>(
+                                std::move(*isolated)));
+                        const auto retained = app.sandbox_3d_snapshot();
+                        Check(adopted && retained && retained->uses_loaded_level_geometry &&
+                                  retained->player_state.grounded &&
+                                  std::fabs(retained->player_state.position.x) < 1e-4F &&
+                                  std::fabs(retained->player_state.position.y) < 1e-4F &&
+                                  std::fabs(retained->player_state.position.z - 2.0F) < 0.25F &&
+                                  std::fabs(retained->player_state.velocity.x) < 1e-4F &&
+                                  std::fabs(retained->player_state.velocity.y) < 1e-4F &&
+                                  retained->follow_camera_clipped &&
+                                  retained->active_camera_eye.y > -3.0F &&
+                                  retained->active_camera_eye.y < retained->player_state.position.y,
+                            narrow_ledge
+                                ? "narrow ring ledges cannot replace the settled start or bypass camera clipping"
+                                : "unsupported ring probes retain the settled start and clipped camera");
+                    }
+
+                    // The central upper platform is selected by the initial
+                    // downward ray. Every upper ring hit is only a 1m-square
+                    // island, too narrow for the 2m player radius. A full lower
+                    // deck 20m below is reachable only by probing below those
+                    // islands. Retrying the upper layer alone must retain z=22.
+                    auto roofed = BuildWalkableSyntheticLevelContent(tree, 150.0F, 0.0F);
+                    Check(roofed.has_value(), "layered automatic-start fixture prepares");
+                    if (roofed)
+                    {
+                        auto& cells = roofed->level_content->spatial.terrain_cells;
+                        const auto add_upper_floor = [&](const float x, const float y,
+                                                         const float half_extent) {
+                            cells.push_back(omega::asset::SpatialMeshIR{
+                                .vertices = {{x - half_extent, y - half_extent, 20.0F},
+                                    {x + half_extent, y - half_extent, 20.0F},
+                                    {x + half_extent, y + half_extent, 20.0F},
+                                    {x - half_extent, y + half_extent, 20.0F}},
+                                .triangles = {{.vertex_indices = {0U, 1U, 2U}},
+                                    {.vertex_indices = {0U, 2U, 3U}}},
+                            });
+                        };
+                        add_upper_floor(0.0F, 0.0F, 6.0F);
+                        cells.push_back(omega::asset::SpatialMeshIR{
+                            .vertices = {{-6.0F, -3.0F, 20.0F}, {6.0F, -3.0F, 20.0F},
+                                {6.0F, -3.0F, 40.0F}, {-6.0F, -3.0F, 40.0F}},
+                            .triangles = {{.vertex_indices = {0U, 1U, 2U}},
+                                {.vertex_indices = {0U, 2U, 3U}}},
+                        });
+                        // Symmetry preserves the first ray at x=y=0. Each
+                        // possible ring coordinate has an upper island, so a
+                        // top-only search cannot reach the broad lower deck.
+                        for (const float distance : {16.0F, 32.0F, 64.0F, 128.0F})
+                        {
+                            for (const auto& [x, y] :
+                                 std::array<std::pair<float, float>, 8U>{{
+                                     {0.0F, distance}, {distance, 0.0F}, {-distance, 0.0F},
+                                     {0.0F, -distance}, {distance, distance}, {-distance, distance},
+                                     {distance, -distance}, {-distance, -distance}}})
+                                add_upper_floor(x, y, 0.5F);
+                        }
+                        const auto adopted = Access::AdoptLevelContent(app,
+                            std::make_unique<omega::runtime::ContentStartupState>(
+                                std::move(*roofed)));
+                        const auto lower = app.sandbox_3d_snapshot();
+                        Check(adopted && lower && lower->uses_loaded_level_geometry &&
+                                  lower->player_state.grounded &&
+                                  std::fabs(lower->player_state.position.z - 2.0F) < 1e-3F &&
+                                  !lower->follow_camera_clipped &&
+                                  lower->player_state.position.y - lower->active_camera_eye.y >= 8.0F,
+                            "automatic start probes below narrow roofs to the supported lower deck");
+                    }
                     Access::ReleaseDiagnosticScene(app);
                     const auto gpu_clean = Access::HostMeshSnapshot(app);
                     Check(gpu_clean.resident_slots == 0U &&

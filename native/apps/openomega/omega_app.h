@@ -1171,6 +1171,10 @@ private:
         const Sandbox3DState& sb) noexcept;
     [[nodiscard]] static SandboxFollowCameraRig ComputeClippedSandboxFollowRig(
         const Sandbox3DState& sb) noexcept;
+    // [game thread, initialization] Settle one spawn, probing bounded alternatives
+    // only when a mounted diagnostic level starts with a severely clipped camera.
+    static void SettleSandboxPlayer(Sandbox3DState& sandbox,
+        const asset::Float3IR& spawn_origin, float settle_dt);
 
     // [game/main/render thread; no concurrent use] Builds the developer-only
     // project-authored --3d-sandbox presentation over loaded spatial geometry or

@@ -85,6 +85,10 @@ Other scene decoders remain incomplete.
   multi-NPC (up to 24) floor-snapped patrol routes + short-cue-gated `.VAG` audio (`<= 0.45s`) &
   synthesized gunshot/hit-confirm/chime/detonation/jump/land/footstep SFX into `--3d-sandbox`
   (`E-0151`..`E-0157`, verified on synthetic ISO9660 fixtures; retail parity remains unclaimed).
+- Native diagnostic start and screenshot verification (`E-0158`). A severely obstructed
+  automatic start can select a supported alternative below a roof. The local capture
+  tool verifies the requested level, geometry, textures and the scene below the HUD.
+  See [Capture mounted native levels](DEBUGGING.md#capture-mounted-native-levels).
 - Owned level-manifest, spatial-mesh, and texture-storage IR plus bounded COL/VUM/TDX structural
   descriptors. The VUM render-payload descriptor remains retail-only and is not canonical IR.
 - Native aggregate validation: 18/18 level manifests, 7,036/7,036 semantic COL meshes, and all

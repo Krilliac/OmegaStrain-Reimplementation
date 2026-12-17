@@ -2,7 +2,7 @@
 """Turnkey visual game-launch smoke harness for OpenOmega.
 
 Launches a supplied ``openomega.exe`` in an isolated temporary ``LOCALAPPDATA``
-across selectable modes (``menu``, ``sandbox``, ``cooked-sandbox``), captures
+across selectable modes (``menu``, ``sandbox``, ``cooked-sandbox``, ``native-level``), captures
 the ``--screenshot-frame=N --frames=M`` BMP output, verifies exit code 0 and
 non-blank/non-uniform pixel variance, converts BMP -> PNG via stdlib ``zlib``
 and ``struct`` into ``--out-dir``, and prints a clean JSON summary.
@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 import os
+import re
 import stat
 import struct
 import subprocess
@@ -27,7 +28,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Sequence
 
-SUPPORTED_MODES: tuple[str, ...] = ("menu", "sandbox", "cooked-sandbox")
+SUPPORTED_MODES: tuple[str, ...] = ("menu", "sandbox", "cooked-sandbox", "native-level")
 DEFAULT_FRAMES = 4
 DEFAULT_SCREENSHOT_FRAME = 3
 DEFAULT_TIMEOUT_SECONDS = 30.0
@@ -64,6 +65,69 @@ class ModeSmokeResult:
     png_name: str | None
     png_bytes: int
     errors: list[str]
+
+
+@dataclass(frozen=True)
+class NativeLevelSmokeResult(ModeSmokeResult):
+    """Owned categorical result for one explicitly requested native level."""
+
+    level: str | None
+
+
+def _checked_level(level: str | None) -> str:
+    """Pure, reentrant validation before a level becomes an argument or filename."""
+    if level is None or re.fullmatch(r"[A-Za-z0-9]{1,16}", level) is None:
+        raise SmokeHarnessError("native-level requires an ASCII level code")
+    return level.upper()
+
+
+def _checked_data_root(data_root: Path | None) -> Path:
+    """Check a borrowed input path without reading its owner-supplied contents."""
+    if data_root is None:
+        raise SmokeHarnessError("native-level requires --data-root")
+    safe_root = ensure_no_symlink_in_chain(data_root, require_exists=True)
+    if not safe_root.is_file() and not safe_root.is_dir():
+        raise SmokeHarnessError("--data-root must be a regular file or directory")
+    return safe_root
+
+
+def _validate_native_launch(stdout: bytes, stderr: bytes, level: str, frames: int) -> None:
+    """Validate borrowed logs without returning paths, payloads or raw diagnostics.
+
+    This synchronous launch check allocates line/field lists outside the renderer.
+    Matching uses fixed patterns with bounded digit counts and no caller patterns.
+    """
+    out_lines = stdout.decode("utf-8", errors="replace").splitlines()
+    err_lines = stderr.decode("utf-8", errors="replace").splitlines()
+    summaries = [line for line in out_lines if line.startswith("OpenOmega level:")]
+    if len(summaries) != 1:
+        raise SmokeHarnessError("native level identity summary missing or ambiguous")
+    identity = re.fullmatch(
+        r"OpenOmega level: code=([A-Z0-9]{1,16}) terrain_cells=([0-9]{1,10}) "
+        r"spatial_meshes=([0-9]{1,10}) view=developer-3d-sandbox", summaries[0]
+    )
+    if (identity is None or identity[1] != level or int(identity[2]) <= 0
+            or int(identity[2]) != int(identity[3])):
+        raise SmokeHarnessError("native level identity or terrain count mismatch")
+    rendered = [line for line in out_lines
+                if line.startswith("OpenOmega native shell: rendered_frames=")]
+    expected = f"OpenOmega native shell: rendered_frames={frames}"
+    if len(rendered) != 1 or rendered[0].split(" ", 4)[:4] != expected.split(" "):
+        raise SmokeHarnessError("native rendered frame count mismatch")
+    prefix = " INFO sandbox_3d: project-authored 3D sandbox ready: "
+    ready = [line.split(prefix, 1)[1] for line in err_lines if prefix in line]
+    if len(ready) != 1:
+        raise SmokeHarnessError("native level readiness summary missing or ambiguous")
+    match = re.fullmatch(
+        r"env_meshes=([0-9]{1,10}) cells=([0-9]{1,10})/([0-9]{1,10}) "
+        r"collision_tris=([0-9]{1,10}) bvh_nodes=([0-9]{1,10}) "
+        r"npcs=[0-9]{1,10} active_pop_npcs=[0-9]{1,10} "
+        r"pop_patrol_waypoints=[0-9]{1,10} triggers=[0-9]{1,10} "
+        r"textured=yes textures=([0-9]{1,10}) vum_vertex_lit=(?:yes|no) "
+        r"hud=yes source=loaded-level", ready[0]
+    )
+    if match is None or any(int(value) <= 0 for value in match.groups()) or int(match[2]) > int(match[3]):
+        raise SmokeHarnessError("native level geometry or texture readiness failed")
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
@@ -244,12 +308,27 @@ def build_mode_args(
     frames: int,
     screenshot_frame: int,
     cooked_package: Path | None = None,
+    data_root: Path | None = None,
+    level: str | None = None,
 ) -> list[str]:
     """Construct openomega CLI arguments for one smoke mode."""
     if mode not in SUPPORTED_MODES:
         raise SmokeHarnessError(f"unsupported smoke mode: {mode!r}")
     if frames < 1 or screenshot_frame < 1 or screenshot_frame > frames:
         raise SmokeHarnessError("require 1 <= screenshot_frame <= frames")
+
+    if mode != "native-level" and (data_root is not None or level is not None):
+        raise SmokeHarnessError("--data-root and --level require native-level mode")
+    if mode == "native-level":
+        if cooked_package is not None:
+            raise SmokeHarnessError("native-level conflicts with --cooked-package")
+        safe_level = _checked_level(level)
+        safe_root = _checked_data_root(data_root)
+        return [
+            "--developer-diagnostics", "--3d-sandbox", "--start-diagnostic-play",
+            f"--data-root={safe_root}", f"--level={safe_level}",
+            f"--frames={frames}", f"--screenshot-frame={screenshot_frame}",
+        ]
 
     common = [f"--frames={frames}", f"--screenshot-frame={screenshot_frame}"]
     if mode == "menu":
@@ -302,6 +381,8 @@ def run_mode_smoke(
     frames: int = DEFAULT_FRAMES,
     screenshot_frame: int = DEFAULT_SCREENSHOT_FRAME,
     cooked_package: Path | None = None,
+    data_root: Path | None = None,
+    level: str | None = None,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     min_distinct_colors: int = 2,
     min_luma_stddev: float = 1.0,
@@ -309,15 +390,19 @@ def run_mode_smoke(
     """Launch openomega in isolated LOCALAPPDATA, verify screenshot variance, and emit PNG."""
     errors: list[str] = []
     exit_code: int | None = None
+    native = mode == "native-level"
+    safe_level: str | None = None
+
+    def result(**values: object) -> ModeSmokeResult:
+        # Results own their fields. Invalid input never becomes a JSON identity.
+        if native:
+            return NativeLevelSmokeResult(**values, level=safe_level)
+        return ModeSmokeResult(**values)
 
     try:
         safe_exe = ensure_no_symlink_in_chain(exe_path, require_exists=True)
         if not safe_exe.is_file():
             raise SmokeHarnessError("--exe must point to a regular executable file")
-        safe_out_dir = ensure_no_symlink_in_chain(out_dir, require_exists=False)
-        safe_out_dir.mkdir(parents=True, exist_ok=True)
-        ensure_no_symlink_in_chain(safe_out_dir, require_exists=True)
-
         if (
             not math.isfinite(timeout_seconds)
             or timeout_seconds <= 0.0
@@ -330,13 +415,28 @@ def run_mode_smoke(
             frames=frames,
             screenshot_frame=screenshot_frame,
             cooked_package=cooked_package,
+            data_root=data_root,
+            level=level,
         )
+        if native:
+            safe_level = _checked_level(level)
+        safe_out_dir = ensure_no_symlink_in_chain(out_dir, require_exists=False)
+        png_name = f"native-level-{safe_level}.png" if native else f"{mode}.png"
+        png_path = ensure_no_symlink_in_chain(safe_out_dir / png_name, require_exists=False)
+        if native and png_path.exists():
+            raise SmokeHarnessError("native screenshot output already exists")
+        safe_out_dir.mkdir(parents=True, exist_ok=True)
+        ensure_no_symlink_in_chain(safe_out_dir, require_exists=True)
 
         with tempfile.TemporaryDirectory(prefix=f"openomega-smoke-{mode}-") as tmp_dir:
             tmp_root = ensure_no_symlink_in_chain(Path(tmp_dir), require_exists=True)
             child_env = dict(os.environ)
             child_env["LOCALAPPDATA"] = str(tmp_root)
             child_env["XDG_DATA_HOME"] = str(tmp_root)
+            if native:
+                child_env["APPDATA"] = str(tmp_root)
+                child_env["XDG_CONFIG_HOME"] = str(tmp_root)
+                child_env["HOME"] = str(tmp_root)
             child_env["SDL_AUDIO_DRIVER"] = "dummy"
             child_env["OPENOMEGA_DISABLE_STARTUP_DIALOG"] = "1"
 
@@ -352,7 +452,7 @@ def run_mode_smoke(
             exit_code = proc.returncode
             if exit_code != 0:
                 errors.append(f"executable exited with non-zero code {exit_code}")
-                return ModeSmokeResult(
+                return result(
                     mode=mode,
                     ok=False,
                     exit_code=exit_code,
@@ -366,6 +466,10 @@ def run_mode_smoke(
                     errors=errors,
                 )
 
+            if native:
+                assert safe_level is not None
+                _validate_native_launch(proc.stdout, proc.stderr, safe_level, frames)
+
             bmp_path = _find_captured_bmp(tmp_root)
             if bmp_path.stat().st_size > MAX_BMP_BYTES:
                 raise SmokeHarnessError("captured BMP exceeds bounded size ceiling")
@@ -378,12 +482,27 @@ def run_mode_smoke(
                 min_distinct_colors=min_distinct_colors,
                 min_luma_stddev=min_luma_stddev,
             )
+            if native:
+                # The diagnostic strip can make an otherwise blank world pass.
+                # Measure the world below the upper 1/16 of the frame as well.
+                first_world_row = max(1, height // 16)
+                if first_world_row >= height:
+                    raise SmokeHarnessError("native frame has no world pixels")
+                world = compute_frame_metrics(
+                    width, height - first_world_row, rgba[first_world_row * width * 4:],
+                    min_distinct_colors=min_distinct_colors,
+                    min_luma_stddev=min_luma_stddev,
+                )
+                if not world.non_uniform_ok:
+                    raise SmokeHarnessError("native world frame failed non-uniform variance check")
             png_bytes = encode_rgba8_to_png(width, height, rgba)
 
-            png_name = f"{mode}.png"
-            png_path = safe_out_dir / png_name
             ensure_no_symlink_in_chain(png_path, require_exists=False)
-            png_path.write_bytes(png_bytes)
+            if native:
+                with png_path.open("xb") as stream:
+                    stream.write(png_bytes)
+            else:
+                png_path.write_bytes(png_bytes)
 
             if not metrics.non_uniform_ok:
                 errors.append(
@@ -391,7 +510,7 @@ def run_mode_smoke(
                     f"(distinct_colors={metrics.distinct_colors}, luma_stddev={metrics.luma_stddev})"
                 )
 
-            return ModeSmokeResult(
+            return result(
                 mode=mode,
                 ok=len(errors) == 0,
                 exit_code=exit_code,
@@ -407,9 +526,10 @@ def run_mode_smoke(
     except subprocess.TimeoutExpired:
         errors.append(f"executable timed out after {timeout_seconds}s")
     except (OSError, SmokeHarnessError) as exc:
-        errors.append(str(exc))
+        errors.append("native launch or capture validation failed" if native and isinstance(exc, OSError)
+                      else str(exc))
 
-    return ModeSmokeResult(
+    return result(
         mode=mode,
         ok=False,
         exit_code=exit_code,
@@ -457,6 +577,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to an OOCOOK01 package (required when --mode cooked-sandbox is selected).",
     )
+    parser.add_argument("--data-root", type=Path, help="Owner-supplied native data file or directory.")
+    parser.add_argument("--level", action="append", dest="levels",
+                        help="Native level code (case-insensitive, repeatable with --mode native-level).")
     parser.add_argument(
         "--frames",
         type=int,
@@ -494,6 +617,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     modes = args.modes if args.modes else ["menu", "sandbox"]
+    native = "native-level" in modes
+    levels = args.levels or []
+    if native:
+        if modes.count("native-level") != 1:
+            parser.error("select native-level once and supply multiple --level values")
+        if not levels or args.data_root is None:
+            parser.error("native-level requires --data-root and at least one --level")
+        if args.cooked_package is not None:
+            parser.error("native-level conflicts with --cooked-package")
+        try:
+            levels = [_checked_level(level) for level in levels]
+            if len(set(levels)) != len(levels):
+                raise SmokeHarnessError("duplicate native levels are not allowed")
+            _checked_data_root(args.data_root)
+            safe_out = ensure_no_symlink_in_chain(args.out_dir, require_exists=False)
+            for level in levels:
+                target = ensure_no_symlink_in_chain(
+                    safe_out / f"native-level-{level}.png", require_exists=False)
+                if target.exists():
+                    raise SmokeHarnessError("native screenshot output already exists")
+        except (OSError, SmokeHarnessError):
+            parser.error("invalid native input or output path, level code, or existing output")
+    elif args.data_root is not None or levels:
+        parser.error("--data-root and --level require explicit --mode native-level")
 
     results = [
         run_mode_smoke(
@@ -503,11 +650,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             frames=args.frames,
             screenshot_frame=args.screenshot_frame,
             cooked_package=args.cooked_package,
+            data_root=args.data_root if mode == "native-level" else None,
+            level=level,
             timeout_seconds=args.timeout,
             min_distinct_colors=args.min_distinct_colors,
             min_luma_stddev=args.min_luma_stddev,
         )
         for mode in modes
+        for level in (levels if mode == "native-level" else [None])
     ]
     overall_ok = all(r.ok for r in results)
     summary = {

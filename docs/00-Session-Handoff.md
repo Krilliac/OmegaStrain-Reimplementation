@@ -2696,8 +2696,20 @@ which needs no additional owner-side observation to design.
   - Updates `OmegaApp --3d-sandbox` with: (1) a sleek low-profile objective floor-pad beacon placed flush on the walkable floor via downward `SpatialBvh` raycast (`ZoneTrigger::visual_floor_z`, leaving trigger proximity physics unchanged); (2) tactical over-the-shoulder aim (`V` key `kSandboxAimAction = 42` plus `kDebugTargetAction`, trailing `Sandbox3DInput::aim_held`, overriding sprint, unified `ComputeClippedSandboxFollowRig` with BVH right-shoulder lateral probe + shifted-target backward wall-clip pull across all 4 camera call sites keeping `<= 2` deg yaw alignment and `<= 1e-4F` `Tab` FreeFly continuity even when wall-clipped, `F6`/`F7` checkpoint persistence, and `AIM` HUD badge `<= 73` chars); (3) 4-slot decaying hitscan weapon tracers (reusing `projectile_mesh_handle` within the 8-slot dynamic budget with hitscan-aligned origin and point-blank forward guard) plus a 48 kHz procedural hit-confirm audio cue loaded into `AudioMixer` (`6/16`) and `AudioMixStream` (`9/16`) with guarded counters; (4) a distinct Band-2 crimson raised-weapon alert/chasing NPC mesh (`npc_alert_mesh_handle`) lazily uploaded with ~15 Hz throttled chasing leg cycles (static when standing still) and zero-leak cleanup on un-alert/neutralize/restore/switch/teardown; and (5) automatic mounted-level `BriefingRoomSession` population, `DeploySelectedBriefingLevel()` (zero-reload no-op when already active, fail-closed on inactive/cooked/locked/unmatched), and sandbox-only `[`/`]`/`F4` live briefing navigation/deploy hotkeys (logging `FormatSelectedSceneHudLine()`) while preserving the exact 26-binding / 9-action non-sandbox contract (`omega_3d_sandbox_app_tests`, `omega_app_capture_smoke`).
 - **Wave 18 verification:** Cross-model independent adversarial review caught and closed 1 blocking (lateral-aim BVH wall-clip yaw whip fixed via unified `ComputeClippedSandboxFollowRig` shoulder-probe + shifted-target back-clip rig), 2 important (live `[`/`]`/`F4` briefing hotkeys in `RunLoop` and downward-BVH floor-pad height), and 4 nit findings plus follow-up throttled 15 Hz alert-NPC leg-cycle animation and briefing-selection log output, issuing `PASS`. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings) + `dumpbin /UNWINDINFO` Debug stack-frame audit (`openomega.exe` `272.1 KB` max), **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers` syntax checks (**5/5** modified C++ units pass), MSVC Release x64 shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package/windows contracts**, **577/577 Python tests**, and all **7/7** repository gates pass. Retail parity remains unclaimed.
 
+## Wave 19 mounted-level diagnostics (E-0158, 2026-12-17)
 
+The native viewer could start with its camera pressed against the player despite
+a successful level load. The automatic diagnostic start now checks whether the
+vertical field at the target fits a player diameter. When it cannot, the viewer
+checks up to 64 positions at two heights. It considers floor support, headroom,
+camera clearance and forward visibility. If every alternative fails, the original
+settled position and normal camera clipping remain in effect. Cooked scene starts
+and the live camera clipper are unchanged.
 
-
-
-
+The [native capture procedure](DEBUGGING.md#capture-mounted-native-levels) checks
+the requested mounted level and rejects a fallback arena or a uniform scene
+beneath a nonblank HUD. Local Release checks covered all 18 disc levels. At
+frame 40 of 48 only the TORONTO1 view changed below the HUD in this comparison.
+The same TORONTO1 and MINSK captures matched between ISO and extracted-directory
+runs. Keep all images outside the repository. Automatic diagnostic starts, the
+proxy character and the diagnostic HUD are separate from original mission fidelity.

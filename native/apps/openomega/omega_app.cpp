@@ -3943,6 +3943,114 @@ OmegaApp::SandboxFollowCameraRig OmegaApp::ComputeClippedSandboxFollowRig(
     return rig;
 }
 
+void OmegaApp::SettleSandboxPlayer(Sandbox3DState& sandbox,
+    const asset::Float3IR& spawn_origin, const float settle_dt)
+{
+    const float radius = sandbox.player_params.radius;
+    const auto& bvh = sandbox.collision_bvh;
+    const auto settle = [&](const asset::Float3IR& origin) {
+        sandbox.player_state = gameplay::CharacterState{
+            .position = origin,
+            .velocity = {},
+            .grounded = false,
+        };
+        for (int i = 0; i < 20; ++i)
+        {
+            QuerySandboxNearbyTriangles(bvh, sandbox.player_state.position, radius + 4.0F,
+                sandbox.bvh_query_scratch, sandbox.player_nearby_scratch);
+            sandbox.player_state = gameplay::StepCharacter(sandbox.player_state,
+                gameplay::CharacterInput{}, sandbox.player_params,
+                sandbox.player_nearby_scratch, settle_dt);
+        }
+    };
+    settle(spawn_origin);
+
+    // Preserve ordinary wall clipping. Retry only if the vertical field of
+    // view at the target is too small to fit a player diameter.
+    const auto camera_clearance = [&]() {
+        const auto rig = ComputeClippedSandboxFollowRig(sandbox);
+        return std::hypot(rig.target.x - rig.eye.x, rig.target.y - rig.eye.y,
+            rig.target.z - rig.eye.z);
+    };
+    if (!sandbox.uses_loaded_level_geometry || sandbox.uses_cooked_package_geometry ||
+        camera_clearance() * std::tan(0.5F * sandbox.fov_radians) >= radius)
+        return;
+
+    const auto original = sandbox.player_state;
+    auto best = original;
+    int best_coverage = -1;
+    constexpr asset::Float3IR down{0.0F, 0.0F, -1.0F};
+    const auto supported = [&](const asset::Float3IR& center, const float dx, const float dy) {
+        const auto hit = bvh.Raycast({center.x + dx * radius, center.y + dy * radius,
+            center.z + radius}, down, 3.0F * radius);
+        return hit && hit->normal.z >= sandbox.player_params.walkable_normal_dot;
+    };
+
+    // Prefer nearby points with floor to either side and along the starting
+    // heading (+Y). A single downward ray also accepts narrow ledges.
+    constexpr std::array<std::pair<float, float>, 8U> offsets{{
+        {0.0F, 1.0F}, {1.0F, 0.0F}, {-1.0F, 0.0F}, {0.0F, -1.0F},
+        {1.0F, 1.0F}, {-1.0F, 1.0F}, {1.0F, -1.0F}, {-1.0F, -1.0F},
+    }};
+    // A top-down probe can stop on a roof. Also sample just below the
+    // original floor, with the same support, headroom and camera checks.
+    constexpr std::array<std::pair<float, float>, 8U> probes{{
+        {1.0F, 2.0F}, {1.0F, -2.0F}, {2.0F, 2.0F}, {2.0F, -2.0F},
+        {4.0F, 2.0F}, {4.0F, -2.0F}, {8.0F, 2.0F}, {8.0F, -2.0F},
+    }};
+    for (const auto& [ring, height] : probes)
+    {
+        for (const auto& [dx, dy] : offsets)
+        {
+            asset::Float3IR probe{
+                .x = original.position.x + dx * ring * sandbox.follow_distance,
+                .y = original.position.y + dy * ring * sandbox.follow_distance,
+                .z = original.position.z + height * radius,
+            };
+            const auto floor = bvh.Raycast(probe, down, 4.0F * sandbox.follow_distance);
+            if (!floor || floor->normal.z < sandbox.player_params.walkable_normal_dot)
+                continue;
+            probe.z += 0.05F - floor->distance;
+            if (!IsFinitePoint(probe) || bvh.Raycast(probe, {0.0F, 0.0F, 1.0F}, 2.5F * radius))
+                continue;
+            probe.z += radius;
+            if (!supported(probe, -2.0F, 0.0F) || !supported(probe, 2.0F, 0.0F) ||
+                !supported(probe, 0.0F, -2.0F) || !supported(probe, 0.0F, 4.0F))
+                continue;
+            // Prefer a point visible from the original, but an automatically
+            // selected origin may itself be enclosed. In each group prefer
+            // terrain or structures in view. Ties retain the closest ring.
+            const asset::Float3IR travel{probe.x - original.position.x,
+                probe.y - original.position.y, probe.z - original.position.z};
+            const float distance = std::hypot(travel.x, travel.y, travel.z);
+            if (bvh.Raycast(probe, SandboxPlayerForward(sandbox.player_yaw), 4.0F * radius))
+                continue;
+            constexpr std::array<float, 5> directions{-0.8F, -0.4F, 0.0F, 0.4F, 0.8F};
+            constexpr std::array<float, 3> slopes{-0.12F, 0.0F, 0.2F};
+            constexpr int samples = static_cast<int>(directions.size() * slopes.size());
+            constexpr int visible_bonus = samples + 1;
+            int coverage = bvh.Raycast(original.position, travel, distance) ? 0 : visible_bonus;
+            for (const float x : directions)
+            {
+                for (const float z : slopes)
+                    if (bvh.Raycast(probe, {x, 1.0F, z}, 8.0F * sandbox.follow_distance))
+                        ++coverage;
+            }
+            if (coverage <= best_coverage)
+                continue;
+            settle(probe);
+            if (!sandbox.player_state.grounded ||
+                !(camera_clearance() >= sandbox.follow_distance * 0.5F))
+                continue;
+            best = sandbox.player_state;
+            best_coverage = coverage;
+            if (coverage == visible_bonus + samples)
+                return;
+        }
+    }
+    sandbox.player_state = best;
+}
+
 std::expected<std::unique_ptr<OmegaApp::DiagnosticScenePresentation>, std::string>
 OmegaApp::BuildSandbox3DScenePresentation(
     SdlGpuHost& host, const asset::LevelSpatialIR* const spatial,
@@ -5015,22 +5123,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
     presentation->mesh_handles[presentation->mesh_count++] = *uploaded_projectile;
     sandbox.projectile_mesh_handle = *uploaded_projectile;
 
-    // Settle the player character onto the walkable surface using SpatialBvh.
-    sandbox.player_state = gameplay::CharacterState{
-        .position = spawn_origin,
-        .velocity = {},
-        .grounded = false,
-    };
     constexpr float kSettleDt = 1.0F / 60.0F;
-    for (int settle = 0; settle < 20; ++settle)
-    {
-        QuerySandboxNearbyTriangles(sandbox.collision_bvh,
-            sandbox.player_state.position, sandbox.player_params.radius + 4.0F,
-            sandbox.bvh_query_scratch, sandbox.player_nearby_scratch);
-        sandbox.player_state = gameplay::StepCharacter(sandbox.player_state,
-            gameplay::CharacterInput{}, sandbox.player_params,
-            sandbox.player_nearby_scratch, kSettleDt);
-    }
+    SettleSandboxPlayer(sandbox, spawn_origin, kSettleDt);
 
     // Initialize project-authored multi-phase MissionGraphRuntime DAG from the
     // cooked scene manifest when objectives are authored, falling back cleanly

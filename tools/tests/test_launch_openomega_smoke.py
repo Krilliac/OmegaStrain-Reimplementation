@@ -14,12 +14,30 @@ import unittest
 import zlib
 from pathlib import Path
 from unittest import mock
+from types import SimpleNamespace
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import launch_openomega_smoke as smoke  # noqa: E402
+
+
+# Log fields and values were supplied by the integration owner from the native
+# MINSK capture. These stubs contain no game data and do not assert retail parity.
+NATIVE_LEVEL_LOG = (
+    "OpenOmega level: code=MINSK terrain_cells=299 spatial_meshes=299 "
+    "view=developer-3d-sandbox\n"
+    "OpenOmega native shell: rendered_frames=48 planned_simulation_steps=9 "
+    "executed_simulation_steps=9 input_frames=48 audio_callbacks=17 "
+    "audio_frames_provided=8160\n"
+)
+NATIVE_READY_LOG = (
+    "[1] +123ns INFO sandbox_3d: project-authored 3D sandbox ready: "
+    "env_meshes=361 cells=226/226 collision_tris=90329 bvh_nodes=32767 "
+    "npcs=24 active_pop_npcs=24 pop_patrol_waypoints=113 triggers=1 "
+    "textured=yes textures=361 vum_vertex_lit=yes hud=yes source=loaded-level\n"
+)
 
 
 def make_synthetic_bmp(
@@ -308,6 +326,209 @@ dib = struct.pack("<IIIHHIIIIII", 40, w, h, 1, 24, 0, len(pixels), 2835, 2835, 0
             valid_bmp.write_bytes(make_synthetic_bmp(w, h, rgba, bpp=24))
             found = smoke._find_captured_bmp(tmp_path)
             self.assertEqual(found.resolve(), valid_bmp.resolve())
+
+
+class NativeLevelSmokeTests(unittest.TestCase):
+    def _invoke(self, argv: list[str]) -> tuple[int, str]:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                rc = smoke.main(argv)
+            except SystemExit as exc:
+                rc = int(exc.code)
+        return rc, output.getvalue()
+
+    def _runner(self, calls: list[dict], *, stdout: str = NATIVE_LEVEL_LOG,
+                stderr: str = NATIVE_READY_LOG, hud_only: bool = False):
+        def run(argv, **kwargs):
+            env = kwargs["env"]
+            calls.append({"argv": list(map(str, argv)), "env": dict(env)})
+            w, h = 32, 32
+            rgba = bytearray()
+            for y in range(h):
+                for x in range(w):
+                    if hud_only and y >= 2:
+                        rgba.extend((10, 15, 26, 255))
+                    else:
+                        rgba.extend((x * 7, y * 7, 180, 255))
+            root = Path(env["LOCALAPPDATA"]) / "OpenOmega" / "screenshots"
+            root.mkdir(parents=True)
+            (root / "screenshot-0001.bmp").write_bytes(
+                make_synthetic_bmp(w, h, bytes(rgba)))
+            level = next(arg.split("=", 1)[1] for arg in map(str, argv)
+                         if arg.startswith("--level="))
+            # Repeated-level test uses the same log schema for each requested code.
+            actual_stdout = stdout.replace("MINSK", level) if stdout == NATIVE_LEVEL_LOG else stdout
+            return SimpleNamespace(returncode=0, stdout=actual_stdout.encode(), stderr=stderr.encode())
+        return run
+
+    def test_native_level_args_accept_file_directory_and_normalize_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            iso = root / "owned input.iso"
+            iso.write_bytes(b"synthetic path fixture")
+            for data in (root, iso):
+                with self.subTest(data=data.name):
+                    args = smoke.build_mode_args("native-level", frames=48,
+                        screenshot_frame=40, data_root=data, level="minsk")
+                    self.assertEqual(args, ["--developer-diagnostics", "--3d-sandbox",
+                        "--start-diagnostic-play", f"--data-root={data}", "--level=MINSK",
+                        "--frames=48", "--screenshot-frame=40"])
+            boundary = smoke.build_mode_args("native-level", frames=48,
+                screenshot_frame=40, data_root=root, level="A" * 16)
+            self.assertIn("--level=" + "A" * 16, boundary)
+
+    def test_native_level_cli_repeated_levels_are_isolated_and_named(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            out = root / "captures"
+            calls = []
+            inherited = {"HOME": str(root / "real-home"),
+                         "XDG_CONFIG_HOME": str(root / "real-settings")}
+            with mock.patch.dict(os.environ, inherited), mock.patch.object(
+                    smoke.subprocess, "run", side_effect=self._runner(calls)):
+                rc, output = self._invoke(["--exe", str(exe), "--out-dir", str(out),
+                    "--mode", "native-level", "--data-root", str(root),
+                    "--level", "minsk", "--level", "TRAINING", "--frames", "48",
+                    "--screenshot-frame", "40"])
+            self.assertEqual(rc, 0, output)
+            summary = json.loads(output)
+            self.assertTrue(summary["ok"])
+            self.assertEqual([r["level"] for r in summary["modes"]], ["MINSK", "TRAINING"])
+            self.assertEqual(len(calls), 2)
+            self.assertNotEqual(calls[0]["env"]["LOCALAPPDATA"], calls[1]["env"]["LOCALAPPDATA"])
+            for call, level in zip(calls, ("MINSK", "TRAINING")):
+                self.assertIn(f"--level={level}", call["argv"])
+                self.assertEqual(call["env"]["SDL_AUDIO_DRIVER"], "dummy")
+                self.assertEqual(call["env"]["XDG_DATA_HOME"], call["env"]["LOCALAPPDATA"])
+                for key in (*inherited, "APPDATA"):
+                    self.assertEqual(call["env"][key], call["env"]["LOCALAPPDATA"])
+                self.assertFalse(Path(call["env"]["LOCALAPPDATA"]).exists())
+                capture = out / f"native-level-{level}.png"
+                self.assertTrue(capture.is_file())
+                verify_png_bytes(capture.read_bytes(), 32, 32)
+            self.assertNotIn(str(root), output)
+
+    def test_native_level_partial_draw_counts_are_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            calls = []
+            with mock.patch.object(smoke.subprocess, "run", side_effect=self._runner(
+                    calls, stderr=NATIVE_READY_LOG.replace("cells=226/226", "cells=104/119"))):
+                result = smoke.run_mode_smoke(exe, "native-level", root / "out",
+                    frames=48, screenshot_frame=40, data_root=root, level="MINSK")
+            self.assertTrue(result.ok, result.errors)
+            self.assertEqual(len(calls), 1)
+
+    def test_native_level_preserves_existing_capture_and_rejects_duplicate_levels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            out = root / "out"
+            out.mkdir()
+            saved = out / "native-level-MINSK.png"
+            saved.write_bytes(b"previous capture")
+            with mock.patch.object(smoke.subprocess, "run") as run:
+                result = smoke.run_mode_smoke(exe, "native-level", out,
+                    frames=48, screenshot_frame=40, data_root=root, level="MINSK")
+            self.assertFalse(result.ok)
+            self.assertEqual(saved.read_bytes(), b"previous capture")
+            run.assert_not_called()
+            with mock.patch.object(smoke.subprocess, "run") as run:
+                rc, _ = self._invoke(["--exe", str(exe), "--out-dir", str(root / "new"),
+                    "--mode", "native-level", "--data-root", str(root),
+                    "--level", "MINSK", "--level", "MINSK"])
+            self.assertNotEqual(rc, 0)
+            run.assert_not_called()
+
+    def test_legacy_cli_defaults_keep_original_result_schema(self) -> None:
+        result = smoke.ModeSmokeResult("menu", True, 0, 32, 32, 20, 2.0,
+                                       True, "menu.png", 100, [])
+        with mock.patch.object(smoke, "run_mode_smoke", return_value=result) as run:
+            rc, output = self._invoke(["--exe", "unused.exe", "--out-dir", "unused"])
+        self.assertEqual(rc, 0)
+        self.assertEqual([call.args[1] for call in run.call_args_list], ["menu", "sandbox"])
+        self.assertTrue(all("level" not in value for value in json.loads(output)["modes"]))
+
+    def test_native_level_rejects_unproven_source_and_hud_only_frame(self) -> None:
+        cases = {
+            "wrong-level": (NATIVE_LEVEL_LOG.replace("code=MINSK", "code=TOKYO"), NATIVE_READY_LOG, False),
+            "missing-level": ("", NATIVE_READY_LOG, False),
+            "duplicate-level": (NATIVE_LEVEL_LOG + NATIVE_LEVEL_LOG, NATIVE_READY_LOG, False),
+            "mismatched-cells": (NATIVE_LEVEL_LOG.replace("spatial_meshes=299", "spatial_meshes=298"), NATIVE_READY_LOG, False),
+            "short-run": (NATIVE_LEVEL_LOG.replace("rendered_frames=48", "rendered_frames=47"), NATIVE_READY_LOG, False),
+            "fallback": (NATIVE_LEVEL_LOG, NATIVE_READY_LOG.replace("source=loaded-level", "source=synthetic-arena"), False),
+            "missing-ready": (NATIVE_LEVEL_LOG, "", False),
+            "zero-textures": (NATIVE_LEVEL_LOG, NATIVE_READY_LOG.replace("textures=361", "textures=0"), False),
+            "zero-meshes": (NATIVE_LEVEL_LOG, NATIVE_READY_LOG.replace("env_meshes=361", "env_meshes=0"), False),
+            "zero-cells": (NATIVE_LEVEL_LOG.replace("terrain_cells=299 spatial_meshes=299", "terrain_cells=0 spatial_meshes=0"), NATIVE_READY_LOG, False),
+            "hud-only": (NATIVE_LEVEL_LOG, NATIVE_READY_LOG, True),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            for name, (stdout, stderr, hud_only) in cases.items():
+                with self.subTest(name=name):
+                    calls = []
+                    out = root / name
+                    with mock.patch.object(smoke.subprocess, "run", side_effect=self._runner(
+                            calls, stdout=stdout, stderr=stderr, hud_only=hud_only)):
+                        rc, output = self._invoke(["--exe", str(exe), "--out-dir", str(out),
+                            "--mode", "native-level", "--data-root", str(root), "--level", "MINSK",
+                            "--frames", "48", "--screenshot-frame", "40"])
+                    self.assertEqual(len(calls), 1)
+                    self.assertNotEqual(rc, 0)
+                    summary = json.loads(output)
+                    self.assertFalse(summary["ok"])
+                    self.assertTrue(summary["modes"][0]["errors"])
+                    self.assertNotIn(str(root), output)
+                    self.assertNotIn("+123ns", output)
+                    if name != "hud-only":
+                        self.assertFalse(list(out.glob("*.png")))
+
+    def test_native_level_invalid_inputs_do_not_spawn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            base = ["--exe", str(exe), "--out-dir", str(root / "out"), "--mode", "native-level"]
+            extra_cases = [[], ["--data-root", str(root)], ["--level", "MINSK"],
+                ["--data-root", str(root / "missing"), "--level", "MINSK"],
+                ["--data-root", str(root), "--level", "MINSK", "--cooked-package", str(exe)]]
+            extra_cases += [["--data-root", str(root), "--level", code]
+                           for code in ("", "../MINSK", "MINSK/../../escape", "A" * 17,
+                                        "MINSK.png", "MINSK ", "ＭＩＮＳＫ", "A_B")]
+            for extra in extra_cases:
+                with self.subTest(extra=extra), mock.patch.object(smoke.subprocess, "run") as run:
+                    rc, _ = self._invoke(base + extra)
+                    self.assertNotEqual(rc, 0)
+                    run.assert_not_called()
+            self.assertFalse((root / "out" / "native-level-MINSK.png").exists())
+
+    def test_native_level_symlink_data_root_does_not_spawn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            data = root / "mounted"
+            data.mkdir()
+            real_lstat = os.lstat
+            def fake_lstat(path):
+                result = real_lstat(path)
+                if Path(path) == data:
+                    return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0)
+                return result
+            with mock.patch("os.lstat", side_effect=fake_lstat), mock.patch.object(smoke.subprocess, "run") as run:
+                rc, _ = self._invoke(["--exe", str(exe), "--out-dir", str(root / "out"),
+                    "--mode", "native-level", "--data-root", str(data), "--level", "MINSK"])
+            self.assertNotEqual(rc, 0)
+            run.assert_not_called()
 
 
 if __name__ == "__main__":
