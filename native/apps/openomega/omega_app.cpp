@@ -2076,24 +2076,6 @@ BuildShadedHumanoidGeometry(
     return clip;
 }
 
-// Unmapped raw-ISO .VAG archives frequently contain multi-second mission voice
-// dialogue rather than weapon SFX. Only short percussive clips (<= 0.45 s) are
-// eligible for raw-ISO trigger cue binding; longer clips are skipped so weapon
-// fire and objective triggers stay on crisp procedural SFX unless an authored
-// --cooked-package supplies explicit cues.
-[[nodiscard]] bool IsEligibleShortRawIsoAudioCue(
-    const asset::MonoPcm16IR& clip) noexcept
-{
-    if (clip.sample_rate_hz == 0U || clip.samples.empty())
-        return false;
-    // samples / sample_rate_hz <= 0.45  <=>  samples * 20 <= sample_rate_hz * 9
-    const auto samples = static_cast<std::uint64_t>(clip.samples.size());
-    const auto rate = static_cast<std::uint64_t>(clip.sample_rate_hz);
-    if (samples > std::numeric_limits<std::uint64_t>::max() / 20ULL)
-        return false;
-    return samples * 20ULL <= rate * 9ULL;
-}
-
 [[nodiscard]] constexpr std::size_t SandboxGunshotSampleCount(
     const std::uint32_t sample_rate_hz) noexcept
 {
@@ -3224,6 +3206,7 @@ struct OmegaApp::LoadedLevelSandboxAssets
     std::vector<SandboxSurface> environment_textures;
     std::vector<asset::MonoPcm16IR> audio_clips;
     std::uint32_t mounted_audio_examined = 0U;
+    std::uint32_t mounted_audio_decoded = 0U;
     std::uint32_t mounted_audio_eligible = 0U;
     bool mounted_audio_truncated = false;
     bool mounted_audio_read_failed = false;
@@ -3271,65 +3254,18 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
             if (!level_code.empty())
             {
                 result->active_level_code.assign(level_code);
-                constexpr std::size_t retained_clip_limit = 8U;
-                constexpr std::size_t search_limit = 128U;
-                static_assert(content::kDefaultMaximumLevelAudioClips < search_limit &&
-                    search_limit <= content::kHardMaximumLevelAudioClips);
-                if (auto audio = game_data->LoadLevelAudioClips(level_code, retained_clip_limit))
+                if (auto audio = game_data->LoadLevelAudioCues(level_code))
                 {
-                    // Level-load discovery owns its decoded catalogs. Count the last
-                    // successful catalog before moving PCM; a failed retry preserves it.
-                    const auto eligible_count = [](const content::LevelAudioCatalogIR& catalog) noexcept {
-                        return static_cast<std::uint32_t>(std::count_if(
-                            catalog.clips.begin(), catalog.clips.end(),
-                            [](const content::LevelAudioClipEntry& entry) noexcept {
-                                return IsEligibleShortRawIsoAudioCue(entry.pcm);
-                            }));
-                    };
-                    auto examined = static_cast<std::uint32_t>(audio->clips.size());
-                    auto eligible = eligible_count(*audio);
-                    // Stop once both cue slots have candidates. Keep the last
-                    // successful counts and short clips on failure, releasing
-                    // long PCM before the next load to limit peak memory.
-                    for (const auto limit : {content::kDefaultMaximumLevelAudioClips, search_limit})
-                    {
-                        if (!audio->truncated_by_max_clips || eligible >= 2U)
-                            break;
-                        std::erase_if(audio->clips, [](const content::LevelAudioClipEntry& entry) {
-                            return !IsEligibleShortRawIsoAudioCue(entry.pcm);
-                        });
-                        auto expanded = game_data->LoadLevelAudioClips(level_code, limit);
-                        if (!expanded)
-                        {
-                            result->mounted_audio_read_failed = true;
-                            break;
-                        }
-                        audio = std::move(expanded);
-                        examined = static_cast<std::uint32_t>(audio->clips.size());
-                        eligible = eligible_count(*audio);
-                    }
-                    result->mounted_audio_examined = examined;
-                    result->mounted_audio_eligible = eligible;
-                    result->mounted_audio_truncated = audio->truncated_by_max_clips;
-                    if (audio->clips.size() > retained_clip_limit)
-                    {
-                        // Stable filtering preserves first-eight cue precedence while
-                        // retaining later short candidates within the eight-clip budget.
-                        if (result->mounted_audio_eligible > 0U)
-                        {
-                            std::erase_if(audio->clips,
-                                [](const content::LevelAudioClipEntry& entry) noexcept {
-                                    return !IsEligibleShortRawIsoAudioCue(entry.pcm);
-                                });
-                        }
-                        if (audio->clips.size() > retained_clip_limit)
-                            audio->clips.resize(retained_clip_limit);
-                    }
+                    result->mounted_audio_examined = audio->examined;
+                    result->mounted_audio_decoded = audio->decoded;
+                    result->mounted_audio_eligible = audio->eligible;
+                    result->mounted_audio_truncated = audio->truncated;
+                    result->mounted_audio_read_failed = audio->read_failed;
                     result->audio_clips.reserve(audio->clips.size());
-                    for (content::LevelAudioClipEntry& entry : audio->clips)
+                    for (asset::MonoPcm16IR& clip : audio->clips)
                     {
-                        if (!entry.pcm.samples.empty())
-                            result->audio_clips.push_back(std::move(entry.pcm));
+                        if (!clip.samples.empty())
+                            result->audio_clips.push_back(std::move(clip));
                     }
                 }
                 else
@@ -4502,7 +4438,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
             {
                 if (!sandbox.fire_cue_clip.IsNull() && !sandbox.objective_cue_clip.IsNull())
                     break;
-                if (!IsEligibleShortRawIsoAudioCue(clip))
+                if (!content::IsShortLevelAudioCue(clip))
                 {
                     ++skipped_long_clips;
                     continue;
@@ -4607,6 +4543,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
         !loaded_assets->active_level_code.empty())
     {
         sandbox.mounted_audio_examined = loaded_assets->mounted_audio_examined;
+        sandbox.mounted_audio_decoded = loaded_assets->mounted_audio_decoded;
         sandbox.mounted_audio_eligible = loaded_assets->mounted_audio_eligible;
         sandbox.mounted_audio_truncated = loaded_assets->mounted_audio_truncated;
         sandbox.mounted_audio_read_failed = loaded_assets->mounted_audio_read_failed;
@@ -12829,6 +12766,7 @@ std::optional<Sandbox3DSnapshot> OmegaApp::sandbox_3d_snapshot() const noexcept
         .uses_loaded_level_audio = s.uses_loaded_level_audio,
         .loaded_level_audio_clip_count = s.loaded_level_audio_clip_count,
         .mounted_audio_examined = s.mounted_audio_examined,
+        .mounted_audio_decoded = s.mounted_audio_decoded,
         .mounted_audio_eligible = s.mounted_audio_eligible,
         .mounted_audio_truncated = s.mounted_audio_truncated,
         .mounted_audio_read_failed = s.mounted_audio_read_failed,

@@ -276,9 +276,11 @@ base textures when the available memory is tight.
 
 The audio section counts the last successful search. The viewer tries eight
 clips first, then up to 32 and finally up to 128. The search widens only
-when more entries exist and fewer than two clips qualify. If the wider read
-fails, the panel keeps the last successful counts and the viewer can still
-use the short clips from that search. Short clips last at most 0.45 seconds.
+when more entries exist and fewer than two clips qualify. Each wider search
+continues from the next clip. The viewer decodes each candidate at most once.
+If a later read fails, the panel keeps the last successful counts and the
+viewer can still use the short clips from that search. Short clips last at
+most 0.45 seconds.
 At most two feed the project's diagnostic cues. The length check cannot
 identify a sound's intended use. A limited search may leave other suitable
 sounds unexamined.

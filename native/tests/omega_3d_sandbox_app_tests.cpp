@@ -8014,6 +8014,9 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
         // W25: Discovery widens 8 -> 32 -> 128 only while fewer than two
         // usable short cues have been found. Reuse the single-cell scene so
         // these catalog regressions do not require a large rendered level.
+        // W47: Decoded counts all successful calls once across every window,
+        // including discarded long PCM and successes before a rejected late
+        // call. Failed windows preserve the prior examined/eligible snapshot.
         struct AudioWindowCase
         {
             const char* label;
@@ -8022,24 +8025,27 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
             std::uint32_t second_short;
             std::uint32_t malformed;
             std::uint32_t examined;
+            std::uint32_t decoded;
             std::uint32_t eligible;
             bool truncated;
             bool read_failed;
         };
         constexpr std::uint32_t kNoMember = 999U;
-        constexpr std::array<AudioWindowCase, 6U> window_cases{{
+        constexpr std::array<AudioWindowCase, 7U> window_cases{{
             {"W25 discovers two short cues beyond the 32-clip window",
-                40U, 34U, 35U, kNoMember, 40U, 2U, false, false},
+                40U, 34U, 35U, kNoMember, 40U, 40U, 2U, false, false},
             {"W25 widens with one short cue in the first 32 and finds the second later",
-                40U, 10U, 35U, kNoMember, 40U, 2U, false, false},
+                40U, 10U, 35U, kNoMember, 40U, 40U, 2U, false, false},
             {"W25 stops at 32 with two short cues without decoding malformed clip 33",
-                40U, 10U, 20U, 32U, 32U, 2U, true, false},
+                40U, 10U, 20U, 32U, 32U, 32U, 2U, true, false},
             {"W25 caps discovery at 128 before two later short cues",
-                130U, 128U, 129U, kNoMember, 128U, 0U, true, false},
+                130U, 128U, 129U, kNoMember, 128U, 128U, 0U, true, false},
             {"W25 caps discovery at 128 preserving one earlier short cue",
-                130U, 10U, 128U, kNoMember, 128U, 1U, true, false},
+                130U, 10U, 128U, kNoMember, 128U, 128U, 1U, true, false},
             {"W25 failed 128-clip read preserves the successful 32-clip catalog and cue",
-                40U, 10U, kNoMember, 35U, 32U, 1U, true, true},
+                40U, 10U, kNoMember, 35U, 32U, 35U, 1U, true, true},
+            {"W47 counts an unpublished short decode before a late failure without binding it",
+                40U, 10U, 34U, 35U, 32U, 35U, 1U, true, true},
         }};
         for (std::size_t case_index = 0U; case_index < window_cases.size(); ++case_index)
         {
@@ -8105,6 +8111,7 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
             const auto clip_counts = Access::SandboxAudioClipCounts(app);
             Check(snap.has_value() &&
                       snap->mounted_audio_examined == test_case.examined &&
+                      snap->mounted_audio_decoded == test_case.decoded &&
                       snap->mounted_audio_eligible == test_case.eligible &&
                       snap->mounted_audio_truncated == test_case.truncated &&
                       snap->mounted_audio_read_failed == test_case.read_failed &&

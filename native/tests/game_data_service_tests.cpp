@@ -1597,6 +1597,253 @@ std::vector<std::byte> BuildSyntheticIso9660Image(const SyntheticIsoDir& root)
     return image;
 }
 
+void RunLevelAudioCueTests(const std::int64_t nonce)
+{
+    using omega::content::GameDataService;
+    using omega::content::GameDataErrorCode;
+    using omega::asset::MonoPcm16IR;
+
+    // This is the previous app's selection policy, intentionally independent of
+    // IsShortLevelAudioCue and of the new incremental discovery implementation.
+    const auto short_cue = [](const MonoPcm16IR& pcm) {
+        return pcm.sample_rate_hz != 0U && !pcm.samples.empty() &&
+               static_cast<std::uint64_t>(pcm.samples.size()) * 20ULL <=
+                   static_cast<std::uint64_t>(pcm.sample_rate_hz) * 9ULL;
+    };
+    MonoPcm16IR boundary{.sample_rate_hz = 20U, .samples = std::vector<std::int16_t>(9U)};
+    Check(omega::content::IsShortLevelAudioCue(boundary),
+        "cue eligibility includes exactly 0.45 seconds");
+    boundary.samples.push_back(0);
+    Check(!omega::content::IsShortLevelAudioCue(boundary),
+        "cue eligibility excludes the first sample beyond 0.45 seconds");
+    boundary.samples.clear();
+    Check(!omega::content::IsShortLevelAudioCue(boundary),
+        "cue eligibility excludes empty PCM");
+    boundary.samples.push_back(0);
+    boundary.sample_rate_hz = 0U;
+    Check(!omega::content::IsShortLevelAudioCue(boundary),
+        "cue eligibility excludes zero sample rate");
+
+    const auto root = std::filesystem::temp_directory_path() /
+        ("openomega-audio-cues-" + std::to_string(nonce));
+    Check(MakeValidTree(root), "cue discovery synthetic tree is created");
+    const auto long_vag = [] {
+        // Repeat the existing one-frame synthetic fixture, using the same
+        // 48-byte header / 16-byte frame layout as vag_adpcm_decoder_tests.
+        const auto frame = MakeSyntheticVag(0x02U, 0x31U);
+        auto bytes = frame;
+        constexpr std::uint32_t frame_count = 355U;
+        for (std::uint32_t i = 1U; i < frame_count; ++i)
+            bytes.insert(bytes.end(), frame.begin() + 48, frame.end());
+        constexpr std::uint32_t payload_bytes = frame_count * 16U;
+        for (unsigned i = 0U; i < 4U; ++i)
+            bytes[0x0CU + i] = static_cast<std::byte>(payload_bytes >> (24U - i * 8U));
+        return bytes;
+    }();
+    const auto make_files = [&](const std::size_t count,
+                                const std::initializer_list<std::size_t> eligible) {
+        std::vector<SyntheticIsoFile> files;
+        files.reserve(count);
+        for (std::size_t i = 0U; i < count; ++i)
+        {
+            const auto number = std::to_string(1000U + i);
+            const bool is_short = std::ranges::find(eligible, i) != eligible.end();
+            files.push_back({.name = "A" + number + ".VAG",
+                .payload = is_short ? MakeSyntheticVag(static_cast<std::uint8_t>(i % 8U),
+                                          static_cast<std::uint8_t>(0x11U + i % 64U))
+                                    : long_vag});
+        }
+        return files;
+    };
+    const auto as_hog = [](const std::vector<SyntheticIsoFile>& files) {
+        std::vector<HogMember> members;
+        for (const auto& file : files)
+            members.push_back({.name = file.name, .payload = file.payload});
+        return MakeHog(members);
+    };
+    const auto install = [&](const std::string_view level,
+                             const std::vector<SyntheticIsoFile>& files) {
+        const auto directory = root / "GAMEDATA" / level;
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        Check(!error, "cue discovery level directory is created");
+        for (const auto& file : files)
+            Check(WriteBytes(directory / file.name, file.payload),
+                "cue discovery synthetic audio file is written");
+    };
+    install("EMPTY", {{.name = "EMPTY.BIN", .payload = Bytes("empty")}});
+    install("EIGHT", make_files(8U, {}));
+    install("NINE", make_files(9U, {}));
+    install("EXACT32", make_files(32U, {}));
+    install("THIRTY3", make_files(33U, {}));
+    install("EXACT128", make_files(128U, {}));
+    install("CEILING", make_files(129U, {}));
+    install("MIXED", make_files(5U, {1U, 4U}));
+    install("TWOEARLY", make_files(40U, {0U, 7U}));
+    install("TWOLATE", make_files(40U, {8U, 9U}));
+    install("MANY", make_files(20U, {0U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U}));
+    install("ONE", make_files(33U, {0U}));
+
+    auto trailing = make_files(2U, {0U, 1U});
+    auto top = make_files(8U, {});
+    top.push_back({.name = "Z_AFTER.HOG", .payload = as_hog(trailing)});
+    install("TOPPROBE", top);
+    auto nested = make_files(8U, {});
+    nested.push_back({.name = "Z_INNER.HOG", .payload = as_hog(trailing)});
+    install("NESTPROB", {{.name = "A_OUTER.HOG", .payload = as_hog(nested)}});
+    auto quiet = make_files(8U, {});
+    quiet.push_back({.name = "Z_QUIET.HOG", .payload = MakeHog({
+        {.name = "INNER.HOG", .payload = MakeHog({{.name = "NO.BIN", .payload = Bytes("ok")}})}})});
+    install("QUIET", quiet);
+    // Use the same prefix as Z_QUIET.HOG so ordering is explicit on both
+    // sides of the archive even with ASCII punctuation in the filenames.
+    quiet.push_back({.name = "Z_NEXT.VAG", .payload = trailing.front().payload});
+    install("BEFORE", quiet);
+    quiet.back().name = "Z_TAIL.VAG";
+    install("GAP", quiet);
+
+    auto corrupt = make_files(11U, {0U, 8U, 9U});
+    corrupt.back().payload = Bytes("bad-vag");
+    install("FAIL10", corrupt);
+    corrupt = make_files(35U, {});
+    corrupt.back().payload = Bytes("bad-vag");
+    install("FAIL34", corrupt);
+    install("FAIL0", {{.name = "A.VAG", .payload = Bytes("bad-vag")}});
+
+    const auto compare = [&](const GameDataService& service, const std::string_view level,
+                             const std::uint32_t expected_examined,
+                             const std::uint32_t expected_eligible,
+                             const bool expected_truncated, const bool expected_failed,
+                             const std::uint32_t expected_decoded) {
+        auto reference = service.LoadLevelAudioClips(level, 8U);
+        Check(reference.has_value(), "cue reference initial catalog succeeds");
+        if (!reference)
+            return;
+        auto eligible = [&] {
+            return static_cast<std::uint32_t>(std::count_if(reference->clips.begin(),
+                reference->clips.end(), [&](const auto& entry) { return short_cue(entry.pcm); }));
+        };
+        bool failed = false;
+        for (const std::size_t limit : {32U, 128U})
+        {
+            if (!reference->truncated_by_max_clips || eligible() >= 2U)
+                break;
+            auto expanded = service.LoadLevelAudioClips(level, limit);
+            if (!expanded)
+            {
+                failed = true;
+                break;
+            }
+            reference = std::move(expanded);
+        }
+        const auto examined = static_cast<std::uint32_t>(reference->clips.size());
+        const auto eligible_count = eligible();
+        std::vector<MonoPcm16IR> retained;
+        for (const auto& entry : reference->clips)
+        {
+            if ((failed || (examined > 8U && eligible_count > 0U)) && !short_cue(entry.pcm))
+                continue;
+            if (retained.size() < 8U)
+                retained.push_back(entry.pcm);
+        }
+        Check(examined == expected_examined && eligible_count == expected_eligible &&
+                  reference->truncated_by_max_clips == expected_truncated && failed == expected_failed,
+            "cue reference reaches the expected checkpoint: " + std::string(level));
+        auto actual = service.LoadLevelAudioCues(level);
+        Check(actual.has_value(), "incremental cue discovery succeeds: " + std::string(level));
+        if (!actual)
+            return;
+        Check(actual->examined == examined && actual->eligible == eligible_count &&
+                  actual->truncated == reference->truncated_by_max_clips && actual->read_failed == failed,
+            "cue discovery preserves reference counts and flags: " + std::string(level));
+        Check(actual->clips == retained,
+            "cue discovery preserves ordered samples, rates and frame flags: " + std::string(level));
+        Check(actual->decoded == expected_decoded,
+            "cue discovery counts each successful decoder call once: " + std::string(level));
+    };
+    auto service = GameDataService::Open({.root = root});
+    Check(service.has_value(), "cue discovery service opens");
+    if (service)
+    {
+        compare(*service, "EMPTY", 0U, 0U, false, false, 0U);
+        compare(*service, "EIGHT", 8U, 0U, false, false, 8U);
+        compare(*service, "NINE", 9U, 0U, false, false, 9U);
+        compare(*service, "EXACT32", 32U, 0U, false, false, 32U);
+        compare(*service, "THIRTY3", 33U, 0U, false, false, 33U);
+        compare(*service, "EXACT128", 128U, 0U, false, false, 128U);
+        compare(*service, "CEILING", 128U, 0U, true, false, 128U);
+        compare(*service, "MIXED", 5U, 2U, false, false, 5U);
+        compare(*service, "TWOEARLY", 8U, 2U, true, false, 8U);
+        compare(*service, "TWOLATE", 32U, 2U, true, false, 32U);
+        compare(*service, "MANY", 20U, 10U, false, false, 20U);
+        compare(*service, "ONE", 33U, 1U, false, false, 33U);
+        compare(*service, "TOPPROBE", 10U, 2U, false, false, 10U);
+        compare(*service, "NESTPROB", 10U, 2U, false, false, 10U);
+        compare(*service, "QUIET", 8U, 0U, false, false, 8U);
+        compare(*service, "BEFORE", 9U, 1U, false, false, 9U);
+        compare(*service, "GAP", 9U, 1U, false, false, 9U);
+        compare(*service, "FAIL10", 8U, 1U, true, true, 10U);
+        compare(*service, "FAIL34", 32U, 0U, true, true, 34U);
+        CheckError(service->LoadLevelAudioCues("FAIL0"), GameDataErrorCode::DecodeFailed,
+            "cue discovery propagates initial decode failure");
+        CheckError(service->LoadLevelAudioCues("../NINE"), GameDataErrorCode::InvalidLevelCode,
+            "cue discovery rejects invalid level codes");
+        CheckError(service->LoadLevelAudioCues("ABSENT"), GameDataErrorCode::MissingRequiredFile,
+            "cue discovery propagates missing-level errors");
+        auto moved = std::move(*service);
+        CheckError(service->LoadLevelAudioCues("NINE"), GameDataErrorCode::ForeignService,
+            "moved-from service rejects cue discovery");
+        compare(moved, "NINE", 9U, 0U, false, false, 9U);
+    }
+    for (const auto maximum : {8U, 9U})
+    {
+        auto config = omega::content::GameDataServiceConfig{.root = root};
+        config.decode_limits.maximum_input_bytes = maximum * long_vag.size();
+        auto budget_service = GameDataService::Open(std::move(config));
+        Check(budget_service.has_value(), "cue discovery budget service opens");
+        if (budget_service)
+            compare(*budget_service, "NINE", maximum, 0U, maximum == 8U, maximum == 8U, maximum);
+    }
+    // The narrow pass can probe a quiet archive without reading its entire
+    // body. The wider pass must still pay for the body before the next VAG.
+    {
+        auto config = omega::content::GameDataServiceConfig{.root = root};
+        config.decode_limits.maximum_input_bytes = 8U * long_vag.size() + trailing.front().payload.size();
+        auto limited = GameDataService::Open(std::move(config));
+        Check(limited.has_value(), "quiet archive input budget fixture opens");
+        if (limited)
+        {
+            // With the clip first, expansion can decode one extra clip.
+            // Either ordering must roll back to the original eight.
+            compare(*limited, "BEFORE", 8U, 0U, true, true, 9U);
+            compare(*limited, "GAP", 8U, 0U, true, true, 8U);
+        }
+    }
+    // One directory item per loose file or HOG member, plus one item for
+    // each PCM header and each frame. Probe charges cannot be counted twice.
+    constexpr std::uint64_t long_items = 1U + 355U;
+    constexpr std::uint64_t short_items = 1U + 1U;
+    const auto item_boundary = [&](std::string_view level, std::uint64_t exact,
+                                   std::uint32_t length, std::uint32_t eligible) {
+        for (const bool shortfall : {true, false})
+        {
+            auto config = omega::content::GameDataServiceConfig{.root = root};
+            config.decode_limits.maximum_items = exact - (shortfall ? 1U : 0U);
+            auto limited = GameDataService::Open(std::move(config));
+            Check(limited.has_value(), "lookahead item boundary fixture opens");
+            if (limited)
+                compare(*limited, level, shortfall ? 8U : length, shortfall ? 0U : eligible,
+                    shortfall, shortfall, shortfall ? length - 1U : length);
+        }
+    };
+    item_boundary("NINE", 9U * (1U + long_items), 9U, 0U);
+    item_boundary("TOPPROBE", 8U * (1U + long_items) + 1U + 2U + 2U * short_items, 10U, 2U);
+    item_boundary("NESTPROB", 1U + 9U + 8U * long_items + 2U + 2U * short_items, 10U, 2U);
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    Check(!error, "cue discovery synthetic tree is removed");
+}
+
 void RunRichIsoLoaderTests(const std::int64_t nonce)
 {
     const std::string sentinel = "PrivateIsoOwnerVault";
@@ -4280,6 +4527,7 @@ int GameDataServiceFailureCount()
         omega::content::GameDataErrorCode::InvalidConfiguration,
         "an empty service configuration is rejected before filesystem access");
 
+    RunLevelAudioCueTests(nonce);
     RunRichIsoLoaderTests(nonce);
 
     std::filesystem::remove_all(root, error);

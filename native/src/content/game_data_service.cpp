@@ -3769,8 +3769,91 @@ std::expected<MountedModelInventory, GameDataError> GameDataService::InspectComm
     return *inventory;
 }
 
+bool IsShortLevelAudioCue(const asset::MonoPcm16IR& clip) noexcept
+{
+    // At most 0.45 seconds. The sample-rate product fits in 64 bits.
+    const auto rate = static_cast<std::uint64_t>(clip.sample_rate_hz);
+    return !clip.samples.empty() && clip.samples.size() <= rate * 9U / 20U;
+}
+
+// One request owns the decoder results and the state of the last successfully
+// completed window. No persistent cache or borrowed archive storage.
+struct GameDataService::CueSearch
+{
+    static constexpr std::size_t kRetain = 8U;
+    static constexpr std::size_t kLast = 128U;
+    static_assert(kRetain < kDefaultMaximumLevelAudioClips &&
+        kDefaultMaximumLevelAudioClips < kLast && kLast <= kHardMaximumLevelAudioClips);
+    LevelAudioCues value;
+    std::uint32_t prior_examined = 0;
+    std::uint32_t prior_eligible = 0;
+
+    void Accept(asset::MonoPcm16IR&& pcm)
+    {
+        ++value.examined;
+        const bool short_clip = IsShortLevelAudioCue(pcm);
+        value.eligible += short_clip;
+        // Preserve the first eight clips in a small or all-long catalog.
+        // Once a wider window has a candidate, only short clips can survive.
+        if (value.examined > kRetain && value.eligible != 0U)
+        {
+            if (value.examined == kRetain + 1U || (short_clip && value.eligible == 1U))
+                std::erase_if(value.clips, [](const auto& clip) { return !IsShortLevelAudioCue(clip); });
+            if (!short_clip)
+                return;
+        }
+        if (value.clips.size() < kRetain)
+            value.clips.push_back(std::move(pcm));
+    }
+
+    [[nodiscard]] bool Widen(std::size_t& limit) noexcept
+    {
+        if (value.eligible >= 2U || limit == kLast)
+            return false;
+        prior_examined = value.examined;
+        prior_eligible = value.eligible;
+        limit = limit == kRetain ? kDefaultMaximumLevelAudioClips : kLast;
+        return true;
+    }
+
+    void Rollback()
+    {
+        // Widening was permitted only with zero or one eligible predecessor.
+        // Stable order means that prefix is still available even after a
+        // successful extra decode followed by a malformed member.
+        std::erase_if(value.clips, [](const auto& clip) { return !IsShortLevelAudioCue(clip); });
+        value.clips.resize(prior_eligible);
+        value.examined = prior_examined;
+        value.eligible = prior_eligible;
+        value.truncated = true;
+        value.read_failed = true;
+    }
+};
+
+std::expected<LevelAudioCues, GameDataError> GameDataService::LoadLevelAudioCues(
+    const std::string_view level_code) const
+{
+    CueSearch search;
+    const auto catalog = ScanLevelAudio(level_code, CueSearch::kRetain, &search);
+    if (!catalog)
+    {
+        if (search.prior_examined == 0U)
+            return std::unexpected(catalog.error());
+        search.Rollback();
+    }
+    else
+        search.value.truncated = catalog->truncated_by_max_clips;
+    return std::move(search.value);
+}
+
 std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudioClips(
     const std::string_view level_code, const std::size_t max_clips) const
+{
+    return ScanLevelAudio(level_code, max_clips, nullptr);
+}
+
+std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::ScanLevelAudio(
+    const std::string_view level_code, std::size_t max_clips, CueSearch* const search) const
 {
     if (!impl_)
     {
@@ -4098,6 +4181,8 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
             return std::unexpected(DecodeFailure(
                 "unable to decode level audio clip", std::move(pcm.error())));
         }
+        if (search)
+            ++search->value.decoded;
 
         auto input_ok = consume_input(vag_bytes.size(), "level audio clip");
         if (!input_ok)
@@ -4138,6 +4223,11 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
         }
 
         total_output_bytes = next_output;
+        if (search)
+        {
+            search->Accept(std::move(*pcm));
+            return {};
+        }
         result.clips.push_back(LevelAudioClipEntry{
             .normalized_member_name = std::move(member_name),
             .pcm = std::move(*pcm),
@@ -4145,8 +4235,81 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
         return {};
     };
 
-    for (const auto& entry : *entries)
+    const auto at_limit = [&]() noexcept {
+        return (search ? search->value.examined : result.clips.size()) == max_clips;
+    };
+    const auto audio_archive = [](const std::string_view path) noexcept {
+        return path.ends_with(".HOG") && path != "TEX.HOG" &&
+            path != "MAPTEX.HOG" && path != "NPCTEX.HOG";
+    };
+    using Tail = std::span<const SortedArchiveEntries::value_type>;
+    // Probe only the unvisited suffix. A capped catalog has to establish
+    // truncation (or a probe error) even when the caller needs no more PCM.
+    const auto more_clips = [&](const std::size_t first_file,
+                                const archive::HogArchive* parent, const Tail members)
+        -> std::expected<bool, GameDataError> {
+        if (parent)
+        {
+            for (const auto& [name, member] : members)
+            {
+                if (name.ends_with(".VAG"))
+                    return true;
+                if (!name.ends_with(".HOG"))
+                    continue;
+                const auto more = probe_span_nested_hog_for_vag(parent->payload(*member));
+                if (!more || *more)
+                    return more;
+            }
+        }
+        for (std::size_t i = first_file; i < entries->size(); ++i)
+        {
+            const auto& entry = (*entries)[i];
+            if (!entry.game_path.starts_with(level_prefix) ||
+                entry.game_path.size() <= level_prefix.size())
+                continue;
+            if (auto item = consume_items(1U, "level audio directory entry"); !item)
+                return std::unexpected(item.error());
+            const auto path = std::string_view{entry.game_path}.substr(level_prefix.size());
+            if (path.ends_with(".VAG"))
+                return true;
+            if (!audio_archive(path))
+                continue;
+            const auto more = probe_top_level_hog_for_vag(entry);
+            if (!more || *more)
+                return more;
+        }
+        return false;
+    };
+    const auto finish_window = [&](const std::size_t first_file,
+                                   const archive::HogArchive* parent, const Tail members)
+        -> std::expected<bool, GameDataError> {
+        // Lookahead has its own item charges. On expansion the main walk
+        // now visits and charges those exact directory entries in order.
+        // Never refund any actual decode, archive or path work in the prefix.
+        const auto before_probe = total_items;
+        const auto more = more_clips(first_file, parent, members);
+        if (!more)
+            return std::unexpected(more.error());
+        if (*more && search && search->Widen(max_clips))
+        {
+            total_items = before_probe;
+            return false;
+        }
+        result.truncated_by_max_clips = *more;
+        return true;
+    };
+
+    for (std::size_t file = 0; file < entries->size(); ++file)
     {
+        if (at_limit())
+        {
+            const auto done = finish_window(file, nullptr, {});
+            if (!done)
+                return std::unexpected(done.error());
+            if (*done)
+                return result;
+        }
+        const auto& entry = (*entries)[file];
         if (!entry.game_path.starts_with(level_prefix) ||
             entry.game_path.size() <= level_prefix.size())
             continue;
@@ -4157,11 +4320,6 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
 
         if (relative_path.ends_with(".VAG"))
         {
-            if (result.clips.size() == max_clips)
-            {
-                result.truncated_by_max_clips = true;
-                return result;
-            }
             const std::uint64_t remaining_input =
                 limits.maximum_input_bytes - total_input_bytes;
             const std::uint64_t vag_read_cap = std::min({
@@ -4187,23 +4345,8 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
             continue;
         }
 
-        if (!relative_path.ends_with(".HOG") ||
-            relative_path == "TEX.HOG" || relative_path == "MAPTEX.HOG" ||
-            relative_path == "NPCTEX.HOG")
+        if (!audio_archive(relative_path))
             continue;
-
-        if (result.clips.size() == max_clips)
-        {
-            auto has_more = probe_top_level_hog_for_vag(entry);
-            if (!has_more)
-                return std::unexpected(has_more.error());
-            if (*has_more)
-            {
-                result.truncated_by_max_clips = true;
-                return result;
-            }
-            continue;
-        }
 
         if (limits.maximum_nesting_depth < 1U)
         {
@@ -4251,15 +4394,19 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
                 "unable to index level audio archive", sorted_entries.error()));
         }
 
-        for (const auto& [entry_name, hog_entry] : *sorted_entries)
+        for (std::size_t i = 0; i < sorted_entries->size(); ++i)
         {
+            if (at_limit())
+            {
+                const auto done = finish_window(file + 1U, &*hog, Tail{*sorted_entries}.subspan(i));
+                if (!done)
+                    return std::unexpected(done.error());
+                if (*done)
+                    return result;
+            }
+            const auto& [entry_name, hog_entry] = (*sorted_entries)[i];
             if (entry_name.ends_with(".VAG"))
             {
-                if (result.clips.size() == max_clips)
-                {
-                    result.truncated_by_max_clips = true;
-                    return result;
-                }
                 auto decoded = decode_vag_clip(
                     hog->payload(*hog_entry), relative_path + "/" + entry_name, 1U);
                 if (!decoded)
@@ -4270,18 +4417,6 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
                 continue;
 
             const auto nested_bytes = hog->payload(*hog_entry);
-            if (result.clips.size() == max_clips)
-            {
-                auto has_more = probe_span_nested_hog_for_vag(nested_bytes);
-                if (!has_more)
-                    return std::unexpected(has_more.error());
-                if (*has_more)
-                {
-                    result.truncated_by_max_clips = true;
-                    return result;
-                }
-                continue;
-            }
 
             if (limits.maximum_nesting_depth < 2U)
             {
@@ -4324,7 +4459,8 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudi
             {
                 if (!nested_name.ends_with(".VAG"))
                     continue;
-                if (result.clips.size() == max_clips)
+                // The next VAG itself proves the previous window truncated.
+                if (at_limit() && (!search || !search->Widen(max_clips)))
                 {
                     result.truncated_by_max_clips = true;
                     return result;

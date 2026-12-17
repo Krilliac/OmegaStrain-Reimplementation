@@ -3167,3 +3167,22 @@ presentation or mission parity. No local records or images are committed.
 The new nested application test also exposed excessive Debug stack usage.
 The host now replaces draw commands in place after validation. The scene
 fingerprint uses bounded heap buffers. See E-0188 and E-0189.
+
+## W47 · Avoid repeated audio decodes
+
+The mounted viewer calls `GameDataService::LoadLevelAudioCues`. A
+directory probe must still find another clip before the search widens.
+The next window continues at the same cursor, keeping the prefix charges
+for decoded inputs, output bytes and items. Only lookahead directory
+charges are replaced when the main traversal visits the same entries.
+
+`mounted_audio_decoded` counts successful decoder calls. The existing
+examined and eligible counters track the most recent complete window.
+If a later window fails, the decoded count may be larger. Only eligible
+clips from the earlier successful window remain available for binding.
+The general catalog API still honors the caller's requested cap.
+
+Both mount types retained the same samples and metadata as the prior
+catalog implementation. The measured reduction concerns decoder calls,
+not elapsed loading time. Digital mixing used a dummy output device and
+does not identify the original event associated with a sound. See E-0190.

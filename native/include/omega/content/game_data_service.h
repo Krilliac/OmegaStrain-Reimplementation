@@ -113,6 +113,22 @@ struct LevelAudioCatalogIR
     [[nodiscard]] bool operator==(const LevelAudioCatalogIR&) const = default;
 };
 
+// Owned viewer candidates. Examined/eligible/truncated describe only the last
+// successful window. Decoded also includes successful decodes in a later
+// window that failed. The two totals never count a clip twice.
+struct LevelAudioCues
+{
+    std::vector<asset::MonoPcm16IR> clips;
+    std::uint32_t examined = 0;
+    std::uint32_t eligible = 0;
+    std::uint32_t decoded = 0;
+    bool truncated = false;
+    bool read_failed = false;
+};
+
+// A duration filter for diagnostic playback. It assigns no event identity.
+[[nodiscard]] bool IsShortLevelAudioCue(const asset::MonoPcm16IR& clip) noexcept;
+
 enum class GameDataErrorCode
 {
     InvalidConfiguration,
@@ -295,7 +311,18 @@ public:
         std::string_view level_code,
         std::size_t max_clips = kDefaultMaximumLevelAudioClips) const;
 
+    // [any worker thread after Open; reentrant] Widen from 8 to 32 and 128
+    // only when more clips exist and fewer than two short cues were found.
+    // Retains at most eight clips. A failed expansion preserves the previous
+    // successful window's eligible cues. The initial failure stays an error.
+    [[nodiscard]] std::expected<LevelAudioCues, GameDataError> LoadLevelAudioCues(
+        std::string_view level_code) const;
+
 private:
+    struct CueSearch;
+    [[nodiscard]] std::expected<LevelAudioCatalogIR, GameDataError> ScanLevelAudio(
+        std::string_view level_code, std::size_t max_clips, CueSearch* search) const;
+
     // Opaque non-owning source identity. It follows the service implementation across moves but
     // cannot keep the service or its VFS alive.
     struct SourceBinding

@@ -259,6 +259,7 @@ struct Sandbox3DSnapshot
     bool uses_loaded_level_audio = false;
     std::uint32_t loaded_level_audio_clip_count = 0U;
     std::uint32_t mounted_audio_examined = 0U;
+    std::uint32_t mounted_audio_decoded = 0U;
     std::uint32_t mounted_audio_eligible = 0U;
     bool mounted_audio_truncated = false;
     bool mounted_audio_read_failed = false;
@@ -1019,6 +1020,7 @@ private:
         bool uses_loaded_level_audio = false;
         std::uint32_t loaded_level_audio_clip_count = 0U;
         std::uint32_t mounted_audio_examined = 0U;
+        std::uint32_t mounted_audio_decoded = 0U;
         std::uint32_t mounted_audio_eligible = 0U;
         bool mounted_audio_truncated = false;
         bool mounted_audio_read_failed = false;
