@@ -9563,8 +9563,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 command = {};
                 pointer = nullptr;
             }
+            // Explicit screenshot and recorded runs retain frame-indexed
+            // sampling. Normal interactive animation follows measured time.
+            const bool frame_indexed = screenshot_frame > 0 || capture_session || fixed_capture_step;
             UpdateRetailFrontEndPresentation(
-                command, mouse_press && !fire_pressed ? nullptr : pointer);
+                command, mouse_press && !fire_pressed ? nullptr : pointer,
+                frame_indexed ? std::nullopt : std::optional{elapsed});
         }
         else
         {
@@ -11059,6 +11063,7 @@ bool OmegaApp::TryAdoptRetailScreen(
         }
 
         retail_animation_tick_ = candidate_tick;
+        retail_animation_remainder_ = {};
         retail_screen_has_animation_ = candidate_has_animation;
         retail_nav_ = candidate;
         retail_composed_nav_ = candidate;
@@ -11142,7 +11147,8 @@ std::optional<std::uint32_t> OmegaApp::RetailButtonAtPointer(
 
 void OmegaApp::UpdateRetailFrontEndPresentation(
     const frontend::presentation::RetailFrontEndNavInput& input,
-    const PreviewPointerSample* const pointer) noexcept
+    const PreviewPointerSample* const pointer,
+    const std::optional<std::chrono::nanoseconds> elapsed) noexcept
 {
     if (!RetailPreviewActive() || !host_)
         return;
@@ -11192,8 +11198,34 @@ void OmegaApp::UpdateRetailFrontEndPresentation(
         const bool nav_unchanged = retail_front_end_ready_ &&
             retail_composed_nav_.has_value() &&
             *retail_composed_nav_ == candidate;
-        if (nav_unchanged && !retail_screen_has_animation_)
+        // This project clock shares the configured tick duration, never the
+        // gameplay accumulator. Slow frames may advance several ticks but
+        // compose only once. Fast frames retain fractional time without a
+        // second GPU upload unless input changes the displayed selection.
+        auto remainder = retail_animation_remainder_;
+        std::uint64_t steps = 1U;
+        if (elapsed)
         {
+            const auto config = frame_scheduler_->Snapshot().config;
+            const auto delta = std::clamp(*elapsed, std::chrono::nanoseconds::zero(),
+                config.max_frame_delta);
+            // The validated step and maximum delta bound the sum, even for
+            // an extreme host timestamp or a suspended window.
+            const auto total = remainder + delta;
+            steps = static_cast<std::uint64_t>(total / config.simulation_step);
+            remainder = total % config.simulation_step;
+        }
+        constexpr auto last_tick = std::numeric_limits<std::uint32_t>::max();
+        const auto candidate_tick = retail_animation_tick_ +
+            static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                steps, last_tick - retail_animation_tick_));
+        if (candidate_tick == last_tick)
+            remainder = {};
+        if (nav_unchanged &&
+            (!retail_screen_has_animation_ || candidate_tick == retail_animation_tick_))
+        {
+            if (retail_screen_has_animation_)
+                retail_animation_remainder_ = remainder;
             explicit_attempt = false;
             if (load_attempt_failed)
                 log_->Warning(
@@ -11204,7 +11236,6 @@ void OmegaApp::UpdateRetailFrontEndPresentation(
         frontend::presentation::RetailFrontEndPresentOutcome outcome =
             frontend::presentation::RetailFrontEndPresentOutcome::
                 BundleUnavailable;
-        std::uint32_t candidate_tick = retail_animation_tick_;
         bool candidate_has_animation = false;
         if (const auto* const candidate_bundle =
                 CachedRetailBundleForScreen(candidate.screen))
@@ -11215,13 +11246,6 @@ void OmegaApp::UpdateRetailFrontEndPresentation(
             if (candidate.selected < buttons.size())
                 selected_identifier = buttons[candidate.selected].identifier;
 
-            // One tick per rendered preview frame is an explicit PROJECT
-            // experimental cadence. It commits only if publication succeeds.
-            candidate_tick =
-                retail_animation_tick_ ==
-                    std::numeric_limits<std::uint32_t>::max()
-                ? retail_animation_tick_
-                : retail_animation_tick_ + 1U;
             outcome = ComposeRetailScreenPresentation(*candidate_bundle,
                 selected_identifier, candidate_tick,
                 candidate_has_animation);
@@ -11233,6 +11257,8 @@ void OmegaApp::UpdateRetailFrontEndPresentation(
         if (commit.commit)
         {
             retail_animation_tick_ = candidate_tick;
+            retail_animation_remainder_ = candidate_has_animation
+                ? remainder : std::chrono::nanoseconds{};
             retail_screen_has_animation_ = candidate_has_animation;
             retail_nav_ = commit.nav;
             retail_composed_nav_ = commit.nav;

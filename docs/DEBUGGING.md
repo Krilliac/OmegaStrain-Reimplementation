@@ -221,6 +221,18 @@ the counts because submitted triangles may be transparent or covered.
 
 ### Compare serial and parallel menu rendering
 
+The interactive preview advances its animation according to elapsed time.
+One animation tick uses the configured simulation step duration. The preview
+keeps its own fractional remainder, independent of simulation progress.
+It limits a single elapsed interval to the configured maximum frame delta.
+It can skip drawing a duplicate texture between ticks or draw the latest
+tick after a slow frame. Navigation can still change the image immediately.
+
+An explicit `--screenshot-frame` run samples one tick per rendered preview
+frame for repeatable comparisons. Recorded runs also keep frame-indexed
+sampling. Taking an F12 screenshot during ordinary play leaves the live
+clock alone. Neither timing policy establishes the original console rate.
+
 Capture the same menu frame twice, once with `--set=jobs.worker_count=1`
 and once at the default worker count. For the constrained queue check, pass
 `--set=jobs.worker_count=2 --set=jobs.max_pending_jobs=1`. Use a new private

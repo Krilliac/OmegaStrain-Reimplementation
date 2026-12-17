@@ -99,8 +99,8 @@ struct RetailFrontEndFrameDiagnostics final
 // place of the frame-0 base values. Tick 0 (the default) reproduces the static
 // frame-0 screen exactly; a node with no tracks is unaffected at any tick. The
 // caller owns the live->authored tick mapping (this boundary assigns no rate);
-// the app's current one-tick-per-rendered-frame mapping is experimental PROJECT
-// policy, not a recovered retail cadence.
+// interactive preview uses elapsed time at the configured step duration.
+// Frame-indexed captures retain one tick per render. Both are project policies.
 // The walk is FAIL-SOFT: a node
 // whose declared texture member is not resolvable draws untextured (vertex colors
 // only); an out-of-range vertex index, a non-finite transform/projection/colour,

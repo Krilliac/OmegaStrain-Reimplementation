@@ -109,9 +109,10 @@ struct OmegaAppTestAccess final
 
     static void UpdateRetailFrontEndPresentation(OmegaApp& app,
         const frontend::presentation::RetailFrontEndNavInput& input,
-        const PreviewPointerSample* pointer = nullptr) noexcept
+        const PreviewPointerSample* pointer = nullptr,
+        const std::optional<std::chrono::nanoseconds> elapsed = std::nullopt) noexcept
     {
-        app.UpdateRetailFrontEndPresentation(input, pointer);
+        app.UpdateRetailFrontEndPresentation(input, pointer, elapsed);
     }
 
     [[nodiscard]] static frontend::presentation::RetailFrontEndNavState RetailNav(
@@ -189,6 +190,14 @@ struct OmegaAppTestAccess final
         app.retail_front_end_texture_ = runtime::RenderTextureHandle{};
     }
 
+    static void ForceStaleRetailTextureGeneration(OmegaApp& app) noexcept
+    {
+        // Keep the preview active, but make the pool reject the actual update.
+        auto& generation = app.retail_front_end_texture_.generation;
+        generation = generation == std::numeric_limits<std::uint64_t>::max()
+            ? generation - 1U : generation + 1U;
+    }
+
     static void RestoreRetailTextureInvariant(
         OmegaApp& app, const runtime::RenderTextureHandle texture) noexcept
     {
@@ -259,6 +268,24 @@ struct OmegaAppTestAccess final
         const OmegaApp& app) noexcept
     {
         return app.retail_animation_tick_;
+    }
+
+    [[nodiscard]] static runtime::FrameSchedulerConfig FrameConfig(
+        const OmegaApp& app) noexcept
+    {
+        return app.frame_scheduler_->Snapshot().config;
+    }
+
+    [[nodiscard]] static std::chrono::nanoseconds RetailAnimationRemainder(
+        const OmegaApp& app) noexcept
+    {
+        return app.retail_animation_remainder_;
+    }
+
+    static void OverrideNextRunElapsed(
+        OmegaApp& app, const std::chrono::nanoseconds elapsed) noexcept
+    {
+        app.next_run_elapsed_override_for_testing_ = elapsed;
     }
 
     [[nodiscard]] static simulation::SimulationState Simulation(
@@ -731,6 +758,116 @@ void CheckAnimatedRetailFrameTextureReuse()
                 "repeated UpdateRetailFrontEndPresentation ticks update the resident texture in place");
         }
     }
+}
+
+void CheckElapsedRetailAnimation()
+{
+    using namespace std::chrono;
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "diagnostic host starts for elapsed menu animation coverage");
+    if (!app)
+        return;
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, omega::content::FrontEndScreenKey::Title, MakeAnimatedOpacityBundle());
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+    Check(OmegaAppTestAccess::RetailPreviewActive(*app) &&
+              OmegaAppTestAccess::RetailScreenHasAnimation(*app),
+        "elapsed animation fixture publishes an animated menu");
+    if (!OmegaAppTestAccess::RetailPreviewActive(*app))
+        return;
+
+    const auto config = OmegaAppTestAccess::FrameConfig(*app);
+    const auto step = config.simulation_step;
+    // Subtract the first half instead of assuming an even nanosecond step.
+    const auto first_half = step / 2;
+    const auto second_half = step - first_half;
+    const auto initial_tick = OmegaAppTestAccess::RetailAnimationTick(*app);
+    const auto initial_gpu = OmegaAppTestAccess::Gpu(*app);
+    const auto texture = OmegaAppTestAccess::RetailFrontEndTexture(*app);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, first_half);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == first_half &&
+              OmegaAppTestAccess::Gpu(*app).successful_updates == initial_gpu.successful_updates,
+        "the first split half retains elapsed time without advancing or updating the GPU");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, second_half);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 1U &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == nanoseconds::zero() &&
+              OmegaAppTestAccess::Gpu(*app).successful_updates == initial_gpu.successful_updates + 1U,
+        "two precisely split halves advance one animation tick and publish once");
+
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, step * 3);
+    const auto after_three = OmegaAppTestAccess::Gpu(*app);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 4U &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == nanoseconds::zero() &&
+              after_three.successful_updates == initial_gpu.successful_updates + 2U,
+        "a three-step elapsed interval advances three animation ticks with one publication");
+
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, first_half);
+    const auto before_nonpositive = OmegaAppTestAccess::Gpu(*app);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, nanoseconds::zero());
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, nanoseconds{-1});
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, nanoseconds::min());
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 4U &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == first_half &&
+              OmegaAppTestAccess::Gpu(*app).successful_updates == before_nonpositive.successful_updates,
+        "zero and negative elapsed preserve a pending half-step without publication");
+
+    OmegaAppTestAccess::ForceStaleRetailTextureGeneration(*app);
+    Check(OmegaAppTestAccess::RetailPreviewActive(*app),
+        "a stale nonzero texture generation reaches the GPU publication path");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, {}, nullptr, step + second_half);
+    OmegaAppTestAccess::RestoreRetailTextureInvariant(*app, texture);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 4U &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == first_half &&
+              OmegaAppTestAccess::Gpu(*app).successful_updates == before_nonpositive.successful_updates,
+        "failed GPU publication preserves the tick and the preexisting elapsed remainder");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, second_half);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 5U &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == nanoseconds::zero() &&
+              OmegaAppTestAccess::Gpu(*app).successful_updates == before_nonpositive.successful_updates + 1U,
+        "recovery completes the preserved half-step without retaining rejected elapsed time");
+
+    const auto before_clamp = OmegaAppTestAccess::Gpu(*app);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, nanoseconds::max());
+    const auto clamped_ticks = static_cast<std::uint32_t>(config.max_frame_delta / step);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 5U + clamped_ticks &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == config.max_frame_delta % step &&
+              OmegaAppTestAccess::Gpu(*app).successful_updates == before_clamp.successful_updates + 1U,
+        "maximum elapsed clamps to the scheduler frame limit and publishes once");
+
+    OmegaAppTestAccess::SetRetailAnimationTick(*app, std::numeric_limits<std::uint32_t>::max() - 1U);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, step * 3);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == std::numeric_limits<std::uint32_t>::max(),
+        "a multi-step animation interval saturates at UINT32_MAX without wrapping");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, step);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == std::numeric_limits<std::uint32_t>::max(),
+        "further elapsed time keeps the saturated animation tick");
+    const auto final_gpu = OmegaAppTestAccess::Gpu(*app);
+    Check(OmegaAppTestAccess::RetailFrontEndTexture(*app) == texture &&
+              final_gpu.successful_uploads == initial_gpu.successful_uploads &&
+              final_gpu.successful_releases == initial_gpu.successful_releases &&
+              final_gpu.textures == initial_gpu.textures,
+        "elapsed animation retains the resident texture without uploads or releases");
+}
+
+void CheckRunPropagatesRetailAnimationElapsed()
+{
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "diagnostic host starts for Run menu elapsed propagation");
+    if (!app)
+        return;
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, omega::content::FrontEndScreenKey::Title, MakeAnimatedOpacityBundle());
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+    const auto initial_tick = OmegaAppTestAccess::RetailAnimationTick(*app);
+    const auto step = OmegaAppTestAccess::FrameConfig(*app).simulation_step;
+    OmegaAppTestAccess::OverrideNextRunElapsed(*app, step * 3);
+    const auto run = app->Run(1);
+    Check(run && run->rendered_frames == 1 &&
+              OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 3U &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == std::chrono::nanoseconds::zero(),
+        "Run propagates its measured elapsed override to the animated menu");
 }
 
 void CheckRetailNavigationCommitsOnlyAfterPublication()
@@ -1249,6 +1386,8 @@ void CheckBoundaryAfterMovie()
 int main()
 {
     CheckAnimatedRetailFrameTextureReuse();
+    CheckElapsedRetailAnimation();
+    CheckRunPropagatesRetailAnimationElapsed();
     CheckRetailNavigationCommitsOnlyAfterPublication();
     CheckRetailPointerNavigation();
     CheckStartScreenOverrideIsTransactional();

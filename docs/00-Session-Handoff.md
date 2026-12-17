@@ -2930,3 +2930,22 @@ a direct click on a different row and Enter to return. The virtual pad
 test entered inspection, moved the selection, cancelled, loaded a level,
 returned to clean scenery and resumed simulation. Both sequences matched
 across ISO and directory mounts. Physical gamepad testing remains open.
+
+## Wave 33 mounted mixer verification (2026-12-17)
+
+A private input check fired once per level, then sampled 29 more idle steps.
+Both sources mixed 432,000 stereo frames over the 18 trials, with nonzero
+output on each level and matching deterministic counters. Sixteen levels had
+bound short clips. LORELEI and YEMEN2 used project fallback cues. The real-time
+stream processed commands in all trials with a dummy device. These counters
+do not establish physical audibility or identify an intended game event.
+
+## Wave 34 interactive menu timing (E-0176, 2026-12-17)
+
+The old preview tied animation progress to the number of rendered frames.
+The [interactive clock](DEBUGGING.md#compare-serial-and-parallel-menu-rendering)
+now uses elapsed time. This is a project setting and does not assert a
+recovered source rate. Explicit screenshot runs keep their earlier sampling
+behavior. The nine images from the mounted navigation sequence remained
+identical after the change. F12 captures taken between animation ticks
+also matched across both sources and worker counts.

@@ -678,7 +678,8 @@ private:
     // throws.
     void UpdateRetailFrontEndPresentation(
         const frontend::presentation::RetailFrontEndNavInput& input,
-        const PreviewPointerSample* pointer = nullptr) noexcept;
+        const PreviewPointerSample* pointer = nullptr,
+        std::optional<std::chrono::nanoseconds> elapsed = std::nullopt) noexcept;
     // [game/main/render thread; no concurrent use] Atomically rebuilds fixed CPU
     // texture fallback/overlay commands and, when a scene is resident, the
     // environment-plus-actor mesh commands for the final post-step position.
@@ -1505,11 +1506,12 @@ private:
     runtime::RenderDrawList retail_front_end_draw_list_;
     bool retail_front_end_ready_ = false;
     // The first successful compose creates the resident texture; subsequent
-    // candidate frames update it in place. One animation tick per rendered frame
-    // is PROJECT preview cadence, not an observed retail timing claim.
+    // candidate frames update it in place. Interactive timing uses a private
+    // remainder independent of the paused gameplay clock.
     runtime::RenderTextureHandle retail_front_end_texture_;
     bool retail_front_end_texture_valid_ = false;
     std::uint32_t retail_animation_tick_ = 0U;
+    std::chrono::nanoseconds retail_animation_remainder_{};
     bool retail_screen_has_animation_ = false;
     // Three-screen preview navigation. Navigation and composed navigation remain
     // equal whenever the preview is active; both commit only after publication.
