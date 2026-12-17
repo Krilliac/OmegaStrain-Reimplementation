@@ -203,6 +203,22 @@ neutral fallback shading. The optional `scene.audio` section records examined,
 eligible and bound clips, truncation and read failure status. A truncated
 audio search can still supply usable cues. See [level details](PC-Controls.md#read-level-details).
 
+### Inspect decoded menu geometry
+
+Use the [menu preview](PC-Controls.md#navigate-the-decoded-menu-preview) with
+`OPENOMEGA_FRONTEND_TRACE=1` in the launch environment. Remove the variable
+afterward to stop per-frame logging. The `frontend-trace` line separates
+text, geometry and rejected triangles. The `alt_plane` count is included in
+`ie_tris`. It measures triangles from nodes that would otherwise collapse
+to a single horizontal line under the default projection.
+
+The renderer decides once per visual node after applying the current
+animation and parent transforms. Only when every transformed Z is identical
+and Y varies does it project with Y as the vertical axis. Mixed geometry
+keeps its original projection. The ordinary index, finite value, triangle
+area and sample budget checks still apply. Compare actual frames as well as
+the counts because submitted triangles may be transparent or covered.
+
 ### Count model containers without exporting data
 
 Use the same data root as the capture command. The two commands below read

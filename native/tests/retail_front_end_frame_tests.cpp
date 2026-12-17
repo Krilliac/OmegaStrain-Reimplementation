@@ -450,6 +450,40 @@ void Check(const bool condition, const std::string_view message)
     };
 }
 
+// Synthetic geometry for the project-owned alternate-plane rule; these are not
+// retail-format fixtures. The asymmetric Z interval distinguishes Y/Z selection
+// and the existing bridge's +1 from the alternate projection's 224-Z policy.
+[[nodiscard]] FrontendVisualNodeIR MakeAlternatePlaneQuad(
+    const FrontendColorRgba8IR color)
+{
+    auto node = MakeQuad("XZ_PANEL", 40.0F, 20.0F, color);
+    node.positions = {
+        Float3IR{.x = -40.0F, .y = 7.0F, .z = 20.0F},
+        Float3IR{.x = 40.0F, .y = 7.0F, .z = 20.0F},
+        Float3IR{.x = 40.0F, .y = 7.0F, .z = 60.0F},
+        Float3IR{.x = -40.0F, .y = 7.0F, .z = 60.0F},
+    };
+    return node;
+}
+
+[[nodiscard]] FrontEndScreenBundle MakePlaneRuleBundle(
+    std::vector<FrontendVisualNodeIR> children,
+    const FrontendColorRgba8IR root_color)
+{
+    auto root = MakeQuad("ROOT_root", 320.0F, 224.0F, root_color);
+    root.children = std::move(children);
+    auto scope = FrontEndScreenBundleTestAccess::MakeScope(
+        omega::asset::FrontendVisualDocumentIR{.root = std::move(root)},
+        FrontEndVisualScope::ResourceSet{"ROOT_root"},
+        FrontEndVisualScope::TextureMap{});
+    FrontEndScreenBundle::VisualScopeMap scopes;
+    scopes.emplace("TITLE", std::move(scope));
+    return FrontEndScreenBundleTestAccess::MakeBundle(FrontEndScreenKey::Title,
+        omega::asset::FrontendWidgetDocumentIR{.root = MakeWidget("ROOT")},
+        "TITLE", std::move(scopes),
+        RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+}
+
 struct PlacedChildOptions final
 {
     bool visible_child = true;
@@ -1040,6 +1074,131 @@ int main()
         Check(degenerate_center[0U] > 150U && degenerate_center[1U] < 110U &&
                   degenerate_center[2U] < 110U,
             "valid geometry still renders when a degenerate triangle is present");
+    }
+
+    // Whole-node plane choice recovers an XZ quad without changing an XY sibling.
+    {
+        auto sibling = MakeQuad("XY_SIBLING", 20.0F, 15.0F, child_color);
+        sibling.transform_values = TranslationTransform(120.0F, 0.0F, 0.0F);
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({MakeAlternatePlaneQuad(child_color),
+                                    std::move(sibling)}, root_color),
+            {}, &diagnostics);
+        Check(frame.has_value(), "alternate-plane quad and XY sibling compose");
+        if (frame)
+        {
+            const std::array<std::uint8_t, 4U> foreground{220U, 60U, 55U, 255U};
+            const std::array<std::uint8_t, 4U> background{20U, 40U, 60U, 255U};
+            Check(Pixel(*frame, 320U, 180U) == foreground &&
+                      Pixel(*frame, 280U, 180U) == foreground &&
+                      Pixel(*frame, 360U, 180U) == background,
+                "XZ quad uses 320+X with half-open horizontal coverage");
+            Check(Pixel(*frame, 320U, 164U) == foreground &&
+                      Pixel(*frame, 320U, 163U) == background &&
+                      Pixel(*frame, 320U, 203U) == foreground &&
+                      Pixel(*frame, 320U, 204U) == background,
+                "XZ quad uses 224-Z without importing the bridge vertical offset");
+            Check(Pixel(*frame, 440U, 223U) == foreground &&
+                      Pixel(*frame, 440U, 180U) == background,
+                "ordinary XY sibling keeps its canonical projection");
+        }
+        Check(diagnostics.ie_triangles_emitted == 6U &&
+                  diagnostics.alternate_plane_triangles == 2U &&
+                  diagnostics.triangles_skipped_degenerate == 0U,
+            "only the two recovered node triangles count as alternate-plane emissions");
+    }
+
+    // Classification follows the accumulated transform, not local source axes.
+    {
+        FrontendVisualNodeIR parent{
+            .identifier = "ROTATED_PARENT",
+            // Exact +90-degree rotation about X and translation by -120 in X.
+            .transform_values = {1, 0, 0, 0, 0, 1, 0, -1, 0, -120, 0, 0},
+        };
+        auto child = MakeQuad("ROTATED_XY", 30.0F, 40.0F, child_color);
+        child.transform_values = TranslationTransform(20.0F, 0.0F, 0.0F);
+        parent.children.push_back(std::move(child));
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({std::move(parent)}, root_color), {}, &diagnostics);
+        Check(frame.has_value(), "XY child rotated into XZ through its parent composes");
+        if (frame)
+        {
+            Check(Pixel(*frame, 220U, 200U)[0U] == 220U &&
+                      Pixel(*frame, 220U, 250U)[0U] == 220U &&
+                      Pixel(*frame, 320U, 200U)[0U] == 20U,
+                "alternate projection retains parent rotation and child translation");
+        }
+        Check(diagnostics.alternate_plane_triangles == 2U &&
+                  diagnostics.ie_triangles_emitted == 4U,
+            "an empty parent does not count as alternate geometry");
+    }
+
+    // An edge-on subset cannot select a different plane for individual triangles
+    // when another part of the same node has varying transformed Z.
+    {
+        auto canonical = MakeQuad("MIXED", 25.0F, 20.0F, child_color);
+        canonical.transform_values = TranslationTransform(120.0F, 0.0F, 0.0F);
+        const auto reference = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({canonical}, root_color));
+        auto mixed = canonical;
+        const auto edge_on = MakeAlternatePlaneQuad(child_color);
+        mixed.positions.insert(mixed.positions.end(),
+            edge_on.positions.begin(), edge_on.positions.end());
+        for (auto triangle : edge_on.triangles)
+        {
+            for (auto& index : triangle.position_indices)
+                index = static_cast<std::uint16_t>(index + 4U);
+            mixed.triangles.push_back(triangle);
+        }
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({std::move(mixed)}, root_color), {}, &diagnostics);
+        Check(frame && reference && frame->pixels == reference->pixels,
+            "mixed-plane node preserves canonical triangles and does not salvage edge-on subset");
+        Check(diagnostics.alternate_plane_triangles == 0U &&
+                  diagnostics.ie_triangles_emitted == 4U &&
+                  diagnostics.triangles_skipped_degenerate == 2U,
+            "mixed-plane node skips exactly its two collapsed triangles");
+
+        // Nonflat depth is deliberately ignored by the existing painter policy.
+        canonical.positions[0U].z = -80.0F;
+        canonical.positions[1U].z = 90.0F;
+        canonical.positions[2U].z = 120.0F;
+        const auto nonflat = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({std::move(canonical)}, root_color), {}, &diagnostics);
+        Check(nonflat && reference && nonflat->pixels == reference->pixels &&
+                  diagnostics.alternate_plane_triangles == 0U,
+            "nonflat node keeps existing XY projection and painter depth behavior");
+    }
+
+    // Alternate selection cannot make a true line rasterizable, or turn invalid
+    // indices into emitted triangles. Diagnostics count only successful appends.
+    {
+        auto line = MakeAlternatePlaneQuad(child_color);
+        for (auto& position : line.positions)
+            position.x = position.z - 40.0F;
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto line_frame = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({std::move(line)}, root_color), {}, &diagnostics);
+        const auto reference = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({}, root_color));
+        Check(line_frame && reference && line_frame->pixels == reference->pixels &&
+                  diagnostics.alternate_plane_triangles == 0U &&
+                  diagnostics.triangles_skipped_degenerate == 2U,
+            "a collinear XZ node remains skipped and emits no alternate triangles");
+
+        auto malformed = MakeAlternatePlaneQuad(child_color);
+        malformed.triangles[0U].position_indices[0U] = 99U;
+        malformed.triangles[1U].uv_indices[0U] = 99U;
+        const auto malformed_frame = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({std::move(malformed)}, root_color), {}, &diagnostics);
+        Check(malformed_frame && reference &&
+                  malformed_frame->pixels == reference->pixels &&
+                  diagnostics.alternate_plane_triangles == 0U &&
+                  diagnostics.triangles_skipped_out_of_range == 2U,
+            "alternate plane selection preserves position and UV index validation");
     }
 
     // Phase 2: the GUI text pass emits atlas-textured glyph quads for a Text

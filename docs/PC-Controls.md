@@ -166,9 +166,10 @@ cursor leaves keyboard selection alone. F10 exits.
 
 The preview opens New Agent and Load Agent from the title. Options can be
 highlighted but has no destination. The subpages show the decoded layout.
-They do not create an agent or load a save. Some backgrounds and the character
-view remain incomplete. Recorded runs retain logical navigation without
-event-specific mouse positioning.
+They do not create an agent or load a save. The preview now displays the
+decoded backdrop, interface panels and control icons. Layer order and the
+character view remain incomplete. Recorded runs retain logical navigation
+without event-specific mouse positioning.
 
 ## Keep a private profile
 

@@ -2827,3 +2827,17 @@ within the duration limit. Reads succeeded on both sources. The fixed-time
 images still match those from Wave 23. These results demonstrate local data
 handling and mixer bindings. The intended sound for each action and audible
 output through a physical device are unverified.
+
+## Wave 26 decoded menu planes (E-0169, 2026-12-17)
+
+The previous title preview submitted 12 of 270 visual triangles. The other
+258 collapsed to zero area. The [projection check](DEBUGGING.md#inspect-decoded-menu-geometry)
+restored those triangles without changing the default plane for unrelated
+geometry. All three screens now show disc-backed scenery, panels and button
+icons. Source comparisons matched at frame 12 and across the eight input
+actions. Layer ordering, missing dynamic text, the character display and
+subpage actions remain open.
+
+A virtual SDL gamepad on a mounted level exercised the free camera toggle,
+movement and yaw. Detaching it while moving produced no further drift in
+the following 60-frame interval. Physical controller testing remains open.

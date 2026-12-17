@@ -258,6 +258,28 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
     return has_contextual_claim;
 }
 
+// The same screen can contain flat visual nodes in two perpendicular planes.
+// Decide after the widget, visual and animation transforms, before projection.
+// An isolated edge-on triangle in a non-flat node must remain edge-on.
+[[nodiscard]] bool UsesAlternateVisualPlane(const AffineTransform12& world,
+    const std::span<const asset::Float3IR> positions) noexcept
+{
+    if (positions.size() < 3U)
+        return false;
+    const auto first = TransformPoint(world, positions.front());
+    if (!first)
+        return false;
+    bool other_axis_varies = false;
+    for (const auto& position : positions.subspan(1U))
+    {
+        const auto point = TransformPoint(world, position);
+        if (!point || point->z != first->z)
+            return false;
+        other_axis_varies |= point->y != first->y;
+    }
+    return other_axis_varies;
+}
+
 void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
     const asset::FrontendVisualNodeIR& node,
     const AffineTransform12& parent_world, const std::uint32_t depth,
@@ -322,6 +344,8 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
     if (node.texture_member)
         texture = scope.FindTexture(*node.texture_member);
 
+    const bool alternate_plane = !node.triangles.empty() &&
+        UsesAlternateVisualPlane(*world, *effective_positions);
     for (const auto& source_triangle : node.triangles)
     {
         RetailFrontEndRasterTriangle triangle{.texture = texture};
@@ -345,7 +369,7 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
                 break;
             }
 
-            const auto transformed = TransformPoint(
+            auto transformed = TransformPoint(
                 *world, (*effective_positions)[position_index]);
             if (!transformed)
             {
@@ -354,6 +378,9 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
                     ++diag->triangles_skipped_non_finite;
                 break;
             }
+            // Keep the accumulated matrix intact for siblings and descendants.
+            if (alternate_plane)
+                std::swap(transformed->y, transformed->z);
             const auto projected = ProjectInterfaceElementPoint(*transformed);
             if (!projected)
             {
@@ -407,7 +434,11 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
         if (!budget.TryAppend(out, std::move(triangle)))
             return;
         if (diag != nullptr)
+        {
             ++diag->ie_triangles_emitted;
+            if (alternate_plane)
+                ++diag->alternate_plane_triangles;
+        }
     }
 
     for (const auto& child : node.children)
@@ -881,16 +912,9 @@ RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
     if (scope == nullptr || root_visual == nullptr)
         return std::unexpected(RetailFrontEndFrameError::MissingRootVisualBinding);
 
-    // The retail IE positions carry screen-horizontal in X, screen-VERTICAL in Y,
-    // and depth in Z. ProjectInterfaceElementPoint expects an already-bridged point
-    // (screen-vertical in Z, depth in Y): project(x,y,z) = (320+x, 224-z, ...).
-    // kInterfaceElementAxisBridge performs exactly that IE->raster axis swap
-    // ((x,y,z)->(x,z,y+1)), so project o bridge = (320+x, 223-y, depth-from-z) --
-    // the natural convention. It is applied OUTERMOST and exactly once here.
-    // ComposeAffineTransforms(parent, local) = parent*local, so placing the
-    // bridge at the root keeps it outermost through both widget and IE transform
-    // chains. Applying it twice, or not at all, collapses flat menu geometry and
-    // the raster kernel rejects the resulting degenerate triangles.
+    // Apply the default IE (X,Y) to raster (X,Z) bridge once above both
+    // transform chains. The alternate vertical axis for a flat node is a
+    // local projection choice and never changes this hierarchy.
     const AffineTransform12 binding_transform{
         .column_vectors = root_widget.binding->transform_values,
     };

@@ -11088,6 +11088,7 @@ OmegaApp::ComposeRetailScreenPresentation(
             "frontend-trace nodes=" +
                 std::to_string(diagnostics.visual_nodes_visited) +
                 " ie_tris=" + std::to_string(diagnostics.ie_triangles_emitted) +
+                " alt_plane=" + std::to_string(diagnostics.alternate_plane_triangles) +
                 " skip_oob=" +
                 std::to_string(diagnostics.triangles_skipped_out_of_range) +
                 " skip_nonfinite=" +

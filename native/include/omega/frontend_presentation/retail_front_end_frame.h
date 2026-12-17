@@ -65,6 +65,8 @@ struct RetailFrontEndFrameDiagnostics final
     std::uint32_t total_triangles = 0U;
     std::uint32_t frame_width = 0U;
     std::uint32_t frame_height = 0U;
+    // Subset of ie_triangles_emitted from nodes flat in the default projection.
+    std::uint32_t alternate_plane_triangles = 0U;
 };
 
 // [any thread; stateless/reentrant] Composes one decoded front-end screen into a
@@ -76,9 +78,11 @@ struct RetailFrontEndFrameDiagnostics final
 // sibling handling, the IE-vs-GUI lane order, and submission-ordinal painter
 // depth are bounded experimental PROJECT policies; the public evidence does not
 // establish the complete retail interleave or render order. The fixed IE->raster
-// axis bridge is applied outermost and exactly once so screen vertical comes
-// from IE Y and depth from IE Z. Projected Z is deliberately not used as a depth
-// key because decoded IE Z is not bounded to raster depth.
+// axis bridge is applied outermost and exactly once. By default IE Y supplies
+// screen vertical. If every transformed point in a node has the same projected
+// height and the other vertical plane varies, the whole node uses that plane.
+// This preview policy leaves mixed geometry on the default projection.
+// Submission order supplies depth because IE depth may exceed raster bounds.
 //
 // After the IE geometry, a GUI text pass (Phase 2) walks the widget tree and
 // emits textured glyph quads for visible Text/Button widgets -- string resolved
