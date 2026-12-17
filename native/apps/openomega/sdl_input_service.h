@@ -21,14 +21,17 @@ class SdlPlatformService;
 
 // Main-thread modal policy and value-only editor command results. They own no
 // resources and remain valid after the event queue has been drained.
-enum class ControlsInputMode { Disabled, Gameplay, Browsing, Capturing, Checkpoint };
+enum class ControlsInputMode
+{
+    Disabled, Gameplay, Browsing, Capturing, Checkpoint, MovieBrowser, TitleBrowsing,
+};
 
 // Value-only main-thread modal result; freely copyable/movable, owns no resources.
 enum class CheckpointCommand { None, Open, Save, Load, Cancel };
 enum class ControlsCommand
 {
     None, Open, Close, Previous, Next, OtherColumn, OtherSlot, Capture, Clear, Save, Defaults,
-    Cancel, Bind, Unsupported,
+    Cancel, Bind, Unsupported, Movies, MoviePagePrevious, MoviePageNext,
 };
 
 // Value-owned, freely copyable/movable sample; no resource or thread affinity.
@@ -45,7 +48,8 @@ struct InputPumpResult
 {
     // Opt-in, current-pump only: latest motion or the first profile Fire press.
     std::optional<PreviewPointerSample> preview_pointer;
-    // Browsing only: latest valid motion or first physical left press. A press
+    // Browsing, TitleBrowsing and MovieBrowser only. Latest motion or first physical press.
+    // A press
     // shares first-command-wins ordering with keyboard/controller commands;
     // zero dimensions preserve an invalid press as a consumed miss.
     std::optional<PreviewPointerSample> controls_pointer;
@@ -141,6 +145,9 @@ public:
     // Checkpoint opening is opt-in Gameplay only. Checkpoint mode suppresses
     // gameplay for the entire pump and resolves conflicting commands to Cancel.
     // Returned checkpoint values own no resources; modal filtering allocates nothing.
+    // Only TitleBrowsing accepts the movie shortcut. MovieBrowser uses
+    // Browsing pointer ordering and suppresses gameplay,
+    // checkpoint and binding commands. Movie keyboard holds span mode changes.
     [[nodiscard]] InputPumpResult PumpEvents(
         runtime::InputTracker& input, runtime::LogService& log,
         ControlsInputMode mode = ControlsInputMode::Disabled,

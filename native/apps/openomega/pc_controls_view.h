@@ -22,7 +22,7 @@ inline constexpr std::array<runtime::LogicalInputAction, 16U> kPcControlsActions
     runtime::LogicalInputAction::SelectPrimary, runtime::LogicalInputAction::SelectSidearm,
 }};
 
-enum class PcControlRegion { None, Row, Binding, Slot, Clear, Save, Close };
+enum class PcControlRegion { None, Row, Binding, Slot, Clear, Save, Close, Movies };
 
 struct PcControlHit final
 {
@@ -45,6 +45,7 @@ struct Rect final
 };
 
 inline constexpr Rect kSlot{216U, 36U, 195U, 25U};
+inline constexpr Rect kMovies{216U, 12U, 195U, 20U};
 inline constexpr Rect kClose{430U, 34U, 186U, 28U};
 inline constexpr Rect kClear{444U, 374U, 80U, 24U};
 inline constexpr Rect kSave{532U, 374U, 84U, 24U};
@@ -115,9 +116,11 @@ void Text(const std::span<std::byte> pixels, const std::string_view text,
 
 // Coordinates are already mapped through the same aspect-preserving blit as
 // the editor. Half-open tests reject padding, gaps and non-finite positions.
-[[nodiscard]] constexpr PcControlHit PcControlsHitAt(double x, double y) noexcept
+[[nodiscard]] constexpr PcControlHit PcControlsHitAt(double x, double y,
+    const bool movies_available = false) noexcept
 {
     using namespace pc_controls_detail;
+    if (movies_available && kMovies.Contains(x, y)) return {PcControlRegion::Movies};
     if (kSlot.Contains(x, y)) return {PcControlRegion::Slot};
     if (kClose.Contains(x, y)) return {PcControlRegion::Close};
     if (kClear.Contains(x, y)) return {PcControlRegion::Clear};
@@ -142,7 +145,7 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     const runtime::InputBindingProfile& profile, const std::size_t selected,
     const bool capturing, const bool dirty, const std::string_view status, Glyph glyph,
     const bool secondary = false, const bool pad_enabled = false,
-    const PcControlHit hover = {}) noexcept
+    const PcControlHit hover = {}, const bool movies_available = false) noexcept
 {
     using namespace pc_controls_detail;
     if (pixels.size() < kWidth * kHeight * 4U)
@@ -166,6 +169,12 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     }
     Rectangle(pixels, 24U, 22U, 3U, 34U, kIce);
     Text(pixels, "OPENOMEGA  /  PC INPUT", 38U, 21U, kIce, 1U, 32U, glyph);
+    if (movies_available && !capturing)
+    {
+        button(kMovies, PcControlRegion::Movies, {27U, 53U, 70U, 255U});
+        Text(pixels, pad_enabled ? "F3 / LB  MOVIES" : "F3  MOVIES",
+            226U, 15U, kIce, 2U, 15U, glyph);
+    }
     Text(pixels, "CONTROLS", 36U, 35U, kInk, 3U, 20U, glyph);
     button(kSlot, PcControlRegion::Slot, {27U, 53U, 70U, 255U});
     Rectangle(pixels, 216U, 36U, 3U, 25U, capturing ? kAmber : kIce);

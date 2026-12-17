@@ -3277,3 +3277,20 @@ Run `omega_front_end_tests`, `omega_retail_front_end_frame_tests` and
 synthetic PC names and both mounted sources. It compared the world
 below the status strip after fresh-process checkpoint restores and
 verified a different owner started without that checkpoint.
+
+## W54 · Windows movie browser
+
+The mounted offline title now offers [Movies from Options](PC-Controls.md#play-a-movie-from-the-disc).
+This route keeps the PC editor open behind an explicitly chosen movie.
+It uses the existing source resolver, player, texture validation, audio
+clock and modal skip handling. Successful completion, skip and interruption
+return to the same selected row. The command-line opening movie route
+remains independent. No automatic intro, unlock order or scene assignment
+is inferred from the catalog. See E-0197.
+
+Run `omega_front_end_tests`, `omega_sdl_input_tests`,
+`omega_app_opening_movie_smoke`, `omega_app_preview_options_smoke`
+and `omega_app_retail_presentation_smoke`. The generated movie test
+checks resource release, pending edits and timeout reporting. Successful
+in-app selections were exercised separately on the two local sources.
+Generated fixtures alone do not establish media compatibility.

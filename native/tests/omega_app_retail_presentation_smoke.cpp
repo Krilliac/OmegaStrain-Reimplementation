@@ -271,6 +271,16 @@ struct OmegaAppTestAccess final
         return app.telemetry_and_panel_state_->pc_controls.get();
     }
 
+    static bool InstallMoviePage(OmegaApp& app)
+    {
+        auto& browser = app.telemetry_and_panel_state_->pc_controls->movies.emplace();
+        for (unsigned i = 0U; i < 9U; ++i)
+            if (!browser.Append("generated" + std::to_string(i) + ".pss", 128U))
+                return false;
+        browser.Step(true, true);
+        return app.RefreshPcControls();
+    }
+
     // Exercise the actual panel reducer without access to a writable profile.
     static void EditControls(OmegaApp& app, const InputPumpResult& input)
     {
@@ -1081,6 +1091,94 @@ void CheckPreviewOptionsPointer()
         "Close releases the editor and keeps the live preview");
 }
 
+void CheckMovieBrowserReturn(const bool timeout)
+{
+    using omega::app::ControlsCommand;
+    using omega::content::FrontEndScreenKey;
+    using Access = OmegaAppTestAccess;
+    auto observation = std::make_shared<GeneratedMovieObservation>();
+    auto app = CreateDiagnosticApp(std::make_unique<GeneratedOpeningMovie>(observation));
+    Check(app.has_value(), "test host starts with a generated movie");
+    if (!app)
+        return;
+    Access::InstallRetailBundle(*app, FrontEndScreenKey::Title, MakeOptionsBundle());
+    Access::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+
+    // Inject only the suspended page and two-frame generated player. The
+    // normal run loop must keep the page alive and release just the movie.
+    const auto edit = [&](const ControlsCommand command) {
+        omega::app::InputPumpResult event{};
+        event.controls_command = command;
+        Access::EditControls(*app, event);
+    };
+    edit(ControlsCommand::Open);
+    edit(ControlsCommand::Clear);
+    const auto panel = [&] { return Access::Controls(*app); };
+    Check(panel() && !panel()->movies_available, "no mount keeps movie selection unavailable");
+    if (!panel())
+        return;
+    const auto draft = panel()->draft;
+    const auto active = app->active_input_binding_profile();
+    Check(draft != active, "a binding edit remains pending");
+    edit(ControlsCommand::Movies);
+    Check(!panel()->movies, "unavailable movie command cannot replace the editor");
+    if (!Access::InstallMoviePage(*app))
+    {
+        Check(false, "synthetic movie page must publish");
+        return;
+    }
+    const auto before = Access::Gpu(*app);
+    const auto navigation = Access::RetailNav(*app);
+    const auto simulation = Access::Simulation(*app);
+    if (timeout)
+    {
+        Access::OverrideNextRunElapsed(*app, std::chrono::microseconds{kMovieSafetyTicks});
+        const auto result = app->Run(1);
+        Check(result && observation->advance_calls == 1U &&
+                  !Access::HasOpeningMovieTexture(*app) &&
+                  Access::PcControlsOwnPresentation(*app) && panel() && panel()->movies &&
+                  panel()->movies->status == "PLAYBACK INTERRUPTED" && panel()->draft == draft,
+            "a movie safety timeout returns to the draft without claiming playback completed");
+        return;
+    }
+    const auto movie = app->Run(1);
+    Check(movie && Access::HasOpeningMoviePlayback(*app) && panel() && panel()->movies &&
+              panel()->movies->selected == 8U && panel()->draft == draft,
+        "a playing movie suspends the selected page and pending controls");
+    const auto finished = app->Run(1);
+    const auto returned = Access::Gpu(*app);
+    Check(finished && !Access::HasOpeningMoviePlayback(*app) &&
+              !Access::HasOpeningMovieTexture(*app) && observation->destruction_count == 1U &&
+              returned.successful_releases == before.successful_releases + 1U &&
+              returned.successful_uploads == before.successful_uploads &&
+              Access::PcControlsOwnPresentation(*app) && panel() && panel()->movies &&
+              panel()->movies->status == "PLAYBACK FINISHED" && panel()->movies->selected == 8U,
+        "natural completion releases the movie and returns to the same selected row");
+    if (!panel() || !panel()->movies)
+        return;
+
+    const auto press = [&](const SDL_Scancode key) {
+        PumpOptionsKey(*app, key, true);
+        PumpOptionsKey(*app, key, false);
+    };
+    press(SDL_SCANCODE_RETURN);
+    Check(panel() && panel()->movies && panel()->movies->status == "CANNOT PLAY SELECTED MOVIE" &&
+              !Access::HasOpeningMovieTexture(*app) && !Access::HasOpeningMoviePlayback(*app),
+        "a missing mount leaves the browser available for recovery");
+    press(SDL_SCANCODE_LEFT);
+    Check(panel() && panel()->movies && panel()->movies->selected == 0U &&
+              panel()->movies->status.empty(), "navigation clears playback errors");
+    press(SDL_SCANCODE_ESCAPE);
+    Check(panel() && !panel()->movies && panel()->draft == draft &&
+              app->active_input_binding_profile() == active &&
+              Access::RetailNav(*app) == navigation &&
+              SameSimulationState(Access::Simulation(*app), simulation),
+        "leaving the browser keeps edits and does not advance simulation or select a title action");
+    press(SDL_SCANCODE_ESCAPE);
+    Check(!panel() && Access::RetailPreviewActive(*app) && Access::RetailNav(*app) == navigation,
+        "a separate close edge is needed to return to the title");
+}
+
 void CheckPreviewOptionsRoutingBoundary()
 {
     using omega::content::FrontEndScreenKey;
@@ -1751,6 +1849,8 @@ int main(int argc, char** argv)
     {
         CheckPreviewOptionsModal();
         CheckPreviewOptionsPointer();
+        CheckMovieBrowserReturn(false);
+        CheckMovieBrowserReturn(true);
         CheckPreviewOptionsRoutingBoundary();
     }
 

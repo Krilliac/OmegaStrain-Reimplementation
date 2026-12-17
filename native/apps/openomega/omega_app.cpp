@@ -2561,6 +2561,61 @@ private:
     bool active_ = true;
 };
 
+// [game/main thread] Common admission for startup playback and a local
+// selection. Stage a complete draw list before handing the texture to the
+// caller. In particular, a rejected selection never replaces a live page.
+[[nodiscard]] bool PrepareMoviePresentation(
+    SdlGpuHost& host, runtime::LogService& log, const OpeningMoviePlayback& candidate,
+    runtime::RenderTextureHandle& texture, runtime::RenderDrawList& draw_list,
+    BootSequenceState& boot)
+{
+    const std::uint32_t width = candidate.width();
+    const std::uint32_t height = candidate.height();
+    const auto duration = candidate.safety_duration_ticks();
+    if (width == 0U || height == 0U || width > media::kMaximumNv12FrameWidth ||
+        height > media::kMaximumNv12FrameHeight || duration == 0U ||
+        duration > kOpeningMovieMaximumSafetyTicks)
+    {
+        log.Warning("opening_movie", "opening movie presentation rejected invalid metadata");
+        return false;
+    }
+    static_assert(media::kMaximumNv12Rgba8OutputBytes <= std::numeric_limits<std::size_t>::max());
+    std::vector<std::byte> black(static_cast<std::size_t>(width) * height * 4U);
+    for (std::size_t alpha = 3U; alpha < black.size(); alpha += 4U)
+        black[alpha] = std::byte{255};
+
+    auto uploaded = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+        .width = width, .height = height, .pixels = black});
+    if (!uploaded)
+    {
+        log.Warning("opening_movie", "opening movie presentation texture upload failed");
+        return false;
+    }
+    SandboxTextureRollbackGuard rollback(host, *uploaded);
+    constexpr auto edge = runtime::kNormalizedRenderExtent;
+    const std::array commands{runtime::RenderTextureBlitCommand{
+        .texture = *uploaded,
+        .source = {0U, 0U, edge, edge},
+        .destination = {0U, 0U, edge, edge},
+        .fit_mode = runtime::RenderTextureFitMode::Contain,
+        .filter_mode = runtime::RenderTextureFilterMode::Linear,
+    }};
+    auto created = runtime::RenderDrawList::Create(commands);
+    if (!created)
+    {
+        log.Warning("opening_movie", "opening movie presentation draw-list creation failed");
+        return false;
+    }
+
+    log.Info("opening_movie", "opening movie presentation is ready");
+    draw_list = std::move(*created);
+    texture = *uploaded;
+    boot = InitialBootSequenceState(BootSequenceConfig{
+        .duration_ticks = duration, .source_available = true});
+    rollback.Dismiss();
+    return true;
+}
+
 class SandboxExtraTexturesRollbackGuard final
 {
 public:
@@ -7594,85 +7649,9 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                 std::make_unique<OpeningMoviePlayer>(std::move(*created_opening_movie));
         }
     }
-    if (opening_movie_candidate)
-    {
-        const std::uint32_t movie_width = opening_movie_candidate->width();
-        const std::uint32_t movie_height = opening_movie_candidate->height();
-        const std::uint64_t safety_duration_ticks =
-            opening_movie_candidate->safety_duration_ticks();
-        const std::uint64_t logical_bytes =
-            static_cast<std::uint64_t>(movie_width) * movie_height * 4U;
-        if (movie_width == 0U || movie_height == 0U ||
-            movie_width > media::kMaximumNv12FrameWidth ||
-            movie_height > media::kMaximumNv12FrameHeight ||
-            safety_duration_ticks == 0U ||
-            safety_duration_ticks > kOpeningMovieMaximumSafetyTicks ||
-            logical_bytes > static_cast<std::uint64_t>(
-                                std::numeric_limits<std::size_t>::max()))
-        {
-            log->Warning("opening_movie",
-                "opening movie presentation rejected invalid metadata");
-        }
-        else
-        {
-            std::vector<std::byte> black_frame(
-                static_cast<std::size_t>(logical_bytes), std::byte{0});
-            for (std::size_t alpha = 3U; alpha < black_frame.size(); alpha += 4U)
-                black_frame[alpha] = std::byte{255};
-
-            auto uploaded_opening_movie =
-                host->UploadRgba8Texture(runtime::Rgba8TextureUploadView{
-                    .width = movie_width,
-                    .height = movie_height,
-                    .pixels = black_frame,
-                });
-            if (!uploaded_opening_movie)
-            {
-                log->Warning("opening_movie",
-                    "opening movie presentation texture upload failed");
-            }
-            else
-            {
-                constexpr runtime::RenderTargetRectQ16 movie_target{
-                    .left = 0U,
-                    .top = 0U,
-                    .right = runtime::kNormalizedRenderExtent,
-                    .bottom = runtime::kNormalizedRenderExtent,
-                };
-                const std::array movie_commands{
-                    runtime::RenderTextureBlitCommand{
-                        .texture = *uploaded_opening_movie,
-                        .source = full_source,
-                        .destination = movie_target,
-                        .fit_mode = runtime::RenderTextureFitMode::Contain,
-                        .filter_mode = runtime::RenderTextureFilterMode::Linear,
-                    },
-                };
-                auto created_opening_movie_draw_list =
-                    runtime::RenderDrawList::Create(movie_commands);
-                if (!created_opening_movie_draw_list)
-                {
-                    log->Warning("opening_movie",
-                        "opening movie presentation draw-list creation failed");
-                    static_cast<void>(host->ReleaseTexture(*uploaded_opening_movie));
-                }
-                else
-                {
-                    opening_movie_texture = *uploaded_opening_movie;
-                    opening_movie_draw_list =
-                        std::move(*created_opening_movie_draw_list);
-                    boot_sequence_state = InitialBootSequenceState(
-                        BootSequenceConfig{
-                            .duration_ticks = safety_duration_ticks,
-                            .source_available = true,
-                        });
-                    opening_movie_player = std::move(opening_movie_candidate);
-                    log->Info("opening_movie",
-                        "opening movie presentation is ready");
-                }
-            }
-        }
-    }
+    if (opening_movie_candidate && PrepareMoviePresentation(*host, *log, *opening_movie_candidate,
+            opening_movie_texture, opening_movie_draw_list, boot_sequence_state))
+        opening_movie_player = std::move(opening_movie_candidate);
 
     auto opening_movie_audio_scratch =
         std::make_unique<OpeningMovieAudioScratch>();
@@ -8864,12 +8843,24 @@ void OmegaApp::ReleaseOpeningMovieForFrontEnd()
 }
 
 bool OmegaApp::FinishOpeningMovieFrontEndTransition(
-    AudioServiceSnapshot& audio_fault_baseline)
+    AudioServiceSnapshot& audio_fault_baseline, const BootSequenceCompletionCause completion)
 {
     const bool contained = ContainOpeningMovieAudio();
     if (audio_ != nullptr)
         audio_fault_baseline = audio_->Snapshot();
     ReleaseOpeningMovieForFrontEnd();
+    if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_controls &&
+        telemetry_and_panel_state_->pc_controls->movies)
+    {
+        auto& browser = *telemetry_and_panel_state_->pc_controls->movies;
+        browser.status = completion == BootSequenceCompletionCause::SourceCompleted
+            ? "PLAYBACK FINISHED"
+            : boot_sequence_state_.phase == BootSequencePhase::Skipped
+                ? "PLAYBACK SKIPPED" : "PLAYBACK INTERRUPTED";
+        sdl_input_->RequestControlReset();
+        if (!RefreshPcControls())
+            ClosePcControls();
+    }
     return contained;
 }
 
@@ -9154,9 +9145,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         {
             const auto& panel = telemetry_and_panel_state_->pc_controls;
             controls_mode = !panel ? ControlsInputMode::Gameplay
+                : panel->movies ? ControlsInputMode::MovieBrowser
                 : panel->capturing ? ControlsInputMode::Capturing : ControlsInputMode::Browsing;
         }
-        else
+        else if (!movie_was_active)
         {
             ClosePcControls();
         }
@@ -9175,18 +9167,23 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             diagnostic_scene_presentation_->sandbox->HasMountedGeometry();
         if (checkpoint_available && diagnostic_scene_presentation_->sandbox->checkpoint_prompt_open)
             controls_mode = ControlsInputMode::Checkpoint;
+        const auto pump_mode = title_panel_open && controls_mode == ControlsInputMode::Browsing &&
+                telemetry_and_panel_state_->pc_controls->movies_available
+            ? ControlsInputMode::TitleBrowsing : controls_mode;
         InputPumpResult events = sdl_input_->PumpEvents(
-            *input_, *log_, controls_mode, pointer_preview, browser_input, checkpoint_available);
+            *input_, *log_, pump_mode, pointer_preview, browser_input, checkpoint_available);
         if ((editor_available || title_panel_open) && !events.quit_requested &&
             (events.controls_command != ControlsCommand::None ||
                 events.controls_pointer || (events.window_focus_lost &&
-                    controls_mode == ControlsInputMode::Browsing)))
+                    (controls_mode == ControlsInputMode::Browsing ||
+                     controls_mode == ControlsInputMode::MovieBrowser))))
             HandlePcControls(events);
         // Keep play paused through the commit/cancel frame. In particular,
         // a face button must not move the newly restored player.
         const bool checkpoint_modal = controls_mode == ControlsInputMode::Checkpoint ||
             events.checkpoint_command == CheckpointCommand::Open;
         const bool controls_modal = checkpoint_modal || controls_mode == ControlsInputMode::Browsing ||
+            controls_mode == ControlsInputMode::MovieBrowser ||
             controls_mode == ControlsInputMode::Capturing ||
             events.controls_command == ControlsCommand::Open;
         if (sandbox_3d_active())
@@ -9611,7 +9608,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         "opening movie safety timeout reached; entering front end");
                 }
                 const bool contained = FinishOpeningMovieFrontEndTransition(
-                    audio_fault_baseline);
+                    audio_fault_baseline, boot.completion_cause);
                 if (!contained)
                 {
                     jobs_->WaitForIdle();
@@ -16654,9 +16651,27 @@ bool OmegaApp::RefreshPcControls()
 {
     auto& panel = *telemetry_and_panel_state_->pc_controls;
     panel.pixels.resize(kScreenshotRgba8ByteCount);
-    RasterizePcControls(panel.pixels, panel.draft, panel.selected, panel.capturing,
-        panel.draft != sdl_input_->BindingProfile(), panel.status, SandboxHudGlyph5x7,
-        panel.secondary, sdl_input_->GamepadEnabled(), panel.hover);
+    if (panel.movies)
+    {
+        std::array<PcMovieRow, kPcMoviePageSize> rows{};
+        const auto& browser = *panel.movies;
+        const auto count = browser.ReadPage(rows);
+        const auto movie_glyph = [](const char c) noexcept -> std::array<std::uint8_t, 7U> {
+            if (c == '_') return {0U, 0U, 0U, 0U, 0U, 0U, 31U};
+            if (c == '<') return {1U, 2U, 4U, 8U, 4U, 2U, 1U};
+            if (c == '>') return {16U, 8U, 4U, 2U, 4U, 8U, 16U};
+            return SandboxHudGlyph5x7(c);
+        };
+        RasterizePcMovies(panel.pixels, std::span{rows}.first(count), browser.entries.size(),
+            browser.selected, browser.status, movie_glyph, sdl_input_->GamepadEnabled(),
+            browser.hover, browser.truncated);
+    }
+    else
+    {
+        RasterizePcControls(panel.pixels, panel.draft, panel.selected, panel.capturing,
+            panel.draft != sdl_input_->BindingProfile(), panel.status, SandboxHudGlyph5x7,
+            panel.secondary, sdl_input_->GamepadEnabled(), panel.hover, panel.movies_available);
+    }
     const runtime::Rgba8TextureUploadView upload{
         .width = kScreenshotWidth,
         .height = kScreenshotHeight,
@@ -16684,6 +16699,128 @@ bool OmegaApp::RefreshPcControls()
     return true;
 }
 
+void OmegaApp::OpenPcMovies(PcControlsPanel& panel)
+{
+    // Snapshot the directory on entry. Media bytes stay in the archive
+    // until the user presses Play on a populated row.
+    panel.hover = {};
+    auto& browser = panel.movies.emplace();
+    try
+    {
+        auto members = content_->game_data->ListOpeningMovieMembers();
+        if (members)
+        {
+            for (auto& member : *members)
+                if (!browser.Append(std::move(member.member_name), member.byte_size))
+                    break;
+            return;
+        }
+    }
+    catch (...)
+    {
+        browser.entries.clear();
+    }
+    browser.status = "MOVIE CATALOG UNAVAILABLE";
+}
+
+bool OmegaApp::PlayPcMovie(const PcMovieBrowser& browser)
+{
+    if (browser.selected >= browser.entries.size() || !RetailPreviewActive() ||
+        retail_nav_.screen != content::FrontEndScreenKey::Title || !content_ || !content_->game_data ||
+        mp_host_port_ || mp_join_target_ || opening_movie_player_ || opening_movie_texture_.valid() ||
+        IsBootSequenceActive(boot_sequence_state_))
+        return false;
+    try
+    {
+        auto source = content_->game_data->LoadOpeningMovieSource(
+            browser.entries[browser.selected].member_name);
+        if (!source)
+            return false;
+        auto decoded = OpeningMoviePlayer::Create(std::move(*source));
+        if (!decoded)
+        {
+            log_->Warning("opening_movie", OpeningMoviePlayerErrorMessage(decoded.error().code));
+            return false;
+        }
+        auto player = std::make_unique<OpeningMoviePlayer>(std::move(*decoded));
+        if (!PrepareMoviePresentation(*host_, *log_, *player,
+                opening_movie_texture_, opening_movie_draw_list_, boot_sequence_state_))
+            return false;
+        opening_movie_player_ = std::move(player);
+        opening_movie_skip_armed_ = false;
+        opening_movie_audio_clock_ = {};
+        sdl_input_->RequestControlReset();
+        return true;
+    }
+    catch (...)
+    {
+        // Only categorical feedback may leave this boundary.
+        return false;
+    }
+}
+
+void OmegaApp::HandlePcMovieBrowser(PcControlsPanel& panel, const InputPumpResult& events)
+{
+    auto& browser = *panel.movies;
+    auto command = events.controls_command;
+    if (events.window_focus_lost)
+    {
+        browser.hover = {};
+        return;
+    }
+    if (command == ControlsCommand::None)
+    {
+        const auto& pointer = events.controls_pointer;
+        const auto point = pointer
+            ? MapPanelPointer(*pointer, kScreenshotWidth, kScreenshotHeight)
+            : std::nullopt;
+        const auto hit = point ? PcMovieHitAt(point->x, point->y) : PcMovieHit{};
+        browser.hover = hit;
+        if (!pointer || !pointer->pressed)
+            return;
+        switch (hit.region)
+        {
+        case PcMovieRegion::Row:
+        {
+            const auto index = browser.FirstRow() + hit.row;
+            if (index < browser.entries.size())
+            {
+                browser.selected = index;
+                browser.status = {};
+            }
+            return;
+        }
+        case PcMovieRegion::PreviousPage: command = ControlsCommand::MoviePagePrevious; break;
+        case PcMovieRegion::NextPage: command = ControlsCommand::MoviePageNext; break;
+        case PcMovieRegion::Play: command = ControlsCommand::Capture; break;
+        case PcMovieRegion::Back: command = ControlsCommand::Close; break;
+        case PcMovieRegion::None: return;
+        }
+    }
+
+    browser.hover = {};
+    switch (command)
+    {
+    case ControlsCommand::Close:
+        panel.movies.reset();
+        return;
+    case ControlsCommand::Previous:
+    case ControlsCommand::Next:
+        browser.Step(command == ControlsCommand::Next, false);
+        break;
+    case ControlsCommand::MoviePagePrevious:
+    case ControlsCommand::MoviePageNext:
+        browser.Step(command == ControlsCommand::MoviePageNext, true);
+        break;
+    case ControlsCommand::Capture:
+        if (browser.selected < browser.entries.size())
+            browser.status = PlayPcMovie(browser) ? "" : "CANNOT PLAY SELECTED MOVIE";
+        break;
+    default:
+        break;
+    }
+}
+
 void OmegaApp::HandlePcControls(const InputPumpResult& events)
 {
     auto& state = *telemetry_and_panel_state_;
@@ -16696,15 +16833,33 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
                 return;
             state.pc_controls = std::make_unique<PcControlsPanel>();
             state.pc_controls->draft = sdl_input_->BindingProfile();
+            state.pc_controls->movies_available = RetailPreviewActive() &&
+                retail_nav_.screen == content::FrontEndScreenKey::Title &&
+                content_ && content_->game_data && !mp_host_port_ && !mp_join_target_;
         }
         auto& panel = *state.pc_controls;
+        if (panel.movies)
+        {
+            const auto hover = panel.movies->hover;
+            const auto selected = panel.movies->selected;
+            const auto status = panel.movies->status;
+            HandlePcMovieBrowser(panel, events);
+            if (IsBootSequenceActive(boot_sequence_state_) ||
+                (panel.movies && panel.movies->hover == hover &&
+                    panel.movies->selected == selected && panel.movies->status == status))
+                return;
+            if (!RefreshPcControls())
+                ClosePcControls();
+            return;
+        }
         if (command == ControlsCommand::None)
         {
             const auto& pointer = events.controls_pointer;
             const auto point = pointer && !events.window_focus_lost
                 ? MapPanelPointer(*pointer, kScreenshotWidth, kScreenshotHeight)
                 : std::nullopt;
-            const auto hit = point ? PcControlsHitAt(point->x, point->y) : PcControlHit{};
+            const auto hit = point ? PcControlsHitAt(point->x, point->y,
+                panel.movies_available && !panel.capturing) : PcControlHit{};
             if (!pointer || !pointer->pressed || hit.region == PcControlRegion::None)
             {
                 // Moving to Clear or Save must not select the intervening rows.
@@ -16730,8 +16885,19 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             case PcControlRegion::Clear: command = ControlsCommand::Clear; break;
             case PcControlRegion::Save: command = ControlsCommand::Save; break;
             case PcControlRegion::Close: command = ControlsCommand::Close; break;
+            case PcControlRegion::Movies: command = ControlsCommand::Movies; break;
             case PcControlRegion::None: return;
             }
+        }
+        if (command == ControlsCommand::Movies)
+        {
+            if (panel.movies_available && !panel.capturing && !events.window_focus_lost)
+            {
+                OpenPcMovies(panel);
+                if (!RefreshPcControls())
+                    ClosePcControls();
+            }
+            return;
         }
         if (command == ControlsCommand::Close)
         {
@@ -16830,6 +16996,9 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
         }
         case ControlsCommand::Open:
         case ControlsCommand::Close:
+        case ControlsCommand::Movies:
+        case ControlsCommand::MoviePagePrevious:
+        case ControlsCommand::MoviePageNext:
         case ControlsCommand::None:
             break;
         }

@@ -10,6 +10,7 @@
 #include "opening_movie_audio_fault.h"
 #include "pc_agent_menu.h"
 #include "pc_controls_view.h"
+#include "pc_movie_browser.h"
 #include "run_capture.h"
 #include "sandbox_checkpoint.h"
 #include "sdl_audio_service.h"
@@ -563,7 +564,8 @@ private:
     // audio containment. This is intentionally not noexcept: logging and GPU
     // release are ordinary operational calls and must never terminate the process.
     [[nodiscard]] bool FinishOpeningMovieFrontEndTransition(
-        AudioServiceSnapshot& audio_fault_baseline);
+        AudioServiceSnapshot& audio_fault_baseline,
+        BootSequenceCompletionCause completion = BootSequenceCompletionCause::None);
     // [game/main thread] Releases CPU/GPU movie state after audio has already
     // been contained or the run has become fatal.
     void ReleaseOpeningMovieForFrontEnd();
@@ -1163,6 +1165,8 @@ private:
         bool secondary = false;
         bool capturing = false;
         PcControlHit hover{};
+        bool movies_available = false;
+        std::optional<PcMovieBrowser> movies;
         std::string status;
         std::vector<std::byte> pixels;
         runtime::RenderTextureHandle texture{};
@@ -1352,6 +1356,12 @@ private:
     void ReleaseDiagnosticScenePresentation() noexcept;
     // [game thread] Local PC input editor. Never consumes replay or movie input.
     [[nodiscard]] bool RefreshPcControls();
+    // [game/main thread] Read metadata on entry, open only the explicitly
+    // selected member on Play. Keep the controls draft and list alive until
+    // dismissal even while playback owns input and the frame.
+    void OpenPcMovies(PcControlsPanel& panel);
+    [[nodiscard]] bool PlayPcMovie(const PcMovieBrowser& browser);
+    void HandlePcMovieBrowser(PcControlsPanel& panel, const InputPumpResult& events);
     void HandlePcControls(const InputPumpResult& events);
     void ClosePcControls() noexcept;
     void ReleaseDiagnosticScenePresentation(

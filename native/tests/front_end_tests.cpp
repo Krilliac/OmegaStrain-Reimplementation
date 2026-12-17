@@ -1,10 +1,14 @@
 #include "front_end.h"
 #include "pc_agent_menu.h"
+#include "pc_controls_view.h"
+#include "pc_movie_browser.h"
+#include "pc_movie_view.h"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <cstdlib>
 #include <iomanip>
 #include <initializer_list>
@@ -1143,6 +1147,339 @@ void CheckBriefingAndInteractiveControlsCards()
     Check(controls_rebound_top.rgba8_pixels != controls_row1_saved.rgba8_pixels,
           "interactive controls card reflects rebound primary bindings");
 }
+// Synthetic glyphs distinguish input characters without depending on a font asset.
+// The seven rows still satisfy the renderer's five-bit glyph contract.
+[[nodiscard]] std::array<std::uint8_t, 7U> PcPanelTestGlyph(const char ch) noexcept
+{
+    if (ch == ' ')
+        return {};
+    const auto bits = static_cast<std::uint8_t>(static_cast<unsigned char>(ch) & 31U);
+    return {31U, bits, 17U, bits, 17U, bits, 31U};
+}
+
+void CheckPcControlsMoviesGate()
+{
+    using omega::app::PcControlHit;
+    using omega::app::PcControlRegion;
+    using omega::app::PcControlsHitAt;
+    constexpr std::size_t bytes = 640U * 448U * 4U;
+    const auto profile = omega::runtime::DefaultInputBindingProfile();
+    for (const bool pad : {false, true})
+    {
+        for (const bool capturing : {false, true})
+        {
+            std::vector<std::byte> implicit(bytes);
+            auto disabled = implicit;
+            omega::app::RasterizePcControls(implicit, profile, 0U, capturing, false,
+                "READY", PcPanelTestGlyph, false, pad);
+            omega::app::RasterizePcControls(disabled, profile, 0U, capturing, false,
+                "READY", PcPanelTestGlyph, false, pad, PcControlHit{}, false);
+            Check(implicit == disabled,
+                "Movies gate defaults to disabled with identical controls pixels in browse/capture and pad modes");
+            omega::app::RasterizePcControls(disabled, profile, 0U, capturing, false,
+                "READY", PcPanelTestGlyph, false, pad,
+                PcControlHit{PcControlRegion::Movies}, false);
+            Check(implicit == disabled,
+                "a stale Movies hover cannot alter the disabled controls panel");
+        }
+    }
+    bool found_movies = false;
+    bool gate_preserves_other_hits = true;
+    for (std::size_t y = 0U; y < 448U; y += 4U)
+        for (std::size_t x = 0U; x < 640U; x += 4U)
+        {
+            const auto px = static_cast<double>(x);
+            const auto py = static_cast<double>(y);
+            const auto legacy = PcControlsHitAt(px, py);
+            const auto disabled = PcControlsHitAt(px, py, false);
+            const auto enabled = PcControlsHitAt(px, py, true);
+            gate_preserves_other_hits = gate_preserves_other_hits && legacy == disabled;
+            if (enabled.region == PcControlRegion::Movies)
+            {
+                found_movies = true;
+                gate_preserves_other_hits = gate_preserves_other_hits &&
+                    legacy.region == PcControlRegion::None;
+            }
+            else
+                gate_preserves_other_hits = gate_preserves_other_hits && enabled == legacy;
+        }
+    Check(found_movies && gate_preserves_other_hits,
+        "Movies hits require the capability and preserve every sampled legacy controls hit");
+    Check(PcControlsHitAt(216.0, 12.0, true).region == PcControlRegion::Movies &&
+              PcControlsHitAt(std::nextafter(411.0, 216.0),
+                  std::nextafter(32.0, 12.0), true).region == PcControlRegion::Movies &&
+              PcControlsHitAt(411.0, 12.0, true).region == PcControlRegion::None &&
+              PcControlsHitAt(216.0, 32.0, true).region == PcControlRegion::None,
+        "Movies controls button uses half-open bounds");
+    std::vector<std::byte> disabled(bytes);
+    omega::app::RasterizePcControls(disabled, profile, 0U, false, false,
+        "READY", PcPanelTestGlyph);
+    auto enabled = disabled;
+    omega::app::RasterizePcControls(enabled, profile, 0U, false, false,
+        "READY", PcPanelTestGlyph, false, false, {}, true);
+    Check(enabled != disabled, "available Movies button changes the controls image");
+    bool old_background = true;
+    bool outside_unchanged = true;
+    for (std::size_t y = 0U; y < 448U; ++y)
+        for (std::size_t x = 0U; x < 640U; ++x)
+        {
+            const auto offset = (y * 640U + x) * 4U;
+            if (x >= 216U && x < 411U && y >= 12U && y < 32U)
+            {
+                // This rectangle was empty header gradient before Movies existed.
+                const Color original{std::byte{14U}, std::byte{27U},
+                    static_cast<std::byte>(39U - y / 8U), std::byte{255U}};
+                old_background = old_background &&
+                    std::equal(original.begin(), original.end(), disabled.begin() + offset);
+            }
+            else
+                outside_unchanged = outside_unchanged &&
+                    std::equal(disabled.begin() + offset, disabled.begin() + offset + 4U,
+                        enabled.begin() + offset);
+        }
+    Check(old_background && outside_unchanged,
+        "disabled Movies preserves the original header gradient and enabling it only paints its button rectangle");
+    auto capturing = disabled;
+    auto capturing_enabled = disabled;
+    omega::app::RasterizePcControls(capturing, profile, 0U, true, false,
+        "READY", PcPanelTestGlyph);
+    omega::app::RasterizePcControls(capturing_enabled, profile, 0U, true, false,
+        "READY", PcPanelTestGlyph, false, false, {}, true);
+    Check(capturing == capturing_enabled, "capture suppresses the available Movies button");
+}
+
+void CheckPcMovieHitMap()
+{
+    using omega::app::PcMovieHit;
+    using omega::app::PcMovieHitAt;
+    using omega::app::PcMovieRegion;
+    static_assert(omega::app::kPcMoviePageSize == 8U);
+    static_assert(noexcept(PcMovieHitAt(24.0, 104.0)));
+    static_assert(PcMovieHitAt(24.0, 104.0) == PcMovieHit{PcMovieRegion::Row, 0U});
+    struct Region final
+    {
+        double x, y, width, height;
+        PcMovieHit hit;
+    };
+    const std::array<Region, 4U> buttons{{
+        {430.0, 34.0, 186.0, 28.0, {PcMovieRegion::Back}},
+        {24.0, 336.0, 112.0, 28.0, {PcMovieRegion::PreviousPage}},
+        {144.0, 336.0, 112.0, 28.0, {PcMovieRegion::NextPage}},
+        {430.0, 336.0, 186.0, 28.0, {PcMovieRegion::Play}},
+    }};
+    const auto check_rect = [](const Region& rect) {
+        Check(PcMovieHitAt(rect.x, rect.y) == rect.hit &&
+                  PcMovieHitAt(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0) == rect.hit &&
+                  PcMovieHitAt(std::nextafter(rect.x + rect.width, rect.x),
+                      std::nextafter(rect.y + rect.height, rect.y)) == rect.hit,
+            "movie region includes its top-left, center and last fractional point");
+        Check(PcMovieHitAt(std::nextafter(rect.x, 0.0), rect.y).region == PcMovieRegion::None &&
+                  PcMovieHitAt(rect.x + rect.width, rect.y).region == PcMovieRegion::None &&
+                  PcMovieHitAt(rect.x, std::nextafter(rect.y, 0.0)).region == PcMovieRegion::None &&
+                  PcMovieHitAt(rect.x, rect.y + rect.height).region == PcMovieRegion::None,
+            "movie regions exclude neighboring gaps and right/bottom edges");
+    };
+    for (const auto& rect : buttons)
+        check_rect(rect);
+    for (std::size_t row = 0U; row < 8U; ++row)
+        check_rect({24.0, 104.0 + static_cast<double>(row) * 28.0, 592.0, 25.0,
+            {PcMovieRegion::Row, row}});
+    for (const double invalid : {-1.0,
+             std::numeric_limits<double>::infinity(),
+             -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+        Check(PcMovieHitAt(invalid, 118.0).region == PcMovieRegion::None &&
+                  PcMovieHitAt(38.0, invalid).region == PcMovieRegion::None &&
+                  PcMovieHitAt(invalid, 348.0).region == PcMovieRegion::None &&
+                  PcMovieHitAt(450.0, invalid).region == PcMovieRegion::None,
+            "movie hit map rejects out-of-frame and non-finite coordinates");
+    Check(PcMovieHitAt(640.0, 118.0).region == PcMovieRegion::None &&
+              PcMovieHitAt(38.0, 448.0).region == PcMovieRegion::None,
+        "movie hit map excludes the framebuffer's right and bottom edges");
+}
+
+void CheckPcMovieRasterContract()
+{
+    using omega::app::PcMovieHit;
+    using omega::app::PcMovieRegion;
+    using omega::app::PcMovieRow;
+    constexpr std::size_t bytes = 640U * 448U * 4U;
+    const std::array<PcMovieRow, 8U> rows{{
+        {"FIRST", 0U}, {"SECOND", 1023U}, {"THIRD", 1024U}, {"FOURTH", 1U},
+        {"FIFTH", 1U}, {"SIXTH", 1U}, {"SEVENTH", 1U},
+        {"EIGHTH", std::numeric_limits<std::uint64_t>::max()},
+    }};
+    const auto render = [&](const std::span<const PcMovieRow> page_rows, const std::size_t total,
+                            const std::size_t selected, const std::string_view status = "",
+                            const bool pad = false, const PcMovieHit hover = {}) {
+        std::vector<std::byte> image(bytes);
+        omega::app::RasterizePcMovies(image, page_rows, total, selected, status,
+            PcPanelTestGlyph, pad, hover);
+        return image;
+    };
+    const auto first = render(rows, 17U, 0U);
+    Check(first == render(rows, 17U, 0U), "movie raster is deterministic");
+    bool opaque = true;
+    for (std::size_t i = 3U; i < bytes; i += 4U)
+        opaque = opaque && first[i] == std::byte{255U};
+    Check(opaque, "movie raster fills an opaque 640 by 448 frame");
+    const auto row_one = render(rows, 17U, 1U);
+    const auto second_page = render(rows, 17U, 8U);
+    Check(first != row_one && first != second_page,
+        "movie selection changes row highlight and global selection selects a different page");
+    const auto row_color = [](const auto& image, const std::size_t row) {
+        const auto offset = ((104U + row * 28U) * 640U + 24U) * 4U;
+        return Color{image[offset], image[offset + 1U], image[offset + 2U], image[offset + 3U]};
+    };
+    Check(row_color(first, 0U) == row_color(row_one, 1U) &&
+              row_color(first, 1U) == row_color(row_one, 0U) &&
+              row_color(first, 0U) != row_color(first, 1U) &&
+              row_color(first, 0U) == row_color(second_page, 0U),
+        "global movie selection highlights the correct page-local row");
+    Check(render(rows, 17U, std::numeric_limits<std::size_t>::max()) == render(rows, 17U, 16U) &&
+              render(rows, std::numeric_limits<std::size_t>::max(),
+                  std::numeric_limits<std::size_t>::max()) == render(rows, 512U, 511U),
+        "movie total and selected extremes clamp without arithmetic overflow");
+    Check(render(rows, 0U, std::numeric_limits<std::size_t>::max()) == render({}, 0U, 0U) &&
+              render(rows, 1U, 0U) == render(std::span{rows}.first(1U), 1U, 0U) &&
+              render(rows, 17U, 16U) == render(std::span{rows}.first(1U), 17U, 16U),
+        "zero total and the final partial page ignore unoccupied supplied rows");
+    std::array<PcMovieRow, 9U> excessive{};
+    std::copy(rows.begin(), rows.end(), excessive.begin());
+    excessive.back() = {"OUTSIDE PAGE", 99U};
+    Check(render(excessive, 17U, 0U) == first,
+        "movie renderer ignores supplied rows beyond its eight-row page");
+    Check(first != render(rows, 17U, 0U, "", true) &&
+              first != render(rows, 17U, 0U, "", false, {PcMovieRegion::Row, 1U}) &&
+              first == render(rows, 17U, 0U, "", false,
+                  {PcMovieRegion::Row, std::numeric_limits<std::size_t>::max()}),
+        "pad hints and valid row hover render distinctly while invalid hover is ignored");
+    Check(first == render(rows, 17U, 0U, "", false, {PcMovieRegion::PreviousPage}) &&
+              first != render(rows, 17U, 0U, "", false, {PcMovieRegion::NextPage}) &&
+              second_page != render(rows, 17U, 8U, "", false, {PcMovieRegion::PreviousPage}) &&
+              render(rows, 17U, 16U) == render(rows, 17U, 16U, "", false, {PcMovieRegion::NextPage}),
+        "movie paging buttons only hover when the corresponding page exists");
+    Check(render({}, 0U, 0U) == render({}, 0U, 0U, "", false, {PcMovieRegion::Play}) &&
+              render(std::span{rows}.first(1U), 8U, 7U) ==
+                  render(std::span{rows}.first(1U), 8U, 7U, "", false, {PcMovieRegion::Play}) &&
+              first != render(rows, 17U, 0U, "", false, {PcMovieRegion::Play}),
+        "Play hover requires an occupied selected row even when total exceeds supplied rows");
+    std::vector<std::byte> guarded(bytes + 32U, std::byte{0xA5U});
+    auto frame = std::span{guarded}.subspan(16U, bytes);
+    omega::app::RasterizePcMovies(frame, rows, 17U, 0U, "STALE STATUS",
+        PcPanelTestGlyph, true, {PcMovieRegion::Row, 3U});
+    omega::app::RasterizePcMovies(frame, {}, 0U, 0U, "", PcPanelTestGlyph, false);
+    const auto empty = render({}, 0U, 0U);
+    Check(std::equal(frame.begin(), frame.end(), empty.begin()),
+        "empty page repaint erases old rows, hover, pad guidance and status");
+    Check(std::all_of(guarded.begin(), guarded.begin() + 16U,
+              [](const auto value) { return value == std::byte{0xA5U}; }) &&
+              std::all_of(guarded.end() - 16U, guarded.end(),
+                  [](const auto value) { return value == std::byte{0xA5U}; }),
+        "movie rendering preserves prefix and suffix guards");
+    const auto before = guarded;
+    std::size_t glyph_calls = 0U;
+    const auto counting_glyph = [&](const char ch) noexcept {
+        ++glyph_calls;
+        return PcPanelTestGlyph(ch);
+    };
+    for (const auto size : {std::size_t{0U}, std::size_t{1U}, bytes - 1U})
+        omega::app::RasterizePcMovies(frame.first(size), rows, 17U, 0U,
+            "UNUSED", counting_glyph, false);
+    Check(before == guarded && glyph_calls == 0U,
+        "empty and short movie framebuffers are untouched and never invoke the glyph callback");
+}
+
+void CheckPcMovieCatalog()
+{
+    using namespace omega::app;
+    PcMovieBrowser browser;
+    std::array<PcMovieRow, kPcMoviePageSize> rows{};
+    browser.Step(false, false);
+    Check(browser.ReadPage(rows) == 0U && browser.selected == 0U,
+        "empty movie page has no selection or labels");
+    for (const auto name : {"", ".PSS", "a/.PSS", "clip.PSS.side", "not-pss", "x.ps", "test.PSS "})
+        Check(browser.Append(name, 1U), "unrelated members do not end discovery");
+    Check(browser.Append("empty.PSS", 0U) &&
+              browser.Append("big.PSS", kOpeningMovieMaximumSourceBytes + 1U) &&
+              browser.entries.empty(), "empty and oversized members are not playable");
+    Check(browser.Append("inside/clip_a.pSs", kOpeningMovieMaximumSourceBytes) &&
+              browser.Append("next.PSS", 1U) && browser.entries.size() == 2U,
+        "mixed case, size limits and mounted order are retained");
+    if (browser.entries.size() != 2U)
+        return;
+    Check(browser.ReadPage(std::span{rows}.first(1U)) == 1U &&
+              rows[0U].label == "clip_a" && rows[0U].byte_size == kOpeningMovieMaximumSourceBytes &&
+              browser.entries.front().member_name == "inside/clip_a.pSs" && rows[1U].label.empty(),
+        "page rendering borrows only the basename and preserves the full locator");
+    for (unsigned i = 2U; i < 10U; ++i)
+        Check(browser.Append("clip" + std::to_string(i) + ".pss", i), "append movie fixture");
+    browser.Step(false, true);
+    Check(browser.selected == 0U, "first page rejects previous page");
+    browser.Step(false, false);
+    Check(browser.selected == 9U && browser.ReadPage(rows) == 2U &&
+              rows[1U].label == "clip9" && rows[1U].byte_size == 9U,
+        "up wraps to the last row on a partial page");
+    browser.Step(true, true);
+    Check(browser.selected == 9U, "last page rejects next page");
+    browser.Step(false, true);
+    Check(browser.selected == 1U, "previous page keeps the row");
+    browser.Step(true, false);
+    browser.Step(true, true);
+    Check(browser.selected == 9U, "short last page clamps the selected row");
+    browser.Step(true, false);
+    Check(browser.selected == 0U, "down wraps to the first row");
+    for (std::size_t i = 10U; i < PcMovieBrowser::kMaximumEntries; ++i)
+        Check(browser.Append("fixture.PSS", 1U), "last valid catalog entry is accepted");
+    Check(!browser.truncated && !browser.Append("excess.PSS", 1U) &&
+              browser.entries.size() == PcMovieBrowser::kMaximumEntries && browser.truncated,
+        "movie catalog does not grow above its fixed cap");
+    browser.Step(true, true);
+    Check(browser.truncated, "page movement preserves the catalog limit notice");
+}
+
+void CheckPcMovieTextBounds()
+{
+    using omega::app::PcMovieRow;
+    constexpr std::size_t bytes = 640U * 448U * 4U;
+    const auto trace = [&](const std::span<const PcMovieRow> rows, const std::size_t total,
+                           const std::size_t selected, const std::string_view status,
+                           const bool limited = false) {
+        std::string text;
+        text.reserve(4096U);
+        const auto glyph = [&](const char ch) noexcept {
+            text.push_back(ch);
+            return PcPanelTestGlyph(ch);
+        };
+        std::vector<std::byte> image(bytes);
+        omega::app::RasterizePcMovies(image, rows, total, selected, status, glyph, false, {}, limited);
+        return text;
+    };
+    const std::array<PcMovieRow, 1U> empty_label{{{"", 0U}}};
+    Check(trace(empty_label, 1U, 0U, "").find("UNTITLED") != std::string::npos &&
+              trace({}, 0U, 0U, "").find("NO MOUNTED MOVIES") != std::string::npos,
+        "movie text gives distinct empty-label and empty-page messages");
+    const std::string full_label(74U, 'q');
+    const std::string long_label = full_label + "z";
+    const std::array<PcMovieRow, 1U> exact{{{full_label, 1024U}}};
+    const std::array<PcMovieRow, 1U> truncated{{{long_label, 1024U}}};
+    const auto exact_text = trace(exact, 1U, 0U, "");
+    const auto long_text = trace(truncated, 1U, 0U, "");
+    Check(exact_text.find(std::string(74U, 'Q')) != std::string::npos &&
+              long_text.find(std::string(71U, 'Q') + "...") != std::string::npos &&
+              std::count(long_text.begin(), long_text.end(), 'Q') == 71,
+        "movie labels accept 74 cells exactly and truncate longer input with an ellipsis");
+    const std::string status(44U, 'q');
+    Check(trace(empty_label, 1U, 0U, status) == trace(empty_label, 1U, 0U, status + "z"),
+        "movie status text is bounded to 44 characters");
+    Check(trace(empty_label, 512U, 8U, "PLAYBACK FINISHED", true).find("MOVIES / LIMITED") !=
+              std::string::npos &&
+              trace(empty_label, 512U, 8U, "PLAYBACK FINISHED").find("LIMITED") == std::string::npos,
+        "only a genuinely truncated list shows its limit alongside status feedback");
+    Check(trace(empty_label, 17U, 0U, "").find("PAGE1/317MOVIES") != std::string::npos &&
+              trace(empty_label, 17U, 8U, "").find("PAGE2/317MOVIES") != std::string::npos &&
+              trace(empty_label, 17U, 16U, "").find("PAGE3/317MOVIES") != std::string::npos,
+        "movie page label uses global selection and rounds up the final partial page");
+}
 } // namespace
 
 int main()
@@ -1156,6 +1493,11 @@ int main()
     CheckPcAgentRowsContract();
     CheckInputAliasProjection();
     CheckBriefingAndInteractiveControlsCards();
+    CheckPcControlsMoviesGate();
+    CheckPcMovieHitMap();
+    CheckPcMovieCatalog();
+    CheckPcMovieRasterContract();
+    CheckPcMovieTextBounds();
 
     if (failures != 0)
     {

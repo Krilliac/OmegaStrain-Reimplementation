@@ -738,6 +738,9 @@ struct SdlInputService::Impl
     // Unlike mapped actions, physical edges span the browsing/capture
     // transition. Holding the button that armed capture cannot bind itself.
     std::array<bool, SDL_GAMEPAD_BUTTON_COUNT> physical_buttons{};
+    // Main-thread value-owned key holds span modal transitions and logical
+    // resets. Movie commands require a release before another physical press.
+    std::array<bool, SDL_SCANCODE_COUNT> movie_keys_down{};
     // Main-thread latch owns no resources. Keep a browser shortcut's entire
     // physical hold out of remapping, even after leaving the browser.
     bool browser_west_consumed = false;
@@ -1005,11 +1008,15 @@ InputPumpResult SdlInputService::PumpEvents(
     auto& pending = impl_->pending;
     auto& pending_removal = impl_->pending_removal;
     std::size_t pending_count = 0U;
-    bool suppress = mode == ControlsInputMode::Browsing || mode == ControlsInputMode::Capturing ||
+    const bool browsing = mode == ControlsInputMode::Browsing ||
+        mode == ControlsInputMode::TitleBrowsing;
+    bool suppress = browsing ||
+        mode == ControlsInputMode::MovieBrowser || mode == ControlsInputMode::Capturing ||
         checkpoint_mode;
     bool disarmed = false;
     bool browser_view_disarmed = false;
-    bool controls_pointer_disarmed = mode != ControlsInputMode::Browsing;
+    bool controls_pointer_disarmed = !browsing &&
+        mode != ControlsInputMode::MovieBrowser;
     bool preview_disarmed = !((collect_preview_pointer && mode == ControlsInputMode::Disabled) ||
         (browser_collection && !browser_reset));
     if (suppress)
@@ -1108,6 +1115,7 @@ InputPumpResult SdlInputService::PumpEvents(
         else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST)
         {
             impl_->checkpoint_keys_down.fill(false);
+            impl_->movie_keys_down.fill(false);
             impl_->ClearMappedControls();
             impl_->ClearStickSamples();
             input.ResetAllControls();
@@ -1170,6 +1178,15 @@ InputPumpResult SdlInputService::PumpEvents(
         }
 
         const bool fresh_key = event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat;
+        bool fresh_movie_key = false;
+        if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
+            event.key.scancode >= SDL_SCANCODE_UNKNOWN &&
+            event.key.scancode < SDL_SCANCODE_COUNT)
+        {
+            auto& held = impl_->movie_keys_down[static_cast<std::size_t>(event.key.scancode)];
+            fresh_movie_key = fresh_key && !held;
+            held = event.type == SDL_EVENT_KEY_DOWN;
+        }
         // Modal entry clears the logical tracker. Keep the four physical
         // command keys armed only after release, even across that reset.
         CheckpointCommand checkpoint_key = CheckpointCommand::None;
@@ -1282,10 +1299,14 @@ InputPumpResult SdlInputService::PumpEvents(
                 result.controls_command = ControlsCommand::Open;
                 suppress = true;
             }
-            else if (mode == ControlsInputMode::Browsing && fresh_key)
+            else if (browsing && fresh_key)
             {
                 switch (event.key.scancode)
                 {
+                case SDL_SCANCODE_F3:
+                    if (mode == ControlsInputMode::TitleBrowsing && fresh_movie_key)
+                        result.controls_command = ControlsCommand::Movies;
+                    break;
                 case SDL_SCANCODE_F2:
                 case SDL_SCANCODE_ESCAPE: result.controls_command = ControlsCommand::Close; break;
                 case SDL_SCANCODE_UP: result.controls_command = ControlsCommand::Previous; break;
@@ -1300,13 +1321,17 @@ InputPumpResult SdlInputService::PumpEvents(
                 default: break;
                 }
             }
-            else if (mode == ControlsInputMode::Browsing && fresh_button)
+            else if (browsing && fresh_button)
             {
                 // Physical commands keep the editor reachable even if the
                 // draft clears a gameplay binding. During capture every
                 // button still goes through the ordinary binding path below.
                 switch (event.gbutton.button)
                 {
+                case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:
+                    if (mode == ControlsInputMode::TitleBrowsing)
+                        result.controls_command = ControlsCommand::Movies;
+                    break;
                 case SDL_GAMEPAD_BUTTON_DPAD_UP:
                     result.controls_command = ControlsCommand::Previous;
                     break;
@@ -1332,6 +1357,41 @@ InputPumpResult SdlInputService::PumpEvents(
                 case SDL_GAMEPAD_BUTTON_START:
                     result.controls_command = ControlsCommand::Save;
                     break;
+                default: break;
+                }
+            }
+            else if (mode == ControlsInputMode::MovieBrowser && fresh_movie_key)
+            {
+                switch (event.key.scancode)
+                {
+                case SDL_SCANCODE_UP: result.controls_command = ControlsCommand::Previous; break;
+                case SDL_SCANCODE_DOWN: result.controls_command = ControlsCommand::Next; break;
+                case SDL_SCANCODE_LEFT:
+                case SDL_SCANCODE_PAGEUP: result.controls_command = ControlsCommand::MoviePagePrevious; break;
+                case SDL_SCANCODE_RIGHT:
+                case SDL_SCANCODE_PAGEDOWN: result.controls_command = ControlsCommand::MoviePageNext; break;
+                case SDL_SCANCODE_RETURN: result.controls_command = ControlsCommand::Capture; break;
+                case SDL_SCANCODE_ESCAPE:
+                case SDL_SCANCODE_F2:
+                case SDL_SCANCODE_BACKSPACE:
+                case SDL_SCANCODE_F3: result.controls_command = ControlsCommand::Close; break;
+                default: break;
+                }
+            }
+            else if (mode == ControlsInputMode::MovieBrowser && fresh_button)
+            {
+                switch (event.gbutton.button)
+                {
+                case SDL_GAMEPAD_BUTTON_DPAD_UP: result.controls_command = ControlsCommand::Previous; break;
+                case SDL_GAMEPAD_BUTTON_DPAD_DOWN: result.controls_command = ControlsCommand::Next; break;
+                case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+                case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:
+                    result.controls_command = ControlsCommand::MoviePagePrevious; break;
+                case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
+                case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER:
+                    result.controls_command = ControlsCommand::MoviePageNext; break;
+                case SDL_GAMEPAD_BUTTON_SOUTH: result.controls_command = ControlsCommand::Capture; break;
+                case SDL_GAMEPAD_BUTTON_EAST: result.controls_command = ControlsCommand::Close; break;
                 default: break;
                 }
             }

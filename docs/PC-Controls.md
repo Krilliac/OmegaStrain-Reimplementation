@@ -381,6 +381,34 @@ dots. The remaining rows stay empty. These rows are read-only. Highlighting
 or accepting one leaves the active profile and the saved data unchanged.
 Private screenshots of this page may show your PC profile names.
 
+## Play a movie from the disc
+
+On Windows, use the [decoded menu preview](#navigate-the-decoded-menu-preview)
+or [PC agents](#play-with-pc-agents). Open **Options** on the title, then
+click **Movies**, press **F3** or press the left shoulder button on an
+enabled gamepad. Finish any key capture first. The in-game F2 editor
+keeps its existing shortcuts.
+
+| Action | Keyboard | Gamepad | Mouse |
+| --- | --- | --- | --- |
+| Select a movie | Up or Down | D-pad Up or Down | Click a row |
+| Change page | Left or Right, Page Up or Page Down | D-pad Left or Right, or shoulders | Previous or Next |
+| Play the selection | Enter | South | Play |
+| Skip after playback starts | Space or Enter | Release South and press it again | Click |
+| Return to controls from the list | Escape or Backspace | East | Back |
+
+The browser reads the mounted movie directory and shows eight entries
+at a time. It lists up to 512 nonempty `.PSS` candidates within the
+512 MiB source limit. **Limited** indicates that more candidates exist.
+It shows local display names and approximate sizes, so keep screenshots
+private. Only Play reads the selected movie data and checks whether
+the decoder can use it. If playback fails, choose another row.
+
+Playback returns to the same page and keeps unsaved control edits.
+Closing the list returns to the editor, where **F8** applies those edits.
+Playback uses the existing Windows video decoder and SDL audio output.
+The order follows the archive listing and has no campaign significance.
+
 ## Play with PC agents
 
 Use this launch to choose a PC profile and character from **Load Agent**

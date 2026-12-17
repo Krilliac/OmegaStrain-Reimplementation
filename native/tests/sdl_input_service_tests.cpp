@@ -130,6 +130,240 @@ constexpr std::uint16_t kGamepadCode =
         });
 }
 
+// Main-thread test owns its tracker/service; borrows platform/log and fixture IDs.
+void CheckMovieBrowserInput(const omega::app::SdlPlatformService& platform,
+    omega::runtime::LogService& log, const SDL_JoystickID primary_id,
+    const SDL_WindowID window_id)
+{
+    using namespace omega::runtime;
+    using omega::app::CheckpointCommand;
+    using omega::app::ControlsCommand;
+    using omega::app::ControlsInputMode;
+    using omega::app::SdlInputService;
+    constexpr std::array bindings{
+        InputBinding{.device = InputDevice::Keyboard, .code = kKeyboardCode,
+            .action = kKeyboardAction},
+        InputBinding{.device = InputDevice::MouseButton, .code = kMouseCode,
+            .action = kMouseAction},
+        InputBinding{.device = InputDevice::GamepadButton, .code = kGamepadCode,
+            .action = kGamepadAction}};
+    auto table = InputBindingTable::FromBindings(bindings);
+    auto tracker = table ? InputTracker::Create(std::move(*table), 64U)
+                         : std::unexpected(std::string("missing movie table"));
+    auto input = SdlInputService::Create(platform, true);
+    Check(tracker && input, "movie input fixture initializes");
+    if (!tracker || !input)
+        return;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    const auto pump = [&](const ControlsInputMode mode = ControlsInputMode::MovieBrowser) {
+        const auto result = input->PumpEvents(*tracker, log, mode, true, true, true);
+        const auto frame = tracker->EndFrame();
+        if (mode == ControlsInputMode::MovieBrowser)
+            Check(frame.accepted_event_count() == 0U &&
+                      !frame.IsHeld(kKeyboardAction) && !frame.IsHeld(kMouseAction) &&
+                      !frame.IsHeld(kGamepadAction) && !frame.pointer_position() &&
+                      result.checkpoint_command == CheckpointCommand::None &&
+                      !result.captured_binding.IsBound() && !result.preview_pointer &&
+                      !result.keyboard_or_mouse_pressed && !result.right_mouse_held &&
+                      result.move_x == 0.0F && result.look_x == 0.0F,
+                "movie browser suppresses bindings, checkpoint and gameplay");
+        return result;
+    };
+    const auto key = [&](const SDL_Scancode code, const bool down, const bool repeat = false) {
+        Check(PushKey(down, repeat, code), "movie key queues");
+    };
+    const auto button = [&](const SDL_GamepadButton code, const bool down) {
+        Check(PushGamepadButton(primary_id, down, code), "movie pad edge queues");
+    };
+    key(SDL_SCANCODE_F3, true);
+    Check(pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::None,
+        "gameplay controls do not offer movies");
+    key(SDL_SCANCODE_F3, false);
+    (void)pump(ControlsInputMode::Browsing);
+    key(SDL_SCANCODE_F3, true);
+    Check(pump(ControlsInputMode::TitleBrowsing).controls_command == ControlsCommand::Movies,
+        "fresh F3 offers movies from controls browsing");
+    key(SDL_SCANCODE_F3, true);
+    Check(pump().controls_command == ControlsCommand::None,
+        "opening F3 hold cannot close movie browser");
+    key(SDL_SCANCODE_F3, false);
+    (void)pump();
+    constexpr std::array keys{
+        std::pair{SDL_SCANCODE_UP, ControlsCommand::Previous},
+        std::pair{SDL_SCANCODE_DOWN, ControlsCommand::Next},
+        std::pair{SDL_SCANCODE_LEFT, ControlsCommand::MoviePagePrevious},
+        std::pair{SDL_SCANCODE_PAGEUP, ControlsCommand::MoviePagePrevious},
+        std::pair{SDL_SCANCODE_RIGHT, ControlsCommand::MoviePageNext},
+        std::pair{SDL_SCANCODE_PAGEDOWN, ControlsCommand::MoviePageNext},
+        std::pair{SDL_SCANCODE_RETURN, ControlsCommand::Capture},
+        std::pair{SDL_SCANCODE_ESCAPE, ControlsCommand::Close},
+        std::pair{SDL_SCANCODE_F2, ControlsCommand::Close},
+        std::pair{SDL_SCANCODE_BACKSPACE, ControlsCommand::Close},
+        std::pair{SDL_SCANCODE_F3, ControlsCommand::Close}};
+    for (const auto& [code, command] : keys)
+    {
+        key(code, true);
+        Check(pump().controls_command == command, "movie keyboard command maps");
+        key(code, true, true);
+        Check(pump().controls_command == ControlsCommand::None, "movie key repeat ignored");
+        key(code, true);
+        Check(pump().controls_command == ControlsCommand::None, "duplicate movie key down ignored");
+        key(code, false);
+        Check(pump().controls_command == ControlsCommand::None, "movie key release ignored");
+    }
+    for (const auto mode : {ControlsInputMode::Disabled, ControlsInputMode::Gameplay,
+             ControlsInputMode::Capturing, ControlsInputMode::Checkpoint})
+    {
+        key(SDL_SCANCODE_F3, true);
+        Check(pump(mode).controls_command != ControlsCommand::Movies,
+            "movie shortcut unavailable outside browsing");
+        key(SDL_SCANCODE_F3, true);
+        Check(pump(ControlsInputMode::TitleBrowsing).controls_command == ControlsCommand::None,
+            "F3 held in another mode cannot open movies");
+        key(SDL_SCANCODE_F3, false);
+        (void)pump();
+        button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
+        Check(pump(mode).controls_command != ControlsCommand::Movies,
+            "movie shoulder shortcut unavailable outside browsing");
+        button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
+        Check(pump(ControlsInputMode::TitleBrowsing).controls_command == ControlsCommand::None,
+            "shoulder held in another mode cannot open movies");
+        button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false);
+        (void)pump();
+    }
+    for (const auto code : {SDL_SCANCODE_A, SDL_SCANCODE_TAB, SDL_SCANCODE_DELETE,
+             SDL_SCANCODE_F8, SDL_SCANCODE_F9, SDL_SCANCODE_F6, SDL_SCANCODE_F7})
+    {
+        key(code, true);
+        Check(pump().controls_command == ControlsCommand::None, "editor and game keys inert in movies");
+        key(code, false);
+        (void)pump();
+    }
+    button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
+    Check(pump(ControlsInputMode::TitleBrowsing).controls_command == ControlsCommand::Movies,
+        "primary pad shoulder opens movies from browsing");
+    button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
+    Check(pump().controls_command == ControlsCommand::None, "opening shoulder hold cannot page movies");
+    button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false);
+    (void)pump();
+    constexpr std::array buttons{
+        std::pair{SDL_GAMEPAD_BUTTON_DPAD_UP, ControlsCommand::Previous},
+        std::pair{SDL_GAMEPAD_BUTTON_DPAD_DOWN, ControlsCommand::Next},
+        std::pair{SDL_GAMEPAD_BUTTON_DPAD_LEFT, ControlsCommand::MoviePagePrevious},
+        std::pair{SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, ControlsCommand::MoviePagePrevious},
+        std::pair{SDL_GAMEPAD_BUTTON_DPAD_RIGHT, ControlsCommand::MoviePageNext},
+        std::pair{SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, ControlsCommand::MoviePageNext},
+        std::pair{SDL_GAMEPAD_BUTTON_SOUTH, ControlsCommand::Capture},
+        std::pair{SDL_GAMEPAD_BUTTON_EAST, ControlsCommand::Close}};
+    for (const auto& [code, command] : buttons)
+    {
+        button(code, true);
+        Check(pump().controls_command == command, "movie pad command maps");
+        button(code, true);
+        Check(pump().controls_command == ControlsCommand::None, "held movie pad ignored");
+        button(code, false);
+        Check(pump().controls_command == ControlsCommand::None, "movie pad release ignored");
+    }
+    for (const auto code : {SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH,
+             SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_RIGHT_STICK})
+    {
+        button(code, true);
+        Check(pump().controls_command == ControlsCommand::None, "editor pad commands inert in movies");
+        button(code, false);
+        (void)pump();
+    }
+    const SDL_JoystickID other_id = AttachVirtualGamepad("Omega movie nonprimary pad");
+    Check(other_id != 0U && other_id != primary_id, "movie nonprimary fixture attaches");
+    if (other_id != 0U)
+    {
+        SDL_UpdateJoysticks();
+        (void)pump();
+        Check(PushGamepadButton(other_id, true, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER),
+            "nonprimary movie shortcut queues");
+        Check(pump(ControlsInputMode::TitleBrowsing).controls_command == ControlsCommand::None,
+            "nonprimary shoulder cannot open movies");
+        Check(PushGamepadButton(other_id, true, SDL_GAMEPAD_BUTTON_SOUTH),
+            "nonprimary movie play queues");
+        Check(pump().controls_command == ControlsCommand::None, "nonprimary pad cannot play movies");
+        Check(SDL_DetachVirtualJoystick(other_id), "movie nonprimary fixture detaches");
+        SDL_UpdateJoysticks();
+        (void)pump();
+    }
+    for (const bool pointer_first : {false, true})
+    {
+        if (pointer_first)
+            Check(PushMouseButton(true, window_id, 20.0F, 20.0F), "movie click queues first");
+        key(SDL_SCANCODE_DOWN, true);
+        if (!pointer_first)
+            Check(PushMouseButton(true, window_id, 20.0F, 20.0F), "movie click queues second");
+        const auto result = pump();
+        Check(pointer_first
+                  ? result.controls_command == ControlsCommand::None && result.controls_pointer &&
+                        result.controls_pointer->pressed
+                  : result.controls_command == ControlsCommand::Next && !result.controls_pointer,
+            "movie click and keyboard share first-command precedence");
+        key(SDL_SCANCODE_DOWN, false);
+        Check(PushMouseButton(false, window_id), "movie click releases");
+        Check(!pump().controls_pointer, "movie click release cannot activate another row");
+    }
+    Check(PushMouseMotion(window_id, 20.0F, 20.0F), "movie hover queues");
+    Check(pump().controls_pointer.has_value(), "movie browser collects hover");
+    Check(!pump().controls_pointer, "movie browser never reuses stale hover");
+    Check(PushMouseButton(true), "movie invalid click queues");
+    key(SDL_SCANCODE_RETURN, true);
+    const auto miss = pump();
+    Check(miss.controls_command == ControlsCommand::None && miss.controls_pointer &&
+              miss.controls_pointer->pressed && miss.controls_pointer->width_pixels == 0U,
+        "movie invalid click consumes later play command");
+    key(SDL_SCANCODE_RETURN, false);
+    Check(PushMouseButton(false), "movie invalid click releases");
+    (void)pump();
+    for (const bool pointer_first : {false, true})
+    {
+        if (pointer_first)
+            Check(PushMouseButton(true, window_id, 20.0F, 20.0F), "movie click precedes pad");
+        button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
+        if (!pointer_first)
+            Check(PushMouseButton(true, window_id, 20.0F, 20.0F), "movie click follows pad");
+        const auto result = pump();
+        Check(pointer_first
+                  ? result.controls_command == ControlsCommand::None && result.controls_pointer &&
+                        result.controls_pointer->pressed
+                  : result.controls_command == ControlsCommand::Next && !result.controls_pointer,
+            "movie click and pad share first-command precedence");
+        button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, false);
+        Check(PushMouseButton(false, window_id), "movie pad click releases");
+        (void)pump();
+    }
+    key(SDL_SCANCODE_DOWN, true);
+    SDL_Event focus{};
+    focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    Check(PushEvent(focus), "movie focus loss queues after command");
+    Check(PushMouseButton(true, window_id, 20.0F, 20.0F), "movie post-focus click queues");
+    key(SDL_SCANCODE_RETURN, true);
+    const auto lost = pump();
+    Check(lost.window_focus_lost && lost.controls_command == ControlsCommand::None &&
+              !lost.controls_pointer,
+        "movie focus loss clears command and disarms later pointer/key events");
+    key(SDL_SCANCODE_DOWN, false);
+    key(SDL_SCANCODE_RETURN, false);
+    Check(PushMouseButton(false, window_id), "movie post-focus click releases");
+    (void)pump();
+    auto disabled = SdlInputService::Create(platform);
+    Check(disabled.has_value(), "movie disabled-pad fixture initializes");
+    if (disabled)
+    {
+        button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
+        Check(disabled->PumpEvents(*tracker, log, ControlsInputMode::TitleBrowsing).controls_command == ControlsCommand::None,
+            "disabled gamepad cannot offer movies");
+        (void)tracker->EndFrame();
+        button(SDL_GAMEPAD_BUTTON_SOUTH, true);
+        Check(disabled->PumpEvents(*tracker, log, ControlsInputMode::MovieBrowser).controls_command == ControlsCommand::None,
+            "disabled gamepad cannot play movies");
+        (void)tracker->EndFrame();
+    }
+}
+
 void CheckCheckpointInput(const omega::app::SdlPlatformService& platform,
     omega::runtime::LogService& log, const SDL_JoystickID primary_id,
     const SDL_WindowID window_id)
@@ -2552,6 +2786,7 @@ int main()
         }
     }
 
+    CheckMovieBrowserInput(*platform, log, secondary_id, pointer_window_id);
     CheckCheckpointInput(*platform, log, secondary_id, pointer_window_id);
 
     Check(SDL_GetGamepadFromID(secondary_id) == nullptr,
