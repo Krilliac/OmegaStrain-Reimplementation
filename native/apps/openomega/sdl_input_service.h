@@ -53,10 +53,10 @@ struct InputPumpResult
     // shares first-command-wins ordering with keyboard/controller commands;
     // zero dimensions preserve an invalid press as a consumed miss.
     std::optional<PreviewPointerSample> controls_pointer;
-    // Fresh non-repeat F1 only while Gameplay browser collection is armed.
+    // Fresh non-repeat F1 only while Gameplay inspection panel collection is armed.
     // Pair with logical Confirm to distinguish the browser Back key from Enter.
     bool level_browser_back_key = false;
-    // Fresh physical primary-pad West, only while Gameplay browser collection
+    // Fresh physical primary-pad West, only while Gameplay inspection panel collection
     // is armed. Consumes that press independently of the active binding profile.
     bool level_browser_view_pressed = false;
     ControlsCommand controls_command = ControlsCommand::None;
@@ -141,7 +141,7 @@ public:
     // tracker. OmegaApp owns frame closure and quit-action policy. Preview collection
     // is allocation-free and never reuses tracker state. The preview opt-in applies
     // only in Disabled mode; the separate browser opt-in applies only in Gameplay.
-    // Callers enable browser collection only while the offline browser is active.
+    // Callers enable collection only for the offline level browser or details page.
     // Checkpoint opening is opt-in Gameplay only. Checkpoint mode suppresses
     // gameplay for the entire pump and resolves conflicting commands to Cancel.
     // Returned checkpoint values own no resources; modal filtering allocates nothing.

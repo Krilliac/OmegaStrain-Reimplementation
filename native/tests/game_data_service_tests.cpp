@@ -1682,6 +1682,10 @@ void RunLevelAudioCueTests(const std::int64_t nonce)
     install("TWOEARLY", make_files(40U, {0U, 7U}));
     install("TWOLATE", make_files(40U, {8U, 9U}));
     install("MANY", make_files(20U, {0U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U}));
+    auto preview_limit = make_files(70U, {});
+    for (std::size_t i = 32U; i < preview_limit.size(); ++i)
+        preview_limit[i].payload = MakeSyntheticVag(0x02U, static_cast<std::uint8_t>(i));
+    install("PREVIEW", preview_limit);
     install("ONE", make_files(33U, {0U}));
 
     auto trailing = make_files(2U, {0U, 1U});
@@ -1760,6 +1764,17 @@ void RunLevelAudioCueTests(const std::int64_t nonce)
             "cue discovery preserves ordered samples, rates and frame flags: " + std::string(level));
         Check(actual->decoded == expected_decoded,
             "cue discovery counts each successful decoder call once: " + std::string(level));
+        auto previews = service.LoadLevelAudioPreviews(level);
+        Check(previews && previews->examined == actual->examined &&
+                  previews->eligible == actual->eligible && previews->decoded == actual->decoded &&
+                  previews->read_failed == actual->read_failed && previews->truncated == actual->truncated,
+            "preview retention leaves scan boundaries and rollback unchanged: " + std::string(level));
+        std::vector<MonoPcm16IR> short_only;
+        for (const auto& entry : reference->clips)
+            if (short_cue(entry.pcm) && short_only.size() < 32U)
+                short_only.push_back(entry.pcm);
+        Check(previews && previews->clips == short_only,
+            "preview retains only short clips in source order with exact samples: " + std::string(level));
     };
     auto service = GameDataService::Open({.root = root});
     Check(service.has_value(), "cue discovery service opens");
@@ -1776,6 +1791,7 @@ void RunLevelAudioCueTests(const std::int64_t nonce)
         compare(*service, "TWOEARLY", 8U, 2U, true, false, 8U);
         compare(*service, "TWOLATE", 32U, 2U, true, false, 32U);
         compare(*service, "MANY", 20U, 10U, false, false, 20U);
+        compare(*service, "PREVIEW", 70U, 38U, false, false, 70U);
         compare(*service, "ONE", 33U, 1U, false, false, 33U);
         compare(*service, "TOPPROBE", 10U, 2U, false, false, 10U);
         compare(*service, "NESTPROB", 10U, 2U, false, false, 10U);
@@ -1786,6 +1802,8 @@ void RunLevelAudioCueTests(const std::int64_t nonce)
         compare(*service, "FAIL34", 32U, 0U, true, true, 34U);
         CheckError(service->LoadLevelAudioCues("FAIL0"), GameDataErrorCode::DecodeFailed,
             "cue discovery propagates initial decode failure");
+        CheckError(service->LoadLevelAudioPreviews("FAIL0"), GameDataErrorCode::DecodeFailed,
+            "audio preview cannot publish clips after an initial decode failure");
         CheckError(service->LoadLevelAudioCues("../NINE"), GameDataErrorCode::InvalidLevelCode,
             "cue discovery rejects invalid level codes");
         CheckError(service->LoadLevelAudioCues("ABSENT"), GameDataErrorCode::MissingRequiredFile,

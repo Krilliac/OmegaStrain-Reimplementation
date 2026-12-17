@@ -1,5 +1,6 @@
 #pragma once
 
+#include "level_audio_preview.h"
 #include "pc_controls_view.h"
 
 namespace omega::app
@@ -14,6 +15,9 @@ struct LevelDetailsData
     std::uint32_t drawn{}, spatial{}, shared{}, triangles{}, textures{},
         requested_textures{}, mip_levels{}, omitted_mips{}, fallback_meshes{}, total_meshes{}, audio_examined{},
         audio_eligible{}, audio_bound{};
+    std::uint32_t preview_count{}, preview_selected{};
+    LevelAudioStatus preview_status{};
+    bool gamepad{};
     bool audio_truncated{}, audio_read_failed{}, models_available{}, models_truncated{}, common_models{};
     std::uint32_t skm{}, ska{}, skas{}, skl{}, model_failures{}, archive_failures{}, archive_skipped{};
     bool manifest_objectives{};
@@ -123,12 +127,44 @@ void RasterizeLevelDetails(const std::span<std::byte> pixels,
 
     card(24U, 246U, 128U, kAmber);
     card(332U, 246U, 128U, kViolet);
-    Text(pixels, "SHORT AUDIO / COUNTS", 38U, 257U, kAmber, 1U, 40U, glyph);
+    Text(pixels, "SHORT AUDIO", 38U, 257U, kAmber, 1U, 18U, glyph);
     Text(pixels, data.common_models ? "SHARED MODEL DESCRIPTORS" : "LEVEL MODEL DESCRIPTORS",
         346U, 257U, kViolet, 1U, 40U, glyph);
-    row(24U, 277U, "EXAMINED", data.audio_examined, kInk);
-    row(24U, 301U, "ELIGIBLE", data.audio_eligible, kInk);
-    row(24U, 325U, "BOUND", data.audio_bound, kAmber);
+    const auto audio_count = [&](const std::size_t x, const std::string_view label,
+                                 const std::uint32_t count) {
+        Text(pixels, label, x, 274U, kMuted, 1U, 12U, glyph);
+        Number(pixels, count, x + 59U, 286U, kInk, count < 10000U ? 2U : 1U, glyph);
+    };
+    audio_count(38U, "EXAMINED", data.audio_examined);
+    audio_count(132U, "ELIGIBLE", data.audio_eligible);
+    audio_count(226U, "BOUND", data.audio_bound);
+    const bool previewable = data.preview_selected < data.preview_count &&
+        data.preview_count <= LevelAudioPreview::kCapacity;
+    if (previewable)
+    {
+        Text(pixels, "CLIP", 130U, 257U, kMuted, 1U, 5U, glyph);
+        Number(pixels, data.preview_selected + 1U, 169U, 257U, kIce, 1U, glyph);
+        Text(pixels, "/", 174U, 257U, kMuted, 1U, 1U, glyph);
+        Number(pixels, data.preview_count, 196U, 257U, kIce, 1U, glyph);
+        const bool busy = data.preview_status == LevelAudioStatus::Busy;
+        const bool silent = data.preview_status == LevelAudioStatus::Unavailable;
+        const auto status = silent ? "NO OUTPUT" : busy ? "BUSY" :
+            data.preview_status == LevelAudioStatus::Queued ? "SENT" : "READY";
+        Text(pixels, status, 238U, 257U, busy || silent ? kAmber : kGreen, 1U, 10U, glyph);
+        for (const auto& button : kLevelAudioButtons)
+        {
+            const bool play = button.action == LevelAudioAction::Play;
+            const bool enabled = play ? !silent : data.preview_count > 1U;
+            Rectangle(pixels, button.x, kAudioButtonTop, button.width, kAudioButtonHeight,
+                play && enabled ? kIce : kRule);
+            const std::size_t scale = play ? 2U : 1U;
+            const auto x = button.x + (button.width - button.label.size() * 6U * scale) / 2U;
+            Text(pixels, button.label, x, kAudioButtonTop + (play ? 10U : 13U),
+                enabled ? (play ? kCard : kInk) : kMuted, scale, 10U, glyph);
+        }
+    }
+    else
+        Text(pixels, "NO SHORT CLIPS", 38U, 317U, kMuted, 2U, 20U, glyph);
     // Independent status slots preserve both warnings when they occur together.
     Text(pixels, data.audio_truncated || data.audio_read_failed ? "SCAN LIMITED" : "SCAN COMPLETE",
         38U, 357U, data.audio_truncated || data.audio_read_failed ? kAmber : kMuted, 1U, 20U, glyph);
@@ -164,8 +200,9 @@ void RasterizeLevelDetails(const std::span<std::byte> pixels,
     Rectangle(pixels, 24U, 386U, 592U, 24U, {22U, 40U, 55U, 255U});
     Text(pixels, data.manifest_objectives ? "MANIFEST OBJ" : "TEST OBJ",
         38U, 391U, data.manifest_objectives ? kGreen : kAmber, 2U, 16U, glyph);
-    Text(pixels, "OBJECTIVE SOURCE / ASSET COUNTS ONLY",
-        286U, 395U, kMuted, 1U, 53U, glyph);
+    const auto hint = !previewable ? "OBJECTIVE SOURCE / ASSET COUNTS ONLY" :
+        data.gamepad ? "LEFT/RIGHT SELECT   F5 OR WEST PLAY" : "LEFT/RIGHT SELECT   F5 PLAY";
+    Text(pixels, hint, 286U, 395U, kMuted, 1U, 53U, glyph);
     Rectangle(pixels, 24U, 418U, 592U, 1U, kRule);
     Text(pixels, data.common_models ? "F1 BACK   F3 LOCAL    F8/F9 LEVEL   F11 CLEAN"
                                     : "F1 BACK   F3 SHARED   F8/F9 LEVEL   F11 CLEAN",

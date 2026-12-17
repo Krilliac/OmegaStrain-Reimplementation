@@ -3417,3 +3417,26 @@ that both clear-color passes give identical coverage before and after.
 Compare changed samples to a separate filtered-alpha readback. Only
 partially covered texels should affect the frame. Include close views
 of fine cutouts, since a full-frame average can hide a thin fringe.
+
+## W62 · Preview mounted short audio
+
+Open the offline inspector with F11 and F1. Select with left or right,
+then press F5 or controller West. The three buttons also accept the
+configured Fire pointer. Level changes, leaving the panel and switching
+model scope take precedence over playback. See E-0205.
+
+`LoadLevelAudioPreviews` shares the 8, 32 and 128 candidate windows and
+failure rollback of `LoadLevelAudioCues`. The original method retains
+its eight-clip contract. The preview path keeps up to 32 eligible clips.
+The first two successful gameplay bindings share their real-time handles.
+Additional short clips enter only the real-time bank before attachment.
+Storage for clip handles can grow to 39 slots. The live stream still
+allows 16 simultaneous voices and one million samples.
+
+Run `omega_core_tests` for ordered PCM and rollback checks, and
+`omega_3d_sandbox_app_tests` for selection, busy output, input precedence
+and simulation isolation. For mounted checks, compare the selected PCM
+with a separately loaded catalog in source order. Stop the SDL callback
+before consuming a stream directly. Test actual callback output separately.
+The local checks used SDL's dummy device. They do not establish speaker
+output or the intended role of a sound.

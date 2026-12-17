@@ -325,6 +325,8 @@ Use **F11**, then **F1**, in an offline mounted scene.
 | --- | --- |
 | F1 | Return to the inspection strip |
 | F3 | Switch the model counts between this level and the shared library |
+| Left / Right or the directional pad | Select the previous or next short clip |
+| F5 or controller West | Play the selected clip once |
 | F8 / F9 | Change levels and keep the selected model scope |
 | F11 | Close the panel and show clean scenery |
 | F12 | Save a private screenshot |
@@ -353,9 +355,25 @@ continues from the next clip. The viewer decodes each candidate at most once.
 If a later read fails, the panel keeps the last successful counts and the
 viewer can still use the short clips from that search. Short clips last at
 most 0.45 seconds.
-At most two feed the project's diagnostic cues. The length check cannot
-identify a sound's intended use. A limited search may leave other suitable
-sounds unexamined.
+
+**EXAMINED** counts the files in the last successful search window.
+**ELIGIBLE** counts short clips in that window. **BOUND** counts up to two
+used for diagnostic gameplay. The length check cannot identify a sound's
+intended use. A limited search may leave other suitable sounds unexamined.
+
+**CLIP** shows the current selection and how many sounds are available
+for preview. The inspector keeps up to 32 short clips in discovery
+order, subject to the live mixer's sample budget. Use the left and
+right movement controls or click **PREV** and **NEXT**. To listen, press
+**F5**, press the controller's west face button, or click **F5 PLAY**
+with the mouse button assigned to Fire. These controls leave the player,
+camera and mission paused.
+
+**SENT** means the audio stream accepted the request. **BUSY** means
+another sound or command is still active. Wait for it to finish and
+press Play again. **NO OUTPUT** means the stream is unavailable.
+**NO SHORT CLIPS** leaves Play inactive. Previews never substitute a
+generated effect for an absent clip. Leaving the page resets the selection.
 
 The model section shows successful structural inspections of SKM, SKL, SKA
 and SKAS files. The scope label applies only to those counts. A skipped archive

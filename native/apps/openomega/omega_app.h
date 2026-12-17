@@ -3,6 +3,7 @@
 #include "boot_sequence.h"
 #include "briefing_controls_panel.h"
 #include "front_end.h"
+#include "level_audio_preview.h"
 #include "level_browser_view.h"
 #include "mounted_camera_geometry.h"
 #include "native_persistence.h"
@@ -839,6 +840,7 @@ private:
         runtime::AudioClipHandle rt_hit_cue_clip{};
         bool realtime_audio_attached = false;
         std::uint64_t realtime_audio_enqueued = 0U;
+        LevelAudioPreview audio_preview{};
 
         using ZoneTrigger = SandboxCheckpointTrigger;
         using Checkpoint = SandboxCheckpoint;
@@ -1238,13 +1240,15 @@ private:
         const runtime::CookedSandboxScene* cooked_scene,
         runtime::LogService* log,
         const asset::CookedAssetPackage* cooked_package = nullptr,
-        const asset::LevelContentIR* level_content = nullptr);
+        const asset::LevelContentIR* level_content = nullptr,
+        bool preview_audio = false);
     [[nodiscard]] static std::unique_ptr<LoadedLevelSandboxAssets>
     BuildLoadedLevelSandboxAssets(
         const runtime::ContentStartupState* content,
         const runtime::CookedSandboxScene* cooked_scene,
         runtime::LogService* log,
-        const asset::CookedAssetPackage* cooked_package = nullptr);
+        const asset::CookedAssetPackage* cooked_package = nullptr,
+        bool preview_audio = false);
 
     struct SandboxFollowCameraRig
     {

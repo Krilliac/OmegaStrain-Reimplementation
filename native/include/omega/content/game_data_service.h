@@ -318,8 +318,16 @@ public:
     [[nodiscard]] std::expected<LevelAudioCues, GameDataError> LoadLevelAudioCues(
         std::string_view level_code) const;
 
+    // [any worker after Open; reentrant] Same windows, order, rollback and
+    // decode limits as LoadLevelAudioCues. Retain only eligible audio, up
+    // to kDefaultMaximumLevelAudioClips, for offline inspection.
+    [[nodiscard]] std::expected<LevelAudioCues, GameDataError> LoadLevelAudioPreviews(
+        std::string_view level_code) const;
+
 private:
     struct CueSearch;
+    [[nodiscard]] std::expected<LevelAudioCues, GameDataError> DiscoverLevelAudio(
+        std::string_view level_code, bool previews) const;
     [[nodiscard]] std::expected<LevelAudioCatalogIR, GameDataError> ScanLevelAudio(
         std::string_view level_code, std::size_t max_clips, CueSearch* search) const;
 

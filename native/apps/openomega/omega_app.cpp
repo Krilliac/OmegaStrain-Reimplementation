@@ -3322,7 +3322,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
     const runtime::CookedSandboxScene* const cooked_scene,
     runtime::LogService* const log,
     const asset::CookedAssetPackage* const cooked_package,
-    const asset::LevelContentIR* const level_content)
+    const asset::LevelContentIR* const level_content, const bool preview_audio)
 {
     try
     {
@@ -3339,7 +3339,8 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
             if (!level_code.empty())
             {
                 result->active_level_code.assign(level_code);
-                if (auto audio = game_data->LoadLevelAudioCues(level_code))
+                if (auto audio = preview_audio ? game_data->LoadLevelAudioPreviews(level_code)
+                                              : game_data->LoadLevelAudioCues(level_code))
                 {
                     result->mounted_audio_examined = audio->examined;
                     result->mounted_audio_decoded = audio->decoded;
@@ -3950,7 +3951,7 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
     const runtime::ContentStartupState* const content,
     const runtime::CookedSandboxScene* const cooked_scene,
     runtime::LogService* const log,
-    const asset::CookedAssetPackage* const cooked_package)
+    const asset::CookedAssetPackage* const cooked_package, const bool preview_audio)
 {
     const content::GameDataService* const game_data =
         (content != nullptr && content->game_data.has_value())
@@ -3969,7 +3970,7 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
             ? &*content->level_content
             : nullptr;
     return BuildLoadedLevelSandboxAssetsFromParts(
-        game_data, manifest, tex_store, cooked_scene, log, cooked_package, level_content);
+        game_data, manifest, tex_store, cooked_scene, log, cooked_package, level_content, preview_audio);
 }
 
 float OmegaApp::EffectiveSandboxFollowDistance(
@@ -4416,9 +4417,15 @@ OmegaApp::BuildSandbox3DScenePresentation(
         }
         sandbox.audio_mixer.emplace(std::move(*created_mixer));
 
+        // The first two mounted sounds also serve the diagnostic cue slots.
+        // Reserve only handle storage for extra previews. Neither the sample
+        // budget nor the number of simultaneous voices increases.
+        static_assert(LevelAudioPreview::kCapacity == content::kDefaultMaximumLevelAudioClips);
+        const auto preview_slots = offline && !cooked_scene && loaded_assets
+            ? std::min(loaded_assets->audio_clips.size(), sandbox.audio_preview.clips.size()) : 0U;
         auto created_stream = runtime::AudioMixStream::Create(runtime::AudioMixerConfig{
             .output_sample_rate_hz = static_cast<std::uint32_t>(SdlAudioService::kSampleRate),
-            .max_clips = 16U,
+            .max_clips = std::max(16U, 7U + static_cast<std::uint32_t>(preview_slots)),
             .max_voices = 16U,
             .max_total_samples = 1'000'000ULL,
         });
@@ -4539,8 +4546,6 @@ OmegaApp::BuildSandbox3DScenePresentation(
             std::size_t skipped_budget_clips = 0U;
             for (const asset::MonoPcm16IR& clip : loaded_assets->audio_clips)
             {
-                if (!sandbox.fire_cue_clip.IsNull() && !sandbox.objective_cue_clip.IsNull())
-                    break;
                 if (!content::IsShortLevelAudioCue(clip))
                 {
                     ++skipped_long_clips;
@@ -4553,6 +4558,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     {
                         sandbox.fire_cue_clip = loaded->first;
                         sandbox.rt_fire_cue_clip = loaded->second;
+                        if (offline)
+                            sandbox.audio_preview.Add(loaded->second);
                         sandbox.uses_loaded_level_audio = true;
                         ++sandbox.loaded_level_audio_clip_count;
                     }
@@ -4567,12 +4574,29 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     {
                         sandbox.objective_cue_clip = loaded->first;
                         sandbox.rt_objective_cue_clip = loaded->second;
+                        if (offline)
+                            sandbox.audio_preview.Add(loaded->second);
                         sandbox.uses_loaded_level_audio = true;
                         ++sandbox.loaded_level_audio_clip_count;
                     }
                     else
                     {
                         ++skipped_budget_clips;
+                    }
+                }
+                else if (offline && sandbox.audio_preview.count < sandbox.audio_preview.clips.size())
+                {
+                    // Both gameplay slots are already satisfied. Load extra
+                    // short sounds into the live bank before SDL attaches it.
+                    // Optional previews must never prevent a level from opening.
+                    try
+                    {
+                        if (const auto handle = sandbox.realtime_audio_stream->LoadClip(clip))
+                            sandbox.audio_preview.Add(*handle);
+                    }
+                    catch (const std::bad_alloc&)
+                    {
+                        break;
                     }
                 }
             }
@@ -8470,7 +8494,7 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
         const runtime::CookedSandboxScene* const cooked_ptr =
             cooked_sandbox_scene ? &*cooked_sandbox_scene : nullptr;
         auto loaded_assets = BuildLoadedLevelSandboxAssets(
-            content_.get(), cooked_ptr, log_.get());
+            content_.get(), cooked_ptr, log_.get(), nullptr, !mp_host_port_ && !mp_join_target_);
         auto created_sandbox = BuildSandbox3DScenePresentation(
             *host_, spatial, cooked_ptr, log_.get(), loaded_assets.get(),
             !mp_host_port_ && !mp_join_target_);
@@ -9283,6 +9307,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         const bool browser_input = editor_available &&
             controls_mode == ControlsInputMode::Gameplay &&
             diagnostic_scene_presentation_->sandbox->level_browser_open;
+        const bool details_input = editor_available && !browser_input &&
+            controls_mode == ControlsInputMode::Gameplay &&
+            diagnostic_scene_presentation_->sandbox->level_details_open &&
+            diagnostic_scene_presentation_->sandbox->view_mode == Sandbox3DViewMode::LevelInfo;
         // Only the offline player can open this prompt. Inspection owns its
         // camera bookmarks and must never treat them as gameplay saves.
         const bool checkpoint_available = editor_available && native_persistence_ &&
@@ -9295,7 +9323,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 telemetry_and_panel_state_->pc_controls->movies_available
             ? ControlsInputMode::TitleBrowsing : controls_mode;
         InputPumpResult events = sdl_input_->PumpEvents(
-            *input_, *log_, pump_mode, pointer_preview, browser_input, checkpoint_available);
+            *input_, *log_, pump_mode, pointer_preview, browser_input || details_input, checkpoint_available);
         if ((editor_available || title_panel_open) && !events.quit_requested &&
             (events.controls_command != ControlsCommand::None ||
                 events.controls_pointer || (events.window_focus_lost &&
@@ -9961,7 +9989,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 // Drag follows the logical target action, including remapped mouse buttons.
                 const bool target_drag = input_snapshot.IsHeld(kDebugTargetAction);
                 bool suppress_mouse_deltas = false;
-                if (events.window_focus_lost || sb.level_browser_open ||
+                if (events.window_focus_lost || sb.level_details_open ||
                     input_snapshot.WasPressed(kFrontEndCancelAction))
                 {
                     sb.smoothed_mouse_dx = 0.0F;
@@ -10129,7 +10157,14 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     if (sb.level_details_open)
                         HideLevelDetails(sb);
                     else
+                    {
                         sb.level_details_open = true;
+                        if (sb.mouse_look_captured && host_)
+                        {
+                            sb.mouse_look_captured = false;
+                            host_->SetRelativeMouseMode(false);
+                        }
+                    }
                     sb.smoothed_mouse_dx = sb.smoothed_mouse_dy = 0.0F;
                     pending_sandbox_mouse_dx = pending_sandbox_mouse_dy = 0.0F;
                     sandbox_frame_input = {};
@@ -10283,6 +10318,33 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             }
             bool deploy_level = input_snapshot.WasPressed(kSandboxBriefingDeployAction) &&
                 (!browser_input || browser_ready);
+            // The details page borrows the browser's pointer and physical
+            // West edge only while it was already open at the start of this
+            // pump. A simultaneous navigation command always wins.
+            if (details_input && browser_ready && !previous_level && !next_level &&
+                !deploy_level && !events.quit_requested && !save_view && !load_view &&
+                !input_snapshot.WasPressed(kToggleTelemetryHudAction))
+            {
+                auto& sb = *diagnostic_scene_presentation_->sandbox;
+                const bool left = input_snapshot.WasPressed(kDebugMoveLeftAction);
+                const bool right = input_snapshot.WasPressed(kDebugMoveRightAction);
+                LevelAudioAction action = LevelAudioAction::None;
+                if (left != right)
+                    action = left ? LevelAudioAction::Previous : LevelAudioAction::Next;
+                else if (!left && (input_snapshot.WasPressed(kSandboxReloadCookedPackageAction) ||
+                             events.level_browser_view_pressed))
+                    action = LevelAudioAction::Play;
+                else if (!left && events.preview_pointer && events.preview_pointer->pressed &&
+                         input_snapshot.WasPressed(kDebugFireAction))
+                {
+                    if (const auto point = MapPanelPointer(
+                            *events.preview_pointer, kScreenshotWidth, kScreenshotHeight))
+                        action = LevelAudioHit(point->x, point->y);
+                }
+                if (sb.audio_preview.Handle(action,
+                        sb.realtime_audio_attached ? sb.realtime_audio_stream.get() : nullptr))
+                    ++sb.realtime_audio_enqueued;
+            }
             std::optional<runtime::FreeFlyPose> selected_view;
             if (browser_input && browser_ready && !previous_level && !next_level)
             {
@@ -16226,7 +16288,7 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandboxLevel(
     }
     auto loaded_assets = BuildLoadedLevelSandboxAssetsFromParts(
         &*content_->game_data, &*manifest, &*tex_store, nullptr, log_.get(),
-        nullptr, &*level_content);
+        nullptr, &*level_content, !mp_host_port_ && !mp_join_target_);
 
     // Pre-resolve level catalog, normalized code, return copy, and fallback
     // debug image BEFORE Stage 2 GPU upload so Stage 4 commit is strictly
@@ -16727,7 +16789,7 @@ std::optional<runtime::FreeFlyPose> OmegaApp::ReadBrowserView(
 
 bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
 {
-    if (sb.details_texture.valid() && !sb.level_browser_dirty)
+    if (sb.details_texture.valid() && !sb.level_browser_dirty && !sb.audio_preview.dirty)
         return !sb.details_draw_list.empty();
     if (!host_ || !sb.HasMountedGeometry())
         return false;
@@ -16775,6 +16837,11 @@ bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
             .audio_examined = sb.mounted_audio_examined,
             .audio_eligible = sb.mounted_audio_eligible,
             .audio_bound = sb.loaded_level_audio_clip_count,
+            .preview_count = static_cast<std::uint32_t>(sb.audio_preview.count),
+            .preview_selected = static_cast<std::uint32_t>(sb.audio_preview.selected),
+            .preview_status = sb.realtime_audio_attached
+                ? sb.audio_preview.status : LevelAudioStatus::Unavailable,
+            .gamepad = sdl_input_ && sdl_input_->GamepadEnabled(),
             .audio_truncated = sb.mounted_audio_truncated,
             .audio_read_failed = sb.mounted_audio_read_failed,
             .models_available = sb.SelectedModels().has_value(),
@@ -16787,7 +16854,10 @@ bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
         };
         std::vector<std::byte> pixels(kScreenshotRgba8ByteCount);
         RasterizeLevelDetails(pixels, details, SandboxHudGlyph5x7);
-        return PublishLevelPanel(sb, pixels);
+        if (!PublishLevelPanel(sb, pixels))
+            return false;
+        sb.audio_preview.dirty = false;
+        return true;
     }
     catch (const std::bad_alloc&)
     {
@@ -16824,6 +16894,7 @@ bool OmegaApp::PublishLevelPanel(Sandbox3DState& sb, const std::span<const std::
 
 void OmegaApp::HideLevelDetails(Sandbox3DState& sb) noexcept
 {
+    sb.audio_preview.ResetSelection();
     if (sb.level_browser_open)
         SyncBriefingRoomSelectionToLevelCode(sb.active_level_code);
     sb.level_browser_open = false;

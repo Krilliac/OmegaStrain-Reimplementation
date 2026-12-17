@@ -3785,6 +3785,7 @@ struct GameDataService::CueSearch
     static_assert(kRetain < kDefaultMaximumLevelAudioClips &&
         kDefaultMaximumLevelAudioClips < kLast && kLast <= kHardMaximumLevelAudioClips);
     LevelAudioCues value;
+    bool previews = false;
     std::uint32_t prior_examined = 0;
     std::uint32_t prior_eligible = 0;
 
@@ -3793,6 +3794,12 @@ struct GameDataService::CueSearch
         ++value.examined;
         const bool short_clip = IsShortLevelAudioCue(pcm);
         value.eligible += short_clip;
+        if (previews)
+        {
+            if (short_clip && value.clips.size() < kDefaultMaximumLevelAudioClips)
+                value.clips.push_back(std::move(pcm));
+            return;
+        }
         // Preserve the first eight clips in a small or all-long catalog.
         // Once a wider window has a candidate, only short clips can survive.
         if (value.examined > kRetain && value.eligible != 0U)
@@ -3833,7 +3840,20 @@ struct GameDataService::CueSearch
 std::expected<LevelAudioCues, GameDataError> GameDataService::LoadLevelAudioCues(
     const std::string_view level_code) const
 {
+    return DiscoverLevelAudio(level_code, false);
+}
+
+std::expected<LevelAudioCues, GameDataError> GameDataService::LoadLevelAudioPreviews(
+    const std::string_view level_code) const
+{
+    return DiscoverLevelAudio(level_code, true);
+}
+
+std::expected<LevelAudioCues, GameDataError> GameDataService::DiscoverLevelAudio(
+    const std::string_view level_code, const bool previews) const
+{
     CueSearch search;
+    search.previews = previews;
     const auto catalog = ScanLevelAudio(level_code, CueSearch::kRetain, &search);
     if (!catalog)
     {

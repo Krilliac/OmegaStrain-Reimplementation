@@ -127,6 +127,11 @@ struct OmegaAppTestAccess final
         app.diagnostic_scene_presentation_->sandbox->player_state.position = pos;
     }
 
+    static const LevelAudioPreview& AudioPreview(const OmegaApp& app)
+    {
+        return app.diagnostic_scene_presentation_->sandbox->audio_preview;
+    }
+
     static void SetSandboxPlayerDeadAirborne(
         OmegaApp& app, const asset::Float3IR& pos,
         const asset::Float3IR& vel) noexcept
@@ -5989,6 +5994,43 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                               CountNonClearPixels(*frame) > 0U,
                         "W12-5 ISO sandbox renders 2 live frames with non-clear textured geometry");
 
+                    // Drive the actual paused inspector before the first shot.
+                    // The selector must never read, move or fire through the player.
+                    const auto panel_key = [&](SDL_Scancode key) {
+                        Check(PushKey(key, true) && PushKey(key, false), "audio panel key enqueued");
+                        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+                        Check(app.Run(1).has_value(), "audio panel frame renders");
+                    };
+                    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                    const auto before_preview = app.sandbox_3d_snapshot();
+                    panel_key(SDL_SCANCODE_F11);
+                    panel_key(SDL_SCANCODE_F1);
+                    const auto panel_gpu = Access::HostGpuSnapshot(app);
+                    panel_key(SDL_SCANCODE_RIGHT);
+                    Check(Access::AudioPreview(app).selected == 1U, "next selects the second mounted clip");
+                    panel_key(SDL_SCANCODE_F5);
+                    const auto previewed = app.sandbox_3d_snapshot();
+                    Check(before_preview && previewed && previewed->level_details_open &&
+                              previewed->player_state == before_preview->player_state &&
+                              previewed->player_shots_fired == before_preview->player_shots_fired &&
+                              previewed->active_magazine_ammo == before_preview->active_magazine_ammo &&
+                              previewed->audio_voices_triggered == before_preview->audio_voices_triggered &&
+                              previewed->realtime_audio_enqueued == before_preview->realtime_audio_enqueued + 1U &&
+                              Access::AudioPreview(app).status == omega::app::LevelAudioStatus::Queued &&
+                              Access::HostGpuSnapshot(app).textures.resident_slots ==
+                                  panel_gpu.textures.resident_slots,
+                        "F5 queues a single source preview and reuses the panel without advancing gameplay");
+                    Check(PushKey(SDL_SCANCODE_F5, true) && PushKey(SDL_SCANCODE_F5, false),
+                        "enqueue play together with back");
+                    panel_key(SDL_SCANCODE_F1);
+                    const auto closed_preview = app.sandbox_3d_snapshot();
+                    Check(closed_preview && previewed && !closed_preview->level_details_open &&
+                              closed_preview->realtime_audio_enqueued == previewed->realtime_audio_enqueued &&
+                              Access::AudioPreview(app).selected == 0U,
+                        "back suppresses a simultaneous preview and resets the selection");
+                    panel_key(SDL_SCANCODE_F11);
+                    panel_key(SDL_SCANCODE_F11);
+
                     auto fired = app.StepSandbox3D({.fire_held = true}, 1.0F / 60.0F);
                     const auto after_fire = app.sandbox_3d_snapshot();
                     Check(fired.has_value() && after_fire.has_value() &&
@@ -5997,6 +6039,9 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                               after_fire->audio_mixed_frames > 0U &&
                               after_fire->audio_nonzero_samples > 0U,
                         "W12-5 firing in ISO sandbox triggers loaded VAG fire cue and mixes nonzero audio");
+
+                    Check(Access::AudioPreview(app).count == 2U,
+                        "two eligible mounted clips share the existing gameplay handles");
 
                     // W17-1 boundary: single-level ISO rejects CycleSandbox3DLevel cleanly.
                     const auto single_cycle = app.CycleSandbox3DLevel(1);
@@ -8482,6 +8527,8 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                       snap->loaded_level_audio_clip_count == test_case.eligible &&
                       clip_counts.first == 6U && clip_counts.second == 9U,
                 test_case.label);
+            Check(Access::AudioPreview(app).count == test_case.eligible,
+                "uncommitted and procedural sounds cannot enter the preview list");
             Access::ReleaseDiagnosticScene(app);
         }
     }
@@ -12975,6 +13022,60 @@ void TestSandboxGamepadAxes(const omega::runtime::RuntimeSettings& base_settings
         "a fresh controller secondary press reaches gameplay Jump after saving and release");
     Access::ReleaseDiagnosticScene(app);
 }
+void TestLevelAudioPreview()
+{
+    using Action = omega::app::LevelAudioAction;
+    using Status = omega::app::LevelAudioStatus;
+    using omega::app::LevelAudioHit;
+    Check(LevelAudioHit(38.0, 307.0) == Action::Previous &&
+              LevelAudioHit(91.999, 340.999) == Action::Previous &&
+              LevelAudioHit(92.0, 322.0) == Action::None &&
+              LevelAudioHit(98.0, 322.0) == Action::Play &&
+              LevelAudioHit(236.0, 322.0) == Action::None &&
+              LevelAudioHit(245.0, 322.0) == Action::Next &&
+              LevelAudioHit(295.5, 341.0) == Action::None &&
+              LevelAudioHit(std::numeric_limits<double>::quiet_NaN(), 320.0) == Action::None,
+        "audio pointer preserves fractional coordinates, margins and gaps");
+    auto stream = omega::runtime::AudioMixStream::Create(
+        {.output_sample_rate_hz = 48000U, .max_clips = 2U, .max_voices = 2U, .max_total_samples = 128U});
+    Check(stream.has_value(), "preview stream initializes");
+    if (!stream)
+        return;
+    auto& output = **stream;
+    omega::app::LevelAudioPreview audio;
+    audio.Add({});
+    Check(!audio.Handle(Action::Play, &output) && audio.count == 0U &&
+              output.Stats().queued_commands == 0U, "empty list is silent");
+    const auto positive = output.LoadClip({48000U, std::vector<std::int16_t>(64U, 12000), {}});
+    const auto negative = output.LoadClip({48000U, std::vector<std::int16_t>(64U, -12000), {}});
+    Check(positive && negative, "generated preview clips loaded");
+    if (!positive || !negative)
+        return;
+    audio.Add(*positive);
+    audio.Add(*negative);
+    Check(!audio.Handle(Action::Previous, &output) && audio.selected == 1U && audio.dirty &&
+              !audio.Handle(Action::Play, nullptr) && audio.status == Status::Unavailable,
+        "reverse wrap and unavailable device neither play nor lose the selection");
+    Check(audio.Handle(Action::Play, &output) && audio.status == Status::Queued &&
+              !audio.Handle(Action::Play, &output) && audio.status == Status::Busy &&
+              output.Stats().queued_commands == 1U, "a second request cannot stack pending clips");
+    std::array<std::int16_t, 16U> head{};
+    std::array<std::int16_t, 160U> tail{};
+    Check(output.ProcessAndMixStereoPcm16(head) == 8U && head[0] < 0 &&
+              !audio.Handle(Action::Play, &output) && audio.status == Status::Busy,
+        "the selected source is heard and a live voice is not interrupted");
+    (void)output.ProcessAndMixStereoPcm16(tail);
+    Check(!audio.Handle(Action::Next, &output) && audio.selected == 0U &&
+              audio.Handle(Action::Play, &output) &&
+              output.ProcessAndMixStereoPcm16(tail) == 80U && tail[0] > 0 &&
+              output.Stats().commands_processed == 2U && output.ActiveVoiceCount() == 0U,
+        "forward wrap plays the first clip exactly once without looping");
+    for (std::size_t i = 0U; i < 40U; ++i)
+        audio.Add(*positive);
+    audio.ResetSelection();
+    Check(audio.count == audio.clips.size() && !audio.dirty && audio.selected == 0U &&
+              audio.status == Status::Ready, "closing resets the selection and retains a bounded bank");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -12983,6 +13084,7 @@ int main(int argc, char** argv)
     if (argc > 2 || (argc == 2 && group != "--standard" && group != "--material-limits"))
         return 2;
     TestCliFlagGating();
+    TestLevelAudioPreview();
     TestSandboxStartView();
     TestBoxProjectedVerticalWallUvs();
 
