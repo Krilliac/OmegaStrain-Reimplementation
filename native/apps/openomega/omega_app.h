@@ -860,6 +860,31 @@ private:
         std::optional<content::MountedModelInventory> common_inventory{};
         bool model_inventory_attempted = false;
         std::optional<content::MountedModelInventory> model_inventory{};
+        // Counts only. The entries travel with the same ordered level list
+        // on a successful switch, never to a newly mounted source.
+        std::array<std::optional<content::MountedModelInventory>, kMaxBriefingScenes>
+            level_model_counts{};
+        template <class Inspect>
+        [[nodiscard]] std::optional<content::MountedModelInventory> InspectLocalModels(Inspect inspect)
+        {
+            // A failed index lookup also returns zero. Require an exact
+            // code match before touching even the first slot.
+            const bool indexed = active_level_index < level_model_counts.size() &&
+                active_level_index < available_level_codes.size() && !active_level_code.empty() &&
+                available_level_codes[active_level_index] == active_level_code;
+            if (indexed && level_model_counts[active_level_index])
+                return level_model_counts[active_level_index];
+
+            const auto result = inspect(std::string_view{active_level_code});
+            if (!result)
+                return std::nullopt;
+            // Only complete scans survive a switch. A return visit can
+            // retry a read failure or a partial result.
+            if (indexed && !result->truncated && result->failed == 0U &&
+                result->archive_failures == 0U && result->archive_skipped == 0U)
+                level_model_counts[active_level_index] = *result;
+            return *result;
+        }
         [[nodiscard]] const std::optional<content::MountedModelInventory>& SelectedModels() const noexcept
         {
             return common_models_selected ? common_inventory : model_inventory;

@@ -132,6 +132,59 @@ struct OmegaAppTestAccess final
         return app.diagnostic_scene_presentation_->sandbox->audio_preview;
     }
 
+    static std::size_t RememberedLevelCount(const OmegaApp& app)
+    {
+        const auto& slots = app.diagnostic_scene_presentation_->sandbox->level_model_counts;
+        return static_cast<std::size_t>(std::count_if(slots.begin(), slots.end(),
+            [](const auto& slot) { return slot.has_value(); }));
+    }
+
+    static bool TestLocalModelCounts()
+    {
+        auto scene = std::make_unique<OmegaApp::Sandbox3DState>();
+        scene->available_level_codes = {"ALPHA", "BETA"};
+        scene->active_level_code = "ALPHA";
+        using Counts = content::MountedModelInventory;
+        std::optional<Counts> response;
+        unsigned scans = 0U;
+        const auto read = [&](std::string_view code) -> std::optional<Counts> {
+            ++scans;
+            return code == scene->active_level_code ? response : std::nullopt;
+        };
+        if (scene->InspectLocalModels(read))
+            return false;
+        for (const auto incomplete : {Counts{.failed = 1U}, Counts{.archive_failures = 1U},
+                 Counts{.archive_skipped = 1U}, Counts{.truncated = true}})
+        {
+            response = incomplete;
+            if (!scene->InspectLocalModels(read) || scene->level_model_counts[0])
+                return false;
+        }
+        response = Counts{.skm = 3U, .candidates = 3U};
+        const auto complete = scene->InspectLocalModels(read);
+        response.reset();
+        const auto cached = scene->InspectLocalModels(read);
+        if (!complete || !cached || cached->skm != 3U || scans != 6U)
+            return false;
+        // Zero is also the fallback ordinal for a missing code.
+        scene->active_level_code = "BETA";
+        if (scene->InspectLocalModels(read) || scans != 7U)
+            return false;
+        scene->active_level_index = 1U;
+        response = Counts{};
+        if (!scene->InspectLocalModels(read) || !scene->InspectLocalModels(read) || scans != 8U)
+            return false;
+        scene->active_level_index = static_cast<std::uint32_t>(scene->level_model_counts.size());
+        scene->available_level_codes.resize(scene->active_level_index + 1U, "BETA");
+        if (!scene->InspectLocalModels(read) || !scene->InspectLocalModels(read) || scans != 10U)
+            return false;
+        scene = std::make_unique<OmegaApp::Sandbox3DState>();
+        scene->available_level_codes = {"ALPHA"};
+        scene->active_level_code = "ALPHA";
+        response.reset();
+        return !scene->InspectLocalModels(read) && scans == 11U;
+    }
+
     static void SetSandboxPlayerDeadAirborne(
         OmegaApp& app, const asset::Float3IR& pos,
         const asset::Float3IR& vel) noexcept
@@ -11252,6 +11305,8 @@ void TestWave17LevelSwitcherAudioAndStancePolish(
                           gpu_details_beta.textures.resident_slots ==
                               gpu_details.textures.resident_slots,
                     "F8 preserves the opaque panel while refreshing BETA metadata without texture growth");
+                Check(Access::RememberedLevelCount(app) == 2U,
+                    "a successful switch keeps both completed level inventories distinct from COMMON");
                 const auto details_alpha = inspection_tap(SDL_SCANCODE_F9);
                 const auto gpu_details_alpha = Access::HostGpuSnapshot(app);
                 Check(details_alpha && details_alpha->level_details_open &&
@@ -13085,6 +13140,8 @@ int main(int argc, char** argv)
         return 2;
     TestCliFlagGating();
     TestLevelAudioPreview();
+    Check(Access::TestLocalModelCounts(),
+        "local model counts reuse complete results only for the matching level and mount");
     TestSandboxStartView();
     TestBoxProjectedVerticalWallUvs();
 

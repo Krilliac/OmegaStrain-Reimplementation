@@ -381,6 +381,13 @@ hit an inspection budget, while an archive error means reading or parsing
 failed. An unavailable index has no counts. Character skinning and animation
 playback require additional interpretation of those formats.
 
+The first visit to the details page inspects local model files on
+demand. When you return to a level on the same mount, the viewer
+can reuse complete counts for the first 32 entries in the level list.
+Failed or partial local scans are retried on a return visit. Starting
+the viewer again clears the counts. Reopen the viewer after changing
+files in an extracted directory.
+
 ## Navigate the decoded menu preview
 
 To open the experimental preview, set `OPENOMEGA_DATA_ROOT` to your local ISO

@@ -3440,3 +3440,20 @@ with a separately loaded catalog in source order. Stop the SDL callback
 before consuming a stream directly. Test actual callback output separately.
 The local checks used SDL's dummy device. They do not establish speaker
 output or the intended role of a sound.
+
+## W63 · Reopening level model inventories
+
+On a successful switch the viewer carries scalar model counts with
+the ordered level list. An entry is reusable only when the active code
+matches that list position. A failed lookup can resolve to index zero,
+so checking the index alone would be insufficient. Truncated scans,
+failed candidates and skipped or failed archives remain local to one
+visit. The shared library has its own existing cache. No paths, model
+payloads or GPU handles are added to the retained inventory. See E-0206.
+
+Run `omega_3d_sandbox_app_tests` for the two-level switch, fallback
+ordinal, retry, empty inventory, capacity and fresh-scene checks.
+For a mounted timing comparison, load a level, open the strip with F11
+and time the frame that opens F1. Visit other levels and repeat.
+Exclude the level switch itself and compare the panel pixels against
+the first visit. The first scan still reads the model containers.

@@ -16394,8 +16394,9 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandboxLevel(
     Sandbox3DState& prior_sandbox = *diagnostic_scene_presentation_->sandbox;
     const std::uint32_t prior_switch_count = prior_sandbox.level_switch_count;
     const std::uint32_t prior_campaign_saves = prior_sandbox.campaign_progress_saves;
+    const bool retain_catalog = !prior_sandbox.available_level_codes.empty();
     std::vector<std::string> available_codes =
-        !prior_sandbox.available_level_codes.empty()
+        retain_catalog
             ? std::move(prior_sandbox.available_level_codes)
             : std::move(fallback_available_codes);
     const std::uint32_t resolved_index =
@@ -16407,6 +16408,8 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandboxLevel(
         next_sb.active_level_code = std::move(resolved_code);
         next_sb.available_level_codes = std::move(available_codes);
         next_sb.active_level_index = resolved_index;
+        if (retain_catalog)
+            next_sb.level_model_counts = prior_sandbox.level_model_counts;
         next_sb.level_switch_count = prior_switch_count + 1U;
         next_sb.campaign_progress_saves = prior_campaign_saves;
         if (next_sb.HasMountedGeometry())
@@ -16808,17 +16811,22 @@ bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
             sb.level_browser_dirty = false;
             return true;
         }
-        // Expensive archive reads happen once per level and only on request.
+        // Inspect only on demand. A previous complete result can serve a
+        // return visit to this level on the same mount.
         auto& attempted = sb.common_models_selected
             ? sb.common_inventory_attempted : sb.model_inventory_attempted;
         if (!attempted && content_ && content_->game_data)
         {
             attempted = true;
-            const auto result = sb.common_models_selected
-                ? content_->game_data->InspectCommonModels()
-                : content_->game_data->InspectLevelModels(sb.active_level_code);
-            if (result)
-                (sb.common_models_selected ? sb.common_inventory : sb.model_inventory) = *result;
+            if (sb.common_models_selected)
+            {
+                if (const auto result = content_->game_data->InspectCommonModels())
+                    sb.common_inventory = *result;
+            }
+            else
+                sb.model_inventory = sb.InspectLocalModels([&](const std::string_view code) {
+                    return content_->game_data->InspectLevelModels(code);
+                });
         }
         const auto models = sb.SelectedModels().value_or(content::MountedModelInventory{});
         const LevelDetailsData details{
