@@ -2,7 +2,9 @@
 //
 // SDL GPU HLSL binding convention (D3D12/DXIL): fragment textures and samplers
 // live in register space2. This samples one bound texture using the mesh's
-// interpolated per-vertex UV coordinate delivered on vertex attribute location 2.
+// interpolated per-vertex UV coordinate delivered on vertex attribute location 2
+// and modulates the sampled albedo by the interpolated per-vertex RGB color on
+// attribute location 3 (uniform white (1, 1, 1) when omitted on upload).
 //
 // The surface normal is derived from screen-space derivatives of the object-space
 // position and feeds only a gentle readability key light with a high ambient
@@ -18,6 +20,7 @@ struct VSOutput
     float3 ObjectPos : TEXCOORD0;
     float3 Color : TEXCOORD1;
     float2 Uv : TEXCOORD2;
+    float3 VertexColor : TEXCOORD3;
     float4 Position : SV_Position;
 };
 
@@ -37,5 +40,5 @@ float4 main(VSOutput input) : SV_Target0
     const float3 key_light = normalize(float3(0.4f, 0.9f, 0.3f));
     float lambert = saturate(dot(face_normal, key_light)) * 0.45f + 0.6f;
 
-    return float4(albedo.rgb * lambert, 1.0f);
+    return float4(albedo.rgb * input.VertexColor * lambert, 1.0f);
 }

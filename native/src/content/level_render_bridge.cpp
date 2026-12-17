@@ -536,6 +536,13 @@ BuildLevelRenderMeshes(
                 .message = "mesh positions and UVs count mismatch",
             });
         }
+        if (!src.colors.empty() && src.colors.size() != src.positions.size())
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::InvalidGeometry,
+                .message = "mesh positions and vertex colors count mismatch",
+            });
+        }
         if ((src.triangle_indices.size() % 3U) != 0U)
         {
             return std::unexpected(LevelRenderBridgeError{
@@ -563,11 +570,14 @@ BuildLevelRenderMeshes(
             });
         }
 
+        const auto color_count = static_cast<std::uint64_t>(src.colors.size());
         std::uint64_t pos_bytes = 0U;
         std::uint64_t uv_bytes = 0U;
+        std::uint64_t color_bytes = 0U;
         std::uint64_t idx_bytes = 0U;
         if (!CheckedMulU64(v_count, sizeof(asset::Float3IR), pos_bytes) ||
             !CheckedMulU64(v_count, sizeof(std::array<float, 2>), uv_bytes) ||
+            !CheckedMulU64(color_count, sizeof(asset::Float3IR), color_bytes) ||
             !CheckedMulU64(i_count, sizeof(std::uint32_t), idx_bytes))
         {
             return std::unexpected(LevelRenderBridgeError{
@@ -579,6 +589,7 @@ BuildLevelRenderMeshes(
         std::uint64_t mesh_bytes = sizeof(OwnedTexturedMeshGeometry);
         if (!CheckedAddU64(mesh_bytes, pos_bytes, mesh_bytes) ||
             !CheckedAddU64(mesh_bytes, uv_bytes, mesh_bytes) ||
+            !CheckedAddU64(mesh_bytes, color_bytes, mesh_bytes) ||
             !CheckedAddU64(mesh_bytes, idx_bytes, mesh_bytes))
         {
             return std::unexpected(LevelRenderBridgeError{
@@ -629,6 +640,16 @@ BuildLevelRenderMeshes(
                 });
             }
         }
+        for (const asset::Float3IR& color : src.colors)
+        {
+            if (!IsFiniteFloat3(color))
+            {
+                return std::unexpected(LevelRenderBridgeError{
+                    .code = LevelRenderBridgeErrorCode::NonFiniteCoordinate,
+                    .message = "mesh contains non-finite vertex color",
+                });
+            }
+        }
         for (const std::uint32_t index : src.triangle_indices)
         {
             if (static_cast<std::size_t>(index) >= src.positions.size())
@@ -660,6 +681,8 @@ BuildLevelRenderMeshes(
             mesh.positions = src.positions;
             mesh.uvs = src.uvs;
             mesh.indices = src.triangle_indices;
+            if (!src.colors.empty())
+                mesh.colors = src.colors;
 
             asset::Float3IR bmin = src.positions.front();
             asset::Float3IR bmax = src.positions.front();
@@ -777,6 +800,13 @@ std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualP
                     .message = "mesh positions and UVs count mismatch",
                 });
             }
+            if (!src.colors.empty() && src.colors.size() != src.positions.size())
+            {
+                return std::unexpected(LevelRenderBridgeError{
+                    .code = LevelRenderBridgeErrorCode::InvalidGeometry,
+                    .message = "mesh positions and vertex colors count mismatch",
+                });
+            }
             if ((src.triangle_indices.size() % 3U) != 0U)
             {
                 return std::unexpected(LevelRenderBridgeError{
@@ -804,15 +834,19 @@ std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualP
                 });
             }
 
+            const auto color_count = static_cast<std::uint64_t>(src.colors.size());
             std::uint64_t pos_bytes = 0U;
             std::uint64_t uv_bytes = 0U;
+            std::uint64_t color_bytes = 0U;
             std::uint64_t idx_bytes = 0U;
             std::uint64_t mesh_bytes = sizeof(OwnedTexturedMeshGeometry);
             if (!CheckedMulU64(v_count, sizeof(asset::Float3IR), pos_bytes) ||
                 !CheckedMulU64(v_count, sizeof(std::array<float, 2>), uv_bytes) ||
+                !CheckedMulU64(color_count, sizeof(asset::Float3IR), color_bytes) ||
                 !CheckedMulU64(i_count, sizeof(std::uint32_t), idx_bytes) ||
                 !CheckedAddU64(mesh_bytes, pos_bytes, mesh_bytes) ||
                 !CheckedAddU64(mesh_bytes, uv_bytes, mesh_bytes) ||
+                !CheckedAddU64(mesh_bytes, color_bytes, mesh_bytes) ||
                 !CheckedAddU64(mesh_bytes, idx_bytes, mesh_bytes))
             {
                 return std::unexpected(LevelRenderBridgeError{
@@ -862,6 +896,16 @@ std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualP
                     });
                 }
             }
+            for (const asset::Float3IR& color : src.colors)
+            {
+                if (!IsFiniteFloat3(color))
+                {
+                    return std::unexpected(LevelRenderBridgeError{
+                        .code = LevelRenderBridgeErrorCode::NonFiniteCoordinate,
+                        .message = "mesh contains non-finite vertex color",
+                    });
+                }
+            }
             for (const std::uint32_t idx : src.triangle_indices)
             {
                 if (static_cast<std::size_t>(idx) >= src.positions.size())
@@ -903,6 +947,8 @@ std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualP
                 mesh.positions = src.positions;
                 mesh.uvs = src.uvs;
                 mesh.indices = src.triangle_indices;
+                if (!src.colors.empty())
+                    mesh.colors = src.colors;
 
                 asset::Float3IR bmin = src.positions.front();
                 asset::Float3IR bmax = src.positions.front();

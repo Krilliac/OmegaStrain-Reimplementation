@@ -481,9 +481,12 @@ struct MeshBackendSlot
     SDL_GPUBuffer* positions = nullptr;
     SDL_GPUBuffer* triangle_indices = nullptr;
     // Per-vertex texture coordinates. Always created (one float2 per position), zero-filled when
-    // the upload carried no UVs. The flat, wireframe, and textured pipelines share one vertex-input
-    // description declaring slot 2, so every draw binds all three vertex buffer slots safely.
+    // the upload carried no UVs.
     SDL_GPUBuffer* uvs = nullptr;
+    // Per-vertex RGB lighting/tint color (slot 3 on the textured pipeline). Always created (one
+    // Float3IR per position), filled with uniform white {1, 1, 1} when the upload carried no
+    // vertex_colors so textured draws always bind a valid slot-3 buffer safely.
+    SDL_GPUBuffer* vertex_colors = nullptr;
     std::uint32_t position_count = 0U;
     std::uint32_t triangle_index_count = 0U;
     // Uploaded UV count: zero when the mesh carried none (backed by the zero-filled buffer above).
@@ -508,6 +511,7 @@ struct ResolvedMeshDraw
     SDL_GPUBuffer* positions = nullptr;
     SDL_GPUBuffer* triangle_indices = nullptr;
     SDL_GPUBuffer* uvs = nullptr;
+    SDL_GPUBuffer* vertex_colors = nullptr;
     std::uint32_t triangle_index_count = 0U;
     // Resolved backend albedo texture, or nullptr when the draw has no valid texture -> flat path.
     SDL_GPUTexture* texture = nullptr;
@@ -654,11 +658,11 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
 [[nodiscard]] SDL_GPUGraphicsPipeline* CreateMeshPipeline(SDL_GPUDevice* device,
     SDL_GPUShader* vertex_shader, SDL_GPUShader* fragment_shader,
     const SDL_GPUTextureFormat target_format, const SDL_GPUTextureFormat depth_format,
-    const SDL_GPUFillMode fill_mode) noexcept
+    const SDL_GPUFillMode fill_mode, const bool include_vertex_color_slot) noexcept
 {
-    // One shared vertex-input description for flat fill, wireframe, and textured pipelines.
-    // Slot 2 is per-vertex UV; untextured meshes still own a zero-filled slot-2 buffer so
-    // the declared and bound vertex buffer counts always match.
+    // Flat fill and wireframe pipelines declare 3 vertex input slots (0 = position, 1 = per-draw
+    // color, 2 = per-vertex UV) matching SDL's pinned testgpu shader. The project-authored textured
+    // pipeline declares slot 3 (per-vertex RGB tint/lighting color) as well.
     constexpr std::array vertex_buffers{
         SDL_GPUVertexBufferDescription{
             .slot = 0U,
@@ -675,6 +679,12 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         SDL_GPUVertexBufferDescription{
             .slot = 2U,
             .pitch = static_cast<std::uint32_t>(sizeof(MeshUvF)),
+            .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX,
+            .instance_step_rate = 0U,
+        },
+        SDL_GPUVertexBufferDescription{
+            .slot = 3U,
+            .pitch = static_cast<std::uint32_t>(sizeof(asset::Float3IR)),
             .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX,
             .instance_step_rate = 0U,
         },
@@ -698,7 +708,14 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
             .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
             .offset = 0U,
         },
+        SDL_GPUVertexAttribute{
+            .location = 3U,
+            .buffer_slot = 3U,
+            .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+            .offset = 0U,
+        },
     };
+    const std::uint32_t vertex_slot_count = include_vertex_color_slot ? 4U : 3U;
     const SDL_GPUColorTargetDescription color_target{
         .format = target_format,
         .blend_state = {
@@ -713,9 +730,9 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         .fragment_shader = fragment_shader,
         .vertex_input_state = {
             .vertex_buffer_descriptions = vertex_buffers.data(),
-            .num_vertex_buffers = static_cast<std::uint32_t>(vertex_buffers.size()),
+            .num_vertex_buffers = vertex_slot_count,
             .vertex_attributes = vertex_attributes.data(),
-            .num_vertex_attributes = static_cast<std::uint32_t>(vertex_attributes.size()),
+            .num_vertex_attributes = vertex_slot_count,
         },
         .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
         .rasterizer_state = {
@@ -837,9 +854,12 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
                 .buffer = resolved.uvs,
                 .offset = 0U,
             },
+            SDL_GPUBufferBinding{
+                .buffer = resolved.vertex_colors,
+                .offset = 0U,
+            },
         };
-        SDL_BindGPUVertexBuffers(pass, 0U, vertex_bindings.data(),
-            static_cast<std::uint32_t>(vertex_bindings.size()));
+        SDL_BindGPUVertexBuffers(pass, 0U, vertex_bindings.data(), use_textured ? 4U : 3U);
         const SDL_GPUBufferBinding index_binding{
             .buffer = resolved.triangle_indices,
             .offset = 0U,
@@ -924,6 +944,8 @@ struct SdlGpuHost::Impl
           mesh_pool(std::move(mesh_pool_value)),
           mesh_slots(mesh_pool.Snapshot().slot_capacity)
     {
+        mesh_draw_scratch.reserve(runtime::kMaximumRenderMeshDrawsPerFrame);
+        mesh_color_scratch.reserve(runtime::kMaximumRenderMeshDrawsPerFrame);
     }
 
     ~Impl()
@@ -947,6 +969,8 @@ struct SdlGpuHost::Impl
                     SDL_ReleaseGPUBuffer(device, mesh.triangle_indices);
                 if (mesh.uvs != nullptr)
                     SDL_ReleaseGPUBuffer(device, mesh.uvs);
+                if (mesh.vertex_colors != nullptr)
+                    SDL_ReleaseGPUBuffer(device, mesh.vertex_colors);
                 mesh = {};
             }
             if (mesh_color_buffer != nullptr)
@@ -1044,6 +1068,11 @@ struct SdlGpuHost::Impl
     // storage for the next invocation; an error moves its message to the caller,
     // and the next invocation restores the capacity before GPU acquisition.
     std::string render_frame_error_scratch;
+    // Pre-reserved main/render-thread frame scratch vectors (sized once at host
+    // creation to kMaximumRenderMeshDrawsPerFrame so RenderFrame and
+    // ReadbackFrameRgba8 avoid both large stack frames and per-frame allocations).
+    std::vector<ResolvedMeshDraw> mesh_draw_scratch;
+    std::vector<MeshColorRgbF> mesh_color_scratch;
 
     // Resolves an optional mesh-draw albedo texture handle to its backend
     // texture. Fail-soft: an invalid/stale handle returns nullptr so the draw
@@ -1183,7 +1212,7 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
         {
             new_fill = CreateMeshPipeline(device, *created_vertex_shader,
                 *created_fragment_shader, target_format, mesh_depth_format,
-                SDL_GPU_FILLMODE_FILL);
+                SDL_GPU_FILLMODE_FILL, false);
             if (new_fill == nullptr)
                 return std::unexpected(SdlError("render mesh fill pipeline create"));
         }
@@ -1193,7 +1222,7 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
         {
             new_wireframe = CreateMeshPipeline(device, *created_vertex_shader,
                 *created_fragment_shader, target_format, mesh_depth_format,
-                SDL_GPU_FILLMODE_LINE);
+                SDL_GPU_FILLMODE_LINE, false);
             if (new_wireframe == nullptr)
                 return std::unexpected(SdlError("render mesh wireframe pipeline create"));
         }
@@ -1211,7 +1240,7 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
             {
                 new_textured = CreateMeshPipeline(device, textured_vertex,
                     textured_fragment, target_format, mesh_depth_format,
-                    SDL_GPU_FILLMODE_FILL);
+                    SDL_GPU_FILLMODE_FILL, true);
             }
             if (textured_vertex != nullptr)
                 SDL_ReleaseGPUShader(device, textured_vertex);
@@ -1624,7 +1653,8 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             return std::unexpected("render mesh backend slot invariant failed");
         const MeshBackendSlot& existing = impl_->mesh_slots[slot_index];
         if (existing.positions != nullptr || existing.triangle_indices != nullptr ||
-            existing.uvs != nullptr || existing.position_count != 0U ||
+            existing.uvs != nullptr || existing.vertex_colors != nullptr ||
+            existing.position_count != 0U ||
             existing.triangle_index_count != 0U || existing.uv_count != 0U)
         {
             return std::unexpected("render mesh backend slot invariant failed");
@@ -1636,21 +1666,27 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             reservation->position_count * sizeof(asset::Float3IR);
         const std::uint64_t index_bytes =
             reservation->triangle_index_count * sizeof(std::uint32_t);
-        // The slot-2 UV buffer is always sized from position_count (zero-filled when
-        // upload.uvs is empty) because all three mesh pipelines share one 3-slot
-        // vertex-input description.
+        // The slot-2 UV buffer (zero-filled when upload.uvs is empty) and slot-3 vertex-color
+        // buffer (uniform white {1, 1, 1} when upload.vertex_colors is empty) are always sized
+        // from position_count so every draw binds valid buffers matching its pipeline layout.
         const std::uint64_t uv_bytes = reservation->position_count * sizeof(MeshUvF);
+        const std::uint64_t vertex_color_bytes =
+            reservation->position_count * sizeof(asset::Float3IR);
         if (position_bytes > maximum_transfer_bytes || index_bytes > maximum_transfer_bytes ||
-            uv_bytes > maximum_transfer_bytes ||
+            uv_bytes > maximum_transfer_bytes || vertex_color_bytes > maximum_transfer_bytes ||
             reservation->logical_bytes > maximum_transfer_bytes ||
-            position_bytes + index_bytes + uv_bytes > maximum_transfer_bytes ||
+            index_bytes > maximum_transfer_bytes - position_bytes ||
+            uv_bytes > maximum_transfer_bytes - (position_bytes + index_bytes) ||
+            vertex_color_bytes >
+                maximum_transfer_bytes - (position_bytes + index_bytes + uv_bytes) ||
             reservation->position_count > std::numeric_limits<std::uint32_t>::max() ||
             reservation->triangle_index_count > std::numeric_limits<std::uint32_t>::max())
         {
             return std::unexpected(
                 "render mesh upload exceeds the SDL buffer size limit");
         }
-        const std::uint64_t transfer_bytes = position_bytes + index_bytes + uv_bytes;
+        const std::uint64_t transfer_bytes =
+            position_bytes + index_bytes + uv_bytes + vertex_color_bytes;
 
         const SDL_GPUBufferCreateInfo position_info{
             .usage = SDL_GPU_BUFFERUSAGE_VERTEX,
@@ -1682,6 +1718,16 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             return std::unexpected(SdlError("render mesh uv buffer create"));
         BufferGuard uv_guard(impl_->device, uvs);
 
+        const SDL_GPUBufferCreateInfo vertex_color_info{
+            .usage = SDL_GPU_BUFFERUSAGE_VERTEX,
+            .size = static_cast<std::uint32_t>(vertex_color_bytes),
+            .props = 0,
+        };
+        SDL_GPUBuffer* vertex_colors = SDL_CreateGPUBuffer(impl_->device, &vertex_color_info);
+        if (vertex_colors == nullptr)
+            return std::unexpected(SdlError("render mesh vertex-color buffer create"));
+        BufferGuard vertex_color_guard(impl_->device, vertex_colors);
+
         const SDL_GPUTransferBufferCreateInfo transfer_info{
             .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
             .size = static_cast<std::uint32_t>(transfer_bytes),
@@ -1706,6 +1752,23 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             std::memset(uv_staging, 0, static_cast<std::size_t>(uv_bytes));
         else
             std::memcpy(uv_staging, upload.uvs.data(), static_cast<std::size_t>(uv_bytes));
+        std::byte* const vertex_color_staging =
+            uv_staging + static_cast<std::size_t>(uv_bytes);
+        if (upload.vertex_colors.empty())
+        {
+            constexpr asset::Float3IR kWhite{.x = 1.0F, .y = 1.0F, .z = 1.0F};
+            for (std::size_t i = 0U;
+                 i < static_cast<std::size_t>(reservation->position_count); ++i)
+            {
+                std::memcpy(vertex_color_staging + i * sizeof(asset::Float3IR), &kWhite,
+                    sizeof(asset::Float3IR));
+            }
+        }
+        else
+        {
+            std::memcpy(vertex_color_staging, upload.vertex_colors.data(),
+                static_cast<std::size_t>(vertex_color_bytes));
+        }
         SDL_UnmapGPUTransferBuffer(impl_->device, transfer);
 
         SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(impl_->device);
@@ -1751,6 +1814,16 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             .size = static_cast<std::uint32_t>(uv_bytes),
         };
         SDL_UploadToGPUBuffer(copy, &uv_source, &uv_target, false);
+        const SDL_GPUTransferBufferLocation vertex_color_source{
+            .transfer_buffer = transfer,
+            .offset = static_cast<std::uint32_t>(position_bytes + index_bytes + uv_bytes),
+        };
+        const SDL_GPUBufferRegion vertex_color_target{
+            .buffer = vertex_colors,
+            .offset = 0U,
+            .size = static_cast<std::uint32_t>(vertex_color_bytes),
+        };
+        SDL_UploadToGPUBuffer(copy, &vertex_color_source, &vertex_color_target, false);
         SDL_EndGPUCopyPass(copy);
         if (!command_guard.Submit())
             return std::unexpected(SdlError("render mesh command-buffer submit"));
@@ -1768,6 +1841,7 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             .positions = positions,
             .triangle_indices = triangle_indices,
             .uvs = uvs,
+            .vertex_colors = vertex_colors,
             .position_count = static_cast<std::uint32_t>(reservation->position_count),
             .triangle_index_count =
                 static_cast<std::uint32_t>(reservation->triangle_index_count),
@@ -1776,6 +1850,7 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
         position_guard.Dismiss();
         index_guard.Dismiss();
         uv_guard.Dismiss();
+        vertex_color_guard.Dismiss();
         reservation_guard.Dismiss();
         SaturatingIncrement(impl_->successful_mesh_uploads);
         SaturatingAdd(
@@ -1826,7 +1901,7 @@ std::expected<void, std::string> SdlGpuHost::ReleaseRenderMesh(
             }
             const MeshBackendSlot& mesh = impl_->mesh_slots[slot_index];
             if (mesh.positions == nullptr || mesh.triangle_indices == nullptr ||
-                mesh.uvs == nullptr ||
+                mesh.uvs == nullptr || mesh.vertex_colors == nullptr ||
                 mesh.position_count != metadata->position_count ||
                 mesh.triangle_index_count != metadata->triangle_index_count ||
                 mesh.uv_count != metadata->uv_count)
@@ -1846,6 +1921,7 @@ std::expected<void, std::string> SdlGpuHost::ReleaseRenderMesh(
             SDL_ReleaseGPUBuffer(impl_->device, mesh.positions);
             SDL_ReleaseGPUBuffer(impl_->device, mesh.triangle_indices);
             SDL_ReleaseGPUBuffer(impl_->device, mesh.uvs);
+            SDL_ReleaseGPUBuffer(impl_->device, mesh.vertex_colors);
             impl_->mesh_slots[slot_index] = {};
             SaturatingIncrement(impl_->successful_mesh_releases);
             return {};
@@ -2296,10 +2372,10 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
         const std::span<const runtime::RenderMeshDrawCommand> mesh_draws =
             packet.mesh_draw_list.commands();
 
-        std::array<ResolvedMeshDraw,
-            runtime::kMaximumRenderMeshDrawsPerFrame> resolved_draws{};
-        std::array<MeshColorRgbF,
-            runtime::kMaximumRenderMeshDrawsPerFrame> colors{};
+        auto& resolved_draws = impl_->mesh_draw_scratch;
+        auto& colors = impl_->mesh_color_scratch;
+        resolved_draws.clear();
+        colors.clear();
         bool need_fill = false;
         bool need_wireframe = false;
         for (std::size_t index = 0U; index < mesh_draws.size(); ++index)
@@ -2316,19 +2392,20 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
                 return std::unexpected("mesh readback backend slot invariant failed");
             const MeshBackendSlot& mesh = impl_->mesh_slots[slot_index];
             if (mesh.positions == nullptr || mesh.triangle_indices == nullptr ||
-                mesh.uvs == nullptr ||
+                mesh.uvs == nullptr || mesh.vertex_colors == nullptr ||
                 mesh.position_count != metadata->position_count ||
                 mesh.triangle_index_count != metadata->triangle_index_count ||
                 mesh.uv_count != metadata->uv_count)
                 return std::unexpected("mesh readback backend slot invariant failed");
-            resolved_draws[index] = ResolvedMeshDraw{
+            resolved_draws.push_back(ResolvedMeshDraw{
                 .positions = mesh.positions,
                 .triangle_indices = mesh.triangle_indices,
                 .uvs = mesh.uvs,
+                .vertex_colors = mesh.vertex_colors,
                 .triangle_index_count = mesh.triangle_index_count,
                 .texture = impl_->ResolveTextureSlot(draw.texture),
-            };
-            colors[index] = ToMeshColor(draw.color);
+            });
+            colors.push_back(ToMeshColor(draw.color));
             switch (draw.raster_mode)
             {
             case runtime::RenderMeshRasterMode::Fill:
@@ -2663,10 +2740,10 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
             runtime::kMaximumRenderTextureBlitsPerFrame> mapped_filters{};
         std::array<PreparedTextureBlit,
             runtime::kMaximumRenderTextureBlitsPerFrame> prepared_blits{};
-        std::array<ResolvedMeshDraw,
-            runtime::kMaximumRenderMeshDrawsPerFrame> resolved_mesh_draws{};
-        std::array<MeshColorRgbF,
-            runtime::kMaximumRenderMeshDrawsPerFrame> mesh_colors{};
+        auto& resolved_mesh_draws = impl_->mesh_draw_scratch;
+        auto& mesh_colors = impl_->mesh_color_scratch;
+        resolved_mesh_draws.clear();
+        mesh_colors.clear();
 
         // Resolve both complete handle sets before interpreting any remaining command fields. A
         // stale later generation can never permit partial validation or any GPU-side prefix work.
@@ -2717,7 +2794,7 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
             }
             const MeshBackendSlot& mesh = impl_->mesh_slots[slot_index];
             if (mesh.positions == nullptr || mesh.triangle_indices == nullptr ||
-                mesh.uvs == nullptr ||
+                mesh.uvs == nullptr || mesh.vertex_colors == nullptr ||
                 mesh.position_count != metadata->position_count ||
                 mesh.triangle_index_count != metadata->triangle_index_count ||
                 mesh.uv_count != metadata->uv_count)
@@ -2726,14 +2803,15 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                 return std::unexpected(
                     "render frame draw mesh backend slot invariant failed");
             }
-            resolved_mesh_draws[index] = ResolvedMeshDraw{
+            resolved_mesh_draws.push_back(ResolvedMeshDraw{
                 .positions = mesh.positions,
                 .triangle_indices = mesh.triangle_indices,
                 .uvs = mesh.uvs,
+                .vertex_colors = mesh.vertex_colors,
                 .triangle_index_count = mesh.triangle_index_count,
                 .texture = impl_->ResolveTextureSlot(draw.texture),
-            };
-            mesh_colors[index] = ToMeshColor(draw.color);
+            });
+            mesh_colors.push_back(ToMeshColor(draw.color));
             switch (draw.raster_mode)
             {
             case runtime::RenderMeshRasterMode::Fill:

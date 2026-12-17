@@ -41,6 +41,10 @@ constexpr std::uint64_t kTriangleLogicalBytes =
     3U * sizeof(Float3IR) + 3U * sizeof(std::uint32_t);
 constexpr std::uint64_t kTriangleUvLogicalBytes =
     kTriangleLogicalBytes + 3U * sizeof(std::array<float, 2>);
+constexpr std::uint64_t kTriangleVertexColorLogicalBytes =
+    kTriangleLogicalBytes + 3U * sizeof(Float3IR);
+constexpr std::uint64_t kTriangleUvVertexColorLogicalBytes =
+    kTriangleUvLogicalBytes + 3U * sizeof(Float3IR);
 
 int failures = 0;
 
@@ -94,6 +98,11 @@ struct TriangleFixture
         std::array<float, 2>{{1.0F, 0.0F}},
         std::array<float, 2>{{0.5F, 1.0F}},
     };
+    std::array<Float3IR, 3> vertex_colors{
+        Float3IR{.x = 0.25F, .y = 0.5F, .z = 0.75F},
+        Float3IR{.x = 1.0F, .y = 0.5F, .z = 0.25F},
+        Float3IR{.x = 0.5F, .y = 0.5F, .z = 0.5F},
+    };
 
     [[nodiscard]] RenderMeshUploadView View() const noexcept
     {
@@ -106,6 +115,25 @@ struct TriangleFixture
             .positions = positions,
             .triangle_indices = indices,
             .uvs = uvs,
+        };
+    }
+
+    [[nodiscard]] RenderMeshUploadView VertexColorView() const noexcept
+    {
+        return RenderMeshUploadView{
+            .positions = positions,
+            .triangle_indices = indices,
+            .vertex_colors = vertex_colors,
+        };
+    }
+
+    [[nodiscard]] RenderMeshUploadView UvAndVertexColorView() const noexcept
+    {
+        return RenderMeshUploadView{
+            .positions = positions,
+            .triangle_indices = indices,
+            .uvs = uvs,
+            .vertex_colors = vertex_colors,
         };
     }
 };
@@ -430,6 +458,122 @@ void CheckUvAttribute()
         "exceeded it");
 }
 
+void CheckVertexColorAttribute()
+{
+    TriangleFixture fixture;
+    auto created =
+        RenderMeshPool::Create(Config(1U, 3U, 3U, kTriangleUvVertexColorLogicalBytes));
+    Check(created.has_value(), "a vertex-color-sized render mesh pool is created");
+    if (!created)
+        return;
+    RenderMeshPool pool = std::move(*created);
+
+    const std::array<Float3IR, 2> short_colors{
+        Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        Float3IR{.x = 0.5F, .y = 0.5F, .z = 0.5F},
+    };
+    const std::array<Float3IR, 4> long_colors{
+        Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        Float3IR{.x = 0.5F, .y = 0.5F, .z = 0.5F},
+        Float3IR{.x = 0.25F, .y = 0.25F, .z = 0.25F},
+        Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F},
+    };
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .vertex_colors = short_colors}),
+        RenderMeshErrorCode::InvalidMesh, "fewer vertex colors than positions is rejected");
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .vertex_colors = long_colors}),
+        RenderMeshErrorCode::InvalidMesh, "more vertex colors than positions is rejected");
+
+    auto nonfinite_colors = fixture.vertex_colors;
+    nonfinite_colors[0].x = std::numeric_limits<float>::quiet_NaN();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .vertex_colors = nonfinite_colors}),
+        RenderMeshErrorCode::InvalidMesh, "a NaN vertex color x component is rejected");
+    nonfinite_colors = fixture.vertex_colors;
+    nonfinite_colors[1].y = std::numeric_limits<float>::infinity();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .vertex_colors = nonfinite_colors}),
+        RenderMeshErrorCode::InvalidMesh, "an infinite vertex color y component is rejected");
+    nonfinite_colors = fixture.vertex_colors;
+    nonfinite_colors[2].z = -std::numeric_limits<float>::infinity();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .vertex_colors = nonfinite_colors}),
+        RenderMeshErrorCode::InvalidMesh, "a negative-infinite vertex color z component is rejected");
+    Check(pool.Snapshot() == RenderMeshPoolSnapshot{
+                                 .slot_capacity = 1U,
+                                 .free_slots = 1U,
+                             },
+        "rejected vertex-color uploads consume no slot or residency budget");
+
+    // Vertex colors without UVs charge positions*12 + indices*4 + vertex_colors*12 logical bytes.
+    auto color_only = pool.Reserve(fixture.VertexColorView());
+    Check(color_only && color_only->position_count == 3U &&
+              color_only->triangle_index_count == 3U && color_only->uv_count == 0U &&
+              color_only->logical_bytes == kTriangleVertexColorLogicalBytes,
+        "a vertex-color upload charges positions*12 + indices*4 + vertex_colors*12 logical bytes");
+    if (!color_only)
+        return;
+    Check(pool.Snapshot().reserved_logical_bytes == kTriangleVertexColorLogicalBytes &&
+              pool.Snapshot().resident_logical_bytes == 0U && IsConsistent(pool.Snapshot()),
+        "vertex-color logical bytes are charged at reservation time");
+    Check(pool.Rollback(*color_only).has_value(),
+        "a vertex-color reservation rolls back cleanly");
+    Check(pool.Snapshot() == RenderMeshPoolSnapshot{
+                                 .slot_capacity = 1U,
+                                 .free_slots = 1U,
+                             },
+        "rolling back a vertex-color reservation restores zero reserved bytes");
+
+    // Combined UVs and vertex colors charge all four streams and restore cleanly on release.
+    auto combined = pool.Reserve(fixture.UvAndVertexColorView());
+    Check(combined && combined->position_count == 3U &&
+              combined->triangle_index_count == 3U && combined->uv_count == 3U &&
+              combined->logical_bytes == kTriangleUvVertexColorLogicalBytes,
+        "a uv+vertex-color upload charges all streams in logical_bytes");
+    if (!combined)
+        return;
+    auto handle = pool.Publish(*combined);
+    Check(handle.has_value(), "a uv+vertex-color reservation publishes");
+    if (!handle)
+        return;
+    auto metadata = pool.Get(*handle);
+    Check(metadata && metadata->uv_count == 3U &&
+              metadata->logical_bytes == kTriangleUvVertexColorLogicalBytes,
+        "resident lookup reports exact vertex-color-inclusive logical bytes");
+    const auto resident = pool.Snapshot();
+    Check(resident.reserved_logical_bytes == 0U &&
+              resident.resident_logical_bytes == kTriangleUvVertexColorLogicalBytes &&
+              resident.resident_uvs == 3U && IsConsistent(resident),
+        "publication transfers vertex-color-inclusive logical bytes atomically");
+    auto released = pool.Release(*handle);
+    Check(released && released->logical_bytes == kTriangleUvVertexColorLogicalBytes,
+        "releasing a vertex-color mesh returns its exact logical bytes");
+    Check(pool.Snapshot() == RenderMeshPoolSnapshot{
+                                 .slot_capacity = 1U,
+                                 .free_slots = 1U,
+                             },
+        "releasing a vertex-color mesh restores zero-residual counters");
+
+    // Tight logical-byte budget proves vertex_colors bytes are enforced while empty vertex_colors
+    // remains unchanged.
+    auto tight =
+        RenderMeshPool::Create(Config(1U, 3U, 3U, kTriangleVertexColorLogicalBytes - 1U));
+    Check(tight.has_value(), "the one-byte-short vertex-color pool is created");
+    if (!tight)
+        return;
+    CheckError(tight->Reserve(fixture.VertexColorView()),
+        RenderMeshErrorCode::LogicalByteBudgetExceeded,
+        "one below the exact vertex-color logical-byte budget is rejected");
+    Check(tight->Reserve(fixture.View()).has_value(),
+        "the same geometry without vertex colors still fits that budget");
+}
+
 void CheckForeignMoveAndRetirement()
 {
     TriangleFixture fixture;
@@ -533,6 +677,7 @@ int main()
     CheckUploadValidation();
     CheckBudgetsAndTransactions();
     CheckUvAttribute();
+    CheckVertexColorAttribute();
     CheckForeignMoveAndRetirement();
     if (failures == 0)
         std::cout << "omega_render_mesh_pool_tests: all checks passed\n";

@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
@@ -103,8 +104,9 @@ void TestBuildLevelRenderMeshes()
     if (built && built->size() == 2U)
     {
         const auto& m0 = (*built)[0];
-        Check(m0.positions.size() == 3U && m0.uvs.size() == 3U && m0.indices.size() == 3U,
-              "mesh 0 preserves vertex, UV, and index counts");
+        Check(m0.positions.size() == 3U && m0.uvs.size() == 3U && m0.indices.size() == 3U &&
+                  m0.colors.size() == 3U,
+              "mesh 0 preserves vertex, UV, index, and vertex-color counts");
         Check(m0.bounds_min.x == -1.0F && m0.bounds_min.y == -1.0F && m0.bounds_min.z == -2.0F,
               "mesh 0 exact bounds_min");
         Check(m0.bounds_max.x == 3.0F && m0.bounds_max.y == 2.0F && m0.bounds_max.z == 4.0F,
@@ -831,14 +833,15 @@ void TestMaterialIndexResolutionAndCache()
             }
 
             // Preflight max_output_bytes in BuildLevelVisualPreviewBatch accounts the resolved
-            // material_index name length ("BETA" = 4B), NOT names[0] (35B).
+            // material_index name length ("BETA" = 4B), NOT names[0] (35B), plus vertex colors.
             {
                 VumVisualGeometryIR single_cell;
-                single_cell.meshes.push_back(m0); // 3 verts, 3 indices, material_index=1 -> "BETA" (4B)
+                single_cell.meshes.push_back(m0); // 3 verts, 3 colors, 3 indices, material_index=1 -> "BETA" (4B)
                 const std::uint64_t exact_bytes =
                     sizeof(OwnedTexturedMeshGeometry) +
                     3U * sizeof(Float3IR) +
                     3U * sizeof(std::array<float, 2>) +
+                    3U * sizeof(Float3IR) +
                     3U * sizeof(std::uint32_t) +
                     std::string_view("BETA").size();
                 LevelRenderBridgeLimits exact_limits{};
@@ -1682,12 +1685,161 @@ void TestExpandPacked32SwizzleFailClosed()
               "Indexed4+Packed32 1x1 tiny upload expands safely to 2x4 RGBA8");
     }
 }
+
+void TestVertexColorPropagationAndValidation()
+{
+    // 1. Finite vertex colors propagate verbatim through both BuildLevelRenderMeshes and
+    //    BuildLevelVisualPreviewBatch; empty source colors stay empty with zero extra byte cost.
+    {
+        VumVisualGeometryIR geom;
+        auto colored = MakeValidTriangleMesh(0.0F);
+        colored.colors = {
+            Float3IR{.x = 0.25F, .y = 0.50F, .z = 0.75F},
+            Float3IR{.x = 1.00F, .y = 0.20F, .z = 0.10F},
+            Float3IR{.x = 0.00F, .y = 0.90F, .z = 0.40F},
+        };
+        auto uncolored = MakeValidTriangleMesh(4.0F);
+        uncolored.colors.clear();
+        geom.meshes.push_back(colored);
+        geom.meshes.push_back(uncolored);
+
+        const auto built = BuildLevelRenderMeshes(geom);
+        Check(built.has_value() && built->size() == 2U,
+              "BuildLevelRenderMeshes accepts both colored and uncolored meshes");
+        if (built && built->size() == 2U)
+        {
+            Check((*built)[0].colors == colored.colors,
+                  "BuildLevelRenderMeshes copies finite per-vertex colors verbatim");
+            Check((*built)[1].colors.empty(),
+                  "BuildLevelRenderMeshes keeps colors empty when source colors are empty");
+        }
+
+        const std::array<VumVisualGeometryIR, 1U> cells{geom};
+        const auto batch = BuildLevelVisualPreviewBatch(cells);
+        Check(batch.has_value() && batch->meshes.size() == 2U,
+              "BuildLevelVisualPreviewBatch accepts both colored and uncolored meshes");
+        if (batch && batch->meshes.size() == 2U)
+        {
+            Check(batch->meshes[0].colors == colored.colors,
+                  "BuildLevelVisualPreviewBatch copies finite per-vertex colors verbatim");
+            Check(batch->meshes[1].colors.empty(),
+                  "BuildLevelVisualPreviewBatch keeps colors empty when source colors are empty");
+        }
+
+        // Exact max_output_bytes enforcement: colored mesh charges + 3 * sizeof(Float3IR),
+        // uncolored mesh charges + 0.
+        VumVisualGeometryIR colored_only;
+        colored_only.meshes.push_back(colored);
+        VumVisualGeometryIR uncolored_only;
+        uncolored_only.meshes.push_back(uncolored);
+        const std::uint64_t uncolored_bytes =
+            sizeof(OwnedTexturedMeshGeometry) +
+            3U * sizeof(Float3IR) +
+            3U * sizeof(std::array<float, 2>) +
+            3U * sizeof(std::uint32_t);
+        const std::uint64_t colored_bytes = uncolored_bytes + 3U * sizeof(Float3IR);
+
+        LevelRenderBridgeLimits exact_uncolored{};
+        exact_uncolored.max_output_bytes = uncolored_bytes;
+        Check(BuildLevelRenderMeshes(uncolored_only, nullptr, nullptr, std::nullopt, exact_uncolored)
+                  .has_value(),
+              "BuildLevelRenderMeshes charges 0 extra bytes when src.colors is empty");
+        const auto colored_at_uncolored_budget =
+            BuildLevelRenderMeshes(colored_only, nullptr, nullptr, std::nullopt, exact_uncolored);
+        Check(!colored_at_uncolored_budget &&
+                  colored_at_uncolored_budget.error().code ==
+                      LevelRenderBridgeErrorCode::LimitExceeded,
+              "BuildLevelRenderMeshes enforces vertex-color byte accounting in max_output_bytes");
+
+        LevelRenderBridgeLimits exact_colored{};
+        exact_colored.max_output_bytes = colored_bytes;
+        Check(BuildLevelRenderMeshes(colored_only, nullptr, nullptr, std::nullopt, exact_colored)
+                  .has_value(),
+              "BuildLevelRenderMeshes succeeds at exact colored max_output_bytes");
+
+        LevelRenderBridgeLimits one_below_colored = exact_colored;
+        one_below_colored.max_output_bytes = colored_bytes - 1U;
+        const auto single_fail =
+            BuildLevelRenderMeshes(colored_only, nullptr, nullptr, std::nullopt, one_below_colored);
+        Check(!single_fail &&
+                  single_fail.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "BuildLevelRenderMeshes rejects one byte below exact colored max_output_bytes");
+
+        const std::array<VumVisualGeometryIR, 1U> batch_colored{colored_only};
+        const std::array<VumVisualGeometryIR, 1U> batch_uncolored{uncolored_only};
+        Check(BuildLevelVisualPreviewBatch(batch_uncolored, {}, nullptr, std::nullopt,
+                                           exact_uncolored)
+                  .has_value(),
+              "BuildLevelVisualPreviewBatch charges 0 extra bytes when src.colors is empty");
+        Check(BuildLevelVisualPreviewBatch(batch_colored, {}, nullptr, std::nullopt, exact_colored)
+                  .has_value(),
+              "BuildLevelVisualPreviewBatch succeeds at exact colored max_output_bytes");
+        const auto batch_fail = BuildLevelVisualPreviewBatch(
+            batch_colored, {}, nullptr, std::nullopt, one_below_colored);
+        Check(!batch_fail &&
+                  batch_fail.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+              "BuildLevelVisualPreviewBatch rejects one byte below exact colored max_output_bytes");
+    }
+
+    // 2. Mismatched color count fails closed with InvalidGeometry in both APIs.
+    {
+        VumVisualGeometryIR bad;
+        auto m = MakeValidTriangleMesh();
+        m.colors.pop_back();
+        bad.meshes.push_back(std::move(m));
+
+        const auto single_res = BuildLevelRenderMeshes(bad);
+        Check(!single_res && single_res.error().code == LevelRenderBridgeErrorCode::InvalidGeometry,
+              "BuildLevelRenderMeshes rejects mismatched src.colors.size() with InvalidGeometry");
+
+        const std::array<VumVisualGeometryIR, 1U> cells{bad};
+        const auto batch_res = BuildLevelVisualPreviewBatch(cells);
+        Check(!batch_res && batch_res.error().code == LevelRenderBridgeErrorCode::InvalidGeometry,
+              "BuildLevelVisualPreviewBatch rejects mismatched src.colors.size() with InvalidGeometry");
+    }
+
+    // 3. Non-finite color components fail closed with NonFiniteCoordinate in both APIs.
+    {
+        VumVisualGeometryIR bad_nan;
+        auto m_nan = MakeValidTriangleMesh();
+        m_nan.colors[1].x = std::numeric_limits<float>::quiet_NaN();
+        bad_nan.meshes.push_back(std::move(m_nan));
+
+        const auto single_nan = BuildLevelRenderMeshes(bad_nan);
+        Check(!single_nan &&
+                  single_nan.error().code == LevelRenderBridgeErrorCode::NonFiniteCoordinate,
+              "BuildLevelRenderMeshes rejects NaN vertex color with NonFiniteCoordinate");
+
+        const std::array<VumVisualGeometryIR, 1U> cells_nan{bad_nan};
+        const auto batch_nan = BuildLevelVisualPreviewBatch(cells_nan);
+        Check(!batch_nan &&
+                  batch_nan.error().code == LevelRenderBridgeErrorCode::NonFiniteCoordinate,
+              "BuildLevelVisualPreviewBatch rejects NaN vertex color with NonFiniteCoordinate");
+
+        VumVisualGeometryIR bad_inf;
+        auto m_inf = MakeValidTriangleMesh();
+        m_inf.colors[2].z = -std::numeric_limits<float>::infinity();
+        bad_inf.meshes.push_back(std::move(m_inf));
+
+        const auto single_inf = BuildLevelRenderMeshes(bad_inf);
+        Check(!single_inf &&
+                  single_inf.error().code == LevelRenderBridgeErrorCode::NonFiniteCoordinate,
+              "BuildLevelRenderMeshes rejects Inf vertex color with NonFiniteCoordinate");
+
+        const std::array<VumVisualGeometryIR, 1U> cells_inf{bad_inf};
+        const auto batch_inf = BuildLevelVisualPreviewBatch(cells_inf);
+        Check(!batch_inf &&
+                  batch_inf.error().code == LevelRenderBridgeErrorCode::NonFiniteCoordinate,
+              "BuildLevelVisualPreviewBatch rejects Inf vertex color with NonFiniteCoordinate");
+    }
+}
 } // namespace
 
 int main()
 {
     TestLimitsValidation();
     TestBuildLevelRenderMeshes();
+    TestVertexColorPropagationAndValidation();
     TestExpandPacked24();
     TestExpandIndexed8();
     TestExpandIndexed4AndLimits();

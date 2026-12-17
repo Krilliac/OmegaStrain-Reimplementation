@@ -37,12 +37,16 @@ static_assert(std::is_standard_layout_v<RenderMeshHandle>);
 // every span and keeps them alive through backend completion; no span survives in the pool.
 struct RenderMeshUploadView
 {
-    std::span<const asset::Float3IR> positions;
-    std::span<const std::uint32_t> triangle_indices;
+    std::span<const asset::Float3IR> positions{};
+    std::span<const std::uint32_t> triangle_indices{};
     // Optional per-vertex texture coordinates, index-parallel with positions. An empty span means
     // the mesh carries no UVs (every pre-existing caller remains source-compatible and receives
     // zero-filled slot-2 UVs on upload); a non-empty span must have positions.size() finite pairs.
-    std::span<const std::array<float, 2>> uvs;
+    std::span<const std::array<float, 2>> uvs{};
+    // Optional per-vertex RGB lighting/tint color, index-parallel with positions. An empty span
+    // means uniform white {1, 1, 1} on upload (preserving bit-exact behavior for all existing
+    // callers); a non-empty span must have positions.size() finite RGB triples.
+    std::span<const asset::Float3IR> vertex_colors{};
 };
 
 struct RenderMeshPoolConfig
@@ -51,8 +55,8 @@ struct RenderMeshPoolConfig
     std::size_t slot_capacity = 64U;
     std::uint64_t maximum_resident_positions = 4ULL << 20U;
     std::uint64_t maximum_resident_triangle_indices = 12ULL << 20U;
-    // Position, index, and (when present) UV payload bytes only; not allocator capacity, transfer
-    // storage, process RSS, or GPU allocation size.
+    // Position, index, and (when present) UV and vertex-color payload bytes only; not allocator
+    // capacity, transfer storage, process RSS, or GPU allocation size.
     std::uint64_t maximum_resident_logical_bytes = 128ULL * 1024ULL * 1024ULL;
 };
 

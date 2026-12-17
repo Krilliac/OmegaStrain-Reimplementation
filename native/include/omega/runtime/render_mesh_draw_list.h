@@ -14,7 +14,7 @@
 
 namespace omega::runtime
 {
-inline constexpr std::size_t kMaximumRenderMeshDrawsPerFrame = 64U;
+inline constexpr std::size_t kMaximumRenderMeshDrawsPerFrame = 512U;
 
 // Project-owned constant mesh color. All byte combinations are valid and assign no retail material,
 // lighting, blending, or color-space semantics.

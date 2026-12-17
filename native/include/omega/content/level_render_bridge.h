@@ -112,6 +112,9 @@ struct OwnedTexturedMeshGeometry final
     // Optional matched index into the supplied LevelTextureStore under explicit
     // caller policy; std::nullopt when unmatched, ambiguous, or no store supplied.
     std::optional<std::size_t> texture_index;
+    // Optional per-vertex RGB lighting/tint color, index-parallel with positions
+    // (empty when source carried no vertex colors).
+    std::vector<asset::Float3IR> colors{};
 
     [[nodiscard]] bool operator==(const OwnedTexturedMeshGeometry&) const = default;
 };
