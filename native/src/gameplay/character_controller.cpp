@@ -82,7 +82,8 @@ constexpr std::uint32_t kMaximumResolveIterations = 64U;
     return std::isfinite(params.radius) && params.radius > 0.0F &&
            IsFinite(params.up) && std::isfinite(params.gravity) &&
            std::isfinite(params.move_speed) && std::isfinite(params.walkable_normal_dot) &&
-           params.walkable_normal_dot >= -1.0F && params.walkable_normal_dot <= 1.0F;
+           params.walkable_normal_dot >= -1.0F && params.walkable_normal_dot <= 1.0F &&
+           std::isfinite(params.jump_speed) && params.jump_speed >= 0.0F;
 }
 } // namespace
 
@@ -171,8 +172,10 @@ CharacterState StepCharacter(
     }
 
     // Velocity = the requested horizontal + the retained along-up (gravity)
-    // component, then apply gravity for this step.
-    const float along_up = Dot(state.velocity, up);
+    // component (plus optional grounded jump impulse), then apply gravity for this step.
+    float along_up = Dot(state.velocity, up);
+    if (input.jump_requested && state.grounded && params.jump_speed > 0.0F && dt > 0.0F)
+        along_up = std::max(along_up, params.jump_speed);
     Float3IR velocity = Add(horizontal, Scale(up, along_up));
     velocity = Sub(velocity, Scale(up, params.gravity * dt));
 

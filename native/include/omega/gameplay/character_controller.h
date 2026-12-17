@@ -41,6 +41,9 @@ struct CharacterState
 struct CharacterInput
 {
     asset::Float3IR move{};
+    // Optional grounded jump impulse request (effective only when state.grounded
+    // is true, params.jump_speed > 0, and dt > 0).
+    bool jump_requested = false;
 
     [[nodiscard]] bool operator==(const CharacterInput&) const = default;
 };
@@ -64,6 +67,9 @@ struct CharacterControllerParams
     // Sphere-vs-mesh penetration resolve passes per step (multiple contacts). Zero acts as one;
     // values above 64 are clamped to 64.
     std::uint32_t resolve_iterations = 4U;
+    // Upward launch speed applied along `up` when `CharacterInput::jump_requested`
+    // is true while grounded (0 disables jumping; negative/non-finite is invalid).
+    float jump_speed = 0.0F;
 
     [[nodiscard]] bool operator==(const CharacterControllerParams&) const = default;
 };
@@ -105,7 +111,8 @@ struct CharacterControllerParams
 // inside it. Contacts are resolved in triangle order (Gauss-Seidel), so the
 // final position depends on the order of `triangles`. There is no sweep: a
 // character moving further than its radius in one step can pass through a
-// surface. There is no step-up, ledge-grab, crouch or jump.
+// surface. There is no step-up, ledge-grab, or crouch; grounded jump is opt-in
+// via `CharacterControllerParams::jump_speed` and `CharacterInput::jump_requested`.
 [[nodiscard]] CharacterState StepCharacter(
     CharacterState state, const CharacterInput& input,
     const CharacterControllerParams& params,

@@ -1,5 +1,6 @@
 #include "omega/gameplay/character_controller.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -402,6 +403,51 @@ int main()
         omega::gameplay::SelectNearbyCollisionTriangles(
             std::span<const CollisionTriangle>{with_corrupt}, Float3IR{.x = nan}, 5.0F, out);
         Check(out.empty(), "the broadphase yields nothing for a non-finite centre");
+
+        // Grounded jump launches cleanly, ignores mid-air re-jump, rejects negative/NaN
+        // jump_speed, and lands back on the floor under gravity.
+        bad = good;
+        bad.jump_speed = -5.0F;
+        expect_unchanged(bad, 0.016F, "a negative jump_speed is rejected");
+        bad.jump_speed = nan;
+        expect_unchanged(bad, 0.016F, "a NaN jump_speed is rejected");
+        bad.jump_speed = inf;
+        expect_unchanged(bad, 0.016F, "an infinite jump_speed is rejected");
+
+        CharacterControllerParams jump_params = good;
+        jump_params.radius = 2.0F;
+        jump_params.gravity = 30.0F;
+        jump_params.jump_speed = 16.0F;
+        CharacterState jumper{.position = {.x = 0.0F, .y = 0.0F, .z = 2.0F}, .grounded = true};
+        // Settle cleanly first.
+        for (int s = 0; s < 5; ++s)
+            jumper = StepCharacter(jumper, {}, jump_params, floor_only, 1.0F / 60.0F);
+        Check(jumper.grounded, "jumper starts grounded");
+        const CharacterState dt_zero_idle = StepCharacter(
+            jumper, CharacterInput{}, jump_params, floor_only, 0.0F);
+        const CharacterState dt_zero_jump = StepCharacter(
+            jumper, CharacterInput{.jump_requested = true}, jump_params, floor_only, 0.0F);
+        Check(dt_zero_jump == dt_zero_idle && Near(dt_zero_jump.velocity.z, 0.0F, 1e-4F) &&
+                  NearPoint(dt_zero_jump.position, jumper.position, 1e-4F),
+            "dt == 0.0F with jump_requested applies no jump impulse and matches idle dt == 0");
+        jumper = StepCharacter(
+            jumper, CharacterInput{.jump_requested = true}, jump_params, floor_only, 1.0F / 60.0F);
+        Check(!jumper.grounded && jumper.velocity.z > 10.0F && jumper.position.z > 2.1F,
+            "grounded jump impulse lifts character off the floor");
+        float peak_z = jumper.position.z;
+        // Requesting jump mid-air must not double-jump.
+        for (int s = 0; s < 120; ++s)
+        {
+            const bool mid_air = !jumper.grounded;
+            const float prev_vz = jumper.velocity.z;
+            jumper = StepCharacter(jumper,
+                CharacterInput{.jump_requested = mid_air}, jump_params, floor_only, 1.0F / 60.0F);
+            if (mid_air && prev_vz > 0.0F)
+                Check(jumper.velocity.z < prev_vz, "mid-air jump_requested does not double-jump");
+            peak_z = std::max(peak_z, jumper.position.z);
+        }
+        Check(peak_z > 5.5F && jumper.grounded && Near(jumper.position.z, 2.0F, 0.05F),
+            "jumper reaches expected apex (~6.2 units) and lands cleanly back on the floor");
     }
 
     if (failures != 0)
