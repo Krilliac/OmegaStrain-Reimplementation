@@ -2991,3 +2991,18 @@ For the compositor tests, select all three CTest names with
 Running the frame executable with no arguments also executes every group.
 The combined Debug test approached its ten-second timeout, so each group
 now gets a separate run with the original timeout.
+
+## W37 · Options and PC input
+
+The enabled Options control in the mounted title now opens the existing
+native key bindings panel. A failed publication cannot open the editor.
+The title stays selected and paused. Escape and F2 close the panel without
+sending the closing input to navigation. The editor saves independently
+of whether an offline sandbox is loaded.
+
+Tests cover disabled and hidden controls, other identifiers, subpages,
+pause and resume. The local owner check opened Options by mouse, replaced
+the secondary Move Forward key in an isolated profile, saved it with F8,
+then relaunched on the opposite mount using the same file. The active
+binding and the file agreed in both directions. A separate virtual gamepad
+trial reached the panel but did not move through it. See E-0179.

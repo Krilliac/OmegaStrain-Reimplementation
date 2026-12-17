@@ -598,7 +598,7 @@ private:
     AuthorizeCurrentFrontEndPresentation() const noexcept;
     // [any thread; reentrant] The decoded-data compositor is an explicit
     // DeveloperDiagnostics-only preview. Its DFS ordering, text interleave,
-    // submission depth, and one-tick-per-frame cadence are PROJECT experimental
+    // submission depth, and animation cadence are PROJECT experimental
     // policy, not observed retail presentation behavior.
     [[nodiscard]] bool IsRetailPreviewMode() const noexcept
     {
@@ -658,15 +658,14 @@ private:
         content::FrontEndScreenKey screen) noexcept;
     [[nodiscard]] std::optional<content::FrontEndScreenBundle>*
     RetailBundleSlotForScreen(content::FrontEndScreenKey screen) noexcept;
-    // One selectable retail menu button: its widget identifier and the screen its
-    // Accept routes to (empty for buttons with no target yet, e.g. Options).
+    // A missing screen target may still have a local action, e.g. PC controls.
     struct RetailFrontEndButton
     {
         std::string identifier;
         std::optional<content::FrontEndScreenKey> target;
         asset::FrontendWidgetRectangleIR rectangle;
     };
-    // [game/main thread] Ordered (DFS-preorder) visible Button widgets of a screen.
+    // [game/main thread] Visible, enabled Button widgets in depth-first preorder.
     [[nodiscard]] static std::vector<RetailFrontEndButton>
     RetailScreenSelectableButtons(const content::FrontEndScreenBundle& bundle);
     [[nodiscard]] static std::optional<std::uint32_t> RetailButtonAtPointer(
@@ -675,8 +674,9 @@ private:
     // [game/main thread; no concurrent use] Phase 3: steps the retail navigation
     // from resolved input edges (select move / accept-switch-screen / back) and
     // recomposes the retail draw list when the navigation state changes. Never
-    // throws.
-    void UpdateRetailFrontEndPresentation(
+    // throws. Returns true for an accepted Options button only when the title
+    // selection is published. The live host decides whether to open a panel.
+    bool UpdateRetailFrontEndPresentation(
         const frontend::presentation::RetailFrontEndNavInput& input,
         const PreviewPointerSample* pointer = nullptr,
         std::optional<std::chrono::nanoseconds> elapsed = std::nullopt) noexcept;

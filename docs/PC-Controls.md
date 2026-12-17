@@ -58,11 +58,14 @@ to open the level browser. Shoulders move the selection. Use the south
 face button to load or the east face button to cancel. Remapped gameplay
 actions take priority over these additional controller shortcuts.
 
-## Change controls with F2
+## Change PC controls
 
-F2 opens the panel during offline `--3d-sandbox` DiagnosticPlay. It is unavailable
-in menus, movies, retail previews, capture/replay runs and multiplayer sessions.
-Gameplay pauses while the panel is open. Each of the 16 actions has two slots.
+Select **Options** from the decoded title preview, or press F2 during offline
+`--3d-sandbox` DiagnosticPlay. Both open the same PC controls panel. F2 alone
+does nothing on the title. The editor stays unavailable during movies,
+capture/replay runs, fixed-step runs and multiplayer sessions. Gameplay or
+title animation pauses while the panel is open. Each of the 16 actions has
+two slots.
 
 - Up/Down selects an action. Left/Right switches columns at the same row.
 - Tab switches between primary and secondary slots on the selected action.
@@ -232,8 +235,13 @@ route. Empty space and the margins around the image ignore clicks. Use the
 arrow keys to move, Enter to accept and Backspace to return. A stationary
 cursor leaves keyboard selection alone. F10 exits.
 
-The preview opens New Agent and Load Agent from the title. Options can be
-highlighted but has no destination. The subpages show the decoded layout.
+The preview opens New Agent and Load Agent from the title. **Options** opens
+the native [PC controls editor](#change-pc-controls). Save with F8. Escape
+returns to the selected title row. The navigation keys follow the same
+bindings as movement. For example, replacing the secondary Move Forward key
+also replaces the Up arrow shortcut for moving to the previous row.
+
+The agent subpages show the decoded layout.
 They do not create an agent or load a save. The preview draws the leading
 shared background behind the animated title artwork, interface panels and
 control icons. It estimates the layer order from canvas coverage. Character

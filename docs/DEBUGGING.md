@@ -234,6 +234,11 @@ reports counts only. Empty names, invalid bytes, disabled controls and
 unresolved nonempty references cannot supply a PC label. Compare the glyph
 count and the image as well, since a missing font can prevent display.
 
+Use `ctest -R "^omega_app_(retail_presentation|preview_options)_smoke$"`
+with the active build directory and configuration to check both the
+presentation boundary and the PC controls route. The Options check uses
+synthetic menus and native SDL events. It does not write a bindings file.
+
 ### Compare serial and parallel menu rendering
 
 The interactive preview advances its animation according to elapsed time.

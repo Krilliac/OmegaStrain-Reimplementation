@@ -4218,8 +4218,11 @@ if(BUILD_TESTING)
             )
 
             add_test(NAME omega_app_retail_presentation_smoke
-                COMMAND omega_app_retail_presentation_smoke)
-            set_tests_properties(omega_app_retail_presentation_smoke PROPERTIES
+                COMMAND omega_app_retail_presentation_smoke --preview)
+            add_test(NAME omega_app_preview_options_smoke
+                COMMAND omega_app_retail_presentation_smoke --options)
+            set_tests_properties(omega_app_retail_presentation_smoke
+                omega_app_preview_options_smoke PROPERTIES
                 ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
                 TIMEOUT 15
                 RUN_SERIAL TRUE

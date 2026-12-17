@@ -11,6 +11,8 @@
 #include "omega/runtime/input_tracker.h"
 #include "omega/runtime/runtime_settings.h"
 
+#include <SDL3/SDL.h>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -256,6 +258,22 @@ struct OmegaAppTestAccess final
         const OmegaApp& app) noexcept
     {
         return app.retail_screen_has_animation_;
+    }
+
+    [[nodiscard]] static bool PcControlsOpen(const OmegaApp& app) noexcept
+    {
+        return app.telemetry_and_panel_state_ &&
+               app.telemetry_and_panel_state_->pc_controls != nullptr;
+    }
+
+    [[nodiscard]] static bool PcControlsOwnPresentation(const OmegaApp& app) noexcept
+    {
+        if (!PcControlsOpen(app))
+            return false;
+        const auto& panel = *app.telemetry_and_panel_state_->pc_controls;
+        return panel.texture.valid() && !panel.draw_list.empty() &&
+               app.CurrentFrontEndDrawList().commands().data() ==
+                   panel.draw_list.commands().data();
     }
 
     static void SetRetailAnimationTick(
@@ -595,6 +613,38 @@ private:
         RetailFrontEndPresentationCapabilityTestAccess::Make(valid_capability));
 }
 
+// Synthetic widget identifiers exercise local preview routing, not owner data.
+[[nodiscard]] FrontEndScreenBundle MakeOptionsBundle(
+    std::string identifier = "options", const bool enabled = true,
+    const bool visible = true)
+{
+    auto visual = MakeQuad("ROOT_root", 320.0F, 224.0F,
+        FrontendColorRgba8IR{.red = 24U, .green = 24U, .blue = 24U, .alpha = 255U});
+    visual.animation_tracks.push_back(omega::asset::FrontendScalarAnimationTrackIR{
+        .target = omega::asset::FrontendScalarAnimationTarget::Opacity,
+        .keys = {{.timeline_tick = 0.0F, .value = 1.0F},
+                 {.timeline_tick = 200.0F, .value = 0.5F}},
+    });
+    auto scope = FrontEndScreenBundleTestAccess::MakeScope(
+        omega::asset::FrontendVisualDocumentIR{.root = std::move(visual)},
+        FrontEndVisualScope::ResourceSet{"ROOT_root"}, {});
+    FrontEndScreenBundle::VisualScopeMap scopes;
+    scopes.emplace("TITLE", std::move(scope));
+    auto root = MakeWidget("ROOT");
+    auto unrelated = MakeWidget("unrelated");
+    unrelated.kind = FrontendWidgetKind::Button;
+    root.children.push_back(std::move(unrelated));
+    auto options = MakeWidget(std::move(identifier));
+    options.kind = FrontendWidgetKind::Button;
+    options.enabled = enabled;
+    options.visible = visible;
+    root.children.push_back(std::move(options));
+    return FrontEndScreenBundleTestAccess::MakeBundle(
+        omega::asset::FrontendWidgetDocumentIR{.root = std::move(root)},
+        "TITLE", std::move(scopes),
+        RetailFrontEndPresentationCapabilityTestAccess::Make());
+}
+
 [[nodiscard]] std::expected<OmegaApp, std::string> CreateRetailApp(
     std::unique_ptr<OpeningMoviePlayback> playback)
 {
@@ -869,6 +919,128 @@ void CheckRunPropagatesRetailAnimationElapsed()
               OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 3U &&
               OmegaAppTestAccess::RetailAnimationRemainder(*app) == std::chrono::nanoseconds::zero(),
         "Run propagates its measured elapsed override to the animated menu");
+}
+
+// Every edge goes through SDL and Run; a fixed elapsed override makes modal
+// animation assertions independent of GPU timing. No save command is injected.
+void PumpOptionsKey(OmegaApp& app, const SDL_Scancode key, const bool pressed)
+{
+    SDL_Event event{};
+    event.type = pressed ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    event.key.scancode = key;
+    event.key.down = pressed;
+    Check(SDL_PushEvent(&event), "Options keyboard event enqueues");
+    OmegaAppTestAccess::OverrideNextRunElapsed(
+        app, OmegaAppTestAccess::FrameConfig(app).simulation_step);
+    const auto run = app.Run(1);
+    Check(run && run->rendered_frames == 1U && !run->quit_requested,
+        "Options keyboard frame renders without quitting");
+}
+
+void CheckPreviewOptionsModal()
+{
+    using omega::content::FrontEndScreenKey;
+    using omega::frontend::presentation::RetailFrontEndNavState;
+    for (const auto close_key : {SDL_SCANCODE_ESCAPE, SDL_SCANCODE_F2})
+    {
+        auto app = CreateDiagnosticApp(nullptr);
+        Check(app.has_value(), "diagnostic host starts for Options modal coverage");
+        if (!app)
+            return;
+        OmegaAppTestAccess::InstallRetailBundle(
+            *app, FrontEndScreenKey::Title, MakeOptionsBundle());
+        OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+        Check(OmegaAppTestAccess::RetailPreviewActive(*app) &&
+                  OmegaAppTestAccess::RetailScreenHasAnimation(*app) &&
+                  !app->sandbox_3d_active(),
+            "animated synthetic Title publishes without a sandbox");
+        PumpOptionsKey(*app, SDL_SCANCODE_F2, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_F2, false);
+        Check(!OmegaAppTestAccess::PcControlsOpen(*app),
+            "F2 alone does not open Options from the preview menu");
+        PumpOptionsKey(*app, SDL_SCANCODE_RETURN, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_RETURN, false);
+        Check(!OmegaAppTestAccess::PcControlsOpen(*app),
+            "Enter on an unrelated Title button does not open Options");
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, false);
+        const RetailFrontEndNavState selected{.screen = FrontEndScreenKey::Title,
+            .selected = 1U};
+        Check(OmegaAppTestAccess::RetailNav(*app) == selected,
+            "SDL navigation selects the explicit options widget");
+        PumpOptionsKey(*app, SDL_SCANCODE_RETURN, true);
+        Check(OmegaAppTestAccess::PcControlsOwnPresentation(*app) &&
+                  !app->sandbox_3d_active(),
+            "Enter on enabled Title options opens the existing PC panel without a sandbox");
+        const auto modal_tick = OmegaAppTestAccess::RetailAnimationTick(*app);
+        const auto modal_remainder = OmegaAppTestAccess::RetailAnimationRemainder(*app);
+        const auto simulation = OmegaAppTestAccess::Simulation(*app);
+        PumpOptionsKey(*app, SDL_SCANCODE_RETURN, false);
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, false);
+        Check(OmegaAppTestAccess::PcControlsOwnPresentation(*app) &&
+                  OmegaAppTestAccess::RetailNav(*app) == selected &&
+                  OmegaAppTestAccess::RetailComposedNav(*app) == selected &&
+                  OmegaAppTestAccess::RetailAnimationTick(*app) == modal_tick &&
+                  OmegaAppTestAccess::RetailAnimationRemainder(*app) == modal_remainder &&
+                  SameSimulationState(OmegaAppTestAccess::Simulation(*app), simulation),
+            "modal keys leave published Title navigation, animation and simulation frozen");
+        PumpOptionsKey(*app, close_key, true);
+        Check(!OmegaAppTestAccess::PcControlsOpen(*app) &&
+                  OmegaAppTestAccess::RetailPreviewActive(*app) &&
+                  OmegaAppTestAccess::RetailNav(*app) == selected &&
+                  OmegaAppTestAccess::RetailComposedNav(*app) == selected,
+            "Escape or F2 closes Options to the same published Title selection");
+        PumpOptionsKey(*app, close_key, false);
+        OmegaAppTestAccess::OverrideNextRunElapsed(
+            *app, OmegaAppTestAccess::FrameConfig(*app).simulation_step);
+        const auto idle = app->Run(1);
+        Check(idle && !idle->quit_requested &&
+                  !OmegaAppTestAccess::PcControlsOpen(*app) &&
+                  OmegaAppTestAccess::RetailNav(*app) == selected &&
+                  OmegaAppTestAccess::RetailAnimationTick(*app) > modal_tick,
+            "close and release edges do not leak or reopen; Title animation resumes");
+    }
+}
+
+void CheckPreviewOptionsRoutingBoundary()
+{
+    using omega::content::FrontEndScreenKey;
+    struct Scenario
+    {
+        std::string_view identifier;
+        bool enabled;
+        bool visible;
+        FrontEndScreenKey screen;
+    };
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "diagnostic host starts for Options routing boundary");
+    if (!app)
+        return;
+    for (const auto& scenario : {
+             Scenario{"unrelated-options", true, true, FrontEndScreenKey::Title},
+             Scenario{"", true, true, FrontEndScreenKey::Title},
+             Scenario{"options", false, true, FrontEndScreenKey::Title},
+             Scenario{"options", true, false, FrontEndScreenKey::Title},
+             Scenario{"options", true, true, FrontEndScreenKey::CreateAgent}})
+    {
+        OmegaAppTestAccess::InstallRetailBundle(*app, scenario.screen,
+            MakeOptionsBundle(std::string(scenario.identifier), scenario.enabled,
+                scenario.visible));
+        OmegaAppTestAccess::BeginRetailFrontEndPresentation(
+            *app, scenario.screen, true);
+        Check(OmegaAppTestAccess::RetailPreviewActive(*app) &&
+                  OmegaAppTestAccess::RetailNav(*app).screen == scenario.screen,
+            "negative Options fixture publishes the requested screen");
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, false);
+        const auto before = OmegaAppTestAccess::RetailNav(*app);
+        PumpOptionsKey(*app, SDL_SCANCODE_RETURN, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_RETURN, false);
+        Check(!OmegaAppTestAccess::PcControlsOpen(*app) &&
+                  OmegaAppTestAccess::RetailNav(*app) == before,
+            "unrelated, empty, disabled, hidden and subpage widgets cannot open Options");
+    }
 }
 
 void CheckRetailNavigationCommitsOnlyAfterPublication()
@@ -1479,18 +1651,29 @@ void CheckBoundaryAfterMovie()
 }
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-    CheckAnimatedRetailFrameTextureReuse();
-    CheckElapsedRetailAnimation();
-    CheckRunPropagatesRetailAnimationElapsed();
-    CheckRetailNavigationCommitsOnlyAfterPublication();
-    CheckRetailPointerNavigation();
-    CheckDisabledRetailButtons();
-    CheckStartScreenOverrideIsTransactional();
-    CheckPreviewProvenanceAndActivationBoundary();
-    CheckBoundaryWithoutMovie();
-    CheckBoundaryAfterMovie();
+    const std::string_view group = argc == 2 ? argv[1] : "";
+    if (argc > 2 || (argc == 2 && group != "--preview" && group != "--options"))
+        return EXIT_FAILURE;
+    if (group.empty() || group == "--preview")
+    {
+        CheckAnimatedRetailFrameTextureReuse();
+        CheckElapsedRetailAnimation();
+        CheckRunPropagatesRetailAnimationElapsed();
+        CheckRetailNavigationCommitsOnlyAfterPublication();
+        CheckRetailPointerNavigation();
+        CheckDisabledRetailButtons();
+        CheckStartScreenOverrideIsTransactional();
+        CheckPreviewProvenanceAndActivationBoundary();
+        CheckBoundaryWithoutMovie();
+        CheckBoundaryAfterMovie();
+    }
+    if (group.empty() || group == "--options")
+    {
+        CheckPreviewOptionsModal();
+        CheckPreviewOptionsRoutingBoundary();
+    }
 
     if (failures != 0)
     {

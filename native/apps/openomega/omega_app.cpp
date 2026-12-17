@@ -9086,12 +9086,19 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         }
 
         const bool movie_was_active = IsBootSequenceActive(boot_sequence_state_);
-        const bool editor_available = !fixed_capture_step && capture_session == nullptr && !movie_was_active &&
-            !mp_host_port_ && !mp_join_target_ && sandbox_3d_active() &&
-            front_end_state_.mode == FrontEndMode::DiagnosticPlay && !RetailPreviewActive() &&
+        const bool local_controls = !fixed_capture_step && capture_session == nullptr &&
+            !movie_was_active && !mp_host_port_ && !mp_join_target_ &&
             telemetry_and_panel_state_ != nullptr;
+        const bool editor_available = local_controls && sandbox_3d_active() &&
+            front_end_state_.mode == FrontEndMode::DiagnosticPlay && !RetailPreviewActive();
+        // The title opens the PC panel through Options. Until then keep
+        // the menu's own pointer sampling and leave the F2 shortcut off.
+        const bool title_controls = local_controls && RetailPreviewActive() &&
+            retail_nav_.screen == content::FrontEndScreenKey::Title;
+        const bool title_panel_open = title_controls &&
+            telemetry_and_panel_state_->pc_controls != nullptr;
         ControlsInputMode controls_mode = ControlsInputMode::Disabled;
-        if (editor_available)
+        if (editor_available || title_panel_open)
         {
             const auto& panel = telemetry_and_panel_state_->pc_controls;
             controls_mode = !panel ? ControlsInputMode::Gameplay
@@ -9110,7 +9117,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             diagnostic_scene_presentation_->sandbox->level_browser_open;
         const InputPumpResult events = sdl_input_->PumpEvents(
             *input_, *log_, controls_mode, pointer_preview, browser_input);
-        if (editor_available && !events.quit_requested &&
+        if ((editor_available || title_panel_open) && !events.quit_requested &&
             events.controls_command != ControlsCommand::None)
             HandlePcControls(events);
         const bool controls_modal = controls_mode == ControlsInputMode::Browsing ||
@@ -9528,6 +9535,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 }
             }
         }
+        else if (title_panel_open)
+        {
+            // Consume the entire modal pump, including the closing edge.
+            // Keep the last successfully published title and its clock intact.
+        }
         else if (RetailPreviewActive())
         {
             // The explicit decoded-data preview owns input only after a complete
@@ -9566,9 +9578,15 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             // Explicit screenshot and recorded runs retain frame-indexed
             // sampling. Normal interactive animation follows measured time.
             const bool frame_indexed = screenshot_frame > 0 || capture_session || fixed_capture_step;
-            UpdateRetailFrontEndPresentation(
+            const bool options = UpdateRetailFrontEndPresentation(
                 command, mouse_press && !fire_pressed ? nullptr : pointer,
                 frame_indexed ? std::nullopt : std::optional{elapsed});
+            if (options && title_controls && !events.window_focus_lost)
+            {
+                InputPumpResult open_panel{};
+                open_panel.controls_command = ControlsCommand::Open;
+                HandlePcControls(open_panel);
+            }
         }
         else
         {
@@ -11145,13 +11163,13 @@ std::optional<std::uint32_t> OmegaApp::RetailButtonAtPointer(
     return std::nullopt;
 }
 
-void OmegaApp::UpdateRetailFrontEndPresentation(
+bool OmegaApp::UpdateRetailFrontEndPresentation(
     const frontend::presentation::RetailFrontEndNavInput& input,
     const PreviewPointerSample* const pointer,
     const std::optional<std::chrono::nanoseconds> elapsed) noexcept
 {
     if (!RetailPreviewActive() || !host_)
-        return;
+        return false;
 
     bool explicit_attempt = false;
     try
@@ -11159,6 +11177,7 @@ void OmegaApp::UpdateRetailFrontEndPresentation(
         // Keep all candidate state local until these exact pixels publish.
         auto proposed = retail_nav_;
         auto command = input;
+        bool options = false;
         std::uint32_t button_count = 0U;
         std::optional<content::FrontEndScreenKey> button_target;
         if (const auto* const current =
@@ -11175,7 +11194,12 @@ void OmegaApp::UpdateRetailFrontEndPresentation(
                 }
             }
             if (proposed.selected < buttons.size())
-                button_target = buttons[proposed.selected].target;
+            {
+                const auto& button = buttons[proposed.selected];
+                button_target = button.target;
+                options = proposed.screen == content::FrontEndScreenKey::Title &&
+                    command.accept && !command.back && button.identifier == "options";
+            }
         }
 
         const bool probe =
@@ -11230,7 +11254,7 @@ void OmegaApp::UpdateRetailFrontEndPresentation(
             if (load_attempt_failed)
                 log_->Warning(
                     "presentation", kRetailScreenChangeFailedWarning);
-            return;
+            return options;
         }
 
         frontend::presentation::RetailFrontEndPresentOutcome outcome =
@@ -11268,6 +11292,7 @@ void OmegaApp::UpdateRetailFrontEndPresentation(
         explicit_attempt = false;
         if (warn_now)
             log_->Warning("presentation", kRetailScreenChangeFailedWarning);
+        return options && commit.commit;
     }
     catch (...)
     {
@@ -11283,6 +11308,7 @@ void OmegaApp::UpdateRetailFrontEndPresentation(
             }
         }
     }
+    return false;
 }
 
 frontend::presentation::RetailFrontEndPresentOutcome
@@ -11955,7 +11981,11 @@ const runtime::RenderDrawList &OmegaApp::CurrentFrontEndDrawList() const noexcep
     // complete publication invariant holds. RetailRequired can never satisfy
     // this predicate.
     if (RetailPreviewActive())
+    {
+        if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_controls)
+            return telemetry_and_panel_state_->pc_controls->draw_list;
         return retail_front_end_draw_list_;
+    }
 
     const FrontEndView view = BuildFrontEndView(
         front_end_state_, content_stage_, front_end_startup_model_,
@@ -16190,9 +16220,12 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
                 break;
             }
             state.controls_editor = std::move(candidate);
-            auto& sandbox = *diagnostic_scene_presentation_->sandbox;
-            sandbox.input_profile = panel.draft;
-            sandbox.input_profile_conflict_free = true;
+            if (sandbox_3d_active())
+            {
+                auto& sandbox = *diagnostic_scene_presentation_->sandbox;
+                sandbox.input_profile = panel.draft;
+                sandbox.input_profile_conflict_free = true;
+            }
             panel.status = "SAVED AND APPLIED";
             break;
         }
