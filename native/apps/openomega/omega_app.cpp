@@ -11069,9 +11069,46 @@ OmegaApp::ComposeRetailScreenPresentation(
     if (!host_)
         return frontend::presentation::RetailFrontEndPresentOutcome::PublishFailed;
 
+    // [game thread only] Borrow the app-owned pool for this synchronous decoded
+    // preview compose. No executor or frame data survives the final idle join.
+    frontend::presentation::RetailFrontEndRasterExecutor raster_executor;
+    if (jobs_ != nullptr && jobs_->worker_count() > 1U)
+    {
+        raster_executor.context = jobs_.get();
+        raster_executor.dispatch = [](void* const context,
+            const std::uint32_t band_count,
+            const frontend::presentation::RetailFrontEndRasterExecutor::Work work,
+            void* const work_context) noexcept
+        {
+            auto& jobs = *static_cast<runtime::JobService*>(context);
+            if (band_count == 0U)
+                return;
+
+            for (std::uint32_t band = 1U; band < band_count; ++band)
+            {
+                try
+                {
+                    if (jobs.Submit([work, work_context, band]() noexcept
+                            { work(work_context, band); }))
+                        continue;
+                }
+                catch (...)
+                {
+                    // Callable/queue allocation can fail before acceptance.
+                }
+                // Rejection never queues a task, so this band still runs once.
+                work(work_context, band);
+            }
+            work(work_context, 0U);
+            // Also joins each task's return, without a separate borrowed latch.
+            jobs.WaitForIdle();
+        };
+    }
+
     frontend::presentation::RetailFrontEndFrameDiagnostics diagnostics;
     const auto frame = frontend::presentation::ComposeRetailFrontEndFrame(
-        bundle, {}, &diagnostics, selected_identifier, animation_tick);
+        bundle, {}, &diagnostics, selected_identifier, animation_tick,
+        raster_executor);
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 4996)

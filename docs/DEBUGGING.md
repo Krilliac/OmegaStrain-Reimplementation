@@ -219,6 +219,23 @@ keeps its original projection. The ordinary index, finite value, triangle
 area and sample budget checks still apply. Compare actual frames as well as
 the counts because submitted triangles may be transparent or covered.
 
+### Compare serial and parallel menu rendering
+
+Capture the same menu frame twice, once with `--set=jobs.worker_count=1`
+and once at the default worker count. For the constrained queue check, pass
+`--set=jobs.worker_count=2 --set=jobs.max_pending_jobs=1`. Use a new private
+output directory for each launch. Compare the BMPs and the elapsed time
+between the native loop's entering and ending messages. Keep frame counts,
+screen, animation ticks and trace options identical across launches.
+
+The decoded preview can split an eligible frame into 28 bands of 16 rows.
+Each band draws in the original order. The renderer joins submitted work
+before handing the texture to the GPU. Small frames, tight sample budgets
+and large triangle lists keep single-threaded rasterization. The planner
+reserves enough capacity to clear and retry the frame serially if a band
+fails. Run `omega_frontend_cpu_raster_tests` to check pixel equality, dispatch
+order, row ownership, error handling and the serial limits.
+
 ### Count model containers without exporting data
 
 Use the same data root as the capture command. The two commands below read

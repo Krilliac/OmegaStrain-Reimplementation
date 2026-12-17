@@ -2841,3 +2841,20 @@ subpage actions remain open.
 A virtual SDL gamepad on a mounted level exercised the free camera toggle,
 movement and yaw. Detaching it while moving produced no further drift in
 the following 60-frame interval. Physical controller testing remains open.
+
+## Wave 27 parallel menu drawing (E-0170, 2026-12-17)
+
+[Compare serial and parallel rendering](DEBUGGING.md#compare-serial-and-parallel-menu-rendering)
+using the same screen and input sequence. The reference run used 40 rendered
+frames per launch, sampled at frame 35. All four images for each screen
+matched exactly. Local loop throughput changed as follows.
+
+| Screen | One worker | Default pool, two runs |
+| --- | ---: | ---: |
+| Title | 4.8 FPS | 41.8 and 37.8 FPS |
+| Create Agent | 13.6 FPS | 76.2 and 69.5 FPS |
+| Load Agent | 10.4 FPS | 77.4 and 73.2 FPS |
+
+These Windows observations include native drawing and presentation on one
+machine with 24 logical processors. They do not measure gameplay or input
+latency. The preview animation still advances once per rendered frame.

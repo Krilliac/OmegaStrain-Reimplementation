@@ -85,6 +85,19 @@ enum class RetailFrontEndRasterError : std::uint8_t
 using RetailFrontEndRasterResult =
     std::expected<OwnedRgba8Frame, RetailFrontEndRasterError>;
 
+// Optional synchronous host scheduler. Dispatch calls work(work_context, i)
+// exactly once for every i in [0, count), in any order, and joins all calls
+// before returning. The callbacks borrow their contexts only for this call.
+// They must not reenter the rasterizer or retain a reference to its workspace.
+// A null dispatch keeps the single-threaded path.
+struct RetailFrontEndRasterExecutor final
+{
+    using Work = void (*)(void*, std::uint32_t) noexcept;
+    using Dispatch = void (*)(void*, std::uint32_t, Work, void*) noexcept;
+    void* context = nullptr;
+    Dispatch dispatch = nullptr;
+};
+
 // [any thread; stateless/reentrant] Renders ordered, already-projected
 // triangles into one fully owned canonical 640x448 frame. Coverage comes from
 // the bounded screen-space triangle kernel. Textured samples use the retained
@@ -101,7 +114,8 @@ using RetailFrontEndRasterResult =
 // not a claim about exact GS intermediate quantization.
 //
 // The input span and optional texture bindings are borrowed only for this call.
-// The function performs no filesystem, SDL, service, or retained-cache work.
+// The optional executor may schedule disjoint row ranges of large frames.
+// The rasterizer itself performs no filesystem, SDL or retained-cache work.
 // Its bounded float scratch is a thread-local arena reused across calls purely
 // to avoid re-faulting 5.6 MB every frame: it carries no owner data between
 // calls and is re-cleared in full before the first sample is shaded, so no
@@ -110,7 +124,8 @@ using RetailFrontEndRasterResult =
 [[nodiscard]] RetailFrontEndRasterResult RasterizeRetailFrontEndTriangles(
     std::span<const RetailFrontEndRasterTriangle> triangles,
     RgbaF clear_color,
-    RetailFrontEndRasterLimits limits = {}) noexcept;
+    RetailFrontEndRasterLimits limits = {},
+    RetailFrontEndRasterExecutor executor = {}) noexcept;
 } // namespace omega::frontend::presentation
 
 static_assert(omega::frontend::presentation::kRetailFrontEndRasterOutputBytes ==

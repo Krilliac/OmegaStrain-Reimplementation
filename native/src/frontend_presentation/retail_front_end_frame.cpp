@@ -877,7 +877,8 @@ RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
     const RetailFrontEndRasterLimits limits,
     RetailFrontEndFrameDiagnostics* const diagnostics,
     const std::string_view selected_widget_identifier,
-    const std::uint32_t animation_tick) noexcept
+    const std::uint32_t animation_tick,
+    const RetailFrontEndRasterExecutor executor) noexcept
 {
     if (!bundle.presentation_capability().valid())
         return std::unexpected(RetailFrontEndFrameError::InvalidRetailCapability);
@@ -975,7 +976,7 @@ RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
             static_cast<std::uint32_t>(triangles.size());
 
     auto rasterized = RasterizeRetailFrontEndTriangles(
-        triangles, RgbaF{0.0F, 0.0F, 0.0F, 1.0F}, limits);
+        triangles, RgbaF{0.0F, 0.0F, 0.0F, 1.0F}, limits, executor);
     if (!rasterized)
         return std::unexpected(MapRasterError(rasterized.error()));
     if (diagnostics != nullptr)

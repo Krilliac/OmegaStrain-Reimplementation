@@ -115,12 +115,13 @@ struct RetailFrontEndFrameDiagnostics final
 // selected-button visual is not yet reverse-engineered); an empty value or an
 // identifier no widget carries simply draws every label in its normal colour.
 //
-// Pure value boundary: borrows the immutable live bundle only for the call and
-// returns owned bytes; no filesystem/service/global/SDL/renderer/cache work.
+// The immutable bundle and optional synchronous raster executor are borrowed
+// for this call only. The result owns its bytes independently of the caller.
 [[nodiscard]] RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
     const content::FrontEndScreenBundle& bundle,
     RetailFrontEndRasterLimits limits = {},
     RetailFrontEndFrameDiagnostics* diagnostics = nullptr,
     std::string_view selected_widget_identifier = {},
-    std::uint32_t animation_tick = 0U) noexcept;
+    std::uint32_t animation_tick = 0U,
+    RetailFrontEndRasterExecutor executor = {}) noexcept;
 } // namespace omega::frontend::presentation
