@@ -28,8 +28,10 @@ struct VumVisualMeshIR
     std::vector<std::array<float, 2>> uvs;
     // Per-vertex diffuse color, one per position, each component 0..1 (source u8 / 255).
     std::vector<asset::Float3IR> colors;
-    // Flat sequence of complete three-index triangles addressing this mesh's positions. Assembled
-    // as a single triangle strip per batch; strip-break topology is not modelled.
+    // Flat sequence of complete three-index triangles addressing this mesh's positions. When a
+    // provisional 6-quadword V4-32 header carries self-consistent strip-break topology slots and a
+    // matching vertex-count marker, each sub-strip is emitted independently with local strip parity;
+    // otherwise the batch fails closed to a single triangle strip.
     std::vector<std::uint32_t> triangle_indices;
     // Optional provisional material-record ordinal (0..material_count-1) recovered from VUM
     // T-record Q/P span partitioning when decoded from a full VUM container; std::nullopt when

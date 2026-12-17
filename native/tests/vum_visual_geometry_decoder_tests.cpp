@@ -304,6 +304,432 @@ std::vector<std::byte> BuildSyntheticTwoSpanVum(
            vertex_count * sizeof(std::array<std::uint8_t, 3>) +
            vertex_count * sizeof(std::array<std::int16_t, 2>);
 }
+
+[[nodiscard]] std::vector<std::byte> BuildUsn1StripSlotBatch(
+    const std::uint16_t vertex_count, const std::array<std::uint32_t, 12>& slots,
+    const std::uint32_t marker, const bool use_unsigned_positions = true)
+{
+    std::vector<std::byte> stream;
+    // 6-quadword V4-32 header: two anchor quadwords, 12 topology slot words, 1 marker word,
+    // and 3 trailing zero words.
+    AppendVifCode(stream, 0x6CU, 6U);
+    AppendF32(stream, 10.0F);
+    AppendF32(stream, 20.0F);
+    AppendF32(stream, 30.0F);
+    AppendF32(stream, 1.0F);
+    AppendF32(stream, 20.0F);
+    AppendF32(stream, 30.0F);
+    AppendF32(stream, 40.0F);
+    AppendF32(stream, 1.0F);
+    for (const std::uint32_t slot : slots)
+        AppendU32(stream, slot);
+    AppendU32(stream, marker);
+    AppendU32(stream, 0U);
+    AppendU32(stream, 0U);
+    AppendU32(stream, 0U);
+
+    const auto encoded_count = static_cast<std::uint8_t>(vertex_count == 256U ? 0U : vertex_count);
+    const std::uint16_t pos_imm = use_unsigned_positions ? 0x4000U : 0U;
+    AppendVifCodeWithImmediate(stream, 0x69U, encoded_count, pos_imm);
+    for (std::uint16_t index = 0U; index < vertex_count; ++index)
+    {
+        if (use_unsigned_positions)
+        {
+            AppendU16(stream,
+                      static_cast<std::uint16_t>(40000U + static_cast<std::uint32_t>(index) * 256U));
+            AppendU16(stream, static_cast<std::uint16_t>(
+                                  40000U + (static_cast<std::uint32_t>(index) % 3U) * 256U));
+            AppendU16(stream, static_cast<std::uint16_t>(
+                                  40000U + (static_cast<std::uint32_t>(index) / 3U) * 256U));
+        }
+        else
+        {
+            AppendS16(stream, static_cast<std::int16_t>(static_cast<std::uint32_t>(index) * 500U));
+            AppendS16(
+                stream,
+                static_cast<std::int16_t>((static_cast<std::uint32_t>(index) % 3U) * 500U));
+            AppendS16(
+                stream,
+                static_cast<std::int16_t>((static_cast<std::uint32_t>(index) / 3U) * 500U));
+        }
+    }
+    Pad4(stream);
+
+    AppendVifCode(stream, 0x6AU, encoded_count);
+    for (std::uint16_t index = 0U; index < vertex_count; ++index)
+    {
+        AppendU8(stream, 200U);
+        AppendU8(stream, 100U);
+        AppendU8(stream, 50U);
+    }
+    Pad4(stream);
+
+    AppendVifCode(stream, 0x65U, encoded_count);
+    for (std::uint16_t index = 0U; index < vertex_count; ++index)
+    {
+        AppendS16(stream, 1024);
+        AppendS16(stream, 2048);
+    }
+    return stream;
+}
+
+[[nodiscard]] std::vector<std::uint32_t> ExpectedSingleStripIndices(
+    const std::uint32_t vertex_count)
+{
+    std::vector<std::uint32_t> indices;
+    if (vertex_count < 3U)
+        return indices;
+    indices.reserve((static_cast<std::size_t>(vertex_count) - 2U) * 3U);
+    for (std::uint32_t index = 0U; index + 2U < vertex_count; ++index)
+    {
+        if ((index & 1U) == 0U)
+        {
+            indices.push_back(index);
+            indices.push_back(index + 1U);
+            indices.push_back(index + 2U);
+        }
+        else
+        {
+            indices.push_back(index + 1U);
+            indices.push_back(index);
+            indices.push_back(index + 2U);
+        }
+    }
+    return indices;
+}
+
+void TestHeaderStripBreakSubStripDecoding()
+{
+    // (a) Two detached 4-vertex quads (n=8, slot 14 -> start 4, marker 0x8008).
+    {
+        const std::array<std::uint32_t, 12> slots{14U, 2U, 2U, 2U, 2U, 2U,
+                                                  2U,  2U, 2U, 2U, 2U, 2U};
+        const auto stream = BuildUsn1StripSlotBatch(8U, slots, 0x8008U);
+        const auto decoded = omega::retail::DecodeVumVisualGeometryBatches(stream);
+        Check(decoded.has_value() && decoded->meshes.size() == 1U,
+              "6-quadword USN=1 batch with two detached quads decodes one mesh");
+        if (decoded && decoded->meshes.size() == 1U)
+        {
+            const auto& indices = decoded->meshes[0].triangle_indices;
+            const std::vector<std::uint32_t> expected{
+                0U, 1U, 2U, 2U, 1U, 3U, 4U, 5U, 6U, 6U, 5U, 7U};
+            Check(indices == expected,
+                  "two detached 4-vertex quads emit 4 triangles with local strip parity");
+            bool crosses_boundary = false;
+            for (std::size_t base = 0U; base + 2U < indices.size(); base += 3U)
+            {
+                const bool has_low =
+                    indices[base] < 4U || indices[base + 1U] < 4U || indices[base + 2U] < 4U;
+                const bool has_high =
+                    indices[base] >= 4U || indices[base + 1U] >= 4U || indices[base + 2U] >= 4U;
+                if (has_low && has_high)
+                    crosses_boundary = true;
+            }
+            Check(!crosses_boundary,
+                  "sub-strip split emits zero triangles mixing vertices from [0..3] and [4..7]");
+        }
+    }
+
+    // (b) Three sub-strips with odd start index (n=11, slots {11, 26, 2, ...} -> starts 3 and 8).
+    {
+        const std::array<std::uint32_t, 12> slots{11U, 26U, 2U, 2U, 2U, 2U,
+                                                  2U,  2U,  2U, 2U, 2U, 2U};
+        const auto stream = BuildUsn1StripSlotBatch(11U, slots, 0x800BU);
+        const auto decoded = omega::retail::DecodeVumVisualGeometryBatches(stream);
+        Check(decoded.has_value() && decoded->meshes.size() == 1U,
+              "three sub-strips with odd start index decode one mesh");
+        if (decoded && decoded->meshes.size() == 1U)
+        {
+            const std::vector<std::uint32_t> expected{
+                0U, 1U, 2U,             // [0..2] (1 tri)
+                3U, 4U, 5U,             // [3..7] local 0 (even parity)
+                5U, 4U, 6U,             // [3..7] local 1 (odd parity)
+                5U, 6U, 7U,             // [3..7] local 2 (even parity)
+                8U, 9U, 10U};           // [8..10] (1 tri)
+            Check(decoded->meshes[0].triangle_indices == expected,
+                  "three sub-strips reset local strip parity cleanly at odd start index 3");
+        }
+    }
+
+    // (c) All-sentinel 6-quadword header (slots = {2, ..., 2}, marker = 0x8006) -> single strip.
+    {
+        const std::array<std::uint32_t, 12> slots{2U, 2U, 2U, 2U, 2U, 2U,
+                                                  2U, 2U, 2U, 2U, 2U, 2U};
+        const auto stream = BuildUsn1StripSlotBatch(6U, slots, 0x8006U);
+        const auto decoded = omega::retail::DecodeVumVisualGeometryBatches(stream);
+        Check(decoded.has_value() && decoded->meshes.size() == 1U &&
+                  decoded->meshes[0].triangle_indices == ExpectedSingleStripIndices(6U),
+              "all-sentinel 6-quadword header decodes as single 6-vertex strip (4 triangles)");
+    }
+
+    // (d) Fail-closed fallback cases: every malformed slot/marker variant falls back safely to a
+    // single strip without crashing or out-of-bounds indexing.
+    {
+        struct FallbackCase
+        {
+            std::uint16_t vertex_count;
+            std::array<std::uint32_t, 12> slots;
+            std::uint32_t marker;
+            bool use_unsigned;
+            std::string_view label;
+        };
+        const std::array<FallbackCase, 11> cases{{
+            {8U, {14U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, 0x8007U, true,
+             "mismatched marker word falls back to single strip"},
+            {8U, {15U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, 0x8008U, true,
+             "slot not congruent to 2 mod 3 falls back to single strip"},
+            {8U, {0U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, 0x8008U, true,
+             "slot below sentinel falls back to single strip"},
+            {11U, {14U, 2U, 26U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, 0x800BU, true,
+             "non-sentinel slot after sentinel falls back to single strip"},
+            {40U, {11U, 20U, 29U, 38U, 47U, 56U, 65U, 74U, 83U, 92U, 101U, 110U}, 0x8028U, true,
+             "non-sentinel terminal slot 11 falls back to single strip"},
+            {8U, {8U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, 0x8008U, true,
+             "leading sub-strip shorter than 3 vertices (start=2) falls back to single strip"},
+            {8U, {11U, 17U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, 0x8008U, true,
+             "middle sub-strip shorter than 3 vertices (gap=2) falls back to single strip"},
+            {8U, {20U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, 0x8008U, true,
+             "trailing sub-strip shorter than 3 vertices (start=6, n=8) falls back to single strip"},
+            {12U, {26U, 14U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, 0x800CU, true,
+             "non-monotonic slots fall back to single strip"},
+            {8U, {300U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, 0x8008U, true,
+             "out-of-range slot 300 falls back to single strip"},
+            {8U, {14U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, 0x8008U, false,
+             "USN=0 batch with 6-quadword header falls back to single strip"},
+        }};
+        for (const auto& tc : cases)
+        {
+            const auto stream =
+                BuildUsn1StripSlotBatch(tc.vertex_count, tc.slots, tc.marker, tc.use_unsigned);
+            const auto decoded = omega::retail::DecodeVumVisualGeometryBatches(stream);
+            Check(decoded.has_value() && decoded->meshes.size() == 1U &&
+                      decoded->meshes[0].triangle_indices ==
+                          ExpectedSingleStripIndices(tc.vertex_count),
+                  tc.label);
+        }
+
+        // Also verify an out-of-range slot congruent to 2 mod 3 (302 -> start=100 >= n=8).
+        const std::array<std::uint32_t, 12> oob_mod2{302U, 2U, 2U, 2U, 2U, 2U,
+                                                     2U,   2U, 2U, 2U, 2U, 2U};
+        const auto oob_stream = BuildUsn1StripSlotBatch(8U, oob_mod2, 0x8008U);
+        const auto oob_decoded = omega::retail::DecodeVumVisualGeometryBatches(oob_stream);
+        Check(oob_decoded.has_value() && oob_decoded->meshes.size() == 1U &&
+                  oob_decoded->meshes[0].triangle_indices == ExpectedSingleStripIndices(8U),
+              "out-of-range slot 302 (2 mod 3) falls back to single strip");
+    }
+
+    // (e) Exact DecodeLimits budget check with sub-strip splitting: DescribeBatch /
+    // ProjectRetainedBudget matches emitted triangle_indices.size() to the exact item/byte boundary.
+    {
+        constexpr std::uint64_t kVertexCount = 8U;
+        constexpr std::uint64_t kSplitTriangleIndices = 12U; // 4 split triangles vs 6 unsplit
+        constexpr std::uint64_t kRetainedItems =
+            1U + kVertexCount * 3U + kSplitTriangleIndices;
+        constexpr std::uint64_t kRetainedBytes =
+            sizeof(omega::retail::VumVisualGeometryIR) +
+            sizeof(omega::retail::VumVisualMeshIR) +
+            kVertexCount * sizeof(omega::asset::Float3IR) +
+            kVertexCount * sizeof(std::array<float, 2>) +
+            kVertexCount * sizeof(omega::asset::Float3IR) +
+            kSplitTriangleIndices * sizeof(std::uint32_t);
+
+        const std::array<std::uint32_t, 12> slots{14U, 2U, 2U, 2U, 2U, 2U,
+                                                  2U,  2U, 2U, 2U, 2U, 2U};
+        const auto stream =
+            BuildUsn1StripSlotBatch(static_cast<std::uint16_t>(kVertexCount), slots, 0x8008U);
+
+        auto limits = omega::asset::DecodeLimits{};
+        limits.maximum_input_bytes = stream.size();
+        limits.maximum_items = kRetainedItems;
+        limits.maximum_output_bytes = kRetainedBytes;
+        limits.maximum_scratch_bytes = ScratchBytesForBatch(kVertexCount);
+
+        const auto exact = omega::retail::DecodeVumVisualGeometryBatches(stream, limits);
+        Check(exact.has_value() && exact->meshes.size() == 1U &&
+                  exact->meshes[0].triangle_indices.size() == kSplitTriangleIndices,
+              "sub-strip split batch accepts exact item and output byte budgets");
+
+        auto below_items = limits;
+        below_items.maximum_items -= 1U;
+        CheckLimitError(omega::retail::DecodeVumVisualGeometryBatches(stream, below_items),
+                        "sub-strip split batch rejects one item below exact budget");
+
+        auto below_bytes = limits;
+        below_bytes.maximum_output_bytes -= 1U;
+        CheckLimitError(omega::retail::DecodeVumVisualGeometryBatches(stream, below_bytes),
+                        "sub-strip split batch rejects one byte below exact output budget");
+    }
+
+    // (f) uvs.size() < raw_positions.size() with 6-quadword strip-break headers:
+    // marker matching raw_positions.size() (10) != effective vertex_count (7) fails closed to
+    // single strip, whereas marker matching effective vertex_count (7) splits safely within 0..6.
+    {
+        auto build_truncated_uv_batch = [](const std::uint32_t marker) {
+            std::vector<std::byte> stream;
+            AppendVifCode(stream, 0x6CU, 6U);
+            AppendF32(stream, 10.0F);
+            AppendF32(stream, 20.0F);
+            AppendF32(stream, 30.0F);
+            AppendF32(stream, 1.0F);
+            AppendF32(stream, 20.0F);
+            AppendF32(stream, 30.0F);
+            AppendF32(stream, 40.0F);
+            AppendF32(stream, 1.0F);
+            const std::array<std::uint32_t, 12> slots{11U, 2U, 2U, 2U, 2U, 2U,
+                                                      2U,  2U, 2U, 2U, 2U, 2U};
+            for (const std::uint32_t slot : slots)
+                AppendU32(stream, slot);
+            AppendU32(stream, marker);
+            AppendU32(stream, 0U);
+            AppendU32(stream, 0U);
+            AppendU32(stream, 0U);
+
+            AppendVifCodeWithImmediate(stream, 0x69U, 10U, 0x4000U);
+            for (std::uint16_t index = 0U; index < 10U; ++index)
+            {
+                AppendU16(stream, static_cast<std::uint16_t>(40000U + index * 256U));
+                AppendU16(stream, static_cast<std::uint16_t>(40000U + (index % 3U) * 256U));
+                AppendU16(stream, static_cast<std::uint16_t>(40000U + (index / 3U) * 256U));
+            }
+            Pad4(stream);
+
+            AppendVifCode(stream, 0x65U, 7U);
+            for (std::uint16_t index = 0U; index < 7U; ++index)
+            {
+                AppendS16(stream, 1024);
+                AppendS16(stream, 2048);
+            }
+            return stream;
+        };
+
+        const auto mismatch_decoded =
+            omega::retail::DecodeVumVisualGeometryBatches(build_truncated_uv_batch(0x800AU));
+        Check(mismatch_decoded.has_value() && mismatch_decoded->meshes.size() == 1U &&
+                  mismatch_decoded->meshes[0].positions.size() == 7U &&
+                  mismatch_decoded->meshes[0].triangle_indices == ExpectedSingleStripIndices(7U),
+              "uvs < positions with marker=positions fails closed to single strip over uvs count");
+
+        const auto matched_decoded =
+            omega::retail::DecodeVumVisualGeometryBatches(build_truncated_uv_batch(0x8007U));
+        const std::vector<std::uint32_t> expected_split{0U, 1U, 2U, 3U, 4U, 5U, 5U, 4U, 6U};
+        Check(matched_decoded.has_value() && matched_decoded->meshes.size() == 1U &&
+                  matched_decoded->meshes[0].positions.size() == 7U &&
+                  matched_decoded->meshes[0].triangle_indices == expected_split,
+              "uvs < positions with marker=uvs splits safely within effective vertex count");
+    }
+
+    // (g) Degenerate stitch triangle inside a split sub-strip matches exact DecodeLimits budget.
+    {
+        std::vector<std::byte> stream;
+        AppendVifCode(stream, 0x6CU, 6U);
+        AppendF32(stream, 10.0F);
+        AppendF32(stream, 20.0F);
+        AppendF32(stream, 30.0F);
+        AppendF32(stream, 1.0F);
+        AppendF32(stream, 20.0F);
+        AppendF32(stream, 30.0F);
+        AppendF32(stream, 40.0F);
+        AppendF32(stream, 1.0F);
+        const std::array<std::uint32_t, 12> slots{14U, 2U, 2U, 2U, 2U, 2U,
+                                                  2U,  2U, 2U, 2U, 2U, 2U};
+        for (const std::uint32_t slot : slots)
+            AppendU32(stream, slot);
+        AppendU32(stream, 0x8008U);
+        AppendU32(stream, 0U);
+        AppendU32(stream, 0U);
+        AppendU32(stream, 0U);
+
+        AppendVifCodeWithImmediate(stream, 0x69U, 8U, 0x4000U);
+        for (std::uint16_t index = 0U; index < 8U; ++index)
+        {
+            // Duplicate vertex 4 onto vertex 5 so sub-strip [4..7] drops degenerate (4,5,6) and
+            // retains only (6,5,7), yielding 3 total triangles (9 indices).
+            const std::uint16_t src = (index == 5U) ? 4U : index;
+            AppendU16(stream, static_cast<std::uint16_t>(40000U + src * 256U));
+            AppendU16(stream, static_cast<std::uint16_t>(40000U + (src % 3U) * 256U));
+            AppendU16(stream, static_cast<std::uint16_t>(40000U + (src / 3U) * 256U));
+        }
+        Pad4(stream);
+
+        AppendVifCode(stream, 0x6AU, 8U);
+        for (std::uint16_t index = 0U; index < 8U; ++index)
+        {
+            AppendU8(stream, 200U);
+            AppendU8(stream, 100U);
+            AppendU8(stream, 50U);
+        }
+        Pad4(stream);
+
+        AppendVifCode(stream, 0x65U, 8U);
+        for (std::uint16_t index = 0U; index < 8U; ++index)
+        {
+            AppendS16(stream, 1024);
+            AppendS16(stream, 2048);
+        }
+
+        constexpr std::uint64_t kVerts = 8U;
+        constexpr std::uint64_t kDegenerateSplitIndices = 9U;
+        auto limits = omega::asset::DecodeLimits{};
+        limits.maximum_input_bytes = stream.size();
+        limits.maximum_items = 1U + kVerts * 3U + kDegenerateSplitIndices;
+        limits.maximum_output_bytes =
+            sizeof(omega::retail::VumVisualGeometryIR) +
+            sizeof(omega::retail::VumVisualMeshIR) +
+            kVerts * sizeof(omega::asset::Float3IR) +
+            kVerts * sizeof(std::array<float, 2>) +
+            kVerts * sizeof(omega::asset::Float3IR) +
+            kDegenerateSplitIndices * sizeof(std::uint32_t);
+        limits.maximum_scratch_bytes = ScratchBytesForBatch(kVerts);
+
+        const auto exact = omega::retail::DecodeVumVisualGeometryBatches(stream, limits);
+        const std::vector<std::uint32_t> expected_indices{0U, 1U, 2U, 2U, 1U, 3U, 6U, 5U, 7U};
+        Check(exact.has_value() && exact->meshes.size() == 1U &&
+                  exact->meshes[0].triangle_indices == expected_indices,
+              "degenerate triangle inside split sub-strip matches exact budget and indices");
+
+        auto below_items = limits;
+        below_items.maximum_items -= 1U;
+        CheckLimitError(omega::retail::DecodeVumVisualGeometryBatches(stream, below_items),
+                        "degenerate split sub-strip rejects one item below exact budget");
+    }
+
+    // (h) 6-quadword header with zeroed anchor 0 does not scan integer slot words as float anchor.
+    {
+        std::vector<std::byte> stream;
+        AppendVifCode(stream, 0x6CU, 6U);
+        AppendF32(stream, 0.0F);
+        AppendF32(stream, 0.0F);
+        AppendF32(stream, 0.0F);
+        AppendF32(stream, 1.0F);
+        AppendF32(stream, 20.0F);
+        AppendF32(stream, 30.0F);
+        AppendF32(stream, 40.0F);
+        AppendF32(stream, 1.0F);
+        for (int s = 0; s < 12; ++s)
+            AppendU32(stream, s == 0 ? 14U : 2U);
+        AppendU32(stream, 0x8008U);
+        AppendU32(stream, 0U);
+        AppendU32(stream, 0U);
+        AppendU32(stream, 0U);
+        AppendVifCodeWithImmediate(stream, 0x69U, 8U, 0x4000U);
+        for (std::uint16_t i = 0U; i < 8U; ++i)
+        {
+            AppendU16(stream, static_cast<std::uint16_t>(40000U + i * 256U));
+            AppendU16(stream, 40000U);
+            AppendU16(stream, 40000U);
+        }
+        Pad4(stream);
+        AppendVifCode(stream, 0x65U, 8U);
+        for (std::uint16_t i = 0U; i < 8U; ++i)
+        {
+            AppendS16(stream, 1024);
+            AppendS16(stream, 2048);
+        }
+        const auto zero_anchor = omega::retail::DecodeVumVisualGeometryBatches(stream);
+        Check(zero_anchor.has_value() && zero_anchor->meshes.empty(),
+              "6-quadword header with zero anchor 0 does not promote slot words as float anchor");
+    }
+}
 } // namespace
 
 int main()
@@ -1041,6 +1467,8 @@ int main()
                    omega::asset::DecodeErrorCode::Malformed,
                    "DecodeVumVisualGeometry rejects malformed VUM without disclosing byte_offset");
     }
+
+    TestHeaderStripBreakSubStripDecoding();
 
     if (failures != 0)
     {

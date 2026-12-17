@@ -50,6 +50,12 @@ constexpr std::uint32_t kFloatNegativeMaximumBits = 0xFF7FFFFFU;
 constexpr std::uint32_t kPositionStrowAddBits = 0x47000000U;
 constexpr std::uint32_t kUvStrowAddBits = 0x45000000U;
 constexpr std::uint32_t kPs2GsColorAlphaRowWord = 0x80U;
+constexpr std::uint32_t kHeaderSlotQuadwordCount = 6U;
+constexpr std::size_t kHeaderSlotByteOffset = 32U;
+constexpr std::size_t kHeaderSlotCount = 12U;
+constexpr std::uint32_t kHeaderSlotSentinel = 2U;
+constexpr std::size_t kHeaderMarkerByteOffset = 80U;
+constexpr std::uint32_t kHeaderMarkerHighBit = 0x8000U;
 
 [[nodiscard]] bool IsBoundedCoordinate(const float value) noexcept
 {
@@ -176,6 +182,9 @@ struct BatchState
     bool positions_strow_add = false;
     bool use_unsigned_uvs = false;
     bool colors_ps2_gs_scale = false;
+    bool has_header_strip_slots = false;
+    std::array<std::uint32_t, kHeaderSlotCount> header_strip_slots{};
+    std::uint32_t header_vertex_marker = 0U;
     std::size_t start_offset = 0U;
     std::vector<std::array<std::int16_t, 3>> raw_positions; // V3-16 box fractions or raw u16 bits
     std::vector<std::array<std::uint8_t, 3>> colors;        // V3-8 color block
@@ -232,6 +241,54 @@ struct RetainedBudget
     return {};
 }
 
+[[nodiscard]] std::size_t ResolveSubStripBounds(
+    const BatchState& batch, const std::size_t vertex_count,
+    std::array<std::size_t, kHeaderSlotCount + 2U>& out_bounds) noexcept
+{
+    out_bounds[0] = 0U;
+    out_bounds[1] = vertex_count;
+    if (!batch.has_header_strip_slots || !batch.use_unsigned_positions)
+        return 2U;
+    if (vertex_count > 0x7FFFU ||
+        batch.header_vertex_marker !=
+            (kHeaderMarkerHighBit | static_cast<std::uint32_t>(vertex_count)))
+    {
+        return 2U;
+    }
+    if (batch.header_strip_slots[kHeaderSlotCount - 1U] != kHeaderSlotSentinel)
+        return 2U;
+
+    std::array<std::size_t, kHeaderSlotCount> active_starts{};
+    std::size_t active_count = 0U;
+    std::size_t prev_start = 0U;
+    bool seen_sentinel = false;
+    for (const std::uint32_t slot : batch.header_strip_slots)
+    {
+        if (slot < kHeaderSlotSentinel || (slot % 3U) != kHeaderSlotSentinel)
+            return 2U;
+        if (slot == kHeaderSlotSentinel)
+        {
+            seen_sentinel = true;
+            continue;
+        }
+        if (seen_sentinel)
+            return 2U;
+
+        const std::size_t start = static_cast<std::size_t>((slot - kHeaderSlotSentinel) / 3U);
+        if (start < prev_start + 3U || start + 3U > vertex_count)
+            return 2U;
+        active_starts[active_count++] = start;
+        prev_start = start;
+    }
+    if (active_count == 0U)
+        return 2U;
+
+    for (std::size_t index = 0U; index < active_count; ++index)
+        out_bounds[1U + index] = active_starts[index];
+    out_bounds[1U + active_count] = vertex_count;
+    return active_count + 2U;
+}
+
 [[nodiscard]] asset::DecodeResult<std::optional<BatchShape>> DescribeBatch(
     const BatchState& batch)
 {
@@ -243,21 +300,22 @@ struct RetainedBudget
     if (vertex_count < 3U)
         return std::nullopt;
 
+    std::array<std::size_t, kHeaderSlotCount + 2U> bounds{};
+    const std::size_t bound_count = ResolveSubStripBounds(batch, vertex_count, bounds);
     std::uint64_t triangle_count = 0U;
-    if (batch.use_unsigned_positions)
+    for (std::size_t seg = 0U; seg + 1U < bound_count; ++seg)
     {
-        for (std::size_t index = 0U; index + 2U < vertex_count; ++index)
+        const std::size_t seg_begin = bounds[seg];
+        const std::size_t seg_end = bounds[seg + 1U];
+        for (std::size_t index = seg_begin; index + 2U < seg_end; ++index)
         {
-            if (!IsDegenerateStripTriangle(batch, index))
-                ++triangle_count;
+            if (batch.use_unsigned_positions && IsDegenerateStripTriangle(batch, index))
+                continue;
+            ++triangle_count;
         }
-        if (triangle_count == 0U)
-            return std::nullopt;
     }
-    else
-    {
-        triangle_count = static_cast<std::uint64_t>(vertex_count - 2U);
-    }
+    if (triangle_count == 0U)
+        return std::nullopt;
 
     std::uint64_t triangle_index_count = 0U;
     if (!Multiply(triangle_count, 3U, triangle_index_count))
@@ -474,24 +532,36 @@ struct RetainedBudget
         }
     }
 
-    // One triangle strip per batch. For USN=1 strips, degenerate stitch triangles sharing two
-    // identical raw vertices are skipped while preserving strip parity winding.
-    for (std::uint32_t index = 0U;
-         index + 2U < static_cast<std::uint32_t>(vertex_count); ++index)
+    // One or more triangle strips per batch. When valid 6-quadword V4-32 strip-break slots are
+    // present for a USN=1 batch, each sub-strip restarts local strip-parity winding; otherwise
+    // the batch falls back to a single strip. For USN=1 strips, degenerate stitch triangles
+    // sharing two identical raw vertices are skipped while preserving local strip parity winding.
+    std::array<std::size_t, kHeaderSlotCount + 2U> bounds{};
+    const std::size_t bound_count = ResolveSubStripBounds(batch, vertex_count, bounds);
+    for (std::size_t seg = 0U; seg + 1U < bound_count; ++seg)
     {
-        if (batch.use_unsigned_positions && IsDegenerateStripTriangle(batch, index))
-            continue;
-        if ((index & 1U) == 0U)
+        const std::size_t seg_begin = bounds[seg];
+        const std::size_t seg_end = bounds[seg + 1U];
+        for (std::size_t index = seg_begin; index + 2U < seg_end; ++index)
         {
-            mesh.triangle_indices.push_back(index);
-            mesh.triangle_indices.push_back(index + 1U);
-            mesh.triangle_indices.push_back(index + 2U);
-        }
-        else
-        {
-            mesh.triangle_indices.push_back(index + 1U);
-            mesh.triangle_indices.push_back(index);
-            mesh.triangle_indices.push_back(index + 2U);
+            if (batch.use_unsigned_positions && IsDegenerateStripTriangle(batch, index))
+                continue;
+            const std::size_t local_index = index - seg_begin;
+            const auto v0 = static_cast<std::uint32_t>(index);
+            const auto v1 = static_cast<std::uint32_t>(index + 1U);
+            const auto v2 = static_cast<std::uint32_t>(index + 2U);
+            if ((local_index & 1U) == 0U)
+            {
+                mesh.triangle_indices.push_back(v0);
+                mesh.triangle_indices.push_back(v1);
+                mesh.triangle_indices.push_back(v2);
+            }
+            else
+            {
+                mesh.triangle_indices.push_back(v1);
+                mesh.triangle_indices.push_back(v0);
+                mesh.triangle_indices.push_back(v2);
+            }
         }
     }
 
@@ -699,7 +769,11 @@ struct RetainedBudget
 
                     std::array<Float3IR, 2> anchors{};
                     std::uint32_t found = 0U;
-                    for (std::uint32_t vertex = 0U; vertex < unpack_count && found < 2U; ++vertex)
+                    std::uint32_t anchors_in_first_two = 0U;
+                    const std::uint32_t anchor_scan_limit =
+                        (unpack_count == kHeaderSlotQuadwordCount) ? 2U : unpack_count;
+                    for (std::uint32_t vertex = 0U;
+                         vertex < anchor_scan_limit && found < 2U; ++vertex)
                     {
                         const std::size_t voff = data + static_cast<std::size_t>(vertex) * 16U;
                         const Float3IR v{.x = ReadF32(final_payload, voff),
@@ -714,6 +788,8 @@ struct RetainedBudget
                                     "vum visual geometry anchor coordinate is not finite and bounded"));
                             }
                             anchors[found++] = v;
+                            if (vertex < 2U)
+                                ++anchors_in_first_two;
                         }
                     }
                     if (found >= 2U)
@@ -721,6 +797,22 @@ struct RetainedBudget
                         batch.anchors = anchors;
                         batch.has_anchors = true;
                         batch.start_offset = code_offset;
+                        if (unpack_count == kHeaderSlotQuadwordCount &&
+                            anchors_in_first_two == 2U)
+                        {
+                            for (std::size_t slot_idx = 0U; slot_idx < kHeaderSlotCount; ++slot_idx)
+                            {
+                                batch.header_strip_slots[slot_idx] = ReadU32(
+                                    final_payload, data + kHeaderSlotByteOffset + slot_idx * 4U);
+                            }
+                            batch.header_vertex_marker =
+                                ReadU32(final_payload, data + kHeaderMarkerByteOffset);
+                            batch.has_header_strip_slots = true;
+                        }
+                        else
+                        {
+                            batch.has_header_strip_slots = false;
+                        }
                     }
                 }
                 else if (vn == 2U && vl == 1U) // V3-16 -> positions
