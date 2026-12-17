@@ -3186,3 +3186,23 @@ Both mount types retained the same samples and metadata as the prior
 catalog implementation. The measured reduction concerns decoder calls,
 not elapsed loading time. Digital mixing used a dummy output device and
 does not identify the original event associated with a sound. See E-0190.
+
+## W48 · Controller access to PC checkpoints
+
+In offline mounted play, click the right stick to pause and display
+the checkpoint choices. Press the bottom button to save, the left
+button to load or the right button to cancel. The HUD offers this
+shortcut only when a primary controller is available and no binding
+uses its right-stick click. F6 and F7 still work.
+
+The opening press and the choice occupy separate input frames. The
+prompt drains gameplay input until the choice frame finishes. A loss
+of focus, a primary disconnect or conflicting save and load requests
+cancels the operation. A new character cannot inherit an open prompt.
+The mounted checkpoint handler still owns storage, validation and
+session fallback. Inspection and the browser keep their own controls.
+
+The SDL and app tests use virtual controllers. Local trials exercised
+both mount directions with fresh processes and separate PC data
+directories. Physical controller behavior remains unverified. See
+E-0191 and [PC controls](PC-Controls.md#resume-offline-play-on-pc).

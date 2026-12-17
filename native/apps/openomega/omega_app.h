@@ -862,6 +862,8 @@ private:
         std::optional<Checkpoint> saved_checkpoint{};
         std::optional<SandboxSceneId> checkpoint_scene{};
         std::optional<SandboxCheckpointOwner> checkpoint_owner{};
+        bool checkpoint_prompt_open = false;
+        bool checkpoint_shortcut_visible = false;
         std::string_view checkpoint_status{};
         float checkpoint_seconds = 0.0F;
         std::uint32_t checkpoint_capture_count = 0U;

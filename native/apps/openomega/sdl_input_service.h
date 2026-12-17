@@ -21,7 +21,10 @@ class SdlPlatformService;
 
 // Main-thread modal policy and value-only editor command results. They own no
 // resources and remain valid after the event queue has been drained.
-enum class ControlsInputMode { Disabled, Gameplay, Browsing, Capturing };
+enum class ControlsInputMode { Disabled, Gameplay, Browsing, Capturing, Checkpoint };
+
+// Value-only main-thread modal result; freely copyable/movable, owns no resources.
+enum class CheckpointCommand { None, Open, Save, Load, Cancel };
 enum class ControlsCommand
 {
     None, Open, Close, Previous, Next, OtherColumn, OtherSlot, Capture, Clear, Save, Defaults,
@@ -53,6 +56,7 @@ struct InputPumpResult
     // is armed. Consumes that press independently of the active binding profile.
     bool level_browser_view_pressed = false;
     ControlsCommand controls_command = ControlsCommand::None;
+    CheckpointCommand checkpoint_command = CheckpointCommand::None;
     runtime::NeutralControlBinding captured_binding{};
     bool quit_requested = false;
     // True only when this pump consumed a fresh physical keyboard or mouse
@@ -117,6 +121,10 @@ public:
     // [main thread] True when controller discovery was requested at startup.
     [[nodiscard]] bool GamepadEnabled() const noexcept;
 
+    // [main thread] Allocation-free lookup of the open primary pad and active
+    // profile. RightStick must be unassigned in both slots of every action.
+    [[nodiscard]] bool CheckpointShortcutAvailable() const noexcept;
+
     // [main thread] Returns the currently active validated input binding profile
     // (initialized to DefaultInputBindingProfile()).
     [[nodiscard]] const runtime::InputBindingProfile& BindingProfile() const noexcept;
@@ -130,11 +138,15 @@ public:
     // is allocation-free and never reuses tracker state. The preview opt-in applies
     // only in Disabled mode; the separate browser opt-in applies only in Gameplay.
     // Callers enable browser collection only while the offline browser is active.
+    // Checkpoint opening is opt-in Gameplay only. Checkpoint mode suppresses
+    // gameplay for the entire pump and resolves conflicting commands to Cancel.
+    // Returned checkpoint values own no resources; modal filtering allocates nothing.
     [[nodiscard]] InputPumpResult PumpEvents(
         runtime::InputTracker& input, runtime::LogService& log,
         ControlsInputMode mode = ControlsInputMode::Disabled,
         bool collect_preview_pointer = false,
-        bool collect_level_browser_pointer = false);
+        bool collect_level_browser_pointer = false,
+        bool allow_checkpoint_prompt = false);
 
 private:
     struct Impl;

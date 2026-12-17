@@ -129,6 +129,282 @@ constexpr std::uint16_t kGamepadCode =
             return record.message.find(fragment) != std::string::npos;
         });
 }
+
+void CheckCheckpointInput(const omega::app::SdlPlatformService& platform,
+    omega::runtime::LogService& log, const SDL_JoystickID primary_id,
+    const SDL_WindowID window_id)
+{
+    using namespace omega::runtime;
+    using omega::app::CheckpointCommand;
+    using omega::app::ControlsCommand;
+    using omega::app::ControlsInputMode;
+    using omega::app::SdlInputService;
+    constexpr std::array bindings = {
+        InputBinding{.device = InputDevice::Keyboard, .code = kKeyboardCode,
+            .action = kKeyboardAction},
+        InputBinding{.device = InputDevice::MouseButton, .code = kMouseCode,
+            .action = kMouseAction},
+        InputBinding{.device = InputDevice::GamepadButton, .code = kGamepadCode,
+            .action = kGamepadAction},
+    };
+    auto table = InputBindingTable::FromBindings(bindings);
+    auto tracker = table ? InputTracker::Create(std::move(*table), 64U)
+                         : std::unexpected(std::string("missing checkpoint table"));
+    auto input = SdlInputService::Create(platform, true);
+    Check(tracker.has_value() && input.has_value(), "checkpoint SDL fixture initializes");
+    if (!tracker || !input)
+        return;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    const auto pump = [&](const ControlsInputMode mode = ControlsInputMode::Checkpoint,
+                          const bool allow = false) {
+        auto result = input->PumpEvents(*tracker, log, mode, false, false, allow);
+        return std::pair{result, tracker->EndFrame()};
+    };
+    const auto button = [&](const SDL_GamepadButton code, const bool down) {
+        Check(PushGamepadButton(primary_id, down, code), "checkpoint pad edge queues");
+    };
+    const auto key = [&](const SDL_Scancode code, const bool down, const bool repeat = false) {
+        Check(PushKey(down, repeat, code), "checkpoint key edge queues");
+    };
+    const auto axis = [&](const SDL_GamepadAxis code) {
+        SDL_Event event{};
+        event.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        event.gaxis.which = primary_id;
+        event.gaxis.axis = static_cast<Uint8>(code);
+        event.gaxis.value = 30000;
+        Check(PushEvent(event), "checkpoint stick sample queues");
+    };
+    const auto no_gameplay = [&](const auto& sample) {
+        const auto& [result, frame] = sample;
+        Check(!frame.IsHeld(kKeyboardAction) && !frame.WasPressed(kKeyboardAction) &&
+                  !frame.IsHeld(kMouseAction) && !frame.WasPressed(kMouseAction) &&
+                  !frame.IsHeld(kGamepadAction) && !frame.WasPressed(kGamepadAction) &&
+                  result.move_x == 0.0F && result.move_y == 0.0F &&
+                  result.look_x == 0.0F && result.look_y == 0.0F &&
+                  result.mouse_delta_x == 0.0F && result.mouse_delta_y == 0.0F &&
+                  !result.right_mouse_held && !result.preview_pointer &&
+                  !result.controls_pointer && !result.level_browser_view_pressed &&
+                  !result.keyboard_or_mouse_pressed,
+            "checkpoint modal pump suppresses gameplay and pointer/menu signals");
+    };
+
+    Check(input->CheckpointShortcutAvailable(), "unbound RightStick on a primary pad offers checkpoint shortcut");
+    auto disabled = SdlInputService::Create(platform);
+    Check(disabled && !disabled->CheckpointShortcutAvailable(),
+        "keyboard-only service does not offer checkpoint shortcut");
+    const SDL_JoystickID other_id = AttachVirtualGamepad("Omega checkpoint nonprimary pad");
+    Check(other_id != 0U && other_id != primary_id, "checkpoint nonprimary fixture attaches");
+    SDL_UpdateJoysticks();
+    (void)pump(ControlsInputMode::Gameplay);
+    Check(PushGamepadButton(other_id, true, SDL_GAMEPAD_BUTTON_RIGHT_STICK),
+        "nonprimary checkpoint opener queues");
+    Check(pump(ControlsInputMode::Gameplay, true).first.checkpoint_command == CheckpointCommand::None,
+        "nonprimary RightStick cannot open checkpoint prompt");
+    Check(PushGamepadButton(other_id, true, SDL_GAMEPAD_BUTTON_SOUTH) &&
+              PushGamepadButton(other_id, true, SDL_GAMEPAD_BUTTON_WEST) &&
+              PushGamepadButton(other_id, true, SDL_GAMEPAD_BUTTON_EAST),
+        "nonprimary checkpoint choices queue");
+    Check(pump().first.checkpoint_command == CheckpointCommand::None,
+        "nonprimary physical choices cannot operate checkpoint prompt");
+    Check(SDL_DetachVirtualJoystick(other_id), "checkpoint nonprimary fixture detaches");
+    SDL_UpdateJoysticks();
+    Check(pump().first.checkpoint_command == CheckpointCommand::None &&
+              input->CheckpointShortcutAvailable(),
+        "nonprimary disconnect cannot cancel checkpoint prompt or remove shortcut");
+    for (const auto mode : {ControlsInputMode::Disabled, ControlsInputMode::Gameplay,
+             ControlsInputMode::Browsing, ControlsInputMode::Capturing})
+    {
+        button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true);
+        Check(pump(mode, mode != ControlsInputMode::Gameplay).first.checkpoint_command ==
+                  CheckpointCommand::None,
+            "checkpoint Open requires Gameplay and explicit caller opt-in");
+        button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, false);
+        (void)pump(mode);
+    }
+    for (const bool opener_first : {false, true})
+    {
+        if (opener_first)
+            button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true);
+        key(SDL_SCANCODE_A, true);
+        Check(PushMouseButton(true, window_id), "checkpoint opening mouse press queues");
+        button(SDL_GAMEPAD_BUTTON_SOUTH, true);
+        axis(SDL_GAMEPAD_AXIS_LEFTX);
+        axis(SDL_GAMEPAD_AXIS_RIGHTY);
+        if (!opener_first)
+            button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true);
+        const auto opened = pump(ControlsInputMode::Gameplay, true);
+        Check(opened.first.checkpoint_command == CheckpointCommand::Open &&
+                  opened.first.controls_command == ControlsCommand::None,
+            "fresh opted-in primary RightStick opens checkpoint prompt");
+        no_gameplay(opened);
+        button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true);
+        Check(pump().first.checkpoint_command == CheckpointCommand::None,
+            "held opener cannot immediately cancel checkpoint prompt");
+        key(SDL_SCANCODE_A, false);
+        Check(PushMouseButton(false, window_id), "checkpoint opening mouse release queues");
+        button(SDL_GAMEPAD_BUTTON_SOUTH, false);
+        button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, false);
+        (void)pump();
+    }
+
+    auto remapped = DefaultInputBindingProfile();
+    Check(RebindAction(remapped, LogicalInputAction::Confirm, BindingSlot::Secondary,
+              NeutralControlBinding::Gamepad(NeutralGamepadButton::RightStick)).has_value() &&
+              input->SetBindingProfile(remapped), "RightStick gameplay remap applies");
+    (void)pump(ControlsInputMode::Gameplay);
+    Check(!input->CheckpointShortcutAvailable(), "bound RightStick removes checkpoint shortcut hint");
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true);
+    const auto mapped = pump(ControlsInputMode::Gameplay, true);
+    Check(mapped.first.checkpoint_command == CheckpointCommand::None &&
+              mapped.second.WasPressed(kGamepadAction),
+        "RightStick gameplay remap wins over opted-in checkpoint shortcut");
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, false);
+    (void)pump(ControlsInputMode::Gameplay);
+
+    const std::array commands{
+        std::pair{SDL_GAMEPAD_BUTTON_SOUTH, CheckpointCommand::Save},
+        std::pair{SDL_GAMEPAD_BUTTON_WEST, CheckpointCommand::Load},
+        std::pair{SDL_GAMEPAD_BUTTON_EAST, CheckpointCommand::Cancel},
+        std::pair{SDL_GAMEPAD_BUTTON_RIGHT_STICK, CheckpointCommand::Cancel},
+    };
+    const std::array neutral_buttons{NeutralGamepadButton::South, NeutralGamepadButton::West,
+        NeutralGamepadButton::East, NeutralGamepadButton::RightStick};
+    for (std::size_t i = 0; i < commands.size(); ++i)
+    {
+        const auto [code, command] = commands[i];
+        remapped = DefaultInputBindingProfile();
+        Check(RebindAction(remapped, LogicalInputAction::Confirm, BindingSlot::Secondary,
+                  NeutralControlBinding::Gamepad(neutral_buttons[i]),
+                  RebindConflictPolicy::SwapWithConflictingSlot).has_value() &&
+                  input->SetBindingProfile(remapped), "checkpoint command gameplay remap applies");
+        (void)pump(ControlsInputMode::Gameplay);
+        button(code, true);
+        const auto selected = pump();
+        Check(selected.first.checkpoint_command == command,
+            "checkpoint commands use physical buttons independent of gameplay remap and opt-in");
+        no_gameplay(selected);
+        button(code, true);
+        Check(pump().first.checkpoint_command == CheckpointCommand::None,
+            "duplicate checkpoint DOWN cannot select a second command");
+        button(code, true);
+        const auto closed = pump(ControlsInputMode::Gameplay, true);
+        Check(closed.first.checkpoint_command == CheckpointCommand::None &&
+                  !closed.second.IsHeld(kGamepadAction) && !closed.second.WasPressed(kGamepadAction),
+            "held checkpoint choice cannot leak through its gameplay remap after prompt closes");
+        button(code, false);
+        (void)pump(ControlsInputMode::Gameplay);
+        button(code, true);
+        Check(pump(ControlsInputMode::Gameplay, true).second.WasPressed(kGamepadAction),
+            "physical UP rearms remapped gameplay after checkpoint choice");
+        button(code, false);
+        (void)pump(ControlsInputMode::Gameplay);
+    }
+    Check(input->SetBindingProfile(DefaultInputBindingProfile()), "restore checkpoint fixture default bindings");
+    (void)pump(ControlsInputMode::Gameplay);
+    button(SDL_GAMEPAD_BUTTON_SOUTH, true);
+    (void)pump(ControlsInputMode::Gameplay);
+    button(SDL_GAMEPAD_BUTTON_SOUTH, true);
+    const auto held = pump();
+    Check(held.first.checkpoint_command == CheckpointCommand::None,
+        "South held before prompt entry is not a fresh save");
+    no_gameplay(held);
+    button(SDL_GAMEPAD_BUTTON_SOUTH, false);
+    (void)pump();
+
+    for (const auto [code, command] : std::array{
+             std::pair{SDL_SCANCODE_F6, CheckpointCommand::Save},
+             std::pair{SDL_SCANCODE_F7, CheckpointCommand::Load},
+             std::pair{SDL_SCANCODE_ESCAPE, CheckpointCommand::Cancel},
+             std::pair{SDL_SCANCODE_BACKSPACE, CheckpointCommand::Cancel}})
+    {
+        key(code, true);
+        const auto selected = pump();
+        Check(selected.first.checkpoint_command == command,
+            "fresh checkpoint keyboard shortcut selects its physical command");
+        no_gameplay(selected);
+        key(code, true, true);
+        key(code, true);
+        Check(pump().first.checkpoint_command == CheckpointCommand::None,
+            "checkpoint keyboard repeat and duplicate DOWN cannot repeat command");
+        key(code, false);
+        (void)pump();
+    }
+    key(SDL_SCANCODE_F6, true);
+    (void)pump(ControlsInputMode::Gameplay);
+    key(SDL_SCANCODE_F6, true);
+    Check(pump().first.checkpoint_command == CheckpointCommand::None,
+        "F6 held before prompt entry cannot save");
+    key(SDL_SCANCODE_F6, false);
+    (void)pump();
+    key(SDL_SCANCODE_A, true);
+    Check(PushMouseButton(true, window_id) &&
+              PushMouseMotion(window_id, 10.0F, 20.0F, 8.0F, -4.0F) &&
+              PushMouseButton(true, window_id, 0.0F, 0.0F, SDL_BUTTON_RIGHT),
+        "checkpoint modal gameplay pointer samples queue");
+    axis(SDL_GAMEPAD_AXIS_LEFTX);
+    axis(SDL_GAMEPAD_AXIS_RIGHTY);
+    key(SDL_SCANCODE_F12, true);
+    const auto screenshot = pump();
+    Check(screenshot.first.screenshot_requested &&
+              screenshot.first.checkpoint_command == CheckpointCommand::None,
+        "F12 remains screenshot-only in checkpoint prompt");
+    no_gameplay(screenshot);
+    key(SDL_SCANCODE_F12, false);
+    key(SDL_SCANCODE_A, false);
+    Check(PushMouseButton(false, window_id) &&
+              PushMouseButton(false, window_id, 0.0F, 0.0F, SDL_BUTTON_RIGHT),
+        "checkpoint modal pointer releases queue");
+    (void)pump();
+
+    for (const bool reversed : {false, true})
+    {
+        button(reversed ? SDL_GAMEPAD_BUTTON_WEST : SDL_GAMEPAD_BUTTON_SOUTH, true);
+        button(reversed ? SDL_GAMEPAD_BUTTON_SOUTH : SDL_GAMEPAD_BUTTON_WEST, true);
+        Check(pump().first.checkpoint_command == CheckpointCommand::Cancel,
+            "simultaneous save and load cancel regardless of queue order");
+        button(SDL_GAMEPAD_BUTTON_SOUTH, false);
+        button(SDL_GAMEPAD_BUTTON_WEST, false);
+        (void)pump();
+        if (reversed)
+            button(SDL_GAMEPAD_BUTTON_EAST, true);
+        key(SDL_SCANCODE_F6, true);
+        if (!reversed)
+            button(SDL_GAMEPAD_BUTTON_EAST, true);
+        Check(pump().first.checkpoint_command == CheckpointCommand::Cancel,
+            "physical cancel beats keyboard save regardless of queue order");
+        key(SDL_SCANCODE_F6, false);
+        button(SDL_GAMEPAD_BUTTON_EAST, false);
+        (void)pump();
+    }
+    for (const Uint32 type : {SDL_EVENT_WINDOW_FOCUS_LOST, SDL_EVENT_QUIT,
+             SDL_EVENT_WINDOW_CLOSE_REQUESTED, SDL_EVENT_GAMEPAD_REMOVED})
+    {
+        for (const bool interrupt_first : {false, true})
+        {
+            for (const auto choice : {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_WEST})
+            {
+                SDL_Event interrupt{};
+                interrupt.type = type;
+                if (type == SDL_EVENT_GAMEPAD_REMOVED)
+                    interrupt.gdevice.which = primary_id;
+                if (interrupt_first)
+                    Check(PushEvent(interrupt), "checkpoint interruption queues before choice");
+                button(choice, true);
+                if (!interrupt_first)
+                    Check(PushEvent(interrupt), "checkpoint interruption queues after choice");
+                const auto interrupted = pump();
+                Check(interrupted.first.checkpoint_command == CheckpointCommand::Cancel &&
+                          (type != SDL_EVENT_WINDOW_FOCUS_LOST || interrupted.first.window_focus_lost) &&
+                          ((type != SDL_EVENT_QUIT && type != SDL_EVENT_WINDOW_CLOSE_REQUESTED) ||
+                              interrupted.first.quit_requested),
+                    "focus, quit, close and primary disconnect override checkpoint writes in either event order");
+                no_gameplay(interrupted);
+                button(choice, false);
+                (void)pump();
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -2276,11 +2552,28 @@ int main()
         }
     }
 
+    CheckCheckpointInput(*platform, log, secondary_id, pointer_window_id);
+
     Check(SDL_GetGamepadFromID(secondary_id) == nullptr,
         "the input-service destructor closes its gamepad before platform teardown");
     Check(SDL_DetachVirtualJoystick(secondary_id),
         "the remaining virtual gamepad detaches after service teardown");
     SDL_UpdateJoysticks();
+    {
+        auto no_controller = SdlInputService::Create(*platform, true);
+        Check(no_controller && !no_controller->CheckpointShortcutAvailable(),
+            "no attached controller removes checkpoint shortcut hint");
+        if (no_controller)
+        {
+            Check(PushKey(true, false, SDL_SCANCODE_F6),
+                "save queues while checkpoint controller is absent");
+            const auto absent = no_controller->PumpEvents(
+                tracker, log, omega::app::ControlsInputMode::Checkpoint);
+            (void)tracker.EndFrame();
+            Check(absent.checkpoint_command == omega::app::CheckpointCommand::Cancel,
+                "checkpoint prompt with no primary controller cancels before keyboard save");
+        }
+    }
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     SDL_DestroyWindow(pointer_window);
     SDL_QuitSubSystem(SDL_INIT_VIDEO);

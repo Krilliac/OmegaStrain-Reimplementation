@@ -60,6 +60,11 @@ actions can take priority over these shortcuts. While the browser is open,
 the **west face button** is reserved for opening the selected saved view.
 Release it before using its gameplay binding again.
 
+During offline mounted play, click the **right stick** (R3) to pause
+and open the [PC checkpoint choices](#resume-offline-play-on-pc).
+If you assigned that click to a gameplay action, your binding takes
+priority. You can still save and load with F6 and F7.
+
 ## Change PC controls
 
 Select **Options** from the decoded title preview, or press F2 during offline
@@ -195,6 +200,23 @@ level's stable slot. Existing standalone progress stays at slot 0. Unknown level
 codes and fallback arenas for failed mounts cannot overwrite mounted progress.
 
 ### Resume offline play on PC
+
+With an enabled controller and PC storage, click **R3** while playing.
+Wait for **PAUSED | PC CHECKPOINT**. Press a face button to choose.
+
+| Position on the controller | Action |
+| --- | --- |
+| South (bottom) | Save the current state |
+| West (left) | Load this level's checkpoint |
+| East (right) | Cancel and return to play |
+
+The prompt takes a new press, even when you held a face button while
+opening it. Release the button before using its normal gameplay binding
+again. R3, Escape and Backspace also cancel. Losing focus, unplugging
+the controller or changing the active character dismisses the prompt.
+The shortcut leaves inspection views and the level browser alone.
+
+With a keyboard, use F6 and F7 in play or in the prompt.
 
 1. In a mounted level with the ammo and health display visible, press **F6**.
    Wait for **PC CHECKPOINT SAVED** before closing the viewer.

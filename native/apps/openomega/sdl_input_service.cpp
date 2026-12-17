@@ -22,6 +22,13 @@ namespace omega::app
 {
 namespace
 {
+constexpr std::array kCheckpointKeys{
+    std::pair{SDL_SCANCODE_F6, CheckpointCommand::Save},
+    std::pair{SDL_SCANCODE_F7, CheckpointCommand::Load},
+    std::pair{SDL_SCANCODE_ESCAPE, CheckpointCommand::Cancel},
+    std::pair{SDL_SCANCODE_BACKSPACE, CheckpointCommand::Cancel},
+};
+
 [[nodiscard]] std::string SdlError(const std::string_view operation)
 {
     const char* detail = SDL_GetError();
@@ -734,6 +741,10 @@ struct SdlInputService::Impl
     // Main-thread latch owns no resources. Keep a browser shortcut's entire
     // physical hold out of remapping, even after leaving the browser.
     bool browser_west_consumed = false;
+    // Main-thread, value-owned release latches. Logical resets and profile
+    // changes must not rearm a checkpoint-consumed physical hold.
+    std::array<bool, SDL_GAMEPAD_BUTTON_COUNT> checkpoint_consumed{};
+    std::array<bool, kCheckpointKeys.size()> checkpoint_keys_down{};
 
     void ClearStickSamples() noexcept
     {
@@ -936,6 +947,14 @@ bool SdlInputService::GamepadEnabled() const noexcept
     return impl_ && impl_->gamepad_enabled;
 }
 
+bool SdlInputService::CheckpointShortcutAvailable() const noexcept
+{
+    return impl_ && impl_->gamepad_enabled && impl_->gamepad != nullptr &&
+        !FindControlInProfile(impl_->binding_profile,
+            runtime::NeutralControlBinding::Gamepad(
+                runtime::NeutralGamepadButton::RightStick)).has_value();
+}
+
 const runtime::InputBindingProfile& SdlInputService::BindingProfile()
     const noexcept
 {
@@ -952,7 +971,8 @@ std::optional<std::uint16_t> SdlInputService::KeyboardScancode(
 
 InputPumpResult SdlInputService::PumpEvents(
     runtime::InputTracker& input, runtime::LogService& log, const ControlsInputMode mode,
-    const bool collect_preview_pointer, const bool collect_level_browser_pointer)
+    const bool collect_preview_pointer, const bool collect_level_browser_pointer,
+    const bool allow_checkpoint_prompt)
 {
     InputPumpResult result;
     if (!impl_)
@@ -960,6 +980,15 @@ InputPumpResult SdlInputService::PumpEvents(
     const bool browser_collection = collect_level_browser_pointer &&
         mode == ControlsInputMode::Gameplay;
     const bool browser_reset = browser_collection && impl_->pending_control_reset;
+    const bool checkpoint_mode = mode == ControlsInputMode::Checkpoint;
+    bool checkpoint_disarmed = checkpoint_mode &&
+        (!impl_->gamepad_enabled || impl_->gamepad == nullptr);
+    if (checkpoint_disarmed)
+        result.checkpoint_command = CheckpointCommand::Cancel;
+    if (checkpoint_mode)
+        for (std::size_t i = 0U; i < impl_->physical_buttons.size(); ++i)
+            impl_->checkpoint_consumed[i] =
+                impl_->checkpoint_consumed[i] || impl_->physical_buttons[i];
     if (impl_->pending_control_reset)
     {
         impl_->ClearMappedControls();
@@ -976,7 +1005,8 @@ InputPumpResult SdlInputService::PumpEvents(
     auto& pending = impl_->pending;
     auto& pending_removal = impl_->pending_removal;
     std::size_t pending_count = 0U;
-    bool suppress = mode == ControlsInputMode::Browsing || mode == ControlsInputMode::Capturing;
+    bool suppress = mode == ControlsInputMode::Browsing || mode == ControlsInputMode::Capturing ||
+        checkpoint_mode;
     bool disarmed = false;
     bool browser_view_disarmed = false;
     bool controls_pointer_disarmed = mode != ControlsInputMode::Browsing;
@@ -996,6 +1026,9 @@ InputPumpResult SdlInputService::PumpEvents(
         if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
             event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
         {
+            checkpoint_disarmed = true;
+            if (checkpoint_mode || result.checkpoint_command != CheckpointCommand::None)
+                result.checkpoint_command = CheckpointCommand::Cancel;
             result.preview_pointer.reset();
             result.controls_pointer.reset();
             controls_pointer_disarmed = true;
@@ -1074,6 +1107,7 @@ InputPumpResult SdlInputService::PumpEvents(
         }
         else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST)
         {
+            impl_->checkpoint_keys_down.fill(false);
             impl_->ClearMappedControls();
             impl_->ClearStickSamples();
             input.ResetAllControls();
@@ -1098,6 +1132,10 @@ InputPumpResult SdlInputService::PumpEvents(
             impl_->ClearStickSamples();
             impl_->physical_triggers.fill(false);
             impl_->physical_buttons.fill(false);
+            impl_->checkpoint_consumed.fill(false);
+            checkpoint_disarmed = true;
+            if (checkpoint_mode || result.checkpoint_command != CheckpointCommand::None)
+                result.checkpoint_command = CheckpointCommand::Cancel;
             impl_->browser_west_consumed = false;
             result.level_browser_view_pressed = false;
             browser_view_disarmed = true;
@@ -1132,9 +1170,29 @@ InputPumpResult SdlInputService::PumpEvents(
         }
 
         const bool fresh_key = event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat;
+        // Modal entry clears the logical tracker. Keep the four physical
+        // command keys armed only after release, even across that reset.
+        CheckpointCommand checkpoint_key = CheckpointCommand::None;
+        bool duplicate_checkpoint_key = false;
+        if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP)
+        {
+            for (std::size_t i = 0U; i < kCheckpointKeys.size(); ++i)
+            {
+                const auto [key, command] = kCheckpointKeys[i];
+                if (event.key.scancode != key)
+                    continue;
+                auto& held = impl_->checkpoint_keys_down[i];
+                duplicate_checkpoint_key = held && event.type == SDL_EVENT_KEY_DOWN;
+                if (fresh_key && !held)
+                    checkpoint_key = command;
+                held = event.type == SDL_EVENT_KEY_DOWN;
+                break;
+            }
+        }
         const bool fresh_mouse = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
         bool fresh_button = false;
         bool consume_browser_west = false;
+        bool consume_checkpoint_button = false;
         if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
                 event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
             impl_->gamepad_enabled && impl_->gamepad_id != 0U &&
@@ -1145,6 +1203,13 @@ InputPumpResult SdlInputService::PumpEvents(
             auto& held = impl_->physical_buttons[event.gbutton.button];
             fresh_button = pressed && !held;
             held = pressed;
+            auto& consumed = impl_->checkpoint_consumed[event.gbutton.button];
+            if (pressed && (checkpoint_mode ||
+                    result.checkpoint_command != CheckpointCommand::None))
+                consumed = true;
+            consume_checkpoint_button = consumed;
+            if (!pressed)
+                consumed = false;
             if (event.gbutton.button == SDL_GAMEPAD_BUTTON_WEST)
             {
                 if (fresh_button && browser_collection && !suppress && !browser_view_disarmed &&
@@ -1159,6 +1224,44 @@ InputPumpResult SdlInputService::PumpEvents(
             }
         }
         const auto trigger = impl_->TriggerEdge(event);
+        if (!checkpoint_disarmed && mode == ControlsInputMode::Gameplay &&
+            allow_checkpoint_prompt && fresh_button &&
+            event.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK &&
+            result.controls_command == ControlsCommand::None &&
+            result.checkpoint_command == CheckpointCommand::None &&
+            CheckpointShortcutAvailable())
+        {
+            result.checkpoint_command = CheckpointCommand::Open;
+            suppress = true;
+            // Include presses earlier in this pump whose pending gameplay
+            // events are now discarded. Every hold needs a physical release.
+            for (std::size_t i = 0U; i < impl_->physical_buttons.size(); ++i)
+                impl_->checkpoint_consumed[i] =
+                    impl_->checkpoint_consumed[i] || impl_->physical_buttons[i];
+        }
+        if (checkpoint_mode && !checkpoint_disarmed)
+        {
+            CheckpointCommand command = checkpoint_key;
+            if (fresh_button)
+            {
+                switch (event.gbutton.button)
+                {
+                case SDL_GAMEPAD_BUTTON_SOUTH: command = CheckpointCommand::Save; break;
+                case SDL_GAMEPAD_BUTTON_WEST: command = CheckpointCommand::Load; break;
+                case SDL_GAMEPAD_BUTTON_EAST:
+                case SDL_GAMEPAD_BUTTON_RIGHT_STICK: command = CheckpointCommand::Cancel; break;
+                default: break;
+                }
+            }
+            if (command != CheckpointCommand::None)
+            {
+                auto& chosen = result.checkpoint_command;
+                if (chosen == CheckpointCommand::None)
+                    chosen = command;
+                else if (chosen != command)
+                    chosen = CheckpointCommand::Cancel;
+            }
+        }
         if (mode != ControlsInputMode::Disabled && result.window_focus_lost)
         {
             disarmed = true;
@@ -1169,6 +1272,7 @@ InputPumpResult SdlInputService::PumpEvents(
             result.captured_binding = {};
         }
         if (!disarmed && !screenshot_key_event &&
+            result.checkpoint_command == CheckpointCommand::None &&
             (!result.controls_pointer || !result.controls_pointer->pressed) &&
             result.controls_command == ControlsCommand::None)
         {
@@ -1249,7 +1353,8 @@ InputPumpResult SdlInputService::PumpEvents(
         }
         if (result.controls_command != ControlsCommand::None)
             result.controls_pointer.reset();
-        if (suppress || consume_browser_west)
+        if (suppress || consume_browser_west || consume_checkpoint_button ||
+            (allow_checkpoint_prompt && duplicate_checkpoint_key))
             continue;
 
         if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION)

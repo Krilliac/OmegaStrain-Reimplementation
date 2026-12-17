@@ -7510,6 +7510,327 @@ void TestMountedInspectionBookmark(const omega::runtime::RuntimeSettings& settin
     Access::ReleaseDiagnosticScene(app);
 }
 
+// Filter enumeration before SDL starts so this fixture never opens a physical pad.
+struct VirtualPadFixture
+{
+    std::optional<std::string> previous_filter;
+    std::optional<std::string> previous_background;
+    std::filesystem::path profile_dir;
+    bool profile_ready = false;
+    SDL_JoystickID id = 0U;
+    bool initialized = false;
+    VirtualPadFixture()
+    {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        profile_dir = std::filesystem::temp_directory_path() /
+            ("omega-pad-controls-" + std::to_string(stamp));
+        std::error_code ec;
+        profile_ready = std::filesystem::create_directory(profile_dir, ec) && !ec;
+        if (const char* value = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT))
+            previous_filter = value;
+        if (const char* value = SDL_GetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS))
+            previous_background = value;
+        SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
+            "0xF00D/0x0001", SDL_HINT_OVERRIDE);
+        SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1", SDL_HINT_OVERRIDE);
+        initialized = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+        if (!initialized)
+            return;
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = static_cast<Uint16>(SDL_JOYSTICK_TYPE_GAMEPAD);
+        desc.vendor_id = static_cast<Uint16>(0xF00DU);
+        desc.product_id = static_cast<Uint16>(0x0001U);
+        desc.naxes = static_cast<Uint16>(SDL_GAMEPAD_AXIS_COUNT);
+        desc.nbuttons = static_cast<Uint16>(SDL_GAMEPAD_BUTTON_COUNT);
+        desc.name = "OpenOmega application axis fixture";
+        id = SDL_AttachVirtualJoystick(&desc);
+    }
+    ~VirtualPadFixture()
+    {
+        // OmegaApp ends SDL's global lifetime before this outer fixture.
+        if (SDL_WasInit(SDL_INIT_GAMEPAD) != 0U)
+        {
+            if (id != 0U && SDL_IsJoystickVirtual(id))
+                SDL_DetachVirtualJoystick(id);
+            if (initialized)
+                SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+        }
+        if (previous_filter)
+            SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
+                previous_filter->c_str(), SDL_HINT_OVERRIDE);
+        else
+            SDL_ResetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);
+        if (previous_background)
+            SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,
+                previous_background->c_str(), SDL_HINT_OVERRIDE);
+        else
+            SDL_ResetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
+        if (profile_ready)
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(profile_dir, ec);
+        }
+    }
+};
+
+void TestMountedControllerCheckpointPrompt(const omega::runtime::RuntimeSettings& base_settings,
+    const omega::runtime::LaunchOptions& options)
+{
+    VirtualPadFixture pad;
+    Check(pad.profile_ready && pad.initialized && pad.id != 0U,
+        "W48 isolated virtual pad and private checkpoint directory initialize");
+    if (!pad.profile_ready || !pad.initialized || pad.id == 0U)
+        return;
+    auto storage = omega::app::NativePersistence::Bootstrap(pad.profile_dir / "save");
+    auto config = omega::runtime::ParseConfigText("input.gamepad_enabled=true\n");
+    auto content = omega::runtime::StartContent(options);
+    Check(storage && config && content, "W48 mounted controller checkpoint services initialize");
+    if (!storage || !config || !content)
+        return;
+    auto settings = base_settings;
+    settings.gamepad_enabled = true;
+    auto created = Access::CreateSandbox(std::move(*config), settings, std::move(*content),
+        false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        false, std::nullopt, std::nullopt, std::nullopt,
+        std::make_unique<omega::app::NativePersistence>(std::move(*storage)),
+        std::nullopt, std::nullopt, pad.profile_dir / "bindings.cfg");
+    Check(created.has_value(), "W48 mounted controller checkpoint application starts");
+    if (!created)
+        return;
+    auto& app = *created;
+    auto* db = Access::PersistenceDatabase(app);
+    Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+    Check(db && SDL_GetGamepadFromID(pad.id) &&
+              app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay),
+        "W48 mounted diagnostic gameplay owns the primary virtual controller");
+    if (!db)
+        return;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    const auto frame = [&](const bool advance = false) {
+        Access::SetNextRunElapsedOverride(app, advance ? std::chrono::milliseconds(34) :
+            std::chrono::milliseconds::zero());
+        Check(app.Run(1).has_value(), "W48 controller checkpoint frame runs");
+        return app.sandbox_3d_snapshot();
+    };
+    const auto button = [&](const SDL_GamepadButton control, const bool down,
+                            const SDL_JoystickID device) {
+        SDL_Event event{};
+        event.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+        event.gbutton.which = device;
+        event.gbutton.button = static_cast<Uint8>(control);
+        event.gbutton.down = down;
+        Check(SDL_PushEvent(&event), "W48 controller checkpoint button enqueues");
+    };
+    const auto axis = [&](const SDL_GamepadAxis control, const Sint16 value) {
+        SDL_Event event{};
+        event.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        event.gaxis.which = pad.id;
+        event.gaxis.axis = static_cast<Uint8>(control);
+        event.gaxis.value = value;
+        Check(SDL_PushEvent(&event), "W48 controller checkpoint axis enqueues");
+    };
+    const auto tap = [&](const SDL_Scancode key) {
+        Check(PushKey(key, true) && PushKey(key, false), "W48 checkpoint keyboard tap enqueues");
+        return frame();
+    };
+    const auto prompt = [](const auto& snap) {
+        return snap && snap->hud_active &&
+            snap->hud_text.find("CHECKPOINT") != std::string::npos &&
+            snap->hud_text.find("SOUTH SAVE") != std::string::npos &&
+            snap->hud_text.find("WEST LOAD") != std::string::npos &&
+            snap->hud_text.find("EAST CANCEL") != std::string::npos;
+    };
+    const auto same_dynamic = [](const auto& lhs, const auto& rhs) {
+        return lhs.player_state == rhs.player_state &&
+            lhs.player_health.hitpoints == rhs.player_health.hitpoints &&
+            lhs.player_health.alive == rhs.player_health.alive &&
+            lhs.player_yaw == rhs.player_yaw && lhs.player_anim_time == rhs.player_anim_time &&
+            lhs.player_walk_blend == rhs.player_walk_blend &&
+            lhs.active_magazine_ammo == rhs.active_magazine_ammo &&
+            lhs.player_shots_fired == rhs.player_shots_fired &&
+            lhs.camera_mode == rhs.camera_mode &&
+            lhs.objective_states == rhs.objective_states &&
+            lhs.mission_graph_checkpoint_mask == rhs.mission_graph_checkpoint_mask;
+    };
+    Access::SetMountedCheckpointDynamicValues(app, false);
+    auto snap = app.sandbox_3d_snapshot();
+    Check(snap && snap->uses_loaded_level_geometry && !snap->mp_session_active,
+        "W48 checkpoint prompt fixture is mounted offline gameplay");
+    if (!snap)
+        return;
+    // Keep retained snapshots on the heap rather than expanding MSVC Debug's frame.
+    auto baseline = std::make_unique<omega::app::Sandbox3DSnapshot>(*snap);
+    const auto generation = db->generation();
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true, pad.id + 1U);
+    snap = frame();
+    Check(!prompt(snap), "W48 a nonprimary right-stick click cannot open the prompt");
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, false, pad.id + 1U);
+    // An opening-frame action must not also choose Save.
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true, pad.id);
+    button(SDL_GAMEPAD_BUTTON_SOUTH, true, pad.id);
+    snap = frame(true);
+    Check(prompt(snap) && same_dynamic(*baseline, *snap) &&
+              snap->completed_steps == baseline->completed_steps &&
+              snap->checkpoint_capture_count == 0U && snap->checkpoint_restore_count == 0U &&
+              db->generation() == generation,
+        "W48 right-stick click opens a paused prompt without consuming same-frame South");
+    snap = frame(true);
+    Check(prompt(snap) && same_dynamic(*baseline, *snap) &&
+              snap->completed_steps == baseline->completed_steps && db->generation() == generation,
+        "W48 held opening South cannot save on a later frame without a fresh press");
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, false, pad.id);
+    button(SDL_GAMEPAD_BUTTON_SOUTH, false, pad.id);
+    (void)frame();
+    axis(SDL_GAMEPAD_AXIS_LEFTY, static_cast<Sint16>(-32767));
+    axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, static_cast<Sint16>(32767));
+    Check(PushKey(SDL_SCANCODE_F2, true) && PushKey(SDL_SCANCODE_F2, false) &&
+              PushKey(SDL_SCANCODE_TAB, true) && PushKey(SDL_SCANCODE_TAB, false),
+        "W48 gameplay and editor actions enqueue while the prompt is open");
+    snap = frame(true);
+    Check(prompt(snap) && same_dynamic(*baseline, *snap) &&
+              snap->completed_steps == baseline->completed_steps &&
+              !Access::ActiveMeshDrawList(app).empty() && db->generation() == generation,
+        "W48 checkpoint modal blocks movement, firing, camera toggle, and F2 editor entry");
+    axis(SDL_GAMEPAD_AXIS_LEFTY, static_cast<Sint16>(0));
+    axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, static_cast<Sint16>(0));
+    (void)frame();
+    button(SDL_GAMEPAD_BUTTON_SOUTH, true, pad.id);
+    snap = frame();
+    const auto record = db->Read("viewer/checkpoints/guest/minsk");
+    Check(snap && !prompt(snap) && snap->checkpoint_saved &&
+              snap->checkpoint_capture_count == 1U && snap->checkpoint_restore_count == 0U &&
+              same_dynamic(*baseline, *snap) && record && *record &&
+              db->generation() == generation + 1U &&
+              snap->hud_text.find("PC CHECKPOINT SAVED") != std::string::npos,
+        "W48 fresh South closes the prompt and saves exactly one native PC checkpoint");
+    if (!snap)
+        return;
+    auto saved = std::make_unique<omega::app::Sandbox3DSnapshot>(*snap);
+    button(SDL_GAMEPAD_BUTTON_SOUTH, false, pad.id);
+    (void)frame();
+    Access::SetMountedCheckpointDynamicValues(app, true);
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true, pad.id);
+    (void)frame();
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, false, pad.id);
+    (void)frame();
+    button(SDL_GAMEPAD_BUTTON_WEST, true, pad.id);
+    snap = frame();
+    Check(snap && !prompt(snap) && same_dynamic(*saved, *snap) &&
+              snap->checkpoint_capture_count == 1U && snap->checkpoint_restore_count == 1U &&
+              db->generation() == generation + 1U &&
+              snap->hud_text.find("SESSION CHECKPOINT LOADED") != std::string::npos,
+        "W48 fresh West restores session dynamic state without another PC write");
+    button(SDL_GAMEPAD_BUTTON_WEST, false, pad.id);
+    (void)frame();
+
+    // Both cancel routes preserve dynamic state and checkpoint counters.
+    for (const bool keyboard_cancel : {false, true})
+    {
+        button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true, pad.id);
+        snap = frame();
+        Check(prompt(snap), "W48 cancellation starts with an open checkpoint prompt");
+        button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, false, pad.id);
+        (void)frame();
+        if (keyboard_cancel)
+            snap = tap(SDL_SCANCODE_ESCAPE);
+        else
+        {
+            button(SDL_GAMEPAD_BUTTON_EAST, true, pad.id);
+            snap = frame();
+        }
+        Check(snap && !prompt(snap) && same_dynamic(*saved, *snap) &&
+                  snap->checkpoint_capture_count == 1U && snap->checkpoint_restore_count == 1U &&
+                  snap->completed_steps == saved->completed_steps &&
+                  db->generation() == generation + 1U,
+            "W48 East and Escape cancel without simulation, checkpoint, or database changes");
+        button(SDL_GAMEPAD_BUTTON_EAST, false, pad.id);
+        (void)frame();
+    }
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true, pad.id);
+    (void)frame();
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, false, pad.id);
+    (void)frame();
+    snap = tap(SDL_SCANCODE_F6);
+    // Saving the same state updates the session but preserves the existing
+    // record revision and database generation.
+    const auto repeated = db->Read("viewer/checkpoints/guest/minsk");
+    Check(snap && !prompt(snap) && snap->checkpoint_capture_count == 2U &&
+              snap->hud_text.find("PC CHECKPOINT SAVED") != std::string::npos &&
+              repeated && *repeated && record && *record &&
+              (**repeated).revision == (**record).revision && (**repeated).value == (**record).value &&
+              db->generation() == generation + 1U,
+        "W48 keyboard F6 saves identical state without replacing the record");
+    Access::SetMountedCheckpointDynamicValues(app, true);
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true, pad.id);
+    (void)frame();
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, false, pad.id);
+    (void)frame();
+    snap = tap(SDL_SCANCODE_F7);
+    Check(snap && !prompt(snap) && same_dynamic(*saved, *snap) &&
+              snap->checkpoint_capture_count == 2U && snap->checkpoint_restore_count == 2U &&
+              snap->hud_text.find("SESSION CHECKPOINT LOADED") != std::string::npos &&
+              db->generation() == generation + 1U,
+        "W48 keyboard F7 remains available inside the controller prompt");
+
+    snap = tap(SDL_SCANCODE_F11);
+    Check(snap && snap->view_mode == omega::app::Sandbox3DViewMode::LevelInfo,
+        "W48 F11 enters mounted level inspection");
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true, pad.id);
+    snap = frame(true);
+    Check(snap && !prompt(snap) && same_dynamic(*saved, *snap),
+        "W48 inspection ignores right-stick checkpoint prompt activation");
+    button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, false, pad.id);
+    (void)frame();
+    snap = tap(SDL_SCANCODE_F6);
+    const auto bookmark = db->Read("viewer/bookmarks/minsk");
+    const auto checkpoint = db->Read("viewer/checkpoints/guest/minsk");
+    Check(snap && snap->hud_text.find("VIEW SAVED") != std::string::npos &&
+              snap->checkpoint_capture_count == 2U && snap->checkpoint_restore_count == 2U &&
+              bookmark && *bookmark && checkpoint && *checkpoint && record && *record &&
+              (**checkpoint).value == (**record).value &&
+              db->generation() == generation + 2U,
+        "W48 inspection F6 saves a separate bookmark without replacing the gameplay checkpoint");
+
+    (void)tap(SDL_SCANCODE_F11); // Scenery
+    (void)tap(SDL_SCANCODE_F11); // Play
+    const auto open_prompt = [&]() {
+        button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, true, pad.id);
+        button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, false, pad.id);
+        Check(prompt(frame()), "W48 a new prompt starts in mounted gameplay");
+    };
+    open_prompt();
+    using Command = omega::app::FrontEndCommandType;
+    const bool confirmed =
+        Access::ApplyCommand(app, {.type = Command::CreateFirstProfile}).has_value() &&
+        Access::ApplyCommand(app, {.type = Command::SetActiveProfile,
+            .profile_slot = omega::app::FrontEndProfileSlot::First}).has_value() &&
+        Access::ApplyCommand(app, {.type = Command::CreateFirstCharacter}).has_value() &&
+        Access::ApplyCommand(app, {.type = Command::SetActiveCharacter,
+            .character_slot = omega::app::FrontEndCharacterSlot::First}).has_value();
+    const auto confirmed_generation = db->generation();
+    snap = frame();
+    Check(confirmed && app.active_character_id() && snap && !prompt(snap) &&
+              !snap->checkpoint_saved && db->generation() == confirmed_generation,
+        "W48 changing the save owner dismisses the guest prompt and discards its session slot");
+
+    // Remove the actual primary device with a pending save in this pump.
+    // The queued command must not create a record for the newly selected owner.
+    open_prompt();
+    button(SDL_GAMEPAD_BUTTON_SOUTH, true, pad.id);
+    Check(SDL_DetachVirtualJoystick(pad.id), "W48 detach primary virtual controller");
+    SDL_UpdateJoysticks();
+    snap = frame();
+    const auto guest = db->Read("viewer/checkpoints/guest/minsk");
+    Check(snap && !prompt(snap) && !snap->checkpoint_saved &&
+              snap->checkpoint_capture_count == 2U && snap->checkpoint_restore_count == 2U &&
+              db->generation() == confirmed_generation &&
+              guest && *guest && record && *record && (**guest).revision == (**record).revision &&
+              (**guest).value == (**record).value,
+        "W48 primary disconnect cancels pending confirmation and preserves the guest checkpoint");
+    Access::ReleaseDiagnosticScene(app);
+}
+
 void TestMountedPcCheckpoint(const omega::runtime::RuntimeSettings& settings,
     const omega::runtime::LaunchOptions& options, const std::filesystem::path& save_dir)
 {
@@ -7832,6 +8153,7 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
         start_opts.level_code = "MINSK";
         TestMountedInspectionBookmark(settings, start_opts, work_dir / "inspection-save");
         TestMountedPcCheckpoint(settings, start_opts, work_dir / "checkpoint-save");
+        TestMountedControllerCheckpointPrompt(settings, start_opts);
         auto started = omega::runtime::StartContent(start_opts);
         auto cfg = omega::runtime::ParseConfigText("");
         Check(started.has_value() && cfg.has_value(),
@@ -12171,69 +12493,7 @@ void TestSandboxActorFacing(const omega::runtime::RuntimeSettings& settings)
 
 void TestSandboxGamepadAxes(const omega::runtime::RuntimeSettings& base_settings)
 {
-    // Filter enumeration before SDL starts so this fixture never opens a physical pad.
-    struct VirtualPadFixture
-    {
-        std::optional<std::string> previous_filter;
-        std::optional<std::string> previous_background;
-        std::filesystem::path profile_dir;
-        bool profile_ready = false;
-        SDL_JoystickID id = 0U;
-        bool initialized = false;
-        VirtualPadFixture()
-        {
-            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-            profile_dir = std::filesystem::temp_directory_path() /
-                ("omega-pad-controls-" + std::to_string(stamp));
-            std::error_code ec;
-            profile_ready = std::filesystem::create_directory(profile_dir, ec) && !ec;
-            if (const char* value = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT))
-                previous_filter = value;
-            if (const char* value = SDL_GetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS))
-                previous_background = value;
-            SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
-                "0xF00D/0x0001", SDL_HINT_OVERRIDE);
-            SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1", SDL_HINT_OVERRIDE);
-            initialized = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
-            if (!initialized)
-                return;
-            SDL_VirtualJoystickDesc desc;
-            SDL_INIT_INTERFACE(&desc);
-            desc.type = static_cast<Uint16>(SDL_JOYSTICK_TYPE_GAMEPAD);
-            desc.vendor_id = static_cast<Uint16>(0xF00DU);
-            desc.product_id = static_cast<Uint16>(0x0001U);
-            desc.naxes = static_cast<Uint16>(SDL_GAMEPAD_AXIS_COUNT);
-            desc.nbuttons = static_cast<Uint16>(SDL_GAMEPAD_BUTTON_COUNT);
-            desc.name = "OpenOmega application axis fixture";
-            id = SDL_AttachVirtualJoystick(&desc);
-        }
-        ~VirtualPadFixture()
-        {
-            // OmegaApp ends SDL's global lifetime before this outer fixture.
-            if (SDL_WasInit(SDL_INIT_GAMEPAD) != 0U)
-            {
-                if (id != 0U && SDL_IsJoystickVirtual(id))
-                    SDL_DetachVirtualJoystick(id);
-                if (initialized)
-                    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
-            }
-            if (previous_filter)
-                SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
-                    previous_filter->c_str(), SDL_HINT_OVERRIDE);
-            else
-                SDL_ResetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);
-            if (previous_background)
-                SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,
-                    previous_background->c_str(), SDL_HINT_OVERRIDE);
-            else
-                SDL_ResetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
-            if (profile_ready)
-            {
-                std::error_code ec;
-                std::filesystem::remove_all(profile_dir, ec);
-            }
-        }
-    } pad;
+    VirtualPadFixture pad;
     Check(pad.profile_ready && pad.initialized && pad.id != 0U,
         "application virtual gamepad and private controls directory initialize");
     if (!pad.profile_ready || !pad.initialized || pad.id == 0U)

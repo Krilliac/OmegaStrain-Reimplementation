@@ -1470,7 +1470,7 @@ constexpr std::uint32_t kCanonicalViewerHudTextureHeight = 16U;
 
 void RasterizeSandboxHudRgba8(
     const std::string_view text, std::vector<std::byte>& pixels, const bool show_controls,
-    const bool show_inspector) noexcept
+    const bool show_inspector, const bool show_checkpoint_shortcut = false) noexcept
 {
     constexpr std::size_t kExpectedBytes =
         static_cast<std::size_t>(kSandboxHudTextureWidth) *
@@ -1495,8 +1495,9 @@ void RasterizeSandboxHudRgba8(
     constexpr std::uint32_t kStartX = 4U;
     constexpr std::uint32_t kStartY = 4U;
     constexpr std::uint32_t kAdvanceX = 6U;
-    // Reserve room for both key hints in a full mounted-level status line.
-    const std::uint32_t space_advance = show_inspector ? 3U : 4U;
+    // Fit the longer controller hint even beside an eight-letter level.
+    // Keep the same glyph width and leave keyboard-only captures unchanged.
+    const std::uint32_t space_advance = show_checkpoint_shortcut ? 2U : (show_inspector ? 3U : 4U);
     std::uint32_t cursor_x = kStartX;
     using Ink = std::array<std::uint8_t, 3U>;
     constexpr Ink kLabel{142U, 185U, 205U};
@@ -1522,6 +1523,7 @@ void RasterizeSandboxHudRgba8(
             if (word == "ALERT" || word == "CHASE" || word == "TEST" || word == "AIM")
                 ink = kWarning;
             else if (word == "F11" || word == "CLEAN" || word == "CHK" ||
+                word == "SOUTH" || word == "WEST" || word == "EAST" ||
                 (i == 0U && text.find('|') != std::string_view::npos) ||
                 (i >= 4U && text.substr(i - 4U, 4U) == "LVL "))
                 ink = kAccent;
@@ -1580,10 +1582,20 @@ void RasterizeSandboxHudRgba8(
             }
         }
     };
-    if (show_controls)
-        draw_key("F2", kSandboxHudTextureWidth - 20U);
-    if (show_inspector)
-        draw_key("F11", kSandboxHudTextureWidth - 46U);
+    if (show_checkpoint_shortcut)
+    {
+        if (cursor_x + 2U <= kSandboxHudTextureWidth - 56U)
+            draw_key("R3 SAVES", kSandboxHudTextureWidth - 56U);
+        else
+            draw_key("R3", kSandboxHudTextureWidth - 20U);
+    }
+    else
+    {
+        if (show_controls)
+            draw_key("F2", kSandboxHudTextureWidth - 20U);
+        if (show_inspector)
+            draw_key("F11", kSandboxHudTextureWidth - 46U);
+    }
 
     // Rows 16..47: directional Lambertian albedo ramps (0.55 + 0.45 * t):
     //   row 0 (y=16..31): band 0 = Player cyan, band 1 = NPC patrol amber,
@@ -9119,16 +9131,50 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         const bool browser_input = editor_available &&
             controls_mode == ControlsInputMode::Gameplay &&
             diagnostic_scene_presentation_->sandbox->level_browser_open;
+        // Only the offline player can open this prompt. Inspection owns its
+        // camera bookmarks and must never treat them as gameplay saves.
+        const bool checkpoint_available = editor_available && native_persistence_ &&
+            controls_mode == ControlsInputMode::Gameplay && !browser_input &&
+            diagnostic_scene_presentation_->sandbox->view_mode == Sandbox3DViewMode::Diagnostics &&
+            diagnostic_scene_presentation_->sandbox->HasMountedGeometry();
+        if (checkpoint_available && diagnostic_scene_presentation_->sandbox->checkpoint_prompt_open)
+            controls_mode = ControlsInputMode::Checkpoint;
         InputPumpResult events = sdl_input_->PumpEvents(
-            *input_, *log_, controls_mode, pointer_preview, browser_input);
+            *input_, *log_, controls_mode, pointer_preview, browser_input, checkpoint_available);
         if ((editor_available || title_panel_open) && !events.quit_requested &&
             (events.controls_command != ControlsCommand::None ||
                 events.controls_pointer || (events.window_focus_lost &&
                     controls_mode == ControlsInputMode::Browsing)))
             HandlePcControls(events);
-        const bool controls_modal = controls_mode == ControlsInputMode::Browsing ||
+        // Keep play paused through the commit/cancel frame. In particular,
+        // a face button must not move the newly restored player.
+        const bool checkpoint_modal = controls_mode == ControlsInputMode::Checkpoint ||
+            events.checkpoint_command == CheckpointCommand::Open;
+        const bool controls_modal = checkpoint_modal || controls_mode == ControlsInputMode::Browsing ||
             controls_mode == ControlsInputMode::Capturing ||
             events.controls_command == ControlsCommand::Open;
+        if (sandbox_3d_active())
+        {
+            auto& sandbox = *diagnostic_scene_presentation_->sandbox;
+            const bool shortcut = checkpoint_available && sdl_input_->CheckpointShortcutAvailable();
+            if (sandbox.checkpoint_shortcut_visible != shortcut)
+            {
+                sandbox.checkpoint_shortcut_visible = shortcut;
+                sandbox.hud_last_text.clear(); // Controller hotplug can change just the key hint.
+            }
+            if (!shortcut || events.window_focus_lost || events.quit_requested)
+                sandbox.checkpoint_prompt_open = false;
+            else if (events.checkpoint_command == CheckpointCommand::Open)
+                sandbox.checkpoint_prompt_open = true;
+            else if (controls_mode == ControlsInputMode::Checkpoint &&
+                     events.checkpoint_command != CheckpointCommand::None)
+            {
+                sandbox.checkpoint_prompt_open = false;
+                if (events.checkpoint_command == CheckpointCommand::Save ||
+                    events.checkpoint_command == CheckpointCommand::Load)
+                    HandleMountedCheckpoint(events.checkpoint_command == CheckpointCommand::Save);
+            }
+        }
         const auto host_input = input_->EndFrame();
         const runtime::InputSnapshot neutral_input;
         const auto& input_snapshot = fixed_capture_step ? neutral_input : host_input;
@@ -14459,9 +14505,11 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         if (next_text != sandbox.hud_last_text)
         {
             const bool offline = !mp_host_port_ && !mp_join_target_;
-            const bool diagnostic = sandbox.view_mode == Sandbox3DViewMode::Diagnostics;
+            const bool diagnostic = sandbox.view_mode == Sandbox3DViewMode::Diagnostics &&
+                !sandbox.checkpoint_prompt_open;
             RasterizeSandboxHudRgba8(next_text, sandbox.hud_pixels,
-                offline && diagnostic, offline && diagnostic && sandbox.HasMountedGeometry());
+                offline && diagnostic, offline && diagnostic && sandbox.HasMountedGeometry(),
+                offline && diagnostic && sandbox.checkpoint_shortcut_visible);
             auto updated = host_->UpdateRgba8Texture(
                 sandbox.hud_texture_handle,
                 runtime::Rgba8TextureUploadView{
@@ -15031,7 +15079,11 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             telemetry_and_panel_state_->telemetry_hud_enabled;
         std::string next_hud_text;
         const auto* selected = briefing_room_session().selected_scene();
-        if (sandbox.level_preview_seconds > 0.0F && selected)
+        if (sandbox.checkpoint_prompt_open)
+        {
+            next_hud_text = "PAUSED | PC CHECKPOINT | SOUTH SAVE | WEST LOAD | EAST CANCEL";
+        }
+        else if (sandbox.level_preview_seconds > 0.0F && selected)
         {
             std::string destination = selected->scene_id.substr(0U, 16U);
             for (char& ch : destination)
@@ -15306,6 +15358,7 @@ void OmegaApp::DiscardOtherOwnerCheckpoint() noexcept
     if (!sandbox_3d_active())
         return;
     auto& sandbox = *diagnostic_scene_presentation_->sandbox;
+    sandbox.checkpoint_prompt_open = false;
     if (sandbox.checkpoint_owner != SandboxCheckpointOwner{active_profile_id_, active_character_id_})
     {
         sandbox.saved_checkpoint.reset();
