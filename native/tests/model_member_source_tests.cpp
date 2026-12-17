@@ -745,6 +745,280 @@ void RunModelStreamCoverageTests(const std::filesystem::path& root)
     Check(!failed_read && failed_read.error() == ModelCoverageError::Incomplete,
         "indexed member read failure cannot publish partial stream counts");
 }
+
+void RunModelArrayCoverageTests(const std::filesystem::path& root)
+{
+    using omega::content::InspectMountedModelArrays;
+    using omega::content::ModelCoverageError;
+    const auto source = root / "ARRAY_SCOPED";
+    const auto common = std::filesystem::path("GAMEDATA") / "COMMON";
+    WriteNameScopes(source);
+    const auto archive = source / common / "MODELS.HOG";
+    const auto inspect = [&](const ModelMemberDiscoveryLimits limits = {}) {
+        omega::vfs::VirtualFileSystem files;
+        Check(files.MountDirectory(source).has_value(), "array fixture source mounts");
+        files.Freeze();
+        return InspectMountedModelArrays(files, limits);
+    };
+    const auto write_members = [&](const std::vector<std::byte>& model,
+                                   const std::size_t count = 32) {
+        std::vector<std::pair<std::string, std::vector<std::byte>>> members;
+        for (std::size_t index = 0; index < count; ++index)
+            members.emplace_back("MODEL" + std::to_string(index) + ".sKm", model);
+        WriteFile(archive, MakeInventoryHog(members));
+    };
+    const auto expect = [&](const std::uint64_t members, const std::uint64_t chunks,
+                            const std::uint64_t paired, const std::uint64_t plus_two,
+                            const std::uint64_t level_pair, const std::uint64_t level_plus_two,
+                            const std::uint64_t nondegenerate, const std::string_view message) {
+        const auto result = inspect();
+        Check(result && *result, message);
+        if (result && *result)
+        {
+            const auto& value = **result;
+            Check(value.members == members && value.chunks == chunks &&
+                      value.paired == paired && value.plus_two == plus_two &&
+                      value.level_pair == level_pair && value.level_plus_two == level_plus_two &&
+                      value.nondegenerate == nondegenerate, message);
+        }
+    };
+    // Command encoding and padding follow docs/Model-Stream-Coverage.md;
+    // shapes, signed lanes and expected predicates follow Model-Array-Coverage.md.
+    // The coordinate rows below have elementary, exact integer areas.
+    const auto append = [](std::vector<std::byte>& chunk, const std::uint8_t command,
+                            const std::uint8_t count, const std::vector<std::uint16_t>& lanes,
+                            const bool is_unsigned = false) {
+        const auto offset = chunk.size();
+        const auto components = 1U + ((command >> 2U) & 3U);
+        const auto elements = count == 0 ? 256U : static_cast<unsigned>(count);
+        const auto payload = elements * components * 2U;
+        chunk.resize(offset + 4U + ((payload + 3U) / 4U) * 4U, std::byte{0});
+        StreamCommand(chunk, offset, command, count, 0, is_unsigned ? 0x40 : 0);
+        for (std::size_t index = 0; index < lanes.size(); ++index)
+        {
+            WriteU8(chunk, offset + 4U + 2U * index, static_cast<std::uint8_t>(lanes[index]));
+            WriteU8(chunk, offset + 5U + 2U * index,
+                static_cast<std::uint8_t>(lanes[index] >> 8U));
+        }
+    };
+    const auto finish = [](std::vector<std::byte> chunk) {
+        chunk.resize(((chunk.size() + 15U) / 16U) * 16U, std::byte{0});
+        if (chunk.size() < 64) chunk.resize(64, std::byte{0});
+        return chunk;
+    };
+    const auto pair = [&](const bool reverse = false, const std::uint8_t count3 = 3,
+                           const std::uint8_t count2 = 3) {
+        std::vector<std::byte> chunk;
+        if (reverse) append(chunk, 0x65, count2, {0, 0, 1, 0, 0, 1});
+        append(chunk, 0x69, count3, {0, 0, 0, 1, 0, 0, 0, 1, 0});
+        if (!reverse) append(chunk, 0x65, count2, {0, 0, 1, 0, 0, 1});
+        return finish(std::move(chunk));
+    };
+    const auto trial = [&](const std::vector<std::byte>& chunk,
+                           const std::uint64_t paired, const std::uint64_t plus_two,
+                           const std::uint64_t level_pair, const std::uint64_t level_plus_two,
+                           const std::uint64_t nondegenerate, const std::string_view message,
+                           const std::uint8_t secondary = 1) {
+        write_members(MakeStreamSkm({chunk}, secondary));
+        expect(32, 32, paired, plus_two, level_pair, level_plus_two, nondegenerate, message);
+    };
+    const auto good = pair();
+    trial(good, 32, 32, 32, 32, 32, "unique level arrays satisfy all predicates");
+    trial(pair(true), 32, 32, 32, 32, 32, "array selection accepts either command order");
+    trial(good, 32, 0, 32, 0, 32, "nondegeneracy is independent of plus-two", 2);
+    // Short arrays have complete payloads but are ineligible for every predicate.
+    std::vector<std::byte> short_pair;
+    append(short_pair, 0x69, 2, {});
+    append(short_pair, 0x65, 2, {});
+    trial(finish(short_pair), 0, 0, 0, 0, 0, "two-element pairs are excluded");
+    trial(pair(false, 3, 4), 0, 0, 0, 0, 0, "unequal arrays do not pair");
+    std::vector<std::byte> equal_shapes;
+    append(equal_shapes, 0x69, 3, {});
+    append(equal_shapes, 0x69, 3, {});
+    trial(finish(equal_shapes), 32, 32, 0, 0, 0, "equal shapes qualify only for ordinary pairing");
+    auto ambiguous = good;
+    append(ambiguous, 0x65, 3, {});
+    trial(finish(ambiguous), 32, 32, 0, 0, 0, "multiple combinations at one length are ambiguous");
+    auto two_lengths = good;
+    append(two_lengths, 0x69, 4, {});
+    append(two_lengths, 0x65, 4, {});
+    trial(finish(two_lengths), 32, 32, 0, 0, 0,
+        "ambiguity considers eligible combinations at every length");
+    auto unrelated = pair(false, 4, 4);
+    append(unrelated, 0x61, 3, {});
+    append(unrelated, 0x61, 3, {});
+    trial(finish(unrelated), 32, 32, 32, 0, 32,
+        "ordinary plus-two pair cannot confer level-plus-two on another length");
+    auto short_extra = good;
+    append(short_extra, 0x65, 2, {});
+    trial(finish(short_extra), 32, 32, 32, 32, 32,
+        "ineligible short arrays do not make a unique pair ambiguous");
+    std::vector<std::byte> single;
+    append(single, 0x69, 3, {});
+    trial(finish(single), 0, 0, 0, 0, 0, "one UNPACK cannot pair with itself");
+
+    for (unsigned flags = 0; flags < 4; ++flags)
+    {
+        std::vector<std::byte> chunk;
+        // Unsigned rows are collinear: y=x/16384. Signed wrap bends the last row.
+        append(chunk, 0x69, 3, {0, 0, 0, 16384, 1, 0, 32768, 2, 0}, (flags & 1U) != 0);
+        append(chunk, 0x65, 3, {0, 0, 16384, 1, 32768, 2}, (flags & 2U) != 0);
+        trial(finish(chunk), 32, 32, 32, 32, flags == 0 ? 32 : 0,
+            "unsigned interpretation is independent for each selected UNPACK");
+    }
+    std::vector<std::byte> wide;
+    append(wide, 0x69, 3, {0, 0, 0, 65535, 0, 0, 0, 65535, 0}, true);
+    append(wide, 0x65, 3, {0, 0, 65535, 0, 0, 65535}, true);
+    trial(finish(wide), 32, 32, 32, 32, 32, "area products exceeding signed 32-bit remain nonzero");
+    std::vector<std::byte> yz_plane;
+    append(yz_plane, 0x69, 3, {0, 0, 0, 0, 1, 0, 0, 0, 1});
+    append(yz_plane, 0x65, 3, {0, 0, 1, 0, 0, 1});
+    trial(finish(yz_plane), 32, 32, 32, 32, 32,
+        "three-dimensional area cannot be replaced by its XY projection");
+    std::vector<std::byte> different_triples;
+    append(different_triples, 0x69, 4, {0, 0, 0, 1, 0, 0, 0, 1, 0, 65535, 2, 0});
+    append(different_triples, 0x65, 4, {0, 0, 1, 0, 2, 0, 2, 1});
+    trial(finish(different_triples), 32, 0, 32, 0, 0,
+        "nonzero areas at different row indices do not satisfy nondegeneracy");
+    // The second triple now has nonzero area in both arrays; the first still does not.
+    WriteU8(different_triples, 22, 1);
+    WriteU8(different_triples, 23, 0);
+    WriteU8(different_triples, 24, 1);
+    trial(finish(different_triples), 32, 0, 32, 0, 32,
+        "a later shared nondegenerate triple suffices");
+
+    std::vector<std::byte> none(64, std::byte{0});
+    trial(none, 0, 0, 0, 0, 0, "NOP-only chunks contribute denominators only");
+    auto partial = good;
+    StreamCommand(partial, partial.size() - 4, 0x20);
+    trial(partial, 0, 0, 0, 0, 0, "a complete pair followed by truncated payload is a nonmatch");
+    auto later_start = good;
+    StreamCommand(later_start, 0, 0x08);
+    trial(later_start, 0, 0, 0, 0, 0, "later start positions cannot rescue an invalid first command");
+    std::vector<std::byte> crossing(64, std::byte{0});
+    StreamCommand(crossing, 60, 0x69, 3);
+    write_members(MakeStreamSkm({crossing, good}));
+    expect(32, 64, 32, 32, 32, 32, 32, "array payload cannot borrow from the next chunk");
+    auto tail = MakeStreamSkm({crossing});
+    tail.resize(tail.size() + 32, std::byte{0});
+    write_members(tail);
+    expect(32, 32, 0, 0, 0, 0, 0, "array payload cannot borrow descriptor tail padding");
+
+    for (const std::size_t count : {std::size_t{1}, std::size_t{31}, std::size_t{32}})
+    {
+        write_members(MakeStreamSkm(std::vector<std::vector<std::byte>>(32, good)), count);
+        if (count < 32)
+        {
+            const auto result = inspect();
+            Check(result && !*result, "repeated chunks cannot replace 32 member occurrences");
+        }
+        else expect(32, 1024, 1024, 1024, 1024, 1024, 1024,
+            "32 members publish all repeated chunks");
+    }
+    const auto good_model = MakeStreamSkm({good});
+    for (const bool hidden_outcome : {false, true})
+        for (const std::size_t minority : {std::size_t{1}, std::size_t{31}, std::size_t{32}})
+        {
+            // A=all true, B=paired/level_pair/nondegenerate only, C=all false.
+            // Major members exhibit A and C. Minority B adds no small marginal
+            // predicate cohort, so only tracking whole outcomes detects it.
+            const auto major = hidden_outcome ? MakeStreamSkm({good, none}) : good_model;
+            const auto minor = hidden_outcome ? MakeStreamSkm({good, none}, 2) : MakeStreamSkm({none});
+            std::vector<std::pair<std::string, std::vector<std::byte>>> members;
+            for (unsigned index = 0; index < 64; ++index)
+                members.emplace_back("MAJOR" + std::to_string(index) + ".SKM", major);
+            for (std::size_t index = 0; index < minority; ++index)
+                members.emplace_back("MINOR" + std::to_string(index) + ".SKM", minor);
+            WriteFile(archive, MakeInventoryHog(members));
+            if (minority < 32)
+            {
+                const auto result = inspect();
+                Check(result && !*result, "small complements and hidden whole outcomes suppress all counts");
+            }
+            else expect(96, hidden_outcome ? 192 : 96, hidden_outcome ? 96 : 64, 64,
+                hidden_outcome ? 96 : 64, 64, hidden_outcome ? 96 : 64,
+                "every observed outcome becomes reportable at 32 supporting members");
+        }
+    std::vector<std::pair<std::string, std::vector<std::byte>>> nested_members;
+    for (unsigned index = 0; index < 16; ++index)
+        nested_members.emplace_back("MODEL" + std::to_string(index) + ".SKM", good_model);
+    const auto inner = MakeInventoryHog(nested_members);
+    WriteFile(archive, MakeInventoryHog({{"ONE.HOG", inner}, {"TWO.HOG", inner},
+        {"IGNORE.SKA", {std::byte{0}}}, {"IGNORE.SKAS", {std::byte{0}}},
+        {"IGNORE.SKL", {std::byte{0}}}}));
+    expect(32, 32, 32, 32, 32, 32, 32,
+        "nested mounted occurrences remain distinct and non-SKM payloads are ignored");
+    write_members(good_model);
+    for (unsigned axis = 0; axis < 12; ++axis)
+    {
+        ModelMemberDiscoveryLimits limits;
+        if (axis == 0) limits.maximum_candidates = 0;
+        if (axis == 1) limits.maximum_total_read_bytes = 0;
+        if (axis == 2) limits.maximum_total_items = 0;
+        if (axis == 3) limits.maximum_total_output_bytes = 0;
+        if (axis == 4) limits.maximum_total_path_bytes = 0;
+        if (axis == 5) limits.maximum_read_bytes_per_candidate = 0;
+        if (axis == 6) limits.maximum_hog_directory_bytes = 0;
+        if (axis >= 7)
+        {
+            limits.decoder_limits = omega::asset::DecodeLimits{};
+            if (axis == 7) limits.decoder_limits->maximum_items = 0;
+            if (axis == 8) limits.decoder_limits->maximum_nesting_depth = 0;
+            if (axis == 9) limits.decoder_limits->maximum_input_bytes = 0;
+            if (axis == 10) limits.decoder_limits->maximum_output_bytes = 0;
+            if (axis == 11) limits.maximum_nested_hog_bytes = 0;
+        }
+        if (axis == 11)
+            WriteFile(archive, MakeInventoryHog({{"NEST.HOG", inner}}));
+        const auto result = inspect(limits);
+        Check(!result && result.error() == ModelCoverageError::LimitExceeded,
+            "array inspection honors every independently tightened resource limit");
+    }
+    for (unsigned defect = 0; defect < 5; ++defect)
+    {
+        auto bytes = good_model;
+        if (defect == 0) WriteU8(bytes, 1, 2);
+        if (defect == 1) WriteU8(bytes, 2, 3);
+        if (defect == 2) WriteU8(bytes, 3, 0);
+        if (defect == 3) bytes.resize(bytes.size() - 16);
+        if (defect == 4) bytes.push_back(std::byte{0});
+        write_members(bytes);
+        const auto result = inspect();
+        Check(!result && result.error() == ModelCoverageError::Incomplete,
+            "malformed descriptors cannot publish array counts");
+    }
+    WriteFile(archive, std::vector<std::byte>{std::byte{0}});
+    const auto malformed = inspect();
+    Check(!malformed && malformed.error() == ModelCoverageError::Incomplete,
+        "malformed archives cannot publish array counts");
+    std::filesystem::remove(archive);
+    const auto empty = inspect();
+    Check(empty && !*empty, "complete empty array scopes suppress successfully");
+    std::vector<std::filesystem::path> scopes{common};
+    for (const auto code : omega::content::RetailLevelCodes())
+        scopes.push_back(std::filesystem::path("GAMEDATA") / code);
+    for (const auto& scope : scopes)
+    {
+        std::filesystem::remove(source / scope / "INDEX.BIN");
+        const auto missing = inspect();
+        Check(!missing && missing.error() == ModelCoverageError::MissingScope,
+            "every fixed scope independently gates array coverage");
+        WriteFile(source / scope / "INDEX.BIN", {});
+    }
+    omega::vfs::VirtualFileSystem unfrozen;
+    const auto not_frozen = InspectMountedModelArrays(unfrozen);
+    Check(!not_frozen && not_frozen.error() == ModelCoverageError::Incomplete,
+        "unfrozen array inspection fails without partial counts");
+    const auto removed = source / common / "REMOVED.SKM";
+    WriteFile(removed, good_model);
+    omega::vfs::VirtualFileSystem files;
+    Check(files.MountDirectory(source).has_value(), "array read-failure source mounts");
+    files.Freeze();
+    Check(std::filesystem::remove(removed), "indexed array model removed after freeze");
+    const auto failed_read = InspectMountedModelArrays(files);
+    Check(!failed_read && failed_read.error() == ModelCoverageError::Incomplete,
+        "indexed member read failure cannot publish partial array counts");
+}
 } // namespace
 
 void RunModelMemberSourceTests()
@@ -1245,6 +1519,7 @@ void RunModelMemberSourceTests()
 
     RunModelNameCoverageTests(root);
     RunModelStreamCoverageTests(root);
+    RunModelArrayCoverageTests(root);
 
     std::filesystem::remove_all(root, error);
     Check(!error, "temporary test directory is removed");

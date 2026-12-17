@@ -3117,3 +3117,18 @@ count is therefore unsuitable as a general shared array length. The
 underlying format descriptor remains passive. Vertex fields, skinning,
 transforms, timing and even the association with particular characters
 remain unverified. The private aggregate results stay outside this tree.
+
+## W44 · Bounded model arrays
+
+The shared model stream reader accepts a complete command walk and
+keeps validated byte ranges for the duration of the check. The new
+`model-array-coverage` diagnostic compares lengths and reads raw rows
+only when the shape pair is unique. It tests a common nonzero area
+using signed 64-bit arithmetic. See E-0186 and
+[the fixed array check](Model-Array-Coverage.md).
+
+Synthetic data verifies the reader. The complete local corpus returned
+the suppression result on both source types in Debug and Release.
+Keep the cohort rule intact. This result supplies no counts or evidence
+for choosing a vertex layout, skeleton, pose or actor. The level renderer
+continues to use its existing geometry path.

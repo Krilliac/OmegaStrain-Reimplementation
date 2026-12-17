@@ -1,5 +1,7 @@
 #include "omega/content/model_member_source.h"
 
+#include "model_stream_reader.h"
+
 #include "omega/archive/hog_archive.h"
 #include "omega/content/retail_level_table.h"
 #include "omega/retail/ska_container_descriptor.h"
@@ -153,55 +155,16 @@ struct Query
 
 enum class StreamMatch : std::uint8_t { None, Complete, CountAgreement };
 
-// A strict, non-executing length check for the command subset used by the
-// provisional level reader. No command may consume a subsequent chunk, and a
-// valid prefix never rescues an unsupported or truncated suffix.
-[[nodiscard]] StreamMatch CheckStream(std::span<const std::byte> bytes,
+[[nodiscard]] StreamMatch CheckStream(const std::span<const std::byte> bytes,
     const std::uint8_t secondary) noexcept
 {
-    std::size_t unpacks = 0;
-    std::size_t agreements = 0;
-    while (!bytes.empty())
-    {
-        if (bytes.size() < 4U)
-            return StreamMatch::None;
-        const auto command = std::to_integer<unsigned>(bytes[3]) & 0x7FU;
-        std::size_t extra = 0;
-        if (command >= 0x60U)
-        {
-            const auto width = command & 3U;
-            if (width == 3U)
-                return StreamMatch::None;
-            const auto components = ((command >> 2U) & 3U) + 1U;
-            const auto encoded = std::to_integer<unsigned>(bytes[2]);
-            const auto count = encoded ? encoded : 256U;
-            // At most 256 elements of four 32-bit components.
-            extra = (count * components * (4U >> width) + 3U) & ~3U;
-            ++unpacks;
-            if (count == secondary)
-                ++agreements;
-        }
-        else if (command == 0x01U)
-        {
-            const auto cycle = std::to_integer<unsigned>(bytes[0]);
-            const auto write = std::to_integer<unsigned>(bytes[1]);
-            if ((write ? write : 256U) > (cycle ? cycle : 256U))
-                return StreamMatch::None;
-        }
-        else if (command == 0x20U)
-            extra = 4U;
-        else if (command == 0x30U || command == 0x31U)
-            extra = 16U;
-        else if (command > 0x07U && command != 0x10U && command != 0x11U &&
-                 command != 0x13U && command != 0x14U && command != 0x15U && command != 0x17U)
-            return StreamMatch::None;
-
-        if (extra > bytes.size() - 4U)
-            return StreamMatch::None;
-        bytes = bytes.subspan(4U + extra);
-    }
-    if (unpacks < 2U)
+    const auto layout = model_stream::ReadLayout(bytes);
+    if (!layout)
         return StreamMatch::None;
+    std::size_t agreements = 0;
+    for (std::size_t i = 0; i < layout->used; ++i)
+        if (layout->arrays[i].count == secondary)
+            ++agreements;
     return agreements >= 2U ? StreamMatch::CountAgreement : StreamMatch::Complete;
 }
 
@@ -256,14 +219,78 @@ struct StreamTotals
     }
 };
 
-// During a stream check the key vectors stay empty. The borrowed counter
+struct ArrayTotals
+{
+    ModelArrayCoverage counts{};
+    // A member can support several different combinations, but never
+    // contributes more than once to any one of the 32 possible outcomes.
+    std::array<std::uint64_t, 32> contributors{};
+
+    [[nodiscard]] bool Observe(const std::span<const std::byte> bytes,
+        const retail::SkmContainerDescriptor& descriptor) noexcept
+    {
+        std::array<bool, 32> seen{};
+        for (const auto& chunk : descriptor.chunks)
+        {
+            const auto region = chunk.payload_region;
+            if (region.offset > bytes.size() || region.size > bytes.size() - region.offset)
+                return false;
+            const auto data = bytes.subspan(static_cast<std::size_t>(region.offset),
+                static_cast<std::size_t>(region.size));
+            const auto layout = model_stream::ReadLayout(data);
+            if (!layout)
+            {
+                seen[0] = true;
+                continue;
+            }
+            const auto secondary = chunk.observed_secondary_count;
+            const auto pairs = model_stream::FindPairs(*layout, secondary);
+            bool unique_plus_two = false;
+            bool area = false;
+            if (pairs.unique)
+            {
+                const auto rows = model_stream::ReadRows(data,
+                    layout->arrays[pairs.unique->three], layout->arrays[pairs.unique->two]);
+                if (!rows)
+                    return false;
+                unique_plus_two = rows->count == secondary + 2U;
+                area = model_stream::HasSharedArea(*rows);
+            }
+            counts.paired += pairs.paired;
+            counts.plus_two += pairs.plus_two;
+            counts.level_pair += pairs.unique.has_value();
+            counts.level_plus_two += unique_plus_two;
+            counts.nondegenerate += area;
+            const unsigned outcome = (pairs.paired ? 1U : 0U) | (pairs.plus_two ? 2U : 0U) |
+                (pairs.unique ? 4U : 0U) | (unique_plus_two ? 8U : 0U) | (area ? 16U : 0U);
+            seen[outcome] = true;
+        }
+        for (std::size_t i = 0; i < seen.size(); ++i)
+            contributors[i] += seen[i];
+        ++counts.members;
+        counts.chunks += descriptor.chunks.size();
+        return true;
+    }
+
+    [[nodiscard]] bool Suppress() const noexcept
+    {
+        constexpr std::uint64_t minimum = 32U;
+        return counts.members < minimum || std::ranges::any_of(contributors,
+            [](std::uint64_t n) { return n != 0U && n < minimum; });
+    }
+};
+
+// During binary checks the key vectors stay empty. The borrowed counter
 // belongs to the current operation and outlives each scope walk.
 struct ScopeProbe
 {
     StreamTotals* streams = nullptr;
+    ArrayTotals* arrays = nullptr;
     std::vector<NameKey> models;
     std::vector<Query> queries;
     bool present = false;
+
+    [[nodiscard]] bool CompareNames() const noexcept { return !streams && !arrays; }
 };
 
 [[nodiscard]] std::optional<NameKey> FoldKey(std::string_view text) noexcept
@@ -317,6 +344,11 @@ struct ScopeProbe
             Usage usage{1U + result->chunks.size(), output_bytes};
             if (probe && probe->streams)
                 probe->streams->Observe(bytes, *result);
+            else if (probe && probe->arrays)
+            {
+                if (!probe->arrays->Observe(bytes, *result))
+                    return std::unexpected(Error(ModelMemberErrorCode::DecodeFailed));
+            }
             else if (probe && basename.size() > 4U)
             {
                 // ClassifySuffix already established the terminal extension.
@@ -380,7 +412,7 @@ struct ScopeProbe
             for (const auto& record : result->records)
                 blank_records += record.token_region.size == 0 ? 1U : 0U;
             Usage usage{1U + result->records.size(), output_bytes};
-            if (probe && !probe->streams)
+            if (probe && probe->CompareNames())
             {
                 const auto eligible = result->records.size() - blank_records - 1U;
                 if (!ChargeKeys(eligible, sizeof(Query), limits, usage))
@@ -487,7 +519,7 @@ public:
     {
         const auto kind = ClassifySuffix(name);
         if (probe && kind != ModelMemberKind::Skm &&
-            (probe->streams || kind != ModelMemberKind::Skl))
+            (!probe->CompareNames() || kind != ModelMemberKind::Skl))
             return std::nullopt;
         return kind;
     }
@@ -877,6 +909,8 @@ std::expected<MountedModelInventory, vfs::VfsListingFailure> WalkScope(
         walker.output_bytes += sizeof(ScopeProbe);
         if (probe->streams)
             walker.output_bytes += sizeof(StreamTotals);
+        if (probe->arrays)
+            walker.output_bytes += sizeof(ArrayTotals);
         ++walker.items;
     }
     if (limits.maximum_total_output_bytes < walker.output_bytes ||
@@ -988,7 +1022,7 @@ std::expected<MountedModelInventory, ModelMemberError> InspectMountedModels(
 
 namespace
 {
-// The two reports must walk exactly the same source scopes, under the same
+// All reports must walk exactly the same source scopes, under the same
 // ceilings, with identical failure handling and no partial publication.
 template <typename Totals>
 auto InspectCoverage(
@@ -1008,6 +1042,8 @@ auto InspectCoverage(
             ScopeProbe local;
             if constexpr (std::is_same_v<Totals, StreamTotals>)
                 local.streams = &total;
+            else if constexpr (std::is_same_v<Totals, ArrayTotals>)
+                local.arrays = &total;
             const auto report = WalkScope(files, prefix, limits, &local, remaining);
             if (!report)
             {
@@ -1065,5 +1101,11 @@ ModelStreamResult InspectMountedModelStreams(
     const vfs::VirtualFileSystem& files, const ModelMemberDiscoveryLimits limits)
 {
     return InspectCoverage<StreamTotals>(files, limits);
+}
+
+ModelArrayResult InspectMountedModelArrays(
+    const vfs::VirtualFileSystem& files, const ModelMemberDiscoveryLimits limits)
+{
+    return InspectCoverage<ArrayTotals>(files, limits);
 }
 } // namespace omega::content

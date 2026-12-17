@@ -88,4 +88,9 @@ namespace omega::tool
 // Same borrowed-source ownership, CLI-thread output and exception contract;
 // emits only whole-source stream counts after the service's cohort checks.
 [[nodiscard]] int ModelStreamCoverage(const std::filesystem::path& source);
+
+// Same borrowed immutable source, CLI-thread output and exception contract;
+// owns bounded temporary output, with no ownership transfer or retained payload.
+// Emits only whole-source array counts after the service's cohort checks.
+[[nodiscard]] int ModelArrayCoverage(const std::filesystem::path& source);
 } // namespace omega::tool

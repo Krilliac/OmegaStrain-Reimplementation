@@ -60,6 +60,7 @@ void PrintUsage()
               << "  omega_tool common-model-inventory <source>\n"
               << "  omega_tool model-name-coverage <source>\n"
               << "  omega_tool model-stream-coverage <source>\n"
+              << "  omega_tool model-array-coverage <source>\n"
               << "  omega_tool vum-visual-inspect-file <path>\n"
               << "  omega_tool vum-visual-export-glb <path> --out-dir <dir>\n"
               << "  omega_tool pop-objects-inspect-file <path>\n"
@@ -420,7 +421,8 @@ int HogVerifyNestedTree(const std::filesystem::path& root)
 int RunMain(const int argc, char** argv)
 {
     const std::string_view command = argc >= 2 ? argv[1] : "";
-    if (command == "model-name-coverage" || command == "model-stream-coverage")
+    if (command == "model-name-coverage" || command == "model-stream-coverage" ||
+        command == "model-array-coverage")
     {
         if (argc != 3 || argv[2][0] == '\0')
         {
@@ -430,7 +432,9 @@ int RunMain(const int argc, char** argv)
         try
         {
             const auto inspect = command == "model-name-coverage"
-                ? omega::tool::ModelNameCoverage : omega::tool::ModelStreamCoverage;
+                ? omega::tool::ModelNameCoverage
+                : command == "model-stream-coverage"
+                    ? omega::tool::ModelStreamCoverage : omega::tool::ModelArrayCoverage;
             return inspect(std::filesystem::path(argv[2]));
         }
         catch (...)

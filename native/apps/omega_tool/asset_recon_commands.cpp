@@ -1288,6 +1288,19 @@ int ModelStreamCoverage(const std::filesystem::path& source)
         });
 }
 
+int ModelArrayCoverage(const std::filesystem::path& source)
+{
+    return RunModelCoverage<&content::GameDataService::InspectModelArrayCoverage>(
+        source, "model-array-coverage", [](const content::ModelArrayCoverage& counts) {
+            return std::format(
+                "{{\"schema_version\":1,\"status\":\"complete\",\"members\":{},"
+                "\"chunks\":{},\"paired\":{},\"plus_two\":{},\"level_pair\":{},"
+                "\"level_plus_two\":{},\"nondegenerate\":{}}}\n",
+                counts.members, counts.chunks, counts.paired, counts.plus_two,
+                counts.level_pair, counts.level_plus_two, counts.nondegenerate);
+        });
+}
+
 int IsoListLevels(const std::filesystem::path& iso_path)
 {
     if (iso_path.empty())

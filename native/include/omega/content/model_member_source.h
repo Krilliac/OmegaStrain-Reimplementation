@@ -215,6 +215,21 @@ struct ModelStreamCoverage
 
 using ModelStreamResult = std::expected<std::optional<ModelStreamCoverage>, ModelCoverageError>;
 
+struct ModelArrayCoverage
+{
+    std::uint64_t members = 0;
+    std::uint64_t chunks = 0;
+    std::uint64_t paired = 0;
+    std::uint64_t plus_two = 0;
+    std::uint64_t level_pair = 0;
+    std::uint64_t level_plus_two = 0;
+    std::uint64_t nondegenerate = 0;
+
+    bool operator==(const ModelArrayCoverage&) const = default;
+};
+
+using ModelArrayResult = std::expected<std::optional<ModelArrayCoverage>, ModelCoverageError>;
+
 // [any thread after Freeze; reentrant] Every scope gets its own tightened
 // limits under one 512 MiB read ceiling. An empty success withholds the
 // entire result for small cohorts. See docs/Model-Name-Coverage.md.
@@ -225,5 +240,11 @@ using ModelStreamResult = std::expected<std::optional<ModelStreamCoverage>, Mode
 // A length match is not a geometry decode. See docs/Model-Stream-Coverage.md
 // for the fixed starts, hard ceilings and all-or-nothing disclosure rule.
 [[nodiscard]] ModelStreamResult InspectMountedModelStreams(
+    const vfs::VirtualFileSystem& files, ModelMemberDiscoveryLimits limits = {});
+
+// [any thread after Freeze; reentrant] Compares bounded array shapes and
+// consecutive raw rows across the fixed corpus. An empty success suppresses
+// all counters. No individual array data or identities leave the adapter.
+[[nodiscard]] ModelArrayResult InspectMountedModelArrays(
     const vfs::VirtualFileSystem& files, ModelMemberDiscoveryLimits limits = {});
 } // namespace omega::content

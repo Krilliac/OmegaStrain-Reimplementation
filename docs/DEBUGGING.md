@@ -347,6 +347,22 @@ with count agreement. Small matching, nonmatching or direct-only cohorts
 suppress the entire result. Failure returns a fixed category on stderr.
 These bounded length checks establish no geometry or runtime behavior.
 
+To check equal-length inline arrays within complete first-byte stream walks,
+run the following in the same shell.
+
+```powershell
+& $tool model-array-coverage $env:OPENOMEGA_DATA_ROOT
+```
+
+The [array check contract](Model-Array-Coverage.md) specifies the exact JSON
+forms and predicates. Complete results count members, chunks and chunks with
+equal-length pairs, their plus-two relation, unique level-reader shape pairs,
+those pairs' plus-two relation and simultaneous nonzero area. Small observed
+combinations of predicate outcomes suppress the entire report, including denominators.
+The command accepts only one source argument, writes no files and returns
+fixed failure categories on stderr. These raw-array checks establish no
+coordinate roles, topology, skinning, pose, transform or character identity.
+
 The viewer captures above verify mounted diagnostic rendering. The earlier
 `--probe-only` command verifies headless loading. Original mission behavior, camera
 framing, character presentation and HUD fidelity require separate reference

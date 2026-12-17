@@ -486,6 +486,54 @@ for case in ("complete", "nonmatch", "single", "malformed"):
     stream_tree = (model_tree[0], [("GAMEDATA", ([], scope_nodes))])
     extract_tree(root / f"canary_stream_{case}_root", stream_tree)
     (root / f"canary_stream_{case}.iso").write_bytes(build_iso9660(stream_tree))
+
+# Model-Array-Coverage.md supplies the signed little-endian lanes, equal
+# length and secondary+2 rules. Model-Stream-Coverage.md supplies command
+# 0x69 (3x16), 0x65 (2x16), word padding and NOP framing. These chosen rows
+# have nonzero cross product (0, 0, 12) and determinant 30 at indices 0..2.
+array_pair = bytearray(struct.pack("<HBB", 0, 3, 0x69))
+array_pair.extend(struct.pack("<9h", 1, 2, 3, 4, 2, 3, 1, 6, 3))
+array_pair.extend(bytes(2))  # 18 inline bytes rounded to a word.
+array_pair.extend(struct.pack("<HBB", 0, 3, 0x65))
+array_pair.extend(struct.pack("<6h", 2, 3, 7, 3, 2, 9))
+# Satisfy the descriptor's four-block minimum as well as block alignment.
+array_pair.extend(bytes(max(64, (len(array_pair) + 15) & ~15) - len(array_pair)))
+array_positive = stream_skm([(bytes(array_pair), 1)])
+array_mixed = stream_skm([(bytes(array_pair), 1), (bytes(64), 1)])
+array_repeated = stream_skm([(bytes(array_pair), 1)] * 61)
+for case in ("complete", "cohort31", "single", "small_outcome", "empty",
+             "malformed", "missing_common", "missing_level", "limited"):
+    scope_nodes = []
+    for scope in coverage_scopes:
+        if (case == "missing_common" and scope == "COMMON") or (
+                case == "missing_level" and scope == "TRAINING"):
+            continue
+        members = [("CANARY_NOTICE.TXT", b"SECRET_PAYLOAD_TEXT")]
+        if scope == "TORONTO1" and case != "empty":
+            payload = array_mixed if case == "complete" else array_positive
+            count = 31 if case == "cohort31" else 32
+            models = [(f"CANARY_ARRAY_{index:02}.sKm", payload) for index in range(count)]
+            if case == "single":
+                models = [("CANARY_REPEATED.SKM", array_repeated)]
+            elif case == "small_outcome":
+                # Overall 33 members is sufficient, but this outcome has only one.
+                models.append(("CANARY_RARE.SKM", stream_no_match))
+            members.append(("CANARY_OUTER.HOG", make_hog([
+                ("CANARY_INNER.HOG", make_hog(models))])))
+            members += [("CANARY_BAD.SKL", b"SECRET_PAYLOAD_TEXT"),
+                        ("CANARY_BAD.SKA", b"SECRET_PAYLOAD_TEXT"),
+                        ("CANARY_BAD.SKM.TXT", b"SECRET_PAYLOAD_TEXT")]
+        if scope == "TRAINING" and case == "malformed":
+            members.append(("CANARY_BAD.SKM", b"SECRET_PAYLOAD_TEXT"))
+        if scope == "TRAINING" and case == "limited":
+            nested = make_hog([])
+            for _ in range(4):
+                nested = make_hog([("CANARY_NESTED.HOG", nested)])
+            members.append(("CANARY_LIMIT.HOG", nested))
+        scope_nodes.append((scope, (members, [])))
+    array_tree = (model_tree[0], [("GAMEDATA", ([], scope_nodes))])
+    extract_tree(root / f"canary_array_{case}_root", array_tree)
+    (root / f"canary_array_{case}.iso").write_bytes(build_iso9660(array_tree))
 ]=])
 
 execute_process(
@@ -1915,6 +1963,90 @@ execute_process(COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B -c "${stream_snapshot_co
 if(NOT stream_snapshot_rc STREQUAL "0" OR NOT stream_snapshot_err STREQUAL "" OR
    NOT stream_snapshot_after STREQUAL stream_snapshot_before)
     message(FATAL_ERROR "model-stream-coverage modified synthetic files or wrote an unsolicited report")
+endif()
+
+# Model-Array-Coverage.md: exact anonymous output through the same registered
+# omega_tool_asset_recon_process_contract CTest, for generated folders and ISO.
+function(assert_array_coverage expected_rc expected_out expected_err)
+    normalize_text(array_out "${array_out}")
+    normalize_text(array_err "${array_err}")
+    assert_no_canary("${array_out}${array_err}" "model-array-coverage streams")
+    if(NOT array_rc STREQUAL "${expected_rc}" OR
+       NOT array_out STREQUAL "${expected_out}" OR
+       NOT array_err STREQUAL "${expected_err}")
+        message(FATAL_ERROR "model-array-coverage closed output contract mismatch (rc=${array_rc}, expected=${expected_rc}; stdout=[${array_out}]; stderr=[${array_err}])")
+    endif()
+endfunction()
+
+function(check_array_coverage expected_rc expected_out expected_err)
+    execute_process(COMMAND "${OMEGA_TOOL_EXECUTABLE}" model-array-coverage ${ARGN}
+        RESULT_VARIABLE array_rc OUTPUT_VARIABLE array_out ERROR_VARIABLE array_err TIMEOUT 10)
+    assert_array_coverage("${expected_rc}" "${expected_out}" "${expected_err}")
+endfunction()
+
+execute_process(COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B -c "${stream_snapshot_code}" "${OMEGA_TEST_WORK_ROOT}"
+    RESULT_VARIABLE array_snapshot_rc OUTPUT_VARIABLE array_snapshot_before ERROR_VARIABLE array_snapshot_err TIMEOUT 15)
+if(NOT array_snapshot_rc STREQUAL "0" OR NOT array_snapshot_err STREQUAL "")
+    message(FATAL_ERROR "array coverage initial read-only snapshot failed")
+endif()
+
+set(array_complete "{\"schema_version\":1,\"status\":\"complete\",\"members\":32,\"chunks\":64,\"paired\":32,\"plus_two\":32,\"level_pair\":32,\"level_plus_two\":32,\"nondegenerate\":32}\n")
+set(array_nonmatch "{\"schema_version\":1,\"status\":\"complete\",\"members\":32,\"chunks\":32,\"paired\":0,\"plus_two\":0,\"level_pair\":0,\"level_plus_two\":0,\"nondegenerate\":0}\n")
+set(array_suppressed "{\"schema_version\":1,\"status\":\"suppressed\"}\n")
+foreach(array_form IN ITEMS "_root" ".iso")
+    check_array_coverage(0 "${array_complete}" ""
+        "${OMEGA_TEST_WORK_ROOT}/canary_array_complete${array_form}")
+    check_array_coverage(0 "${array_nonmatch}" ""
+        "${OMEGA_TEST_WORK_ROOT}/canary_stream_nonmatch${array_form}")
+    foreach(array_case IN ITEMS cohort31 single small_outcome empty)
+        check_array_coverage(0 "${array_suppressed}" ""
+            "${OMEGA_TEST_WORK_ROOT}/canary_array_${array_case}${array_form}")
+    endforeach()
+    # Repeat typed failures: no partial aggregates or unstable diagnostics.
+    foreach(array_repeat RANGE 1 2)
+        foreach(array_missing IN ITEMS missing_common missing_level)
+            check_array_coverage(2 "" "model-array-coverage [missing_scope]\n"
+                "${OMEGA_TEST_WORK_ROOT}/canary_array_${array_missing}${array_form}")
+        endforeach()
+        check_array_coverage(2 "" "model-array-coverage [incomplete]\n"
+            "${OMEGA_TEST_WORK_ROOT}/canary_array_malformed${array_form}")
+        check_array_coverage(2 "" "model-array-coverage [limit_exceeded]\n"
+            "${OMEGA_TEST_WORK_ROOT}/canary_array_limited${array_form}")
+    endforeach()
+endforeach()
+
+check_array_coverage(64 "" "model-array-coverage [invalid_args]\n")
+foreach(array_extra IN ITEMS CANARY_MODEL_SECRET --json --private-jsonl --scope --member --filter)
+    check_array_coverage(64 "" "model-array-coverage [invalid_args]\n"
+        "${OMEGA_TEST_WORK_ROOT}/canary_array_complete_root" "${array_extra}")
+endforeach()
+# Empty arguments must survive rather than being dropped by ARGN expansion.
+execute_process(COMMAND "${OMEGA_TOOL_EXECUTABLE}" model-array-coverage ""
+    RESULT_VARIABLE array_rc OUTPUT_VARIABLE array_out ERROR_VARIABLE array_err TIMEOUT 10)
+assert_array_coverage(64 "" "model-array-coverage [invalid_args]\n")
+foreach(array_repeat RANGE 1 2)
+    check_array_coverage(1 "" "model-array-coverage [unsafe_root]\n"
+        "${OMEGA_TEST_WORK_ROOT}/canary_ooscene_glb_out/../canary_array_complete_root")
+    check_array_coverage(1 "" "model-array-coverage [unsafe_root]\n"
+        "${OMEGA_TEST_WORK_ROOT}/canary_missing_array_root")
+    check_array_coverage(1 "" "model-array-coverage [unsafe_root]\n"
+        "${junc_dir}/nested_child/canary_game_junc.iso")
+    check_array_coverage(2 "" "model-array-coverage [mount_failed]\n"
+        "${OMEGA_TEST_WORK_ROOT}/canary_corrupt_secret.iso")
+endforeach()
+# unavailable requires allocation/exception injection and cannot be forced by
+# a deterministic source fixture. The core suite covers finer geometry rules.
+
+execute_process(COMMAND "${OMEGA_TOOL_EXECUTABLE}" common-model-inventory
+        "${OMEGA_TEST_WORK_ROOT}/canary_array_complete_root"
+    RESULT_VARIABLE array_rc OUTPUT_VARIABLE array_out ERROR_VARIABLE array_err TIMEOUT 10)
+assert_array_coverage(0 "${common_zero_expected}" "")
+
+execute_process(COMMAND "${OMEGA_PYTHON_EXECUTABLE}" -B -c "${stream_snapshot_code}" "${OMEGA_TEST_WORK_ROOT}"
+    RESULT_VARIABLE array_snapshot_rc OUTPUT_VARIABLE array_snapshot_after ERROR_VARIABLE array_snapshot_err TIMEOUT 15)
+if(NOT array_snapshot_rc STREQUAL "0" OR NOT array_snapshot_err STREQUAL "" OR
+   NOT array_snapshot_after STREQUAL array_snapshot_before)
+    message(FATAL_ERROR "model-array-coverage modified synthetic files or wrote an unsolicited report")
 endif()
 
 file(REMOVE_RECURSE "${OMEGA_TEST_WORK_ROOT}")

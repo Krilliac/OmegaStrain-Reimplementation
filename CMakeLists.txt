@@ -4415,6 +4415,17 @@ if(BUILD_TESTING)
     add_test(NAME omega_core_tests COMMAND omega_core_tests)
     set_tests_properties(omega_core_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(omega_model_stream_reader_tests native/tests/model_stream_reader_tests.cpp)
+    target_include_directories(omega_model_stream_reader_tests PRIVATE native/src/content)
+    if(MSVC)
+        target_compile_options(omega_model_stream_reader_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(omega_model_stream_reader_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME omega_model_stream_reader_tests COMMAND omega_model_stream_reader_tests)
+    set_tests_properties(omega_model_stream_reader_tests PROPERTIES TIMEOUT 5)
+
     add_executable(omega_cooked_asset_container_tests
         native/tests/cooked_asset_container_tests.cpp
     )
