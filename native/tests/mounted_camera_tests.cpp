@@ -263,6 +263,36 @@ void GeometryOwnsSources()
     CheckDistance(geometry, 2.0F, "owned opaque alpha and geometry survive source release",
         {0.5F, 0.0F, 0.0F}, {0.5F, 0.0F, 10.0F});
 }
+void VisualRange()
+{
+    const std::array<std::uint8_t, 4> solid{0U, 0U, 0U, 255U};
+    const std::array<Surface, 1> surfaces{{{{1U, 1U, solid}}}};
+    const auto compact = MountedCameraGeometry::Build(std::array{Face(4.0F)}, surfaces, 1U);
+    Check(!compact.empty() && compact.FarPlane({}, 400.0F) == 400.0F &&
+              MountedCameraGeometry{}.FarPlane({500.0F, 0.0F, 0.0F}, 400.0F) == 400.0F,
+        "small scenes and missing visual geometry retain the existing range");
+    Check(compact.FarPlane({0.0F, 0.0F, 454.0F}, 400.0F) == 800.0F &&
+              compact.FarPlane({0.0F, 0.0F, 904.0F}, 400.0F) == 1600.0F,
+        "an inspection camera beyond the scene can still see the surface");
+    Check(compact.FarPlane({0.0F, 0.0F, 404.0F}, 400.0F) == 800.0F &&
+              compact.FarPlane({0.0F, 0.0F, 404.0F}, 1300.0F) == 1300.0F,
+        "clip margin covers a boundary face and never shrinks a larger requested range");
+    const auto far = MountedCameraGeometry::Build(
+        std::array{Face(-350.0F), Face(350.0F)}, surfaces, 1U);
+    Check(!far.empty() && far.FarPlane({}, 400.0F) == 800.0F &&
+              far.FarPlane({-1.0F, 1.0F, 349.0F}, 400.0F) == 800.0F &&
+              far.FarPlane({0.0F, 0.0F, -349.0F}, 400.0F) == 800.0F,
+        "the visual diagonal keeps the depth range stable throughout a large level");
+    Check(far.FarPlane({600.0F, 0.0F, 0.0F}, 400.0F) == 1600.0F,
+        "diagonal coverage includes separation on more than one axis");
+    const auto huge = std::numeric_limits<float>::max();
+    Check(far.FarPlane({-huge, huge, -huge}, 400.0F) == 6400.0F &&
+              far.FarPlane({0.0F, std::numeric_limits<float>::infinity(), 0.0F}, 400.0F) == 400.0F &&
+              far.FarPlane({}, 0.0F) == 0.0F &&
+              std::isnan(far.FarPlane({}, std::numeric_limits<float>::quiet_NaN())),
+        "extreme finite distances are bounded and invalid projection inputs remain invalid");
+}
+
 } // namespace
 
 int main()
@@ -273,6 +303,7 @@ int main()
     GeometryInvalidInputsAndBounds();
     VisualFollowArm();
     GeometryOwnsSources();
+    VisualRange();
     if (failures != 0)
         return EXIT_FAILURE;
     std::cout << "mounted camera tests passed\n";

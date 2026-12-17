@@ -6130,7 +6130,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
 
     // Build initial camera and draw list atomically before committing.
     const auto view_to_clip = runtime::PerspectiveProjection(
-        sandbox.fov_radians, sandbox.aspect_ratio, sandbox.near_plane, sandbox.far_plane);
+        sandbox.fov_radians, sandbox.aspect_ratio, sandbox.near_plane,
+        sandbox.camera_geometry.FarPlane(follow_eye, sandbox.far_plane));
     const auto world_to_view = runtime::LookAtViewMatrix(
         follow_eye, follow_target, asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F});
     if (!view_to_clip || !world_to_view)
@@ -14801,8 +14802,6 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         return std::unexpected(std::string{"3D sandbox is not active"});
     Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
 
-    const auto view_to_clip = runtime::PerspectiveProjection(
-        sandbox.fov_radians, sandbox.aspect_ratio, sandbox.near_plane, sandbox.far_plane);
     std::optional<asset::Matrix4x4IR> world_to_view;
     asset::Float3IR resolved_eye = sandbox.active_camera_eye;
     bool resolved_clipped = false;
@@ -14827,6 +14826,9 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         resolved_clipped = false;
         world_to_view = SandboxFreeFlyViewMatrix(sandbox.free_fly_pose);
     }
+    const auto view_to_clip = runtime::PerspectiveProjection(
+        sandbox.fov_radians, sandbox.aspect_ratio, sandbox.near_plane,
+        sandbox.camera_geometry.FarPlane(resolved_eye, sandbox.far_plane));
     if (!view_to_clip || !world_to_view)
     {
         return std::unexpected(

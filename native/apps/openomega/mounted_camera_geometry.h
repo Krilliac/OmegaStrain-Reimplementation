@@ -139,6 +139,32 @@ public:
 
     [[nodiscard]] bool empty() const noexcept { return geometry_.empty(); }
 
+    // [any thread, immutable] Cover the diagonal of the indexed visual
+    // bounds, extended to include an inspection camera outside the scene.
+    // Range stays constant inside the bounds. Coarse steps avoid changing
+    // depth precision for every small camera movement. Preserve the floor
+    // for a small or unavailable scene and limit the extra depth range.
+    [[nodiscard]] float FarPlane(const Point& eye, const float minimum) const noexcept
+    {
+        const auto box = geometry_.bounds();
+        if (!box || !std::isfinite(minimum) || minimum <= 0.0F ||
+            !std::isfinite(eye.x) || !std::isfinite(eye.y) || !std::isfinite(eye.z))
+            return minimum;
+        const auto span = [](const double lo, const double hi, const double camera) {
+            return std::max(hi, camera) - std::min(lo, camera);
+        };
+        const auto dx = span(box->minimum.x, box->maximum.x, eye.x);
+        const auto dy = span(box->minimum.y, box->maximum.y, eye.y);
+        const auto dz = span(box->minimum.z, box->maximum.z, eye.z);
+        // Widen before subtracting finite, potentially opposite float
+        // extremes. Reserve one percent to keep edge faces inside the clip.
+        const double squared = (dx * dx + dy * dy + dz * dz) * 1.01 * 1.01;
+        for (const float limit : {minimum, 800.0F, 1600.0F, 3200.0F})
+            if (limit >= minimum && static_cast<double>(limit) * limit >= squared)
+                return limit;
+        return std::max(minimum, 6400.0F);
+    }
+
     [[nodiscard]] bool IsCutout(std::size_t slot) const noexcept
     {
         return slot < masks_.size() && !masks_[slot].alpha.empty();

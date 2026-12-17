@@ -168,6 +168,15 @@ void TestGridParityAgainstBruteForce()
               bvh.max_depth_reached() > 0U,
         "BVH builds multi-level tree over terrain grid");
 
+    const auto bounds = bvh.bounds();
+    Check(bounds && bounds->minimum.x == 0.0F && bounds->minimum.y == 0.0F &&
+              bounds->maximum.x == 24.0F && bounds->maximum.y == 24.0F &&
+              std::all_of(tris.begin(), tris.end(), [&](const CollisionTriangle& tri) {
+                  return std::min({tri.a.z, tri.b.z, tri.c.z}) >= bounds->minimum.z &&
+                      std::max({tri.a.z, tri.b.z, tri.c.z}) <= bounds->maximum.z;
+              }),
+        "root bounds cover the entire grid including both child subtrees");
+
     // 40 deterministic AABB overlap queries -> 100% agreement with brute force.
     std::vector<std::uint32_t> bvh_hits;
     bool all_aabb_match = true;
@@ -337,6 +346,7 @@ void TestEdgeCasesSpatialMeshAndValidation()
         Check(empty_bvh.has_value() && empty_bvh->empty(), "empty triangle span builds empty BVH");
         if (empty_bvh)
         {
+            Check(!empty_bvh->bounds(), "an empty BVH has no world bounds");
             std::vector<std::uint32_t> hits{1U, 2U};
             empty_bvh->QueryAabb({0.0F, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F}, hits);
             Check(hits.empty(), "empty BVH QueryAabb clears output");
@@ -359,6 +369,10 @@ void TestEdgeCasesSpatialMeshAndValidation()
             "BuildSpatialBvh(SpatialMeshIR) builds cleanly");
         if (built)
         {
+            const auto bounds = built->bounds();
+            Check(bounds && bounds->minimum == Float3IR{0.0F, 0.0F, 0.0F} &&
+                      bounds->maximum == Float3IR{2.0F, 2.0F, 0.0F},
+                "the BVH root covers the indexed triangle");
             // Direct hit from above -> normal points +Z, distance = 5.
             const auto hit = built->Raycast({0.5F, 0.5F, 5.0F}, {0.0F, 0.0F, -2.0F}, 10.0F);
             Check(hit.has_value() && Near(hit->distance, 5.0F) && hit->triangle_index == 0U &&

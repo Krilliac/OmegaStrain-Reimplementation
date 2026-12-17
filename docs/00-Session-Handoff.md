@@ -3325,3 +3325,19 @@ Run `omega_3d_sandbox_app_tests`. The private walk comparison checks
 ground contact, visibility and position every five steps. MINSK and
 CHECHNYA retained their earlier directions and fell short of the full
 distance threshold. These tests do not establish authored starts.
+
+## W57 · Distant scenery and inspection cameras
+
+The fixed 400-unit far plane clipped mounted scenery and could leave an
+elevated view empty. The initial and subsequent camera matrices now use
+the diagonal of the visual BVH bounds expanded to include the eye. The
+range reserves a one-percent margin and steps from 400 to 800, 1,600,
+3,200 or 6,400 units. The original minimum remains for a small scene or
+an unavailable visual index. Movement, collision, the near plane and the
+save fingerprint are unchanged. See E-0200.
+
+Run `omega_spatial_bvh_tests`, `omega_mounted_camera_tests` and
+`omega_3d_sandbox_app_tests`. The local GPU checks compare covered
+pixels at fixed poses by rendering with two clear colors. Matching
+coverage does not imply equal depth precision or identical shading.
+The chosen limits are specific to the PC viewer.

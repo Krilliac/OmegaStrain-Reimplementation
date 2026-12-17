@@ -198,6 +198,11 @@ Only the automatic starting direction can change during this second
 check. Explicit scene placements and restored camera angles keep their
 own settings. The viewer can still start on a narrow ledge or near a wall.
 
+The mounted viewer adjusts how far you can see based on the visual map
+bounds. When you fly outside those bounds, the range can increase in
+steps up to 6,400 units. Flying farther can still put the map out of view.
+The adjustment leaves the field of view and the near clipping plane alone.
+
 The mounted briefing selection is a preview. When persistence is available,
 diagnostic scores and checkpoint masks for recognized levels follow the active
 level's stable slot. Existing standalone progress stays at slot 0. Unknown level

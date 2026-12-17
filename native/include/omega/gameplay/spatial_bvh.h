@@ -99,6 +99,14 @@ public:
     [[nodiscard]] std::size_t triangle_count() const noexcept { return triangles_.size(); }
     [[nodiscard]] std::size_t node_count() const noexcept { return nodes_.size(); }
     [[nodiscard]] std::uint32_t max_depth_reached() const noexcept { return max_depth_reached_; }
+    // [any thread, immutable] Return the root bounds by value. A tree with
+    // no indexed triangles has no spatial extent.
+    [[nodiscard]] std::optional<SpatialBvhAabb> bounds() const noexcept
+    {
+        if (nodes_.empty())
+            return std::nullopt;
+        return nodes_.front().bounds;
+    }
     [[nodiscard]] std::span<const CollisionTriangle> triangles() const noexcept
     {
         return triangles_;
