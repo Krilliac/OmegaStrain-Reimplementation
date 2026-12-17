@@ -47,8 +47,16 @@ def wait_for_port_file(
             raise AssertionError(
                 f"host exited early rc={host_proc.returncode} out={out!r} err={err!r}"
             )
-        if port_file.exists():
+        try:
             text = port_file.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            pass
+        except PermissionError:
+            # Windows can briefly deny the first open as the file appears.
+            # Keep polling the host under the same deadline and range checks.
+            if os.name != "nt":
+                raise
+        else:
             if text.isdigit():
                 port = int(text)
                 if 1 <= port <= 65535:
