@@ -19,8 +19,10 @@ namespace omega::retail
 {
 namespace
 {
-// The GOB record class marker: every placement record starts with this word.
-constexpr std::uint32_t kRecordClass = 12U;
+// Default leading record tag and inclusive upper bound for per-section record
+// tag words (1..64) in the provisional structural section-delimiter contract.
+constexpr std::uint32_t kDefaultRecordTag = 12U;
+constexpr std::uint32_t kMaximumSectionRecordTag = 64U;
 // A record's model name length bound (project safety limit); also bounds the
 // search.
 constexpr std::size_t kMaximumNameBytes = 48U;
@@ -277,6 +279,107 @@ struct PopLayout
     return {};
 }
 
+struct ParsedNpcRecord
+{
+    std::uint32_t id = 0U;
+    std::size_t model_length = 0U;
+    std::size_t position_offset = 0U;
+    asset::Float3IR position;
+};
+
+struct ParsedNavRecord
+{
+    std::uint32_t id = 0U;
+    std::uint32_t link_count = 0U;
+    std::size_t links_end_offset = 0U;
+    asset::Float3IR position;
+};
+
+[[nodiscard]] std::optional<ParsedNpcRecord> TryParseNpcRecord(
+    const std::span<const std::byte> body, const std::size_t offset) noexcept
+{
+    if (offset > body.size() || body.size() - offset < 12U)
+        return std::nullopt;
+    const std::uint32_t id = ReadU32(body, offset + 4U).value_or(0U);
+    const auto model_length = ReadModelNameLength(body, offset + 8U);
+    if (id == 0U || id >= 0x10000000U || !model_length)
+        return std::nullopt;
+    const std::size_t position_offset =
+        offset + Align4(8U + *model_length + 1U) + kParamsBytesBeforePosition;
+    const auto x = ReadF32(body, position_offset);
+    const auto y = ReadF32(body, position_offset + 4U);
+    const auto z = ReadF32(body, position_offset + 8U);
+    if (!x || !y || !z || !IsFiniteCoordinate(*x) || !IsFiniteCoordinate(*y) ||
+        !IsFiniteCoordinate(*z))
+    {
+        return std::nullopt;
+    }
+    return ParsedNpcRecord{
+        .id = id,
+        .model_length = *model_length,
+        .position_offset = position_offset,
+        .position = asset::Float3IR{.x = *x, .y = *y, .z = *z},
+    };
+}
+
+[[nodiscard]] std::uint32_t ResolveNpcSectionRecordTag(
+    const std::span<const std::byte> body) noexcept
+{
+    const auto first = ReadU32(body, 0U);
+    if (first && *first >= 1U && *first <= kMaximumSectionRecordTag &&
+        TryParseNpcRecord(body, 0U).has_value())
+    {
+        return *first;
+    }
+    return kDefaultRecordTag;
+}
+
+[[nodiscard]] std::optional<ParsedNavRecord> TryParseNavRecord(
+    const std::span<const std::byte> body, const std::size_t offset,
+    const std::uint32_t nav_node_count) noexcept
+{
+    if (offset > body.size() || body.size() - offset < kNavNodeLinkCountOffset + 4U)
+        return std::nullopt;
+    const std::uint32_t id = ReadU32(body, offset + 4U).value_or(0U);
+    const auto x = ReadF32(body, offset + kNavNodePositionOffset);
+    const auto y = ReadF32(body, offset + kNavNodePositionOffset + 4U);
+    const auto z = ReadF32(body, offset + kNavNodePositionOffset + 8U);
+    const auto link_count = ReadU32(body, offset + kNavNodeLinkCountOffset);
+    if (id == 0U || !x || !y || !z || !IsNavCoordinate(*x) || !IsNavCoordinate(*y) ||
+        !IsNavCoordinate(*z) || !link_count || *link_count > kMaximumNavLinks)
+    {
+        return std::nullopt;
+    }
+
+    std::size_t link_offset = offset + kNavNodeLinkCountOffset + 4U;
+    for (std::uint32_t link = 0U; link < *link_count; ++link)
+    {
+        const auto neighbor = ReadU32(body, link_offset);
+        const auto weight = ReadU32(body, link_offset + 4U);
+        if (!neighbor || !weight || *neighbor >= nav_node_count)
+            return std::nullopt;
+        link_offset += 8U;
+    }
+    return ParsedNavRecord{
+        .id = id,
+        .link_count = *link_count,
+        .links_end_offset = link_offset,
+        .position = asset::Float3IR{.x = *x, .y = *y, .z = *z},
+    };
+}
+
+[[nodiscard]] std::uint32_t ResolveNavSectionRecordTag(
+    const std::span<const std::byte> body, const std::uint32_t nav_node_count) noexcept
+{
+    const auto first = ReadU32(body, 0U);
+    if (first && *first >= 1U && *first <= kMaximumSectionRecordTag &&
+        TryParseNavRecord(body, 0U, nav_node_count).has_value())
+    {
+        return *first;
+    }
+    return kDefaultRecordTag;
+}
+
 [[nodiscard]] asset::DecodeResult<void> PreflightNpcSection(
     const std::span<const std::byte> pop_bytes, PopLayout& layout,
     const asset::DecodeLimits& limits)
@@ -292,54 +395,44 @@ struct PopLayout
     if (body_begin >= body_end)
         return {};
     const std::span<const std::byte> body = pop_bytes.subspan(body_begin, body_end - body_begin);
+    const std::uint32_t section_record_tag = ResolveNpcSectionRecordTag(body);
 
-    // Walk records: split on the class delimiter, and retain only records that
-    // carry a valid model name and finite position. Variant records remain
-    // fail-soft, but a valid record that exceeds a caller budget fails closed.
+    // Walk records: split on the resolved section record tag, and retain only
+    // records that carry a valid model name and finite position. Variant
+    // records remain fail-soft, but a valid record that exceeds a caller budget
+    // fails closed.
     std::size_t i = 0U;
     while (i <= body.size() && body.size() - i >= 4U)
     {
-        if (ReadU32(body, i).value_or(0U) != kRecordClass)
+        if (ReadU32(body, i).value_or(0U) != section_record_tag)
         {
             i += 4U;
             continue;
         }
-        const std::uint32_t id = ReadU32(body, i + 4U).value_or(0U);
-        const auto model_length = ReadModelNameLength(body, i + 8U);
-        if (id == 0U || id >= 0x10000000U || !model_length)
+        const auto parsed = TryParseNpcRecord(body, i);
+        if (!parsed)
         {
             i += 4U;
             continue;
         }
-        const std::size_t position_offset =
-            i + Align4(8U + *model_length + 1U) + kParamsBytesBeforePosition;
-        const auto x = ReadF32(body, position_offset);
-        const auto y = ReadF32(body, position_offset + 4U);
-        const auto z = ReadF32(body, position_offset + 8U);
-        if (!x || !y || !z || !IsFiniteCoordinate(*x) || !IsFiniteCoordinate(*y) ||
-            !IsFiniteCoordinate(*z))
-        {
-            i += 4U;
-            continue;
-        }
-        if (*model_length > limits.maximum_string_bytes)
+        if (parsed->model_length > limits.maximum_string_bytes)
             return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
                                          "POP model name exceeds the decoder string limit",
                                          body_begin + i + 8U));
 
-        auto charged = ChargeNpc(layout, *model_length, limits, body_begin + i);
+        auto charged = ChargeNpc(layout, parsed->model_length, limits, body_begin + i);
         if (!charged)
             return std::unexpected(charged.error());
         layout.npc_spawns.push_back(NpcLayout{
-            .id = id,
+            .id = parsed->id,
             .model_offset = body_begin + i + 8U,
-            .model_length = *model_length,
-            .position = asset::Float3IR{.x = *x, .y = *y, .z = *z},
+            .model_length = parsed->model_length,
+            .position = parsed->position,
         });
 
-        std::size_t next = position_offset + 12U;
+        std::size_t next = parsed->position_offset + 12U;
         while (next <= body.size() && body.size() - next >= 4U &&
-               ReadU32(body, next).value_or(0U) != kRecordClass)
+               ReadU32(body, next).value_or(0U) != section_record_tag)
         {
             next += 4U;
         }
@@ -362,41 +455,19 @@ struct PopLayout
     if (body_begin >= body_end)
         return {};
     const std::span<const std::byte> body = pop_bytes.subspan(body_begin, body_end - body_begin);
+    const std::uint32_t section_record_tag =
+        ResolveNavSectionRecordTag(body, layout.nav_node_count);
 
     std::size_t i = 0U;
     while (i <= body.size() && body.size() - i >= 4U)
     {
-        if (ReadU32(body, i).value_or(0U) != kRecordClass)
+        if (ReadU32(body, i).value_or(0U) != section_record_tag)
         {
             i += 4U;
             continue;
         }
-        const std::uint32_t id = ReadU32(body, i + 4U).value_or(0U);
-        const auto x = ReadF32(body, i + kNavNodePositionOffset);
-        const auto y = ReadF32(body, i + kNavNodePositionOffset + 4U);
-        const auto z = ReadF32(body, i + kNavNodePositionOffset + 8U);
-        const auto link_count = ReadU32(body, i + kNavNodeLinkCountOffset);
-        if (id == 0U || !x || !y || !z || !IsNavCoordinate(*x) || !IsNavCoordinate(*y) ||
-            !IsNavCoordinate(*z) || !link_count || *link_count > kMaximumNavLinks)
-        {
-            i += 4U;
-            continue;
-        }
-
-        std::size_t link_offset = i + kNavNodeLinkCountOffset + 4U;
-        bool links_valid = true;
-        for (std::uint32_t link = 0U; link < *link_count; ++link)
-        {
-            const auto neighbor = ReadU32(body, link_offset);
-            const auto weight = ReadU32(body, link_offset + 4U);
-            if (!neighbor || !weight || *neighbor >= layout.nav_node_count)
-            {
-                links_valid = false;
-                break;
-            }
-            link_offset += 8U;
-        }
-        if (!links_valid)
+        const auto parsed = TryParseNavRecord(body, i, layout.nav_node_count);
+        if (!parsed)
         {
             i += 4U;
             continue;
@@ -406,19 +477,19 @@ struct PopLayout
         if (layout.nav_nodes.size() >= layout.nav_node_count)
             return {};
 
-        auto charged = ChargeNavNode(layout, *link_count, limits, body_begin + i);
+        auto charged = ChargeNavNode(layout, parsed->link_count, limits, body_begin + i);
         if (!charged)
             return std::unexpected(charged.error());
         layout.nav_nodes.push_back(NavNodeLayout{
-            .id = id,
+            .id = parsed->id,
             .links_offset = body_begin + i + kNavNodeLinkCountOffset + 4U,
-            .link_count = *link_count,
-            .position = asset::Float3IR{.x = *x, .y = *y, .z = *z},
+            .link_count = parsed->link_count,
+            .position = parsed->position,
         });
 
-        std::size_t next = link_offset;
+        std::size_t next = parsed->links_end_offset;
         while (next <= body.size() && body.size() - next >= 4U &&
-               ReadU32(body, next).value_or(0U) != kRecordClass)
+               ReadU32(body, next).value_or(0U) != section_record_tag)
         {
             next += 4U;
         }

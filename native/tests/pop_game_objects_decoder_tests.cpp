@@ -53,14 +53,15 @@ void AppendCStr(std::vector<std::byte>& bytes, const std::string_view value)
     bytes.push_back(std::byte{0});
 }
 
-// Appends one NPC record at the current end of `body`: class + id + model name +
-// three parameter words + position + a short orientation tail. `body_base` is the
-// offset of `body[0]` so the record aligns exactly as the decoder expects.
-void AppendNpcRecord(std::vector<std::byte>& body, const std::uint32_t id,
-    const std::string_view model, const float x, const float y, const float z)
+// Appends one NPC record at the current end of `body`: record tag + id + model name +
+// three parameter words + position + a short orientation tail. `record_start` aligns
+// from the beginning of the record so the decoder resolves the position offset cleanly.
+void AppendNpcRecord(std::vector<std::byte>& body, const std::uint32_t record_tag,
+    const std::uint32_t id, const std::string_view model, const float x, const float y,
+    const float z)
 {
     const std::size_t record_start = body.size();
-    AppendU32(body, 12U); // class
+    AppendU32(body, record_tag); // section record tag
     AppendU32(body, id);
     AppendCStr(body, model);
     while (((body.size() - record_start) % 4U) != 0U) // align4 from record start
@@ -73,6 +74,12 @@ void AppendNpcRecord(std::vector<std::byte>& body, const std::uint32_t id,
     AppendF32(body, z);
     for (int i = 0; i < 4; ++i) // orientation tail
         AppendF32(body, i == 3 ? 1.0F : 0.0F);
+}
+
+void AppendNpcRecord(std::vector<std::byte>& body, const std::uint32_t id,
+    const std::string_view model, const float x, const float y, const float z)
+{
+    AppendNpcRecord(body, 12U, id, model, x, y, z);
 }
 
 [[nodiscard]] std::vector<std::byte> BuildSyntheticPop(
@@ -95,14 +102,14 @@ void AppendNpcRecord(std::vector<std::byte>& body, const std::uint32_t id,
     return pop;
 }
 
-// Appends one NOD nav-node record: class + id + two fields + position(3 f32) +
+// Appends one NOD nav-node record: record tag + id + two fields + position(3 f32) +
 // a 6-word transform + link_count + (neighbor,weight) pairs -- the fixed layout
 // the decoder walks (link_count lands at record+52).
-void AppendNodRecord(std::vector<std::byte>& body, const std::uint32_t id,
-    const float x, const float y, const float z,
+void AppendNodRecord(std::vector<std::byte>& body, const std::uint32_t record_tag,
+    const std::uint32_t id, const float x, const float y, const float z,
     const std::vector<std::pair<std::uint32_t, std::uint32_t>>& links)
 {
-    AppendU32(body, 12U); // class
+    AppendU32(body, record_tag); // section record tag
     AppendU32(body, id);
     AppendU32(body, 0U); // field_a
     AppendU32(body, 0U); // field_b
@@ -117,6 +124,13 @@ void AppendNodRecord(std::vector<std::byte>& body, const std::uint32_t id,
         AppendU32(body, link.first);  // neighbor index
         AppendU32(body, link.second); // weight
     }
+}
+
+void AppendNodRecord(std::vector<std::byte>& body, const std::uint32_t id,
+    const float x, const float y, const float z,
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>>& links)
+{
+    AppendNodRecord(body, 12U, id, x, y, z, links);
 }
 
 // A POP whose NOD: section carries `nod_body` and is terminated by GEN: (the
@@ -421,6 +435,230 @@ int main()
         --limits.maximum_output_bytes;
         CheckLimitExceeded(DecodePopGameObjects(empty, limits),
                            "empty POP rejects a tight root output budget");
+    }
+
+    // Per-section record tags in 1..64 generalize both NPC: and NOD: decoding beyond 12U.
+    {
+        struct TagPair
+        {
+            std::uint32_t npc_tag;
+            std::uint32_t nod_tag;
+        };
+        constexpr TagPair kNonDefaultTagPairs[] = {
+            {7U, 25U},
+            {25U, 7U},
+            {1U, 64U},
+        };
+        for (const auto& pair : kNonDefaultTagPairs)
+        {
+            std::vector<std::byte> npc_body;
+            AppendNpcRecord(npc_body, pair.npc_tag, 0x1101U, "sentry_a.mdl", 11.5F, -22.25F,
+                            33.75F);
+            AppendNpcRecord(npc_body, pair.npc_tag, 0x1102U, "sentry_b.mdl", -4.0F, 5.5F, -6.25F);
+
+            std::vector<std::byte> nod_body;
+            AppendNodRecord(nod_body, pair.nod_tag, 0x3001U, 12.0F, -3.5F, 8.25F,
+                            {{1U, 4U}, {0U, 1U}});
+            AppendNodRecord(nod_body, pair.nod_tag, 0x3002U, -9.0F, 14.5F, -1.75F, {{0U, 2U}});
+
+            const auto pop = BuildSyntheticPopWithObjects(npc_body, 2U, nod_body, 2U, 1U);
+            const auto decoded = DecodePopGameObjects(pop);
+            Check(decoded.has_value(), "non-12 section record tags decode");
+            if (decoded)
+            {
+                Check(decoded->npc_section_count == 2U && decoded->nav_node_count == 2U &&
+                          decoded->hotbox_count == 1U,
+                      "non-12 section counts preserved");
+                Check(decoded->npc_spawns.size() == 2U, "non-12 NPC spawns count");
+                if (decoded->npc_spawns.size() == 2U)
+                {
+                    const auto& s0 = decoded->npc_spawns[0];
+                    const auto& s1 = decoded->npc_spawns[1];
+                    Check(s0.id == 0x1101U && s0.model == "sentry_a.mdl" &&
+                              s0.position.x == 11.5F && s0.position.y == -22.25F &&
+                              s0.position.z == 33.75F,
+                          "non-12 first NPC spawn exact fields");
+                    Check(s1.id == 0x1102U && s1.model == "sentry_b.mdl" &&
+                              s1.position.x == -4.0F && s1.position.y == 5.5F &&
+                              s1.position.z == -6.25F,
+                          "non-12 second NPC spawn exact fields");
+                }
+
+                Check(decoded->nav_nodes.size() == 2U, "non-12 NOD nav nodes count");
+                if (decoded->nav_nodes.size() == 2U)
+                {
+                    const auto& n0 = decoded->nav_nodes[0];
+                    const auto& n1 = decoded->nav_nodes[1];
+                    Check(n0.id == 0x3001U && n0.position.x == 12.0F && n0.position.y == -3.5F &&
+                              n0.position.z == 8.25F && n0.links.size() == 2U &&
+                              n0.links[0].neighbor == 1U && n0.links[0].weight == 4U &&
+                              n0.links[1].neighbor == 0U && n0.links[1].weight == 1U,
+                          "non-12 first nav node exact fields and links");
+                    Check(n1.id == 0x3002U && n1.position.x == -9.0F && n1.position.y == 14.5F &&
+                              n1.position.z == -1.75F && n1.links.size() == 1U &&
+                              n1.links[0].neighbor == 0U && n1.links[0].weight == 2U,
+                          "non-12 second nav node exact fields and links");
+                }
+            }
+        }
+    }
+
+    // Interleaved junk words, unrelated-tag records, and invalid matching-tag records are skipped.
+    {
+        std::vector<std::byte> npc_body;
+        AppendNpcRecord(npc_body, 7U, 0x1201U, "lead_npc.mdl", 1.0F, 2.0F, 3.0F);
+        AppendU32(npc_body, 0xCAFEBABEU);
+        AppendU32(npc_body, 0x12345678U);
+        AppendNpcRecord(npc_body, 12U, 0x1202U, "other_tag.mdl", 4.0F, 5.0F, 6.0F);
+        AppendU32(npc_body, 7U); // matching tag word with invalid body
+        AppendU32(npc_body, 0U);
+        AppendU32(npc_body, 0U);
+        AppendNpcRecord(npc_body, 7U, 0x1203U, "tail_npc.mdl", 7.0F, 8.0F, 9.0F);
+
+        std::vector<std::byte> nod_body;
+        AppendNodRecord(nod_body, 25U, 0x3101U, 2.0F, 3.0F, 4.0F, {{1U, 5U}});
+        AppendU32(nod_body, 0xDEAD0001U);
+        AppendNodRecord(nod_body, 12U, 0x3102U, 5.0F, 6.0F, 7.0F, {{0U, 2U}});
+        AppendU32(nod_body, 25U); // matching tag word with invalid body
+        AppendU32(nod_body, 0U);
+        AppendNodRecord(nod_body, 25U, 0x3103U, 8.0F, 9.0F, 10.0F, {{0U, 3U}});
+
+        const auto pop = BuildSyntheticPopWithObjects(npc_body, 2U, nod_body, 4U, 0U);
+        const auto decoded = DecodePopGameObjects(pop);
+        Check(decoded.has_value(), "mixed-tag sections decode cleanly");
+        if (decoded)
+        {
+            Check(decoded->npc_spawns.size() == 2U,
+                  "NPC section skips junk, unrelated tags, and invalid matching-tag records");
+            if (decoded->npc_spawns.size() == 2U)
+            {
+                Check(decoded->npc_spawns[0].id == 0x1201U &&
+                          decoded->npc_spawns[0].model == "lead_npc.mdl" &&
+                          decoded->npc_spawns[1].id == 0x1203U &&
+                          decoded->npc_spawns[1].model == "tail_npc.mdl",
+                      "surviving NPC spawns match the section tag");
+            }
+            Check(decoded->nav_nodes.size() == 2U,
+                  "NOD section skips junk, unrelated tags, and invalid matching-tag records");
+            if (decoded->nav_nodes.size() == 2U)
+            {
+                Check(decoded->nav_nodes[0].id == 0x3101U &&
+                          decoded->nav_nodes[0].links.size() == 1U &&
+                          decoded->nav_nodes[0].links[0].neighbor == 1U &&
+                          decoded->nav_nodes[0].links[0].weight == 5U &&
+                          decoded->nav_nodes[1].id == 0x3103U &&
+                          decoded->nav_nodes[1].links.size() == 1U &&
+                          decoded->nav_nodes[1].links[0].neighbor == 0U &&
+                          decoded->nav_nodes[1].links[0].weight == 3U,
+                      "surviving NOD nav nodes match the section tag");
+            }
+        }
+    }
+
+    // Leading in-range word followed by an invalid record body falls back cleanly to 12U.
+    {
+        std::vector<std::byte> npc_body;
+        AppendU32(npc_body, 9U);
+        AppendU32(npc_body, 0U); // invalid NPC id
+        AppendU32(npc_body, 0U); // NUL name
+        AppendNpcRecord(npc_body, 12U, 0x1301U, "fallback_npc.mdl", 1.5F, 2.5F, 3.5F);
+
+        std::vector<std::byte> nod_body;
+        AppendU32(nod_body, 9U);
+        for (int pad = 0; pad < 13; ++pad)
+            AppendU32(nod_body, 0U); // invalid NOD id / zero link_count
+        AppendNodRecord(nod_body, 12U, 0x3201U, -1.5F, 2.5F, -3.5F, {{0U, 7U}});
+
+        const auto pop = BuildSyntheticPopWithObjects(npc_body, 1U, nod_body, 2U, 0U);
+        const auto decoded = DecodePopGameObjects(pop);
+        Check(decoded.has_value(), "leading junk word fallback to 12U succeeds");
+        if (decoded)
+        {
+            Check(decoded->npc_spawns.size() == 1U && decoded->npc_spawns[0].id == 0x1301U &&
+                      decoded->npc_spawns[0].model == "fallback_npc.mdl" &&
+                      decoded->npc_spawns[0].position.x == 1.5F &&
+                      decoded->npc_spawns[0].position.y == 2.5F &&
+                      decoded->npc_spawns[0].position.z == 3.5F,
+                  "NPC fallback decodes following 12U record");
+            Check(decoded->nav_nodes.size() == 1U && decoded->nav_nodes[0].id == 0x3201U &&
+                      decoded->nav_nodes[0].position.x == -1.5F &&
+                      decoded->nav_nodes[0].position.y == 2.5F &&
+                      decoded->nav_nodes[0].position.z == -3.5F &&
+                      decoded->nav_nodes[0].links.size() == 1U &&
+                      decoded->nav_nodes[0].links[0].neighbor == 0U &&
+                      decoded->nav_nodes[0].links[0].weight == 7U,
+                  "NOD fallback decodes following 12U record");
+        }
+    }
+
+    // Out-of-range tags (0U and 65U) at offset 0 are never adopted as a section delimiter.
+    {
+        constexpr std::uint32_t kOutOfRangeTags[] = {0U, 65U};
+        for (const std::uint32_t bad_tag : kOutOfRangeTags)
+        {
+            std::vector<std::byte> npc_body;
+            AppendNpcRecord(npc_body, bad_tag, 0x1401U, "rejected_npc.mdl", 1.0F, 2.0F, 3.0F);
+            std::vector<std::byte> nod_body;
+            AppendNodRecord(nod_body, bad_tag, 0x3301U, 1.0F, 2.0F, 3.0F, {{0U, 1U}});
+
+            const auto pop = BuildSyntheticPopWithObjects(npc_body, 1U, nod_body, 1U, 0U);
+            const auto decoded = DecodePopGameObjects(pop);
+            Check(decoded.has_value() && decoded->npc_spawns.empty() &&
+                      decoded->nav_nodes.empty(),
+                  "out-of-range tag at offset 0 yields zero records when no 12U records follow");
+        }
+
+        std::vector<std::byte> npc_body;
+        AppendNpcRecord(npc_body, 65U, 0x1402U, "ignored_npc.mdl", 1.0F, 2.0F, 3.0F);
+        AppendNpcRecord(npc_body, 12U, 0x1403U, "accepted_npc.mdl", 4.0F, 5.0F, 6.0F);
+        const auto pop = BuildSyntheticPop(npc_body, 2U, 0U, 0U);
+        const auto decoded = DecodePopGameObjects(pop);
+        Check(decoded.has_value() && decoded->npc_spawns.size() == 1U &&
+                  decoded->npc_spawns[0].id == 0x1403U &&
+                  decoded->npc_spawns[0].model == "accepted_npc.mdl",
+              "out-of-range leading tag falls back to 12U for subsequent records");
+    }
+
+    // Exact DecodeLimits enforcement applies identically with non-12 section tags.
+    {
+        constexpr std::string_view first_model = "alpha.skl";
+        constexpr std::string_view second_model = "baker.skl";
+        std::vector<std::byte> npc;
+        AppendNpcRecord(npc, 7U, 0x1501U, first_model, 1.0F, 2.0F, 3.0F);
+        AppendNpcRecord(npc, 7U, 0x1502U, second_model, 4.0F, 5.0F, 6.0F);
+        std::vector<std::byte> nod;
+        AppendNodRecord(nod, 25U, 1U, 7.0F, 8.0F, 9.0F, {{0U, 1U}, {1U, 2U}});
+        AppendNodRecord(nod, 25U, 2U, 10.0F, 11.0F, 12.0F, {{0U, 3U}});
+        const auto pop = BuildSyntheticPopWithObjects(npc, 2U, nod, 2U, 0U);
+
+        constexpr std::uint64_t exact_items = 2U + 2U + 2U + 3U;
+        constexpr std::uint64_t exact_child_bytes =
+            2U * sizeof(omega::retail::PopNpcSpawn) + first_model.size() + second_model.size() +
+            2U * sizeof(omega::retail::PopNavNode) + 3U * sizeof(omega::retail::PopNavLink);
+        constexpr std::uint64_t exact_output_bytes =
+            sizeof(omega::retail::PopGameObjectsIR) + exact_child_bytes;
+        constexpr std::uint64_t exact_string_bytes =
+            first_model.size() > second_model.size() ? first_model.size() : second_model.size();
+
+        CheckLimitBoundary(
+            pop, pop.size(), [](omega::asset::DecodeLimits& limits, const std::uint64_t value)
+            { limits.maximum_input_bytes = value; }, "non-12 input-byte");
+        CheckLimitBoundary(
+            pop, exact_output_bytes,
+            [](omega::asset::DecodeLimits& limits, const std::uint64_t value)
+            { limits.maximum_output_bytes = value; }, "non-12 output-byte");
+        CheckLimitBoundary(
+            pop, exact_child_bytes,
+            [](omega::asset::DecodeLimits& limits, const std::uint64_t value)
+            { limits.maximum_scratch_bytes = value; }, "non-12 scratch-byte");
+        CheckLimitBoundary(
+            pop, exact_string_bytes,
+            [](omega::asset::DecodeLimits& limits, const std::uint64_t value)
+            { limits.maximum_string_bytes = static_cast<std::uint32_t>(value); },
+            "non-12 string-byte");
+        CheckLimitBoundary(
+            pop, exact_items, [](omega::asset::DecodeLimits& limits, const std::uint64_t value)
+            { limits.maximum_items = value; }, "non-12 combined-item");
     }
 
     if (failures != 0)

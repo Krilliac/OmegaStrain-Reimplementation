@@ -65,13 +65,15 @@ struct PopGameObjectsIR
 // [any worker thread; reentrant] Decodes the POP file's post-TER GOB game-object sections.
 // Locates the fixed typed sections (each: 4-char tag + u32 count) and extracts NPC: spawn
 // candidates. Each NPC record is
-//   class(u32==12) + id(u32) + NUL-terminated model name + params + f32 pos[3] + orientation
+//   section_tag(u32 in 1..64, defaulting to 12) + id(u32) + NUL-terminated model name + params +
+//   f32 pos[3] + orientation
 // so the world position is read at align4(8 + name_len + 1) + 12 from the record start. The walk
-// splits on the class delimiter and only emits records that carry a valid model name and a finite,
-// bounded position -- fail-soft: variant / nameless records are skipped, never aborting the
-// decode. Also reports the NOD: and BOX: declared counts. Caller limits can only tighten the fixed
-// decoder ceilings (the asset::DecodeLimits defaults); a larger caller value is clamped. Errors
-// never include input-derived text.
+// resolves each section's leading record tag (falling back fail-closed to 12), splits on that
+// delimiter, and only emits records that carry a valid model name and a finite, bounded position
+// -- fail-soft: variant / nameless records are skipped, never aborting the decode. Also reports
+// the NOD: and BOX: declared counts. Caller limits can only tighten the fixed decoder ceilings
+// (the asset::DecodeLimits defaults); a larger caller value is clamped. Errors never include
+// input-derived text.
 [[nodiscard]] asset::DecodeResult<PopGameObjectsIR> DecodePopGameObjects(
     std::span<const std::byte> pop_bytes, asset::DecodeLimits limits = {});
 } // namespace omega::retail
