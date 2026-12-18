@@ -8627,6 +8627,7 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
     if (!presentation)
         return;
 
+    ReleaseCaptionStrip();
     static const runtime::RenderMeshDrawList kEmptyMeshDrawList{};
     presentation->draw_list = kEmptyMeshDrawList;
     presentation->environment_draw_list = kEmptyMeshDrawList;
@@ -19070,18 +19071,18 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
         }
         case ControlsCommand::Save:
         {
-            // Save the validated drafts first. Any rejected path or write leaves
-            // live bindings and accessibility settings untouched for retry.
+            // Validate drafts first, then persist accessibility before bindings so a
+            // rejected config path never partially overwrites input_bindings.cfg.
             const bool a11y_changed = panel.a11y_draft != accessibility_settings_;
             InteractiveControlsEditor candidate = state.controls_editor;
             if (!state.resolved_input_profile_path ||
-                !candidate.LoadFromProfile(panel.draft) ||
-                !candidate.SaveToFile(*state.resolved_input_profile_path))
+                !candidate.LoadFromProfile(panel.draft))
             {
                 panel.status = "SAVE FAILED / ACTIVE BINDINGS UNCHANGED";
                 break;
             }
-            if (a11y_changed && state.resolved_runtime_config_path)
+            const bool write_a11y = a11y_changed && state.resolved_runtime_config_path;
+            if (write_a11y)
             {
                 const auto saved_a11y = runtime::SaveRuntimeAccessibilitySettingsAtomically(
                     *state.resolved_runtime_config_path, panel.a11y_draft);
@@ -19090,6 +19091,16 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
                     panel.status = "SAVE FAILED / ACCESSIBILITY UNCHANGED";
                     break;
                 }
+            }
+            if (!candidate.SaveToFile(*state.resolved_input_profile_path))
+            {
+                if (write_a11y)
+                {
+                    static_cast<void>(runtime::SaveRuntimeAccessibilitySettingsAtomically(
+                        *state.resolved_runtime_config_path, accessibility_settings_));
+                }
+                panel.status = "SAVE FAILED / ACTIVE BINDINGS UNCHANGED";
+                break;
             }
             if (!sdl_input_->SetBindingProfile(panel.draft) ||
                 !sdl_input_->SetInputTuning(panel.draft.tuning))
@@ -19202,7 +19213,12 @@ void OmegaApp::ApplyAccessibilitySettingsLive(
                 },
             };
             if (auto updated_viewer = runtime::RenderDrawList::Create(viewer_hud_commands))
+            {
                 canonical_viewer_hud_draw_list_ = std::move(*updated_viewer);
+                if (diagnostic_scene_presentation_ != nullptr)
+                    diagnostic_scene_presentation_->overlay_draw_list =
+                        canonical_viewer_hud_draw_list_;
+            }
         }
     }
     catch (...)

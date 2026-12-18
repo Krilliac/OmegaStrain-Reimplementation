@@ -2234,6 +2234,34 @@ void TestSandboxPcControlsPage3LiveApplyAndPersistence(
                   reset_settings->accessibility == omega::runtime::AccessibilitySettings{},
             "Page 3 default reset strips all accessibility.* keys while preserving unrelated keys");
 
+        // Atomic Save ordering: if accessibility persistence fails (e.g., config path is a
+        // directory), F8 must abort BEFORE overwriting input_bindings.cfg and leave live
+        // bindings and accessibility settings untouched.
+        const auto read_file_bytes = [](const std::filesystem::path& path) -> std::string {
+            std::ifstream in(path, std::ios::binary);
+            if (!in)
+                return {};
+            return std::string(std::istreambuf_iterator<char>(in),
+                std::istreambuf_iterator<char>());
+        };
+        const std::string input_before_failed_save = read_file_bytes(input_path);
+        Check(!input_before_failed_save.empty(),
+            "input_bindings.cfg exists on disk before failed accessibility save test");
+        Access::SetResolvedRuntimeConfigPath(app, work_dir);
+        // Move back to Row 0 (PAD DEADZONE -> 25%) and Row 7 (HIGH CONTRAST -> ON).
+        // After F9 reset, Page 3 selection is at Row 8 (TOGGLE AIM); Up -> Row 7, Left -> Row 0.
+        tap(SDL_SCANCODE_UP);
+        tap(SDL_SCANCODE_RETURN); // HIGH CONTRAST -> ON (a11y_changed = true)
+        tap(SDL_SCANCODE_LEFT);   // Row 1 (PAD SENSITIVITY)
+        tap(SDL_SCANCODE_UP);     // Row 0 (PAD DEADZONE)
+        tap(SDL_SCANCODE_RETURN); // PAD DEADZONE -> 25% (panel.draft changed)
+        tap(SDL_SCANCODE_F8);     // Save fails on directory config path before writing bindings
+        Check(app.active_accessibility_settings() == omega::runtime::AccessibilitySettings{} &&
+                  Access::ActiveInputTuning(app) == omega::runtime::InputTuningProfile{} &&
+                  read_file_bytes(input_path) == input_before_failed_save,
+            "failed accessibility F8 Save aborts before overwriting input_bindings.cfg and leaves live state intact");
+        Access::SetResolvedRuntimeConfigPath(app, cfg_path);
+
         tap(SDL_SCANCODE_F2);
         Check(!Access::PcControlsOpen(app), "F2 closes Page 3 panel cleanly");
     }
@@ -2407,6 +2435,62 @@ void TestNonSandboxMissionWorldCombatCheckpointAndIndexedAudio(
         "mission world teardown detaches audio stream and releases all meshes with zero leaks");
 }
 
+void TestNonSandboxCaptionStripClearedOnLevelSwitch(const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "caption_switch_root";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", 2U, true, false) &&
+              WriteMountedLevel(root, "ITALY", 3U, true, false),
+        "caption level-switch two-level fixture writes cleanly");
+
+    omega::runtime::RuntimeSettings caption_settings{};
+    caption_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && config.has_value(),
+        "caption level-switch content starts cleanly");
+    if (!started || !config)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*config), caption_settings, std::move(*started));
+    Check(created.has_value(), "non-sandbox app boots for caption level-switch test");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto gpu_before_caption = Access::HostGpuSnapshot(app);
+    Check(app.textured_level_scene_active() &&
+              app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "non-sandbox caption level-switch app enters DiagnosticPlay");
+
+    Access::PushSubtitleCue(app, omega::runtime::SubtitlePriority::Action,
+        "SFX", "WEAPON FIRE", 2000U);
+    Access::AdvanceSubtitlesAndRefresh(app, 0U);
+    Check(Access::HasCaptionStripTexture(app) &&
+              !Access::ActiveOverlayDrawList(app).commands().empty() &&
+              Access::HostGpuSnapshot(app).textures.resident_slots ==
+                  gpu_before_caption.textures.resident_slots + 1U,
+        "non-sandbox caption strip allocates 1 texture and populates overlay draw list");
+
+    // Switch MINSK (2 textures) -> ITALY (3 textures) via 1-arg ReleaseDiagnosticScenePresentation:
+    // caption strip texture and caption_overlay_draw_list must clear immediately with zero leaks.
+    app.SelectPreviousBriefingScene();
+    const auto deployed = app.DeploySelectedBriefingLevel();
+    Check(deployed.has_value() && *deployed == "ITALY" &&
+              !Access::HasCaptionStripTexture(app) &&
+              Access::ActiveOverlayDrawList(app).commands().empty() &&
+              Access::HostGpuSnapshot(app).textures.resident_slots ==
+                  gpu_before_caption.textures.resident_slots + 1U,
+        "level switch clears caption strip texture and overlay draw list via 1-arg ReleaseDiagnosticScenePresentation");
+
+    Access::ReleaseDiagnosticScene(app);
+}
+
 void TestSubtitleQueueAndLazyCaptionStrip()
 {
     // Scope 1: audio_cue_captions=false allocates zero caption textures even after events.
@@ -2549,6 +2633,7 @@ int main()
         TestNonSandboxTacticalSessionAudioAndCampaignFlow(settings, work_dir);
         TestSandboxPcControlsPage3LiveApplyAndPersistence(settings, work_dir);
         TestNonSandboxMissionWorldCombatCheckpointAndIndexedAudio(settings, work_dir);
+        TestNonSandboxCaptionStripClearedOnLevelSwitch(work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

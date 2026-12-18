@@ -113,6 +113,10 @@ SpatialMeshIR MakeArenaSpatialMesh(const bool include_wall, const bool include_m
             .x = std::numeric_limits<float>::quiet_NaN(), .y = 0.0F, .z = 0.0F});
         mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {0U, 1U, bad_vertex}});
         mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {0U, 1U, 9999U}});
+        // Degenerate duplicate-index triangles must be skipped cleanly too.
+        mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {0U, 0U, 1U}});
+        mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {0U, 1U, 1U}});
+        mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {2U, 1U, 2U}});
     }
 
     return mesh;

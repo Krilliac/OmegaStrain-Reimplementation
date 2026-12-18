@@ -152,6 +152,8 @@ public:
                 const std::uint32_t i2 = tri.vertex_indices[2];
                 if (i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count)
                     continue;
+                if (i0 == i1 || i1 == i2 || i2 == i0)
+                    continue;
 
                 const asset::Float3IR& a = mesh.vertices[i0];
                 const asset::Float3IR& b = mesh.vertices[i1];
@@ -435,7 +437,11 @@ public:
             return false;
         }
 
-        // All invariants verified: commit atomically.
+        // Stage vector copies before mutating live state for strong exception safety.
+        std::vector<MissionNpcEntry> npcs_copy = snapshot.npcs;
+        std::vector<MissionTriggerEntry> triggers_copy = snapshot.triggers;
+
+        // All invariants verified and allocations succeeded: commit atomically.
         session.character = snapshot.character;
         session.health = snapshot.health;
         session.loadout = snapshot.loadout;
@@ -450,8 +456,8 @@ public:
 
         in_cover_ = snapshot.in_cover;
         active_cover_segment_index_ = snapshot.active_cover_segment_index;
-        npcs_ = snapshot.npcs;
-        triggers_ = snapshot.triggers;
+        npcs_ = std::move(npcs_copy);
+        triggers_ = std::move(triggers_copy);
         if (restored_graph.has_value())
             mission_graph_ = std::move(*restored_graph);
 

@@ -3406,6 +3406,31 @@ if(BUILD_TESTING)
         TIMEOUT 15
     )
 
+    add_executable(omega_asset_metadata_verify_tree_tests
+        native/tests/asset_metadata_verify_tree_tests.cpp
+        native/apps/omega_tool/asset_commands.cpp
+    )
+    target_include_directories(omega_asset_metadata_verify_tree_tests PRIVATE
+        native/apps/omega_tool
+    )
+    target_link_libraries(omega_asset_metadata_verify_tree_tests PRIVATE
+        omega_core
+        omega_retail_formats
+    )
+    target_compile_features(omega_asset_metadata_verify_tree_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(omega_asset_metadata_verify_tree_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(omega_asset_metadata_verify_tree_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME omega_asset_metadata_verify_tree_tests
+        COMMAND omega_asset_metadata_verify_tree_tests)
+    set_tests_properties(omega_asset_metadata_verify_tree_tests PROPERTIES
+        TIMEOUT 30
+    )
+
     add_executable(omega_engine_proof_sample
         native/tests/engine_proof_sample.cpp
     )
