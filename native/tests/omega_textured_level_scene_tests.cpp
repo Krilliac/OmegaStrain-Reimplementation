@@ -116,6 +116,38 @@ struct OmegaAppTestAccess final
                    : 0U;
     }
 
+    [[nodiscard]] static const TacticalMissionWorld* NonSandboxMissionWorld(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+                   ? app.diagnostic_scene_presentation_->tactical_runtime->mission_world.get()
+                   : nullptr;
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxMountedAudioClipsLoaded(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+                   ? app.diagnostic_scene_presentation_->tactical_runtime->mounted_audio_clips_loaded
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxCheckpointCaptures(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+                   ? app.diagnostic_scene_presentation_->tactical_runtime->checkpoint_captures
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxCheckpointRestores(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+                   ? app.diagnostic_scene_presentation_->tactical_runtime->checkpoint_restores
+                   : 0U;
+    }
+
     [[nodiscard]] static std::expected<OmegaApp, std::string> CreateSandbox(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, const bool debug_device = false,
@@ -2172,6 +2204,172 @@ void TestSandboxPcControlsPage3LiveApplyAndPersistence(
 
     Access::ReleaseDiagnosticScene(app);
 }
+
+[[nodiscard]] std::vector<std::byte> MakeSyntheticShortVag(
+    const std::uint8_t nibble_byte, const std::uint32_t frame_count = 4U)
+{
+    const std::uint32_t data_bytes = frame_count * 16U;
+    std::vector<std::byte> bytes(48U + static_cast<std::size_t>(data_bytes), std::byte{0U});
+    bytes[0U] = std::byte{'V'};
+    bytes[1U] = std::byte{'A'};
+    bytes[2U] = std::byte{'G'};
+    bytes[3U] = std::byte{'p'};
+    bytes[0x0CU] = static_cast<std::byte>(static_cast<std::uint8_t>((data_bytes >> 24U) & 0xFFU));
+    bytes[0x0DU] = static_cast<std::byte>(static_cast<std::uint8_t>((data_bytes >> 16U) & 0xFFU));
+    bytes[0x0EU] = static_cast<std::byte>(static_cast<std::uint8_t>((data_bytes >> 8U) & 0xFFU));
+    bytes[0x0FU] = static_cast<std::byte>(static_cast<std::uint8_t>(data_bytes & 0xFFU));
+    bytes[0x12U] = std::byte{0x56U}; // 22050 Hz
+    bytes[0x13U] = std::byte{0x22U};
+    for (std::uint32_t f = 0U; f < frame_count; ++f)
+    {
+        const std::size_t base = 48U + static_cast<std::size_t>(f) * 16U;
+        bytes[base] = std::byte{0x04U};
+        bytes[base + 1U] = std::byte{0x00U};
+        for (std::size_t i = 0U; i < 14U; ++i)
+            bytes[base + 2U + i] = std::byte{nibble_byte};
+    }
+    return bytes;
+}
+
+void TestNonSandboxMissionWorldCombatCheckpointAndIndexedAudio(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "mission_world_root";
+    const std::filesystem::path save_dir = work_dir / "mission_world_db";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", 2U, true, false) &&
+              WriteFileBytes(root / "GAMEDATA" / "MINSK" / "SOUND0.VAG",
+                  MakeSyntheticShortVag(0x12U, 4U)) &&
+              WriteFileBytes(root / "GAMEDATA" / "MINSK" / "SOUND1.VAG",
+                  MakeSyntheticShortVag(0x34U, 4U)),
+        "mission world fixture with .COL + .VUM + .TDX + 2 short .VAG clips writes cleanly");
+
+    omega::persistence::SaveDatabaseLimits wide_limits{};
+    wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+    auto bootstrapped = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(bootstrapped.has_value() && started.has_value() && config.has_value(),
+        "mission world content and persistence bootstrap cleanly");
+    if (!bootstrapped || !started || !config)
+        return;
+
+    auto created = Access::CreateNonSandbox(std::move(*config), settings,
+        std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {},
+        std::nullopt, std::nullopt,
+        std::make_unique<omega::app::NativePersistence>(std::move(*bootstrapped)));
+    Check(created.has_value(), "non-sandbox mission world app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto* world = Access::NonSandboxMissionWorld(app);
+    Check(app.textured_level_scene_active() && world != nullptr &&
+              world->collision_triangle_count() > 0U &&
+              world->live_npc_count() == 1U &&
+              world->total_objective_count() == 3U &&
+              Access::NonSandboxAudioAttached(app) &&
+              Access::NonSandboxMountedAudioClipsLoaded(app) == 2U,
+        "non-sandbox mission world builds .COL BVH, seeds NPC + 3-phase DAG, and loads 2 mounted short .VAG cues");
+
+    // Establish confirmed profile + character for automatic mission completion persistence.
+    const auto mk_profile = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+        .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+    const auto sel_profile = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+        .type = omega::app::FrontEndCommandType::SetActiveProfile,
+        .profile_slot = omega::app::FrontEndProfileSlot::First});
+    const auto mk_char = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+        .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+    const auto sel_char = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+        .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+        .character_slot = omega::app::FrontEndCharacterSlot::First});
+    Check(mk_profile.has_value() && sel_profile.has_value() &&
+              mk_char.has_value() && sel_char.has_value(),
+        "confirmed profile and character establish for mission world auto-persistence");
+
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "non-sandbox mission world enters DiagnosticPlay");
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        // Advance 1 step so Infiltrate trigger fires (0x1), then capture F6 checkpoint.
+        Check(step_one(), "mission world infiltrate step runs");
+        Check(PushKey(SDL_SCANCODE_F6, true) && step_one() &&
+                  PushKey(SDL_SCANCODE_F6, false) && step_one(),
+            "F6 captures non-sandbox tactical checkpoint");
+        const auto* session_at_chk = Access::NonSandboxTacticalSession(app);
+        const auto shots_at_chk = session_at_chk ? session_at_chk->shots_fired : 99U;
+        const auto npc_hp_at_chk =
+            (world && !world->npcs().empty()) ? world->npcs()[0U].health.hitpoints : 0.0F;
+        Check(Access::NonSandboxCheckpointCaptures(app) == 1U &&
+                  world->active_checkpoint_mask() == 0x1U &&
+                  shots_at_chk == 0U && npc_hp_at_chk == 100.0F,
+            "F6 checkpoint captures Infiltrate state with 0 shots and full NPC health");
+
+        // Fire 2 shots at forward NPC -> hits NPC, burns 2 rounds, triggers hit+alert audio cues.
+        const std::uint64_t audio_before = Access::NonSandboxAudioEnqueued(app);
+        for (int s = 0; s < 2; ++s)
+        {
+            Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_F, false) && step_one(),
+                "mission world combat shot steps");
+        }
+        const auto* session_mid = Access::NonSandboxTacticalSession(app);
+        Check(session_mid != nullptr && session_mid->shots_fired == 2U &&
+                  world->npcs()[0U].health.hitpoints < npc_hp_at_chk &&
+                  Access::NonSandboxAudioEnqueued(app) >= audio_before + 3U,
+            "combat shots damage NPC, consume ammo, and trigger mounted fire + hit audio cues");
+
+        // Press F7 to restore checkpoint -> exact ammo, shots, and NPC HP revert cleanly.
+        Check(PushKey(SDL_SCANCODE_F7, true) && step_one() &&
+                  PushKey(SDL_SCANCODE_F7, false) && step_one(),
+            "F7 restores non-sandbox tactical checkpoint");
+        const auto* session_restored = Access::NonSandboxTacticalSession(app);
+        const auto mag_restored = session_restored
+            ? omega::gameplay::GetActiveItem(session_restored->loadout)
+            : std::nullopt;
+        Check(Access::NonSandboxCheckpointRestores(app) == 1U &&
+                  session_restored != nullptr && session_restored->shots_fired == 0U &&
+                  mag_restored.has_value() && mag_restored->magazine_ammo == 30U &&
+                  world->npcs()[0U].health.hitpoints == 100.0F &&
+                  world->live_npc_count() == 1U,
+            "F7 restores exact pre-combat shots, ammo, and NPC health");
+
+        // Defeat the patrol NPC (5 primary hits = 110 dmg >= 100 HP) and advance 2 steps
+        // so Neutralize (0x2) + Extract (0x4) complete the full 3-phase mission DAG
+        // and automatically persist to CampaignProgressStore + BriefingRoomSession.
+        for (int s = 0; s < 5; ++s)
+        {
+            Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_F, false) && step_one(),
+                "mission world lethal shot steps");
+        }
+        Check(step_one() && step_one(), "mission world post-defeat extract steps run");
+        Check(world->live_npc_count() == 0U && world->mission_completed() &&
+                  world->active_checkpoint_mask() == 0x7U &&
+                  Access::NonSandboxCampaignSaves(app) == 1U &&
+                  app.briefing_room_session().summary().completed_missions == 1U,
+            "defeating NPC + extract completes 3-phase DAG (0x7) and auto-persists to CampaignProgressStore and BriefingRoomSession");
+    }
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::HasNonSandboxTacticalRuntime(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "mission world teardown detaches audio stream and releases all meshes with zero leaks");
+}
 } // namespace
 
 int main()
@@ -2200,6 +2398,7 @@ int main()
         TestNonSandboxTexturedLevelPcControlsPage2AndTuning(settings, work_dir);
         TestNonSandboxTacticalSessionAudioAndCampaignFlow(settings, work_dir);
         TestSandboxPcControlsPage3LiveApplyAndPersistence(settings, work_dir);
+        TestNonSandboxMissionWorldCombatCheckpointAndIndexedAudio(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

@@ -11167,33 +11167,49 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         .crouch_held = input_snapshot.IsHeld(kSandboxCrouchAction),
                         .step_ms = step_ms,
                     };
-                    const TacticalStepResult step_result = rt.session.Step(tactical_input);
-                    if (rt.audio_attached && rt.audio_stream)
+                    const bool toggle_cover_pressed = (step == 0U) &&
+                        input_snapshot.WasPressed(kSandboxToggleCoverAction);
+                    auto enqueue_ns_cue = [&](const runtime::AudioClipHandle clip,
+                                              const float gain) noexcept {
+                        if (rt.audio_attached && rt.audio_stream && !clip.IsNull())
+                        {
+                            if (rt.audio_stream->TryEnqueuePlay(clip,
+                                    runtime::AudioPlayParams{.gain = gain, .pan = 0.0F}))
+                            {
+                                ++rt.audio_enqueued;
+                            }
+                        }
+                    };
+                    if (rt.mission_world != nullptr)
                     {
-                        if (step_result.fired && !rt.fire_clip.IsNull())
+                        const TacticalWorldStepResult world_result =
+                            rt.mission_world->StepWorld(rt.session, tactical_input,
+                                rt.aim_forward, toggle_cover_pressed);
+                        if (world_result.player_result.fired)
+                            enqueue_ns_cue(rt.fire_clip, 0.8F);
+                        else if (world_result.player_result.dry_fire)
+                            enqueue_ns_cue(rt.dry_fire_clip, 0.55F);
+                        if (world_result.player_result.reloaded)
+                            enqueue_ns_cue(rt.reload_clip, 0.7F);
+                        if (world_result.hit_npc)
+                            enqueue_ns_cue(rt.hit_clip, 0.75F);
+                        if (world_result.npc_alerted)
+                            enqueue_ns_cue(rt.alert_clip, 0.65F);
+                        if (world_result.mission_just_completed)
                         {
-                            if (rt.audio_stream->TryEnqueuePlay(rt.fire_clip,
-                                    runtime::AudioPlayParams{.gain = 0.8F, .pan = 0.0F}))
-                            {
-                                ++rt.audio_enqueued;
-                            }
+                            static_cast<void>(CompleteCurrentNonSandboxMission(
+                                world_result.active_checkpoint_mask));
                         }
-                        else if (step_result.dry_fire && !rt.dry_fire_clip.IsNull())
-                        {
-                            if (rt.audio_stream->TryEnqueuePlay(rt.dry_fire_clip,
-                                    runtime::AudioPlayParams{.gain = 0.55F, .pan = 0.0F}))
-                            {
-                                ++rt.audio_enqueued;
-                            }
-                        }
-                        if (step_result.reloaded && !rt.reload_clip.IsNull())
-                        {
-                            if (rt.audio_stream->TryEnqueuePlay(rt.reload_clip,
-                                    runtime::AudioPlayParams{.gain = 0.7F, .pan = 0.0F}))
-                            {
-                                ++rt.audio_enqueued;
-                            }
-                        }
+                    }
+                    else
+                    {
+                        const TacticalStepResult step_result = rt.session.Step(tactical_input);
+                        if (step_result.fired)
+                            enqueue_ns_cue(rt.fire_clip, 0.8F);
+                        else if (step_result.dry_fire)
+                            enqueue_ns_cue(rt.dry_fire_clip, 0.55F);
+                        if (step_result.reloaded)
+                            enqueue_ns_cue(rt.reload_clip, 0.7F);
                     }
                 }
             }
@@ -11202,6 +11218,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             textured_level_scene_active() &&
             diagnostic_scene_presentation_->tactical_runtime != nullptr)
         {
+            if (input_snapshot.WasPressed(kSandboxCaptureCheckpointAction))
+                static_cast<void>(CaptureNonSandboxCheckpoint());
+            if (input_snapshot.WasPressed(kSandboxRestoreCheckpointAction))
+                static_cast<void>(RestoreNonSandboxCheckpoint());
             if (input_snapshot.WasPressed(kSandboxBriefingPrevAction))
                 SelectPreviousBriefingScene();
             if (input_snapshot.WasPressed(kSandboxBriefingNextAction))
@@ -13483,7 +13503,8 @@ bool OmegaApp::TryAdoptTexturedLevelScene() noexcept
             return false;
 
         InitializeNonSandboxTacticalRuntime(**textured, active_level_code,
-            std::move(available_codes));
+            std::move(available_codes), &content_->level_content->spatial,
+            &*content_->game_data);
         if ((*textured)->tactical_runtime == nullptr)
         {
             ReleaseDiagnosticScenePresentation(*textured);
@@ -13514,6 +13535,8 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
     DiagnosticScenePresentation& presentation,
     const std::string_view active_level_code,
     std::vector<std::string> available_level_codes,
+    const asset::LevelSpatialIR* const spatial,
+    const content::GameDataService* const game_data,
     const std::uint32_t prior_switch_count,
     const std::uint32_t prior_campaign_saves) noexcept
 {
@@ -13538,29 +13561,111 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
         runtime_state->level_switch_count = prior_switch_count;
         runtime_state->campaign_progress_saves = prior_campaign_saves;
 
+        // Build bounded heap-owned mission world (.COL SpatialBvh, .POP NPCs,
+        // stealth cover segments, and 3-phase objective DAG).
+        auto world = std::make_unique<TacticalMissionWorld>();
+        if (spatial != nullptr && !spatial->terrain_cells.empty())
+            world->BuildCollisionFromSpatialMeshes(spatial->terrain_cells);
+        if (game_data != nullptr && !active_level_code.empty())
+        {
+            if (auto pop = game_data->LoadLevelGameObjects(active_level_code))
+            {
+                for (const retail::PopNpcSpawn& spawn : pop->npc_spawns)
+                {
+                    if (world->npcs().size() >= kMaxMissionNpcs)
+                        break;
+                    if (!std::isfinite(spawn.position.x) || !std::isfinite(spawn.position.y) ||
+                        !std::isfinite(spawn.position.z))
+                    {
+                        continue;
+                    }
+                    world->AddPatrolNpc(
+                        {spawn.position.x, spawn.position.y, spawn.position.z},
+                        {spawn.position.x, spawn.position.y + 8.0F, spawn.position.z},
+                        100.0F);
+                }
+            }
+        }
+        if (world->npcs().empty())
+        {
+            world->AddPatrolNpc(
+                {spawn_position[0], spawn_position[1] + 20.0F, spawn_position[2]},
+                {spawn_position[0], spawn_position[1] + 28.0F, spawn_position[2]},
+                100.0F);
+        }
+        world->ConfigureDefaultMissionGraph(
+            spawn_position,
+            {spawn_position[0], spawn_position[1] + 10.0F, spawn_position[2]});
+        runtime_state->mission_world = std::move(world);
+
         constexpr std::uint32_t kStreamRate =
             static_cast<std::uint32_t>(SdlAudioService::kSampleRate);
         auto created_stream = runtime::AudioMixStream::Create(runtime::AudioMixerConfig{
             .output_sample_rate_hz = kStreamRate,
             .max_clips = 8U,
             .max_voices = 8U,
-            .max_total_samples = 262'144ULL,
+            .max_total_samples = 524'288ULL,
         });
         if (created_stream)
         {
-            // Load all procedural cues before AttachRealtimeMixStream so the
-            // SDL audio callback never races clip table mutation.
-            auto fire_clip = (*created_stream)->LoadClip(
-                BuildSandboxGunshotAudioClip(kStreamRate));
-            auto dry_fire_clip = (*created_stream)->LoadClip(
-                BuildSandboxProceduralAudioClip(kStreamRate, 1600U, 220.0F, 6000.0F));
-            auto reload_clip = (*created_stream)->LoadClip(
-                BuildSandboxProceduralAudioClip(kStreamRate, 3200U, 520.0F, 10000.0F));
-            if (fire_clip && dry_fire_clip && reload_clip)
+            // Scan up to 16 mounted audio entries via IndexLevelAudio and decode
+            // up to 2 short (<= 0.45 s) level .VAG clips BEFORE AttachRealtimeMixStream.
+            if (game_data != nullptr && !active_level_code.empty())
             {
-                runtime_state->fire_clip = *fire_clip;
-                runtime_state->dry_fire_clip = *dry_fire_clip;
-                runtime_state->reload_clip = *reload_clip;
+                constexpr std::size_t kMaxIndexScan = 16U;
+                if (auto index = game_data->IndexLevelAudio(active_level_code, kMaxIndexScan))
+                {
+                    const std::size_t scan_limit = std::min(index->size(), kMaxIndexScan);
+                    for (std::size_t i = 0U;
+                         i < scan_limit && runtime_state->mounted_audio_clips_loaded < 2U; ++i)
+                    {
+                        auto decoded = game_data->LoadIndexedLevelAudio(*index, i);
+                        if (!decoded || !content::IsShortLevelAudioCue(*decoded))
+                            continue;
+                        if (auto loaded = (*created_stream)->LoadClip(*decoded))
+                        {
+                            if (runtime_state->fire_clip.IsNull())
+                                runtime_state->fire_clip = *loaded;
+                            else if (runtime_state->hit_clip.IsNull())
+                                runtime_state->hit_clip = *loaded;
+                            ++runtime_state->mounted_audio_clips_loaded;
+                        }
+                    }
+                }
+            }
+
+            // Fill any remaining cue slots with procedural fallbacks before attach.
+            if (runtime_state->fire_clip.IsNull())
+            {
+                if (auto c = (*created_stream)->LoadClip(BuildSandboxGunshotAudioClip(kStreamRate)))
+                    runtime_state->fire_clip = *c;
+            }
+            if (auto c = (*created_stream)->LoadClip(
+                    BuildSandboxProceduralAudioClip(kStreamRate, 1600U, 220.0F, 6000.0F)))
+            {
+                runtime_state->dry_fire_clip = *c;
+            }
+            if (auto c = (*created_stream)->LoadClip(
+                    BuildSandboxProceduralAudioClip(kStreamRate, 3200U, 520.0F, 10000.0F)))
+            {
+                runtime_state->reload_clip = *c;
+            }
+            if (runtime_state->hit_clip.IsNull())
+            {
+                if (auto c = (*created_stream)->LoadClip(
+                        BuildSandboxProceduralAudioClip(kStreamRate, 1800U, 660.0F, 9000.0F)))
+                {
+                    runtime_state->hit_clip = *c;
+                }
+            }
+            if (auto c = (*created_stream)->LoadClip(
+                    BuildSandboxProceduralAudioClip(kStreamRate, 2400U, 880.0F, 7500.0F)))
+            {
+                runtime_state->alert_clip = *c;
+            }
+            if (!runtime_state->fire_clip.IsNull() && !runtime_state->dry_fire_clip.IsNull() &&
+                !runtime_state->reload_clip.IsNull())
+            {
                 runtime_state->audio_stream = std::move(*created_stream);
             }
         }
@@ -13610,12 +13715,13 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
         };
 
         const runtime::InputBindingProfile profile = runtime::DefaultInputBindingProfile();
-        constexpr std::array<std::pair<runtime::LogicalInputAction, std::uint32_t>, 7U>
+        constexpr std::array<std::pair<runtime::LogicalInputAction, std::uint32_t>, 8U>
             kTacticalProfileActions{{
                 {runtime::LogicalInputAction::Jump, kSandboxJumpAction},
                 {runtime::LogicalInputAction::Sprint, kSandboxSprintAction},
                 {runtime::LogicalInputAction::Crouch, kSandboxCrouchAction},
                 {runtime::LogicalInputAction::Reload, kSandboxReloadAction},
+                {runtime::LogicalInputAction::ToggleCover, kSandboxToggleCoverAction},
                 {runtime::LogicalInputAction::ThrowProjectile, kSandboxThrowProjectileAction},
                 {runtime::LogicalInputAction::SelectPrimary, kSandboxSelectPrimaryAction},
                 {runtime::LogicalInputAction::SelectSidearm, kSandboxSelectSidearmAction},
@@ -13634,6 +13740,16 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
                 .device = runtime::InputDevice::Keyboard,
                 .code = static_cast<std::uint16_t>(SDL_SCANCODE_F),
                 .action = kDebugFireAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_F6),
+                .action = kSandboxCaptureCheckpointAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_F7),
+                .action = kSandboxRestoreCheckpointAction,
             },
             runtime::InputBinding{
                 .device = runtime::InputDevice::Keyboard,
@@ -13759,8 +13875,8 @@ std::expected<std::string, std::string> OmegaApp::SwitchNonSandboxTexturedLevel(
     }
 
     InitializeNonSandboxTacticalRuntime(**candidate, resolved_code,
-        std::move(available_codes), prior_rt.level_switch_count + 1U,
-        prior_rt.campaign_progress_saves);
+        std::move(available_codes), &level_content->spatial, &*content_->game_data,
+        prior_rt.level_switch_count + 1U, prior_rt.campaign_progress_saves);
     if ((*candidate)->tactical_runtime == nullptr)
     {
         ReleaseDiagnosticScenePresentation(*candidate);
@@ -17978,6 +18094,45 @@ std::expected<void, std::string> OmegaApp::CompleteCurrentNonSandboxMission(
 
     ++rt.campaign_progress_saves;
     TryRefreshBriefingRoomFromPersistence();
+    return {};
+}
+
+std::expected<void, std::string> OmegaApp::CaptureNonSandboxCheckpoint()
+{
+    if (!textured_level_scene_active() ||
+        diagnostic_scene_presentation_->tactical_runtime == nullptr ||
+        diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+    {
+        return std::unexpected(
+            std::string{"non-sandbox checkpoint requires an active textured level scene"});
+    }
+    auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
+    rt.session_checkpoint = rt.mission_world->CaptureCheckpoint(rt.session);
+    ++rt.checkpoint_captures;
+    return {};
+}
+
+std::expected<void, std::string> OmegaApp::RestoreNonSandboxCheckpoint()
+{
+    if (!textured_level_scene_active() ||
+        diagnostic_scene_presentation_->tactical_runtime == nullptr ||
+        diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+    {
+        return std::unexpected(
+            std::string{"non-sandbox checkpoint restore requires an active textured level scene"});
+    }
+    auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
+    if (!rt.session_checkpoint.has_value())
+    {
+        return std::unexpected(
+            std::string{"no non-sandbox checkpoint has been captured"});
+    }
+    if (!rt.mission_world->RestoreCheckpoint(rt.session, *rt.session_checkpoint))
+    {
+        return std::unexpected(
+            std::string{"non-sandbox checkpoint snapshot failed validation"});
+    }
+    ++rt.checkpoint_restores;
     return {};
 }
 

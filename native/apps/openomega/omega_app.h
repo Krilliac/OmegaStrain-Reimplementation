@@ -21,6 +21,7 @@
 #include "sdl_input_service.h"
 #include "sdl_platform_service.h"
 #include "tactical_gameplay_session.h"
+#include "tactical_mission_world.h"
 
 #include "omega/content/front_end_screen_bundle.h"
 #include "omega/content/model_member_source.h"
@@ -511,6 +512,11 @@ public:
     // the BriefingRoomSession summary.
     [[nodiscard]] std::expected<void, std::string> CompleteCurrentNonSandboxMission(
         std::uint32_t checkpoint_mask = 0x1U);
+    // [game/main thread; no concurrent use] Captures / restores a deterministic
+    // in-memory tactical checkpoint (F6/F7) for the active non-sandbox mounted
+    // textured level scene.
+    [[nodiscard]] std::expected<void, std::string> CaptureNonSandboxCheckpoint();
+    [[nodiscard]] std::expected<void, std::string> RestoreNonSandboxCheckpoint();
     void SelectNextControlsAction() noexcept;
     void SelectPreviousControlsAction() noexcept;
     [[nodiscard]] std::expected<void, std::string> CycleActiveControlsBinding();
@@ -1249,12 +1255,20 @@ private:
         struct NonSandboxTacticalRuntime final
         {
             TacticalGameplaySession session{};
+            std::unique_ptr<TacticalMissionWorld> mission_world;
+            std::optional<TacticalWorldSnapshot> session_checkpoint;
             std::unique_ptr<runtime::AudioMixStream> audio_stream;
             runtime::AudioClipHandle fire_clip{};
             runtime::AudioClipHandle dry_fire_clip{};
             runtime::AudioClipHandle reload_clip{};
+            runtime::AudioClipHandle hit_clip{};
+            runtime::AudioClipHandle alert_clip{};
             bool audio_attached = false;
             std::uint64_t audio_enqueued = 0U;
+            std::uint32_t mounted_audio_clips_loaded = 0U;
+            std::uint32_t checkpoint_captures = 0U;
+            std::uint32_t checkpoint_restores = 0U;
+            std::array<float, 3> aim_forward{0.0F, 1.0F, 0.0F};
             std::string active_level_code{};
             std::vector<std::string> available_level_codes{};
             std::uint32_t level_switch_count = 0U;
@@ -1569,6 +1583,8 @@ private:
         DiagnosticScenePresentation& presentation,
         std::string_view active_level_code,
         std::vector<std::string> available_level_codes,
+        const asset::LevelSpatialIR* spatial = nullptr,
+        const content::GameDataService* game_data = nullptr,
         std::uint32_t prior_switch_count = 0U,
         std::uint32_t prior_campaign_saves = 0U) noexcept;
     void AttachNonSandboxRealtimeAudio() noexcept;
