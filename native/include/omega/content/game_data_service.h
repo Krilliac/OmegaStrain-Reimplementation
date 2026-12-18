@@ -1,14 +1,17 @@
 #pragma once
 
 #include "omega/asset/audio_ir.h"
+#include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/decode.h"
 #include "omega/asset/level_content_ir.h"
 #include "omega/asset/level_ir.h"
 #include "omega/asset/level_material_catalogs_ir.h"
 #include "omega/asset/level_spatial_ir.h"
+#include "omega/asset/model_ir.h"
 #include "omega/asset/opening_movie_source.h"
 #include "omega/asset/source_locator.h"
 #include "omega/content/front_end_screen_bundle.h"
+#include "omega/content/level_render_bridge.h"
 #include "omega/content/model_member_source.h"
 #include "omega/retail/pop_game_objects_decoder.h"
 #include "omega/retail/vum_visual_geometry_decoder.h"
@@ -146,6 +149,19 @@ struct LevelAudioCues
     std::uint32_t decoded = 0;
     bool truncated = false;
     bool read_failed = false;
+};
+
+// Owned skinned/animated actor bundle decoded dynamically from mounted retail archives
+// (.SKL -> .SKEL/.BON/.SKM/.TDX + bounded .SKA animation clips). Provisional diagnostic
+// reconstruction; makes zero retail gameplay or rendering parity claims.
+struct LoadedSkinnedActorBundle
+{
+    asset::ModelIR model;
+    std::vector<asset::CookedAnimationClipIR> clips;
+    std::optional<OwnedRgba8Texture> texture;
+    std::size_t decoded_part_count = 0U;
+    std::size_t total_triangles = 0U;
+    bool has_skeleton = false;
 };
 
 // A duration filter for diagnostic playback. It assigns no event identity.
@@ -353,6 +369,14 @@ public:
         std::string_view level_code, std::size_t max_clips = kHardMaximumLevelAudioClips) const;
     [[nodiscard]] std::expected<asset::MonoPcm16IR, GameDataError> LoadIndexedLevelAudio(
         const LevelAudioIndex& index, std::size_t ordinal) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Discovers and decodes a level/shared actor bundle (.SKL -> .SKEL/.BON/.SKM/.TDX + up to 4
+    // .SKA clips) dynamically from the mounted ISO/extracted disc. Empty model_stem selects the
+    // first valid actor.
+    [[nodiscard]] std::expected<LoadedSkinnedActorBundle, GameDataError>
+    LoadSkinnedActorBundle(std::string_view level_code,
+                           std::string_view model_stem = {}) const;
 
 private:
     struct CueSearch;

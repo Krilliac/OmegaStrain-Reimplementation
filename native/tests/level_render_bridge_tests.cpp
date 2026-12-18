@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -13,6 +15,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -2049,6 +2052,295 @@ void TestVertexColorPropagationAndValidation()
               "BuildLevelVisualPreviewBatch rejects Inf vertex color with NonFiniteCoordinate");
     }
 }
+
+void TestVumBlendHintAndFogPropagation()
+{
+    using omega::retail::VumBlendHint;
+    VumVisualGeometryIR geom;
+    const std::array<std::pair<VumBlendHint, bool>, 4U> cases{{
+        {VumBlendHint::OpaqueCutout, false},
+        {VumBlendHint::AlphaBlend, true},
+        {VumBlendHint::Additive, true},
+        {VumBlendHint::Subtractive, false},
+    }};
+    for (const auto& [hint, fog] : cases)
+    {
+        auto m = MakeValidTriangleMesh();
+        m.blend_hint = hint;
+        m.gs_fog_enabled = fog;
+        geom.meshes.push_back(std::move(m));
+    }
+
+    const auto single = BuildLevelRenderMeshes(geom);
+    Check(single.has_value() && single->size() == 4U,
+          "BuildLevelRenderMeshes builds all 4 blend-hint meshes");
+    if (single && single->size() == 4U)
+    {
+        for (std::size_t i = 0U; i < 4U; ++i)
+        {
+            Check((*single)[i].blend_hint == cases[i].first &&
+                      (*single)[i].gs_fog_enabled == cases[i].second,
+                  "BuildLevelRenderMeshes preserves exact VumBlendHint and gs_fog_enabled");
+        }
+    }
+
+    const std::array<VumVisualGeometryIR, 1U> cells{geom};
+    const auto batch = BuildLevelVisualPreviewBatch(cells);
+    Check(batch.has_value() && batch->meshes.size() == 4U,
+          "BuildLevelVisualPreviewBatch builds all 4 blend-hint meshes");
+    if (batch && batch->meshes.size() == 4U)
+    {
+        for (std::size_t i = 0U; i < 4U; ++i)
+        {
+            Check(batch->meshes[i].blend_hint == cases[i].first &&
+                      batch->meshes[i].gs_fog_enabled == cases[i].second,
+                  "BuildLevelVisualPreviewBatch preserves exact VumBlendHint and gs_fog_enabled");
+        }
+    }
+}
+
+void TestLoadSkinnedActorBundleSynthetic()
+{
+    auto push_u8 = [](std::vector<std::byte>& b, const std::uint8_t v) {
+        b.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& b, const std::uint16_t v) {
+        push_u8(b, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(b, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    auto push_u32 = [&](std::vector<std::byte>& b, const std::uint32_t v) {
+        for (unsigned s = 0U; s < 32U; s += 8U)
+            push_u8(b, static_cast<std::uint8_t>((v >> s) & 0xFFU));
+    };
+    auto push_f32 = [&](std::vector<std::byte>& b, const float v) {
+        push_u32(b, std::bit_cast<std::uint32_t>(v));
+    };
+    auto build_hog = [&](const std::vector<std::pair<std::string, std::vector<std::byte>>>& files) {
+        const std::uint32_t count = static_cast<std::uint32_t>(files.size());
+        const std::uint32_t offsets_off = 0x14U;
+        const std::uint32_t names_off = offsets_off + (count + 1U) * 4U;
+        std::vector<std::byte> names_buf;
+        for (const auto& [name, _] : files)
+        {
+            for (const char ch : name)
+                push_u8(names_buf, static_cast<std::uint8_t>(ch));
+            push_u8(names_buf, 0U);
+        }
+        const std::uint32_t data_off =
+            static_cast<std::uint32_t>((names_off + names_buf.size() + 15U) & ~std::size_t{15U});
+        std::vector<std::byte> hog;
+        push_u32(hog, 0x00474F48U);
+        push_u32(hog, count);
+        push_u32(hog, offsets_off);
+        push_u32(hog, names_off);
+        push_u32(hog, data_off);
+        std::uint32_t cur = 0U;
+        for (const auto& [_, payload] : files)
+        {
+            push_u32(hog, cur);
+            cur += static_cast<std::uint32_t>(payload.size());
+        }
+        push_u32(hog, cur);
+        hog.insert(hog.end(), names_buf.begin(), names_buf.end());
+        while (hog.size() < data_off)
+            push_u8(hog, 0U);
+        for (const auto& [_, payload] : files)
+            hog.insert(hog.end(), payload.begin(), payload.end());
+        return hog;
+    };
+
+    // Synthetic 1-chunk SKM (4 verts, 2 tris, bone 1 -> reg 140)
+    std::vector<std::byte> skm_chunk;
+    auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num, const std::uint16_t imm) {
+        push_u32(skm_chunk, static_cast<std::uint32_t>(imm) |
+                                (static_cast<std::uint32_t>(num) << 16U) |
+                                (static_cast<std::uint32_t>(cmd) << 24U));
+    };
+    push_vif(0x6CU, 1U, 117U);
+    push_f32(skm_chunk, 0.0F);
+    push_f32(skm_chunk, 1.0F);
+    push_f32(skm_chunk, -1.0F);
+    push_f32(skm_chunk, 16.0F);
+    push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
+    push_u16(skm_chunk, 0U);
+    push_u16(skm_chunk, 4U);
+    push_u16(skm_chunk, 140U);
+    push_u16(skm_chunk, 0U);
+    push_u16(skm_chunk, 4U);
+    push_u16(skm_chunk, 4U);
+    push_u16(skm_chunk, 1U);
+    push_u16(skm_chunk, 3U);
+    push_vif(0x05U, 0U, 1U);
+    push_vif(0x6DU, 8U, 0x4004U);
+    const std::array<std::array<std::int16_t, 3>, 4> pts{{
+        {0, 0, 0},
+        {256, 0, 0},
+        {0, 256, 0},
+        {256, 256, 0},
+    }};
+    for (const auto& p : pts)
+    {
+        push_u16(skm_chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[0]) + 32768));
+        push_u16(skm_chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[1]) + 32768));
+        push_u16(skm_chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[2]) + 32768));
+        push_u16(skm_chunk, 32768U);
+        push_u16(skm_chunk, 32768U);
+        push_u16(skm_chunk, 32768U);
+        push_u16(skm_chunk, 32768U);
+        push_u16(skm_chunk, 33024U);
+    }
+    push_vif(0x05U, 0U, 0U);
+    push_vif(0x6EU, 1U, 80U);
+    push_u8(skm_chunk, 0x80U);
+    push_u8(skm_chunk, 0x81U);
+    push_u8(skm_chunk, 0x02U);
+    push_u8(skm_chunk, 0x03U);
+    push_vif(0x14U, 0U, 0U);
+    while ((skm_chunk.size() % 16U) != 0U || skm_chunk.size() < 64U)
+        push_u32(skm_chunk, 0U);
+
+    std::vector<std::byte> skm_file;
+    push_u8(skm_file, 1U);
+    push_u8(skm_file, 3U);
+    push_u8(skm_file, static_cast<std::uint8_t>(skm_chunk.size() / 16U));
+    push_u8(skm_file, 4U);
+    while ((skm_file.size() % 16U) != 0U)
+        push_u8(skm_file, 0U);
+    skm_file.insert(skm_file.end(), skm_chunk.begin(), skm_chunk.end());
+
+    // Synthetic 21-bone .SKEL
+    std::vector<std::byte> skel_file;
+    push_u32(skel_file, 21U);
+    push_u32(skel_file, 0U);
+    push_u32(skel_file, 0U);
+    push_u32(skel_file, 0U);
+    for (std::uint32_t i = 0U; i < 21U; ++i)
+    {
+        push_u8(skel_file, i == 0U ? static_cast<std::uint8_t>(0xFFU)
+                                   : static_cast<std::uint8_t>(i - 1U));
+        push_u8(skel_file, static_cast<std::uint8_t>(i));
+        push_u8(skel_file, 0U);
+        push_u8(skel_file, 0U);
+        push_u32(skel_file, 0U);
+        push_f32(skel_file, 0.0F);
+        push_f32(skel_file, i == 0U ? 0.0F : 0.1F);
+        push_f32(skel_file, 0.0F);
+        push_f32(skel_file, 0.0F);
+        push_f32(skel_file, 0.0F);
+        push_f32(skel_file, 0.0F);
+    }
+
+    // Synthetic 2-frame .SKA (w08=88, 21 bones)
+    std::vector<std::byte> ska_file(112U, std::byte{0});
+    auto set32 = [&](const std::size_t off, const std::uint32_t v) {
+        for (unsigned i = 0U; i < 4U; ++i)
+            ska_file[off + i] = static_cast<std::byte>((v >> (i * 8U)) & 0xFFU);
+    };
+    set32(0U, 3U);
+    set32(4U, 2U);
+    set32(8U, 88U);
+    set32(12U, std::bit_cast<std::uint32_t>(1.0F / 30.0F));
+    set32(16U, 1U);
+    set32(32U, 0x1FFFFFU);
+    for (int f = 0; f < 2; ++f)
+    {
+        push_f32(ska_file, 0.0F);
+        push_f32(ska_file, 1.0F);
+        push_f32(ska_file, 0.0F);
+        push_f32(ska_file, 0.0F);
+        for (int b = 0; b < 21; ++b)
+        {
+            push_f32(ska_file, 0.0F);
+            push_f32(ska_file, 0.0F);
+            push_f32(ska_file, 0.0F);
+            push_f32(ska_file, 1.0F);
+        }
+    }
+
+    const std::string skl_text =
+        "HERO_BON\r\n"
+        "PRESET0\r\n"
+        "HERO_BODY\r\n"
+        "HUMANOID.SKEL\r\n"
+        "HERO_BODY\r\n"
+        "HERO_TEX\r\n"
+        "HERO_BODY\r\n"
+        "HERO_TEX\r\n"
+        "HERO_BODY\r\n"
+        "HERO_TEX\r\n";
+    std::vector<std::byte> skl_file;
+    for (const char ch : skl_text)
+        skl_file.push_back(static_cast<std::byte>(ch));
+
+    static std::atomic<std::uint64_t> counter{0U};
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("openomega_actor_bundle_test_" + std::to_string(stamp) + "_" +
+         std::to_string(counter.fetch_add(1U, std::memory_order_relaxed)));
+    std::error_code ec;
+    std::filesystem::create_directories(root / "GAMEDATA" / "MINSK", ec);
+    std::filesystem::create_directories(root / "GAMEDATA" / "SHARED", ec);
+
+    auto write_file = [](const std::filesystem::path& p, const std::span<const std::byte> data) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        if (!f)
+            return false;
+        if (!data.empty())
+            f.write(reinterpret_cast<const char*>(data.data()),
+                    static_cast<std::streamsize>(data.size()));
+        return static_cast<bool>(f);
+    };
+    auto write_text = [&](const std::filesystem::path& p, const std::string_view text) {
+        const std::span<const std::byte> bytes(
+            reinterpret_cast<const std::byte*>(text.data()), text.size());
+        return write_file(p, bytes);
+    };
+
+    const bool wrote =
+        write_text(root / "SYSTEM.CNF",
+                   "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n") &&
+        write_text(root / "SCUS_972.64", "ELF") &&
+        write_file(root / "GAMEDATA" / "MINSK" / "DATA.HOG",
+                   build_hog({{"HERO.SKL", skl_file}, {"HERO_BODY.SKM", skm_file}})) &&
+        write_file(root / "GAMEDATA" / "SHARED" / "COMMON.HOG",
+                   build_hog({{"HUMANOID.SKEL", skel_file}, {"WALK.SKA", ska_file}}));
+    Check(wrote, "synthetic mounted actor fixture written to temp dir");
+
+    if (wrote)
+    {
+        const auto service = GameDataService::Open(GameDataServiceConfig{.root = root});
+        Check(service.has_value(), "GameDataService opens synthetic actor fixture");
+        if (service)
+        {
+            const auto bundle = service->LoadSkinnedActorBundle("MINSK");
+            Check(bundle.has_value(), "LoadSkinnedActorBundle decodes synthetic SKL/SKM/SKEL/SKA");
+            if (bundle)
+            {
+                Check(bundle->has_skeleton && bundle->model.skeleton.has_value() &&
+                          bundle->model.skeleton->joints.size() == 21U &&
+                          bundle->decoded_part_count == 3U && bundle->total_triangles == 6U &&
+                          bundle->model.mesh.positions.size() == 12U &&
+                          bundle->model.skin_influences.has_value() &&
+                          bundle->model.skin_influences->size() == 12U &&
+                          bundle->clips.size() == 1U &&
+                          bundle->clips[0].joint_count == 21U,
+                      "LoadSkinnedActorBundle populates skeleton, merged parts, influences, and clips");
+            }
+
+            const auto named = service->LoadSkinnedActorBundle("MINSK", "HERO");
+            Check(named.has_value() && named->has_skeleton && named->total_triangles == 6U,
+                  "LoadSkinnedActorBundle resolves explicit model_stem");
+
+            const auto missing = service->LoadSkinnedActorBundle("MINSK", "NO_SUCH_ACTOR");
+            Check(!missing && missing.error().code == GameDataErrorCode::MissingRequiredFile,
+                  "LoadSkinnedActorBundle returns MissingRequiredFile for unknown model_stem");
+        }
+    }
+
+    std::filesystem::remove_all(root, ec);
+}
 } // namespace
 
 int main()
@@ -2056,6 +2348,8 @@ int main()
     TestLimitsValidation();
     TestBuildLevelRenderMeshes();
     TestVertexColorPropagationAndValidation();
+    TestVumBlendHintAndFogPropagation();
+    TestLoadSkinnedActorBundleSynthetic();
     TestExpandPacked24();
     TestDiagnosticMipLevels();
     TestExpandIndexed8();

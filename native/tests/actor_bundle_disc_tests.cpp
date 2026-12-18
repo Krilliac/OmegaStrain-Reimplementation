@@ -1,0 +1,186 @@
+// Opt-in private-data aggregate verification for GameDataService::LoadSkinnedActorBundle across
+// all mounted retail levels (ISO image or extracted disc folder). Skips (exit 77) unless
+// OPENOMEGA_PRIVATE_RETAIL_DATA is set. Reads only; never writes disc data.
+//
+// Scope: provisional diagnostic actor bundle assembly only; makes zero retail parity claims.
+//
+// Privacy: prints ONE aggregate SUMMARY line. Zero level codes, archive/member names, paths,
+// hashes, offsets, or payload bytes are ever printed; any nonzero count below the 32-item cohort
+// floor is reported as "suppressed".
+
+#include "omega/content/game_data_service.h"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <optional>
+#include <string>
+
+namespace
+{
+using namespace omega;
+
+constexpr std::uint64_t kCohortFloor = 32U;
+
+[[nodiscard]] std::optional<std::filesystem::path> PrivateRetailDataPath()
+{
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const wchar_t* const value = _wgetenv(L"OPENOMEGA_PRIVATE_RETAIL_DATA");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    if (value == nullptr || value[0] == L'\0')
+        return std::nullopt;
+    return std::filesystem::path(value);
+#else
+    const char* const value = std::getenv("OPENOMEGA_PRIVATE_RETAIL_DATA");
+    if (value == nullptr || value[0] == '\0')
+        return std::nullopt;
+    return std::filesystem::path(value);
+#endif
+}
+
+[[nodiscard]] std::string Shown(const std::uint64_t value)
+{
+    if (value > 0U && value < kCohortFloor)
+        return "suppressed";
+    return std::to_string(value);
+}
+} // namespace
+
+int main()
+{
+    const auto root = PrivateRetailDataPath();
+    if (!root)
+    {
+        std::cout << "SKIP actor_bundle_disc_tests: OPENOMEGA_PRIVATE_RETAIL_DATA is unset\n";
+        return 77;
+    }
+
+    auto service = content::GameDataService::Open({.root = *root});
+    if (!service)
+    {
+        std::cout << "ERROR open failed: " << content::GameDataErrorCodeName(service.error().code)
+                  << "\n";
+        return 1;
+    }
+
+    const auto levels = service->ListAvailableLevels();
+    if (!levels || levels->empty())
+    {
+        std::cout << "ERROR no levels enumerated\n";
+        return 1;
+    }
+
+    std::uint64_t levels_checked = 0U;
+    std::uint64_t loaded_count = 0U;
+    std::uint64_t total_parts = 0U;
+    std::uint64_t total_verts = 0U;
+    std::uint64_t total_tris = 0U;
+    std::uint64_t total_clips = 0U;
+    std::uint64_t textured_count = 0U;
+    std::uint64_t errors = 0U;
+
+    for (const content::AvailableLevelInfo& info : *levels)
+    {
+        ++levels_checked;
+        const auto bundle = service->LoadSkinnedActorBundle(info.level_code);
+        if (!bundle)
+        {
+            ++errors;
+            continue;
+        }
+        if (bundle->model.mesh.positions.empty() || bundle->model.mesh.triangle_indices.empty() ||
+            (bundle->model.mesh.triangle_indices.size() % 3U) != 0U ||
+            bundle->decoded_part_count == 0U || bundle->total_triangles == 0U ||
+            !bundle->has_skeleton || !bundle->model.skeleton.has_value() ||
+            bundle->model.skeleton->joints.empty() || !bundle->model.skin_influences.has_value() ||
+            bundle->model.skin_influences->size() != bundle->model.mesh.positions.size() ||
+            bundle->clips.empty())
+        {
+            ++errors;
+            continue;
+        }
+
+        bool valid_geom = true;
+        for (const asset::Float3IR& p : bundle->model.mesh.positions)
+        {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+            {
+                valid_geom = false;
+                break;
+            }
+        }
+        const std::size_t vcount = bundle->model.mesh.positions.size();
+        for (const std::uint32_t idx : bundle->model.mesh.triangle_indices)
+        {
+            if (static_cast<std::size_t>(idx) >= vcount)
+            {
+                valid_geom = false;
+                break;
+            }
+        }
+        const std::size_t jcount = bundle->model.skeleton->joints.size();
+        for (const asset::SkinInfluenceIR& inf : *bundle->model.skin_influences)
+        {
+            if (inf.used_influences == 0U ||
+                inf.used_influences > asset::kMaximumSkinInfluencesPerVertex)
+            {
+                valid_geom = false;
+                break;
+            }
+            for (std::size_t k = 0U; k < inf.used_influences; ++k)
+            {
+                if (inf.joint_indices[k] >= jcount || !std::isfinite(inf.weights[k]) ||
+                    inf.weights[k] < 0.0F)
+                {
+                    valid_geom = false;
+                    break;
+                }
+            }
+            if (!valid_geom)
+                break;
+        }
+        if (!valid_geom)
+        {
+            ++errors;
+            continue;
+        }
+
+        ++loaded_count;
+        total_parts += bundle->decoded_part_count;
+        total_verts += bundle->model.mesh.positions.size();
+        total_tris += bundle->total_triangles;
+        total_clips += bundle->clips.size();
+        if (bundle->texture.has_value() && bundle->texture->width > 0U &&
+            bundle->texture->height > 0U && !bundle->texture->rgba8_pixels.empty())
+        {
+            ++textured_count;
+        }
+    }
+
+    std::cout << "SUMMARY actor_bundle_disc_tests: levels=" << levels_checked
+              << " loaded=" << loaded_count
+              << " parts=" << Shown(total_parts)
+              << " verts=" << Shown(total_verts)
+              << " tris=" << Shown(total_tris)
+              << " clips=" << Shown(total_clips)
+              << " textured=" << Shown(textured_count)
+              << " errors=" << errors << "\n";
+
+    if (levels_checked == 0U || loaded_count != levels_checked || total_parts == 0U ||
+        total_verts == 0U || total_tris == 0U || total_clips == 0U)
+    {
+        std::cout << "ERROR non-vacuity check failed for actor_bundle_disc_tests\n";
+        return 1;
+    }
+
+    return errors == 0U ? 0 : 1;
+}

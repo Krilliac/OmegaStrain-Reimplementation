@@ -3272,6 +3272,429 @@ void PopulateNearestPopPointLights(runtime::RenderSceneAtmosphere& atmosphere,
     return camera;
 }
 
+[[nodiscard]] constexpr runtime::RenderMeshBlendMode MapVumBlendHint(
+    const retail::VumBlendHint hint) noexcept
+{
+    switch (hint)
+    {
+        case retail::VumBlendHint::AlphaBlend:
+        case retail::VumBlendHint::Subtractive:
+            return runtime::RenderMeshBlendMode::AlphaBlend;
+        case retail::VumBlendHint::Additive:
+            return runtime::RenderMeshBlendMode::Additive;
+        case retail::VumBlendHint::OpaqueCutout:
+        default:
+            return runtime::RenderMeshBlendMode::OpaqueCutout;
+    }
+}
+
+[[nodiscard]] constexpr std::size_t BlendModePassOrder(
+    const runtime::RenderMeshBlendMode mode) noexcept
+{
+    switch (mode)
+    {
+        case runtime::RenderMeshBlendMode::OpaqueCutout:
+            return 0U;
+        case runtime::RenderMeshBlendMode::AlphaBlend:
+            return 1U;
+        case runtime::RenderMeshBlendMode::Additive:
+            return 2U;
+        default:
+            return 0U;
+    }
+}
+
+struct EvaluatedIsoActorMesh
+{
+    std::vector<asset::Float3IR> positions;
+    std::vector<std::array<float, 2U>> uvs;
+    std::vector<std::uint32_t> indices;
+};
+
+[[nodiscard]] asset::Matrix4x4IR MultiplyMat4(
+    const asset::Matrix4x4IR& a, const asset::Matrix4x4IR& b) noexcept
+{
+    asset::Matrix4x4IR out{};
+    for (std::size_t r = 0U; r < 4U; ++r)
+    {
+        for (std::size_t c = 0U; c < 4U; ++c)
+        {
+            float sum = 0.0F;
+            for (std::size_t k = 0U; k < 4U; ++k)
+                sum += a.row_major[r * 4U + k] * b.row_major[k * 4U + c];
+            out.row_major[r * 4U + c] = sum;
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] asset::Float3IR TransformPointMat4(
+    const asset::Matrix4x4IR& m, const asset::Float3IR& p) noexcept
+{
+    return asset::Float3IR{
+        .x = m.row_major[0U] * p.x + m.row_major[1U] * p.y + m.row_major[2U] * p.z +
+             m.row_major[3U],
+        .y = m.row_major[4U] * p.x + m.row_major[5U] * p.y + m.row_major[6U] * p.z +
+             m.row_major[7U],
+        .z = m.row_major[8U] * p.x + m.row_major[9U] * p.y + m.row_major[10U] * p.z +
+             m.row_major[11U],
+    };
+}
+
+[[nodiscard]] asset::Matrix4x4IR InvertAffineMat4OrIdentity(
+    const asset::Matrix4x4IR& m) noexcept
+{
+    const double a00 = m.row_major[0U];
+    const double a01 = m.row_major[1U];
+    const double a02 = m.row_major[2U];
+    const double a10 = m.row_major[4U];
+    const double a11 = m.row_major[5U];
+    const double a12 = m.row_major[6U];
+    const double a20 = m.row_major[8U];
+    const double a21 = m.row_major[9U];
+    const double a22 = m.row_major[10U];
+
+    const double c00 = a11 * a22 - a12 * a21;
+    const double c01 = a12 * a20 - a10 * a22;
+    const double c02 = a10 * a21 - a11 * a20;
+    const double det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (!std::isfinite(det) || std::fabs(det) < 1.0e-8)
+        return asset::kIdentityMatrix4x4IR;
+
+    const double inv_det = 1.0 / det;
+    const double i00 = c00 * inv_det;
+    const double i01 = (a02 * a21 - a01 * a22) * inv_det;
+    const double i02 = (a01 * a12 - a02 * a11) * inv_det;
+    const double i10 = c01 * inv_det;
+    const double i11 = (a00 * a22 - a02 * a20) * inv_det;
+    const double i12 = (a02 * a10 - a00 * a12) * inv_det;
+    const double i20 = c02 * inv_det;
+    const double i21 = (a01 * a20 - a00 * a21) * inv_det;
+    const double i22 = (a00 * a11 - a01 * a10) * inv_det;
+
+    const double tx = m.row_major[3U];
+    const double ty = m.row_major[7U];
+    const double tz = m.row_major[11U];
+    const double itx = -(i00 * tx + i01 * ty + i02 * tz);
+    const double ity = -(i10 * tx + i11 * ty + i12 * tz);
+    const double itz = -(i20 * tx + i21 * ty + i22 * tz);
+    if (!std::isfinite(itx) || !std::isfinite(ity) || !std::isfinite(itz))
+        return asset::kIdentityMatrix4x4IR;
+
+    return asset::Matrix4x4IR{
+        .row_major = {
+            static_cast<float>(i00), static_cast<float>(i01), static_cast<float>(i02),
+            static_cast<float>(itx),
+            static_cast<float>(i10), static_cast<float>(i11), static_cast<float>(i12),
+            static_cast<float>(ity),
+            static_cast<float>(i20), static_cast<float>(i21), static_cast<float>(i22),
+            static_cast<float>(itz),
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+}
+
+[[nodiscard]] asset::Matrix4x4IR ComposeTrsMat4(
+    const std::array<float, 3U>& t, const std::array<float, 4U>& q_xyzw,
+    const std::array<float, 3U>& s) noexcept
+{
+    double qx = std::isfinite(q_xyzw[0U]) ? q_xyzw[0U] : 0.0;
+    double qy = std::isfinite(q_xyzw[1U]) ? q_xyzw[1U] : 0.0;
+    double qz = std::isfinite(q_xyzw[2U]) ? q_xyzw[2U] : 0.0;
+    double qw = std::isfinite(q_xyzw[3U]) ? q_xyzw[3U] : 1.0;
+    const double qlen = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+    if (qlen > 1.0e-6)
+    {
+        qx /= qlen;
+        qy /= qlen;
+        qz /= qlen;
+        qw /= qlen;
+    }
+    else
+    {
+        qx = 0.0;
+        qy = 0.0;
+        qz = 0.0;
+        qw = 1.0;
+    }
+
+    const double xx = qx * qx;
+    const double yy = qy * qy;
+    const double zz = qz * qz;
+    const double xy = qx * qy;
+    const double xz = qx * qz;
+    const double yz = qy * qz;
+    const double wx = qw * qx;
+    const double wy = qw * qy;
+    const double wz = qw * qz;
+
+    const double sx = std::isfinite(s[0U]) ? std::clamp<double>(s[0U], 0.05, 20.0) : 1.0;
+    const double sy = std::isfinite(s[1U]) ? std::clamp<double>(s[1U], 0.05, 20.0) : 1.0;
+    const double sz = std::isfinite(s[2U]) ? std::clamp<double>(s[2U], 0.05, 20.0) : 1.0;
+
+    return asset::Matrix4x4IR{
+        .row_major = {
+            static_cast<float>((1.0 - 2.0 * (yy + zz)) * sx),
+            static_cast<float>((2.0 * (xy - wz)) * sy),
+            static_cast<float>((2.0 * (xz + wy)) * sz),
+            std::isfinite(t[0U]) ? t[0U] : 0.0F,
+            static_cast<float>((2.0 * (xy + wz)) * sx),
+            static_cast<float>((1.0 - 2.0 * (xx + zz)) * sy),
+            static_cast<float>((2.0 * (yz - wx)) * sz),
+            std::isfinite(t[1U]) ? t[1U] : 0.0F,
+            static_cast<float>((2.0 * (xz - wy)) * sx),
+            static_cast<float>((2.0 * (yz + wx)) * sy),
+            static_cast<float>((1.0 - 2.0 * (xx + yy)) * sz),
+            std::isfinite(t[2U]) ? t[2U] : 0.0F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+}
+
+// Bounded CPU linear-blend skinning helper for live ISO .SKM + .SKEL + .SKA actors.
+// Normalizes the evaluated mesh to upright target_height (~1.8m) seated flush at z=0
+// using bind-pose bounds so limbs animate smoothly without vertical jitter.
+[[nodiscard]] std::optional<EvaluatedIsoActorMesh> EvaluateIsoSkinnedActorMesh(
+    const asset::ModelIR& model, const asset::CookedAnimationClipIR* const clip,
+    const float time_seconds, const float target_height = 1.8F) noexcept
+{
+    constexpr std::size_t kMaxActorVertices = 65536U;
+    if (model.mesh.positions.empty() || model.mesh.positions.size() > kMaxActorVertices ||
+        model.mesh.triangle_indices.empty() || (model.mesh.triangle_indices.size() % 3U) != 0U ||
+        !std::isfinite(target_height) || !(target_height > 0.0F))
+    {
+        return std::nullopt;
+    }
+
+    try
+    {
+        const std::size_t vert_count = model.mesh.positions.size();
+        // Validate vertex indices and compute bind-pose AABB for stable normalization.
+        for (const std::uint32_t idx : model.mesh.triangle_indices)
+        {
+            if (static_cast<std::size_t>(idx) >= vert_count)
+                return std::nullopt;
+        }
+        float min_x = std::numeric_limits<float>::infinity();
+        float min_y = std::numeric_limits<float>::infinity();
+        float min_z = std::numeric_limits<float>::infinity();
+        float max_x = -std::numeric_limits<float>::infinity();
+        float max_y = -std::numeric_limits<float>::infinity();
+        float max_z = -std::numeric_limits<float>::infinity();
+        for (const asset::Float3IR& p : model.mesh.positions)
+        {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                return std::nullopt;
+            min_x = std::min(min_x, p.x);
+            min_y = std::min(min_y, p.y);
+            min_z = std::min(min_z, p.z);
+            max_x = std::max(max_x, p.x);
+            max_y = std::max(max_y, p.y);
+            max_z = std::max(max_z, p.z);
+        }
+
+        EvaluatedIsoActorMesh out{};
+        out.positions = model.mesh.positions;
+
+        if (model.skeleton.has_value() && !model.skeleton->joints.empty() &&
+            model.skin_influences.has_value() &&
+            model.skin_influences->size() == vert_count)
+        {
+            const std::size_t joint_count = std::min<std::size_t>(
+                model.skeleton->joints.size(), asset::kMaximumSkeletonJoints);
+            std::vector<asset::Matrix4x4IR> bind_global(joint_count, asset::kIdentityMatrix4x4IR);
+            std::vector<asset::Matrix4x4IR> inv_bind_global(
+                joint_count, asset::kIdentityMatrix4x4IR);
+            std::vector<asset::Matrix4x4IR> anim_local(joint_count, asset::kIdentityMatrix4x4IR);
+            std::vector<asset::Matrix4x4IR> anim_global(joint_count, asset::kIdentityMatrix4x4IR);
+            std::vector<asset::Matrix4x4IR> skin_palette(joint_count, asset::kIdentityMatrix4x4IR);
+
+            for (std::size_t j = 0U; j < joint_count; ++j)
+            {
+                const asset::JointIR& joint = model.skeleton->joints[j];
+                anim_local[j] = joint.local_bind_transform;
+                if (joint.parent_index.has_value() && *joint.parent_index < j)
+                    bind_global[j] = MultiplyMat4(bind_global[*joint.parent_index],
+                        joint.local_bind_transform);
+                else
+                    bind_global[j] = joint.local_bind_transform;
+                inv_bind_global[j] = InvertAffineMat4OrIdentity(bind_global[j]);
+            }
+
+            if (clip != nullptr && !clip->tracks.empty())
+            {
+                float sample_t = 0.0F;
+                if (std::isfinite(time_seconds) && std::isfinite(clip->duration_seconds) &&
+                    clip->duration_seconds > 1.0e-4F)
+                {
+                    sample_t = std::fmod(std::max(0.0F, time_seconds), clip->duration_seconds);
+                }
+                for (const asset::CookedAnimationTrackIR& track : clip->tracks)
+                {
+                    if (track.joint_index >= joint_count || track.keyframes.empty())
+                        continue;
+                    const auto& kfs = track.keyframes;
+                    std::size_t i0 = 0U;
+                    std::size_t i1 = 0U;
+                    float alpha = 0.0F;
+                    if (kfs.size() > 1U)
+                    {
+                        if (sample_t <= kfs.front().time_seconds)
+                        {
+                            i0 = 0U;
+                            i1 = 0U;
+                        }
+                        else if (sample_t >= kfs.back().time_seconds)
+                        {
+                            i0 = kfs.size() - 1U;
+                            i1 = i0;
+                        }
+                        else
+                        {
+                            for (std::size_t k = 0U; k + 1U < kfs.size(); ++k)
+                            {
+                                if (sample_t >= kfs[k].time_seconds &&
+                                    sample_t <= kfs[k + 1U].time_seconds)
+                                {
+                                    i0 = k;
+                                    i1 = k + 1U;
+                                    const float span =
+                                        kfs[i1].time_seconds - kfs[i0].time_seconds;
+                                    alpha = (span > 1.0e-5F)
+                                        ? std::clamp((sample_t - kfs[i0].time_seconds) / span,
+                                              0.0F, 1.0F)
+                                        : 0.0F;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    const asset::CookedAnimationKeyframeIR& kf0 = kfs[i0];
+                    const asset::CookedAnimationKeyframeIR& kf1 = kfs[i1];
+                    std::array<float, 3U> trans{
+                        kf0.translation[0U] + (kf1.translation[0U] - kf0.translation[0U]) * alpha,
+                        kf0.translation[1U] + (kf1.translation[1U] - kf0.translation[1U]) * alpha,
+                        kf0.translation[2U] + (kf1.translation[2U] - kf0.translation[2U]) * alpha,
+                    };
+                    // Preserve bind-pose bone offset on non-root bones when clip track omits translation.
+                    const asset::Matrix4x4IR& bind_local =
+                        model.skeleton->joints[track.joint_index].local_bind_transform;
+                    if (track.joint_index > 0U &&
+                        std::fabs(trans[0U]) < 1.0e-6F &&
+                        std::fabs(trans[1U]) < 1.0e-6F &&
+                        std::fabs(trans[2U]) < 1.0e-6F)
+                    {
+                        trans = {
+                            bind_local.row_major[3U],
+                            bind_local.row_major[7U],
+                            bind_local.row_major[11U],
+                        };
+                    }
+                    std::array<float, 4U> q1 = kf1.rotation_xyzw;
+                    const float qdot =
+                        kf0.rotation_xyzw[0U] * q1[0U] + kf0.rotation_xyzw[1U] * q1[1U] +
+                        kf0.rotation_xyzw[2U] * q1[2U] + kf0.rotation_xyzw[3U] * q1[3U];
+                    if (qdot < 0.0F)
+                    {
+                        for (float& c : q1)
+                            c = -c;
+                    }
+                    const std::array<float, 4U> rot{
+                        kf0.rotation_xyzw[0U] + (q1[0U] - kf0.rotation_xyzw[0U]) * alpha,
+                        kf0.rotation_xyzw[1U] + (q1[1U] - kf0.rotation_xyzw[1U]) * alpha,
+                        kf0.rotation_xyzw[2U] + (q1[2U] - kf0.rotation_xyzw[2U]) * alpha,
+                        kf0.rotation_xyzw[3U] + (q1[3U] - kf0.rotation_xyzw[3U]) * alpha,
+                    };
+                    const std::array<float, 3U> scl{
+                        kf0.scale[0U] + (kf1.scale[0U] - kf0.scale[0U]) * alpha,
+                        kf0.scale[1U] + (kf1.scale[1U] - kf0.scale[1U]) * alpha,
+                        kf0.scale[2U] + (kf1.scale[2U] - kf0.scale[2U]) * alpha,
+                    };
+                    anim_local[track.joint_index] = ComposeTrsMat4(trans, rot, scl);
+                }
+            }
+
+            for (std::size_t j = 0U; j < joint_count; ++j)
+            {
+                const asset::JointIR& joint = model.skeleton->joints[j];
+                if (joint.parent_index.has_value() && *joint.parent_index < j)
+                    anim_global[j] = MultiplyMat4(anim_global[*joint.parent_index], anim_local[j]);
+                else
+                    anim_global[j] = anim_local[j];
+                skin_palette[j] = MultiplyMat4(anim_global[j], inv_bind_global[j]);
+            }
+
+            for (std::size_t v = 0U; v < vert_count; ++v)
+            {
+                const asset::SkinInfluenceIR& inf = (*model.skin_influences)[v];
+                const std::size_t used = std::min<std::size_t>(
+                    inf.used_influences, asset::kMaximumSkinInfluencesPerVertex);
+                if (used == 0U)
+                    continue;
+                double bx = 0.0;
+                double by = 0.0;
+                double bz = 0.0;
+                double wsum = 0.0;
+                for (std::size_t k = 0U; k < used; ++k)
+                {
+                    const float w = inf.weights[k];
+                    const std::uint32_t j = inf.joint_indices[k];
+                    if (!std::isfinite(w) || !(w > 0.0F) || j >= joint_count)
+                        continue;
+                    const asset::Float3IR tp =
+                        TransformPointMat4(skin_palette[j], model.mesh.positions[v]);
+                    if (!std::isfinite(tp.x) || !std::isfinite(tp.y) || !std::isfinite(tp.z))
+                        continue;
+                    bx += static_cast<double>(tp.x) * w;
+                    by += static_cast<double>(tp.y) * w;
+                    bz += static_cast<double>(tp.z) * w;
+                    wsum += w;
+                }
+                if (wsum > 1.0e-5)
+                {
+                    const float rx = static_cast<float>(bx / wsum);
+                    const float ry = static_cast<float>(by / wsum);
+                    const float rz = static_cast<float>(bz / wsum);
+                    if (std::isfinite(rx) && std::isfinite(ry) && std::isfinite(rz))
+                        out.positions[v] = {.x = rx, .y = ry, .z = rz};
+                }
+            }
+        }
+
+        const float cx = 0.5F * (min_x + max_x);
+        const float cy = 0.5F * (min_y + max_y);
+        const float extent_x = max_x - min_x;
+        const float extent_y = max_y - min_y;
+        const float extent_z = max_z - min_z;
+        const float max_extent = std::max({extent_x, extent_y, extent_z});
+        const float norm_scale = (max_extent > 1.0e-4F) ? (target_height / max_extent) : 1.0F;
+        for (asset::Float3IR& p : out.positions)
+        {
+            p.x = (p.x - cx) * norm_scale;
+            p.y = (p.y - cy) * norm_scale;
+            p.z = (p.z - min_z) * norm_scale;
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                return std::nullopt;
+        }
+
+        out.uvs.reserve(vert_count);
+        for (const asset::Float3IR& p : out.positions)
+        {
+            out.uvs.push_back(std::array<float, 2U>{
+                std::clamp(0.5F + p.x * 0.5F, 0.0F, 1.0F),
+                std::clamp(1.0F - (p.z / target_height), 0.0F, 1.0F),
+            });
+        }
+        out.indices = model.mesh.triangle_indices;
+        return out;
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+
 // Update the presentation's owned list directly. Constructing a temporary
 // fixed-capacity list and its expected return can exhaust a Debug thread stack.
 [[nodiscard]] std::expected<void, std::string> AssignValidatedRenderMeshDrawList(
@@ -3860,6 +4283,7 @@ struct OmegaApp::LoadedLevelSandboxAssets
         std::vector<std::uint32_t> indices;
         std::uint16_t texture_slot = 0U;
         std::uint32_t source_mesh_count = 0U;
+        runtime::RenderMeshBlendMode blend_mode = runtime::RenderMeshBlendMode::OpaqueCutout;
     };
 
     std::vector<SandboxSurface> environment_textures;
@@ -3892,6 +4316,7 @@ struct OmegaApp::LoadedLevelSandboxAssets
     runtime::RenderSceneAtmosphere pop_atmosphere{};
     std::vector<retail::PopCameraPlacement> pop_cameras;
     std::vector<retail::PopPointLight> pop_point_lights;
+    std::optional<content::LoadedSkinnedActorBundle> iso_actor_bundle;
     std::string active_level_code;
 };
 
@@ -3980,6 +4405,14 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                         result->pop_atmosphere = BuildPopRenderAtmosphere(&*pop, false);
                         CopyBoundedPopCameras(*pop, result->pop_cameras);
                         CopyBoundedPopPointLights(*pop, result->pop_point_lights);
+                    }
+                    if (auto actor_bundle = game_data->LoadSkinnedActorBundle(level_code))
+                    {
+                        if (!actor_bundle->model.mesh.positions.empty() &&
+                            !actor_bundle->model.mesh.triangle_indices.empty())
+                        {
+                            result->iso_actor_bundle = std::move(*actor_bundle);
+                        }
                     }
                 }
             }
@@ -4211,9 +4644,14 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                     if (!matched_textures.empty())
                     {
                         const std::size_t slot_count = matched_textures.size();
-                        // The final bucket is reserved for missing materials.
+                        constexpr std::size_t kBlendPassCount = 3U;
+                        const std::size_t stride = slot_count + 1U;
+                        // Split buckets by (blend_mode pass, texture_slot) ordered
+                        // OpaqueCutout -> AlphaBlend -> Additive so opaque depth writes
+                        // precede translucent/additive draws. Fall back to texture-slot-only
+                        // if split buckets exceed kMaximumSandboxEnvironmentMeshes.
                         std::vector<std::vector<const content::OwnedTexturedMeshGeometry*>>
-                            buckets(slot_count + 1U);
+                            split_buckets(kBlendPassCount * stride);
                         std::vector<std::uint8_t> published_source_cells(
                             manifest->terrain_cells.size(), std::uint8_t{0U});
                         for (std::size_t mesh_index = 0U;
@@ -4233,10 +4671,38 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                 if (it != store_to_slot.end())
                                     slot = it->second;
                             }
-                            buckets[slot].push_back(&mesh);
+                            const std::size_t pass_idx =
+                                BlendModePassOrder(MapVumBlendHint(mesh.blend_hint));
+                            split_buckets[pass_idx * stride + slot].push_back(&mesh);
                             published_source_cells[collected_source_cells[mesh_index]] = 1U;
                         }
 
+                        std::size_t non_empty_split = 0U;
+                        for (const auto& bucket : split_buckets)
+                        {
+                            if (!bucket.empty())
+                                ++non_empty_split;
+                        }
+
+                        const bool use_split_buckets =
+                            non_empty_split > 0U &&
+                            non_empty_split <= Sandbox3DState::kMaximumSandboxEnvironmentMeshes;
+                        std::vector<std::vector<const content::OwnedTexturedMeshGeometry*>>
+                            fallback_buckets;
+                        if (!use_split_buckets)
+                        {
+                            fallback_buckets.resize(stride);
+                            for (std::size_t pass_idx = 0U; pass_idx < kBlendPassCount; ++pass_idx)
+                            {
+                                for (std::size_t s = 0U; s < stride; ++s)
+                                {
+                                    auto& src = split_buckets[pass_idx * stride + s];
+                                    fallback_buckets[s].insert(
+                                        fallback_buckets[s].end(), src.begin(), src.end());
+                                }
+                            }
+                        }
+                        const auto& buckets = use_split_buckets ? split_buckets : fallback_buckets;
                         std::size_t non_empty_buckets = 0U;
                         for (const auto& bucket : buckets)
                         {
@@ -4274,18 +4740,30 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                 Sandbox3DState::kMaximumSandboxEnvironmentMeshes;
                         bool any_vertex_colors = false;
 
-                        for (std::size_t s = 0U; s < buckets.size() && batching_ok; ++s)
+                        constexpr std::array<runtime::RenderMeshBlendMode, kBlendPassCount>
+                            kPassBlendModes{
+                                runtime::RenderMeshBlendMode::OpaqueCutout,
+                                runtime::RenderMeshBlendMode::AlphaBlend,
+                                runtime::RenderMeshBlendMode::Additive,
+                            };
+
+                        for (std::size_t b = 0U; b < buckets.size() && batching_ok; ++b)
                         {
-                            if (buckets[s].empty())
+                            if (buckets[b].empty())
                                 continue;
+                            const std::size_t s = use_split_buckets ? (b % stride) : b;
+                            const runtime::RenderMeshBlendMode bucket_blend_mode =
+                                use_split_buckets ? kPassBlendModes[b / stride]
+                                                  : runtime::RenderMeshBlendMode::OpaqueCutout;
                             LoadedLevelSandboxAssets::BatchedVisualMesh current{};
                             const auto texture_slot = s == slot_count ? kUnmappedTexture :
                                 static_cast<std::uint16_t>(s);
                             current.texture_slot = texture_slot;
+                            current.blend_mode = bucket_blend_mode;
                             bool batch_has_colors = false;
 
                             for (const content::OwnedTexturedMeshGeometry* const mesh_ptr :
-                                 buckets[s])
+                                 buckets[b])
                             {
                                 const content::OwnedTexturedMeshGeometry& mesh = *mesh_ptr;
                                 const std::size_t mp = mesh.positions.size();
@@ -4317,6 +4795,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                         --extra_split_budget;
                                         current = LoadedLevelSandboxAssets::BatchedVisualMesh{};
                                         current.texture_slot = texture_slot;
+                                        current.blend_mode = bucket_blend_mode;
                                         batch_has_colors = false;
                                     }
                                     else if (exceeds_hard_pos || exceeds_hard_idx)
@@ -4668,6 +5147,7 @@ OmegaApp::BuildTexturedLevelScenePresentation(
 
     std::uint32_t textured_draws = 0U;
     std::uint32_t fallback_batches = 0U;
+    std::uint32_t blended_batches = 0U;
     for (const LoadedLevelSandboxAssets::BatchedVisualMesh& batch : assets.vum_render_batches)
     {
         const bool mapped = batch.texture_slot < uploaded_tex_count;
@@ -4691,6 +5171,8 @@ OmegaApp::BuildTexturedLevelScenePresentation(
             ++textured_draws;
         else
             ++fallback_batches;
+        if (batch.blend_mode != runtime::RenderMeshBlendMode::OpaqueCutout)
+            ++blended_batches;
         presentation->draw_command_scratch.push_back(runtime::RenderMeshDrawCommand{
             .mesh = *uploaded,
             .object_to_clip = *object_to_clip,
@@ -4698,6 +5180,7 @@ OmegaApp::BuildTexturedLevelScenePresentation(
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
             .texture = mapped ? presentation->level_texture_handles[batch.texture_slot]
                               : runtime::RenderTextureHandle{},
+            .blend_mode = batch.blend_mode,
         });
     }
     if (textured_draws == 0U)
@@ -4722,6 +5205,7 @@ OmegaApp::BuildTexturedLevelScenePresentation(
     presentation->textured_draw_count = textured_draws;
     presentation->level_mip_texture_count = tex_upload.mip_textures;
     presentation->level_fallback_batch_count = fallback_batches;
+    presentation->vum_blended_batch_count = blended_batches;
     presentation->scene_atmosphere.alpha_cutout_threshold = 0.50F;
     presentation->overlay_draw_list = {};
 
@@ -5766,6 +6250,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     sandbox.environment_colors[slot] = kSandboxLevelMeshColor;
                     sandbox.environment_texture_indices[slot] =
                         missing ? kUnmappedTexture : batch.texture_slot;
+                    sandbox.environment_blend_modes[slot] = batch.blend_mode;
                     ++sandbox.environment_mesh_count;
                 }
                 if (all_vum_uploaded &&
@@ -6210,11 +6695,40 @@ OmegaApp::BuildSandbox3DScenePresentation(
             std::string{"3D sandbox shaded humanoid geometry build failed"});
     }
 
-    auto uploaded_player = host.UploadRenderMesh(runtime::RenderMeshUploadView{
-        .positions = shaded_player->positions,
-        .triangle_indices = shaded_player->indices,
-        .uvs = shaded_player->uvs,
-    });
+    // Prefer live ISO .SKM/.SKEL/.SKA actor bundle when available on mounted disc;
+    // fail-soft cleanly to the procedural 11-joint humanoid proxy on synthetic scenes.
+    std::optional<EvaluatedIsoActorMesh> iso_initial_mesh;
+    if (loaded_assets != nullptr && loaded_assets->iso_actor_bundle.has_value())
+    {
+        const asset::CookedAnimationClipIR* first_clip =
+            !loaded_assets->iso_actor_bundle->clips.empty()
+                ? &loaded_assets->iso_actor_bundle->clips.front()
+                : nullptr;
+        iso_initial_mesh = EvaluateIsoSkinnedActorMesh(
+            loaded_assets->iso_actor_bundle->model, first_clip, 0.0F,
+            1.8F / kSandboxHumanoidScale);
+    }
+
+    auto uploaded_player = iso_initial_mesh.has_value()
+        ? host.UploadRenderMesh(runtime::RenderMeshUploadView{
+              .positions = iso_initial_mesh->positions,
+              .triangle_indices = iso_initial_mesh->indices,
+              .uvs = iso_initial_mesh->uvs,
+          })
+        : host.UploadRenderMesh(runtime::RenderMeshUploadView{
+              .positions = shaded_player->positions,
+              .triangle_indices = shaded_player->indices,
+              .uvs = shaded_player->uvs,
+          });
+    if (!uploaded_player && iso_initial_mesh.has_value())
+    {
+        iso_initial_mesh.reset();
+        uploaded_player = host.UploadRenderMesh(runtime::RenderMeshUploadView{
+            .positions = shaded_player->positions,
+            .triangle_indices = shaded_player->indices,
+            .uvs = shaded_player->uvs,
+        });
+    }
     if (!uploaded_player)
     {
         return std::unexpected(
@@ -6225,11 +6739,26 @@ OmegaApp::BuildSandbox3DScenePresentation(
     presentation->actor_mesh_handle = *uploaded_player;
     sandbox.player_mesh_handle = *uploaded_player;
 
-    auto uploaded_npc = host.UploadRenderMesh(runtime::RenderMeshUploadView{
-        .positions = shaded_npc->positions,
-        .triangle_indices = shaded_npc->indices,
-        .uvs = shaded_npc->uvs,
-    });
+    auto uploaded_npc = iso_initial_mesh.has_value()
+        ? host.UploadRenderMesh(runtime::RenderMeshUploadView{
+              .positions = iso_initial_mesh->positions,
+              .triangle_indices = iso_initial_mesh->indices,
+              .uvs = iso_initial_mesh->uvs,
+          })
+        : host.UploadRenderMesh(runtime::RenderMeshUploadView{
+              .positions = shaded_npc->positions,
+              .triangle_indices = shaded_npc->indices,
+              .uvs = shaded_npc->uvs,
+          });
+    if (!uploaded_npc && iso_initial_mesh.has_value())
+    {
+        iso_initial_mesh.reset();
+        uploaded_npc = host.UploadRenderMesh(runtime::RenderMeshUploadView{
+            .positions = shaded_npc->positions,
+            .triangle_indices = shaded_npc->indices,
+            .uvs = shaded_npc->uvs,
+        });
+    }
     if (!uploaded_npc)
     {
         return std::unexpected(
@@ -6238,6 +6767,38 @@ OmegaApp::BuildSandbox3DScenePresentation(
     sandbox.npc_mesh_slot_index = presentation->mesh_count;
     presentation->mesh_handles[presentation->mesh_count++] = *uploaded_npc;
     sandbox.npc_mesh_handle = *uploaded_npc;
+
+    SandboxTextureRollbackGuard iso_actor_texture_rollback(
+        host, sandbox.iso_actor_texture_handle);
+    if (iso_initial_mesh.has_value() && loaded_assets != nullptr &&
+        loaded_assets->iso_actor_bundle.has_value())
+    {
+        try
+        {
+            sandbox.iso_actor_bundle = loaded_assets->iso_actor_bundle;
+        }
+        catch (const std::bad_alloc&)
+        {
+            sandbox.iso_actor_bundle.reset();
+        }
+        if (sandbox.iso_actor_bundle.has_value() &&
+            sandbox.iso_actor_bundle->texture.has_value())
+        {
+            const auto& tex = *sandbox.iso_actor_bundle->texture;
+            if (tex.width > 0U && tex.height > 0U && !tex.rgba8_pixels.empty())
+            {
+                if (auto up_tex = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+                        .width = tex.width,
+                        .height = tex.height,
+                        .pixels = std::as_bytes(
+                            std::span<const std::uint8_t>{tex.rgba8_pixels}),
+                    }))
+                {
+                    sandbox.iso_actor_texture_handle = *up_tex;
+                }
+            }
+        }
+    }
 
     auto uploaded_trigger = host.UploadRenderMesh(
         BuildSandboxBoxMesh(-0.9F, 0.9F, -0.9F, 0.9F, -0.08F, 0.08F));
@@ -7092,8 +7653,13 @@ OmegaApp::BuildSandbox3DScenePresentation(
             .color = sandbox.environment_colors[i],
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
             .texture = draw_tex,
+            .blend_mode = sandbox.environment_blend_modes[i],
         });
     }
+    const runtime::RenderTextureHandle initial_actor_tex =
+        sandbox.iso_actor_texture_handle.valid()
+            ? sandbox.iso_actor_texture_handle
+            : sandbox.hud_texture_handle;
     const asset::Float3IR player_feet{
         .x = sandbox.player_state.position.x,
         .y = sandbox.player_state.position.y,
@@ -7112,7 +7678,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
         .object_to_clip = *player_clip,
         .color = kSandboxPlayerMeshColor,
         .raster_mode = runtime::RenderMeshRasterMode::Fill,
-        .texture = sandbox.hud_texture_handle,
+        .texture = initial_actor_tex,
     });
     for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
     {
@@ -7136,7 +7702,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
             .object_to_clip = *npc_clip,
             .color = kSandboxNpcPatrolColor,
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
-            .texture = sandbox.hud_texture_handle,
+            .texture = initial_actor_tex,
         });
     }
     for (std::uint32_t i = 0U; i < sandbox.trigger_count; ++i)
@@ -7172,6 +7738,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
     presentation->overlay_draw_list = sandbox.hud_draw_list;
     extra_textures_rollback.Dismiss();
     texture_rollback.Dismiss();
+    iso_actor_texture_rollback.Dismiss();
     hud_texture_rollback.Dismiss();
     rollback.Dismiss();
 
@@ -9151,6 +9718,8 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
         presentation->sandbox->details_draw_list = {};
         release_sandbox_texture(presentation->sandbox->details_texture,
             "mounted level details");
+        release_sandbox_texture(presentation->sandbox->iso_actor_texture_handle,
+            "3D sandbox ISO actor texture");
         release_sandbox_texture(presentation->sandbox->hud_texture_handle,
             "3D sandbox HUD texture");
         while (presentation->sandbox->extra_environment_texture_count != 0U)
@@ -9200,6 +9769,23 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
             presentation->tactical_runtime->audio_attached = false;
         }
         presentation->tactical_runtime->audio_stream.reset();
+        if (host_ != nullptr)
+        {
+            if (presentation->tactical_runtime->iso_actor_mesh_handle.valid())
+            {
+                const runtime::RenderMeshHandle h =
+                    presentation->tactical_runtime->iso_actor_mesh_handle;
+                presentation->tactical_runtime->iso_actor_mesh_handle = {};
+                static_cast<void>(host_->ReleaseRenderMesh(h));
+            }
+            if (presentation->tactical_runtime->iso_actor_texture_handle.valid())
+            {
+                const runtime::RenderTextureHandle th =
+                    presentation->tactical_runtime->iso_actor_texture_handle;
+                presentation->tactical_runtime->iso_actor_texture_handle = {};
+                static_cast<void>(host_->ReleaseTexture(th));
+            }
+        }
         presentation->tactical_runtime.reset();
     }
     while (!presentation->level_texture_handles.empty())
@@ -11844,6 +12430,91 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         }
                     }
 
+                    // Advance live ISO skinned actor animation clock & re-upload animated
+                    // mesh transactionally when .SKA clips are present.
+                    const float dt_seconds = static_cast<float>(step_ms) * 0.001F;
+                    if (rt.iso_actor_bundle.has_value() && rt.iso_actor_mesh_handle.valid() &&
+                        host_ != nullptr)
+                    {
+                        rt.iso_actor_anim_time += dt_seconds;
+                        if (!rt.iso_actor_bundle->clips.empty())
+                        {
+                            const auto evaluated = EvaluateIsoSkinnedActorMesh(
+                                rt.iso_actor_bundle->model,
+                                &rt.iso_actor_bundle->clips.front(),
+                                rt.iso_actor_anim_time, 1.8F);
+                            if (evaluated && !evaluated->positions.empty() &&
+                                !evaluated->indices.empty())
+                            {
+                                if (auto uploaded = host_->UploadRenderMesh(
+                                        runtime::RenderMeshUploadView{
+                                            .positions = evaluated->positions,
+                                            .triangle_indices = evaluated->indices,
+                                            .uvs = evaluated->uvs,
+                                        }))
+                                {
+                                    const runtime::RenderMeshHandle old_handle =
+                                        rt.iso_actor_mesh_handle;
+                                    rt.iso_actor_mesh_handle = *uploaded;
+                                    static_cast<void>(host_->ReleaseRenderMesh(old_handle));
+                                }
+                            }
+                        }
+                    }
+
+                    // Spatialized stereo-panned .POP SND: proximity ambient emitters.
+                    if (!rt.ambient_emitters.empty() && rt.audio_attached && rt.audio_stream)
+                    {
+                        float ax = rt.aim_forward[0U];
+                        float ay = rt.aim_forward[1U];
+                        const float alen = std::hypot(ax, ay);
+                        if (std::isfinite(alen) && alen > 1.0e-4F)
+                        {
+                            ax /= alen;
+                            ay /= alen;
+                        }
+                        else
+                        {
+                            ax = 0.0F;
+                            ay = 1.0F;
+                        }
+                        const float right_x = ay;
+                        const float right_y = -ax;
+                        const asset::Float3IR& player_pos = rt.session.character.position;
+                        constexpr float kHearingRadius = 28.0F;
+                        constexpr float kEmitterCooldownSeconds = 1.5F;
+                        for (auto& emitter : rt.ambient_emitters)
+                        {
+                            emitter.cooldown_remaining_seconds = std::max(
+                                0.0F, emitter.cooldown_remaining_seconds - dt_seconds);
+                            if (emitter.cooldown_remaining_seconds > 0.0F ||
+                                emitter.clip.IsNull())
+                            {
+                                continue;
+                            }
+                            const float dx = emitter.position.x - player_pos.x;
+                            const float dy = emitter.position.y - player_pos.y;
+                            const float dz = emitter.position.z - player_pos.z;
+                            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                            if (!std::isfinite(dist) || dist > kHearingRadius)
+                                continue;
+                            const float atten =
+                                std::clamp(1.0F - (dist / kHearingRadius), 0.1F, 1.0F);
+                            const float gain = 0.45F * atten;
+                            const float horiz = std::hypot(dx, dy);
+                            const float pan = (horiz > 1.0e-4F)
+                                ? std::clamp((dx * right_x + dy * right_y) / horiz, -1.0F, 1.0F)
+                                : 0.0F;
+                            if (rt.audio_stream->TryEnqueuePlay(emitter.clip,
+                                    runtime::AudioPlayParams{.gain = gain, .pan = pan}))
+                            {
+                                ++rt.audio_enqueued;
+                                ++rt.spatial_emitter_triggers;
+                                emitter.cooldown_remaining_seconds = kEmitterCooldownSeconds;
+                            }
+                        }
+                    }
+
                     // Live non-sandbox UDP co-op sync: publish OOPOSE01 pose + OOCOOP01
                     // combat/objective events and drain validated inbound peer updates.
                     if (rt.mp_session && rt.mp_session->IsRunning())
@@ -13909,6 +14580,9 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
              diagnostic_scene_presentation_->textured_level_scene &&
              !diagnostic_scene_presentation_->draw_list.empty())
     {
+        const bool has_iso_actor =
+            diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+            diagnostic_scene_presentation_->tactical_runtime->iso_actor_mesh_handle.valid();
         if (*position != diagnostic_scene_presentation_->level_scene_last_locomotion)
         {
             if (!diagnostic_scene_presentation_->active_pop_camera_index.has_value())
@@ -13929,7 +14603,21 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
                 if (!applied)
                     return applied;
             }
+            else if (has_iso_actor)
+            {
+                auto applied = ApplyTexturedLevelSceneCamera(
+                    diagnostic_scene_presentation_->camera);
+                if (!applied)
+                    return applied;
+            }
             diagnostic_scene_presentation_->level_scene_last_locomotion = *position;
+        }
+        else if (has_iso_actor)
+        {
+            auto applied = ApplyTexturedLevelSceneCamera(
+                diagnostic_scene_presentation_->camera);
+            if (!applied)
+                return applied;
         }
     }
     else if (diagnostic_scene_presentation_ &&
@@ -14149,9 +14837,16 @@ runtime::RenderClearColorRgba8 OmegaApp::CurrentRenderClearColor() const noexcep
 std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCamera(
     const asset::SceneCameraIR& updated_camera)
 {
-    if (diagnostic_scene_presentation_ == nullptr ||
-        !diagnostic_scene_presentation_->textured_level_scene ||
-        diagnostic_scene_presentation_->environment_draw_list.empty())
+    if (diagnostic_scene_presentation_ == nullptr)
+        return {};
+    return ApplyTexturedLevelSceneCameraTo(*diagnostic_scene_presentation_, updated_camera);
+}
+
+std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
+    DiagnosticScenePresentation& presentation,
+    const asset::SceneCameraIR& updated_camera)
+{
+    if (!presentation.textured_level_scene || presentation.environment_draw_list.empty())
     {
         return {};
     }
@@ -14163,14 +14858,16 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCamera(
             std::string{"textured level scene transform is non-finite"});
     }
     const std::span<const runtime::RenderMeshDrawCommand> existing_commands =
-        diagnostic_scene_presentation_->environment_draw_list.commands();
-    auto& mesh_commands = diagnostic_scene_presentation_->draw_command_scratch;
+        presentation.environment_draw_list.commands();
+    auto& mesh_commands = presentation.draw_command_scratch;
     mesh_commands.clear();
-    if (mesh_commands.capacity() < existing_commands.size())
+    const std::size_t desired_capacity = std::min<std::size_t>(
+        runtime::kMaximumRenderMeshDrawsPerFrame, existing_commands.size() + 17U);
+    if (mesh_commands.capacity() < desired_capacity)
     {
         try
         {
-            mesh_commands.reserve(existing_commands.size());
+            mesh_commands.reserve(desired_capacity);
         }
         catch (const std::bad_alloc&)
         {
@@ -14183,16 +14880,76 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCamera(
         command.object_to_clip = *updated_clip;
         mesh_commands.push_back(command);
     }
+
+    // Append live ISO player + up to 16 NPC actor draw commands after environment draws
+    // while keeping presentation.environment_command_count exact.
+    if (presentation.tactical_runtime != nullptr &&
+        presentation.tactical_runtime->iso_actor_mesh_handle.valid())
+    {
+        const auto& rt = *presentation.tactical_runtime;
+        const runtime::RenderTextureHandle actor_tex = rt.iso_actor_texture_handle;
+        if (mesh_commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
+        {
+            const float player_yaw = std::atan2(rt.aim_forward[0U], rt.aim_forward[1U]);
+            if (const auto player_clip = runtime::ComposeObjectToClip(
+                    updated_camera, MakeSandboxYawScaleTransform(
+                                        rt.session.character.position, player_yaw, 1.0F, 1.0F)))
+            {
+                mesh_commands.push_back(runtime::RenderMeshDrawCommand{
+                    .mesh = rt.iso_actor_mesh_handle,
+                    .object_to_clip = *player_clip,
+                    .color = kSandboxPlayerMeshColor,
+                    .raster_mode = runtime::RenderMeshRasterMode::Fill,
+                    .texture = actor_tex,
+                });
+            }
+        }
+        if (rt.mission_world != nullptr)
+        {
+            constexpr std::size_t kMaxNonSandboxActorNpcDraws = 16U;
+            std::size_t npc_drawn = 0U;
+            for (const MissionNpcEntry& npc : rt.mission_world->npcs())
+            {
+                if (npc_drawn >= kMaxNonSandboxActorNpcDraws ||
+                    mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+                {
+                    break;
+                }
+                const float npc_yaw = std::atan2(npc.facing.x, npc.facing.y);
+                const float z_scale = npc.health.alive ? 1.0F : 0.35F;
+                const runtime::RenderMeshColorRgba8 color = !npc.health.alive
+                    ? kSandboxNpcNeutralizedColor
+                    : ((npc.ai.state == gameplay::NpcState::Alerted ||
+                        npc.ai.state == gameplay::NpcState::Chasing)
+                           ? kSandboxNpcAlertedColor
+                           : kSandboxNpcPatrolColor);
+                if (const auto npc_clip = runtime::ComposeObjectToClip(
+                        updated_camera,
+                        MakeSandboxYawScaleTransform(
+                            npc.character.position, npc_yaw, 1.0F, z_scale)))
+                {
+                    mesh_commands.push_back(runtime::RenderMeshDrawCommand{
+                        .mesh = rt.iso_actor_mesh_handle,
+                        .object_to_clip = *npc_clip,
+                        .color = color,
+                        .raster_mode = runtime::RenderMeshRasterMode::Fill,
+                        .texture = actor_tex,
+                    });
+                    ++npc_drawn;
+                }
+            }
+        }
+    }
+
     auto updated_draw_list = AssignValidatedRenderMeshDrawList(
-        diagnostic_scene_presentation_->staged_draw_list_scratch, mesh_commands,
+        presentation.staged_draw_list_scratch, mesh_commands,
         "textured level scene draw-list update failed: ");
     if (!updated_draw_list)
     {
         return std::unexpected(std::move(updated_draw_list.error()));
     }
-    diagnostic_scene_presentation_->camera = updated_camera;
-    diagnostic_scene_presentation_->draw_list =
-        diagnostic_scene_presentation_->staged_draw_list_scratch;
+    presentation.camera = updated_camera;
+    presentation.draw_list = presentation.staged_draw_list_scratch;
     return {};
 }
 
@@ -14362,6 +15119,36 @@ std::expected<runtime::CookedGenerationId, std::string>
 OmegaApp::ReloadCookedNonSandboxPackage()
 {
     return TryReloadCookedNonSandboxPackage();
+}
+
+bool OmegaApp::NonSandboxIsoActorLoaded() const noexcept
+{
+    return diagnostic_scene_presentation_ != nullptr &&
+           diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+           diagnostic_scene_presentation_->tactical_runtime->iso_actor_bundle.has_value() &&
+           diagnostic_scene_presentation_->tactical_runtime->iso_actor_mesh_handle.valid();
+}
+
+std::uint32_t OmegaApp::NonSandboxIsoActorTriangles() const noexcept
+{
+    return NonSandboxIsoActorLoaded()
+               ? diagnostic_scene_presentation_->tactical_runtime->iso_actor_triangle_count
+               : 0U;
+}
+
+std::uint32_t OmegaApp::NonSandboxVumBlendedBatchCount() const noexcept
+{
+    return diagnostic_scene_presentation_ != nullptr
+               ? diagnostic_scene_presentation_->vum_blended_batch_count
+               : 0U;
+}
+
+std::uint32_t OmegaApp::NonSandboxSpatialEmitterTriggerCount() const noexcept
+{
+    return (diagnostic_scene_presentation_ != nullptr &&
+            diagnostic_scene_presentation_->tactical_runtime != nullptr)
+               ? diagnostic_scene_presentation_->tactical_runtime->spatial_emitter_triggers
+               : 0U;
 }
 
 std::string_view OmegaApp::driver_name() const noexcept
@@ -14555,6 +15342,7 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
             .z = spawn_position[2],
         };
         bool initialized_from_pop = false;
+        std::vector<retail::PopSoundEmitter> raw_sound_emitters;
         if (game_data != nullptr && !active_level_code.empty())
         {
             if (auto pop = game_data->LoadLevelGameObjects(active_level_code))
@@ -14562,6 +15350,19 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                 presentation.scene_atmosphere = BuildPopRenderAtmosphere(&*pop, true);
                 CopyBoundedPopCameras(*pop, presentation.pop_cameras);
                 CopyBoundedPopPointLights(*pop, presentation.pop_point_lights);
+                constexpr std::size_t kMaxRetainedSoundEmitters = 12U;
+                for (const retail::PopSoundEmitter& emitter : pop->sound_emitters)
+                {
+                    if (raw_sound_emitters.size() >= kMaxRetainedSoundEmitters)
+                        break;
+                    if (!std::isfinite(emitter.position.x) ||
+                        !std::isfinite(emitter.position.y) ||
+                        !std::isfinite(emitter.position.z))
+                    {
+                        continue;
+                    }
+                    raw_sound_emitters.push_back(emitter);
+                }
                 const bool has_pop_world_data =
                     !pop->player_spawns.empty() || !pop->npc_spawns.empty() ||
                     !pop->inventory_placements.empty() || !pop->weapon_loadouts.empty() ||
@@ -14607,33 +15408,47 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
             static_cast<std::uint32_t>(SdlAudioService::kSampleRate);
         auto created_stream = runtime::AudioMixStream::Create(runtime::AudioMixerConfig{
             .output_sample_rate_hz = kStreamRate,
-            .max_clips = 8U,
+            .max_clips = 16U,
             .max_voices = 8U,
-            .max_total_samples = 524'288ULL,
+            .max_total_samples = 1'048'576ULL,
         });
         if (created_stream)
         {
-            // Scan up to 16 mounted audio entries via IndexLevelAudio and decode
-            // up to 2 short (<= 0.45 s) level .VAG clips BEFORE AttachRealtimeMixStream.
+            std::vector<runtime::AudioClipHandle> ambient_clip_pool;
+            // Scan up to 32 mounted audio entries via IndexLevelAudio and decode
+            // short (<= 0.45 s) level .VAG clips BEFORE AttachRealtimeMixStream.
             if (game_data != nullptr && !active_level_code.empty())
             {
-                constexpr std::size_t kMaxIndexScan = 16U;
+                constexpr std::size_t kMaxIndexScan = 32U;
+                constexpr std::size_t kMaxAmbientVagClips = 8U;
                 if (auto index = game_data->IndexLevelAudio(active_level_code, kMaxIndexScan))
                 {
                     const std::size_t scan_limit = std::min(index->size(), kMaxIndexScan);
-                    for (std::size_t i = 0U;
-                         i < scan_limit && runtime_state->mounted_audio_clips_loaded < 2U; ++i)
+                    for (std::size_t i = 0U; i < scan_limit; ++i)
                     {
+                        const bool need_combat = runtime_state->mounted_audio_clips_loaded < 2U;
+                        const bool need_ambient =
+                            !raw_sound_emitters.empty() &&
+                            ambient_clip_pool.size() < kMaxAmbientVagClips;
+                        if (!need_combat && !need_ambient)
+                            break;
                         auto decoded = game_data->LoadIndexedLevelAudio(*index, i);
                         if (!decoded || !content::IsShortLevelAudioCue(*decoded))
                             continue;
                         if (auto loaded = (*created_stream)->LoadClip(*decoded))
                         {
                             if (runtime_state->fire_clip.IsNull())
+                            {
                                 runtime_state->fire_clip = *loaded;
+                                ++runtime_state->mounted_audio_clips_loaded;
+                            }
                             else if (runtime_state->hit_clip.IsNull())
+                            {
                                 runtime_state->hit_clip = *loaded;
-                            ++runtime_state->mounted_audio_clips_loaded;
+                                ++runtime_state->mounted_audio_clips_loaded;
+                            }
+                            if (ambient_clip_pool.size() < kMaxAmbientVagClips)
+                                ambient_clip_pool.push_back(*loaded);
                         }
                     }
                 }
@@ -14668,13 +15483,135 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
             {
                 runtime_state->alert_clip = *c;
             }
+            if (!raw_sound_emitters.empty())
+            {
+                if (ambient_clip_pool.empty())
+                {
+                    if (auto c = (*created_stream)->LoadClip(
+                            BuildSandboxProceduralAudioClip(kStreamRate, 2000U, 180.0F, 3500.0F)))
+                    {
+                        ambient_clip_pool.push_back(*c);
+                    }
+                }
+                if (!ambient_clip_pool.empty())
+                {
+                    runtime_state->ambient_emitters.reserve(raw_sound_emitters.size());
+                    for (std::size_t e = 0U; e < raw_sound_emitters.size(); ++e)
+                    {
+                        const retail::PopSoundEmitter& raw = raw_sound_emitters[e];
+                        const std::size_t clip_idx =
+                            (raw.id != 0U ? static_cast<std::size_t>(raw.id) : e) %
+                            ambient_clip_pool.size();
+                        runtime_state->ambient_emitters.push_back(
+                            DiagnosticScenePresentation::NonSandboxTacticalRuntime::
+                                SpatialAmbientEmitter{
+                                    .position = raw.position,
+                                    .clip = ambient_clip_pool[clip_idx],
+                                    .cooldown_remaining_seconds = 0.0F,
+                                });
+                    }
+                }
+            }
             if (!runtime_state->fire_clip.IsNull() && !runtime_state->dry_fire_clip.IsNull() &&
                 !runtime_state->reload_clip.IsNull())
             {
                 runtime_state->audio_stream = std::move(*created_stream);
             }
         }
+
+        // Fail-soft live ISO .SKL/.SKM/.SKEL/.SKA skinned actor load & GPU upload
+        // with RAII rollback so any exception before handoff releases GPU handles.
+        struct IsoActorGpuRollback final
+        {
+            SdlGpuHost* host = nullptr;
+            runtime::RenderMeshHandle mesh{};
+            runtime::RenderTextureHandle texture{};
+            bool committed = false;
+
+            ~IsoActorGpuRollback() noexcept
+            {
+                if (committed || host == nullptr)
+                    return;
+                if (mesh.valid())
+                {
+                    try
+                    {
+                        static_cast<void>(host->ReleaseRenderMesh(mesh));
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+                if (texture.valid())
+                {
+                    try
+                    {
+                        static_cast<void>(host->ReleaseTexture(texture));
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+            }
+        } actor_gpu_rollback{.host = host_.get()};
+
+        if (game_data != nullptr && !active_level_code.empty() && host_ != nullptr)
+        {
+            if (auto actor_bundle = game_data->LoadSkinnedActorBundle(active_level_code))
+            {
+                const asset::CookedAnimationClipIR* first_clip =
+                    !actor_bundle->clips.empty() ? &actor_bundle->clips.front() : nullptr;
+                if (auto evaluated = EvaluateIsoSkinnedActorMesh(
+                        actor_bundle->model, first_clip, 0.0F, 1.8F))
+                {
+                    if (auto uploaded_mesh = host_->UploadRenderMesh(runtime::RenderMeshUploadView{
+                            .positions = evaluated->positions,
+                            .triangle_indices = evaluated->indices,
+                            .uvs = evaluated->uvs,
+                        }))
+                    {
+                        actor_gpu_rollback.mesh = *uploaded_mesh;
+                        runtime_state->iso_actor_mesh_handle = *uploaded_mesh;
+                        runtime_state->iso_actor_triangle_count =
+                            static_cast<std::uint32_t>(evaluated->indices.size() / 3U);
+                        if (actor_bundle->texture.has_value() &&
+                            actor_bundle->texture->width > 0U &&
+                            actor_bundle->texture->height > 0U &&
+                            !actor_bundle->texture->rgba8_pixels.empty())
+                        {
+                            if (auto uploaded_tex = host_->UploadRgba8Texture(
+                                    runtime::Rgba8TextureUploadView{
+                                        .width = actor_bundle->texture->width,
+                                        .height = actor_bundle->texture->height,
+                                        .pixels = std::as_bytes(
+                                            std::span<const std::uint8_t>{
+                                                actor_bundle->texture->rgba8_pixels}),
+                                    }))
+                            {
+                                actor_gpu_rollback.texture = *uploaded_tex;
+                                runtime_state->iso_actor_texture_handle = *uploaded_tex;
+                            }
+                        }
+                        runtime_state->iso_actor_bundle = std::move(*actor_bundle);
+                    }
+                }
+            }
+        }
+
         presentation.tactical_runtime = std::move(runtime_state);
+        actor_gpu_rollback.committed = true;
+        if (presentation.tactical_runtime != nullptr &&
+            presentation.tactical_runtime->iso_actor_mesh_handle.valid())
+        {
+            try
+            {
+                static_cast<void>(ApplyTexturedLevelSceneCameraTo(
+                    presentation, presentation.camera));
+            }
+            catch (...)
+            {
+            }
+        }
     }
     catch (...)
     {
@@ -17486,6 +18423,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 ? runtime::RenderMeshCutoutFade{sandbox.player_state.position,
                       2.0F * sandbox.player_params.radius}
                 : runtime::RenderMeshCutoutFade{},
+            .blend_mode = sandbox.environment_blend_modes[i],
         });
     }
 
@@ -17586,6 +18524,40 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                                         const std::uint32_t palette_band,
                                         const bool update_actor_handle,
                                         asset::Float3IR* const out_sample) {
+            if (sandbox.iso_actor_bundle.has_value())
+            {
+                const asset::CookedAnimationClipIR* clip =
+                    !sandbox.iso_actor_bundle->clips.empty()
+                        ? &sandbox.iso_actor_bundle->clips.front()
+                        : nullptr;
+                auto iso_mesh = EvaluateIsoSkinnedActorMesh(
+                    sandbox.iso_actor_bundle->model, clip, anim_time,
+                    1.8F / kSandboxHumanoidScale);
+                if (!iso_mesh || iso_mesh->positions.empty() || iso_mesh->indices.empty())
+                    return;
+                auto uploaded = host_->UploadRenderMesh(runtime::RenderMeshUploadView{
+                    .positions = iso_mesh->positions,
+                    .triangle_indices = iso_mesh->indices,
+                    .uvs = iso_mesh->uvs,
+                });
+                if (!uploaded)
+                    return;
+                const runtime::RenderMeshHandle old_handle = handle_ref;
+                handle_ref = *uploaded;
+                if (slot_index < diagnostic_scene_presentation_->mesh_count)
+                    diagnostic_scene_presentation_->mesh_handles[slot_index] = *uploaded;
+                if (update_actor_handle)
+                    diagnostic_scene_presentation_->actor_mesh_handle = *uploaded;
+                if (out_sample != nullptr)
+                {
+                    *out_sample = iso_mesh->positions[std::min(
+                        kSandboxSkinnedSampleVertexIndex, iso_mesh->positions.size() - 1U)];
+                }
+                if (old_handle.valid())
+                    static_cast<void>(host_->ReleaseRenderMesh(old_handle));
+                ++sandbox.actor_skin_uploads;
+                return;
+            }
             auto frame = runtime::EvaluateTacticalActorMesh(
                 sandbox.humanoid_actor, sandbox.humanoid_idle_clip,
                 sandbox.humanoid_walk_clip, sandbox.humanoid_crouch_clip,
@@ -17883,12 +18855,16 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         return std::unexpected(
             std::string{"3D sandbox player transform is non-finite"});
     }
+    const runtime::RenderTextureHandle active_actor_tex =
+        sandbox.iso_actor_texture_handle.valid()
+            ? sandbox.iso_actor_texture_handle
+            : sandbox.hud_texture_handle;
     commands.push_back(runtime::RenderMeshDrawCommand{
         .mesh = sandbox.player_mesh_handle,
         .object_to_clip = *player_clip,
         .color = kSandboxPlayerMeshColor,
         .raster_mode = runtime::RenderMeshRasterMode::Fill,
-        .texture = sandbox.hud_texture_handle,
+        .texture = active_actor_tex,
     });
 
     for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
@@ -17931,7 +18907,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             .object_to_clip = *npc_clip,
             .color = color,
             .raster_mode = runtime::RenderMeshRasterMode::Fill,
-            .texture = sandbox.hud_texture_handle,
+            .texture = active_actor_tex,
         });
     }
 

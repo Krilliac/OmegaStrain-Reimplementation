@@ -4955,6 +4955,26 @@ if(BUILD_TESTING)
     set_tests_properties(model_decode_disc_tests PROPERTIES
         TIMEOUT 900 LABELS "private" SKIP_RETURN_CODE 77)
 
+    add_executable(actor_bundle_disc_tests
+        native/tests/actor_bundle_disc_tests.cpp
+    )
+    target_link_libraries(actor_bundle_disc_tests PRIVATE
+        omega_content
+        omega_core
+        omega_retail_formats
+    )
+    target_compile_features(actor_bundle_disc_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(actor_bundle_disc_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(actor_bundle_disc_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME actor_bundle_disc_tests COMMAND actor_bundle_disc_tests)
+    set_tests_properties(actor_bundle_disc_tests PROPERTIES
+        TIMEOUT 900 LABELS "private" SKIP_RETURN_CODE 77)
+
     add_executable(pop_objects_disc_tests
         native/tests/pop_objects_disc_tests.cpp
     )

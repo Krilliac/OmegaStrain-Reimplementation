@@ -24,6 +24,7 @@
 #include "tactical_mission_world.h"
 
 #include "omega/content/front_end_screen_bundle.h"
+#include "omega/content/game_data_service.h"
 #include "omega/content/model_member_source.h"
 #include "omega/frontend_presentation/retail_front_end_nav.h"
 #include "omega/gameplay/character_controller.h"
@@ -542,6 +543,10 @@ public:
     [[nodiscard]] std::uint32_t non_sandbox_cooked_reload_count() const noexcept;
     [[nodiscard]] std::expected<runtime::CookedGenerationId, std::string>
     ReloadCookedNonSandboxPackage();
+    [[nodiscard]] bool NonSandboxIsoActorLoaded() const noexcept;
+    [[nodiscard]] std::uint32_t NonSandboxIsoActorTriangles() const noexcept;
+    [[nodiscard]] std::uint32_t NonSandboxVumBlendedBatchCount() const noexcept;
+    [[nodiscard]] std::uint32_t NonSandboxSpatialEmitterTriggerCount() const noexcept;
 
 private:
     friend struct detail::OmegaAppTestAccess;
@@ -806,8 +811,12 @@ private:
     [[nodiscard]] const runtime::RenderMeshDrawList& CurrentFrontEndMeshDrawList() const noexcept;
     [[nodiscard]] runtime::RenderClearColorRgba8 CurrentRenderClearColor() const noexcept;
     [[nodiscard]] runtime::RenderSceneAtmosphere CurrentRenderAtmosphere() const noexcept;
+    struct DiagnosticScenePresentation;
     [[nodiscard]] bool CycleNonSandboxPopCameraPreset() noexcept;
     [[nodiscard]] std::expected<void, std::string> ApplyTexturedLevelSceneCamera(
+        const asset::SceneCameraIR& updated_camera);
+    [[nodiscard]] std::expected<void, std::string> ApplyTexturedLevelSceneCameraTo(
+        DiagnosticScenePresentation& presentation,
         const asset::SceneCameraIR& updated_camera);
 
     using ProfileActiveDrawListMatrix =
@@ -1067,6 +1076,8 @@ private:
             environment_colors{};
         std::array<std::uint16_t, runtime::kMaximumRenderMeshDrawsPerFrame>
             environment_texture_indices{};
+        std::array<runtime::RenderMeshBlendMode, runtime::kMaximumRenderMeshDrawsPerFrame>
+            environment_blend_modes{};
         std::size_t environment_mesh_count = 0U;
         // Retained per-frame draw-command scratch pre-reserved to
         // kMaximumRenderMeshDrawsPerFrame at scene creation so draw-list
@@ -1078,6 +1089,8 @@ private:
             extra_environment_texture_handles{};
         std::size_t extra_environment_texture_count = 0U;
         runtime::RenderTextureHandle hud_texture_handle{};
+        std::optional<content::LoadedSkinnedActorBundle> iso_actor_bundle{};
+        runtime::RenderTextureHandle iso_actor_texture_handle{};
         runtime::RenderDrawList hud_draw_list{};
         std::vector<std::byte> hud_pixels{};
         std::string hud_last_text{};
@@ -1261,6 +1274,7 @@ private:
         std::uint32_t textured_draw_count = 0U;
         std::uint32_t level_mip_texture_count = 0U;
         std::uint32_t level_fallback_batch_count = 0U;
+        std::uint32_t vum_blended_batch_count = 0U;
         runtime::RenderSceneAtmosphere scene_atmosphere{};
         std::vector<retail::PopCameraPlacement> pop_cameras{};
         std::vector<retail::PopPointLight> pop_point_lights{};
@@ -1305,6 +1319,19 @@ private:
             bool uses_cooked_package = false;
             runtime::CookedGenerationId cooked_cache_generation = 0U;
             std::uint32_t cooked_reload_count = 0U;
+            std::optional<content::LoadedSkinnedActorBundle> iso_actor_bundle{};
+            runtime::RenderMeshHandle iso_actor_mesh_handle{};
+            runtime::RenderTextureHandle iso_actor_texture_handle{};
+            float iso_actor_anim_time = 0.0F;
+            std::uint32_t iso_actor_triangle_count = 0U;
+            struct SpatialAmbientEmitter
+            {
+                asset::Float3IR position{};
+                runtime::AudioClipHandle clip{};
+                float cooldown_remaining_seconds = 0.0F;
+            };
+            std::vector<SpatialAmbientEmitter> ambient_emitters{};
+            std::uint32_t spatial_emitter_triggers = 0U;
         };
         std::unique_ptr<NonSandboxTacticalRuntime> tactical_runtime;
         std::optional<Sandbox3DState> sandbox;

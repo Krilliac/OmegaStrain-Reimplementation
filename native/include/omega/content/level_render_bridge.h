@@ -115,6 +115,10 @@ struct OwnedTexturedMeshGeometry final
     // Optional per-vertex RGB lighting/tint color, index-parallel with positions
     // (empty when source carried no vertex colors).
     std::vector<asset::Float3IR> colors{};
+    // Provisional PS2 GS blend hint propagated from retail::VumVisualMeshIR.
+    retail::VumBlendHint blend_hint = retail::VumBlendHint::OpaqueCutout;
+    // Provisional PS2 GS fog-enable bit propagated from retail::VumVisualMeshIR.
+    bool gs_fog_enabled = false;
 
     [[nodiscard]] bool operator==(const OwnedTexturedMeshGeometry&) const = default;
 };

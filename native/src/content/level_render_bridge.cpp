@@ -683,6 +683,8 @@ BuildLevelRenderMeshes(
             mesh.indices = src.triangle_indices;
             if (!src.colors.empty())
                 mesh.colors = src.colors;
+            mesh.blend_hint = src.blend_hint;
+            mesh.gs_fog_enabled = src.gs_fog_enabled;
 
             asset::Float3IR bmin = src.positions.front();
             asset::Float3IR bmax = src.positions.front();
@@ -949,6 +951,8 @@ std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualP
                 mesh.indices = src.triangle_indices;
                 if (!src.colors.empty())
                     mesh.colors = src.colors;
+                mesh.blend_hint = src.blend_hint;
+                mesh.gs_fog_enabled = src.gs_fog_enabled;
 
                 asset::Float3IR bmin = src.positions.front();
                 asset::Float3IR bmax = src.positions.front();
