@@ -66,6 +66,12 @@ struct RenderSceneAtmosphere
     float alpha_cutout_threshold = 0.25F;
     std::array<RenderScenePointLight, kMaxRenderScenePointLights> point_lights{};
     std::uint32_t point_light_count = 0U;
+    asset::Float3IR camera_world_position{};
+    float enhanced_lighting_strength = 0.0F;
+    float filmic_tonemap_strength = 0.0F;
+    std::uint32_t internal_render_scale_percent = 100U;
+    bool anisotropic_filtering = false;
+    std::uint8_t padding_enhanced[3]{};
 
     friend constexpr bool operator==(
         const RenderSceneAtmosphere&, const RenderSceneAtmosphere&) noexcept = default;

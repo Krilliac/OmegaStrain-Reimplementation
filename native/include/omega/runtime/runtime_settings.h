@@ -30,6 +30,60 @@ inline constexpr std::size_t kDefaultMaxInputEventsPerFrame = 1024U;
 inline constexpr std::uint32_t kMinAccessibilityUiScalePercent = 100U;
 inline constexpr std::uint32_t kMaxAccessibilityUiScalePercent = 200U;
 inline constexpr std::uint32_t kDefaultAccessibilityUiScalePercent = 100U;
+inline constexpr std::uint32_t kMinRenderScalePercent = 100U;
+inline constexpr std::uint32_t kMaxRenderScalePercent = 200U;
+inline constexpr std::uint32_t kDefaultRenderScalePercent = 100U;
+
+enum class RenderingPreset : std::uint8_t
+{
+    RetailPs2 = 0U,
+    EnhancedPc = 1U,
+};
+
+[[nodiscard]] constexpr std::string_view RenderingPresetName(
+    const RenderingPreset preset) noexcept
+{
+    return preset == RenderingPreset::EnhancedPc ? "enhanced-pc" : "ps2-classic";
+}
+
+struct GraphicsSettings
+{
+    RenderingPreset preset = RenderingPreset::RetailPs2;
+    std::uint32_t internal_scale_percent = kDefaultRenderScalePercent;
+    bool enhanced_lighting = false;
+    bool actor_contact_shadows = false;
+    bool anisotropic_filtering = false;
+    bool filmic_tonemap = false;
+    bool pc_adapted_text = true;
+
+    [[nodiscard]] static constexpr GraphicsSettings MakeRetailPs2() noexcept
+    {
+        return GraphicsSettings{
+            .preset = RenderingPreset::RetailPs2,
+            .internal_scale_percent = 100U,
+            .enhanced_lighting = false,
+            .actor_contact_shadows = false,
+            .anisotropic_filtering = false,
+            .filmic_tonemap = false,
+            .pc_adapted_text = true,
+        };
+    }
+
+    [[nodiscard]] static constexpr GraphicsSettings MakeEnhancedPc() noexcept
+    {
+        return GraphicsSettings{
+            .preset = RenderingPreset::EnhancedPc,
+            .internal_scale_percent = 200U,
+            .enhanced_lighting = true,
+            .actor_contact_shadows = true,
+            .anisotropic_filtering = true,
+            .filmic_tonemap = true,
+            .pc_adapted_text = true,
+        };
+    }
+
+    [[nodiscard]] bool operator==(const GraphicsSettings&) const = default;
+};
 
 struct AccessibilitySettings
 {
@@ -63,6 +117,9 @@ struct RuntimeSettings
     // Project-owned M8 accessibility preferences. All defaults leave existing
     // HUD layout, palettes, and hold-style input behavior bit-exact.
     AccessibilitySettings accessibility{};
+    // Project-owned rendering preset and visual enhancements. Defaults match
+    // PS2 Classic presentation bit-for-bit.
+    GraphicsSettings graphics{};
 };
 
 struct ContentLaunchProfile
@@ -142,4 +199,12 @@ ResolveContentLaunchProfile(const LaunchOptions& options, const ConfigStore& con
 // raw host paths in error diagnostics.
 [[nodiscard]] std::expected<void, std::string> SaveRuntimeAccessibilitySettingsAtomically(
     const std::filesystem::path& config_path, const AccessibilitySettings& settings);
+
+// [any thread; externally serialized per path] Validates `settings`, preserves unrelated entries
+// from an existing regular config file (<= 64 KiB), writes only non-default `graphics.*` keys
+// relative to the active preset (stripping keys equal to defaults), and atomically replaces
+// `config_path` via a sibling temporary file. Rejects empty paths, `..` traversal, and
+// ancestor/leaf symlinks without echoing raw host paths in error diagnostics.
+[[nodiscard]] std::expected<void, std::string> SaveRuntimeGraphicsSettingsAtomically(
+    const std::filesystem::path& config_path, const GraphicsSettings& settings);
 } // namespace omega::runtime

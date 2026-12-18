@@ -491,6 +491,11 @@ public:
     {
         return accessibility_settings_;
     }
+    [[nodiscard]] const runtime::GraphicsSettings&
+    active_graphics_settings() const noexcept
+    {
+        return graphics_settings_;
+    }
 
     // [game/main/render thread; no concurrent use] Live M8 rolling frame-time
     // telemetry and F3 HUD overlay controls (off by default).
@@ -629,6 +634,7 @@ private:
     static constexpr std::uint32_t kSaveSlotsToggleAction = 49U;
     static constexpr std::uint32_t kSaveSlotsLoadAction = 50U;
     static constexpr std::uint32_t kSaveSlotsDeleteAction = 51U;
+    static constexpr std::uint32_t kToggleGraphicsPresetAction = 52U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -1395,6 +1401,10 @@ private:
         };
         std::unique_ptr<NonSandboxTacticalRuntime> tactical_runtime;
         std::optional<Sandbox3DState> sandbox;
+        // Lazily uploaded ONLY when GraphicsSettings::actor_contact_shadows is enabled
+        // (zero startup GPU overhead in PS2 Classic mode; released on disable or teardown).
+        runtime::RenderMeshHandle contact_shadow_mesh{};
+        runtime::RenderTextureHandle contact_shadow_texture{};
     };
 
     using OpeningMovieAudioScratch = std::array<std::int16_t,
@@ -1454,6 +1464,7 @@ private:
     {
         runtime::InputBindingProfile draft{};
         runtime::AccessibilitySettings a11y_draft{};
+        runtime::GraphicsSettings graphics_draft{};
         std::size_t page = 0U;
         std::size_t selected = 0U;
         bool secondary = false;
@@ -1782,6 +1793,13 @@ private:
     void ClosePcControls() noexcept;
     void ApplyAccessibilitySettingsLive(
         const runtime::AccessibilitySettings& next) noexcept;
+    void ApplyGraphicsSettingsLive(
+        const runtime::GraphicsSettings& next) noexcept;
+    void ToggleGraphicsPresetLive() noexcept;
+    [[nodiscard]] bool EnsureContactShadowResources(
+        DiagnosticScenePresentation& presentation) noexcept;
+    void ReleaseContactShadowResources(
+        DiagnosticScenePresentation& presentation) noexcept;
     void PushAccessibilityCaption(
         runtime::SubtitlePriority priority, std::string_view speaker,
         std::string_view text,
@@ -2016,6 +2034,7 @@ private:
     // presentation_mode_ == DeveloperDiagnostics and explicitly requested via --3d-sandbox.
     bool sandbox_3d_enabled_ = false;
     runtime::AccessibilitySettings accessibility_settings_{};
+    runtime::GraphicsSettings graphics_settings_{};
     // Optional OOCOOK01 file path and transactional generation cache for --cooked-package
     // F5 / ReloadCookedSandboxPackage hot-reload.
     std::optional<std::filesystem::path> cooked_sandbox_path_;

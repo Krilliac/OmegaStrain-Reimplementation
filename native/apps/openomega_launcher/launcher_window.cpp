@@ -46,6 +46,7 @@ enum class FocusTarget : std::uint8_t
     None,
     ExtractedFolder,
     OwnedIso,
+    GraphicsMode,
     Gamepad,
     HighContrastHud,
     AudioCaptions,
@@ -72,9 +73,10 @@ enum class StatusTone : std::uint8_t
     Error,
 };
 
-constexpr std::array<FocusTarget, 10> kFocusOrder{
+constexpr std::array<FocusTarget, 11> kFocusOrder{
     FocusTarget::ExtractedFolder,
     FocusTarget::OwnedIso,
+    FocusTarget::GraphicsMode,
     FocusTarget::Gamepad,
     FocusTarget::HighContrastHud,
     FocusTarget::AudioCaptions,
@@ -91,6 +93,7 @@ struct LauncherLayout
     D2D1_RECT_F extracted_folder{};
     D2D1_RECT_F owned_iso{};
     D2D1_RECT_F settings_card{};
+    D2D1_RECT_F graphics_mode{};
     D2D1_RECT_F gamepad{};
     D2D1_RECT_F high_contrast_hud{};
     D2D1_RECT_F audio_captions{};
@@ -762,7 +765,10 @@ class LauncherWindow final
         layout.extracted_folder = D2D1::RectF(left + 22.0F, 218.0F, left + 238.0F, 262.0F);
         layout.owned_iso = D2D1::RectF(left + 250.0F, 218.0F, left + 466.0F, 262.0F);
         layout.settings_card = D2D1::RectF(left, 402.0F, right, 560.0F);
-        layout.gamepad = D2D1::RectF(right - 268.0F, 418.0F, right - 20.0F, 472.0F);
+        const float gamepad_width = std::min(248.0F, std::max(200.0F, (right - left) * 0.28F));
+        layout.gamepad = D2D1::RectF(right - 20.0F - gamepad_width, 418.0F, right - 20.0F, 472.0F);
+        layout.graphics_mode =
+            D2D1::RectF(left + 196.0F, 418.0F, layout.gamepad.left - 12.0F, 472.0F);
 
         const float a11y_left = left + 22.0F;
         const float a11y_right = right - 20.0F;
@@ -868,18 +874,19 @@ class LauncherWindow final
                                layout.source_card.right - 22.0F, 365.0F));
 
         DrawPanel(layout.settings_card);
-        DrawText(L"INPUT & ACCESSIBILITY", label_format_.Get(),
+        DrawText(L"INPUT & CONTROLS", label_format_.Get(),
                  D2D1::RectF(layout.settings_card.left + 22.0F, 414.0F,
-                             layout.settings_card.left + 280.0F, 433.0F),
+                             layout.graphics_mode.left - 8.0F, 433.0F),
                  CyanColor());
         DrawText(L"KEYBOARD + MOUSE", body_format_.Get(),
                  D2D1::RectF(layout.settings_card.left + 22.0F, 434.0F,
-                             layout.settings_card.left + 290.0F, 455.0F),
+                             layout.graphics_mode.left - 8.0F, 455.0F),
                  PrimaryTextColor());
         DrawText(L"Always enabled", status_format_.Get(),
                  D2D1::RectF(layout.settings_card.left + 22.0F, 455.0F,
-                             layout.settings_card.left + 290.0F, 474.0F),
+                             layout.graphics_mode.left - 8.0F, 474.0F),
                  GreenColor());
+        DrawGraphicsModeControl(layout.graphics_mode);
         DrawGamepadControl(layout.gamepad);
         DrawLine(D2D1::Point2F(layout.settings_card.left + 22.0F, 482.0F),
                  D2D1::Point2F(layout.settings_card.right - 20.0F, 482.0F),
@@ -1096,6 +1103,43 @@ class LauncherWindow final
         }
     }
 
+    void DrawGraphicsModeControl(const D2D1_RECT_F& rectangle)
+    {
+        const bool enhanced =
+            preferences_.graphics.preset == runtime::RenderingPreset::EnhancedPc;
+        const bool hovered = hovered_target_ == FocusTarget::GraphicsMode;
+        brush_->SetColor(hovered ? PanelHoverColor() : Rgba(10U, 27U, 40U));
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F),
+                                             brush_.Get());
+        brush_->SetColor(enhanced ? CyanColor() : BorderColor());
+        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F), brush_.Get(),
+                                             enhanced ? 1.5F : 1.0F);
+
+        const std::wstring_view title =
+            enhanced ? L"GRAPHICS: ENHANCED PC" : L"GRAPHICS: PS2 CLASSIC";
+        const std::wstring_view subtitle = enhanced
+            ? L"2x upscale, shadows, lighting, 8x aniso"
+            : L"640x448 native GS (click to switch)";
+        DrawText(title, label_format_.Get(),
+                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 8.0F, rectangle.right - 8.0F,
+                             rectangle.top + 27.0F),
+                 enhanced ? CyanColor() : PrimaryTextColor());
+        DrawText(subtitle, status_format_.Get(),
+                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 28.0F, rectangle.right - 8.0F,
+                             rectangle.bottom - 4.0F),
+                 enhanced ? GreenColor() : SecondaryTextColor());
+
+        if (focused_target_ == FocusTarget::GraphicsMode && ::GetFocus() == window_)
+        {
+            const D2D1_RECT_F focus_rectangle =
+                D2D1::RectF(rectangle.left + 2.0F, rectangle.top + 2.0F, rectangle.right - 2.0F,
+                            rectangle.bottom - 2.0F);
+            brush_->SetColor(CyanColor());
+            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(focus_rectangle, 2.0F, 2.0F),
+                                                 brush_.Get(), 1.5F);
+        }
+    }
+
     void DrawHudScaleControl(const D2D1_RECT_F& rectangle)
     {
         const bool hovered = hovered_target_ == FocusTarget::HudScale;
@@ -1212,6 +1256,10 @@ class LauncherWindow final
         if (ContainsPoint(layout.owned_iso, point))
         {
             return FocusTarget::OwnedIso;
+        }
+        if (ContainsPoint(layout.graphics_mode, point))
+        {
+            return FocusTarget::GraphicsMode;
         }
         if (ContainsPoint(layout.gamepad, point))
         {
@@ -1388,6 +1436,18 @@ class LauncherWindow final
         case FocusTarget::OwnedIso:
             ChooseDataSource(SourceKind::OwnedIso);
             break;
+        case FocusTarget::GraphicsMode:
+        {
+            const bool keep_pc_text = preferences_.graphics.pc_adapted_text;
+            preferences_.graphics =
+                preferences_.graphics.preset == runtime::RenderingPreset::EnhancedPc
+                    ? runtime::GraphicsSettings::MakeRetailPs2()
+                    : runtime::GraphicsSettings::MakeEnhancedPc();
+            preferences_.graphics.pc_adapted_text = keep_pc_text;
+            PersistPreferencesBestEffort();
+            ::InvalidateRect(window_, nullptr, FALSE);
+            break;
+        }
         case FocusTarget::Gamepad:
             preferences_.gamepad_enabled = !preferences_.gamepad_enabled;
             PersistPreferencesBestEffort();

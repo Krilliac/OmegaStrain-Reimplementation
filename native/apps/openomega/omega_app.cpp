@@ -713,6 +713,24 @@ constexpr float kSandboxFreeFlyPitchLimit = 1.55F;
     };
 }
 
+// Recovers world-space camera eye from an orthonormal world_to_view matrix
+// (invariant under row-0 X-negation from OrientMountedZUpCamera because
+// (-r0) * (-t0) == +r0 * t0).
+[[nodiscard]] asset::Float3IR ExtractCameraWorldPosition(
+    const asset::SceneCameraIR& camera) noexcept
+{
+    const auto& m = camera.world_to_view.row_major;
+    const float tx = m[3U];
+    const float ty = m[7U];
+    const float tz = m[11U];
+    const float ex = -(m[0U] * tx + m[4U] * ty + m[8U] * tz);
+    const float ey = -(m[1U] * tx + m[5U] * ty + m[9U] * tz);
+    const float ez = -(m[2U] * tx + m[6U] * ty + m[10U] * tz);
+    if (!std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(ez))
+        return {};
+    return asset::Float3IR{.x = ex, .y = ey, .z = ez};
+}
+
 [[nodiscard]] float ResolveSandboxTriggerVisualPadZ(
     const gameplay::SpatialBvh& bvh,
     const asset::Float3IR& trigger_position,
@@ -1503,6 +1521,10 @@ constexpr std::uint32_t kCanonicalViewerHudTextureHeight = 16U;
     case '[': return {0x0EU, 0x08U, 0x08U, 0x08U, 0x08U, 0x08U, 0x0EU};
     case ']': return {0x0EU, 0x02U, 0x02U, 0x02U, 0x02U, 0x02U, 0x0EU};
     case '=': return {0x00U, 0x00U, 0x1FU, 0x00U, 0x1FU, 0x00U, 0x00U};
+    case '%': return {0x19U, 0x1AU, 0x02U, 0x04U, 0x08U, 0x0BU, 0x13U};
+    case '(': return {0x02U, 0x04U, 0x08U, 0x08U, 0x08U, 0x04U, 0x02U};
+    case ')': return {0x08U, 0x04U, 0x02U, 0x02U, 0x02U, 0x04U, 0x08U};
+    case '&': return {0x0CU, 0x12U, 0x14U, 0x08U, 0x15U, 0x12U, 0x0DU};
     default:  return {0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U};
     }
 }
@@ -9400,6 +9422,11 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_F4),
                     .action = kSandboxBriefingDeployAction,
                 },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_INSERT),
+                    .action = kToggleGraphicsPresetAction,
+                },
             };
             for (const runtime::InputBinding& binding : sandbox_3d_bindings)
                 append_unique(binding);
@@ -10187,6 +10214,7 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         std::move(mp_player_name), std::move(opening_movie_audio_scratch),
         std::move(telemetry_and_panel_state));
     app.accessibility_settings_ = settings.accessibility;
+    app.graphics_settings_ = settings.graphics;
 
     auto adopted = app.AdoptLevelContent(
         std::move(content_owner), std::move(diagnostic_scene_overlay_draw_list),
@@ -10760,6 +10788,7 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
         }
         presentation->tactical_runtime.reset();
     }
+    ReleaseContactShadowResources(*presentation);
     while (!presentation->level_texture_handles.empty())
     {
         const runtime::RenderTextureHandle handle = presentation->level_texture_handles.back();
@@ -11057,7 +11086,8 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
             (diagnostic_scene_presentation_->sandbox->mp_session &&
                 diagnostic_scene_presentation_->sandbox->mp_session->IsRunning()) ||
             diagnostic_scene_presentation_->sandbox->player_skin_dirty ||
-            diagnostic_scene_presentation_->sandbox->npc_skin_dirty)
+            diagnostic_scene_presentation_->sandbox->npc_skin_dirty ||
+            graphics_settings_.actor_contact_shadows)
         {
             static_cast<void>(RefreshSandbox3DDrawList());
         }
@@ -12769,6 +12799,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         "cooked sandbox package F5 reload failed; preserving live scene");
                 }
             }
+            if (input_snapshot.WasPressed(kToggleGraphicsPresetAction))
+                ToggleGraphicsPresetLive();
             bool changed_view = false;
             if (editor_available && input_snapshot.WasPressed(kSandboxCycleViewAction))
             {
@@ -13731,6 +13763,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 static_cast<void>(DeploySelectedBriefingLevel());
             if (input_snapshot.WasPressed(kSandboxCycleViewAction))
                 static_cast<void>(CycleNonSandboxPopCameraPreset());
+            if (input_snapshot.WasPressed(kToggleGraphicsPresetAction))
+                ToggleGraphicsPresetLive();
         }
         gameplay::DiagnosticMissionEvent mission_event =
             gameplay::DiagnosticMissionEvent::None;
@@ -15148,7 +15182,8 @@ OmegaApp::ComposeRetailScreenPresentation(
     frontend::presentation::RetailFrontEndFrameDiagnostics diagnostics;
     const auto frame = frontend::presentation::ComposeRetailFrontEndFrame(
         bundle, {}, &diagnostics, selected_identifier, animation_tick,
-        raster_executor, pc_profile_labels, /*adapt_ps2_text_for_pc=*/true);
+        raster_executor, pc_profile_labels,
+        /*adapt_ps2_text_for_pc=*/graphics_settings_.pc_adapted_text);
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 4996)
@@ -16093,6 +16128,66 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         }
     }
 
+    if (graphics_settings_.actor_contact_shadows &&
+        presentation.tactical_runtime != nullptr &&
+        EnsureContactShadowResources(presentation))
+    {
+        const auto& rt = *presentation.tactical_runtime;
+        constexpr float kMountedShadowRadius = 1.9F;
+        auto emit_contact_shadow = [&](const asset::Float3IR& feet_pos) noexcept {
+            if (mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+                return;
+            const asset::Float3IR shadow_pos{
+                .x = feet_pos.x,
+                .y = feet_pos.y,
+                .z = feet_pos.z + 0.05F,
+            };
+            if (const auto shadow_clip = runtime::ComposeObjectToClip(
+                    oriented_camera,
+                    MakeSandboxYawScaleTransform(
+                        shadow_pos, 0.0F, kMountedShadowRadius, 1.0F)))
+            {
+                mesh_commands.push_back(runtime::RenderMeshDrawCommand{
+                    .mesh = presentation.contact_shadow_mesh,
+                    .object_to_clip = *shadow_clip,
+                    .color = runtime::RenderMeshColorRgba8{
+                        .red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                    .raster_mode = runtime::RenderMeshRasterMode::Fill,
+                    .texture = presentation.contact_shadow_texture,
+                    .blend_mode = runtime::RenderMeshBlendMode::AlphaBlend,
+                    .fog_enabled = true,
+                });
+            }
+        };
+        const float foot_offset = kMissionPlayerColliderRadius;
+        emit_contact_shadow(asset::Float3IR{
+            .x = rt.session.character.position.x,
+            .y = rt.session.character.position.y,
+            .z = rt.session.character.position.z - foot_offset,
+        });
+        if (rt.mission_world != nullptr)
+        {
+            constexpr std::size_t kMaxNonSandboxActorShadowDraws = 16U;
+            std::size_t npc_shadows = 0U;
+            for (const MissionNpcEntry& npc : rt.mission_world->npcs())
+            {
+                if (npc_shadows >= kMaxNonSandboxActorShadowDraws ||
+                    mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+                {
+                    break;
+                }
+                if (!npc.health.alive)
+                    continue;
+                emit_contact_shadow(asset::Float3IR{
+                    .x = npc.character.position.x,
+                    .y = npc.character.position.y,
+                    .z = npc.character.position.z - foot_offset,
+                });
+                ++npc_shadows;
+            }
+        }
+    }
+
     auto updated_draw_list = AssignValidatedRenderMeshDrawList(
         presentation.staged_draw_list_scratch, mesh_commands,
         "textured level scene draw-list update failed: ");
@@ -16201,6 +16296,17 @@ runtime::RenderSceneAtmosphere OmegaApp::ActiveRenderAtmosphere() const noexcept
         PopulateNearestPopPointLights(
             atm, diagnostic_scene_presentation_->pop_point_lights, focus);
     }
+    atm.camera_world_position =
+        ExtractCameraWorldPosition(diagnostic_scene_presentation_->camera);
+    atm.enhanced_lighting_strength =
+        graphics_settings_.enhanced_lighting ? 1.0F : 0.0F;
+    atm.filmic_tonemap_strength =
+        graphics_settings_.filmic_tonemap ? 1.0F : 0.0F;
+    atm.internal_render_scale_percent = std::clamp(
+        graphics_settings_.internal_scale_percent,
+        runtime::kMinRenderScalePercent,
+        runtime::kMaxRenderScalePercent);
+    atm.anisotropic_filtering = graphics_settings_.anisotropic_filtering;
     return atm;
 }
 
@@ -16831,7 +16937,8 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
         actor_gpu_rollback.committed = true;
         if (presentation.tactical_runtime != nullptr &&
             (presentation.tactical_runtime->iso_actor_mesh_handle.valid() ||
-             presentation.tactical_runtime->npc_actor_variant_count > 0U))
+             presentation.tactical_runtime->npc_actor_variant_count > 0U ||
+             graphics_settings_.actor_contact_shadows))
         {
             try
             {
@@ -17213,6 +17320,11 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
                 .device = runtime::InputDevice::Keyboard,
                 .code = static_cast<std::uint16_t>(SDL_SCANCODE_F11),
                 .action = kSandboxCycleViewAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_INSERT),
+                .action = kToggleGraphicsPresetAction,
             },
         };
         for (const runtime::InputBinding& binding : kExtraBindings)
@@ -20308,6 +20420,51 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         }
     }
 
+    if (graphics_settings_.actor_contact_shadows &&
+        EnsureContactShadowResources(*diagnostic_scene_presentation_))
+    {
+        const float shadow_radius = sandbox.HasMountedGeometry() ? 1.9F : 0.75F;
+        auto emit_contact_shadow = [&](const asset::Float3IR& feet_pos) noexcept {
+            if (commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+                return;
+            const asset::Float3IR shadow_pos{
+                .x = feet_pos.x,
+                .y = feet_pos.y,
+                .z = feet_pos.z + 0.05F,
+            };
+            if (const auto shadow_clip = runtime::ComposeObjectToClip(
+                    next_camera,
+                    MakeSandboxYawScaleTransform(
+                        shadow_pos, 0.0F, shadow_radius, 1.0F)))
+            {
+                commands.push_back(runtime::RenderMeshDrawCommand{
+                    .mesh = diagnostic_scene_presentation_->contact_shadow_mesh,
+                    .object_to_clip = *shadow_clip,
+                    .color = runtime::RenderMeshColorRgba8{
+                        .red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                    .raster_mode = runtime::RenderMeshRasterMode::Fill,
+                    .texture = diagnostic_scene_presentation_->contact_shadow_texture,
+                    .blend_mode = runtime::RenderMeshBlendMode::AlphaBlend,
+                    .fog_enabled = true,
+                });
+            }
+        };
+        emit_contact_shadow(player_feet);
+        for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
+        {
+            if (commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+                break;
+            const Sandbox3DNpcRuntime& npc = sandbox.npcs[i];
+            if (!npc.health.alive)
+                continue;
+            emit_contact_shadow(asset::Float3IR{
+                .x = npc.character.position.x,
+                .y = npc.character.position.y,
+                .z = npc.character.position.z - sandbox.player_params.radius,
+            });
+        }
+    }
+
     auto created_draw_list = AssignValidatedRenderMeshDrawList(
         diagnostic_scene_presentation_->draw_list, commands,
         "3D sandbox draw-list update failed: ");
@@ -21950,11 +22107,13 @@ bool OmegaApp::RefreshPcControls()
     else
     {
         const bool dirty = panel.draft != sdl_input_->BindingProfile() ||
-            panel.a11y_draft != accessibility_settings_;
+            panel.a11y_draft != accessibility_settings_ ||
+            panel.graphics_draft != graphics_settings_;
         RasterizePcControls(panel.pixels, panel.draft, panel.selected, panel.capturing,
             dirty, panel.status, SandboxHudGlyph5x7,
             panel.secondary, sdl_input_->GamepadEnabled(), panel.hover, panel.movies_available,
-            panel.page, panel.a11y_draft.high_contrast_hud, &panel.a11y_draft);
+            panel.page, panel.a11y_draft.high_contrast_hud, &panel.a11y_draft,
+            &panel.graphics_draft);
     }
     const runtime::Rgba8TextureUploadView upload{
         .width = kScreenshotWidth,
@@ -22118,6 +22277,7 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             state.pc_controls = std::make_unique<PcControlsPanel>();
             state.pc_controls->draft = sdl_input_->BindingProfile();
             state.pc_controls->a11y_draft = accessibility_settings_;
+            state.pc_controls->graphics_draft = graphics_settings_;
             state.pc_controls->movies_available = RetailPreviewActive() &&
                 retail_nav_.screen == content::FrontEndScreenKey::Title &&
                 content_ && content_->game_data && !mp_host_port_ && !mp_join_target_;
@@ -22163,7 +22323,7 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             case PcControlRegion::Row:
             case PcControlRegion::Binding:
                 panel.selected = hit.action;
-                if (panel.page == 2U || hit.region == PcControlRegion::Binding)
+                if (panel.page >= 2U || hit.region == PcControlRegion::Binding)
                     command = ControlsCommand::Capture;
                 break;
             case PcControlRegion::Slot: command = ControlsCommand::OtherSlot; break;
@@ -22192,10 +22352,12 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
         }
         panel.hover = {};
         const bool is_page3 = panel.page == 2U;
+        const bool is_page4 = panel.page == 3U;
+        const bool is_settings_page = is_page3 || is_page4;
         const auto page_actions = PcControlsActionsForPage(panel.page);
         const std::size_t row_count = PcControlsRowCountForPage(panel.page);
         panel.selected = std::min(panel.selected, row_count - 1U);
-        const auto action = !is_page3
+        const auto action = !is_settings_page
             ? page_actions[panel.selected]
             : runtime::LogicalInputAction::MoveForward;
         panel.status.clear();
@@ -22213,7 +22375,7 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             {
                 panel.selected = (panel.selected + row_count / 2U) % row_count;
             }
-            else if (row_count > 8U)
+            else if (!is_page4 && row_count > 8U)
             {
                 panel.selected = (panel.selected + row_count / 2U) % row_count;
             }
@@ -22223,7 +22385,7 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             panel.selected = 0U;
             break;
         case ControlsCommand::OtherSlot:
-            if (is_page3)
+            if (is_settings_page)
                 panel.status = "ENTER OR CLICK TO ADJUST";
             else
                 panel.secondary = !panel.secondary;
@@ -22235,6 +22397,14 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
                         panel.selected, panel.draft.tuning, panel.a11y_draft, true))
                 {
                     panel.status = "SETTING UPDATED / F8 TO SAVE";
+                }
+            }
+            else if (is_page4)
+            {
+                if (AdjustPcControlsPage4Setting(
+                        panel.selected, panel.graphics_draft, true))
+                {
+                    panel.status = "GRAPHICS UPDATED / F8 TO SAVE";
                 }
             }
             else
@@ -22252,6 +22422,7 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             runtime::ResetToDefaults(panel.draft);
             panel.draft.tuning = runtime::InputTuningProfile{};
             panel.a11y_draft = runtime::AccessibilitySettings{};
+            panel.graphics_draft = runtime::GraphicsSettings::MakeRetailPs2();
             panel.status = "DEFAULTS READY / F8 TO APPLY";
             break;
         case ControlsCommand::Bind:
@@ -22262,6 +22433,15 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
                 if (command == ControlsCommand::Clear &&
                     ResetPcControlsPage3Setting(
                         panel.selected, panel.draft.tuning, panel.a11y_draft))
+                {
+                    panel.status = "SETTING RESET / F8 TO SAVE";
+                }
+                break;
+            }
+            if (is_page4)
+            {
+                if (command == ControlsCommand::Clear &&
+                    ResetPcControlsPage4Setting(panel.selected, panel.graphics_draft))
                 {
                     panel.status = "SETTING RESET / F8 TO SAVE";
                 }
@@ -22296,9 +22476,10 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
         }
         case ControlsCommand::Save:
         {
-            // Validate drafts first, then persist accessibility before bindings so a
-            // rejected config path never partially overwrites input_bindings.cfg.
+            // Validate drafts first, then persist accessibility & graphics before
+            // bindings so a rejected config path never partially overwrites bindings.
             const bool a11y_changed = panel.a11y_draft != accessibility_settings_;
+            const bool graphics_changed = panel.graphics_draft != graphics_settings_;
             InteractiveControlsEditor candidate = state.controls_editor;
             if (!state.resolved_input_profile_path ||
                 !candidate.LoadFromProfile(panel.draft))
@@ -22307,6 +22488,7 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
                 break;
             }
             const bool write_a11y = a11y_changed && state.resolved_runtime_config_path;
+            const bool write_graphics = graphics_changed && state.resolved_runtime_config_path;
             if (write_a11y)
             {
                 const auto saved_a11y = runtime::SaveRuntimeAccessibilitySettingsAtomically(
@@ -22317,8 +22499,28 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
                     break;
                 }
             }
+            if (write_graphics)
+            {
+                const auto saved_graphics = runtime::SaveRuntimeGraphicsSettingsAtomically(
+                    *state.resolved_runtime_config_path, panel.graphics_draft);
+                if (!saved_graphics)
+                {
+                    if (write_a11y)
+                    {
+                        static_cast<void>(runtime::SaveRuntimeAccessibilitySettingsAtomically(
+                            *state.resolved_runtime_config_path, accessibility_settings_));
+                    }
+                    panel.status = "SAVE FAILED / GRAPHICS UNCHANGED";
+                    break;
+                }
+            }
             if (!candidate.SaveToFile(*state.resolved_input_profile_path))
             {
+                if (write_graphics)
+                {
+                    static_cast<void>(runtime::SaveRuntimeGraphicsSettingsAtomically(
+                        *state.resolved_runtime_config_path, graphics_settings_));
+                }
                 if (write_a11y)
                 {
                     static_cast<void>(runtime::SaveRuntimeAccessibilitySettingsAtomically(
@@ -22342,6 +22544,8 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             }
             if (a11y_changed)
                 ApplyAccessibilitySettingsLive(panel.a11y_draft);
+            if (graphics_changed)
+                ApplyGraphicsSettingsLive(panel.graphics_draft);
             panel.status = "SAVED AND APPLIED";
             break;
         }
@@ -22355,10 +22559,12 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
         }
         if (panel.status.empty())
         {
-            panel.status = panel.page == 2U
-                ? "TUNING & ACCESSIBILITY / F8 TO SAVE"
-                : (panel.secondary ? "SECONDARY CONTROLS / F8 TO SAVE"
-                                   : "PRIMARY CONTROLS / F8 TO SAVE");
+            panel.status = panel.page == 3U
+                ? "GRAPHICS & RENDERING / F8 TO SAVE"
+                : (panel.page == 2U
+                       ? "TUNING & ACCESSIBILITY / F8 TO SAVE"
+                       : (panel.secondary ? "SECONDARY CONTROLS / F8 TO SAVE"
+                                          : "PRIMARY CONTROLS / F8 TO SAVE"));
         }
         if (RefreshPcControls())
             return;
@@ -22460,6 +22666,180 @@ void OmegaApp::ApplyAccessibilitySettingsLive(
     {
         RefreshCaptionStrip();
     }
+}
+
+bool OmegaApp::EnsureContactShadowResources(
+    DiagnosticScenePresentation& presentation) noexcept
+{
+    if (presentation.contact_shadow_mesh.valid() &&
+        presentation.contact_shadow_texture.valid())
+    {
+        return true;
+    }
+    if (host_ == nullptr)
+        return false;
+    try
+    {
+        runtime::RenderMeshHandle uploaded_mesh = presentation.contact_shadow_mesh;
+        bool created_mesh = false;
+        if (!uploaded_mesh.valid())
+        {
+            static constexpr std::array<asset::Float3IR, 4U> kQuadPositions{{
+                {.x = -1.0F, .y = -1.0F, .z = 0.0F},
+                {.x = 1.0F, .y = -1.0F, .z = 0.0F},
+                {.x = 1.0F, .y = 1.0F, .z = 0.0F},
+                {.x = -1.0F, .y = 1.0F, .z = 0.0F},
+            }};
+            static constexpr std::array<std::uint32_t, 6U> kQuadIndices{
+                0U, 1U, 2U, 0U, 2U, 3U};
+            static constexpr std::array<std::array<float, 2U>, 4U> kQuadUvs{{
+                {0.0F, 0.0F},
+                {1.0F, 0.0F},
+                {1.0F, 1.0F},
+                {0.0F, 1.0F},
+            }};
+            auto mesh = host_->UploadRenderMesh(runtime::RenderMeshUploadView{
+                .positions = kQuadPositions,
+                .triangle_indices = kQuadIndices,
+                .uvs = kQuadUvs,
+            });
+            if (!mesh)
+                return false;
+            uploaded_mesh = *mesh;
+            created_mesh = true;
+        }
+
+        runtime::RenderTextureHandle uploaded_tex = presentation.contact_shadow_texture;
+        if (!uploaded_tex.valid())
+        {
+            constexpr std::uint32_t kDim = 32U;
+            std::array<std::byte, static_cast<std::size_t>(kDim) * kDim * 4U> pixels{};
+            for (std::uint32_t py = 0U; py < kDim; ++py)
+            {
+                const float v = ((static_cast<float>(py) + 0.5F) / static_cast<float>(kDim)) * 2.0F - 1.0F;
+                for (std::uint32_t px = 0U; px < kDim; ++px)
+                {
+                    const float u = ((static_cast<float>(px) + 0.5F) / static_cast<float>(kDim)) * 2.0F - 1.0F;
+                    const float r = std::min(1.0F, std::hypot(u, v));
+                    const float t = 1.0F - r;
+                    const float smooth = t * t * (3.0F - 2.0F * t);
+                    const float alpha_f = std::clamp(
+                        175.0F * std::pow(smooth, 1.7F) + 0.5F, 0.0F, 255.0F);
+                    const std::size_t off =
+                        (static_cast<std::size_t>(py) * kDim + px) * 4U;
+                    pixels[off + 0U] = std::byte{0U};
+                    pixels[off + 1U] = std::byte{0U};
+                    pixels[off + 2U] = std::byte{0U};
+                    pixels[off + 3U] = static_cast<std::byte>(
+                        static_cast<std::uint8_t>(alpha_f));
+                }
+            }
+            auto tex = host_->UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+                .width = kDim,
+                .height = kDim,
+                .pixels = pixels,
+            });
+            if (!tex)
+            {
+                if (created_mesh)
+                    static_cast<void>(host_->ReleaseRenderMesh(uploaded_mesh));
+                return false;
+            }
+            uploaded_tex = *tex;
+        }
+        presentation.contact_shadow_mesh = uploaded_mesh;
+        presentation.contact_shadow_texture = uploaded_tex;
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+void OmegaApp::ReleaseContactShadowResources(
+    DiagnosticScenePresentation& presentation) noexcept
+{
+    const runtime::RenderTextureHandle tex = presentation.contact_shadow_texture;
+    presentation.contact_shadow_texture = {};
+    const runtime::RenderMeshHandle mesh = presentation.contact_shadow_mesh;
+    presentation.contact_shadow_mesh = {};
+    if (host_ == nullptr)
+        return;
+    if (tex.valid())
+    {
+        try
+        {
+            static_cast<void>(host_->ReleaseTexture(tex));
+        }
+        catch (...)
+        {
+        }
+    }
+    if (mesh.valid())
+    {
+        try
+        {
+            static_cast<void>(host_->ReleaseRenderMesh(mesh));
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+void OmegaApp::ApplyGraphicsSettingsLive(
+    const runtime::GraphicsSettings& next) noexcept
+{
+    const bool pc_text_changed =
+        graphics_settings_.pc_adapted_text != next.pc_adapted_text;
+    const bool shadows_disabled =
+        graphics_settings_.actor_contact_shadows && !next.actor_contact_shadows;
+    graphics_settings_ = next;
+    try
+    {
+        if (pc_text_changed && RetailPreviewActive())
+            retail_composed_nav_.reset();
+        if (diagnostic_scene_presentation_ != nullptr)
+        {
+            bool draw_list_refreshed = true;
+            if (sandbox_3d_active())
+            {
+                draw_list_refreshed = RefreshSandbox3DDrawList().has_value();
+            }
+            else if (textured_level_scene_active())
+            {
+                draw_list_refreshed = ApplyTexturedLevelSceneCamera(
+                    diagnostic_scene_presentation_->camera).has_value();
+            }
+            if (shadows_disabled && draw_list_refreshed)
+                ReleaseContactShadowResources(*diagnostic_scene_presentation_);
+        }
+    }
+    catch (...)
+    {
+        // Fail-soft: live graphics toggle must never abort active gameplay.
+    }
+}
+
+void OmegaApp::ToggleGraphicsPresetLive() noexcept
+{
+    const bool keep_pc_text = graphics_settings_.pc_adapted_text;
+    runtime::GraphicsSettings next =
+        (graphics_settings_.preset == runtime::RenderingPreset::EnhancedPc)
+            ? runtime::GraphicsSettings::MakeRetailPs2()
+            : runtime::GraphicsSettings::MakeEnhancedPc();
+    next.pc_adapted_text = keep_pc_text;
+    ApplyGraphicsSettingsLive(next);
+    if (telemetry_and_panel_state_ != nullptr &&
+        telemetry_and_panel_state_->pc_controls != nullptr)
+    {
+        telemetry_and_panel_state_->pc_controls->graphics_draft = graphics_settings_;
+    }
+    PushAccessibilityCaption(runtime::SubtitlePriority::Action, "GFX",
+        graphics_settings_.preset == runtime::RenderingPreset::EnhancedPc
+            ? "GFX: ENHANCED PC"
+            : "GFX: PS2 CLASSIC");
 }
 
 void OmegaApp::PushAccessibilityCaption(

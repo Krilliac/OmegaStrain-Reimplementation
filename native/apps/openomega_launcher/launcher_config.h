@@ -45,6 +45,7 @@ struct LauncherPreferences
     std::optional<std::string> opening_movie_member;
     bool gamepad_enabled = false;
     runtime::AccessibilitySettings accessibility{};
+    runtime::GraphicsSettings graphics{};
 };
 
 // [launcher UI thread] Missing files resolve to defaults. Existing files are

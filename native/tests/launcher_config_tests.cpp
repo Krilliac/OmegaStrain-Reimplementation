@@ -361,6 +361,43 @@ int main()
             "malformed accessibility bool fixture writes");
         CheckSanitizedFailure(LoadLauncherPreferences(bad_acc_bool),
             "LoadLauncherPreferences rejects malformed accessibility bool without echoing raw value");
+
+        // Wave 25: GraphicsSettings round-trip, default omission, and fail-closed validation.
+        const std::filesystem::path gfx_config = root / "launcher-graphics.cfg";
+        Check(WriteTextFile(gfx_config, "log.minimum_severity = warning\n"),
+            "graphics launcher config fixture writes");
+        LauncherPreferences gfx_prefs{};
+        gfx_prefs.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        gfx_prefs.graphics.filmic_tonemap = false;
+        Check(SaveLauncherPreferencesAtomically(gfx_config, gfx_prefs).has_value(),
+            "EnhancedPc launcher graphics preferences save atomically");
+        const auto loaded_gfx = LoadLauncherPreferences(gfx_config);
+        Check(loaded_gfx.has_value() && loaded_gfx->graphics == gfx_prefs.graphics,
+            "EnhancedPc launcher graphics preferences round-trip cleanly");
+
+        gfx_prefs.graphics = omega::runtime::GraphicsSettings::MakeRetailPs2();
+        Check(SaveLauncherPreferencesAtomically(gfx_config, gfx_prefs).has_value(),
+            "resetting launcher graphics to PS2 Classic saves atomically");
+        const auto reset_gfx_store = omega::runtime::LoadConfigFile(gfx_config);
+        const auto reloaded_gfx_default = LoadLauncherPreferences(gfx_config);
+        Check(reset_gfx_store && reset_gfx_store->entry_count() == 2U &&
+                  !reset_gfx_store->Contains("graphics.preset") &&
+                  !reset_gfx_store->Contains("graphics.filmic_tonemap") &&
+                  reloaded_gfx_default &&
+                  reloaded_gfx_default->graphics == omega::runtime::GraphicsSettings::MakeRetailPs2(),
+            "PS2 Classic default strips all graphics.* keys while preserving unrelated entries");
+
+        const std::filesystem::path bad_gfx_preset = root / "bad-gfx-preset.cfg";
+        Check(WriteTextFile(bad_gfx_preset,
+                  "graphics.preset = PrivateUser/SecretVault/raw-secret\n"),
+            "invalid graphics.preset fixture writes");
+        CheckSanitizedFailure(LoadLauncherPreferences(bad_gfx_preset),
+            "LoadLauncherPreferences rejects invalid graphics.preset without echoing raw value");
+
+        LauncherPreferences bad_gfx_scale{};
+        bad_gfx_scale.graphics.internal_scale_percent = 250U;
+        CheckSanitizedFailure(SaveLauncherPreferencesAtomically(gfx_config, bad_gfx_scale),
+            "SaveLauncherPreferencesAtomically rejects internal_scale_percent > 200");
     }
 
     std::filesystem::remove_all(root, file_error);

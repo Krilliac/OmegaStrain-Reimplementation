@@ -802,6 +802,106 @@ int RuntimeSettingsFailureCount()
             "'..' traversal fails closed without echoing private path or creating file");
     }
 
+    // Wave 25: GraphicsSettings preset resolution, sub-key overrides, and atomic persistence.
+    {
+        omega::runtime::LaunchOptions preset_opts;
+        preset_opts.config_overrides.push_back(
+            {.key = "graphics.preset", .value = "enhanced-pc"});
+        const auto preset_cfg = omega::runtime::LoadRuntimeConfig(preset_opts);
+        Check(preset_cfg.has_value(), "graphics.preset=enhanced-pc parses cleanly");
+        if (preset_cfg)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*preset_cfg);
+            Check(resolved.has_value() &&
+                      resolved->graphics == omega::runtime::GraphicsSettings::MakeEnhancedPc(),
+                "graphics.preset=enhanced-pc activates full EnhancedPc bundle in one flag");
+        }
+
+        preset_opts.config_overrides.push_back(
+            {.key = "graphics.filmic_tonemap", .value = "false"});
+        preset_opts.config_overrides.push_back(
+            {.key = "graphics.internal_scale_percent", .value = "150"});
+        const auto override_cfg = omega::runtime::LoadRuntimeConfig(preset_opts);
+        if (override_cfg)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*override_cfg);
+            auto expected = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+            expected.filmic_tonemap = false;
+            expected.internal_scale_percent = 150U;
+            Check(resolved.has_value() && resolved->graphics == expected,
+                "explicit graphics.* sub-keys override the enhanced-pc preset base");
+        }
+
+        omega::runtime::LaunchOptions bad_preset;
+        bad_preset.config_overrides.push_back(
+            {.key = "graphics.preset", .value = "PrivateUser-SecretVault-bad"});
+        const auto bad_preset_cfg = omega::runtime::LoadRuntimeConfig(bad_preset);
+        if (bad_preset_cfg)
+        {
+            CheckInputFreeError(omega::runtime::ResolveRuntimeSettings(*bad_preset_cfg),
+                "graphics.preset: must be ps2-classic or enhanced-pc",
+                "invalid graphics.preset fails closed without echoing raw value");
+        }
+
+        const auto gfx_dir = root / "nested_gfx";
+        const auto gfx_cfg = gfx_dir / "openomega.cfg";
+        const auto saved_enh = omega::runtime::SaveRuntimeGraphicsSettingsAtomically(
+            gfx_cfg, omega::runtime::GraphicsSettings::MakeEnhancedPc());
+        Check(saved_enh.has_value(),
+            "SaveRuntimeGraphicsSettingsAtomically writes EnhancedPc preset cleanly");
+        const auto loaded_enh = omega::runtime::LoadConfigFile(gfx_cfg);
+        Check(loaded_enh.has_value() && loaded_enh->entry_count() == 1U,
+            "saving pure EnhancedPc preset emits only graphics.preset = enhanced-pc");
+        if (loaded_enh)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*loaded_enh);
+            Check(resolved.has_value() &&
+                      resolved->graphics == omega::runtime::GraphicsSettings::MakeEnhancedPc(),
+                "persisted EnhancedPc preset round-trips cleanly");
+        }
+
+        const auto preserve_gfx = root / "preserve_gfx.cfg";
+        Check(WriteTextFile(preserve_gfx,
+                  "log.minimum_severity = debug\n"
+                  "accessibility.high_contrast_hud = true\n"),
+            "seed config with unrelated + accessibility keys for graphics save test");
+        auto custom_gfx = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        custom_gfx.filmic_tonemap = false;
+        custom_gfx.pc_adapted_text = false;
+        custom_gfx.internal_scale_percent = 150U;
+        Check(omega::runtime::SaveRuntimeGraphicsSettingsAtomically(preserve_gfx, custom_gfx)
+                  .has_value(),
+            "SaveRuntimeGraphicsSettingsAtomically persists customized EnhancedPc settings");
+        const auto loaded_custom = omega::runtime::LoadConfigFile(preserve_gfx);
+        if (loaded_custom)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*loaded_custom);
+            Check(resolved.has_value() &&
+                      resolved->minimum_log_severity == omega::runtime::LogSeverity::Debug &&
+                      resolved->accessibility.high_contrast_hud &&
+                      resolved->graphics == custom_gfx,
+                "SaveRuntimeGraphicsSettingsAtomically preserves unrelated keys and round-trips overrides");
+        }
+
+        Check(omega::runtime::SaveRuntimeGraphicsSettingsAtomically(
+                  preserve_gfx, omega::runtime::GraphicsSettings::MakeRetailPs2())
+                  .has_value(),
+            "resetting graphics settings to PS2 Classic succeeds");
+        const auto loaded_classic = omega::runtime::LoadConfigFile(preserve_gfx);
+        Check(loaded_classic.has_value() && loaded_classic->entry_count() == 2U,
+            "saving PS2 Classic defaults strips all graphics.* keys while preserving unrelated keys");
+
+        auto bad_gfx = omega::runtime::GraphicsSettings::MakeRetailPs2();
+        bad_gfx.internal_scale_percent = 201U;
+        Check(!omega::runtime::SaveRuntimeGraphicsSettingsAtomically(
+                  root / "bad_gfx_scale.cfg", bad_gfx),
+            "SaveRuntimeGraphicsSettingsAtomically rejects out-of-range internal_scale_percent");
+        const auto dotdot_gfx = omega::runtime::SaveRuntimeGraphicsSettingsAtomically(
+            gfx_dir / ".." / "PrivateUser-SecretVault-gfx.cfg", custom_gfx);
+        Check(!dotdot_gfx && dotdot_gfx.error().find("PrivateUser") == std::string::npos,
+            "SaveRuntimeGraphicsSettingsAtomically rejects '..' traversal without path echo");
+    }
+
     std::filesystem::remove_all(root, file_error);
     Check(!file_error, "temporary runtime-settings directory is removed");
     return failures;

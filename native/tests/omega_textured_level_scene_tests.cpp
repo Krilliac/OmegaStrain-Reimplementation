@@ -2333,11 +2333,12 @@ void TestPcControlsPage3ViewAndSettings()
     using omega::app::PcControlsRowCountForPage;
     using omega::app::ResetPcControlsPage3Setting;
 
-    Check(omega::app::kPcControlsPageCount == 3U &&
+    Check(omega::app::kPcControlsPageCount == 4U &&
               PcControlsRowCountForPage(0U) == 16U &&
               PcControlsRowCountForPage(1U) == 6U &&
-              PcControlsRowCountForPage(2U) == 12U,
-        "PC controls exposes 3 pages with 16/6/12 row counts");
+              PcControlsRowCountForPage(2U) == 12U &&
+              PcControlsRowCountForPage(3U) == 7U,
+        "PC controls exposes 4 pages with 16/6/12/7 row counts");
 
     // Page 3 hitboxes cover 6 left rows (0..5) and 6 right rows (6..11).
     Check(PcControlsHitAt(30.0, 110.0, false, 2U).region == PcControlRegion::Row &&
@@ -4691,6 +4692,213 @@ void TestWave23PcSaveSlotsMultiPartIsoActorAndBlendPromotion(
             "Wave 23 session 2 tears down cleanly with zero leaked GPU resources");
     }
 }
+
+void TestWave25GraphicsPresetSwitchLivePage4AndActorShadows(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    using omega::app::AdjustPcControlsPage4Setting;
+    using omega::app::PcControlRegion;
+    using omega::app::PcControlsHitAt;
+    using omega::app::ResetPcControlsPage4Setting;
+
+    // 1. Pure Page 4/4 hit-testing, adjust/reset logic, and standard + WCAG high-contrast render.
+    Check(PcControlsHitAt(40.0, 110.0, false, 3U).region == PcControlRegion::Row &&
+              PcControlsHitAt(40.0, 110.0, false, 3U).action == 0U &&
+              PcControlsHitAt(420.0, 112.0, false, 3U).region == PcControlRegion::Binding &&
+              PcControlsHitAt(420.0, 112.0, false, 3U).action == 0U &&
+              PcControlsHitAt(40.0, 315.0, false, 3U).region == PcControlRegion::Row &&
+              PcControlsHitAt(40.0, 315.0, false, 3U).action == 6U &&
+              PcControlsHitAt(40.0, 350.0, false, 3U).region == PcControlRegion::None,
+        "Page 4 hit-testing covers all 7 full-width graphics rows and value keycaps");
+
+    auto gfx = omega::runtime::GraphicsSettings::MakeRetailPs2();
+    gfx.pc_adapted_text = false;
+    Check(AdjustPcControlsPage4Setting(0U, gfx) &&
+              gfx.preset == omega::runtime::RenderingPreset::EnhancedPc &&
+              gfx.internal_scale_percent == 200U && gfx.enhanced_lighting &&
+              gfx.actor_contact_shadows && gfx.anisotropic_filtering &&
+              gfx.filmic_tonemap && !gfx.pc_adapted_text,
+        "Page 4 row 0 toggles PS2 Classic -> Enhanced PC while preserving pc_adapted_text");
+    Check(AdjustPcControlsPage4Setting(1U, gfx) && gfx.internal_scale_percent == 100U &&
+              AdjustPcControlsPage4Setting(2U, gfx) && !gfx.enhanced_lighting &&
+              AdjustPcControlsPage4Setting(3U, gfx) && !gfx.actor_contact_shadows &&
+              AdjustPcControlsPage4Setting(4U, gfx) && !gfx.anisotropic_filtering &&
+              AdjustPcControlsPage4Setting(5U, gfx) && !gfx.filmic_tonemap &&
+              AdjustPcControlsPage4Setting(6U, gfx) && gfx.pc_adapted_text &&
+              !AdjustPcControlsPage4Setting(7U, gfx) &&
+              !ResetPcControlsPage4Setting(7U, gfx),
+        "Page 4 rows 1..6 toggle individual graphics flags and reject index 7");
+    for (std::size_t i = 0U; i < 7U; ++i)
+        Check(ResetPcControlsPage4Setting(i, gfx), "Page 4 single-row reset succeeds");
+    Check(gfx == omega::runtime::GraphicsSettings::MakeRetailPs2(),
+        "ResetPcControlsPage4Setting restores exact PS2 Classic defaults");
+
+    constexpr std::size_t kBytes = 640U * 448U * 4U;
+    const auto glyph = [](const char ch) noexcept {
+        return ch == ' ' ? std::array<std::uint8_t, 7U>{}
+                         : std::array<std::uint8_t, 7U>{31U, 17U, 17U, 17U, 17U, 17U, 31U};
+    };
+    const auto profile = omega::runtime::DefaultInputBindingProfile();
+    const omega::runtime::AccessibilitySettings a11y{};
+    const auto enhanced_gfx = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    std::vector<std::byte> page3(kBytes, std::byte{0U});
+    std::vector<std::byte> page4(kBytes, std::byte{0U});
+    std::vector<std::byte> page4_hc(kBytes, std::byte{0U});
+    omega::app::RasterizePcControls(page3, profile, 0U, false, false, "READY", glyph,
+        false, false, {}, false, 2U, false, &a11y, &gfx);
+    omega::app::RasterizePcControls(page4, profile, 0U, false, false, "READY", glyph,
+        false, false, {}, false, 3U, false, &a11y, &enhanced_gfx);
+    omega::app::RasterizePcControls(page4_hc, profile, 0U, false, false, "READY", glyph,
+        false, false, {}, false, 3U, true, &a11y, &enhanced_gfx);
+    Check(page4 != page3 && page4_hc != page4 &&
+              page4_hc[0U] == std::byte{0U} && page4_hc[1U] == std::byte{0U} &&
+              page4_hc[2U] == std::byte{0U} && page4_hc[3U] == std::byte{255U} &&
+              ContainsRgbaPixel(page4_hc, 255U, 255U, 255U, 255U) &&
+              ContainsRgbaPixel(page4_hc, 255U, 255U, 0U, 255U),
+        "Page 4 rasterizes distinctly from Page 3 in both standard and WCAG high-contrast palettes");
+
+    // 2. Live sandbox: F2 -> Page 4/4 -> preset toggle -> F8 Save -> cfg persistence -> INS instant toggle.
+    const std::filesystem::path input_path = work_dir / "wave25_input_bindings.cfg";
+    const std::filesystem::path cfg_path = work_dir / "wave25_openomega.cfg";
+    Check(WriteFileText(cfg_path, "log.minimum_severity=warning\n"),
+        "Wave 25 seed openomega.cfg writes cleanly");
+
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "Wave 25 sandbox config parses");
+    if (!config)
+        return;
+
+    auto created = Access::CreateSandbox(std::move(*config), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, input_path);
+    Check(created.has_value(), "Wave 25 sandbox app boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Access::SetResolvedRuntimeConfigPath(app, cfg_path);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 25 sandbox enters DiagnosticPlay");
+
+    const auto count_alpha_draws = [&]() noexcept -> std::size_t {
+        std::size_t count = 0U;
+        for (const auto& cmd : Access::ActiveMeshDrawList(app).commands())
+        {
+            if (cmd.blend_mode == omega::runtime::RenderMeshBlendMode::AlphaBlend)
+                ++count;
+        }
+        return count;
+    };
+
+    const std::size_t baseline_meshes = Access::HostMeshSnapshot(app).resident_slots;
+    const std::size_t baseline_textures = Access::HostGpuSnapshot(app).textures.resident_slots;
+    const auto atm_classic = app.ActiveRenderAtmosphere();
+    Check(app.active_graphics_settings() == omega::runtime::GraphicsSettings::MakeRetailPs2() &&
+              atm_classic.enhanced_lighting_strength == 0.0F &&
+              atm_classic.filmic_tonemap_strength == 0.0F &&
+              atm_classic.internal_render_scale_percent == 100U &&
+              !atm_classic.anisotropic_filtering &&
+              count_alpha_draws() == 0U,
+        "PS2 Classic startup defaults emit zero contact shadows and zero enhanced atmosphere overrides");
+
+    const auto tap = [&](const SDL_Scancode key) {
+        Check(PushKey(key, true) && PushKey(key, false), "Wave 25 key tap queues");
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+        Check(app.Run(1).has_value(), "Wave 25 frame advances cleanly");
+    };
+
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        // Open F2 and cycle 3x via ']' to Page 4/4 (index 3).
+        tap(SDL_SCANCODE_F2);
+        tap(SDL_SCANCODE_RIGHTBRACKET);
+        tap(SDL_SCANCODE_RIGHTBRACKET);
+        tap(SDL_SCANCODE_RIGHTBRACKET);
+        Check(Access::PcControlsOpen(app) && Access::PcControlsPage(app) == 3U,
+            "F2 + 3x RightBracket lands on Page 4/4 Graphics");
+
+        // Row 0 (GRAPHICS PRESET): Return toggles draft to Enhanced PC without mutating live yet.
+        tap(SDL_SCANCODE_RETURN);
+        Check(app.active_graphics_settings() == omega::runtime::GraphicsSettings::MakeRetailPs2(),
+            "Page 4 draft edit does not mutate live graphics settings before F8 Save");
+
+        // F8 Save persists atomically to openomega.cfg and applies Enhanced PC + contact shadows live.
+        tap(SDL_SCANCODE_F8);
+        const auto atm_enhanced = app.ActiveRenderAtmosphere();
+        const bool cam_pos_finite = std::isfinite(atm_enhanced.camera_world_position.x) &&
+            std::isfinite(atm_enhanced.camera_world_position.y) &&
+            std::isfinite(atm_enhanced.camera_world_position.z);
+        Check(app.active_graphics_settings() == omega::runtime::GraphicsSettings::MakeEnhancedPc() &&
+                  atm_enhanced.enhanced_lighting_strength == 1.0F &&
+                  atm_enhanced.filmic_tonemap_strength == 1.0F &&
+                  atm_enhanced.internal_render_scale_percent == 200U &&
+                  atm_enhanced.anisotropic_filtering &&
+                  cam_pos_finite &&
+                  Access::HostMeshSnapshot(app).resident_slots == baseline_meshes + 1U &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == baseline_textures + 2U &&
+                  Access::ActiveMeshDrawList(app).commands().empty(),
+            "Page 4 F8 Save applies Enhanced PC atmosphere and lazy shadow mesh+texture while F2 modal stays open");
+
+        // Verify persisted openomega.cfg reloads cleanly while preserving unrelated keys.
+        omega::runtime::LaunchOptions reload_opts{};
+        reload_opts.config_path = cfg_path;
+        auto reloaded_cfg = omega::runtime::LoadRuntimeConfig(reload_opts);
+        auto reloaded_settings = reloaded_cfg
+            ? omega::runtime::ResolveRuntimeSettings(*reloaded_cfg)
+            : std::unexpected(std::string{"config load failed"});
+        Check(reloaded_settings.has_value() &&
+                  reloaded_settings->graphics == omega::runtime::GraphicsSettings::MakeEnhancedPc() &&
+                  reloaded_settings->minimum_log_severity == omega::runtime::LogSeverity::Warning,
+            "Page 4 F8 Save persists GraphicsSettings atomically while preserving unrelated config keys");
+
+        // ESC closes F2 panel (releasing panel texture; 3D draw list resumes with AlphaBlend contact shadows).
+        tap(SDL_SCANCODE_ESCAPE);
+        Check(!Access::PcControlsOpen(app) && app.sandbox_3d_active() &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == baseline_textures + 1U &&
+                  count_alpha_draws() >= 1U,
+            "ESC closes Page 4 while keeping live Enhanced PC contact shadow texture and AlphaBlend draws");
+
+        // INSERT in live gameplay toggles Enhanced PC -> PS2 Classic immediately (F12 stays screenshot).
+        Check(PushKey(SDL_SCANCODE_INSERT, true), "Wave 25 INSERT press queues");
+        Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+        Check(app.Run(1).has_value(), "Wave 25 INSERT press step succeeds");
+        Check(PushKey(SDL_SCANCODE_INSERT, false), "Wave 25 INSERT release queues");
+        Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+        Check(app.Run(1).has_value(), "Wave 25 INSERT release step succeeds");
+        const auto atm_back_classic = app.ActiveRenderAtmosphere();
+        Check(app.sandbox_3d_active() &&
+                  app.active_graphics_settings() == omega::runtime::GraphicsSettings::MakeRetailPs2() &&
+                  atm_back_classic.enhanced_lighting_strength == 0.0F &&
+                  atm_back_classic.filmic_tonemap_strength == 0.0F &&
+                  atm_back_classic.internal_render_scale_percent == 100U &&
+                  !atm_back_classic.anisotropic_filtering &&
+                  count_alpha_draws() == 0U &&
+                  Access::HostMeshSnapshot(app).resident_slots == baseline_meshes &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == baseline_textures,
+            "INSERT instant toggle reverts to PS2 Classic and frees lazy contact shadow GPU resources");
+
+        // Second INSERT toggles back to Enhanced PC live without leaving gameplay.
+        Check(PushKey(SDL_SCANCODE_INSERT, true), "Wave 25 second INSERT press queues");
+        Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+        Check(app.Run(1).has_value(), "Wave 25 second INSERT press step succeeds");
+        Check(PushKey(SDL_SCANCODE_INSERT, false), "Wave 25 second INSERT release queues");
+        Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+        Check(app.Run(1).has_value(), "Wave 25 second INSERT release step succeeds");
+        Check(app.sandbox_3d_active() &&
+                  app.active_graphics_settings() == omega::runtime::GraphicsSettings::MakeEnhancedPc() &&
+                  count_alpha_draws() >= 1U &&
+                  Access::HostMeshSnapshot(app).resident_slots == baseline_meshes + 1U &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == baseline_textures + 1U,
+            "second INSERT toggles back to Enhanced PC with live contact shadows re-created");
+    }
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 25 teardown releases all sandbox and contact shadow meshes with zero leaks");
+}
 } // namespace
 
 int main()
@@ -4728,6 +4936,7 @@ int main()
         TestNonSandboxSubtractiveFogVariantsAndClipSwitching(settings, work_dir);
         TestNonSandboxCookedPackageBootAndHotReload(settings, work_dir);
         TestWave23PcSaveSlotsMultiPartIsoActorAndBlendPromotion(settings, work_dir);
+        TestWave25GraphicsPresetSwitchLivePage4AndActorShadows(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

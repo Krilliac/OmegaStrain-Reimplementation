@@ -37,6 +37,13 @@ constexpr std::string_view kAccessibilityToggleAimKey = "accessibility.toggle_ai
 constexpr std::string_view kAccessibilityToggleCrouchKey = "accessibility.toggle_crouch";
 constexpr std::string_view kAccessibilityToggleSprintKey = "accessibility.toggle_sprint";
 constexpr std::string_view kAccessibilityAudioCaptionsKey = "accessibility.audio_cue_captions";
+constexpr std::string_view kGraphicsPresetKey = "graphics.preset";
+constexpr std::string_view kGraphicsInternalScaleKey = "graphics.internal_scale_percent";
+constexpr std::string_view kGraphicsEnhancedLightingKey = "graphics.enhanced_lighting";
+constexpr std::string_view kGraphicsActorContactShadowsKey = "graphics.actor_contact_shadows";
+constexpr std::string_view kGraphicsAnisotropicFilteringKey = "graphics.anisotropic_filtering";
+constexpr std::string_view kGraphicsFilmicTonemapKey = "graphics.filmic_tonemap";
+constexpr std::string_view kGraphicsPcAdaptedTextKey = "graphics.pc_adapted_text";
 
 [[nodiscard]] bool IsContinuationByte(const unsigned char byte) noexcept
 {
@@ -447,6 +454,67 @@ std::expected<LauncherPreferences, std::string> LoadLauncherPreferences(
     {
         return std::unexpected(std::move(ok).error());
     }
+
+    preferences.graphics = runtime::GraphicsSettings::MakeRetailPs2();
+    if (const auto preset_val = store.GetString(kGraphicsPresetKey))
+    {
+        if (*preset_val == "ps2-classic")
+        {
+            preferences.graphics = runtime::GraphicsSettings::MakeRetailPs2();
+        }
+        else if (*preset_val == "enhanced-pc")
+        {
+            preferences.graphics = runtime::GraphicsSettings::MakeEnhancedPc();
+        }
+        else
+        {
+            return std::unexpected(
+                "launcher graphics preset must be ps2-classic or enhanced-pc");
+        }
+    }
+    auto render_scale = store.GetInt64(kGraphicsInternalScaleKey);
+    if (!render_scale)
+        return std::unexpected("launcher graphics render scale: " + render_scale.error());
+    if (render_scale->has_value())
+    {
+        if (**render_scale < static_cast<std::int64_t>(runtime::kMinRenderScalePercent) ||
+            **render_scale > static_cast<std::int64_t>(runtime::kMaxRenderScalePercent))
+        {
+            return std::unexpected(
+                "launcher graphics render scale must be between 100 and 200");
+        }
+        preferences.graphics.internal_scale_percent =
+            static_cast<std::uint32_t>(**render_scale);
+    }
+    const auto read_graphics_bool = [&](const std::string_view key, bool& out)
+        -> std::expected<void, std::string> {
+        auto parsed = store.GetBool(key);
+        if (!parsed)
+            return std::unexpected("launcher graphics setting: " + parsed.error());
+        if (parsed->has_value())
+            out = **parsed;
+        return {};
+    };
+    if (auto ok = read_graphics_bool(
+            kGraphicsEnhancedLightingKey, preferences.graphics.enhanced_lighting);
+        !ok)
+        return std::unexpected(std::move(ok).error());
+    if (auto ok = read_graphics_bool(
+            kGraphicsActorContactShadowsKey, preferences.graphics.actor_contact_shadows);
+        !ok)
+        return std::unexpected(std::move(ok).error());
+    if (auto ok = read_graphics_bool(
+            kGraphicsAnisotropicFilteringKey, preferences.graphics.anisotropic_filtering);
+        !ok)
+        return std::unexpected(std::move(ok).error());
+    if (auto ok = read_graphics_bool(
+            kGraphicsFilmicTonemapKey, preferences.graphics.filmic_tonemap);
+        !ok)
+        return std::unexpected(std::move(ok).error());
+    if (auto ok = read_graphics_bool(
+            kGraphicsPcAdaptedTextKey, preferences.graphics.pc_adapted_text);
+        !ok)
+        return std::unexpected(std::move(ok).error());
     return preferences;
 }
 
@@ -473,10 +541,37 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
     {
         return std::unexpected("launcher accessibility ui scale must be between 100 and 200");
     }
+    if (preferences.graphics.preset != runtime::RenderingPreset::RetailPs2 &&
+        preferences.graphics.preset != runtime::RenderingPreset::EnhancedPc)
+    {
+        return std::unexpected("launcher graphics preset is invalid");
+    }
+    if (preferences.graphics.internal_scale_percent < runtime::kMinRenderScalePercent ||
+        preferences.graphics.internal_scale_percent > runtime::kMaxRenderScalePercent)
+    {
+        return std::unexpected("launcher graphics render scale must be between 100 and 200");
+    }
 
     auto existing = LoadExistingStore(config_path);
     if (!existing)
         return std::unexpected(std::move(existing).error());
+
+    const runtime::GraphicsSettings gfx_base =
+        preferences.graphics.preset == runtime::RenderingPreset::EnhancedPc
+            ? runtime::GraphicsSettings::MakeEnhancedPc()
+            : runtime::GraphicsSettings::MakeRetailPs2();
+    const bool write_gfx_preset = preferences.graphics.preset != runtime::RenderingPreset::RetailPs2;
+    const bool write_gfx_scale =
+        preferences.graphics.internal_scale_percent != gfx_base.internal_scale_percent;
+    const bool write_gfx_lighting =
+        preferences.graphics.enhanced_lighting != gfx_base.enhanced_lighting;
+    const bool write_gfx_shadows =
+        preferences.graphics.actor_contact_shadows != gfx_base.actor_contact_shadows;
+    const bool write_gfx_aniso =
+        preferences.graphics.anisotropic_filtering != gfx_base.anisotropic_filtering;
+    const bool write_gfx_filmic = preferences.graphics.filmic_tonemap != gfx_base.filmic_tonemap;
+    const bool write_gfx_pc_text =
+        preferences.graphics.pc_adapted_text != gfx_base.pc_adapted_text;
 
     std::string candidate;
     bool wrote_source = false;
@@ -488,6 +583,13 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
     bool wrote_toggle_crouch = false;
     bool wrote_toggle_sprint = false;
     bool wrote_audio_captions = false;
+    bool wrote_gfx_preset = false;
+    bool wrote_gfx_scale = false;
+    bool wrote_gfx_lighting = false;
+    bool wrote_gfx_shadows = false;
+    bool wrote_gfx_aniso = false;
+    bool wrote_gfx_filmic = false;
+    bool wrote_gfx_pc_text = false;
     const bool non_default_ui_scale =
         preferences.accessibility.ui_scale_percent != runtime::kDefaultAccessibilityUiScalePercent;
     if (existing->has_value())
@@ -575,6 +677,76 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
                 }
                 continue;
             }
+            if (entry.key == kGraphicsPresetKey)
+            {
+                if (write_gfx_preset)
+                {
+                    AppendEntry(candidate, kGraphicsPresetKey,
+                        runtime::RenderingPresetName(preferences.graphics.preset));
+                    wrote_gfx_preset = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsInternalScaleKey)
+            {
+                if (write_gfx_scale)
+                {
+                    AppendEntry(candidate, kGraphicsInternalScaleKey,
+                        std::to_string(preferences.graphics.internal_scale_percent));
+                    wrote_gfx_scale = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsEnhancedLightingKey)
+            {
+                if (write_gfx_lighting)
+                {
+                    AppendEntry(candidate, kGraphicsEnhancedLightingKey,
+                        preferences.graphics.enhanced_lighting ? "true" : "false");
+                    wrote_gfx_lighting = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsActorContactShadowsKey)
+            {
+                if (write_gfx_shadows)
+                {
+                    AppendEntry(candidate, kGraphicsActorContactShadowsKey,
+                        preferences.graphics.actor_contact_shadows ? "true" : "false");
+                    wrote_gfx_shadows = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsAnisotropicFilteringKey)
+            {
+                if (write_gfx_aniso)
+                {
+                    AppendEntry(candidate, kGraphicsAnisotropicFilteringKey,
+                        preferences.graphics.anisotropic_filtering ? "true" : "false");
+                    wrote_gfx_aniso = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsFilmicTonemapKey)
+            {
+                if (write_gfx_filmic)
+                {
+                    AppendEntry(candidate, kGraphicsFilmicTonemapKey,
+                        preferences.graphics.filmic_tonemap ? "true" : "false");
+                    wrote_gfx_filmic = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsPcAdaptedTextKey)
+            {
+                if (write_gfx_pc_text)
+                {
+                    AppendEntry(candidate, kGraphicsPcAdaptedTextKey,
+                        preferences.graphics.pc_adapted_text ? "true" : "false");
+                    wrote_gfx_pc_text = true;
+                }
+                continue;
+            }
             AppendEntry(candidate, entry.key, entry.value);
         }
     }
@@ -604,6 +776,41 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
         AppendEntry(candidate, kAccessibilityToggleSprintKey, "true");
     if (preferences.accessibility.audio_cue_captions && !wrote_audio_captions)
         AppendEntry(candidate, kAccessibilityAudioCaptionsKey, "true");
+    if (write_gfx_preset && !wrote_gfx_preset)
+    {
+        AppendEntry(candidate, kGraphicsPresetKey,
+            runtime::RenderingPresetName(preferences.graphics.preset));
+    }
+    if (write_gfx_scale && !wrote_gfx_scale)
+    {
+        AppendEntry(candidate, kGraphicsInternalScaleKey,
+            std::to_string(preferences.graphics.internal_scale_percent));
+    }
+    if (write_gfx_lighting && !wrote_gfx_lighting)
+    {
+        AppendEntry(candidate, kGraphicsEnhancedLightingKey,
+            preferences.graphics.enhanced_lighting ? "true" : "false");
+    }
+    if (write_gfx_shadows && !wrote_gfx_shadows)
+    {
+        AppendEntry(candidate, kGraphicsActorContactShadowsKey,
+            preferences.graphics.actor_contact_shadows ? "true" : "false");
+    }
+    if (write_gfx_aniso && !wrote_gfx_aniso)
+    {
+        AppendEntry(candidate, kGraphicsAnisotropicFilteringKey,
+            preferences.graphics.anisotropic_filtering ? "true" : "false");
+    }
+    if (write_gfx_filmic && !wrote_gfx_filmic)
+    {
+        AppendEntry(candidate, kGraphicsFilmicTonemapKey,
+            preferences.graphics.filmic_tonemap ? "true" : "false");
+    }
+    if (write_gfx_pc_text && !wrote_gfx_pc_text)
+    {
+        AppendEntry(candidate, kGraphicsPcAdaptedTextKey,
+            preferences.graphics.pc_adapted_text ? "true" : "false");
+    }
 
     auto validated = runtime::ParseConfigText(candidate);
     if (!validated)

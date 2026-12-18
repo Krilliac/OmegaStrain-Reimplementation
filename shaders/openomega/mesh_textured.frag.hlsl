@@ -19,9 +19,10 @@ cbuffer FragUBO : register(b0, space3)
     float4 FogColorAndCutout;      // xyz = fog_color, w = alpha_cutout_threshold
     float4 FogRangeAndStrength;    // x = fog_near, y = fog_far, z = fog_max_strength, w = fog_enabled_flag (>0.5 enabled)
     float4 KeyLightAndFlags;       // xyz = normalized key_light_direction, w = blend_mode_flag (0=opaque, 1=alpha-blend, 2=additive, 3=subtractive)
-    float4 PointLightMeta;         // x = point_light_count [0..4], yzw = reserved
+    float4 PointLightMeta;         // x = point_light_count [0..4], y = enhanced_lighting_strength [0..1], z = filmic_tonemap_strength [0..1], w = reserved
     float4 PointLightPosInner[4];  // xyz = object/world position, w = inner_radius
     float4 PointLightColorOuter[4]; // xyz = rgb, w = outer_radius
+    float4 CameraWorldPosAndRim;   // xyz = camera world position, w = reserved
 };
 
 struct VSOutput
@@ -72,31 +73,119 @@ float4 main(VSOutput input) : SV_Target0
     float3 key_light = KeyLightAndFlags.xyz;
     float lambert = saturate(dot(face_normal, key_light)) * 0.45f + 0.6f;
 
-    // PS2 GS MODULATE (TEX0.TFX=0) + COLCLAMP=1 saturation.
-    float3 lit_rgb = saturate(albedo.rgb * input.VertexColor);
-    if (input.VertexOnly == 0.0f)
-        lit_rgb = saturate(lit_rgb * lambert);
+    float enhanced_str = saturate(PointLightMeta.y);
+    float filmic_str = saturate(PointLightMeta.z);
+    float3 lit_rgb;
 
-    // Dynamic nearest-4 point light accumulation (squared linear falloff, COLCLAMP=1).
-    if (PointLightMeta.x > 0.5f)
+    // Keep Additive (2.0) and Subtractive (3.0) effects on the clean linear PS2 GS branch
+    // so hemi bounce / specular / filmic lift never inflate REVERSE_SUBTRACT road decals.
+    if (KeyLightAndFlags.w > 1.5f || (enhanced_str <= 0.001f && filmic_str <= 0.001f))
     {
-        int light_count = min(int(PointLightMeta.x + 0.5f), 4);
-        float3 point_accum = float3(0.0f, 0.0f, 0.0f);
-        [unroll]
-        for (int i = 0; i < 4; ++i)
+        // PS2 Classic exact path: GS MODULATE (TEX0.TFX=0) + COLCLAMP=1 saturation.
+        lit_rgb = saturate(albedo.rgb * input.VertexColor);
+        if (input.VertexOnly == 0.0f)
+            lit_rgb = saturate(lit_rgb * lambert);
+
+        // Dynamic nearest-4 point light accumulation (squared linear falloff, COLCLAMP=1).
+        if (PointLightMeta.x > 0.5f)
         {
-            if (i < light_count)
+            int light_count = min(int(PointLightMeta.x + 0.5f), 4);
+            float3 point_accum = float3(0.0f, 0.0f, 0.0f);
+            [unroll]
+            for (int i = 0; i < 4; ++i)
             {
-                float dist = length(input.ObjectPos - PointLightPosInner[i].xyz);
-                float outer = max(PointLightColorOuter[i].w, 1e-3f);
-                float inner = min(PointLightPosInner[i].w, outer);
-                float t = saturate((outer - dist) / max(outer - inner, 1e-3f));
-                float atten = t * t;
-                point_accum += PointLightColorOuter[i].xyz * atten;
+                if (i < light_count)
+                {
+                    float dist = length(input.ObjectPos - PointLightPosInner[i].xyz);
+                    float outer = max(PointLightColorOuter[i].w, 1e-3f);
+                    float inner = min(PointLightPosInner[i].w, outer);
+                    float t = saturate((outer - dist) / max(outer - inner, 1e-3f));
+                    float atten = t * t;
+                    point_accum += PointLightColorOuter[i].xyz * atten;
+                }
             }
+            float point_scale = input.VertexOnly > 0.5f ? 0.35f : 0.65f;
+            lit_rgb = saturate(lit_rgb + albedo.rgb * point_accum * point_scale);
         }
-        float point_scale = input.VertexOnly > 0.5f ? 0.35f : 0.65f;
-        lit_rgb = saturate(lit_rgb + albedo.rgb * point_accum * point_scale);
+    }
+    else
+    {
+        // Enhanced PC HDR path: unclamped accumulation, hemisphere bounce, view-dependent
+        // Blinn-Phong specular + soft Fresnel rim, and pre-fog ACES filmic tonemapping.
+        float3 hdr_rgb = albedo.rgb * input.VertexColor;
+        if (input.VertexOnly == 0.0f)
+            hdr_rgb *= lambert;
+
+        if (PointLightMeta.x > 0.5f)
+        {
+            int light_count = min(int(PointLightMeta.x + 0.5f), 4);
+            float3 point_accum = float3(0.0f, 0.0f, 0.0f);
+            [unroll]
+            for (int i = 0; i < 4; ++i)
+            {
+                if (i < light_count)
+                {
+                    float dist = length(input.ObjectPos - PointLightPosInner[i].xyz);
+                    float outer = max(PointLightColorOuter[i].w, 1e-3f);
+                    float inner = min(PointLightPosInner[i].w, outer);
+                    float t = saturate((outer - dist) / max(outer - inner, 1e-3f));
+                    float atten = t * t;
+                    point_accum += PointLightColorOuter[i].xyz * atten;
+                }
+            }
+            float point_scale = input.VertexOnly > 0.5f
+                ? lerp(0.35f, 0.55f, enhanced_str)
+                : lerp(0.65f, 0.85f, enhanced_str);
+            hdr_rgb += albedo.rgb * point_accum * point_scale;
+        }
+
+        if (enhanced_str > 0.001f)
+        {
+            // View-dependent direction and two-sided shading normal (CULLMODE_NONE) so
+            // flipped-winding retail triangles orient toward the camera cleanly.
+            float3 view_vec = CameraWorldPosAndRim.xyz - input.ObjectPos;
+            float view_len_sq = dot(view_vec, view_vec);
+            float3 view_dir =
+                view_len_sq > 1e-8f ? view_vec * rsqrt(view_len_sq) : float3(0.0f, 1.0f, 0.0f);
+            float3 shading_normal =
+                dot(face_normal, view_dir) < 0.0f ? -face_normal : face_normal;
+
+            // Tamed hemisphere sky/ground bounce ambient so dark alleys lift cleanly
+            // while bright interiors retain rich contrast.
+            float hemi_t = saturate(shading_normal.z * 0.5f + 0.5f);
+            float3 hemi_bounce =
+                lerp(float3(0.09f, 0.085f, 0.08f), float3(0.13f, 0.15f, 0.18f), hemi_t) * albedo.rgb;
+
+            // Dark-albedo gate prevents pure-black contact shadow quads from receiving
+            // additive specular or Fresnel rim glow.
+            float albedo_gate = smoothstep(0.02f, 0.14f, max(albedo.r, max(albedo.g, albedo.b)));
+            float3 half_raw = key_light + view_dir;
+            float half_len_sq = dot(half_raw, half_raw);
+            float3 half_vec =
+                half_len_sq > 1e-8f ? half_raw * rsqrt(half_len_sq) : key_light;
+            float spec = pow(saturate(dot(shading_normal, half_vec)), 24.0f) * 0.20f * albedo_gate;
+            float ndotv = abs(dot(shading_normal, view_dir));
+            float fresnel = pow(saturate(1.0f - ndotv), 3.0f) * 0.14f * albedo_gate;
+            float3 rim_tint = float3(0.80f, 0.88f, 1.0f) * fresnel;
+
+            hdr_rgb += (hemi_bounce + float3(spec, spec, spec) + rim_tint) * enhanced_str;
+        }
+
+        if (filmic_str > 0.001f)
+        {
+            // Toe-safe Extended Reinhard Filmic curve + subtle 1.08x vibrance (pre-fog so
+            // fog color stays true, zero dark crush, pure black remains 0.0).
+            float3 x = max(hdr_rgb, float3(0.0f, 0.0f, 0.0f));
+            float3 y = x * 1.28f;
+            float3 filmic = saturate(y * (1.0f + y / (1.55f * 1.55f)) / (1.0f + y));
+            float luma = dot(filmic, float3(0.2126f, 0.7152f, 0.0722f));
+            filmic = saturate(lerp(float3(luma, luma, luma), filmic, 1.08f));
+            lit_rgb = lerp(saturate(hdr_rgb), filmic, filmic_str);
+        }
+        else
+        {
+            lit_rgb = saturate(hdr_rgb);
+        }
     }
 
     // Distance fog over linear view depth [fog_near, fog_far]. In D3D12 HLSL pixel

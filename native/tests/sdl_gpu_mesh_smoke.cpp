@@ -2021,6 +2021,36 @@ enum class CheckerSwatch
         return Fail("Per-draw fog_enabled=false did not suppress fog under fog_max_strength=1.0");
     }
 
+    // 10. Wave 25 Dual Rendering Switch: Enhanced PC lighting (hemisphere bounce + specular/rim),
+    // ACES filmic tonemap, 8x anisotropic sampler, and 2x supersampled offscreen pass lift dark
+    // shadows cleanly, and toggling back to PS2 Classic restores bit-exact output.
+    packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+    packet.atmosphere = {};
+    packet.atmosphere.fog_max_strength = 0.0F;
+    auto classic_dark_rb = readback(dark_cmd);
+
+    packet.atmosphere.camera_world_position = {.x = 0.0F, .y = 0.0F, .z = 5.0F};
+    packet.atmosphere.enhanced_lighting_strength = 1.0F;
+    packet.atmosphere.filmic_tonemap_strength = 1.0F;
+    packet.atmosphere.internal_render_scale_percent = 200U;
+    packet.atmosphere.anisotropic_filtering = true;
+    auto enhanced_dark_rb = readback(dark_cmd);
+
+    packet.atmosphere = {};
+    packet.atmosphere.fog_max_strength = 0.0F;
+    auto restored_classic_rb = readback(dark_cmd);
+    if (!classic_dark_rb || !enhanced_dark_rb || !restored_classic_rb)
+        return Fail("Enhanced PC dual-renderer readback failed");
+    const auto cls_px = (*classic_dark_rb)[0U];
+    const auto enh_px = (*enhanced_dark_rb)[0U];
+    const auto rst_px = (*restored_classic_rb)[0U];
+    if (enh_px.red <= cls_px.red + 15U || enh_px.blue <= cls_px.blue + 15U ||
+        enh_px.alpha != 255U || abs_diff_u8(rst_px.red, cls_px.red) > 1 ||
+        abs_diff_u8(rst_px.green, cls_px.green) > 1 || abs_diff_u8(rst_px.blue, cls_px.blue) > 1)
+    {
+        return Fail("Enhanced PC lighting/tonemap/2x supersample did not lift shadows cleanly or restore PS2 Classic");
+    }
+
     if (!host.ReleaseRenderMesh(*unit_quad) || !host.ReleaseRenderMesh(*overbright_quad) ||
         !host.ReleaseRenderMesh(*far_flat_quad) || !host.ReleaseRenderMesh(*wrap_quad) ||
         !host.ReleaseRenderMesh(*dark_quad) ||
@@ -2057,7 +2087,9 @@ enum class CheckerSwatch
               << static_cast<unsigned>(add_px.blue) << ")"
               << " subtractive_rg=(" << static_cast<unsigned>(sub_px.red) << ','
               << static_cast<unsigned>(sub_px.green) << ")"
-              << " fge_off_r=" << static_cast<unsigned>(fge_off_px.red) << "\n";
+              << " fge_off_r=" << static_cast<unsigned>(fge_off_px.red)
+              << " enhanced_rb=(" << static_cast<unsigned>(enh_px.red) << ','
+              << static_cast<unsigned>(enh_px.blue) << ")\n";
     return 0;
 }
 } // namespace
