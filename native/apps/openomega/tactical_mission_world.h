@@ -33,6 +33,7 @@ namespace omega::app
 
 inline constexpr std::size_t kMaxMissionNpcs = 24U;
 inline constexpr std::size_t kMaxMissionTriggers = 8U;
+inline constexpr std::size_t kMaxMissionPickups = 64U;
 inline constexpr std::size_t kMaxMissionCoverSegments = 64U;
 inline constexpr std::size_t kMaxMissionCollisionTriangles = 262'144U;
 
@@ -55,6 +56,20 @@ inline constexpr float kMissionCoverBreakDistance = 20.0F;
 inline constexpr float kMissionShotNoiseRadius =
     gameplay::DefaultNoiseRadius(gameplay::StealthNoiseKind::UnsuppressedShot) * 4.0F;
 inline constexpr float kMissionOccludedNoiseAttenuation = 0.55F;
+inline constexpr float kMissionPickupCollectRadius = 2.5F;
+inline constexpr float kMissionPickupHealAmount = 15.0F;
+inline constexpr std::uint16_t kMissionPickupAmmoBonus = 15U;
+
+struct MissionPickupState final
+{
+    std::uint32_t id = 0U;
+    std::uint32_t category_word = 0U;
+    std::uint32_t subtype_word = 0U;
+    asset::Float3IR position{};
+    bool collected = false;
+
+    [[nodiscard]] bool operator==(const MissionPickupState&) const = default;
+};
 
 struct MissionNpcEntry final
 {
@@ -102,6 +117,10 @@ struct TacticalWorldSnapshot final
     gameplay::MissionCheckpointSnapshot mission_checkpoint{};
     std::vector<MissionNpcEntry> npcs;
     std::vector<MissionTriggerEntry> triggers;
+    std::vector<MissionPickupState> pickups;
+    bool used_pop_player_spawn = false;
+    std::size_t nav_linked_npc_count = 0U;
+    float resolved_initial_yaw_radians = 0.0F;
     std::uint32_t active_checkpoint_mask = 0U;
 
     [[nodiscard]] bool operator==(const TacticalWorldSnapshot&) const = default;
@@ -114,6 +133,7 @@ struct TacticalWorldStepResult final
     bool defeated_npc = false;
     bool npc_alerted = false;
     bool cover_snapped = false;
+    bool pickup_collected = false;
     bool objective_advanced = false;
     bool mission_just_completed = false;
     std::uint32_t active_checkpoint_mask = 0U;
@@ -302,6 +322,278 @@ public:
         });
     }
 
+    // Initializes collision, spawn, WPN loadout scaling, NOD-linked NPC patrols,
+    // INV pickups, and the 3-phase MissionGraphRuntime dynamically from decoded
+    // .POP game objects (retail::PopGameObjectsIR) and .COL spatial meshes.
+    // Templated on PopObjectsT so tactical_mission_world.h stays cleanly within
+    // openomega's core dependency boundary (no direct omega/retail include).
+    template <typename PopObjectsT>
+    void InitializeFromPop(
+        const PopObjectsT& pop,
+        const std::span<const asset::SpatialMeshIR> spatial_meshes,
+        const asset::Float3IR& fallback_spawn,
+        TacticalGameplaySession& session)
+    {
+        npcs_.clear();
+        pickups_.clear();
+        triggers_.clear();
+        mission_graph_.reset();
+        used_pop_player_spawn_ = false;
+        nav_linked_npc_count_ = 0U;
+        resolved_initial_yaw_radians_ = 0.0F;
+
+        BuildCollisionFromSpatialMeshes(spatial_meshes);
+
+        // 1. PLR: player spawn + floor snap + initial yaw from basis_3x3.
+        asset::Float3IR spawn =
+            IsFiniteFloat3(fallback_spawn) ? fallback_spawn : asset::Float3IR{};
+        for (const auto& plr : pop.player_spawns)
+        {
+            if (!IsFiniteFloat3(plr.position))
+                continue;
+
+            spawn = plr.position;
+            used_pop_player_spawn_ = true;
+
+            if (!bvh_.empty())
+            {
+                // Prefer Z-up floor snap (matching StepCharacter); fall back to Y-up floor snap.
+                const asset::Float3IR z_origin{
+                    .x = spawn.x, .y = spawn.y, .z = spawn.z + 2.0F};
+                if (const auto z_hit =
+                        bvh_.Raycast(z_origin, {.x = 0.0F, .y = 0.0F, .z = -1.0F}, 8.0F);
+                    z_hit.has_value() && std::fabs(z_hit->normal.z) > 0.5F)
+                {
+                    const float floor_z = z_origin.z - z_hit->distance;
+                    if (std::isfinite(floor_z))
+                        spawn.z = floor_z + kMissionPlayerColliderRadius;
+                }
+                else
+                {
+                    const asset::Float3IR y_origin{
+                        .x = spawn.x, .y = spawn.y + 2.0F, .z = spawn.z};
+                    if (const auto y_hit =
+                            bvh_.Raycast(y_origin, {.x = 0.0F, .y = -1.0F, .z = 0.0F}, 8.0F);
+                        y_hit.has_value() && std::fabs(y_hit->normal.y) > 0.5F)
+                    {
+                        const float floor_y = y_origin.y - y_hit->distance;
+                        if (std::isfinite(floor_y))
+                            spawn.y = floor_y;
+                    }
+                }
+            }
+
+            const float b6 = plr.basis_3x3[6];
+            const float b8 = plr.basis_3x3[8];
+            if (std::isfinite(b6) && std::isfinite(b8) && (b6 * b6 + b8 * b8) > 1.0e-6F)
+                resolved_initial_yaw_radians_ = std::atan2(b6, b8);
+            break;
+        }
+
+        session.Initialize({spawn.x, spawn.y, spawn.z});
+
+        // 2. WPN: bounded deterministic reserve-ammo scaling when loadouts exist.
+        if (!pop.weapon_loadouts.empty())
+        {
+            std::array<std::uint32_t, 64U> distinct_ids{};
+            std::size_t distinct_count = 0U;
+            for (const auto& entry : pop.weapon_loadouts)
+            {
+                for (const std::uint32_t item_id : entry.item_ids)
+                {
+                    if (distinct_count >= distinct_ids.size())
+                        break;
+                    bool seen = false;
+                    for (std::size_t k = 0U; k < distinct_count; ++k)
+                    {
+                        if (distinct_ids[k] == item_id)
+                        {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen)
+                        distinct_ids[distinct_count++] = item_id;
+                }
+            }
+            const std::uint16_t reserve_bonus =
+                static_cast<std::uint16_t>(std::min<std::size_t>(distinct_count, 16U) * 10U);
+            if (reserve_bonus > 0U)
+                AddReserveAmmoBounded(session.loadout, reserve_bonus);
+        }
+
+        // 3. NPC: spawns with NOD:-linked neighbor patrol waypoints.
+        for (const auto& npc_spawn : pop.npc_spawns)
+        {
+            if (npcs_.size() >= kMaxMissionNpcs)
+                break;
+            if (!IsFiniteFloat3(npc_spawn.position))
+                continue;
+
+            const std::array<float, 3> start{
+                npc_spawn.position.x, npc_spawn.position.y, npc_spawn.position.z};
+            std::array<float, 3> patrol_end{
+                npc_spawn.position.x, npc_spawn.position.y + 8.0F, npc_spawn.position.z};
+
+            if (!pop.nav_nodes.empty())
+            {
+                std::optional<std::size_t> nearest_node;
+                double best_dist_sq = std::numeric_limits<double>::infinity();
+                for (std::size_t idx = 0U; idx < pop.nav_nodes.size(); ++idx)
+                {
+                    const asset::Float3IR& np = pop.nav_nodes[idx].position;
+                    if (!IsFiniteFloat3(np))
+                        continue;
+                    const double dx = static_cast<double>(np.x) - npc_spawn.position.x;
+                    const double dy = static_cast<double>(np.y) - npc_spawn.position.y;
+                    const double dz = static_cast<double>(np.z) - npc_spawn.position.z;
+                    const double d2 = dx * dx + dy * dy + dz * dz;
+                    if (std::isfinite(d2) && d2 < best_dist_sq)
+                    {
+                        best_dist_sq = d2;
+                        nearest_node = idx;
+                    }
+                }
+                if (nearest_node.has_value())
+                {
+                    bool linked = false;
+                    for (const auto& link : pop.nav_nodes[*nearest_node].links)
+                    {
+                        if (link.neighbor >= pop.nav_nodes.size())
+                            continue;
+                        const asset::Float3IR& target = pop.nav_nodes[link.neighbor].position;
+                        if (!IsFiniteFloat3(target))
+                            continue;
+                        const double dx = static_cast<double>(target.x) - npc_spawn.position.x;
+                        const double dy = static_cast<double>(target.y) - npc_spawn.position.y;
+                        const double dz = static_cast<double>(target.z) - npc_spawn.position.z;
+                        if (dx * dx + dy * dy + dz * dz > 1.0)
+                        {
+                            patrol_end = {target.x, target.y, target.z};
+                            ++nav_linked_npc_count_;
+                            linked = true;
+                            break;
+                        }
+                    }
+                    // Most retail NOD: entries are spatial nav waypoints without inline
+                    // adjacency links; fall back to the nearest distinct waypoint in [2m, 24m].
+                    if (!linked)
+                    {
+                        std::optional<std::size_t> spatial_target;
+                        double best_patrol_d2 = 576.0; // 24.0 m^2
+                        for (std::size_t idx = 0U; idx < pop.nav_nodes.size(); ++idx)
+                        {
+                            if (idx == *nearest_node)
+                                continue;
+                            const asset::Float3IR& np = pop.nav_nodes[idx].position;
+                            if (!IsFiniteFloat3(np))
+                                continue;
+                            const double dx = static_cast<double>(np.x) - npc_spawn.position.x;
+                            const double dy = static_cast<double>(np.y) - npc_spawn.position.y;
+                            const double dz = static_cast<double>(np.z) - npc_spawn.position.z;
+                            const double d2 = dx * dx + dy * dy + dz * dz;
+                            if (std::isfinite(d2) && d2 >= 4.0 && d2 < best_patrol_d2)
+                            {
+                                best_patrol_d2 = d2;
+                                spatial_target = idx;
+                            }
+                        }
+                        if (spatial_target.has_value())
+                        {
+                            const asset::Float3IR& target = pop.nav_nodes[*spatial_target].position;
+                            patrol_end = {target.x, target.y, target.z};
+                            ++nav_linked_npc_count_;
+                        }
+                    }
+                }
+            }
+
+            AddPatrolNpc(start, patrol_end, 100.0F);
+        }
+
+        if (npcs_.empty())
+        {
+            AddPatrolNpc(
+                {spawn.x, spawn.y + 20.0F, spawn.z},
+                {spawn.x, spawn.y + 28.0F, spawn.z},
+                100.0F);
+        }
+
+        // 4. INV: bounded world pickup placements.
+        for (const auto& inv : pop.inventory_placements)
+        {
+            if (pickups_.size() >= kMaxMissionPickups)
+                break;
+            if (!IsFiniteFloat3(inv.position))
+                continue;
+            pickups_.push_back(MissionPickupState{
+                .id = inv.id,
+                .category_word = inv.category_word,
+                .subtype_word = inv.subtype_word,
+                .position = inv.position,
+                .collected = false,
+            });
+        }
+
+        // 5. Dynamic 3-phase MissionGraphRuntime triggers from mounted .POP entities.
+        std::array<float, 3> infiltrate_point{spawn.x, spawn.y, spawn.z};
+        if (!pickups_.empty())
+        {
+            infiltrate_point = {
+                pickups_.front().position.x,
+                pickups_.front().position.y,
+                pickups_.front().position.z,
+            };
+        }
+        else
+        {
+            for (const auto& inl : pop.instance_links)
+            {
+                if (IsFiniteFloat3(inl.position))
+                {
+                    infiltrate_point = {inl.position.x, inl.position.y, inl.position.z};
+                    break;
+                }
+            }
+        }
+
+        std::array<float, 3> extract_point{spawn.x, spawn.y + 10.0F, spawn.z};
+        double farthest_dist_sq = -1.0;
+        for (const auto& node : pop.nav_nodes)
+        {
+            if (!IsFiniteFloat3(node.position))
+                continue;
+            const double dx = static_cast<double>(node.position.x) - spawn.x;
+            const double dy = static_cast<double>(node.position.y) - spawn.y;
+            const double dz = static_cast<double>(node.position.z) - spawn.z;
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if (std::isfinite(d2) && d2 > farthest_dist_sq)
+            {
+                farthest_dist_sq = d2;
+                extract_point = {node.position.x, node.position.y, node.position.z};
+            }
+        }
+        if (farthest_dist_sq < 0.0)
+        {
+            for (const auto& inl : pop.instance_links)
+            {
+                if (!IsFiniteFloat3(inl.position))
+                    continue;
+                const double dx = static_cast<double>(inl.position.x) - spawn.x;
+                const double dy = static_cast<double>(inl.position.y) - spawn.y;
+                const double dz = static_cast<double>(inl.position.z) - spawn.z;
+                const double d2 = dx * dx + dy * dy + dz * dz;
+                if (std::isfinite(d2) && d2 > farthest_dist_sq)
+                {
+                    farthest_dist_sq = d2;
+                    extract_point = {inl.position.x, inl.position.y, inl.position.z};
+                }
+            }
+        }
+
+        ConfigureDefaultMissionGraph(infiltrate_point, extract_point);
+    }
+
     [[nodiscard]] TacticalWorldStepResult StepWorld(
         TacticalGameplaySession& session,
         const TacticalStepInput& input,
@@ -325,6 +617,9 @@ public:
 
         // 2. Tactical cover snap / release.
         UpdatePlayerCover(session, input, toggle_cover_pressed, result);
+
+        // 2b. Collect nearby INV: world pickups (bounded heal + reserve ammo).
+        UpdatePickups(session, result);
 
         // 3. Player hitscan fire (BVH wall-occluded) + auditory alert propagation.
         if (result.player_result.fired)
@@ -366,6 +661,10 @@ public:
         }
         snapshot.npcs = npcs_;
         snapshot.triggers = triggers_;
+        snapshot.pickups = pickups_;
+        snapshot.used_pop_player_spawn = used_pop_player_spawn_;
+        snapshot.nav_linked_npc_count = nav_linked_npc_count_;
+        snapshot.resolved_initial_yaw_radians = resolved_initial_yaw_radians_;
         return snapshot;
     }
 
@@ -390,7 +689,9 @@ public:
             return false;
 
         if (snapshot.npcs.size() > kMaxMissionNpcs ||
-            snapshot.triggers.size() > kMaxMissionTriggers)
+            snapshot.triggers.size() > kMaxMissionTriggers ||
+            snapshot.pickups.size() > kMaxMissionPickups ||
+            !std::isfinite(snapshot.resolved_initial_yaw_radians))
         {
             return false;
         }
@@ -418,7 +719,14 @@ public:
             if (!IsValidTriggerEntry(trigger))
                 return false;
         }
+        for (const MissionPickupState& pickup : snapshot.pickups)
+        {
+            if (!IsFiniteFloat3(pickup.position))
+                return false;
+        }
 
+        if (snapshot.nav_linked_npc_count > snapshot.npcs.size())
+            return false;
         if (snapshot.has_mission_graph != mission_graph_.has_value())
             return false;
 
@@ -440,6 +748,7 @@ public:
         // Stage vector copies before mutating live state for strong exception safety.
         std::vector<MissionNpcEntry> npcs_copy = snapshot.npcs;
         std::vector<MissionTriggerEntry> triggers_copy = snapshot.triggers;
+        std::vector<MissionPickupState> pickups_copy = snapshot.pickups;
 
         // All invariants verified and allocations succeeded: commit atomically.
         session.character = snapshot.character;
@@ -458,6 +767,10 @@ public:
         active_cover_segment_index_ = snapshot.active_cover_segment_index;
         npcs_ = std::move(npcs_copy);
         triggers_ = std::move(triggers_copy);
+        pickups_ = std::move(pickups_copy);
+        used_pop_player_spawn_ = snapshot.used_pop_player_spawn;
+        nav_linked_npc_count_ = snapshot.nav_linked_npc_count;
+        resolved_initial_yaw_radians_ = snapshot.resolved_initial_yaw_radians;
         if (restored_graph.has_value())
             mission_graph_ = std::move(*restored_graph);
 
@@ -474,6 +787,36 @@ public:
     [[nodiscard]] std::span<const gameplay::CoverSegment> cover_segments() const noexcept
     {
         return cover_segments_;
+    }
+
+    [[nodiscard]] std::span<const MissionPickupState> pickups() const noexcept
+    {
+        return pickups_;
+    }
+
+    [[nodiscard]] std::size_t pickup_count() const noexcept { return pickups_.size(); }
+
+    [[nodiscard]] std::size_t collected_pickup_count() const noexcept
+    {
+        std::size_t count = 0U;
+        for (const MissionPickupState& pickup : pickups_)
+        {
+            if (pickup.collected)
+                ++count;
+        }
+        return count;
+    }
+
+    [[nodiscard]] bool used_pop_player_spawn() const noexcept { return used_pop_player_spawn_; }
+
+    [[nodiscard]] std::size_t nav_linked_npc_count() const noexcept
+    {
+        return nav_linked_npc_count_;
+    }
+
+    [[nodiscard]] float resolved_initial_yaw_radians() const noexcept
+    {
+        return resolved_initial_yaw_radians_;
     }
 
     [[nodiscard]] std::size_t live_npc_count() const noexcept
@@ -1121,13 +1464,61 @@ private:
         }
     }
 
+    static void AddReserveAmmoBounded(
+        gameplay::InventoryLoadout& loadout,
+        const std::uint16_t bonus) noexcept
+    {
+        for (std::uint8_t i = 0U; i < loadout.count && i < gameplay::kMaxInventoryItems; ++i)
+        {
+            gameplay::InventoryItem& item = loadout.items[i];
+            if (item.spec.max_reserve_ammo == 0U)
+                continue;
+            const std::uint32_t next =
+                static_cast<std::uint32_t>(item.reserve_ammo) + static_cast<std::uint32_t>(bonus);
+            item.reserve_ammo = static_cast<std::uint16_t>(
+                std::min<std::uint32_t>(next, item.spec.max_reserve_ammo));
+        }
+    }
+
+    void UpdatePickups(
+        TacticalGameplaySession& session,
+        TacticalWorldStepResult& result) noexcept
+    {
+        for (MissionPickupState& pickup : pickups_)
+        {
+            if (pickup.collected)
+                continue;
+            const float dx = session.character.position.x - pickup.position.x;
+            const float dy = session.character.position.y - pickup.position.y;
+            const float dz = session.character.position.z - pickup.position.z;
+            const float horiz = std::hypot(dx, dy);
+            if (std::isfinite(horiz) && horiz <= kMissionPickupCollectRadius &&
+                std::fabs(dz) <= kMissionPlayerColliderRadius + 0.5F)
+            {
+                pickup.collected = true;
+                result.pickup_collected = true;
+                if (std::isfinite(session.health.hitpoints))
+                {
+                    session.health.hitpoints = std::min(
+                        kTacticalMaxHitpoints,
+                        session.health.hitpoints + kMissionPickupHealAmount);
+                }
+                AddReserveAmmoBounded(session.loadout, kMissionPickupAmmoBonus);
+            }
+        }
+    }
+
     gameplay::SpatialBvh bvh_{};
     std::vector<gameplay::CoverSegment> cover_segments_;
     std::vector<MissionNpcEntry> npcs_;
     std::vector<MissionTriggerEntry> triggers_;
+    std::vector<MissionPickupState> pickups_;
     std::optional<gameplay::MissionGraphRuntime> mission_graph_{};
     bool in_cover_ = false;
     std::optional<std::uint32_t> active_cover_segment_index_{};
+    bool used_pop_player_spawn_ = false;
+    std::size_t nav_linked_npc_count_ = 0U;
+    float resolved_initial_yaw_radians_ = 0.0F;
     std::vector<std::uint32_t> nearby_triangle_indices_;
     std::vector<gameplay::CollisionTriangle> nearby_triangles_;
 };

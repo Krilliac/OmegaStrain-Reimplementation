@@ -30,6 +30,8 @@ namespace
 using omega::asset::Float3IR;
 using omega::asset::Matrix4x4IR;
 using omega::runtime::IsBoxPossiblyVisible;
+using omega::runtime::RenderMeshAddressMode;
+using omega::runtime::RenderMeshBlendMode;
 using omega::runtime::RenderMeshColorRgba8;
 using omega::runtime::RenderMeshCutoutFade;
 using omega::runtime::RenderMeshDrawCommand;
@@ -178,6 +180,10 @@ void CheckContractAndErrors()
             "render mesh draw list raster mode is invalid"},
         ExpectedError{RenderMeshDrawListErrorCode::InvalidCutoutFade, "invalid-cutout-fade",
             "render mesh draw list cutout fade is invalid"},
+        ExpectedError{RenderMeshDrawListErrorCode::InvalidBlendMode, "invalid-blend-mode",
+            "render mesh draw list blend mode is invalid"},
+        ExpectedError{RenderMeshDrawListErrorCode::InvalidAddressMode, "invalid-address-mode",
+            "render mesh draw list address mode is invalid"},
     };
     for (const ExpectedError& error : errors)
     {
@@ -506,6 +512,50 @@ int main()
     CheckOptionalTexture();
     CheckCutoutFade();
     CheckFrustumPredicate();
+    {
+        static_assert(sizeof(RenderMeshBlendMode) == 1U);
+        static_assert(sizeof(RenderMeshAddressMode) == 1U);
+        Check(RenderMeshDrawCommand{}.blend_mode == RenderMeshBlendMode::OpaqueCutout &&
+                  RenderMeshDrawCommand{}.address_mode == RenderMeshAddressMode::Repeat,
+            "default draw command selects OpaqueCutout blend and Repeat addressing");
+
+        RenderMeshDrawCommand alpha_cmd = Command(1U);
+        alpha_cmd.blend_mode = RenderMeshBlendMode::AlphaBlend;
+        alpha_cmd.address_mode = RenderMeshAddressMode::Clamp;
+        RenderMeshDrawCommand additive_cmd = Command(2U);
+        additive_cmd.blend_mode = RenderMeshBlendMode::Additive;
+        additive_cmd.address_mode = RenderMeshAddressMode::Repeat;
+        const std::array valid_cmds{alpha_cmd, additive_cmd};
+
+        auto list = std::make_unique<RenderMeshDrawList>();
+        Check(list->Assign(valid_cmds).has_value() &&
+                  std::ranges::equal(list->commands(), valid_cmds) &&
+                  list->commands()[0].blend_mode == RenderMeshBlendMode::AlphaBlend &&
+                  list->commands()[0].address_mode == RenderMeshAddressMode::Clamp &&
+                  list->commands()[1].blend_mode == RenderMeshBlendMode::Additive &&
+                  list->commands()[1].address_mode == RenderMeshAddressMode::Repeat,
+            "AlphaBlend, Additive, and Clamp commands round-trip cleanly");
+
+        auto bad_blend = valid_cmds;
+        bad_blend[1].blend_mode = static_cast<RenderMeshBlendMode>(99U);
+        CheckError(list->Assign(bad_blend), RenderMeshDrawListErrorCode::InvalidBlendMode,
+            "invalid blend_mode fails closed with InvalidBlendMode");
+        Check(std::ranges::equal(list->commands(), valid_cmds),
+            "rejected blend_mode leaves prior draw list intact");
+        CheckError(RenderMeshDrawList::Create(bad_blend),
+            RenderMeshDrawListErrorCode::InvalidBlendMode,
+            "Create rejects invalid blend_mode");
+
+        auto bad_address = valid_cmds;
+        bad_address[0].address_mode = static_cast<RenderMeshAddressMode>(77U);
+        CheckError(list->Assign(bad_address), RenderMeshDrawListErrorCode::InvalidAddressMode,
+            "invalid address_mode fails closed with InvalidAddressMode");
+        Check(std::ranges::equal(list->commands(), valid_cmds),
+            "rejected address_mode leaves prior draw list intact");
+        CheckError(RenderMeshDrawList::Create(bad_address),
+            RenderMeshDrawListErrorCode::InvalidAddressMode,
+            "Create rejects invalid address_mode");
+    }
     if (failures == 0)
         std::cout << "omega_render_mesh_draw_list_tests: all checks passed\n";
     return failures == 0 ? 0 : 1;

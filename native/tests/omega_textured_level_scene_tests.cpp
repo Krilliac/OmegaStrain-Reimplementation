@@ -2491,6 +2491,249 @@ void TestNonSandboxCaptionStripClearedOnLevelSwitch(const std::filesystem::path&
     Access::ReleaseDiagnosticScene(app);
 }
 
+void TestNonSandboxPopAtmosphereAndWorldWiring(const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "pop_wired_root";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", 2U, true, false),
+        "POP-wired mounted level base fixture writes cleanly");
+
+    // Overwrite DATA.POP with a full synthetic multi-section POP containing TER:, NPC:,
+    // WPN:, PLR:, SKY:, PNT:, DIR:, ENV:, NOD:, CAM:+NIS:, INV:, and BUG:.
+    std::vector<std::byte> pop;
+    AppendU32(pop, 70U);
+    AppendText(pop, "TER:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t i = 0U; i < 2U; ++i)
+    {
+        AppendU32(pop, 4U);
+        AppendU32(pop, 10U * (i + 1U));
+        AppendText(pop, i == 0U ? "C000.VUM" : "C001.VUM");
+        pop.push_back(std::byte{0U});
+        while ((pop.size() % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+    }
+    AppendText(pop, "GOB:");
+
+    // NPC: 1 sentry at (4.0, 12.0, 0.0) matching NOD node 0.
+    AppendText(pop, "NPC:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t rec_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 0x1001U);
+        AppendText(pop, "sentry_pop.mdl");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - rec_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendU32(pop, 0xFFFFFF00U);
+        AppendU32(pop, 200U);
+        AppendU32(pop, 100U);
+        AppendF32(pop, 4.0F);
+        AppendF32(pop, 12.0F);
+        AppendF32(pop, 0.0F);
+        for (int i = 0; i < 4; ++i)
+            AppendF32(pop, i == 3 ? 1.0F : 0.0F);
+    }
+
+    // WPN: 1 loadout entry with 3 item IDs.
+    AppendText(pop, "WPN:");
+    AppendU32(pop, 1U);
+    AppendU32(pop, 3U);
+    AppendU32(pop, 10U);
+    AppendU32(pop, 20U);
+    AppendU32(pop, 30U);
+
+    // PLR: 1 player spawn at (-6.0, -4.0, 0.0) with identity 3x3 basis.
+    AppendText(pop, "PLR:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t rec_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 7001U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLAYER_START");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - rec_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, -6.0F);
+        AppendF32(pop, -4.0F);
+        AppendF32(pop, 0.0F);
+        constexpr std::array<float, 9U> kIdentityBasis{
+            1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kIdentityBasis)
+            AppendF32(pop, v);
+    }
+
+    AppendText(pop, "SKY:");
+    AppendU32(pop, 0U);
+
+    // PNT: 1 point light (88 bytes).
+    AppendText(pop, "PNT:");
+    AppendU32(pop, 1U);
+    AppendU32(pop, 301U);
+    for (int w = 1; w <= 4; ++w)
+        AppendU32(pop, 0U);
+    AppendF32(pop, 2.0F);
+    AppendF32(pop, 4.0F);
+    AppendF32(pop, 6.0F);
+    AppendF32(pop, 0.8F);
+    AppendF32(pop, 0.7F);
+    AppendF32(pop, 0.5F);
+    AppendF32(pop, 8.0F);
+    AppendF32(pop, 32.0F);
+    for (int w = 13; w <= 21; ++w)
+        AppendU32(pop, 0U);
+
+    // DIR: 1 directional light (0.0, 0.6, 0.8), 44 bytes.
+    AppendText(pop, "DIR:");
+    AppendU32(pop, 1U);
+    AppendU32(pop, 401U);
+    AppendU32(pop, 0U);
+    AppendU32(pop, 0U);
+    AppendF32(pop, 0.0F);
+    AppendF32(pop, 0.6F);
+    AppendF32(pop, 0.8F);
+    AppendF32(pop, 0.9F);
+    AppendF32(pop, 0.85F);
+    AppendF32(pop, 0.75F);
+    AppendU32(pop, 0U);
+    AppendF32(pop, 0.5F);
+
+    // ENV: 1 environment with fog_near=40, fog_far=220, fog_rgb=(0.10, 0.15, 0.20), 76 bytes.
+    AppendText(pop, "ENV:");
+    AppendU32(pop, 1U);
+    AppendU32(pop, 501U);
+    AppendU32(pop, 7U);
+    AppendF32(pop, 0.25F);
+    AppendF32(pop, 0.30F);
+    AppendF32(pop, 0.35F);
+    AppendU32(pop, 0U);
+    AppendF32(pop, 0.5F);
+    AppendF32(pop, 40.0F);
+    AppendF32(pop, 220.0F);
+    AppendF32(pop, 0.10F);
+    AppendF32(pop, 0.15F);
+    AppendF32(pop, 0.20F);
+    for (int w = 12; w <= 18; ++w)
+        AppendU32(pop, 0U);
+
+    // NOD: 2 linked nav nodes; node 0 at (4,12,0) links to node 1 at (16,12,0).
+    AppendText(pop, "NOD:");
+    AppendU32(pop, 2U);
+    const auto append_nod = [&](const std::uint32_t id, const float x, const float y,
+                                const float z, const std::uint32_t neighbor) {
+        AppendU32(pop, 12U);
+        AppendU32(pop, id);
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0U);
+        AppendF32(pop, x);
+        AppendF32(pop, y);
+        AppendF32(pop, z);
+        for (int i = 0; i < 6; ++i)
+            AppendF32(pop, 0.0F);
+        AppendU32(pop, 1U);
+        AppendU32(pop, neighbor);
+        AppendU32(pop, 4U);
+    };
+    append_nod(0x3001U, 4.0F, 12.0F, 0.0F, 1U);
+    append_nod(0x3002U, 16.0F, 12.0F, 0.0F, 0U);
+
+    // CAM: 2 camera placements (56 bytes each) + embedded NIS: 0.
+    AppendText(pop, "CAM:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t c = 0U; c < 2U; ++c)
+    {
+        AppendU32(pop, 601U + c);
+        AppendU32(pop, 0U);
+        for (int p = 0; p < 12; ++p)
+            AppendF32(pop, static_cast<float>(p + 1));
+    }
+    AppendText(pop, "NIS:");
+    AppendU32(pop, 0U);
+
+    // INV: 2 pickups (84 bytes each).
+    AppendText(pop, "INV:");
+    AppendU32(pop, 2U);
+    const auto append_inv = [&](const std::uint32_t id, const float x, const float y,
+                                const float z, const std::uint32_t cat, const std::uint32_t sub) {
+        AppendU32(pop, id);
+        AppendU32(pop, 0U);
+        AppendF32(pop, x);
+        AppendF32(pop, y);
+        AppendF32(pop, z);
+        AppendU32(pop, 0U);
+        AppendU32(pop, cat);
+        AppendU32(pop, sub);
+        for (int w = 8; w <= 20; ++w)
+            AppendU32(pop, 0U);
+    };
+    append_inv(801U, -2.0F, -4.0F, 0.0F, 3U, 11U);
+    append_inv(802U, 10.0F, 8.0F, 0.0F, 4U, 22U);
+
+    AppendText(pop, "BUG:");
+    AppendU32(pop, 0U);
+
+    Check(WriteFileBytes(root / "GAMEDATA" / "MINSK" / "DATA.POP", pop),
+        "POP-wired synthetic DATA.POP writes cleanly");
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && config.has_value(),
+        "POP-wired mounted level content starts cleanly");
+    if (!started || !config)
+        return;
+
+    const omega::runtime::RuntimeSettings default_settings{};
+    auto created = Access::CreateNonSandbox(
+        std::move(*config), default_settings, std::move(*started));
+    Check(created.has_value(), "non-sandbox app boots POP-wired level cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto atm = app.ActiveRenderAtmosphere();
+    const auto near_f = [](const float a, const float b) noexcept {
+        return std::fabs(a - b) < 1.0e-3F;
+    };
+    Check(app.textured_level_scene_active() && Access::HasNonSandboxTacticalRuntime(app),
+        "POP-wired level adopts textured scene and tactical runtime");
+    Check(near_f(atm.fog_color.x, 0.10F) && near_f(atm.fog_color.y, 0.15F) &&
+              near_f(atm.fog_color.z, 0.20F) && near_f(atm.fog_near, 40.0F) &&
+              near_f(atm.fog_far, 220.0F) && near_f(atm.fog_max_strength, 0.65F) &&
+              near_f(atm.key_light_direction.x, 0.0F) &&
+              near_f(atm.key_light_direction.y, 0.6F) &&
+              near_f(atm.key_light_direction.z, 0.8F) &&
+              near_f(atm.alpha_cutout_threshold, 0.50F),
+        "ActiveRenderAtmosphere applies POP ENV fog, DIR light direction, and 0.50F GS cutout");
+    Check(app.PopCameraCount() == 2U,
+        "PopCameraCount captures bounded CAM: placements from mounted DATA.POP");
+
+    const auto* session = Access::NonSandboxTacticalSession(app);
+    const auto* world = Access::NonSandboxMissionWorld(app);
+    Check(app.NonSandboxUsedPopPlayerSpawn() && session != nullptr &&
+              near_f(session->character.position.x, -6.0F) &&
+              near_f(session->character.position.y, -4.0F),
+        "NonSandboxTacticalRuntime spawns player at POP PLR: position");
+    Check(app.NonSandboxPickupCount() == 2U,
+        "NonSandboxTacticalRuntime registers both POP INV: pickups");
+    Check(app.NonSandboxNavLinkedNpcCount() == 1U && world != nullptr &&
+              world->npcs().size() == 1U &&
+              near_f(world->npcs()[0U].patrol_b[0U], 16.0F) &&
+              near_f(world->npcs()[0U].patrol_b[1U], 12.0F),
+        "NonSandboxTacticalRuntime links POP NPC patrol target to connected NOD: neighbor");
+
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "POP-wired non-sandbox level renders cleanly through DiagnosticPlay");
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "POP-wired non-sandbox level teardown releases all meshes with zero leaks");
+}
+
 void TestSubtitleQueueAndLazyCaptionStrip()
 {
     // Scope 1: audio_cue_captions=false allocates zero caption textures even after events.
@@ -2634,6 +2877,7 @@ int main()
         TestSandboxPcControlsPage3LiveApplyAndPersistence(settings, work_dir);
         TestNonSandboxMissionWorldCombatCheckpointAndIndexedAudio(settings, work_dir);
         TestNonSandboxCaptionStripClearedOnLevelSwitch(work_dir);
+        TestNonSandboxPopAtmosphereAndWorldWiring(work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

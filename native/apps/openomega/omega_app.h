@@ -40,6 +40,7 @@
 #include "omega/multiplayer/mp_sandbox_sync.h"
 #include "omega/multiplayer_net/mp_session_runner.h"
 #include "omega/profiles/campaign_progress.h"
+#include "omega/retail/pop_game_objects_decoder.h"
 #include "omega/runtime/animated_actor_mesh.h"
 #include "omega/runtime/asset_service.h"
 #include "omega/runtime/audio_mix_stream.h"
@@ -530,6 +531,11 @@ public:
     [[nodiscard]] bool OpenMpLobby() noexcept;
     void CloseMpLobby(bool stop_runner = true) noexcept;
     [[nodiscard]] bool mp_lobby_open() const noexcept;
+    [[nodiscard]] runtime::RenderSceneAtmosphere ActiveRenderAtmosphere() const noexcept;
+    [[nodiscard]] std::size_t PopCameraCount() const noexcept;
+    [[nodiscard]] bool NonSandboxUsedPopPlayerSpawn() const noexcept;
+    [[nodiscard]] std::size_t NonSandboxPickupCount() const noexcept;
+    [[nodiscard]] std::size_t NonSandboxNavLinkedNpcCount() const noexcept;
 
 private:
     friend struct detail::OmegaAppTestAccess;
@@ -793,6 +799,7 @@ private:
     [[nodiscard]] const runtime::RenderDrawList& CurrentFrontEndDrawList() const noexcept;
     [[nodiscard]] const runtime::RenderMeshDrawList& CurrentFrontEndMeshDrawList() const noexcept;
     [[nodiscard]] runtime::RenderClearColorRgba8 CurrentRenderClearColor() const noexcept;
+    [[nodiscard]] runtime::RenderSceneAtmosphere CurrentRenderAtmosphere() const noexcept;
 
     using ProfileActiveDrawListMatrix =
         std::array<std::array<runtime::RenderDrawList, kFrontEndVisibleProfiles>,
@@ -1245,6 +1252,8 @@ private:
         std::uint32_t textured_draw_count = 0U;
         std::uint32_t level_mip_texture_count = 0U;
         std::uint32_t level_fallback_batch_count = 0U;
+        runtime::RenderSceneAtmosphere scene_atmosphere{};
+        std::vector<retail::PopCameraPlacement> pop_cameras{};
         // Heap-owned command scratch pre-sized in BuildDiagnosticScenePresentation
         // so canonical camera/actor draw-list rebuilds avoid 60+ KB stack frames
         // and stay allocation-free in steady state.

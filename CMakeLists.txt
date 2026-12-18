@@ -4906,6 +4906,32 @@ if(BUILD_TESTING)
     set_tests_properties(pop_objects_disc_tests PROPERTIES
         TIMEOUT 300 LABELS "private" SKIP_RETURN_CODE 77)
 
+    add_executable(mission_checkpoint_disc_tests
+        native/tests/mission_checkpoint_disc_tests.cpp
+    )
+    target_include_directories(mission_checkpoint_disc_tests PRIVATE
+        native/apps/openomega
+    )
+    target_link_libraries(mission_checkpoint_disc_tests PRIVATE
+        omega_content
+        omega_core
+        omega_gameplay
+        omega_profiles
+        omega_persistence
+        omega_retail_formats
+    )
+    target_compile_features(mission_checkpoint_disc_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(mission_checkpoint_disc_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(mission_checkpoint_disc_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME mission_checkpoint_disc_tests COMMAND mission_checkpoint_disc_tests)
+    set_tests_properties(mission_checkpoint_disc_tests PROPERTIES
+        TIMEOUT 300 LABELS "private" SKIP_RETURN_CODE 77)
+
     add_executable(omega_front_end_screen_survey_tests
         native/apps/omega_tool/front_end_screen_survey_report.cpp
         native/tests/front_end_screen_survey_tests.cpp

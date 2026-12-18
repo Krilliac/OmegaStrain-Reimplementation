@@ -1,0 +1,318 @@
+// Opt-in private-data aggregate golden checkpoint replay verification across every retail level's
+// mounted .COL SpatialBvh and .POP game objects (PLR:, NPC:, NOD:, INV:, WPN:, INL:). Skips
+// (exit 77) unless OPENOMEGA_PRIVATE_RETAIL_DATA names an ISO image or extracted disc folder.
+// Reads only; never writes disc data.
+//
+// Privacy: prints ONE aggregate SUMMARY line. Zero level codes, paths, object names, hashes,
+// offsets, or payload bytes are ever printed; any nonzero non-level aggregate below the 32-item
+// cohort floor is printed as "suppressed".
+
+#include "tactical_mission_world.h"
+
+#include "omega/content/game_data_service.h"
+#include "omega/retail/pop_game_objects_decoder.h"
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace
+{
+using namespace omega;
+
+constexpr std::uint64_t kCohortFloor = 32U;
+
+[[nodiscard]] std::optional<std::filesystem::path> PrivateRetailDataPath()
+{
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const wchar_t* const value = _wgetenv(L"OPENOMEGA_PRIVATE_RETAIL_DATA");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    if (value == nullptr || value[0] == L'\0')
+        return std::nullopt;
+    return std::filesystem::path(value);
+#else
+    const char* const value = std::getenv("OPENOMEGA_PRIVATE_RETAIL_DATA");
+    if (value == nullptr || value[0] == '\0')
+        return std::nullopt;
+    return std::filesystem::path(value);
+#endif
+}
+
+[[nodiscard]] std::string Shown(const std::uint64_t value)
+{
+    if (value > 0U && value < kCohortFloor)
+        return "suppressed";
+    return std::to_string(value);
+}
+
+struct Fnv64 final
+{
+    std::uint64_t state = 14695981039346656037ULL;
+
+    void MixBytes(const void* data, const std::size_t size) noexcept
+    {
+        const auto* bytes = static_cast<const unsigned char*>(data);
+        for (std::size_t i = 0U; i < size; ++i)
+        {
+            state ^= static_cast<std::uint64_t>(bytes[i]);
+            state *= 1099511628211ULL;
+        }
+    }
+
+    template <typename T>
+    void MixValue(const T& value) noexcept
+    {
+        MixBytes(&value, sizeof(T));
+    }
+
+    void MixFloat(const float value) noexcept
+    {
+        const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+        MixValue(bits);
+    }
+
+    void MixFloat3(const asset::Float3IR& v) noexcept
+    {
+        MixFloat(v.x);
+        MixFloat(v.y);
+        MixFloat(v.z);
+    }
+};
+
+[[nodiscard]] std::uint64_t HashReplayOutcome(
+    const app::TacticalWorldSnapshot& snap,
+    const std::vector<app::TacticalWorldStepResult>& results) noexcept
+{
+    Fnv64 h{};
+    h.MixFloat3(snap.character.position);
+    h.MixFloat3(snap.character.velocity);
+    h.MixValue(snap.character.grounded);
+    h.MixFloat(snap.health.hitpoints);
+    h.MixValue(snap.health.alive);
+    h.MixValue(snap.loadout.count);
+    h.MixValue(snap.loadout.active_slot);
+    for (std::uint8_t i = 0U; i < snap.loadout.count && i < gameplay::kMaxInventoryItems; ++i)
+    {
+        h.MixValue(snap.loadout.items[i].spec.item_id);
+        h.MixValue(snap.loadout.items[i].magazine_ammo);
+        h.MixValue(snap.loadout.items[i].reserve_ammo);
+        h.MixValue(snap.loadout.items[i].uses_remaining);
+    }
+    h.MixValue(snap.shots_fired);
+    h.MixValue(snap.reloads);
+    h.MixValue(snap.items_used);
+    h.MixValue(snap.mission_elapsed_ms);
+    h.MixValue(snap.mission_completed);
+    h.MixValue(snap.in_cover);
+    h.MixValue(snap.active_checkpoint_mask);
+    h.MixValue(snap.mission_checkpoint.active_mask);
+    h.MixValue(snap.mission_checkpoint.completed_mask);
+    h.MixValue(snap.mission_checkpoint.checkpoint_mask);
+    h.MixValue(snap.mission_checkpoint.outcome);
+    h.MixValue(snap.npcs.size());
+    for (const app::MissionNpcEntry& npc : snap.npcs)
+    {
+        h.MixValue(npc.id);
+        h.MixFloat3(npc.character.position);
+        h.MixFloat3(npc.character.velocity);
+        h.MixValue(npc.ai.state);
+        h.MixFloat(npc.ai.timer);
+        h.MixFloat(npc.health.hitpoints);
+        h.MixValue(npc.defeated);
+        h.MixValue(npc.was_alerted);
+    }
+    h.MixValue(snap.triggers.size());
+    for (const app::MissionTriggerEntry& trig : snap.triggers)
+    {
+        h.MixValue(trig.objective_id);
+        h.MixValue(trig.triggered);
+    }
+    h.MixValue(snap.pickups.size());
+    for (const app::MissionPickupState& pickup : snap.pickups)
+    {
+        h.MixValue(pickup.id);
+        h.MixValue(pickup.collected);
+    }
+    h.MixValue(results.size());
+    for (const app::TacticalWorldStepResult& r : results)
+    {
+        h.MixValue(r.player_result.fired);
+        h.MixValue(r.player_result.reloaded);
+        h.MixValue(r.hit_npc);
+        h.MixValue(r.defeated_npc);
+        h.MixValue(r.npc_alerted);
+        h.MixValue(r.cover_snapped);
+        h.MixValue(r.pickup_collected);
+        h.MixValue(r.objective_advanced);
+        h.MixValue(r.mission_just_completed);
+        h.MixValue(r.active_checkpoint_mask);
+    }
+    return h.state;
+}
+} // namespace
+
+int main()
+{
+    const auto root = PrivateRetailDataPath();
+    if (!root)
+    {
+        std::cout << "SKIP mission_checkpoint_disc_tests: OPENOMEGA_PRIVATE_RETAIL_DATA is unset\n";
+        return 77;
+    }
+
+    auto service = content::GameDataService::Open({.root = *root});
+    if (!service)
+    {
+        std::cout << "ERROR open failed: " << content::GameDataErrorCodeName(service.error().code)
+                  << "\n";
+        return 1;
+    }
+
+    const auto levels = service->ListAvailableLevels();
+    if (!levels || levels->empty())
+    {
+        std::cout << "ERROR no levels enumerated\n";
+        return 1;
+    }
+
+    std::uint64_t levels_checked = 0U;
+    std::uint64_t total_collision_tris = 0U;
+    std::uint64_t total_pop_npcs = 0U;
+    std::uint64_t total_pop_pickups = 0U;
+    std::uint64_t total_nav_linked_npcs = 0U;
+    std::uint64_t replay_matches = 0U;
+    std::uint64_t mismatches = 0U;
+    std::uint64_t errors = 0U;
+
+    for (const content::AvailableLevelInfo& info : *levels)
+    {
+        ++levels_checked;
+        const auto manifest = service->LoadLevelManifest(info.level_code);
+        if (!manifest)
+        {
+            ++errors;
+            continue;
+        }
+        const auto spatial = service->LoadLevelSpatial(*manifest);
+        const auto pop = service->LoadLevelGameObjects(info.level_code);
+        if (!spatial || !pop)
+        {
+            ++errors;
+            continue;
+        }
+
+        auto world = std::make_unique<app::TacticalMissionWorld>();
+        app::TacticalGameplaySession session{};
+        world->InitializeFromPop(*pop, spatial->terrain_cells, asset::Float3IR{}, session);
+
+        total_collision_tris += world->collision_triangle_count();
+        total_pop_npcs += world->npcs().size();
+        total_pop_pickups += world->pickup_count();
+        total_nav_linked_npcs += world->nav_linked_npc_count();
+
+        // Warm-up 10 frames before capturing golden checkpoint.
+        for (int i = 0; i < 10; ++i)
+        {
+            static_cast<void>(world->StepWorld(
+                session,
+                app::TacticalStepInput{.move_forward = 0.75F, .step_ms = 32U},
+                {0.0F, 1.0F, 0.0F},
+                false));
+        }
+
+        const app::TacticalWorldSnapshot checkpoint = world->CaptureCheckpoint(session);
+
+        auto run_20_frames = [&](std::vector<app::TacticalWorldStepResult>& out)
+            -> app::TacticalWorldSnapshot
+        {
+            out.clear();
+            out.reserve(20U);
+            for (int i = 0; i < 20; ++i)
+            {
+                const app::TacticalStepInput in{
+                    .select_sidearm = (i == 8),
+                    .fire_pressed = (i % 4 == 1),
+                    .reload_pressed = (i == 14),
+                    .move_forward = (i < 12) ? 1.0F : -0.5F,
+                    .move_right = (i % 2 == 0) ? 0.5F : -0.25F,
+                    .sprint_held = (i < 6),
+                    .crouch_held = (i >= 15),
+                    .step_ms = 32U,
+                };
+                out.push_back(world->StepWorld(session, in, {0.0F, 1.0F, 0.0F}, i == 5));
+            }
+            return world->CaptureCheckpoint(session);
+        };
+
+        std::vector<app::TacticalWorldStepResult> run_a_results;
+        const app::TacticalWorldSnapshot run_a_snap = run_20_frames(run_a_results);
+        const std::uint64_t hash_a = HashReplayOutcome(run_a_snap, run_a_results);
+
+        // Diverge with extra movement + firing.
+        for (int i = 0; i < 12; ++i)
+        {
+            static_cast<void>(world->StepWorld(
+                session,
+                app::TacticalStepInput{
+                    .fire_pressed = true,
+                    .move_forward = -1.0F,
+                    .move_right = 1.0F,
+                    .step_ms = 50U,
+                },
+                {1.0F, 0.0F, 0.0F},
+                false));
+        }
+
+        if (!world->RestoreCheckpoint(session, checkpoint))
+        {
+            ++errors;
+            continue;
+        }
+        if (!(world->CaptureCheckpoint(session) == checkpoint))
+        {
+            ++mismatches;
+            continue;
+        }
+
+        std::vector<app::TacticalWorldStepResult> run_b_results;
+        const app::TacticalWorldSnapshot run_b_snap = run_20_frames(run_b_results);
+        const std::uint64_t hash_b = HashReplayOutcome(run_b_snap, run_b_results);
+
+        if (hash_a == hash_b && run_a_snap == run_b_snap && run_a_results == run_b_results)
+            ++replay_matches;
+        else
+            ++mismatches;
+    }
+
+    std::cout << "SUMMARY mission_checkpoint_disc_tests: levels=" << levels_checked
+              << " collision_tris=" << Shown(total_collision_tris)
+              << " pop_npcs=" << Shown(total_pop_npcs)
+              << " pop_pickups=" << Shown(total_pop_pickups)
+              << " nav_linked_npcs=" << Shown(total_nav_linked_npcs)
+              << " replay_matches=" << replay_matches
+              << " mismatches=" << mismatches
+              << " errors=" << errors << "\n";
+
+    if (levels_checked == 0U || total_collision_tris == 0U || total_pop_npcs == 0U ||
+        replay_matches != levels_checked)
+    {
+        std::cout << "ERROR non-vacuity or replay match count check failed\n";
+        return 1;
+    }
+    return (mismatches == 0U && errors == 0U) ? 0 : 1;
+}

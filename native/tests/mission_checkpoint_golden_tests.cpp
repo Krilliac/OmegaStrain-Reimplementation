@@ -2,6 +2,7 @@
 
 #include "omega/asset/spatial_mesh_ir.h"
 #include "omega/persistence/save_database.h"
+#include "omega/retail/pop_game_objects_decoder.h"
 
 #include <array>
 #include <atomic>
@@ -547,6 +548,138 @@ void TestGoldenCheckpointCaptureDivergeRestoreAndBitExactReplay()
               world.CaptureCheckpoint(session) == before_corrupt,
         "RestoreCheckpoint fails closed on inconsistent NPC alive/defeated flags");
 }
+
+void TestPopDrivenWorldAndCheckpointReplay()
+{
+    const std::array<SpatialMeshIR, 1U> meshes{MakeArenaSpatialMesh(true, false)};
+
+    omega::retail::PopGameObjectsIR pop{};
+    // PLR: spawn above z=0 floor with 90-degree yaw (basis[6]=1, basis[8]=0 -> pi/2).
+    omega::retail::PopPlayerSpawn plr{};
+    plr.id = 101U;
+    plr.name = "SYNTH_START";
+    plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 2.0F};
+    plr.basis_3x3 = {0.0F, 0.0F, -1.0F, 0.0F, 1.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+    pop.player_spawns.push_back(plr);
+    pop.plr_section_count = 1U;
+
+    // WPN: 4 distinct item IDs -> +40 reserve ammo scaling (120 -> 160 primary).
+    pop.weapon_loadouts.push_back(omega::retail::PopWeaponLoadoutEntry{.item_ids = {1U, 2U, 3U}});
+    pop.weapon_loadouts.push_back(omega::retail::PopWeaponLoadoutEntry{.item_ids = {3U, 4U}});
+    pop.wpn_section_count = 2U;
+
+    // NOD: 2 linked nav nodes so NPC patrol links from node 0 -> node 1.
+    pop.nav_nodes.push_back(omega::retail::PopNavNode{
+        .id = 1U,
+        .position = Float3IR{.x = -15.0F, .y = 35.0F, .z = kMissionPlayerColliderRadius},
+        .links = {omega::retail::PopNavLink{.neighbor = 1U, .weight = 1U}},
+    });
+    pop.nav_nodes.push_back(omega::retail::PopNavNode{
+        .id = 2U,
+        .position = Float3IR{.x = -15.0F, .y = 95.0F, .z = kMissionPlayerColliderRadius},
+        .links = {omega::retail::PopNavLink{.neighbor = 0U, .weight = 1U}},
+    });
+    pop.nav_node_count = 2U;
+
+    // NPC: positioned right next to nav node 0 -> patrol endpoint links to node 1 (y=95).
+    pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+        .id = 201U,
+        .model = "guard.skl",
+        .position = Float3IR{.x = -14.0F, .y = 36.0F, .z = kMissionPlayerColliderRadius},
+    });
+    pop.npc_section_count = 1U;
+
+    // INV: 2 pickups (pickup 0 right ahead at y=8, pickup 1 farther at y=30).
+    pop.inventory_placements.push_back(omega::retail::PopInventoryPlacement{
+        .id = 301U,
+        .position = Float3IR{.x = 0.0F, .y = 8.0F, .z = kMissionPlayerColliderRadius},
+        .category_word = 2U,
+        .subtype_word = 5U,
+    });
+    pop.inventory_placements.push_back(omega::retail::PopInventoryPlacement{
+        .id = 302U,
+        .position = Float3IR{.x = 0.0F, .y = 30.0F, .z = kMissionPlayerColliderRadius},
+        .category_word = 3U,
+        .subtype_word = 7U,
+    });
+    pop.inv_section_count = 2U;
+
+    TacticalMissionWorld world;
+    TacticalGameplaySession session;
+    world.InitializeFromPop(
+        pop, meshes, Float3IR{.x = 99.0F, .y = 99.0F, .z = 99.0F}, session);
+
+    Check(world.used_pop_player_spawn(),
+        "InitializeFromPop adopts PLR: spawn over fallback_spawn");
+    Check(std::fabs(session.character.position.x) <= 1.0e-3F &&
+              std::fabs(session.character.position.y) <= 1.0e-3F &&
+              std::fabs(session.character.position.z - kMissionPlayerColliderRadius) <= 0.25F,
+        "InitializeFromPop snaps PLR: spawn onto .COL SpatialBvh floor");
+    Check(std::fabs(world.resolved_initial_yaw_radians() - 1.5707963F) <= 1.0e-3F,
+        "InitializeFromPop extracts yaw atan2(basis[6], basis[8]) cleanly");
+    Check(world.nav_linked_npc_count() == 1U && world.npcs().size() == 1U &&
+              std::fabs(world.npcs()[0].patrol_b[1] - 95.0F) <= 1.0e-3F,
+        "InitializeFromPop links NPC patrol target to nearest NOD: neighbor");
+    Check(world.pickup_count() == 2U && world.collected_pickup_count() == 0U,
+        "InitializeFromPop populates INV: pickups uncollected");
+
+    const auto primary_after_wpn =
+        omega::gameplay::GetEquippedItem(session.loadout, LoadoutSlot::Primary);
+    Check(primary_after_wpn.has_value() && primary_after_wpn->reserve_ammo == 160U,
+        "InitializeFromPop applies deterministic bounded WPN: reserve ammo scaling");
+
+    // Capture pre-pickup checkpoint, damage player, walk into pickup 0, then restore.
+    session.health = ApplyDamageToHealth(session.health, 30.0F);
+    const TacticalWorldSnapshot before_pickup = world.CaptureCheckpoint(session);
+    bool collected_first = false;
+    for (int i = 0; i < 12; ++i)
+    {
+        const TacticalWorldStepResult step = world.StepWorld(
+            session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 50U}, {0.0F, 1.0F, 0.0F},
+            false);
+        if (step.pickup_collected)
+            collected_first = true;
+    }
+    Check(collected_first && world.collected_pickup_count() == 1U &&
+              session.health.hitpoints == 85.0F,
+        "stepping over INV: pickup marks collected and heals player by 15 HP");
+
+    // Restore pre-pickup checkpoint -> pickup reverts cleanly to uncollected.
+    Check(world.RestoreCheckpoint(session, before_pickup) &&
+              world.CaptureCheckpoint(session) == before_pickup &&
+              world.collected_pickup_count() == 0U && session.health.hitpoints == 70.0F,
+        "RestoreCheckpoint reverts INV: pickup collection and health bit-identically");
+
+    // 20-step deterministic replay equivalence from before_pickup (Run A == Run B).
+    auto run_20 = [&](std::vector<TacticalWorldStepResult>& out) -> TacticalWorldSnapshot
+    {
+        out.clear();
+        out.reserve(20U);
+        for (int i = 0; i < 20; ++i)
+        {
+            const TacticalStepInput in{
+                .fire_pressed = (i % 5 == 2),
+                .reload_pressed = (i == 12),
+                .move_forward = (i < 15) ? 1.0F : 0.25F,
+                .move_right = (i >= 10) ? -0.5F : 0.0F,
+                .crouch_held = (i % 7 == 0),
+                .step_ms = 32U,
+            };
+            out.push_back(world.StepWorld(session, in, {0.0F, 1.0F, 0.0F}, false));
+        }
+        return world.CaptureCheckpoint(session);
+    };
+
+    std::vector<TacticalWorldStepResult> run_a;
+    const TacticalWorldSnapshot final_a = run_20(run_a);
+    Check(world.RestoreCheckpoint(session, before_pickup),
+        "RestoreCheckpoint before replay B succeeds");
+    std::vector<TacticalWorldStepResult> run_b;
+    const TacticalWorldSnapshot final_b = run_20(run_b);
+
+    Check(run_a == run_b && final_a == final_b && final_a != before_pickup,
+        "POP-driven 20-step replay produces bit-exact results and snapshot");
+}
 } // namespace
 
 int main()
@@ -555,6 +688,7 @@ int main()
     TestStealthCoverSnapReleaseAndAuditoryAlertPropagation();
     TestFullThreePhaseObjectiveDagAndCampaignPersistence();
     TestGoldenCheckpointCaptureDivergeRestoreAndBitExactReplay();
+    TestPopDrivenWorldAndCheckpointReplay();
 
     if (g_failures != 0)
     {

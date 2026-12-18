@@ -1445,7 +1445,8 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
             clamp_info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
             clamp_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
             clamp_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-            mesh_clamp_sampler = SDL_CreateGPUSampler(device, &clamp_info);
+            if (mesh_sampler != nullptr && mesh_clamp_sampler == nullptr)
+                mesh_clamp_sampler = SDL_CreateGPUSampler(device, &clamp_info);
             // Grazing views can cover many texels along only one axis.
             // Limit filtering to supplied chains and keep the ordinary
             // trilinear sampler as a fallback if the backend declines it.

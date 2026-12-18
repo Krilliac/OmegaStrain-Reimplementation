@@ -2960,23 +2960,96 @@ struct SandboxSurface final
            tex.rgba8_pixels[last_off + 2U] == b0;
 }
 
-// Project-authored diagnostic CRT-gamma ambient lift for provisional PS2 GS
-// VUM per-vertex colors (0..1 domain). Preserves RGB tint and dark/bright
-// contrast without crushing shadowed indoor geometry on sRGB desktop displays.
+// Hardware-calibrated PS2 GS MODULATE (TEX0.TFX=0) per-vertex lighting pass-through.
+// Preserves exact linear [0..255/128] (~1.992x) vertex lighting measured from
+// PCSX2 GS dumps without adding artificial diagnostic ambient floors or gamma lift.
 [[nodiscard]] asset::Float3IR LiftDiagnosticVertexLightingColor(
     const asset::Float3IR& raw) noexcept
 {
-    const auto lift = [](const float v) noexcept -> float {
+    constexpr float kPs2GsMaxOverbright = 255.0F / 128.0F;
+    const auto clamp_gs = [](const float v) noexcept -> float {
         if (!std::isfinite(v))
             return 1.0F;
-        const float clamped = std::clamp(v, 0.0F, 1.5F);
-        return std::clamp(std::sqrt(clamped) * 0.92F + 0.14F, 0.0F, 1.25F);
+        return std::clamp(v, 0.0F, kPs2GsMaxOverbright);
     };
     return asset::Float3IR{
-        .x = lift(raw.x),
-        .y = lift(raw.y),
-        .z = lift(raw.z),
+        .x = clamp_gs(raw.x),
+        .y = clamp_gs(raw.y),
+        .z = clamp_gs(raw.z),
     };
+}
+
+[[nodiscard]] runtime::RenderSceneAtmosphere BuildPopRenderAtmosphere(
+    const retail::PopGameObjectsIR* const pop,
+    const bool is_mounted_textured_level) noexcept
+{
+    runtime::RenderSceneAtmosphere atm{};
+    if (is_mounted_textured_level)
+        atm.alpha_cutout_threshold = 0.50F;
+    if (pop == nullptr)
+        return atm;
+
+    for (const retail::PopEnvironmentParams& env : pop->environments)
+    {
+        if (std::isfinite(env.fog_rgb.x) && std::isfinite(env.fog_rgb.y) &&
+            std::isfinite(env.fog_rgb.z) && std::isfinite(env.fog_near) &&
+            std::isfinite(env.fog_far) && env.fog_near >= 0.0F &&
+            env.fog_far > env.fog_near)
+        {
+            atm.fog_color = {
+                .x = std::clamp(env.fog_rgb.x, 0.0F, 1.0F),
+                .y = std::clamp(env.fog_rgb.y, 0.0F, 1.0F),
+                .z = std::clamp(env.fog_rgb.z, 0.0F, 1.0F),
+            };
+            atm.fog_near = env.fog_near;
+            atm.fog_far = env.fog_far;
+            atm.fog_max_strength = 0.65F;
+            break;
+        }
+    }
+    for (const retail::PopDirectionalLight& dir : pop->directional_lights)
+    {
+        if (!std::isfinite(dir.direction.x) || !std::isfinite(dir.direction.y) ||
+            !std::isfinite(dir.direction.z))
+        {
+            continue;
+        }
+        const float len_sq =
+            dir.direction.x * dir.direction.x +
+            dir.direction.y * dir.direction.y +
+            dir.direction.z * dir.direction.z;
+        if (std::isfinite(len_sq) && len_sq > 1.0e-12F)
+        {
+            const float inv_len = 1.0F / std::sqrt(len_sq);
+            atm.key_light_direction = {
+                .x = dir.direction.x * inv_len,
+                .y = dir.direction.y * inv_len,
+                .z = dir.direction.z * inv_len,
+            };
+            break;
+        }
+    }
+    return atm;
+}
+
+void CopyBoundedPopCameras(const retail::PopGameObjectsIR& pop,
+    std::vector<retail::PopCameraPlacement>& out) noexcept
+{
+    constexpr std::size_t kMaxRetainedPopCameras = 16U;
+    out.clear();
+    const std::size_t count = std::min(pop.cameras.size(), kMaxRetainedPopCameras);
+    if (count == 0U)
+        return;
+    try
+    {
+        out.reserve(count);
+        for (std::size_t i = 0U; i < count; ++i)
+            out.push_back(pop.cameras[i]);
+    }
+    catch (const std::bad_alloc&)
+    {
+        out.clear();
+    }
 }
 
 // Update the presentation's owned list directly. Constructing a temporary
@@ -3595,6 +3668,9 @@ struct OmegaApp::LoadedLevelSandboxAssets
     std::uint32_t provisional_pop_nav_node_count = 0U;
     std::vector<retail::PopNpcSpawn> provisional_pop_npc_spawns;
     std::vector<retail::PopNavNode> provisional_pop_nav_nodes;
+    bool has_pop_atmosphere = false;
+    runtime::RenderSceneAtmosphere pop_atmosphere{};
+    std::vector<retail::PopCameraPlacement> pop_cameras;
     std::string active_level_code;
 };
 
@@ -3679,6 +3755,9 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             result->provisional_pop_nav_nodes.push_back(
                                 std::move(pop->nav_nodes[i]));
                         }
+                        result->has_pop_atmosphere = true;
+                        result->pop_atmosphere = BuildPopRenderAtmosphere(&*pop, false);
+                        CopyBoundedPopCameras(*pop, result->pop_cameras);
                     }
                 }
             }
@@ -4421,6 +4500,7 @@ OmegaApp::BuildTexturedLevelScenePresentation(
     presentation->textured_draw_count = textured_draws;
     presentation->level_mip_texture_count = tex_upload.mip_textures;
     presentation->level_fallback_batch_count = fallback_batches;
+    presentation->scene_atmosphere.alpha_cutout_threshold = 0.50F;
     presentation->overlay_draw_list = {};
 
     if (log != nullptr)
@@ -6822,6 +6902,24 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 (sandbox.uses_provisional_vum_visual_meshes ? "visual" : "spatial") +
                 " drawn=" + std::to_string(sandbox.loaded_level_rendered_cell_count) +
                 " shared=" + std::to_string(sandbox.loaded_level_shared_cell_count));
+        }
+    }
+    if (loaded_assets != nullptr)
+    {
+        if (loaded_assets->has_pop_atmosphere)
+            presentation->scene_atmosphere = loaded_assets->pop_atmosphere;
+        if (sandbox.uses_provisional_vum_visual_meshes)
+            presentation->scene_atmosphere.alpha_cutout_threshold = 0.50F;
+        if (!loaded_assets->pop_cameras.empty())
+        {
+            try
+            {
+                presentation->pop_cameras = loaded_assets->pop_cameras;
+            }
+            catch (const std::bad_alloc&)
+            {
+                presentation->pop_cameras.clear();
+            }
         }
     }
     return std::expected<std::unique_ptr<DiagnosticScenePresentation>, std::string>{
@@ -11690,6 +11788,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         render_packet.clear_color = movie_is_active
             ? kOpeningMovieClearColor
             : CurrentRenderClearColor();
+        render_packet.atmosphere = movie_is_active
+            ? runtime::RenderSceneAtmosphere{}
+            : CurrentRenderAtmosphere();
         render_packet.draw_list = movie_is_active
             ? opening_movie_draw_list_
             : CurrentFrontEndDrawList();
@@ -13689,6 +13790,61 @@ runtime::RenderClearColorRgba8 OmegaApp::CurrentRenderClearColor() const noexcep
     return runtime::kDefaultRenderClearColor;
 }
 
+runtime::RenderSceneAtmosphere OmegaApp::CurrentRenderAtmosphere() const noexcept
+{
+    if (!RetailPreviewActive() &&
+        front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
+        diagnostic_scene_presentation_ != nullptr &&
+        (sandbox_3d_active() || canonical_level_viewer_active() ||
+         textured_level_scene_active()))
+    {
+        return diagnostic_scene_presentation_->scene_atmosphere;
+    }
+    return runtime::RenderSceneAtmosphere{};
+}
+
+runtime::RenderSceneAtmosphere OmegaApp::ActiveRenderAtmosphere() const noexcept
+{
+    return diagnostic_scene_presentation_ != nullptr
+               ? diagnostic_scene_presentation_->scene_atmosphere
+               : runtime::RenderSceneAtmosphere{};
+}
+
+std::size_t OmegaApp::PopCameraCount() const noexcept
+{
+    return diagnostic_scene_presentation_ != nullptr
+               ? diagnostic_scene_presentation_->pop_cameras.size()
+               : 0U;
+}
+
+bool OmegaApp::NonSandboxUsedPopPlayerSpawn() const noexcept
+{
+    return diagnostic_scene_presentation_ != nullptr &&
+           diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+           diagnostic_scene_presentation_->tactical_runtime->mission_world != nullptr &&
+           diagnostic_scene_presentation_->tactical_runtime->mission_world
+               ->used_pop_player_spawn();
+}
+
+std::size_t OmegaApp::NonSandboxPickupCount() const noexcept
+{
+    return (diagnostic_scene_presentation_ != nullptr &&
+            diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+            diagnostic_scene_presentation_->tactical_runtime->mission_world != nullptr)
+               ? diagnostic_scene_presentation_->tactical_runtime->mission_world->pickup_count()
+               : 0U;
+}
+
+std::size_t OmegaApp::NonSandboxNavLinkedNpcCount() const noexcept
+{
+    return (diagnostic_scene_presentation_ != nullptr &&
+            diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+            diagnostic_scene_presentation_->tactical_runtime->mission_world != nullptr)
+               ? diagnostic_scene_presentation_->tactical_runtime->mission_world
+                     ->nav_linked_npc_count()
+               : 0U;
+}
+
 std::string_view OmegaApp::driver_name() const noexcept
 {
     return host_->driver_name();
@@ -13868,41 +14024,63 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
         runtime_state->level_switch_count = prior_switch_count;
         runtime_state->campaign_progress_saves = prior_campaign_saves;
 
-        // Build bounded heap-owned mission world (.COL SpatialBvh, .POP NPCs,
+        // Build bounded heap-owned mission world (.COL SpatialBvh, .POP entities,
         // stealth cover segments, and 3-phase objective DAG).
         auto world = std::make_unique<TacticalMissionWorld>();
-        if (spatial != nullptr && !spatial->terrain_cells.empty())
-            world->BuildCollisionFromSpatialMeshes(spatial->terrain_cells);
+        const std::span<const asset::SpatialMeshIR> spatial_meshes =
+            spatial != nullptr ? std::span<const asset::SpatialMeshIR>{spatial->terrain_cells}
+                               : std::span<const asset::SpatialMeshIR>{};
+        const asset::Float3IR fallback_spawn{
+            .x = spawn_position[0],
+            .y = spawn_position[1],
+            .z = spawn_position[2],
+        };
+        bool initialized_from_pop = false;
         if (game_data != nullptr && !active_level_code.empty())
         {
             if (auto pop = game_data->LoadLevelGameObjects(active_level_code))
             {
-                for (const retail::PopNpcSpawn& spawn : pop->npc_spawns)
+                presentation.scene_atmosphere = BuildPopRenderAtmosphere(&*pop, true);
+                CopyBoundedPopCameras(*pop, presentation.pop_cameras);
+                const bool has_pop_world_data =
+                    !pop->player_spawns.empty() || !pop->npc_spawns.empty() ||
+                    !pop->inventory_placements.empty() || !pop->weapon_loadouts.empty() ||
+                    !pop->nav_nodes.empty() || !pop->instance_links.empty();
+                if (has_pop_world_data)
                 {
-                    if (world->npcs().size() >= kMaxMissionNpcs)
-                        break;
-                    if (!std::isfinite(spawn.position.x) || !std::isfinite(spawn.position.y) ||
-                        !std::isfinite(spawn.position.z))
+                    world->InitializeFromPop(*pop, spatial_meshes, fallback_spawn,
+                        runtime_state->session);
+                    if (world->used_pop_player_spawn())
                     {
-                        continue;
+                        const float yaw = world->resolved_initial_yaw_radians();
+                        if (std::isfinite(yaw))
+                        {
+                            runtime_state->aim_forward = {
+                                std::sin(yaw),
+                                std::cos(yaw),
+                                0.0F,
+                            };
+                        }
                     }
-                    world->AddPatrolNpc(
-                        {spawn.position.x, spawn.position.y, spawn.position.z},
-                        {spawn.position.x, spawn.position.y + 8.0F, spawn.position.z},
-                        100.0F);
+                    initialized_from_pop = true;
                 }
             }
         }
-        if (world->npcs().empty())
+        if (!initialized_from_pop)
         {
-            world->AddPatrolNpc(
-                {spawn_position[0], spawn_position[1] + 20.0F, spawn_position[2]},
-                {spawn_position[0], spawn_position[1] + 28.0F, spawn_position[2]},
-                100.0F);
+            if (!spatial_meshes.empty())
+                world->BuildCollisionFromSpatialMeshes(spatial_meshes);
+            if (world->npcs().empty())
+            {
+                world->AddPatrolNpc(
+                    {spawn_position[0], spawn_position[1] + 20.0F, spawn_position[2]},
+                    {spawn_position[0], spawn_position[1] + 28.0F, spawn_position[2]},
+                    100.0F);
+            }
+            world->ConfigureDefaultMissionGraph(
+                spawn_position,
+                {spawn_position[0], spawn_position[1] + 10.0F, spawn_position[2]});
         }
-        world->ConfigureDefaultMissionGraph(
-            spawn_position,
-            {spawn_position[0], spawn_position[1] + 10.0F, spawn_position[2]});
         runtime_state->mission_world = std::move(world);
 
         constexpr std::uint32_t kStreamRate =
