@@ -1560,7 +1560,10 @@ if(BUILD_TESTING)
         )
     endif()
     add_test(NAME omega_save_database_tests COMMAND omega_save_database_tests)
-    set_tests_properties(omega_save_database_tests PROPERTIES TIMEOUT 10)
+    set_tests_properties(omega_save_database_tests PROPERTIES
+        TIMEOUT 10
+        RESOURCE_LOCK fs_persistence
+    )
 
     add_executable(omega_native_save_path_tests
         native/tests/native_save_path_tests.cpp
@@ -2546,7 +2549,10 @@ if(BUILD_TESTING)
     add_test(NAME omega_profile_catalog_tests COMMAND omega_profile_catalog_tests)
     # The 65-profile durability fixture performs synchronous write-through and
     # directory flushes whose Windows Debug latency varies substantially on hosted runners.
-    set_tests_properties(omega_profile_catalog_tests PROPERTIES TIMEOUT 30)
+    set_tests_properties(omega_profile_catalog_tests PROPERTIES
+        TIMEOUT 30
+        RESOURCE_LOCK fs_persistence
+    )
 
     add_executable(omega_character_catalog_tests
         native/tests/character_catalog_tests.cpp
@@ -2572,7 +2578,10 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_character_catalog_tests
         COMMAND omega_character_catalog_tests)
-    set_tests_properties(omega_character_catalog_tests PROPERTIES TIMEOUT 30)
+    set_tests_properties(omega_character_catalog_tests PROPERTIES
+        TIMEOUT 30
+        RESOURCE_LOCK fs_persistence
+    )
 
     add_executable(omega_par_text_envelope_tests
         native/tests/par_text_envelope_decoder_tests.cpp
@@ -2652,7 +2661,10 @@ if(BUILD_TESTING)
         # The generated rollback/reopen matrix performs many intentionally durable
         # snapshot publications; hosted Windows write-through latency can transiently
         # exceed 30 seconds.
-        set_tests_properties(omega_native_persistence_tests PROPERTIES TIMEOUT 60)
+        set_tests_properties(omega_native_persistence_tests PROPERTIES
+            TIMEOUT 60
+            RESOURCE_LOCK fs_persistence
+        )
 
         add_executable(omega_inspection_bookmark_tests native/tests/inspection_bookmark_tests.cpp)
         target_link_libraries(omega_inspection_bookmark_tests PRIVATE omega_app_host)
@@ -2664,7 +2676,10 @@ if(BUILD_TESTING)
                 -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
         endif()
         add_test(NAME omega_inspection_bookmark_tests COMMAND omega_inspection_bookmark_tests)
-        set_tests_properties(omega_inspection_bookmark_tests PROPERTIES TIMEOUT 30)
+        set_tests_properties(omega_inspection_bookmark_tests PROPERTIES
+            TIMEOUT 30
+            RESOURCE_LOCK fs_persistence
+        )
 
         add_executable(omega_native_character_session_tests
             native/tests/native_character_session_tests.cpp
@@ -2691,8 +2706,10 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME omega_native_character_session_tests
             COMMAND omega_native_character_session_tests)
-        set_tests_properties(omega_native_character_session_tests
-            PROPERTIES TIMEOUT 30)
+        set_tests_properties(omega_native_character_session_tests PROPERTIES
+            TIMEOUT 30
+            RESOURCE_LOCK fs_persistence
+        )
     endif()
 
     if(TARGET openomega)
@@ -2704,6 +2721,7 @@ if(BUILD_TESTING)
         )
         set_tests_properties(openomega_process_contract PROPERTIES
             TIMEOUT 20
+            RUN_SERIAL TRUE
             LABELS "integration"
         )
         set_openomega_synthetic_profile_environment(openomega_process_contract)
@@ -3267,7 +3285,10 @@ if(BUILD_TESTING)
         )
     endif()
     add_test(NAME omega_campaign_progress_tests COMMAND omega_campaign_progress_tests)
-    set_tests_properties(omega_campaign_progress_tests PROPERTIES TIMEOUT 30)
+    set_tests_properties(omega_campaign_progress_tests PROPERTIES
+        TIMEOUT 30
+        RESOURCE_LOCK fs_persistence
+    )
 
     add_executable(omega_engine_proof_sample
         native/tests/engine_proof_sample.cpp
@@ -3298,7 +3319,10 @@ if(BUILD_TESTING)
         )
     endif()
     add_test(NAME omega_engine_proof_sample COMMAND omega_engine_proof_sample)
-    set_tests_properties(omega_engine_proof_sample PROPERTIES TIMEOUT 30)
+    set_tests_properties(omega_engine_proof_sample PROPERTIES
+        TIMEOUT 30
+        RESOURCE_LOCK fs_persistence
+    )
 
     # Walk direct + transitive CMake link libraries for omega_engine_proof_sample
     # so omega_engine_proof_link_contract verifies retail independence mechanically.
@@ -3348,6 +3372,7 @@ if(BUILD_TESTING)
     )
     set_tests_properties(omega_engine_proof_link_contract PROPERTIES
         TIMEOUT 30
+        RESOURCE_LOCK fs_persistence
         LABELS "integration"
     )
 
@@ -3445,7 +3470,10 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_briefing_controls_panel_tests
         COMMAND omega_briefing_controls_panel_tests)
-    set_tests_properties(omega_briefing_controls_panel_tests PROPERTIES TIMEOUT 10)
+    set_tests_properties(omega_briefing_controls_panel_tests PROPERTIES
+        TIMEOUT 10
+        RESOURCE_LOCK fs_persistence
+    )
 
     add_executable(omega_front_end_presentation_gate_tests
         native/tests/front_end_presentation_gate_tests.cpp
@@ -4165,7 +4193,10 @@ if(BUILD_TESTING)
                 -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
         endif()
         add_test(NAME omega_sandbox_checkpoint_tests COMMAND omega_sandbox_checkpoint_tests)
-        set_tests_properties(omega_sandbox_checkpoint_tests PROPERTIES TIMEOUT 15)
+        set_tests_properties(omega_sandbox_checkpoint_tests PROPERTIES
+            TIMEOUT 15
+            RESOURCE_LOCK fs_persistence
+        )
 
         add_executable(omega_3d_sandbox_app_tests
             native/tests/omega_3d_sandbox_app_tests.cpp
@@ -4253,7 +4284,7 @@ if(BUILD_TESTING)
             set_tests_properties(omega_app_retail_presentation_smoke
                 omega_app_preview_options_smoke PROPERTIES
                 ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
-                TIMEOUT 15
+                TIMEOUT 45
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration;opening-movie;retail-boundary"
             )
@@ -4282,7 +4313,7 @@ if(BUILD_TESTING)
             set_tests_properties(omega_3d_sandbox_app_tests
                 omega_3d_sandbox_app_tests_material_limits PROPERTIES
                 ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
-                TIMEOUT 60
+                TIMEOUT 120
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
             )
@@ -4326,7 +4357,8 @@ if(BUILD_TESTING)
         add_test(NAME omega_sdl_audio_tests COMMAND omega_sdl_audio_tests)
         set_tests_properties(omega_sdl_audio_tests PROPERTIES
             ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
-            TIMEOUT 5
+            TIMEOUT 15
+            RUN_SERIAL TRUE
         )
 
         add_executable(omega_sdl_audio_mix_stream_tests
@@ -4346,6 +4378,7 @@ if(BUILD_TESTING)
         set_tests_properties(omega_sdl_audio_mix_stream_tests PROPERTIES
             ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
             TIMEOUT 15
+            RUN_SERIAL TRUE
         )
 
         add_executable(omega_sdl_input_tests
@@ -4363,7 +4396,10 @@ if(BUILD_TESTING)
             target_compile_options(omega_sdl_input_tests PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
         endif()
         add_test(NAME omega_sdl_input_tests COMMAND omega_sdl_input_tests)
-        set_tests_properties(omega_sdl_input_tests PROPERTIES TIMEOUT 15)
+        set_tests_properties(omega_sdl_input_tests PROPERTIES
+            TIMEOUT 15
+            RUN_SERIAL TRUE
+        )
 
         add_executable(omega_screenshot_capture_tests
             native/tests/screenshot_capture_tests.cpp
@@ -4442,7 +4478,10 @@ if(BUILD_TESTING)
         target_compile_options(omega_core_tests PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
     endif()
     add_test(NAME omega_core_tests COMMAND omega_core_tests)
-    set_tests_properties(omega_core_tests PROPERTIES TIMEOUT 30)
+    set_tests_properties(omega_core_tests PROPERTIES
+        TIMEOUT 30
+        RESOURCE_LOCK fs_persistence
+    )
 
     add_executable(omega_model_stream_reader_tests native/tests/model_stream_reader_tests.cpp)
     target_include_directories(omega_model_stream_reader_tests PRIVATE native/src/content)

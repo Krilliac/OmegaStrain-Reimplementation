@@ -1940,6 +1940,7 @@ void CheckBoundaryAfterMovie()
         "retail-required host retains generated opening playback");
     if (!app)
         return;
+    const ScopedOsPointerAndFocusEventsDisabled os_events_disabled;
 
     const GpuHostSnapshot before_gpu = OmegaAppTestAccess::Gpu(*app);
     const auto before_simulation = OmegaAppTestAccess::Simulation(*app);
