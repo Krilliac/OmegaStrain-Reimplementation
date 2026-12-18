@@ -272,6 +272,211 @@ class VerifyCleanMachineReleaseTests(unittest.TestCase):
             self.assertEqual(env["SDL_AUDIO_DRIVER"], "dummy")
             self.assertEqual(env["SDL_GPU_DRIVER"], "direct3d12")
 
+    def test_install_tree_windows_layout_passes_clean_machine_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / PACKAGE_ROOT
+            (tree / "LICENSES").mkdir(parents=True)
+            for rel_file in verifier.EXPECTED_RELATIVE_FILES:
+                (tree / rel_file).write_text(f"synthetic:{rel_file}\n", encoding="ascii")
+
+            recorded_launchers: list[Path] = []
+            recorded_args: list[list[str]] = []
+            base_runner = make_fake_runner(recorded_calls=recorded_args)
+
+            def capturing_runner(
+                launcher: Path,
+                working_dir: Path,
+                arguments: Sequence[str],
+                env: dict[str, str],
+                timeout_seconds: float,
+            ) -> verifier.LauncherInvocation:
+                recorded_launchers.append(launcher)
+                return base_runner(launcher, working_dir, arguments, env, timeout_seconds)
+
+            report = verifier.verify_install_tree(
+                tree,
+                runner=capturing_runner,
+                env_builder=make_fake_env,
+            )
+            self.assertTrue(report.ok)
+            self.assertFalse(report.sha256_verified)
+            self.assertEqual(report.package_root, PACKAGE_ROOT)
+            self.assertEqual(report.entries_verified, 10)
+            self.assertEqual(
+                report.cases_passed,
+                [
+                    "zero_frames_genesis",
+                    "zero_frames_reopen",
+                    "accessibility_overrides_valid",
+                    "accessibility_scale_invalid",
+                    "isolated_input_profile",
+                ],
+            )
+            self.assertTrue(all(path.name == "launch-openomega.cmd" for path in recorded_launchers))
+            self.assertEqual(len(recorded_args), 5)
+
+    def test_install_tree_linux_layout_passes_with_xdg_native_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "OpenOmega-0.1.0-linux-x86_64"
+            bin_dir = tree / "bin"
+            bin_dir.mkdir(parents=True)
+            exe = bin_dir / "openomega"
+            exe.write_bytes(b"#!/bin/sh\n")
+            exe.chmod(0o755)
+
+            def make_posix_env(profile_dir: Path) -> dict[str, str]:
+                return {
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": str(profile_dir),
+                    "XDG_CONFIG_HOME": str(profile_dir / "XdgConfig"),
+                    "XDG_DATA_HOME": str(profile_dir / "XdgData"),
+                    "XDG_STATE_HOME": str(profile_dir / "XdgState"),
+                    "TMPDIR": str(profile_dir / "Temp"),
+                    "TEMP": str(profile_dir / "Temp"),
+                    "TMP": str(profile_dir / "Temp"),
+                    "OPENOMEGA_DISABLE_STARTUP_DIALOG": "1",
+                }
+
+            def make_xdg_runner(*, leave_xdg_sentinel: bool = False) -> verifier.LauncherRunner:
+                def runner(
+                    launcher: Path,
+                    working_dir: Path,
+                    arguments: Sequence[str],
+                    env: dict[str, str],
+                    timeout_seconds: float,
+                ) -> verifier.LauncherInvocation:
+                    del working_dir, timeout_seconds
+                    self.assertEqual(launcher.name, "openomega")
+                    args = list(arguments)
+                    if "--set=accessibility.ui_scale_percent=999" in args:
+                        return verifier.LauncherInvocation(
+                            exit_code=1,
+                            stdout="",
+                            stderr=verifier.INVALID_ACCESSIBILITY_STDERR,
+                        )
+                    native_save = Path(env["XDG_DATA_HOME"]) / "openomega" / "native-save"
+                    native_save.mkdir(parents=True, exist_ok=True)
+                    db_file = native_save / "save.db"
+                    if not db_file.exists():
+                        db_file.write_bytes(b"synthetic-xdg-save-v1")
+                    if leave_xdg_sentinel:
+                        cfg_dir = Path(env["XDG_CONFIG_HOME"]) / "openomega"
+                        cfg_dir.mkdir(parents=True, exist_ok=True)
+                        (cfg_dir / "openomega-session.sentinel").write_bytes(b"stale")
+                    return verifier.LauncherInvocation(
+                        exit_code=0,
+                        stdout=verifier.ZERO_FRAME_STDOUT,
+                        stderr="",
+                    )
+
+                return runner
+
+            report = verifier.verify_install_tree(
+                tree,
+                runner=make_xdg_runner(),
+                env_builder=make_posix_env,
+            )
+            self.assertTrue(report.ok)
+            self.assertFalse(report.sha256_verified)
+            self.assertEqual(report.package_root, "OpenOmega-0.1.0-linux-x86_64")
+            self.assertEqual(len(report.cases_passed), 5)
+
+            with self.assertRaises(verifier.ReleaseVerificationError):
+                verifier.verify_install_tree(
+                    tree,
+                    runner=make_xdg_runner(leave_xdg_sentinel=True),
+                    env_builder=make_posix_env,
+                )
+
+    def test_install_tree_rejects_missing_executable_and_symlink_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_tree = Path(tmp) / "empty_tree"
+            empty_tree.mkdir()
+            (empty_tree / "README.md").write_text("docs only\n", encoding="ascii")
+            with self.assertRaises(verifier.ReleaseVerificationError):
+                verifier.inspect_install_tree(empty_tree)
+
+            linked_tree = Path(tmp) / "linked_tree"
+            linked_tree.mkdir()
+            exe = linked_tree / "openomega.exe"
+            exe.write_bytes(b"MZ")
+            suspect = linked_tree / "suspicious_link"
+            suspect.write_text("target", encoding="ascii")
+
+            real_check = verifier._is_reparse_or_symlink
+
+            def fake_reparse(path: Path) -> bool:
+                if path == suspect:
+                    return True
+                return real_check(path)
+
+            with mock.patch.object(verifier, "_is_reparse_or_symlink", side_effect=fake_reparse):
+                with self.assertRaises(verifier.ReleaseVerificationError):
+                    verifier.inspect_install_tree(linked_tree)
+
+    def test_cli_install_tree_mutually_exclusive_with_zip_and_rejects_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "tree"
+            tree.mkdir()
+            zip_path = Path(tmp) / ZIP_FILENAME
+
+            stderr_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", stderr_buf):
+                with self.assertRaises(SystemExit) as cm:
+                    verifier.main(["--zip", str(zip_path), "--install-tree", str(tree)])
+            self.assertEqual(cm.exception.code, 2)
+
+            stdout_buf = io.StringIO()
+            with redirect_stdout(stdout_buf):
+                rc = verifier.main(
+                    ["--install-tree", str(tree), "--sha256", str(tmp) + "/fake.sha256"]
+                )
+            self.assertEqual(rc, 1)
+            payload = json.loads(stdout_buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertTrue(any("--sha256" in err for err in payload["errors"]))
+
+            missing_tree = Path(tmp) / "does_not_exist"
+            missing_buf = io.StringIO()
+            with redirect_stdout(missing_buf):
+                rc_missing = verifier.main(["--install-tree", str(missing_tree)])
+            self.assertEqual(rc_missing, 1)
+            missing_payload = json.loads(missing_buf.getvalue())
+            self.assertFalse(missing_payload["ok"])
+            self.assertTrue(missing_payload["errors"])
+
+    def test_default_launcher_runner_dispatches_cmd_sh_and_direct_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            direct_bin = tmp_path / "openomega"
+            shell_wrap = tmp_path / "launch-openomega.sh"
+            direct_bin.write_bytes(b"")
+            shell_wrap.write_bytes(b"")
+
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **kwargs: object) -> mock.Mock:
+                del kwargs
+                seen_cmds.append(list(cmd))
+                proc = mock.Mock()
+                proc.returncode = 0
+                proc.stdout = verifier.ZERO_FRAME_STDOUT.encode("utf-8")
+                proc.stderr = b""
+                return proc
+
+            with mock.patch.object(verifier.subprocess, "run", side_effect=fake_run):
+                res_bin = verifier.default_launcher_runner(
+                    direct_bin, tmp_path, ["--frames=0"], {"PATH": "/usr/bin:/bin"}, 5.0
+                )
+                res_sh = verifier.default_launcher_runner(
+                    shell_wrap, tmp_path, ["--frames=0"], {"PATH": "/usr/bin:/bin"}, 5.0
+                )
+
+            self.assertEqual(res_bin.exit_code, 0)
+            self.assertEqual(res_sh.exit_code, 0)
+            self.assertEqual(seen_cmds[0], [str(direct_bin), "--frames=0"])
+            self.assertEqual(seen_cmds[1], ["/bin/sh", str(shell_wrap), "--frames=0"])
+
 
 if __name__ == "__main__":
     unittest.main()

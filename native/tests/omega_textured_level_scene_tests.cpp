@@ -168,6 +168,42 @@ struct OmegaAppTestAccess final
             app.telemetry_and_panel_state_->resolved_runtime_config_path = std::move(path);
     }
 
+    [[nodiscard]] static bool HasCaptionStripTexture(const OmegaApp& app) noexcept
+    {
+        return app.telemetry_and_panel_state_ != nullptr &&
+               app.telemetry_and_panel_state_->caption_strip != nullptr &&
+               app.telemetry_and_panel_state_->caption_strip->texture.valid();
+    }
+
+    [[nodiscard]] static std::string CaptionStripLastLine(const OmegaApp& app)
+    {
+        if (!HasCaptionStripTexture(app))
+            return {};
+        return app.telemetry_and_panel_state_->caption_strip->last_line;
+    }
+
+    [[nodiscard]] static std::span<const std::byte> CaptionStripPixels(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasCaptionStripTexture(app))
+            return {};
+        return app.telemetry_and_panel_state_->caption_strip->pixels;
+    }
+
+    static void PushSubtitleCue(OmegaApp& app, const runtime::SubtitlePriority priority,
+        const std::string_view speaker, const std::string_view text,
+        const std::uint32_t duration_ms) noexcept
+    {
+        app.PushAccessibilityCaption(priority, speaker, text, duration_ms);
+    }
+
+    static void AdvanceSubtitlesAndRefresh(OmegaApp& app, const std::uint32_t ms) noexcept
+    {
+        if (app.telemetry_and_panel_state_ != nullptr)
+            app.telemetry_and_panel_state_->subtitle_queue.Advance(ms);
+        app.RefreshCaptionStrip();
+    }
+
     [[nodiscard]] static std::span<const std::byte> SandboxHudPixels(
         const OmegaApp& app) noexcept
     {
@@ -2370,6 +2406,119 @@ void TestNonSandboxMissionWorldCombatCheckpointAndIndexedAudio(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "mission world teardown detaches audio stream and releases all meshes with zero leaks");
 }
+
+void TestSubtitleQueueAndLazyCaptionStrip()
+{
+    // Scope 1: audio_cue_captions=false allocates zero caption textures even after events.
+    {
+        const omega::runtime::RuntimeSettings default_settings{};
+        auto config = omega::runtime::ParseConfigText("");
+        Check(config.has_value(), "default caption strip config parses");
+        if (config)
+        {
+            auto created = Access::CreateSandbox(std::move(*config), default_settings,
+                omega::runtime::ContentStartupState{});
+            Check(created.has_value(), "default sandbox boots for caption strip baseline");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay)
+                          .has_value(),
+                    "default sandbox enters DiagnosticPlay");
+                Access::PushSubtitleCue(app, omega::runtime::SubtitlePriority::Objective,
+                    "OBJ", "SHOULD NOT APPEAR", 2000U);
+                Access::AdvanceSubtitlesAndRefresh(app, 0U);
+                Check(!Access::HasCaptionStripTexture(app) &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots ==
+                              gpu_before.textures.resident_slots,
+                    "audio_cue_captions=false allocates zero caption GPU textures");
+                Access::ReleaseDiagnosticScene(app);
+            }
+        }
+    }
+
+    // Scope 2: audio_cue_captions=true lazily allocates 448x16 caption texture on demand,
+    // enforces priority preemption (Objective > Alert > Action), respects high_contrast +
+    // 150% UI scale, and releases the texture immediately upon TTL expiry or teardown.
+    {
+        omega::runtime::RuntimeSettings a11y_settings{};
+        a11y_settings.accessibility = omega::runtime::AccessibilitySettings{
+            .ui_scale_percent = 150U,
+            .high_contrast_hud = true,
+            .audio_cue_captions = true,
+        };
+        auto config = omega::runtime::ParseConfigText("");
+        Check(config.has_value(), "enabled caption strip config parses");
+        if (config)
+        {
+            auto created = Access::CreateSandbox(std::move(*config), a11y_settings,
+                omega::runtime::ContentStartupState{});
+            Check(created.has_value(), "accessibility sandbox boots for lazy caption strip test");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                Check(!Access::HasCaptionStripTexture(app),
+                    "caption strip stays unallocated at startup until a cue arrives");
+                Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay)
+                          .has_value(),
+                    "accessibility sandbox enters DiagnosticPlay");
+
+                Access::PushSubtitleCue(app, omega::runtime::SubtitlePriority::Action,
+                    "SFX", "WEAPON FIRE", 500U);
+                Access::AdvanceSubtitlesAndRefresh(app, 0U);
+                const auto pixels = Access::CaptionStripPixels(app);
+                const auto& overlay_cmds = Access::ActiveOverlayDrawList(app).commands();
+                Check(Access::HasCaptionStripTexture(app) &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots ==
+                              gpu_before.textures.resident_slots + 1U &&
+                          Access::CaptionStripLastLine(app) == "[SFX] WEAPON FIRE" &&
+                          overlay_cmds.size() == 2U &&
+                          (overlay_cmds[1U].destination.bottom - overlay_cmds[1U].destination.top) ==
+                              5376U &&
+                          pixels.size() == 448U * 16U * 4U &&
+                          pixels[0U] == std::byte{255U} && pixels[1U] == std::byte{255U} &&
+                          pixels[2U] == std::byte{0U} &&
+                          pixels[448U * 4U] == std::byte{0U} &&
+                          pixels[448U * 4U + 1U] == std::byte{0U} &&
+                          pixels[448U * 4U + 2U] == std::byte{0U},
+                    "lazy 448x16 caption strip allocates 1 texture, scales 150% (5376U), and uses high-contrast black/yellow");
+
+                // Priority preemption: Objective > Alert > Action.
+                Access::PushSubtitleCue(app, omega::runtime::SubtitlePriority::Alert,
+                    "ALERT", "HOSTILE ALERTED", 1000U);
+                Access::PushSubtitleCue(app, omega::runtime::SubtitlePriority::Objective,
+                    "OBJ", "MISSION COMPLETE", 300U);
+                Access::AdvanceSubtitlesAndRefresh(app, 0U);
+                Check(Access::CaptionStripLastLine(app) == "[OBJ] MISSION COMPLETE",
+                    "Objective cue preempts Alert and Action cues on caption strip");
+
+                // Advance 350ms -> Objective expires, Alert takes over.
+                Access::AdvanceSubtitlesAndRefresh(app, 350U);
+                Check(Access::CaptionStripLastLine(app) == "[ALERT] HOSTILE ALERTED",
+                    "after Objective TTL expiry, Alert cue surfaces ahead of Action");
+
+                // Advance 700ms -> all cues expire and caption texture releases immediately.
+                Access::AdvanceSubtitlesAndRefresh(app, 700U);
+                Check(!Access::HasCaptionStripTexture(app) &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots ==
+                              gpu_before.textures.resident_slots,
+                    "expiring all subtitle cues releases the lazy caption texture immediately");
+
+                // Teardown cleans up an active caption texture with zero leaks.
+                Access::PushSubtitleCue(app, omega::runtime::SubtitlePriority::Action,
+                    "SYSTEM", "CHECKPOINT SAVED", 2000U);
+                Access::AdvanceSubtitlesAndRefresh(app, 0U);
+                Check(Access::HasCaptionStripTexture(app),
+                    "caption strip re-allocates cleanly for subsequent cue");
+                Access::ReleaseDiagnosticScene(app);
+                Check(!Access::HasCaptionStripTexture(app),
+                    "teardown releases active caption strip texture cleanly");
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -2379,6 +2528,7 @@ int main()
     TestPcControlsPage3ViewAndSettings();
     TestAccessibilityHelpersAndHighContrastViews();
     TestSandboxAccessibilityHudScaleToggleAndCaptions();
+    TestSubtitleQueueAndLazyCaptionStrip();
 
     const auto stamp = static_cast<std::uint64_t>(
         std::chrono::steady_clock::now().time_since_epoch().count());

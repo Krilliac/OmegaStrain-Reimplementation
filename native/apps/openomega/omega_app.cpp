@@ -1696,6 +1696,100 @@ void RasterizeSandboxHudRgba8(
     }
 }
 
+void RasterizeCaptionStripRgba8(
+    const std::string_view text, const runtime::SubtitlePriority priority,
+    const bool high_contrast, std::vector<std::byte>& pixels) noexcept
+{
+    constexpr std::size_t kExpectedBytes =
+        static_cast<std::size_t>(kSandboxHudTextureWidth) *
+        static_cast<std::size_t>(kSandboxHudBarHeight) * 4U;
+    if (pixels.size() != kExpectedBytes)
+        return;
+
+    const bool urgent = priority == runtime::SubtitlePriority::Alert ||
+                        priority == runtime::SubtitlePriority::Objective;
+    const std::byte bg_r = high_contrast ? std::byte{0U} : std::byte{12U};
+    const std::byte bg_g = high_contrast ? std::byte{0U} : std::byte{18U};
+    const std::byte bg_b = high_contrast ? std::byte{0U} : std::byte{28U};
+    const std::byte bg_a = high_contrast ? std::byte{255U} : std::byte{236U};
+    const std::byte acc_r = high_contrast
+        ? std::byte{255U}
+        : (urgent ? std::byte{255U} : std::byte{64U});
+    const std::byte acc_g = high_contrast
+        ? std::byte{255U}
+        : (urgent ? std::byte{200U} : std::byte{180U});
+    const std::byte acc_b = high_contrast
+        ? std::byte{0U}
+        : (urgent ? std::byte{113U} : std::byte{224U});
+
+    for (std::uint32_t y = 0U; y < kSandboxHudBarHeight; ++y)
+    {
+        const bool accent_row = (y == 0U);
+        for (std::uint32_t x = 0U; x < kSandboxHudTextureWidth; ++x)
+        {
+            const std::size_t idx =
+                (static_cast<std::size_t>(y) * kSandboxHudTextureWidth + x) * 4U;
+            pixels[idx + 0U] = accent_row ? acc_r : bg_r;
+            pixels[idx + 1U] = accent_row ? acc_g : bg_g;
+            pixels[idx + 2U] = accent_row ? acc_b : bg_b;
+            pixels[idx + 3U] = accent_row ? std::byte{255U} : bg_a;
+        }
+    }
+
+    constexpr std::uint32_t kAdvanceX = 6U;
+    constexpr std::uint32_t kStartY = 5U;
+    const std::size_t max_chars =
+        static_cast<std::size_t>((kSandboxHudTextureWidth - 8U) / kAdvanceX);
+    const std::string_view clipped = text.substr(0U, max_chars);
+    const std::uint32_t text_width =
+        static_cast<std::uint32_t>(clipped.size()) * kAdvanceX;
+    std::uint32_t cursor_x = text_width < kSandboxHudTextureWidth
+        ? (kSandboxHudTextureWidth - text_width) / 2U
+        : 4U;
+
+    const std::byte ink_r = high_contrast
+        ? std::byte{255U}
+        : (urgent ? std::byte{255U} : std::byte{241U});
+    const std::byte ink_g = high_contrast
+        ? std::byte{255U}
+        : (urgent ? std::byte{216U} : std::byte{250U});
+    const std::byte ink_b = high_contrast
+        ? (urgent ? std::byte{0U} : std::byte{255U})
+        : (urgent ? std::byte{128U} : std::byte{255U});
+
+    for (char ch : clipped)
+    {
+        if (ch >= 'a' && ch <= 'z')
+            ch = static_cast<char>(ch - ('a' - 'A'));
+        if (ch != ' ')
+        {
+            const auto rows = SandboxHudGlyph5x7(ch);
+            for (std::uint32_t gy = 0U; gy < 7U; ++gy)
+            {
+                const std::uint8_t bits = rows[gy];
+                const std::uint32_t py = kStartY + gy;
+                if (py >= kSandboxHudBarHeight)
+                    continue;
+                for (std::uint32_t gx = 0U; gx < 5U; ++gx)
+                {
+                    if ((bits & (1U << (4U - gx))) == 0U)
+                        continue;
+                    const std::uint32_t px = cursor_x + gx;
+                    if (px >= kSandboxHudTextureWidth)
+                        continue;
+                    const std::size_t idx =
+                        (static_cast<std::size_t>(py) * kSandboxHudTextureWidth + px) * 4U;
+                    pixels[idx + 0U] = ink_r;
+                    pixels[idx + 1U] = ink_g;
+                    pixels[idx + 2U] = ink_b;
+                    pixels[idx + 3U] = std::byte{255U};
+                }
+            }
+        }
+        cursor_x += kAdvanceX;
+    }
+}
+
 void RasterizeCanonicalViewerHudBannerRgba8(
     const std::string_view text, const std::uint32_t width,
     const std::uint32_t height, std::vector<std::byte>& pixels) noexcept
@@ -8398,6 +8492,9 @@ void OmegaApp::ReleaseDiagnosticScenePresentation() noexcept
 {
     ClosePcControls();
     CloseMpLobby(true);
+    ReleaseCaptionStrip();
+    if (telemetry_and_panel_state_ != nullptr)
+        telemetry_and_panel_state_->subtitle_queue.Clear();
     ReleaseDiagnosticScenePresentation(diagnostic_scene_presentation_);
     if (host_ != nullptr && host_->RelativeMouseMode())
         host_->SetRelativeMouseMode(false);
@@ -11186,17 +11283,44 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             rt.mission_world->StepWorld(rt.session, tactical_input,
                                 rt.aim_forward, toggle_cover_pressed);
                         if (world_result.player_result.fired)
+                        {
                             enqueue_ns_cue(rt.fire_clip, 0.8F);
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "SFX", "WEAPON FIRE");
+                        }
                         else if (world_result.player_result.dry_fire)
+                        {
                             enqueue_ns_cue(rt.dry_fire_clip, 0.55F);
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "SFX", "EMPTY MAGAZINE");
+                        }
                         if (world_result.player_result.reloaded)
+                        {
                             enqueue_ns_cue(rt.reload_clip, 0.7F);
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "SFX", "WEAPON RELOAD");
+                        }
                         if (world_result.hit_npc)
+                        {
                             enqueue_ns_cue(rt.hit_clip, 0.75F);
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "SFX", "TARGET HIT");
+                        }
                         if (world_result.npc_alerted)
+                        {
                             enqueue_ns_cue(rt.alert_clip, 0.65F);
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Alert,
+                                "ALERT", "HOSTILE ALERTED");
+                        }
+                        if (world_result.objective_advanced)
+                        {
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Objective,
+                                "OBJ", "OBJECTIVE UPDATED");
+                        }
                         if (world_result.mission_just_completed)
                         {
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Objective,
+                                "OBJ", "MISSION COMPLETE");
                             static_cast<void>(CompleteCurrentNonSandboxMission(
                                 world_result.active_checkpoint_mask));
                         }
@@ -11205,14 +11329,40 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     {
                         const TacticalStepResult step_result = rt.session.Step(tactical_input);
                         if (step_result.fired)
+                        {
                             enqueue_ns_cue(rt.fire_clip, 0.8F);
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "SFX", "WEAPON FIRE");
+                        }
                         else if (step_result.dry_fire)
+                        {
                             enqueue_ns_cue(rt.dry_fire_clip, 0.55F);
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "SFX", "EMPTY MAGAZINE");
+                        }
                         if (step_result.reloaded)
+                        {
                             enqueue_ns_cue(rt.reload_clip, 0.7F);
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "SFX", "WEAPON RELOAD");
+                        }
                     }
                 }
             }
+        }
+        if (plan.simulation_steps > 0U && telemetry_and_panel_state_ != nullptr &&
+            !telemetry_and_panel_state_->subtitle_queue.empty())
+        {
+            const std::uint64_t per_step_ms = std::max<std::uint64_t>(1ULL,
+                static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        frame_scheduler_->Snapshot().config.simulation_step)
+                        .count()));
+            const std::uint64_t total_ms = std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()),
+                per_step_ms * static_cast<std::uint64_t>(plan.simulation_steps));
+            telemetry_and_panel_state_->subtitle_queue.Advance(
+                static_cast<std::uint32_t>(total_ms));
         }
         if (!sandbox_play_active && simulation_allowed && diagnostic_play_input_context &&
             textured_level_scene_active() &&
@@ -11374,6 +11524,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 };
             }
         }
+        RefreshCaptionStrip();
         constexpr runtime::RenderClearColorRgba8 kOpeningMovieClearColor{
             .red = 0U,
             .green = 0U,
@@ -13337,6 +13488,16 @@ const runtime::RenderDrawList &OmegaApp::CurrentFrontEndDrawList() const noexcep
     case FrontEndMode::DiagnosticPlay:
         if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_controls)
             return telemetry_and_panel_state_->pc_controls->draw_list;
+        if (telemetry_and_panel_state_ && telemetry_and_panel_state_->caption_strip &&
+            telemetry_and_panel_state_->caption_strip->texture.valid() &&
+            !telemetry_and_panel_state_->caption_overlay_draw_list.empty() &&
+            (!sandbox_3d_active() ||
+                (!diagnostic_scene_presentation_->sandbox->level_details_open &&
+                    diagnostic_scene_presentation_->sandbox->view_mode !=
+                        Sandbox3DViewMode::Scenery)))
+        {
+            return telemetry_and_panel_state_->caption_overlay_draw_list;
+        }
         if (diagnostic_scene_presentation_ &&
             !diagnostic_scene_presentation_->draw_list.empty())
         {
@@ -15174,6 +15335,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             sandbox.loadout = reloaded->loadout;
             ++sandbox.reload_count;
             enqueue_rt_cue(sandbox.rt_reload_cue_clip, 0.7F);
+            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                "SFX", "WEAPON RELOAD");
         }
     }
 
@@ -15298,6 +15461,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             ++sandbox.player_shots_fired;
             sandbox.audio_caption_badge = "SFX:FIRE";
             sandbox.audio_caption_seconds = 1.5F;
+            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                "SFX", "WEAPON FIRE");
             if (sandbox.audio_mixer && !sandbox.fire_cue_clip.IsNull())
             {
                 if (sandbox.audio_mixer->Play(sandbox.fire_cue_clip,
@@ -15403,6 +15568,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                     ++sandbox.audio_hit_cues_triggered;
                     sandbox.audio_caption_badge = "SFX:HIT";
                     sandbox.audio_caption_seconds = 1.5F;
+                    PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                        "SFX", "TARGET HIT");
                 }
                 const float hp_before = sandbox.npcs[hit.target].health.hitpoints;
                 sandbox.npcs[hit.target].health = gameplay::ApplyDamageToHealth(
@@ -15665,6 +15832,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         {
             sandbox.audio_caption_badge = "SFX:ALERT";
             sandbox.audio_caption_seconds = 1.5F;
+            PushAccessibilityCaption(runtime::SubtitlePriority::Alert,
+                "ALERT", "HOSTILE ALERTED");
         }
 
         gameplay::NpcPatrolPlan plan{
@@ -17280,6 +17449,8 @@ std::expected<void, std::string> OmegaApp::CaptureSandbox3DCheckpoint()
             .kind = multiplayer::CoopEventKind::CheckpointSynced,
             .mask = sandbox.mission_graph->CheckpointMask(),
         }));
+    PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+        "SYSTEM", "CHECKPOINT SAVED");
     return RefreshSandbox3DDrawList();
 }
 
@@ -17295,7 +17466,13 @@ std::expected<void, std::string> OmegaApp::RestoreSandbox3DCheckpoint()
     if (sandbox.checkpoint_owner &&
         *sandbox.checkpoint_owner != SandboxCheckpointOwner{active_profile_id_, active_character_id_})
         return std::unexpected(std::string{"3D sandbox checkpoint belongs to another session"});
-    return ApplySandboxCheckpoint(sandbox, *sandbox.saved_checkpoint);
+    auto applied = ApplySandboxCheckpoint(sandbox, *sandbox.saved_checkpoint);
+    if (applied)
+    {
+        PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+            "SYSTEM", "CHECKPOINT LOADED");
+    }
+    return applied;
 }
 
 std::expected<void, std::string> OmegaApp::ApplySandboxCheckpoint(
@@ -18109,6 +18286,8 @@ std::expected<void, std::string> OmegaApp::CaptureNonSandboxCheckpoint()
     auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
     rt.session_checkpoint = rt.mission_world->CaptureCheckpoint(rt.session);
     ++rt.checkpoint_captures;
+    PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+        "SYSTEM", "CHECKPOINT SAVED");
     return {};
 }
 
@@ -18133,6 +18312,8 @@ std::expected<void, std::string> OmegaApp::RestoreNonSandboxCheckpoint()
             std::string{"non-sandbox checkpoint snapshot failed validation"});
     }
     ++rt.checkpoint_restores;
+    PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+        "SYSTEM", "CHECKPOINT LOADED");
     return {};
 }
 
@@ -18845,6 +19026,175 @@ void OmegaApp::ApplyAccessibilitySettingsLive(
     catch (...)
     {
         // Fail-soft: preserve updated scalar settings even if HUD list allocation fails.
+    }
+    if (!next.audio_cue_captions)
+    {
+        ReleaseCaptionStrip();
+        if (telemetry_and_panel_state_ != nullptr)
+            telemetry_and_panel_state_->subtitle_queue.Clear();
+    }
+    else
+    {
+        RefreshCaptionStrip();
+    }
+}
+
+void OmegaApp::PushAccessibilityCaption(
+    const runtime::SubtitlePriority priority, const std::string_view speaker,
+    const std::string_view text, const std::uint32_t duration_ms) noexcept
+{
+    if (!accessibility_settings_.audio_cue_captions ||
+        telemetry_and_panel_state_ == nullptr)
+    {
+        return;
+    }
+    static_cast<void>(telemetry_and_panel_state_->subtitle_queue.Push(
+        priority, speaker, text, duration_ms));
+}
+
+void OmegaApp::ReleaseCaptionStrip() noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr)
+        return;
+    telemetry_and_panel_state_->caption_overlay_draw_list = {};
+    auto strip = std::move(telemetry_and_panel_state_->caption_strip);
+    if (strip && host_ != nullptr && strip->texture.valid())
+    {
+        try
+        {
+            static_cast<void>(host_->ReleaseTexture(strip->texture));
+        }
+        catch (...)
+        {
+            // The GPU host retains and releases any surviving slot at shutdown.
+        }
+    }
+}
+
+void OmegaApp::RefreshCaptionStrip() noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr)
+        return;
+    auto& state = *telemetry_and_panel_state_;
+    const runtime::SubtitleCue* const active = state.subtitle_queue.ActiveCue();
+    if (!accessibility_settings_.audio_cue_captions || active == nullptr || host_ == nullptr)
+    {
+        ReleaseCaptionStrip();
+        return;
+    }
+
+    std::array<char, 96U> line_buf{};
+    const std::size_t line_len = state.subtitle_queue.FormatActiveLine(line_buf);
+    if (line_len == 0U)
+    {
+        ReleaseCaptionStrip();
+        return;
+    }
+    const std::string_view line(line_buf.data(), line_len);
+
+    try
+    {
+        const bool is_new = (state.caption_strip == nullptr);
+        if (is_new)
+            state.caption_strip = std::make_unique<CaptionStripState>();
+        auto& strip = *state.caption_strip;
+
+        const bool high_contrast = accessibility_settings_.high_contrast_hud;
+        const std::uint32_t ui_scale = accessibility_settings_.ui_scale_percent;
+        const bool needs_upload = !strip.texture.valid() ||
+                                  strip.last_line != line ||
+                                  strip.last_priority != active->priority ||
+                                  strip.last_high_contrast != high_contrast;
+        if (needs_upload)
+        {
+            constexpr std::size_t kBytes =
+                static_cast<std::size_t>(kSandboxHudTextureWidth) *
+                static_cast<std::size_t>(kSandboxHudBarHeight) * 4U;
+            strip.pixels.resize(kBytes);
+            RasterizeCaptionStripRgba8(line, active->priority, high_contrast, strip.pixels);
+            const runtime::Rgba8TextureUploadView upload{
+                .width = kSandboxHudTextureWidth,
+                .height = kSandboxHudBarHeight,
+                .pixels = strip.pixels,
+            };
+            if (strip.texture.valid())
+            {
+                if (!host_->UpdateRgba8Texture(strip.texture, upload).has_value())
+                {
+                    ReleaseCaptionStrip();
+                    return;
+                }
+            }
+            else
+            {
+                auto uploaded = host_->UploadRgba8Texture(upload);
+                if (!uploaded)
+                {
+                    ReleaseCaptionStrip();
+                    return;
+                }
+                strip.texture = *uploaded;
+            }
+            strip.last_line.assign(line);
+            strip.last_priority = active->priority;
+            strip.last_high_contrast = high_contrast;
+        }
+
+        // Compose active base DiagnosticPlay overlay commands + bottom-center caption strip.
+        std::vector<runtime::RenderTextureBlitCommand> commands;
+        if (diagnostic_scene_presentation_ &&
+            !diagnostic_scene_presentation_->draw_list.empty())
+        {
+            const auto base_cmds = diagnostic_scene_presentation_->overlay_draw_list.commands();
+            commands.assign(base_cmds.begin(), base_cmds.end());
+        }
+        else
+        {
+            const auto base_cmds = diagnostic_actor_draw_list_.commands();
+            commands.assign(base_cmds.begin(), base_cmds.end());
+        }
+        const std::uint32_t scaled_height = ScaleAccessibilityHudRect(
+            runtime::RenderTargetRectQ16{
+                .left = 0U,
+                .top = 0U,
+                .right = runtime::kNormalizedRenderExtent,
+                .bottom = 3584U,
+            },
+            ui_scale)
+                                                .bottom;
+        constexpr std::uint32_t kCaptionBottom = 63488U;
+        const std::uint32_t caption_top =
+            scaled_height < kCaptionBottom ? (kCaptionBottom - scaled_height) : 0U;
+        commands.push_back(runtime::RenderTextureBlitCommand{
+            .texture = strip.texture,
+            .source = {
+                .left = 0U,
+                .top = 0U,
+                .right = runtime::kNormalizedRenderExtent,
+                .bottom = runtime::kNormalizedRenderExtent,
+            },
+            .destination = {
+                .left = 8192U,
+                .top = caption_top,
+                .right = 57344U,
+                .bottom = kCaptionBottom,
+            },
+            .fit_mode = runtime::RenderTextureFitMode::Stretch,
+            .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+        });
+        if (auto created_list = runtime::RenderDrawList::Create(commands))
+        {
+            state.caption_overlay_draw_list = std::move(*created_list);
+            strip.last_ui_scale_percent = ui_scale;
+        }
+        else
+        {
+            ReleaseCaptionStrip();
+        }
+    }
+    catch (...)
+    {
+        ReleaseCaptionStrip();
     }
 }
 

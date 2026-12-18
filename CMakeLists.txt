@@ -3362,6 +3362,26 @@ if(BUILD_TESTING)
         RESOURCE_LOCK fs_persistence
     )
 
+    add_executable(omega_subtitle_queue_tests
+        native/tests/subtitle_queue_tests.cpp
+    )
+    target_include_directories(omega_subtitle_queue_tests PRIVATE
+        native/include
+    )
+    target_compile_features(omega_subtitle_queue_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(omega_subtitle_queue_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(omega_subtitle_queue_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME omega_subtitle_queue_tests
+        COMMAND omega_subtitle_queue_tests)
+    set_tests_properties(omega_subtitle_queue_tests PROPERTIES
+        TIMEOUT 15
+    )
+
     add_executable(omega_engine_proof_sample
         native/tests/engine_proof_sample.cpp
     )

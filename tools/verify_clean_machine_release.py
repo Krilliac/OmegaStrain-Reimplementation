@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Clean-machine Windows portable release verifier for OpenOmega.
+"""Clean-machine portable release verifier for OpenOmega.
 
-Verifies a packaged ``OpenOmega-<version>-windows-x86_64.zip`` and its
-``<zip>.sha256`` sidecar in an isolated temporary environment with a stripped
-``PATH``, fresh ``LOCALAPPDATA``/``APPDATA``/``USERPROFILE``/``TEMP``, and an
-unrelated working directory:
+Supports two mutually exclusive modes:
 
-1. Validates BOM-free ASCII SHA-256 sidecar syntax and ZIP digest.
-2. Enforces the exact 11-entry (2 directories + 9 files) package allowlist and
-   rejects unsafe paths, symlinks, and Windows reparse points.
-3. Exercises ``launch-openomega.cmd`` for zero-frame genesis, native-save
-   reopen non-mutation, sentinel cleanup, valid & invalid
-   ``--set=accessibility.*`` overrides, and isolated ``--input-profile``.
-4. Optionally runs ``--with-gpu-smoke`` via ``tools/launch_openomega_smoke.py``
-   against the extracted ``openomega.exe``.
+- ``--zip <archive>``: verifies a packaged
+  ``OpenOmega-<version>-windows-x86_64.zip`` and its ``<zip>.sha256`` sidecar
+  against the exact 11-entry Windows portable package allowlist.
+- ``--install-tree <dir>``: verifies an unpacked Windows or Linux portable
+  install tree directly (executable presence, zero symlinks/reparse points).
+
+Both modes run in an isolated temporary environment with a stripped ``PATH``,
+fresh ``HOME``/``XDG_CONFIG_HOME``/``XDG_DATA_HOME``/``LOCALAPPDATA``/``TEMP``,
+and an unrelated working directory, checking:
+
+1. Zero-frame genesis, native-save creation, and zero lingering crash sentinels.
+2. Zero-frame native-save reopen non-mutation.
+3. Valid and invalid ``--set=accessibility.*`` CLI overrides.
+4. Isolated ``--input-profile`` loading with zero package/cwd/profile mutation.
+5. Optional ``--with-gpu-smoke`` via ``tools/launch_openomega_smoke.py``.
 
 Stdlib-only; zero hardcoded user paths or drive letters.
 """
@@ -196,10 +200,6 @@ def verify_and_extract_zip(zip_path: Path, extract_dir: Path) -> tuple[Path, int
             if info.is_dir():
                 if not normalized.endswith("/"):
                     seen[-1] = normalized + "/"
-            else:
-                # Ensure parent directory entries are accounted for if a producer omitted explicit
-                # directory records while still enforcing exact regular-file membership.
-                pass
 
         if len(seen) != len(set(seen)):
             raise ReleaseVerificationError("zip archive contains duplicate member names")
@@ -241,6 +241,55 @@ def verify_and_extract_zip(zip_path: Path, extract_dir: Path) -> tuple[Path, int
     return extract_dir / package_root_name, len(actual_extracted)
 
 
+def inspect_install_tree(install_tree: Path) -> tuple[Path, Path, Path, int]:
+    """Validate an unpacked Windows or Linux install tree and locate its launcher + binary."""
+    safe_tree = ensure_no_reparse_in_chain(install_tree, require_exists=True)
+    if not safe_tree.is_dir():
+        raise ReleaseVerificationError("install tree must be an existing directory")
+
+    entry_count = 0
+    for cur_root, dirs, files in os.walk(safe_tree, followlinks=False):
+        cur_path = Path(cur_root)
+        for dirname in dirs:
+            entry_path = cur_path / dirname
+            if _is_reparse_or_symlink(entry_path):
+                raise ReleaseVerificationError("install tree contains a symlink or reparse point")
+            entry_count += 1
+        for filename in files:
+            entry_path = cur_path / filename
+            if _is_reparse_or_symlink(entry_path) or not entry_path.is_file():
+                raise ReleaseVerificationError("install tree contains a non-regular entry")
+            entry_count += 1
+
+    # Locate the platform launcher / executable inside the verified install tree.
+    candidates: tuple[tuple[Path, Path], ...] = (
+        (safe_tree / "launch-openomega.cmd", safe_tree / "openomega.exe"),
+        (safe_tree / "openomega.exe", safe_tree / "openomega.exe"),
+        (safe_tree / "bin" / "openomega.exe", safe_tree / "bin" / "openomega.exe"),
+        (safe_tree / "launch-openomega.sh", safe_tree / "openomega"),
+        (safe_tree / "openomega", safe_tree / "openomega"),
+        (safe_tree / "bin" / "openomega", safe_tree / "bin" / "openomega"),
+    )
+    launcher: Path | None = None
+    executable: Path | None = None
+    for cand_launcher, cand_exe in candidates:
+        if cand_launcher.is_file() and cand_exe.is_file():
+            launcher = cand_launcher
+            executable = cand_exe
+            break
+
+    if launcher is None or executable is None:
+        raise ReleaseVerificationError(
+            "install tree does not contain openomega executable"
+        )
+
+    if os.name != "nt" and executable.suffix.lower() != ".exe":
+        if not os.access(executable, os.X_OK):
+            raise ReleaseVerificationError("install tree openomega binary is not executable")
+
+    return safe_tree, launcher, executable, entry_count
+
+
 def tree_manifest(root: Path) -> dict[str, tuple[str, int, str]]:
     """Deterministic manifest of directories and regular files (type, size, sha256)."""
     manifest: dict[str, tuple[str, int, str]] = {}
@@ -265,52 +314,87 @@ def tree_manifest(root: Path) -> dict[str, tuple[str, int, str]]:
 
 def assert_native_save_genesis(profile_root: Path) -> None:
     """Verify native-save genesis files exist and zero crash-recovery sentinels remain."""
-    local_app_data = profile_root / "LocalAppData"
-    native_save = local_app_data / "OpenOmega" / "native-save"
-    if not native_save.is_dir():
+    candidate_save_dirs: tuple[Path, ...] = (
+        profile_root / "LocalAppData" / "OpenOmega" / "native-save",
+        profile_root / "XdgData" / "openomega" / "native-save",
+        profile_root / ".local" / "share" / "openomega" / "native-save",
+        profile_root / "Library" / "Application Support" / "OpenOmega" / "native-save",
+    )
+    native_save_dirs = [path for path in candidate_save_dirs if path.is_dir()]
+    if not native_save_dirs:
         raise ReleaseVerificationError("native-save directory was not created on first startup")
 
     found_files: list[str] = []
-    for cur_root, _, files in os.walk(native_save, followlinks=False):
-        cur_path = Path(cur_root)
-        for filename in files:
-            entry = cur_path / filename
-            if _is_reparse_or_symlink(entry):
-                raise ReleaseVerificationError("native-save contains a reparse point")
-            rel = entry.relative_to(native_save).as_posix()
-            found_files.append(rel)
-            lower = filename.lower()
-            if "sentinel" in lower or lower.endswith(".tmp"):
-                raise ReleaseVerificationError(f"lingering sentinel or temp file: {rel}")
+    for native_save in native_save_dirs:
+        for cur_root, _, files in os.walk(native_save, followlinks=False):
+            cur_path = Path(cur_root)
+            for filename in files:
+                entry = cur_path / filename
+                if _is_reparse_or_symlink(entry):
+                    raise ReleaseVerificationError("native-save contains a reparse point")
+                rel = entry.relative_to(native_save).as_posix()
+                found_files.append(rel)
+                lower = filename.lower()
+                if "sentinel" in lower or lower.endswith(".tmp"):
+                    raise ReleaseVerificationError(f"lingering sentinel or temp file: {rel}")
 
     if not found_files:
         raise ReleaseVerificationError("native-save genesis produced no database files")
 
-    # Also verify no crash sentinel was left under LocalAppData/OpenOmega.
-    openomega_dir = local_app_data / "OpenOmega"
-    for entry in openomega_dir.iterdir():
-        if "sentinel" in entry.name.lower():
-            raise ReleaseVerificationError(f"lingering crash sentinel after clean exit: {entry.name}")
+    # Verify zero crash sentinels or temp files remain anywhere in the isolated profile root.
+    for cur_root, _, files in os.walk(profile_root, followlinks=False):
+        cur_path = Path(cur_root)
+        for filename in files:
+            entry = cur_path / filename
+            if _is_reparse_or_symlink(entry):
+                raise ReleaseVerificationError("profile root contains a reparse point")
+            lower = filename.lower()
+            if "sentinel" in lower:
+                raise ReleaseVerificationError(
+                    f"lingering crash sentinel after clean exit: {filename}"
+                )
 
 
 def build_clean_machine_env(profile_dir: Path) -> dict[str, str]:
-    """Build a minimal isolated Windows environment with stripped PATH."""
-    system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or ""
-    if not system_root:
-        raise ReleaseVerificationError("SystemRoot/WINDIR environment variable is unavailable")
-    system32 = str(Path(system_root) / "System32")
-    comspec = str(Path(system32) / "cmd.exe")
+    """Build a minimal isolated Windows or POSIX environment with stripped PATH."""
     local_app_data = profile_dir / "LocalAppData"
     roaming_app_data = profile_dir / "AppData"
+    xdg_config = profile_dir / "XdgConfig"
+    xdg_data = profile_dir / "XdgData"
+    xdg_state = profile_dir / "XdgState"
     temp_dir = profile_dir / "Temp"
+
+    if os.name == "nt":
+        system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or ""
+        if not system_root:
+            raise ReleaseVerificationError("SystemRoot/WINDIR environment variable is unavailable")
+        system32 = str(Path(system_root) / "System32")
+        comspec = str(Path(system32) / "cmd.exe")
+        return {
+            "ComSpec": comspec,
+            "SystemRoot": system_root,
+            "WINDIR": system_root,
+            "PATH": f"{system32};{system_root}",
+            "LOCALAPPDATA": str(local_app_data),
+            "APPDATA": str(roaming_app_data),
+            "USERPROFILE": str(profile_dir),
+            "HOME": str(profile_dir),
+            "XDG_CONFIG_HOME": str(xdg_config),
+            "XDG_DATA_HOME": str(xdg_data),
+            "XDG_STATE_HOME": str(xdg_state),
+            "TEMP": str(temp_dir),
+            "TMP": str(temp_dir),
+            "OPENOMEGA_DISABLE_STARTUP_DIALOG": "1",
+        }
+
     return {
-        "ComSpec": comspec,
-        "SystemRoot": system_root,
-        "WINDIR": system_root,
-        "PATH": f"{system32};{system_root}",
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(profile_dir),
+        "XDG_CONFIG_HOME": str(xdg_config),
+        "XDG_DATA_HOME": str(xdg_data),
+        "XDG_STATE_HOME": str(xdg_state),
         "LOCALAPPDATA": str(local_app_data),
-        "APPDATA": str(roaming_app_data),
-        "USERPROFILE": str(profile_dir),
+        "TMPDIR": str(temp_dir),
         "TEMP": str(temp_dir),
         "TMP": str(temp_dir),
         "OPENOMEGA_DISABLE_STARTUP_DIALOG": "1",
@@ -324,10 +408,17 @@ def default_launcher_runner(
     env: dict[str, str],
     timeout_seconds: float,
 ) -> LauncherInvocation:
-    comspec = env.get("ComSpec", "")
-    if not comspec or not Path(comspec).is_file():
-        raise ReleaseVerificationError("Windows ComSpec cmd.exe is unavailable")
-    cmd = [comspec, "/d", "/s", "/c", "call", str(launcher), *arguments]
+    suffix = launcher.suffix.lower()
+    if suffix in (".cmd", ".bat"):
+        comspec = env.get("ComSpec", "")
+        if not comspec or not Path(comspec).is_file():
+            raise ReleaseVerificationError("Windows ComSpec cmd.exe is unavailable")
+        cmd = [comspec, "/d", "/s", "/c", "call", str(launcher), *arguments]
+    elif suffix == ".sh":
+        cmd = ["/bin/sh", str(launcher), *arguments]
+    else:
+        cmd = [str(launcher), *arguments]
+
     try:
         completed = subprocess.run(
             cmd,
@@ -339,6 +430,8 @@ def default_launcher_runner(
         )
     except subprocess.TimeoutExpired as exc:
         raise ReleaseVerificationError("launcher subprocess exceeded timeout") from exc
+    except OSError as exc:
+        raise ReleaseVerificationError(f"failed to execute launcher: {exc}") from exc
     stdout = completed.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     stderr = completed.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     return LauncherInvocation(exit_code=completed.returncode, stdout=stdout, stderr=stderr)
@@ -412,6 +505,166 @@ def run_gpu_smoke(
     return True
 
 
+def _verify_unpacked_package(
+    package_root: Path,
+    launcher: Path,
+    executable: Path,
+    *,
+    entry_count: int,
+    sha256_verified: bool,
+    tmp_root: Path,
+    with_gpu_smoke: bool,
+    gpu_driver: str,
+    timeout_seconds: float,
+    runner: LauncherRunner,
+    env_builder: Callable[[Path], dict[str, str]],
+) -> VerificationReport:
+    unrelated_dir = tmp_root / "unrelated"
+    profile_dir = tmp_root / "profile"
+    input_profile_dir = tmp_root / "input_profile"
+    smoke_out_dir = tmp_root / "smoke_out"
+    for directory in (
+        unrelated_dir,
+        profile_dir / "LocalAppData",
+        profile_dir / "AppData",
+        profile_dir / "XdgConfig",
+        profile_dir / "XdgData",
+        profile_dir / "XdgState",
+        profile_dir / "Temp",
+        input_profile_dir,
+        smoke_out_dir,
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    package_before = tree_manifest(package_root)
+    unrelated_before = tree_manifest(unrelated_dir)
+    env = env_builder(profile_dir)
+
+    cases_passed: list[str] = []
+    gpu_smoke_ok: bool | None = None
+
+    # 1. Zero-frame genesis + clean exit (no lingering sentinels).
+    _check_case(
+        "zero_frames_genesis",
+        runner,
+        launcher,
+        unrelated_dir,
+        ["--frames=0"],
+        env,
+        timeout_seconds,
+        0,
+        ZERO_FRAME_STDOUT,
+        "",
+    )
+    assert_native_save_genesis(profile_dir)
+    if tree_manifest(package_root) != package_before:
+        raise ReleaseVerificationError("zero_frames_genesis mutated extracted package")
+    if tree_manifest(unrelated_dir) != unrelated_before:
+        raise ReleaseVerificationError("zero_frames_genesis mutated unrelated working dir")
+    profile_after_genesis = tree_manifest(profile_dir)
+    cases_passed.append("zero_frames_genesis")
+
+    # 2. Zero-frame native persistence reopen (zero mutation).
+    _check_case(
+        "zero_frames_reopen",
+        runner,
+        launcher,
+        unrelated_dir,
+        ["--frames=0"],
+        env,
+        timeout_seconds,
+        0,
+        ZERO_FRAME_STDOUT,
+        "",
+    )
+    if tree_manifest(profile_dir) != profile_after_genesis:
+        raise ReleaseVerificationError("zero_frames_reopen mutated profile state")
+    cases_passed.append("zero_frames_reopen")
+
+    # 3. Valid --set=accessibility.* overrides (exit 0, zero save mutation).
+    _check_case(
+        "accessibility_overrides_valid",
+        runner,
+        launcher,
+        unrelated_dir,
+        [
+            "--set=accessibility.high_contrast_hud=true",
+            "--set=accessibility.ui_scale_percent=125",
+            "--set=accessibility.toggle_aim=true",
+            "--set=accessibility.audio_cue_captions=true",
+            "--frames=0",
+        ],
+        env,
+        timeout_seconds,
+        0,
+        ZERO_FRAME_STDOUT,
+        "",
+    )
+    if tree_manifest(profile_dir) != profile_after_genesis:
+        raise ReleaseVerificationError("accessibility_overrides_valid mutated profile state")
+    cases_passed.append("accessibility_overrides_valid")
+
+    # 4. Out-of-range --set=accessibility.ui_scale_percent=999 (exit 1, sanitized stderr).
+    _check_case(
+        "accessibility_scale_invalid",
+        runner,
+        launcher,
+        unrelated_dir,
+        ["--set=accessibility.ui_scale_percent=999", "--frames=0"],
+        env,
+        timeout_seconds,
+        1,
+        "",
+        INVALID_ACCESSIBILITY_STDERR,
+    )
+    if tree_manifest(profile_dir) != profile_after_genesis:
+        raise ReleaseVerificationError("accessibility_scale_invalid mutated profile state")
+    cases_passed.append("accessibility_scale_invalid")
+
+    # 5. Isolated --input-profile=<isolated>/input_bindings.cfg --frames=0 (exit 0).
+    isolated_input_cfg = input_profile_dir / "input_bindings.cfg"
+    isolated_input_cfg.write_text(
+        "move_forward.primary=key:W\ngamepad.deadzone_percent=15\n",
+        encoding="ascii",
+        newline="\n",
+    )
+    _check_case(
+        "isolated_input_profile",
+        runner,
+        launcher,
+        unrelated_dir,
+        [f"--input-profile={isolated_input_cfg}", "--frames=0"],
+        env,
+        timeout_seconds,
+        0,
+        ZERO_FRAME_STDOUT,
+        "",
+    )
+    if tree_manifest(profile_dir) != profile_after_genesis:
+        raise ReleaseVerificationError("isolated_input_profile mutated profile state")
+    if tree_manifest(package_root) != package_before:
+        raise ReleaseVerificationError("package tree mutated during verification")
+    if tree_manifest(unrelated_dir) != unrelated_before:
+        raise ReleaseVerificationError("unrelated directory mutated during verification")
+    cases_passed.append("isolated_input_profile")
+
+    if with_gpu_smoke:
+        gpu_smoke_ok = run_gpu_smoke(
+            executable, smoke_out_dir, env, timeout_seconds, gpu_driver=gpu_driver
+        )
+        cases_passed.append("gpu_smoke")
+
+    return VerificationReport(
+        ok=True,
+        package_root=package_root.name,
+        sha256_verified=sha256_verified,
+        entries_verified=entry_count,
+        cases_passed=cases_passed,
+        gpu_smoke_ok=gpu_smoke_ok,
+        errors=[],
+    )
+
+
 def verify_release_archive(
     zip_path: Path,
     sidecar_path: Path | None = None,
@@ -428,172 +681,85 @@ def verify_release_archive(
     resolved_sidecar = sidecar_path if sidecar_path is not None else Path(str(zip_path) + ".sha256")
     verify_sha256_sidecar(zip_path, resolved_sidecar)
 
-    cases_passed: list[str] = []
-    gpu_smoke_ok: bool | None = None
-
     with tempfile.TemporaryDirectory(prefix="openomega_clean_release_") as tmp_name:
         tmp_root = Path(tmp_name)
         extract_dir = tmp_root / "extract"
-        unrelated_dir = tmp_root / "unrelated"
-        profile_dir = tmp_root / "profile"
-        input_profile_dir = tmp_root / "input_profile"
-        smoke_out_dir = tmp_root / "smoke_out"
-        for directory in (
-            extract_dir,
-            unrelated_dir,
-            profile_dir / "LocalAppData",
-            profile_dir / "AppData",
-            profile_dir / "Temp",
-            input_profile_dir,
-            smoke_out_dir,
-        ):
-            directory.mkdir(parents=True, exist_ok=True)
+        extract_dir.mkdir(parents=True, exist_ok=True)
 
         package_root, entry_count = verify_and_extract_zip(zip_path, extract_dir)
         launcher = package_root / "launch-openomega.cmd"
         extracted_exe = package_root / "openomega.exe"
 
-        package_before = tree_manifest(package_root)
-        unrelated_before = tree_manifest(unrelated_dir)
-        env = env_builder(profile_dir)
-
-        # 1. Zero-frame genesis + clean exit (no lingering sentinels).
-        _check_case(
-            "zero_frames_genesis",
-            runner,
+        return _verify_unpacked_package(
+            package_root,
             launcher,
-            unrelated_dir,
-            ["--frames=0"],
-            env,
-            timeout_seconds,
-            0,
-            ZERO_FRAME_STDOUT,
-            "",
-        )
-        assert_native_save_genesis(profile_dir)
-        if tree_manifest(package_root) != package_before:
-            raise ReleaseVerificationError("zero_frames_genesis mutated extracted package")
-        if tree_manifest(unrelated_dir) != unrelated_before:
-            raise ReleaseVerificationError("zero_frames_genesis mutated unrelated working dir")
-        profile_after_genesis = tree_manifest(profile_dir)
-        cases_passed.append("zero_frames_genesis")
-
-        # 2. Zero-frame native persistence reopen (zero mutation).
-        _check_case(
-            "zero_frames_reopen",
-            runner,
-            launcher,
-            unrelated_dir,
-            ["--frames=0"],
-            env,
-            timeout_seconds,
-            0,
-            ZERO_FRAME_STDOUT,
-            "",
-        )
-        if tree_manifest(profile_dir) != profile_after_genesis:
-            raise ReleaseVerificationError("zero_frames_reopen mutated profile state")
-        cases_passed.append("zero_frames_reopen")
-
-        # 3. Valid --set=accessibility.* overrides (exit 0, zero save mutation).
-        _check_case(
-            "accessibility_overrides_valid",
-            runner,
-            launcher,
-            unrelated_dir,
-            [
-                "--set=accessibility.high_contrast_hud=true",
-                "--set=accessibility.ui_scale_percent=125",
-                "--set=accessibility.toggle_aim=true",
-                "--set=accessibility.audio_cue_captions=true",
-                "--frames=0",
-            ],
-            env,
-            timeout_seconds,
-            0,
-            ZERO_FRAME_STDOUT,
-            "",
-        )
-        if tree_manifest(profile_dir) != profile_after_genesis:
-            raise ReleaseVerificationError("accessibility_overrides_valid mutated profile state")
-        cases_passed.append("accessibility_overrides_valid")
-
-        # 4. Out-of-range --set=accessibility.ui_scale_percent=999 (exit 1, sanitized stderr).
-        _check_case(
-            "accessibility_scale_invalid",
-            runner,
-            launcher,
-            unrelated_dir,
-            ["--set=accessibility.ui_scale_percent=999", "--frames=0"],
-            env,
-            timeout_seconds,
-            1,
-            "",
-            INVALID_ACCESSIBILITY_STDERR,
-        )
-        if tree_manifest(profile_dir) != profile_after_genesis:
-            raise ReleaseVerificationError("accessibility_scale_invalid mutated profile state")
-        cases_passed.append("accessibility_scale_invalid")
-
-        # 5. Isolated --input-profile=<isolated>/input_bindings.cfg --frames=0 (exit 0).
-        isolated_input_cfg = input_profile_dir / "input_bindings.cfg"
-        isolated_input_cfg.write_text(
-            "move_forward.primary=key:W\ngamepad.deadzone_percent=15\n",
-            encoding="ascii",
-            newline="\n",
-        )
-        _check_case(
-            "isolated_input_profile",
-            runner,
-            launcher,
-            unrelated_dir,
-            [f"--input-profile={isolated_input_cfg}", "--frames=0"],
-            env,
-            timeout_seconds,
-            0,
-            ZERO_FRAME_STDOUT,
-            "",
-        )
-        if tree_manifest(profile_dir) != profile_after_genesis:
-            raise ReleaseVerificationError("isolated_input_profile mutated profile state")
-        if tree_manifest(package_root) != package_before:
-            raise ReleaseVerificationError("package tree mutated during verification")
-        if tree_manifest(unrelated_dir) != unrelated_before:
-            raise ReleaseVerificationError("unrelated directory mutated during verification")
-        cases_passed.append("isolated_input_profile")
-
-        if with_gpu_smoke:
-            gpu_smoke_ok = run_gpu_smoke(
-                extracted_exe, smoke_out_dir, env, timeout_seconds, gpu_driver=gpu_driver
-            )
-            cases_passed.append("gpu_smoke")
-
-        return VerificationReport(
-            ok=True,
-            package_root=package_root.name,
+            extracted_exe,
+            entry_count=entry_count,
             sha256_verified=True,
-            entries_verified=entry_count,
-            cases_passed=cases_passed,
-            gpu_smoke_ok=gpu_smoke_ok,
-            errors=[],
+            tmp_root=tmp_root,
+            with_gpu_smoke=with_gpu_smoke,
+            gpu_driver=gpu_driver,
+            timeout_seconds=timeout_seconds,
+            runner=runner,
+            env_builder=env_builder,
+        )
+
+
+def verify_install_tree(
+    install_tree: Path,
+    *,
+    with_gpu_smoke: bool = False,
+    gpu_driver: str = "direct3d12",
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    runner: LauncherRunner = default_launcher_runner,
+    env_builder: Callable[[Path], dict[str, str]] = build_clean_machine_env,
+) -> VerificationReport:
+    if not (1.0 <= timeout_seconds <= MAX_TIMEOUT_SECONDS):
+        raise ReleaseVerificationError("timeout must be in [1, 120] seconds")
+
+    package_root, launcher, executable, entry_count = inspect_install_tree(install_tree)
+
+    with tempfile.TemporaryDirectory(prefix="openomega_clean_tree_") as tmp_name:
+        tmp_root = Path(tmp_name)
+        return _verify_unpacked_package(
+            package_root,
+            launcher,
+            executable,
+            entry_count=entry_count,
+            sha256_verified=False,
+            tmp_root=tmp_root,
+            with_gpu_smoke=with_gpu_smoke,
+            gpu_driver=gpu_driver,
+            timeout_seconds=timeout_seconds,
+            runner=runner,
+            env_builder=env_builder,
         )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify OpenOmega Windows portable release ZIP in an isolated environment."
+        description=(
+            "Verify an OpenOmega portable ZIP archive or unpacked Windows/Linux "
+            "install tree in an isolated clean-machine environment."
+        )
     )
-    parser.add_argument("--zip", required=True, type=Path, help="Path to portable ZIP archive.")
+    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument("--zip", type=Path, help="Path to portable ZIP archive.")
+    source_group.add_argument(
+        "--install-tree",
+        type=Path,
+        help="Path to an unpacked Windows or Linux portable install tree.",
+    )
     parser.add_argument(
         "--sha256",
         default=None,
         type=Path,
-        help="Optional path to .zip.sha256 sidecar (defaults to <zip>.sha256).",
+        help="Optional path to .zip.sha256 sidecar (valid with --zip only).",
     )
     parser.add_argument(
         "--with-gpu-smoke",
         action="store_true",
-        help="Also run tools/launch_openomega_smoke.py (menu + sandbox) on extracted openomega.exe.",
+        help="Also run tools/launch_openomega_smoke.py (menu + sandbox) on the package binary.",
     )
     parser.add_argument(
         "--gpu-driver",
@@ -608,18 +774,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    package_label = args.zip.stem if args.zip is not None else args.install_tree.name
+
     try:
-        report = verify_release_archive(
-            args.zip,
-            args.sha256,
-            with_gpu_smoke=args.with_gpu_smoke,
-            gpu_driver=args.gpu_driver,
-            timeout_seconds=args.timeout,
-        )
+        if args.install_tree is not None:
+            if args.sha256 is not None:
+                raise ReleaseVerificationError("--sha256 is only valid with --zip")
+            report = verify_install_tree(
+                args.install_tree,
+                with_gpu_smoke=args.with_gpu_smoke,
+                gpu_driver=args.gpu_driver,
+                timeout_seconds=args.timeout,
+            )
+        else:
+            report = verify_release_archive(
+                args.zip,
+                args.sha256,
+                with_gpu_smoke=args.with_gpu_smoke,
+                gpu_driver=args.gpu_driver,
+                timeout_seconds=args.timeout,
+            )
     except ReleaseVerificationError as exc:
         failure = VerificationReport(
             ok=False,
-            package_root=args.zip.stem,
+            package_root=package_label,
             sha256_verified=False,
             entries_verified=0,
             cases_passed=[],

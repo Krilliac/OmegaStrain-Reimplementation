@@ -620,8 +620,9 @@ fail closed without echoing raw input.
 | `accessibility.toggle_aim` | `true` / `false` | `false` | Toggles aim on key/button press instead of requiring a continuous hold |
 | `accessibility.toggle_crouch` | `true` / `false` | `false` | Toggles crouch on key/button press instead of requiring a continuous hold |
 | `accessibility.toggle_sprint` | `true` / `false` | `false` | Toggles sprint on key/button press instead of requiring a continuous hold |
-| `accessibility.audio_cue_captions` | `true` / `false` | `false` | Shows short HUD audio cue badges (`SFX:FIRE`, `SFX:HIT`, `SFX:ALERT`, `SFX:CLIP`) when gameplay or inspector cues trigger |
+| `accessibility.audio_cue_captions` | `true` / `false` | `false` | Shows short HUD badges (`SFX:FIRE`, `SFX:HIT`, `SFX:ALERT`, `SFX:CLIP`) and a timed bottom-center 448×16 caption strip prioritized by urgency (`Objective` > `Alert` > `Action`) for weapon fire, reload, target hit, hostile alert, checkpoint save/load, and objective updates |
 
 Active toggle latches reset cleanly on window focus loss, opening the F2
 controls or level details overlay, switching camera/inspection views, or player
-incapacitation.
+incapacitation. When `accessibility.audio_cue_captions` is `false` (default) or
+all active cues expire, the bottom caption strip releases its GPU texture.

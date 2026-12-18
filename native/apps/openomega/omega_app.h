@@ -61,6 +61,7 @@
 #include "omega/runtime/render_draw_list.h"
 #include "omega/runtime/render_frame_packet.h"
 #include "omega/runtime/render_mesh_draw_list.h"
+#include "omega/runtime/subtitle_queue.h"
 #include "omega/runtime/render_texture.h"
 #include "omega/runtime/runtime_settings.h"
 #include "omega/runtime/scene_transform.h"
@@ -1365,6 +1366,19 @@ private:
         bool dirty = true;
     };
 
+    // Allocated lazily ONLY while audio_cue_captions is enabled and
+    // subtitle_queue is non-empty (0 startup GPU overhead; released immediately
+    // on expiry, disable, or teardown). Never touches hud_pixels 448x64 atlas.
+    struct CaptionStripState final
+    {
+        std::vector<std::byte> pixels;
+        runtime::RenderTextureHandle texture{};
+        std::string last_line{};
+        runtime::SubtitlePriority last_priority = runtime::SubtitlePriority::Action;
+        bool last_high_contrast = false;
+        std::uint32_t last_ui_scale_percent = runtime::kDefaultAccessibilityUiScalePercent;
+    };
+
     // Heap-owned telemetry, canonical-viewer HUD scratch, briefing-room session,
     // and interactive-controls editor state. Indirection keeps FrameTimeTracker
     // and panel models out of OmegaApp value/expected stack storage; allocated
@@ -1379,6 +1393,9 @@ private:
         InteractiveControlsEditor controls_editor{};
         std::unique_ptr<PcControlsPanel> pc_controls;
         std::unique_ptr<PcMpLobbyPanel> pc_mp_lobby;
+        runtime::SubtitleQueue subtitle_queue{};
+        std::unique_ptr<CaptionStripState> caption_strip;
+        runtime::RenderDrawList caption_overlay_draw_list{};
         std::optional<std::filesystem::path> resolved_input_profile_path{};
         std::optional<std::filesystem::path> resolved_runtime_config_path{};
         // Heap-owned per-frame packet scratch allocated once at startup so
@@ -1603,6 +1620,12 @@ private:
     void ClosePcControls() noexcept;
     void ApplyAccessibilitySettingsLive(
         const runtime::AccessibilitySettings& next) noexcept;
+    void PushAccessibilityCaption(
+        runtime::SubtitlePriority priority, std::string_view speaker,
+        std::string_view text,
+        std::uint32_t duration_ms = runtime::SubtitleQueue::kDefaultDurationMs) noexcept;
+    void RefreshCaptionStrip() noexcept;
+    void ReleaseCaptionStrip() noexcept;
     [[nodiscard]] bool RefreshPcMpLobby();
     void HandlePcMpLobby(const InputPumpResult& events);
     void TickPcMpLobby(double dt_seconds);
