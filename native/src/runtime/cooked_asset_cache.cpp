@@ -32,6 +32,7 @@ namespace
     case asset::CookedChunkKind::Model:
     case asset::CookedChunkKind::AnimationClip:
     case asset::CookedChunkKind::SceneManifest:
+    case asset::CookedChunkKind::UiLayout:
         return true;
     }
     return false;
@@ -919,6 +920,96 @@ namespace
                 return std::unexpected(CookedCacheError{
                     .code = CookedCacheErrorCode::InvalidSemanticData,
                     .message = "scene manifest waypoint is invalid",
+                });
+            }
+        }
+        return total_bytes;
+    }
+
+    if (const auto* ui = std::get_if<asset::CookedUiLayoutIR>(&chunk.payload))
+    {
+        auto valid_ascii = [](const std::string_view s, const bool allow_empty) noexcept {
+            if (!allow_empty && s.empty())
+                return false;
+            for (const char ch : s)
+            {
+                const auto b = static_cast<unsigned char>(ch);
+                if (b < 0x20U || b > 0x7EU)
+                    return false;
+            }
+            return true;
+        };
+        if (ui->layout_name.size() > static_cast<std::size_t>(limits.maximum_string_bytes))
+        {
+            return std::unexpected(CookedCacheError{
+                .code = CookedCacheErrorCode::BudgetExceeded,
+                .message = "ui layout name exceeds string budget",
+            });
+        }
+        if (!valid_ascii(ui->layout_name, false) || ui->canvas_width == 0U ||
+            ui->canvas_height == 0U ||
+            ui->canvas_width > asset::kCookedUiLayoutMaxCanvasDimension ||
+            ui->canvas_height > asset::kCookedUiLayoutMaxCanvasDimension)
+        {
+            return std::unexpected(CookedCacheError{
+                .code = CookedCacheErrorCode::InvalidSemanticData,
+                .message = "ui layout header fields are invalid",
+            });
+        }
+        const std::size_t max_elements = std::min<std::size_t>(
+            asset::kCookedUiLayoutMaxElements, limits.maximum_elements_per_vector);
+        if (ui->elements.size() > max_elements ||
+            !add_vec_bytes(ui->elements.size(), sizeof(asset::CookedUiElementIR)) ||
+            !CheckedAddU64(total_bytes, static_cast<std::uint64_t>(ui->layout_name.size()),
+                           total_bytes))
+        {
+            return std::unexpected(CookedCacheError{
+                .code = CookedCacheErrorCode::BudgetExceeded,
+                .message = "ui layout exceeds element or byte budget",
+            });
+        }
+        std::vector<std::string_view> seen_ids;
+        seen_ids.reserve(ui->elements.size());
+        for (const asset::CookedUiElementIR& elem : ui->elements)
+        {
+            if (elem.id.size() > static_cast<std::size_t>(limits.maximum_string_bytes) ||
+                elem.label.size() > static_cast<std::size_t>(limits.maximum_string_bytes))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::BudgetExceeded,
+                    .message = "ui layout element string exceeds budget",
+                });
+            }
+            if (!valid_ascii(elem.id, false) || !valid_ascii(elem.label, true) ||
+                !std::isfinite(elem.x) || !std::isfinite(elem.y) ||
+                !std::isfinite(elem.width) || !std::isfinite(elem.height) ||
+                elem.width < 0.0F || elem.height < 0.0F ||
+                std::fabs(elem.x) > asset::kCookedSceneManifestMaxCoordinateAbs ||
+                std::fabs(elem.y) > asset::kCookedSceneManifestMaxCoordinateAbs ||
+                elem.width > asset::kCookedSceneManifestMaxCoordinateAbs ||
+                elem.height > asset::kCookedSceneManifestMaxCoordinateAbs)
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidSemanticData,
+                    .message = "ui layout element fields are invalid",
+                });
+            }
+            const auto it = std::lower_bound(seen_ids.begin(), seen_ids.end(), elem.id);
+            if (it != seen_ids.end() && *it == elem.id)
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::InvalidSemanticData,
+                    .message = "ui layout contains duplicate element id",
+                });
+            }
+            seen_ids.insert(it, elem.id);
+            if (!CheckedAddU64(total_bytes,
+                               static_cast<std::uint64_t>(elem.id.size() + elem.label.size()),
+                               total_bytes))
+            {
+                return std::unexpected(CookedCacheError{
+                    .code = CookedCacheErrorCode::BudgetExceeded,
+                    .message = "ui layout byte accounting overflow",
                 });
             }
         }

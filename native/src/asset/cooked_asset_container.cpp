@@ -87,7 +87,7 @@ static_assert(std::numeric_limits<float>::is_iec559);
 [[nodiscard]] bool IsValidChunkKindByte(const std::uint8_t value) noexcept
 {
     return value >= static_cast<std::uint8_t>(CookedChunkKind::SpatialMesh) &&
-           value <= static_cast<std::uint8_t>(CookedChunkKind::SceneManifest);
+           value <= static_cast<std::uint8_t>(CookedChunkKind::UiLayout);
 }
 
 // ============================================================================
@@ -2155,6 +2155,169 @@ private:
     return manifest;
 }
 
+[[nodiscard]] bool IsPrintableUiAscii(const std::string_view text) noexcept
+{
+    for (const char ch : text)
+    {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20U || byte > 0x7EU)
+            return false;
+    }
+    return true;
+}
+
+[[nodiscard]] std::expected<void, CookedContainerError> EncodeUiLayout(
+    const CookedUiLayoutIR& layout, const CookedContainerLimits& limits, ByteWriter& writer)
+{
+    if (layout.layout_name.empty() || !IsPrintableUiAscii(layout.layout_name) ||
+        layout.canvas_width == 0U || layout.canvas_width > kCookedUiLayoutMaxCanvasDimension ||
+        layout.canvas_height == 0U || layout.canvas_height > kCookedUiLayoutMaxCanvasDimension)
+    {
+        return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+    }
+    const std::uint32_t max_elements =
+        std::min<std::uint32_t>(kCookedUiLayoutMaxElements, limits.maximum_elements_per_vector);
+    if (layout.elements.size() > max_elements)
+        return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
+
+    if (auto ok = writer.WriteString(layout.layout_name, limits.maximum_string_bytes); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = writer.WriteU32(layout.canvas_width); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = writer.WriteU32(layout.canvas_height); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = writer.WriteU32(static_cast<std::uint32_t>(layout.elements.size())); !ok)
+        return std::unexpected(ok.error());
+
+    for (std::size_t i = 0U; i < layout.elements.size(); ++i)
+    {
+        const CookedUiElementIR& el = layout.elements[i];
+        if (el.id.empty() || !IsPrintableUiAscii(el.id) || !IsPrintableUiAscii(el.label))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        for (std::size_t prev = 0U; prev < i; ++prev)
+        {
+            if (layout.elements[prev].id == el.id)
+                return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        }
+        if (!std::isfinite(el.x) || !std::isfinite(el.y) ||
+            !std::isfinite(el.width) || !std::isfinite(el.height))
+        {
+            return std::unexpected(Error(CookedContainerErrorCode::NonFiniteValue));
+        }
+        if (el.width < 0.0F || el.height < 0.0F ||
+            std::fabs(el.x) > kCookedSceneManifestMaxCoordinateAbs ||
+            std::fabs(el.y) > kCookedSceneManifestMaxCoordinateAbs ||
+            el.width > kCookedSceneManifestMaxCoordinateAbs ||
+            el.height > kCookedSceneManifestMaxCoordinateAbs)
+        {
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        }
+
+        if (auto ok = writer.WriteString(el.id, limits.maximum_string_bytes); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = writer.WriteString(el.label, limits.maximum_string_bytes); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = writer.WriteFiniteFloat(el.x); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = writer.WriteFiniteFloat(el.y); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = writer.WriteFiniteFloat(el.width); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = writer.WriteFiniteFloat(el.height); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = writer.WriteU32(el.flags); !ok)
+            return std::unexpected(ok.error());
+    }
+    return {};
+}
+
+[[nodiscard]] std::expected<CookedUiLayoutIR, CookedContainerError> DecodeUiLayout(
+    ByteReader& reader, const CookedContainerLimits& limits)
+{
+    auto name = reader.ReadString(limits.maximum_string_bytes);
+    if (!name)
+        return std::unexpected(name.error());
+    auto canvas_w = reader.ReadU32();
+    auto canvas_h = reader.ReadU32();
+    auto elem_count = reader.ReadU32();
+    if (!canvas_w)
+        return std::unexpected(canvas_w.error());
+    if (!canvas_h)
+        return std::unexpected(canvas_h.error());
+    if (!elem_count)
+        return std::unexpected(elem_count.error());
+
+    if (name->empty() || !IsPrintableUiAscii(*name) ||
+        *canvas_w == 0U || *canvas_w > kCookedUiLayoutMaxCanvasDimension ||
+        *canvas_h == 0U || *canvas_h > kCookedUiLayoutMaxCanvasDimension)
+    {
+        return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+    }
+
+    const std::uint32_t max_elements =
+        std::min<std::uint32_t>(kCookedUiLayoutMaxElements, limits.maximum_elements_per_vector);
+    if (auto ok = CheckVectorReserve(*elem_count, max_elements, reader, 28ULL); !ok)
+        return std::unexpected(ok.error());
+
+    CookedUiLayoutIR layout{};
+    layout.layout_name = std::move(*name);
+    layout.canvas_width = *canvas_w;
+    layout.canvas_height = *canvas_h;
+    layout.elements.reserve(*elem_count);
+
+    for (std::uint32_t i = 0U; i < *elem_count; ++i)
+    {
+        auto id = reader.ReadString(limits.maximum_string_bytes);
+        if (!id)
+            return std::unexpected(id.error());
+        auto label = reader.ReadString(limits.maximum_string_bytes);
+        if (!label)
+            return std::unexpected(label.error());
+        auto x = reader.ReadFiniteFloat();
+        auto y = reader.ReadFiniteFloat();
+        auto w = reader.ReadFiniteFloat();
+        auto h = reader.ReadFiniteFloat();
+        auto flags = reader.ReadU32();
+        if (!x)
+            return std::unexpected(x.error());
+        if (!y)
+            return std::unexpected(y.error());
+        if (!w)
+            return std::unexpected(w.error());
+        if (!h)
+            return std::unexpected(h.error());
+        if (!flags)
+            return std::unexpected(flags.error());
+
+        if (id->empty() || !IsPrintableUiAscii(*id) || !IsPrintableUiAscii(*label))
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        for (const CookedUiElementIR& prev : layout.elements)
+        {
+            if (prev.id == *id)
+                return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        }
+        if (*w < 0.0F || *h < 0.0F ||
+            std::fabs(*x) > kCookedSceneManifestMaxCoordinateAbs ||
+            std::fabs(*y) > kCookedSceneManifestMaxCoordinateAbs ||
+            *w > kCookedSceneManifestMaxCoordinateAbs ||
+            *h > kCookedSceneManifestMaxCoordinateAbs)
+        {
+            return std::unexpected(Error(CookedContainerErrorCode::InvalidSemanticData));
+        }
+
+        layout.elements.push_back(CookedUiElementIR{
+            .id = std::move(*id),
+            .label = std::move(*label),
+            .x = *x,
+            .y = *y,
+            .width = *w,
+            .height = *h,
+            .flags = *flags,
+        });
+    }
+    return layout;
+}
+
 [[nodiscard]] std::expected<std::vector<std::byte>, CookedContainerError> EncodeChunkPayload(
     const CookedChunkPayload& payload, const CookedContainerLimits& limits)
 {
@@ -2176,6 +2339,8 @@ private:
                 return EncodeAnimationClip(value, limits, writer);
             else if constexpr (std::is_same_v<T, CookedSceneManifestIR>)
                 return EncodeSceneManifest(value, limits, writer);
+            else if constexpr (std::is_same_v<T, CookedUiLayoutIR>)
+                return EncodeUiLayout(value, limits, writer);
         },
         payload);
     if (!status)
@@ -2245,6 +2410,14 @@ private:
         if (!manifest)
             return std::unexpected(manifest.error());
         decoded = std::move(*manifest);
+        break;
+    }
+    case CookedChunkKind::UiLayout:
+    {
+        auto ui_layout = DecodeUiLayout(reader, limits);
+        if (!ui_layout)
+            return std::unexpected(ui_layout.error());
+        decoded = std::move(*ui_layout);
         break;
     }
     default:
@@ -2394,8 +2567,13 @@ std::expected<std::vector<std::byte>, CookedContainerError> SerializeCookedPacka
     }
 }
 
-std::expected<CookedAssetPackage, CookedContainerError> DeserializeCookedPackage(
-    const std::span<const std::byte> bytes, const CookedContainerLimits& limits)
+namespace
+{
+[[nodiscard]] std::expected<CookedPackageMigrationResult, CookedContainerError>
+DeserializeCookedPackageInternal(
+    const std::span<const std::byte> bytes,
+    const CookedContainerLimits& limits,
+    const bool allow_migration)
 {
     if (!ValidateLimits(limits))
         return std::unexpected(Error(CookedContainerErrorCode::InvalidLimits));
@@ -2414,8 +2592,18 @@ std::expected<CookedAssetPackage, CookedContainerError> DeserializeCookedPackage
     auto version = reader.ReadU32();
     if (!version)
         return std::unexpected(version.error());
-    if (*version != kCookedContainerFormatVersion)
+    if (allow_migration)
+    {
+        if (*version < kCookedContainerFormatVersion ||
+            *version > kCookedContainerMaxMigratableVersion)
+        {
+            return std::unexpected(Error(CookedContainerErrorCode::UnsupportedVersion));
+        }
+    }
+    else if (*version != kCookedContainerFormatVersion)
+    {
         return std::unexpected(Error(CookedContainerErrorCode::UnsupportedVersion));
+    }
 
     auto flags = reader.ReadU32();
     if (!flags)
@@ -2447,7 +2635,7 @@ std::expected<CookedAssetPackage, CookedContainerError> DeserializeCookedPackage
     {
         struct DirectoryEntry
         {
-            CookedChunkKind kind = CookedChunkKind::SpatialMesh;
+            std::uint8_t kind_byte = 0U;
             std::string key;
             std::uint64_t offset = 0U;
             std::uint64_t size = 0U;
@@ -2466,7 +2654,13 @@ std::expected<CookedAssetPackage, CookedContainerError> DeserializeCookedPackage
             if (!kind_byte)
                 return std::unexpected(kind_byte.error());
             if (!IsValidChunkKindByte(*kind_byte))
-                return std::unexpected(Error(CookedContainerErrorCode::InvalidChunkKind));
+            {
+                if (!allow_migration ||
+                    *kind_byte <= static_cast<std::uint8_t>(CookedChunkKind::UiLayout))
+                {
+                    return std::unexpected(Error(CookedContainerErrorCode::InvalidChunkKind));
+                }
+            }
 
             auto key = reader.ReadString(limits.maximum_string_bytes);
             if (!key)
@@ -2481,12 +2675,11 @@ std::expected<CookedAssetPackage, CookedContainerError> DeserializeCookedPackage
             if (!payload_size)
                 return std::unexpected(payload_size.error());
 
-            const auto kind = static_cast<CookedChunkKind>(*kind_byte);
             if (!directory.empty())
             {
                 const DirectoryEntry& prev = directory.back();
-                const auto prev_kind = static_cast<std::uint8_t>(prev.kind);
-                const auto curr_kind = static_cast<std::uint8_t>(kind);
+                const std::uint8_t prev_kind = prev.kind_byte;
+                const std::uint8_t curr_kind = *kind_byte;
                 if (prev_kind == curr_kind && prev.key == *key)
                     return std::unexpected(Error(CookedContainerErrorCode::DuplicateChunkKey));
                 if (curr_kind < prev_kind || (curr_kind == prev_kind && *key < prev.key))
@@ -2494,7 +2687,7 @@ std::expected<CookedAssetPackage, CookedContainerError> DeserializeCookedPackage
             }
 
             directory.push_back(DirectoryEntry{
-                .kind = kind,
+                .kind_byte = *kind_byte,
                 .key = std::move(*key),
                 .offset = *payload_offset,
                 .size = *payload_size,
@@ -2520,27 +2713,54 @@ std::expected<CookedAssetPackage, CookedContainerError> DeserializeCookedPackage
         if (expected_offset != payload_section_size)
             return std::unexpected(Error(CookedContainerErrorCode::TrailingBytes));
 
-        CookedAssetPackage package;
-        package.chunks.reserve(directory.size());
+        CookedPackageMigrationResult result{};
+        result.source_version = *version;
+        result.package.chunks.reserve(directory.size());
         for (DirectoryEntry& entry : directory)
         {
+            if (!IsValidChunkKindByte(entry.kind_byte))
+            {
+                ++result.skipped_unknown_chunks;
+                continue;
+            }
             const auto slice = payload_section.subspan(
                 static_cast<std::size_t>(entry.offset),
                 static_cast<std::size_t>(entry.size));
-            auto decoded = DecodeChunkPayload(entry.kind, slice, limits);
+            auto decoded = DecodeChunkPayload(
+                static_cast<CookedChunkKind>(entry.kind_byte), slice, limits);
             if (!decoded)
                 return std::unexpected(decoded.error());
-            package.chunks.push_back(CookedAssetChunk{
+            result.package.chunks.push_back(CookedAssetChunk{
                 .key = std::move(entry.key),
                 .payload = std::move(*decoded),
             });
         }
-        return package;
+        result.migrated =
+            (result.source_version != kCookedContainerFormatVersion) ||
+            (result.skipped_unknown_chunks > 0U);
+        return result;
     }
     catch (const std::bad_alloc&)
     {
         return std::unexpected(Error(CookedContainerErrorCode::BudgetExceeded));
     }
+}
+} // namespace
+
+std::expected<CookedAssetPackage, CookedContainerError> DeserializeCookedPackage(
+    const std::span<const std::byte> bytes, const CookedContainerLimits& limits)
+{
+    auto decoded = DeserializeCookedPackageInternal(bytes, limits, false);
+    if (!decoded)
+        return std::unexpected(decoded.error());
+    return std::move(decoded->package);
+}
+
+std::expected<CookedPackageMigrationResult, CookedContainerError>
+DeserializeCookedPackageWithMigration(
+    const std::span<const std::byte> bytes, const CookedContainerLimits& limits)
+{
+    return DeserializeCookedPackageInternal(bytes, limits, true);
 }
 
 std::expected<void, CookedContainerError> WriteCookedPackageAtomic(

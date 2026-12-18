@@ -542,6 +542,7 @@ endif()
 add_executable(omega_tool
     native/apps/omega_tool/asset_commands.cpp
     native/apps/omega_tool/asset_recon_commands.cpp
+    native/apps/omega_tool/compat_diff_commands.cpp
     native/apps/omega_tool/front_end_screen_survey_commands.cpp
     native/apps/omega_tool/front_end_screen_survey_report.cpp
     native/apps/omega_tool/frontend_envelope_commands.cpp
@@ -552,6 +553,7 @@ add_executable(omega_tool
 )
 target_link_libraries(omega_tool PRIVATE
     omega_core
+    omega_ps2_compat
     omega_retail_formats
     omega_content
     omega_runtime
@@ -3428,6 +3430,31 @@ if(BUILD_TESTING)
     add_test(NAME omega_asset_metadata_verify_tree_tests
         COMMAND omega_asset_metadata_verify_tree_tests)
     set_tests_properties(omega_asset_metadata_verify_tree_tests PROPERTIES
+        TIMEOUT 30
+    )
+
+    add_executable(omega_tool_compat_diff_tests
+        native/tests/omega_tool_compat_diff_tests.cpp
+        native/apps/omega_tool/compat_diff_commands.cpp
+    )
+    target_include_directories(omega_tool_compat_diff_tests PRIVATE
+        native/apps/omega_tool
+    )
+    target_link_libraries(omega_tool_compat_diff_tests PRIVATE
+        omega_core
+        omega_ps2_compat
+    )
+    target_compile_features(omega_tool_compat_diff_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(omega_tool_compat_diff_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(omega_tool_compat_diff_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME omega_tool_compat_diff_tests
+        COMMAND omega_tool_compat_diff_tests)
+    set_tests_properties(omega_tool_compat_diff_tests PROPERTIES
         TIMEOUT 30
     )
 

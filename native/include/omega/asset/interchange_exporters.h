@@ -1,6 +1,7 @@
 #pragma once
 
 #include "omega/asset/audio_ir.h"
+#include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/material_catalog_ir.h"
 #include "omega/asset/model_ir.h"
 #include "omega/asset/spatial_mesh_ir.h"
@@ -41,6 +42,9 @@ inline constexpr std::uint32_t kGlbImportHardMaxTriangles = 131'072U;
 inline constexpr float kGlbImportHardMaxCoordinateAbs = 1.0e6F;
 inline constexpr std::uint32_t kGlbImportHardMaxPrimitives = 256U;
 inline constexpr std::uint32_t kGlbImportHardMaxTextureDimension = 4096U;
+inline constexpr std::uint32_t kGlbSkinnedHardMaxJoints = 256U;
+inline constexpr std::uint32_t kGlbSkinnedHardMaxAnimations = 32U;
+inline constexpr std::uint32_t kGlbSkinnedHardMaxKeyframesPerTrack = 4096U;
 
 struct GlbImportLimits final
 {
@@ -163,6 +167,28 @@ struct ImportedTexturedGlbModel final
     [[nodiscard]] bool operator==(const ImportedTexturedGlbModel&) const = default;
 };
 
+// Input payload for exporting a skinned skeletal ModelIR and optional keyframe
+// animation clips into a self-contained glTF 2.0 binary (.glb).
+struct SkinnedModelGlbInput final
+{
+    ModelIR model;
+    std::vector<CookedAnimationClipIR> animations;
+
+    [[nodiscard]] bool operator==(const SkinnedModelGlbInput&) const = default;
+};
+
+// Fully owned result of importing a skeletal/skinned glTF 2.0 binary (.glb),
+// including RenderMeshIR geometry, optional SkeletonIR + per-vertex
+// SkinInfluenceIR table, and bounded TRS CookedAnimationClipIR clips.
+struct ImportedSkinnedGlbModel final
+{
+    ModelIR model;
+    std::vector<CookedAnimationClipIR> animations;
+    bool has_skin = false;
+
+    [[nodiscard]] bool operator==(const ImportedSkinnedGlbModel&) const = default;
+};
+
 // [any thread; reentrant] Exports a canonical SpatialMeshIR into a self-contained glTF 2.0
 // binary (.glb) with finite POSITION bounds and flat triangle indices. Zero external URIs.
 // Rejects empty meshes, non-finite coordinates, out-of-range vertex indices, and budget
@@ -227,6 +253,26 @@ struct ImportedTexturedGlbModel final
 // out-of-bounds image bufferViews, corrupt PNG CRC-32/Adler-32/framing,
 // non-triangle primitive modes, and oversized budgets prior to allocation.
 [[nodiscard]] InterchangeResult<ImportedTexturedGlbModel> ImportTexturedModelFromGlb(
+    std::span<const std::byte> glb_bytes,
+    const GlbImportLimits& limits = {}) noexcept;
+
+// [any thread; reentrant] Exports a canonical ModelIR (geometry, optional
+// SkeletonIR hierarchy, optional per-vertex SkinInfluenceIR table) and optional
+// CookedAnimationClipIR clips into a self-contained glTF 2.0 binary (.glb) with
+// nodes, skins (joints + inverseBindMatrices), JOINTS_0/WEIGHTS_0 attributes,
+// and TRS animations. Zero external URIs. Rejects invalid hierarchies, singular
+// bind matrices, out-of-range joint indices, unnormalized quaternions, non-finite
+// values, and budget overflows.
+[[nodiscard]] InterchangeResult<std::vector<std::byte>> ExportSkinnedModelToGlb(
+    const SkinnedModelGlbInput& input, const ExportLimits& limits = {}) noexcept;
+
+// [any thread; reentrant] Imports a self-contained glTF 2.0 binary (.glb) with
+// optional skin (nodes hierarchy + skins[0] + JOINTS_0/WEIGHTS_0 +
+// inverseBindMatrices) and bounded TRS animations into an owned
+// ImportedSkinnedGlbModel. Rejects cyclic node graphs, out-of-range joint
+// indices, unnormalized quaternions, non-finite weights/matrices, external URIs,
+// and budget overruns.
+[[nodiscard]] InterchangeResult<ImportedSkinnedGlbModel> ImportSkinnedModelFromGlb(
     std::span<const std::byte> glb_bytes,
     const GlbImportLimits& limits = {}) noexcept;
 

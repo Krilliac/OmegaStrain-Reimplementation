@@ -49,6 +49,7 @@ struct ChunkKindCounts final
     std::uint64_t model = 0U;
     std::uint64_t animation_clip = 0U;
     std::uint64_t scene_manifest = 0U;
+    std::uint64_t ui_layout = 0U;
     std::uint64_t other = 0U;
 };
 
@@ -214,6 +215,8 @@ struct ChunkKindCounts final
         return "animation_clip";
     case asset::CookedChunkKind::SceneManifest:
         return "scene_manifest";
+    case asset::CookedChunkKind::UiLayout:
+        return "ui_layout";
     }
     return "other";
 }
@@ -288,6 +291,9 @@ void TallyChunkKind(const asset::CookedChunkPayload& payload, ChunkKindCounts& c
     case asset::CookedChunkKind::SceneManifest:
         ++counts.scene_manifest;
         return;
+    case asset::CookedChunkKind::UiLayout:
+        ++counts.ui_layout;
+        return;
     }
     ++counts.other;
 }
@@ -301,6 +307,7 @@ void WriteChunkCountsJson(std::ostringstream& oss, const ChunkKindCounts& counts
         << ",\"model\":" << counts.model
         << ",\"animation_clip\":" << counts.animation_clip
         << ",\"scene_manifest\":" << counts.scene_manifest
+        << ",\"ui_layout\":" << counts.ui_layout
         << ",\"other\":" << counts.other << '}';
 }
 
@@ -428,6 +435,18 @@ void WriteChunkCountsJson(std::ostringstream& oss, const ChunkKindCounts& counts
                             SaturatingMul(patrol.waypoints.size(), 12ULL)));
                 }
                 total = SaturatingAdd(total, SaturatingMul(value.waypoints.size(), 12ULL));
+                return total;
+            }
+            else if constexpr (std::is_same_v<T, asset::CookedUiLayoutIR>)
+            {
+                std::uint64_t total = SaturatingAdd(16ULL, value.layout_name.size());
+                for (const asset::CookedUiElementIR& elem : value.elements)
+                {
+                    total = SaturatingAdd(
+                        total,
+                        SaturatingAdd(
+                            25ULL, SaturatingAdd(elem.id.size(), elem.label.size())));
+                }
                 return total;
             }
             else
@@ -1616,6 +1635,28 @@ void PrintUsage(std::ostream& out)
         });
     }
 
+    auto skinned = asset::ImportSkinnedModelFromGlb(*raw_bytes, glb_limits);
+    if (!skinned)
+    {
+        err << "omega_assetc: glb skin/animation import failed ("
+            << asset::InterchangeExportErrorCodeName(skinned.error().code) << ")\n";
+        return kExitValidationFailed;
+    }
+    if (skinned->has_skin || !skinned->animations.empty())
+    {
+        package.chunks.push_back(asset::CookedAssetChunk{
+            .key = "glb/model",
+            .payload = std::move(skinned->model),
+        });
+        for (std::size_t ai = 0U; ai < skinned->animations.size(); ++ai)
+        {
+            package.chunks.push_back(asset::CookedAssetChunk{
+                .key = "glb/anim_" + std::to_string(ai),
+                .payload = std::move(skinned->animations[ai]),
+            });
+        }
+    }
+
     const asset::CookedContainerLimits container_limits{};
     const auto serialized = asset::SerializeCookedPackage(package, container_limits);
     if (!serialized)
@@ -2139,7 +2180,10 @@ void PrintUsage(std::ostream& out)
         case asset::CookedChunkKind::Model:
         {
             const auto& model = std::get<asset::ModelIR>(payload);
-            auto glb = asset::ExportModelToGlb(model);
+            auto glb = model.skeleton.has_value()
+                           ? asset::ExportSkinnedModelToGlb(
+                                 asset::SkinnedModelGlbInput{.model = model})
+                           : asset::ExportModelToGlb(model);
             if (!glb)
             {
                 err << "omega_assetc: failed to export model chunk to glb\n";
@@ -2176,6 +2220,7 @@ void PrintUsage(std::ostream& out)
         case asset::CookedChunkKind::TextureStorage:
         case asset::CookedChunkKind::AnimationClip:
         case asset::CookedChunkKind::SceneManifest:
+        case asset::CookedChunkKind::UiLayout:
             ++skipped_chunks;
             break;
         }

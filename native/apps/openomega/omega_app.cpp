@@ -4522,6 +4522,99 @@ OmegaApp::BuildTexturedLevelScenePresentation(
         std::in_place, std::move(presentation)};
 }
 
+std::expected<std::unique_ptr<OmegaApp::DiagnosticScenePresentation>, std::string>
+OmegaApp::BuildCookedNonSandboxPresentation(
+    SdlGpuHost& host, const runtime::CookedSandboxScene& cooked_scene,
+    const LoadedLevelSandboxAssets* const loaded_assets, runtime::LogService* const log)
+{
+    if (cooked_scene.spatial.terrain_cells.empty())
+    {
+        return std::unexpected(
+            std::string{"non-sandbox cooked package contains no renderable spatial meshes"});
+    }
+    auto cooked_assets = std::make_unique<LoadedLevelSandboxAssets>();
+    cooked_assets->active_level_code = "COOKED";
+    try
+    {
+        if (loaded_assets != nullptr && !loaded_assets->environment_textures.empty())
+        {
+            cooked_assets->environment_textures = loaded_assets->environment_textures;
+        }
+        else
+        {
+            const auto checker = BuildSandboxCheckerTexturePixels();
+            SandboxSurface surface{};
+            surface.base.width = kSandboxCheckerTextureSize;
+            surface.base.height = kSandboxCheckerTextureSize;
+            surface.base.rgba8_pixels.resize(checker.size());
+            for (std::size_t i = 0U; i < checker.size(); ++i)
+                surface.base.rgba8_pixels[i] = static_cast<std::uint8_t>(checker[i]);
+            cooked_assets->environment_textures.push_back(std::move(surface));
+        }
+
+        const std::size_t texture_count = cooked_assets->environment_textures.size();
+        const std::size_t cell_limit = std::min<std::size_t>(
+            cooked_scene.spatial.terrain_cells.size(),
+            runtime::kMaximumRenderMeshDrawsPerFrame);
+        for (std::size_t cell_idx = 0U; cell_idx < cell_limit; ++cell_idx)
+        {
+            const asset::SpatialMeshIR& cell = cooked_scene.spatial.terrain_cells[cell_idx];
+            if (cell.vertices.empty() || cell.triangles.empty())
+                continue;
+            std::vector<std::uint32_t> tri_indices;
+            tri_indices.reserve(cell.triangles.size() * 3U);
+            const std::size_t vcount = cell.vertices.size();
+            for (const asset::SpatialTriangleIR& tri : cell.triangles)
+            {
+                const std::uint32_t i0 = tri.vertex_indices[0U];
+                const std::uint32_t i1 = tri.vertex_indices[1U];
+                const std::uint32_t i2 = tri.vertex_indices[2U];
+                if (i0 >= vcount || i1 >= vcount || i2 >= vcount ||
+                    i0 == i1 || i1 == i2 || i2 == i0)
+                {
+                    continue;
+                }
+                tri_indices.push_back(i0);
+                tri_indices.push_back(i1);
+                tri_indices.push_back(i2);
+            }
+            if (tri_indices.empty())
+                continue;
+            auto projected = BuildSandboxBoxProjectedMesh(cell.vertices, tri_indices);
+            if (!projected || projected->positions.empty() || projected->triangle_indices.empty())
+                continue;
+            LoadedLevelSandboxAssets::BatchedVisualMesh batch{};
+            batch.positions = std::move(projected->positions);
+            batch.uvs = std::move(projected->uvs);
+            batch.indices = std::move(projected->triangle_indices);
+            batch.texture_slot = static_cast<std::uint16_t>(
+                cooked_assets->vum_render_batches.size() % texture_count);
+            batch.source_mesh_count = 1U;
+            cooked_assets->vum_render_batches.push_back(std::move(batch));
+        }
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string{"non-sandbox cooked package presentation allocation failed"});
+    }
+    if (cooked_assets->vum_render_batches.empty())
+    {
+        return std::unexpected(
+            std::string{"non-sandbox cooked package produced no valid mesh batches"});
+    }
+    auto built = BuildTexturedLevelScenePresentation(host, *cooked_assets, log);
+    if (!built || *built == nullptr)
+    {
+        return std::unexpected(
+            "non-sandbox cooked package presentation failed: " +
+            (built ? std::string{"empty presentation"} : built.error()));
+    }
+    // Cooked packages use clean diagnostic default atmosphere rather than retail .POP ENV/cutout.
+    (*built)->scene_atmosphere = runtime::RenderSceneAtmosphere{};
+    return built;
+}
+
 float OmegaApp::EffectiveSandboxFollowDistance(
     const Sandbox3DState& sb) noexcept
 {
@@ -7045,15 +7138,17 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         return std::unexpected(
             std::string{"3D sandbox cannot be combined with canonical level viewer"});
     }
-    if (cooked_sandbox_scene && !sandbox_3d)
+    if ((cooked_sandbox_scene || cooked_sandbox_path) &&
+        presentation_mode !=
+            runtime::FrontEndPresentationMode::DeveloperDiagnostics)
     {
         return std::unexpected(
-            std::string{"cooked sandbox scene requires 3D sandbox"});
+            std::string{"cooked package boot requires developer diagnostics"});
     }
-    if (cooked_sandbox_path && !sandbox_3d)
+    if ((cooked_sandbox_scene || cooked_sandbox_path) && canonical_level_view)
     {
         return std::unexpected(
-            std::string{"cooked sandbox path requires 3D sandbox"});
+            std::string{"cooked package cannot be combined with canonical level viewer"});
     }
     if ((mp_host_port.has_value() || mp_join_target.has_value() ||
             mp_player_name.has_value()) &&
@@ -8982,11 +9077,6 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
         log_->Error("startup", error);
         return std::unexpected(error);
     }
-    if (cooked_sandbox_scene && !sandbox_3d_enabled_)
-    {
-        return std::unexpected(
-            std::string{"cooked sandbox scene requires 3D sandbox"});
-    }
     if (cooked_sandbox_scene &&
         (candidate_content.game_data || candidate_content.level_content ||
             candidate_content.level_manifest ||
@@ -9182,6 +9272,59 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
         }
         // 3D sandbox uses its own project-authored 2D HUD strip (overlay_draw_list),
         // never the legacy 2D DiagnosticPlay magenta actor marker overlay.
+        return {};
+    }
+
+    if (!sandbox_3d_enabled_ && !canonical_level_viewer_enabled_ &&
+        cooked_sandbox_scene.has_value())
+    {
+        const runtime::CookedSandboxScene& cooked = *cooked_sandbox_scene;
+        auto loaded_assets = BuildLoadedLevelSandboxAssets(
+            nullptr, &cooked, log_.get(), nullptr, false);
+        auto created_cooked = BuildCookedNonSandboxPresentation(
+            *host_, cooked, loaded_assets.get(), log_.get());
+        if (!created_cooked)
+        {
+            log_->Error("startup", created_cooked.error());
+            return std::unexpected(std::move(created_cooked.error()));
+        }
+        InitializeCookedNonSandboxTacticalRuntime(**created_cooked, cooked);
+        if ((*created_cooked)->tactical_runtime == nullptr)
+        {
+            ReleaseDiagnosticScenePresentation(*created_cooked);
+            const std::string error =
+                "non-sandbox cooked package tactical runtime initialization failed";
+            log_->Error("startup", error);
+            return std::unexpected(error);
+        }
+        if (cooked_sandbox_scene->staged_package.has_value())
+        {
+            if (!cooked_asset_cache_)
+            {
+                if (auto created_cache = runtime::CookedAssetCache::Create())
+                    cooked_asset_cache_.emplace(std::move(*created_cache));
+            }
+            if (cooked_asset_cache_)
+            {
+                auto published = cooked_asset_cache_->PublishPackage(
+                    std::move(*cooked_sandbox_scene->staged_package));
+                if (!published)
+                {
+                    ReleaseDiagnosticScenePresentation(*created_cooked);
+                    const std::string error =
+                        "non-sandbox initial cooked package cache publish [" +
+                        std::string(runtime::CookedCacheErrorCodeName(
+                            published.error().code)) +
+                        "]: " + std::string(published.error().message);
+                    log_->Error("startup", error);
+                    return std::unexpected(error);
+                }
+                (*created_cooked)->tactical_runtime->cooked_cache_generation = *published;
+            }
+        }
+        diagnostic_scene_presentation_ = std::move(*created_cooked);
+        AttachNonSandboxRealtimeAudio();
+        UpgradeInputBindingsForTexturedLevelScene();
         return {};
     }
 
@@ -11612,6 +11755,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             textured_level_scene_active() &&
             diagnostic_scene_presentation_->tactical_runtime != nullptr)
         {
+            if (input_snapshot.WasPressed(kSandboxReloadCookedPackageAction) &&
+                non_sandbox_cooked_active())
+            {
+                auto reloaded = TryReloadCookedNonSandboxPackage();
+                if (!reloaded && log_ != nullptr)
+                    log_->Warning("level_scene", reloaded.error());
+            }
             if (input_snapshot.WasPressed(kSandboxCaptureCheckpointAction))
                 static_cast<void>(CaptureNonSandboxCheckpoint());
             if (input_snapshot.WasPressed(kSandboxRestoreCheckpointAction))
@@ -13845,6 +13995,26 @@ std::size_t OmegaApp::NonSandboxNavLinkedNpcCount() const noexcept
                : 0U;
 }
 
+bool OmegaApp::non_sandbox_cooked_active() const noexcept
+{
+    return textured_level_scene_active() &&
+           diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+           diagnostic_scene_presentation_->tactical_runtime->uses_cooked_package;
+}
+
+std::uint32_t OmegaApp::non_sandbox_cooked_reload_count() const noexcept
+{
+    return non_sandbox_cooked_active()
+               ? diagnostic_scene_presentation_->tactical_runtime->cooked_reload_count
+               : 0U;
+}
+
+std::expected<runtime::CookedGenerationId, std::string>
+OmegaApp::ReloadCookedNonSandboxPackage()
+{
+    return TryReloadCookedNonSandboxPackage();
+}
+
 std::string_view OmegaApp::driver_name() const noexcept
 {
     return host_->driver_name();
@@ -14162,6 +14332,257 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
     }
 }
 
+void OmegaApp::InitializeCookedNonSandboxTacticalRuntime(
+    DiagnosticScenePresentation& presentation,
+    const runtime::CookedSandboxScene& cooked_scene,
+    const std::uint32_t prior_reload_count,
+    const std::uint32_t prior_campaign_saves) noexcept
+{
+    try
+    {
+        auto runtime_state =
+            std::make_unique<DiagnosticScenePresentation::NonSandboxTacticalRuntime>();
+        std::array<float, 3> spawn_position{0.0F, 0.0F, 0.0F};
+        if (cooked_scene.scene_manifest.has_value() &&
+            cooked_scene.scene_manifest->has_spawn &&
+            std::isfinite(cooked_scene.scene_manifest->spawn.x) &&
+            std::isfinite(cooked_scene.scene_manifest->spawn.y) &&
+            std::isfinite(cooked_scene.scene_manifest->spawn.z))
+        {
+            spawn_position = {
+                cooked_scene.scene_manifest->spawn.x,
+                cooked_scene.scene_manifest->spawn.y,
+                cooked_scene.scene_manifest->spawn.z,
+            };
+        }
+        else if (presentation.level_scene_bounds.valid)
+        {
+            spawn_position = {
+                0.5F * (presentation.level_scene_bounds.min.x +
+                        presentation.level_scene_bounds.max.x),
+                0.5F * (presentation.level_scene_bounds.min.y +
+                        presentation.level_scene_bounds.max.y),
+                presentation.level_scene_bounds.min.z,
+            };
+        }
+        runtime_state->session.Initialize(spawn_position);
+        runtime_state->active_level_code = "COOKED";
+        runtime_state->uses_cooked_package = true;
+        runtime_state->cooked_reload_count = prior_reload_count;
+        runtime_state->campaign_progress_saves = prior_campaign_saves;
+
+        auto world = std::make_unique<TacticalMissionWorld>();
+        if (!cooked_scene.spatial.terrain_cells.empty())
+            world->BuildCollisionFromSpatialMeshes(cooked_scene.spatial.terrain_cells);
+
+        std::array<float, 3> infiltrate_point = spawn_position;
+        std::array<float, 3> extract_point{
+            spawn_position[0], spawn_position[1] + 10.0F, spawn_position[2]};
+        if (cooked_scene.scene_manifest.has_value())
+        {
+            const asset::CookedSceneManifestIR& manifest = *cooked_scene.scene_manifest;
+            for (const asset::CookedSceneCoverIR& cover : manifest.covers)
+            {
+                const float dx = cover.maximum.x - cover.minimum.x;
+                const float dy = cover.maximum.y - cover.minimum.y;
+                if (!std::isfinite(dx) || !std::isfinite(dy))
+                    continue;
+                const asset::Float3IR seg_start{
+                    .x = cover.minimum.x, .y = cover.minimum.y, .z = cover.minimum.z};
+                const asset::Float3IR seg_end = (std::fabs(dx) >= std::fabs(dy))
+                    ? asset::Float3IR{.x = cover.maximum.x, .y = cover.minimum.y, .z = cover.minimum.z}
+                    : asset::Float3IR{.x = cover.minimum.x, .y = cover.maximum.y, .z = cover.minimum.z};
+                const asset::Float3IR normal = (std::fabs(dx) >= std::fabs(dy))
+                    ? asset::Float3IR{.x = 0.0F, .y = -1.0F, .z = 0.0F}
+                    : asset::Float3IR{.x = -1.0F, .y = 0.0F, .z = 0.0F};
+                static_cast<void>(world->AddCoverSegment(gameplay::CoverSegment{
+                    .id = static_cast<std::uint32_t>(world->cover_segments().size() + 1U),
+                    .start = seg_start,
+                    .end = seg_end,
+                    .outward_normal = normal,
+                    .height = (cover.height == asset::CookedCoverHeight::High)
+                        ? gameplay::CoverHeight::HighCover
+                        : gameplay::CoverHeight::LowCover,
+                }));
+            }
+            for (const asset::CookedScenePatrolIR& patrol : manifest.patrols)
+            {
+                if (world->npcs().size() >= kMaxMissionNpcs)
+                    break;
+                if (patrol.waypoints.empty())
+                    continue;
+                const asset::Float3IR& wp0 = patrol.waypoints.front();
+                const asset::Float3IR wp1 = (patrol.waypoints.size() >= 2U)
+                    ? patrol.waypoints[1U]
+                    : asset::Float3IR{.x = wp0.x, .y = wp0.y + 8.0F, .z = wp0.z};
+                world->AddPatrolNpc({wp0.x, wp0.y, wp0.z}, {wp1.x, wp1.y, wp1.z}, 100.0F);
+            }
+            if (!manifest.triggers.empty())
+            {
+                const asset::Float3IR& first_t = manifest.triggers.front().position;
+                if (std::isfinite(first_t.x) && std::isfinite(first_t.y) &&
+                    std::isfinite(first_t.z))
+                {
+                    infiltrate_point = {first_t.x, first_t.y, first_t.z};
+                }
+                const asset::Float3IR& last_t = manifest.triggers.back().position;
+                if (manifest.triggers.size() >= 2U && std::isfinite(last_t.x) &&
+                    std::isfinite(last_t.y) && std::isfinite(last_t.z))
+                {
+                    extract_point = {last_t.x, last_t.y, last_t.z};
+                }
+            }
+        }
+        if (world->npcs().empty())
+        {
+            world->AddPatrolNpc(
+                {spawn_position[0], spawn_position[1] + 20.0F, spawn_position[2]},
+                {spawn_position[0], spawn_position[1] + 28.0F, spawn_position[2]},
+                100.0F);
+        }
+        world->ConfigureDefaultMissionGraph(infiltrate_point, extract_point);
+        runtime_state->mission_world = std::move(world);
+
+        constexpr std::uint32_t kStreamRate =
+            static_cast<std::uint32_t>(SdlAudioService::kSampleRate);
+        auto created_stream = runtime::AudioMixStream::Create(runtime::AudioMixerConfig{
+            .output_sample_rate_hz = kStreamRate,
+            .max_clips = 8U,
+            .max_voices = 8U,
+            .max_total_samples = 524'288ULL,
+        });
+        if (created_stream)
+        {
+            for (const asset::MonoPcm16IR& clip : cooked_scene.audio_clips)
+            {
+                if (runtime_state->mounted_audio_clips_loaded >= 2U)
+                    break;
+                if (clip.samples.empty())
+                    continue;
+                if (auto loaded = (*created_stream)->LoadClip(clip))
+                {
+                    if (runtime_state->fire_clip.IsNull())
+                        runtime_state->fire_clip = *loaded;
+                    else if (runtime_state->hit_clip.IsNull())
+                        runtime_state->hit_clip = *loaded;
+                    ++runtime_state->mounted_audio_clips_loaded;
+                }
+            }
+            if (runtime_state->fire_clip.IsNull())
+            {
+                if (auto c = (*created_stream)->LoadClip(BuildSandboxGunshotAudioClip(kStreamRate)))
+                    runtime_state->fire_clip = *c;
+            }
+            if (auto c = (*created_stream)->LoadClip(
+                    BuildSandboxProceduralAudioClip(kStreamRate, 1600U, 220.0F, 6000.0F)))
+            {
+                runtime_state->dry_fire_clip = *c;
+            }
+            if (auto c = (*created_stream)->LoadClip(
+                    BuildSandboxProceduralAudioClip(kStreamRate, 3200U, 520.0F, 10000.0F)))
+            {
+                runtime_state->reload_clip = *c;
+            }
+            if (runtime_state->hit_clip.IsNull())
+            {
+                if (auto c = (*created_stream)->LoadClip(
+                        BuildSandboxProceduralAudioClip(kStreamRate, 1800U, 660.0F, 9000.0F)))
+                {
+                    runtime_state->hit_clip = *c;
+                }
+            }
+            if (auto c = (*created_stream)->LoadClip(
+                    BuildSandboxProceduralAudioClip(kStreamRate, 2400U, 880.0F, 7500.0F)))
+            {
+                runtime_state->alert_clip = *c;
+            }
+            if (!runtime_state->fire_clip.IsNull() && !runtime_state->dry_fire_clip.IsNull() &&
+                !runtime_state->reload_clip.IsNull())
+            {
+                runtime_state->audio_stream = std::move(*created_stream);
+            }
+        }
+        presentation.tactical_runtime = std::move(runtime_state);
+    }
+    catch (...)
+    {
+        presentation.tactical_runtime.reset();
+    }
+}
+
+std::expected<runtime::CookedGenerationId, std::string>
+OmegaApp::TryReloadCookedNonSandboxPackage()
+{
+    if (!non_sandbox_cooked_active() || host_ == nullptr)
+    {
+        return std::unexpected(
+            std::string{"non-sandbox cooked package scene is not active"});
+    }
+    if (!cooked_sandbox_path_.has_value())
+    {
+        return std::unexpected(
+            std::string{"non-sandbox cooked scene has no package path to reload"});
+    }
+    if (!cooked_asset_cache_)
+    {
+        auto created_cache = runtime::CookedAssetCache::Create();
+        if (!created_cache)
+        {
+            return std::unexpected(
+                "non-sandbox cooked asset cache init failed: " +
+                std::string(created_cache.error().message));
+        }
+        cooked_asset_cache_.emplace(std::move(*created_cache));
+    }
+
+    static_cast<void>(cooked_asset_cache_->RetireOldGenerations());
+
+    auto staged = runtime::LoadCookedSandboxSceneAndStagePackageFromFile(
+        *cooked_sandbox_path_, cooked_asset_cache_->config().container_limits);
+    if (!staged)
+    {
+        return std::unexpected(
+            "non-sandbox cooked package reload failed: " + staged.error());
+    }
+
+    auto loaded_assets = BuildLoadedLevelSandboxAssets(
+        nullptr, &staged->scene, log_.get(), &staged->package, false);
+    auto candidate = BuildCookedNonSandboxPresentation(
+        *host_, staged->scene, loaded_assets.get(), log_.get());
+    if (!candidate)
+        return std::unexpected(std::move(candidate.error()));
+
+    const auto& prior_rt = *diagnostic_scene_presentation_->tactical_runtime;
+    InitializeCookedNonSandboxTacticalRuntime(
+        **candidate, staged->scene, prior_rt.cooked_reload_count + 1U,
+        prior_rt.campaign_progress_saves);
+    if ((*candidate)->tactical_runtime == nullptr)
+    {
+        ReleaseDiagnosticScenePresentation(*candidate);
+        return std::unexpected(
+            std::string{"non-sandbox cooked package reload tactical runtime init failed"});
+    }
+
+    auto published = cooked_asset_cache_->PublishPackage(std::move(staged->package));
+    if (!published)
+    {
+        ReleaseDiagnosticScenePresentation(*candidate);
+        return std::unexpected(
+            "non-sandbox cooked package reload [" +
+            std::string(runtime::CookedCacheErrorCodeName(published.error().code)) +
+            "]: " + std::string(published.error().message));
+    }
+    (*candidate)->tactical_runtime->cooked_cache_generation = *published;
+
+    std::unique_ptr<DiagnosticScenePresentation> prior_presentation =
+        std::move(diagnostic_scene_presentation_);
+    diagnostic_scene_presentation_ = std::move(*candidate);
+    ReleaseDiagnosticScenePresentation(prior_presentation);
+    AttachNonSandboxRealtimeAudio();
+    static_cast<void>(cooked_asset_cache_->RetireOldGenerations());
+    return *published;
+}
+
 void OmegaApp::AttachNonSandboxRealtimeAudio() noexcept
 {
     if (audio_ == nullptr || !diagnostic_scene_presentation_ ||
@@ -14250,6 +14671,11 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
                 .device = runtime::InputDevice::Keyboard,
                 .code = static_cast<std::uint16_t>(SDL_SCANCODE_F4),
                 .action = kSandboxBriefingDeployAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_F5),
+                .action = kSandboxReloadCookedPackageAction,
             },
         };
         for (const runtime::InputBinding& binding : kExtraBindings)

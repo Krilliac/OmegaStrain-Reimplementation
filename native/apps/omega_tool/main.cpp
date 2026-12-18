@@ -2,6 +2,7 @@
 
 #include "asset_commands.h"
 #include "asset_recon_commands.h"
+#include "compat_diff_commands.h"
 #include "front_end_screen_survey_commands.h"
 #include "frontend_envelope_commands.h"
 #include "level_texture_commands.h"
@@ -66,7 +67,9 @@ void PrintUsage()
               << "  omega_tool pop-objects-inspect-file <path>\n"
               << "  omega_tool export-ooscene-glb <scene.ooscene> --out-dir <dir>\n"
               << "  omega_tool inspect-ooscene <scene.ooscene>\n"
-              << "  omega_tool validate-glb <file.glb>\n";
+              << "  omega_tool validate-glb <file.glb>\n"
+              << "  omega_tool ps2-memcard-inspect <image.ps2> [--save <dir>]\n"
+              << "  omega_tool diff-cooked <left.oocook> <right.oocook>\n";
 }
 
 [[nodiscard]] std::optional<std::uint64_t> CheckedAdd(
@@ -485,6 +488,22 @@ int RunMain(const int argc, char** argv)
     {
         if (argc == 5 && std::string_view(argv[3]) == "--out-dir")
             return omega::tool::VumVisualExportGlb(argv[2], argv[4]);
+        PrintUsage();
+        return 64;
+    }
+    if (command == "ps2-memcard-inspect")
+    {
+        if (argc == 3)
+            return omega::tool::Ps2MemcardInspect(argv[2], std::nullopt);
+        if (argc == 5 && std::string_view(argv[3]) == "--save")
+            return omega::tool::Ps2MemcardInspect(argv[2], std::string_view(argv[4]));
+        PrintUsage();
+        return 64;
+    }
+    if (command == "diff-cooked")
+    {
+        if (argc == 4)
+            return omega::tool::DiffCookedPackages(argv[2], argv[3]);
         PrintUsage();
         return 64;
     }

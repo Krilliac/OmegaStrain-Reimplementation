@@ -3,12 +3,14 @@
 #include "omega_app.h"
 #include "pc_controls_view.h"
 
+#include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/level_ir.h"
 #include "omega/content/game_data_service.h"
 #include "omega/content/level_texture_store.h"
 #include "omega/retail/frontend_tdx_decoder.h"
 #include "omega/runtime/config_service.h"
 #include "omega/runtime/content_startup.h"
+#include "omega/runtime/cooked_sandbox_loader.h"
 #include "omega/runtime/launch_options.h"
 #include "omega/runtime/render_frame_packet.h"
 #include "omega/runtime/render_mesh_draw_list.h"
@@ -54,6 +56,17 @@ struct OmegaAppTestAccess final
             std::move(content), std::move(persistence), debug_device, texture_config, std::nullopt,
             presentation_mode, false, mesh_config, false, std::nullopt, std::nullopt,
             std::nullopt, std::nullopt, std::move(input_profile_path));
+    }
+
+    [[nodiscard]] static std::expected<OmegaApp, std::string> CreateNonSandboxCooked(
+        runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
+        const runtime::FrontEndPresentationMode presentation_mode,
+        runtime::CookedSandboxScene cooked_scene, std::filesystem::path cooked_path)
+    {
+        return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
+            runtime::ContentStartupState{}, nullptr, false, {}, std::nullopt,
+            presentation_mode, false, std::nullopt, false, std::move(cooked_scene),
+            std::move(cooked_path), std::nullopt, std::nullopt, std::nullopt);
     }
 
     [[nodiscard]] static std::expected<void, std::string> ApplyCommand(
@@ -2734,6 +2747,199 @@ void TestNonSandboxPopAtmosphereAndWorldWiring(const std::filesystem::path& work
         "POP-wired non-sandbox level teardown releases all meshes with zero leaks");
 }
 
+void TestNonSandboxCookedPackageBootAndHotReload(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path pkg_path = work_dir / "non_sandbox_scene.oocook";
+    const auto write_cooked_pkg = [&](const float spawn_x) -> bool {
+        omega::asset::SpatialMeshIR floor_mesh{};
+        floor_mesh.vertices = {
+            {.x = -30.0F, .y = -30.0F, .z = 0.0F},
+            {.x = 30.0F, .y = -30.0F, .z = 0.0F},
+            {.x = 30.0F, .y = 30.0F, .z = 0.0F},
+            {.x = -30.0F, .y = 30.0F, .z = 0.0F},
+        };
+        floor_mesh.triangles = {
+            omega::asset::SpatialTriangleIR{.vertex_indices = {0U, 1U, 2U}},
+            omega::asset::SpatialTriangleIR{.vertex_indices = {0U, 2U, 3U}},
+        };
+
+        omega::asset::CookedSceneManifestIR manifest{};
+        manifest.has_spawn = true;
+        manifest.spawn = {.x = spawn_x, .y = 0.0F, .z = 0.0F};
+        manifest.covers.push_back(omega::asset::CookedSceneCoverIR{
+            .id = "cover_alpha",
+            .minimum = {.x = spawn_x - 4.0F, .y = 6.0F, .z = 0.0F},
+            .maximum = {.x = spawn_x + 4.0F, .y = 6.5F, .z = 3.0F},
+            .height = omega::asset::CookedCoverHeight::Low,
+        });
+        manifest.patrols.push_back(omega::asset::CookedScenePatrolIR{
+            .npc_id = "guard_1",
+            .speed = 6.0F,
+            .waypoints = {
+                {.x = spawn_x, .y = 18.0F, .z = 0.0F},
+                {.x = spawn_x + 8.0F, .y = 18.0F, .z = 0.0F},
+            },
+        });
+        manifest.triggers.push_back(omega::asset::CookedSceneTriggerIR{
+            .name = "infiltrate",
+            .position = {.x = spawn_x, .y = 0.0F, .z = 0.0F},
+            .radius = 12.0F,
+        });
+        manifest.triggers.push_back(omega::asset::CookedSceneTriggerIR{
+            .name = "extract",
+            .position = {.x = spawn_x, .y = 10.0F, .z = 0.0F},
+            .radius = 12.0F,
+        });
+
+        omega::asset::MonoPcm16IR cue{};
+        cue.sample_rate_hz = 22050U;
+        cue.samples.assign(512U, static_cast<std::int16_t>(4000));
+
+        omega::asset::CookedAssetPackage pkg{};
+        pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "floor.col",
+            .payload = std::move(floor_mesh),
+        });
+        pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "scene.manifest",
+            .payload = std::move(manifest),
+        });
+        pkg.chunks.push_back(omega::asset::CookedAssetChunk{
+            .key = "fire.pcm",
+            .payload = std::move(cue),
+        });
+        auto serialized = omega::asset::SerializeCookedPackage(pkg);
+        if (!serialized)
+            return false;
+        return WriteFileBytes(pkg_path, *serialized);
+    };
+
+    Check(write_cooked_pkg(-4.0F), "initial non-sandbox .oocook package serializes cleanly");
+
+    // 1. RetailRequired with sandbox_3d=false + cooked package MUST still fail closed.
+    {
+        auto loaded = omega::runtime::LoadCookedSandboxSceneFromFile(pkg_path);
+        auto config = omega::runtime::ParseConfigText("");
+        Check(loaded.has_value() && config.has_value(),
+            "cooked package loads cleanly for RetailRequired fail-closed check");
+        if (loaded && config)
+        {
+            auto rejected = Access::CreateNonSandboxCooked(std::move(*config), settings,
+                omega::runtime::FrontEndPresentationMode::RetailRequired,
+                std::move(*loaded), pkg_path);
+            Check(!rejected.has_value(),
+                "RetailRequired rejects non-sandbox cooked package fail-closed");
+        }
+    }
+
+    // 2. DeveloperDiagnostics non-sandbox cooked boot + gameplay + checkpoint + F5 hot-reload + corrupt rollback.
+    {
+        auto loaded = omega::runtime::LoadCookedSandboxSceneFromFile(pkg_path);
+        auto config = omega::runtime::ParseConfigText("");
+        Check(loaded.has_value() && config.has_value(),
+            "cooked package loads cleanly for non-sandbox boot");
+        if (!loaded || !config)
+            return;
+
+        auto created = Access::CreateNonSandboxCooked(std::move(*config), settings,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            std::move(*loaded), pkg_path);
+        Check(created.has_value(), "non-sandbox OmegaApp boots cooked .oocook package cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        const auto near_f = [](const float a, const float b) noexcept {
+            return std::fabs(a - b) < 1.0e-3F;
+        };
+        const auto* session_v1 = Access::NonSandboxTacticalSession(app);
+        const auto* world_v1 = Access::NonSandboxMissionWorld(app);
+        const auto gpu_v1 = Access::HostGpuSnapshot(app);
+        const auto mesh_v1 = Access::HostMeshSnapshot(app);
+        Check(!app.sandbox_3d_active() && app.textured_level_scene_active() &&
+                  app.non_sandbox_cooked_active() && app.non_sandbox_cooked_reload_count() == 0U &&
+                  session_v1 != nullptr && near_f(session_v1->character.position.x, -4.0F) &&
+                  world_v1 != nullptr && world_v1->cover_segments().size() >= 1U &&
+                  world_v1->npcs().size() == 1U &&
+                  Access::NonSandboxMountedAudioClipsLoaded(app) == 1U &&
+                  Access::NonSandboxAudioAttached(app),
+            "non-sandbox cooked boot adopts textured scene, manifest spawn/cover/patrol, and cooked audio");
+
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "non-sandbox cooked scene enters DiagnosticPlay cleanly");
+
+        const auto step_one = [&]() {
+            Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+            return app.Run(1).has_value();
+        };
+        {
+            const ScopedWindowFocusLossDisabled focus_guard;
+            SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+            // Capture checkpoint (F6), fire shot (F), restore checkpoint (F7).
+            Check(PushKey(SDL_SCANCODE_F6, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_F6, false) && step_one(),
+                "cooked non-sandbox F6 checkpoint capture steps");
+            Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_F, false) && step_one(),
+                "cooked non-sandbox F fire steps");
+            Check(Access::NonSandboxTacticalSession(app) != nullptr &&
+                      Access::NonSandboxTacticalSession(app)->shots_fired == 1U,
+                "cooked non-sandbox tactical fire advances shots_fired");
+            Check(PushKey(SDL_SCANCODE_F7, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_F7, false) && step_one(),
+                "cooked non-sandbox F7 checkpoint restore steps");
+            Check(Access::NonSandboxCheckpointCaptures(app) == 1U &&
+                      Access::NonSandboxCheckpointRestores(app) == 1U &&
+                      Access::NonSandboxTacticalSession(app) != nullptr &&
+                      Access::NonSandboxTacticalSession(app)->shots_fired == 0U,
+                "cooked non-sandbox F7 restores pre-shot state cleanly");
+
+            // Update .oocook on disk (spawn_x = 12.0F) and trigger F5 hot-reload.
+            Check(write_cooked_pkg(12.0F), "updated .oocook package writes cleanly for F5 reload");
+            Check(PushKey(SDL_SCANCODE_F5, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_F5, false) && step_one(),
+                "cooked non-sandbox F5 hot-reload steps cleanly");
+            const auto* session_v2 = Access::NonSandboxTacticalSession(app);
+            const auto gpu_v2 = Access::HostGpuSnapshot(app);
+            const auto mesh_v2 = Access::HostMeshSnapshot(app);
+            Check(app.non_sandbox_cooked_active() &&
+                      app.non_sandbox_cooked_reload_count() == 1U &&
+                      session_v2 != nullptr && near_f(session_v2->character.position.x, 12.0F) &&
+                      Access::NonSandboxAudioAttached(app) &&
+                      gpu_v2.textures.resident_slots == gpu_v1.textures.resident_slots &&
+                      mesh_v2.resident_slots == mesh_v1.resident_slots,
+                "F5 hot-reloads updated non-sandbox .oocook package with new spawn and zero GPU leaks");
+
+            // Overwrite .oocook with corrupt bytes -> reload must fail soft leaving live scene intact.
+            Check(WriteFileText(pkg_path, "CORRUPT_OOCOOK_PAYLOAD"),
+                "corrupt payload writes cleanly for rollback check");
+            const auto failed_reload = app.ReloadCookedNonSandboxPackage();
+            Check(!failed_reload.has_value(),
+                "ReloadCookedNonSandboxPackage rejects corrupt package fail-closed");
+            Check(PushKey(SDL_SCANCODE_F5, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_F5, false) && step_one(),
+                "F5 on corrupt package fails soft without crashing or aborting loop");
+            const auto* session_after_corrupt = Access::NonSandboxTacticalSession(app);
+            Check(app.non_sandbox_cooked_active() &&
+                      app.non_sandbox_cooked_reload_count() == 1U &&
+                      session_after_corrupt != nullptr &&
+                      near_f(session_after_corrupt->character.position.x, 12.0F) &&
+                      Access::HostGpuSnapshot(app).textures.resident_slots ==
+                          gpu_v1.textures.resident_slots &&
+                      Access::HostMeshSnapshot(app).resident_slots == mesh_v1.resident_slots,
+                "corrupt F5 reload leaves live non-sandbox cooked scene, spawn, and GPU pools untouched");
+        }
+
+        Access::ReleaseDiagnosticScene(app);
+        Check(!app.non_sandbox_cooked_active() &&
+                  Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "non-sandbox cooked package teardown releases all meshes cleanly");
+    }
+}
+
 void TestSubtitleQueueAndLazyCaptionStrip()
 {
     // Scope 1: audio_cue_captions=false allocates zero caption textures even after events.
@@ -2878,6 +3084,7 @@ int main()
         TestNonSandboxMissionWorldCombatCheckpointAndIndexedAudio(settings, work_dir);
         TestNonSandboxCaptionStripClearedOnLevelSwitch(work_dir);
         TestNonSandboxPopAtmosphereAndWorldWiring(work_dir);
+        TestNonSandboxCookedPackageBootAndHotReload(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

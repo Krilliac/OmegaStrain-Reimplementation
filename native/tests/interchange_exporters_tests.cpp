@@ -16,21 +16,34 @@
 
 namespace
 {
+using omega::asset::CookedAnimationClipIR;
+using omega::asset::CookedAnimationKeyframeIR;
+using omega::asset::CookedAnimationTrackIR;
 using omega::asset::ExportLimits;
 using omega::asset::ExportModelToGlb;
 using omega::asset::ExportMonoPcm16ToWav;
 using omega::asset::ExportRgba8ToPng;
+using omega::asset::ExportSkinnedModelToGlb;
 using omega::asset::ExportSpatialMeshToGlb;
 using omega::asset::ExportTexturedMeshToGlb;
 using omega::asset::Float3IR;
 using omega::asset::GlbImportLimits;
 using omega::asset::ImportedTexturedGlbModel;
+using omega::asset::ImportSkinnedModelFromGlb;
 using omega::asset::ImportSpatialMeshFromGlb;
 using omega::asset::ImportTexturedModelFromGlb;
 using omega::asset::InterchangeExportErrorCode;
 using omega::asset::InterchangeExportErrorCodeName;
+using omega::asset::JointIR;
+using omega::asset::kGlbSkinnedHardMaxAnimations;
+using omega::asset::kGlbSkinnedHardMaxJoints;
+using omega::asset::kIdentityMatrix4x4IR;
+using omega::asset::Matrix4x4IR;
 using omega::asset::ModelIR;
 using omega::asset::MonoPcm16IR;
+using omega::asset::SkeletonIR;
+using omega::asset::SkinInfluenceIR;
+using omega::asset::SkinnedModelGlbInput;
 using omega::asset::SpatialElementKind;
 using omega::asset::SpatialMeshIR;
 using omega::asset::SpatialTriangleIR;
@@ -1871,6 +1884,372 @@ void TestMultiPrimitiveAndTexturedGlbImporter()
         }
     }
 }
+
+void TestSkinnedGlbExportAndImport()
+{
+    auto make_translation_matrix = [](const float tx, const float ty, const float tz) {
+        Matrix4x4IR m = kIdentityMatrix4x4IR;
+        m.row_major[3] = tx;
+        m.row_major[7] = ty;
+        m.row_major[11] = tz;
+        return m;
+    };
+
+    SkinnedModelGlbInput input{};
+    input.model.mesh.positions = {
+        Float3IR{0.0F, 0.0F, 0.0F},
+        Float3IR{1.0F, 0.0F, 0.0F},
+        Float3IR{1.0F, 2.0F, 0.0F},
+        Float3IR{0.0F, 2.0F, 0.0F},
+    };
+    input.model.mesh.triangle_indices = {0U, 1U, 2U, 0U, 2U, 3U};
+
+    SkeletonIR skel{};
+    skel.joints = {
+        JointIR{
+            .name = "root",
+            .parent_index = std::nullopt,
+            .local_bind_transform = make_translation_matrix(0.0F, 0.0F, 0.0F),
+        },
+        JointIR{
+            .name = "spine",
+            .parent_index = 0U,
+            .local_bind_transform = make_translation_matrix(0.0F, 1.0F, 0.0F),
+        },
+        JointIR{
+            .name = "arm_r",
+            .parent_index = 1U,
+            .local_bind_transform = make_translation_matrix(0.5F, 0.5F, 0.0F),
+        },
+    };
+    input.model.skeleton = skel;
+
+    std::vector<SkinInfluenceIR> influences(4U);
+    influences[0] = SkinInfluenceIR{
+        .joint_indices = {0U, 0U, 0U, 0U},
+        .weights = {1.0F, 0.0F, 0.0F, 0.0F},
+        .used_influences = 1U,
+    };
+    influences[1] = SkinInfluenceIR{
+        .joint_indices = {0U, 1U, 0U, 0U},
+        .weights = {0.75F, 0.25F, 0.0F, 0.0F},
+        .used_influences = 2U,
+    };
+    influences[2] = SkinInfluenceIR{
+        .joint_indices = {1U, 2U, 0U, 0U},
+        .weights = {0.5F, 0.5F, 0.0F, 0.0F},
+        .used_influences = 2U,
+    };
+    influences[3] = SkinInfluenceIR{
+        .joint_indices = {2U, 0U, 0U, 0U},
+        .weights = {1.0F, 0.0F, 0.0F, 0.0F},
+        .used_influences = 1U,
+    };
+    input.model.skin_influences = influences;
+
+    const float s45 = 0.70710678F;
+    CookedAnimationClipIR walk_clip{};
+    walk_clip.clip_name = "walk_cycle";
+    walk_clip.duration_seconds = 1.5F;
+    walk_clip.looping = true;
+    walk_clip.joint_count = 3U;
+    walk_clip.tracks = {
+        CookedAnimationTrackIR{
+            .joint_index = 1U,
+            .keyframes = {
+                CookedAnimationKeyframeIR{
+                    .time_seconds = 0.0F,
+                    .translation = {0.0F, 1.0F, 0.0F},
+                    .rotation_xyzw = {0.0F, 0.0F, 0.0F, 1.0F},
+                    .scale = {1.0F, 1.0F, 1.0F},
+                },
+                CookedAnimationKeyframeIR{
+                    .time_seconds = 1.0F,
+                    .translation = {0.0F, 1.25F, 0.1F},
+                    .rotation_xyzw = {0.0F, s45, 0.0F, s45},
+                    .scale = {1.0F, 1.0F, 1.0F},
+                },
+            },
+        },
+        CookedAnimationTrackIR{
+            .joint_index = 2U,
+            .keyframes = {
+                CookedAnimationKeyframeIR{
+                    .time_seconds = 0.0F,
+                    .translation = {0.5F, 0.5F, 0.0F},
+                    .rotation_xyzw = {0.0F, 0.0F, 0.0F, 1.0F},
+                    .scale = {1.0F, 1.0F, 1.0F},
+                },
+                CookedAnimationKeyframeIR{
+                    .time_seconds = 0.75F,
+                    .translation = {0.5F, 0.75F, -0.25F},
+                    .rotation_xyzw = {s45, 0.0F, 0.0F, s45},
+                    .scale = {1.0F, 1.1F, 1.0F},
+                },
+            },
+        },
+    };
+    input.animations.push_back(walk_clip);
+
+    // 1. Full export -> container validation -> import -> deterministic re-export round-trip.
+    {
+        const auto glb = ExportSkinnedModelToGlb(input);
+        Check(glb.has_value(), "ExportSkinnedModelToGlb succeeds on valid skinned + animated model");
+        if (glb)
+        {
+            const auto summary = ValidateGlbContainer(*glb);
+            Check(summary.has_value(), "skinned GLB passes ValidateGlbContainer");
+
+            const auto imported = ImportSkinnedModelFromGlb(*glb);
+            Check(imported.has_value(), "ImportSkinnedModelFromGlb succeeds on exported skinned GLB");
+            if (imported)
+            {
+                Check(imported->has_skin, "imported skinned GLB sets has_skin=true");
+                Check(imported->model == input.model,
+                    "imported skinned GLB preserves exact mesh, skeleton, and skin influences");
+                Check(imported->animations == input.animations,
+                    "imported skinned GLB preserves exact animation clips and TRS keyframes");
+
+                const auto reexported = ExportSkinnedModelToGlb(SkinnedModelGlbInput{
+                    .model = imported->model,
+                    .animations = imported->animations,
+                });
+                Check(reexported.has_value() && *reexported == *glb,
+                    "re-exporting imported skinned model yields bit-identical GLB");
+            }
+        }
+    }
+
+    // 2. Static GLB imports cleanly via ImportSkinnedModelFromGlb with has_skin=false.
+    {
+        const auto static_glb = ExportModelToGlb(ModelIR{.mesh = input.model.mesh});
+        Check(static_glb.has_value(), "static ModelIR exports cleanly");
+        if (static_glb)
+        {
+            const auto imported = ImportSkinnedModelFromGlb(*static_glb);
+            Check(imported.has_value() && !imported->has_skin &&
+                      !imported->model.skeleton.has_value() &&
+                      !imported->model.skin_influences.has_value() &&
+                      imported->animations.empty() &&
+                      imported->model.mesh == input.model.mesh,
+                "static GLB imports via ImportSkinnedModelFromGlb with has_skin=false");
+        }
+    }
+
+    // 3. Export rejection checks.
+    {
+        SkinnedModelGlbInput bad = input;
+        bad.model.skeleton.reset();
+        const auto res = ExportSkinnedModelToGlb(bad);
+        Check(!res && res.error().code == InterchangeExportErrorCode::InvalidGeometry,
+            "skinned export rejects skin influences / animations without skeleton");
+    }
+    {
+        SkinnedModelGlbInput bad = input;
+        bad.model.skeleton->joints[1].local_bind_transform = Matrix4x4IR{}; // zero matrix -> singular
+        const auto res = ExportSkinnedModelToGlb(bad);
+        Check(!res && res.error().code == InterchangeExportErrorCode::InvalidGeometry,
+            "skinned export rejects singular joint bind matrix");
+    }
+    {
+        SkinnedModelGlbInput bad = input;
+        bad.model.skin_influences->at(0).joint_indices[0] = 9U;
+        const auto res = ExportSkinnedModelToGlb(bad);
+        Check(!res && res.error().code == InterchangeExportErrorCode::InvalidGeometry,
+            "skinned export rejects out-of-range skin influence joint index");
+    }
+    {
+        SkinnedModelGlbInput bad = input;
+        bad.model.skin_influences->at(0).weights[0] = std::numeric_limits<float>::quiet_NaN();
+        const auto res = ExportSkinnedModelToGlb(bad);
+        Check(!res && res.error().code == InterchangeExportErrorCode::NonFiniteValue,
+            "skinned export rejects NaN skin weight");
+    }
+    {
+        SkinnedModelGlbInput bad = input;
+        bad.animations[0].tracks[0].keyframes[0].rotation_xyzw = {2.0F, 0.0F, 0.0F, 0.0F};
+        const auto res = ExportSkinnedModelToGlb(bad);
+        Check(!res && res.error().code == InterchangeExportErrorCode::InvalidGeometry,
+            "skinned export rejects unnormalized animation quaternion");
+    }
+    {
+        SkinnedModelGlbInput bad = input;
+        bad.animations.clear();
+        bad.model.skeleton->joints.clear();
+        for (std::uint32_t j = 0U; j <= kGlbSkinnedHardMaxJoints; ++j)
+        {
+            bad.model.skeleton->joints.push_back(JointIR{
+                .name = "j" + std::to_string(j),
+                .parent_index = std::nullopt,
+                .local_bind_transform = kIdentityMatrix4x4IR,
+            });
+        }
+        const auto res = ExportSkinnedModelToGlb(bad);
+        Check(!res && res.error().code == InterchangeExportErrorCode::LimitExceeded,
+            "skinned export rejects skeleton exceeding 256 joints");
+    }
+    {
+        SkinnedModelGlbInput bad = input;
+        bad.animations.assign(kGlbSkinnedHardMaxAnimations + 1U, walk_clip);
+        const auto res = ExportSkinnedModelToGlb(bad);
+        Check(!res && res.error().code == InterchangeExportErrorCode::LimitExceeded,
+            "skinned export rejects animation count exceeding 32 clips");
+    }
+
+    // 4. Hand-crafted malformed GLB import rejection checks (cyclic hierarchy, OOB joint, bad quat, NaN weight).
+    auto put32_le = [](std::vector<std::byte>& out, const std::uint32_t v) {
+        out.push_back(static_cast<std::byte>(v & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 16U) & 0xFFU));
+        out.push_back(static_cast<std::byte>((v >> 24U) & 0xFFU));
+    };
+    auto put_f32_le = [&](std::vector<std::byte>& out, const float v) {
+        put32_le(out, std::bit_cast<std::uint32_t>(v));
+    };
+    auto assemble_glb = [&](const std::string_view json_raw,
+                            const std::vector<std::byte>& bin_raw) {
+        std::string json(json_raw);
+        while ((json.size() % 4U) != 0U)
+            json.push_back(' ');
+        std::vector<std::byte> bin = bin_raw;
+        while ((bin.size() % 4U) != 0U)
+            bin.push_back(std::byte{0});
+        const std::uint32_t total =
+            static_cast<std::uint32_t>(12U + 8U + json.size() + 8U + bin.size());
+        std::vector<std::byte> out;
+        out.reserve(total);
+        put32_le(out, 0x46546C67U);
+        put32_le(out, 2U);
+        put32_le(out, total);
+        put32_le(out, static_cast<std::uint32_t>(json.size()));
+        put32_le(out, 0x4E4F534AU);
+        for (const char ch : json)
+            out.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+        put32_le(out, static_cast<std::uint32_t>(bin.size()));
+        put32_le(out, 0x004E4942U);
+        out.insert(out.end(), bin.begin(), bin.end());
+        return out;
+    };
+
+    // Minimal 1-triangle BIN: 3 pos (36B) + 3 u32 idx (12B) + 3x4 u8 joints (12B) + 3x4 f32 weights (48B) = 108B.
+    auto make_minimal_bin = [&](const std::uint8_t j0, const float w0) {
+        std::vector<std::byte> bin;
+        for (const Float3IR& p : std::array<Float3IR, 3>{
+                 Float3IR{0.0F, 0.0F, 0.0F},
+                 Float3IR{1.0F, 0.0F, 0.0F},
+                 Float3IR{0.0F, 1.0F, 0.0F},
+             })
+        {
+            put_f32_le(bin, p.x);
+            put_f32_le(bin, p.y);
+            put_f32_le(bin, p.z);
+        }
+        put32_le(bin, 0U);
+        put32_le(bin, 1U);
+        put32_le(bin, 2U);
+        for (std::size_t i = 0U; i < 3U; ++i)
+        {
+            bin.push_back(static_cast<std::byte>(j0));
+            bin.push_back(std::byte{0});
+            bin.push_back(std::byte{0});
+            bin.push_back(std::byte{0});
+        }
+        for (std::size_t i = 0U; i < 3U; ++i)
+        {
+            put_f32_le(bin, w0);
+            put_f32_le(bin, 0.0F);
+            put_f32_le(bin, 0.0F);
+            put_f32_le(bin, 0.0F);
+        }
+        return bin;
+    };
+
+    // 4a. Cyclic node graph (node 1 -> child 2 -> child 1) rejected.
+    {
+        const auto bin = make_minimal_bin(0U, 1.0F);
+        const std::string_view cyclic_json =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"nodes\":[{\"mesh\":0,\"skin\":0},{\"name\":\"a\",\"children\":[2]},{\"name\":\"b\",\"children\":[1]}],"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":1,\"mode\":4}]}],"
+            "\"skins\":[{\"joints\":[1,2]}],"
+            "\"buffers\":[{\"byteLength\":108}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+            "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12},"
+            "{\"buffer\":0,\"byteOffset\":48,\"byteLength\":12},"
+            "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":48}],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"},"
+            "{\"bufferView\":2,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},"
+            "{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}]}";
+        const auto res = ImportSkinnedModelFromGlb(assemble_glb(cyclic_json, bin));
+        Check(!res && res.error().code == InterchangeExportErrorCode::InvalidGeometry,
+            "skinned importer rejects cyclic joint parent hierarchy");
+    }
+
+    // 4b. Out-of-range JOINTS_0 joint index rejected.
+    {
+        const auto bin = make_minimal_bin(5U, 1.0F);
+        const std::string_view valid_skin_json =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"nodes\":[{\"mesh\":0,\"skin\":0},{\"name\":\"root\",\"translation\":[0,1,0]}],"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":1,\"mode\":4}]}],"
+            "\"skins\":[{\"joints\":[1]}],"
+            "\"buffers\":[{\"byteLength\":108}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+            "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12},"
+            "{\"buffer\":0,\"byteOffset\":48,\"byteLength\":12},"
+            "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":48}],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"},"
+            "{\"bufferView\":2,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},"
+            "{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}]}";
+        const auto res = ImportSkinnedModelFromGlb(assemble_glb(valid_skin_json, bin));
+        Check(!res && res.error().code == InterchangeExportErrorCode::InvalidGeometry,
+            "skinned importer rejects out-of-range JOINTS_0 index");
+
+        // 4c. NaN weight rejected.
+        const auto nan_bin = make_minimal_bin(0U, std::numeric_limits<float>::quiet_NaN());
+        const auto res_nan = ImportSkinnedModelFromGlb(assemble_glb(valid_skin_json, nan_bin));
+        Check(!res_nan && res_nan.error().code == InterchangeExportErrorCode::NonFiniteValue,
+            "skinned importer rejects NaN weight in WEIGHTS_0");
+
+        // 4d. Valid UBYTE JOINTS_0 + TRS node succeeds!
+        const auto ok_bin = make_minimal_bin(0U, 1.0F);
+        const auto res_ok = ImportSkinnedModelFromGlb(assemble_glb(valid_skin_json, ok_bin));
+        Check(res_ok.has_value() && res_ok->has_skin && res_ok->model.skeleton.has_value() &&
+                  res_ok->model.skeleton->joints.size() == 1U &&
+                  res_ok->model.skeleton->joints[0].local_bind_transform.row_major[7] == 1.0F,
+            "skinned importer supports UBYTE JOINTS_0 and TRS joint nodes");
+    }
+
+    // 4e. Unnormalized node TRS quaternion rejected.
+    {
+        const auto bin = make_minimal_bin(0U, 1.0F);
+        const std::string_view bad_quat_json =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"nodes\":[{\"mesh\":0,\"skin\":0},{\"name\":\"root\",\"rotation\":[0,0,0,2]}],"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":1,\"mode\":4}]}],"
+            "\"skins\":[{\"joints\":[1]}],"
+            "\"buffers\":[{\"byteLength\":108}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+            "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12},"
+            "{\"buffer\":0,\"byteOffset\":48,\"byteLength\":12},"
+            "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":48}],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"},"
+            "{\"bufferView\":2,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},"
+            "{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}]}";
+        const auto res = ImportSkinnedModelFromGlb(assemble_glb(bad_quat_json, bin));
+        Check(!res && res.error().code == InterchangeExportErrorCode::InvalidGeometry,
+            "skinned importer rejects unnormalized joint rotation quaternion");
+    }
+}
 } // namespace
 
 int main()
@@ -1879,6 +2258,7 @@ int main()
     TestTexturedGlbExporterAndValidation();
     TestGlbSpatialMeshImporter();
     TestMultiPrimitiveAndTexturedGlbImporter();
+    TestSkinnedGlbExportAndImport();
     TestWavExporterAndRoundTrip();
     TestPngExporterAndValidation();
 

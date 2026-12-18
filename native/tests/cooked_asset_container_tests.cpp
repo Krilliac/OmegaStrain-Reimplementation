@@ -1713,6 +1713,163 @@ void TestSceneManifestChunkRoundTripAndHardening()
                "EncodeSceneManifest rejects inverted cover bounds");
     }
 }
+
+void TestUiLayoutChunkAndMigration()
+{
+    CookedUiLayoutIR ui{};
+    ui.layout_name = "hud_main";
+    ui.canvas_width = 640U;
+    ui.canvas_height = 448U;
+    ui.elements = {
+        CookedUiElementIR{
+            .id = "reticle",
+            .label = "+",
+            .x = 312.0F,
+            .y = 216.0F,
+            .width = 16.0F,
+            .height = 16.0F,
+            .flags = 0x1U,
+        },
+        CookedUiElementIR{
+            .id = "ammo_box",
+            .label = "AMMO",
+            .x = 500.0F,
+            .y = 390.0F,
+            .width = 120.0F,
+            .height = 36.0F,
+            .flags = 0x3U,
+        },
+    };
+
+    const CookedAssetPackage ui_pkg{
+        .chunks = {{.key = "ui/hud_main", .payload = ui}},
+    };
+    Expect(CookedChunkKindOf(ui_pkg.chunks[0].payload) == CookedChunkKind::UiLayout,
+           "CookedChunkKindOf maps CookedUiLayoutIR to UiLayout");
+
+    const auto wire = SerializeCookedPackage(ui_pkg);
+    Expect(wire.has_value(), "UiLayout package serializes cleanly");
+    if (!wire)
+        return;
+
+    const auto strict_decoded = DeserializeCookedPackage(*wire);
+    Expect(strict_decoded.has_value() && *strict_decoded == ui_pkg,
+           "DeserializeCookedPackage round-trips UiLayout chunk cleanly");
+
+    // Migration-aware decode of v1 package reports source_version=1, migrated=false.
+    const auto v1_mig = DeserializeCookedPackageWithMigration(*wire);
+    Expect(v1_mig.has_value() && v1_mig->source_version == 1U &&
+               v1_mig->skipped_unknown_chunks == 0U && !v1_mig->migrated &&
+               v1_mig->package == ui_pkg,
+           "DeserializeCookedPackageWithMigration decodes v1 package with migrated=false");
+
+    // Forward v2 header (with valid SHA-256): strict rejects, migration succeeds.
+    {
+        auto v2_wire = *wire;
+        WriteU32LE(v2_wire, 8U, 2U);
+        RecomputeHeaderDigest(v2_wire);
+        const auto strict_v2 = DeserializeCookedPackage(v2_wire);
+        Expect(!strict_v2.has_value() &&
+                   strict_v2.error().code == CookedContainerErrorCode::UnsupportedVersion,
+               "strict DeserializeCookedPackage continues rejecting v2");
+        const auto mig_v2 = DeserializeCookedPackageWithMigration(v2_wire);
+        Expect(mig_v2.has_value() && mig_v2->source_version == 2U &&
+                   mig_v2->skipped_unknown_chunks == 0U && mig_v2->migrated &&
+                   mig_v2->package == ui_pkg,
+               "DeserializeCookedPackageWithMigration migrates valid v2 package");
+    }
+
+    // Forward v2 package containing known UiLayout (kind=8) + future chunk (kind=99).
+    {
+        // Build directory + payload manually from v1 wire's known payload.
+        // In v1 wire: header=56 bytes; directory entry = 1(kind) + 4(len) + 11("ui/hud_main") + 8(off) + 8(sz) = 32 bytes.
+        const std::size_t orig_dir_size = 1U + 4U + std::string_view("ui/hud_main").size() + 16U;
+        const std::span<const std::byte> orig_payload =
+            std::span<const std::byte>(*wire).subspan(kCookedContainerHeaderBytes + orig_dir_size);
+
+        std::vector<std::byte> body;
+        auto push_u8 = [&](const std::uint8_t v) { body.push_back(static_cast<std::byte>(v)); };
+        auto push_u32 = [&](const std::uint32_t v) {
+            for (unsigned s = 0U; s < 32U; s += 8U)
+                body.push_back(static_cast<std::byte>((v >> s) & 0xFFU));
+        };
+        auto push_u64 = [&](const std::uint64_t v) {
+            for (unsigned s = 0U; s < 64U; s += 8U)
+                body.push_back(static_cast<std::byte>((v >> s) & 0xFFU));
+        };
+        auto push_str = [&](const std::string_view s) {
+            push_u32(static_cast<std::uint32_t>(s.size()));
+            for (const char ch : s)
+                body.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+        };
+
+        // Entry 0: UiLayout (kind=8)
+        push_u8(static_cast<std::uint8_t>(CookedChunkKind::UiLayout));
+        push_str("ui/hud_main");
+        push_u64(0U);
+        push_u64(orig_payload.size());
+        // Entry 1: Future unknown chunk (kind=99)
+        push_u8(99U);
+        push_str("future/ext");
+        push_u64(orig_payload.size());
+        push_u64(4U);
+        // Payloads
+        body.insert(body.end(), orig_payload.begin(), orig_payload.end());
+        push_u32(0x12345678U);
+
+        std::vector<std::byte> v2_ext(kCookedContainerHeaderBytes, std::byte{0});
+        std::copy(kCookedContainerMagic.begin(), kCookedContainerMagic.end(), v2_ext.begin());
+        WriteU32LE(v2_ext, 8U, 2U);  // version 2
+        WriteU32LE(v2_ext, 12U, 0U); // flags
+        WriteU32LE(v2_ext, 16U, 2U); // chunk_count = 2
+        WriteU32LE(v2_ext, 20U, 0U); // reserved
+        v2_ext.insert(v2_ext.end(), body.begin(), body.end());
+        RecomputeHeaderDigest(v2_ext);
+
+        const auto mig = DeserializeCookedPackageWithMigration(v2_ext);
+        Expect(mig.has_value() && mig->source_version == 2U &&
+                   mig->skipped_unknown_chunks == 1U && mig->migrated &&
+                   mig->package == ui_pkg,
+               "DeserializeCookedPackageWithMigration skips future kind=99 and keeps known UiLayout");
+
+        // Tampered digest fails closed with IntegrityMismatch.
+        auto tampered = v2_ext;
+        tampered.back() = static_cast<std::byte>(std::to_integer<std::uint8_t>(tampered.back()) ^ 0xFFU);
+        const auto bad_hash = DeserializeCookedPackageWithMigration(tampered);
+        Expect(!bad_hash.has_value() &&
+                   bad_hash.error().code == CookedContainerErrorCode::IntegrityMismatch,
+               "DeserializeCookedPackageWithMigration fails closed on tampered SHA-256");
+
+        // Version 0 and 999 fail closed with UnsupportedVersion.
+        for (const std::uint32_t bad_ver : std::array<std::uint32_t, 2U>{0U, 999U})
+        {
+            auto bad_v = v2_ext;
+            WriteU32LE(bad_v, 8U, bad_ver);
+            RecomputeHeaderDigest(bad_v);
+            const auto res = DeserializeCookedPackageWithMigration(bad_v);
+            Expect(!res.has_value() &&
+                       res.error().code == CookedContainerErrorCode::UnsupportedVersion,
+                   "DeserializeCookedPackageWithMigration rejects version 0 and 999");
+        }
+    }
+
+    // Invalid UiLayout semantics rejected cleanly.
+    {
+        auto bad = ui;
+        bad.elements[1].id = bad.elements[0].id;
+        const auto dup = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "ui/dup", .payload = bad}}});
+        Expect(!dup.has_value() && dup.error().code == CookedContainerErrorCode::InvalidSemanticData,
+               "EncodeUiLayout rejects duplicate element id");
+
+        auto bad_nan = ui;
+        bad_nan.elements[0].x = std::numeric_limits<float>::quiet_NaN();
+        const auto nan_res = SerializeCookedPackage(
+            CookedAssetPackage{.chunks = {{.key = "ui/nan", .payload = bad_nan}}});
+        Expect(!nan_res.has_value() && nan_res.error().code == CookedContainerErrorCode::NonFiniteValue,
+               "EncodeUiLayout rejects NaN element coordinate");
+    }
+}
 } // namespace
 
 int main()
@@ -1727,6 +1884,7 @@ int main()
     TestModelIrInvariantParity();
     TestAnimationClipChunkRoundTripAndHardening();
     TestSceneManifestChunkRoundTripAndHardening();
+    TestUiLayoutChunkAndMigration();
 
     if (g_failures != 0)
     {

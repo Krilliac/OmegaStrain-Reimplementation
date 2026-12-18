@@ -28,6 +28,7 @@ inline constexpr std::array<std::byte, 8U> kCookedContainerMagic{
     std::byte{'O'}, std::byte{'K'}, std::byte{'0'}, std::byte{'1'},
 };
 inline constexpr std::uint32_t kCookedContainerFormatVersion = 1U;
+inline constexpr std::uint32_t kCookedContainerMaxMigratableVersion = 2U;
 inline constexpr std::size_t kCookedContainerDigestBytes = 32U;
 inline constexpr std::size_t kCookedContainerHeaderBytes = 56U;
 inline constexpr std::size_t kMaximumCookedAssetKeyBytes = 256U;
@@ -43,6 +44,8 @@ inline constexpr std::uint32_t kCookedSceneManifestMaxWaypoints = 256U;
 inline constexpr float kCookedSceneManifestMaxCoordinateAbs = 1.0e6F;
 inline constexpr float kCookedSceneManifestMaxPatrolSpeed = 100.0F;
 inline constexpr float kCookedSceneManifestMaxObjectiveTimeLimitSeconds = 86400.0F;
+inline constexpr std::uint32_t kCookedUiLayoutMaxElements = 512U;
+inline constexpr std::uint32_t kCookedUiLayoutMaxCanvasDimension = 16384U;
 
 // Project-owned cooked scene gameplay manifest IR (independent of omega_runtime).
 enum class CookedCoverHeight : std::uint8_t
@@ -142,6 +145,30 @@ struct CookedAnimationClipIR
     bool operator==(const CookedAnimationClipIR&) const = default;
 };
 
+// Project-owned cooked UI layout IR (SDK-6 / SDK-7, independent of omega_runtime).
+struct CookedUiElementIR
+{
+    std::string id;
+    std::string label;
+    float x = 0.0F;
+    float y = 0.0F;
+    float width = 0.0F;
+    float height = 0.0F;
+    std::uint32_t flags = 0U;
+
+    bool operator==(const CookedUiElementIR&) const = default;
+};
+
+struct CookedUiLayoutIR
+{
+    std::string layout_name;
+    std::uint32_t canvas_width = 0U;
+    std::uint32_t canvas_height = 0U;
+    std::vector<CookedUiElementIR> elements;
+
+    bool operator==(const CookedUiLayoutIR&) const = default;
+};
+
 enum class CookedChunkKind : std::uint8_t
 {
     SpatialMesh = 1U,
@@ -151,6 +178,7 @@ enum class CookedChunkKind : std::uint8_t
     Model = 5U,
     AnimationClip = 6U,
     SceneManifest = 7U,
+    UiLayout = 8U,
 };
 
 using CookedChunkPayload = std::variant<
@@ -160,7 +188,8 @@ using CookedChunkPayload = std::variant<
     MonoPcm16IR,
     ModelIR,
     CookedAnimationClipIR,
-    CookedSceneManifestIR>;
+    CookedSceneManifestIR,
+    CookedUiLayoutIR>;
 
 struct CookedAssetChunk
 {
@@ -325,6 +354,8 @@ struct CookedContainerError
         return CookedChunkKind::AnimationClip;
     case 6U:
         return CookedChunkKind::SceneManifest;
+    case 7U:
+        return CookedChunkKind::UiLayout;
     default:
         return CookedChunkKind::SpatialMesh;
     }
@@ -348,6 +379,26 @@ SerializeCookedPackage(
 // before returning a fully owned `CookedAssetPackage`.
 [[nodiscard]] std::expected<CookedAssetPackage, CookedContainerError>
 DeserializeCookedPackage(
+    std::span<const std::byte> bytes,
+    const CookedContainerLimits& limits = CookedContainerLimits{});
+
+struct CookedPackageMigrationResult
+{
+    CookedAssetPackage package;
+    std::uint32_t source_version = kCookedContainerFormatVersion;
+    std::uint32_t skipped_unknown_chunks = 0U;
+    bool migrated = false;
+
+    bool operator==(const CookedPackageMigrationResult&) const = default;
+};
+
+// [any thread; reentrant] Opt-in migration-aware deserializer accepting v1 and
+// forward v2 `OOCOOK01` packages (with full SHA-256 verification and strict
+// directory/range invariants) while skipping bounded future chunk kinds
+// (`kind > UiLayout`). Fails closed on tampered hashes, truncated frames,
+// version == 0, or version > 2.
+[[nodiscard]] std::expected<CookedPackageMigrationResult, CookedContainerError>
+DeserializeCookedPackageWithMigration(
     std::span<const std::byte> bytes,
     const CookedContainerLimits& limits = CookedContainerLimits{});
 

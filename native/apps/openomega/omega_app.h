@@ -536,6 +536,10 @@ public:
     [[nodiscard]] bool NonSandboxUsedPopPlayerSpawn() const noexcept;
     [[nodiscard]] std::size_t NonSandboxPickupCount() const noexcept;
     [[nodiscard]] std::size_t NonSandboxNavLinkedNpcCount() const noexcept;
+    [[nodiscard]] bool non_sandbox_cooked_active() const noexcept;
+    [[nodiscard]] std::uint32_t non_sandbox_cooked_reload_count() const noexcept;
+    [[nodiscard]] std::expected<runtime::CookedGenerationId, std::string>
+    ReloadCookedNonSandboxPackage();
 
 private:
     friend struct detail::OmegaAppTestAccess;
@@ -1291,6 +1295,9 @@ private:
             std::uint64_t mp_coop_events_sent = 0U;
             std::uint64_t mp_coop_events_received = 0U;
             std::uint32_t mp_last_published_objective_mask = 0U;
+            bool uses_cooked_package = false;
+            runtime::CookedGenerationId cooked_cache_generation = 0U;
+            std::uint32_t cooked_reload_count = 0U;
         };
         std::unique_ptr<NonSandboxTacticalRuntime> tactical_runtime;
         std::optional<Sandbox3DState> sandbox;
@@ -1450,6 +1457,11 @@ private:
         std::string>
     BuildTexturedLevelScenePresentation(
         SdlGpuHost& host, const LoadedLevelSandboxAssets& assets, runtime::LogService* log);
+    [[nodiscard]] static std::expected<std::unique_ptr<DiagnosticScenePresentation>,
+        std::string>
+    BuildCookedNonSandboxPresentation(
+        SdlGpuHost& host, const runtime::CookedSandboxScene& cooked_scene,
+        const LoadedLevelSandboxAssets* loaded_assets, runtime::LogService* log);
     [[nodiscard]] static std::expected<std::unique_ptr<DiagnosticScenePresentation>,
         std::string>
     BuildDiagnosticScenePresentation(
@@ -1639,6 +1651,13 @@ private:
         const content::GameDataService* game_data = nullptr,
         std::uint32_t prior_switch_count = 0U,
         std::uint32_t prior_campaign_saves = 0U) noexcept;
+    void InitializeCookedNonSandboxTacticalRuntime(
+        DiagnosticScenePresentation& presentation,
+        const runtime::CookedSandboxScene& cooked_scene,
+        std::uint32_t prior_reload_count = 0U,
+        std::uint32_t prior_campaign_saves = 0U) noexcept;
+    [[nodiscard]] std::expected<runtime::CookedGenerationId, std::string>
+    TryReloadCookedNonSandboxPackage();
     void AttachNonSandboxRealtimeAudio() noexcept;
     void UpgradeInputBindingsForTexturedLevelScene() noexcept;
     [[nodiscard]] std::expected<std::string, std::string>

@@ -27,6 +27,7 @@ constexpr std::uint32_t kGlbMagic = 0x46546C67U;       // "glTF"
 constexpr std::uint32_t kGlbVersion = 2U;
 constexpr std::uint32_t kGlbChunkJson = 0x4E4F534AU;   // "JSON"
 constexpr std::uint32_t kGlbChunkBin = 0x004E4942U;    // "BIN\0"
+constexpr std::uint32_t kGltfComponentUnsignedByte = 5121U;
 constexpr std::uint32_t kGltfComponentUnsignedShort = 5123U;
 constexpr std::uint32_t kGltfComponentUnsignedInt = 5125U;
 constexpr std::uint32_t kGltfComponentFloat = 5126U;
@@ -2030,6 +2031,211 @@ private:
             "glb importer unexpected failure"));
     }
 }
+
+[[nodiscard]] bool IsPrintableAsciiName(const std::string_view text) noexcept
+{
+    if (text.empty() || text.size() > 128U)
+        return false;
+    for (const char ch : text)
+    {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20U || byte > 0x7EU)
+            return false;
+    }
+    return true;
+}
+
+void AppendJsonEscapedString(std::string& out, const std::string_view text)
+{
+    out.push_back('"');
+    for (const char ch : text)
+    {
+        if (ch == '"' || ch == '\\')
+            out.push_back('\\');
+        out.push_back(ch);
+    }
+    out.push_back('"');
+}
+
+[[nodiscard]] bool ReadJsonNumber(const JsonValue& val, double& out) noexcept
+{
+    if (val.kind == JsonValue::Kind::Uint)
+    {
+        out = static_cast<double>(val.uint_value);
+        return std::isfinite(out);
+    }
+    if (val.kind == JsonValue::Kind::Number)
+    {
+        out = val.number_value;
+        return std::isfinite(out);
+    }
+    return false;
+}
+
+[[nodiscard]] bool ValidateQuaternionNormalized(const std::array<float, 4>& q) noexcept
+{
+    for (const float c : q)
+    {
+        if (!std::isfinite(c))
+            return false;
+    }
+    const double len_sq = static_cast<double>(q[0]) * static_cast<double>(q[0]) +
+                          static_cast<double>(q[1]) * static_cast<double>(q[1]) +
+                          static_cast<double>(q[2]) * static_cast<double>(q[2]) +
+                          static_cast<double>(q[3]) * static_cast<double>(q[3]);
+    if (!std::isfinite(len_sq))
+        return false;
+    const double len = std::sqrt(len_sq);
+    return std::fabs(len - 1.0) <= 1.0e-3;
+}
+
+[[nodiscard]] Matrix4x4IR MultiplyRowMajor(const Matrix4x4IR& a, const Matrix4x4IR& b) noexcept
+{
+    Matrix4x4IR out{};
+    for (std::size_t r = 0U; r < 4U; ++r)
+    {
+        for (std::size_t c = 0U; c < 4U; ++c)
+        {
+            double sum = 0.0;
+            for (std::size_t k = 0U; k < 4U; ++k)
+            {
+                sum += static_cast<double>(a.row_major[r * 4U + k]) *
+                       static_cast<double>(b.row_major[k * 4U + c]);
+            }
+            out.row_major[r * 4U + c] = CanonicalizeZero(static_cast<float>(sum));
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] bool InvertRowMajor4x4(const Matrix4x4IR& m, Matrix4x4IR& out) noexcept
+{
+    double aug[4][8]{};
+    for (std::size_t r = 0U; r < 4U; ++r)
+    {
+        for (std::size_t c = 0U; c < 4U; ++c)
+        {
+            const double val = static_cast<double>(m.row_major[r * 4U + c]);
+            if (!std::isfinite(val))
+                return false;
+            aug[r][c] = val;
+            aug[r][4U + c] = (r == c) ? 1.0 : 0.0;
+        }
+    }
+    for (std::size_t col = 0U; col < 4U; ++col)
+    {
+        std::size_t pivot_row = col;
+        double pivot_abs = std::fabs(aug[col][col]);
+        for (std::size_t r = col + 1U; r < 4U; ++r)
+        {
+            const double candidate = std::fabs(aug[r][col]);
+            if (candidate > pivot_abs)
+            {
+                pivot_abs = candidate;
+                pivot_row = r;
+            }
+        }
+        if (!std::isfinite(pivot_abs) || pivot_abs < 1.0e-12)
+            return false;
+        if (pivot_row != col)
+        {
+            for (std::size_t j = 0U; j < 8U; ++j)
+                std::swap(aug[col][j], aug[pivot_row][j]);
+        }
+        const double inv_pivot = 1.0 / aug[col][col];
+        for (std::size_t j = 0U; j < 8U; ++j)
+            aug[col][j] *= inv_pivot;
+        for (std::size_t r = 0U; r < 4U; ++r)
+        {
+            if (r == col)
+                continue;
+            const double factor = aug[r][col];
+            if (factor == 0.0)
+                continue;
+            for (std::size_t j = 0U; j < 8U; ++j)
+                aug[r][j] -= factor * aug[col][j];
+        }
+    }
+    for (std::size_t r = 0U; r < 4U; ++r)
+    {
+        for (std::size_t c = 0U; c < 4U; ++c)
+        {
+            const float f = static_cast<float>(aug[r][4U + c]);
+            if (!std::isfinite(f))
+                return false;
+            out.row_major[r * 4U + c] = CanonicalizeZero(f);
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::array<float, 16> RowMajorToGltfColumnMajor(const Matrix4x4IR& m) noexcept
+{
+    std::array<float, 16> col{};
+    for (std::size_t r = 0U; r < 4U; ++r)
+    {
+        for (std::size_t c = 0U; c < 4U; ++c)
+            col[c * 4U + r] = CanonicalizeZero(m.row_major[r * 4U + c]);
+    }
+    return col;
+}
+
+[[nodiscard]] Matrix4x4IR GltfColumnMajorToRowMajor(const std::array<float, 16>& col) noexcept
+{
+    Matrix4x4IR m{};
+    for (std::size_t r = 0U; r < 4U; ++r)
+    {
+        for (std::size_t c = 0U; c < 4U; ++c)
+            m.row_major[r * 4U + c] = CanonicalizeZero(col[c * 4U + r]);
+    }
+    return m;
+}
+
+[[nodiscard]] Matrix4x4IR ComposeTrsRowMajor(
+    const std::array<float, 3>& t,
+    const std::array<float, 4>& q,
+    const std::array<float, 3>& s) noexcept
+{
+    const double x = static_cast<double>(q[0]);
+    const double y = static_cast<double>(q[1]);
+    const double z = static_cast<double>(q[2]);
+    const double w = static_cast<double>(q[3]);
+
+    const double xx = x * x;
+    const double yy = y * y;
+    const double zz = z * z;
+    const double xy = x * y;
+    const double xz = x * z;
+    const double yz = y * z;
+    const double wx = w * x;
+    const double wy = w * y;
+    const double wz = w * z;
+
+    const double sx = static_cast<double>(s[0]);
+    const double sy = static_cast<double>(s[1]);
+    const double sz = static_cast<double>(s[2]);
+
+    Matrix4x4IR out{};
+    out.row_major = {
+        CanonicalizeZero(static_cast<float>((1.0 - 2.0 * (yy + zz)) * sx)),
+        CanonicalizeZero(static_cast<float>((2.0 * (xy - wz)) * sy)),
+        CanonicalizeZero(static_cast<float>((2.0 * (xz + wy)) * sz)),
+        CanonicalizeZero(t[0]),
+        CanonicalizeZero(static_cast<float>((2.0 * (xy + wz)) * sx)),
+        CanonicalizeZero(static_cast<float>((1.0 - 2.0 * (xx + zz)) * sy)),
+        CanonicalizeZero(static_cast<float>((2.0 * (yz - wx)) * sz)),
+        CanonicalizeZero(t[1]),
+        CanonicalizeZero(static_cast<float>((2.0 * (xz - wy)) * sx)),
+        CanonicalizeZero(static_cast<float>((2.0 * (yz + wx)) * sy)),
+        CanonicalizeZero(static_cast<float>((1.0 - 2.0 * (xx + yy)) * sz)),
+        CanonicalizeZero(t[2]),
+        0.0F,
+        0.0F,
+        0.0F,
+        1.0F,
+    };
+    return out;
+}
 } // namespace
 
 std::string_view InterchangeExportErrorCodeName(const InterchangeExportErrorCode code) noexcept
@@ -2874,6 +3080,1909 @@ InterchangeResult<ImportedTexturedGlbModel> ImportTexturedModelFromGlb(
 {
     return ImportGlbModelInternal(
         glb_bytes, requested_limits, /*decode_materials_and_textures=*/true);
+}
+
+InterchangeResult<std::vector<std::byte>> ExportSkinnedModelToGlb(
+    const SkinnedModelGlbInput& input, const ExportLimits& requested_limits) noexcept
+{
+    const ExportLimits limits = TightenLimits(requested_limits);
+    const RenderMeshIR& mesh = input.model.mesh;
+    if (mesh.positions.empty() || mesh.triangle_indices.empty())
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::EmptyInput,
+            "skinned glb export requires vertices and triangles"));
+    }
+    if ((mesh.triangle_indices.size() % 3U) != 0U)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+            "skinned glb triangle index count must be a multiple of three"));
+    }
+    const std::uint64_t vertex_count = mesh.positions.size();
+    const std::uint64_t triangle_count = mesh.triangle_indices.size() / 3U;
+    if (vertex_count > limits.maximum_vertices || triangle_count > limits.maximum_triangles)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+            "skinned glb mesh exceeds exporter vertex or triangle budget"));
+    }
+
+    Float3IR min_bound{
+        .x = std::numeric_limits<float>::infinity(),
+        .y = std::numeric_limits<float>::infinity(),
+        .z = std::numeric_limits<float>::infinity(),
+    };
+    Float3IR max_bound{
+        .x = -std::numeric_limits<float>::infinity(),
+        .y = -std::numeric_limits<float>::infinity(),
+        .z = -std::numeric_limits<float>::infinity(),
+    };
+    for (const Float3IR& v : mesh.positions)
+    {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                "skinned glb mesh contains non-finite vertex coordinate"));
+        }
+        const float cx = CanonicalizeZero(v.x);
+        const float cy = CanonicalizeZero(v.y);
+        const float cz = CanonicalizeZero(v.z);
+        min_bound.x = std::min(min_bound.x, cx);
+        min_bound.y = std::min(min_bound.y, cy);
+        min_bound.z = std::min(min_bound.z, cz);
+        max_bound.x = std::max(max_bound.x, cx);
+        max_bound.y = std::max(max_bound.y, cy);
+        max_bound.z = std::max(max_bound.z, cz);
+    }
+    for (const std::uint32_t idx : mesh.triangle_indices)
+    {
+        if (static_cast<std::uint64_t>(idx) >= vertex_count)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                "skinned glb triangle index is out of vertex range"));
+        }
+    }
+
+    const bool has_skeleton = input.model.skeleton.has_value();
+    const bool has_skin_influences = input.model.skin_influences.has_value();
+    if ((has_skin_influences || !input.animations.empty()) && !has_skeleton)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+            "skinned glb export requires a skeleton when skin influences or animations are present"));
+    }
+
+    try
+    {
+        std::vector<Matrix4x4IR> inv_bind_matrices;
+        std::vector<std::vector<std::uint32_t>> joint_children;
+        std::vector<std::uint32_t> root_joints;
+        std::uint32_t joint_count = 0U;
+
+        if (has_skeleton)
+        {
+            const SkeletonIR& skel = *input.model.skeleton;
+            if (skel.joints.empty())
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                    "skinned glb skeleton must contain at least one joint"));
+            }
+            if (skel.joints.size() > kGlbSkinnedHardMaxJoints)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                    "skinned glb skeleton joint count exceeds budget"));
+            }
+            joint_count = static_cast<std::uint32_t>(skel.joints.size());
+            joint_children.resize(joint_count);
+            std::vector<Matrix4x4IR> global_bind(joint_count);
+            inv_bind_matrices.resize(joint_count);
+
+            for (std::uint32_t j = 0U; j < joint_count; ++j)
+            {
+                const JointIR& joint = skel.joints[j];
+                if (!IsPrintableAsciiName(joint.name))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                        "skinned glb joint name must be non-empty printable ASCII"));
+                }
+                for (const float elem : joint.local_bind_transform.row_major)
+                {
+                    if (!std::isfinite(elem))
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                            "skinned glb joint local bind transform contains non-finite value"));
+                    }
+                }
+                if (joint.parent_index.has_value())
+                {
+                    if (*joint.parent_index >= j)
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                            "skinned glb joint parent_index must precede joint index"));
+                    }
+                    joint_children[*joint.parent_index].push_back(j);
+                    global_bind[j] = MultiplyRowMajor(
+                        global_bind[*joint.parent_index], joint.local_bind_transform);
+                }
+                else
+                {
+                    root_joints.push_back(j);
+                    global_bind[j] = joint.local_bind_transform;
+                }
+                if (!InvertRowMajor4x4(global_bind[j], inv_bind_matrices[j]))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                        "skinned glb joint global bind transform is singular"));
+                }
+            }
+        }
+
+        if (has_skin_influences)
+        {
+            const auto& influences = *input.model.skin_influences;
+            if (influences.size() != vertex_count)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                    "skinned glb skin influence count must match vertex count"));
+            }
+            for (const SkinInfluenceIR& inf : influences)
+            {
+                if (inf.used_influences > kMaximumSkinInfluencesPerVertex)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                        "skinned glb vertex used_influences exceeds maximum"));
+                }
+                for (std::size_t k = 0U; k < inf.used_influences; ++k)
+                {
+                    if (inf.joint_indices[k] >= joint_count)
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                            "skinned glb skin influence joint index is out of range"));
+                    }
+                    if (!std::isfinite(inf.weights[k]))
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                            "skinned glb skin influence weight is non-finite"));
+                    }
+                    if (inf.weights[k] < 0.0F)
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                            "skinned glb skin influence weight must be non-negative"));
+                    }
+                }
+            }
+        }
+
+        if (input.animations.size() > kGlbSkinnedHardMaxAnimations)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                "skinned glb animation clip count exceeds budget"));
+        }
+        for (const CookedAnimationClipIR& clip : input.animations)
+        {
+            if (!IsPrintableAsciiName(clip.clip_name))
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                    "skinned glb animation clip name must be non-empty printable ASCII"));
+            }
+            if (!std::isfinite(clip.duration_seconds))
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                    "skinned glb animation duration is non-finite"));
+            }
+            if (clip.duration_seconds < 0.0F || clip.duration_seconds > 3600.0F ||
+                clip.joint_count != joint_count || clip.tracks.size() > joint_count)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                    "skinned glb animation header fields are invalid"));
+            }
+            std::vector<bool> seen_joints(joint_count, false);
+            for (const CookedAnimationTrackIR& track : clip.tracks)
+            {
+                if (track.joint_index >= joint_count || seen_joints[track.joint_index] ||
+                    track.keyframes.empty())
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                        "skinned glb animation track joint index is invalid or duplicate"));
+                }
+                seen_joints[track.joint_index] = true;
+                if (track.keyframes.size() > kGlbSkinnedHardMaxKeyframesPerTrack)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                        "skinned glb animation track keyframe count exceeds budget"));
+                }
+                float prev_time = -1.0F;
+                for (const CookedAnimationKeyframeIR& kf : track.keyframes)
+                {
+                    if (!std::isfinite(kf.time_seconds))
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                            "skinned glb keyframe timestamp is non-finite"));
+                    }
+                    if (kf.time_seconds < 0.0F || kf.time_seconds > clip.duration_seconds ||
+                        kf.time_seconds < prev_time)
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                            "skinned glb keyframe timestamp is out of order or range"));
+                    }
+                    prev_time = kf.time_seconds;
+                    for (const float v : kf.translation)
+                    {
+                        if (!std::isfinite(v))
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::NonFiniteValue,
+                                "skinned glb keyframe translation is non-finite"));
+                        }
+                    }
+                    for (const float v : kf.rotation_xyzw)
+                    {
+                        if (!std::isfinite(v))
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::NonFiniteValue,
+                                "skinned glb keyframe rotation is non-finite"));
+                        }
+                    }
+                    if (!ValidateQuaternionNormalized(kf.rotation_xyzw))
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                            "skinned glb keyframe rotation quaternion is not normalized"));
+                    }
+                    for (const float v : kf.scale)
+                    {
+                        if (!std::isfinite(v))
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::NonFiniteValue,
+                                "skinned glb keyframe scale is non-finite"));
+                        }
+                    }
+                }
+            }
+        }
+
+        struct ExportView final
+        {
+            std::uint64_t byte_offset = 0U;
+            std::uint64_t byte_length = 0U;
+            std::optional<std::uint32_t> target;
+        };
+        struct ExportAccessor final
+        {
+            std::uint32_t buffer_view = 0U;
+            std::uint32_t component_type = 0U;
+            std::uint64_t count = 0U;
+            std::string_view type;
+            std::vector<float> min_vals;
+            std::vector<float> max_vals;
+        };
+
+        std::vector<std::byte> bin_data;
+        std::vector<ExportView> views;
+        std::vector<ExportAccessor> accessors;
+
+        auto begin_view = [&](const std::optional<std::uint32_t> target) -> std::uint32_t {
+            while ((bin_data.size() % 4U) != 0U)
+                bin_data.push_back(std::byte{0x00});
+            const std::uint32_t idx = static_cast<std::uint32_t>(views.size());
+            views.push_back(ExportView{
+                .byte_offset = bin_data.size(),
+                .byte_length = 0U,
+                .target = target,
+            });
+            return idx;
+        };
+        auto end_view = [&](const std::uint32_t view_idx) {
+            views[view_idx].byte_length = bin_data.size() - views[view_idx].byte_offset;
+        };
+        auto add_accessor = [&](const std::uint32_t view_idx, const std::uint32_t comp_type,
+                                const std::uint64_t count, const std::string_view type,
+                                std::vector<float> min_v = {},
+                                std::vector<float> max_v = {}) -> std::uint32_t {
+            const std::uint32_t idx = static_cast<std::uint32_t>(accessors.size());
+            accessors.push_back(ExportAccessor{
+                .buffer_view = view_idx,
+                .component_type = comp_type,
+                .count = count,
+                .type = type,
+                .min_vals = std::move(min_v),
+                .max_vals = std::move(max_v),
+            });
+            return idx;
+        };
+
+        // 1. POSITION
+        const std::uint32_t pos_view = begin_view(kGltfTargetArrayBuffer);
+        for (const Float3IR& v : mesh.positions)
+        {
+            AppendF32Le(bin_data, CanonicalizeZero(v.x));
+            AppendF32Le(bin_data, CanonicalizeZero(v.y));
+            AppendF32Le(bin_data, CanonicalizeZero(v.z));
+        }
+        end_view(pos_view);
+        const std::uint32_t pos_acc = add_accessor(pos_view, kGltfComponentFloat, vertex_count,
+            "VEC3", {min_bound.x, min_bound.y, min_bound.z},
+            {max_bound.x, max_bound.y, max_bound.z});
+
+        // 2. INDICES
+        const std::uint32_t idx_view = begin_view(kGltfTargetElementArrayBuffer);
+        for (const std::uint32_t idx : mesh.triangle_indices)
+            AppendLe32(bin_data, idx);
+        end_view(idx_view);
+        const std::uint32_t idx_acc = add_accessor(idx_view, kGltfComponentUnsignedInt,
+            mesh.triangle_indices.size(), "SCALAR");
+
+        // 3. Optional JOINTS_0 & WEIGHTS_0
+        std::optional<std::uint32_t> joints_acc;
+        std::optional<std::uint32_t> weights_acc;
+        if (has_skin_influences)
+        {
+            const std::uint32_t j_view = begin_view(kGltfTargetArrayBuffer);
+            for (const SkinInfluenceIR& inf : *input.model.skin_influences)
+            {
+                for (std::size_t k = 0U; k < kMaximumSkinInfluencesPerVertex; ++k)
+                {
+                    const std::uint16_t jidx = (k < inf.used_influences)
+                                                   ? static_cast<std::uint16_t>(inf.joint_indices[k])
+                                                   : static_cast<std::uint16_t>(0U);
+                    AppendLe16(bin_data, jidx);
+                }
+            }
+            end_view(j_view);
+            joints_acc = add_accessor(j_view, kGltfComponentUnsignedShort, vertex_count, "VEC4");
+
+            const std::uint32_t w_view = begin_view(kGltfTargetArrayBuffer);
+            for (const SkinInfluenceIR& inf : *input.model.skin_influences)
+            {
+                for (std::size_t k = 0U; k < kMaximumSkinInfluencesPerVertex; ++k)
+                {
+                    const float w = (k < inf.used_influences) ? CanonicalizeZero(inf.weights[k])
+                                                              : 0.0F;
+                    AppendF32Le(bin_data, w);
+                }
+            }
+            end_view(w_view);
+            weights_acc = add_accessor(w_view, kGltfComponentFloat, vertex_count, "VEC4");
+        }
+
+        // 4. Optional inverseBindMatrices
+        std::optional<std::uint32_t> ibm_acc;
+        if (has_skeleton)
+        {
+            const std::uint32_t ibm_view = begin_view(std::nullopt);
+            for (const Matrix4x4IR& inv_m : inv_bind_matrices)
+            {
+                const auto col = RowMajorToGltfColumnMajor(inv_m);
+                for (const float f : col)
+                    AppendF32Le(bin_data, f);
+            }
+            end_view(ibm_view);
+            ibm_acc = add_accessor(ibm_view, kGltfComponentFloat, joint_count, "MAT4");
+        }
+
+        // 5. Optional animation samplers/channels accessors
+        struct ExportTrackAccessors final
+        {
+            std::uint32_t joint_node = 0U;
+            std::uint32_t time_acc = 0U;
+            std::uint32_t t_acc = 0U;
+            std::uint32_t r_acc = 0U;
+            std::uint32_t s_acc = 0U;
+        };
+        std::vector<std::vector<ExportTrackAccessors>> clip_track_accessors;
+        clip_track_accessors.reserve(input.animations.size());
+        for (const CookedAnimationClipIR& clip : input.animations)
+        {
+            std::vector<ExportTrackAccessors> tracks_out;
+            tracks_out.reserve(clip.tracks.size());
+            for (const CookedAnimationTrackIR& track : clip.tracks)
+            {
+                const std::uint64_t kf_count = track.keyframes.size();
+                const float min_t = CanonicalizeZero(track.keyframes.front().time_seconds);
+                const float max_t = CanonicalizeZero(track.keyframes.back().time_seconds);
+
+                const std::uint32_t time_view = begin_view(std::nullopt);
+                for (const CookedAnimationKeyframeIR& kf : track.keyframes)
+                    AppendF32Le(bin_data, CanonicalizeZero(kf.time_seconds));
+                end_view(time_view);
+                const std::uint32_t time_acc = add_accessor(
+                    time_view, kGltfComponentFloat, kf_count, "SCALAR", {min_t}, {max_t});
+
+                const std::uint32_t t_view = begin_view(std::nullopt);
+                for (const CookedAnimationKeyframeIR& kf : track.keyframes)
+                {
+                    AppendF32Le(bin_data, CanonicalizeZero(kf.translation[0]));
+                    AppendF32Le(bin_data, CanonicalizeZero(kf.translation[1]));
+                    AppendF32Le(bin_data, CanonicalizeZero(kf.translation[2]));
+                }
+                end_view(t_view);
+                const std::uint32_t t_acc =
+                    add_accessor(t_view, kGltfComponentFloat, kf_count, "VEC3");
+
+                const std::uint32_t r_view = begin_view(std::nullopt);
+                for (const CookedAnimationKeyframeIR& kf : track.keyframes)
+                {
+                    AppendF32Le(bin_data, CanonicalizeZero(kf.rotation_xyzw[0]));
+                    AppendF32Le(bin_data, CanonicalizeZero(kf.rotation_xyzw[1]));
+                    AppendF32Le(bin_data, CanonicalizeZero(kf.rotation_xyzw[2]));
+                    AppendF32Le(bin_data, CanonicalizeZero(kf.rotation_xyzw[3]));
+                }
+                end_view(r_view);
+                const std::uint32_t r_acc =
+                    add_accessor(r_view, kGltfComponentFloat, kf_count, "VEC4");
+
+                const std::uint32_t s_view = begin_view(std::nullopt);
+                for (const CookedAnimationKeyframeIR& kf : track.keyframes)
+                {
+                    AppendF32Le(bin_data, CanonicalizeZero(kf.scale[0]));
+                    AppendF32Le(bin_data, CanonicalizeZero(kf.scale[1]));
+                    AppendF32Le(bin_data, CanonicalizeZero(kf.scale[2]));
+                }
+                end_view(s_view);
+                const std::uint32_t s_acc =
+                    add_accessor(s_view, kGltfComponentFloat, kf_count, "VEC3");
+
+                tracks_out.push_back(ExportTrackAccessors{
+                    .joint_node = 1U + track.joint_index,
+                    .time_acc = time_acc,
+                    .t_acc = t_acc,
+                    .r_acc = r_acc,
+                    .s_acc = s_acc,
+                });
+            }
+            clip_track_accessors.push_back(std::move(tracks_out));
+        }
+
+        const std::uint64_t bin_unpadded_bytes = bin_data.size();
+        const std::uint64_t bin_padded_bytes = (bin_unpadded_bytes + 3U) & ~std::uint64_t{3U};
+        if (bin_padded_bytes > std::numeric_limits<std::uint32_t>::max())
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::Overflow,
+                "skinned glb BIN chunk exceeds 32-bit length"));
+        }
+
+        std::string json;
+        json.reserve(2048U);
+        json += "{\"asset\":{\"version\":\"2.0\",\"generator\":\"OpenOmega-SDK7\"},";
+        json += "\"scene\":0,\"scenes\":[{\"nodes\":[0";
+        for (const std::uint32_t rj : root_joints)
+        {
+            json += ",";
+            json += std::to_string(1U + rj);
+        }
+        json += "]}],\"nodes\":[{\"mesh\":0";
+        if (has_skeleton)
+            json += ",\"skin\":0";
+        json += "}";
+        if (has_skeleton)
+        {
+            const SkeletonIR& skel = *input.model.skeleton;
+            for (std::uint32_t j = 0U; j < joint_count; ++j)
+            {
+                json += ",{\"name\":";
+                AppendJsonEscapedString(json, skel.joints[j].name);
+                if (!joint_children[j].empty())
+                {
+                    json += ",\"children\":[";
+                    for (std::size_t ci = 0U; ci < joint_children[j].size(); ++ci)
+                    {
+                        if (ci > 0U)
+                            json += ",";
+                        json += std::to_string(1U + joint_children[j][ci]);
+                    }
+                    json += "]";
+                }
+                json += ",\"matrix\":[";
+                const auto col = RowMajorToGltfColumnMajor(skel.joints[j].local_bind_transform);
+                for (std::size_t mi = 0U; mi < 16U; ++mi)
+                {
+                    if (mi > 0U)
+                        json += ",";
+                    if (!FormatJsonFloat(json, col[mi]))
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                            "skinned glb joint matrix formatting failed"));
+                    }
+                }
+                json += "]}";
+            }
+        }
+        json += "],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":";
+        json += std::to_string(pos_acc);
+        if (joints_acc.has_value() && weights_acc.has_value())
+        {
+            json += ",\"JOINTS_0\":";
+            json += std::to_string(*joints_acc);
+            json += ",\"WEIGHTS_0\":";
+            json += std::to_string(*weights_acc);
+        }
+        json += "},\"indices\":";
+        json += std::to_string(idx_acc);
+        json += ",\"mode\":4}]}]";
+
+        if (has_skeleton)
+        {
+            json += ",\"skins\":[{\"inverseBindMatrices\":";
+            json += std::to_string(*ibm_acc);
+            json += ",\"joints\":[";
+            for (std::uint32_t j = 0U; j < joint_count; ++j)
+            {
+                if (j > 0U)
+                    json += ",";
+                json += std::to_string(1U + j);
+            }
+            json += "]}]";
+        }
+
+        if (!input.animations.empty())
+        {
+            json += ",\"animations\":[";
+            for (std::size_t ci = 0U; ci < input.animations.size(); ++ci)
+            {
+                if (ci > 0U)
+                    json += ",";
+                const CookedAnimationClipIR& clip = input.animations[ci];
+                const auto& tlist = clip_track_accessors[ci];
+                json += "{\"name\":";
+                AppendJsonEscapedString(json, clip.clip_name);
+                json += ",\"samplers\":[";
+                for (std::size_t ti = 0U; ti < tlist.size(); ++ti)
+                {
+                    if (ti > 0U)
+                        json += ",";
+                    json += "{\"input\":";
+                    json += std::to_string(tlist[ti].time_acc);
+                    json += ",\"interpolation\":\"LINEAR\",\"output\":";
+                    json += std::to_string(tlist[ti].t_acc);
+                    json += "},{\"input\":";
+                    json += std::to_string(tlist[ti].time_acc);
+                    json += ",\"interpolation\":\"LINEAR\",\"output\":";
+                    json += std::to_string(tlist[ti].r_acc);
+                    json += "},{\"input\":";
+                    json += std::to_string(tlist[ti].time_acc);
+                    json += ",\"interpolation\":\"LINEAR\",\"output\":";
+                    json += std::to_string(tlist[ti].s_acc);
+                    json += "}";
+                }
+                json += "],\"channels\":[";
+                for (std::size_t ti = 0U; ti < tlist.size(); ++ti)
+                {
+                    if (ti > 0U)
+                        json += ",";
+                    const std::size_t base_sampler = ti * 3U;
+                    json += "{\"sampler\":";
+                    json += std::to_string(base_sampler + 0U);
+                    json += ",\"target\":{\"node\":";
+                    json += std::to_string(tlist[ti].joint_node);
+                    json += ",\"path\":\"translation\"}},{\"sampler\":";
+                    json += std::to_string(base_sampler + 1U);
+                    json += ",\"target\":{\"node\":";
+                    json += std::to_string(tlist[ti].joint_node);
+                    json += ",\"path\":\"rotation\"}},{\"sampler\":";
+                    json += std::to_string(base_sampler + 2U);
+                    json += ",\"target\":{\"node\":";
+                    json += std::to_string(tlist[ti].joint_node);
+                    json += ",\"path\":\"scale\"}}";
+                }
+                json += "],\"extras\":{\"duration_seconds\":";
+                if (!FormatJsonFloat(json, clip.duration_seconds))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                        "skinned glb animation duration formatting failed"));
+                }
+                json += ",\"looping\":";
+                json += clip.looping ? "true" : "false";
+                json += "}}";
+            }
+            json += "]";
+        }
+
+        json += ",\"buffers\":[{\"byteLength\":";
+        json += std::to_string(bin_unpadded_bytes);
+        json += "}],\"bufferViews\":[";
+        for (std::size_t vi = 0U; vi < views.size(); ++vi)
+        {
+            if (vi > 0U)
+                json += ",";
+            json += "{\"buffer\":0,\"byteOffset\":";
+            json += std::to_string(views[vi].byte_offset);
+            json += ",\"byteLength\":";
+            json += std::to_string(views[vi].byte_length);
+            if (views[vi].target.has_value())
+            {
+                json += ",\"target\":";
+                json += std::to_string(*views[vi].target);
+            }
+            json += "}";
+        }
+        json += "],\"accessors\":[";
+        for (std::size_t ai = 0U; ai < accessors.size(); ++ai)
+        {
+            if (ai > 0U)
+                json += ",";
+            const ExportAccessor& acc = accessors[ai];
+            json += "{\"bufferView\":";
+            json += std::to_string(acc.buffer_view);
+            json += ",\"componentType\":";
+            json += std::to_string(acc.component_type);
+            json += ",\"count\":";
+            json += std::to_string(acc.count);
+            json += ",\"type\":\"";
+            json += acc.type;
+            json += "\"";
+            if (!acc.min_vals.empty())
+            {
+                json += ",\"min\":[";
+                for (std::size_t i = 0U; i < acc.min_vals.size(); ++i)
+                {
+                    if (i > 0U)
+                        json += ",";
+                    if (!FormatJsonFloat(json, acc.min_vals[i]))
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                            "skinned glb accessor min formatting failed"));
+                    }
+                }
+                json += "]";
+            }
+            if (!acc.max_vals.empty())
+            {
+                json += ",\"max\":[";
+                for (std::size_t i = 0U; i < acc.max_vals.size(); ++i)
+                {
+                    if (i > 0U)
+                        json += ",";
+                    if (!FormatJsonFloat(json, acc.max_vals[i]))
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                            "skinned glb accessor max formatting failed"));
+                    }
+                }
+                json += "]";
+            }
+            json += "}";
+        }
+        json += "]}";
+
+        const std::uint64_t json_padded_bytes = (json.size() + 3U) & ~std::uint64_t{3U};
+        std::uint64_t total_bytes = 0U;
+        if (!CheckedAdd(12U + 8U, json_padded_bytes, total_bytes) ||
+            !CheckedAdd(total_bytes, 8U, total_bytes) ||
+            !CheckedAdd(total_bytes, bin_padded_bytes, total_bytes) ||
+            total_bytes > std::numeric_limits<std::uint32_t>::max())
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::Overflow,
+                "skinned glb total byte length overflows"));
+        }
+        if (total_bytes > limits.maximum_output_bytes)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                "skinned glb output exceeds exporter byte budget"));
+        }
+
+        std::vector<std::byte> out;
+        out.reserve(static_cast<std::size_t>(total_bytes));
+        AppendLe32(out, kGlbMagic);
+        AppendLe32(out, kGlbVersion);
+        AppendLe32(out, static_cast<std::uint32_t>(total_bytes));
+
+        AppendLe32(out, static_cast<std::uint32_t>(json_padded_bytes));
+        AppendLe32(out, kGlbChunkJson);
+        AppendAscii(out, json);
+        while (out.size() < 20U + static_cast<std::size_t>(json_padded_bytes))
+            out.push_back(std::byte{0x20});
+
+        AppendLe32(out, static_cast<std::uint32_t>(bin_padded_bytes));
+        AppendLe32(out, kGlbChunkBin);
+        out.insert(out.end(), bin_data.begin(), bin_data.end());
+        while ((out.size() % 4U) != 0U)
+            out.push_back(std::byte{0x00});
+
+        return out;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::AllocationFailed,
+            "skinned glb exporter allocation failed"));
+    }
+    catch (const std::length_error&)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::Overflow,
+            "skinned glb exporter length overflow"));
+    }
+    catch (...)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+            "skinned glb exporter unexpected failure"));
+    }
+}
+
+InterchangeResult<ImportedSkinnedGlbModel> ImportSkinnedModelFromGlb(
+    const std::span<const std::byte> glb_bytes,
+    const GlbImportLimits& requested_limits) noexcept
+{
+    if (!std::isfinite(requested_limits.maximum_coordinate_abs))
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+            "skinned glb import maximum_coordinate_abs must be finite"));
+    }
+    if (requested_limits.maximum_glb_bytes == 0U || requested_limits.maximum_vertices == 0U ||
+        requested_limits.maximum_triangles == 0U ||
+        !(requested_limits.maximum_coordinate_abs > 0.0F) ||
+        requested_limits.maximum_primitives == 0U ||
+        requested_limits.maximum_image_dimension == 0U)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+            "skinned glb import limits must be positive"));
+    }
+    const GlbImportLimits limits{
+        .maximum_glb_bytes = std::min(requested_limits.maximum_glb_bytes, kGlbImportHardMaxBytes),
+        .maximum_vertices = std::min(requested_limits.maximum_vertices, kGlbImportHardMaxVertices),
+        .maximum_triangles =
+            std::min(requested_limits.maximum_triangles, kGlbImportHardMaxTriangles),
+        .maximum_coordinate_abs =
+            std::min(requested_limits.maximum_coordinate_abs, kGlbImportHardMaxCoordinateAbs),
+        .maximum_primitives =
+            std::min(requested_limits.maximum_primitives, kGlbImportHardMaxPrimitives),
+        .maximum_image_dimension = std::min(
+            requested_limits.maximum_image_dimension, kGlbImportHardMaxTextureDimension),
+    };
+    if (glb_bytes.empty())
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::EmptyInput,
+            "skinned glb importer input is empty"));
+    }
+    if (glb_bytes.size() > limits.maximum_glb_bytes)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+            "skinned glb input exceeds importer byte budget"));
+    }
+
+    const auto base = ValidateGlbBinaryFraming(glb_bytes);
+    if (!base)
+        return std::unexpected(base.error());
+    if (base->bin_chunk_bytes == 0U)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+            "skinned glb container requires a BIN chunk"));
+    }
+
+    const std::string_view json_text(
+        reinterpret_cast<const char*>(glb_bytes.data() + 20U), base->json_chunk_bytes);
+    const std::span<const std::byte> bin_span(
+        glb_bytes.data() + 20U + static_cast<std::size_t>(base->json_chunk_bytes) + 8U,
+        static_cast<std::size_t>(base->bin_chunk_bytes));
+
+    try
+    {
+        JsonValue root;
+        BoundedJsonParser parser(json_text);
+        if (!parser.ParseRoot(root) || root.kind != JsonValue::Kind::Object)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "skinned glb JSON chunk is malformed"));
+        }
+        if (ContainsUriKey(root))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "skinned glb JSON must not contain external URI keys"));
+        }
+
+        const JsonValue* const asset_obj = FindObjectField(root, "asset");
+        std::string_view asset_version;
+        if (asset_obj == nullptr || !ReadRequiredString(*asset_obj, "version", asset_version) ||
+            asset_version != "2.0")
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "skinned glb asset.version must be 2.0"));
+        }
+
+        const JsonValue* const buffers = FindObjectField(root, "buffers");
+        const JsonValue* const buffer_views = FindObjectField(root, "bufferViews");
+        const JsonValue* const accessors = FindObjectField(root, "accessors");
+        const JsonValue* const meshes = FindObjectField(root, "meshes");
+        const JsonValue* const nodes = FindObjectField(root, "nodes");
+        const JsonValue* const skins = FindObjectField(root, "skins");
+        const JsonValue* const animations = FindObjectField(root, "animations");
+        if (buffers == nullptr || buffers->kind != JsonValue::Kind::Array ||
+            buffers->array_value.empty() || buffer_views == nullptr ||
+            buffer_views->kind != JsonValue::Kind::Array || accessors == nullptr ||
+            accessors->kind != JsonValue::Kind::Array || meshes == nullptr ||
+            meshes->kind != JsonValue::Kind::Array || meshes->array_value.empty() ||
+            (nodes != nullptr && nodes->kind != JsonValue::Kind::Array) ||
+            (skins != nullptr && skins->kind != JsonValue::Kind::Array) ||
+            (animations != nullptr && animations->kind != JsonValue::Kind::Array))
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "skinned glb JSON missing or invalid top-level glTF tables"));
+        }
+
+        std::uint64_t declared_buffer_bytes = 0U;
+        if (!ReadRequiredUint(buffers->array_value[0], "byteLength", declared_buffer_bytes) ||
+            declared_buffer_bytes == 0U || declared_buffer_bytes > bin_span.size())
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "skinned glb buffers[0].byteLength is invalid"));
+        }
+
+        struct ImportBufferView final
+        {
+            std::uint64_t offset = 0U;
+            std::uint64_t length = 0U;
+            std::uint64_t stride = 0U;
+            bool has_stride = false;
+        };
+        auto resolve_view = [&](const std::uint64_t idx, ImportBufferView& out) -> bool {
+            if (idx >= buffer_views->array_value.size())
+                return false;
+            const JsonValue& bv = buffer_views->array_value[static_cast<std::size_t>(idx)];
+            if (bv.kind != JsonValue::Kind::Object)
+                return false;
+            std::uint64_t buf_idx = 0U;
+            std::uint64_t byte_offset = 0U;
+            std::uint64_t byte_length = 0U;
+            if (!ReadOptionalUint(bv, "buffer", 0U, buf_idx) || buf_idx != 0U ||
+                !ReadOptionalUint(bv, "byteOffset", 0U, byte_offset) ||
+                !ReadRequiredUint(bv, "byteLength", byte_length) || byte_length == 0U)
+            {
+                return false;
+            }
+            std::uint64_t end_off = 0U;
+            if (!CheckedAdd(byte_offset, byte_length, end_off) || end_off > declared_buffer_bytes)
+                return false;
+            out.offset = byte_offset;
+            out.length = byte_length;
+            out.stride = 0U;
+            out.has_stride = false;
+            if (FindObjectField(bv, "byteStride") != nullptr)
+            {
+                std::uint64_t stride = 0U;
+                if (!ReadRequiredUint(bv, "byteStride", stride))
+                    return false;
+                out.stride = stride;
+                out.has_stride = true;
+            }
+            return true;
+        };
+
+        struct ImportAccessor final
+        {
+            std::uint64_t data_offset = 0U;
+            std::uint64_t stride = 0U;
+            std::uint64_t count = 0U;
+            std::uint64_t component_type = 0U;
+        };
+        auto resolve_accessor = [&](const std::uint64_t idx, const std::string_view want_type,
+                                    const std::span<const std::uint32_t> allowed_comps,
+                                    const bool allow_byte_stride,
+                                    const std::uint64_t max_allowed_count)
+            -> InterchangeResult<ImportAccessor> {
+            if (idx >= accessors->array_value.size())
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "skinned glb accessor index is out of bounds"));
+            }
+            const JsonValue& acc = accessors->array_value[static_cast<std::size_t>(idx)];
+            if (acc.kind != JsonValue::Kind::Object)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "skinned glb accessor must be a JSON object"));
+            }
+            if (FindObjectField(acc, "sparse") != nullptr)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "skinned glb sparse accessors are not supported"));
+            }
+            std::uint64_t bv_idx = 0U;
+            std::uint64_t acc_offset = 0U;
+            std::uint64_t comp_type = 0U;
+            std::uint64_t count = 0U;
+            std::string_view type_str;
+            if (!ReadRequiredUint(acc, "bufferView", bv_idx) ||
+                !ReadOptionalUint(acc, "byteOffset", 0U, acc_offset) ||
+                !ReadRequiredUint(acc, "componentType", comp_type) ||
+                !ReadRequiredUint(acc, "count", count) || count == 0U ||
+                !ReadRequiredString(acc, "type", type_str) || type_str != want_type)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "skinned glb accessor header fields are invalid"));
+            }
+            bool comp_ok = false;
+            for (const std::uint32_t allowed : allowed_comps)
+            {
+                if (comp_type == allowed)
+                {
+                    comp_ok = true;
+                    break;
+                }
+            }
+            if (!comp_ok)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "skinned glb accessor componentType is unsupported"));
+            }
+            if (count > max_allowed_count)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                    "skinned glb accessor count exceeds importer budget"));
+            }
+
+            std::uint64_t comp_bytes = 0U;
+            if (comp_type == kGltfComponentUnsignedByte)
+                comp_bytes = 1U;
+            else if (comp_type == kGltfComponentUnsignedShort)
+                comp_bytes = 2U;
+            else
+                comp_bytes = 4U;
+
+            std::uint64_t num_comps = 1U;
+            if (want_type == "VEC2")
+                num_comps = 2U;
+            else if (want_type == "VEC3")
+                num_comps = 3U;
+            else if (want_type == "VEC4")
+                num_comps = 4U;
+            else if (want_type == "MAT4")
+                num_comps = 16U;
+
+            const std::uint64_t elem_bytes = comp_bytes * num_comps;
+            const std::uint64_t align_bytes = comp_bytes;
+
+            ImportBufferView view{};
+            if (!resolve_view(bv_idx, view))
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "skinned glb accessor bufferView is invalid"));
+            }
+            if (view.has_stride)
+            {
+                if (!allow_byte_stride || view.stride < elem_bytes || view.stride > 252U ||
+                    (view.stride % 4U) != 0U)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "skinned glb bufferView byteStride is invalid"));
+                }
+            }
+            const std::uint64_t eff_stride = view.has_stride ? view.stride : elem_bytes;
+            std::uint64_t step_bytes = 0U;
+            std::uint64_t needed_bytes = 0U;
+            std::uint64_t acc_end = 0U;
+            std::uint64_t abs_offset = 0U;
+            if (!CheckedMul(count - 1U, eff_stride, step_bytes) ||
+                !CheckedAdd(step_bytes, elem_bytes, needed_bytes) ||
+                !CheckedAdd(acc_offset, needed_bytes, acc_end) ||
+                acc_end > view.length ||
+                !CheckedAdd(view.offset, acc_offset, abs_offset) ||
+                (abs_offset % align_bytes) != 0U)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "skinned glb accessor byte range or alignment is invalid"));
+            }
+            return ImportAccessor{
+                .data_offset = abs_offset,
+                .stride = eff_stride,
+                .count = count,
+                .component_type = comp_type,
+            };
+        };
+
+        const std::array<std::uint32_t, 1> kCompFloat{kGltfComponentFloat};
+        const std::array<std::uint32_t, 2> kCompIdx{
+            kGltfComponentUnsignedShort, kGltfComponentUnsignedInt};
+        const std::array<std::uint32_t, 2> kCompJoint{
+            kGltfComponentUnsignedByte, kGltfComponentUnsignedShort};
+
+        struct ResolvedSkinnedPrim final
+        {
+            ImportAccessor pos_acc{};
+            ImportAccessor idx_acc{};
+            std::optional<ImportAccessor> joints_acc;
+            std::optional<ImportAccessor> weights_acc;
+        };
+
+        const std::uint64_t max_indices = static_cast<std::uint64_t>(limits.maximum_triangles) * 3U;
+        std::vector<ResolvedSkinnedPrim> prims;
+        std::uint64_t total_vertices = 0U;
+        std::uint64_t total_triangles = 0U;
+        std::uint64_t prim_count = 0U;
+
+        for (const JsonValue& mesh_entry : meshes->array_value)
+        {
+            if (mesh_entry.kind != JsonValue::Kind::Object)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "skinned glb mesh entry must be an object"));
+            }
+            const JsonValue* const primitives = FindObjectField(mesh_entry, "primitives");
+            if (primitives == nullptr || primitives->kind != JsonValue::Kind::Array ||
+                primitives->array_value.empty())
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "skinned glb mesh missing primitives"));
+            }
+            for (const JsonValue& prim : primitives->array_value)
+            {
+                if (prim.kind != JsonValue::Kind::Object)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "skinned glb primitive entry must be an object"));
+                }
+                ++prim_count;
+                if (prim_count > limits.maximum_primitives)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                        "skinned glb primitive count exceeds budget"));
+                }
+                std::uint64_t mode = 4U;
+                if (!ReadOptionalUint(prim, "mode", 4U, mode) || mode != 4U)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "skinned glb primitive mode must be TRIANGLES (4)"));
+                }
+                const JsonValue* const attrs = FindObjectField(prim, "attributes");
+                std::uint64_t pos_idx = 0U;
+                std::uint64_t idx_idx = 0U;
+                if (attrs == nullptr || !ReadRequiredUint(*attrs, "POSITION", pos_idx) ||
+                    !ReadRequiredUint(prim, "indices", idx_idx))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "skinned glb primitive missing POSITION or indices"));
+                }
+                const auto pos_acc = resolve_accessor(
+                    pos_idx, "VEC3", kCompFloat, /*allow_byte_stride=*/true, limits.maximum_vertices);
+                if (!pos_acc)
+                    return std::unexpected(pos_acc.error());
+                const auto idx_acc = resolve_accessor(
+                    idx_idx, "SCALAR", kCompIdx, /*allow_byte_stride=*/false, max_indices);
+                if (!idx_acc)
+                    return std::unexpected(idx_acc.error());
+                if ((idx_acc->count % 3U) != 0U)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                        "skinned glb index count must be divisible by three"));
+                }
+
+                const bool has_j = FindObjectField(*attrs, "JOINTS_0") != nullptr;
+                const bool has_w = FindObjectField(*attrs, "WEIGHTS_0") != nullptr;
+                if (has_j != has_w)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                        "skinned glb primitive must provide both JOINTS_0 and WEIGHTS_0 or neither"));
+                }
+                std::optional<ImportAccessor> j_acc_opt;
+                std::optional<ImportAccessor> w_acc_opt;
+                if (has_j)
+                {
+                    std::uint64_t j_idx = 0U;
+                    std::uint64_t w_idx = 0U;
+                    if (!ReadRequiredUint(*attrs, "JOINTS_0", j_idx) ||
+                        !ReadRequiredUint(*attrs, "WEIGHTS_0", w_idx))
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "skinned glb JOINTS_0 or WEIGHTS_0 index is invalid"));
+                    }
+                    const auto j_acc = resolve_accessor(j_idx, "VEC4", kCompJoint,
+                        /*allow_byte_stride=*/true, limits.maximum_vertices);
+                    if (!j_acc)
+                        return std::unexpected(j_acc.error());
+                    const auto w_acc = resolve_accessor(w_idx, "VEC4", kCompFloat,
+                        /*allow_byte_stride=*/true, limits.maximum_vertices);
+                    if (!w_acc)
+                        return std::unexpected(w_acc.error());
+                    if (j_acc->count != pos_acc->count || w_acc->count != pos_acc->count)
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::InvalidGeometry,
+                            "skinned glb JOINTS_0/WEIGHTS_0 counts must match POSITION count"));
+                    }
+                    j_acc_opt = *j_acc;
+                    w_acc_opt = *w_acc;
+                }
+
+                const std::uint64_t prim_tris = idx_acc->count / 3U;
+                std::uint64_t next_v = 0U;
+                std::uint64_t next_t = 0U;
+                if (!CheckedAdd(total_vertices, pos_acc->count, next_v) ||
+                    !CheckedAdd(total_triangles, prim_tris, next_t))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::Overflow,
+                        "skinned glb combined counts overflow"));
+                }
+                if (next_v > limits.maximum_vertices || next_t > limits.maximum_triangles)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                        "skinned glb combined vertex or triangle count exceeds budget"));
+                }
+                total_vertices = next_v;
+                total_triangles = next_t;
+
+                prims.push_back(ResolvedSkinnedPrim{
+                    .pos_acc = *pos_acc,
+                    .idx_acc = *idx_acc,
+                    .joints_acc = j_acc_opt,
+                    .weights_acc = w_acc_opt,
+                });
+            }
+        }
+
+        if (prims.empty() || total_vertices == 0U || total_triangles == 0U)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                "skinned glb contains no importable triangle primitives"));
+        }
+
+        bool any_skin_attrs = false;
+        bool all_skin_attrs = true;
+        for (const ResolvedSkinnedPrim& rp : prims)
+        {
+            if (rp.joints_acc.has_value())
+                any_skin_attrs = true;
+            else
+                all_skin_attrs = false;
+        }
+        if (any_skin_attrs && !all_skin_attrs)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                "skinned glb primitives must consistently declare JOINTS_0/WEIGHTS_0"));
+        }
+
+        ImportedSkinnedGlbModel result{};
+        result.model.mesh.positions.reserve(static_cast<std::size_t>(total_vertices));
+        result.model.mesh.triangle_indices.reserve(static_cast<std::size_t>(total_triangles * 3U));
+
+        struct RawVertexSkin final
+        {
+            std::array<std::uint32_t, 4> joints{};
+            std::array<float, 4> weights{};
+        };
+        std::vector<RawVertexSkin> raw_skin;
+        if (any_skin_attrs)
+            raw_skin.reserve(static_cast<std::size_t>(total_vertices));
+
+        for (const ResolvedSkinnedPrim& rp : prims)
+        {
+            const std::uint32_t base_v =
+                static_cast<std::uint32_t>(result.model.mesh.positions.size());
+            for (std::uint64_t i = 0U; i < rp.pos_acc.count; ++i)
+            {
+                const std::size_t off =
+                    static_cast<std::size_t>(rp.pos_acc.data_offset + i * rp.pos_acc.stride);
+                const float x = ReadF32Le(bin_span, off);
+                const float y = ReadF32Le(bin_span, off + 4U);
+                const float z = ReadF32Le(bin_span, off + 8U);
+                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::NonFiniteValue,
+                        "skinned glb POSITION contains non-finite coordinate"));
+                }
+                if (std::fabs(x) > limits.maximum_coordinate_abs ||
+                    std::fabs(y) > limits.maximum_coordinate_abs ||
+                    std::fabs(z) > limits.maximum_coordinate_abs)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                        "skinned glb POSITION exceeds maximum coordinate magnitude"));
+                }
+                result.model.mesh.positions.push_back(Float3IR{
+                    .x = CanonicalizeZero(x),
+                    .y = CanonicalizeZero(y),
+                    .z = CanonicalizeZero(z),
+                });
+            }
+
+            if (rp.joints_acc.has_value() && rp.weights_acc.has_value())
+            {
+                for (std::uint64_t i = 0U; i < rp.pos_acc.count; ++i)
+                {
+                    RawVertexSkin rvs{};
+                    const std::size_t joff = static_cast<std::size_t>(
+                        rp.joints_acc->data_offset + i * rp.joints_acc->stride);
+                    const std::size_t woff = static_cast<std::size_t>(
+                        rp.weights_acc->data_offset + i * rp.weights_acc->stride);
+                    for (std::size_t k = 0U; k < 4U; ++k)
+                    {
+                        if (rp.joints_acc->component_type == kGltfComponentUnsignedByte)
+                            rvs.joints[k] = ByteAt(bin_span, joff + k);
+                        else
+                            rvs.joints[k] = ReadLe16(bin_span, joff + k * 2U);
+                        const float w = ReadF32Le(bin_span, woff + k * 4U);
+                        if (!std::isfinite(w))
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::NonFiniteValue,
+                                "skinned glb WEIGHTS_0 contains non-finite weight"));
+                        }
+                        if (w < 0.0F)
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::InvalidGeometry,
+                                "skinned glb WEIGHTS_0 contains negative weight"));
+                        }
+                        rvs.weights[k] = CanonicalizeZero(w);
+                    }
+                    raw_skin.push_back(rvs);
+                }
+            }
+
+            for (std::uint64_t i = 0U; i < rp.idx_acc.count; ++i)
+            {
+                const std::uint32_t local_idx =
+                    (rp.idx_acc.component_type == kGltfComponentUnsignedShort)
+                        ? static_cast<std::uint32_t>(ReadLe16(bin_span,
+                              static_cast<std::size_t>(rp.idx_acc.data_offset + i * 2U)))
+                        : ReadLe32(bin_span,
+                              static_cast<std::size_t>(rp.idx_acc.data_offset + i * 4U));
+                if (static_cast<std::uint64_t>(local_idx) >= rp.pos_acc.count)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                        "skinned glb triangle index is out of vertex range"));
+                }
+                result.model.mesh.triangle_indices.push_back(base_v + local_idx);
+            }
+        }
+
+        // Validate node hierarchy if present (single parent + strictly acyclic).
+        std::vector<std::optional<std::uint32_t>> node_parent;
+        if (nodes != nullptr)
+        {
+            const std::size_t node_count = nodes->array_value.size();
+            node_parent.resize(node_count);
+            for (std::size_t ni = 0U; ni < node_count; ++ni)
+            {
+                const JsonValue& node_obj = nodes->array_value[ni];
+                if (node_obj.kind != JsonValue::Kind::Object)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "skinned glb node entry must be a JSON object"));
+                }
+                const JsonValue* const children = FindObjectField(node_obj, "children");
+                if (children != nullptr)
+                {
+                    if (children->kind != JsonValue::Kind::Array)
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "skinned glb node children must be a JSON array"));
+                    }
+                    for (const JsonValue& child_val : children->array_value)
+                    {
+                        if (child_val.kind != JsonValue::Kind::Uint ||
+                            child_val.uint_value >= node_count)
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::MalformedContainer,
+                                "skinned glb node child index is out of bounds"));
+                        }
+                        const auto cidx = static_cast<std::uint32_t>(child_val.uint_value);
+                        if (cidx == ni || node_parent[cidx].has_value())
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::InvalidGeometry,
+                                "skinned glb node hierarchy has self-parent or multiple parents"));
+                        }
+                        node_parent[cidx] = static_cast<std::uint32_t>(ni);
+                    }
+                }
+            }
+
+            // Cycle detection across node parent chains.
+            std::vector<std::uint8_t> visit_state(node_count, 0U);
+            for (std::size_t ni = 0U; ni < node_count; ++ni)
+            {
+                if (visit_state[ni] == 2U)
+                    continue;
+                std::size_t cur = ni;
+                std::vector<std::size_t> chain;
+                while (true)
+                {
+                    if (visit_state[cur] == 1U)
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::InvalidGeometry,
+                            "skinned glb node hierarchy contains a cycle"));
+                    }
+                    if (visit_state[cur] == 2U)
+                        break;
+                    visit_state[cur] = 1U;
+                    chain.push_back(cur);
+                    if (!node_parent[cur].has_value())
+                        break;
+                    cur = *node_parent[cur];
+                }
+                for (const std::size_t visited : chain)
+                    visit_state[visited] = 2U;
+            }
+        }
+
+        // Map node index -> topologically ordered skeleton joint index.
+        std::vector<std::optional<std::uint32_t>> node_to_new_joint;
+        std::uint32_t joint_count = 0U;
+
+        if (skins != nullptr && !skins->array_value.empty())
+        {
+            if (nodes == nullptr || nodes->array_value.empty())
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "skinned glb declares skins without nodes"));
+            }
+            const std::size_t node_count = nodes->array_value.size();
+            const JsonValue& skin0 = skins->array_value[0];
+            if (skin0.kind != JsonValue::Kind::Object)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "skinned glb skin entry must be a JSON object"));
+            }
+            const JsonValue* const joints_arr = FindObjectField(skin0, "joints");
+            if (joints_arr == nullptr || joints_arr->kind != JsonValue::Kind::Array ||
+                joints_arr->array_value.empty())
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                    "skinned glb skin missing joints array"));
+            }
+            if (joints_arr->array_value.size() > kGlbSkinnedHardMaxJoints)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                    "skinned glb skin joint count exceeds budget"));
+            }
+
+            joint_count = static_cast<std::uint32_t>(joints_arr->array_value.size());
+            std::vector<std::uint32_t> old_skin_nodes;
+            old_skin_nodes.reserve(joint_count);
+            std::vector<std::optional<std::uint32_t>> node_to_old_joint(node_count);
+            for (std::uint32_t j = 0U; j < joint_count; ++j)
+            {
+                const JsonValue& jv = joints_arr->array_value[j];
+                if (jv.kind != JsonValue::Kind::Uint || jv.uint_value >= node_count)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "skinned glb skin joint node index is out of bounds"));
+                }
+                const auto nidx = static_cast<std::uint32_t>(jv.uint_value);
+                if (node_to_old_joint[nidx].has_value())
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                        "skinned glb skin lists duplicate joint node index"));
+                }
+                node_to_old_joint[nidx] = j;
+                old_skin_nodes.push_back(nidx);
+            }
+
+            if (FindObjectField(skin0, "inverseBindMatrices") != nullptr)
+            {
+                std::uint64_t ibm_idx = 0U;
+                if (!ReadRequiredUint(skin0, "inverseBindMatrices", ibm_idx))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "skinned glb skin inverseBindMatrices index is invalid"));
+                }
+                const auto ibm_acc = resolve_accessor(ibm_idx, "MAT4", kCompFloat,
+                    /*allow_byte_stride=*/false, kGlbSkinnedHardMaxJoints);
+                if (!ibm_acc)
+                    return std::unexpected(ibm_acc.error());
+                if (ibm_acc->count != joint_count)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                        "skinned glb inverseBindMatrices count must match skin joint count"));
+                }
+                for (std::uint64_t j = 0U; j < ibm_acc->count; ++j)
+                {
+                    const std::size_t off =
+                        static_cast<std::size_t>(ibm_acc->data_offset + j * ibm_acc->stride);
+                    for (std::size_t m = 0U; m < 16U; ++m)
+                    {
+                        if (!std::isfinite(ReadF32Le(bin_span, off + m * 4U)))
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::NonFiniteValue,
+                                "skinned glb inverseBindMatrices contains non-finite value"));
+                        }
+                    }
+                }
+            }
+
+            // Compute topological order of skin joints, preserving original order when already topological.
+            std::vector<std::optional<std::uint32_t>> old_parent_joint(joint_count);
+            for (std::uint32_t j = 0U; j < joint_count; ++j)
+            {
+                const std::uint32_t nidx = old_skin_nodes[j];
+                if (node_parent[nidx].has_value())
+                {
+                    const std::uint32_t pnode = *node_parent[nidx];
+                    if (node_to_old_joint[pnode].has_value())
+                        old_parent_joint[j] = *node_to_old_joint[pnode];
+                }
+            }
+
+            std::vector<std::uint32_t> topo_old_order;
+            topo_old_order.reserve(joint_count);
+            std::vector<bool> placed(joint_count, false);
+            for (std::uint32_t step = 0U; step < joint_count; ++step)
+            {
+                bool found = false;
+                for (std::uint32_t j = 0U; j < joint_count; ++j)
+                {
+                    if (placed[j])
+                        continue;
+                    if (!old_parent_joint[j].has_value() || placed[*old_parent_joint[j]])
+                    {
+                        placed[j] = true;
+                        topo_old_order.push_back(j);
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                        "skinned glb skeleton hierarchy is cyclic"));
+                }
+            }
+
+            std::vector<std::uint32_t> old_to_new(joint_count, 0U);
+            node_to_new_joint.resize(node_count);
+            for (std::uint32_t new_j = 0U; new_j < joint_count; ++new_j)
+            {
+                const std::uint32_t old_j = topo_old_order[new_j];
+                old_to_new[old_j] = new_j;
+                node_to_new_joint[old_skin_nodes[old_j]] = new_j;
+            }
+
+            SkeletonIR skel{};
+            skel.joints.reserve(joint_count);
+            for (std::uint32_t new_j = 0U; new_j < joint_count; ++new_j)
+            {
+                const std::uint32_t old_j = topo_old_order[new_j];
+                const std::uint32_t nidx = old_skin_nodes[old_j];
+                const JsonValue& node_obj = nodes->array_value[nidx];
+
+                JointIR joint{};
+                const JsonValue* const name_val = FindObjectField(node_obj, "name");
+                if (name_val != nullptr)
+                {
+                    if (name_val->kind != JsonValue::Kind::String ||
+                        !IsPrintableAsciiName(name_val->string_value))
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "skinned glb joint node name is invalid"));
+                    }
+                    joint.name = name_val->string_value;
+                }
+                else
+                {
+                    joint.name = "joint_" + std::to_string(new_j);
+                }
+                if (old_parent_joint[old_j].has_value())
+                    joint.parent_index = old_to_new[*old_parent_joint[old_j]];
+
+                const JsonValue* const mat_val = FindObjectField(node_obj, "matrix");
+                const JsonValue* const t_val = FindObjectField(node_obj, "translation");
+                const JsonValue* const r_val = FindObjectField(node_obj, "rotation");
+                const JsonValue* const s_val = FindObjectField(node_obj, "scale");
+                if (mat_val != nullptr && (t_val != nullptr || r_val != nullptr || s_val != nullptr))
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "skinned glb node cannot specify both matrix and TRS properties"));
+                }
+                if (mat_val != nullptr)
+                {
+                    if (mat_val->kind != JsonValue::Kind::Array || mat_val->array_value.size() != 16U)
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "skinned glb node matrix must have 16 numbers"));
+                    }
+                    std::array<float, 16> col{};
+                    for (std::size_t mi = 0U; mi < 16U; ++mi)
+                    {
+                        double d = 0.0;
+                        if (!ReadJsonNumber(mat_val->array_value[mi], d))
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::NonFiniteValue,
+                                "skinned glb node matrix entry is not a finite number"));
+                        }
+                        const float f = static_cast<float>(d);
+                        if (!std::isfinite(f))
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::NonFiniteValue,
+                                "skinned glb node matrix entry overflows float"));
+                        }
+                        col[mi] = CanonicalizeZero(f);
+                    }
+                    joint.local_bind_transform = GltfColumnMajorToRowMajor(col);
+                }
+                else if (t_val != nullptr || r_val != nullptr || s_val != nullptr)
+                {
+                    std::array<float, 3> t{0.0F, 0.0F, 0.0F};
+                    std::array<float, 4> r{0.0F, 0.0F, 0.0F, 1.0F};
+                    std::array<float, 3> s{1.0F, 1.0F, 1.0F};
+                    auto read_vec = [](const JsonValue* arr, float* dst, const std::size_t n) -> bool {
+                        if (arr == nullptr)
+                            return true;
+                        if (arr->kind != JsonValue::Kind::Array || arr->array_value.size() != n)
+                            return false;
+                        for (std::size_t k = 0U; k < n; ++k)
+                        {
+                            double d = 0.0;
+                            if (!ReadJsonNumber(arr->array_value[k], d))
+                                return false;
+                            const float f = static_cast<float>(d);
+                            if (!std::isfinite(f))
+                                return false;
+                            dst[k] = CanonicalizeZero(f);
+                        }
+                        return true;
+                    };
+                    if (!read_vec(t_val, t.data(), 3U) || !read_vec(r_val, r.data(), 4U) ||
+                        !read_vec(s_val, s.data(), 3U))
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "skinned glb node TRS property is invalid"));
+                    }
+                    if (!ValidateQuaternionNormalized(r))
+                    {
+                        return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                            "skinned glb node rotation quaternion is not normalized"));
+                    }
+                    joint.local_bind_transform = ComposeTrsRowMajor(t, r, s);
+                }
+                skel.joints.push_back(std::move(joint));
+            }
+            result.model.skeleton = std::move(skel);
+            result.has_skin = true;
+
+            if (any_skin_attrs)
+            {
+                std::vector<SkinInfluenceIR> influences;
+                influences.reserve(raw_skin.size());
+                for (const RawVertexSkin& rvs : raw_skin)
+                {
+                    SkinInfluenceIR inf{};
+                    std::uint8_t used = 0U;
+                    for (std::size_t k = 0U; k < 4U; ++k)
+                    {
+                        if (rvs.joints[k] >= joint_count)
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::InvalidGeometry,
+                                "skinned glb JOINTS_0 joint index is out of skin range"));
+                        }
+                        if (rvs.weights[k] > 0.0F)
+                        {
+                            inf.joint_indices[used] = old_to_new[rvs.joints[k]];
+                            inf.weights[used] = rvs.weights[k];
+                            ++used;
+                        }
+                    }
+                    inf.used_influences = used;
+                    influences.push_back(inf);
+                }
+                result.model.skin_influences = std::move(influences);
+            }
+        }
+        else if (any_skin_attrs)
+        {
+            return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                "skinned glb declares JOINTS_0/WEIGHTS_0 without a skin"));
+        }
+
+        // Optional animations.
+        if (animations != nullptr && !animations->array_value.empty())
+        {
+            if (!result.has_skin)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::InvalidGeometry,
+                    "skinned glb declares animations without a skin"));
+            }
+            if (animations->array_value.size() > kGlbSkinnedHardMaxAnimations)
+            {
+                return std::unexpected(MakeError(InterchangeExportErrorCode::LimitExceeded,
+                    "skinned glb animation clip count exceeds budget"));
+            }
+
+            result.animations.reserve(animations->array_value.size());
+            for (std::size_t ai = 0U; ai < animations->array_value.size(); ++ai)
+            {
+                const JsonValue& anim_obj = animations->array_value[ai];
+                if (anim_obj.kind != JsonValue::Kind::Object)
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "skinned glb animation entry must be a JSON object"));
+                }
+                CookedAnimationClipIR clip{};
+                clip.joint_count = joint_count;
+                const JsonValue* const name_val = FindObjectField(anim_obj, "name");
+                if (name_val != nullptr)
+                {
+                    if (name_val->kind != JsonValue::Kind::String ||
+                        !IsPrintableAsciiName(name_val->string_value))
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "skinned glb animation name is invalid"));
+                    }
+                    clip.clip_name = name_val->string_value;
+                }
+                else
+                {
+                    clip.clip_name = "clip_" + std::to_string(ai);
+                }
+
+                const JsonValue* const samplers = FindObjectField(anim_obj, "samplers");
+                const JsonValue* const channels = FindObjectField(anim_obj, "channels");
+                if (samplers == nullptr || samplers->kind != JsonValue::Kind::Array ||
+                    samplers->array_value.empty() || channels == nullptr ||
+                    channels->kind != JsonValue::Kind::Array || channels->array_value.empty())
+                {
+                    return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+                        "skinned glb animation missing samplers or channels"));
+                }
+
+                std::vector<std::vector<CookedAnimationKeyframeIR>> joint_kfs(joint_count);
+                float max_kf_time = 0.0F;
+
+                for (const JsonValue& ch_obj : channels->array_value)
+                {
+                    if (ch_obj.kind != JsonValue::Kind::Object)
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "skinned glb animation channel must be an object"));
+                    }
+                    std::uint64_t sampler_idx = 0U;
+                    const JsonValue* const target_obj = FindObjectField(ch_obj, "target");
+                    std::uint64_t target_node = 0U;
+                    std::string_view path;
+                    if (!ReadRequiredUint(ch_obj, "sampler", sampler_idx) ||
+                        sampler_idx >= samplers->array_value.size() || target_obj == nullptr ||
+                        !ReadRequiredUint(*target_obj, "node", target_node) ||
+                        target_node >= node_to_new_joint.size() ||
+                        !ReadRequiredString(*target_obj, "path", path))
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "skinned glb animation channel sampler or target is invalid"));
+                    }
+                    if (!node_to_new_joint[static_cast<std::size_t>(target_node)].has_value())
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::InvalidGeometry,
+                            "skinned glb animation channel targets non-skin node"));
+                    }
+                    const std::uint32_t joint_idx =
+                        *node_to_new_joint[static_cast<std::size_t>(target_node)];
+
+                    std::string_view expected_out_type;
+                    if (path == "translation" || path == "scale")
+                        expected_out_type = "VEC3";
+                    else if (path == "rotation")
+                        expected_out_type = "VEC4";
+                    else
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "skinned glb animation channel path is unsupported"));
+                    }
+
+                    const JsonValue& samp_obj =
+                        samplers->array_value[static_cast<std::size_t>(sampler_idx)];
+                    if (samp_obj.kind != JsonValue::Kind::Object)
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "skinned glb animation sampler must be an object"));
+                    }
+                    const JsonValue* const interp = FindObjectField(samp_obj, "interpolation");
+                    if (interp != nullptr)
+                    {
+                        if (interp->kind != JsonValue::Kind::String ||
+                            (interp->string_value != "LINEAR" && interp->string_value != "STEP"))
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::MalformedContainer,
+                                "skinned glb animation interpolation must be LINEAR or STEP"));
+                        }
+                    }
+
+                    std::uint64_t in_idx = 0U;
+                    std::uint64_t out_idx = 0U;
+                    if (!ReadRequiredUint(samp_obj, "input", in_idx) ||
+                        !ReadRequiredUint(samp_obj, "output", out_idx))
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::MalformedContainer,
+                            "skinned glb animation sampler missing input or output"));
+                    }
+
+                    const auto in_acc = resolve_accessor(in_idx, "SCALAR", kCompFloat,
+                        /*allow_byte_stride=*/false, kGlbSkinnedHardMaxKeyframesPerTrack);
+                    if (!in_acc)
+                        return std::unexpected(in_acc.error());
+                    const auto out_acc = resolve_accessor(out_idx, expected_out_type, kCompFloat,
+                        /*allow_byte_stride=*/false, kGlbSkinnedHardMaxKeyframesPerTrack);
+                    if (!out_acc)
+                        return std::unexpected(out_acc.error());
+                    if (out_acc->count != in_acc->count)
+                    {
+                        return std::unexpected(MakeError(
+                            InterchangeExportErrorCode::InvalidGeometry,
+                            "skinned glb animation sampler input/output counts mismatch"));
+                    }
+
+                    auto& kfs = joint_kfs[joint_idx];
+                    float prev_t = -1.0F;
+                    for (std::uint64_t k = 0U; k < in_acc->count; ++k)
+                    {
+                        const float raw_t = ReadF32Le(bin_span,
+                            static_cast<std::size_t>(in_acc->data_offset + k * in_acc->stride));
+                        if (!std::isfinite(raw_t))
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::NonFiniteValue,
+                                "skinned glb animation timestamp is non-finite"));
+                        }
+                        if (raw_t < 0.0F || raw_t > 3600.0F || raw_t < prev_t)
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::InvalidGeometry,
+                                "skinned glb animation timestamp is out of order or range"));
+                        }
+                        prev_t = raw_t;
+                        const float t = CanonicalizeZero(raw_t);
+                        max_kf_time = std::max(max_kf_time, t);
+
+                        // Find or insert keyframe at timestamp t.
+                        std::size_t slot = kfs.size();
+                        for (std::size_t existing = 0U; existing < kfs.size(); ++existing)
+                        {
+                            if (kfs[existing].time_seconds == t)
+                            {
+                                slot = existing;
+                                break;
+                            }
+                        }
+                        if (slot == kfs.size())
+                        {
+                            if (kfs.size() >= kGlbSkinnedHardMaxKeyframesPerTrack)
+                            {
+                                return std::unexpected(MakeError(
+                                    InterchangeExportErrorCode::LimitExceeded,
+                                    "skinned glb merged track keyframes exceed budget"));
+                            }
+                            CookedAnimationKeyframeIR kf{};
+                            kf.time_seconds = t;
+                            kfs.push_back(kf);
+                        }
+
+                        const std::size_t ooff =
+                            static_cast<std::size_t>(out_acc->data_offset + k * out_acc->stride);
+                        if (path == "translation")
+                        {
+                            for (std::size_t c = 0U; c < 3U; ++c)
+                            {
+                                const float v = ReadF32Le(bin_span, ooff + c * 4U);
+                                if (!std::isfinite(v))
+                                {
+                                    return std::unexpected(MakeError(
+                                        InterchangeExportErrorCode::NonFiniteValue,
+                                        "skinned glb animation translation is non-finite"));
+                                }
+                                kfs[slot].translation[c] = CanonicalizeZero(v);
+                            }
+                        }
+                        else if (path == "scale")
+                        {
+                            for (std::size_t c = 0U; c < 3U; ++c)
+                            {
+                                const float v = ReadF32Le(bin_span, ooff + c * 4U);
+                                if (!std::isfinite(v))
+                                {
+                                    return std::unexpected(MakeError(
+                                        InterchangeExportErrorCode::NonFiniteValue,
+                                        "skinned glb animation scale is non-finite"));
+                                }
+                                kfs[slot].scale[c] = CanonicalizeZero(v);
+                            }
+                        }
+                        else
+                        {
+                            std::array<float, 4> q{};
+                            for (std::size_t c = 0U; c < 4U; ++c)
+                            {
+                                const float v = ReadF32Le(bin_span, ooff + c * 4U);
+                                if (!std::isfinite(v))
+                                {
+                                    return std::unexpected(MakeError(
+                                        InterchangeExportErrorCode::NonFiniteValue,
+                                        "skinned glb animation rotation is non-finite"));
+                                }
+                                q[c] = CanonicalizeZero(v);
+                            }
+                            if (!ValidateQuaternionNormalized(q))
+                            {
+                                return std::unexpected(MakeError(
+                                    InterchangeExportErrorCode::InvalidGeometry,
+                                    "skinned glb animation rotation quaternion is not normalized"));
+                            }
+                            kfs[slot].rotation_xyzw = q;
+                        }
+                    }
+                }
+
+                clip.duration_seconds = max_kf_time;
+                clip.looping = false;
+                const JsonValue* const extras = FindObjectField(anim_obj, "extras");
+                if (extras != nullptr && extras->kind == JsonValue::Kind::Object)
+                {
+                    const JsonValue* const dur_val = FindObjectField(*extras, "duration_seconds");
+                    if (dur_val != nullptr)
+                    {
+                        double d = 0.0;
+                        if (!ReadJsonNumber(*dur_val, d))
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::NonFiniteValue,
+                                "skinned glb animation extras.duration_seconds is invalid"));
+                        }
+                        const float df = CanonicalizeZero(static_cast<float>(d));
+                        if (!std::isfinite(df) || df < max_kf_time || df > 3600.0F)
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::InvalidGeometry,
+                                "skinned glb animation extras.duration_seconds is out of range"));
+                        }
+                        clip.duration_seconds = df;
+                    }
+                    const JsonValue* const loop_val = FindObjectField(*extras, "looping");
+                    if (loop_val != nullptr)
+                    {
+                        if (loop_val->kind != JsonValue::Kind::Bool)
+                        {
+                            return std::unexpected(MakeError(
+                                InterchangeExportErrorCode::MalformedContainer,
+                                "skinned glb animation extras.looping must be a boolean"));
+                        }
+                        clip.looping = loop_val->bool_value;
+                    }
+                }
+
+                for (std::uint32_t j = 0U; j < joint_count; ++j)
+                {
+                    if (joint_kfs[j].empty())
+                        continue;
+                    std::stable_sort(joint_kfs[j].begin(), joint_kfs[j].end(),
+                        [](const CookedAnimationKeyframeIR& lhs,
+                            const CookedAnimationKeyframeIR& rhs) {
+                            return lhs.time_seconds < rhs.time_seconds;
+                        });
+                    clip.tracks.push_back(CookedAnimationTrackIR{
+                        .joint_index = j,
+                        .keyframes = std::move(joint_kfs[j]),
+                    });
+                }
+
+                result.animations.push_back(std::move(clip));
+            }
+        }
+
+        return result;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::AllocationFailed,
+            "skinned glb importer allocation failed"));
+    }
+    catch (const std::length_error&)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::Overflow,
+            "skinned glb importer length overflow"));
+    }
+    catch (...)
+    {
+        return std::unexpected(MakeError(InterchangeExportErrorCode::MalformedContainer,
+            "skinned glb importer unexpected failure"));
+    }
 }
 
 InterchangeResult<std::vector<std::byte>> ExportMonoPcm16ToWav(
