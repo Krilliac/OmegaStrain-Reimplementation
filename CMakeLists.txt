@@ -4672,6 +4672,26 @@ if(BUILD_TESTING)
     set_tests_properties(level_audio_index_disc_tests PROPERTIES
         TIMEOUT 600 LABELS "private" SKIP_RETURN_CODE 77)
 
+    add_executable(model_structure_disc_tests
+        native/tests/model_structure_disc_tests.cpp
+    )
+    target_link_libraries(model_structure_disc_tests PRIVATE
+        omega_content
+        omega_core
+        omega_retail_formats
+    )
+    target_compile_features(model_structure_disc_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(model_structure_disc_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(model_structure_disc_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME model_structure_disc_tests COMMAND model_structure_disc_tests)
+    set_tests_properties(model_structure_disc_tests PROPERTIES
+        TIMEOUT 900 LABELS "private" SKIP_RETURN_CODE 77)
+
     add_executable(omega_front_end_screen_survey_tests
         native/apps/omega_tool/front_end_screen_survey_report.cpp
         native/tests/front_end_screen_survey_tests.cpp

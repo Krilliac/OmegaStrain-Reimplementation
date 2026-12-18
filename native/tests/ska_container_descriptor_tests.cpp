@@ -84,6 +84,106 @@ void CheckUnsupportedWord(
     CheckErrorAt(omega::retail::InspectSkaContainer(bytes),
         omega::asset::DecodeErrorCode::UnsupportedVariant, offset, message);
 }
+
+using omega::retail::ObservedByteRange;
+using omega::retail::ObservedExtentRelation;
+
+// Structural-only layout arithmetic: the derived regions restate the already validated
+// counted-word extent formula. They assign no animation, timing, channel, transform, bone or
+// payload meaning, and no playback is verified.
+void CheckDerivedLayout()
+{
+    // Every observed 0x08/0x10 pair: groups = word_0x04 + (word_0x10 == 0), words per group =
+    // word_0x08, counted region = 4 * words * groups starting at the 112-byte prefix end.
+    const std::array<SkaSpec, 6> pairs{{
+        {.word_0x04 = 1, .word_0x08 = 56, .word_0x10 = 0},
+        {.word_0x04 = 3, .word_0x08 = 88, .word_0x10 = 0},
+        {.word_0x04 = 3, .word_0x08 = 88, .word_0x10 = 1},
+        {.word_0x04 = 7, .word_0x08 = 92, .word_0x10 = 0},
+        {.word_0x04 = 7, .word_0x08 = 92, .word_0x10 = 1},
+        {.word_0x04 = 357, .word_0x08 = 88, .word_0x10 = 1},
+    }};
+    for (const SkaSpec spec : pairs)
+    {
+        const std::uint64_t groups = spec.word_0x04 + (spec.word_0x10 == 0 ? 1U : 0U);
+        const auto bytes = MakeSka(spec);
+        const auto descriptor = omega::retail::InspectSkaContainer(bytes);
+        Check(descriptor.has_value(), "SKA derived-layout pair is accepted");
+        if (!descriptor)
+            continue;
+        Check(descriptor->header_region == ObservedByteRange{0U, 112U},
+            "SKA header region is the fixed 112-byte prefix");
+        Check(descriptor->counted_group_count == groups,
+            "SKA counted group count is word 0x04 plus one when word 0x10 is zero");
+        Check(descriptor->counted_words_per_group == spec.word_0x08,
+            "SKA counted words per group restates word 0x08");
+        Check(descriptor->counted_region ==
+                  ObservedByteRange{112U, 4ULL * spec.word_0x08 * groups},
+            "SKA counted region starts at the prefix end and spans 4 * words * groups bytes");
+        Check(descriptor->tail_region == ObservedByteRange{bytes.size(), 0U},
+            "SKA exact span has an empty tail region at the input end");
+        Check(descriptor->header_region.size + descriptor->counted_region.size ==
+                  descriptor->logical_extent.observed_bytes,
+            "SKA header and counted regions tile the observed logical extent");
+    }
+
+    // Zero-padded and nonzero tails both report the bytes past the logical extent without
+    // interpreting them.
+    const auto exact_bytes = MakeSka();
+    for (const std::size_t tail : {16U, 2000U})
+    {
+        auto bytes = MakeSka({}, tail);
+        const auto zero = omega::retail::InspectSkaContainer(bytes);
+        Check(zero && zero->logical_extent.relation == ObservedExtentRelation::ZeroPaddedTail &&
+                  zero->tail_region == ObservedByteRange{exact_bytes.size(), tail},
+            "SKA zero-padded tail region starts at the logical end and spans the padding");
+        Check(zero && zero->counted_region.offset + zero->counted_region.size +
+                              zero->tail_region.size == bytes.size(),
+            "SKA counted and tail regions tile the span after the header");
+        bytes[exact_bytes.size() + tail - 1U] = std::byte{1};
+        const auto dirty = omega::retail::InspectSkaContainer(bytes);
+        Check(dirty && dirty->logical_extent.relation == ObservedExtentRelation::NonzeroTail &&
+                  dirty->tail_region == ObservedByteRange{exact_bytes.size(), tail} &&
+                  dirty->counted_region == zero->counted_region,
+            "SKA nonzero tail reports the same neutral tail region");
+    }
+
+    // A counted region beyond the input is a declared extent only; the tail is empty at the
+    // input end and the region deliberately extends past it.
+    for (const std::size_t input_bytes :
+        std::array<std::size_t, 2>{112U, exact_bytes.size() - 16U})
+    {
+        const auto beyond = omega::retail::InspectSkaContainer(
+            std::span<const std::byte>(exact_bytes.data(), input_bytes));
+        Check(beyond && beyond->logical_extent.relation == ObservedExtentRelation::ExceedsInput &&
+                  beyond->counted_region == ObservedByteRange{112U, exact_bytes.size() - 112U} &&
+                  beyond->tail_region == ObservedByteRange{input_bytes, 0U} &&
+                  beyond->counted_region.offset + beyond->counted_region.size > input_bytes,
+            "SKA exceeds-input counted region is declared beyond the input with an empty tail");
+    }
+
+    // Equality is sensitive to every derived field.
+    const auto base = omega::retail::InspectSkaContainer(exact_bytes);
+    Check(base.has_value(), "SKA derived-layout baseline decodes");
+    if (base)
+    {
+        auto changed = *base;
+        changed.header_region.size += 16U;
+        Check(!(changed == *base), "SKA equality covers the header region");
+        changed = *base;
+        changed.counted_group_count += 1U;
+        Check(!(changed == *base), "SKA equality covers the counted group count");
+        changed = *base;
+        changed.counted_words_per_group += 1U;
+        Check(!(changed == *base), "SKA equality covers the counted words per group");
+        changed = *base;
+        changed.counted_region.size += 16U;
+        Check(!(changed == *base), "SKA equality covers the counted region");
+        changed = *base;
+        changed.tail_region.size += 16U;
+        Check(!(changed == *base), "SKA equality covers the tail region");
+    }
+}
 } // namespace
 
 int SkaContainerDescriptorFailureCount()
@@ -307,6 +407,8 @@ int SkaContainerDescriptorFailureCount()
     CheckError(omega::retail::InspectSkaContainer(std::span<const std::byte>{}, limits),
         omega::asset::DecodeErrorCode::LimitExceeded,
         "SKA enforces fixed descriptor limits before diagnosing truncation");
+
+    CheckDerivedLayout();
 
     return failures;
 }
