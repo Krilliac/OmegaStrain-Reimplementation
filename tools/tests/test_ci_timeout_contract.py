@@ -83,14 +83,14 @@ class WindowsCiTimeoutContractTests(unittest.TestCase):
             ),
         }
         self.assertEqual(
-            tuple(multiplicities.values()), (4, 2, 1, 2, 2, 2, 1, 1, 5, 1)
+            tuple(multiplicities.values()), (4, 2, 1, 2, 2, 2, 1, 1, 8, 1)
         )
         sequential_subprocess_maximum = sum(
             timeout_constants[name] * count
             for name, count in multiplicities.items()
         )
-        self.assertEqual(sequential_subprocess_maximum, 570)
-        self.assertEqual(package_contract_timeout, 600)
+        self.assertEqual(sequential_subprocess_maximum, 600)
+        self.assertEqual(package_contract_timeout, 630)
 
         workflow_timeout_seconds = (
             self._workflow_job_timeout_minutes("windows-portable-package") * 60

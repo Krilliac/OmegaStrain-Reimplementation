@@ -5297,10 +5297,11 @@ if(OMEGA_WINDOWS_PORTABLE_PACKAGE_ENABLED)
         set_tests_properties(openomega_windows_portable_package_contract PROPERTIES
             LABELS "integration;package"
             RUN_SERIAL TRUE
-            # The package driver has a 530-second weighted sequential subprocess maximum.
-            # Ten minutes preserves room for bounded file checks while remaining well below
-            # the 30-minute Windows package-job watchdog.
-            TIMEOUT 600
+            # The package driver has a 600-second weighted sequential subprocess maximum,
+            # including the three P-13 isolated accessibility and input-profile cases.
+            # 630 seconds preserves 30 seconds of headroom for bounded file checks while
+            # remaining well below the 30-minute Windows package-job watchdog.
+            TIMEOUT 630
         )
     endif()
 
