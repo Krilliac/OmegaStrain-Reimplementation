@@ -465,6 +465,124 @@ void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
     Check(world.danger_level() == 0.0F,
         "danger_level decays cleanly to 0.0 after all hostiles are neutralized");
 }
+
+void TestConfigureWeaponSpecsAndCadenceCooldown()
+{
+    using omega::gameplay::InventoryItemSpec;
+
+    // Inactive uninitialized session rejects ConfigureWeaponSpecs fail-closed.
+    TacticalGameplaySession inactive;
+    const InventoryItemSpec valid_primary{
+        .item_id = 999U,
+        .slot = LoadoutSlot::Sidearm, // intentionally mismatched to verify slot preservation
+        .magazine_capacity = 24U,
+        .max_reserve_ammo = 150U,
+        .max_uses = 0U,
+        .base_damage = 30.0F,
+        .fire_interval_seconds = 0.10F,
+        .spread_radians = 0.04F,
+        .effective_range = 220.0F,
+    };
+    const InventoryItemSpec valid_sidearm{
+        .item_id = 888U,
+        .slot = LoadoutSlot::Primary, // intentionally mismatched to verify slot preservation
+        .magazine_capacity = 15U,
+        .max_reserve_ammo = 40U,
+        .max_uses = 0U,
+        .base_damage = 18.0F,
+        .fire_interval_seconds = 0.20F,
+        .spread_radians = 0.02F,
+        .effective_range = 95.0F,
+    };
+    Check(!inactive.ConfigureWeaponSpecs(valid_primary, valid_sidearm),
+        "ConfigureWeaponSpecs fails closed on uninitialized session");
+
+    TacticalGameplaySession session;
+    session.Initialize();
+    session.fire_cooldown_seconds = 0.5F;
+
+    // Invalid curve fields fail closed without mutating loadout or fire_cooldown_seconds.
+    InventoryItemSpec bad_primary = valid_primary;
+    bad_primary.fire_interval_seconds = -0.2F;
+    Check(!session.ConfigureWeaponSpecs(bad_primary, valid_sidearm) &&
+              session.fire_cooldown_seconds == 0.5F,
+        "ConfigureWeaponSpecs rejects negative fire_interval_seconds without mutating state");
+
+    InventoryItemSpec bad_sidearm = valid_sidearm;
+    bad_sidearm.effective_range = 0.0F;
+    Check(!session.ConfigureWeaponSpecs(valid_primary, bad_sidearm) &&
+              session.fire_cooldown_seconds == 0.5F,
+        "ConfigureWeaponSpecs rejects zero effective_range without mutating state");
+
+    InventoryItemSpec zero_mag = valid_primary;
+    zero_mag.magazine_capacity = 0U;
+    Check(!session.ConfigureWeaponSpecs(zero_mag, valid_sidearm),
+        "ConfigureWeaponSpecs rejects zero-magazine weapon spec");
+
+    // Valid ConfigureWeaponSpecs updates specs, keeps item_id/slot intact, clamps reserve, zeroes cooldown.
+    Check(session.ConfigureWeaponSpecs(valid_primary, valid_sidearm) &&
+              session.fire_cooldown_seconds == 0.0F && IsLoadoutValid(session.loadout),
+        "ConfigureWeaponSpecs applies valid primary & sidearm curves and resets fire_cooldown_seconds");
+
+    const auto eq_primary = GetEquippedItem(session.loadout, LoadoutSlot::Primary);
+    const auto eq_sidearm = GetEquippedItem(session.loadout, LoadoutSlot::Sidearm);
+    Check(eq_primary.has_value() && eq_primary->spec.item_id == kTacticalPrimaryItemId &&
+              eq_primary->spec.slot == LoadoutSlot::Primary &&
+              eq_primary->magazine_ammo == 24U && eq_primary->reserve_ammo == 96U &&
+              std::fabs(eq_primary->spec.fire_interval_seconds - 0.10F) <= 1.0e-5F &&
+              std::fabs(eq_primary->spec.effective_range - 220.0F) <= 1.0e-5F,
+        "ConfigureWeaponSpecs preserves Primary item_id/slot and sets mag=24, reserve=min(150, 96)=96");
+    Check(eq_sidearm.has_value() && eq_sidearm->spec.item_id == kTacticalSidearmItemId &&
+              eq_sidearm->spec.slot == LoadoutSlot::Sidearm &&
+              eq_sidearm->magazine_ammo == 15U && eq_sidearm->reserve_ammo == 40U &&
+              std::fabs(eq_sidearm->spec.fire_interval_seconds - 0.20F) <= 1.0e-5F,
+        "ConfigureWeaponSpecs preserves Sidearm item_id/slot and clamps reserve=min(40, 60)=40");
+
+    // Cadence cooldown enforcement: first shot fires and arms 0.10s cooldown.
+    const TacticalStepResult shot1 =
+        session.Step(TacticalStepInput{.fire_pressed = true, .step_ms = 16U});
+    Check(shot1.fired && session.shots_fired == 1U &&
+              std::fabs(session.fire_cooldown_seconds - 0.10F) <= 1.0e-5F,
+        "first shot fires immediately and arms 0.10s fire_cooldown_seconds");
+
+    // Shots inside the 100ms cooldown window are blocked.
+    const TacticalStepResult blocked1 =
+        session.Step(TacticalStepInput{.fire_pressed = true, .step_ms = 30U});
+    const TacticalStepResult blocked2 =
+        session.Step(TacticalStepInput{.fire_pressed = true, .step_ms = 40U});
+    Check(!blocked1.fired && !blocked1.dry_fire && !blocked2.fired && !blocked2.dry_fire &&
+              session.shots_fired == 1U &&
+              std::fabs(session.fire_cooldown_seconds - 0.03F) <= 1.0e-4F,
+        "held trigger is blocked while fire_cooldown_seconds > 0 and decrements by dt");
+
+    // Stepping another 35ms drains remaining 30ms cooldown to 0 and allows the second shot!
+    const TacticalStepResult shot2 =
+        session.Step(TacticalStepInput{.fire_pressed = true, .step_ms = 35U});
+    Check(shot2.fired && session.shots_fired == 2U &&
+              std::fabs(session.fire_cooldown_seconds - 0.10F) <= 1.0e-5F,
+        "expiring fire_cooldown_seconds permits next cadence shot and re-arms cooldown");
+
+    // Switching slots mid-cooldown resets fire_cooldown_seconds to 0.0 immediately!
+    const TacticalStepResult switch_and_fire = session.Step(
+        TacticalStepInput{.select_sidearm = true, .fire_pressed = true, .step_ms = 16U});
+    Check(switch_and_fire.slot_changed && switch_and_fire.fired && session.shots_fired == 3U &&
+              std::fabs(session.fire_cooldown_seconds - 0.20F) <= 1.0e-5F,
+        "slot switch clears active primary cooldown and allows immediate sidearm shot");
+
+    const TacticalStepResult switch_back =
+        session.Step(TacticalStepInput{.select_primary = true, .step_ms = 16U});
+    Check(switch_back.slot_changed && session.fire_cooldown_seconds == 0.0F,
+        "slot switch without firing leaves fire_cooldown_seconds reset at 0.0");
+
+    // Reloading mid-cooldown also resets fire_cooldown_seconds to 0.0.
+    const TacticalStepResult shot3 =
+        session.Step(TacticalStepInput{.fire_pressed = true, .step_ms = 16U});
+    Check(shot3.fired && session.fire_cooldown_seconds > 0.0F, "arm cooldown before reload");
+    const TacticalStepResult reload_reset =
+        session.Step(TacticalStepInput{.reload_pressed = true, .step_ms = 16U});
+    Check(reload_reset.reloaded && session.fire_cooldown_seconds == 0.0F,
+        "reloading resets fire_cooldown_seconds to 0.0");
+}
 } // namespace
 
 int main()
@@ -475,6 +593,7 @@ int main()
     TestLocomotionStancesAndElapsedSaturation();
     TestRecordMissionCompletionPersistence();
     TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors();
+    TestConfigureWeaponSpecsAndCadenceCooldown();
 
     if (g_failures != 0)
     {

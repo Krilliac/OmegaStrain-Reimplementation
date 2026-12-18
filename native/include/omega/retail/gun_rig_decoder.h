@@ -45,4 +45,8 @@ struct GunRigIR
 // non-zero trailer vectors, and caller DecodeLimits breaches.
 [[nodiscard]] asset::DecodeResult<GunRigIR> DecodeGunRig(
     std::span<const std::byte> gun_bytes, asset::DecodeLimits limits = {});
+
+// [any thread; reentrant] Computes the finite 3D bounding-box / offset extent across rig.joints.
+// Returns 0.0F on an empty rig or if any joint offset coordinate is non-finite.
+[[nodiscard]] float ComputeGunRigBarrelSpan(const GunRigIR& rig) noexcept;
 } // namespace omega::retail

@@ -1,5 +1,7 @@
 #include "omega/retail/bnk_sound_bank_decoder.h"
+#include "omega/retail/vag_adpcm_decoder.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -236,11 +238,139 @@ void TestBnkSoundBankDecoder()
             ".BNK output limit exceeded");
     }
 }
+
+std::array<std::byte, 16> MakeAdpcmBlock(
+    const std::uint8_t predictor, const std::uint8_t shift, const std::uint8_t flags,
+    const std::uint8_t fill_nibble_pair)
+{
+    std::array<std::byte, 16> block{};
+    block[0] = static_cast<std::byte>(((predictor & 0x0FU) << 4U) | (shift & 0x0FU));
+    block[1] = static_cast<std::byte>(flags);
+    for (std::size_t i = 2U; i < 16U; ++i)
+        block[i] = static_cast<std::byte>(fill_nibble_pair);
+    return block;
+}
+
+std::vector<std::byte> MakeBnkWithAdpcmBlocks(
+    const std::span<const std::array<std::byte, 16>> blocks, const std::size_t zero_pad_bytes = 0U)
+{
+    constexpr std::uint32_t kTableBytes = 16U;
+    const auto payload_bytes = static_cast<std::uint32_t>(blocks.size() * 16U);
+    std::vector<std::byte> out;
+    out.reserve(24U + kTableBytes + payload_bytes + zero_pad_bytes);
+
+    AppendU32(out, 3U);
+    AppendU32(out, 2U);
+    AppendU32(out, 24U);
+    AppendU32(out, kTableBytes);
+    AppendU32(out, 24U + kTableBytes);
+    AppendU32(out, payload_bytes);
+
+    out.push_back(std::byte{'S'});
+    out.push_back(std::byte{'B'});
+    out.push_back(std::byte{'N'});
+    out.push_back(std::byte{'K'});
+    AppendU32(out, 3U);
+    AppendU32(out, 12U);
+    AppendU32(out, 0U);
+
+    for (const auto& blk : blocks)
+        out.insert(out.end(), blk.begin(), blk.end());
+    out.resize(out.size() + zero_pad_bytes, std::byte{0});
+    return out;
+}
+
+void TestExtractBnkSoundBankClips()
+{
+    using omega::retail::ExtractBnkSoundBankClips;
+
+    std::vector<std::array<std::byte, 16>> blocks;
+    // Segment 0: 1-block SPU2 lead-out (flags 0x07 -> < 4 blocks, must be skipped)
+    blocks.push_back(MakeAdpcmBlock(0U, 2U, 0x07U, 0x71U));
+    // Segment 1: 3-block short fragment (< 4 blocks, must be skipped)
+    blocks.push_back(MakeAdpcmBlock(1U, 2U, 0x02U, 0x62U));
+    blocks.push_back(MakeAdpcmBlock(1U, 2U, 0x02U, 0x62U));
+    blocks.push_back(MakeAdpcmBlock(1U, 2U, 0x03U, 0x62U));
+    // Segment 2: 4-block near-silent clip (peak < 64, shift=12 & nibble=0x11 -> +-1, must be skipped)
+    blocks.push_back(MakeAdpcmBlock(0U, 12U, 0x00U, 0x11U));
+    blocks.push_back(MakeAdpcmBlock(0U, 12U, 0x00U, 0x11U));
+    blocks.push_back(MakeAdpcmBlock(0U, 12U, 0x00U, 0x11U));
+    blocks.push_back(MakeAdpcmBlock(0U, 12U, 0x01U, 0x11U));
+    // Segment 3: valid 5-block combat cue A (loud, end flag on block 4)
+    std::vector<std::byte> expected_a_raw;
+    for (std::size_t i = 0U; i < 5U; ++i)
+    {
+        const auto blk = MakeAdpcmBlock(2U, 3U, i == 4U ? 0x01U : 0x00U, 0x5AU);
+        blocks.push_back(blk);
+        expected_a_raw.insert(expected_a_raw.end(), blk.begin(), blk.end());
+    }
+    // Segment 4: valid 6-block UI cue B (distinct waveform, end flag on block 5)
+    for (std::size_t i = 0U; i < 6U; ++i)
+        blocks.push_back(MakeAdpcmBlock(1U, 4U, i == 5U ? 0x03U : 0x02U, 0x3CU));
+
+    const auto bnk = MakeBnkWithAdpcmBlocks(blocks, 64U);
+    const auto clips = ExtractBnkSoundBankClips(bnk, 16U, 22050U);
+    Expect(clips.has_value() && clips->size() == 2U,
+        "ExtractBnkSoundBankClips skips <4-block and <64-peak clips and extracts 2 valid clips");
+    if (clips && clips->size() == 2U)
+    {
+        const auto ref_a = omega::retail::DecodeVagAdpcmBlocks(expected_a_raw, 22050U);
+        Expect(ref_a.has_value() && (*clips)[0] == *ref_a,
+            "extracted .BNK clip 0 matches DecodeVagAdpcmBlocks byte-for-byte");
+        Expect((*clips)[0].samples.size() == 5U * 28U && (*clips)[1].samples.size() == 6U * 28U,
+            "extracted .BNK clips preserve exact segmented block counts");
+    }
+
+    // max_clips bound
+    const auto one_clip = ExtractBnkSoundBankClips(bnk, 1U, 22050U);
+    Expect(one_clip.has_value() && one_clip->size() == 1U,
+        "ExtractBnkSoundBankClips honors max_clips=1");
+    const auto zero_clips = ExtractBnkSoundBankClips(bnk, 0U, 22050U);
+    Expect(zero_clips.has_value() && zero_clips->empty(),
+        "ExtractBnkSoundBankClips honors max_clips=0");
+
+    // Long ambient stream (> kBnkMaximumClipBlocks = 600) is capped cleanly to 600 blocks
+    {
+        std::vector<std::array<std::byte, 16>> long_blocks;
+        long_blocks.reserve(640U);
+        for (std::size_t i = 0U; i < 640U; ++i)
+            long_blocks.push_back(MakeAdpcmBlock(1U, 4U, i == 639U ? 0x01U : 0x00U, 0x4BU));
+        const auto long_bnk = MakeBnkWithAdpcmBlocks(long_blocks);
+        const auto capped = ExtractBnkSoundBankClips(long_bnk, 4U, 22050U);
+        Expect(capped.has_value() && capped->size() == 1U &&
+                   (*capped)[0].samples.size() == omega::retail::kBnkMaximumClipBlocks * 28U,
+            "ExtractBnkSoundBankClips caps overly long ambient segments at kBnkMaximumClipBlocks");
+    }
+
+    // Error paths: zero sample rate, invalid ADPCM predictor, tight output limit
+    {
+        const auto bad_rate = ExtractBnkSoundBankClips(bnk, 4U, 0U);
+        Expect(!bad_rate && bad_rate.error().code == DecodeErrorCode::Malformed,
+            "ExtractBnkSoundBankClips rejects zero sample_rate_hz");
+
+        std::vector<std::array<std::byte, 16>> bad_pred_blocks{
+            MakeAdpcmBlock(7U, 3U, 0x00U, 0x5AU),
+            MakeAdpcmBlock(1U, 3U, 0x00U, 0x5AU),
+            MakeAdpcmBlock(1U, 3U, 0x00U, 0x5AU),
+            MakeAdpcmBlock(1U, 3U, 0x01U, 0x5AU),
+        };
+        const auto bad_pred_res = ExtractBnkSoundBankClips(MakeBnkWithAdpcmBlocks(bad_pred_blocks));
+        Expect(!bad_pred_res && bad_pred_res.error().code == DecodeErrorCode::UnsupportedVariant,
+            "ExtractBnkSoundBankClips rejects unsupported ADPCM predictor");
+
+        DecodeLimits tight_out{};
+        tight_out.maximum_output_bytes = 64U;
+        const auto tight_res = ExtractBnkSoundBankClips(bnk, 4U, 22050U, tight_out);
+        Expect(!tight_res && tight_res.error().code == DecodeErrorCode::LimitExceeded,
+            "ExtractBnkSoundBankClips enforces DecodeLimits::maximum_output_bytes");
+    }
+}
 } // namespace
 
 int main()
 {
     TestBnkSoundBankDecoder();
+    TestExtractBnkSoundBankClips();
     if (g_failures != 0)
     {
         std::cerr << "bnk_sound_bank_decoder_tests FAILED (" << g_failures << " failures)\n";

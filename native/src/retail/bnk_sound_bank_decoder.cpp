@@ -1,4 +1,5 @@
 #include "omega/retail/bnk_sound_bank_decoder.h"
+#include "omega/retail/vag_adpcm_decoder.h"
 
 #include <algorithm>
 #include <array>
@@ -6,10 +7,12 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace omega::retail
 {
@@ -175,5 +178,125 @@ asset::DecodeResult<BnkSoundBankIR> DecodeBnkSoundBank(
         .inner_table_bytes = inner_table_bytes,
         .zero_pad_bytes = total_size - payload_end,
     };
+}
+
+asset::DecodeResult<std::vector<asset::MonoPcm16IR>> ExtractBnkSoundBankClips(
+    const std::span<const std::byte> bytes,
+    const std::size_t max_clips,
+    const std::uint32_t sample_rate_hz,
+    const asset::DecodeLimits limits)
+{
+    const DecodeLimits active_limits = TightenLimits(limits);
+    if (sample_rate_hz == 0U)
+    {
+        return std::unexpected(
+            MakeError(DecodeErrorCode::Malformed, ".BNK sample_rate_hz must be non-zero"));
+    }
+
+    std::uint64_t retained_output_bytes = sizeof(std::vector<asset::MonoPcm16IR>);
+    if (retained_output_bytes > active_limits.maximum_output_bytes)
+    {
+        return std::unexpected(
+            MakeError(DecodeErrorCode::LimitExceeded, ".BNK clip list exceeds output byte limit"));
+    }
+
+    const auto bank = DecodeBnkSoundBank(bytes, active_limits);
+    if (!bank)
+        return std::unexpected(bank.error());
+
+    if (max_clips == 0U || bank->adpcm_block_count == 0U)
+        return std::vector<asset::MonoPcm16IR>{};
+
+    constexpr std::size_t kHardMaximumExtractedClips = 512U;
+    const std::size_t target_clips = std::min<std::size_t>(max_clips, kHardMaximumExtractedClips);
+
+    try
+    {
+        std::vector<asset::MonoPcm16IR> clips;
+        std::uint64_t retained_items = 0U;
+        const auto payload = bytes.subspan(
+            static_cast<std::size_t>(bank->payload_offset),
+            static_cast<std::size_t>(bank->payload_bytes));
+        const std::size_t total_blocks = static_cast<std::size_t>(bank->adpcm_block_count);
+
+        std::size_t seg_start_block = 0U;
+        for (std::size_t b = 0U; b < total_blocks; ++b)
+        {
+            const std::uint8_t flags =
+                std::to_integer<std::uint8_t>(payload[b * kBnkAdpcmBlockBytes + 1U]);
+            const bool is_segment_end = ((flags & 0x01U) != 0U) || (b + 1U == total_blocks);
+            if (!is_segment_end)
+                continue;
+
+            const std::size_t start_block = seg_start_block;
+            const std::size_t raw_blocks = (b - start_block) + 1U;
+            seg_start_block = b + 1U;
+
+            if (raw_blocks < kBnkMinimumClipBlocks)
+                continue;
+
+            const std::size_t decode_blocks =
+                std::min<std::size_t>(raw_blocks, kBnkMaximumClipBlocks);
+            const std::size_t seg_byte_offset = start_block * kBnkAdpcmBlockBytes;
+            const std::size_t seg_byte_size = decode_blocks * kBnkAdpcmBlockBytes;
+
+            DecodeLimits child_limits = active_limits;
+            child_limits.maximum_output_bytes =
+                active_limits.maximum_output_bytes - retained_output_bytes;
+            child_limits.maximum_items = active_limits.maximum_items > retained_items
+                                             ? (active_limits.maximum_items - retained_items)
+                                             : 0U;
+
+            auto decoded = DecodeVagAdpcmBlocks(
+                payload.subspan(seg_byte_offset, seg_byte_size), sample_rate_hz, child_limits);
+            if (!decoded)
+            {
+                DecodeError err = std::move(decoded.error());
+                if (err.byte_offset.has_value())
+                {
+                    *err.byte_offset += static_cast<std::uint64_t>(bank->payload_offset) +
+                                        static_cast<std::uint64_t>(seg_byte_offset);
+                }
+                return std::unexpected(std::move(err));
+            }
+
+            std::int32_t peak_abs = 0;
+            for (const std::int16_t sample : decoded->samples)
+            {
+                const std::int32_t v = static_cast<std::int32_t>(sample);
+                const std::int32_t abs_v = v < 0 ? -v : v;
+                if (abs_v > peak_abs)
+                    peak_abs = abs_v;
+            }
+            if (peak_abs < kBnkMinimumClipPeakSample)
+                continue;
+
+            const std::uint64_t clip_items = 1ULL + decoded->source_frames.size();
+            const std::uint64_t clip_output_bytes =
+                sizeof(asset::MonoPcm16IR) +
+                static_cast<std::uint64_t>(decoded->samples.size()) * sizeof(std::int16_t) +
+                static_cast<std::uint64_t>(decoded->source_frames.size()) *
+                    sizeof(asset::AudioSourceFrameIR);
+            if (clip_items > active_limits.maximum_items - retained_items ||
+                clip_output_bytes > active_limits.maximum_output_bytes - retained_output_bytes)
+            {
+                return std::unexpected(MakeError(
+                    DecodeErrorCode::LimitExceeded, ".BNK extracted clips exceed decode budget"));
+            }
+
+            retained_items += clip_items;
+            retained_output_bytes += clip_output_bytes;
+            clips.push_back(std::move(*decoded));
+            if (clips.size() >= target_clips)
+                break;
+        }
+
+        return clips;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            MakeError(DecodeErrorCode::LimitExceeded, ".BNK clip extraction allocation failed"));
+    }
 }
 } // namespace omega::retail

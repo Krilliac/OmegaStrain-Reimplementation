@@ -188,16 +188,19 @@ float4 main(VSOutput input) : SV_Target0
         }
     }
 
-    // Distance fog over linear view depth [fog_near, fog_far]. In D3D12 HLSL pixel
-    // shaders, SV_Position.w carries clip-space w directly, so ortho/clip-space
-    // draws (clip_w == 1) evaluate to view_z == 1. Additive and Subtractive draws
-    // fade toward black so distant effects extinguish instead of shifting toward
-    // fog_color. FogRangeAndStrength.w gates fog per draw (PS2 GS PRIM.FGE).
-    float view_z = max(input.Position.w, 0.0f);
-    float fog_span = max(FogRangeAndStrength.y - FogRangeAndStrength.x, 1e-4f);
+    // Distance fog using the hardware-measured PS2 VU1 reverse-Z hyperbolic ramp
+    // F(Q) = (1/fog_near - 1/z) / (1/fog_near - 1/fog_far)
+    //      = ((z - fog_near) / (fog_far - fog_near)) * (fog_far / z).
+    // In D3D12 HLSL pixel shaders, SV_Position.w carries clip-space w directly, so
+    // ortho/clip-space draws (clip_w == 1) evaluate to view_z == 1. Additive and
+    // Subtractive draws fade toward black so distant effects extinguish instead of
+    // shifting toward fog_color. FogRangeAndStrength.w gates fog per draw (PS2 GS PRIM.FGE).
+    float fog_near = max(FogRangeAndStrength.x, 1e-3f);
+    float fog_far = max(FogRangeAndStrength.y, fog_near + max(1e-3f, fog_near * 1e-4f));
+    float fog_z = max(input.Position.w, 1e-3f);
+    float fog_t = saturate(((fog_z - fog_near) / (fog_far - fog_near)) * (fog_far / fog_z));
     float fog_gate = FogRangeAndStrength.w > 0.5f ? 1.0f : 0.0f;
-    float fog_factor =
-        saturate((view_z - FogRangeAndStrength.x) / fog_span) * FogRangeAndStrength.z * fog_gate;
+    float fog_factor = fog_t * FogRangeAndStrength.z * fog_gate;
     float3 fog_target =
         KeyLightAndFlags.w > 1.5f ? float3(0.0f, 0.0f, 0.0f) : FogColorAndCutout.xyz;
     float3 final_rgb = lerp(lit_rgb, fog_target, fog_factor);

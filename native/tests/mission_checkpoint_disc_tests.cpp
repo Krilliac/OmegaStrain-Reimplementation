@@ -120,6 +120,12 @@ struct Fnv64 final
     h.MixValue(snap.mission_completed);
     h.MixValue(snap.in_cover);
     h.MixValue(snap.active_checkpoint_mask);
+    h.MixValue(snap.player_armor);
+    h.MixFloat(snap.danger_level);
+    h.MixFloat(snap.fire_cooldown_seconds);
+    h.MixValue(snap.shots_hit);
+    h.MixValue(snap.npcs_neutralized);
+    h.MixFloat(snap.total_damage_taken);
     h.MixValue(snap.mission_checkpoint.active_mask);
     h.MixValue(snap.mission_checkpoint.completed_mask);
     h.MixValue(snap.mission_checkpoint.checkpoint_mask);
@@ -135,6 +141,11 @@ struct Fnv64 final
         h.MixFloat(npc.health.hitpoints);
         h.MixValue(npc.defeated);
         h.MixValue(npc.was_alerted);
+        h.MixValue(npc.cover_box_index);
+        h.MixValue(npc.in_cover);
+        h.MixValue(npc.peeking_from_cover);
+        h.MixFloat(npc.cover_cycle_seconds);
+        h.MixValue(npc.burst_shots_remaining);
     }
     h.MixValue(snap.triggers.size());
     for (const app::MissionTriggerEntry& trig : snap.triggers)

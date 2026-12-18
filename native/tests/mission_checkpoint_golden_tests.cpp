@@ -1395,6 +1395,530 @@ void TestPlayerArmorAbsorptionPickupRefillDangerMeterAndCheckpoint()
               armor_final_a.danger_level > replay_chk.danger_level,
         "20-step armor and danger_level replay is bit-exact across capture/restore");
 }
+
+void TestWeaponCurvesRangeSpreadAndApplyWeaponSpecsDeterminism()
+{
+    using omega::gameplay::InventoryItemSpec;
+
+    const std::array<SpatialMeshIR, 1U> floor_meshes{MakeArenaSpatialMesh(false, false)};
+    TacticalMissionWorld world;
+    world.BuildCollisionFromSpatialMeshes(floor_meshes);
+    world.AddPatrolNpc({55.0F, 0.0F, kMissionPlayerColliderRadius},
+        {55.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+
+    TacticalGameplaySession session;
+    session.Initialize({0.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    const InventoryItemSpec short_range_primary{
+        .item_id = omega::app::kTacticalPrimaryItemId,
+        .slot = LoadoutSlot::Primary,
+        .magazine_capacity = 20U,
+        .max_reserve_ammo = 80U,
+        .max_uses = 0U,
+        .base_damage = 25.0F,
+        .fire_interval_seconds = 0.12F,
+        .spread_radians = 0.0F,
+        .effective_range = 35.0F,
+    };
+    const InventoryItemSpec long_range_sidearm{
+        .item_id = omega::app::kTacticalSidearmItemId,
+        .slot = LoadoutSlot::Sidearm,
+        .magazine_capacity = 10U,
+        .max_reserve_ammo = 40U,
+        .max_uses = 0U,
+        .base_damage = 20.0F,
+        .fire_interval_seconds = 0.15F,
+        .spread_radians = 0.0F,
+        .effective_range = 90.0F,
+    };
+
+    InventoryItemSpec invalid_range = short_range_primary;
+    invalid_range.effective_range = -1.0F;
+    Check(!world.ApplyWeaponSpecs(session, invalid_range, long_range_sidearm),
+        "ApplyWeaponSpecs fails closed on negative effective_range");
+
+    Check(world.ApplyWeaponSpecs(session, short_range_primary, long_range_sidearm),
+        "ApplyWeaponSpecs (3-arg) binds session and updates weapon curves");
+
+    // Primary effective_range = 35m cannot reach target at 55m (surface at 49m).
+    const TacticalWorldStepResult short_shot = world.StepWorld(
+        session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U},
+        {1.0F, 0.0F, 0.0F}, false);
+    Check(short_shot.player_result.fired && !short_shot.hit_npc && world.shots_hit() == 0U,
+        "player shot beyond active weapon effective_range misses cleanly");
+
+    // Switch to Sidearm (resets cooldown) and fire with effective_range = 90m -> hits target at 55m!
+    const TacticalWorldStepResult long_shot = world.StepWorld(
+        session,
+        TacticalStepInput{.select_sidearm = true, .fire_pressed = true, .step_ms = 16U},
+        {1.0F, 0.0F, 0.0F}, false);
+    Check(long_shot.player_result.slot_changed && long_shot.player_result.fired &&
+              long_shot.hit_npc && world.shots_hit() == 1U &&
+              std::fabs(world.npcs()[0].health.hitpoints - 80.0F) <= 1.0e-3F,
+        "switching to longer-range sidearm clears cooldown and hits target within effective_range");
+
+    // Verify 2-arg ApplyWeaponSpecs overload forwards to bound session and test spread + crouch 0.5x scaling.
+    TacticalMissionWorld spread_world;
+    spread_world.BuildCollisionFromSpatialMeshes(floor_meshes);
+    // Target at x = 80m (hit radius 6m -> angular half-width asin(6/80) ~= 0.0751 rad).
+    spread_world.AddPatrolNpc({80.0F, 0.0F, kMissionPlayerColliderRadius},
+        {80.0F, 0.0F, kMissionPlayerColliderRadius}, 200.0F);
+    TacticalGameplaySession spread_session;
+    spread_session.Initialize({0.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    InventoryItemSpec wide_spread_primary = short_range_primary;
+    wide_spread_primary.fire_interval_seconds = 0.08F;
+    wide_spread_primary.spread_radians = 0.36F; // standing min offset >= 0.25 * 0.36 = 0.09 rad > 0.0751 rad
+    wide_spread_primary.effective_range = 200.0F;
+
+    InventoryItemSpec medium_spread_sidearm = long_range_sidearm;
+    medium_spread_sidearm.fire_interval_seconds = 0.08F;
+    medium_spread_sidearm.spread_radians = 0.12F; // crouched max offset <= 0.5 * 0.12 = 0.06 rad < 0.0751 rad
+    medium_spread_sidearm.effective_range = 200.0F;
+
+    // 2-arg ApplyWeaponSpecs before StepWorld queues validated specs and applies on first StepWorld,
+    // and after binding updates immediately.
+    Check(spread_world.ApplyWeaponSpecs(wide_spread_primary, medium_spread_sidearm),
+        "2-arg ApplyWeaponSpecs accepts valid weapon curves");
+
+    const TacticalWorldStepResult wide_standing_shot = spread_world.StepWorld(
+        spread_session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U},
+        {1.0F, 0.0F, 0.0F}, false);
+    Check(wide_standing_shot.player_result.fired && !wide_standing_shot.hit_npc,
+        "wide deterministic spread_radians perturbs standing shot outside narrow distant target");
+
+    const TacticalWorldStepResult crouched_tight_shot = spread_world.StepWorld(
+        spread_session,
+        TacticalStepInput{
+            .select_sidearm = true,
+            .fire_pressed = true,
+            .crouch_held = true,
+            .step_ms = 16U,
+        },
+        {1.0F, 0.0F, 0.0F}, false);
+    Check(crouched_tight_shot.player_result.fired && crouched_tight_shot.hit_npc &&
+              spread_world.shots_hit() == 1U,
+        "crouching halves spread_radians by 0.5x so medium-spread shot stays on distant target");
+
+    // Capture checkpoint while fire_cooldown_seconds > 0 and prove bit-exact spread+cadence replay.
+    const TacticalWorldSnapshot mid_cadence_chk = spread_world.CaptureCheckpoint(spread_session);
+    Check(mid_cadence_chk.fire_cooldown_seconds > 0.0F && mid_cadence_chk.shots_hit == 1U,
+        "checkpoint captures active fire_cooldown_seconds and shots_hit telemetry");
+
+    TacticalWorldSnapshot bad_fire_cd = mid_cadence_chk;
+    bad_fire_cd.fire_cooldown_seconds = -0.05F;
+    Check(!spread_world.RestoreCheckpoint(spread_session, bad_fire_cd) &&
+              spread_world.CaptureCheckpoint(spread_session) == mid_cadence_chk,
+        "RestoreCheckpoint fails closed on negative fire_cooldown_seconds");
+
+    auto run_spread_replay =
+        [&](std::vector<TacticalWorldStepResult>& out) -> TacticalWorldSnapshot
+    {
+        out.clear();
+        out.reserve(15U);
+        for (int i = 0; i < 15; ++i)
+        {
+            out.push_back(spread_world.StepWorld(
+                spread_session,
+                TacticalStepInput{
+                    .select_primary = (i == 6),
+                    .fire_pressed = true,
+                    .crouch_held = (i % 2 == 0),
+                    .step_ms = 35U,
+                },
+                {1.0F, 0.0F, 0.0F}, false));
+        }
+        return spread_world.CaptureCheckpoint(spread_session);
+    };
+
+    std::vector<TacticalWorldStepResult> run_a;
+    const TacticalWorldSnapshot snap_a = run_spread_replay(run_a);
+    Check(spread_world.RestoreCheckpoint(spread_session, mid_cadence_chk),
+        "RestoreCheckpoint restores mid-cadence weapon curve state");
+    std::vector<TacticalWorldStepResult> run_b;
+    const TacticalWorldSnapshot snap_b = run_spread_replay(run_b);
+    Check(run_a == run_b && snap_a == snap_b && snap_a.shots_fired > mid_cadence_chk.shots_fired,
+        "deterministic weapon spread + cadence replay is 100% bit-exact across checkpoint restore");
+}
+
+void TestInlNpcCoverClaimHideMitigationPeekBurstAndFlankRelease()
+{
+    const std::array<SpatialMeshIR, 1U> floor_meshes{MakeArenaSpatialMesh(false, false)};
+
+    auto make_inl = [](const std::uint32_t id, const Float3IR bmin, const Float3IR bmax) {
+        omega::retail::PopInstanceLink inl{};
+        inl.id = id;
+        inl.aabb_min = bmin;
+        inl.aabb_max = bmax;
+        inl.position = Float3IR{
+            .x = 0.5F * (bmin.x + bmax.x),
+            .y = 0.5F * (bmin.y + bmax.y),
+            .z = bmin.z,
+        };
+        return inl;
+    };
+
+    // 1. Shared occupancy cap: 3 alerted NPCs near 1 PopCoverBox -> at most 2 claim it.
+    {
+        omega::retail::PopGameObjectsIR cap_pop{};
+        omega::retail::PopPlayerSpawn plr{};
+        plr.id = 1U;
+        plr.position = Float3IR{.x = 24.0F, .y = 0.0F, .z = 2.0F};
+        cap_pop.player_spawns.push_back(plr);
+        cap_pop.plr_section_count = 1U;
+        cap_pop.instance_links.push_back(make_inl(
+            10U, {.x = 10.0F, .y = -2.5F, .z = 0.0F}, {.x = 12.0F, .y = 2.5F, .z = 1.6F}));
+        cap_pop.inl_section_count = 1U;
+
+        TacticalMissionWorld cap_world;
+        TacticalGameplaySession cap_session;
+        cap_world.InitializeFromPop(cap_pop, floor_meshes, Float3IR{}, cap_session);
+        cap_world.ClearNpcs();
+        cap_world.AddPatrolNpc({4.0F, -2.0F, kMissionPlayerColliderRadius},
+            {5.0F, -2.0F, kMissionPlayerColliderRadius}, 100.0F);
+        cap_world.AddPatrolNpc({4.0F, 0.0F, kMissionPlayerColliderRadius},
+            {5.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+        cap_world.AddPatrolNpc({4.0F, 2.0F, kMissionPlayerColliderRadius},
+            {5.0F, 2.0F, kMissionPlayerColliderRadius}, 100.0F);
+
+        static_cast<void>(cap_world.StepWorld(
+            cap_session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false));
+
+        std::size_t claimed_count = 0U;
+        for (const auto& npc : cap_world.npcs())
+        {
+            if (npc.cover_box_index == 0)
+                ++claimed_count;
+        }
+        Check(claimed_count == 2U && cap_world.npcs()[2].cover_box_index == -1,
+            "INL: PopCoverBox sharing is bounded to at most 2 NPCs per cover box");
+    }
+
+    // 2. Full single-NPC cover approach -> Hide (50% incoming mitigation, 0 shots) -> Peek 2-shot burst -> wrap -> flank & defeat release.
+    omega::retail::PopGameObjectsIR pop{};
+    omega::retail::PopPlayerSpawn plr{};
+    plr.id = 1U;
+    plr.position = Float3IR{.x = 22.0F, .y = 0.0F, .z = 2.0F};
+    pop.player_spawns.push_back(plr);
+    pop.plr_section_count = 1U;
+    pop.instance_links.push_back(
+        make_inl(20U, {.x = 10.0F, .y = -2.5F, .z = 0.0F}, {.x = 12.0F, .y = 2.5F, .z = 1.6F}));
+    pop.inl_section_count = 1U;
+
+    TacticalMissionWorld world;
+    TacticalGameplaySession session;
+    world.InitializeFromPop(pop, floor_meshes, Float3IR{}, session);
+    world.ClearNpcs();
+    world.AddPatrolNpc({4.0F, 0.0F, kMissionPlayerColliderRadius},
+        {5.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+
+    bool arrived_in_cover = false;
+    for (int i = 0; i < 12; ++i)
+    {
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false));
+        if (world.npcs()[0].in_cover)
+        {
+            arrived_in_cover = true;
+            break;
+        }
+    }
+    Check(arrived_in_cover && world.npcs()[0].cover_box_index == 0 &&
+              world.npcs()[0].in_cover && !world.npcs()[0].peeking_from_cover &&
+              world.npcs()[0].cover_cycle_seconds == 0.0F &&
+              world.npcs()[0].character.position.x < 10.0F,
+        "alerted NPC claims nearby INL: cover box on opposite side from player and enters Hide phase on arrival");
+
+    // Player shot hitting NPC during Hide phase across active PopCoverBox is mitigated by 50% (22 -> 11 dmg).
+    const std::array<float, 3> aim_at_hidden =
+        AimFromTo(session.character.position, world.npcs()[0].character.position);
+    const TacticalWorldStepResult hide_hit = world.StepWorld(
+        session, TacticalStepInput{.fire_pressed = true, .step_ms = 50U}, aim_at_hidden, false);
+    Check(hide_hit.hit_npc && !hide_hit.npc_fired && world.shots_hit() == 1U &&
+              std::fabs(world.npcs()[0].health.hitpoints - 89.0F) <= 1.0e-3F &&
+              !world.npcs()[0].peeking_from_cover,
+        "player shot hitting hidden-in-cover NPC is mitigated by 50% (100 -> 89 HP) while NPC holds fire");
+
+    // Advance remaining Hide phase (< 1.35s): NPC stays crouched and does not fire.
+    bool fired_during_hide = false;
+    for (int i = 0; i < 20; ++i)
+    {
+        const TacticalWorldStepResult s = world.StepWorld(
+            session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false);
+        if (!world.npcs()[0].peeking_from_cover && s.npc_fired)
+            fired_during_hide = true;
+    }
+    Check(!fired_during_hide && !world.npcs()[0].peeking_from_cover &&
+              world.npcs()[0].cover_cycle_seconds > 1.0F &&
+              world.npcs()[0].cover_cycle_seconds < 1.35F,
+        "NPC remains hidden and holds fire throughout 0.0..1.35s Hide phase");
+
+    // Capture mid-cover checkpoint, test fail-closed corrupt cover/telemetry snapshots, and run Peek & burst-fire cycle.
+    const TacticalWorldSnapshot mid_cover_chk = world.CaptureCheckpoint(session);
+
+    TacticalWorldSnapshot bad_cover_idx = mid_cover_chk;
+    bad_cover_idx.npcs[0].cover_box_index = 99;
+    Check(!world.RestoreCheckpoint(session, bad_cover_idx) &&
+              world.CaptureCheckpoint(session) == mid_cover_chk,
+        "RestoreCheckpoint fails closed on out-of-range NPC cover_box_index");
+
+    TacticalWorldSnapshot bad_peek_without_cover = mid_cover_chk;
+    bad_peek_without_cover.npcs[0].in_cover = false;
+    bad_peek_without_cover.npcs[0].peeking_from_cover = true;
+    Check(!world.RestoreCheckpoint(session, bad_peek_without_cover) &&
+              world.CaptureCheckpoint(session) == mid_cover_chk,
+        "RestoreCheckpoint fails closed when peeking_from_cover is true while in_cover is false");
+
+    TacticalWorldSnapshot bad_cycle = mid_cover_chk;
+    bad_cycle.npcs[0].cover_cycle_seconds = 9.0F;
+    Check(!world.RestoreCheckpoint(session, bad_cycle) &&
+              world.CaptureCheckpoint(session) == mid_cover_chk,
+        "RestoreCheckpoint fails closed on out-of-range cover_cycle_seconds");
+
+    TacticalWorldSnapshot bad_burst = mid_cover_chk;
+    bad_burst.npcs[0].burst_shots_remaining = 99U;
+    Check(!world.RestoreCheckpoint(session, bad_burst) &&
+              world.CaptureCheckpoint(session) == mid_cover_chk,
+        "RestoreCheckpoint fails closed on excessive burst_shots_remaining");
+
+    TacticalWorldSnapshot bad_dmg_taken = mid_cover_chk;
+    bad_dmg_taken.total_damage_taken = -1.0F;
+    Check(!world.RestoreCheckpoint(session, bad_dmg_taken) &&
+              world.CaptureCheckpoint(session) == mid_cover_chk,
+        "RestoreCheckpoint fails closed on negative total_damage_taken");
+
+    // Step across Peek & burst-fire phase (1.35..2.45s) and wrap back into Hide (< 1.35s).
+    auto run_peek_cycle = [&](std::vector<TacticalWorldStepResult>& out,
+                              bool& saw_peek,
+                              bool& wrapped_back_to_hide,
+                              int& burst_shots_fired) -> TacticalWorldSnapshot
+    {
+        out.clear();
+        out.reserve(30U);
+        saw_peek = false;
+        wrapped_back_to_hide = false;
+        burst_shots_fired = 0;
+        for (int i = 0; i < 30; ++i)
+        {
+            const TacticalWorldStepResult step = world.StepWorld(
+                session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false);
+            if (world.npcs()[0].peeking_from_cover)
+                saw_peek = true;
+            else if (saw_peek)
+                wrapped_back_to_hide = true;
+            if (step.npc_fired)
+                ++burst_shots_fired;
+            out.push_back(step);
+        }
+        return world.CaptureCheckpoint(session);
+    };
+
+    std::vector<TacticalWorldStepResult> peek_run_a;
+    bool saw_peek_a = false;
+    bool wrapped_hide_a = false;
+    int burst_shots_a = 0;
+    const TacticalWorldSnapshot peek_snap_a =
+        run_peek_cycle(peek_run_a, saw_peek_a, wrapped_hide_a, burst_shots_a);
+
+    Check(saw_peek_a && wrapped_hide_a && burst_shots_a == 2 &&
+              std::fabs(world.total_damage_taken() - 16.0F) <= 1.0e-3F &&
+              world.player_armor() == 84U,
+        "NPC peeks during 1.35..2.45s, fires bounded 2-shot burst accumulating 16 total_damage_taken, and wraps back to Hide");
+
+    // Restore mid_cover_chk and prove bit-exact 30-step peek/burst replay.
+    Check(world.RestoreCheckpoint(session, mid_cover_chk),
+        "RestoreCheckpoint reverts mid-cover NPC state before deterministic replay");
+    std::vector<TacticalWorldStepResult> peek_run_b;
+    bool saw_peek_b = false;
+    bool wrapped_hide_b = false;
+    int burst_shots_b = 0;
+    const TacticalWorldSnapshot peek_snap_b =
+        run_peek_cycle(peek_run_b, saw_peek_b, wrapped_hide_b, burst_shots_b);
+    Check(peek_run_a == peek_run_b && peek_snap_a == peek_snap_b && burst_shots_b == 2,
+        "30-step NPC cover-peek & burst-fire replay is bit-exact across checkpoint restore");
+
+    // Flank past cover normal (move player to -X side of box so dot > 0.65F) -> NPC releases cover!
+    session.character.position = {.x = 3.0F, .y = 1.0F, .z = kMissionPlayerColliderRadius};
+    static_cast<void>(world.StepWorld(
+        session, TacticalStepInput{.step_ms = 50U}, {1.0F, 0.0F, 0.0F}, false));
+    Check(world.npcs()[0].cover_box_index == -1 && !world.npcs()[0].in_cover &&
+              !world.npcs()[0].peeking_from_cover,
+        "flanking past cover normal (dot > 0.65) releases NPC cover cleanly");
+
+    // Restore mid_cover_chk and defeat NPC while in cover -> releases cover and increments npcs_neutralized.
+    Check(world.RestoreCheckpoint(session, mid_cover_chk),
+        "RestoreCheckpoint before lethal cover-defeat test");
+    for (int s = 0; s < 10 && world.npcs()[0].health.alive; ++s)
+    {
+        const std::array<float, 3> aim =
+            AimFromTo(session.character.position, world.npcs()[0].character.position);
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim, false));
+    }
+    Check(world.npcs()[0].defeated && world.npcs_neutralized() == 1U &&
+              world.npcs()[0].cover_box_index == -1 && !world.npcs()[0].in_cover &&
+              !world.npcs()[0].peeking_from_cover,
+        "defeating covered NPC increments npcs_neutralized and immediately clears cover fields");
+}
+
+void TestMultiStagePopObjectiveDagOptionalBonusAndTelemetryCheckpoint()
+{
+    const std::array<SpatialMeshIR, 1U> floor_meshes{MakeArenaSpatialMesh(false, false)};
+
+    // 1. Rich .POP with PLR:, INV: supply cache, INL: Stage 1 anchor, CAM: Stage 3 Intel Relay,
+    //    NOD: Stage 4 Extraction Point, and NPC: Stage 2 patrol hostile -> 4 primary + 1 OptionalBonus!
+    omega::retail::PopGameObjectsIR pop{};
+    omega::retail::PopPlayerSpawn plr{};
+    plr.id = 1U;
+    plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 2.0F};
+    pop.player_spawns.push_back(plr);
+    pop.plr_section_count = 1U;
+
+    // INV: supply cache at y = -4.5m (< 6m from spawn so Stage 1 skips it, > 2.5m so not auto-collected).
+    pop.inventory_placements.push_back(omega::retail::PopInventoryPlacement{
+        .id = 701U,
+        .position = Float3IR{.x = 0.0F, .y = -4.5F, .z = kMissionPlayerColliderRadius},
+        .category_word = 1U,
+        .subtype_word = 1U,
+    });
+    pop.inv_section_count = 1U;
+
+    // INL: Stage 1 Perimeter Recon anchor at (0, 14) (>= 6m from spawn).
+    omega::retail::PopInstanceLink inl{};
+    inl.id = 702U;
+    inl.aabb_min = Float3IR{.x = -1.0F, .y = 13.0F, .z = 0.0F};
+    inl.aabb_max = Float3IR{.x = 1.0F, .y = 15.0F, .z = 1.5F};
+    inl.position = Float3IR{.x = 0.0F, .y = 14.0F, .z = 0.0F};
+    pop.instance_links.push_back(inl);
+    pop.inl_section_count = 1U;
+
+    // CAM: Stage 3 Intel Relay marker at (0, 34, 6) (>= 10m from Stage 1, floor-snapped via .COL BVH).
+    omega::retail::PopCameraPlacement cam{};
+    cam.id = 703U;
+    cam.params[0] = 0.0F;
+    cam.params[1] = 34.0F;
+    cam.params[2] = 6.0F;
+    pop.cameras.push_back(cam);
+    pop.cam_section_count = 1U;
+
+    // NOD: Stage 4 Extraction Point at (0, 62, 4) (farthest reachable anchor from spawn).
+    pop.nav_nodes.push_back(omega::retail::PopNavNode{
+        .id = 704U,
+        .position = Float3IR{.x = 0.0F, .y = 62.0F, .z = kMissionPlayerColliderRadius},
+    });
+    pop.nav_node_count = 1U;
+
+    // NPC: Stage 2 sector patrol at (20, 22, 4).
+    pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+        .id = 705U,
+        .model = "patrol_a.skl",
+        .position = Float3IR{.x = 20.0F, .y = 22.0F, .z = kMissionPlayerColliderRadius},
+    });
+    pop.npc_section_count = 1U;
+
+    TacticalMissionWorld world;
+    TacticalGameplaySession session;
+    world.InitializeFromPop(pop, floor_meshes, Float3IR{}, session);
+
+    Check(world.total_objective_count() == 4U && world.completed_objective_count() == 0U &&
+              world.total_bonus_objective_count() == 1U &&
+              world.completed_bonus_objective_count() == 0U &&
+              world.shots_hit() == 0U && world.npcs_neutralized() == 0U &&
+              world.total_damage_taken() == 0.0F,
+        "InitializeFromPop builds 4-stage primary DAG + 1 OptionalBonus stage with zeroed telemetry");
+
+    // Stage 1 (ReachZone at y = 14): walk forward along +Y.
+    while (world.completed_objective_count() == 0U && session.character.position.y < 20.0F)
+    {
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 50U},
+            {0.0F, 1.0F, 0.0F}, false));
+    }
+    Check(world.completed_objective_count() == 1U && (world.active_checkpoint_mask() & 0x1U) != 0U,
+        "Stage 1 Breach/Recon zone completes 1/4 primary objectives");
+
+    // Stage 2 (EliminateGroup): neutralize sector patrol NPC (5 primary hits = 110 dmg >= 100 HP).
+    for (int shot = 0; shot < 6 && world.live_npc_count() > 0U; ++shot)
+    {
+        const std::array<float, 3> aim =
+            AimFromTo(session.character.position, world.npcs()[0].character.position);
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim, false));
+    }
+    Check(world.completed_objective_count() == 2U && world.shots_hit() == 5U &&
+              world.npcs_neutralized() == 1U && (world.active_checkpoint_mask() & 0x2U) != 0U,
+        "Stage 2 EliminateGroup completes 2/4 and records shots_hit=5, npcs_neutralized=1");
+
+    // Stage 3 (Interact at floor-snapped CAM: anchor y = 34): walk forward along +Y.
+    while (world.completed_objective_count() == 2U && session.character.position.y < 42.0F)
+    {
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 50U},
+            {0.0F, 1.0F, 0.0F}, false));
+    }
+    Check(world.completed_objective_count() == 3U && (world.active_checkpoint_mask() & 0x4U) != 0U,
+        "Stage 3 Secure Tactical Intel/Relay completes 3/4 at floor-snapped CAM: anchor");
+
+    const TacticalWorldSnapshot pre_extract_chk = world.CaptureCheckpoint(session);
+
+    // Stage 4 (Extraction at y = 62) WITHOUT collecting INV: pickup -> OptionalBonus must NOT block win!
+    while (!world.mission_completed() && session.character.position.y < 70.0F)
+    {
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 50U},
+            {0.0F, 1.0F, 0.0F}, false));
+    }
+    Check(world.mission_completed() && world.completed_objective_count() == 4U &&
+              world.completed_bonus_objective_count() == 0U &&
+              world.total_bonus_objective_count() == 1U &&
+              world.active_checkpoint_mask() == 0xFU,
+        "Stage 4 Extraction succeeds at 4/4 required objectives without requiring OptionalBonus");
+
+    // Restore pre-extraction checkpoint, collect INV: supply cache, then extract for 4/4 + 1/1 bonus!
+    Check(world.RestoreCheckpoint(session, pre_extract_chk) && !world.mission_completed() &&
+              world.completed_objective_count() == 3U &&
+              world.completed_bonus_objective_count() == 0U,
+        "RestoreCheckpoint reverts mission back to 3/4 in-progress state");
+
+    session.character.position = {.x = 0.0F, .y = -4.5F, .z = kMissionPlayerColliderRadius};
+    const TacticalWorldStepResult bonus_step = world.StepWorld(
+        session, TacticalStepInput{.step_ms = 16U}, {0.0F, 1.0F, 0.0F}, false);
+    Check(bonus_step.pickup_collected && bonus_step.objective_advanced &&
+              world.completed_bonus_objective_count() == 1U &&
+              (world.active_checkpoint_mask() & 0x10U) != 0U && !world.mission_completed(),
+        "collecting >= 1 INV: pickup completes OptionalBonus objective without prematurely ending mission");
+
+    session.character.position = {.x = 0.0F, .y = 62.0F, .z = kMissionPlayerColliderRadius};
+    const TacticalWorldStepResult full_win_step = world.StepWorld(
+        session, TacticalStepInput{.step_ms = 16U}, {0.0F, 1.0F, 0.0F}, false);
+    Check(full_win_step.mission_just_completed && world.mission_completed() &&
+              world.completed_objective_count() == 4U &&
+              world.completed_bonus_objective_count() == 1U &&
+              world.active_checkpoint_mask() == 0x1FU,
+        "reaching Extraction after collecting INV: cache completes 4/4 primary + 1/1 bonus (mask 0x1F)");
+
+    // 2. Zero-.POP-NPC level uses ReachZone for Stage 2; sparse .POP falls back seamlessly to 3-stage default DAG.
+    {
+        omega::retail::PopGameObjectsIR recon_pop = pop;
+        recon_pop.npc_spawns.clear();
+        recon_pop.npc_section_count = 0U;
+        TacticalMissionWorld recon_world;
+        TacticalGameplaySession recon_session;
+        recon_world.InitializeFromPop(recon_pop, floor_meshes, Float3IR{}, recon_session);
+        Check(recon_world.total_objective_count() == 4U && recon_world.triggers().size() == 4U,
+            "0-NPC .POP multi-stage DAG substitutes a floor-snapped ReachZone trigger for Stage 2");
+
+        omega::retail::PopGameObjectsIR sparse_pop{};
+        sparse_pop.player_spawns.push_back(plr);
+        sparse_pop.plr_section_count = 1U;
+        TacticalMissionWorld sparse_world;
+        TacticalGameplaySession sparse_session;
+        sparse_world.InitializeFromPop(sparse_pop, floor_meshes, Float3IR{}, sparse_session);
+        Check(sparse_world.total_objective_count() == 3U &&
+                  sparse_world.total_bonus_objective_count() == 0U,
+            "sparse .POP lacking distinct spatial anchors falls back seamlessly to 3-stage default DAG");
+    }
+}
 } // namespace
 
 int main()
@@ -1408,6 +1932,9 @@ int main()
     TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism();
     TestPopCoverVolumesHitMarkersAndGroundSteps();
     TestPlayerArmorAbsorptionPickupRefillDangerMeterAndCheckpoint();
+    TestWeaponCurvesRangeSpreadAndApplyWeaponSpecsDeterminism();
+    TestInlNpcCoverClaimHideMitigationPeekBurstAndFlankRelease();
+    TestMultiStagePopObjectiveDagOptionalBonusAndTelemetryCheckpoint();
 
     if (g_failures != 0)
     {

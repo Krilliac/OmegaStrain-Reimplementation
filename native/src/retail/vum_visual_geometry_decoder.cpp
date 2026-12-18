@@ -181,15 +181,16 @@ struct QRecordSpan
            (static_cast<std::uint64_t>(ReadU32(bytes, offset + 4U)) << 32U);
 }
 
-// Scans a Q-record middle-payload span for a 16-byte-aligned PS2 GS A+D pair targeting
-// ALPHA_1 (register 0x42) and maps its low byte into a provisional VumBlendHint.
+// Scans a Q-record middle-payload span for the first 16-byte-aligned PS2 GS A+D pair targeting
+// ALPHA_1 (register 0x42) and maps its Pass-0 low byte into a provisional VumBlendHint (matching
+// single-pass mat.name_indices[0] base-layer binding rather than overwriting with later multipass
+// reflection/detail layers).
 [[nodiscard]] std::optional<VumBlendHint> ScanMiddlePayloadAlphaBlendHint(
     const std::span<const std::byte> vum_bytes, const std::uint32_t mid_begin,
     const std::uint32_t mid_end) noexcept
 {
     if (mid_end <= mid_begin || mid_end > vum_bytes.size())
         return std::nullopt;
-    std::optional<VumBlendHint> resolved;
     for (std::uint64_t off = mid_begin; off + 16U <= mid_end; off += 16U)
     {
         const std::uint64_t reg = ReadU64(vum_bytes, static_cast<std::size_t>(off + 8U));
@@ -197,14 +198,14 @@ struct QRecordSpan
             continue;
         const std::uint64_t val = ReadU64(vum_bytes, static_cast<std::size_t>(off));
         const std::uint8_t low_byte = static_cast<std::uint8_t>(val & 0xFFULL);
-        if (low_byte == 0x68U)
-            resolved = VumBlendHint::Additive;
-        else if (low_byte == 0x62U)
-            resolved = VumBlendHint::Subtractive;
-        else if (low_byte == 0x44U || low_byte == 0x64U)
-            resolved = VumBlendHint::AlphaBlend;
+        if (low_byte == 0x68U || low_byte == 0x48U)
+            return VumBlendHint::Additive;
+        if (low_byte == 0x62U)
+            return VumBlendHint::Subtractive;
+        if (low_byte == 0x44U || low_byte == 0x64U)
+            return VumBlendHint::AlphaBlend;
     }
-    return resolved;
+    return std::nullopt;
 }
 
 // Accumulated attribute blocks for one geometry batch, in stream order.

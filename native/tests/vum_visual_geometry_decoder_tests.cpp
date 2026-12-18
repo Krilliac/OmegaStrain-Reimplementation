@@ -1533,8 +1533,53 @@ int main()
                    "ALPHA_1 0x44 resolves ABE=1 span to AlphaBlend while ABE=0 stays OpaqueCutout");
         test_alpha(0x68U, omega::retail::VumBlendHint::Additive,
                    "ALPHA_1 0x68 resolves ABE=1 span to Additive while ABE=0 stays OpaqueCutout");
+        test_alpha(0x48U, omega::retail::VumBlendHint::Additive,
+                   "ALPHA_1 0x48 (Cs*As+Cd) resolves ABE=1 span to Additive while ABE=0 stays OpaqueCutout");
         test_alpha(0x62U, omega::retail::VumBlendHint::Subtractive,
                    "ALPHA_1 0x62 resolves ABE=1 span to Subtractive while ABE=0 stays OpaqueCutout");
+
+        // Multi-pass Q-record middle spans retain Pass 0's ALPHA_1 blend hint (matching single-pass
+        // mat.name_indices[0] base albedo) rather than overwriting with Pass 1/2 reflection/detail.
+        auto write_alpha_ad = [](std::vector<std::byte>& buf, const std::size_t off,
+                                 const std::uint32_t low_word, const std::uint32_t high_word = 0U) {
+            WriteU32At(buf, off + 0U, low_word);
+            WriteU32At(buf, off + 4U, high_word);
+            WriteU32At(buf, off + 8U, 0x42U);
+            WriteU32At(buf, off + 12U, 0U);
+        };
+
+        // 2-layer: Pass 0 0x44 (AlphaBlend) -> Pass 1 0x68 (Additive reflection, FIX=0x20).
+        {
+            auto vum_2layer = vum_default;
+            write_alpha_ad(vum_2layer, 576U, 0x44U, 0U);
+            write_alpha_ad(vum_2layer, 592U, 0x68U, 0x20U);
+            const auto res_2layer = omega::retail::DecodeVumVisualGeometry(vum_2layer);
+            Check(res_2layer.has_value() && res_2layer->meshes.size() == 3U &&
+                      res_2layer->meshes[0].blend_hint ==
+                          omega::retail::VumBlendHint::OpaqueCutout &&
+                      res_2layer->meshes[1].blend_hint ==
+                          omega::retail::VumBlendHint::AlphaBlend &&
+                      res_2layer->meshes[2].blend_hint ==
+                          omega::retail::VumBlendHint::AlphaBlend,
+                  "2-layer ALPHA_1 (0x44 -> 0x68) retains Pass 0 AlphaBlend instead of Pass 1 Additive");
+        }
+
+        // 3-layer: Pass 0 0x44 (AlphaBlend) -> Pass 1 0x68 (Additive) -> Pass 2 0x62 (Subtractive).
+        {
+            auto vum_3layer = vum_default;
+            write_alpha_ad(vum_3layer, 576U, 0x44U, 0U);
+            write_alpha_ad(vum_3layer, 592U, 0x68U, 0x40U);
+            write_alpha_ad(vum_3layer, 608U, 0x62U, 0x40U);
+            const auto res_3layer = omega::retail::DecodeVumVisualGeometry(vum_3layer);
+            Check(res_3layer.has_value() && res_3layer->meshes.size() == 3U &&
+                      res_3layer->meshes[0].blend_hint ==
+                          omega::retail::VumBlendHint::OpaqueCutout &&
+                      res_3layer->meshes[1].blend_hint ==
+                          omega::retail::VumBlendHint::AlphaBlend &&
+                      res_3layer->meshes[2].blend_hint ==
+                          omega::retail::VumBlendHint::AlphaBlend,
+                  "3-layer ALPHA_1 (0x44 -> 0x68 -> 0x62) retains Pass 0 AlphaBlend instead of Pass 2 Subtractive");
+        }
     }
 
     if (failures != 0)

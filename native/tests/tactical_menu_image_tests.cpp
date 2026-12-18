@@ -162,6 +162,16 @@ int main() {
   Check(first_title && briefing_image &&
             DifferenceCount(*first_title, *briefing_image) > 1000U,
         "title and briefing surfaces are structurally distinct");
+  Check(empty_image && ready_image && confirmation_image && load_image &&
+            empty_load_image && briefing_image &&
+            CountWarmCoverageTones(*empty_image) >= 4U &&
+            CountWarmCoverageTones(*ready_image) >= 4U &&
+            CountWarmCoverageTones(*confirmation_image) >= 4U &&
+            CountWarmCoverageTones(*load_image) >= 4U &&
+            CountWarmCoverageTones(*empty_load_image) >= 4U &&
+            CountWarmCoverageTones(*briefing_image) >= 4U,
+        "all four IPCA tactical menu screens contain supersampled warm amber "
+        "coverage tones");
 
   TacticalMenuImageModel invalid = title;
   invalid.selected_row = 3U;

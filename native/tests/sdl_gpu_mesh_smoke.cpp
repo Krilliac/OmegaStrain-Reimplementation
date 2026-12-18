@@ -1474,7 +1474,8 @@ enum class CheckerSwatch
     {
         return lhs >= rhs ? lhs - rhs : rhs - lhs;
     };
-    constexpr float kExpectedFarFogFactor = ((kFarDepth - 95.0F) / (360.0F - 95.0F)) * 0.65F;
+    constexpr float kExpectedFarFogFactor =
+        (((kFarDepth - 95.0F) / (360.0F - 95.0F)) * (360.0F / kFarDepth)) * 0.65F;
     constexpr float kFogRed8 = 0.047F * 255.0F;
     constexpr float kFogGreen8 = 0.063F * 255.0F;
     constexpr float kFogBlue8 = 0.094F * 255.0F;
@@ -1523,7 +1524,8 @@ enum class CheckerSwatch
         if (abs_diff(far_r, expected_far_r) > 3 || abs_diff(far_g, expected_far_g) > 3 ||
             abs_diff(far_b, expected_far_b) > 3)
         {
-            return Fail("far perspective quad did not match expected linear depth-fog blend");
+            return Fail(
+                "far perspective quad did not match expected hyperbolic reverse-Z depth-fog blend");
         }
     }
 

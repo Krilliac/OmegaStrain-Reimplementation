@@ -1,6 +1,7 @@
 #include "front_end.h"
 #include "pc_agent_menu.h"
 #include "pc_controls_view.h"
+#include "pc_debrief_view.h"
 #include "pc_movie_browser.h"
 #include "pc_movie_view.h"
 
@@ -1557,6 +1558,147 @@ void CheckPcMovieTextBounds()
               trace(empty_label, 17U, 16U, "").find("PAGE3/317MOVIES") != std::string::npos,
         "movie page label uses global selection and rounds up the final partial page");
 }
+
+void CheckPcDebriefOverlayContract()
+{
+    using omega::app::kPcDebriefHeight;
+    using omega::app::kPcDebriefWidth;
+    using omega::app::PcDebriefSummary;
+    using omega::app::RasterizePcDebriefRgba8;
+    using omega::app::pc_debrief_detail::EvaluateDebriefRating;
+
+    static_assert(kPcDebriefWidth == 640U);
+    static_assert(kPcDebriefHeight == 448U);
+    constexpr std::size_t kBytes =
+        static_cast<std::size_t>(kPcDebriefWidth) * kPcDebriefHeight * 4U;
+
+    const auto pixel_u8 = [](const std::span<const std::uint8_t> buf,
+                             const std::uint32_t x, const std::uint32_t y) noexcept {
+        const std::size_t off = (static_cast<std::size_t>(y) * kPcDebriefWidth + x) * 4U;
+        return std::array<std::uint8_t, 4U>{
+            buf[off + 0U], buf[off + 1U], buf[off + 2U], buf[off + 3U]};
+    };
+    const auto contains_rgba = [](const std::span<const std::uint8_t> buf,
+                                  const std::uint8_t r, const std::uint8_t g,
+                                  const std::uint8_t b, const std::uint8_t a) noexcept {
+        for (std::size_t i = 0U; i + 3U < buf.size(); i += 4U)
+        {
+            if (buf[i + 0U] == r && buf[i + 1U] == g && buf[i + 2U] == b && buf[i + 3U] == a)
+                return true;
+        }
+        return false;
+    };
+
+    PcDebriefSummary s_rank{};
+    s_rank.level_code = "SECTOR_01";
+    s_rank.location_label = "SYNTHETIC DOCKS";
+    s_rank.elapsed_ms = 92'450U;
+    s_rank.best_time_ms = 110'000U;
+    s_rank.shots_fired = 20U;
+    s_rank.shots_hit = 20U;
+    s_rank.npcs_neutralized = 8U;
+    s_rank.total_npcs = 8U;
+    s_rank.objectives_completed = 3U;
+    s_rank.objectives_total = 3U;
+    s_rank.bonus_completed = 1U;
+    s_rank.bonus_total = 1U;
+    s_rank.damage_taken = 0U;
+    s_rank.has_next_mission = true;
+
+    // 1. Undersized buffer, zero dimensions, and prefix/suffix guards: zero OOB writes.
+    std::vector<std::uint8_t> short_buf(kBytes - 1U, 0x5AU);
+    RasterizePcDebriefRgba8(short_buf, kPcDebriefWidth, kPcDebriefHeight, s_rank, PcPanelTestGlyph);
+    Check(std::all_of(short_buf.begin(), short_buf.end(),
+              [](const std::uint8_t v) { return v == 0x5AU; }),
+        "debrief overlay leaves undersized buffers untouched");
+
+    std::vector<std::uint8_t> zero_buf(64U, 0x3CU);
+    RasterizePcDebriefRgba8(zero_buf, 0U, kPcDebriefHeight, s_rank, PcPanelTestGlyph);
+    RasterizePcDebriefRgba8(zero_buf, kPcDebriefWidth, 0U, s_rank, PcPanelTestGlyph);
+    Check(std::all_of(zero_buf.begin(), zero_buf.end(),
+              [](const std::uint8_t v) { return v == 0x3CU; }),
+        "debrief overlay ignores zero width/height without writing");
+
+    constexpr std::size_t kGuard = 16U;
+    std::vector<std::uint8_t> guarded(kBytes + kGuard * 2U, 0xA5U);
+    auto frame = std::span<std::uint8_t>{guarded}.subspan(kGuard, kBytes);
+    RasterizePcDebriefRgba8(frame, kPcDebriefWidth, kPcDebriefHeight, s_rank, PcPanelTestGlyph);
+    Check(std::all_of(guarded.begin(), guarded.begin() + static_cast<std::ptrdiff_t>(kGuard),
+              [](const std::uint8_t v) { return v == 0xA5U; }) &&
+              std::all_of(guarded.end() - static_cast<std::ptrdiff_t>(kGuard), guarded.end(),
+                  [](const std::uint8_t v) { return v == 0xA5U; }),
+        "debrief overlay preserves prefix and suffix guard bytes");
+
+    // 2. Translucent outer vignette (alpha < 255) and deterministic output.
+    const auto outer_px = pixel_u8(frame, 4U, 4U);
+    const auto inner_glass_px = pixel_u8(frame, 30U, 240U);
+    Check(outer_px[3U] > 0U && outer_px[3U] < 255U && outer_px[2U] > outer_px[0U] &&
+              inner_glass_px[3U] > outer_px[3U] && inner_glass_px[3U] < 255U,
+        "debrief overlay renders translucent outer vignette and navy glass panel for alpha blending");
+
+    std::vector<std::uint8_t> s_repeat(kBytes, 0U);
+    RasterizePcDebriefRgba8(s_repeat, kPcDebriefWidth, kPcDebriefHeight, s_rank, PcPanelTestGlyph);
+    Check(std::equal(frame.begin(), frame.end(), s_repeat.begin()),
+        "debrief overlay rasterization is deterministic");
+
+    // 3. Distinct S / A / B / C ranks and telemetry stats render distinctly.
+    PcDebriefSummary a_rank = s_rank;
+    a_rank.shots_fired = 10U;
+    a_rank.shots_hit = 6U;
+    a_rank.bonus_completed = 0U;
+    a_rank.damage_taken = 25U;
+
+    PcDebriefSummary b_rank = a_rank;
+    b_rank.objectives_completed = 2U;
+    b_rank.shots_hit = 4U;
+    b_rank.damage_taken = 50U;
+
+    PcDebriefSummary c_rank = b_rank;
+    c_rank.objectives_completed = 1U;
+    c_rank.shots_hit = 2U;
+    c_rank.damage_taken = 120U;
+
+    Check(EvaluateDebriefRating(s_rank).rank_letter == 'S' &&
+              EvaluateDebriefRating(a_rank).rank_letter == 'A' &&
+              EvaluateDebriefRating(b_rank).rank_letter == 'B' &&
+              EvaluateDebriefRating(c_rank).rank_letter == 'C',
+        "debrief tactical evaluator classifies S/A/B/C ranks distinctly");
+
+    std::vector<std::uint8_t> a_img(kBytes, 0U);
+    std::vector<std::uint8_t> b_img(kBytes, 0U);
+    std::vector<std::uint8_t> c_img(kBytes, 0U);
+    RasterizePcDebriefRgba8(a_img, kPcDebriefWidth, kPcDebriefHeight, a_rank, PcPanelTestGlyph);
+    RasterizePcDebriefRgba8(b_img, kPcDebriefWidth, kPcDebriefHeight, b_rank, PcPanelTestGlyph);
+    RasterizePcDebriefRgba8(c_img, kPcDebriefWidth, kPcDebriefHeight, c_rank, PcPanelTestGlyph);
+    Check(s_repeat != a_img && a_img != b_img && b_img != c_img,
+        "debrief overlay renders distinct rank medallions and telemetry pixels across S/A/B/C");
+
+    // 4. Gamepad mode, next-mission footer toggle, and stealth/zero-shot edge case.
+    PcDebriefSummary pad_summary = s_rank;
+    pad_summary.gamepad_mode = true;
+    pad_summary.has_next_mission = false;
+    pad_summary.shots_fired = 0U;
+    pad_summary.shots_hit = 0U;
+    pad_summary.level_code.clear();
+    pad_summary.location_label.clear();
+    std::vector<std::uint8_t> pad_img(kBytes, 0U);
+    RasterizePcDebriefRgba8(pad_img, kPcDebriefWidth, kPcDebriefHeight, pad_summary, PcPanelTestGlyph);
+    Check(pad_img != s_repeat && pixel_u8(pad_img, 4U, 4U)[3U] < 255U,
+        "debrief overlay handles gamepad pills, empty labels, and zero-shot stealth runs cleanly");
+
+    // 5. High-contrast WCAG AAA mode uses translucent black backdrop with white and yellow accents.
+    PcDebriefSummary hc_summary = s_rank;
+    hc_summary.high_contrast = true;
+    std::vector<std::uint8_t> hc_img(kBytes, 0U);
+    RasterizePcDebriefRgba8(hc_img, kPcDebriefWidth, kPcDebriefHeight, hc_summary, PcPanelTestGlyph);
+    const auto hc_outer = pixel_u8(hc_img, 4U, 4U);
+    Check(hc_img != s_repeat &&
+              hc_outer[0U] == 0U && hc_outer[1U] == 0U && hc_outer[2U] == 0U &&
+              hc_outer[3U] > 0U && hc_outer[3U] < 255U &&
+              contains_rgba(hc_img, 255U, 255U, 255U, 255U) &&
+              contains_rgba(hc_img, 255U, 255U, 0U, 255U),
+        "debrief high-contrast mode renders translucent black backdrop with white and yellow accents");
+}
 } // namespace
 
 int main()
@@ -1575,6 +1717,7 @@ int main()
     CheckPcMovieCatalog();
     CheckPcMovieRasterContract();
     CheckPcMovieTextBounds();
+    CheckPcDebriefOverlayContract();
 
     if (failures != 0)
     {

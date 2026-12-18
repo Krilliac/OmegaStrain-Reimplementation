@@ -1,11 +1,13 @@
 #pragma once
 
+#include "omega/asset/audio_ir.h"
 #include "omega/asset/decode.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace omega::retail
 {
@@ -22,6 +24,9 @@ inline constexpr std::uint32_t kBnkExpectedVersion = 3U;
 inline constexpr std::uint32_t kBnkExpectedType = 2U;
 inline constexpr std::uint32_t kBnkExpectedInnerVersion = 3U;
 inline constexpr std::uint32_t kBnkAdpcmBlockBytes = 16U;
+inline constexpr std::size_t kBnkMinimumClipBlocks = 4U;
+inline constexpr std::size_t kBnkMaximumClipBlocks = 600U;
+inline constexpr std::int32_t kBnkMinimumClipPeakSample = 64;
 
 struct BnkSoundBankIR
 {
@@ -47,4 +52,15 @@ struct BnkSoundBankIR
 // header, and DecodeLimits-exceeding inputs.
 [[nodiscard]] asset::DecodeResult<BnkSoundBankIR> DecodeBnkSoundBank(
     std::span<const std::byte> bnk_bytes, asset::DecodeLimits limits = {});
+
+// [any worker thread; reentrant] Validates a .BNK sound bank via DecodeBnkSoundBank, segments
+// 16-byte PS2 SPU2 ADPCM payload blocks on the end-of-sample flag ((block[1] & 0x01) != 0),
+// skips < 4-block silent lead-outs and clips whose peak absolute PCM16 sample is < 64, caps
+// per-clip length to kBnkMaximumClipBlocks (600 blocks, ~0.76s at 22050 Hz), and decodes up to
+// max_clips owned MonoPcm16IR clips via DecodeVagAdpcmBlocks.
+[[nodiscard]] asset::DecodeResult<std::vector<asset::MonoPcm16IR>> ExtractBnkSoundBankClips(
+    std::span<const std::byte> bytes,
+    std::size_t max_clips = 16U,
+    std::uint32_t sample_rate_hz = 22050U,
+    asset::DecodeLimits limits = {});
 } // namespace omega::retail

@@ -88,7 +88,153 @@ constexpr std::array<std::array<std::int32_t, 2>, 5> kPredictorCoefficients{{
 {
     return value < 8U ? static_cast<std::int32_t>(value) : static_cast<std::int32_t>(value) - 16;
 }
+
+[[nodiscard]] asset::DecodeResult<asset::MonoPcm16IR> DecodePs2AdpcmBlocksAtOffset(
+    const std::span<const std::byte> adpcm_bytes,
+    const std::uint32_t sample_rate_hz,
+    const asset::DecodeLimits limits,
+    const std::optional<std::uint64_t> extent_offset,
+    const std::uint64_t frame_base_offset)
+{
+    if (sample_rate_hz == 0U)
+    {
+        return std::unexpected(Error(
+            asset::DecodeErrorCode::Malformed, "PS2 ADPCM sample rate must be nonzero"));
+    }
+    if ((adpcm_bytes.size() % kFrameBytes) != 0U)
+    {
+        return std::unexpected(Error(asset::DecodeErrorCode::Malformed,
+                                     "PS2 ADPCM data size is not 16-byte block aligned",
+                                     extent_offset));
+    }
+    if (adpcm_bytes.size() > limits.maximum_input_bytes || adpcm_bytes.size() > kMaximumDataBytes)
+    {
+        return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
+                                     "PS2 ADPCM data exceeds the decode limit", extent_offset));
+    }
+
+    const std::uint64_t frame_count = adpcm_bytes.size() / kFrameBytes;
+    std::uint64_t sample_count = 0;
+    if (!Multiply(frame_count, kSamplesPerFrame, sample_count))
+    {
+        return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                     "ADPCM decoded sample count overflows", extent_offset));
+    }
+    std::uint64_t decoded_items = 0;
+    if (!Add(1, frame_count, decoded_items))
+    {
+        return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                     "ADPCM decoded item count overflows", extent_offset));
+    }
+    if (decoded_items > limits.maximum_items)
+    {
+        return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
+                                     "ADPCM decoded items exceed the decode limit",
+                                     extent_offset));
+    }
+
+    std::uint64_t sample_bytes = 0;
+    std::uint64_t frame_metadata_bytes = 0;
+    std::uint64_t logical_output_bytes = sizeof(asset::MonoPcm16IR);
+    if (!Multiply(sample_count, sizeof(std::int16_t), sample_bytes) ||
+        !Multiply(frame_count, sizeof(asset::AudioSourceFrameIR), frame_metadata_bytes) ||
+        !Add(logical_output_bytes, sample_bytes, logical_output_bytes) ||
+        !Add(logical_output_bytes, frame_metadata_bytes, logical_output_bytes))
+    {
+        return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                     "ADPCM decoded output size overflows", extent_offset));
+    }
+    if (logical_output_bytes > limits.maximum_output_bytes ||
+        logical_output_bytes > kMaximumOutputBytes)
+    {
+        return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
+                                     "ADPCM decoded output exceeds the decode limit",
+                                     extent_offset));
+    }
+
+    for (std::uint64_t frame_index = 0; frame_index < frame_count; ++frame_index)
+    {
+        const std::size_t local_offset = static_cast<std::size_t>(frame_index * kFrameBytes);
+        const std::uint64_t report_offset = frame_base_offset + frame_index * kFrameBytes;
+        const std::uint8_t control = std::to_integer<std::uint8_t>(adpcm_bytes[local_offset]);
+        if ((control >> 4U) >= kPredictorCoefficients.size())
+        {
+            return std::unexpected(Error(asset::DecodeErrorCode::UnsupportedVariant,
+                                         "VAG frame predictor is not supported", report_offset));
+        }
+        if ((control & 0x0FU) > 12U)
+        {
+            return std::unexpected(Error(asset::DecodeErrorCode::UnsupportedVariant,
+                                         "VAG frame shift is not supported", report_offset));
+        }
+    }
+
+    try
+    {
+        asset::MonoPcm16IR decoded{
+            .sample_rate_hz = sample_rate_hz,
+            .samples = std::vector<std::int16_t>(static_cast<std::size_t>(sample_count)),
+            .source_frames =
+                std::vector<asset::AudioSourceFrameIR>(static_cast<std::size_t>(frame_count)),
+        };
+
+        std::int32_t previous_sample = 0;
+        std::int32_t second_previous_sample = 0;
+        std::size_t output_index = 0;
+        for (std::size_t frame_index = 0; frame_index < decoded.source_frames.size(); ++frame_index)
+        {
+            const std::size_t frame_offset = frame_index * static_cast<std::size_t>(kFrameBytes);
+            const std::uint8_t control = std::to_integer<std::uint8_t>(adpcm_bytes[frame_offset]);
+            const std::size_t predictor = control >> 4U;
+            const std::uint8_t shift = control & 0x0FU;
+            decoded.source_frames[frame_index] = asset::AudioSourceFrameIR{
+                .sample_offset = static_cast<std::uint64_t>(output_index),
+                .source_flags = std::to_integer<std::uint8_t>(adpcm_bytes[frame_offset + 1]),
+            };
+
+            for (std::size_t frame_sample = 0; frame_sample < kSamplesPerFrame; ++frame_sample)
+            {
+                const std::uint8_t packed =
+                    std::to_integer<std::uint8_t>(adpcm_bytes[frame_offset + 2 + frame_sample / 2]);
+                const std::uint8_t nibble = frame_sample % 2 == 0 ? packed & 0x0FU : packed >> 4U;
+                const std::int64_t scaled = static_cast<std::int64_t>(SignedNibble(nibble)) *
+                                            (std::int64_t{1} << (12U - shift));
+                const std::int64_t prediction_numerator =
+                    static_cast<std::int64_t>(kPredictorCoefficients[predictor][0]) *
+                        previous_sample +
+                    static_cast<std::int64_t>(kPredictorCoefficients[predictor][1]) *
+                        second_previous_sample +
+                    32;
+                const std::int64_t sample = scaled + DivideFloorBy64(prediction_numerator);
+                const auto clamped = static_cast<std::int32_t>(
+                    std::clamp<std::int64_t>(sample, std::numeric_limits<std::int16_t>::min(),
+                                             std::numeric_limits<std::int16_t>::max()));
+                decoded.samples[output_index++] = static_cast<std::int16_t>(clamped);
+                second_previous_sample = previous_sample;
+                previous_sample = clamped;
+            }
+        }
+
+        return decoded;
+    }
+    catch (const std::length_error&)
+    {
+        return std::unexpected(Error(asset::DecodeErrorCode::Overflow, "ADPCM size"));
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded, "VAG allocation"));
+    }
+}
 } // namespace
+
+asset::DecodeResult<asset::MonoPcm16IR> DecodeVagAdpcmBlocks(
+    const std::span<const std::byte> adpcm_bytes,
+    const std::uint32_t sample_rate_hz,
+    const asset::DecodeLimits limits)
+{
+    return DecodePs2AdpcmBlocksAtOffset(adpcm_bytes, sample_rate_hz, limits, std::nullopt, 0U);
+}
 
 asset::DecodeResult<asset::MonoPcm16IR> DecodeVagAdpcm(const std::span<const std::byte> bytes,
                                                        const asset::DecodeLimits limits)
@@ -151,102 +297,8 @@ asset::DecodeResult<asset::MonoPcm16IR> DecodeVagAdpcm(const std::span<const std
                                      declared_end + local_offset));
     }
 
-    const std::uint64_t frame_count = data_bytes / kFrameBytes;
-    std::uint64_t sample_count = 0;
-    if (!Multiply(frame_count, kSamplesPerFrame, sample_count))
-        return std::unexpected(
-            Error(asset::DecodeErrorCode::Overflow, "VAG decoded sample count overflows", 0x0C));
-    std::uint64_t decoded_items = 0;
-    if (!Add(1, frame_count, decoded_items))
-        return std::unexpected(
-            Error(asset::DecodeErrorCode::Overflow, "VAG decoded item count overflows", 0x0C));
-    if (decoded_items > limits.maximum_items)
-        return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
-                                     "VAG decoded items exceed the decode limit", 0x0C));
-
-    std::uint64_t sample_bytes = 0;
-    std::uint64_t frame_metadata_bytes = 0;
-    std::uint64_t logical_output_bytes = sizeof(asset::MonoPcm16IR);
-    if (!Multiply(sample_count, sizeof(std::int16_t), sample_bytes) ||
-        !Multiply(frame_count, sizeof(asset::AudioSourceFrameIR), frame_metadata_bytes) ||
-        !Add(logical_output_bytes, sample_bytes, logical_output_bytes) ||
-        !Add(logical_output_bytes, frame_metadata_bytes, logical_output_bytes))
-        return std::unexpected(
-            Error(asset::DecodeErrorCode::Overflow, "VAG decoded output size overflows", 0x0C));
-    if (logical_output_bytes > limits.maximum_output_bytes ||
-        logical_output_bytes > kMaximumOutputBytes)
-        return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
-                                     "VAG decoded output exceeds the decode limit", 0x0C));
-
-    for (std::uint64_t frame_index = 0; frame_index < frame_count; ++frame_index)
-    {
-        const std::uint64_t frame_offset = kHeaderBytes + frame_index * kFrameBytes;
-        const std::uint8_t control =
-            std::to_integer<std::uint8_t>(bytes[static_cast<std::size_t>(frame_offset)]);
-        if ((control >> 4U) >= kPredictorCoefficients.size())
-            return std::unexpected(Error(asset::DecodeErrorCode::UnsupportedVariant,
-                                         "VAG frame predictor is not supported", frame_offset));
-        if ((control & 0x0FU) > 12U)
-            return std::unexpected(Error(asset::DecodeErrorCode::UnsupportedVariant,
-                                         "VAG frame shift is not supported", frame_offset));
-    }
-
-    try
-    {
-        asset::MonoPcm16IR decoded{
-            .sample_rate_hz = kObservedSampleRateHz,
-            .samples = std::vector<std::int16_t>(static_cast<std::size_t>(sample_count)),
-            .source_frames =
-                std::vector<asset::AudioSourceFrameIR>(static_cast<std::size_t>(frame_count)),
-        };
-
-        std::int32_t previous_sample = 0;
-        std::int32_t second_previous_sample = 0;
-        std::size_t output_index = 0;
-        for (std::size_t frame_index = 0; frame_index < decoded.source_frames.size(); ++frame_index)
-        {
-            const std::size_t frame_offset =
-                static_cast<std::size_t>(kHeaderBytes) + frame_index * kFrameBytes;
-            const std::uint8_t control = std::to_integer<std::uint8_t>(bytes[frame_offset]);
-            const std::size_t predictor = control >> 4U;
-            const std::uint8_t shift = control & 0x0FU;
-            decoded.source_frames[frame_index] = asset::AudioSourceFrameIR{
-                .sample_offset = static_cast<std::uint64_t>(output_index),
-                .source_flags = std::to_integer<std::uint8_t>(bytes[frame_offset + 1]),
-            };
-
-            for (std::size_t frame_sample = 0; frame_sample < kSamplesPerFrame; ++frame_sample)
-            {
-                const std::uint8_t packed =
-                    std::to_integer<std::uint8_t>(bytes[frame_offset + 2 + frame_sample / 2]);
-                const std::uint8_t nibble = frame_sample % 2 == 0 ? packed & 0x0FU : packed >> 4U;
-                const std::int64_t scaled = static_cast<std::int64_t>(SignedNibble(nibble)) *
-                                            (std::int64_t{1} << (12U - shift));
-                const std::int64_t prediction_numerator =
-                    static_cast<std::int64_t>(kPredictorCoefficients[predictor][0]) *
-                        previous_sample +
-                    static_cast<std::int64_t>(kPredictorCoefficients[predictor][1]) *
-                        second_previous_sample +
-                    32;
-                const std::int64_t sample = scaled + DivideFloorBy64(prediction_numerator);
-                const auto clamped = static_cast<std::int32_t>(
-                    std::clamp<std::int64_t>(sample, std::numeric_limits<std::int16_t>::min(),
-                                             std::numeric_limits<std::int16_t>::max()));
-                decoded.samples[output_index++] = static_cast<std::int16_t>(clamped);
-                second_previous_sample = previous_sample;
-                previous_sample = clamped;
-            }
-        }
-
-        return decoded;
-    }
-    catch (const std::length_error&)
-    {
-        return std::unexpected(Error(asset::DecodeErrorCode::Overflow, "VAG allocation size"));
-    }
-    catch (const std::bad_alloc&)
-    {
-        return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded, "VAG allocation"));
-    }
+    return DecodePs2AdpcmBlocksAtOffset(
+        bytes.subspan(static_cast<std::size_t>(kHeaderBytes), data_bytes),
+        kObservedSampleRateHz, limits, 0x0CU, kHeaderBytes);
 }
 } // namespace omega::retail

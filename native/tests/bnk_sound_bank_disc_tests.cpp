@@ -86,6 +86,7 @@ struct Totals
 {
     std::uint64_t bnk_decoded = 0U;
     std::uint64_t adpcm_blocks = 0U;
+    std::uint64_t extracted_clips = 0U;
     std::uint64_t errors = 0U;
 };
 
@@ -130,8 +131,40 @@ struct Walker
                 ++totals.errors;
                 return;
             }
+            const auto clips = retail::ExtractBnkSoundBankClips(payload, 16U);
+            if (!clips)
+            {
+                ++totals.errors;
+                return;
+            }
+            for (const asset::MonoPcm16IR& clip : *clips)
+            {
+                if (clip.sample_rate_hz != 22050U ||
+                    clip.samples.size() < retail::kBnkMinimumClipBlocks * 28U ||
+                    clip.samples.size() > retail::kBnkMaximumClipBlocks * 28U ||
+                    (clip.samples.size() % 28U) != 0U ||
+                    clip.source_frames.size() != clip.samples.size() / 28U)
+                {
+                    ++totals.errors;
+                    return;
+                }
+                std::int32_t peak_abs = 0;
+                for (const std::int16_t s : clip.samples)
+                {
+                    const std::int32_t v = static_cast<std::int32_t>(s);
+                    const std::int32_t a = v < 0 ? -v : v;
+                    if (a > peak_abs)
+                        peak_abs = a;
+                }
+                if (peak_abs < retail::kBnkMinimumClipPeakSample)
+                {
+                    ++totals.errors;
+                    return;
+                }
+            }
             ++totals.bnk_decoded;
             totals.adpcm_blocks += res->adpcm_block_count;
+            totals.extracted_clips += clips->size();
             return;
         }
         if (!HasSuffix(normalized_name, ".HOG"))
@@ -252,12 +285,32 @@ int main()
             ++totals.errors;
     }
 
+    const auto sample_cues = service->LoadLevelSoundBankCues(levels->front().level_code, 8U);
+    if (!sample_cues || sample_cues->empty() || sample_cues->size() > 8U)
+    {
+        ++totals.errors;
+    }
+    else
+    {
+        for (const asset::MonoPcm16IR& cue : *sample_cues)
+        {
+            if (cue.sample_rate_hz == 0U || cue.samples.empty() ||
+                static_cast<std::uint64_t>(cue.samples.size()) * 4ULL >
+                    static_cast<std::uint64_t>(cue.sample_rate_hz) * 3ULL)
+            {
+                ++totals.errors;
+                break;
+            }
+        }
+    }
+
     std::cout << "SUMMARY bnk_sound_bank_disc_tests: scopes=" << scopes
               << " bnk_decoded=" << Shown(totals.bnk_decoded)
               << " adpcm_blocks=" << Shown(totals.adpcm_blocks)
               << " errors=" << totals.errors << "\n";
 
-    if (scopes == 0U || totals.bnk_decoded == 0U || totals.adpcm_blocks == 0U)
+    if (scopes == 0U || totals.bnk_decoded == 0U || totals.adpcm_blocks == 0U ||
+        totals.extracted_clips == 0U)
     {
         std::cout << "ERROR non-vacuity check failed for .BNK disc family\n";
         return 1;

@@ -190,6 +190,42 @@ struct LoadedWeaponMesh
     std::string stem;
 };
 
+inline constexpr std::uint32_t kMaxAgentBodyVariants = 12U;
+inline constexpr std::uint32_t kMaxAgentHeadVariants = 12U;
+
+[[nodiscard]] constexpr std::uint32_t PackAgentVariant(
+    const std::uint32_t body_index, const std::uint32_t head_index) noexcept
+{
+    return ((head_index & 0xFFU) << 8U) | (body_index & 0xFFU);
+}
+
+[[nodiscard]] constexpr std::uint32_t UnpackAgentBodyVariant(
+    const std::uint32_t packed_variant) noexcept
+{
+    return packed_variant & 0xFFU;
+}
+
+[[nodiscard]] constexpr std::uint32_t UnpackAgentHeadVariant(
+    const std::uint32_t packed_variant) noexcept
+{
+    return (packed_variant >> 8U) & 0xFFU;
+}
+
+struct LoadedWeaponCurve
+{
+    std::string stem;
+    float barrel_span = 0.0F;
+    std::uint16_t magazine_capacity = 30U;
+    std::uint16_t max_reserve_ammo = 240U;
+    float base_damage = 22.0F;
+    float fire_interval_seconds = 0.14F;
+    float spread_radians = 0.014F;
+    float effective_range = 360.0F;
+    bool is_sidearm = false;
+
+    [[nodiscard]] bool operator==(const LoadedWeaponCurve&) const = default;
+};
+
 // A duration filter for diagnostic playback. It assigns no event identity.
 [[nodiscard]] bool IsShortLevelAudioCue(const asset::MonoPcm16IR& clip) noexcept;
 
@@ -419,6 +455,20 @@ public:
     // .SUB script is present.
     [[nodiscard]] std::expected<std::vector<retail::SubCueIR>, GameDataError>
     LoadLevelSubtitles(std::string_view level_code, std::size_t max_cues = 64U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Decodes level + shared .GUN rig tables via DecodeGunRig, computes ComputeGunRigBarrelSpan,
+    // and maps clean-room geometry bands deterministically into up to `max_weapons` weapon curves.
+    // Returns an empty vector cleanly when no decodable .GUN rigs are present.
+    [[nodiscard]] std::expected<std::vector<LoadedWeaponCurve>, GameDataError>
+    LoadLevelWeaponCurves(std::string_view level_code, std::size_t max_weapons = 8U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Bounded on-demand scan of level + shared .BNK sound bank entries returning up to `max_cues`
+    // distinct short non-silent combat/UI PCM16 clips (<= 0.75s, deduplicated by duration/energy
+    // signature). Returns an empty vector cleanly when no .BNK entries are present.
+    [[nodiscard]] std::expected<std::vector<asset::MonoPcm16IR>, GameDataError>
+    LoadLevelSoundBankCues(std::string_view level_code, std::size_t max_cues = 8U) const;
 
 private:
     struct CueSearch;

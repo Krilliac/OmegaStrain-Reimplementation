@@ -5,10 +5,12 @@
 #include "omega/asset/source_locator.h"
 #include "omega/content/retail_level_table.h"
 #include "omega/debug/subsystem_entry_break.h"
+#include "omega/retail/bnk_sound_bank_decoder.h"
 #include "omega/retail/col_spatial_mesh_decoder.h"
 #include "omega/retail/fnt_v3_decoder.h"
 #include "omega/retail/frontend_document_decoder.h"
 #include "omega/retail/frontend_tdx_decoder.h"
+#include "omega/retail/gun_rig_decoder.h"
 #include "omega/retail/pop_level_manifest_decoder.h"
 #include "omega/retail/retail_string_table_decoder.h"
 #include "omega/retail/skas_text_envelope_decoder.h"
@@ -5390,6 +5392,54 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 });
         }
 
+        auto is_headed_full_body = [](const LoadedSkinnedActorBundle& bundle) noexcept -> bool {
+            if (!bundle.model.skeleton.has_value() || bundle.model.skeleton->joints.size() < 21U)
+                return true;
+            if (!bundle.model.skin_influences.has_value() ||
+                bundle.model.mesh.positions.empty())
+            {
+                return false;
+            }
+            float bind_min_z = std::numeric_limits<float>::infinity();
+            float bind_max_z = -std::numeric_limits<float>::infinity();
+            for (const asset::Float3IR& pt : bundle.model.mesh.positions)
+            {
+                if (!std::isfinite(pt.z))
+                    continue;
+                bind_min_z = std::min(bind_min_z, pt.z);
+                bind_max_z = std::max(bind_max_z, pt.z);
+            }
+            if (!std::isfinite(bind_min_z) || !std::isfinite(bind_max_z))
+                return false;
+
+            bool has_head_joint = false;
+            bool has_torso = false;
+            bool has_arms = false;
+            bool has_feet_joint = false;
+            for (const asset::SkinInfluenceIR& inf : *bundle.model.skin_influences)
+            {
+                const std::size_t count = std::min<std::size_t>(
+                    inf.used_influences, asset::kMaximumSkinInfluencesPerVertex);
+                for (std::size_t k = 0U; k < count; ++k)
+                {
+                    if (!std::isfinite(inf.weights[k]) || !(inf.weights[k] > 0.0F))
+                        continue;
+                    const std::uint32_t j = inf.joint_indices[k];
+                    if (j == 14U)
+                        has_head_joint = true;
+                    else if (j == 2U || j == 5U || j == 8U || j == 9U || j == 10U)
+                        has_torso = true;
+                    else if (j >= 17U && j <= 20U)
+                        has_arms = true;
+                    else if (j == 12U || j == 16U)
+                        has_feet_joint = true;
+                }
+            }
+            const bool has_head = has_head_joint && bind_max_z >= 1.75F;
+            const bool has_feet = has_feet_joint || bind_min_z <= -2.8F;
+            return has_head && has_torso && has_arms && has_feet;
+        };
+
         auto try_assemble_skl = [&](const MemberRef& skl_ref,
                                     const bool require_full_multipart)
             -> std::optional<LoadedSkinnedActorBundle> {
@@ -5433,53 +5483,6 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 skm_names.push_back(part.skm_name);
                 tdx_names.push_back(part.tdx_name);
             }
-            auto is_headed_full_body = [](const LoadedSkinnedActorBundle& bundle) noexcept -> bool {
-                if (!bundle.model.skeleton.has_value() || bundle.model.skeleton->joints.size() < 21U)
-                    return true;
-                if (!bundle.model.skin_influences.has_value() ||
-                    bundle.model.mesh.positions.empty())
-                {
-                    return false;
-                }
-                float bind_min_z = std::numeric_limits<float>::infinity();
-                float bind_max_z = -std::numeric_limits<float>::infinity();
-                for (const asset::Float3IR& pt : bundle.model.mesh.positions)
-                {
-                    if (!std::isfinite(pt.z))
-                        continue;
-                    bind_min_z = std::min(bind_min_z, pt.z);
-                    bind_max_z = std::max(bind_max_z, pt.z);
-                }
-                if (!std::isfinite(bind_min_z) || !std::isfinite(bind_max_z))
-                    return false;
-
-                bool has_head_joint = false;
-                bool has_torso = false;
-                bool has_arms = false;
-                bool has_feet_joint = false;
-                for (const asset::SkinInfluenceIR& inf : *bundle.model.skin_influences)
-                {
-                    const std::size_t count = std::min<std::size_t>(
-                        inf.used_influences, asset::kMaximumSkinInfluencesPerVertex);
-                    for (std::size_t k = 0U; k < count; ++k)
-                    {
-                        if (!std::isfinite(inf.weights[k]) || !(inf.weights[k] > 0.0F))
-                            continue;
-                        const std::uint32_t j = inf.joint_indices[k];
-                        if (j == 14U)
-                            has_head_joint = true;
-                        else if (j == 2U || j == 5U || j == 8U || j == 9U || j == 10U)
-                            has_torso = true;
-                        else if (j >= 17U && j <= 20U)
-                            has_arms = true;
-                        else if (j == 12U || j == 16U)
-                            has_feet_joint = true;
-                    }
-                }
-                const bool has_head = has_head_joint && bind_max_z >= 1.75F;
-                const bool has_feet = has_feet_joint || bind_min_z <= -2.8F;
-                return has_head && has_torso && has_arms && has_feet;
-            };
 
             if (auto assembled =
                     assemble_from_skm_list(skm_names, tdx_names, skeleton, manifest->bon_stem))
@@ -5504,35 +5507,431 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
 
         if (target_stem.empty())
         {
-            // Pass A: prefer full multi-part headed non-NPC shared character first.
-            // When agent_variant_index > 0, cycle across up to kMaxCheckedHeadedVariants
-            // complete headed shared characters (wrapping cleanly modulo found count).
-            constexpr std::size_t kMaxCheckedHeadedVariants = 16U;
-            const std::size_t target_variant =
-                static_cast<std::size_t>(agent_variant_index) % kMaxCheckedHeadedVariants;
-            std::vector<std::size_t> matched_headed_indices;
-            matched_headed_indices.reserve(target_variant + 1U);
-            for (const std::size_t idx : skl_order)
-            {
-                const MemberRef& skl_ref = skl_refs[idx];
-                if (!skl_ref.from_shared_scope || is_generic_npc_stem(skl_ref.stem))
-                    continue;
-                if (auto assembled = try_assemble_skl(skl_ref, true))
+            const std::uint32_t body_idx = UnpackAgentBodyVariant(agent_variant_index);
+            const std::uint32_t head_idx = UnpackAgentHeadVariant(agent_variant_index);
+
+            auto try_pass_a = [&]() -> std::optional<LoadedSkinnedActorBundle> {
+                constexpr std::size_t kMaxCheckedHeadedVariants = 16U;
+                const std::size_t target_variant =
+                    static_cast<std::size_t>(body_idx) % kMaxCheckedHeadedVariants;
+                std::vector<std::size_t> matched_headed_indices;
+                matched_headed_indices.reserve(target_variant + 1U);
+                for (const std::size_t idx : skl_order)
                 {
-                    if (matched_headed_indices.size() == target_variant)
-                        return std::move(*assembled);
-                    matched_headed_indices.push_back(idx);
-                    if (matched_headed_indices.size() >= kMaxCheckedHeadedVariants)
-                        break;
+                    const MemberRef& skl_ref = skl_refs[idx];
+                    if (!skl_ref.from_shared_scope || is_generic_npc_stem(skl_ref.stem))
+                        continue;
+                    if (auto assembled = try_assemble_skl(skl_ref, true))
+                    {
+                        if (matched_headed_indices.size() == target_variant)
+                            return assembled;
+                        matched_headed_indices.push_back(idx);
+                        if (matched_headed_indices.size() >= kMaxCheckedHeadedVariants)
+                            break;
+                    }
                 }
-            }
-            if (!matched_headed_indices.empty())
+                if (!matched_headed_indices.empty())
+                {
+                    const std::size_t wrapped_idx =
+                        matched_headed_indices[static_cast<std::size_t>(body_idx) %
+                                               matched_headed_indices.size()];
+                    if (auto assembled = try_assemble_skl(skl_refs[wrapped_idx], true))
+                        return assembled;
+                }
+                return std::nullopt;
+            };
+
+            // When head_idx == 0U, preserve existing Pass A headed .SKL selection for body_idx
+            // (keeping body_idx == 0U bit-exact with Wave 29).
+            if (head_idx == 0U)
             {
-                const std::size_t wrapped_idx =
-                    matched_headed_indices[static_cast<std::size_t>(agent_variant_index) %
-                                           matched_headed_indices.size()];
-                if (auto assembled = try_assemble_skl(skl_refs[wrapped_idx], true))
+                if (auto assembled = try_pass_a())
                     return std::move(*assembled);
+            }
+
+            // Modular (body, head) composition when head_idx > 0U (or when Pass A found no
+            // pre-assembled headed .SKL, e.g. an archive with headless base suits + separate head
+            // clusters). Groups compatible body and head pools by normalized skel_filename so neck
+            // 9->14 bind seams align cleanly.
+            struct SkmPartSummary
+            {
+                bool valid = false;
+                bool uses_joint_14 = false;
+                bool has_torso = false;
+                bool has_arms = false;
+                bool has_feet_joint = false;
+                float min_z = std::numeric_limits<float>::infinity();
+                float max_z = -std::numeric_limits<float>::infinity();
+            };
+            std::unordered_map<std::string, SkmPartSummary> skm_part_cache;
+
+            auto inspect_skm_part = [&](const std::string& mstem) -> const SkmPartSummary& {
+                if (const auto cached = skm_part_cache.find(mstem); cached != skm_part_cache.end())
+                    return cached->second;
+
+                SkmPartSummary summary{};
+                const auto it = skm_by_stem.find(mstem);
+                if (it != skm_by_stem.end())
+                {
+                    if (const auto bytes = read_ref(skm_refs[it->second]))
+                    {
+                        if (const auto skm = retail::DecodeSkmVisualMesh(*bytes, decode_limits);
+                            skm && skm->vertex_count > 0U && skm->triangle_count > 0U &&
+                            !skm->positions.empty())
+                        {
+                            for (const asset::Float3IR& pt : skm->positions)
+                            {
+                                if (!std::isfinite(pt.z))
+                                    continue;
+                                summary.min_z = std::min(summary.min_z, pt.z);
+                                summary.max_z = std::max(summary.max_z, pt.z);
+                            }
+                            if (std::isfinite(summary.min_z) && std::isfinite(summary.max_z))
+                            {
+                                summary.valid = true;
+                                for (const asset::SkinInfluenceIR& inf : skm->skin_influences)
+                                {
+                                    const std::size_t count = std::min<std::size_t>(
+                                        inf.used_influences,
+                                        asset::kMaximumSkinInfluencesPerVertex);
+                                    for (std::size_t k = 0U; k < count; ++k)
+                                    {
+                                        if (!std::isfinite(inf.weights[k]) ||
+                                            !(inf.weights[k] > 0.0F))
+                                        {
+                                            continue;
+                                        }
+                                        const std::uint32_t j = inf.joint_indices[k];
+                                        if (j == 14U)
+                                            summary.uses_joint_14 = true;
+                                        else if (j == 2U || j == 5U || j == 8U || j == 9U ||
+                                                 j == 10U)
+                                        {
+                                            summary.has_torso = true;
+                                        }
+                                        else if (j >= 17U && j <= 20U)
+                                            summary.has_arms = true;
+                                        else if (j == 12U || j == 16U)
+                                            summary.has_feet_joint = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                const auto [inserted_it, _] = skm_part_cache.emplace(mstem, summary);
+                return inserted_it->second;
+            };
+
+            struct ModularBodyEntry
+            {
+                std::string skel_key;
+                std::string skel_filename;
+                std::string bon_stem;
+                std::vector<retail::SklPartBinding> parts;
+                std::string origin_head_sig;
+            };
+            struct ModularHeadCluster
+            {
+                std::string head_sig;
+                std::vector<retail::SklPartBinding> parts;
+            };
+
+            auto try_compose_modular = [&](const bool require_full_multipart,
+                                           const bool shared_scope_only)
+                -> std::optional<LoadedSkinnedActorBundle> {
+                const std::size_t min_parts = require_full_multipart ? 9U : 2U;
+                const std::size_t min_tdx = require_full_multipart ? 4U : 0U;
+                constexpr std::size_t kMaxInspectedFullManifests = 80U;
+                constexpr std::size_t kMaxBodyPoolCap = 16U;
+                constexpr std::size_t kMaxHeadPoolCapPerSkel = 24U;
+
+                std::vector<ModularBodyEntry> headed_derived_bodies;
+                std::vector<ModularBodyEntry> headless_bodies;
+                std::set<std::string> seen_body_sigs;
+                std::unordered_map<std::string, std::vector<ModularHeadCluster>>
+                    head_pools_by_skel;
+                std::unordered_map<std::string, std::set<std::string>> seen_head_sigs_by_skel;
+
+                std::size_t inspected_manifests = 0U;
+                for (const std::size_t idx : skl_order)
+                {
+                    if (inspected_manifests >= kMaxInspectedFullManifests)
+                        break;
+                    const MemberRef& skl_ref = skl_refs[idx];
+                    if (shared_scope_only && !skl_ref.from_shared_scope)
+                        continue;
+                    if (is_generic_npc_stem(skl_ref.stem))
+                        continue;
+
+                    const auto skl_bytes = read_ref(skl_ref);
+                    if (!skl_bytes)
+                        continue;
+                    const auto manifest = retail::DecodeSklManifest(*skl_bytes, decode_limits);
+                    if (!manifest || manifest->parts.size() < min_parts)
+                        continue;
+
+                    std::string skel_stem;
+                    std::string skel_ext;
+                    extract_stem_and_ext(manifest->skel_filename, skel_stem, skel_ext);
+                    if (skel_stem.empty() && !skel_refs.empty())
+                        skel_stem = skel_refs.front().stem;
+                    const std::string skel_key =
+                        skel_stem.empty() ? std::string{"DEFAULT_SKEL"} : skel_stem;
+
+                    std::vector<retail::SklPartBinding> body_parts;
+                    std::vector<retail::SklPartBinding> head_parts;
+                    std::vector<std::string> body_sig_tokens;
+                    std::vector<std::string> head_sig_stems;
+                    std::set<std::string> unique_tdx;
+                    bool body_has_torso = false;
+                    bool body_has_arms = false;
+                    bool body_has_feet_joint = false;
+                    float body_min_z = std::numeric_limits<float>::infinity();
+                    float head_max_z = -std::numeric_limits<float>::infinity();
+
+                    for (const retail::SklPartBinding& part : manifest->parts)
+                    {
+                        std::string mstem;
+                        std::string mext;
+                        extract_stem_and_ext(part.skm_name, mstem, mext);
+                        if (mstem.empty())
+                            continue;
+                        const SkmPartSummary& sum = inspect_skm_part(mstem);
+                        if (!sum.valid)
+                            continue;
+
+                        std::string tstem;
+                        if (!part.tdx_name.empty())
+                        {
+                            std::string text;
+                            extract_stem_and_ext(part.tdx_name, tstem, text);
+                            if (tdx_by_stem.find(tstem) != tdx_by_stem.end())
+                                unique_tdx.insert(tstem);
+                        }
+
+                        if (sum.uses_joint_14)
+                        {
+                            head_parts.push_back(part);
+                            head_sig_stems.push_back(std::move(mstem));
+                            head_max_z = std::max(head_max_z, sum.max_z);
+                        }
+                        else
+                        {
+                            body_parts.push_back(part);
+                            body_sig_tokens.push_back(mstem + ":" + tstem);
+                            body_has_torso = body_has_torso || sum.has_torso;
+                            body_has_arms = body_has_arms || sum.has_arms;
+                            body_has_feet_joint = body_has_feet_joint || sum.has_feet_joint;
+                            body_min_z = std::min(body_min_z, sum.min_z);
+                        }
+                    }
+
+                    const std::size_t resolvable_parts = body_parts.size() + head_parts.size();
+                    if (resolvable_parts < min_parts || unique_tdx.size() < min_tdx)
+                        continue;
+
+                    ++inspected_manifests;
+
+                    const bool body_complete =
+                        !body_parts.empty() && body_has_torso && body_has_arms &&
+                        (body_has_feet_joint || body_min_z <= -2.8F);
+                    if (!body_complete)
+                        continue;
+
+                    std::sort(body_sig_tokens.begin(), body_sig_tokens.end());
+                    body_sig_tokens.erase(
+                        std::unique(body_sig_tokens.begin(), body_sig_tokens.end()),
+                        body_sig_tokens.end());
+                    std::string body_sig = skel_key + "|";
+                    for (const std::string& tok : body_sig_tokens)
+                    {
+                        body_sig += tok;
+                        body_sig.push_back('+');
+                    }
+
+                    if (head_parts.empty())
+                    {
+                        if (headless_bodies.size() < kMaxBodyPoolCap &&
+                            seen_body_sigs.insert(body_sig).second)
+                        {
+                            headless_bodies.push_back(ModularBodyEntry{
+                                .skel_key = skel_key,
+                                .skel_filename = manifest->skel_filename,
+                                .bon_stem = manifest->bon_stem,
+                                .parts = std::move(body_parts),
+                                .origin_head_sig = {},
+                            });
+                        }
+                    }
+                    else if (head_max_z >= 1.75F)
+                    {
+                        std::sort(head_sig_stems.begin(), head_sig_stems.end());
+                        head_sig_stems.erase(
+                            std::unique(head_sig_stems.begin(), head_sig_stems.end()),
+                            head_sig_stems.end());
+                        std::string head_sig;
+                        for (const std::string& hstem : head_sig_stems)
+                        {
+                            if (!head_sig.empty())
+                                head_sig.push_back('+');
+                            head_sig += hstem;
+                        }
+
+                        auto& skel_heads = head_pools_by_skel[skel_key];
+                        if (skel_heads.size() < kMaxHeadPoolCapPerSkel &&
+                            seen_head_sigs_by_skel[skel_key].insert(head_sig).second)
+                        {
+                            skel_heads.push_back(ModularHeadCluster{
+                                .head_sig = head_sig,
+                                .parts = std::move(head_parts),
+                            });
+                        }
+
+                        if (headed_derived_bodies.size() < kMaxBodyPoolCap &&
+                            seen_body_sigs.insert(body_sig).second)
+                        {
+                            headed_derived_bodies.push_back(ModularBodyEntry{
+                                .skel_key = skel_key,
+                                .skel_filename = manifest->skel_filename,
+                                .bon_stem = manifest->bon_stem,
+                                .parts = std::move(body_parts),
+                                .origin_head_sig = std::move(head_sig),
+                            });
+                        }
+                    }
+                }
+
+                // Retain only bodies whose skeleton has at least one compatible head cluster.
+                // Keep headed_derived_bodies[0] at slot 0 so PackAgentVariant(0, 1) swaps ONLY
+                // the head relative to PackAgentVariant(0, 0), while including distinct headless
+                // base-suit bodies and additional distinct headed-derived bodies within the pool.
+                std::vector<ModularBodyEntry> body_pool;
+                body_pool.reserve(kMaxBodyPoolCap);
+                auto has_compatible_heads = [&](const ModularBodyEntry& entry) -> bool {
+                    const auto it = head_pools_by_skel.find(entry.skel_key);
+                    return it != head_pools_by_skel.end() && !it->second.empty();
+                };
+
+                constexpr std::size_t kPrimaryHeadedBodySlice = 8U;
+                std::size_t added_headed = 0U;
+                std::size_t next_headed_idx = 0U;
+                for (; next_headed_idx < headed_derived_bodies.size(); ++next_headed_idx)
+                {
+                    if (added_headed >= kPrimaryHeadedBodySlice ||
+                        body_pool.size() >= kMaxBodyPoolCap)
+                    {
+                        break;
+                    }
+                    if (has_compatible_heads(headed_derived_bodies[next_headed_idx]))
+                    {
+                        body_pool.push_back(std::move(headed_derived_bodies[next_headed_idx]));
+                        ++added_headed;
+                    }
+                }
+                for (ModularBodyEntry& entry : headless_bodies)
+                {
+                    if (body_pool.size() >= kMaxBodyPoolCap)
+                        break;
+                    if (has_compatible_heads(entry))
+                        body_pool.push_back(std::move(entry));
+                }
+                for (std::size_t i = next_headed_idx;
+                     i < headed_derived_bodies.size() && body_pool.size() < kMaxBodyPoolCap; ++i)
+                {
+                    if (has_compatible_heads(headed_derived_bodies[i]))
+                        body_pool.push_back(std::move(headed_derived_bodies[i]));
+                }
+
+                if (body_pool.empty())
+                    return std::nullopt;
+
+                const ModularBodyEntry& chosen_body =
+                    body_pool[static_cast<std::size_t>(body_idx) % body_pool.size()];
+                const auto head_it = head_pools_by_skel.find(chosen_body.skel_key);
+                if (head_it == head_pools_by_skel.end() || head_it->second.empty())
+                    return std::nullopt;
+                const std::vector<ModularHeadCluster>& head_pool = head_it->second;
+
+                std::optional<std::size_t> orig_head_pos;
+                if (!chosen_body.origin_head_sig.empty())
+                {
+                    for (std::size_t hi = 0U; hi < head_pool.size(); ++hi)
+                    {
+                        if (head_pool[hi].head_sig == chosen_body.origin_head_sig)
+                        {
+                            orig_head_pos = hi;
+                            break;
+                        }
+                    }
+                }
+
+                const std::uint32_t effective_head_idx = head_idx > 0U ? head_idx : 1U;
+                std::size_t base_head_slot = 0U;
+                if (head_pool.size() > 1U)
+                {
+                    if (orig_head_pos.has_value() && head_idx > 0U)
+                    {
+                        const std::size_t alt_count = head_pool.size() - 1U;
+                        base_head_slot =
+                            (*orig_head_pos + 1U +
+                                (static_cast<std::size_t>(effective_head_idx - 1U) % alt_count)) %
+                            head_pool.size();
+                    }
+                    else
+                    {
+                        base_head_slot =
+                            static_cast<std::size_t>(effective_head_idx - 1U) % head_pool.size();
+                    }
+                }
+
+                const auto skeleton = load_skeleton_by_name(chosen_body.skel_filename);
+                for (std::size_t attempt = 0U; attempt < head_pool.size(); ++attempt)
+                {
+                    const ModularHeadCluster& chosen_head =
+                        head_pool[(base_head_slot + attempt) % head_pool.size()];
+                    const std::size_t head_count =
+                        std::min<std::size_t>(chosen_head.parts.size(), kMaxActorParts / 2U);
+                    const std::size_t body_cap = kMaxActorParts - head_count;
+                    const std::size_t body_count =
+                        std::min<std::size_t>(chosen_body.parts.size(), body_cap);
+
+                    std::vector<std::string> skm_names;
+                    std::vector<std::string> tdx_names;
+                    skm_names.reserve(body_count + head_count);
+                    tdx_names.reserve(body_count + head_count);
+                    for (std::size_t bi = 0U; bi < body_count; ++bi)
+                    {
+                        skm_names.push_back(chosen_body.parts[bi].skm_name);
+                        tdx_names.push_back(chosen_body.parts[bi].tdx_name);
+                    }
+                    for (std::size_t hi = 0U; hi < head_count; ++hi)
+                    {
+                        skm_names.push_back(chosen_head.parts[hi].skm_name);
+                        tdx_names.push_back(chosen_head.parts[hi].tdx_name);
+                    }
+
+                    if (auto assembled = assemble_from_skm_list(
+                            skm_names, tdx_names, skeleton, chosen_body.bon_stem))
+                    {
+                        if (is_headed_full_body(*assembled))
+                            return assembled;
+                    }
+                }
+                return std::nullopt;
+            };
+
+            if (auto composed = try_compose_modular(true, true))
+                return std::move(*composed);
+            if (auto composed = try_compose_modular(true, false))
+                return std::move(*composed);
+            if (auto composed = try_compose_modular(false, false))
+                return std::move(*composed);
+
+            if (head_idx > 0U)
+            {
+                if (auto fallback_a = try_pass_a())
+                    return std::move(*fallback_a);
             }
         }
         // Pass B: explicit target_stem lookup or general fallback across ranked .SKL manifests.
@@ -6529,6 +6928,619 @@ GameDataService::LoadLevelSubtitles(
     {
         return std::unexpected(
             Error(GameDataErrorCode::ReadFailed, "allocation failed while loading level subtitles"));
+    }
+}
+
+std::expected<std::vector<LoadedWeaponCurve>, GameDataError>
+GameDataService::LoadLevelWeaponCurves(
+    const std::string_view level_code, const std::size_t max_weapons) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+    if (max_weapons == 0U)
+        return std::vector<LoadedWeaponCurve>{};
+
+    constexpr std::uint32_t kMaxHogDepth = 3U;
+    constexpr std::size_t kMaxScopeFiles = 1024U;
+    constexpr std::size_t kMaxIndexedMembers = 16'384U;
+    constexpr std::uint64_t kMaxMemberReadBytes = 1ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kHardMaxWeapons = 64U;
+    constexpr std::size_t kMaxDecodedGunCandidates = 128U;
+    const std::size_t target_max = std::min<std::size_t>(max_weapons, kHardMaxWeapons);
+
+    struct GunRef
+    {
+        std::string vfs_path;
+        std::uint64_t offset = 0U;
+        std::uint64_t size = 0U;
+        std::string stem;
+        bool from_shared_scope = false;
+    };
+
+    struct VfsReadContext
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+
+    auto read_exact_cb = [](void* ctx_ptr, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& ctx = *static_cast<const VfsReadContext*>(ctx_ptr);
+        return ctx.files->ReadRange(ctx.path, off, out);
+    };
+
+    auto to_upper_ascii = [](const std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                out.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+
+    auto extract_stem_and_ext = [&](const std::string_view raw_name, std::string& out_stem,
+                                    std::string& out_ext) {
+        std::string_view base = raw_name;
+        const std::size_t slash = base.find_last_of("/\\");
+        if (slash != std::string_view::npos)
+            base.remove_prefix(slash + 1U);
+        const std::size_t dot = base.find_last_of('.');
+        if (dot == std::string_view::npos)
+        {
+            out_stem = to_upper_ascii(base);
+            out_ext.clear();
+        }
+        else
+        {
+            out_stem = to_upper_ascii(base.substr(0U, dot));
+            out_ext = to_upper_ascii(base.substr(dot));
+        }
+    };
+
+    std::vector<GunRef> gun_refs;
+    std::size_t total_indexed = 0U;
+
+    auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
+                             const std::uint64_t sz, const std::string_view name,
+                             const bool from_shared_scope) {
+        if (total_indexed >= kMaxIndexedMembers)
+            return;
+        std::string stem;
+        std::string ext;
+        extract_stem_and_ext(name, stem, ext);
+        if (ext == ".GUN" && !stem.empty())
+        {
+            gun_refs.push_back(GunRef{vfs_path, off, sz, std::move(stem), from_shared_scope});
+            ++total_indexed;
+        }
+    };
+
+    auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
+                                  const std::uint64_t base_off, const std::uint64_t span_size,
+                                  const std::uint32_t depth,
+                                  const bool from_shared_scope) -> void {
+        if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
+            return;
+        const archive::HogReadSource read_src{
+            .size = root_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto idx = (depth == 0U)
+                       ? archive::HogIndex::Open(read_src)
+                       : archive::HogIndex::OpenRange(
+                             read_src, archive::HogFileRange{.offset = base_off, .size = span_size});
+        if (!idx)
+            return;
+        for (const archive::HogEntry& entry : idx->entries())
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.offset > span_size || entry.size > span_size - entry.offset)
+                continue;
+            const std::uint64_t child_off = base_off + entry.offset;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.name, estem, eext);
+            if (eext == ".HOG")
+                self(self, ctx, root_size, child_off, entry.size, depth + 1U, from_shared_scope);
+            else
+                record_member(ctx.path, child_off, entry.size, entry.name, from_shared_scope);
+        }
+    };
+
+    auto scan_scope = [&](const std::string& scope_prefix, const bool from_shared_scope) {
+        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        if (!listed)
+            return;
+        for (const vfs::VfsFileEntry& entry : *listed)
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.game_path.size() <= scope_prefix.size() ||
+                entry.game_path[scope_prefix.size()] != '/')
+            {
+                continue;
+            }
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.game_path, estem, eext);
+            if (eext == ".HOG")
+            {
+                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
+                    0U, from_shared_scope);
+            }
+            else
+            {
+                record_member(
+                    entry.game_path, 0U, entry.byte_size, entry.game_path, from_shared_scope);
+            }
+        }
+    };
+
+    try
+    {
+        scan_scope("GAMEDATA/" + *normalized_level, false);
+        scan_scope("GAMEDATA/COMMON", true);
+        scan_scope("GAMEDATA/SHARED", true);
+
+        if (gun_refs.empty())
+            return std::vector<LoadedWeaponCurve>{};
+
+        std::sort(gun_refs.begin(), gun_refs.end(), [](const GunRef& a, const GunRef& b) {
+            if (a.from_shared_scope != b.from_shared_scope)
+                return !a.from_shared_scope;
+            if (a.stem != b.stem)
+                return a.stem < b.stem;
+            if (a.vfs_path != b.vfs_path)
+                return a.vfs_path < b.vfs_path;
+            return a.offset < b.offset;
+        });
+
+        struct CandidateCurve
+        {
+            LoadedWeaponCurve curve;
+            std::uint8_t band = 0U;
+        };
+
+        auto map_span_to_curve = [](std::string stem, const float span) -> CandidateCurve {
+            LoadedWeaponCurve curve{};
+            curve.stem = std::move(stem);
+            curve.barrel_span = span;
+            std::uint8_t band = 2U;
+            if (span < 1.85F)
+            {
+                curve.magazine_capacity = 15U;
+                curve.max_reserve_ammo = 120U;
+                curve.base_damage = 18.0F;
+                curve.fire_interval_seconds = 0.24F;
+                curve.spread_radians = 0.012F;
+                curve.effective_range = 240.0F;
+                curve.is_sidearm = true;
+                band = 0U;
+            }
+            else if (span < 2.28F)
+            {
+                curve.magazine_capacity = 32U;
+                curve.max_reserve_ammo = 256U;
+                curve.base_damage = 17.0F;
+                curve.fire_interval_seconds = 0.095F;
+                curve.spread_radians = 0.026F;
+                curve.effective_range = 230.0F;
+                curve.is_sidearm = false;
+                band = 1U;
+            }
+            else if (span <= 2.65F)
+            {
+                curve.magazine_capacity = 30U;
+                curve.max_reserve_ammo = 240U;
+                curve.base_damage = 23.0F;
+                curve.fire_interval_seconds = 0.13F;
+                curve.spread_radians = 0.016F;
+                curve.effective_range = 360.0F;
+                curve.is_sidearm = false;
+                band = 2U;
+            }
+            else
+            {
+                curve.magazine_capacity = 12U;
+                curve.max_reserve_ammo = 96U;
+                curve.base_damage = 36.0F;
+                curve.fire_interval_seconds = 0.32F;
+                curve.spread_radians = 0.005F;
+                curve.effective_range = 480.0F;
+                curve.is_sidearm = false;
+                band = 3U;
+            }
+            return CandidateCurve{.curve = std::move(curve), .band = band};
+        };
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+        std::vector<CandidateCurve> candidates;
+        std::set<std::string> seen_stems;
+        for (const GunRef& ref : gun_refs)
+        {
+            if (candidates.size() >= kMaxDecodedGunCandidates)
+                break;
+            if (ref.size == 0U || ref.size > kMaxMemberReadBytes)
+                continue;
+            if (!seen_stems.insert(ref.stem).second)
+                continue;
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                continue;
+            const auto rig = retail::DecodeGunRig(buf, decode_limits);
+            if (!rig)
+                continue;
+            const float span = retail::ComputeGunRigBarrelSpan(*rig);
+            if (!std::isfinite(span) || span < 0.0F)
+                continue;
+            candidates.push_back(map_span_to_curve(ref.stem, span));
+        }
+
+        if (candidates.empty())
+            return std::vector<LoadedWeaponCurve>{};
+
+        std::vector<LoadedWeaponCurve> out;
+        out.reserve(std::min<std::size_t>(candidates.size(), target_max));
+        if (candidates.size() <= target_max)
+        {
+            for (CandidateCurve& c : candidates)
+                out.push_back(std::move(c.curve));
+            return out;
+        }
+
+        // When more .GUN candidates exist than target_max, seed one representative from each
+        // available geometry band (carbine, sidearm, SMG, marksman) before filling remaining
+        // slots in deterministic sorted order, preserving sorted candidate order in output.
+        std::vector<std::uint8_t> selected(candidates.size(), std::uint8_t{0U});
+        std::size_t selected_count = 0U;
+        for (const std::uint8_t preferred_band :
+             {std::uint8_t{2U}, std::uint8_t{0U}, std::uint8_t{1U}, std::uint8_t{3U}})
+        {
+            if (selected_count >= target_max)
+                break;
+            for (std::size_t i = 0U; i < candidates.size(); ++i)
+            {
+                if (selected[i] == 0U && candidates[i].band == preferred_band)
+                {
+                    selected[i] = 1U;
+                    ++selected_count;
+                    break;
+                }
+            }
+        }
+        for (std::size_t i = 0U; i < candidates.size() && selected_count < target_max; ++i)
+        {
+            if (selected[i] == 0U)
+            {
+                selected[i] = 1U;
+                ++selected_count;
+            }
+        }
+        for (std::size_t i = 0U; i < candidates.size(); ++i)
+        {
+            if (selected[i] != 0U)
+                out.push_back(std::move(candidates[i].curve));
+        }
+        return out;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(
+            GameDataErrorCode::ReadFailed, "allocation failed while loading level weapon curves"));
+    }
+}
+
+std::expected<std::vector<asset::MonoPcm16IR>, GameDataError>
+GameDataService::LoadLevelSoundBankCues(
+    const std::string_view level_code, const std::size_t max_cues) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+    if (max_cues == 0U)
+        return std::vector<asset::MonoPcm16IR>{};
+
+    constexpr std::uint32_t kMaxHogDepth = 3U;
+    constexpr std::size_t kMaxScopeFiles = 1024U;
+    constexpr std::size_t kMaxIndexedMembers = 16'384U;
+    constexpr std::uint64_t kMaxMemberReadBytes = 16ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kHardMaxCues = 64U;
+    constexpr std::size_t kMaxScannedBanks = 24U;
+    constexpr std::size_t kMaxClipsPerBank = 48U;
+    const std::size_t target_max = std::min<std::size_t>(max_cues, kHardMaxCues);
+
+    struct BnkRef
+    {
+        std::string vfs_path;
+        std::uint64_t offset = 0U;
+        std::uint64_t size = 0U;
+        std::string stem;
+        std::uint8_t scope_rank = 0U;
+    };
+
+    struct VfsReadContext
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+
+    auto read_exact_cb = [](void* ctx_ptr, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& ctx = *static_cast<const VfsReadContext*>(ctx_ptr);
+        return ctx.files->ReadRange(ctx.path, off, out);
+    };
+
+    auto to_upper_ascii = [](const std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                out.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+
+    auto extract_stem_and_ext = [&](const std::string_view raw_name, std::string& out_stem,
+                                    std::string& out_ext) {
+        std::string_view base = raw_name;
+        const std::size_t slash = base.find_last_of("/\\");
+        if (slash != std::string_view::npos)
+            base.remove_prefix(slash + 1U);
+        const std::size_t dot = base.find_last_of('.');
+        if (dot == std::string_view::npos)
+        {
+            out_stem = to_upper_ascii(base);
+            out_ext.clear();
+        }
+        else
+        {
+            out_stem = to_upper_ascii(base.substr(0U, dot));
+            out_ext = to_upper_ascii(base.substr(dot));
+        }
+    };
+
+    std::vector<BnkRef> bnk_refs;
+    std::size_t total_indexed = 0U;
+
+    auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
+                             const std::uint64_t sz, const std::string_view name,
+                             const std::uint8_t scope_rank) {
+        if (total_indexed >= kMaxIndexedMembers)
+            return;
+        std::string stem;
+        std::string ext;
+        extract_stem_and_ext(name, stem, ext);
+        if (ext == ".BNK")
+        {
+            bnk_refs.push_back(BnkRef{vfs_path, off, sz, std::move(stem), scope_rank});
+            ++total_indexed;
+        }
+    };
+
+    auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
+                                  const std::uint64_t base_off, const std::uint64_t span_size,
+                                  const std::uint32_t depth,
+                                  const std::uint8_t scope_rank) -> void {
+        if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
+            return;
+        const archive::HogReadSource read_src{
+            .size = root_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto idx = (depth == 0U)
+                       ? archive::HogIndex::Open(read_src)
+                       : archive::HogIndex::OpenRange(
+                             read_src, archive::HogFileRange{.offset = base_off, .size = span_size});
+        if (!idx)
+            return;
+        for (const archive::HogEntry& entry : idx->entries())
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.offset > span_size || entry.size > span_size - entry.offset)
+                continue;
+            const std::uint64_t child_off = base_off + entry.offset;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.name, estem, eext);
+            if (eext == ".HOG")
+                self(self, ctx, root_size, child_off, entry.size, depth + 1U, scope_rank);
+            else
+                record_member(ctx.path, child_off, entry.size, entry.name, scope_rank);
+        }
+    };
+
+    auto scan_scope = [&](const std::string& scope_prefix, const std::uint8_t scope_rank) {
+        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        if (!listed)
+            return;
+        for (const vfs::VfsFileEntry& entry : *listed)
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.game_path.size() <= scope_prefix.size() ||
+                entry.game_path[scope_prefix.size()] != '/')
+            {
+                continue;
+            }
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.game_path, estem, eext);
+            if (eext == ".HOG")
+            {
+                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                scan_hog_recursive(
+                    scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size, 0U, scope_rank);
+            }
+            else
+            {
+                record_member(entry.game_path, 0U, entry.byte_size, entry.game_path, scope_rank);
+            }
+        }
+    };
+
+    try
+    {
+        scan_scope("GAMEDATA/" + *normalized_level, 0U);
+        scan_scope("GAMEDATA/COMMON", 1U);
+        scan_scope("GAMEDATA/SHARED", 1U);
+        scan_scope("GAMEDATA/FRONTEND", 2U);
+
+        if (bnk_refs.empty())
+            return std::vector<asset::MonoPcm16IR>{};
+
+        auto bnk_tier = [&](const BnkRef& ref) -> int {
+            const bool matches_level =
+                ref.stem == *normalized_level ||
+                ref.stem.find(*normalized_level) != std::string::npos;
+            if (ref.scope_rank == 0U && matches_level)
+                return 0;
+            if (ref.scope_rank == 0U)
+                return 1;
+            if (ref.scope_rank == 1U && matches_level)
+                return 2;
+            if (ref.scope_rank == 1U)
+                return 3;
+            return 4;
+        };
+
+        std::sort(bnk_refs.begin(), bnk_refs.end(), [&](const BnkRef& a, const BnkRef& b) {
+            const int ta = bnk_tier(a);
+            const int tb = bnk_tier(b);
+            if (ta != tb)
+                return ta < tb;
+            if (a.stem != b.stem)
+                return a.stem < b.stem;
+            if (a.vfs_path != b.vfs_path)
+                return a.vfs_path < b.vfs_path;
+            return a.offset < b.offset;
+        });
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+        std::vector<asset::MonoPcm16IR> varied_cues;
+        varied_cues.reserve(target_max);
+        std::vector<asset::MonoPcm16IR> secondary_cues;
+        std::set<std::uint64_t> seen_fine_signatures;
+        std::set<std::uint64_t> seen_variety_buckets;
+
+        std::size_t scanned_banks = 0U;
+        for (const BnkRef& ref : bnk_refs)
+        {
+            if (varied_cues.size() >= target_max || scanned_banks >= kMaxScannedBanks)
+                break;
+            if (ref.size < retail::kBnkMinimumBytes || ref.size > kMaxMemberReadBytes)
+                continue;
+
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                continue;
+            ++scanned_banks;
+
+            auto extracted =
+                retail::ExtractBnkSoundBankClips(buf, kMaxClipsPerBank, 22050U, decode_limits);
+            if (!extracted || extracted->empty())
+                continue;
+
+            for (asset::MonoPcm16IR& clip : *extracted)
+            {
+                if (varied_cues.size() >= target_max)
+                    break;
+                if (clip.sample_rate_hz == 0U || clip.samples.empty())
+                    continue;
+                // Strict <= 0.75s ceiling for short combat/UI cues (excludes truncated 600-block
+                // ambient streams at 22050 Hz, which are 0.7619s).
+                if (static_cast<std::uint64_t>(clip.samples.size()) * 4ULL >
+                    static_cast<std::uint64_t>(clip.sample_rate_hz) * 3ULL)
+                {
+                    continue;
+                }
+
+                std::int32_t peak_abs = 0;
+                std::uint64_t sum_abs = 0U;
+                std::uint32_t zero_crossings = 0U;
+                bool prev_neg = clip.samples.front() < 0;
+                for (const std::int16_t s : clip.samples)
+                {
+                    const std::int32_t v = static_cast<std::int32_t>(s);
+                    const std::int32_t abs_v = v < 0 ? -v : v;
+                    if (abs_v > peak_abs)
+                        peak_abs = abs_v;
+                    sum_abs += static_cast<std::uint64_t>(abs_v);
+                    const bool neg = s < 0;
+                    if (neg != prev_neg)
+                    {
+                        ++zero_crossings;
+                        prev_neg = neg;
+                    }
+                }
+                if (peak_abs < retail::kBnkMinimumClipPeakSample)
+                    continue;
+
+                const std::uint64_t frame_blocks =
+                    static_cast<std::uint64_t>(clip.samples.size() / 28U);
+                const std::uint64_t mean_abs =
+                    sum_abs / static_cast<std::uint64_t>(clip.samples.size());
+                const std::uint64_t fine_sig =
+                    ((frame_blocks & 0xFFFFULL) << 48U) |
+                    ((static_cast<std::uint64_t>(peak_abs >> 4) & 0xFFFFULL) << 32U) |
+                    (((mean_abs >> 3U) & 0xFFFFULL) << 16U) |
+                    (static_cast<std::uint64_t>(zero_crossings >> 1U) & 0xFFFFULL);
+                if (!seen_fine_signatures.insert(fine_sig).second)
+                    continue;
+
+                const std::uint64_t dur_bucket = frame_blocks / 4ULL;
+                const std::uint64_t energy_bucket = static_cast<std::uint64_t>(peak_abs / 2048);
+                const std::uint64_t zcr_bucket =
+                    (static_cast<std::uint64_t>(zero_crossings) * 8ULL) /
+                    static_cast<std::uint64_t>(clip.samples.size());
+                const std::uint64_t variety_sig =
+                    (dur_bucket << 16U) | ((energy_bucket & 0xFFULL) << 8U) | (zcr_bucket & 0xFFULL);
+
+                if (seen_variety_buckets.insert(variety_sig).second)
+                {
+                    varied_cues.push_back(std::move(clip));
+                }
+                else if (secondary_cues.size() < target_max)
+                {
+                    secondary_cues.push_back(std::move(clip));
+                }
+            }
+        }
+
+        for (asset::MonoPcm16IR& fallback_clip : secondary_cues)
+        {
+            if (varied_cues.size() >= target_max)
+                break;
+            varied_cues.push_back(std::move(fallback_clip));
+        }
+        return varied_cues;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(
+            GameDataErrorCode::ReadFailed, "allocation failed while loading sound bank cues"));
     }
 }
 } // namespace omega::content

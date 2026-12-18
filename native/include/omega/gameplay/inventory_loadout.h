@@ -21,6 +21,10 @@ inline constexpr std::size_t kMaxInventoryItems = 16U;
 inline constexpr std::size_t kLoadoutSlotCount = 4U;
 inline constexpr std::uint16_t kMaxAmmoCapacity = 10'000U;
 inline constexpr std::uint16_t kMaxItemUses = 999U;
+inline constexpr float kMaxFireIntervalSeconds = 10.0F;
+inline constexpr float kMaxSpreadRadians = 1.0F;
+inline constexpr float kMaxEffectiveRange = 10'000.0F;
+inline constexpr float kDefaultEffectiveRange = 400.0F;
 
 enum class LoadoutSlot : std::uint8_t
 {
@@ -68,6 +72,9 @@ struct InventoryItemSpec
     std::uint16_t max_reserve_ammo = 0U;
     std::uint16_t max_uses = 0U;
     float base_damage = 0.0F;
+    float fire_interval_seconds = 0.0F;
+    float spread_radians = 0.0F;
+    float effective_range = 400.0F;
 
     [[nodiscard]] bool operator==(const InventoryItemSpec&) const = default;
 };

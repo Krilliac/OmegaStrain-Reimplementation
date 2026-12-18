@@ -234,4 +234,56 @@ asset::DecodeResult<GunRigIR> DecodeGunRig(
             MakeError(DecodeErrorCode::LimitExceeded, ".GUN output allocation failed"));
     }
 }
+
+float ComputeGunRigBarrelSpan(const GunRigIR& rig) noexcept
+{
+    if (rig.joints.empty())
+        return 0.0F;
+
+    if (rig.joints.size() == 1U)
+    {
+        const Float3IR& o = rig.joints.front().offset;
+        if (!std::isfinite(o.x) || !std::isfinite(o.y) || !std::isfinite(o.z))
+            return 0.0F;
+        const double ox = static_cast<double>(o.x);
+        const double oy = static_cast<double>(o.y);
+        const double oz = static_cast<double>(o.z);
+        const double len = std::sqrt(ox * ox + oy * oy + oz * oz);
+        const float out = static_cast<float>(len);
+        return (std::isfinite(out) && out > 0.0F) ? out : 0.0F;
+    }
+
+    double min_x = std::numeric_limits<double>::infinity();
+    double min_y = std::numeric_limits<double>::infinity();
+    double min_z = std::numeric_limits<double>::infinity();
+    double max_x = -std::numeric_limits<double>::infinity();
+    double max_y = -std::numeric_limits<double>::infinity();
+    double max_z = -std::numeric_limits<double>::infinity();
+
+    for (const GunRigJointIR& joint : rig.joints)
+    {
+        const Float3IR& o = joint.offset;
+        if (!std::isfinite(o.x) || !std::isfinite(o.y) || !std::isfinite(o.z))
+            return 0.0F;
+        const double ox = static_cast<double>(o.x);
+        const double oy = static_cast<double>(o.y);
+        const double oz = static_cast<double>(o.z);
+        min_x = std::min(min_x, ox);
+        min_y = std::min(min_y, oy);
+        min_z = std::min(min_z, oz);
+        max_x = std::max(max_x, ox);
+        max_y = std::max(max_y, oy);
+        max_z = std::max(max_z, oz);
+    }
+
+    const double dx = max_x - min_x;
+    const double dy = max_y - min_y;
+    const double dz = max_z - min_z;
+    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz))
+        return 0.0F;
+
+    const double diag = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const float out = static_cast<float>(diag);
+    return (std::isfinite(out) && out > 0.0F) ? out : 0.0F;
+}
 } // namespace omega::retail

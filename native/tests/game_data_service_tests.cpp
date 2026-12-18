@@ -3537,6 +3537,444 @@ void RunRichIsoLoaderTests(const std::int64_t nonce)
     std::filesystem::remove_all(iso_dir, dir_error);
     Check(!dir_error, "rich ISO test temporary directory is removed");
 }
+
+void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
+{
+    static_assert(omega::content::kMaxAgentBodyVariants == 12U);
+    static_assert(omega::content::kMaxAgentHeadVariants == 12U);
+    static_assert(omega::content::PackAgentVariant(3U, 7U) == 0x0703U);
+    static_assert(omega::content::UnpackAgentBodyVariant(0x0703U) == 3U);
+    static_assert(omega::content::UnpackAgentHeadVariant(0x0703U) == 7U);
+
+    const auto root = std::filesystem::temp_directory_path() /
+        ("openomega-wave30-core-" + std::to_string(nonce));
+    std::error_code dir_error;
+    std::filesystem::remove_all(root, dir_error);
+
+    auto push_u8 = [](std::vector<std::byte>& out, const std::uint8_t v) {
+        out.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& out, const std::uint16_t v) {
+        push_u8(out, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(out, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    auto push_u32 = [&](std::vector<std::byte>& out, const std::uint32_t v) {
+        push_u8(out, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(out, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+        push_u8(out, static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
+        push_u8(out, static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
+    };
+    auto push_f32 = [&](std::vector<std::byte>& out, const float v) {
+        push_u32(out, std::bit_cast<std::uint32_t>(v));
+    };
+    auto push_vif = [&](std::vector<std::byte>& out, const std::uint8_t cmd,
+                        const std::uint8_t num, const std::uint16_t imm) {
+        push_u32(out, static_cast<std::uint32_t>(imm) |
+                          (static_cast<std::uint32_t>(num) << 16U) |
+                          (static_cast<std::uint32_t>(cmd) << 24U));
+    };
+
+    auto build_skel21 = [&](const float neck_z_bias) {
+        std::vector<std::byte> out;
+        push_u32(out, 21U);
+        push_u32(out, 0U);
+        push_u32(out, 0U);
+        push_u32(out, 0U);
+        for (std::uint32_t i = 0U; i < 21U; ++i)
+        {
+            const std::int8_t parent =
+                (i == 0U) ? static_cast<std::int8_t>(-1) : static_cast<std::int8_t>(i - 1U);
+            push_u8(out, static_cast<std::uint8_t>(parent));
+            push_u8(out, static_cast<std::uint8_t>(i));
+            push_u8(out, 0U);
+            push_u8(out, 0U);
+            push_u32(out, 0U);
+            push_f32(out, 0.0F);
+            push_f32(out, 0.0F);
+            push_f32(out, i == 0U ? 0.0F : (0.12F + (i == 9U ? neck_z_bias : 0.0F)));
+            push_f32(out, 0.0F);
+            push_f32(out, 0.0F);
+            push_f32(out, 0.0F);
+        }
+        return out;
+    };
+
+    auto build_quad_skm = [&](const std::uint32_t bone_index, const float x0,
+                              const float z0, const float z1) {
+        const auto to_fp = [](const float v) -> std::int16_t {
+            return static_cast<std::int16_t>(std::lround(v * 256.0F));
+        };
+        const std::array<std::array<std::int16_t, 3>, 4> pts{{
+            {to_fp(x0), 0, to_fp(z0)},
+            {to_fp(x0 + 0.5F), 0, to_fp(z0)},
+            {to_fp(x0), 0, to_fp(z1)},
+            {to_fp(x0 + 0.5F), 0, to_fp(z1)},
+        }};
+        const auto vu1_reg = static_cast<std::uint16_t>(133U + bone_index * 7U);
+
+        std::vector<std::byte> chunk;
+        push_vif(chunk, 0x6CU, 1U, 117U);
+        push_f32(chunk, 0.0F);
+        push_f32(chunk, 1.0F);
+        push_f32(chunk, -1.0F);
+        push_f32(chunk, 16.0F);
+
+        push_vif(chunk, 0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | (104U - 2U)));
+        push_u16(chunk, 0U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, vu1_reg);
+        push_u16(chunk, 0U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 1U);
+        push_u16(chunk, 3U);
+
+        push_vif(chunk, 0x05U, 0U, 1U);
+        push_vif(chunk, 0x6DU, 8U, 0x4004U);
+        for (const auto& pt : pts)
+        {
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[0]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[1]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[2]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(256 + 32768));
+        }
+
+        push_vif(chunk, 0x05U, 0U, 0U);
+        push_vif(chunk, 0x6EU, 1U, 80U);
+        push_u8(chunk, 0x80U);
+        push_u8(chunk, 0x81U);
+        push_u8(chunk, 0x02U);
+        push_u8(chunk, 0x03U);
+
+        push_vif(chunk, 0x14U, 0U, 0U);
+        while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+            push_u32(chunk, 0U);
+
+        std::vector<std::byte> skm;
+        push_u8(skm, 1U);
+        push_u8(skm, 3U);
+        push_u8(skm, static_cast<std::uint8_t>(chunk.size() / 16U));
+        push_u8(skm, 4U);
+        while ((skm.size() % 16U) != 0U)
+            push_u8(skm, 0U);
+        skm.insert(skm.end(), chunk.begin(), chunk.end());
+        return skm;
+    };
+
+    auto build_skl_manifest = [](const std::string_view skel_file,
+                                 const std::initializer_list<std::pair<std::string_view,
+                                                                       std::string_view>> parts) {
+        std::string text = "NONE_BON\r\nPRESET\r\nNONE_SHADOW\r\n";
+        text.append(skel_file);
+        text += "\r\n";
+        for (const auto& [skm, tdx] : parts)
+        {
+            text.append(skm);
+            text += "\r\n";
+            text.append(tdx);
+            text += "\r\n";
+        }
+        return Bytes(text);
+    };
+
+    auto build_gun_rig = [&](const float barrel_span) {
+        std::vector<std::byte> buf;
+        for (int j = 0; j < 2; ++j)
+        {
+            push_f32(buf, 0.0F);
+            push_f32(buf, 0.0F);
+            push_f32(buf, 0.0F);
+            push_f32(buf, 1.0F);
+            push_f32(buf, j == 0 ? 0.0F : barrel_span);
+            push_f32(buf, 0.0F);
+            push_f32(buf, 0.0F);
+            push_u32(buf, 0U);
+        }
+        push_f32(buf, 0.0F);
+        push_f32(buf, 0.0F);
+        push_f32(buf, 0.0F);
+        push_u32(buf, 1U);
+        return buf;
+    };
+
+    auto build_adpcm_block = [](const std::uint8_t pred, const std::uint8_t shift,
+                                const std::uint8_t flags, const std::uint8_t nibble_pair) {
+        std::array<std::byte, 16> blk{};
+        blk[0] = static_cast<std::byte>(((pred & 0x0FU) << 4U) | (shift & 0x0FU));
+        blk[1] = static_cast<std::byte>(flags);
+        for (std::size_t i = 2U; i < 16U; ++i)
+            blk[i] = static_cast<std::byte>(nibble_pair);
+        return blk;
+    };
+
+    auto build_bnk = [&](const std::vector<std::array<std::byte, 16>>& blocks) {
+        constexpr std::uint32_t kTableBytes = 16U;
+        const auto payload_bytes = static_cast<std::uint32_t>(blocks.size() * 16U);
+        std::vector<std::byte> out;
+        push_u32(out, 3U);
+        push_u32(out, 2U);
+        push_u32(out, 24U);
+        push_u32(out, kTableBytes);
+        push_u32(out, 24U + kTableBytes);
+        push_u32(out, payload_bytes);
+        out.push_back(std::byte{'S'});
+        out.push_back(std::byte{'B'});
+        out.push_back(std::byte{'N'});
+        out.push_back(std::byte{'K'});
+        push_u32(out, 3U);
+        push_u32(out, 12U);
+        push_u32(out, 0U);
+        for (const auto& blk : blocks)
+            out.insert(out.end(), blk.begin(), blk.end());
+        return out;
+    };
+
+    // Build synthetic .BNK containing:
+    // - 2-block lead-out (< 4 blocks, skipped)
+    // - 4-block quiet clip (peak < 64, skipped)
+    // - 620-block ambient stream (truncated to 600 blocks = 0.7619s > 0.75s, excluded from cues)
+    // - 5-block cue 1 + exact duplicate 5-block cue 1 (deduplicated!)
+    // - 14-block cue 2 (distinct duration/energy)
+    // - 28-block cue 3 (distinct duration/energy)
+    std::vector<std::array<std::byte, 16>> bnk_blocks;
+    bnk_blocks.push_back(build_adpcm_block(0U, 3U, 0x00U, 0x52U));
+    bnk_blocks.push_back(build_adpcm_block(0U, 3U, 0x01U, 0x52U));
+    for (std::size_t i = 0U; i < 4U; ++i)
+        bnk_blocks.push_back(build_adpcm_block(0U, 12U, i == 3U ? 0x01U : 0x00U, 0x11U));
+    for (std::size_t i = 0U; i < 620U; ++i)
+        bnk_blocks.push_back(build_adpcm_block(1U, 4U, i == 619U ? 0x01U : 0x00U, 0x4AU));
+    for (int dup = 0; dup < 2; ++dup)
+    {
+        for (std::size_t i = 0U; i < 5U; ++i)
+            bnk_blocks.push_back(build_adpcm_block(2U, 2U, i == 4U ? 0x01U : 0x00U, 0x6AU));
+    }
+    for (std::size_t i = 0U; i < 14U; ++i)
+        bnk_blocks.push_back(build_adpcm_block(1U, 5U, i == 13U ? 0x01U : 0x00U, 0x3DU));
+    for (std::size_t i = 0U; i < 28U; ++i)
+        bnk_blocks.push_back(build_adpcm_block(3U, 3U, i == 27U ? 0x01U : 0x00U, 0x79U));
+    const auto combat_bnk = build_bnk(bnk_blocks);
+
+    std::vector<HogMember> char_members{
+        HogMember{.name = "HERO_0.SKEL", .payload = build_skel21(0.0F)},
+        HogMember{.name = "OTHER_1.SKEL", .payload = build_skel21(0.15F)},
+        HogMember{.name = "TEX0.TDX", .payload = MakeDirect24Tdx(0x10U)},
+        HogMember{.name = "TEX1.TDX", .payload = MakeDirect24Tdx(0x30U)},
+        HogMember{.name = "TEX2.TDX", .payload = MakeDirect24Tdx(0x50U)},
+        HogMember{.name = "TEX3.TDX", .payload = MakeDirect24Tdx(0x70U)},
+        // Suit A body parts (8 parts, !uses_joint_14, x = 0.0)
+        HogMember{.name = "SA_TORSO1.SKM", .payload = build_quad_skm(2U, 0.0F, 0.0F, 0.6F)},
+        HogMember{.name = "SA_TORSO2.SKM", .payload = build_quad_skm(5U, 0.0F, 0.6F, 1.1F)},
+        HogMember{.name = "SA_SHL.SKM", .payload = build_quad_skm(8U, 0.0F, 1.1F, 1.4F)},
+        HogMember{.name = "SA_SHR.SKM", .payload = build_quad_skm(10U, 0.0F, 1.1F, 1.4F)},
+        HogMember{.name = "SA_ARML.SKM", .payload = build_quad_skm(17U, 0.0F, 0.2F, 1.0F)},
+        HogMember{.name = "SA_ARMR.SKM", .payload = build_quad_skm(18U, 0.0F, 0.2F, 1.0F)},
+        HogMember{.name = "SA_LEGL.SKM", .payload = build_quad_skm(12U, 0.0F, -3.0F, 0.0F)},
+        HogMember{.name = "SA_LEGR.SKM", .payload = build_quad_skm(16U, 0.0F, -3.0F, 0.0F)},
+        // Headless Base Suit B parts (9 parts, !uses_joint_14, x = 2.0)
+        HogMember{.name = "SB_TORSO1.SKM", .payload = build_quad_skm(2U, 2.0F, 0.0F, 0.6F)},
+        HogMember{.name = "SB_TORSO2.SKM", .payload = build_quad_skm(5U, 2.0F, 0.6F, 1.1F)},
+        HogMember{.name = "SB_PACK.SKM", .payload = build_quad_skm(5U, 2.0F, 0.4F, 1.0F)},
+        HogMember{.name = "SB_SHL.SKM", .payload = build_quad_skm(8U, 2.0F, 1.1F, 1.4F)},
+        HogMember{.name = "SB_SHR.SKM", .payload = build_quad_skm(10U, 2.0F, 1.1F, 1.4F)},
+        HogMember{.name = "SB_ARML.SKM", .payload = build_quad_skm(19U, 2.0F, 0.2F, 1.0F)},
+        HogMember{.name = "SB_ARMR.SKM", .payload = build_quad_skm(20U, 2.0F, 0.2F, 1.0F)},
+        HogMember{.name = "SB_LEGL.SKM", .payload = build_quad_skm(12U, 2.0F, -3.0F, 0.0F)},
+        HogMember{.name = "SB_LEGR.SKM", .payload = build_quad_skm(16U, 2.0F, -3.0F, 0.0F)},
+        // Head clusters on joint 14
+        HogMember{.name = "HEAD_A.SKM", .payload = build_quad_skm(14U, 0.0F, 1.6F, 2.10F)},
+        HogMember{.name = "HEAD_B1.SKM", .payload = build_quad_skm(14U, 0.25F, 1.6F, 2.00F)},
+        HogMember{.name = "HEAD_B2.SKM", .payload = build_quad_skm(14U, 0.25F, 2.00F, 2.35F)},
+        HogMember{.name = "HEAD_OTHER.SKM", .payload = build_quad_skm(14U, -1.0F, 1.6F, 2.90F)},
+        // 1. AGENT_A.SKL (headed on HERO_0.SKEL: 8 Suit A + 1 HEAD_A = 9 parts)
+        HogMember{
+            .name = "A_AGENT1.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+                    {"SA_SHL", "TEX1"},    {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
+                    {"HEAD_A", "TEX0"},
+                }),
+        },
+        // 2. AGENT_B.SKL (headed on HERO_0.SKEL: 8 Suit A + 2 HEAD_B* = 10 parts)
+        HogMember{
+            .name = "B_AGENT2.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+                    {"SA_SHL", "TEX1"},    {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
+                    {"HEAD_B1", "TEX1"},   {"HEAD_B2", "TEX2"},
+                }),
+        },
+        // 3. C_OTHER_SKEL.SKL (headed on OTHER_1.SKEL: 8 Suit A + HEAD_OTHER = 9 parts)
+        HogMember{
+            .name = "C_OTHER.SKL",
+            .payload = build_skl_manifest("OTHER_1.SKEL",
+                {
+                    {"SA_TORSO1", "TEX0"},   {"SA_TORSO2", "TEX0"},
+                    {"SA_SHL", "TEX1"},      {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},     {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},     {"SA_LEGR", "TEX3"},
+                    {"HEAD_OTHER", "TEX3"},
+                }),
+        },
+        // 4. D_BASE_SUIT.SKL (headless full-body base suit on HERO_0.SKEL: 9 parts, 0 joint-14)
+        HogMember{
+            .name = "D_BASESUIT.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SB_TORSO1", "TEX0"}, {"SB_TORSO2", "TEX0"}, {"SB_PACK", "TEX1"},
+                    {"SB_SHL", "TEX1"},    {"SB_SHR", "TEX1"},    {"SB_ARML", "TEX2"},
+                    {"SB_ARMR", "TEX2"},   {"SB_LEGL", "TEX3"},   {"SB_LEGR", "TEX3"},
+                }),
+        },
+    };
+
+    std::filesystem::create_directories(root / "GAMEDATA" / "COMMON", dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "MINSK", dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "QUIET", dir_error);
+    const auto vag_single = MakeSyntheticVag(0x01U, 0x35U);
+    const auto level_sfx_hog = MakeHog({
+        HogMember{.name = "ONLY.VAG", .payload = vag_single},
+        HogMember{.name = "COMBAT.BNK", .payload = combat_bnk},
+        HogMember{.name = "SIDEARM.GUN", .payload = build_gun_rig(1.50F)},
+        HogMember{.name = "RIFLE.GUN", .payload = build_gun_rig(2.40F)},
+    });
+    const bool ok =
+        !dir_error &&
+        WriteText(root / "SYSTEM.CNF", "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+        WriteText(root / "SCUS_972.64", "placeholder") &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "CHARS.HOG", MakeHog(char_members)) &&
+        WriteBytes(root / "GAMEDATA" / "MINSK" / "DATA.POP", MakePop()) &&
+        WriteBytes(root / "GAMEDATA" / "MINSK" / "SFX.HOG", level_sfx_hog) &&
+        WriteBytes(root / "GAMEDATA" / "QUIET" / "DATA.POP", MakePop());
+    Check(ok, "Wave 30 modular actor / .GUN / .BNK synthetic fixture written");
+    if (!ok)
+        return;
+
+    auto svc = omega::content::GameDataService::Open({.root = root});
+    Check(svc.has_value(), "Wave 30 synthetic GameDataService opens");
+    if (svc)
+    {
+        // 1. Modular (body, head) composition tests
+        const auto v_0_0 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(0U, 0U));
+        const auto v_0_1 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(0U, 1U));
+        const auto v_1_1 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(1U, 1U));
+        const auto v_2_1 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(2U, 1U));
+        const auto v_2_2 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(2U, 2U));
+
+        Check(v_0_0.has_value() && v_0_1.has_value() && v_1_1.has_value() &&
+                  v_2_1.has_value() && v_2_2.has_value(),
+            "modular PackAgentVariant(body, head) bundles all decode cleanly");
+
+        if (v_0_0 && v_0_1 && v_1_1 && v_2_1 && v_2_2)
+        {
+            auto max_z_of = [](const omega::content::LoadedSkinnedActorBundle& b) {
+                float mz = -100.0F;
+                for (const auto& p : b.model.mesh.positions)
+                    mz = std::max(mz, p.z);
+                return mz;
+            };
+            auto has_joint_14 = [](const omega::content::LoadedSkinnedActorBundle& b) {
+                if (!b.model.skin_influences)
+                    return false;
+                for (const auto& inf : *b.model.skin_influences)
+                {
+                    for (std::size_t k = 0U; k < inf.used_influences; ++k)
+                    {
+                        if (inf.joint_indices[k] == 14U && inf.weights[k] > 0.0F)
+                            return true;
+                    }
+                }
+                return false;
+            };
+
+            Check(v_0_0->decoded_part_count == 9U && v_0_1->decoded_part_count == 10U &&
+                      v_0_0->model.mesh.positions.size() == 36U &&
+                      v_0_1->model.mesh.positions.size() == 40U,
+                "PackAgentVariant(0, 1) swaps 1-part HEAD_A for 2-part HEAD_B cluster on Suit A");
+            Check(std::equal(v_0_0->model.mesh.positions.begin(),
+                      v_0_0->model.mesh.positions.begin() + 32,
+                      v_0_1->model.mesh.positions.begin()) &&
+                      has_joint_14(*v_0_1) &&
+                      max_z_of(*v_0_0) < 2.20F &&
+                      max_z_of(*v_0_1) > 2.30F && max_z_of(*v_0_1) < 2.60F,
+                "head swap preserves Suit A body vertices, keeps joint 14, and excludes mismatched SKEL head");
+            Check(max_z_of(*v_1_1) > 2.80F && has_joint_14(*v_1_1),
+                "body on OTHER_1.SKEL matches only its own OTHER_1.SKEL head cluster");
+            Check(v_2_1->decoded_part_count == 10U && v_2_2->decoded_part_count == 11U &&
+                      v_2_1->model.mesh.positions.front().x >= 1.9F &&
+                      has_joint_14(*v_2_1) && has_joint_14(*v_2_2) &&
+                      v_2_1->model.mesh.positions != v_2_2->model.mesh.positions,
+                "headless full-body base suit D_BASESUIT.SKL composes distinct HERO_0 head clusters cleanly");
+        }
+
+        // 2. .GUN weapon curves tests
+        const auto curves = svc->LoadLevelWeaponCurves("MINSK", 8U);
+        Check(curves.has_value() && curves->size() == 2U,
+            "LoadLevelWeaponCurves loads nested .HOG .GUN rigs");
+        if (curves && curves->size() == 2U)
+        {
+            Check((*curves)[0].stem == "RIFLE" && !(*curves)[0].is_sidearm &&
+                      (*curves)[0].magazine_capacity == 30U &&
+                      (*curves)[1].stem == "SIDEARM" && (*curves)[1].is_sidearm &&
+                      (*curves)[1].magazine_capacity == 15U,
+                "LoadLevelWeaponCurves sorts stems deterministically and assigns curve specs");
+        }
+        const auto no_curves = svc->LoadLevelWeaponCurves("QUIET", 8U);
+        Check(no_curves.has_value() && no_curves->empty(),
+            "LoadLevelWeaponCurves returns empty vector when no .GUN exists");
+
+        // 3. .BNK combat/UI audio cue tests + strict .VAG isolation check
+        const auto bnk_cues = svc->LoadLevelSoundBankCues("MINSK", 8U);
+        Check(bnk_cues.has_value() && bnk_cues->size() == 3U,
+            "LoadLevelSoundBankCues extracts 3 distinct short cues while skipping <4-blk, <64-peak, >0.75s, and duplicates");
+        if (bnk_cues && bnk_cues->size() == 3U)
+        {
+            Check((*bnk_cues)[0].samples.size() == 5U * 28U &&
+                      (*bnk_cues)[1].samples.size() == 14U * 28U &&
+                      (*bnk_cues)[2].samples.size() == 28U * 28U,
+                "LoadLevelSoundBankCues returns exact deduplicated short PCM16 clips");
+        }
+        const auto no_bnk_cues = svc->LoadLevelSoundBankCues("QUIET", 8U);
+        Check(no_bnk_cues.has_value() && no_bnk_cues->empty(),
+            "LoadLevelSoundBankCues returns empty vector cleanly when no .BNK exists");
+
+        const auto vag_index = svc->IndexLevelAudio("MINSK");
+        const auto vag_clips = svc->LoadLevelAudioClips("MINSK");
+        Check(vag_index.has_value() && vag_index->size() == 1U &&
+                  vag_clips.has_value() && vag_clips->clips.size() == 1U,
+            "IndexLevelAudio and LoadLevelAudioClips remain strictly .VAG-only alongside .BNK");
+
+        CheckError(svc->LoadLevelSoundBankCues("../MINSK"),
+            omega::content::GameDataErrorCode::InvalidLevelCode,
+            "LoadLevelSoundBankCues rejects invalid level codes");
+
+        omega::content::GameDataService moved_svc = std::move(*svc);
+        (void)moved_svc;
+        CheckError(svc->LoadLevelWeaponCurves("MINSK"),
+            omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service LoadLevelWeaponCurves fails with ForeignService");
+        CheckError(svc->LoadLevelSoundBankCues("MINSK"),
+            omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service LoadLevelSoundBankCues fails with ForeignService");
+    }
+
+    std::filesystem::remove_all(root, dir_error);
+    Check(!dir_error, "Wave 30 synthetic test tree is removed");
+}
 } // namespace
 
 int GameDataServiceFailureCount()
@@ -4762,6 +5200,7 @@ int GameDataServiceFailureCount()
 
     RunLevelAudioCueTests(nonce);
     RunRichIsoLoaderTests(nonce);
+    RunWave30ModularActorWeaponAndBnkTests(nonce);
 
     std::filesystem::remove_all(root, error);
     Check(!error, "synthetic game-data test tree is removed");

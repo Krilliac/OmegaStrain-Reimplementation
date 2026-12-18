@@ -17,6 +17,7 @@ constexpr std::size_t kMenuImageBytes =
     kTacticalMenuImageHeight * kChannelsPerPixel;
 constexpr int kCoverageAxisSamples = 4;
 constexpr int kCoverageSamples = kCoverageAxisSamples * kCoverageAxisSamples;
+constexpr float kPi = 3.14159265358979323846F;
 
 struct Color {
   std::uint8_t red = 0U;
@@ -25,13 +26,22 @@ struct Color {
   std::uint8_t alpha = 255U;
 };
 
-constexpr Color kIce{172U, 219U, 226U, 255U};
-constexpr Color kIceDim{93U, 132U, 143U, 255U};
-constexpr Color kIceFaint{53U, 80U, 91U, 180U};
-constexpr Color kAmber{226U, 171U, 69U, 255U};
-constexpr Color kAmberDim{141U, 105U, 42U, 210U};
-constexpr Color kPanel{13U, 27U, 35U, 210U};
-constexpr Color kPanelEdge{49U, 82U, 92U, 170U};
+// Cohesive IPCA Agency tactical palette (mirrored cleanly inside omega_runtime).
+constexpr Color kInk{234U, 244U, 252U, 255U};
+constexpr Color kCyanBright{126U, 224U, 255U, 255U};
+constexpr Color kElectricBlue{46U, 148U, 236U, 255U};
+constexpr Color kElectricGlow{38U, 134U, 232U, 125U};
+constexpr Color kIceDim{136U, 170U, 198U, 255U};
+constexpr Color kIceFaint{64U, 114U, 152U, 170U};
+constexpr Color kAmber{244U, 190U, 66U, 255U};
+constexpr Color kAmberDim{168U, 126U, 44U, 215U};
+constexpr Color kGreenOk{92U, 218U, 148U, 255U};
+constexpr Color kPanelGlass{11U, 23U, 41U, 218U};
+constexpr Color kPanelInset{8U, 17U, 31U, 228U};
+constexpr Color kPanelEdge{44U, 118U, 178U, 200U};
+constexpr Color kRowBg{14U, 29U, 50U, 205U};
+constexpr Color kRowSelected{22U, 58U, 102U, 224U};
+constexpr Color kShadow{2U, 6U, 14U, 165U};
 
 struct Stroke {
   float x0 = 0.0F;
@@ -242,123 +252,97 @@ template <std::size_t Size>
   if (character >= 'a' && character <= 'z')
     character = static_cast<char>(character - 'a' + 'A');
   switch (character) {
-  case 'A':
-    return MakeGlyph(kA);
-  case 'B':
-    return MakeGlyph(kB);
-  case 'C':
-    return MakeGlyph(kC);
-  case 'D':
-    return MakeGlyph(kD);
-  case 'E':
-    return MakeGlyph(kE);
-  case 'F':
-    return MakeGlyph(kF);
-  case 'G':
-    return MakeGlyph(kG);
-  case 'H':
-    return MakeGlyph(kH);
-  case 'I':
-    return MakeGlyph(kI, 0.72F);
-  case 'J':
-    return MakeGlyph(kJ);
-  case 'K':
-    return MakeGlyph(kK);
-  case 'L':
-    return MakeGlyph(kL);
-  case 'M':
-    return MakeGlyph(kM, 1.16F);
-  case 'N':
-    return MakeGlyph(kN);
-  case 'O':
-    return MakeGlyph(kO);
-  case 'P':
-    return MakeGlyph(kP);
-  case 'Q':
-    return MakeGlyph(kQ);
-  case 'R':
-    return MakeGlyph(kR);
-  case 'S':
-    return MakeGlyph(kS);
-  case 'T':
-    return MakeGlyph(kT);
-  case 'U':
-    return MakeGlyph(kU);
-  case 'V':
-    return MakeGlyph(kV);
-  case 'W':
-    return MakeGlyph(kW, 1.18F);
-  case 'X':
-    return MakeGlyph(kX);
-  case 'Y':
-    return MakeGlyph(kY);
-  case 'Z':
-    return MakeGlyph(kZ);
-  case '0':
-    return MakeGlyph(k0);
-  case '1':
-    return MakeGlyph(k1, 0.8F);
-  case '2':
-    return MakeGlyph(k2);
-  case '3':
-    return MakeGlyph(k3);
-  case '4':
-    return MakeGlyph(k4);
-  case '5':
-    return MakeGlyph(k5);
-  case '6':
-    return MakeGlyph(k6);
-  case '7':
-    return MakeGlyph(k7);
-  case '8':
-    return MakeGlyph(k8);
-  case '9':
-    return MakeGlyph(k9);
-  case '-':
-    return MakeGlyph(kHyphen, 0.8F);
-  case '/':
-    return MakeGlyph(kSlash, 0.82F);
-  case '\\':
-    return MakeGlyph(kBackslash, 0.82F);
-  case '.':
-    return MakeGlyph(kPeriod, 0.48F);
-  case ',':
-    return MakeGlyph(kComma, 0.48F);
-  case ':':
-    return MakeGlyph(kColon, 0.5F);
-  case ';':
-    return MakeGlyph(kSemicolon, 0.5F);
-  case '\'':
-    return MakeGlyph(kApostrophe, 0.45F);
-  case '"':
-    return MakeGlyph(kQuote, 0.62F);
-  case '!':
-    return MakeGlyph(kExclamation, 0.5F);
-  case '?':
-    return MakeGlyph(kQuestion);
-  case '+':
-    return MakeGlyph(kPlus);
-  case '=':
-    return MakeGlyph(kEquals);
-  case '_':
-    return MakeGlyph(kUnderscore);
-  case '(':
-    return MakeGlyph(kLeftParen, 0.62F);
-  case ')':
-    return MakeGlyph(kRightParen, 0.62F);
-  case '[':
-    return MakeGlyph(kLeftBracket, 0.62F);
-  case ']':
-    return MakeGlyph(kRightBracket, 0.62F);
-  case '#':
-    return MakeGlyph(kHash);
-  case '&':
-    return MakeGlyph(kAmpersand);
-  case ' ':
-    return Glyph{.strokes = {}, .advance = 0.72F};
-  default:
-    return MakeGlyph(kQuestion);
+  case 'A': return MakeGlyph(kA);
+  case 'B': return MakeGlyph(kB);
+  case 'C': return MakeGlyph(kC);
+  case 'D': return MakeGlyph(kD);
+  case 'E': return MakeGlyph(kE);
+  case 'F': return MakeGlyph(kF);
+  case 'G': return MakeGlyph(kG);
+  case 'H': return MakeGlyph(kH);
+  case 'I': return MakeGlyph(kI, 0.72F);
+  case 'J': return MakeGlyph(kJ);
+  case 'K': return MakeGlyph(kK);
+  case 'L': return MakeGlyph(kL);
+  case 'M': return MakeGlyph(kM, 1.16F);
+  case 'N': return MakeGlyph(kN);
+  case 'O': return MakeGlyph(kO);
+  case 'P': return MakeGlyph(kP);
+  case 'Q': return MakeGlyph(kQ);
+  case 'R': return MakeGlyph(kR);
+  case 'S': return MakeGlyph(kS);
+  case 'T': return MakeGlyph(kT);
+  case 'U': return MakeGlyph(kU);
+  case 'V': return MakeGlyph(kV);
+  case 'W': return MakeGlyph(kW, 1.18F);
+  case 'X': return MakeGlyph(kX);
+  case 'Y': return MakeGlyph(kY);
+  case 'Z': return MakeGlyph(kZ);
+  case '0': return MakeGlyph(k0);
+  case '1': return MakeGlyph(k1, 0.8F);
+  case '2': return MakeGlyph(k2);
+  case '3': return MakeGlyph(k3);
+  case '4': return MakeGlyph(k4);
+  case '5': return MakeGlyph(k5);
+  case '6': return MakeGlyph(k6);
+  case '7': return MakeGlyph(k7);
+  case '8': return MakeGlyph(k8);
+  case '9': return MakeGlyph(k9);
+  case '-': return MakeGlyph(kHyphen, 0.8F);
+  case '/': return MakeGlyph(kSlash, 0.82F);
+  case '\\': return MakeGlyph(kBackslash, 0.82F);
+  case '.': return MakeGlyph(kPeriod, 0.48F);
+  case ',': return MakeGlyph(kComma, 0.48F);
+  case ':': return MakeGlyph(kColon, 0.5F);
+  case ';': return MakeGlyph(kSemicolon, 0.5F);
+  case '\'': return MakeGlyph(kApostrophe, 0.45F);
+  case '"': return MakeGlyph(kQuote, 0.62F);
+  case '!': return MakeGlyph(kExclamation, 0.5F);
+  case '?': return MakeGlyph(kQuestion);
+  case '+': return MakeGlyph(kPlus);
+  case '=': return MakeGlyph(kEquals);
+  case '_': return MakeGlyph(kUnderscore);
+  case '(': return MakeGlyph(kLeftParen, 0.62F);
+  case ')': return MakeGlyph(kRightParen, 0.62F);
+  case '[': return MakeGlyph(kLeftBracket, 0.62F);
+  case ']': return MakeGlyph(kRightBracket, 0.62F);
+  case '#': return MakeGlyph(kHash);
+  case '&': return MakeGlyph(kAmpersand);
+  case ' ': return Glyph{.strokes = {}, .advance = 0.72F};
+  default: return MakeGlyph(kQuestion);
   }
+}
+
+[[nodiscard]] std::uint8_t ClampByte(const float value) noexcept {
+  if (value <= 0.0F)
+    return 0U;
+  if (value >= 255.0F)
+    return 255U;
+  return static_cast<std::uint8_t>(value + 0.5F);
+}
+
+[[nodiscard]] Color WithAlpha(const Color color,
+                              const std::uint8_t alpha) noexcept {
+  return Color{color.red, color.green, color.blue, alpha};
+}
+
+[[nodiscard]] Color LerpColor(const Color a, const Color b,
+                              const float t) noexcept {
+  const float u = std::clamp(t, 0.0F, 1.0F);
+  return Color{
+      .red = ClampByte(static_cast<float>(a.red) +
+                       (static_cast<float>(b.red) - static_cast<float>(a.red)) *
+                           u),
+      .green = ClampByte(
+          static_cast<float>(a.green) +
+          (static_cast<float>(b.green) - static_cast<float>(a.green)) * u),
+      .blue = ClampByte(
+          static_cast<float>(a.blue) +
+          (static_cast<float>(b.blue) - static_cast<float>(a.blue)) * u),
+      .alpha = ClampByte(
+          static_cast<float>(a.alpha) +
+          (static_cast<float>(b.alpha) - static_cast<float>(a.alpha)) * u),
+  };
 }
 
 [[nodiscard]] std::uint8_t ChannelAt(const DebugImage &image,
@@ -392,6 +376,8 @@ void BlendPixel(DebugImage &image, const int x, const int y, const Color color,
       (static_cast<std::uint32_t>(color.alpha) * samples +
        kCoverageSamples / 2U) /
       kCoverageSamples;
+  if (effective_alpha == 0U)
+    return;
   const std::size_t offset = (static_cast<std::size_t>(y) * image.width +
                               static_cast<std::uint32_t>(x)) *
                              kChannelsPerPixel;
@@ -408,26 +394,81 @@ void BlendPixel(DebugImage &image, const int x, const int y, const Color color,
   image.rgba8_pixels[offset + 3U] = std::byte{255U};
 }
 
+void BlendPixelCoverage(DebugImage &image, const int x, const int y,
+                        const Color color, const float coverage) noexcept {
+  if (x < 0 || y < 0 || x >= static_cast<int>(image.width) ||
+      y >= static_cast<int>(image.height) || coverage <= 1.0e-4F)
+    return;
+  const std::uint32_t effective_alpha = static_cast<std::uint32_t>(
+      ClampByte(static_cast<float>(color.alpha) * std::clamp(coverage, 0.0F, 1.0F)));
+  if (effective_alpha == 0U)
+    return;
+  const std::size_t offset = (static_cast<std::size_t>(y) * image.width +
+                              static_cast<std::uint32_t>(x)) *
+                             kChannelsPerPixel;
+  const std::array source{color.red, color.green, color.blue};
+  for (std::size_t channel = 0; channel < source.size(); ++channel) {
+    const std::uint32_t destination = ChannelAt(image, offset + channel);
+    const std::uint32_t blended =
+        (static_cast<std::uint32_t>(source[channel]) * effective_alpha +
+         destination * (255U - effective_alpha) + 127U) /
+        255U;
+    image.rgba8_pixels[offset + channel] =
+        std::byte{static_cast<std::uint8_t>(blended)};
+  }
+  image.rgba8_pixels[offset + 3U] = std::byte{255U};
+}
+
+// Deep-navy IPCA atmospheric backdrop with off-center radial spotlight,
+// tactical blueprint grid, subtle scanlines, and soft edge vignette.
 void FillBackground(DebugImage &image) noexcept {
+  const float fw = static_cast<float>(image.width);
+  const float fh = static_cast<float>(image.height);
+  const float spot_x = fw * 0.30F;
+  const float spot_y = fh * 0.44F;
+  const float inv_spot_rx = 1.0F / (fw * 0.56F);
+  const float inv_spot_ry = 1.0F / (fh * 0.62F);
+  const float inv_hw = 2.0F / fw;
+  const float inv_hh = 2.0F / fh;
+
   for (std::uint32_t y = 0; y < image.height; ++y) {
+    const float fy = static_cast<float>(y) + 0.5F;
+    const float sy = (fy - spot_y) * inv_spot_ry;
+    const float sy2 = sy * sy;
+    const float ny = fy * inv_hh - 1.0F;
+    const float ny2 = ny * ny;
+    const bool scanline = (y % 3U) == 0U;
+    const bool major_y = (y % 96U) == 0U;
+    const bool minor_y = (y % 48U) == 0U;
+    const float vert = fy / fh;
+
     for (std::uint32_t x = 0; x < image.width; ++x) {
-      const std::uint32_t edge_x = std::min(x, image.width - 1U - x);
-      const std::uint32_t edge_y = std::min(y, image.height - 1U - y);
-      const std::uint32_t edge = std::min(edge_x, edge_y);
-      const std::uint32_t vignette = edge < 120U ? (120U - edge) / 24U : 0U;
-      const bool major_grid = x % 96U == 0U || y % 96U == 0U;
-      const bool minor_grid = x % 48U == 0U || y % 48U == 0U;
-      const std::uint32_t grid = major_grid ? 4U : (minor_grid ? 2U : 0U);
-      const std::uint32_t vertical = y * 5U / image.height;
-      SetOpaquePixel(
-          image, x, y,
-          Color{
-              .red = static_cast<std::uint8_t>(5U + vertical + grid),
-              .green = static_cast<std::uint8_t>(13U + vertical + grid -
-                                                 std::min(grid, vignette)),
-              .blue = static_cast<std::uint8_t>(19U + vertical + 2U * grid -
-                                                std::min(2U * grid, vignette)),
-          });
+      const float fx = static_cast<float>(x) + 0.5F;
+      const float sx = (fx - spot_x) * inv_spot_rx;
+      const float spot = std::max(0.0F, 1.0F - (sx * sx + sy2));
+      const float glow = spot * spot;
+
+      const float nx = fx * inv_hw - 1.0F;
+      const float vig = std::clamp(0.42F * (nx * nx + ny2), 0.0F, 0.55F);
+
+      const bool major_grid = major_y || (x % 96U) == 0U;
+      const bool minor_grid = minor_y || (x % 48U) == 0U;
+      const float grid_add = major_grid ? 6.0F : (minor_grid ? 2.5F : 0.0F);
+      const float scan_mul = scanline ? 0.90F : 1.0F;
+
+      const float r = ((5.0F + vert * 3.0F + glow * 11.0F + grid_add * 0.6F) *
+                       (1.0F - vig)) *
+                      scan_mul;
+      const float g = ((12.0F + vert * 5.0F + glow * 26.0F + grid_add * 1.1F) *
+                       (1.0F - vig)) *
+                      scan_mul;
+      const float b = ((23.0F + vert * 9.0F + glow * 44.0F + grid_add * 1.8F) *
+                       (1.0F - vig)) *
+                      scan_mul;
+      SetOpaquePixel(image, x, y,
+                     Color{.red = ClampByte(r),
+                           .green = ClampByte(g),
+                           .blue = ClampByte(b)});
     }
   }
 }
@@ -450,14 +491,106 @@ void FillRect(DebugImage &image, const int x, const int y, const int width,
   }
 }
 
-void StrokeRect(DebugImage &image, const int x, const int y, const int width,
-                const int height, const Color color) noexcept {
-  if (width <= 1 || height <= 1)
+void FillRoundedRect(DebugImage &image, const float x, const float y,
+                     const float width, const float height, const float radius,
+                     const Color fill_color,
+                     const Color border_color = Color{0U, 0U, 0U, 0U},
+                     const float border_width = 0.0F) noexcept {
+  if (width <= 0.0F || height <= 0.0F)
     return;
-  FillRect(image, x, y, width, 1, color);
-  FillRect(image, x, y + height - 1, width, 1, color);
-  FillRect(image, x, y, 1, height, color);
-  FillRect(image, x + width - 1, y, 1, height, color);
+  const float hw = width * 0.5F;
+  const float hh = height * 0.5F;
+  const float r = std::clamp(radius, 0.0F, std::min(hw, hh));
+  const float cx = x + hw;
+  const float cy = y + hh;
+  const float qx_base = hw - r;
+  const float qy_base = hh - r;
+
+  const int min_x = std::max(0, static_cast<int>(std::floor(x - 1.5F)));
+  const int min_y = std::max(0, static_cast<int>(std::floor(y - 1.5F)));
+  const int max_x = std::min(static_cast<int>(image.width) - 1,
+                             static_cast<int>(std::ceil(x + width + 1.5F)));
+  const int max_y = std::min(static_cast<int>(image.height) - 1,
+                             static_cast<int>(std::ceil(y + height + 1.5F)));
+
+  for (int py = min_y; py <= max_y; ++py) {
+    const float dy = std::fabs((static_cast<float>(py) + 0.5F) - cy) - qy_base;
+    for (int px = min_x; px <= max_x; ++px) {
+      const float dx =
+          std::fabs((static_cast<float>(px) + 0.5F) - cx) - qx_base;
+      const float out_dx = std::max(dx, 0.0F);
+      const float out_dy = std::max(dy, 0.0F);
+      const float dist = std::sqrt(out_dx * out_dx + out_dy * out_dy) +
+                         std::min(std::max(dx, dy), 0.0F) - r;
+      const float outer_cov = std::clamp(0.5F - dist, 0.0F, 1.0F);
+      if (outer_cov <= 0.0F)
+        continue;
+      if (fill_color.alpha > 0U)
+        BlendPixelCoverage(image, px, py, fill_color, outer_cov);
+      if (border_width > 0.0F && border_color.alpha > 0U) {
+        const float inner_cov =
+            std::clamp(0.5F - (dist + border_width), 0.0F, 1.0F);
+        const float ring_cov = std::max(0.0F, outer_cov - inner_cov);
+        if (ring_cov > 0.0F)
+          BlendPixelCoverage(image, px, py, border_color, ring_cov);
+      }
+    }
+  }
+}
+
+void DrawCircleRing(DebugImage &image, const float cx, const float cy,
+                    const float radius, const float stroke_width,
+                    const Color core_color,
+                    const Color glow_color = Color{0U, 0U, 0U, 0U},
+                    const float glow_radius = 0.0F) noexcept {
+  if (radius <= 0.0F)
+    return;
+  const float half_stroke = std::max(0.45F, stroke_width * 0.5F);
+  const float extent = radius + half_stroke + std::max(0.0F, glow_radius) + 1.5F;
+  const int min_x = std::max(0, static_cast<int>(std::floor(cx - extent)));
+  const int min_y = std::max(0, static_cast<int>(std::floor(cy - extent)));
+  const int max_x = std::min(static_cast<int>(image.width) - 1,
+                             static_cast<int>(std::ceil(cx + extent)));
+  const int max_y = std::min(static_cast<int>(image.height) - 1,
+                             static_cast<int>(std::ceil(cy + extent)));
+  for (int py = min_y; py <= max_y; ++py) {
+    const float dy = (static_cast<float>(py) + 0.5F) - cy;
+    for (int px = min_x; px <= max_x; ++px) {
+      const float dx = (static_cast<float>(px) + 0.5F) - cx;
+      const float ring_dist = std::fabs(std::sqrt(dx * dx + dy * dy) - radius);
+      if (glow_radius > 0.0F && glow_color.alpha > 0U &&
+          ring_dist < half_stroke + glow_radius) {
+        const float g =
+            1.0F - std::clamp((ring_dist - half_stroke) / glow_radius, 0.0F, 1.0F);
+        BlendPixelCoverage(image, px, py, glow_color, g * g);
+      }
+      const float cov = std::clamp(half_stroke + 0.55F - ring_dist, 0.0F, 1.0F);
+      if (cov > 0.0F)
+        BlendPixelCoverage(image, px, py, core_color, cov);
+    }
+  }
+}
+
+void DrawFilledCircle(DebugImage &image, const float cx, const float cy,
+                      const float radius, const Color color) noexcept {
+  if (radius <= 0.0F || color.alpha == 0U)
+    return;
+  const int min_x = std::max(0, static_cast<int>(std::floor(cx - radius - 1.5F)));
+  const int min_y = std::max(0, static_cast<int>(std::floor(cy - radius - 1.5F)));
+  const int max_x = std::min(static_cast<int>(image.width) - 1,
+                             static_cast<int>(std::ceil(cx + radius + 1.5F)));
+  const int max_y = std::min(static_cast<int>(image.height) - 1,
+                             static_cast<int>(std::ceil(cy + radius + 1.5F)));
+  for (int py = min_y; py <= max_y; ++py) {
+    const float dy = (static_cast<float>(py) + 0.5F) - cy;
+    for (int px = min_x; px <= max_x; ++px) {
+      const float dx = (static_cast<float>(px) + 0.5F) - cx;
+      const float dist = std::sqrt(dx * dx + dy * dy) - radius;
+      const float cov = std::clamp(0.5F - dist, 0.0F, 1.0F);
+      if (cov > 0.0F)
+        BlendPixelCoverage(image, px, py, color, cov);
+    }
+  }
 }
 
 [[nodiscard]] float SegmentDistanceSquared(const float x, const float y,
@@ -520,11 +653,137 @@ void DrawAntialiasedStroke(DebugImage &image, const float x0, const float y0,
   }
 }
 
+void DrawGlowingLine(DebugImage &image, const float x0, const float y0,
+                     const float x1, const float y1, const float thickness,
+                     const Color color,
+                     const Color glow_color = Color{0U, 0U, 0U, 0U},
+                     const float glow_radius = 0.0F) noexcept {
+  const float half_w = std::max(0.45F, thickness * 0.5F);
+  const float pad = half_w + std::max(0.0F, glow_radius) + 1.5F;
+  const int min_x = std::max(0, static_cast<int>(std::floor(std::min(x0, x1) - pad)));
+  const int min_y = std::max(0, static_cast<int>(std::floor(std::min(y0, y1) - pad)));
+  const int max_x = std::min(static_cast<int>(image.width) - 1,
+                             static_cast<int>(std::ceil(std::max(x0, x1) + pad)));
+  const int max_y = std::min(static_cast<int>(image.height) - 1,
+                             static_cast<int>(std::ceil(std::max(y0, y1) + pad)));
+  for (int py = min_y; py <= max_y; ++py) {
+    const float fy = static_cast<float>(py) + 0.5F;
+    for (int px = min_x; px <= max_x; ++px) {
+      const float fx = static_cast<float>(px) + 0.5F;
+      const float d = std::sqrt(SegmentDistanceSquared(fx, fy, x0, y0, x1, y1));
+      if (glow_radius > 0.0F && glow_color.alpha > 0U &&
+          d < half_w + glow_radius) {
+        const float g = 1.0F - std::clamp((d - half_w) / glow_radius, 0.0F, 1.0F);
+        BlendPixelCoverage(image, px, py, glow_color, g * g);
+      }
+      const float cov = std::clamp(half_w + 0.55F - d, 0.0F, 1.0F);
+      if (cov > 0.0F)
+        BlendPixelCoverage(image, px, py, color, cov);
+    }
+  }
+}
+
+void DrawCornerBrackets(DebugImage &image, const float x, const float y,
+                        const float width, const float height, const float leg,
+                        const Color color, const Color glow_color,
+                        const float stroke_w = 1.8F) noexcept {
+  const float l = std::min(leg, std::min(width * 0.4F, height * 0.4F));
+  const float x1 = x + width;
+  const float y1 = y + height;
+  DrawGlowingLine(image, x, y, x + l, y, stroke_w, color, glow_color, 2.4F);
+  DrawGlowingLine(image, x, y, x, y + l, stroke_w, color, glow_color, 2.4F);
+  DrawGlowingLine(image, x1, y, x1 - l, y, stroke_w, color, glow_color, 2.4F);
+  DrawGlowingLine(image, x1, y, x1, y + l, stroke_w, color, glow_color, 2.4F);
+  DrawGlowingLine(image, x, y1, x + l, y1, stroke_w, color, glow_color, 2.4F);
+  DrawGlowingLine(image, x, y1, x, y1 - l, stroke_w, color, glow_color, 2.4F);
+  DrawGlowingLine(image, x1, y1, x1 - l, y1, stroke_w, color, glow_color, 2.4F);
+  DrawGlowingLine(image, x1, y1, x1, y1 - l, stroke_w, color, glow_color, 2.4F);
+}
+
+// Translucent slate-navy glass card with glowing cyan header hairline and corner brackets.
+void DrawIpcaGlassPanel(DebugImage &image, const float x, const float y,
+                        const float width, const float height,
+                        const bool with_brackets = true) noexcept {
+  FillRoundedRect(image, x + 3.0F, y + 4.0F, width, height, 6.0F,
+                  WithAlpha(kShadow, 95U));
+  FillRoundedRect(image, x, y, width, height, 5.0F, kPanelGlass, kPanelEdge, 1.3F);
+  DrawGlowingLine(image, x + 6.0F, y + 1.5F, x + width - 6.0F, y + 1.5F, 1.5F,
+                  kElectricBlue, kElectricGlow, 2.2F);
+  if (with_brackets) {
+    DrawCornerBrackets(image, x - 1.5F, y - 1.5F, width + 3.0F, height + 3.0F,
+                       14.0F, kCyanBright, kElectricGlow, 1.6F);
+  }
+}
+
+// Vector IPCA radar / tactical globe wireframe motif (clean-room geometric emblem).
+void DrawTacticalGlobeRadar(DebugImage &image, const float cx, const float cy,
+                            const float radius, const bool full_detail) noexcept {
+  DrawFilledCircle(image, cx, cy, radius, Color{7U, 16U, 30U, 190U});
+  DrawCircleRing(image, cx, cy, radius, 2.0F, kElectricBlue, kElectricGlow, 4.2F);
+  DrawCircleRing(image, cx, cy, radius * 0.68F, 1.0F, WithAlpha(kElectricBlue, 130U));
+  DrawCircleRing(image, cx, cy, radius * 0.35F, 0.9F, WithAlpha(kIceFaint, 140U));
+
+  // Crosshair axes and cardinal rim ticks.
+  DrawGlowingLine(image, cx - radius + 4.0F, cy, cx + radius - 4.0F, cy, 0.9F,
+                  WithAlpha(kElectricBlue, 105U));
+  DrawGlowingLine(image, cx, cy - radius + 4.0F, cx, cy + radius - 4.0F, 0.9F,
+                  WithAlpha(kElectricBlue, 105U));
+  DrawGlowingLine(image, cx, cy - radius - 5.0F, cx, cy - radius + 7.0F, 1.6F,
+                  kCyanBright, kElectricGlow, 1.8F);
+  DrawGlowingLine(image, cx, cy + radius - 7.0F, cx, cy + radius + 5.0F, 1.6F,
+                  kCyanBright, kElectricGlow, 1.8F);
+  DrawGlowingLine(image, cx - radius - 5.0F, cy, cx - radius + 7.0F, cy, 1.6F,
+                  kCyanBright, kElectricGlow, 1.8F);
+  DrawGlowingLine(image, cx + radius - 7.0F, cy, cx + radius + 5.0F, cy, 1.6F,
+                  kCyanBright, kElectricGlow, 1.8F);
+
+  if (full_detail) {
+    // Faceted latitude arcs + longitude meridians for the IPCA global comms motif.
+    constexpr int kSegments = 20;
+    const std::array<float, 2> lon_scales{0.36F, 0.72F};
+    for (const float scale : lon_scales) {
+      for (int i = 0; i < kSegments; ++i) {
+        const float a0 = (static_cast<float>(i) / kSegments) * 2.0F * kPi;
+        const float a1 = (static_cast<float>(i + 1) / kSegments) * 2.0F * kPi;
+        DrawGlowingLine(image, cx + std::cos(a0) * radius * scale,
+                        cy + std::sin(a0) * radius * 0.96F,
+                        cx + std::cos(a1) * radius * scale,
+                        cy + std::sin(a1) * radius * 0.96F, 0.85F,
+                        WithAlpha(kCyanBright, 78U));
+      }
+    }
+    const std::array<float, 2> lat_offsets{-0.46F, 0.46F};
+    for (const float off : lat_offsets) {
+      const float y_lat = cy + radius * off;
+      const float half_chord = radius * std::sqrt(std::max(0.0F, 1.0F - off * off));
+      DrawGlowingLine(image, cx - half_chord + 2.0F, y_lat,
+                      cx + half_chord - 2.0F, y_lat, 0.85F,
+                      WithAlpha(kCyanBright, 78U));
+    }
+
+    // Radar sweep beam + warm amber operational beacons.
+    DrawGlowingLine(image, cx, cy, cx + radius * 0.64F, cy - radius * 0.68F,
+                    1.5F, kCyanBright, kElectricGlow, 2.8F);
+    DrawFilledCircle(image, cx + radius * 0.44F, cy - radius * 0.36F, 3.6F, kAmber);
+    DrawCircleRing(image, cx + radius * 0.44F, cy - radius * 0.36F, 7.5F, 1.0F,
+                   WithAlpha(kAmber, 165U));
+    DrawFilledCircle(image, cx - radius * 0.42F, cy + radius * 0.28F, 2.8F, kGreenOk);
+    DrawFilledCircle(image, cx + radius * 0.16F, cy + radius * 0.52F, 2.6F, kCyanBright);
+  } else {
+    // Compact radar sweep + amber target lock pip.
+    DrawGlowingLine(image, cx, cy, cx + radius * 0.62F, cy - radius * 0.62F,
+                    1.3F, kCyanBright, kElectricGlow, 2.2F);
+    DrawFilledCircle(image, cx + radius * 0.36F, cy - radius * 0.28F, 3.0F, kAmber);
+    DrawFilledCircle(image, cx, cy, 2.2F, kCyanBright);
+  }
+}
+
 struct TextStyle {
   float height = 16.0F;
   float stroke_radius = 0.75F;
   float tracking = 0.1F;
-  Color color = kIce;
+  Color color = kInk;
+  bool shadow = false;
 };
 
 [[nodiscard]] float GlyphWidth(const TextStyle &style) noexcept {
@@ -546,6 +805,23 @@ struct TextStyle {
 
 void DrawText(DebugImage &image, const std::string_view text, const float x,
               const float y, const TextStyle &style) noexcept {
+  if (style.shadow) {
+    float shadow_cursor = x + 1.5F;
+    const float glyph_width = GlyphWidth(style);
+    for (const char character : text) {
+      const Glyph glyph = FindGlyph(character);
+      for (const Stroke &stroke : glyph.strokes) {
+        DrawAntialiasedStroke(
+            image, shadow_cursor + stroke.x0 * glyph_width,
+            y + 1.5F + stroke.y0 * style.height,
+            shadow_cursor + stroke.x1 * glyph_width,
+            y + 1.5F + stroke.y1 * style.height,
+            style.stroke_radius + 0.15F, kShadow);
+      }
+      shadow_cursor +=
+          glyph_width * glyph.advance + style.height * style.tracking;
+    }
+  }
   float cursor = x;
   const float glyph_width = GlyphWidth(style);
   for (const char character : text) {
@@ -566,60 +842,88 @@ void DrawCenteredText(DebugImage &image, const std::string_view text,
   DrawText(image, text, center_x - MeasureText(text, style) * 0.5F, y, style);
 }
 
-void DrawCornerMarks(DebugImage &image) noexcept {
-  constexpr Color marks{57U, 98U, 110U, 145U};
-  FillRect(image, 48, 44, 72, 1, marks);
-  FillRect(image, 48, 44, 1, 28, marks);
-  FillRect(image, 840, 44, 72, 1, marks);
-  FillRect(image, 911, 44, 1, 28, marks);
-  FillRect(image, 48, 468, 1, 28, marks);
-  FillRect(image, 48, 495, 72, 1, marks);
-  FillRect(image, 911, 468, 1, 28, marks);
-  FillRect(image, 840, 495, 72, 1, marks);
-}
-
 void DrawChrome(DebugImage &image, const std::string_view section,
                 const std::string_view index) noexcept {
-  DrawCornerMarks(image);
-  FillRect(image, 72, 52, 816, 1, Color{58U, 91U, 99U, 125U});
-  DrawText(image, "AGENCY / SECURE OPERATIONS TERMINAL", 72.0F, 68.0F,
-           TextStyle{.height = 12.0F,
+  // Outer IPCA frame corner brackets.
+  DrawCornerBrackets(image, 36.0F, 30.0F, 888.0F, 480.0F, 28.0F,
+                     kCyanBright, kElectricGlow, 1.8F);
+
+  // Glowing IPCA header banner bar (48..912, y=38..98).
+  for (int py = 38; py < 98; ++py) {
+    const float v = static_cast<float>(py - 38) / 60.0F;
+    const Color band = LerpColor(Color{16U, 42U, 78U, 224U},
+                                 Color{9U, 20U, 38U, 210U}, v);
+    FillRect(image, 48, py, 864, 1, band);
+  }
+  DrawGlowingLine(image, 48.0F, 39.0F, 912.0F, 39.0F, 1.5F, kElectricBlue,
+                  kElectricGlow, 2.2F);
+  DrawGlowingLine(image, 48.0F, 97.5F, 912.0F, 97.5F, 1.6F, kElectricBlue,
+                  kElectricGlow, 2.4F);
+  DrawGlowingLine(image, 62.0F, 48.0F, 62.0F, 88.0F, 3.2F, kCyanBright,
+                  kElectricGlow, 2.4F);
+
+  DrawText(image, "IPCA // SECURE OPERATIONS TERMINAL", 76.0F, 50.0F,
+           TextStyle{.height = 11.5F,
                      .stroke_radius = 0.62F,
                      .tracking = 0.16F,
-                     .color = kIceDim});
-  DrawText(image, section, 72.0F, 91.0F,
+                     .color = kCyanBright});
+  DrawText(image, section, 76.0F, 72.0F,
            TextStyle{.height = 13.0F,
-                     .stroke_radius = 0.7F,
+                     .stroke_radius = 0.72F,
                      .tracking = 0.14F,
-                     .color = kIce});
-  const TextStyle index_style{.height = 12.0F,
-                              .stroke_radius = 0.62F,
-                              .tracking = 0.12F,
-                              .color = kIceDim};
-  DrawText(image, index, 888.0F - MeasureText(index, index_style), 68.0F,
-           index_style);
-  FillRect(image, 72, 475, 816, 1, Color{58U, 91U, 99U, 110U});
+                     .color = kInk,
+                     .shadow = true});
+
+  // Right-side glowing screen index badge pill.
+  FillRoundedRect(image, 796.0F, 52.0F, 100.0F, 32.0F, 4.0F, kPanelInset,
+                  kElectricBlue, 1.2F);
+  DrawCenteredText(image, index, 846.0F, 61.5F,
+                   TextStyle{.height = 12.5F,
+                             .stroke_radius = 0.72F,
+                             .tracking = 0.14F,
+                             .color = kAmber});
+
+  // Bottom footer separator rule.
+  DrawGlowingLine(image, 48.0F, 474.0F, 912.0F, 474.0F, 1.2F,
+                  WithAlpha(kElectricBlue, 190U), kElectricGlow, 1.6F);
 }
 
 void DrawMenuRow(DebugImage &image, const std::string_view label, const int x,
                  const int y, const int width, const bool selected) noexcept {
+  constexpr int kRowH = 42;
+  const float fx = static_cast<float>(x);
+  const float fy = static_cast<float>(y);
+  const float fw = static_cast<float>(width);
+  const float fh = static_cast<float>(kRowH);
+
   if (selected) {
-    FillRect(image, x, y, width, 38, Color{30U, 39U, 38U, 178U});
-    FillRect(image, x, y, 3, 38, kAmber);
-    FillRect(image, x + 14, y + 37, width - 14, 1, kAmberDim);
+    FillRoundedRect(image, fx, fy, fw, fh, 3.5F, kRowSelected,
+                    WithAlpha(kElectricBlue, 215U), 1.2F);
+    // Subtle midline electric-blue glow flare across selected row.
+    FillRect(image, x + 6, y + kRowH / 2, width - 12, 1,
+             WithAlpha(kElectricBlue, 60U));
+    // Warm amber vertical active bar + glowing cyan '[' ']' selection brackets.
+    FillRect(image, x + 2, y + 4, 4, kRowH - 8, kAmber);
+    DrawCornerBrackets(image, fx + 1.0F, fy + 1.0F, fw - 2.0F, fh - 2.0F, 11.0F,
+                       kCyanBright, kElectricGlow, 1.7F);
+    FillRect(image, x + 12, y + kRowH - 2, width - 24, 1, kAmberDim);
   } else {
-    FillRect(image, x + 14, y + 37, width - 14, 1, Color{39U, 64U, 72U, 115U});
+    FillRoundedRect(image, fx, fy, fw, fh, 3.5F, kRowBg,
+                    WithAlpha(kPanelEdge, 155U), 1.0F);
+    FillRect(image, x + 2, y + 7, 2, kRowH - 14, WithAlpha(kElectricBlue, 150U));
   }
-  DrawText(image, label, static_cast<float>(x + 22), static_cast<float>(y + 8),
-           TextStyle{.height = 20.0F,
-                     .stroke_radius = 0.9F,
+
+  DrawText(image, label, static_cast<float>(x + 22), static_cast<float>(y + 11),
+           TextStyle{.height = 19.0F,
+                     .stroke_radius = 0.92F,
                      .tracking = 0.12F,
-                     .color = selected ? kAmber : kIce});
+                     .color = selected ? kAmber : kInk,
+                     .shadow = true});
 }
 
 void DrawHelp(DebugImage &image, const std::string_view help) noexcept {
-  DrawCenteredText(image, help, 480.0F, 493.0F,
-                   TextStyle{.height = 12.0F,
+  DrawCenteredText(image, help, 480.0F, 488.0F,
+                   TextStyle{.height = 11.5F,
                              .stroke_radius = 0.62F,
                              .tracking = 0.13F,
                              .color = kIceDim});
@@ -628,136 +932,193 @@ void DrawHelp(DebugImage &image, const std::string_view help) noexcept {
 void DrawTitleScreen(DebugImage &image,
                      const TacticalMenuImageModel &model) noexcept {
   DrawChrome(image, "SECURE ACCESS", "01 / 04");
-  DrawText(image, "SYPHON FILTER", 92.0F, 148.0F,
+
+  // Left hero title block.
+  DrawText(image, "SYPHON FILTER", 76.0F, 126.0F,
            TextStyle{.height = 34.0F,
-                     .stroke_radius = 1.35F,
-                     .tracking = 0.14F,
-                     .color = kIce});
-  DrawText(image, "THE OMEGA STRAIN", 94.0F, 193.0F,
-           TextStyle{.height = 13.0F,
-                     .stroke_radius = 0.68F,
-                     .tracking = 0.19F,
+                     .stroke_radius = 1.4F,
+                     .tracking = 0.13F,
+                     .color = kInk,
+                     .shadow = true});
+  DrawText(image, "THE OMEGA STRAIN", 78.0F, 174.0F,
+           TextStyle{.height = 13.5F,
+                     .stroke_radius = 0.72F,
+                     .tracking = 0.2F,
+                     .color = kCyanBright});
+  DrawGlowingLine(image, 76.0F, 198.0F, 444.0F, 198.0F, 1.3F, kElectricBlue,
+                  kElectricGlow, 2.0F);
+
+  // Decorative IPCA tactical globe/radar emblem (clean-room geometric motif).
+  DrawTacticalGlobeRadar(image, 260.0F, 308.0F, 88.0F, true);
+
+  // Bottom-left encrypted uplink status strip.
+  FillRoundedRect(image, 76.0F, 412.0F, 368.0F, 36.0F, 4.0F, kPanelGlass,
+                  kPanelEdge, 1.1F);
+  FillRect(image, 76, 417, 3, 26, kGreenOk);
+  DrawFilledCircle(image, 96.0F, 430.0F, 4.0F, kAmber);
+  DrawText(image, "LINK STATUS: READY // ENCRYPTED", 110.0F, 424.0F,
+           TextStyle{.height = 11.0F,
+                     .stroke_radius = 0.62F,
+                     .tracking = 0.13F,
                      .color = kIceDim});
 
-  // Abstract signal plot: decorative, deliberately sparse, and unrelated to
-  // retail data.
-  constexpr std::array plot{
-      std::array{112.0F, 310.0F}, std::array{153.0F, 278.0F},
-      std::array{198.0F, 332.0F}, std::array{246.0F, 257.0F},
-      std::array{291.0F, 296.0F}, std::array{344.0F, 229.0F},
-      std::array{398.0F, 282.0F}};
-  for (std::size_t index = 1U; index < plot.size(); ++index) {
-    DrawAntialiasedStroke(image, plot[index - 1U][0], plot[index - 1U][1],
-                          plot[index][0], plot[index][1], 0.72F, kIceFaint);
-  }
-  FillRect(image, 94, 354, 306, 1, Color{47U, 76U, 85U, 120U});
-  DrawText(image, "LINK STATUS: READY", 94.0F, 369.0F,
-           TextStyle{.height = 12.0F,
-                     .stroke_radius = 0.62F,
-                     .tracking = 0.14F,
-                     .color = kIceDim});
+  // Right-column IPCA glass command deck.
+  DrawIpcaGlassPanel(image, 508.0F, 128.0F, 376.0F, 320.0F, true);
+  DrawText(image, "OPERATIVE ACCESS", 534.0F, 148.0F,
+           TextStyle{.height = 11.5F,
+                     .stroke_radius = 0.64F,
+                     .tracking = 0.17F,
+                     .color = kCyanBright});
+  DrawGlowingLine(image, 534.0F, 170.0F, 858.0F, 170.0F, 1.0F,
+                  WithAlpha(kPanelEdge, 185U));
 
   constexpr std::array<std::string_view, 3> rows{"CREATE AGENT", "LOAD AGENT",
                                                  "QUIT"};
   for (std::size_t index = 0U; index < rows.size(); ++index) {
-    DrawMenuRow(image, rows[index], 548, 187 + static_cast<int>(index) * 58,
-                314, model.selected_row == index);
+    DrawMenuRow(image, rows[index], 534, 190 + static_cast<int>(index) * 62,
+                324, model.selected_row == index);
   }
+  DrawText(image, "IPCA CLEARANCE LEVEL 4", 534.0F, 414.0F,
+           TextStyle{.height = 10.0F,
+                     .stroke_radius = 0.56F,
+                     .tracking = 0.15F,
+                     .color = kIceDim});
+
   DrawHelp(image, "ARROWS / W S  NAVIGATE     ENTER / CLICK  SELECT");
 }
 
 void DrawCreateAgentScreen(DebugImage &image,
                            const TacticalMenuImageModel &model) noexcept {
   DrawChrome(image, "FIELD OPERATIVE REGISTRATION", "02 / 04");
-  DrawText(image, "CREATE AGENT", 90.0F, 137.0F,
-           TextStyle{.height = 32.0F,
-                     .stroke_radius = 1.25F,
+  DrawText(image, "CREATE AGENT", 76.0F, 122.0F,
+           TextStyle{.height = 30.0F,
+                     .stroke_radius = 1.3F,
                      .tracking = 0.14F,
-                     .color = kIce});
+                     .color = kInk,
+                     .shadow = true});
+  DrawText(image, "NEW FIELD OPERATIVE DOSSIER", 78.0F, 162.0F,
+           TextStyle{.height = 11.5F,
+                     .stroke_radius = 0.62F,
+                     .tracking = 0.16F,
+                     .color = kCyanBright});
+  DrawTacticalGlobeRadar(image, 842.0F, 146.0F, 32.0F, false);
 
   if (model.create_agent_presentation ==
       CreateAgentPresentation::Confirmation) {
-    FillRect(image, 205, 217, 550, 178, kPanel);
-    StrokeRect(image, 205, 217, 550, 178, kPanelEdge);
-    DrawCenteredText(image, "CONFIRM AGENT", 480.0F, 246.0F,
+    DrawIpcaGlassPanel(image, 174.0F, 196.0F, 612.0F, 224.0F, true);
+    DrawCenteredText(image, "CONFIRM OPERATIVE REGISTRATION", 480.0F, 218.0F,
+                     TextStyle{.height = 13.0F,
+                               .stroke_radius = 0.72F,
+                               .tracking = 0.16F,
+                               .color = kCyanBright});
+
+    FillRoundedRect(image, 232.0F, 250.0F, 496.0F, 58.0F, 4.0F, kPanelInset,
+                    WithAlpha(kAmber, 210U), 1.3F);
+    DrawCenteredText(image, model.agent_name, 480.0F, 267.0F,
                      TextStyle{.height = 23.0F,
-                               .stroke_radius = 1.0F,
+                               .stroke_radius = 1.05F,
                                .tracking = 0.14F,
-                               .color = kIce});
-    DrawCenteredText(image, model.agent_name, 480.0F, 292.0F,
-                     TextStyle{.height = 20.0F,
-                               .stroke_radius = 0.9F,
-                               .tracking = 0.14F,
-                               .color = kAmber});
-    DrawMenuRow(image, "CREATE AGENT", 286, 338, 186, model.selected_row == 0U);
-    DrawMenuRow(image, "RETURN", 488, 338, 186, model.selected_row == 1U);
+                               .color = kAmber,
+                               .shadow = true});
+
+    DrawMenuRow(image, "CREATE AGENT", 232, 340, 234, model.selected_row == 0U);
+    DrawMenuRow(image, "RETURN", 494, 340, 234, model.selected_row == 1U);
     DrawHelp(image, "ENTER / CLICK  CONFIRM     ESC  RETURN");
     return;
   }
 
-  FillRect(image, 90, 211, 780, 112, kPanel);
-  StrokeRect(image, 90, 211, 780, 112, kPanelEdge);
-  DrawText(image, "CALLSIGN", 116.0F, 232.0F,
-           TextStyle{.height = 12.0F,
+  DrawIpcaGlassPanel(image, 76.0F, 196.0F, 808.0F, 134.0F, true);
+  DrawText(image, "OPERATIVE CALLSIGN", 104.0F, 216.0F,
+           TextStyle{.height = 11.5F,
                      .stroke_radius = 0.62F,
                      .tracking = 0.17F,
-                     .color = kIceDim});
+                     .color = kCyanBright});
   const bool empty =
       model.create_agent_presentation == CreateAgentPresentation::Empty;
-  DrawText(image, empty ? "ENTER AGENT NAME" : model.agent_name, 116.0F, 267.0F,
+
+  // Status pill on top-right of callsign card.
+  FillRoundedRect(image, 672.0F, 210.0F, 184.0F, 24.0F, 3.0F, kPanelInset,
+                  empty ? kAmberDim : kGreenOk, 1.1F);
+  DrawCenteredText(image, empty ? "AWAITING INPUT" : "CALLSIGN READY", 764.0F,
+                   217.0F,
+                   TextStyle{.height = 10.0F,
+                             .stroke_radius = 0.62F,
+                             .tracking = 0.14F,
+                             .color = empty ? kAmber : kGreenOk});
+
+  // Recessed callsign input field.
+  FillRoundedRect(image, 104.0F, 246.0F, 752.0F, 58.0F, 4.0F, kPanelInset,
+                  empty ? kElectricBlue : kAmberDim, 1.2F);
+  DrawText(image, empty ? "ENTER AGENT NAME" : model.agent_name, 128.0F, 264.0F,
            TextStyle{.height = 22.0F,
-                     .stroke_radius = 0.95F,
+                     .stroke_radius = 0.98F,
                      .tracking = 0.13F,
-                     .color = empty ? kIceDim : kIce});
-  FillRect(image, 116, 302, 708, 1, empty ? kIceFaint : kAmberDim);
+                     .color = empty ? kIceDim : kInk,
+                     .shadow = !empty});
   if (empty) {
-    FillRect(image, 116, 267, 2, 27, kAmber);
+    FillRect(image, 118, 261, 3, 28, kAmber);
     DrawHelp(image, "TYPE TO NAME AGENT     ENTER  CONTINUE     ESC  RETURN");
     return;
   }
 
-  DrawMenuRow(image, "CONTINUE", 265, 364, 210, model.selected_row == 0U);
-  DrawMenuRow(image, "BACK", 491, 364, 210, model.selected_row == 1U);
+  DrawMenuRow(image, "CONTINUE", 232, 364, 232, model.selected_row == 0U);
+  DrawMenuRow(image, "BACK", 496, 364, 232, model.selected_row == 1U);
   DrawHelp(image, "ARROWS / W S  NAVIGATE     ENTER / CLICK  SELECT");
 }
 
 void DrawLoadAgentScreen(DebugImage &image,
                          const TacticalMenuImageModel &model) noexcept {
   DrawChrome(image, "PERSONNEL ARCHIVE", "03 / 04");
-  DrawText(image, "LOAD AGENT", 90.0F, 137.0F,
-           TextStyle{.height = 32.0F,
-                     .stroke_radius = 1.25F,
+  DrawText(image, "LOAD AGENT", 76.0F, 122.0F,
+           TextStyle{.height = 30.0F,
+                     .stroke_radius = 1.3F,
                      .tracking = 0.14F,
-                     .color = kIce});
-  DrawText(image, "LOCAL AGENT RECORDS", 92.0F, 181.0F,
-           TextStyle{.height = 12.0F,
+                     .color = kInk,
+                     .shadow = true});
+  DrawText(image, "LOCAL OPERATIVE RECORDS", 78.0F, 162.0F,
+           TextStyle{.height = 11.5F,
                      .stroke_radius = 0.62F,
                      .tracking = 0.17F,
-                     .color = kIceDim});
+                     .color = kCyanBright});
+  DrawTacticalGlobeRadar(image, 842.0F, 146.0F, 32.0F, false);
+
+  DrawIpcaGlassPanel(image, 76.0F, 190.0F, 808.0F, 262.0F, true);
 
   if (model.saved_agent_count == 0U) {
-    FillRect(image, 90, 217, 780, 92, kPanel);
-    StrokeRect(image, 90, 217, 780, 92, kPanelEdge);
-    DrawCenteredText(image, "NO AGENTS ON FILE", 480.0F, 253.0F,
-                     TextStyle{.height = 18.0F,
-                               .stroke_radius = 0.82F,
+    FillRoundedRect(image, 134.0F, 224.0F, 692.0F, 124.0F, 4.0F, kPanelInset,
+                    WithAlpha(kPanelEdge, 185U), 1.1F);
+    DrawCenteredText(image, "NO AGENTS ON FILE", 480.0F, 260.0F,
+                     TextStyle{.height = 19.0F,
+                               .stroke_radius = 0.88F,
                                .tracking = 0.15F,
+                               .color = kInk,
+                               .shadow = true});
+    DrawCenteredText(image, "REGISTER A NEW OPERATIVE FROM THE TITLE TERMINAL",
+                     480.0F, 298.0F,
+                     TextStyle{.height = 10.5F,
+                               .stroke_radius = 0.58F,
+                               .tracking = 0.13F,
                                .color = kIceDim});
   } else {
     for (std::size_t index = 0U; index < model.saved_agent_count; ++index) {
-      const int y = 211 + static_cast<int>(index) * 55;
-      DrawText(
-          image, index == 0U ? "01" : (index == 1U ? "02" : "03"), 112.0F,
-          static_cast<float>(y + 10),
-          TextStyle{.height = 13.0F,
-                    .stroke_radius = 0.67F,
+      const int y = 208 + static_cast<int>(index) * 58;
+      const bool selected = model.selected_row == index;
+      FillRoundedRect(image, 102.0F, static_cast<float>(y), 44.0F, 42.0F, 3.5F,
+                      selected ? kRowSelected : kPanelInset,
+                      selected ? kAmber : kPanelEdge, 1.1F);
+      DrawCenteredText(
+          image, index == 0U ? "01" : (index == 1U ? "02" : "03"), 124.0F,
+          static_cast<float>(y + 14),
+          TextStyle{.height = 14.0F,
+                    .stroke_radius = 0.72F,
                     .tracking = 0.12F,
-                    .color = model.selected_row == index ? kAmber : kIceDim});
-      DrawMenuRow(image, model.saved_agent_labels[index], 154, y, 650,
-                  model.selected_row == index);
+                    .color = selected ? kAmber : kCyanBright});
+      DrawMenuRow(image, model.saved_agent_labels[index], 158, y, 696,
+                  selected);
     }
   }
-  DrawMenuRow(image, "BACK", 620, 400, 184,
+
+  DrawMenuRow(image, "BACK", 646, 392, 208,
               model.selected_row == model.saved_agent_count);
   DrawHelp(image, "ARROWS / W S  NAVIGATE     ENTER / CLICK  LOAD");
 }
@@ -765,28 +1126,50 @@ void DrawLoadAgentScreen(DebugImage &image,
 void DrawBriefingScreen(DebugImage &image,
                         const TacticalMenuImageModel &model) noexcept {
   DrawChrome(image, "OPERATIONS ROOM", "04 / 04");
-  DrawText(image, "MISSION BRIEFING", 90.0F, 137.0F,
-           TextStyle{.height = 32.0F,
-                     .stroke_radius = 1.25F,
+  DrawText(image, "MISSION BRIEFING", 76.0F, 122.0F,
+           TextStyle{.height = 30.0F,
+                     .stroke_radius = 1.3F,
                      .tracking = 0.14F,
-                     .color = kIce});
-  FillRect(image, 90, 217, 780, 116, kPanel);
-  StrokeRect(image, 90, 217, 780, 116, kPanelEdge);
-  DrawText(image, "CURRENT ASSIGNMENT", 116.0F, 240.0F,
-           TextStyle{.height = 12.0F,
+                     .color = kInk,
+                     .shadow = true});
+  DrawText(image, "DEPLOYMENT TERMINAL // INTEL ACTIVE", 78.0F, 162.0F,
+           TextStyle{.height = 11.5F,
+                     .stroke_radius = 0.62F,
+                     .tracking = 0.16F,
+                     .color = kCyanBright});
+
+  DrawIpcaGlassPanel(image, 76.0F, 194.0F, 808.0F, 154.0F, true);
+  FillRect(image, 78, 206, 4, 130, kCyanBright);
+
+  DrawText(image, "CURRENT ASSIGNMENT", 106.0F, 214.0F,
+           TextStyle{.height = 11.5F,
                      .stroke_radius = 0.62F,
                      .tracking = 0.17F,
-                     .color = kIceDim});
-  DrawText(image,
-           model.mission_label.empty() ? "NO MISSION SELECTED"
-                                       : model.mission_label,
-           116.0F, 277.0F,
-           TextStyle{.height = 21.0F,
-                     .stroke_radius = 0.92F,
+                     .color = kCyanBright});
+  const bool has_mission = !model.mission_label.empty();
+  FillRoundedRect(image, 106.0F, 240.0F, 598.0F, 56.0F, 4.0F, kPanelInset,
+                  has_mission ? kElectricBlue : kPanelEdge, 1.1F);
+  DrawText(image, has_mission ? model.mission_label : "NO MISSION SELECTED",
+           126.0F, 257.0F,
+           TextStyle{.height = 22.0F,
+                     .stroke_radius = 0.96F,
                      .tracking = 0.13F,
-                     .color = model.mission_label.empty() ? kIceDim : kIce});
-  DrawMenuRow(image, "ENTER BRIEFING", 248, 374, 245, model.selected_row == 0U);
-  DrawMenuRow(image, "RETURN", 510, 374, 202, model.selected_row == 1U);
+                     .color = has_mission ? kInk : kIceDim,
+                     .shadow = has_mission});
+  DrawText(image,
+           has_mission ? "STATUS: BRIEFING READY // COMMS ENCRYPTED"
+                       : "STATUS: AWAITING SECTOR SELECTION",
+           106.0F, 314.0F,
+           TextStyle{.height = 10.5F,
+                     .stroke_radius = 0.6F,
+                     .tracking = 0.14F,
+                     .color = has_mission ? kGreenOk : kAmber});
+
+  // Right-side tactical target radar reticle inside briefing card.
+  DrawTacticalGlobeRadar(image, 792.0F, 271.0F, 52.0F, false);
+
+  DrawMenuRow(image, "ENTER BRIEFING", 214, 382, 268, model.selected_row == 0U);
+  DrawMenuRow(image, "RETURN", 506, 382, 232, model.selected_row == 1U);
   DrawHelp(image, "ENTER / CLICK  SELECT     ESC  RETURN");
 }
 

@@ -9,6 +9,7 @@
 #include "opening_movie_player.h"
 #include "opening_movie_safety.h"
 #include "pc_controls_view.h"
+#include "pc_debrief_view.h"
 #include "pc_pause_menu_view.h"
 #include "run_replay_session.h"
 #include "sandbox_start_view.h"
@@ -25,6 +26,7 @@
 #include "omega/runtime/runtime_config_discovery.h"
 #include "omega/runtime/scene_transform.h"
 #include "omega/runtime/spatial_diagnostic_scene.h"
+#include "omega/runtime/tactical_menu_image.h"
 
 #include <SDL3/SDL.h>
 
@@ -2975,11 +2977,12 @@ struct SandboxSurface final
         surface.lower = content::ExpandDiagnosticMipLevels(
             storage, kSandboxTexturePolicy, surface.base, limits);
 
-    // Recover color from images with unusable alpha, but do not turn a
-    // completely empty mounted layer into a solid black depth writer.
+    // Recover color from images with unusable all-zero alpha, while preserving
+    // genuine low-opacity PS2 CLUT alpha ramps (1 <= max_alpha < 64) and keeping
+    // completely empty mounted layers out of depth-writing draws.
     const auto visible = [](const content::OwnedRgba8Texture& image) {
         for (std::size_t a = 3U; a < image.rgba8_pixels.size(); a += 4U)
-            if (image.rgba8_pixels[a] >= 64U)
+            if (image.rgba8_pixels[a] > 0U)
                 return true;
         return false;
     };
@@ -3178,9 +3181,13 @@ struct SandboxSurface final
                 .y = std::clamp(env.fog_rgb.y, 0.0F, 1.0F),
                 .z = std::clamp(env.fog_rgb.z, 0.0F, 1.0F),
             };
-            atm.fog_near = env.fog_near;
-            atm.fog_far = env.fog_far;
-            atm.fog_max_strength = 0.65F;
+            // Under VU1 reverse-Z hyperbolic fog (((z - near)/(far - near)) * (far / z)),
+            // a near-zero fog_near collapses fog_t -> 1.0 across foreground view depths.
+            // Enforce a gentle foreground floor while keeping authored mid/far ranges intact.
+            const float min_hyperbolic_near = std::min(18.0F, 0.15F * env.fog_far);
+            atm.fog_near = std::max(env.fog_near, min_hyperbolic_near);
+            atm.fog_far = std::max(env.fog_far, atm.fog_near + 1.0F);
+            atm.fog_max_strength = 0.82F;
             break;
         }
     }
@@ -4588,6 +4595,25 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
                      ? std::clamp(snap.danger_level, 0.0F, 1.0F)
                      : 0.0F);
 
+        // Optional Wave 30 telemetry tail (v1-compatible; omitted when all fields are at default 0
+        // so default snapshots stay byte-identical with Wave 29 v1 blobs).
+        const float clean_cooldown =
+            (std::isfinite(snap.fire_cooldown_seconds) && snap.fire_cooldown_seconds > 0.0F)
+                ? std::clamp(snap.fire_cooldown_seconds, 0.0F, gameplay::kMaxFireIntervalSeconds)
+                : 0.0F;
+        const float clean_dmg =
+            (std::isfinite(snap.total_damage_taken) && snap.total_damage_taken > 0.0F)
+                ? snap.total_damage_taken
+                : 0.0F;
+        if (clean_cooldown > 0.0F || snap.shots_hit > 0U || snap.npcs_neutralized > 0U ||
+            clean_dmg > 0.0F)
+        {
+            push_f32(clean_cooldown);
+            push_u32(snap.shots_hit);
+            push_u32(snap.npcs_neutralized);
+            push_f32(clean_dmg);
+        }
+
         if (out.size() > persistence::kMaxPcSaveCheckpointBlobBytes)
             return std::nullopt;
         return out;
@@ -4708,6 +4734,14 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
         }
     }
 
+    for (MissionNpcEntry& npc_entry : decoded.npcs)
+    {
+        npc_entry.cover_box_index = -1;
+        npc_entry.in_cover = false;
+        npc_entry.peeking_from_cover = false;
+        npc_entry.cover_cycle_seconds = 0.0F;
+        npc_entry.burst_shots_remaining = 0U;
+    }
     std::uint32_t npc_count = 0U;
     if (!read_u32(npc_count) || npc_count > kMaxMissionNpcs)
         return false;
@@ -4735,6 +4769,11 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
             decoded.npcs[i].was_alerted = (nalert != 0U);
             if (nstate <= static_cast<std::uint8_t>(gameplay::NpcState::Searching))
                 decoded.npcs[i].ai.state = static_cast<gameplay::NpcState>(nstate);
+            decoded.npcs[i].cover_box_index = -1;
+            decoded.npcs[i].in_cover = false;
+            decoded.npcs[i].peeking_from_cover = false;
+            decoded.npcs[i].cover_cycle_seconds = 0.0F;
+            decoded.npcs[i].burst_shots_remaining = 0U;
         }
     }
 
@@ -4749,6 +4788,14 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
         if (i < decoded.pickups.size())
             decoded.pickups[i].collected = (collected != 0U);
     }
+    // Unconditionally reset optional-tail fields to clean defaults before parsing tails so
+    // legacy v1 (0-byte tail) and zero-telemetry (8-byte tail) saves never inherit stale live values.
+    decoded.player_armor = kMaxMissionPlayerArmor;
+    decoded.danger_level = 0.0F;
+    decoded.fire_cooldown_seconds = 0.0F;
+    decoded.shots_hit = 0U;
+    decoded.npcs_neutralized = 0U;
+    decoded.total_damage_taken = 0.0F;
     if (cursor + 8U <= blob.size())
     {
         std::uint32_t saved_armor = kMaxMissionPlayerArmor;
@@ -4762,6 +4809,28 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
         }
         decoded.player_armor = saved_armor;
         decoded.danger_level = saved_danger;
+        if (cursor + 16U <= blob.size())
+        {
+            float saved_cooldown = 0.0F;
+            std::uint32_t saved_hits = 0U;
+            std::uint32_t saved_neutralized = 0U;
+            float saved_damage_taken = 0.0F;
+            if (!read_f32(saved_cooldown) || !read_u32(saved_hits) ||
+                !read_u32(saved_neutralized) || !read_f32(saved_damage_taken))
+            {
+                return false;
+            }
+            if (!std::isfinite(saved_cooldown) || saved_cooldown < 0.0F ||
+                saved_cooldown > gameplay::kMaxFireIntervalSeconds ||
+                !std::isfinite(saved_damage_taken) || saved_damage_taken < 0.0F)
+            {
+                return false;
+            }
+            decoded.fire_cooldown_seconds = saved_cooldown;
+            decoded.shots_hit = saved_hits;
+            decoded.npcs_neutralized = saved_neutralized;
+            decoded.total_damage_taken = saved_damage_taken;
+        }
     }
     if (cursor != blob.size())
         return false;
@@ -10499,6 +10568,28 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         std::move(telemetry_and_panel_state));
     app.accessibility_settings_ = settings.accessibility;
     app.graphics_settings_ = settings.graphics;
+    if (presentation_mode == runtime::FrontEndPresentationMode::DeveloperDiagnostics)
+    {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+        const char* const variant_env = std::getenv("OPENOMEGA_AGENT_VARIANT");
+        const char* const preview_ipca_env = std::getenv("OPENOMEGA_PREVIEW_IPCA_VIEW");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+        if (variant_env != nullptr)
+        {
+            if (const auto parsed_variant = ParsePackedAgentVariantSpec(variant_env))
+                app.active_agent_variant_index_ = *parsed_variant;
+        }
+        if (preview_ipca_env != nullptr && app.telemetry_and_panel_state_ != nullptr)
+        {
+            app.telemetry_and_panel_state_->ipca_preview_mode =
+                ParseIpcaPreviewViewSpec(preview_ipca_env);
+        }
+    }
 
     auto adopted = app.AdoptLevelContent(
         std::move(content_owner), std::move(diagnostic_scene_overlay_draw_list),
@@ -10631,6 +10722,8 @@ OmegaApp::~OmegaApp() noexcept
     retail_front_end_ready_ = false;
     ReleaseCreateAgentTurntable();
     ClosePauseMenu();
+    ReleasePcDebriefPanel();
+    ReleaseIpcaPreviewPanel();
     ReleaseEnhancedTacticalHud();
     diagnostic_asset_topology_draw_list_ = {};
     diagnostic_controls_draw_list_ = {};
@@ -10738,6 +10831,8 @@ void OmegaApp::ReleaseDiagnosticScenePresentation() noexcept
     CloseMpLobby(true);
     CloseSaveSlotsPanel();
     ClosePauseMenu();
+    ReleasePcDebriefPanel();
+    ReleaseIpcaPreviewPanel();
     ReleaseEnhancedTacticalHud();
     if (telemetry_and_panel_state_ != nullptr)
         telemetry_and_panel_state_->ps2_classic_enhanced_hud_enabled = false;
@@ -11101,6 +11196,13 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
     ReleaseSkyDomeMesh(*presentation);
     ReleaseMuzzleFlashResources(*presentation);
     ReleasePlayerWeapons(*presentation);
+    if (diagnostic_scene_presentation_ == nullptr ||
+        diagnostic_scene_presentation_->tactical_runtime == nullptr ||
+        !diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open)
+    {
+        ReleasePcDebriefPanel();
+    }
+    ReleaseIpcaPreviewPanel();
     ReleaseEnhancedTacticalHud();
     while (!presentation->level_texture_handles.empty())
     {
@@ -12029,9 +12131,20 @@ std::expected<RunCaptureOutcome, std::string> OmegaApp::RunWithCapture(
 std::expected<void, std::string> OmegaApp::PrepareRunStart(
     const OmegaAppStartMode start_mode)
 {
-    if (start_mode == OmegaAppStartMode::CurrentFrontEnd)
+    OmegaAppStartMode effective_start_mode = start_mode;
+    if (effective_start_mode == OmegaAppStartMode::CurrentFrontEnd &&
+        presentation_mode_ == runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
+        telemetry_and_panel_state_ != nullptr &&
+        telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::Debrief &&
+        textured_level_scene_active() &&
+        !project_diagnostic_launch_consumed_ &&
+        front_end_state_ == InitialFrontEndState())
+    {
+        effective_start_mode = OmegaAppStartMode::ProjectDiagnosticPlay;
+    }
+    if (effective_start_mode == OmegaAppStartMode::CurrentFrontEnd)
         return {};
-    if (start_mode != OmegaAppStartMode::ProjectDiagnosticPlay)
+    if (effective_start_mode != OmegaAppStartMode::ProjectDiagnosticPlay)
     {
         return std::unexpected(
             std::string{"diagnostic play launch failed: invalid-start-mode"});
@@ -12422,6 +12535,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         }
         else if (local_controls && !movie_was_active && !controls_modal &&
                  !save_slots_consumed_input && !fixed_capture_step &&
+                 !non_sandbox_debrief_open() &&
                  front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
                  (textured_level_scene_active() || sandbox_3d_active()) &&
                  input_snapshot.WasPressed(kTogglePauseMenuAction))
@@ -12812,8 +12926,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             const auto* pointer = events.preview_pointer ? &*events.preview_pointer : nullptr;
             const bool fire_pressed = input_snapshot.WasPressed(kDebugFireAction);
             const bool mouse_press = pointer && pointer->pressed;
+            const bool on_create_agent_with_shortcuts =
+                retail_nav_.screen == content::FrontEndScreenKey::CreateAgent &&
+                input_ != nullptr && input_->bindings().HasAction(kSandboxReloadAction);
             // A miss must consume the mouse's Fire alias. Keyboard/controller
-            // Fire still accepts the highlighted button without a pointer.
+            // Fire still accepts the highlighted button without a pointer, except
+            // on CreateAgent when tactical shortcuts are bound (where F cycles head).
             const auto retail_edges = ResolveFrontEndInputEdges(
                 FrontEndMode::Title,
                 FrontEndInputEdges{
@@ -12827,7 +12945,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 },
                 input_snapshot.WasPressed(kDebugMoveLeftAction),
                 input_snapshot.WasPressed(kDebugMoveRightAction),
-                fire_pressed && !mouse_press,
+                fire_pressed && !mouse_press && !on_create_agent_with_shortcuts,
                 input_snapshot.WasPressed(kDebugTargetAction));
             frontend::presentation::RetailFrontEndNavInput command{
                 .previous = retail_edges.previous_pressed,
@@ -12859,10 +12977,29 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             if (RetailPreviewActive())
             {
                 if (retail_nav_.screen == content::FrontEndScreenKey::CreateAgent &&
-                    !controls_modal && !events.window_focus_lost &&
-                    input_snapshot.WasPressed(kSandboxCameraUpAction))
+                    !controls_modal && !events.window_focus_lost)
                 {
-                    static_cast<void>(TryCreateAndDeployAgentFromCreateScreen());
+                    if (input_snapshot.WasPressed(kSandboxCameraDownAction))
+                    {
+                        active_agent_variant_index_ =
+                            StepPackedAgentBodyVariant(active_agent_variant_index_, -1);
+                    }
+                    else if (input_snapshot.WasPressed(kSandboxCameraUpAction))
+                    {
+                        active_agent_variant_index_ =
+                            StepPackedAgentBodyVariant(active_agent_variant_index_, 1);
+                    }
+                    if (input_snapshot.WasPressed(kSandboxReloadAction) ||
+                        input_snapshot.WasPressed(kToggleFlashlightAction) ||
+                        (on_create_agent_with_shortcuts && fire_pressed && !mouse_press))
+                    {
+                        active_agent_variant_index_ =
+                            StepPackedAgentHeadVariant(active_agent_variant_index_, 1);
+                    }
+                    if (input_snapshot.WasPressed(kSandboxBriefingDeployAction))
+                    {
+                        static_cast<void>(TryCreateAndDeployAgentFromCreateScreen());
+                    }
                 }
             }
             if (RetailPreviewActive())
@@ -12912,6 +13049,17 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             }
             front_end_state_ = front_end.state;
             ConsumeProjectDiagnosticLaunchIfInactive();
+            if (front_end_state_.mode != FrontEndMode::DiagnosticPlay)
+            {
+                if (diagnostic_scene_presentation_ != nullptr &&
+                    diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+                    diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open)
+                {
+                    diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open = false;
+                    RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
+                }
+                ReleasePcDebriefPanel();
+            }
         }
         const bool diagnostic_mission_aborted_now =
             diagnostic_play_input_context &&
@@ -13735,7 +13883,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 }
                 next_proximity_trigger_state = trigger_step->state;
                 if (diagnostic_play_input_context && textured_level_scene_active() &&
-                    diagnostic_scene_presentation_->tactical_runtime != nullptr)
+                    diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+                    !diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open)
                 {
                     auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
                     const std::uint32_t step_ms = std::max<std::uint32_t>(1U,
@@ -14293,6 +14442,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         }
                     }
                 }
+                else if (diagnostic_play_input_context && textured_level_scene_active() &&
+                         diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+                         diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open)
+                {
+                    RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
+                }
             }
         }
         if (plan.simulation_steps > 0U && telemetry_and_panel_state_ != nullptr &&
@@ -14328,26 +14483,69 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 SelectPreviousBriefingScene();
             if (input_snapshot.WasPressed(kSandboxBriefingNextAction))
                 SelectNextBriefingScene();
-            if (input_snapshot.WasPressed(kSandboxBriefingDeployAction) ||
+            if (diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open &&
+                input_snapshot.WasPressed(kSandboxReloadAction))
+            {
+                PlayNonSandboxUiSwitchAudio();
+                auto& rt_replay = *diagnostic_scene_presentation_->tactical_runtime;
+                const std::string replay_code = rt_replay.active_level_code;
+                rt_replay.mission_debrief_open = false;
+                ReleasePcDebriefPanel();
+                if (non_sandbox_cooked_active())
+                {
+                    static_cast<void>(TryReloadCookedNonSandboxPackage());
+                }
+                else if (!replay_code.empty())
+                {
+                    static_cast<void>(SwitchNonSandboxTexturedLevel(replay_code));
+                }
+                if (diagnostic_scene_presentation_ != nullptr)
+                    RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
+                RefreshEnhancedTacticalHud();
+            }
+            else if (input_snapshot.WasPressed(kSandboxBriefingDeployAction) ||
                 (diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open &&
                  input_snapshot.WasPressed(kFrontEndPrimaryAction)))
             {
                 auto& rt_debrief = *diagnostic_scene_presentation_->tactical_runtime;
-                if (rt_debrief.mission_debrief_open && rt_debrief.available_level_codes.size() > 1U)
+                if (rt_debrief.mission_debrief_open)
                 {
-                    std::size_t cur_idx = 0U;
-                    for (std::size_t i = 0U; i < rt_debrief.available_level_codes.size(); ++i)
+                    PlayNonSandboxUiSwitchAudio();
+                    if (rt_debrief.available_level_codes.size() > 1U)
                     {
-                        if (rt_debrief.available_level_codes[i] == rt_debrief.active_level_code)
+                        std::size_t cur_idx = 0U;
+                        for (std::size_t i = 0U; i < rt_debrief.available_level_codes.size(); ++i)
                         {
-                            cur_idx = i;
-                            break;
+                            if (rt_debrief.available_level_codes[i] == rt_debrief.active_level_code)
+                            {
+                                cur_idx = i;
+                                break;
+                            }
                         }
+                        const std::string next_code =
+                            rt_debrief.available_level_codes[
+                                (cur_idx + 1U) % rt_debrief.available_level_codes.size()];
+                        rt_debrief.mission_debrief_open = false;
+                        ReleasePcDebriefPanel();
+                        static_cast<void>(SwitchNonSandboxTexturedLevel(next_code));
                     }
-                    const std::string next_code =
-                        rt_debrief.available_level_codes[
-                            (cur_idx + 1U) % rt_debrief.available_level_codes.size()];
-                    static_cast<void>(SwitchNonSandboxTexturedLevel(next_code));
+                    else
+                    {
+                        rt_debrief.mission_debrief_open = false;
+                        RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
+                        ReleasePcDebriefPanel();
+                        if (CurrentFrontEndCapabilities().supports_character_selection &&
+                            ActiveProfileIsConfirmed() && ActiveCharacterIsConfirmed())
+                        {
+                            front_end_state_.mode = FrontEndMode::BriefingRoom;
+                            front_end_state_.selected_main_row = FrontEndMainRow::StartDiagnostic;
+                        }
+                        else
+                        {
+                            front_end_state_ = InitialFrontEndState();
+                        }
+                        ConsumeProjectDiagnosticLaunchIfInactive();
+                    }
                 }
                 else
                 {
@@ -14536,6 +14734,15 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         std::move(refreshed_actor_draw_list.error()),
                     .capture_error = std::nullopt,
                 };
+            }
+        }
+        if (!movie_is_active)
+        {
+            static_cast<void>(RefreshIpcaPreviewPanel());
+            if (front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
+                non_sandbox_debrief_open() && !pc_debrief_panel_active())
+            {
+                static_cast<void>(RefreshPcDebriefPanel());
             }
         }
         RefreshCaptionStrip();
@@ -15618,15 +15825,10 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
                     command.accept && !command.back && !button.target.has_value())
                 {
                     const std::string_view id = button.identifier;
-                    if (ContainsAsciiInsensitive(id, "body") ||
-                        ContainsAsciiInsensitive(id, "head") ||
-                        ContainsAsciiInsensitive(id, "random") ||
-                        ContainsAsciiInsensitive(id, "style") ||
-                        ContainsAsciiInsensitive(id, "model") ||
-                        ContainsAsciiInsensitive(id, "suit"))
+                    if (const auto cycled =
+                            CycleCreateAgentControlIdentifier(active_agent_variant_index_, id))
                     {
-                        active_agent_variant_index_ =
-                            (active_agent_variant_index_ + 1U) % kMaxPlayerAgentVariants;
+                        active_agent_variant_index_ = *cycled;
                     }
                     else if (ContainsAsciiInsensitive(id, "save") ||
                              ContainsAsciiInsensitive(id, "accept") ||
@@ -16580,6 +16782,8 @@ const runtime::RenderDrawList &OmegaApp::CurrentFrontEndDrawList() const noexcep
             return telemetry_and_panel_state_->pc_save_slots->draw_list;
         if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_controls)
             return telemetry_and_panel_state_->pc_controls->draw_list;
+        if (ipca_preview_panel_active())
+            return telemetry_and_panel_state_->ipca_preview->draw_list;
         if (CreateAgentTurntableActive())
             return telemetry_and_panel_state_->create_agent_turntable->border_draw_list;
         return retail_front_end_draw_list_;
@@ -16591,6 +16795,10 @@ const runtime::RenderDrawList &OmegaApp::CurrentFrontEndDrawList() const noexcep
         return telemetry_and_panel_state_->pc_pause_menu->draw_list;
     if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_save_slots)
         return telemetry_and_panel_state_->pc_save_slots->draw_list;
+    if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_controls)
+        return telemetry_and_panel_state_->pc_controls->draw_list;
+    if (ipca_preview_panel_active())
+        return telemetry_and_panel_state_->ipca_preview->draw_list;
 
     const FrontEndView view = BuildFrontEndView(
         front_end_state_, content_stage_, front_end_startup_model_,
@@ -16653,6 +16861,8 @@ const runtime::RenderDrawList &OmegaApp::CurrentFrontEndDrawList() const noexcep
     case FrontEndMode::DiagnosticPlay:
         if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_controls)
             return telemetry_and_panel_state_->pc_controls->draw_list;
+        if (pc_debrief_panel_active())
+            return telemetry_and_panel_state_->pc_debrief->draw_list;
         if (telemetry_and_panel_state_ && telemetry_and_panel_state_->caption_strip &&
             telemetry_and_panel_state_->caption_strip->texture.valid() &&
             !telemetry_and_panel_state_->caption_overlay_draw_list.empty() &&
@@ -16683,6 +16893,8 @@ const runtime::RenderMeshDrawList& OmegaApp::CurrentFrontEndMeshDrawList() const
     {
         return kEmpty;
     }
+    if (ipca_preview_panel_active())
+        return kEmpty;
     if (sandbox_3d_active() && diagnostic_scene_presentation_->sandbox->level_details_open)
         return kEmpty;
     // A live full-frame preview owns the complete presentation except on CreateAgent
@@ -16713,6 +16925,8 @@ const runtime::RenderMeshDrawList& OmegaApp::CurrentFrontEndMeshDrawList() const
 
 runtime::RenderClearColorRgba8 OmegaApp::CurrentRenderClearColor() const noexcept
 {
+    if (ipca_preview_panel_active())
+        return runtime::kDefaultRenderClearColor;
     if (!RetailPreviewActive() &&
         front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
         (sandbox_3d_active() || canonical_level_viewer_active() ||
@@ -17676,21 +17890,184 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                 spawn_position,
                 {spawn_position[0], spawn_position[1] + 10.0F, spawn_position[2]});
         }
+        if (game_data != nullptr && !active_level_code.empty())
+        {
+            if (auto curves = game_data->LoadLevelWeaponCurves(active_level_code);
+                curves && !curves->empty())
+            {
+                const auto cur_primary = gameplay::GetEquippedItem(
+                    runtime_state->session.loadout, gameplay::LoadoutSlot::Primary);
+                const auto cur_sidearm = gameplay::GetEquippedItem(
+                    runtime_state->session.loadout, gameplay::LoadoutSlot::Sidearm);
+                if (cur_primary.has_value() && cur_sidearm.has_value())
+                {
+                    gameplay::InventoryItemSpec primary_spec = cur_primary->spec;
+                    gameplay::InventoryItemSpec sidearm_spec = cur_sidearm->spec;
+
+                    const auto curve_to_spec =
+                        [](const content::LoadedWeaponCurve& c,
+                           const std::uint16_t item_id,
+                           const gameplay::LoadoutSlot slot) noexcept -> gameplay::InventoryItemSpec {
+                        const std::uint16_t mag = std::max<std::uint16_t>(1U, c.magazine_capacity);
+                        const std::uint16_t max_res =
+                            std::max<std::uint16_t>(mag, c.max_reserve_ammo);
+                        const float dmg = (std::isfinite(c.base_damage) && c.base_damage > 0.0F)
+                            ? std::clamp(c.base_damage, 1.0F, 500.0F)
+                            : 20.0F;
+                        const float interval =
+                            (std::isfinite(c.fire_interval_seconds) &&
+                             c.fire_interval_seconds >= 0.0F)
+                                ? std::clamp(c.fire_interval_seconds, 0.0F,
+                                      gameplay::kMaxFireIntervalSeconds)
+                                : 0.14F;
+                        const float spread =
+                            (std::isfinite(c.spread_radians) && c.spread_radians >= 0.0F)
+                                ? std::clamp(c.spread_radians, 0.0F, gameplay::kMaxSpreadRadians)
+                                : 0.0F;
+                        const float range =
+                            (std::isfinite(c.effective_range) && c.effective_range > 0.0F)
+                                ? std::clamp(c.effective_range, 1.0F,
+                                      gameplay::kMaxEffectiveRange)
+                                : 400.0F;
+                        return gameplay::InventoryItemSpec{
+                            .item_id = item_id,
+                            .slot = slot,
+                            .magazine_capacity = mag,
+                            .max_reserve_ammo = max_res,
+                            .max_uses = 0U,
+                            .base_damage = dmg,
+                            .fire_interval_seconds = interval,
+                            .spread_radians = spread,
+                            .effective_range = range,
+                        };
+                    };
+
+                    std::optional<std::size_t> best_primary_idx;
+                    for (std::size_t i = 0U; i < curves->size(); ++i)
+                    {
+                        if (!(*curves)[i].is_sidearm && (*curves)[i].magazine_capacity >= 20U)
+                        {
+                            best_primary_idx = i;
+                            break;
+                        }
+                    }
+                    if (!best_primary_idx.has_value())
+                    {
+                        for (std::size_t i = 0U; i < curves->size(); ++i)
+                        {
+                            if (!(*curves)[i].is_sidearm)
+                            {
+                                best_primary_idx = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (!best_primary_idx.has_value() && curves->size() >= 2U)
+                    {
+                        std::size_t largest_idx = 0U;
+                        for (std::size_t i = 1U; i < curves->size(); ++i)
+                        {
+                            if ((*curves)[i].barrel_span > (*curves)[largest_idx].barrel_span)
+                                largest_idx = i;
+                        }
+                        best_primary_idx = largest_idx;
+                    }
+
+                    std::optional<std::size_t> best_sidearm_idx;
+                    for (std::size_t i = 0U; i < curves->size(); ++i)
+                    {
+                        if ((*curves)[i].is_sidearm &&
+                            (!best_primary_idx.has_value() || i != *best_primary_idx))
+                        {
+                            best_sidearm_idx = i;
+                            break;
+                        }
+                    }
+                    if (!best_sidearm_idx.has_value() && curves->size() >= 2U)
+                    {
+                        for (std::size_t i = 0U; i < curves->size(); ++i)
+                        {
+                            if (best_primary_idx.has_value() && i == *best_primary_idx)
+                                continue;
+                            if (!best_sidearm_idx.has_value() ||
+                                (*curves)[i].barrel_span < (*curves)[*best_sidearm_idx].barrel_span)
+                            {
+                                best_sidearm_idx = i;
+                            }
+                        }
+                    }
+
+                    if (best_primary_idx.has_value())
+                    {
+                        primary_spec = curve_to_spec((*curves)[*best_primary_idx],
+                            kTacticalPrimaryItemId, gameplay::LoadoutSlot::Primary);
+                    }
+                    if (best_sidearm_idx.has_value())
+                    {
+                        sidearm_spec = curve_to_spec((*curves)[*best_sidearm_idx],
+                            kTacticalSidearmItemId, gameplay::LoadoutSlot::Sidearm);
+                    }
+                    if (best_primary_idx.has_value() || best_sidearm_idx.has_value())
+                    {
+                        runtime_state->weapon_curves_applied =
+                            world->ApplyWeaponSpecs(
+                                runtime_state->session, primary_spec, sidearm_spec);
+                    }
+                }
+            }
+        }
         runtime_state->mission_world = std::move(world);
 
         constexpr std::uint32_t kStreamRate =
             static_cast<std::uint32_t>(SdlAudioService::kSampleRate);
         auto created_stream = runtime::AudioMixStream::Create(runtime::AudioMixerConfig{
             .output_sample_rate_hz = kStreamRate,
-            .max_clips = 20U,
+            .max_clips = 24U,
             .max_voices = 8U,
             .max_total_samples = 1'048'576ULL,
         });
         if (created_stream)
         {
             std::vector<runtime::AudioClipHandle> ambient_clip_pool;
-            // Scan up to 32 mounted audio entries via IndexLevelAudio and decode
-            // short (<= 0.45 s) level .VAG clips BEFORE AttachRealtimeMixStream.
+            // 1. Prioritize short combat/UI PCM16 cues decoded from mounted .BNK sound banks
+            //    BEFORE AttachRealtimeMixStream.
+            if (game_data != nullptr && !active_level_code.empty())
+            {
+                if (auto bnk_cues = game_data->LoadLevelSoundBankCues(active_level_code, 8U);
+                    bnk_cues && !bnk_cues->empty())
+                {
+                    const std::array<runtime::AudioClipHandle*, 7U> combat_ui_slots{{
+                        &runtime_state->fire_clip,
+                        &runtime_state->hit_clip,
+                        &runtime_state->reload_clip,
+                        &runtime_state->dry_fire_clip,
+                        &runtime_state->alert_clip,
+                        &runtime_state->footstep_clip,
+                        &runtime_state->ui_switch_clip,
+                    }};
+                    std::size_t slot_cursor = 0U;
+                    for (const asset::MonoPcm16IR& cue : *bnk_cues)
+                    {
+                        if (cue.samples.empty() || cue.sample_rate_hz == 0U)
+                            continue;
+                        while (slot_cursor < combat_ui_slots.size() &&
+                               !combat_ui_slots[slot_cursor]->IsNull())
+                        {
+                            ++slot_cursor;
+                        }
+                        if (slot_cursor >= combat_ui_slots.size())
+                            break;
+                        if (auto loaded = (*created_stream)->LoadClip(cue))
+                        {
+                            *combat_ui_slots[slot_cursor++] = *loaded;
+                            ++runtime_state->bnk_audio_cues_loaded;
+                            ++runtime_state->mounted_audio_clips_loaded;
+                        }
+                    }
+                }
+            }
+            // 2. Scan up to 32 mounted audio entries via IndexLevelAudio and decode
+            //    short (<= 0.45 s) level .VAG clips for any remaining combat/ambient slots.
             if (game_data != nullptr && !active_level_code.empty())
             {
                 constexpr std::size_t kMaxIndexScan = 32U;
@@ -17700,7 +18077,8 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                     const std::size_t scan_limit = std::min(index->size(), kMaxIndexScan);
                     for (std::size_t i = 0U; i < scan_limit; ++i)
                     {
-                        const bool need_combat = runtime_state->mounted_audio_clips_loaded < 2U;
+                        const bool need_combat =
+                            runtime_state->fire_clip.IsNull() || runtime_state->hit_clip.IsNull();
                         const bool need_ambient =
                             !raw_sound_emitters.empty() &&
                             ambient_clip_pool.size() < kMaxAmbientVagClips;
@@ -17728,21 +18106,27 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                 }
             }
 
-            // Fill any remaining cue slots with procedural fallbacks before attach.
+            // 3. Fill any remaining cue slots with procedural fallbacks before attach.
             if (runtime_state->fire_clip.IsNull())
             {
                 if (auto c = (*created_stream)->LoadClip(BuildSandboxGunshotAudioClip(kStreamRate)))
                     runtime_state->fire_clip = *c;
             }
-            if (auto c = (*created_stream)->LoadClip(
-                    BuildSandboxProceduralAudioClip(kStreamRate, 1600U, 220.0F, 6000.0F)))
+            if (runtime_state->dry_fire_clip.IsNull())
             {
-                runtime_state->dry_fire_clip = *c;
+                if (auto c = (*created_stream)->LoadClip(
+                        BuildSandboxProceduralAudioClip(kStreamRate, 1600U, 220.0F, 6000.0F)))
+                {
+                    runtime_state->dry_fire_clip = *c;
+                }
             }
-            if (auto c = (*created_stream)->LoadClip(
-                    BuildSandboxProceduralAudioClip(kStreamRate, 3200U, 520.0F, 10000.0F)))
+            if (runtime_state->reload_clip.IsNull())
             {
-                runtime_state->reload_clip = *c;
+                if (auto c = (*created_stream)->LoadClip(
+                        BuildSandboxProceduralAudioClip(kStreamRate, 3200U, 520.0F, 10000.0F)))
+                {
+                    runtime_state->reload_clip = *c;
+                }
             }
             if (runtime_state->hit_clip.IsNull())
             {
@@ -17752,19 +18136,28 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                     runtime_state->hit_clip = *c;
                 }
             }
-            if (auto c = (*created_stream)->LoadClip(
-                    BuildSandboxProceduralAudioClip(kStreamRate, 2400U, 880.0F, 7500.0F)))
+            if (runtime_state->alert_clip.IsNull())
             {
-                runtime_state->alert_clip = *c;
+                if (auto c = (*created_stream)->LoadClip(
+                        BuildSandboxProceduralAudioClip(kStreamRate, 2400U, 880.0F, 7500.0F)))
+                {
+                    runtime_state->alert_clip = *c;
+                }
             }
-            if (auto c = (*created_stream)->LoadClip(BuildSandboxFootstepAudioClip(kStreamRate)))
+            if (runtime_state->footstep_clip.IsNull())
             {
-                runtime_state->footstep_clip = *c;
+                if (auto c = (*created_stream)->LoadClip(BuildSandboxFootstepAudioClip(kStreamRate)))
+                {
+                    runtime_state->footstep_clip = *c;
+                }
             }
-            if (auto c = (*created_stream)->LoadClip(
-                    BuildSandboxProceduralAudioClip(kStreamRate, 900U, 720.0F, 4500.0F)))
+            if (runtime_state->ui_switch_clip.IsNull())
             {
-                runtime_state->ui_switch_clip = *c;
+                if (auto c = (*created_stream)->LoadClip(
+                        BuildSandboxProceduralAudioClip(kStreamRate, 900U, 720.0F, 4500.0F)))
+                {
+                    runtime_state->ui_switch_clip = *c;
+                }
             }
             if (!raw_sound_emitters.empty())
             {
@@ -17934,6 +18327,15 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                     });
                 runtime_state->next_subtitle_index = 0U;
             }
+        }
+
+        if (presentation_mode_ == runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
+            telemetry_and_panel_state_ != nullptr &&
+            telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::Debrief &&
+            prior_switch_count == 0U)
+        {
+            runtime_state->mission_debrief_open = true;
+            runtime_state->debrief_preview_seeded = true;
         }
 
         presentation.tactical_runtime = std::move(runtime_state);
@@ -18164,6 +18566,7 @@ void OmegaApp::InitializeCookedNonSandboxTacticalRuntime(
                 runtime_state->audio_stream = std::move(*created_stream);
             }
         }
+
         presentation.tactical_runtime = std::move(runtime_state);
     }
     catch (...)
@@ -18383,6 +18786,11 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
                 .device = runtime::InputDevice::Keyboard,
                 .code = static_cast<std::uint16_t>(SDL_SCANCODE_E),
                 .action = kSandboxCameraUpAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_Q),
+                .action = kSandboxCameraDownAction,
             },
         };
         for (const runtime::InputBinding& binding : kExtraBindings)
@@ -23135,6 +23543,8 @@ std::expected<void, std::string> OmegaApp::RestoreNonSandboxCheckpoint()
             std::string{"non-sandbox checkpoint snapshot failed validation"});
     }
     ++rt.checkpoint_restores;
+    rt.mission_debrief_open = rt.session.mission_completed;
+    RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
     PushAccessibilityCaption(runtime::SubtitlePriority::Action,
         "SYSTEM", "CHECKPOINT LOADED");
     return {};
@@ -25224,17 +25634,24 @@ void OmegaApp::HandlePcSaveSlotsInput(
         panel.dirty = true;
     }
     else if (input_snapshot.WasPressed(kDebugMoveLeftAction) ||
-             input_snapshot.WasPressed(kDebugMoveRightAction))
+             input_snapshot.WasPressed(kDebugMoveRightAction) ||
+             input_snapshot.WasPressed(kToggleFlashlightAction))
     {
-        const bool step_right = input_snapshot.WasPressed(kDebugMoveRightAction);
-        const std::uint32_t next_variant = step_right
-            ? ((active_agent_variant_index_ + 1U) % kMaxPlayerAgentVariants)
-            : ((active_agent_variant_index_ + kMaxPlayerAgentVariants - 1U) %
-               kMaxPlayerAgentVariants);
+        const std::uint32_t next_variant =
+            input_snapshot.WasPressed(kToggleFlashlightAction)
+                ? StepPackedAgentHeadVariant(active_agent_variant_index_, 1)
+                : StepPackedAgentBodyVariant(active_agent_variant_index_,
+                      input_snapshot.WasPressed(kDebugMoveRightAction) ? 1 : -1);
         if (ApplyPlayerAgentVariantLive(next_variant))
         {
-            panel.status =
-                "AGENT STYLE #" + std::to_string(active_agent_variant_index_ + 1U);
+            const std::uint32_t body_idx =
+                content::UnpackAgentBodyVariant(active_agent_variant_index_);
+            const std::uint32_t head_idx =
+                content::UnpackAgentHeadVariant(active_agent_variant_index_);
+            panel.status = (head_idx == 0U)
+                ? ("AGENT STYLE #" + std::to_string(body_idx + 1U))
+                : ("AGENT B" + std::to_string(body_idx + 1U) + "/H" +
+                      std::to_string(head_idx + 1U));
         }
         else
         {
@@ -25293,7 +25710,8 @@ std::expected<void, std::string> OmegaApp::SaveToPcSlot(
     persistence::PcSaveSlotRecord record{};
     record.summary.slot_index = slot_index;
     record.summary.occupied = true;
-    record.summary.agent_variant_index = active_agent_variant_index_;
+    record.summary.agent_variant_index =
+        NormalizePackedAgentVariant(active_agent_variant_index_);
     std::string resolved_label = sanitize_ascii(label, persistence::kMaxPcSaveSlotLabelBytes);
     if (resolved_label.empty())
     {
@@ -25438,7 +25856,7 @@ std::expected<void, std::string> OmegaApp::SaveToPcSlot(
 
 bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) noexcept
 {
-    const std::uint32_t clamped = variant_index % kMaxPlayerAgentVariants;
+    const std::uint32_t clamped = NormalizePackedAgentVariant(variant_index);
     if (clamped == active_agent_variant_index_ &&
         ((textured_level_scene_active() &&
              diagnostic_scene_presentation_->tactical_runtime != nullptr &&
@@ -25623,7 +26041,7 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
 
     const persistence::PcSaveSlotRecord& record = **read;
     const std::uint32_t target_variant =
-        record.summary.agent_variant_index % kMaxPlayerAgentVariants;
+        NormalizePackedAgentVariant(record.summary.agent_variant_index);
 
     if (textured_level_scene_active() &&
         diagnostic_scene_presentation_->tactical_runtime != nullptr &&
@@ -25677,6 +26095,8 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
             return std::unexpected(std::string{"PC save slot checkpoint failed validation"});
         rt.session_checkpoint = std::move(restored_snap);
         ++rt.checkpoint_restores;
+        rt.mission_debrief_open = rt.session.mission_completed;
+        RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
         static_cast<void>(ApplyTexturedLevelSceneCamera(diagnostic_scene_presentation_->camera));
         PushAccessibilityCaption(runtime::SubtitlePriority::Action,
             "SYSTEM", "PC SAVE SLOT LOADED");
@@ -25841,6 +26261,42 @@ bool OmegaApp::non_sandbox_debrief_open() const noexcept
     return textured_level_scene_active() &&
         diagnostic_scene_presentation_->tactical_runtime != nullptr &&
         diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open;
+}
+
+bool OmegaApp::pc_debrief_panel_active() const noexcept
+{
+    return non_sandbox_debrief_open() &&
+        telemetry_and_panel_state_ != nullptr &&
+        telemetry_and_panel_state_->pc_debrief != nullptr &&
+        telemetry_and_panel_state_->pc_debrief->texture.valid() &&
+        !telemetry_and_panel_state_->pc_debrief->draw_list.empty();
+}
+
+bool OmegaApp::ipca_preview_panel_active() const noexcept
+{
+    return presentation_mode_ == runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
+        !IsBootSequenceActive(boot_sequence_state_) &&
+        telemetry_and_panel_state_ != nullptr &&
+        telemetry_and_panel_state_->ipca_preview != nullptr &&
+        telemetry_and_panel_state_->ipca_preview->texture.valid() &&
+        !telemetry_and_panel_state_->ipca_preview->draw_list.empty();
+}
+
+std::uint32_t OmegaApp::NonSandboxBnkAudioCuesLoaded() const noexcept
+{
+    if (!textured_level_scene_active() ||
+        diagnostic_scene_presentation_->tactical_runtime == nullptr)
+    {
+        return 0U;
+    }
+    return diagnostic_scene_presentation_->tactical_runtime->bnk_audio_cues_loaded;
+}
+
+bool OmegaApp::NonSandboxWeaponCurvesApplied() const noexcept
+{
+    return textured_level_scene_active() &&
+        diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+        diagnostic_scene_presentation_->tactical_runtime->weapon_curves_applied;
 }
 
 bool OmegaApp::pause_menu_open() const noexcept
@@ -26399,8 +26855,19 @@ void OmegaApp::RefreshNonSandboxHudStrip(
     if (presentation.tactical_runtime == nullptr || host_ == nullptr)
         return;
     auto& rt = *presentation.tactical_runtime;
-    const bool show_hud = telemetry_hud_enabled() || rt.mission_debrief_open;
-    if (!show_hud)
+    if (rt.mission_debrief_open)
+    {
+        if (rt.hud_texture_handle.valid() || !presentation.overlay_draw_list.empty())
+        {
+            presentation.overlay_draw_list = {};
+            ReleaseNonSandboxHudStrip(rt);
+        }
+        static_cast<void>(RefreshPcDebriefPanel());
+        return;
+    }
+
+    ReleasePcDebriefPanel();
+    if (!telemetry_hud_enabled())
     {
         if (rt.hud_texture_handle.valid() || !presentation.overlay_draw_list.empty())
         {
@@ -26413,17 +26880,6 @@ void OmegaApp::RefreshNonSandboxHudStrip(
     try
     {
         std::string line;
-        if (rt.mission_debrief_open)
-        {
-            const std::uint32_t pickups =
-                rt.mission_world != nullptr ? rt.mission_world->collected_pickup_count() : 0U;
-            const std::uint32_t defeated =
-                rt.mission_world != nullptr ? rt.mission_world->defeated_npc_count() : 0U;
-            line = "MISSION COMPLETE | SHOTS " + std::to_string(rt.session.shots_fired) +
-                " | KO " + std::to_string(defeated) +
-                " | PKP " + std::to_string(pickups) + " | ENTER NEXT";
-        }
-        else
         {
             const int hp = static_cast<int>(
                 std::isfinite(rt.session.health.hitpoints)
@@ -26573,6 +27029,7 @@ void OmegaApp::UpdateCreateAgentTurntable(
 
     try
     {
+        UpgradeInputBindingsForTexturedLevelScene();
         auto& slot = telemetry_and_panel_state_->create_agent_turntable;
         if (!slot)
             slot = std::make_unique<CreateAgentTurntableState>();
@@ -26995,6 +27452,564 @@ void OmegaApp::PlayNonSandboxUiSwitchAudio() noexcept
             }
         }
     }
+}
+
+void OmegaApp::ReleasePcDebriefPanel() noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr ||
+        telemetry_and_panel_state_->pc_debrief == nullptr)
+    {
+        return;
+    }
+    auto panel = std::move(telemetry_and_panel_state_->pc_debrief);
+    panel->draw_list = {};
+    const runtime::RenderTextureHandle th = panel->texture;
+    panel->texture = {};
+    if (host_ != nullptr && th.valid())
+    {
+        try
+        {
+            static_cast<void>(host_->ReleaseTexture(th));
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+bool OmegaApp::RefreshPcDebriefPanel() noexcept
+{
+    if (presentation_mode_ != runtime::FrontEndPresentationMode::DeveloperDiagnostics ||
+        IsBootSequenceActive(boot_sequence_state_) ||
+        !non_sandbox_debrief_open() || host_ == nullptr)
+    {
+        ReleasePcDebriefPanel();
+        return false;
+    }
+    try
+    {
+        if (!telemetry_and_panel_state_)
+            telemetry_and_panel_state_ = std::make_unique<AppTelemetryAndPanelState>();
+        ReleaseEnhancedTacticalHud();
+
+        const auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
+        PcDebriefSummary summary{};
+        summary.level_code = rt.active_level_code;
+        summary.location_label =
+            std::string(pc_pause_menu_detail::MissionLocationLabel(rt.active_level_code));
+        summary.elapsed_ms = rt.session.mission_elapsed_ms;
+        summary.best_time_ms = rt.session.mission_elapsed_ms;
+        if (native_persistence_ != nullptr && active_profile_id_ && active_character_id_)
+        {
+            std::optional<std::uint16_t> mission_slot;
+            for (const BriefingSceneEntry& scene :
+                 telemetry_and_panel_state_->briefing_room_session.scenes())
+            {
+                if (AsciiEqualIgnoreCase(scene.scene_id, rt.active_level_code))
+                {
+                    mission_slot = scene.mission_slot;
+                    break;
+                }
+            }
+            if (!mission_slot.has_value())
+                mission_slot = MountedDiagnosticSlot(rt.active_level_code);
+            if (mission_slot.has_value())
+            {
+                profiles::CampaignProgressStore store(native_persistence_->database());
+                if (auto loaded = store.Load(*active_profile_id_, *active_character_id_);
+                    loaded && loaded->has_value())
+                {
+                    for (const auto& entry : (*loaded)->progress.missions)
+                    {
+                        if (entry.mission_slot == *mission_slot &&
+                            entry.best_time_milliseconds > 0U)
+                        {
+                            summary.best_time_ms = entry.best_time_milliseconds;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        summary.shots_fired = rt.session.shots_fired;
+        if (rt.mission_world != nullptr)
+        {
+            summary.shots_hit = rt.mission_world->shots_hit();
+            summary.npcs_neutralized = std::max<std::uint32_t>(
+                rt.mission_world->npcs_neutralized(),
+                rt.mission_world->defeated_npc_count());
+            summary.total_npcs = static_cast<std::uint32_t>(rt.mission_world->npcs().size());
+            summary.objectives_completed =
+                static_cast<std::uint32_t>(rt.mission_world->completed_objective_count());
+            summary.objectives_total =
+                static_cast<std::uint32_t>(rt.mission_world->total_objective_count());
+            summary.bonus_completed =
+                static_cast<std::uint32_t>(rt.mission_world->completed_bonus_objective_count());
+            summary.bonus_total =
+                static_cast<std::uint32_t>(rt.mission_world->total_bonus_objective_count());
+            const float raw_dmg = rt.mission_world->total_damage_taken();
+            summary.damage_taken = (std::isfinite(raw_dmg) && raw_dmg > 0.0F)
+                ? static_cast<std::uint32_t>(std::clamp(raw_dmg + 0.5F, 0.0F, 999'999.0F))
+                : 0U;
+        }
+        summary.has_next_mission = rt.available_level_codes.size() > 1U;
+        summary.high_contrast = accessibility_settings_.high_contrast_hud;
+        summary.gamepad_mode = sdl_input_ != nullptr && sdl_input_->GamepadEnabled();
+        if (rt.debrief_preview_seeded && summary.elapsed_ms == 0U && summary.shots_fired == 0U)
+        {
+            summary.elapsed_ms = 254'000U;
+            if (summary.best_time_ms == 0U)
+                summary.best_time_ms = 248'000U;
+            summary.objectives_total = std::max<std::uint32_t>(1U, summary.objectives_total);
+            summary.objectives_completed = summary.objectives_total;
+            summary.bonus_completed = summary.bonus_total;
+            if (summary.total_npcs == 0U)
+                summary.total_npcs = 4U;
+            summary.npcs_neutralized =
+                std::max<std::uint32_t>(1U, (summary.total_npcs * 3U + 3U) / 4U);
+            summary.shots_hit = std::max<std::uint32_t>(4U, summary.npcs_neutralized * 2U);
+            summary.shots_fired =
+                summary.shots_hit + std::max<std::uint32_t>(1U, summary.shots_hit / 5U);
+            summary.damage_taken = 14U;
+        }
+
+        std::uint64_t hash = 14695981039346656037ULL;
+        auto mix = [&](const std::uint64_t v) noexcept {
+            hash ^= v;
+            hash *= 1099511628211ULL;
+        };
+        for (const char ch : summary.level_code)
+            mix(static_cast<std::uint8_t>(ch));
+        for (const char ch : summary.location_label)
+            mix(static_cast<std::uint8_t>(ch));
+        mix(summary.elapsed_ms);
+        mix(summary.best_time_ms);
+        mix(summary.shots_fired);
+        mix(summary.shots_hit);
+        mix(summary.npcs_neutralized);
+        mix(summary.total_npcs);
+        mix(summary.objectives_completed);
+        mix(summary.objectives_total);
+        mix(summary.bonus_completed);
+        mix(summary.bonus_total);
+        mix(summary.damage_taken);
+        mix(static_cast<std::uint64_t>(summary.has_next_mission ? 1U : 0U) |
+            (static_cast<std::uint64_t>(summary.high_contrast ? 1U : 0U) << 1U) |
+            (static_cast<std::uint64_t>(summary.gamepad_mode ? 1U : 0U) << 2U));
+
+        auto& slot = telemetry_and_panel_state_->pc_debrief;
+        if (!slot)
+            slot = std::make_unique<AppTelemetryAndPanelState::PcDebriefPanel>();
+        if (slot->has_hash && slot->last_state_hash == hash &&
+            slot->texture.valid() && !slot->draw_list.empty())
+        {
+            return true;
+        }
+
+        constexpr std::size_t kBytes =
+            static_cast<std::size_t>(kPcDebriefWidth) * kPcDebriefHeight * 4U;
+        if (slot->pixels.size() != kBytes)
+            slot->pixels.assign(kBytes, std::uint8_t{0U});
+        RasterizePcDebriefRgba8(
+            std::span<std::uint8_t>{slot->pixels},
+            kPcDebriefWidth, kPcDebriefHeight, summary, SandboxHudGlyph5x7);
+
+        const runtime::Rgba8TextureUploadView upload{
+            .width = kPcDebriefWidth,
+            .height = kPcDebriefHeight,
+            .pixels = std::as_bytes(std::span<const std::uint8_t>{slot->pixels}),
+        };
+        if (slot->texture.valid())
+        {
+            if (!host_->UpdateRgba8Texture(slot->texture, upload).has_value())
+            {
+                ReleasePcDebriefPanel();
+                return false;
+            }
+        }
+        else
+        {
+            auto uploaded = host_->UploadRgba8Texture(upload);
+            if (!uploaded)
+            {
+                ReleasePcDebriefPanel();
+                return false;
+            }
+            slot->texture = *uploaded;
+            constexpr auto edge = runtime::kNormalizedRenderExtent;
+            const std::array commands{runtime::RenderTextureBlitCommand{
+                .texture = slot->texture,
+                .source = {0U, 0U, edge, edge},
+                .destination = {0U, 0U, edge, edge},
+                .fit_mode = runtime::RenderTextureFitMode::Contain,
+                .filter_mode = runtime::RenderTextureFilterMode::Linear,
+                .alpha_blend = true,
+            }};
+            auto list = runtime::RenderDrawList::Create(commands);
+            if (!list)
+            {
+                ReleasePcDebriefPanel();
+                return false;
+            }
+            slot->draw_list = std::move(*list);
+        }
+        slot->last_state_hash = hash;
+        slot->has_hash = true;
+        return true;
+    }
+    catch (...)
+    {
+        ReleasePcDebriefPanel();
+        return false;
+    }
+}
+
+void OmegaApp::ReleaseIpcaPreviewPanel() noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr ||
+        telemetry_and_panel_state_->ipca_preview == nullptr)
+    {
+        return;
+    }
+    auto panel = std::move(telemetry_and_panel_state_->ipca_preview);
+    panel->draw_list = {};
+    const runtime::RenderTextureHandle th = panel->texture;
+    panel->texture = {};
+    if (host_ != nullptr && th.valid())
+    {
+        try
+        {
+            static_cast<void>(host_->ReleaseTexture(th));
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
+{
+    if (presentation_mode_ != runtime::FrontEndPresentationMode::DeveloperDiagnostics ||
+        IsBootSequenceActive(boot_sequence_state_) ||
+        host_ == nullptr || telemetry_and_panel_state_ == nullptr)
+    {
+        ReleaseIpcaPreviewPanel();
+        return false;
+    }
+    const IpcaPreviewViewMode mode = telemetry_and_panel_state_->ipca_preview_mode;
+    if (mode == IpcaPreviewViewMode::None || mode == IpcaPreviewViewMode::Debrief)
+    {
+        ReleaseIpcaPreviewPanel();
+        return false;
+    }
+    try
+    {
+        std::string active_level;
+        if (sandbox_3d_active())
+        {
+            active_level = diagnostic_scene_presentation_->sandbox->active_level_code;
+        }
+        else if (textured_level_scene_active() &&
+                 diagnostic_scene_presentation_->tactical_runtime != nullptr)
+        {
+            active_level =
+                diagnostic_scene_presentation_->tactical_runtime->active_level_code;
+        }
+        else if (const auto* selected = briefing_room_session().selected_scene())
+        {
+            active_level = selected->scene_id;
+        }
+
+        auto& slot = telemetry_and_panel_state_->ipca_preview;
+        if (slot != nullptr && slot->texture.valid() && !slot->draw_list.empty() &&
+            slot->built_mode == mode && slot->built_level_code == active_level)
+        {
+            return true;
+        }
+        if (!slot)
+            slot = std::make_unique<AppTelemetryAndPanelState::IpcaPreviewPanel>();
+
+        std::uint32_t target_w = 0U;
+        std::uint32_t target_h = 0U;
+        if (mode == IpcaPreviewViewMode::TacticalTitle ||
+            mode == IpcaPreviewViewMode::TacticalBriefing)
+        {
+            runtime::TacticalMenuImageModel model{};
+            std::string sanitized_mission;
+            if (mode == IpcaPreviewViewMode::TacticalTitle)
+            {
+                model.screen = runtime::TacticalMenuScreen::Title;
+                model.selected_row = 0U;
+            }
+            else
+            {
+                model.screen = runtime::TacticalMenuScreen::Briefing;
+                model.selected_row = 0U;
+                for (const char ch : active_level)
+                {
+                    const auto u = static_cast<unsigned char>(ch);
+                    if (u >= 0x20U && u <= 0x7EU)
+                    {
+                        sanitized_mission.push_back(ch);
+                        if (sanitized_mission.size() >=
+                            runtime::kTacticalMenuMaximumLabelBytes)
+                        {
+                            break;
+                        }
+                    }
+                }
+                if (sanitized_mission.empty())
+                    sanitized_mission = "SECTOR 01 // READY";
+                model.mission_label = sanitized_mission;
+            }
+            auto built = runtime::BuildTacticalMenuImage(model);
+            if (!built || built->width == 0U || built->height == 0U ||
+                built->rgba8_pixels.empty())
+            {
+                ReleaseIpcaPreviewPanel();
+                return false;
+            }
+            target_w = built->width;
+            target_h = built->height;
+            slot->pixels = std::move(built->rgba8_pixels);
+        }
+        else if (mode == IpcaPreviewViewMode::LevelDetails)
+        {
+            target_w = kScreenshotWidth;
+            target_h = kScreenshotHeight;
+            slot->pixels.assign(kScreenshotRgba8ByteCount, std::byte{0U});
+            LevelDetailsData details{};
+            details.gamepad = sdl_input_ != nullptr && sdl_input_->GamepadEnabled();
+            details.high_contrast = accessibility_settings_.high_contrast_hud;
+            if (sandbox_3d_active())
+            {
+                auto& sb = *diagnostic_scene_presentation_->sandbox;
+                if (!sb.model_inventory_attempted && content_ && content_->game_data)
+                {
+                    sb.model_inventory_attempted = true;
+                    sb.model_inventory = sb.InspectLocalModels(
+                        [&](const std::string_view code) {
+                            return content_->game_data->InspectLevelModels(code);
+                        });
+                }
+                const auto models =
+                    sb.SelectedModels().value_or(content::MountedModelInventory{});
+                details.level = sb.active_level_code;
+                details.visual = sb.uses_provisional_vum_visual_meshes;
+                details.drawn = sb.loaded_level_rendered_cell_count;
+                details.spatial = sb.loaded_level_cell_count;
+                details.shared = sb.loaded_level_shared_cell_count;
+                details.triangles =
+                    static_cast<std::uint32_t>(sb.collision_triangles.size());
+                details.textures = sb.loaded_level_texture_count;
+                details.requested_textures = sb.requested_texture_count;
+                details.mip_levels = sb.mip_level_count;
+                details.omitted_mips = sb.mip_omitted_count;
+                details.fallback_meshes = sb.fallback_visual_mesh_count;
+                details.total_meshes = sb.provisional_visual_mesh_count;
+                details.audio_examined = sb.mounted_audio_examined;
+                details.audio_eligible = sb.mounted_audio_eligible;
+                details.audio_bound = sb.loaded_level_audio_clip_count;
+                details.preview_count =
+                    static_cast<std::uint32_t>(sb.audio_preview.count);
+                details.preview_selected =
+                    static_cast<std::uint32_t>(sb.audio_preview.selected);
+                details.preview_status = sb.realtime_audio_attached
+                    ? sb.audio_preview.status
+                    : LevelAudioStatus::Unavailable;
+                details.audio_truncated = sb.mounted_audio_truncated;
+                details.audio_read_failed = sb.mounted_audio_read_failed;
+                details.models_available = sb.SelectedModels().has_value();
+                details.models_truncated = models.truncated;
+                details.common_models = sb.common_models_selected;
+                details.skm = models.skm;
+                details.ska = models.ska;
+                details.skas = models.skas;
+                details.skl = models.skl;
+                details.model_failures = models.failed;
+                details.archive_failures = models.archive_failures;
+                details.archive_skipped = models.archive_skipped;
+                details.manifest_objectives = sb.uses_manifest_objectives;
+            }
+            else if (textured_level_scene_active() &&
+                     diagnostic_scene_presentation_ != nullptr)
+            {
+                const auto& pres = *diagnostic_scene_presentation_;
+                details.level = active_level.empty()
+                    ? std::string_view{"MOUNTED"}
+                    : std::string_view{active_level};
+                details.visual = true;
+                details.drawn = static_cast<std::uint32_t>(pres.mesh_count);
+                details.spatial = (content_ && content_->level_content)
+                    ? static_cast<std::uint32_t>(
+                          content_->level_content->spatial.terrain_cells.size())
+                    : details.drawn;
+                details.shared = std::min(details.drawn, details.spatial);
+                details.textures =
+                    static_cast<std::uint32_t>(pres.level_texture_handles.size());
+                details.requested_textures = details.textures;
+                details.mip_levels = pres.level_mip_texture_count;
+                details.fallback_meshes = pres.level_fallback_batch_count;
+                details.total_meshes = pres.textured_draw_count;
+                if (pres.tactical_runtime != nullptr)
+                {
+                    const auto& rt = *pres.tactical_runtime;
+                    if (rt.mission_world != nullptr)
+                    {
+                        details.triangles = static_cast<std::uint32_t>(
+                            rt.mission_world->collision_triangle_count());
+                    }
+                    details.audio_bound = rt.mounted_audio_clips_loaded;
+                    details.audio_eligible = details.audio_bound;
+                    details.audio_examined = details.audio_bound;
+                    details.preview_status = rt.audio_attached
+                        ? LevelAudioStatus::Ready
+                        : LevelAudioStatus::Unavailable;
+                    details.manifest_objectives = true;
+                }
+                if (content_ && content_->game_data && !active_level.empty())
+                {
+                    if (const auto inv =
+                            content_->game_data->InspectLevelModels(active_level))
+                    {
+                        details.models_available = true;
+                        details.models_truncated = inv->truncated;
+                        details.skm = inv->skm;
+                        details.ska = inv->ska;
+                        details.skas = inv->skas;
+                        details.skl = inv->skl;
+                        details.model_failures = inv->failed;
+                        details.archive_failures = inv->archive_failures;
+                        details.archive_skipped = inv->archive_skipped;
+                    }
+                }
+            }
+            else
+            {
+                details.level = active_level.empty()
+                    ? std::string_view{"DIAGNOSTIC"}
+                    : std::string_view{active_level};
+            }
+            RasterizeLevelDetails(
+                std::span<std::byte>{slot->pixels}, details, SandboxHudGlyph5x7);
+        }
+        else if (mode == IpcaPreviewViewMode::Movies)
+        {
+            target_w = kScreenshotWidth;
+            target_h = kScreenshotHeight;
+            slot->pixels.assign(kScreenshotRgba8ByteCount, std::byte{0U});
+            PcMovieBrowser browser{};
+            if (content_ != nullptr && content_->game_data.has_value())
+            {
+                if (auto members = content_->game_data->ListOpeningMovieMembers())
+                {
+                    for (auto& member : *members)
+                    {
+                        if (!browser.Append(
+                                std::move(member.member_name), member.byte_size))
+                        {
+                            break;
+                        }
+                    }
+                }
+                else
+                {
+                    browser.status = "MOVIE CATALOG UNAVAILABLE";
+                }
+            }
+            else
+            {
+                browser.status = "MOVIE CATALOG UNAVAILABLE";
+            }
+            std::array<PcMovieRow, kPcMoviePageSize> rows{};
+            const auto count = browser.ReadPage(rows);
+            const auto movie_glyph =
+                [](const char c) noexcept -> std::array<std::uint8_t, 7U> {
+                if (c == '_') return {0U, 0U, 0U, 0U, 0U, 0U, 31U};
+                if (c == '<') return {1U, 2U, 4U, 8U, 4U, 2U, 1U};
+                if (c == '>') return {16U, 8U, 4U, 2U, 4U, 8U, 16U};
+                return SandboxHudGlyph5x7(c);
+            };
+            RasterizePcMovies(std::span<std::byte>{slot->pixels},
+                std::span{rows}.first(count), browser.entries.size(),
+                browser.selected, browser.status, movie_glyph,
+                sdl_input_ != nullptr && sdl_input_->GamepadEnabled(),
+                browser.hover, browser.truncated);
+        }
+        else
+        {
+            ReleaseIpcaPreviewPanel();
+            return false;
+        }
+
+        if (slot->texture.valid() &&
+            (slot->width != target_w || slot->height != target_h))
+        {
+            const runtime::RenderTextureHandle old_tex = slot->texture;
+            slot->texture = {};
+            slot->draw_list = {};
+            static_cast<void>(host_->ReleaseTexture(old_tex));
+        }
+
+        const runtime::Rgba8TextureUploadView upload{
+            .width = target_w,
+            .height = target_h,
+            .pixels = std::span<const std::byte>{slot->pixels},
+        };
+        if (slot->texture.valid())
+        {
+            if (!host_->UpdateRgba8Texture(slot->texture, upload).has_value())
+            {
+                ReleaseIpcaPreviewPanel();
+                return false;
+            }
+        }
+        else
+        {
+            auto uploaded = host_->UploadRgba8Texture(upload);
+            if (!uploaded)
+            {
+                ReleaseIpcaPreviewPanel();
+                return false;
+            }
+            slot->texture = *uploaded;
+            constexpr auto edge = runtime::kNormalizedRenderExtent;
+            const std::array commands{runtime::RenderTextureBlitCommand{
+                .texture = slot->texture,
+                .source = {0U, 0U, edge, edge},
+                .destination = {0U, 0U, edge, edge},
+                .fit_mode = runtime::RenderTextureFitMode::Contain,
+                .filter_mode = runtime::RenderTextureFilterMode::Linear,
+                .alpha_blend = false,
+            }};
+            auto list = runtime::RenderDrawList::Create(commands);
+            if (!list)
+            {
+                ReleaseIpcaPreviewPanel();
+                return false;
+            }
+            slot->draw_list = std::move(*list);
+        }
+        slot->width = target_w;
+        slot->height = target_h;
+        slot->built_mode = mode;
+        slot->built_level_code = std::move(active_level);
+        return true;
+    }
+    catch (...)
+    {
+        ReleaseIpcaPreviewPanel();
+        return false;
+    }
+}
+
+std::optional<content::OwnedRgba8Texture> OmegaApp::ExpandSandboxTextureRgba8ForTest(
+    const asset::TextureStorageIR& storage, const bool mounted_material)
+{
+    auto expanded = TryExpandTextureForSandbox(storage, mounted_material);
+    if (!expanded || expanded->blank_layer)
+        return std::nullopt;
+    return std::move(expanded->base);
 }
 
 void OmegaApp::ClosePauseMenu() noexcept
@@ -27988,8 +29003,16 @@ bool OmegaApp::TryCreateAndDeployAgentFromCreateScreen() noexcept
                     }
                 }
             }
-            const std::string agent_label =
-                "AGENT #" + std::to_string(active_agent_variant_index_ + 1U);
+            const std::uint32_t normalized_variant =
+                NormalizePackedAgentVariant(active_agent_variant_index_);
+            const std::uint32_t body_idx =
+                content::UnpackAgentBodyVariant(normalized_variant);
+            const std::uint32_t head_idx =
+                content::UnpackAgentHeadVariant(normalized_variant);
+            const std::string agent_label = (head_idx == 0U)
+                ? ("AGENT #" + std::to_string(body_idx + 1U))
+                : ("AGENT B" + std::to_string(body_idx + 1U) + " H" +
+                      std::to_string(head_idx + 1U));
             if (!SaveToPcSlot(free_slot, agent_label).has_value())
             {
                 persistence::PcSaveSlotRecord fallback{};
@@ -27998,7 +29021,7 @@ bool OmegaApp::TryCreateAndDeployAgentFromCreateScreen() noexcept
                 fallback.summary.label = agent_label;
                 fallback.summary.agent_name = agent_label;
                 fallback.summary.level_code = target_level;
-                fallback.summary.agent_variant_index = active_agent_variant_index_;
+                fallback.summary.agent_variant_index = normalized_variant;
                 fallback.summary.player_health = 100U;
                 static_cast<void>(store.WriteSlot(free_slot, fallback));
             }
@@ -28034,7 +29057,7 @@ bool OmegaApp::TryLaunchPcSaveSlotFromLoadAgent(const std::uint8_t slot_index) n
         }
         const auto& rec = **read;
         const std::uint32_t target_variant =
-            rec.summary.agent_variant_index % kMaxPlayerAgentVariants;
+            NormalizePackedAgentVariant(rec.summary.agent_variant_index);
         if (!textured_level_scene_active() && !sandbox_3d_active())
         {
             const std::uint32_t prior_variant = active_agent_variant_index_;

@@ -252,12 +252,74 @@ void TestFailClosedBoundsAndCorruptState()
     Check(!r_corrupt && r_corrupt.error() == InventoryError::InvalidLoadout,
           "FireActiveWeapon rejects corrupt loadout");
 }
+
+void TestWeaponCurveFieldsAndBounds()
+{
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    // Defaulted tail fields preserve backwards-compatible designated initializers.
+    const InventoryItem default_primary = MakePrimary(60U, 30U, 90U);
+    Check(IsItemValid(default_primary) &&
+              default_primary.spec.fire_interval_seconds == 0.0F &&
+              default_primary.spec.spread_radians == 0.0F &&
+              default_primary.spec.effective_range == 400.0F,
+          "defaulted weapon curve fields initialize to 0.0s cadence, 0.0 spread, 400.0 range");
+
+    // Valid custom curve parameters including upper boundaries.
+    InventoryItem custom = MakePrimary(61U, 20U, 60U);
+    custom.spec.fire_interval_seconds = 0.09F;
+    custom.spec.spread_radians = 0.045F;
+    custom.spec.effective_range = 275.0F;
+    const auto picked_custom = PickupItem(InventoryLoadout{}, custom);
+    Check(IsItemSpecValid(custom.spec) && picked_custom.has_value(),
+          "valid custom weapon curve parameters pass IsItemSpecValid and PickupItem");
+
+    InventoryItem upper_bound = MakePrimary(62U, 10U, 20U);
+    upper_bound.spec.fire_interval_seconds = 10.0F;
+    upper_bound.spec.spread_radians = 1.0F;
+    upper_bound.spec.effective_range = 10'000.0F;
+    Check(IsItemSpecValid(upper_bound.spec) &&
+              PickupItem(InventoryLoadout{}, upper_bound).has_value(),
+          "upper-boundary weapon curve values [10.0, 1.0, 10000.0] are accepted");
+
+    // Invalid fire_interval_seconds: negative, > 10.0, NaN, Inf.
+    for (const float bad_interval : {-0.001F, 10.001F, nan, inf, -inf})
+    {
+        InventoryItem bad = MakePrimary(63U, 10U, 20U);
+        bad.spec.fire_interval_seconds = bad_interval;
+        const auto res = PickupItem(InventoryLoadout{}, bad);
+        Check(!IsItemSpecValid(bad.spec) && !res && res.error() == InventoryError::InvalidSpec,
+              "out-of-range or non-finite fire_interval_seconds rejected");
+    }
+
+    // Invalid spread_radians: negative, > 1.0, NaN, Inf.
+    for (const float bad_spread : {-0.001F, 1.001F, nan, inf, -inf})
+    {
+        InventoryItem bad = MakePrimary(64U, 10U, 20U);
+        bad.spec.spread_radians = bad_spread;
+        const auto res = PickupItem(InventoryLoadout{}, bad);
+        Check(!IsItemSpecValid(bad.spec) && !res && res.error() == InventoryError::InvalidSpec,
+              "out-of-range or non-finite spread_radians rejected");
+    }
+
+    // Invalid effective_range: <= 0.0, > 10000.0, NaN, Inf.
+    for (const float bad_range : {0.0F, -10.0F, 10'000.5F, nan, inf, -inf})
+    {
+        InventoryItem bad = MakePrimary(65U, 10U, 20U);
+        bad.spec.effective_range = bad_range;
+        const auto res = PickupItem(InventoryLoadout{}, bad);
+        Check(!IsItemSpecValid(bad.spec) && !res && res.error() == InventoryError::InvalidSpec,
+              "non-positive, excessive, or non-finite effective_range rejected");
+    }
+}
 } // namespace
 
 int main()
 {
     TestPickupEquipFireReloadConsumeDrop();
     TestFailClosedBoundsAndCorruptState();
+    TestWeaponCurveFieldsAndBounds();
     if (g_failures != 0)
     {
         std::cerr << g_failures << " inventory_loadout failure(s)\n";

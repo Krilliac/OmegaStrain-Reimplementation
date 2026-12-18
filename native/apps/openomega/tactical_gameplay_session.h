@@ -74,6 +74,7 @@ public:
     std::uint32_t reloads = 0U;
     std::uint32_t items_used = 0U;
     std::uint32_t mission_elapsed_ms = 0U;
+    float fire_cooldown_seconds = 0.0F;
     bool mission_completed = false;
     bool active = false;
     bool crouching = false;
@@ -89,6 +90,7 @@ public:
         reloads = 0U;
         items_used = 0U;
         mission_elapsed_ms = 0U;
+        fire_cooldown_seconds = 0.0F;
         mission_completed = false;
         active = false;
         crouching = false;
@@ -171,6 +173,77 @@ public:
         active = gameplay::IsLoadoutValid(loadout);
     }
 
+    [[nodiscard]] bool ConfigureWeaponSpecs(
+        const gameplay::InventoryItemSpec& primary_spec,
+        const gameplay::InventoryItemSpec& sidearm_spec) noexcept
+    {
+        if (!gameplay::IsLoadoutValid(loadout))
+            return false;
+
+        const std::optional<std::uint16_t> primary_id =
+            loadout.equipped_by_slot[static_cast<std::size_t>(gameplay::LoadoutSlot::Primary)];
+        const std::optional<std::uint16_t> sidearm_id =
+            loadout.equipped_by_slot[static_cast<std::size_t>(gameplay::LoadoutSlot::Sidearm)];
+        if (!primary_id.has_value() || !sidearm_id.has_value())
+            return false;
+
+        const std::optional<std::size_t> primary_idx =
+            gameplay::FindItemIndex(loadout, *primary_id);
+        const std::optional<std::size_t> sidearm_idx =
+            gameplay::FindItemIndex(loadout, *sidearm_id);
+        if (!primary_idx.has_value() || !sidearm_idx.has_value() ||
+            *primary_idx == *sidearm_idx)
+        {
+            return false;
+        }
+
+        gameplay::InventoryItemSpec resolved_primary = primary_spec;
+        resolved_primary.item_id = *primary_id;
+        resolved_primary.slot = gameplay::LoadoutSlot::Primary;
+
+        gameplay::InventoryItemSpec resolved_sidearm = sidearm_spec;
+        resolved_sidearm.item_id = *sidearm_id;
+        resolved_sidearm.slot = gameplay::LoadoutSlot::Sidearm;
+
+        if (resolved_primary.magazine_capacity == 0U || resolved_primary.max_uses != 0U ||
+            resolved_sidearm.magazine_capacity == 0U || resolved_sidearm.max_uses != 0U ||
+            !gameplay::IsItemSpecValid(resolved_primary) ||
+            !gameplay::IsItemSpecValid(resolved_sidearm))
+        {
+            return false;
+        }
+
+        const std::uint16_t primary_mag = resolved_primary.magazine_capacity;
+        const std::uint16_t primary_res = static_cast<std::uint16_t>(std::min<std::uint32_t>(
+            resolved_primary.max_reserve_ammo,
+            static_cast<std::uint32_t>(resolved_primary.magazine_capacity) * 4U));
+
+        const std::uint16_t sidearm_mag = resolved_sidearm.magazine_capacity;
+        const std::uint16_t sidearm_res = static_cast<std::uint16_t>(std::min<std::uint32_t>(
+            resolved_sidearm.max_reserve_ammo,
+            static_cast<std::uint32_t>(resolved_sidearm.magazine_capacity) * 4U));
+
+        gameplay::InventoryLoadout candidate = loadout;
+        candidate.items[*primary_idx] = gameplay::InventoryItem{
+            .spec = resolved_primary,
+            .magazine_ammo = primary_mag,
+            .reserve_ammo = primary_res,
+            .uses_remaining = 0U,
+        };
+        candidate.items[*sidearm_idx] = gameplay::InventoryItem{
+            .spec = resolved_sidearm,
+            .magazine_ammo = sidearm_mag,
+            .reserve_ammo = sidearm_res,
+            .uses_remaining = 0U,
+        };
+        if (!gameplay::IsLoadoutValid(candidate))
+            return false;
+
+        loadout = candidate;
+        fire_cooldown_seconds = 0.0F;
+        return true;
+    }
+
     [[nodiscard]] TacticalStepResult Step(
         const TacticalStepInput& input,
         const std::span<const gameplay::CollisionTriangle> triangles = {}) noexcept
@@ -189,6 +262,15 @@ public:
 
         const float dt =
             static_cast<float>(std::min(input.step_ms, kTacticalMaxStepMilliseconds)) / 1000.0F;
+        if (!std::isfinite(fire_cooldown_seconds) || fire_cooldown_seconds <= 0.0F)
+        {
+            fire_cooldown_seconds = 0.0F;
+        }
+        else
+        {
+            const float remaining_cd = fire_cooldown_seconds - dt;
+            fire_cooldown_seconds = (remaining_cd > 0.0F) ? remaining_cd : 0.0F;
+        }
         const float fwd =
             std::isfinite(input.move_forward) ? std::clamp(input.move_forward, -1.0F, 1.0F) : 0.0F;
         const float right =
@@ -227,6 +309,7 @@ public:
                 {
                     loadout = *selected;
                     result.slot_changed = true;
+                    fire_cooldown_seconds = 0.0F;
                 }
             }
         }
@@ -239,11 +322,12 @@ public:
                 {
                     loadout = *selected;
                     result.slot_changed = true;
+                    fire_cooldown_seconds = 0.0F;
                 }
             }
         }
 
-        if (input.fire_pressed)
+        if (input.fire_pressed && !(fire_cooldown_seconds > 0.0F))
         {
             if (const auto fired = gameplay::FireActiveWeapon(loadout))
             {
@@ -251,6 +335,17 @@ public:
                 if (shots_fired < kMaxU32)
                     ++shots_fired;
                 result.fired = true;
+                fire_cooldown_seconds = 0.0F;
+                if (const auto active_item = gameplay::GetActiveItem(loadout))
+                {
+                    if (std::isfinite(active_item->spec.fire_interval_seconds) &&
+                        active_item->spec.fire_interval_seconds > 0.0F)
+                    {
+                        fire_cooldown_seconds = std::min(
+                            active_item->spec.fire_interval_seconds,
+                            gameplay::kMaxFireIntervalSeconds);
+                    }
+                }
             }
             else if (fired.error() == gameplay::InventoryError::EmptyMagazine)
             {
@@ -266,6 +361,7 @@ public:
                 if (reloads < kMaxU32)
                     ++reloads;
                 result.reloaded = true;
+                fire_cooldown_seconds = 0.0F;
             }
         }
 

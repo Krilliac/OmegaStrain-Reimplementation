@@ -948,4 +948,63 @@ inline void DrawIpcaSelectionBrackets(const Rgba8Surface s, const float x, const
     }
     return next_x;
 }
+
+// Four-corner glowing L-brackets framing IPCA dossier cards and panels.
+inline void DrawIpcaCornerBrackets(const Rgba8Surface s, const float x, const float y,
+    const float width, const float height, const float leg, const Rgba8 color,
+    const Rgba8 glow_color = {0U, 0U, 0U, 0U}, const float stroke_width = 1.6F,
+    const float glow_radius = 2.0F) noexcept
+{
+    if (!s.valid() || width <= 4.0F || height <= 4.0F || leg <= 0.0F)
+        return;
+    const float l = std::min({leg, width * 0.4F, height * 0.4F});
+    const float x1 = x + width;
+    const float y1 = y + height;
+    // Top-left
+    DrawLineAa(s, x, y, x + l, y, stroke_width, color, glow_color, glow_radius);
+    DrawLineAa(s, x, y, x, y + l, stroke_width, color, glow_color, glow_radius);
+    // Top-right
+    DrawLineAa(s, x1, y, x1 - l, y, stroke_width, color, glow_color, glow_radius);
+    DrawLineAa(s, x1, y, x1, y + l, stroke_width, color, glow_color, glow_radius);
+    // Bottom-left
+    DrawLineAa(s, x, y1, x + l, y1, stroke_width, color, glow_color, glow_radius);
+    DrawLineAa(s, x, y1, x, y1 - l, stroke_width, color, glow_color, glow_radius);
+    // Bottom-right
+    DrawLineAa(s, x1, y1, x1 - l, y1, stroke_width, color, glow_color, glow_radius);
+    DrawLineAa(s, x1, y1, x1, y1 - l, stroke_width, color, glow_color, glow_radius);
+}
+
+// Subtle horizontal tactical scanlines across a bounded region (no-op on high contrast).
+inline void DrawIpcaScanlines(const Rgba8Surface s, const int x, const int y,
+    const int width, const int height, const bool high_contrast,
+    const int stride = 3, const std::uint8_t alpha = 16U) noexcept
+{
+    if (!s.valid() || high_contrast || width <= 0 || height <= 0 || stride <= 1 || alpha == 0U)
+        return;
+    const int x0 = std::max(0, x);
+    const int y0 = std::max(0, y);
+    const int x1 = std::min(static_cast<int>(s.width), x + width);
+    const int y1 = std::min(static_cast<int>(s.height), y + height);
+    const Rgba8 line_col{2U, 6U, 14U, alpha};
+    for (int py = y0; py < y1; py += stride)
+    {
+        for (int px = x0; px < x1; ++px)
+            BlendPixelRgba8(s, px, py, line_col, 1.0F);
+    }
+}
+
+// Invokes a caller-provided 5x7 glyph callback for ASCII trace parity without drawing bitmap blocks.
+template <typename GlyphFn>
+inline void TraceGlyphText(const std::string_view text, const std::size_t max_chars,
+    GlyphFn& glyph_fn) noexcept
+{
+    const std::size_t count = std::min(text.size(), max_chars);
+    for (std::size_t i = 0U; i < count; ++i)
+    {
+        char ch = text[i];
+        if (ch >= 'a' && ch <= 'z')
+            ch = static_cast<char>(ch - ('a' - 'A'));
+        (void)glyph_fn(ch);
+    }
+}
 } // namespace omega::app::ipca_ui

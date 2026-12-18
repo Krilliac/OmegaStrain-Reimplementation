@@ -85,6 +85,21 @@ bool IsItemSpecValid(const InventoryItemSpec& spec) noexcept
     {
         return false;
     }
+    if (!std::isfinite(spec.fire_interval_seconds) || spec.fire_interval_seconds < 0.0F ||
+        spec.fire_interval_seconds > kMaxFireIntervalSeconds)
+    {
+        return false;
+    }
+    if (!std::isfinite(spec.spread_radians) || spec.spread_radians < 0.0F ||
+        spec.spread_radians > kMaxSpreadRadians)
+    {
+        return false;
+    }
+    if (!std::isfinite(spec.effective_range) || !(spec.effective_range > 0.0F) ||
+        spec.effective_range > kMaxEffectiveRange)
+    {
+        return false;
+    }
     // An item must have at least one bounded capability (ammo or uses).
     if (spec.magazine_capacity == 0U && spec.max_uses == 0U)
     {

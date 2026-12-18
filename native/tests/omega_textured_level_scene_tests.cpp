@@ -7,6 +7,7 @@
 #include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/level_ir.h"
 #include "omega/content/game_data_service.h"
+#include "omega/content/level_render_bridge.h"
 #include "omega/content/level_texture_store.h"
 #include "omega/persistence/pc_save_slot_store.h"
 #include "omega/retail/frontend_tdx_decoder.h"
@@ -27,6 +28,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <filesystem>
 #include <fstream>
@@ -609,6 +611,145 @@ struct OmegaAppTestAccess final
             app.front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
             app.active_agent_variant_index() == 2U &&
             app.textured_level_scene_active();
+    }
+
+    [[nodiscard]] static std::span<const std::uint8_t> PcDebriefPixels(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.pc_debrief_panel_active() || app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_debrief == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->pc_debrief->pixels;
+    }
+
+    [[nodiscard]] static std::uint32_t TurntableActorTriangles(const OmegaApp& app) noexcept
+    {
+        if (!app.CreateAgentTurntableActive() || app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->create_agent_turntable == nullptr)
+        {
+            return 0U;
+        }
+        return app.telemetry_and_panel_state_->create_agent_turntable->actor_gpu.total_triangles;
+    }
+
+    template <typename TapKeyFn>
+    [[nodiscard]] static bool ExerciseModularCreateAgentShortcutsAndTurntable(
+        OmegaApp& app, TapKeyFn&& tap_key)
+    {
+        if (!app.host_)
+            return false;
+        std::array<std::byte, 4U * 4U * 4U> px{};
+        for (std::size_t i = 0U; i < px.size(); i += 4U)
+            px[i + 3U] = std::byte{255U};
+        auto uploaded = app.host_->UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+            .width = 4U,
+            .height = 4U,
+            .pixels = px,
+        });
+        if (!uploaded)
+            return false;
+
+        const runtime::RenderTextureHandle saved_tex = app.retail_front_end_texture_;
+        const bool saved_tex_valid = app.retail_front_end_texture_valid_;
+        const bool saved_ready = app.retail_front_end_ready_;
+        const auto saved_draw = app.retail_front_end_draw_list_;
+        const auto saved_nav = app.retail_nav_;
+        const auto saved_composed = app.retail_composed_nav_;
+        const auto saved_mode = app.front_end_state_.mode;
+        const std::uint32_t saved_variant = app.active_agent_variant_index_;
+
+        const std::array<runtime::RenderTextureBlitCommand, 1U> full{{
+            runtime::RenderTextureBlitCommand{
+                .texture = *uploaded,
+                .source = {0U, 0U, runtime::kNormalizedRenderExtent, runtime::kNormalizedRenderExtent},
+                .destination = {0U, 0U, runtime::kNormalizedRenderExtent, runtime::kNormalizedRenderExtent},
+            },
+        }};
+        auto full_list = runtime::RenderDrawList::Create(full);
+        if (!full_list)
+        {
+            static_cast<void>(app.host_->ReleaseTexture(*uploaded));
+            return false;
+        }
+
+        const std::size_t meshes_before = app.host_->MeshSnapshot().resident_slots;
+        const std::size_t tex_before = app.host_->Snapshot().textures.resident_slots;
+
+        app.retail_front_end_texture_ = *uploaded;
+        app.retail_front_end_texture_valid_ = true;
+        app.retail_front_end_draw_list_ = std::move(*full_list);
+        app.retail_front_end_ready_ = true;
+        app.front_end_state_.mode = FrontEndMode::Main;
+        app.retail_nav_ = {.screen = content::FrontEndScreenKey::CreateAgent, .selected = 0U};
+        app.retail_composed_nav_ = app.retail_nav_;
+        app.active_agent_variant_index_ = content::PackAgentVariant(0U, 0U);
+
+        app.UpdateCreateAgentTurntable(0.016F, 0.0F);
+        const bool active_initial = app.CreateAgentTurntableActive();
+        const std::uint32_t tris_b0_h0 = TurntableActorTriangles(app);
+
+        // R cycles head +1 -> (body=0, head=1), swapping HEAD_A (2 tris) -> HEAD_B (4 tris) live!
+        const bool r_ok = tap_key(SDL_SCANCODE_R) &&
+            content::UnpackAgentBodyVariant(app.active_agent_variant_index()) == 0U &&
+            content::UnpackAgentHeadVariant(app.active_agent_variant_index()) == 1U &&
+            app.CreateAgentTurntableActive();
+        const std::uint32_t tris_b0_h1 = TurntableActorTriangles(app);
+
+        // E cycles body +1 -> (body=1, head=1), preserving head=1 while swapping TORSO_A -> TORSO_B!
+        const bool e_ok = tap_key(SDL_SCANCODE_E) &&
+            content::UnpackAgentBodyVariant(app.active_agent_variant_index()) == 1U &&
+            content::UnpackAgentHeadVariant(app.active_agent_variant_index()) == 1U &&
+            app.CreateAgentTurntableActive();
+        const std::uint32_t tris_b1_h1 = TurntableActorTriangles(app);
+
+        // Q cycles body -1 -> (body=0, head=1), and H cycles head +1 -> (body=0, head=2)!
+        const bool qh_ok = tap_key(SDL_SCANCODE_Q) &&
+            content::UnpackAgentBodyVariant(app.active_agent_variant_index()) == 0U &&
+            content::UnpackAgentHeadVariant(app.active_agent_variant_index()) == 1U &&
+            tap_key(SDL_SCANCODE_H) &&
+            content::UnpackAgentBodyVariant(app.active_agent_variant_index()) == 0U &&
+            content::UnpackAgentHeadVariant(app.active_agent_variant_index()) == 2U;
+
+        app.ReleaseCreateAgentTurntable();
+        const bool clean_release = !app.CreateAgentTurntableActive() &&
+            app.host_->MeshSnapshot().resident_slots == meshes_before &&
+            app.host_->Snapshot().textures.resident_slots == tex_before;
+
+        app.retail_front_end_draw_list_ = saved_draw;
+        app.retail_front_end_texture_ = saved_tex;
+        app.retail_front_end_texture_valid_ = saved_tex_valid;
+        app.retail_front_end_ready_ = saved_ready;
+        app.retail_nav_ = saved_nav;
+        app.retail_composed_nav_ = saved_composed;
+        app.front_end_state_.mode = saved_mode;
+        app.active_agent_variant_index_ = saved_variant;
+        static_cast<void>(app.host_->ReleaseTexture(*uploaded));
+
+        return active_initial && r_ok && e_ok && qh_ok && clean_release &&
+            tris_b0_h0 > 0U && tris_b0_h1 != tris_b0_h0 && tris_b1_h1 != tris_b0_h1;
+    }
+
+    [[nodiscard]] static std::optional<content::OwnedRgba8Texture>
+    ExpandSandboxTextureRgba8(
+        const asset::TextureStorageIR& storage, const bool mounted_material = true)
+    {
+        return OmegaApp::ExpandSandboxTextureRgba8ForTest(storage, mounted_material);
+    }
+
+    [[nodiscard]] static std::pair<std::uint32_t, std::uint32_t>
+    IpcaPreviewDimensions(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->ipca_preview == nullptr)
+        {
+            return {0U, 0U};
+        }
+        return {
+            app.telemetry_and_panel_state_->ipca_preview->width,
+            app.telemetry_and_panel_state_->ipca_preview->height,
+        };
     }
 };
 } // namespace omega::app::detail
@@ -3163,7 +3304,7 @@ void TestNonSandboxPopAtmosphereAndWorldWiring(const std::filesystem::path& work
         "POP-wired level adopts textured scene and tactical runtime");
     Check(near_f(atm.fog_color.x, 0.10F) && near_f(atm.fog_color.y, 0.15F) &&
               near_f(atm.fog_color.z, 0.20F) && near_f(atm.fog_near, 40.0F) &&
-              near_f(atm.fog_far, 220.0F) && near_f(atm.fog_max_strength, 0.65F) &&
+              near_f(atm.fog_far, 220.0F) && near_f(atm.fog_max_strength, 0.82F) &&
               near_f(atm.key_light_direction.x, 0.0F) &&
               near_f(atm.key_light_direction.y, 0.6F) &&
               near_f(atm.key_light_direction.z, 0.8F) &&
@@ -6331,6 +6472,882 @@ void TestWave29AuthenticHudAlphaOverlayArmorDangerAndSeamlessCreateAgent(
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 29 teardown releases all GPU meshes with zero leaks");
 }
+
+void TestWave30ModularCreateAgentGunBnkAndIpcaDebrief(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path level_dir = root / "GAMEDATA" / "MINSK";
+    const std::filesystem::path shared_dir = root / "GAMEDATA" / "SHARED";
+    const std::filesystem::path save_dir = work_dir / "wave30_saves";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "ITALY", 2U, true, false),
+        "Wave 30 root header + ITALY target level write cleanly");
+
+    const std::vector<std::byte> col_floor = MakeWalkableFloorCol(40.0F, 0.0F);
+    const std::vector<std::byte> vum0 =
+        MakeVumMaterialMatchedUsn1WithBlend("M000.TGA", -6.0F, -2.0F, -4.0F, 0.0F, false, 0U);
+    const std::vector<std::byte> vum1 =
+        MakeVumMaterialMatchedUsn1WithBlend("M001.TGA", 2.0F, 6.0F, -4.0F, 0.0F, false, 0U);
+
+    auto push_u8 = [](std::vector<std::byte>& b, const std::uint8_t v) {
+        b.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& b, const std::uint16_t v) {
+        push_u8(b, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(b, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+
+    // Build bone-specific synthetic .SKM parts (vu1_mat_reg = 133 + 7 * bone_idx) so
+    // GameDataService modular (body, head) assembly distinguishes torso (bone 5), arms (bone 17),
+    // legs/feet (bone 12, min_z <= -2.8F), and modular head clusters (bone 14, max_z >= 1.75F).
+    auto make_bone_skm = [&](const std::uint32_t bone_idx, const std::size_t quad_count,
+                             const std::int16_t z_min_q8, const std::int16_t z_max_q8) {
+        std::vector<std::byte> chunk;
+        auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num, const std::uint16_t imm) {
+            AppendU32(chunk, static_cast<std::uint32_t>(imm) |
+                                 (static_cast<std::uint32_t>(num) << 16U) |
+                                 (static_cast<std::uint32_t>(cmd) << 24U));
+        };
+        const auto vcount = static_cast<std::uint16_t>(quad_count * 4U);
+        const auto vu1_reg = static_cast<std::uint16_t>(133U + 7U * bone_idx);
+        push_vif(0x6CU, 1U, 117U);
+        AppendF32(chunk, 0.0F);
+        AppendF32(chunk, 1.0F);
+        AppendF32(chunk, -1.0F);
+        AppendF32(chunk, 16.0F);
+        push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
+        push_u16(chunk, 0U);
+        push_u16(chunk, vcount);
+        push_u16(chunk, vu1_reg);
+        push_u16(chunk, 0U);
+        push_u16(chunk, vcount);
+        push_u16(chunk, vcount);
+        push_u16(chunk, 1U);
+        push_u16(chunk, 3U);
+        push_vif(0x05U, 0U, 1U);
+        push_vif(0x6DU, static_cast<std::uint8_t>(vcount * 2U), 0x4004U);
+        for (std::size_t q = 0U; q < quad_count; ++q)
+        {
+            const auto yo = static_cast<std::int16_t>(q * 32);
+            const std::array<std::array<std::int16_t, 3>, 4> pts{{
+                {-64, yo, z_min_q8},
+                {64, yo, z_min_q8},
+                {-64, yo, z_max_q8},
+                {64, yo, z_max_q8},
+            }};
+            for (const auto& p : pts)
+            {
+                push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[0]) + 32768));
+                push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[1]) + 32768));
+                push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[2]) + 32768));
+                push_u16(chunk, 32768U);
+                push_u16(chunk, 32768U);
+                push_u16(chunk, 32768U);
+                push_u16(chunk, 32768U);
+                push_u16(chunk, 33024U);
+            }
+        }
+        push_vif(0x05U, 0U, 0U);
+        push_vif(0x6EU, static_cast<std::uint8_t>(quad_count), 80U);
+        for (std::size_t q = 0U; q < quad_count; ++q)
+        {
+            const auto base = static_cast<std::uint8_t>(q * 4U);
+            push_u8(chunk, static_cast<std::uint8_t>(0x80U | (base + 0U)));
+            push_u8(chunk, static_cast<std::uint8_t>(0x80U | (base + 1U)));
+            push_u8(chunk, static_cast<std::uint8_t>(base + 2U));
+            push_u8(chunk, static_cast<std::uint8_t>(base + 3U));
+        }
+        push_vif(0x14U, 0U, 0U);
+        while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+            AppendU32(chunk, 0U);
+        std::vector<std::byte> file;
+        push_u8(file, 1U);
+        push_u8(file, 3U);
+        push_u8(file, static_cast<std::uint8_t>(chunk.size() / 16U));
+        push_u8(file, static_cast<std::uint8_t>(vcount));
+        while ((file.size() % 16U) != 0U)
+            push_u8(file, 0U);
+        file.insert(file.end(), chunk.begin(), chunk.end());
+        return file;
+    };
+
+    std::vector<std::byte> skel_file;
+    AppendU32(skel_file, 21U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    for (std::uint32_t i = 0U; i < 21U; ++i)
+    {
+        push_u8(skel_file, i == 0U ? static_cast<std::uint8_t>(0xFFU)
+                                   : static_cast<std::uint8_t>(i - 1U));
+        push_u8(skel_file, static_cast<std::uint8_t>(i));
+        push_u8(skel_file, 0U);
+        push_u8(skel_file, 0U);
+        AppendU32(skel_file, 0U);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+    }
+
+    auto make_skl_bytes = [](const std::string_view torso_stem, const std::string_view head_stem) {
+        std::string txt =
+            "HERO_BON\r\n"
+            "PRESET0\r\n"
+            "TORSO_A\r\n"
+            "HUMANOID.SKEL\r\n";
+        txt += std::string(torso_stem) + "\r\nHERO_TEX_A\r\n";
+        txt += "ARMS_MOD\r\nHERO_TEX_A\r\n";
+        txt += "LEGS_MOD\r\nHERO_TEX_A\r\n";
+        txt += std::string(head_stem) + "\r\nHERO_TEX_B\r\n";
+        std::vector<std::byte> out;
+        out.reserve(txt.size());
+        for (const char ch : txt)
+            out.push_back(static_cast<std::byte>(ch));
+        return out;
+    };
+
+    // Synthetic clean-room .GUN rig builder (4 joints * 32 B + 16 B trailer = 144 B).
+    auto make_synthetic_gun = [](const float barrel_span) {
+        std::vector<std::byte> gun;
+        gun.reserve(144U);
+        for (std::uint32_t j = 0U; j < 4U; ++j)
+        {
+            AppendF32(gun, 0.0F);
+            AppendF32(gun, 0.0F);
+            AppendF32(gun, 0.0F);
+            AppendF32(gun, 1.0F);
+            AppendF32(gun, 0.0F);
+            AppendF32(gun, barrel_span * (static_cast<float>(j) / 3.0F));
+            AppendF32(gun, 0.0F);
+            AppendU32(gun, j == 0U ? 0U : (j - 1U));
+        }
+        AppendF32(gun, 0.0F);
+        AppendF32(gun, 0.0F);
+        AppendF32(gun, 0.0F);
+        AppendU32(gun, 3U);
+        return gun;
+    };
+
+    // Synthetic clean-room .BNK sound bank builder (7 distinct short PS2 SPU2 ADPCM combat/UI cues).
+    auto make_synthetic_bnk = [&]() {
+        constexpr std::array<std::size_t, 7U> kClipBlockCounts{{6U, 8U, 10U, 12U, 14U, 16U, 18U}};
+        std::vector<std::byte> payload;
+        for (std::size_t ci = 0U; ci < kClipBlockCounts.size(); ++ci)
+        {
+            const std::size_t blocks = kClipBlockCounts[ci];
+            const auto shift = static_cast<std::uint8_t>(2U + (ci % 4U));
+            const auto nibble_pair =
+                static_cast<std::uint8_t>(((2U + (ci % 5U)) & 0x0FU) | (0x0CU << 4U));
+            for (std::size_t b = 0U; b < blocks; ++b)
+            {
+                push_u8(payload, shift); // predictor 0, shift 2..5
+                push_u8(payload, (b + 1U == blocks) ? 0x01U : 0x00U); // end flag on final block
+                for (std::size_t k = 0U; k < 14U; ++k)
+                    push_u8(payload, nibble_pair);
+            }
+        }
+        std::vector<std::byte> bnk;
+        bnk.reserve(36U + payload.size());
+        AppendU32(bnk, 3U); // version
+        AppendU32(bnk, 2U); // type
+        AppendU32(bnk, 24U); // outer header bytes
+        AppendU32(bnk, 12U); // table_bytes
+        AppendU32(bnk, 36U); // payload_offset = 24 + 12
+        AppendU32(bnk, static_cast<std::uint32_t>(payload.size()));
+        AppendText(bnk, "SBNK");
+        AppendU32(bnk, 3U); // inner_version
+        AppendU32(bnk, 12U); // inner_table_bytes
+        bnk.insert(bnk.end(), payload.begin(), payload.end());
+        return bnk;
+    };
+
+    // Build MINSK DATA.POP with ENV: near-zero fog_near=1.0, fog_far=200.0 (to verify Track D
+    // hyperbolic foreground floor), 1 NPC, and 1 PLR.
+    std::vector<std::byte> pop;
+    AppendU32(pop, 70U);
+    AppendText(pop, "TER:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t i = 0U; i < 2U; ++i)
+    {
+        AppendU32(pop, 4U);
+        AppendU32(pop, 10U * (i + 1U));
+        AppendText(pop, i == 0U ? "C000.VUM" : "C001.VUM");
+        pop.push_back(std::byte{0U});
+        while ((pop.size() % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+    }
+    AppendText(pop, "GOB:");
+    for (const std::string_view tag : {"SND:", "INL:"})
+    {
+        AppendText(pop, tag);
+        AppendU32(pop, 0U);
+    }
+    AppendText(pop, "NPC:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t npc_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 200U);
+        AppendText(pop, "AGENT_A");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - npc_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0U);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 12.0F);
+        AppendF32(pop, 0.0F);
+    }
+    AppendText(pop, "WPN:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "PLR:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t plr_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 7401U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLAYER_START");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - plr_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        constexpr std::array<float, 9U> kId3{
+            1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kId3)
+            AppendF32(pop, v);
+    }
+    for (const std::string_view tag : {"SKY:", "PNT:", "DIR:"})
+    {
+        AppendText(pop, tag);
+        AppendU32(pop, 0U);
+    }
+    AppendText(pop, "ENV:");
+    AppendU32(pop, 1U);
+    {
+        std::vector<std::byte> env(76U, std::byte{0U});
+        WriteU32(env, 0U, 1U);
+        WriteF32(env, 8U, 0.25F);
+        WriteF32(env, 12U, 0.25F);
+        WriteF32(env, 16U, 0.30F);
+        WriteF32(env, 28U, 1.0F); // near-zero fog_near -> floored to 18.0F
+        WriteF32(env, 32U, 200.0F); // fog_far
+        WriteF32(env, 36U, 0.08F);
+        WriteF32(env, 40U, 0.12F);
+        WriteF32(env, 44U, 0.18F);
+        pop.insert(pop.end(), env.begin(), env.end());
+    }
+    for (const std::string_view tag : {"NOD:", "CAM:", "NIS:", "INV:", "BUG:"})
+    {
+        AppendText(pop, tag);
+        AppendU32(pop, 0U);
+    }
+
+    const std::array<HogMember, 2U> c0_members{{
+        {.name = "C000.VUM", .payload = vum0},
+        {.name = "F000.COL", .payload = col_floor},
+    }};
+    const std::array<HogMember, 2U> c1_members{{
+        {.name = "C001.VUM", .payload = vum1},
+        {.name = "F001.COL", .payload = col_floor},
+    }};
+    const std::vector<HogMember> data_members{
+        {.name = "C000.HOG", .payload = MakeHog(c0_members, 11U)},
+        {.name = "C001.HOG", .payload = MakeHog(c1_members, 11U)},
+        {.name = "CARBINE_SYN.GUN", .payload = make_synthetic_gun(2.40F)},
+        {.name = "PISTOL_SYN.GUN", .payload = make_synthetic_gun(1.40F)},
+        {.name = "COMBAT_SYN.BNK", .payload = make_synthetic_bnk()},
+    };
+    const std::vector<HogMember> tex_members{
+        {.name = "M000.TDX", .payload = MakeDirect24Tdx8x8(0U)},
+        {.name = "M001.TDX", .payload = MakeDirect24Tdx8x8(64U)},
+    };
+    const std::vector<HogMember> shared_members{
+        {.name = "HUMANOID.SKEL", .payload = skel_file},
+        {.name = "AGENT_A.SKL", .payload = make_skl_bytes("TORSO_A", "HEAD_A")},
+        {.name = "AGENT_B.SKL", .payload = make_skl_bytes("TORSO_B", "HEAD_B")},
+        {.name = "TORSO_A.SKM", .payload = make_bone_skm(5U, 1U, 0, 320)},
+        {.name = "TORSO_B.SKM", .payload = make_bone_skm(5U, 3U, 0, 320)},
+        {.name = "ARMS_MOD.SKM", .payload = make_bone_skm(17U, 1U, 64, 320)},
+        {.name = "LEGS_MOD.SKM", .payload = make_bone_skm(12U, 1U, -768, 0)},
+        {.name = "HEAD_A.SKM", .payload = make_bone_skm(14U, 1U, 448, 560)},
+        {.name = "HEAD_B.SKM", .payload = make_bone_skm(14U, 2U, 448, 580)},
+        {.name = "HERO_TEX_A.TDX", .payload = MakeDirect24Tdx8x8(28U)},
+        {.name = "HERO_TEX_B.TDX", .payload = MakeDirect24Tdx8x8(112U)},
+    };
+    Check(WriteFileBytes(level_dir / "DATA.POP", pop) &&
+              WriteFileBytes(level_dir / "DATA.HOG", MakeHog(data_members)) &&
+              WriteFileBytes(level_dir / "TEX.HOG", MakeHog(tex_members)) &&
+              WriteFileBytes(level_dir / "MAPTEX.HOG", MakeHog({})) &&
+              WriteFileBytes(shared_dir / "COMMON.HOG", MakeHog(shared_members)),
+        "Wave 30 modular SKL/SKM + .GUN + .BNK + hyperbolic fog MINSK fixture writes cleanly");
+
+    omega::persistence::SaveDatabaseLimits wide_limits{};
+    wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+    auto bootstrapped = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(bootstrapped.has_value() && started.has_value() && config.has_value(),
+        "Wave 30 content and persistence bootstrap cleanly");
+    if (!bootstrapped || !started || !config)
+        return;
+
+    auto created = Access::CreateNonSandbox(std::move(*config), settings, std::move(*started),
+        false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {},
+        std::nullopt, std::nullopt,
+        std::make_unique<omega::app::NativePersistence>(std::move(*bootstrapped)));
+    Check(created.has_value(), "Wave 30 non-sandbox app boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value() &&
+              Access::NonSandboxActiveLevelCode(app) == "MINSK",
+        "Wave 30 enters DiagnosticPlay on MINSK cleanly");
+
+    // 1. Track D: Verify near-zero POP fog_near=1.0 is safely floored to 18.0 and fog_max_strength=0.82.
+    {
+        const auto atm = app.ActiveRenderAtmosphere();
+        Check(std::fabs(atm.fog_near - 18.0F) < 1.0e-3F &&
+                  std::fabs(atm.fog_far - 200.0F) < 1.0e-3F &&
+                  std::fabs(atm.fog_max_strength - 0.82F) < 1.0e-3F,
+            "Wave 30 BuildPopRenderAtmosphere floors near-zero fog_near to 18.0F and calibrates fog_max_strength=0.82F");
+    }
+
+    // 2. Track B: Verify .GUN weapon curves applied to Primary & Sidearm and .BNK audio cues wired!
+    {
+        const auto* sess = Access::NonSandboxTacticalSession(app);
+        Check(app.NonSandboxWeaponCurvesApplied() &&
+                  app.NonSandboxBnkAudioCuesLoaded() == 7U &&
+                  sess != nullptr,
+            "Wave 30 InitializeNonSandboxTacticalRuntime applies .GUN weapon curves and loads 7 .BNK combat/UI cues");
+        if (sess != nullptr)
+        {
+            const auto prim = omega::gameplay::GetEquippedItem(
+                sess->loadout, omega::gameplay::LoadoutSlot::Primary);
+            const auto side = omega::gameplay::GetEquippedItem(
+                sess->loadout, omega::gameplay::LoadoutSlot::Sidearm);
+            Check(prim.has_value() && side.has_value() &&
+                      prim->spec.item_id == omega::app::kTacticalPrimaryItemId &&
+                      prim->spec.magazine_capacity == 30U &&
+                      std::fabs(prim->spec.base_damage - 23.0F) < 1.0e-3F &&
+                      std::fabs(prim->spec.fire_interval_seconds - 0.13F) < 1.0e-3F &&
+                      std::fabs(prim->spec.effective_range - 360.0F) < 1.0e-3F &&
+                      side->spec.item_id == omega::app::kTacticalSidearmItemId &&
+                      side->spec.magazine_capacity == 15U &&
+                      std::fabs(side->spec.base_damage - 18.0F) < 1.0e-3F &&
+                      std::fabs(side->spec.fire_interval_seconds - 0.24F) < 1.0e-3F &&
+                      std::fabs(side->spec.effective_range - 240.0F) < 1.0e-3F,
+                "Wave 30 Primary (carbine 2.40m) and Sidearm (pistol 1.40m) specs match decoded .GUN curves");
+        }
+
+        // Verify OOTAC01 optional Wave 30 telemetry tail round-trip + fail-closed validation.
+        omega::app::TacticalWorldSnapshot tel_src{};
+        tel_src.health.hitpoints = 76.0F;
+        tel_src.health.alive = true;
+        tel_src.player_armor = 85U;
+        tel_src.danger_level = 0.4F;
+        tel_src.fire_cooldown_seconds = 0.11F;
+        tel_src.shots_hit = 9U;
+        tel_src.npcs_neutralized = 4U;
+        tel_src.total_damage_taken = 31.5F;
+        const auto tel_blob = Access::EncodeTacticalWorldSnapshotBlob(tel_src);
+        omega::app::TacticalWorldSnapshot tel_dst{};
+        Check(tel_blob.has_value() &&
+                  Access::ApplyTacticalWorldSnapshotBlob(*tel_blob, tel_dst) &&
+                  std::fabs(tel_dst.fire_cooldown_seconds - 0.11F) < 1.0e-5F &&
+                  tel_dst.shots_hit == 9U &&
+                  tel_dst.npcs_neutralized == 4U &&
+                  std::fabs(tel_dst.total_damage_taken - 31.5F) < 1.0e-4F,
+            "Wave 30 OOTAC01 snapshot round-trips combat telemetry tail cleanly");
+
+        // Regression check (Pass 2):
+        // (a) Reloading a save where an NPC was defeated while the live world currently has that
+        //     NPC in active INL: cover must clear all 5 NPC cover/burst fields and pass
+        //     TacticalMissionWorld::RestoreCheckpoint without tripping IsValidNpcEntry.
+        // (b) Reloading a zero-telemetry (8-byte tail) or legacy v1 (0-byte tail) snapshot onto a
+        //     dirty live snapshot must reset omitted telemetry/armor/danger fields to clean defaults.
+        {
+            omega::app::TacticalGameplaySession reg_sess{};
+            reg_sess.Initialize({0.0F, 0.0F, 0.0F});
+            omega::app::TacticalMissionWorld reg_world{};
+            reg_world.AddPatrolNpc({0.0F, 12.0F, 0.0F}, {0.0F, 18.0F, 0.0F}, 100.0F);
+            reg_world.ConfigureDefaultMissionGraph({0.0F, 8.0F, 0.0F}, {0.0F, 24.0F, 0.0F});
+
+            // Save snapshot: NPC defeated, zero combat telemetry (omits 16-byte Wave 30 tail).
+            omega::app::TacticalWorldSnapshot saved_snap = reg_world.CaptureCheckpoint(reg_sess);
+            Check(!saved_snap.npcs.empty(), "regression world captures 1 patrol NPC");
+            if (!saved_snap.npcs.empty())
+            {
+                saved_snap.npcs[0U].health.hitpoints = 0.0F;
+                saved_snap.npcs[0U].health.alive = false;
+                saved_snap.npcs[0U].defeated = true;
+            }
+            saved_snap.player_armor = 72U;
+            saved_snap.danger_level = 0.35F;
+            saved_snap.fire_cooldown_seconds = 0.0F;
+            saved_snap.shots_hit = 0U;
+            saved_snap.npcs_neutralized = 0U;
+            saved_snap.total_damage_taken = 0.0F;
+            const auto zero_tel_blob = Access::EncodeTacticalWorldSnapshotBlob(saved_snap);
+            Check(zero_tel_blob.has_value() && zero_tel_blob->size() > 8U,
+                "zero-telemetry defeated-NPC snapshot encodes cleanly with 8-byte Wave 29 tail");
+            if (zero_tel_blob)
+            {
+                // Dirty live snapshot: NPC currently alive & peeking in cover + non-zero live telemetry!
+                omega::app::TacticalWorldSnapshot dirty_live = reg_world.CaptureCheckpoint(reg_sess);
+                if (!dirty_live.npcs.empty())
+                {
+                    dirty_live.npcs[0U].cover_box_index = 0;
+                    dirty_live.npcs[0U].in_cover = true;
+                    dirty_live.npcs[0U].peeking_from_cover = true;
+                    dirty_live.npcs[0U].cover_cycle_seconds = 1.65F;
+                    dirty_live.npcs[0U].burst_shots_remaining = 2U;
+                }
+                dirty_live.player_armor = 15U;
+                dirty_live.danger_level = 0.92F;
+                dirty_live.fire_cooldown_seconds = 0.22F;
+                dirty_live.shots_hit = 14U;
+                dirty_live.npcs_neutralized = 3U;
+                dirty_live.total_damage_taken = 58.0F;
+
+                Check(Access::ApplyTacticalWorldSnapshotBlob(*zero_tel_blob, dirty_live) &&
+                          !dirty_live.npcs.empty() &&
+                          dirty_live.npcs[0U].defeated &&
+                          dirty_live.npcs[0U].cover_box_index == -1 &&
+                          !dirty_live.npcs[0U].in_cover &&
+                          !dirty_live.npcs[0U].peeking_from_cover &&
+                          dirty_live.npcs[0U].cover_cycle_seconds == 0.0F &&
+                          dirty_live.npcs[0U].burst_shots_remaining == 0U &&
+                          dirty_live.player_armor == 72U &&
+                          std::fabs(dirty_live.danger_level - 0.35F) < 1.0e-5F &&
+                          dirty_live.fire_cooldown_seconds == 0.0F &&
+                          dirty_live.shots_hit == 0U &&
+                          dirty_live.npcs_neutralized == 0U &&
+                          dirty_live.total_damage_taken == 0.0F &&
+                          reg_world.RestoreCheckpoint(reg_sess, dirty_live),
+                    "ApplyTacticalWorldSnapshotBlob clears stale NPC cover & stale live telemetry and passes RestoreCheckpoint");
+
+                // Legacy v1 blob (0-byte tail) onto dirty live snapshot must also reset armor=100, danger=0, telemetry=0.
+                const std::vector<std::byte> legacy_v1(
+                    zero_tel_blob->begin(), zero_tel_blob->end() - 8);
+                dirty_live.player_armor = 19U;
+                dirty_live.danger_level = 0.88F;
+                dirty_live.fire_cooldown_seconds = 0.19F;
+                dirty_live.shots_hit = 11U;
+                dirty_live.npcs_neutralized = 2U;
+                dirty_live.total_damage_taken = 42.0F;
+                Check(Access::ApplyTacticalWorldSnapshotBlob(legacy_v1, dirty_live) &&
+                          dirty_live.player_armor == omega::app::kMaxMissionPlayerArmor &&
+                          dirty_live.danger_level == 0.0F &&
+                          dirty_live.fire_cooldown_seconds == 0.0F &&
+                          dirty_live.shots_hit == 0U &&
+                          dirty_live.npcs_neutralized == 0U &&
+                          dirty_live.total_damage_taken == 0.0F &&
+                          reg_world.RestoreCheckpoint(reg_sess, dirty_live),
+                    "legacy v1 OOTAC01 blob resets stale live armor, danger, and Wave 30 telemetry cleanly");
+            }
+        }
+    }
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto tap = [&](const SDL_Scancode key) {
+        return PushKey(key, true) && step_one() && PushKey(key, false) && step_one();
+    };
+
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        // Fire weapon & switch slot -> exercises .BNK audio cues and cadence cooldown!
+        const std::uint64_t audio_before = Access::NonSandboxAudioEnqueued(app);
+        Check(tap(SDL_SCANCODE_F) && tap(SDL_SCANCODE_2) && tap(SDL_SCANCODE_1) &&
+                  Access::NonSandboxAudioEnqueued(app) > audio_before,
+            "Wave 30 firing and switching weapon slots enqueues .BNK combat & UI switch audio cues");
+
+        // 3. Track A: Modular (body, head) cycling in CreateAgent + live 3D head swap + OOSLOT02 round-trip!
+        Check(Access::ExerciseModularCreateAgentShortcutsAndTurntable(app, tap),
+            "Wave 30 CreateAgent Q/E body & R/H head shortcuts swap modular 3D turntable parts with 0 leaks");
+
+        const std::uint32_t base_tris = app.NonSandboxIsoActorTriangles();
+        const std::uint32_t packed_b0_h1 = omega::content::PackAgentVariant(0U, 1U);
+        Check(app.ApplyPlayerAgentVariantLive(packed_b0_h1) &&
+                  app.active_agent_variant_index() == packed_b0_h1 &&
+                  app.NonSandboxIsoActorTriangles() != base_tris,
+            "Wave 30 ApplyPlayerAgentVariantLive(body=0, head=1) swaps live in-mission head geometry");
+
+        // Open F8 PcSaveSlotsPanel, step body right -> (body=1, head=1), verify upper head byte preserved!
+        Check(tap(SDL_SCANCODE_F8) && app.save_slots_panel_open(),
+            "Wave 30 F8 opens PcSaveSlotsPanel");
+        Check(tap(SDL_SCANCODE_RIGHT) &&
+                  omega::content::UnpackAgentBodyVariant(app.active_agent_variant_index()) == 1U &&
+                  omega::content::UnpackAgentHeadVariant(app.active_agent_variant_index()) == 1U,
+            "Wave 30 PcSaveSlotsPanel L/R body step preserves packed upper head byte (head=1)");
+        Check(tap(SDL_SCANCODE_ESCAPE) && !app.save_slots_panel_open(),
+            "Wave 30 ESC closes PcSaveSlotsPanel");
+
+        const std::uint32_t saved_modular = app.active_agent_variant_index();
+        Check(app.SaveToPcSlot(5U, "MODULAR_OP").has_value(),
+            "Wave 30 SaveToPcSlot persists packed modular (body=1, head=1) variant to Slot 6");
+        Check(app.ApplyPlayerAgentVariantLive(0U) && app.active_agent_variant_index() == 0U,
+            "Wave 30 resets live variant to (0, 0) before OOSLOT02 reload");
+        Check(app.LoadFromPcSlot(5U).has_value() &&
+                  app.active_agent_variant_index() == saved_modular &&
+                  omega::content::UnpackAgentBodyVariant(app.active_agent_variant_index()) == 1U &&
+                  omega::content::UnpackAgentHeadVariant(app.active_agent_variant_index()) == 1U,
+            "Wave 30 LoadFromPcSlot restores full packed modular (body=1, head=1) from OOSLOT02 without truncation");
+
+        // 4. Track C: IPCA PcDebriefPanel lazy allocation, alpha_blend=true presentation over live 3D,
+        //    R replay,ENTER next-mission advance, ESC close to front-end, and 0-leak GPU release!
+        const std::size_t baseline_tex = Access::HostGpuSnapshot(app).textures.resident_slots;
+        const std::size_t live_3d_cmds = Access::ActiveMeshDrawList(app).commands().size();
+        Check(!app.non_sandbox_debrief_open() && !app.pc_debrief_panel_active() && live_3d_cmds > 0U,
+            "Wave 30 PcDebriefPanel is unallocated (0 startup GPU overhead) before mission completion");
+
+        Access::TriggerNonSandboxDebrief(app);
+        const auto debrief_px = Access::PcDebriefPixels(app);
+        Check(app.non_sandbox_debrief_open() &&
+                  app.pc_debrief_panel_active() &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == baseline_tex + 1U &&
+                  Access::ActiveFrontEndDrawCommandCount(app) == 1U &&
+                  Access::ActiveFrontEndDrawList(app).commands()[0U].alpha_blend &&
+                  Access::ActiveFrontEndDrawList(app).commands()[0U].filter_mode ==
+                      omega::runtime::RenderTextureFilterMode::Linear &&
+                  Access::ActiveMeshDrawList(app).commands().size() == live_3d_cmds &&
+                  debrief_px.size() == 640U * 448U * 4U &&
+                  debrief_px[3U] < 255U,
+            "Wave 30 mission completion lazily allocates 640x448 translucent IPCA PcDebriefPanel with alpha_blend=true over live 3D");
+
+        // Press R during debrief -> replays MINSK cleanly and immediately frees debrief GPU texture!
+        Check(tap(SDL_SCANCODE_R) &&
+                  Access::NonSandboxActiveLevelCode(app) == "MINSK" &&
+                  !app.non_sandbox_debrief_open() &&
+                  !app.pc_debrief_panel_active() &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == baseline_tex,
+            "Wave 30 R during debrief replays current level cleanly and releases PcDebriefPanel with 0 texture leaks");
+
+        // Trigger debrief again -> press ENTER -> advances MINSK -> ITALY and frees debrief GPU texture!
+        Access::TriggerNonSandboxDebrief(app);
+        Check(app.pc_debrief_panel_active(),
+            "Wave 30 PcDebriefPanel re-opens cleanly for ENTER advance check");
+        Check(tap(SDL_SCANCODE_RETURN) &&
+                  Access::NonSandboxActiveLevelCode(app) == "ITALY" &&
+                  !app.non_sandbox_debrief_open() &&
+                  !app.pc_debrief_panel_active(),
+            "Wave 30 ENTER during debrief advances MINSK -> ITALY and releases PcDebriefPanel");
+
+        // Trigger debrief on ITALY -> press ESC -> closes debrief to front-end and frees debrief GPU texture!
+        const std::size_t italy_baseline_tex = Access::HostGpuSnapshot(app).textures.resident_slots;
+        Access::TriggerNonSandboxDebrief(app);
+        Check(app.pc_debrief_panel_active() &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == italy_baseline_tex + 1U,
+            "Wave 30 PcDebriefPanel allocates +1 texture on ITALY debrief");
+        Check(tap(SDL_SCANCODE_ESCAPE) &&
+                  !app.non_sandbox_debrief_open() &&
+                  !app.pc_debrief_panel_active() &&
+                  app.front_end_state().mode != omega::app::FrontEndMode::DiagnosticPlay &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == italy_baseline_tex,
+            "Wave 30 ESC during debrief returns to front-end and releases PcDebriefPanel with 0 texture leaks");
+    }
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 30 teardown releases all GPU meshes with zero leaks");
+}
+
+class ScopedProcessEnvVar final
+{
+public:
+    ScopedProcessEnvVar(const char* const name, const char* const value) noexcept
+        : name_(name != nullptr ? name : "")
+    {
+        if (name_.empty())
+            return;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+        if (const char* const cur = std::getenv(name_.c_str()))
+            prior_.emplace(cur);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+        SetRaw(value);
+    }
+
+    ~ScopedProcessEnvVar() noexcept
+    {
+        if (!name_.empty())
+            SetRaw(prior_.has_value() ? prior_->c_str() : nullptr);
+    }
+
+    ScopedProcessEnvVar(const ScopedProcessEnvVar&) = delete;
+    ScopedProcessEnvVar& operator=(const ScopedProcessEnvVar&) = delete;
+
+private:
+    void SetRaw(const char* const value) const noexcept
+    {
+#if defined(_WIN32)
+        static_cast<void>(_putenv_s(name_.c_str(), value != nullptr ? value : ""));
+#else
+        if (value != nullptr && value[0] != '\0')
+            static_cast<void>(setenv(name_.c_str(), value, 1));
+        else
+            static_cast<void>(unsetenv(name_.c_str()));
+#endif
+    }
+
+    std::string name_{};
+    std::optional<std::string> prior_{};
+};
+
+void TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    // 1. Low-opacity PS2 CLUT ramp (max_alpha == 40 < 64, white-to-black cone gradient)
+    //    MUST preserve 0..40 alpha and remain AlphaBlend (not clobbered to 255 / OpaqueCutout),
+    //    while all-zero alpha (max_alpha == 0) non-blank RGB still rescues to 255 and blank
+    //    all-zero layers stay suppressed.
+    const auto make_indexed8_cone_storage =
+        [](const bool zero_alpha, const bool zero_rgb) -> omega::asset::TextureStorageIR {
+        omega::asset::TexturePaletteStorageIR pal{};
+        pal.width = 16U;
+        pal.height = 16U;
+        pal.entries.resize(256U,
+            std::array<std::byte, 4U>{std::byte{0U}, std::byte{0U}, std::byte{0U}, std::byte{0U}});
+        // Entries 0..3 stay unswapped under Ps2Csm1BlockSwap:
+        // raw PS2 GS alphas 20, 18, 10, 0 -> Ps2GsDoubleClamped RGBA8 alphas 40, 36, 20, 0.
+        const std::array<std::uint8_t, 4U> lumas{{238U, 160U, 64U, 0U}};
+        const std::array<std::uint8_t, 4U> raw_alphas{{20U, 18U, 10U, 0U}};
+        for (std::size_t i = 0U; i < 4U; ++i)
+        {
+            const std::uint8_t luma = zero_rgb ? 0U : lumas[i];
+            const std::uint8_t raw_a = zero_alpha ? 0U : raw_alphas[i];
+            pal.entries[i] = {
+                static_cast<std::byte>(luma),
+                static_cast<std::byte>(luma),
+                static_cast<std::byte>(luma),
+                static_cast<std::byte>(raw_a),
+            };
+        }
+
+        omega::asset::TextureStoragePlaneIR base_plane{};
+        base_plane.width = 4U;
+        base_plane.height = 4U;
+        base_plane.element_encoding = omega::asset::TextureTransferElementEncoding::Packed8;
+        base_plane.bytes.resize(16U);
+        for (std::size_t y = 0U; y < 4U; ++y)
+        {
+            for (std::size_t x = 0U; x < 4U; ++x)
+                base_plane.bytes[y * 4U + x] = static_cast<std::byte>(y);
+        }
+
+        omega::asset::TextureStoragePlaneIR mip_plane{};
+        mip_plane.width = 2U;
+        mip_plane.height = 2U;
+        mip_plane.element_encoding = omega::asset::TextureTransferElementEncoding::Packed8;
+        mip_plane.bytes = {std::byte{0U}, std::byte{1U}, std::byte{2U}, std::byte{3U}};
+
+        omega::asset::TextureStorageBlockIR block{};
+        block.planes.push_back(std::move(base_plane));
+        block.planes.push_back(std::move(mip_plane));
+        block.palette = std::move(pal);
+
+        omega::asset::TextureStorageIR storage{};
+        storage.width = 4U;
+        storage.height = 4U;
+        storage.sample_encoding = omega::asset::TextureSampleEncoding::Indexed8;
+        storage.blocks.push_back(std::move(block));
+        return storage;
+    };
+
+    {
+        const auto soft_cone =
+            Access::ExpandSandboxTextureRgba8(make_indexed8_cone_storage(false, false), true);
+        Check(soft_cone.has_value() && soft_cone->rgba8_pixels.size() == 64U,
+            "low-alpha volumetric cone Indexed8 texture expands cleanly");
+        if (soft_cone)
+        {
+            std::uint8_t min_a = 255U;
+            std::uint8_t max_a = 0U;
+            for (std::size_t a = 3U; a < soft_cone->rgba8_pixels.size(); a += 4U)
+            {
+                min_a = std::min(min_a, soft_cone->rgba8_pixels[a]);
+                max_a = std::max(max_a, soft_cone->rgba8_pixels[a]);
+            }
+            const auto resolved = omega::content::ResolveEffectiveVumBlendHint(
+                omega::retail::VumBlendHint::AlphaBlend, &*soft_cone);
+            Check(min_a == 0U && max_a == 40U &&
+                      soft_cone->rgba8_pixels[3U] == 40U &&
+                      soft_cone->rgba8_pixels[19U] == 36U &&
+                      soft_cone->rgba8_pixels[35U] == 20U &&
+                      soft_cone->rgba8_pixels[51U] == 0U &&
+                      !omega::content::IsOpaqueOrBinaryCutoutRgba8Texture(*soft_cone) &&
+                      resolved == omega::retail::VumBlendHint::AlphaBlend,
+                "soft translucent max_alpha==40 PS2 CLUT cone preserves 0..40 alpha and stays AlphaBlend");
+        }
+
+        const auto zero_alpha_rescued =
+            Access::ExpandSandboxTextureRgba8(make_indexed8_cone_storage(true, false), true);
+        Check(zero_alpha_rescued.has_value() && zero_alpha_rescued->rgba8_pixels.size() == 64U,
+            "all-zero-alpha non-blank Indexed8 texture expands cleanly");
+        if (zero_alpha_rescued)
+        {
+            bool all_opaque = true;
+            for (std::size_t a = 3U; a < zero_alpha_rescued->rgba8_pixels.size(); a += 4U)
+                all_opaque = all_opaque && (zero_alpha_rescued->rgba8_pixels[a] == 255U);
+            const auto resolved = omega::content::ResolveEffectiveVumBlendHint(
+                omega::retail::VumBlendHint::AlphaBlend, &*zero_alpha_rescued);
+            Check(all_opaque && resolved == omega::retail::VumBlendHint::OpaqueCutout,
+                "all-zero max_alpha==0 non-blank texture still rescues alpha to 255 and promotes to OpaqueCutout");
+        }
+
+        const auto blank_layer =
+            Access::ExpandSandboxTextureRgba8(make_indexed8_cone_storage(true, true), true);
+        Check(!blank_layer.has_value(),
+            "completely blank RGB==0 alpha==0 mounted layer stays marked blank_layer");
+    }
+
+    // 2. DeveloperDiagnostics-gated OPENOMEGA_PREVIEW_IPCA_VIEW seam:
+    using Mode = omega::app::OmegaApp::IpcaPreviewViewMode;
+    static_assert(omega::app::OmegaApp::ParseIpcaPreviewViewSpec("") == Mode::None);
+    static_assert(omega::app::OmegaApp::ParseIpcaPreviewViewSpec("tactical_title") ==
+                  Mode::TacticalTitle);
+    static_assert(omega::app::OmegaApp::ParseIpcaPreviewViewSpec("tactical_briefing") ==
+                  Mode::TacticalBriefing);
+    static_assert(omega::app::OmegaApp::ParseIpcaPreviewViewSpec("debrief") == Mode::Debrief);
+    static_assert(omega::app::OmegaApp::ParseIpcaPreviewViewSpec("level_details") ==
+                  Mode::LevelDetails);
+    static_assert(omega::app::OmegaApp::ParseIpcaPreviewViewSpec("movies") == Mode::Movies);
+    static_assert(omega::app::OmegaApp::ParseIpcaPreviewViewSpec("unknown_view") == Mode::None);
+
+    // 2a. tactical_title & level_details lazy 960x540 / 640x448 Linear preview + 0-leak teardown.
+    {
+        const ScopedProcessEnvVar env_guard("OPENOMEGA_PREVIEW_IPCA_VIEW", "tactical_title");
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(cfg.has_value(), "IPCA preview title config parses");
+        if (cfg)
+        {
+            auto created = Access::CreateNonSandbox(
+                std::move(*cfg), settings, omega::runtime::ContentStartupState{});
+            Check(created.has_value(), "IPCA preview title app boots cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const std::size_t base_tex = Access::HostGpuSnapshot(app).textures.resident_slots;
+                Check(!app.ipca_preview_panel_active(),
+                    "IPCA preview panel is lazily unallocated before first rendered frame");
+                Check(app.Run(1).has_value() &&
+                          app.ipca_preview_panel_active() &&
+                          Access::IpcaPreviewDimensions(app) ==
+                              std::pair<std::uint32_t, std::uint32_t>{960U, 540U} &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots == base_tex + 1U &&
+                          Access::ActiveFrontEndDrawCommandCount(app) == 1U &&
+                          Access::ActiveFrontEndDrawList(app).commands()[0U].filter_mode ==
+                              omega::runtime::RenderTextureFilterMode::Linear &&
+                          !Access::ActiveFrontEndDrawList(app).commands()[0U].alpha_blend &&
+                          Access::ActiveMeshDrawList(app).commands().empty(),
+                    "OPENOMEGA_PREVIEW_IPCA_VIEW=tactical_title uploads 960x540 Linear full-screen preview");
+                Access::ReleaseDiagnosticScene(app);
+                Check(!app.ipca_preview_panel_active() &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots == base_tex,
+                    "ReleaseDiagnosticScene frees lazy 960x540 IPCA preview texture with 0 leaks");
+            }
+        }
+    }
+
+    // 2b. debrief on mounted non-sandbox textured level scene opens PcDebriefPanel (alpha_blend=true)
+    //     directly over the live 3D scene and tears down with 0 leaks.
+    {
+        const std::filesystem::path root = work_dir / "wave30_ipca_preview_debrief_root";
+        Check(WriteMountedRootHeader(root) &&
+                  WriteMountedLevel(root, "MINSK", 2U, true, false) &&
+                  WriteMountedLevel(root, "ITALY", 2U, true, false),
+            "IPCA debrief preview 2-level fixture writes cleanly");
+        const ScopedProcessEnvVar env_guard("OPENOMEGA_PREVIEW_IPCA_VIEW", "debrief");
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(started.has_value() && cfg.has_value(),
+            "IPCA debrief preview content starts cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateNonSandbox(
+                std::move(*cfg), settings, std::move(*started));
+            Check(created.has_value(), "IPCA debrief preview app creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const std::size_t base_tex = Access::HostGpuSnapshot(app).textures.resident_slots;
+                Check(app.non_sandbox_debrief_open() && !app.pc_debrief_panel_active(),
+                    "OPENOMEGA_PREVIEW_IPCA_VIEW=debrief opens non-sandbox debrief with lazy texture before Run");
+                Check(app.Run(1).has_value() &&
+                          app.front_end_state().mode == omega::app::FrontEndMode::DiagnosticPlay &&
+                          app.pc_debrief_panel_active() &&
+                          !app.ipca_preview_panel_active() &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots == base_tex + 1U &&
+                          Access::ActiveFrontEndDrawCommandCount(app) == 1U &&
+                          Access::ActiveFrontEndDrawList(app).commands()[0U].alpha_blend &&
+                          !Access::ActiveMeshDrawList(app).commands().empty(),
+                    "OPENOMEGA_PREVIEW_IPCA_VIEW=debrief composites translucent 640x448 PcDebriefPanel over live 3D scene");
+                Access::ReleaseDiagnosticScene(app);
+                Check(!app.pc_debrief_panel_active() &&
+                          Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "OPENOMEGA_PREVIEW_IPCA_VIEW=debrief teardown releases all GPU resources with 0 leaks");
+            }
+        }
+
+        // Also verify level_details & movies on mounted content lazily upload 640x448 and release cleanly.
+        for (const char* const view_name : {"level_details", "movies"})
+        {
+            const ScopedProcessEnvVar sub_env("OPENOMEGA_PREVIEW_IPCA_VIEW", view_name);
+            auto sub_started = omega::runtime::StartContent(opts);
+            auto sub_cfg = omega::runtime::ParseConfigText("");
+            if (sub_started && sub_cfg)
+            {
+                auto sub_created = Access::CreateNonSandbox(
+                    std::move(*sub_cfg), settings, std::move(*sub_started));
+                Check(sub_created.has_value(), "IPCA 640x448 preview app creates cleanly");
+                if (sub_created)
+                {
+                    auto app = std::move(*sub_created);
+                    const std::size_t base_tex =
+                        Access::HostGpuSnapshot(app).textures.resident_slots;
+                    Check(app.Run(1).has_value() &&
+                              app.ipca_preview_panel_active() &&
+                              Access::IpcaPreviewDimensions(app) ==
+                                  std::pair<std::uint32_t, std::uint32_t>{640U, 448U} &&
+                              Access::HostGpuSnapshot(app).textures.resident_slots ==
+                                  base_tex + 1U &&
+                              Access::ActiveMeshDrawList(app).commands().empty(),
+                        "OPENOMEGA_PREVIEW_IPCA_VIEW uploads 640x448 level_details/movies preview");
+                    Access::ReleaseDiagnosticScene(app);
+                    Check(!app.ipca_preview_panel_active() &&
+                              Access::HostMeshSnapshot(app).resident_slots == 0U,
+                        "OPENOMEGA_PREVIEW_IPCA_VIEW 640x448 preview tears down with 0 leaks");
+                }
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -6373,6 +7390,8 @@ int main()
         TestWave27WeaponsFlashlightPickupsHudDebriefAndFrontEndTurntable(settings, work_dir);
         TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(settings, work_dir);
         TestWave29AuthenticHudAlphaOverlayArmorDangerAndSeamlessCreateAgent(settings, work_dir);
+        TestWave30ModularCreateAgentGunBnkAndIpcaDebrief(settings, work_dir);
+        TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

@@ -258,6 +258,45 @@ void TestGunRigDecoder()
         Expect(!r_out && r_out.error().code == DecodeErrorCode::LimitExceeded,
             ".GUN output limit exceeded");
     }
+
+    // ComputeGunRigBarrelSpan
+    {
+        using omega::retail::ComputeGunRigBarrelSpan;
+        using omega::retail::GunRigIR;
+        using omega::retail::GunRigJointIR;
+
+        Expect(ComputeGunRigBarrelSpan(GunRigIR{}) == 0.0F,
+            "empty GunRigIR barrel span == 0.0F");
+
+        GunRigIR single{};
+        single.joints.push_back(GunRigJointIR{
+            .rotation_xyzw = {0.0F, 0.0F, 0.0F, 1.0F},
+            .offset = {1.5F, 0.0F, 0.0F},
+            .parent_index = 0U,
+        });
+        Expect(std::fabs(ComputeGunRigBarrelSpan(single) - 1.5F) < 1.0e-5F,
+            "1-joint GunRigIR barrel span equals offset norm");
+
+        GunRigIR two_pt{};
+        two_pt.joints.push_back(GunRigJointIR{
+            .rotation_xyzw = {0.0F, 0.0F, 0.0F, 1.0F},
+            .offset = {-0.2F, 1.0F, 0.0F},
+            .parent_index = 0U,
+        });
+        two_pt.joints.push_back(GunRigJointIR{
+            .rotation_xyzw = {0.0F, 0.0F, 0.0F, 1.0F},
+            .offset = {1.0F, 2.6F, 0.0F},
+            .parent_index = 0U,
+        });
+        // dx = 1.2, dy = 1.6, dz = 0 -> sqrt(1.44 + 2.56) = 2.0
+        Expect(std::fabs(ComputeGunRigBarrelSpan(two_pt) - 2.0F) < 1.0e-5F,
+            "multi-joint GunRigIR barrel span equals 3D bounding-box diagonal");
+
+        GunRigIR non_finite = two_pt;
+        non_finite.joints[1].offset.z = std::numeric_limits<float>::quiet_NaN();
+        Expect(ComputeGunRigBarrelSpan(non_finite) == 0.0F,
+            "non-finite GunRigIR joint offset yields 0.0F barrel span");
+    }
 }
 
 void TestSubScriptDecoder()
@@ -519,6 +558,115 @@ void TestGameDataServiceSubtitleAndWeaponBoundary()
     const auto weapons = service->LoadWeaponPreviewMeshes("TST0", 3U);
     Expect(weapons.has_value() && weapons->empty(),
         "LoadWeaponPreviewMeshes returns empty cleanly when no weapon .SKM present");
+
+    const auto empty_curves = service->LoadLevelWeaponCurves("EMPTY", 8U);
+    Expect(empty_curves.has_value() && empty_curves->empty(),
+        "LoadLevelWeaponCurves returns empty cleanly when no .GUN present");
+
+    auto make_two_joint_gun = [](const float barrel_span) -> std::vector<std::byte> {
+        std::vector<std::byte> buf;
+        buf.reserve(2U * 32U + 16U);
+        // Joint 0 at origin
+        AppendF32(buf, 0.0F);
+        AppendF32(buf, 0.0F);
+        AppendF32(buf, 0.0F);
+        AppendF32(buf, 1.0F);
+        AppendF32(buf, 0.0F);
+        AppendF32(buf, 0.0F);
+        AppendF32(buf, 0.0F);
+        AppendU32(buf, 0U);
+        // Joint 1 at +X = barrel_span
+        AppendF32(buf, 0.0F);
+        AppendF32(buf, 0.0F);
+        AppendF32(buf, 0.0F);
+        AppendF32(buf, 1.0F);
+        AppendF32(buf, barrel_span);
+        AppendF32(buf, 0.0F);
+        AppendF32(buf, 0.0F);
+        AppendU32(buf, 0U);
+        // 16-byte trailer
+        AppendF32(buf, 0.0F);
+        AppendF32(buf, 0.0F);
+        AppendF32(buf, 0.0F);
+        AppendU32(buf, 1U);
+        return buf;
+    };
+
+    auto write_bytes = [](const std::filesystem::path& p,
+                          const std::span<const std::byte> data) -> bool {
+        std::error_code dir_ec;
+        std::filesystem::create_directories(p.parent_path(), dir_ec);
+        std::ofstream f(p, std::ios::binary);
+        if (!f)
+            return false;
+        f.write(reinterpret_cast<const char*>(data.data()),
+            static_cast<std::streamsize>(data.size()));
+        return static_cast<bool>(f);
+    };
+
+    const bool wrote_guns =
+        write_bytes(root / "GAMEDATA" / "TST0" / "A_PISTOL.GUN", make_two_joint_gun(1.40F)) &&
+        write_bytes(root / "GAMEDATA" / "TST0" / "B_SMG.GUN", make_two_joint_gun(2.05F)) &&
+        write_bytes(root / "GAMEDATA" / "COMMON" / "C_CARBINE.GUN", make_two_joint_gun(2.45F)) &&
+        write_bytes(root / "GAMEDATA" / "COMMON" / "D_MARKSMAN.GUN", make_two_joint_gun(3.10F));
+    Expect(wrote_guns, "synthetic 4-band .GUN files written");
+    if (wrote_guns)
+    {
+        const auto gun_svc = content::GameDataService::Open({.root = root});
+        Expect(gun_svc.has_value(), "GameDataService reopens with .GUN fixtures");
+        if (gun_svc)
+        {
+            const auto curves = gun_svc->LoadLevelWeaponCurves("TST0", 8U);
+            Expect(curves.has_value() && curves->size() == 4U,
+                "LoadLevelWeaponCurves decodes all 4 clean-room geometry bands");
+            if (curves && curves->size() == 4U)
+            {
+                Expect((*curves)[0].stem == "A_PISTOL" && (*curves)[0].is_sidearm &&
+                           (*curves)[0].magazine_capacity == 15U &&
+                           (*curves)[0].max_reserve_ammo == 120U &&
+                           (*curves)[0].base_damage == 18.0F &&
+                           std::fabs((*curves)[0].fire_interval_seconds - 0.24F) < 1e-5F &&
+                           std::fabs((*curves)[0].spread_radians - 0.012F) < 1e-5F &&
+                           (*curves)[0].effective_range == 240.0F,
+                    "sidearm (< 1.85) weapon curve mapped deterministically");
+                Expect((*curves)[1].stem == "B_SMG" && !(*curves)[1].is_sidearm &&
+                           (*curves)[1].magazine_capacity == 32U &&
+                           (*curves)[1].max_reserve_ammo == 256U &&
+                           (*curves)[1].base_damage == 17.0F &&
+                           std::fabs((*curves)[1].fire_interval_seconds - 0.095F) < 1e-5F &&
+                           std::fabs((*curves)[1].spread_radians - 0.026F) < 1e-5F &&
+                           (*curves)[1].effective_range == 230.0F,
+                    "compact SMG (1.85..2.28) weapon curve mapped deterministically");
+                Expect((*curves)[2].stem == "C_CARBINE" && !(*curves)[2].is_sidearm &&
+                           (*curves)[2].magazine_capacity == 30U &&
+                           (*curves)[2].max_reserve_ammo == 240U &&
+                           (*curves)[2].base_damage == 23.0F &&
+                           std::fabs((*curves)[2].fire_interval_seconds - 0.13F) < 1e-5F &&
+                           std::fabs((*curves)[2].spread_radians - 0.016F) < 1e-5F &&
+                           (*curves)[2].effective_range == 360.0F,
+                    "carbine/assault (2.28..2.65) weapon curve mapped deterministically");
+                Expect((*curves)[3].stem == "D_MARKSMAN" && !(*curves)[3].is_sidearm &&
+                           (*curves)[3].magazine_capacity == 12U &&
+                           (*curves)[3].max_reserve_ammo == 96U &&
+                           (*curves)[3].base_damage == 36.0F &&
+                           std::fabs((*curves)[3].fire_interval_seconds - 0.32F) < 1e-5F &&
+                           std::fabs((*curves)[3].spread_radians - 0.005F) < 1e-5F &&
+                           (*curves)[3].effective_range == 480.0F,
+                    "long/marksman (> 2.65) weapon curve mapped deterministically");
+            }
+
+            // Cap max_weapons = 2 seeds both carbine (!is_sidearm) and sidearm (is_sidearm)!
+            const auto capped2 = gun_svc->LoadLevelWeaponCurves("TST0", 2U);
+            Expect(capped2.has_value() && capped2->size() == 2U &&
+                       (*capped2)[0].is_sidearm && !(*capped2)[1].is_sidearm,
+                "LoadLevelWeaponCurves max_weapons=2 seeds both sidearm and primary bands");
+
+            const auto bad_level = gun_svc->LoadLevelWeaponCurves("../TST0", 8U);
+            Expect(!bad_level &&
+                       bad_level.error().code == content::GameDataErrorCode::InvalidLevelCode,
+                "LoadLevelWeaponCurves rejects traversal level codes");
+        }
+    }
 }
 } // namespace
 

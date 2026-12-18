@@ -54,9 +54,21 @@ inline void RasterizePcSaveSlotsPanelRgba8(const PcSaveSlotsRenderData& data,
         "NATIVE PC SAVE SLOTS", status, data.high_contrast);
 
     // Top-right Agent Style glowing badge inside header.
+    const std::uint32_t body_idx = data.active_agent_variant_index & 0xFFU;
+    const std::uint32_t head_idx = (data.active_agent_variant_index >> 8U) & 0xFFU;
     StackText agent_badge;
-    agent_badge.Append("AGENT #");
-    agent_badge.AppendU32(data.active_agent_variant_index + 1U);
+    if (head_idx == 0U)
+    {
+        agent_badge.Append("AGENT #");
+        agent_badge.AppendU32(body_idx + 1U);
+    }
+    else
+    {
+        agent_badge.Append("AGENT B");
+        agent_badge.AppendU32(body_idx + 1U);
+        agent_badge.Append("/H");
+        agent_badge.AppendU32(head_idx + 1U);
+    }
     const float badge_w = MeasureIpcaTextWidth(agent_badge.View(), 10.0F, 0.14F) + 18.0F;
     const float badge_x = std::max(380.0F, 614.0F - badge_w);
     FillRoundedRectAa(s, badge_x, 22.0F, badge_w, 22.0F, 3.0F,

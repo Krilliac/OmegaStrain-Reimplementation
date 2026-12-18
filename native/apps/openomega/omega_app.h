@@ -496,6 +496,175 @@ public:
     {
         return graphics_settings_;
     }
+    [[nodiscard]] static constexpr std::uint32_t NormalizePackedAgentVariant(
+        const std::uint32_t packed) noexcept
+    {
+        const std::uint32_t body =
+            content::UnpackAgentBodyVariant(packed) % content::kMaxAgentBodyVariants;
+        const std::uint32_t head =
+            content::UnpackAgentHeadVariant(packed) % content::kMaxAgentHeadVariants;
+        return content::PackAgentVariant(body, head);
+    }
+    [[nodiscard]] static constexpr std::uint32_t StepPackedAgentBodyVariant(
+        const std::uint32_t packed, const int delta) noexcept
+    {
+        const std::uint32_t head =
+            content::UnpackAgentHeadVariant(packed) % content::kMaxAgentHeadVariants;
+        const std::uint32_t cur_body =
+            content::UnpackAgentBodyVariant(packed) % content::kMaxAgentBodyVariants;
+        constexpr int kMod = static_cast<int>(content::kMaxAgentBodyVariants);
+        const int stepped = ((static_cast<int>(cur_body) + (delta % kMod)) + kMod) % kMod;
+        return content::PackAgentVariant(static_cast<std::uint32_t>(stepped), head);
+    }
+    [[nodiscard]] static constexpr std::uint32_t StepPackedAgentHeadVariant(
+        const std::uint32_t packed, const int delta) noexcept
+    {
+        const std::uint32_t body =
+            content::UnpackAgentBodyVariant(packed) % content::kMaxAgentBodyVariants;
+        const std::uint32_t cur_head =
+            content::UnpackAgentHeadVariant(packed) % content::kMaxAgentHeadVariants;
+        constexpr int kMod = static_cast<int>(content::kMaxAgentHeadVariants);
+        const int stepped = ((static_cast<int>(cur_head) + (delta % kMod)) + kMod) % kMod;
+        return content::PackAgentVariant(body, static_cast<std::uint32_t>(stepped));
+    }
+    [[nodiscard]] static constexpr std::uint32_t StepPackedAgentRandomVariant(
+        const std::uint32_t packed) noexcept
+    {
+        const std::uint32_t cur_body =
+            content::UnpackAgentBodyVariant(packed) % content::kMaxAgentBodyVariants;
+        const std::uint32_t cur_head =
+            content::UnpackAgentHeadVariant(packed) % content::kMaxAgentHeadVariants;
+        const std::uint32_t next_body = (cur_body + 5U) % content::kMaxAgentBodyVariants;
+        const std::uint32_t next_head = (cur_head + 7U) % content::kMaxAgentHeadVariants;
+        return content::PackAgentVariant(next_body, next_head);
+    }
+    [[nodiscard]] static constexpr std::optional<std::uint32_t>
+    CycleCreateAgentControlIdentifier(
+        const std::uint32_t packed, const std::string_view identifier) noexcept
+    {
+        const auto contains_ci = [](const std::string_view hay,
+                                    const std::string_view needle) constexpr noexcept -> bool {
+            if (needle.empty() || hay.size() < needle.size())
+                return false;
+            const auto lower = [](const char c) constexpr noexcept -> unsigned char {
+                const auto u = static_cast<unsigned char>(c);
+                return (u >= 'A' && u <= 'Z') ? static_cast<unsigned char>(u + 32U) : u;
+            };
+            for (std::size_t i = 0U; i + needle.size() <= hay.size(); ++i)
+            {
+                bool ok = true;
+                for (std::size_t j = 0U; j < needle.size(); ++j)
+                {
+                    if (lower(hay[i + j]) != lower(needle[j]))
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok)
+                    return true;
+            }
+            return false;
+        };
+        if (contains_ci(identifier, "head") || contains_ci(identifier, "hair") ||
+            contains_ci(identifier, "face") || contains_ci(identifier, "goggles"))
+        {
+            return StepPackedAgentHeadVariant(packed, 1);
+        }
+        if (contains_ci(identifier, "body") || contains_ci(identifier, "suit") ||
+            contains_ci(identifier, "armor") || contains_ci(identifier, "gear") ||
+            contains_ci(identifier, "style") || contains_ci(identifier, "model"))
+        {
+            return StepPackedAgentBodyVariant(packed, 1);
+        }
+        if (contains_ci(identifier, "random"))
+        {
+            return StepPackedAgentRandomVariant(packed);
+        }
+        return std::nullopt;
+    }
+    [[nodiscard]] static constexpr std::optional<std::uint32_t>
+    ParsePackedAgentVariantSpec(std::string_view spec) noexcept
+    {
+        while (!spec.empty() && (spec.front() == ' ' || spec.front() == '\t'))
+            spec.remove_prefix(1U);
+        while (!spec.empty() && (spec.back() == ' ' || spec.back() == '\t'))
+            spec.remove_suffix(1U);
+        if (spec.empty() || spec.size() > 16U)
+            return std::nullopt;
+        const auto parse_u32 = [](const std::string_view part) constexpr noexcept
+            -> std::optional<std::uint32_t> {
+            if (part.empty() || part.size() > 8U)
+                return std::nullopt;
+            std::uint64_t acc = 0ULL;
+            for (const char c : part)
+            {
+                if (c < '0' || c > '9')
+                    return std::nullopt;
+                acc = acc * 10ULL + static_cast<std::uint64_t>(c - '0');
+                if (acc > 0xFFFFULL)
+                    return std::nullopt;
+            }
+            return static_cast<std::uint32_t>(acc);
+        };
+        const std::size_t sep = spec.find_first_of(":,");
+        if (sep != std::string_view::npos)
+        {
+            const auto body = parse_u32(spec.substr(0U, sep));
+            const auto head = parse_u32(spec.substr(sep + 1U));
+            if (!body || !head)
+                return std::nullopt;
+            return NormalizePackedAgentVariant(content::PackAgentVariant(*body, *head));
+        }
+        const auto raw = parse_u32(spec);
+        if (!raw)
+            return std::nullopt;
+        return NormalizePackedAgentVariant(*raw);
+    }
+    enum class IpcaPreviewViewMode : std::uint8_t
+    {
+        None = 0U,
+        TacticalTitle,
+        TacticalBriefing,
+        Debrief,
+        LevelDetails,
+        Movies,
+    };
+    [[nodiscard]] static constexpr IpcaPreviewViewMode ParseIpcaPreviewViewSpec(
+        std::string_view spec) noexcept
+    {
+        while (!spec.empty() && (spec.front() == ' ' || spec.front() == '\t'))
+            spec.remove_prefix(1U);
+        while (!spec.empty() && (spec.back() == ' ' || spec.back() == '\t'))
+            spec.remove_suffix(1U);
+        const auto eq_ci = [](const std::string_view a,
+                              const std::string_view b) constexpr noexcept -> bool {
+            if (a.size() != b.size())
+                return false;
+            const auto lower = [](const char c) constexpr noexcept -> unsigned char {
+                const auto u = static_cast<unsigned char>(c);
+                return (u >= 'A' && u <= 'Z') ? static_cast<unsigned char>(u + 32U) : u;
+            };
+            for (std::size_t i = 0U; i < a.size(); ++i)
+            {
+                if (lower(a[i]) != lower(b[i]))
+                    return false;
+            }
+            return true;
+        };
+        if (eq_ci(spec, "tactical_title") || eq_ci(spec, "title"))
+            return IpcaPreviewViewMode::TacticalTitle;
+        if (eq_ci(spec, "tactical_briefing") || eq_ci(spec, "briefing"))
+            return IpcaPreviewViewMode::TacticalBriefing;
+        if (eq_ci(spec, "debrief"))
+            return IpcaPreviewViewMode::Debrief;
+        if (eq_ci(spec, "level_details"))
+            return IpcaPreviewViewMode::LevelDetails;
+        if (eq_ci(spec, "movies"))
+            return IpcaPreviewViewMode::Movies;
+        return IpcaPreviewViewMode::None;
+    }
+    [[nodiscard]] bool ipca_preview_panel_active() const noexcept;
     [[nodiscard]] std::uint32_t active_agent_variant_index() const noexcept
     {
         return active_agent_variant_index_;
@@ -508,6 +677,7 @@ public:
     }
     void ToggleFlashlightLive() noexcept;
     [[nodiscard]] bool non_sandbox_debrief_open() const noexcept;
+    [[nodiscard]] bool pc_debrief_panel_active() const noexcept;
     [[nodiscard]] bool pause_menu_open() const noexcept;
     [[nodiscard]] bool enhanced_hud_active() const noexcept;
     [[nodiscard]] std::size_t LoadedPlayerWeaponCount() const noexcept;
@@ -518,6 +688,8 @@ public:
     [[nodiscard]] std::uint32_t NonSandboxFootstepsPlayed() const noexcept;
     [[nodiscard]] std::uint32_t NonSandboxPlayerArmorPercent() const noexcept;
     [[nodiscard]] float NonSandboxDangerLevel() const noexcept;
+    [[nodiscard]] std::uint32_t NonSandboxBnkAudioCuesLoaded() const noexcept;
+    [[nodiscard]] bool NonSandboxWeaponCurvesApplied() const noexcept;
     [[nodiscard]] bool objective_banner_active() const noexcept
     {
         return objective_banner_remaining_seconds_ > 0.0F;
@@ -1417,6 +1589,8 @@ private:
             bool audio_attached = false;
             std::uint64_t audio_enqueued = 0U;
             std::uint32_t mounted_audio_clips_loaded = 0U;
+            std::uint32_t bnk_audio_cues_loaded = 0U;
+            bool weapon_curves_applied = false;
             std::uint32_t checkpoint_captures = 0U;
             std::uint32_t checkpoint_restores = 0U;
             std::array<float, 3> aim_forward{0.0F, 1.0F, 0.0F};
@@ -1487,6 +1661,7 @@ private:
             runtime::RenderDrawList hud_draw_list{};
             std::string hud_last_text{};
             bool mission_debrief_open = false;
+            bool debrief_preview_seeded = false;
             // Timed .SUB cues for this level fed into SubtitleQueue as mission clock advances.
             std::vector<retail::SubCueIR> level_subtitles{};
             std::size_t next_subtitle_index = 0U;
@@ -1684,6 +1859,27 @@ private:
             bool dirty = true;
         };
         std::unique_ptr<PcPauseMenuPanel> pc_pause_menu;
+        struct PcDebriefPanel final
+        {
+            std::vector<std::uint8_t> pixels;
+            runtime::RenderTextureHandle texture{};
+            runtime::RenderDrawList draw_list{};
+            std::uint64_t last_state_hash = 0ULL;
+            bool has_hash = false;
+        };
+        std::unique_ptr<PcDebriefPanel> pc_debrief;
+        struct IpcaPreviewPanel final
+        {
+            std::vector<std::byte> pixels;
+            runtime::RenderTextureHandle texture{};
+            runtime::RenderDrawList draw_list{};
+            std::uint32_t width = 0U;
+            std::uint32_t height = 0U;
+            IpcaPreviewViewMode built_mode = IpcaPreviewViewMode::None;
+            std::string built_level_code{};
+        };
+        std::unique_ptr<IpcaPreviewPanel> ipca_preview;
+        IpcaPreviewViewMode ipca_preview_mode = IpcaPreviewViewMode::None;
         struct EnhancedHudOverlayState final
         {
             std::vector<std::uint8_t> pixels;
@@ -1989,6 +2185,13 @@ private:
     [[nodiscard]] bool RefreshPcPauseMenuPanel() noexcept;
     void HandlePcPauseMenuInput(const runtime::InputSnapshot& input_snapshot,
         bool& quit_requested_out);
+    [[nodiscard]] bool RefreshPcDebriefPanel() noexcept;
+    void ReleasePcDebriefPanel() noexcept;
+    [[nodiscard]] bool RefreshIpcaPreviewPanel() noexcept;
+    void ReleaseIpcaPreviewPanel() noexcept;
+    [[nodiscard]] static std::optional<content::OwnedRgba8Texture>
+    ExpandSandboxTextureRgba8ForTest(
+        const asset::TextureStorageIR& storage, bool mounted_material = false);
     void OpenPcControlsDirect(std::uint8_t page, bool open_movies) noexcept;
     void RefreshEnhancedTacticalHud() noexcept;
     void ReleaseEnhancedTacticalHud() noexcept;
