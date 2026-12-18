@@ -95,6 +95,22 @@ struct OmegaAppTestAccess final
                    : nullptr;
     }
 
+    static void SetNonSandboxPlayerPosition(
+        OmegaApp& app, const asset::Float3IR& position) noexcept
+    {
+        if (HasNonSandboxTacticalRuntime(app))
+            app.diagnostic_scene_presentation_->tactical_runtime->session.character.position =
+                position;
+    }
+
+    [[nodiscard]] static std::optional<asset::SceneCameraIR> ActiveSceneCamera(
+        const OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return std::nullopt;
+        return app.diagnostic_scene_presentation_->camera;
+    }
+
     [[nodiscard]] static bool NonSandboxAudioAttached(const OmegaApp& app) noexcept
     {
         return HasNonSandboxTacticalRuntime(app) &&
@@ -2747,6 +2763,213 @@ void TestNonSandboxPopAtmosphereAndWorldWiring(const std::filesystem::path& work
         "POP-wired non-sandbox level teardown releases all meshes with zero leaks");
 }
 
+void TestNonSandboxPopPointLightsNearestFourAndCamPresetCycling(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "pop_pnt_cam_cycle_root";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", 2U, true, false),
+        "PNT/CAM cycling level root writes cleanly");
+
+    std::vector<std::byte> pop;
+    AppendU32(pop, 70U);
+    AppendText(pop, "TER:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t i = 0U; i < 2U; ++i)
+    {
+        AppendU32(pop, 4U);
+        AppendU32(pop, 10U * (i + 1U));
+        AppendText(pop, i == 0U ? "C000.VUM" : "C001.VUM");
+        pop.push_back(std::byte{0U});
+        while ((pop.size() % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+    }
+    AppendText(pop, "GOB:");
+    AppendText(pop, "NPC:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "WPN:");
+    AppendU32(pop, 0U);
+
+    AppendText(pop, "PLR:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t rec_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 7101U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLAYER_START");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - rec_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, -6.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        constexpr std::array<float, 9U> kIdentityBasis{
+            1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kIdentityBasis)
+            AppendF32(pop, v);
+    }
+
+    AppendText(pop, "SKY:");
+    AppendU32(pop, 0U);
+
+    // PNT: 6 point lights at x = -8, -4, 0, 4, 30, 34 (88 bytes each).
+    AppendText(pop, "PNT:");
+    AppendU32(pop, 6U);
+    const auto append_pnt = [&](const std::uint32_t id, const float x, const float r,
+                                const float g, const float b) {
+        AppendU32(pop, id);
+        for (int w = 1; w <= 4; ++w)
+            AppendU32(pop, 0U);
+        AppendF32(pop, x);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, r);
+        AppendF32(pop, g);
+        AppendF32(pop, b);
+        AppendF32(pop, 4.0F);
+        AppendF32(pop, 20.0F);
+        for (int w = 13; w <= 21; ++w)
+            AppendU32(pop, 0U);
+    };
+    append_pnt(301U, -8.0F, 1.0F, 0.1F, 0.1F);
+    append_pnt(302U, -4.0F, 0.1F, 1.0F, 0.1F);
+    append_pnt(303U, 0.0F, 0.1F, 0.1F, 1.0F);
+    append_pnt(304U, 4.0F, 1.0F, 1.0F, 0.1F);
+    append_pnt(305U, 30.0F, 1.0F, 0.1F, 1.0F);
+    append_pnt(306U, 34.0F, 0.1F, 1.0F, 1.0F);
+
+    AppendText(pop, "DIR:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "ENV:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "NOD:");
+    AppendU32(pop, 0U);
+
+    // CAM: 2 distinct camera presets (56 bytes each) + NIS: 0.
+    AppendText(pop, "CAM:");
+    AppendU32(pop, 2U);
+    const auto append_cam = [&](const std::uint32_t id, const float ex, const float ey,
+                                const float ez, const float tx, const float ty, const float tz) {
+        AppendU32(pop, id);
+        AppendU32(pop, 0U);
+        AppendF32(pop, ex);
+        AppendF32(pop, ey);
+        AppendF32(pop, ez);
+        AppendF32(pop, tx);
+        AppendF32(pop, ty);
+        AppendF32(pop, tz);
+        for (int p = 6; p < 12; ++p)
+            AppendF32(pop, 0.0F);
+    };
+    append_cam(601U, 0.0F, -25.0F, 12.0F, 0.0F, 0.0F, 0.0F);
+    append_cam(602U, 25.0F, 10.0F, 18.0F, 0.0F, 0.0F, 0.0F);
+    AppendText(pop, "NIS:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "INV:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "BUG:");
+    AppendU32(pop, 0U);
+
+    Check(WriteFileBytes(root / "GAMEDATA" / "MINSK" / "DATA.POP", pop),
+        "PNT/CAM synthetic DATA.POP writes cleanly");
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && config.has_value(),
+        "PNT/CAM mounted level content starts cleanly");
+    if (!started || !config)
+        return;
+
+    auto created = Access::CreateNonSandbox(std::move(*config), settings, std::move(*started));
+    Check(created.has_value(), "PNT/CAM non-sandbox app boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto near_f = [](const float a, const float b) noexcept {
+        return std::fabs(a - b) < 1.0e-3F;
+    };
+
+    Check(app.PopPointLightCount() == 6U && app.PopCameraCount() == 2U &&
+              !app.ActivePopCameraPresetIndex().has_value(),
+        "mounted level retains all 6 PNT lights, 2 CAM presets, and starts in tactical camera");
+
+    // Nearest 4 to player at x=-6.0 are x=-8.0, -4.0 (tie-broken by index), 0.0, 4.0.
+    const auto atm_initial = app.ActiveRenderAtmosphere();
+    Check(atm_initial.point_light_count == 4U &&
+              near_f(atm_initial.point_lights[0U].position.x, -8.0F) &&
+              near_f(atm_initial.point_lights[1U].position.x, -4.0F) &&
+              near_f(atm_initial.point_lights[2U].position.x, 0.0F) &&
+              near_f(atm_initial.point_lights[3U].position.x, 4.0F),
+        "ActiveRenderAtmosphere selects the 4 closest PNT lights around initial spawn");
+
+    // Move player near x=32.0 -> nearest 4 shift to x=30.0, 34.0 (tie-broken by index), 4.0, 0.0.
+    Access::SetNonSandboxPlayerPosition(app, {.x = 32.0F, .y = 0.0F, .z = 0.0F});
+    const auto atm_moved = app.ActiveRenderAtmosphere();
+    Check(atm_moved.point_light_count == 4U &&
+              near_f(atm_moved.point_lights[0U].position.x, 30.0F) &&
+              near_f(atm_moved.point_lights[1U].position.x, 34.0F) &&
+              near_f(atm_moved.point_lights[2U].position.x, 4.0F) &&
+              near_f(atm_moved.point_lights[3U].position.x, 0.0F),
+        "ActiveRenderAtmosphere updates nearest-4 PNT lights dynamically as player moves");
+
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "PNT/CAM level enters DiagnosticPlay cleanly");
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto cam_tactical = Access::ActiveSceneCamera(app);
+    Check(cam_tactical.has_value(), "baseline tactical camera is present");
+
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        // F11 #1: nullopt -> preset 0
+        Check(PushKey(SDL_SCANCODE_F11, true) && step_one() &&
+                  PushKey(SDL_SCANCODE_F11, false) && step_one(),
+            "F11 first press steps cleanly");
+        const auto cam_preset_0 = Access::ActiveSceneCamera(app);
+        Check(app.ActivePopCameraPresetIndex() == std::optional<std::size_t>{0U} &&
+                  cam_preset_0.has_value() && cam_tactical.has_value() &&
+                  *cam_preset_0 != *cam_tactical,
+            "F11 #1 selects POP CAM preset 0 and updates active scene camera");
+
+        // F11 #2: preset 0 -> preset 1
+        Check(PushKey(SDL_SCANCODE_F11, true) && step_one() &&
+                  PushKey(SDL_SCANCODE_F11, false) && step_one(),
+            "F11 second press steps cleanly");
+        const auto cam_preset_1 = Access::ActiveSceneCamera(app);
+        Check(app.ActivePopCameraPresetIndex() == std::optional<std::size_t>{1U} &&
+                  cam_preset_1.has_value() && cam_preset_0.has_value() &&
+                  *cam_preset_1 != *cam_preset_0,
+            "F11 #2 advances to POP CAM preset 1 with distinct camera matrix");
+
+        // F11 #3: preset 1 -> nullopt (restores tactical framing)
+        Check(PushKey(SDL_SCANCODE_F11, true) && step_one() &&
+                  PushKey(SDL_SCANCODE_F11, false) && step_one(),
+            "F11 third press steps cleanly");
+        const auto cam_restored = Access::ActiveSceneCamera(app);
+        Check(!app.ActivePopCameraPresetIndex().has_value() &&
+                  cam_restored.has_value() && cam_tactical.has_value() &&
+                  *cam_restored == *cam_tactical,
+            "F11 #3 wraps back to nullopt and restores baseline tactical camera framing");
+    }
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+              !app.ActivePopCameraPresetIndex().has_value(),
+        "PNT/CAM level teardown releases all meshes cleanly with zero leaks");
+}
+
 void TestNonSandboxCookedPackageBootAndHotReload(
     const omega::runtime::RuntimeSettings& settings,
     const std::filesystem::path& work_dir)
@@ -3084,6 +3307,7 @@ int main()
         TestNonSandboxMissionWorldCombatCheckpointAndIndexedAudio(settings, work_dir);
         TestNonSandboxCaptionStripClearedOnLevelSwitch(work_dir);
         TestNonSandboxPopAtmosphereAndWorldWiring(work_dir);
+        TestNonSandboxPopPointLightsNearestFourAndCamPresetCycling(settings, work_dir);
         TestNonSandboxCookedPackageBootAndHotReload(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");

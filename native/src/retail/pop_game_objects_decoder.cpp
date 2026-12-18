@@ -56,6 +56,13 @@ constexpr std::size_t kInvRecordBytes = 84U;
 constexpr std::size_t kCamRecordBytes = 56U;
 constexpr std::size_t kInlRecordBytes = 36U;
 constexpr std::uint32_t kMaximumWeaponItemsPerEntry = 64U;
+constexpr std::size_t kSndPrefixBytes = 12U;
+constexpr std::uint32_t kSndSeparatorWord = 0xFFFFFF00U;
+constexpr std::size_t kSndTransformBytes = 48U;
+constexpr std::size_t kSndTrailerBytes = 8U;
+constexpr std::uint32_t kMaximumSoundEmitterLinks = 64U;
+constexpr std::size_t kSkyPrefixBytes = 8U;
+constexpr std::size_t kSkyPayloadBytes = 16U;
 
 struct NpcLayout
 {
@@ -88,6 +95,28 @@ struct WeaponLoadoutLayout
     std::uint32_t item_count = 0U;
 };
 
+struct SoundEmitterLayout
+{
+    std::uint32_t id = 0U;
+    std::uint32_t level_id = 0U;
+    std::size_t name_offset = 0U;
+    std::size_t name_length = 0U;
+    asset::Float3IR position{};
+    std::array<float, 9U> basis_3x3{};
+    std::size_t links_offset = 0U;
+    std::uint32_t link_count = 0U;
+};
+
+struct SkyDescriptorLayout
+{
+    std::uint32_t id = 0U;
+    std::size_t name_offset = 0U;
+    std::size_t name_length = 0U;
+    float param0 = 0.0F;
+    float param1 = 0.0F;
+    std::uint32_t flags = 0U;
+};
+
 struct PopLayout
 {
     std::vector<NpcLayout> npc_spawns;
@@ -100,6 +129,8 @@ struct PopLayout
     std::vector<WeaponLoadoutLayout> weapon_loadouts;
     std::vector<PopCameraPlacement> cameras;
     std::vector<PopInstanceLink> instance_links;
+    std::vector<SoundEmitterLayout> sound_emitters;
+    std::vector<SkyDescriptorLayout> skies;
     std::uint32_t npc_section_count = 0U;
     std::uint32_t nav_node_count = 0U;
     std::uint32_t hotbox_count = 0U;
@@ -111,6 +142,8 @@ struct PopLayout
     std::uint32_t inv_section_count = 0U;
     std::uint32_t inl_section_count = 0U;
     std::uint32_t cam_section_count = 0U;
+    std::uint32_t snd_section_count = 0U;
+    std::uint32_t sky_section_count = 0U;
     std::uint64_t decoded_items = 0U;
     std::uint64_t logical_output_bytes = sizeof(PopGameObjectsIR);
     std::uint64_t scratch_bytes = 0U;
@@ -1039,6 +1072,180 @@ struct ParsedNavRecord
     return {};
 }
 
+[[nodiscard]] asset::DecodeResult<void> PreflightSoundEmitterSection(
+    const std::span<const std::byte> pop_bytes, PopLayout& layout,
+    const asset::DecodeLimits& limits)
+{
+    if (layout.snd_section_count == 0U)
+        return {};
+    const auto section = LocateSectionBody(pop_bytes, "SND:", "INL:");
+    if (!section || section->body.empty())
+        return {};
+
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
+    std::size_t cursor = 0U;
+
+    for (std::uint32_t record = 0U; record < layout.snd_section_count; ++record)
+    {
+        if (cursor > body.size() || body.size() - cursor < kSndPrefixBytes)
+            break;
+        const std::uint32_t level_id = ReadU32(body, cursor + 4U).value_or(0U);
+        const std::uint32_t id = ReadU32(body, cursor + 8U).value_or(0U);
+        const std::size_t name_offset = cursor + kSndPrefixBytes;
+        const auto name_length = ReadAsciiNameLength(body, name_offset, 0U);
+        if (!name_length)
+            break;
+
+        const std::size_t aligned_name_bytes = Align4(*name_length + 1U);
+        if (aligned_name_bytes > body.size() - name_offset)
+            break;
+        const std::size_t sep_offset = name_offset + aligned_name_bytes;
+        if (body.size() - sep_offset < 4U + kSndTransformBytes + 4U)
+            break;
+        const auto sep = ReadU32(body, sep_offset);
+        if (!sep || *sep != kSndSeparatorWord)
+            break;
+
+        const std::size_t transform_offset = sep_offset + 4U;
+        const auto px = ReadF32(body, transform_offset);
+        const auto py = ReadF32(body, transform_offset + 4U);
+        const auto pz = ReadF32(body, transform_offset + 8U);
+        std::array<float, 9U> basis{};
+        bool basis_ok = px && py && pz && IsFiniteCoordinate(*px) && IsFiniteCoordinate(*py) &&
+                        IsFiniteCoordinate(*pz);
+        for (std::size_t b = 0U; b < basis.size() && basis_ok; ++b)
+        {
+            const auto value = ReadF32(body, transform_offset + 12U + b * 4U);
+            if (!value || !IsFiniteCoordinate(*value))
+                basis_ok = false;
+            else
+                basis[b] = *value;
+        }
+
+        const std::size_t link_count_offset = transform_offset + kSndTransformBytes;
+        const auto link_count = ReadU32(body, link_count_offset);
+        if (!link_count || *link_count > kMaximumSoundEmitterLinks)
+            break;
+
+        const std::size_t links_offset = link_count_offset + 4U;
+        const std::size_t links_bytes = static_cast<std::size_t>(*link_count) * 8U;
+        if (links_bytes + kSndTrailerBytes > body.size() - links_offset)
+            break;
+
+        const std::size_t record_offset = cursor;
+        cursor = links_offset + links_bytes + kSndTrailerBytes;
+        if (!basis_ok)
+            continue;
+
+        if (*name_length > limits.maximum_string_bytes)
+        {
+            return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
+                                         "POP sound emitter name exceeds the decoder string limit",
+                                         body_begin + name_offset));
+        }
+
+        std::uint64_t link_output_bytes = 0U;
+        std::uint64_t record_output_bytes = 0U;
+        if (!Multiply(*link_count, sizeof(PopSoundEmitterLink), link_output_bytes) ||
+            !Add(sizeof(PopSoundEmitter), *name_length, record_output_bytes) ||
+            !Add(record_output_bytes, link_output_bytes, record_output_bytes))
+        {
+            return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                         "POP sound emitter output size overflows",
+                                         body_begin + record_offset));
+        }
+        auto charged = ChargeFixedObject(
+            layout, 1ULL + static_cast<std::uint64_t>(*link_count), record_output_bytes, limits,
+            body_begin + record_offset);
+        if (!charged)
+            return std::unexpected(charged.error());
+
+        layout.sound_emitters.push_back(SoundEmitterLayout{
+            .id = id,
+            .level_id = level_id,
+            .name_offset = body_begin + name_offset,
+            .name_length = *name_length,
+            .position = asset::Float3IR{.x = *px, .y = *py, .z = *pz},
+            .basis_3x3 = basis,
+            .links_offset = body_begin + links_offset,
+            .link_count = *link_count,
+        });
+    }
+    return {};
+}
+
+[[nodiscard]] asset::DecodeResult<void> PreflightSkySection(
+    const std::span<const std::byte> pop_bytes, PopLayout& layout,
+    const asset::DecodeLimits& limits)
+{
+    if (layout.sky_section_count == 0U)
+        return {};
+    const auto section = LocateSectionBody(pop_bytes, "SKY:", "PNT:");
+    if (!section || section->body.empty())
+        return {};
+
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
+    std::size_t cursor = 0U;
+
+    for (std::uint32_t record = 0U; record < layout.sky_section_count; ++record)
+    {
+        if (cursor > body.size() || body.size() - cursor < kSkyPrefixBytes)
+            break;
+        const std::uint32_t id = ReadU32(body, cursor + 4U).value_or(0U);
+        const std::size_t name_offset = cursor + kSkyPrefixBytes;
+        const auto name_length = ReadAsciiNameLength(body, name_offset, 0U);
+        if (!name_length)
+            break;
+
+        const std::size_t aligned_name_bytes = Align4(*name_length + 1U);
+        if (aligned_name_bytes > body.size() - name_offset)
+            break;
+        const std::size_t payload_offset = name_offset + aligned_name_bytes;
+        if (body.size() - payload_offset < kSkyPayloadBytes)
+            break;
+
+        const auto p0 = ReadF32(body, payload_offset);
+        const auto p1 = ReadF32(body, payload_offset + 4U);
+        const auto flags = ReadU32(body, payload_offset + 12U);
+
+        const std::size_t record_offset = cursor;
+        cursor = payload_offset + kSkyPayloadBytes;
+        if (!p0 || !p1 || !flags || !IsFiniteCoordinate(*p0) || !IsFiniteCoordinate(*p1))
+            continue;
+
+        if (*name_length > limits.maximum_string_bytes)
+        {
+            return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
+                                         "POP sky name exceeds the decoder string limit",
+                                         body_begin + name_offset));
+        }
+
+        std::uint64_t record_output_bytes = 0U;
+        if (!Add(sizeof(PopSkyDescriptor), *name_length, record_output_bytes))
+        {
+            return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                         "POP sky output size overflows",
+                                         body_begin + record_offset));
+        }
+        auto charged =
+            ChargeFixedObject(layout, 1ULL, record_output_bytes, limits, body_begin + record_offset);
+        if (!charged)
+            return std::unexpected(charged.error());
+
+        layout.skies.push_back(SkyDescriptorLayout{
+            .id = id,
+            .name_offset = body_begin + name_offset,
+            .name_length = *name_length,
+            .param0 = *p0,
+            .param1 = *p1,
+            .flags = *flags,
+        });
+    }
+    return {};
+}
+
 [[nodiscard]] asset::DecodeResult<PopLayout> Preflight(const std::span<const std::byte> pop_bytes,
                                                        const asset::DecodeLimits limits)
 {
@@ -1058,6 +1265,8 @@ struct ParsedNavRecord
         .inv_section_count = SectionCount(pop_bytes, "INV:"),
         .inl_section_count = SectionCount(pop_bytes, "INL:"),
         .cam_section_count = SectionCount(pop_bytes, "CAM:"),
+        .snd_section_count = SectionCount(pop_bytes, "SND:"),
+        .sky_section_count = SectionCount(pop_bytes, "SKY:"),
     };
     if (layout.logical_output_bytes > limits.maximum_output_bytes)
         return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
@@ -1093,6 +1302,12 @@ struct ParsedNavRecord
         if (!decoded)
             return std::unexpected(decoded.error());
         decoded = PreflightInstanceLinkSection(pop_bytes, layout, limits);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded = PreflightSoundEmitterSection(pop_bytes, layout, limits);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded = PreflightSkySection(pop_bytes, layout, limits);
         if (!decoded)
             return std::unexpected(decoded.error());
         return layout;
@@ -1132,6 +1347,8 @@ asset::DecodeResult<PopGameObjectsIR> DecodePopGameObjects(
             .inv_section_count = layout->inv_section_count,
             .inl_section_count = layout->inl_section_count,
             .cam_section_count = layout->cam_section_count,
+            .snd_section_count = layout->snd_section_count,
+            .sky_section_count = layout->sky_section_count,
         };
         result.npc_spawns.reserve(layout->npc_spawns.size());
         for (const NpcLayout& npc : layout->npc_spawns)
@@ -1196,6 +1413,44 @@ asset::DecodeResult<PopGameObjectsIR> DecodePopGameObjects(
                     *ReadU32(pop_bytes, wpn.items_offset + static_cast<std::size_t>(idx) * 4U));
             }
             result.weapon_loadouts.push_back(std::move(entry));
+        }
+
+        result.sound_emitters.reserve(layout->sound_emitters.size());
+        for (const SoundEmitterLayout& snd : layout->sound_emitters)
+        {
+            PopSoundEmitter emitter{
+                .id = snd.id,
+                .level_id = snd.level_id,
+                .name =
+                    std::string(reinterpret_cast<const char*>(pop_bytes.data() + snd.name_offset),
+                                snd.name_length),
+                .position = snd.position,
+                .basis_3x3 = snd.basis_3x3,
+            };
+            emitter.links.reserve(snd.link_count);
+            for (std::uint32_t idx = 0U; idx < snd.link_count; ++idx)
+            {
+                const std::size_t off = snd.links_offset + static_cast<std::size_t>(idx) * 8U;
+                emitter.links.push_back(PopSoundEmitterLink{
+                    .level_id = *ReadU32(pop_bytes, off),
+                    .ref_id = *ReadU32(pop_bytes, off + 4U),
+                });
+            }
+            result.sound_emitters.push_back(std::move(emitter));
+        }
+
+        result.skies.reserve(layout->skies.size());
+        for (const SkyDescriptorLayout& sky : layout->skies)
+        {
+            result.skies.push_back(PopSkyDescriptor{
+                .id = sky.id,
+                .name =
+                    std::string(reinterpret_cast<const char*>(pop_bytes.data() + sky.name_offset),
+                                sky.name_length),
+                .param0 = sky.param0,
+                .param1 = sky.param1,
+                .flags = sky.flags,
+            });
         }
 
         return result;

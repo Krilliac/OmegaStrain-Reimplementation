@@ -162,6 +162,7 @@ struct MaterialSpan
 {
     std::uint32_t final_rel = 0U;
     std::optional<std::uint32_t> material_index;
+    std::optional<VumBlendHint> alpha_blend_hint;
 };
 
 struct QRecordSpan
@@ -170,7 +171,41 @@ struct QRecordSpan
     std::uint32_t middle_begin = 0U;
     std::uint32_t final_rel = 0U;
     bool has_final_rel = false;
+    std::optional<VumBlendHint> alpha_blend_hint;
 };
+
+[[nodiscard]] std::uint64_t ReadU64(const std::span<const std::byte> bytes,
+                                    const std::size_t offset) noexcept
+{
+    return static_cast<std::uint64_t>(ReadU32(bytes, offset)) |
+           (static_cast<std::uint64_t>(ReadU32(bytes, offset + 4U)) << 32U);
+}
+
+// Scans a Q-record middle-payload span for a 16-byte-aligned PS2 GS A+D pair targeting
+// ALPHA_1 (register 0x42) and maps its low byte into a provisional VumBlendHint.
+[[nodiscard]] std::optional<VumBlendHint> ScanMiddlePayloadAlphaBlendHint(
+    const std::span<const std::byte> vum_bytes, const std::uint32_t mid_begin,
+    const std::uint32_t mid_end) noexcept
+{
+    if (mid_end <= mid_begin || mid_end > vum_bytes.size())
+        return std::nullopt;
+    std::optional<VumBlendHint> resolved;
+    for (std::uint64_t off = mid_begin; off + 16U <= mid_end; off += 16U)
+    {
+        const std::uint64_t reg = ReadU64(vum_bytes, static_cast<std::size_t>(off + 8U));
+        if (reg != 0x42ULL)
+            continue;
+        const std::uint64_t val = ReadU64(vum_bytes, static_cast<std::size_t>(off));
+        const std::uint8_t low_byte = static_cast<std::uint8_t>(val & 0xFFULL);
+        if (low_byte == 0x68U)
+            resolved = VumBlendHint::Additive;
+        else if (low_byte == 0x62U)
+            resolved = VumBlendHint::Subtractive;
+        else if (low_byte == 0x44U || low_byte == 0x64U)
+            resolved = VumBlendHint::AlphaBlend;
+    }
+    return resolved;
+}
 
 // Accumulated attribute blocks for one geometry batch, in stream order.
 struct BatchState
@@ -183,6 +218,8 @@ struct BatchState
     bool use_unsigned_uvs = false;
     bool colors_ps2_gs_scale = false;
     bool has_header_strip_slots = false;
+    bool gs_abe_enabled = false;
+    bool gs_fog_enabled = false;
     std::array<std::uint32_t, kHeaderSlotCount> header_strip_slots{};
     std::uint32_t header_vertex_marker = 0U;
     std::size_t start_offset = 0U;
@@ -568,6 +605,7 @@ struct RetainedBudget
         }
     }
 
+    std::optional<VumBlendHint> span_alpha_hint;
     if (!t_material_spans.empty())
     {
         const auto it = std::upper_bound(
@@ -576,8 +614,20 @@ struct RetainedBudget
                 return batch_offset < static_cast<std::size_t>(span.final_rel);
             });
         if (it != t_material_spans.begin())
-            mesh.material_index = std::prev(it)->material_index;
+        {
+            const MaterialSpan& span = *std::prev(it);
+            mesh.material_index = span.material_index;
+            span_alpha_hint = span.alpha_blend_hint;
+        }
     }
+
+    mesh.gs_fog_enabled = batch.gs_fog_enabled;
+    if (!batch.gs_abe_enabled)
+        mesh.blend_hint = VumBlendHint::OpaqueCutout;
+    else if (span_alpha_hint.has_value())
+        mesh.blend_hint = *span_alpha_hint;
+    else
+        mesh.blend_hint = VumBlendHint::AlphaBlend;
 
     return mesh;
 }
@@ -810,11 +860,17 @@ struct RetainedBudget
                             }
                             batch.header_vertex_marker =
                                 ReadU32(final_payload, data + kHeaderMarkerByteOffset);
+                            const std::uint32_t gif_hi =
+                                ReadU32(final_payload, data + kHeaderMarkerByteOffset + 4U);
+                            batch.gs_fog_enabled = ((gif_hi >> 20U) & 1U) != 0U; // GIFtag bit 52 (PRIM.FGE)
+                            batch.gs_abe_enabled = ((gif_hi >> 21U) & 1U) != 0U; // GIFtag bit 53 (PRIM.ABE)
                             batch.has_header_strip_slots = true;
                         }
                         else
                         {
                             batch.has_header_strip_slots = false;
+                            batch.gs_fog_enabled = false;
+                            batch.gs_abe_enabled = false;
                         }
                     }
                 }
@@ -1045,6 +1101,8 @@ asset::DecodeResult<VumVisualGeometryIR> DecodeVumVisualGeometry(
                     : layout->final_payload_begin;
                 if (mid_end <= mid_begin)
                     continue;
+                q_records[pair].alpha_blend_hint =
+                    ScanMiddlePayloadAlphaBlendHint(vum_bytes, mid_begin, mid_end);
                 const std::uint32_t middle_span_bytes = mid_end - mid_begin;
                 const bool grouped = (middle_span_bytes != 16U);
                 const std::uint32_t first_ref_offset = grouped ? 0x74U : 4U;
@@ -1087,6 +1145,7 @@ asset::DecodeResult<VumVisualGeometryIR> DecodeVumVisualGeometry(
                             .material_index = (mat_idx < layout->material_count)
                                                   ? std::optional<std::uint32_t>{mat_idx}
                                                   : std::nullopt,
+                            .alpha_blend_hint = it->alpha_blend_hint,
                         });
                     }
                 }

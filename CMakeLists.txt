@@ -235,7 +235,9 @@ add_library(omega_retail_formats STATIC
     native/src/retail/retail_string_table_decoder.cpp
     native/src/retail/ska_container_descriptor.cpp
     native/src/retail/skas_text_envelope_decoder.cpp
+    native/src/retail/skel_animation_decoder.cpp
     native/src/retail/skm_container_descriptor.cpp
+    native/src/retail/skm_visual_mesh_decoder.cpp
     native/src/retail/skl_container_descriptor.cpp
     native/src/retail/so_module_descriptor.cpp
     native/src/retail/tbl_envelope_descriptor.cpp
@@ -4911,6 +4913,46 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME model_structure_disc_tests COMMAND model_structure_disc_tests)
     set_tests_properties(model_structure_disc_tests PROPERTIES
+        TIMEOUT 900 LABELS "private" SKIP_RETURN_CODE 77)
+
+    add_executable(omega_skm_ska_skel_decoder_tests
+        native/tests/skm_ska_skel_decoder_tests.cpp
+    )
+    target_link_libraries(omega_skm_ska_skel_decoder_tests PRIVATE
+        omega_retail_formats
+        omega_core
+    )
+    target_compile_features(omega_skm_ska_skel_decoder_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(omega_skm_ska_skel_decoder_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(omega_skm_ska_skel_decoder_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME omega_skm_ska_skel_decoder_tests
+        COMMAND omega_skm_ska_skel_decoder_tests)
+    set_tests_properties(omega_skm_ska_skel_decoder_tests PROPERTIES
+        TIMEOUT 30)
+
+    add_executable(model_decode_disc_tests
+        native/tests/model_decode_disc_tests.cpp
+    )
+    target_link_libraries(model_decode_disc_tests PRIVATE
+        omega_content
+        omega_core
+        omega_retail_formats
+    )
+    target_compile_features(model_decode_disc_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(model_decode_disc_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(model_decode_disc_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME model_decode_disc_tests COMMAND model_decode_disc_tests)
+    set_tests_properties(model_decode_disc_tests PROPERTIES
         TIMEOUT 900 LABELS "private" SKIP_RETURN_CODE 77)
 
     add_executable(pop_objects_disc_tests

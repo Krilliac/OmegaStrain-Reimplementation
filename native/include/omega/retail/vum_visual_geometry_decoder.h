@@ -20,6 +20,17 @@ namespace omega::retail
 // One project-owned visual mesh reconstructed from a VUM final-payload geometry batch. Positions,
 // uvs, colors, and triangle_indices share a single per-batch vertex count. This carries no retail
 // material, GS register, or draw-order semantics -- only decoded per-vertex geometry.
+// Provisional PS2 GS blend hint inferred from a VUM batch's 6-quadword GIFtag PRIM.ABE
+// bit (bit 53) combined with the covering Q-record middle-payload GS ALPHA_1 (0x42) A+D register.
+// Carries no proven retail rendering parity claim.
+enum class VumBlendHint : std::uint8_t
+{
+    OpaqueCutout = 0U,
+    AlphaBlend = 1U,
+    Additive = 2U,
+    Subtractive = 3U,
+};
+
 struct VumVisualMeshIR
 {
     std::vector<asset::Float3IR> positions;
@@ -38,6 +49,10 @@ struct VumVisualMeshIR
     // decoded from a raw final-payload span or when no T-record covers the batch. Carries no
     // proven retail binding semantics.
     std::optional<std::uint32_t> material_index;
+    // Provisional blend hint derived from GIFtag PRIM.ABE and middle-payload GS ALPHA_1 (0x42).
+    VumBlendHint blend_hint = VumBlendHint::OpaqueCutout;
+    // Provisional fog-enable bit derived from GIFtag PRIM.FGE (bit 52).
+    bool gs_fog_enabled = false;
 
     bool operator==(const VumVisualMeshIR&) const = default;
 };

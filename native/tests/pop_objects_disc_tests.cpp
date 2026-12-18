@@ -103,6 +103,8 @@ int main()
     std::uint64_t total_wpns = 0U;
     std::uint64_t total_cams = 0U;
     std::uint64_t total_inls = 0U;
+    std::uint64_t total_snds = 0U;
+    std::uint64_t total_skies = 0U;
     std::uint64_t errors = 0U;
 
     for (const content::AvailableLevelInfo& info : *levels)
@@ -124,7 +126,9 @@ int main()
             pop.inventory_placements.size() > pop.inv_section_count ||
             pop.weapon_loadouts.size() > pop.wpn_section_count ||
             pop.cameras.size() > pop.cam_section_count ||
-            pop.instance_links.size() > pop.inl_section_count)
+            pop.instance_links.size() > pop.inl_section_count ||
+            pop.sound_emitters.size() > pop.snd_section_count ||
+            pop.skies.size() > pop.sky_section_count)
         {
             ++errors;
         }
@@ -196,6 +200,21 @@ int main()
             if (!IsFinite3(inl.position))
                 ++errors;
         }
+        for (const retail::PopSoundEmitter& snd : pop.sound_emitters)
+        {
+            if (!IsFinite3(snd.position))
+                ++errors;
+            for (const float v : snd.basis_3x3)
+            {
+                if (!std::isfinite(v))
+                    ++errors;
+            }
+        }
+        for (const retail::PopSkyDescriptor& sky : pop.skies)
+        {
+            if (sky.name.empty() || !std::isfinite(sky.param0) || !std::isfinite(sky.param1))
+                ++errors;
+        }
 
         total_npcs += pop.npc_spawns.size();
         total_nav_nodes += pop.nav_nodes.size();
@@ -207,6 +226,8 @@ int main()
         total_wpns += pop.weapon_loadouts.size();
         total_cams += pop.cameras.size();
         total_inls += pop.instance_links.size();
+        total_snds += pop.sound_emitters.size();
+        total_skies += pop.skies.size();
     }
 
     std::cout << "SUMMARY pop_objects_disc_tests: levels=" << levels_checked
@@ -220,12 +241,15 @@ int main()
               << " wpns=" << Shown(total_wpns)
               << " cams=" << Shown(total_cams)
               << " inls=" << Shown(total_inls)
+              << " snds=" << Shown(total_snds)
+              << " skies=" << Shown(total_skies)
               << " errors=" << errors << "\n";
 
     // Non-vacuity: ensure every major extended .POP family decoded nonzero items across the disc.
     if (levels_checked == 0U || total_npcs == 0U || total_nav_nodes == 0U ||
         total_players == 0U || total_envs == 0U || total_dirs == 0U ||
-        total_pnts == 0U || total_invs == 0U || total_wpns == 0U || total_inls == 0U)
+        total_pnts == 0U || total_invs == 0U || total_wpns == 0U || total_inls == 0U ||
+        total_snds == 0U || total_skies == 0U)
     {
         std::cout << "ERROR non-vacuity check failed for decoded POP families\n";
         return 1;

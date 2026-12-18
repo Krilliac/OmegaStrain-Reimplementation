@@ -533,6 +533,8 @@ public:
     [[nodiscard]] bool mp_lobby_open() const noexcept;
     [[nodiscard]] runtime::RenderSceneAtmosphere ActiveRenderAtmosphere() const noexcept;
     [[nodiscard]] std::size_t PopCameraCount() const noexcept;
+    [[nodiscard]] std::optional<std::size_t> ActivePopCameraPresetIndex() const noexcept;
+    [[nodiscard]] std::size_t PopPointLightCount() const noexcept;
     [[nodiscard]] bool NonSandboxUsedPopPlayerSpawn() const noexcept;
     [[nodiscard]] std::size_t NonSandboxPickupCount() const noexcept;
     [[nodiscard]] std::size_t NonSandboxNavLinkedNpcCount() const noexcept;
@@ -804,6 +806,9 @@ private:
     [[nodiscard]] const runtime::RenderMeshDrawList& CurrentFrontEndMeshDrawList() const noexcept;
     [[nodiscard]] runtime::RenderClearColorRgba8 CurrentRenderClearColor() const noexcept;
     [[nodiscard]] runtime::RenderSceneAtmosphere CurrentRenderAtmosphere() const noexcept;
+    [[nodiscard]] bool CycleNonSandboxPopCameraPreset() noexcept;
+    [[nodiscard]] std::expected<void, std::string> ApplyTexturedLevelSceneCamera(
+        const asset::SceneCameraIR& updated_camera);
 
     using ProfileActiveDrawListMatrix =
         std::array<std::array<runtime::RenderDrawList, kFrontEndVisibleProfiles>,
@@ -1258,6 +1263,8 @@ private:
         std::uint32_t level_fallback_batch_count = 0U;
         runtime::RenderSceneAtmosphere scene_atmosphere{};
         std::vector<retail::PopCameraPlacement> pop_cameras{};
+        std::vector<retail::PopPointLight> pop_point_lights{};
+        std::optional<std::size_t> active_pop_camera_index{};
         // Heap-owned command scratch pre-sized in BuildDiagnosticScenePresentation
         // so canonical camera/actor draw-list rebuilds avoid 60+ KB stack frames
         // and stay allocation-free in steady state.

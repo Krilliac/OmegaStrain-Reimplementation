@@ -925,6 +925,106 @@ int main()
               "invalid DIR zero-dir, ENV fog_near>fog_far, and truncated INV fail soft cleanly");
     }
 
+    // SND: emitters, SKY: descriptors, and CAM: orthonormal helper accessors.
+    {
+        auto append_aligned_cstr = [](std::vector<std::byte>& out, const std::string_view s) {
+            for (const char ch : s)
+                out.push_back(static_cast<std::byte>(ch));
+            out.push_back(std::byte{0});
+            while ((out.size() % 4U) != 0U)
+                out.push_back(std::byte{0});
+        };
+
+        std::vector<std::byte> pop;
+        AppendU32(pop, 70U);
+        AppendTag(pop, "TER:");
+        AppendU32(pop, 0U);
+
+        // SKY: 1 record before PNT:
+        AppendTag(pop, "SKY:");
+        AppendU32(pop, 1U);
+        AppendU32(pop, 1U);    // tag0
+        AppendU32(pop, 0x77U); // uid
+        append_aligned_cstr(pop, "night_dome");
+        AppendF32(pop, 12.5F);
+        AppendF32(pop, -3.25F);
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0xFFFFFF01U);
+
+        AppendTag(pop, "PNT:");
+        AppendU32(pop, 0U);
+
+        // CAM: 1 record with orthonormal basis
+        AppendTag(pop, "CAM:");
+        AppendU32(pop, 1U);
+        AppendU32(pop, 5U);    // cam_type/id
+        AppendU32(pop, 0x88U); // uid
+        // position (10, 20, 30), right (1,0,0), up (0,1,0), forward (0,0,1)
+        const std::array<float, 12U> cam_vals{
+            10.0F, 20.0F, 30.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : cam_vals)
+            AppendF32(pop, v);
+
+        // SND: 1 emitter before INL:
+        AppendTag(pop, "SND:");
+        AppendU32(pop, 1U);
+        AppendU32(pop, 1U);     // tag0
+        AppendU32(pop, 42U);    // level_id
+        AppendU32(pop, 0x99U);  // uid
+        append_aligned_cstr(pop, "amb_hum");
+        AppendU32(pop, 0xFFFFFF00U); // separator
+        AppendF32(pop, 1.0F);
+        AppendF32(pop, 2.0F);
+        AppendF32(pop, 3.0F);
+        const std::array<float, 9U> identity3{1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : identity3)
+            AppendF32(pop, v);
+        AppendU32(pop, 2U); // link_count
+        AppendU32(pop, 42U);
+        AppendU32(pop, 1001U);
+        AppendU32(pop, 42U);
+        AppendU32(pop, 1002U);
+        AppendU32(pop, 0U); // trailer 0
+        AppendU32(pop, 0U); // trailer 1
+
+        AppendTag(pop, "INL:");
+        AppendU32(pop, 0U);
+
+        const auto decoded = DecodePopGameObjects(pop);
+        Check(decoded.has_value(), "POP with SND:, SKY:, and CAM: decodes cleanly");
+        if (decoded)
+        {
+            Check(decoded->snd_section_count == 1U && decoded->sound_emitters.size() == 1U &&
+                      decoded->sound_emitters[0].id == 0x99U &&
+                      decoded->sound_emitters[0].level_id == 42U &&
+                      decoded->sound_emitters[0].name == "amb_hum" &&
+                      decoded->sound_emitters[0].position == omega::asset::Float3IR{1.0F, 2.0F, 3.0F} &&
+                      decoded->sound_emitters[0].basis_3x3 == identity3 &&
+                      decoded->sound_emitters[0].links.size() == 2U &&
+                      decoded->sound_emitters[0].links[1].ref_id == 1002U,
+                  "SND: sound emitter decodes id, level_id, name, transform, and links");
+            Check(decoded->sky_section_count == 1U && decoded->skies.size() == 1U &&
+                      decoded->skies[0].id == 0x77U &&
+                      decoded->skies[0].name == "night_dome" &&
+                      decoded->skies[0].param0 == 12.5F &&
+                      decoded->skies[0].param1 == -3.25F &&
+                      decoded->skies[0].flags == 0xFFFFFF01U,
+                  "SKY: descriptor decodes id, name, params, and flags");
+            Check(decoded->cameras.size() == 1U &&
+                      decoded->cameras[0].position() == omega::asset::Float3IR{10.0F, 20.0F, 30.0F} &&
+                      decoded->cameras[0].axis_right() == omega::asset::Float3IR{1.0F, 0.0F, 0.0F} &&
+                      decoded->cameras[0].axis_up() == omega::asset::Float3IR{0.0F, 1.0F, 0.0F} &&
+                      decoded->cameras[0].axis_forward() == omega::asset::Float3IR{0.0F, 0.0F, 1.0F},
+                  "CAM: orthonormal helper accessors expose position, right, up, and forward");
+        }
+
+        // Tight string limit rejects SND:/SKY: name fail-closed.
+        auto tight_str = omega::asset::DecodeLimits{};
+        tight_str.maximum_string_bytes = 3U;
+        CheckLimitExceeded(DecodePopGameObjects(pop, tight_str),
+                           "tight maximum_string_bytes rejects long SND:/SKY: name fail-closed");
+    }
+
     if (failures != 0)
     {
         std::cerr << failures << " POP game-object decoder test(s) failed\n";

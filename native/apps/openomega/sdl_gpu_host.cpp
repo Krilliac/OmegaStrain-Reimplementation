@@ -898,8 +898,39 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         std::array<float, 4U> fog_color_and_cutout;
         std::array<float, 4U> fog_range_and_strength;
         std::array<float, 4U> key_light_and_flags;
+        std::array<float, 4U> point_light_meta;
+        std::array<std::array<float, 4U>, 4U> point_light_pos_inner;
+        std::array<std::array<float, 4U>, 4U> point_light_color_outer;
     };
-    static_assert(sizeof(FragUniforms) == 48U);
+    static_assert(sizeof(FragUniforms) == 192U);
+
+    std::array<std::array<float, 4U>, 4U> point_light_pos_inner{};
+    std::array<std::array<float, 4U>, 4U> point_light_color_outer{};
+    std::uint32_t valid_point_lights = 0U;
+    const std::uint32_t raw_point_count = std::min<std::uint32_t>(
+        atmosphere.point_light_count,
+        static_cast<std::uint32_t>(runtime::kMaxRenderScenePointLights));
+    for (std::uint32_t i = 0U; i < raw_point_count; ++i)
+    {
+        const runtime::RenderScenePointLight& pl = atmosphere.point_lights[i];
+        if (!std::isfinite(pl.position.x) || !std::isfinite(pl.position.y) ||
+            !std::isfinite(pl.position.z) || !std::isfinite(pl.color_rgb.x) ||
+            !std::isfinite(pl.color_rgb.y) || !std::isfinite(pl.color_rgb.z) ||
+            !std::isfinite(pl.inner_radius) || !std::isfinite(pl.outer_radius) ||
+            !(pl.outer_radius > 0.0F))
+        {
+            continue;
+        }
+        const float outer = pl.outer_radius;
+        const float inner = std::clamp(pl.inner_radius, 0.0F, outer);
+        const float cr = std::clamp(pl.color_rgb.x, 0.0F, 4.0F);
+        const float cg = std::clamp(pl.color_rgb.y, 0.0F, 4.0F);
+        const float cb = std::clamp(pl.color_rgb.z, 0.0F, 4.0F);
+        point_light_pos_inner[valid_point_lights] = {
+            pl.position.x, pl.position.y, pl.position.z, inner};
+        point_light_color_outer[valid_point_lights] = {cr, cg, cb, outer};
+        ++valid_point_lights;
+    }
 
     for (std::size_t index = 0U; index < draw_commands.size(); ++index)
     {
@@ -947,12 +978,24 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
         if (use_textured)
         {
-            const float blend_mode_flag =
-                (selected_textured_pipeline != textured_pipeline) ? 1.0F : 0.0F;
+            float blend_mode_flag = 0.0F;
+            if (selected_textured_pipeline == textured_additive_pipeline &&
+                textured_additive_pipeline != nullptr)
+            {
+                blend_mode_flag = 2.0F;
+            }
+            else if (selected_textured_pipeline == textured_alpha_blend_pipeline &&
+                     textured_alpha_blend_pipeline != nullptr)
+            {
+                blend_mode_flag = 1.0F;
+            }
             const FragUniforms frag_uniforms{
                 .fog_color_and_cutout = {fog_r, fog_g, fog_b, cutout_threshold},
                 .fog_range_and_strength = {fog_near, fog_far, fog_strength, 0.0F},
                 .key_light_and_flags = {light_x, light_y, light_z, blend_mode_flag},
+                .point_light_meta = {static_cast<float>(valid_point_lights), 0.0F, 0.0F, 0.0F},
+                .point_light_pos_inner = point_light_pos_inner,
+                .point_light_color_outer = point_light_color_outer,
             };
             SDL_PushGPUFragmentUniformData(commands, 0U, &frag_uniforms,
                 static_cast<std::uint32_t>(sizeof(frag_uniforms)));

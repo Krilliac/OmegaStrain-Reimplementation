@@ -3,6 +3,7 @@
 #include "omega/runtime/render_draw_list.h"
 #include "omega/runtime/render_mesh_draw_list.h"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <type_traits>
@@ -33,9 +34,28 @@ static_assert(sizeof(RenderClearColorRgba8) == 4U);
 static_assert(std::is_trivially_copyable_v<RenderClearColorRgba8>);
 static_assert(std::is_standard_layout_v<RenderClearColorRgba8>);
 
-// Renderer-neutral scene fog, key-light, and alpha-cutout parameters copied with the frame.
-// Default values match the diagnostic textured-mesh shader bit-for-bit; data-driven level scenes
-// override these from decoded level environment/light descriptors and hardware-calibrated rules.
+// Renderer-neutral point light descriptor copied with RenderSceneAtmosphere.
+struct RenderScenePointLight
+{
+    asset::Float3IR position{};
+    float inner_radius = 0.0F;
+    asset::Float3IR color_rgb{};
+    float outer_radius = 0.0F;
+
+    friend constexpr bool operator==(
+        const RenderScenePointLight&, const RenderScenePointLight&) noexcept = default;
+};
+
+static_assert(sizeof(RenderScenePointLight) == 32U);
+static_assert(std::is_trivially_copyable_v<RenderScenePointLight>);
+static_assert(std::is_standard_layout_v<RenderScenePointLight>);
+
+inline constexpr std::size_t kMaxRenderScenePointLights = 4U;
+
+// Renderer-neutral scene fog, key-light, point-light, and alpha-cutout parameters copied with the
+// frame. Default values match the diagnostic textured-mesh shader bit-for-bit; data-driven level
+// scenes override these from decoded level environment/light descriptors and hardware-calibrated
+// rules.
 struct RenderSceneAtmosphere
 {
     asset::Float3IR fog_color{.x = 0.047F, .y = 0.063F, .z = 0.094F};
@@ -44,6 +64,8 @@ struct RenderSceneAtmosphere
     float fog_max_strength = 0.65F;
     asset::Float3IR key_light_direction{.x = 0.4F, .y = 0.9F, .z = 0.3F};
     float alpha_cutout_threshold = 0.25F;
+    std::array<RenderScenePointLight, kMaxRenderScenePointLights> point_lights{};
+    std::uint32_t point_light_count = 0U;
 
     friend constexpr bool operator==(
         const RenderSceneAtmosphere&, const RenderSceneAtmosphere&) noexcept = default;

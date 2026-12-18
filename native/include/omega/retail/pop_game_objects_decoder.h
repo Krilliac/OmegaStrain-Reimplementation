@@ -122,7 +122,61 @@ struct PopCameraPlacement
     std::uint32_t id = 0U;
     std::array<float, 12U> params{};
 
+    [[nodiscard]] constexpr asset::Float3IR position() const noexcept
+    {
+        return asset::Float3IR{.x = params[0], .y = params[1], .z = params[2]};
+    }
+
+    [[nodiscard]] constexpr asset::Float3IR axis_right() const noexcept
+    {
+        return asset::Float3IR{.x = params[3], .y = params[4], .z = params[5]};
+    }
+
+    [[nodiscard]] constexpr asset::Float3IR axis_up() const noexcept
+    {
+        return asset::Float3IR{.x = params[6], .y = params[7], .z = params[8]};
+    }
+
+    [[nodiscard]] constexpr asset::Float3IR axis_forward() const noexcept
+    {
+        return asset::Float3IR{.x = params[9], .y = params[10], .z = params[11]};
+    }
+
     bool operator==(const PopCameraPlacement&) const = default;
+};
+
+// One cross-reference link attached to a POP SND: sound emitter record.
+struct PopSoundEmitterLink
+{
+    std::uint32_t level_id = 0U;
+    std::uint32_t ref_id = 0U;
+
+    bool operator==(const PopSoundEmitterLink&) const = default;
+};
+
+// One decoded sound emitter candidate from the SND: section.
+struct PopSoundEmitter
+{
+    std::uint32_t id = 0U;
+    std::uint32_t level_id = 0U;
+    std::string name;
+    asset::Float3IR position{};
+    std::array<float, 9U> basis_3x3{};
+    std::vector<PopSoundEmitterLink> links;
+
+    bool operator==(const PopSoundEmitter&) const = default;
+};
+
+// One decoded sky descriptor candidate from the SKY: section.
+struct PopSkyDescriptor
+{
+    std::uint32_t id = 0U;
+    std::string name;
+    float param0 = 0.0F;
+    float param1 = 0.0F;
+    std::uint32_t flags = 0U;
+
+    bool operator==(const PopSkyDescriptor&) const = default;
 };
 
 // One decoded instance link record from the INL: section (36 bytes / 9 words).
@@ -149,6 +203,8 @@ struct PopGameObjectsIR
     std::vector<PopWeaponLoadoutEntry> weapon_loadouts;
     std::vector<PopCameraPlacement> cameras;
     std::vector<PopInstanceLink> instance_links;
+    std::vector<PopSoundEmitter> sound_emitters;
+    std::vector<PopSkyDescriptor> skies;
     std::uint32_t npc_section_count = 0U;
     std::uint32_t nav_node_count = 0U;
     std::uint32_t hotbox_count = 0U;
@@ -160,6 +216,8 @@ struct PopGameObjectsIR
     std::uint32_t inv_section_count = 0U;
     std::uint32_t inl_section_count = 0U;
     std::uint32_t cam_section_count = 0U;
+    std::uint32_t snd_section_count = 0U;
+    std::uint32_t sky_section_count = 0U;
 
     bool operator==(const PopGameObjectsIR&) const = default;
 };

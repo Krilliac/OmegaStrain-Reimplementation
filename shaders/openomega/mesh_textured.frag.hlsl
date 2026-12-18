@@ -16,9 +16,12 @@ SamplerState s0 : register(s0, space2);
 
 cbuffer FragUBO : register(b0, space3)
 {
-    float4 FogColorAndCutout;   // xyz = fog_color, w = alpha_cutout_threshold
-    float4 FogRangeAndStrength; // x = fog_near, y = fog_far, z = fog_max_strength, w = reserved
-    float4 KeyLightAndFlags;    // xyz = normalized key_light_direction, w = blend_mode_flag (0=opaque, 1=blend)
+    float4 FogColorAndCutout;      // xyz = fog_color, w = alpha_cutout_threshold
+    float4 FogRangeAndStrength;    // x = fog_near, y = fog_far, z = fog_max_strength, w = reserved
+    float4 KeyLightAndFlags;       // xyz = normalized key_light_direction, w = blend_mode_flag (0=opaque, 1=alpha-blend, 2=additive)
+    float4 PointLightMeta;         // x = point_light_count [0..4], yzw = reserved
+    float4 PointLightPosInner[4];  // xyz = object/world position, w = inner_radius
+    float4 PointLightColorOuter[4]; // xyz = rgb, w = outer_radius
 };
 
 struct VSOutput
@@ -74,14 +77,39 @@ float4 main(VSOutput input) : SV_Target0
     if (input.VertexOnly == 0.0f)
         lit_rgb = saturate(lit_rgb * lambert);
 
+    // Dynamic nearest-4 point light accumulation (squared linear falloff, COLCLAMP=1).
+    if (PointLightMeta.x > 0.5f)
+    {
+        int light_count = min(int(PointLightMeta.x + 0.5f), 4);
+        float3 point_accum = float3(0.0f, 0.0f, 0.0f);
+        [unroll]
+        for (int i = 0; i < 4; ++i)
+        {
+            if (i < light_count)
+            {
+                float dist = length(input.ObjectPos - PointLightPosInner[i].xyz);
+                float outer = max(PointLightColorOuter[i].w, 1e-3f);
+                float inner = min(PointLightPosInner[i].w, outer);
+                float t = saturate((outer - dist) / max(outer - inner, 1e-3f));
+                float atten = t * t;
+                point_accum += PointLightColorOuter[i].xyz * atten;
+            }
+        }
+        float point_scale = input.VertexOnly > 0.5f ? 0.35f : 0.65f;
+        lit_rgb = saturate(lit_rgb + albedo.rgb * point_accum * point_scale);
+    }
+
     // Distance fog over linear view depth [fog_near, fog_far]. In D3D12 HLSL pixel
     // shaders, SV_Position.w carries clip-space w directly, so ortho/clip-space
-    // draws (clip_w == 1) evaluate to view_z == 1.
+    // draws (clip_w == 1) evaluate to view_z == 1. Additive draws fade toward black
+    // so distant glows extinguish instead of brightening toward fog_color.
     float view_z = max(input.Position.w, 0.0f);
     float fog_span = max(FogRangeAndStrength.y - FogRangeAndStrength.x, 1e-4f);
     float fog_factor =
         saturate((view_z - FogRangeAndStrength.x) / fog_span) * FogRangeAndStrength.z;
-    float3 final_rgb = lerp(lit_rgb, FogColorAndCutout.xyz, fog_factor);
+    float3 fog_target =
+        KeyLightAndFlags.w > 1.5f ? float3(0.0f, 0.0f, 0.0f) : FogColorAndCutout.xyz;
+    float3 final_rgb = lerp(lit_rgb, fog_target, fog_factor);
 
     float output_alpha = KeyLightAndFlags.w > 0.5f ? albedo.a : 1.0f;
     return float4(final_rgb, output_alpha);

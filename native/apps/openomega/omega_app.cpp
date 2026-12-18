@@ -3052,6 +3052,226 @@ void CopyBoundedPopCameras(const retail::PopGameObjectsIR& pop,
     }
 }
 
+void CopyBoundedPopPointLights(const retail::PopGameObjectsIR& pop,
+    std::vector<retail::PopPointLight>& out) noexcept
+{
+    constexpr std::size_t kMaxRetainedPopPointLights = 256U;
+    out.clear();
+    if (pop.point_lights.empty())
+        return;
+    try
+    {
+        out.reserve(std::min(pop.point_lights.size(), kMaxRetainedPopPointLights));
+        for (const retail::PopPointLight& pl : pop.point_lights)
+        {
+            if (out.size() >= kMaxRetainedPopPointLights)
+                break;
+            if (!std::isfinite(pl.position.x) || !std::isfinite(pl.position.y) ||
+                !std::isfinite(pl.position.z) || !std::isfinite(pl.color_rgb.x) ||
+                !std::isfinite(pl.color_rgb.y) || !std::isfinite(pl.color_rgb.z) ||
+                !std::isfinite(pl.inner_radius) || !std::isfinite(pl.outer_radius) ||
+                !(pl.outer_radius > 0.0F) || pl.inner_radius < 0.0F ||
+                pl.color_rgb.x < 0.0F || pl.color_rgb.y < 0.0F || pl.color_rgb.z < 0.0F)
+            {
+                continue;
+            }
+            out.push_back(pl);
+        }
+    }
+    catch (const std::bad_alloc&)
+    {
+        out.clear();
+    }
+}
+
+void PopulateNearestPopPointLights(runtime::RenderSceneAtmosphere& atmosphere,
+    const std::span<const retail::PopPointLight> lights,
+    const asset::Float3IR& focus) noexcept
+{
+    atmosphere.point_lights = {};
+    atmosphere.point_light_count = 0U;
+    if (lights.empty() || !std::isfinite(focus.x) || !std::isfinite(focus.y) ||
+        !std::isfinite(focus.z))
+    {
+        return;
+    }
+
+    std::array<double, runtime::kMaxRenderScenePointLights> best_dist_sq{};
+    std::array<std::size_t, runtime::kMaxRenderScenePointLights> best_indices{};
+    std::size_t selected = 0U;
+
+    for (std::size_t i = 0U; i < lights.size(); ++i)
+    {
+        const retail::PopPointLight& pl = lights[i];
+        if (!std::isfinite(pl.position.x) || !std::isfinite(pl.position.y) ||
+            !std::isfinite(pl.position.z) || !std::isfinite(pl.color_rgb.x) ||
+            !std::isfinite(pl.color_rgb.y) || !std::isfinite(pl.color_rgb.z) ||
+            !std::isfinite(pl.inner_radius) || !std::isfinite(pl.outer_radius) ||
+            !(pl.outer_radius > 0.0F))
+        {
+            continue;
+        }
+        const double dx = static_cast<double>(pl.position.x) - static_cast<double>(focus.x);
+        const double dy = static_cast<double>(pl.position.y) - static_cast<double>(focus.y);
+        const double dz = static_cast<double>(pl.position.z) - static_cast<double>(focus.z);
+        const double dist_sq = dx * dx + dy * dy + dz * dz;
+        if (!std::isfinite(dist_sq))
+            continue;
+
+        // Strict '<' preserves deterministic ascending-index tie-breaking.
+        std::size_t insert_at = selected;
+        while (insert_at > 0U && dist_sq < best_dist_sq[insert_at - 1U])
+            --insert_at;
+        if (insert_at >= runtime::kMaxRenderScenePointLights)
+            continue;
+        const std::size_t new_count =
+            std::min(selected + 1U, runtime::kMaxRenderScenePointLights);
+        for (std::size_t move = new_count - 1U; move > insert_at; --move)
+        {
+            best_dist_sq[move] = best_dist_sq[move - 1U];
+            best_indices[move] = best_indices[move - 1U];
+        }
+        best_dist_sq[insert_at] = dist_sq;
+        best_indices[insert_at] = i;
+        selected = new_count;
+    }
+
+    for (std::size_t s = 0U; s < selected; ++s)
+    {
+        const retail::PopPointLight& pl = lights[best_indices[s]];
+        const float outer = pl.outer_radius;
+        const float inner = std::clamp(pl.inner_radius, 0.0F, outer);
+        atmosphere.point_lights[s] = runtime::RenderScenePointLight{
+            .position = pl.position,
+            .inner_radius = inner,
+            .color_rgb = {
+                .x = std::clamp(pl.color_rgb.x, 0.0F, 4.0F),
+                .y = std::clamp(pl.color_rgb.y, 0.0F, 4.0F),
+                .z = std::clamp(pl.color_rgb.z, 0.0F, 4.0F),
+            },
+            .outer_radius = outer,
+        };
+    }
+    atmosphere.point_light_count = static_cast<std::uint32_t>(selected);
+}
+
+[[nodiscard]] std::optional<asset::SceneCameraIR> BuildPopCameraPreset(
+    const retail::PopCameraPlacement& cam, const LevelSceneBounds& bounds) noexcept
+{
+    constexpr float kMaxCamCoord = 1.0e5F;
+    const auto valid_coord = [](const float v) noexcept {
+        return std::isfinite(v) && std::fabs(v) <= kMaxCamCoord;
+    };
+    if (!valid_coord(cam.params[0U]) || !valid_coord(cam.params[1U]) ||
+        !valid_coord(cam.params[2U]))
+    {
+        return std::nullopt;
+    }
+    const asset::Float3IR eye{
+        .x = cam.params[0U],
+        .y = cam.params[1U],
+        .z = cam.params[2U],
+    };
+
+    asset::Float3IR bounds_center{};
+    double scene_radius = 50.0;
+    if (bounds.valid &&
+        std::isfinite(bounds.min.x) && std::isfinite(bounds.min.y) && std::isfinite(bounds.min.z) &&
+        std::isfinite(bounds.max.x) && std::isfinite(bounds.max.y) && std::isfinite(bounds.max.z))
+    {
+        bounds_center = {
+            .x = 0.5F * (bounds.min.x + bounds.max.x),
+            .y = 0.5F * (bounds.min.y + bounds.max.y),
+            .z = 0.5F * (bounds.min.z + bounds.max.z),
+        };
+        const double ex = static_cast<double>(bounds.max.x) - static_cast<double>(bounds.min.x);
+        const double ey = static_cast<double>(bounds.max.y) - static_cast<double>(bounds.min.y);
+        const double ez = static_cast<double>(bounds.max.z) - static_cast<double>(bounds.min.z);
+        const double r = 0.5 * std::sqrt(ex * ex + ey * ey + ez * ez);
+        if (std::isfinite(r) && r > 1.0)
+            scene_radius = r;
+    }
+
+    const auto dist_sq_between = [](const asset::Float3IR& a, const asset::Float3IR& b) noexcept {
+        const double dx = static_cast<double>(a.x) - static_cast<double>(b.x);
+        const double dy = static_cast<double>(a.y) - static_cast<double>(b.y);
+        const double dz = static_cast<double>(a.z) - static_cast<double>(b.z);
+        return dx * dx + dy * dy + dz * dz;
+    };
+
+    asset::Float3IR target{
+        .x = eye.x,
+        .y = eye.y + 10.0F,
+        .z = eye.z,
+    };
+    const auto is_unit_vec3 = [&](const std::size_t base) noexcept {
+        if (!valid_coord(cam.params[base]) || !valid_coord(cam.params[base + 1U]) ||
+            !valid_coord(cam.params[base + 2U]))
+        {
+            return false;
+        }
+        const double len_sq =
+            static_cast<double>(cam.params[base]) * cam.params[base] +
+            static_cast<double>(cam.params[base + 1U]) * cam.params[base + 1U] +
+            static_cast<double>(cam.params[base + 2U]) * cam.params[base + 2U];
+        return std::isfinite(len_sq) && len_sq >= 0.81 && len_sq <= 1.21;
+    };
+    if (is_unit_vec3(3U) && is_unit_vec3(6U) && is_unit_vec3(9U))
+    {
+        // Real POP CAM: records store a 3x3 orthonormal basis in params[3..11].
+        target = {
+            .x = eye.x + cam.params[6U] * 10.0F,
+            .y = eye.y + cam.params[7U] * 10.0F,
+            .z = eye.z + cam.params[8U] * 10.0F,
+        };
+    }
+    else if (valid_coord(cam.params[3U]) && valid_coord(cam.params[4U]) &&
+             valid_coord(cam.params[5U]))
+    {
+        const asset::Float3IR candidate{
+            .x = cam.params[3U],
+            .y = cam.params[4U],
+            .z = cam.params[5U],
+        };
+        if (dist_sq_between(eye, candidate) > 0.0625)
+            target = candidate;
+        else if (bounds.valid && dist_sq_between(eye, bounds_center) > 0.0625)
+            target = bounds_center;
+    }
+    else if (bounds.valid && dist_sq_between(eye, bounds_center) > 0.0625)
+    {
+        target = bounds_center;
+    }
+
+    const double fx = static_cast<double>(target.x) - static_cast<double>(eye.x);
+    const double fy = static_cast<double>(target.y) - static_cast<double>(eye.y);
+    const double fz = static_cast<double>(target.z) - static_cast<double>(eye.z);
+    const double flen = std::sqrt(fx * fx + fy * fy + fz * fz);
+    if (!std::isfinite(flen) || flen <= 1.0e-4)
+        return std::nullopt;
+    const double abs_fz_unit = std::fabs(fz / flen);
+    const asset::Float3IR up = (abs_fz_unit > 0.98)
+        ? asset::Float3IR{.x = 0.0F, .y = 1.0F, .z = 0.0F}
+        : asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F};
+
+    const double dist_to_center = bounds.valid
+        ? std::sqrt(dist_sq_between(eye, bounds_center))
+        : flen;
+    const float near_plane = 0.25F;
+    const float far_plane = std::clamp(
+        static_cast<float>(std::max(500.0, 4.0 * scene_radius + dist_to_center)),
+        500.0F, 20000.0F);
+    const auto view = runtime::LookAtViewMatrix(eye, target, up);
+    const auto projection = runtime::PerspectiveProjection(
+        kLevelSceneVerticalFov, kLevelSceneAspectRatio, near_plane, far_plane);
+    if (!view || !projection)
+        return std::nullopt;
+    const asset::SceneCameraIR camera{.world_to_view = *view, .view_to_clip = *projection};
+    if (!runtime::ComposeObjectToClip(camera, asset::kIdentityMatrix4x4IR))
+        return std::nullopt;
+    return camera;
+}
+
 // Update the presentation's owned list directly. Constructing a temporary
 // fixed-capacity list and its expected return can exhaust a Debug thread stack.
 [[nodiscard]] std::expected<void, std::string> AssignValidatedRenderMeshDrawList(
@@ -3671,6 +3891,7 @@ struct OmegaApp::LoadedLevelSandboxAssets
     bool has_pop_atmosphere = false;
     runtime::RenderSceneAtmosphere pop_atmosphere{};
     std::vector<retail::PopCameraPlacement> pop_cameras;
+    std::vector<retail::PopPointLight> pop_point_lights;
     std::string active_level_code;
 };
 
@@ -3758,6 +3979,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                         result->has_pop_atmosphere = true;
                         result->pop_atmosphere = BuildPopRenderAtmosphere(&*pop, false);
                         CopyBoundedPopCameras(*pop, result->pop_cameras);
+                        CopyBoundedPopPointLights(*pop, result->pop_point_lights);
                     }
                 }
             }
@@ -7012,6 +7234,17 @@ OmegaApp::BuildSandbox3DScenePresentation(
             catch (const std::bad_alloc&)
             {
                 presentation->pop_cameras.clear();
+            }
+        }
+        if (!loaded_assets->pop_point_lights.empty())
+        {
+            try
+            {
+                presentation->pop_point_lights = loaded_assets->pop_point_lights;
+            }
+            catch (const std::bad_alloc&)
+            {
+                presentation->pop_point_lights.clear();
             }
         }
     }
@@ -11772,6 +12005,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 SelectNextBriefingScene();
             if (input_snapshot.WasPressed(kSandboxBriefingDeployAction))
                 static_cast<void>(DeploySelectedBriefingLevel());
+            if (input_snapshot.WasPressed(kSandboxCycleViewAction))
+                static_cast<void>(CycleNonSandboxPopCameraPreset());
         }
         gameplay::DiagnosticMissionEvent mission_event =
             gameplay::DiagnosticMissionEvent::None;
@@ -13676,54 +13911,25 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
     {
         if (*position != diagnostic_scene_presentation_->level_scene_last_locomotion)
         {
-            const float orbit_yaw = static_cast<float>(
-                std::clamp(position->x, std::int64_t{-256}, std::int64_t{256})) * 0.05F;
-            const float distance_scale = std::clamp(
-                1.0F - static_cast<float>(position->z) * 0.02F, 0.35F, 2.0F);
-            const auto updated_camera = FrameLevelSceneCamera(
-                diagnostic_scene_presentation_->level_scene_bounds,
-                kLevelSceneAspectRatio, orbit_yaw, distance_scale);
-            const auto updated_clip = updated_camera
-                ? runtime::ComposeObjectToClip(
-                      *updated_camera, asset::kIdentityMatrix4x4IR)
-                : std::unexpected(runtime::SceneTransformError::NonFiniteInput);
-            if (!updated_camera || !updated_clip)
+            if (!diagnostic_scene_presentation_->active_pop_camera_index.has_value())
             {
-                return std::unexpected(
-                    std::string{"textured level scene transform is non-finite"});
-            }
-            const std::span<const runtime::RenderMeshDrawCommand> existing_commands =
-                diagnostic_scene_presentation_->environment_draw_list.commands();
-            auto& mesh_commands = diagnostic_scene_presentation_->draw_command_scratch;
-            mesh_commands.clear();
-            if (mesh_commands.capacity() < existing_commands.size())
-            {
-                try
-                {
-                    mesh_commands.reserve(existing_commands.size());
-                }
-                catch (const std::bad_alloc&)
+                const float orbit_yaw = static_cast<float>(
+                    std::clamp(position->x, std::int64_t{-256}, std::int64_t{256})) * 0.05F;
+                const float distance_scale = std::clamp(
+                    1.0F - static_cast<float>(position->z) * 0.02F, 0.35F, 2.0F);
+                const auto updated_camera = FrameLevelSceneCamera(
+                    diagnostic_scene_presentation_->level_scene_bounds,
+                    kLevelSceneAspectRatio, orbit_yaw, distance_scale);
+                if (!updated_camera)
                 {
                     return std::unexpected(
-                        std::string{"textured level scene draw-list allocation failed"});
+                        std::string{"textured level scene transform is non-finite"});
                 }
+                auto applied = ApplyTexturedLevelSceneCamera(*updated_camera);
+                if (!applied)
+                    return applied;
             }
-            for (runtime::RenderMeshDrawCommand command : existing_commands)
-            {
-                command.object_to_clip = *updated_clip;
-                mesh_commands.push_back(command);
-            }
-            auto updated_draw_list = AssignValidatedRenderMeshDrawList(
-                diagnostic_scene_presentation_->staged_draw_list_scratch, mesh_commands,
-                "textured level scene draw-list update failed: ");
-            if (!updated_draw_list)
-            {
-                return std::unexpected(std::move(updated_draw_list.error()));
-            }
-            diagnostic_scene_presentation_->camera = *updated_camera;
             diagnostic_scene_presentation_->level_scene_last_locomotion = *position;
-            diagnostic_scene_presentation_->draw_list =
-                diagnostic_scene_presentation_->staged_draw_list_scratch;
         }
     }
     else if (diagnostic_scene_presentation_ &&
@@ -13940,6 +14146,103 @@ runtime::RenderClearColorRgba8 OmegaApp::CurrentRenderClearColor() const noexcep
     return runtime::kDefaultRenderClearColor;
 }
 
+std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCamera(
+    const asset::SceneCameraIR& updated_camera)
+{
+    if (diagnostic_scene_presentation_ == nullptr ||
+        !diagnostic_scene_presentation_->textured_level_scene ||
+        diagnostic_scene_presentation_->environment_draw_list.empty())
+    {
+        return {};
+    }
+    const auto updated_clip = runtime::ComposeObjectToClip(
+        updated_camera, asset::kIdentityMatrix4x4IR);
+    if (!updated_clip)
+    {
+        return std::unexpected(
+            std::string{"textured level scene transform is non-finite"});
+    }
+    const std::span<const runtime::RenderMeshDrawCommand> existing_commands =
+        diagnostic_scene_presentation_->environment_draw_list.commands();
+    auto& mesh_commands = diagnostic_scene_presentation_->draw_command_scratch;
+    mesh_commands.clear();
+    if (mesh_commands.capacity() < existing_commands.size())
+    {
+        try
+        {
+            mesh_commands.reserve(existing_commands.size());
+        }
+        catch (const std::bad_alloc&)
+        {
+            return std::unexpected(
+                std::string{"textured level scene draw-list allocation failed"});
+        }
+    }
+    for (runtime::RenderMeshDrawCommand command : existing_commands)
+    {
+        command.object_to_clip = *updated_clip;
+        mesh_commands.push_back(command);
+    }
+    auto updated_draw_list = AssignValidatedRenderMeshDrawList(
+        diagnostic_scene_presentation_->staged_draw_list_scratch, mesh_commands,
+        "textured level scene draw-list update failed: ");
+    if (!updated_draw_list)
+    {
+        return std::unexpected(std::move(updated_draw_list.error()));
+    }
+    diagnostic_scene_presentation_->camera = updated_camera;
+    diagnostic_scene_presentation_->draw_list =
+        diagnostic_scene_presentation_->staged_draw_list_scratch;
+    return {};
+}
+
+bool OmegaApp::CycleNonSandboxPopCameraPreset() noexcept
+{
+    if (diagnostic_scene_presentation_ == nullptr || !textured_level_scene_active() ||
+        diagnostic_scene_presentation_->pop_cameras.empty())
+    {
+        return false;
+    }
+    auto& active_idx = diagnostic_scene_presentation_->active_pop_camera_index;
+    if (!active_idx.has_value())
+        active_idx = 0U;
+    else if (*active_idx + 1U < diagnostic_scene_presentation_->pop_cameras.size())
+        active_idx = *active_idx + 1U;
+    else
+        active_idx.reset();
+
+    std::optional<asset::SceneCameraIR> next_camera;
+    if (active_idx.has_value())
+    {
+        next_camera = BuildPopCameraPreset(
+            diagnostic_scene_presentation_->pop_cameras[*active_idx],
+            diagnostic_scene_presentation_->level_scene_bounds);
+    }
+    if (!next_camera.has_value())
+    {
+        const simulation::Position3& loc =
+            diagnostic_scene_presentation_->level_scene_last_locomotion;
+        const float orbit_yaw = static_cast<float>(
+            std::clamp(loc.x, std::int64_t{-256}, std::int64_t{256})) * 0.05F;
+        const float distance_scale = std::clamp(
+            1.0F - static_cast<float>(loc.z) * 0.02F, 0.35F, 2.0F);
+        next_camera = FrameLevelSceneCamera(
+            diagnostic_scene_presentation_->level_scene_bounds,
+            kLevelSceneAspectRatio, orbit_yaw, distance_scale);
+    }
+    if (next_camera.has_value())
+    {
+        try
+        {
+            static_cast<void>(ApplyTexturedLevelSceneCamera(*next_camera));
+        }
+        catch (...)
+        {
+        }
+    }
+    return true;
+}
+
 runtime::RenderSceneAtmosphere OmegaApp::CurrentRenderAtmosphere() const noexcept
 {
     if (!RetailPreviewActive() &&
@@ -13948,22 +14251,68 @@ runtime::RenderSceneAtmosphere OmegaApp::CurrentRenderAtmosphere() const noexcep
         (sandbox_3d_active() || canonical_level_viewer_active() ||
          textured_level_scene_active()))
     {
-        return diagnostic_scene_presentation_->scene_atmosphere;
+        return ActiveRenderAtmosphere();
     }
     return runtime::RenderSceneAtmosphere{};
 }
 
 runtime::RenderSceneAtmosphere OmegaApp::ActiveRenderAtmosphere() const noexcept
 {
-    return diagnostic_scene_presentation_ != nullptr
-               ? diagnostic_scene_presentation_->scene_atmosphere
-               : runtime::RenderSceneAtmosphere{};
+    if (diagnostic_scene_presentation_ == nullptr)
+        return runtime::RenderSceneAtmosphere{};
+    runtime::RenderSceneAtmosphere atm = diagnostic_scene_presentation_->scene_atmosphere;
+    if (!diagnostic_scene_presentation_->pop_point_lights.empty())
+    {
+        asset::Float3IR focus{};
+        if (diagnostic_scene_presentation_->tactical_runtime != nullptr)
+        {
+            focus = diagnostic_scene_presentation_->tactical_runtime->session.character.position;
+        }
+        else if (diagnostic_scene_presentation_->sandbox.has_value())
+        {
+            const Sandbox3DState& sb = *diagnostic_scene_presentation_->sandbox;
+            if (sb.view_mode != Sandbox3DViewMode::Diagnostics)
+                focus = sb.inspection_pose.position;
+            else if (sb.camera_mode == Sandbox3DCameraMode::ThirdPersonFollow)
+                focus = sb.player_state.position;
+            else
+                focus = sb.free_fly_pose.position;
+        }
+        else if (diagnostic_scene_presentation_->level_scene_bounds.valid)
+        {
+            focus = {
+                .x = 0.5F * (diagnostic_scene_presentation_->level_scene_bounds.min.x +
+                             diagnostic_scene_presentation_->level_scene_bounds.max.x),
+                .y = 0.5F * (diagnostic_scene_presentation_->level_scene_bounds.min.y +
+                             diagnostic_scene_presentation_->level_scene_bounds.max.y),
+                .z = 0.5F * (diagnostic_scene_presentation_->level_scene_bounds.min.z +
+                             diagnostic_scene_presentation_->level_scene_bounds.max.z),
+            };
+        }
+        PopulateNearestPopPointLights(
+            atm, diagnostic_scene_presentation_->pop_point_lights, focus);
+    }
+    return atm;
 }
 
 std::size_t OmegaApp::PopCameraCount() const noexcept
 {
     return diagnostic_scene_presentation_ != nullptr
                ? diagnostic_scene_presentation_->pop_cameras.size()
+               : 0U;
+}
+
+std::optional<std::size_t> OmegaApp::ActivePopCameraPresetIndex() const noexcept
+{
+    return diagnostic_scene_presentation_ != nullptr
+               ? diagnostic_scene_presentation_->active_pop_camera_index
+               : std::nullopt;
+}
+
+std::size_t OmegaApp::PopPointLightCount() const noexcept
+{
+    return diagnostic_scene_presentation_ != nullptr
+               ? diagnostic_scene_presentation_->pop_point_lights.size()
                : 0U;
 }
 
@@ -14212,6 +14561,7 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
             {
                 presentation.scene_atmosphere = BuildPopRenderAtmosphere(&*pop, true);
                 CopyBoundedPopCameras(*pop, presentation.pop_cameras);
+                CopyBoundedPopPointLights(*pop, presentation.pop_point_lights);
                 const bool has_pop_world_data =
                     !pop->player_spawns.empty() || !pop->npc_spawns.empty() ||
                     !pop->inventory_placements.empty() || !pop->weapon_loadouts.empty() ||
@@ -14676,6 +15026,11 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
                 .device = runtime::InputDevice::Keyboard,
                 .code = static_cast<std::uint16_t>(SDL_SCANCODE_F5),
                 .action = kSandboxReloadCookedPackageAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_F11),
+                .action = kSandboxCycleViewAction,
             },
         };
         for (const runtime::InputBinding& binding : kExtraBindings)

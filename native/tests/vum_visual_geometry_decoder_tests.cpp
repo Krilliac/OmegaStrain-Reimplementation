@@ -1469,6 +1469,73 @@ int main()
     }
 
     TestHeaderStripBreakSubStripDecoding();
+    {
+        // GS blend hint (PRIM.ABE + middle-payload ALPHA_1 0x42) and PRIM.FGE fog-enable checks.
+        constexpr std::array<std::uint32_t, 12> kSingleStripSlots{
+            2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U};
+        constexpr std::uint32_t kMarker4 = 0x8004U;
+        constexpr std::uint32_t kGifHiFge = 1U << 20U; // bit 52
+        constexpr std::uint32_t kGifHiAbe = 1U << 21U; // bit 53
+
+        auto make_batch = [&](const std::uint32_t gif_hi) {
+            auto b = BuildUsn1StripSlotBatch(4U, kSingleStripSlots, kMarker4, true);
+            // VIF code (4B) + 84B into 6-qw V4-32 header -> offset 88 is gif_hi.
+            WriteU32At(b, 88U, gif_hi);
+            return b;
+        };
+
+        std::vector<std::byte> payload;
+        // 16B DMA-END prefix
+        AppendU32(payload, 0x70000000U);
+        AppendU32(payload, 0U);
+        AppendU32(payload, 0U);
+        AppendU32(payload, 0U);
+        const auto b0 = make_batch(kGifHiFge);              // ABE=0, FGE=1 -> OpaqueCutout + fog
+        payload.insert(payload.end(), b0.begin(), b0.end());
+        Pad16(payload);
+        const auto span1_rel = static_cast<std::uint32_t>(payload.size());
+        const auto b1 = make_batch(kGifHiAbe | kGifHiFge);  // ABE=1, FGE=1 -> resolved from ALPHA_1
+        payload.insert(payload.end(), b1.begin(), b1.end());
+        Pad16(payload);
+        const auto b2 = make_batch(kGifHiAbe);              // ABE=1, FGE=0 -> resolved from ALPHA_1, no fog
+        payload.insert(payload.end(), b2.begin(), b2.end());
+        Pad16(payload);
+
+        // Without ALPHA_1 in Q1 middle_payload: ABE=1 defaults to AlphaBlend, ABE=0 is OpaqueCutout.
+        const auto vum_default = BuildSyntheticTwoSpanVum(payload, span1_rel, 0U, 1U, std::nullopt);
+        const auto res_default = omega::retail::DecodeVumVisualGeometry(vum_default);
+        Check(res_default.has_value() && res_default->meshes.size() == 3U &&
+                  res_default->meshes[0].blend_hint == omega::retail::VumBlendHint::OpaqueCutout &&
+                  res_default->meshes[0].gs_fog_enabled &&
+                  res_default->meshes[1].blend_hint == omega::retail::VumBlendHint::AlphaBlend &&
+                  res_default->meshes[1].gs_fog_enabled &&
+                  res_default->meshes[2].blend_hint == omega::retail::VumBlendHint::AlphaBlend &&
+                  !res_default->meshes[2].gs_fog_enabled,
+              "GIFtag PRIM.ABE/FGE resolve OpaqueCutout/default AlphaBlend and gs_fog_enabled");
+
+        // Inject ALPHA_1 A+D register at Q1 middle span offset +0x20 (544 + 32 = 576).
+        auto test_alpha = [&](const std::uint32_t alpha_low,
+                              const omega::retail::VumBlendHint expected_hint,
+                              const std::string_view label) {
+            auto vum = vum_default;
+            WriteU32At(vum, 576U, alpha_low);
+            WriteU32At(vum, 580U, 0U);
+            WriteU32At(vum, 584U, 0x42U);
+            WriteU32At(vum, 588U, 0U);
+            const auto res = omega::retail::DecodeVumVisualGeometry(vum);
+            Check(res.has_value() && res->meshes.size() == 3U &&
+                      res->meshes[0].blend_hint == omega::retail::VumBlendHint::OpaqueCutout &&
+                      res->meshes[1].blend_hint == expected_hint &&
+                      res->meshes[2].blend_hint == expected_hint,
+                  label);
+        };
+        test_alpha(0x44U, omega::retail::VumBlendHint::AlphaBlend,
+                   "ALPHA_1 0x44 resolves ABE=1 span to AlphaBlend while ABE=0 stays OpaqueCutout");
+        test_alpha(0x68U, omega::retail::VumBlendHint::Additive,
+                   "ALPHA_1 0x68 resolves ABE=1 span to Additive while ABE=0 stays OpaqueCutout");
+        test_alpha(0x62U, omega::retail::VumBlendHint::Subtractive,
+                   "ALPHA_1 0x62 resolves ABE=1 span to Subtractive while ABE=0 stays OpaqueCutout");
+    }
 
     if (failures != 0)
     {

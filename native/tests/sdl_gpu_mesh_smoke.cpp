@@ -1686,6 +1686,12 @@ enum class CheckerSwatch
         omega::asset::Float3IR{.x = kOverbright, .y = kOverbright, .z = kOverbright},
         omega::asset::Float3IR{.x = kOverbright, .y = kOverbright, .z = kOverbright},
     };
+    constexpr std::array<omega::asset::Float3IR, 4U> dark_colors{
+        omega::asset::Float3IR{.x = 0.20F, .y = 0.20F, .z = 0.20F},
+        omega::asset::Float3IR{.x = 0.20F, .y = 0.20F, .z = 0.20F},
+        omega::asset::Float3IR{.x = 0.20F, .y = 0.20F, .z = 0.20F},
+        omega::asset::Float3IR{.x = 0.20F, .y = 0.20F, .z = 0.20F},
+    };
 
     auto unit_quad = host.UploadRenderMesh(
         {.positions = near_positions, .triangle_indices = quad_indices,
@@ -1701,7 +1707,11 @@ enum class CheckerSwatch
         {.positions = near_positions, .triangle_indices = quad_indices,
          .uvs = wrap_uvs, .vertex_colors = unit_colors},
         omega::app::TexturedMeshLighting::VertexOnly);
-    if (!unit_quad || !overbright_quad || !far_flat_quad || !wrap_quad)
+    auto dark_quad = host.UploadRenderMesh(
+        {.positions = near_positions, .triangle_indices = quad_indices,
+         .uvs = quad_uvs, .vertex_colors = dark_colors},
+        omega::app::TexturedMeshLighting::VertexOnly);
+    if (!unit_quad || !overbright_quad || !far_flat_quad || !wrap_quad || !dark_quad)
         return Fail("PS2 GS rules mesh upload failed");
 
     auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
@@ -1868,8 +1878,87 @@ enum class CheckerSwatch
         return Fail("RenderMeshAddressMode::Clamp did not clamp UV=1.25 to edge texel");
     }
 
+    // 6. Dynamic RenderSceneAtmosphere::point_lights brightens a dark vertex-lit mesh inside
+    // outer_radius and falls off to unchanged outside outer_radius.
+    const std::array dark_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *dark_quad,
+        .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *white_tex,
+    }};
+    packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+    packet.atmosphere = {};
+    packet.atmosphere.fog_max_strength = 0.0F;
+    auto pt_base_rb = readback(dark_cmd);
+
+    packet.atmosphere.point_light_count = 1U;
+    packet.atmosphere.point_lights[0U] = omega::runtime::RenderScenePointLight{
+        .position = {.x = 0.0F, .y = 0.0F, .z = 0.2F},
+        .inner_radius = 2.0F,
+        .color_rgb = {.x = 2.0F, .y = 0.0F, .z = 0.0F},
+        .outer_radius = 4.0F,
+    };
+    auto pt_near_rb = readback(dark_cmd);
+
+    packet.atmosphere.point_lights[0U] = omega::runtime::RenderScenePointLight{
+        .position = {.x = 50.0F, .y = 0.0F, .z = 0.2F},
+        .inner_radius = 1.0F,
+        .color_rgb = {.x = 2.0F, .y = 0.0F, .z = 0.0F},
+        .outer_radius = 5.0F,
+    };
+    auto pt_far_rb = readback(dark_cmd);
+    if (!pt_base_rb || !pt_near_rb || !pt_far_rb)
+        return Fail("point light readback failed");
+    const auto pt_base_px = (*pt_base_rb)[0U];
+    const auto pt_near_px = (*pt_near_rb)[0U];
+    const auto pt_far_px = (*pt_far_rb)[0U];
+    const auto abs_diff_u8 = [](const std::uint8_t a, const std::uint8_t b) noexcept -> int {
+        return a >= b ? static_cast<int>(a - b) : static_cast<int>(b - a);
+    };
+    if (pt_base_px.red < 40U || pt_base_px.red > 62U ||
+        pt_near_px.red < 200U || abs_diff_u8(pt_near_px.green, pt_base_px.green) > 4 ||
+        abs_diff_u8(pt_near_px.blue, pt_base_px.blue) > 4 ||
+        abs_diff_u8(pt_far_px.red, pt_base_px.red) > 2 ||
+        abs_diff_u8(pt_far_px.green, pt_base_px.green) > 2 ||
+        abs_diff_u8(pt_far_px.blue, pt_base_px.blue) > 2)
+    {
+        return Fail("RenderSceneAtmosphere::point_lights did not brighten inside / fall off outside outer_radius");
+    }
+
+    // 7. Additive blend fog fades toward black (not bright fog_color) at full fog distance.
+    packet.clear_color = {.red = 0U, .green = 0U, .blue = 128U, .alpha = 255U};
+    const std::array additive_fog_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *unit_quad,
+        .object_to_clip = clip_w200,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *blend_red_tex,
+        .blend_mode = omega::runtime::RenderMeshBlendMode::Additive,
+    }};
+    packet.atmosphere = {};
+    packet.atmosphere.fog_color = {.x = 0.0F, .y = 1.0F, .z = 0.0F};
+    packet.atmosphere.fog_near = 100.0F;
+    packet.atmosphere.fog_far = 200.0F;
+    packet.atmosphere.fog_max_strength = 1.0F;
+    auto add_fog_on_rb = readback(additive_fog_cmd);
+    packet.atmosphere.fog_max_strength = 0.0F;
+    auto add_fog_off_rb = readback(additive_fog_cmd);
+    if (!add_fog_on_rb || !add_fog_off_rb)
+        return Fail("Additive fog-to-black readback failed");
+    const auto add_fog_on_px = (*add_fog_on_rb)[0U];
+    const auto add_fog_off_px = (*add_fog_off_rb)[0U];
+    if (add_fog_on_px.red > 4U || add_fog_on_px.green > 4U ||
+        add_fog_on_px.blue < 115U || add_fog_on_px.blue > 140U ||
+        add_fog_off_px.red < 105U || add_fog_off_px.red > 150U ||
+        add_fog_off_px.green > 4U)
+    {
+        return Fail("Additive blend fog did not fade toward black instead of bright fog_color");
+    }
+
     if (!host.ReleaseRenderMesh(*unit_quad) || !host.ReleaseRenderMesh(*overbright_quad) ||
         !host.ReleaseRenderMesh(*far_flat_quad) || !host.ReleaseRenderMesh(*wrap_quad) ||
+        !host.ReleaseRenderMesh(*dark_quad) ||
         !host.ReleaseTexture(*gray_tex) || !host.ReleaseTexture(*white_tex) ||
         !host.ReleaseTexture(*cutout50_tex) || !host.ReleaseTexture(*blend_red_tex) ||
         !host.ReleaseTexture(*split_rg_tex))
@@ -1883,7 +1972,7 @@ enum class CheckerSwatch
         after_release.meshes.resident_triangle_indices != 0U ||
         after_release.meshes.resident_uvs != 0U ||
         after_release.meshes.resident_logical_bytes != 0U ||
-        after_release.successful_mesh_releases != 4U ||
+        after_release.successful_mesh_releases != 5U ||
         after_release.textures.slot_capacity != 5U || after_release.textures.free_slots != 5U ||
         after_release.textures.resident_slots != 0U ||
         after_release.textures.reserved_slots != 0U ||
