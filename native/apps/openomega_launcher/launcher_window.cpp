@@ -1115,17 +1115,36 @@ class LauncherWindow final
         render_target_->DrawRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F), brush_.Get(),
                                              enhanced ? 1.5F : 1.0F);
 
-        const std::wstring_view title =
-            enhanced ? L"GRAPHICS: ENHANCED PC" : L"GRAPHICS: PS2 CLASSIC";
-        const std::wstring_view subtitle = enhanced
-            ? L"2x upscale, shadows, lighting, 8x aniso"
-            : L"640x448 native GS (click to switch)";
+        const std::uint32_t scale_percent = std::clamp(
+            preferences_.graphics.internal_scale_percent, runtime::kMinRenderScalePercent,
+            runtime::kMaxRenderScalePercent);
+        const std::wstring scale_badge = std::to_wstring(scale_percent) + L"%";
+        constexpr float kBadgeWidth = 48.0F;
+        const float badge_right = rectangle.right - 10.0F;
+        const float badge_left = std::max(rectangle.left + 12.0F, badge_right - kBadgeWidth);
+        const D2D1_RECT_F badge_rect =
+            D2D1::RectF(badge_left, rectangle.top + 7.0F, badge_right, rectangle.top + 25.0F);
+        brush_->SetColor(enhanced ? TealColor() : Rgba(20U, 46U, 62U));
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(badge_rect, 2.0F, 2.0F),
+                                             brush_.Get());
+        brush_->SetColor(enhanced ? CyanColor() : BorderColor());
+        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(badge_rect, 2.0F, 2.0F),
+                                             brush_.Get(), 1.0F);
+        DrawText(scale_badge, label_format_.Get(), badge_rect,
+                 enhanced ? PrimaryTextColor() : SecondaryTextColor(),
+                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        const std::wstring_view title = L"GRAPHICS MODE";
+        const std::wstring_view subtitle =
+            enhanced ? L"ENHANCED PC: 1280x896 2x upscale, shadows, lighting, 8x aniso"
+                     : L"PS2 CLASSIC: 640x448 native GS lighting, 1x scale";
+        const float title_right = std::max(rectangle.left + 12.0F, badge_rect.left - 8.0F);
         DrawText(title, label_format_.Get(),
-                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 8.0F, rectangle.right - 8.0F,
-                             rectangle.top + 27.0F),
+                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 7.0F, title_right,
+                             rectangle.top + 26.0F),
                  enhanced ? CyanColor() : PrimaryTextColor());
         DrawText(subtitle, status_format_.Get(),
-                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 28.0F, rectangle.right - 8.0F,
+                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 28.0F, rectangle.right - 10.0F,
                              rectangle.bottom - 4.0F),
                  enhanced ? GreenColor() : SecondaryTextColor());
 

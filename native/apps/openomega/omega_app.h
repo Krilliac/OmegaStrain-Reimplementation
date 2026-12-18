@@ -502,6 +502,15 @@ public:
     }
     [[nodiscard]] bool ApplyPlayerAgentVariantLive(
         std::uint32_t variant_index) noexcept;
+    [[nodiscard]] bool flashlight_enabled() const noexcept
+    {
+        return flashlight_enabled_;
+    }
+    void ToggleFlashlightLive() noexcept;
+    [[nodiscard]] bool non_sandbox_debrief_open() const noexcept;
+    [[nodiscard]] std::size_t LoadedPlayerWeaponCount() const noexcept;
+    [[nodiscard]] std::size_t LoadedLevelSubtitleCount() const noexcept;
+    [[nodiscard]] bool CreateAgentTurntableActive() const noexcept;
 
     // [game/main/render thread; no concurrent use] Live M8 rolling frame-time
     // telemetry and F3 HUD overlay controls (off by default).
@@ -590,8 +599,18 @@ public:
         std::vector<UploadedIsoActorPart> parts{};
         std::vector<runtime::RenderTextureHandle> textures{};
         std::uint32_t total_triangles = 0U;
+        std::optional<asset::Matrix4x4IR> hand_grip_transform{};
 
         [[nodiscard]] bool valid() const noexcept { return !parts.empty(); }
+    };
+
+    struct UploadedIsoWeaponGpu final
+    {
+        runtime::RenderMeshHandle mesh{};
+        runtime::RenderTextureHandle texture{};
+        bool procedural = false;
+
+        [[nodiscard]] bool valid() const noexcept { return mesh.valid(); }
     };
 
 private:
@@ -641,6 +660,7 @@ private:
     static constexpr std::uint32_t kSaveSlotsLoadAction = 50U;
     static constexpr std::uint32_t kSaveSlotsDeleteAction = 51U;
     static constexpr std::uint32_t kToggleGraphicsPresetAction = 52U;
+    static constexpr std::uint32_t kToggleFlashlightAction = 53U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -1405,6 +1425,17 @@ private:
             };
             std::vector<SpatialAmbientEmitter> ambient_emitters{};
             std::uint32_t spatial_emitter_triggers = 0U;
+            // Lazy 3D world pickup mesh (uploaded only when mission_world has INV: pickups).
+            runtime::RenderMeshHandle pickup_mesh_handle{};
+            // Lazy 448x16 live HUD strip (uploaded only when F3 HUD or mission debrief is open).
+            runtime::RenderTextureHandle hud_texture_handle{};
+            std::vector<std::byte> hud_pixels{};
+            runtime::RenderDrawList hud_draw_list{};
+            std::string hud_last_text{};
+            bool mission_debrief_open = false;
+            // Timed .SUB cues for this level fed into SubtitleQueue as mission clock advances.
+            std::vector<retail::SubCueIR> level_subtitles{};
+            std::size_t next_subtitle_index = 0U;
         };
         std::unique_ptr<NonSandboxTacticalRuntime> tactical_runtime;
         std::optional<Sandbox3DState> sandbox;
@@ -1412,6 +1443,12 @@ private:
         // (zero startup GPU overhead in PS2 Classic mode; released on disable or teardown).
         runtime::RenderMeshHandle contact_shadow_mesh{};
         runtime::RenderTextureHandle contact_shadow_texture{};
+        // Lazily uploaded ONLY when Enhanced PC enhanced_lighting is active on a mounted level.
+        runtime::RenderMeshHandle sky_dome_mesh{};
+        runtime::RenderTextureHandle sky_dome_texture{};
+        // Up to 3 ISO weapon meshes (Primary/Sidearm/Gadget) attached to the player hand bone.
+        std::array<UploadedIsoWeaponGpu, 3U> player_weapons{};
+        std::size_t player_weapon_count = 0U;
     };
 
     using OpeningMovieAudioScratch = std::array<std::int16_t,
@@ -1541,6 +1578,20 @@ private:
         std::uint32_t last_ui_scale_percent = runtime::kDefaultAccessibilityUiScalePercent;
     };
 
+    // Allocated lazily ONLY while the Retail Front-End is on the CreateAgent screen
+    // with mounted content (0 startup GPU overhead; released immediately on screen leave
+    // or shutdown). Renders a rotating 3D ISO agent inside the right-side spotlight window.
+    struct CreateAgentTurntableState final
+    {
+        std::optional<content::LoadedSkinnedActorBundle> bundle{};
+        UploadedIsoActorGpu actor_gpu{};
+        std::uint32_t loaded_variant = 0xFFFFFFFFU;
+        float yaw_radians = 3.14159265F + 0.25F;
+        float anim_time = 0.0F;
+        runtime::RenderDrawList border_draw_list{};
+        runtime::RenderMeshDrawList mesh_draw_list{};
+    };
+
     // Heap-owned telemetry, canonical-viewer HUD scratch, briefing-room session,
     // and interactive-controls editor state. Indirection keeps FrameTimeTracker
     // and panel models out of OmegaApp value/expected stack storage; allocated
@@ -1556,6 +1607,7 @@ private:
         std::unique_ptr<PcControlsPanel> pc_controls;
         std::unique_ptr<PcMpLobbyPanel> pc_mp_lobby;
         std::unique_ptr<PcSaveSlotsPanel> pc_save_slots;
+        std::unique_ptr<CreateAgentTurntableState> create_agent_turntable;
         std::vector<multiplayer_net::MpIpv4Endpoint> mp_discovery_probe_targets{};
         std::uint16_t mp_discovery_broadcast_port = 0U;
         runtime::SubtitleQueue subtitle_queue{};
@@ -1809,6 +1861,27 @@ private:
         DiagnosticScenePresentation& presentation) noexcept;
     void ReleaseContactShadowResources(
         DiagnosticScenePresentation& presentation) noexcept;
+    [[nodiscard]] bool EnsureSkyDomeMesh(
+        DiagnosticScenePresentation& presentation) noexcept;
+    void ReleaseSkyDomeMesh(
+        DiagnosticScenePresentation& presentation) noexcept;
+    void LoadPlayerWeaponsForPresentation(
+        DiagnosticScenePresentation& presentation,
+        std::string_view level_code,
+        bool allow_procedural_fallback) noexcept;
+    void ReleasePlayerWeapons(
+        DiagnosticScenePresentation& presentation) noexcept;
+    [[nodiscard]] bool EnsureNonSandboxPickupMesh(
+        DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt) noexcept;
+    void RefreshNonSandboxHudStrip(
+        DiagnosticScenePresentation& presentation) noexcept;
+    void ReleaseNonSandboxHudStrip(
+        DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt) noexcept;
+    void UpdateCreateAgentTurntable(
+        float dt_seconds, float manual_yaw_delta = 0.0F) noexcept;
+    void ReleaseCreateAgentTurntable() noexcept;
+    [[nodiscard]] bool TryLaunchPcSaveSlotFromLoadAgent(
+        std::uint8_t slot_index) noexcept;
     void PushAccessibilityCaption(
         runtime::SubtitlePriority priority, std::string_view speaker,
         std::string_view text,
@@ -2046,6 +2119,10 @@ private:
     runtime::AccessibilitySettings accessibility_settings_{};
     runtime::GraphicsSettings graphics_settings_{};
     std::uint32_t active_agent_variant_index_ = 0U;
+    bool flashlight_enabled_ = false;
+    float muzzle_flash_remaining_seconds_ = 0.0F;
+    asset::Float3IR muzzle_flash_world_pos_{};
+    std::uint32_t hires_screenshot_sequence_ = 0U;
     // Optional OOCOOK01 file path and transactional generation cache for --cooked-package
     // F5 / ReloadCookedSandboxPackage hot-reload.
     std::optional<std::filesystem::path> cooked_sandbox_path_;

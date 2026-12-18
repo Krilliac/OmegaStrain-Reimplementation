@@ -5200,8 +5200,9 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
 
             auto classify_locomotion_role = [&](const std::string_view raw_stem) -> std::size_t {
                 const std::string lower = to_lower_ascii(raw_stem);
-                const bool avoid_prone = has_any_substr(
-                    lower, {"prone", "crawl", "dead", "death", "die", "hurt", "hit", "fall"});
+                if (has_any_substr(lower, {"dead", "death", "die", "fall"}))
+                    return 4U;
+                const bool avoid_prone = has_any_substr(lower, {"prone", "crawl", "hurt", "hit"});
                 if (!avoid_prone &&
                     has_any_substr(lower, {"crouch", "duck", "kneel"}))
                     return 2U;
@@ -5216,10 +5217,10 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     return 1U;
                 if (!avoid_non_standing && has_any_substr(lower, {"stand", "idle", "wait"}))
                     return 0U;
-                return 4U;
+                return 5U;
             };
 
-            std::array<std::vector<std::size_t>, 5U> role_buckets;
+            std::array<std::vector<std::size_t>, 6U> role_buckets;
             std::vector<std::size_t> idle_secondary;
             for (std::size_t si = 0U; si < ska_refs.size(); ++si)
             {
@@ -5285,12 +5286,12 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 return true;
             };
 
-            // Pass 1: pick one locomotion clip per role (idle, walk/run, crouch, aim).
+            // Pass 1: pick one locomotion clip per role (idle, walk/run, crouch, aim, downed).
             // Standing roles (0, 1, 3) require upright frame-0 FK posture first, falling back
             // to non-filtered role matches only if zero upright clips exist (e.g. tiny rigs).
-            for (std::size_t role = 0U; role < 4U && bundle.clips.size() < kMaxActorClips; ++role)
+            for (std::size_t role = 0U; role < 5U && bundle.clips.size() < kMaxActorClips; ++role)
             {
-                const bool standing_role = (role != 2U);
+                const bool standing_role = (role == 0U || role == 1U || role == 3U);
                 bool picked = false;
                 for (const std::size_t si : role_buckets[role])
                 {
@@ -5310,7 +5311,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 }
             }
             // Pass 2: fill remaining slots with additional upright locomotion clips, then fallback.
-            for (std::size_t role = 0U; role < 5U && bundle.clips.size() < kMaxActorClips; ++role)
+            for (std::size_t role = 0U; role < 6U && bundle.clips.size() < kMaxActorClips; ++role)
             {
                 const bool standing_role = (role == 0U || role == 1U || role == 3U);
                 for (const std::size_t si : role_buckets[role])
@@ -5322,7 +5323,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             }
             if (bundle.clips.size() < kMaxActorClips)
             {
-                for (std::size_t role = 0U; role < 5U && bundle.clips.size() < kMaxActorClips;
+                for (std::size_t role = 0U; role < 6U && bundle.clips.size() < kMaxActorClips;
                      ++role)
                 {
                     for (const std::size_t si : role_buckets[role])
@@ -5561,6 +5562,552 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
     {
         return std::unexpected(Error(GameDataErrorCode::ReadFailed,
             "allocation failed while loading skinned actor bundle"));
+    }
+}
+
+std::expected<std::vector<LoadedWeaponMesh>, GameDataError>
+GameDataService::LoadWeaponPreviewMeshes(
+    const std::string_view level_code, const std::size_t max_weapons) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::InvalidConfiguration, "GameDataService is not open"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+    if (max_weapons == 0U)
+        return std::vector<LoadedWeaponMesh>{};
+
+    constexpr std::uint32_t kMaxHogDepth = 3U;
+    constexpr std::size_t kMaxScopeFiles = 1024U;
+    constexpr std::size_t kMaxIndexedMembers = 16'384U;
+    constexpr std::uint64_t kMaxMemberReadBytes = 16ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kHardMaxWeapons = 16U;
+    constexpr std::size_t kMinWeaponVertices = 8U;
+    constexpr std::size_t kMaxWeaponVertices = 4096U;
+    constexpr float kMinWeaponExtent = 1.0e-3F;
+    constexpr float kMaxWeaponExtent = 8.0F;
+    const std::size_t target_max = std::min<std::size_t>(max_weapons, kHardMaxWeapons);
+
+    struct MemberRef
+    {
+        std::string vfs_path;
+        std::uint64_t offset = 0U;
+        std::uint64_t size = 0U;
+        std::string stem;
+    };
+
+    struct VfsReadContext
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+
+    auto read_exact_cb = [](void* ctx_ptr, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& ctx = *static_cast<const VfsReadContext*>(ctx_ptr);
+        return ctx.files->ReadRange(ctx.path, off, out);
+    };
+
+    auto to_upper_ascii = [](const std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                out.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+
+    auto extract_stem_and_ext = [&](const std::string_view raw_name, std::string& out_stem,
+                                    std::string& out_ext) {
+        std::string_view base = raw_name;
+        const std::size_t slash = base.find_last_of("/\\");
+        if (slash != std::string_view::npos)
+            base.remove_prefix(slash + 1U);
+        const std::size_t dot = base.find_last_of('.');
+        if (dot == std::string_view::npos)
+        {
+            out_stem = to_upper_ascii(base);
+            out_ext.clear();
+        }
+        else
+        {
+            out_stem = to_upper_ascii(base.substr(0U, dot));
+            out_ext = to_upper_ascii(base.substr(dot));
+        }
+    };
+
+    std::vector<MemberRef> skl_refs;
+    std::vector<MemberRef> skm_refs;
+    std::vector<MemberRef> tdx_refs;
+    std::unordered_map<std::string, std::size_t> tdx_by_stem;
+    std::size_t total_indexed = 0U;
+
+    auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
+                             const std::uint64_t sz, const std::string_view name) {
+        if (total_indexed >= kMaxIndexedMembers)
+            return;
+        std::string stem;
+        std::string ext;
+        extract_stem_and_ext(name, stem, ext);
+        if (ext == ".SKL")
+        {
+            skl_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem)});
+            ++total_indexed;
+        }
+        else if (ext == ".SKM")
+        {
+            skm_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem)});
+            ++total_indexed;
+        }
+        else if (ext == ".TDX")
+        {
+            const std::size_t idx = tdx_refs.size();
+            tdx_by_stem.try_emplace(stem, idx);
+            tdx_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem)});
+            ++total_indexed;
+        }
+    };
+
+    auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
+                                  const std::uint64_t base_off, const std::uint64_t span_size,
+                                  const std::uint32_t depth) -> void {
+        if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
+            return;
+        const archive::HogReadSource read_src{
+            .size = root_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto idx = (depth == 0U)
+                       ? archive::HogIndex::Open(read_src)
+                       : archive::HogIndex::OpenRange(
+                             read_src, archive::HogFileRange{.offset = base_off, .size = span_size});
+        if (!idx)
+            return;
+        for (const archive::HogEntry& entry : idx->entries())
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.offset > span_size || entry.size > span_size - entry.offset)
+                continue;
+            const std::uint64_t child_off = base_off + entry.offset;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.name, estem, eext);
+            if (eext == ".HOG")
+                self(self, ctx, root_size, child_off, entry.size, depth + 1U);
+            else
+                record_member(ctx.path, child_off, entry.size, entry.name);
+        }
+    };
+
+    auto scan_scope = [&](const std::string& scope_prefix) {
+        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        if (!listed)
+            return;
+        for (const vfs::VfsFileEntry& entry : *listed)
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.game_path.size() <= scope_prefix.size() ||
+                entry.game_path[scope_prefix.size()] != '/')
+            {
+                continue;
+            }
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.game_path, estem, eext);
+            if (eext == ".HOG")
+            {
+                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                scan_hog_recursive(
+                    scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size, 0U);
+            }
+            else
+            {
+                record_member(entry.game_path, 0U, entry.byte_size, entry.game_path);
+            }
+        }
+    };
+
+    try
+    {
+        scan_scope("GAMEDATA/" + *normalized_level);
+        scan_scope("GAMEDATA/COMMON");
+        scan_scope("GAMEDATA/SHARED");
+
+        auto read_ref = [&](const MemberRef& ref) -> std::optional<std::vector<std::byte>> {
+            if (ref.size == 0U || ref.size > kMaxMemberReadBytes)
+                return std::nullopt;
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                return std::nullopt;
+            return buf;
+        };
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+
+        // Collect all .SKM part stems referenced by multi-part humanoid .SKL manifests so we
+        // exclude character body parts and select standalone compact weapon/equipment meshes.
+        std::set<std::string> humanoid_skm_stems;
+        for (const MemberRef& skl_ref : skl_refs)
+        {
+            const auto bytes = read_ref(skl_ref);
+            if (!bytes)
+                continue;
+            const auto manifest = retail::DecodeSklManifest(*bytes, decode_limits);
+            if (!manifest || manifest->parts.size() < 9U)
+                continue;
+            for (const retail::SklPartBinding& part : manifest->parts)
+            {
+                std::string pstem;
+                std::string pext;
+                extract_stem_and_ext(part.skm_name, pstem, pext);
+                if (!pstem.empty())
+                    humanoid_skm_stems.insert(std::move(pstem));
+            }
+            if (!manifest->shadow_skm.empty())
+            {
+                std::string sstem;
+                std::string sext;
+                extract_stem_and_ext(manifest->shadow_skm, sstem, sext);
+                if (!sstem.empty())
+                    humanoid_skm_stems.insert(std::move(sstem));
+            }
+        }
+
+        auto try_decode_tdx_by_stem =
+            [&](const std::string& tstem) -> std::optional<OwnedRgba8Texture> {
+            const auto it = tdx_by_stem.find(tstem);
+            if (it == tdx_by_stem.end())
+                return std::nullopt;
+            const auto bytes = read_ref(tdx_refs[it->second]);
+            if (!bytes)
+                return std::nullopt;
+            const auto storage = retail::DecodeTdxTextureStorage(*bytes, decode_limits);
+            if (!storage)
+                return std::nullopt;
+            DiagnosticProjectionPolicy policy{};
+            policy.block_index = 0U;
+            policy.plane_index = 0U;
+            policy.packed24_rgb_order = DiagnosticRgbOrder::Rgb;
+            policy.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+            policy.indexed_alpha_scale = DiagnosticAlphaScale::Ps2GsDoubleClamped;
+            policy.indexed8_palette_order = DiagnosticPaletteOrder::Ps2Csm1BlockSwap;
+            policy.indexed4_nibble_order = DiagnosticNibbleOrder::LowNibbleFirst;
+            policy.packed32_channel_order = DiagnosticChannelOrder::Rgba;
+            policy.packed32_alpha_scale = DiagnosticAlphaScale::Ps2GsDoubleClamped;
+            policy.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Ps2GsPsmct32;
+            const auto expanded = ExpandTextureStorageToRgba8(*storage, policy);
+            if (!expanded)
+                return std::nullopt;
+            return *expanded;
+        };
+
+        // Rank standalone .SKM candidates: prefer those with an exact matching .TDX stem first.
+        std::vector<std::size_t> textured_indices;
+        std::vector<std::size_t> untextured_indices;
+        std::set<std::string> seen_stems;
+        for (std::size_t i = 0U; i < skm_refs.size(); ++i)
+        {
+            const std::string& stem = skm_refs[i].stem;
+            if (stem.empty() || humanoid_skm_stems.contains(stem) || !seen_stems.insert(stem).second)
+                continue;
+            if (tdx_by_stem.find(stem) != tdx_by_stem.end())
+                textured_indices.push_back(i);
+            else
+                untextured_indices.push_back(i);
+        }
+
+        std::vector<LoadedWeaponMesh> weapons;
+        weapons.reserve(target_max);
+
+        auto try_collect = [&](const std::vector<std::size_t>& candidate_indices) {
+            for (const std::size_t idx : candidate_indices)
+            {
+                if (weapons.size() >= target_max)
+                    break;
+                const MemberRef& ref = skm_refs[idx];
+                const auto bytes = read_ref(ref);
+                if (!bytes)
+                    continue;
+                const auto skm = retail::DecodeSkmVisualMesh(*bytes, decode_limits);
+                if (!skm || skm->vertex_count < kMinWeaponVertices ||
+                    skm->vertex_count > kMaxWeaponVertices || skm->triangle_count == 0U ||
+                    skm->positions.empty())
+                {
+                    continue;
+                }
+
+                float min_x = std::numeric_limits<float>::infinity();
+                float min_y = std::numeric_limits<float>::infinity();
+                float min_z = std::numeric_limits<float>::infinity();
+                float max_x = -std::numeric_limits<float>::infinity();
+                float max_y = -std::numeric_limits<float>::infinity();
+                float max_z = -std::numeric_limits<float>::infinity();
+                bool all_finite = true;
+                for (const asset::Float3IR& p : skm->positions)
+                {
+                    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                    {
+                        all_finite = false;
+                        break;
+                    }
+                    min_x = std::min(min_x, p.x);
+                    min_y = std::min(min_y, p.y);
+                    min_z = std::min(min_z, p.z);
+                    max_x = std::max(max_x, p.x);
+                    max_y = std::max(max_y, p.y);
+                    max_z = std::max(max_z, p.z);
+                }
+                if (!all_finite)
+                    continue;
+                const float max_extent =
+                    std::max({max_x - min_x, max_y - min_y, max_z - min_z});
+                if (!std::isfinite(max_extent) || max_extent <= kMinWeaponExtent ||
+                    max_extent > kMaxWeaponExtent)
+                {
+                    continue;
+                }
+
+                LoadedWeaponMesh item{};
+                item.model = retail::BuildModelIrFromSkm(*skm, std::nullopt);
+                if (skm->uvs.size() == item.model.mesh.positions.size())
+                    item.uvs = skm->uvs;
+                else
+                    item.uvs.assign(item.model.mesh.positions.size(), std::array<float, 2>{0.0F, 0.0F});
+                item.texture = try_decode_tdx_by_stem(ref.stem);
+                item.stem = ref.stem;
+                weapons.push_back(std::move(item));
+            }
+        };
+
+        try_collect(textured_indices);
+        try_collect(untextured_indices);
+        return weapons;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(
+            GameDataErrorCode::ReadFailed, "allocation failed while loading weapon preview meshes"));
+    }
+}
+
+std::expected<std::vector<retail::SubCueIR>, GameDataError>
+GameDataService::LoadLevelSubtitles(
+    const std::string_view level_code, const std::size_t max_cues) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::InvalidConfiguration, "GameDataService is not open"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+    if (max_cues == 0U)
+        return std::vector<retail::SubCueIR>{};
+
+    constexpr std::uint32_t kMaxHogDepth = 3U;
+    constexpr std::size_t kMaxScopeFiles = 1024U;
+    constexpr std::size_t kMaxIndexedMembers = 16'384U;
+    constexpr std::uint64_t kMaxMemberReadBytes = 4ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kHardMaxCues = 4096U;
+    const std::size_t target_max = std::min<std::size_t>(max_cues, kHardMaxCues);
+
+    struct SubRef
+    {
+        std::string vfs_path;
+        std::uint64_t offset = 0U;
+        std::uint64_t size = 0U;
+        std::string stem;
+        bool from_shared_scope = false;
+    };
+
+    struct VfsReadContext
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+
+    auto read_exact_cb = [](void* ctx_ptr, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& ctx = *static_cast<const VfsReadContext*>(ctx_ptr);
+        return ctx.files->ReadRange(ctx.path, off, out);
+    };
+
+    auto to_upper_ascii = [](const std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                out.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+
+    auto extract_stem_and_ext = [&](const std::string_view raw_name, std::string& out_stem,
+                                    std::string& out_ext) {
+        std::string_view base = raw_name;
+        const std::size_t slash = base.find_last_of("/\\");
+        if (slash != std::string_view::npos)
+            base.remove_prefix(slash + 1U);
+        const std::size_t dot = base.find_last_of('.');
+        if (dot == std::string_view::npos)
+        {
+            out_stem = to_upper_ascii(base);
+            out_ext.clear();
+        }
+        else
+        {
+            out_stem = to_upper_ascii(base.substr(0U, dot));
+            out_ext = to_upper_ascii(base.substr(dot));
+        }
+    };
+
+    std::vector<SubRef> sub_refs;
+    std::size_t total_indexed = 0U;
+
+    auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
+                             const std::uint64_t sz, const std::string_view name,
+                             const bool from_shared_scope) {
+        if (total_indexed >= kMaxIndexedMembers)
+            return;
+        std::string stem;
+        std::string ext;
+        extract_stem_and_ext(name, stem, ext);
+        if (ext == ".SUB")
+        {
+            sub_refs.push_back(SubRef{vfs_path, off, sz, std::move(stem), from_shared_scope});
+            ++total_indexed;
+        }
+    };
+
+    auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
+                                  const std::uint64_t base_off, const std::uint64_t span_size,
+                                  const std::uint32_t depth,
+                                  const bool from_shared_scope) -> void {
+        if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
+            return;
+        const archive::HogReadSource read_src{
+            .size = root_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto idx = (depth == 0U)
+                       ? archive::HogIndex::Open(read_src)
+                       : archive::HogIndex::OpenRange(
+                             read_src, archive::HogFileRange{.offset = base_off, .size = span_size});
+        if (!idx)
+            return;
+        for (const archive::HogEntry& entry : idx->entries())
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.offset > span_size || entry.size > span_size - entry.offset)
+                continue;
+            const std::uint64_t child_off = base_off + entry.offset;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.name, estem, eext);
+            if (eext == ".HOG")
+                self(self, ctx, root_size, child_off, entry.size, depth + 1U, from_shared_scope);
+            else
+                record_member(ctx.path, child_off, entry.size, entry.name, from_shared_scope);
+        }
+    };
+
+    auto scan_scope = [&](const std::string& scope_prefix, const bool from_shared_scope) {
+        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        if (!listed)
+            return;
+        for (const vfs::VfsFileEntry& entry : *listed)
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.game_path.size() <= scope_prefix.size() ||
+                entry.game_path[scope_prefix.size()] != '/')
+            {
+                continue;
+            }
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.game_path, estem, eext);
+            if (eext == ".HOG")
+            {
+                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
+                    0U, from_shared_scope);
+            }
+            else
+            {
+                record_member(
+                    entry.game_path, 0U, entry.byte_size, entry.game_path, from_shared_scope);
+            }
+        }
+    };
+
+    try
+    {
+        scan_scope("GAMEDATA/" + *normalized_level, false);
+        scan_scope("GAMEDATA/COMMON", true);
+        scan_scope("GAMEDATA/FRONTEND", true);
+        scan_scope("ZMEDIA", true);
+        scan_scope("GAMEDATA/SHARED", true);
+
+        if (sub_refs.empty())
+            return std::vector<retail::SubCueIR>{};
+
+        auto sub_tier = [&](const SubRef& ref) -> int {
+            const bool matches_level =
+                ref.stem == *normalized_level ||
+                ref.stem.find(*normalized_level) != std::string::npos;
+            if (!ref.from_shared_scope && matches_level)
+                return 0;
+            if (!ref.from_shared_scope)
+                return 1;
+            if (matches_level)
+                return 2;
+            return 3;
+        };
+        std::stable_sort(sub_refs.begin(), sub_refs.end(),
+            [&](const SubRef& a, const SubRef& b) { return sub_tier(a) < sub_tier(b); });
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+        for (const SubRef& ref : sub_refs)
+        {
+            if (ref.size == 0U || ref.size > kMaxMemberReadBytes)
+                continue;
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                continue;
+            const auto decoded = retail::DecodeSubScript(buf, decode_limits);
+            if (!decoded || decoded->cues.empty())
+                continue;
+            std::vector<retail::SubCueIR> cues;
+            const std::size_t count = std::min<std::size_t>(decoded->cues.size(), target_max);
+            cues.reserve(count);
+            for (std::size_t i = 0U; i < count; ++i)
+                cues.push_back(decoded->cues[i]);
+            return cues;
+        }
+
+        return std::vector<retail::SubCueIR>{};
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ReadFailed, "allocation failed while loading level subtitles"));
     }
 }
 } // namespace omega::content

@@ -1,4 +1,5 @@
 #include "tactical_gameplay_session.h"
+#include "tactical_mission_world.h"
 
 #include "omega/persistence/save_database.h"
 
@@ -17,13 +18,17 @@
 
 namespace
 {
+using omega::app::kMissionPlayerColliderRadius;
 using omega::app::kTacticalGadgetItemId;
 using omega::app::kTacticalMaxHitpoints;
 using omega::app::kTacticalPrimaryItemId;
 using omega::app::kTacticalSidearmItemId;
+using omega::app::MissionNpcAwareness;
 using omega::app::TacticalGameplaySession;
+using omega::app::TacticalMissionWorld;
 using omega::app::TacticalStepInput;
 using omega::app::TacticalStepResult;
+using omega::app::TacticalWorldStepResult;
 using omega::gameplay::ApplyDamageToHealth;
 using omega::gameplay::CollisionTriangle;
 using omega::gameplay::GetActiveItem;
@@ -357,6 +362,64 @@ void TestRecordMissionCompletionPersistence()
             "multi-level completion increments completed_missions and unlocks downstream slot");
     }
 }
+
+void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
+{
+    TacticalMissionWorld world;
+    // Empty world has Hidden awareness, zero counts, and no objective target.
+    Check(world.max_npc_awareness() == MissionNpcAwareness::Hidden &&
+              world.collected_pickup_count() == 0U && world.defeated_npc_count() == 0U &&
+              !world.active_objective_target().has_value(),
+        "empty TacticalMissionWorld reports Hidden awareness, zero counts, and nullopt target");
+
+    // Stationary hostile at origin facing +X toward player at x = 16.
+    world.AddPatrolNpc({0.0F, 0.0F, kMissionPlayerColliderRadius},
+        {0.0F, 0.0F, kMissionPlayerColliderRadius}, 40.0F);
+    world.ConfigureDefaultMissionGraph(
+        {50.0F, 0.0F, kMissionPlayerColliderRadius}, {90.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    TacticalGameplaySession session;
+    session.Initialize({16.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    const auto obj_target = world.active_objective_target();
+    Check(obj_target.has_value() && std::fabs(obj_target->x - 50.0F) <= 1.0e-3F,
+        "active_objective_target returns initial Infiltrate waypoint before combat");
+
+    // Let hostile spot player and land one return-fire shot (-8 HP -> 92 HP).
+    TacticalWorldStepResult hit_step{};
+    for (int i = 0; i < 25; ++i)
+    {
+        const TacticalWorldStepResult step = world.StepWorld(
+            session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false);
+        if (step.player_hit)
+        {
+            hit_step = step;
+            break;
+        }
+    }
+    Check(hit_step.npc_fired && hit_step.player_hit &&
+              world.max_npc_awareness() == MissionNpcAwareness::Alert &&
+              std::fabs(session.health.hitpoints - 92.0F) <= 1.0e-3F,
+        "session loses 8 HP to alerted hostile return fire");
+
+    // Use medkit gadget to recover back to full health, then neutralize the hostile.
+    const TacticalWorldStepResult heal_step = world.StepWorld(
+        session, TacticalStepInput{.use_gadget_pressed = true, .step_ms = 16U},
+        {-1.0F, 0.0F, 0.0F}, false);
+    Check(heal_step.player_result.gadget_used &&
+              session.health.hitpoints == kTacticalMaxHitpoints,
+        "using gadget medkit heals session back to full HP after NPC return fire");
+
+    for (int s = 0; s < 3 && world.live_npc_count() > 0U; ++s)
+    {
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U},
+            {-1.0F, 0.0F, 0.0F}, false));
+    }
+    Check(world.defeated_npc_count() == 1U && world.live_npc_count() == 0U &&
+              world.max_npc_awareness() == MissionNpcAwareness::Hidden,
+        "neutralizing hostile increments defeated_npc_count and drops max_npc_awareness to Hidden");
+}
 } // namespace
 
 int main()
@@ -366,6 +429,7 @@ int main()
     TestGadgetConsumptionHealingAndDeathGuard();
     TestLocomotionStancesAndElapsedSaturation();
     TestRecordMissionCompletionPersistence();
+    TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors();
 
     if (g_failures != 0)
     {

@@ -64,6 +64,39 @@ void StoreLe32(
     bytes[offset + 3U] = static_cast<std::byte>((value >> 24U) & 0xFFU);
 }
 
+void StoreLe16(
+    std::vector<std::uint8_t>& bytes, const std::size_t offset,
+    const std::uint16_t value) noexcept
+{
+    bytes[offset + 0U] = static_cast<std::uint8_t>(value & 0xFFU);
+    bytes[offset + 1U] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
+}
+
+void StoreLe32(
+    std::vector<std::uint8_t>& bytes, const std::size_t offset,
+    const std::uint32_t value) noexcept
+{
+    bytes[offset + 0U] = static_cast<std::uint8_t>(value & 0xFFU);
+    bytes[offset + 1U] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
+    bytes[offset + 2U] = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
+    bytes[offset + 3U] = static_cast<std::uint8_t>((value >> 24U) & 0xFFU);
+}
+
+[[nodiscard]] constexpr bool IsValidScaledScreenshotExtent(
+    const std::uint32_t width, const std::uint32_t height) noexcept
+{
+    return width >= kScaledScreenshotMinWidth &&
+           height >= kScaledScreenshotMinHeight &&
+           width <= kScaledScreenshotMaxWidth &&
+           height <= kScaledScreenshotMaxHeight;
+}
+
+static_assert(
+    static_cast<std::uint64_t>(kScreenshotBmpHeaderByteCount) +
+        static_cast<std::uint64_t>(kScaledScreenshotMaxWidth) *
+            static_cast<std::uint64_t>(kScaledScreenshotMaxHeight) * 4ULL <=
+    std::numeric_limits<std::uint32_t>::max());
+
 [[nodiscard]] bool HasDotTraversal(
     const std::filesystem::path& path) noexcept
 {
@@ -548,5 +581,238 @@ WriteScreenshotBmpToDefaultDirectory(
     if (!directory)
         return std::unexpected(ScreenshotErrorCode::PathUnavailable);
     return WriteScreenshotBmp(*directory, pixels);
+}
+
+std::expected<std::vector<std::uint8_t>, std::string>
+EncodeScaledScreenshotBmp(
+    const std::span<const std::uint8_t> rgba8_pixels,
+    const std::uint32_t width, const std::uint32_t height)
+{
+    if (!IsValidScaledScreenshotExtent(width, height))
+    {
+        return std::unexpected(
+            std::string(ScreenshotErrorCodeName(ScreenshotErrorCode::InvalidFrame)));
+    }
+    const std::uint64_t pixel_count =
+        static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
+    const std::uint64_t expected_rgba_bytes = pixel_count * 4ULL;
+    const std::uint64_t total_bmp_bytes =
+        static_cast<std::uint64_t>(kScreenshotBmpHeaderByteCount) +
+        expected_rgba_bytes;
+    if (rgba8_pixels.size() != expected_rgba_bytes ||
+        total_bmp_bytes > std::numeric_limits<std::uint32_t>::max())
+    {
+        return std::unexpected(
+            std::string(ScreenshotErrorCodeName(ScreenshotErrorCode::InvalidFrame)));
+    }
+
+    try
+    {
+        std::vector<std::uint8_t> bytes(
+            static_cast<std::size_t>(total_bmp_bytes), 0U);
+        bytes[0U] = 0x42U;
+        bytes[1U] = 0x4DU;
+        StoreLe32(bytes, 2U, static_cast<std::uint32_t>(total_bmp_bytes));
+        StoreLe32(bytes, 10U,
+            static_cast<std::uint32_t>(kScreenshotBmpHeaderByteCount));
+        StoreLe32(bytes, 14U, 40U);
+        StoreLe32(bytes, 18U, width);
+        StoreLe32(bytes, 22U, height);
+        StoreLe16(bytes, 26U, 1U);
+        StoreLe16(bytes, 28U, 32U);
+        StoreLe32(bytes, 34U, static_cast<std::uint32_t>(expected_rgba_bytes));
+        StoreLe32(bytes, 38U, 2'835U);
+        StoreLe32(bytes, 42U, 2'835U);
+
+        std::size_t output = kScreenshotBmpHeaderByteCount;
+        const std::size_t row_bytes = static_cast<std::size_t>(width) * 4U;
+        for (std::uint32_t output_y = 0U; output_y < height; ++output_y)
+        {
+            const std::uint32_t source_y = height - 1U - output_y;
+            const std::size_t source_row =
+                static_cast<std::size_t>(source_y) * row_bytes;
+            for (std::uint32_t x = 0U; x < width; ++x)
+            {
+                const std::size_t src =
+                    source_row + static_cast<std::size_t>(x) * 4U;
+                bytes[output + 0U] = rgba8_pixels[src + 2U];
+                bytes[output + 1U] = rgba8_pixels[src + 1U];
+                bytes[output + 2U] = rgba8_pixels[src + 0U];
+                bytes[output + 3U] = rgba8_pixels[src + 3U];
+                output += 4U;
+            }
+        }
+        return bytes;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string(ScreenshotErrorCodeName(ScreenshotErrorCode::AllocationFailed)));
+    }
+    catch (...)
+    {
+        return std::unexpected(
+            std::string(ScreenshotErrorCodeName(ScreenshotErrorCode::InternalFailure)));
+    }
+}
+
+std::expected<std::filesystem::path, std::string>
+WriteScaledScreenshotBmp(const std::filesystem::path& directory,
+    const std::span<const std::uint8_t> rgba8_pixels,
+    const std::uint32_t width, const std::uint32_t height,
+    const std::uint32_t sequence_number)
+{
+    try
+    {
+        auto encoded = EncodeScaledScreenshotBmp(rgba8_pixels, width, height);
+        if (!encoded)
+            return std::unexpected(std::move(encoded.error()));
+        auto safe_directory = EnsureSafeDirectory(directory);
+        if (!safe_directory)
+        {
+            return std::unexpected(
+                std::string(ScreenshotErrorCodeName(safe_directory.error())));
+        }
+
+        const std::span<const std::byte> encoded_bytes =
+            std::as_bytes(std::span<const std::uint8_t>(*encoded));
+        const std::uint32_t start_sequence =
+            sequence_number == 0U ? 1U : sequence_number;
+
+        for (std::uint32_t attempt = 0U;
+             attempt < kMaximumScreenshotFileAttempts; ++attempt)
+        {
+            if (attempt > std::numeric_limits<std::uint32_t>::max() - start_sequence)
+                break;
+            const std::uint32_t candidate_sequence = start_sequence + attempt;
+            auto final_name = MakeSequenceName(
+                kScreenshotPrefix, candidate_sequence, kScreenshotSuffix);
+            auto temporary_name = MakeSequenceName(kScreenshotTemporaryPrefix,
+                candidate_sequence, kScreenshotTemporarySuffix);
+            if (!final_name || !temporary_name)
+            {
+                const ScreenshotErrorCode code =
+                    !final_name ? final_name.error() : temporary_name.error();
+                return std::unexpected(std::string(ScreenshotErrorCodeName(code)));
+            }
+
+            const std::filesystem::path final_path = directory / *final_name;
+            const std::filesystem::path temporary_path =
+                directory / *temporary_name;
+
+            std::error_code inspection_error;
+            const auto final_status =
+                std::filesystem::symlink_status(final_path, inspection_error);
+            if (inspection_error &&
+                inspection_error != std::errc::no_such_file_or_directory)
+            {
+                return std::unexpected(
+                    std::string(ScreenshotErrorCodeName(ScreenshotErrorCode::UnsafePath)));
+            }
+            if (!inspection_error && std::filesystem::exists(final_status))
+                continue;
+
+            const ExclusiveWriteResult write =
+                WriteExclusiveTemporary(temporary_path, encoded_bytes);
+            if (write == ExclusiveWriteResult::Collision)
+                continue;
+            if (write == ExclusiveWriteResult::CreateFailed)
+            {
+                return std::unexpected(std::string(
+                    ScreenshotErrorCodeName(ScreenshotErrorCode::FileCreateFailed)));
+            }
+            if (write == ExclusiveWriteResult::WriteFailed)
+            {
+                RemoveOwnedTemporary(temporary_path);
+                return std::unexpected(std::string(
+                    ScreenshotErrorCodeName(ScreenshotErrorCode::FileWriteFailed)));
+            }
+            if (write == ExclusiveWriteResult::CommitFailed)
+            {
+                RemoveOwnedTemporary(temporary_path);
+                return std::unexpected(std::string(
+                    ScreenshotErrorCodeName(ScreenshotErrorCode::FileCommitFailed)));
+            }
+
+            const ExclusiveWriteResult published =
+                PublishNoReplace(temporary_path, final_path);
+            if (published == ExclusiveWriteResult::Collision)
+            {
+                RemoveOwnedTemporary(temporary_path);
+                continue;
+            }
+            if (published != ExclusiveWriteResult::Success)
+            {
+                RemoveOwnedTemporary(temporary_path);
+                return std::unexpected(std::string(
+                    ScreenshotErrorCodeName(ScreenshotErrorCode::PublishFailed)));
+            }
+
+            const auto published_status =
+                std::filesystem::symlink_status(final_path, inspection_error);
+            if (inspection_error || std::filesystem::is_symlink(published_status) ||
+                IsWindowsReparsePoint(final_path) ||
+                !std::filesystem::is_regular_file(published_status))
+            {
+                return std::unexpected(
+                    std::string(ScreenshotErrorCodeName(ScreenshotErrorCode::UnsafePath)));
+            }
+            const std::uintmax_t published_size =
+                std::filesystem::file_size(final_path, inspection_error);
+            if (inspection_error || published_size != encoded->size())
+            {
+                return std::unexpected(std::string(
+                    ScreenshotErrorCodeName(ScreenshotErrorCode::PublishFailed)));
+            }
+            return final_path;
+        }
+        return std::unexpected(
+            std::string(ScreenshotErrorCodeName(ScreenshotErrorCode::NameExhausted)));
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string(ScreenshotErrorCodeName(ScreenshotErrorCode::AllocationFailed)));
+    }
+    catch (...)
+    {
+        return std::unexpected(
+            std::string(ScreenshotErrorCodeName(ScreenshotErrorCode::InternalFailure)));
+    }
+}
+
+std::expected<std::filesystem::path, std::string>
+WriteScaledScreenshotBmpToDefaultDirectory(
+    const std::span<const std::uint8_t> rgba8_pixels,
+    const std::uint32_t width, const std::uint32_t height,
+    const std::uint32_t sequence_number)
+{
+    if (!IsValidScaledScreenshotExtent(width, height) ||
+        rgba8_pixels.size() !=
+            static_cast<std::uint64_t>(width) *
+                static_cast<std::uint64_t>(height) * 4ULL)
+    {
+        return std::unexpected(
+            std::string(ScreenshotErrorCodeName(ScreenshotErrorCode::InvalidFrame)));
+    }
+
+    ScreenshotSearchRoots roots;
+#if defined(_WIN32)
+    roots.local_app_data = ReadWideEnvironmentPath(L"LOCALAPPDATA");
+#elif defined(__APPLE__)
+    roots.home = ReadEnvironmentPath("HOME");
+#else
+    roots.xdg_data_home = ReadEnvironmentPath("XDG_DATA_HOME");
+    roots.home = ReadEnvironmentPath("HOME");
+#endif
+    auto directory =
+        ResolveDefaultScreenshotDirectory(HostScreenshotPlatform(), roots);
+    if (!directory)
+    {
+        return std::unexpected(
+            std::string(ScreenshotErrorCodeName(ScreenshotErrorCode::PathUnavailable)));
+    }
+    return WriteScaledScreenshotBmp(
+        *directory, rgba8_pixels, width, height, sequence_number);
 }
 } // namespace omega::app

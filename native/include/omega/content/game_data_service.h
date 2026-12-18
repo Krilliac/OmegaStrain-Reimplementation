@@ -14,7 +14,10 @@
 #include "omega/content/level_render_bridge.h"
 #include "omega/content/model_member_source.h"
 #include "omega/retail/pop_game_objects_decoder.h"
+#include "omega/retail/sub_script_decoder.h"
 #include "omega/retail/vum_visual_geometry_decoder.h"
+
+#include <array>
 
 #include <cstddef>
 #include <cstdint>
@@ -174,6 +177,17 @@ struct LoadedSkinnedActorBundle
     std::size_t decoded_part_count = 0U;
     std::size_t total_triangles = 0U;
     bool has_skeleton = false;
+};
+
+// Owned compact handheld weapon/equipment visual mesh decoded from a non-humanoid standalone .SKM
+// (with optional matching .TDX texture) in mounted level or shared archives. Provisional
+// diagnostic reconstruction; makes zero retail gameplay or rendering parity claims.
+struct LoadedWeaponMesh
+{
+    asset::ModelIR model;
+    std::vector<std::array<float, 2>> uvs;
+    std::optional<OwnedRgba8Texture> texture;
+    std::string stem;
 };
 
 // A duration filter for diagnostic playback. It assigns no event identity.
@@ -390,6 +404,21 @@ public:
     LoadSkinnedActorBundle(std::string_view level_code,
                            std::string_view model_stem = {},
                            std::uint32_t agent_variant_index = 0U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Discovers and decodes up to `max_weapons` compact non-humanoid standalone .SKM meshes
+    // (with optional matching .TDX texture) from mounted level or shared archives. Returns an
+    // empty vector cleanly when no matching standalone weapon meshes are present.
+    [[nodiscard]] std::expected<std::vector<LoadedWeaponMesh>, GameDataError>
+    LoadWeaponPreviewMeshes(std::string_view level_code, std::size_t max_weapons = 3U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Discovers and decodes a timed .SUB subtitle script for `level_code` (preferring a stem
+    // matching the normalized level code, falling back to the first valid .SUB in level/shared
+    // scopes), returning up to `max_cues` cues. Returns an empty vector cleanly when no valid
+    // .SUB script is present.
+    [[nodiscard]] std::expected<std::vector<retail::SubCueIR>, GameDataError>
+    LoadLevelSubtitles(std::string_view level_code, std::size_t max_cues = 64U) const;
 
 private:
     struct CueSearch;

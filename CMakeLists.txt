@@ -227,6 +227,7 @@ add_library(omega_retail_formats STATIC
     native/src/retail/frontend_tdx_decoder.cpp
     native/src/retail/fnt_v3_decoder.cpp
     native/src/retail/gui_envelope_descriptor.cpp
+    native/src/retail/gun_rig_decoder.cpp
     native/src/retail/ie_envelope_descriptor.cpp
     native/src/retail/lpd_envelope_decoder.cpp
     native/src/retail/par_text_envelope_decoder.cpp
@@ -241,6 +242,7 @@ add_library(omega_retail_formats STATIC
     native/src/retail/skm_visual_mesh_decoder.cpp
     native/src/retail/skl_container_descriptor.cpp
     native/src/retail/so_module_descriptor.cpp
+    native/src/retail/sub_script_decoder.cpp
     native/src/retail/tbl_envelope_descriptor.cpp
     native/src/retail/tdx_texture_storage_decoder.cpp
     native/src/retail/vag_adpcm_decoder.cpp
@@ -4987,6 +4989,47 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME model_decode_disc_tests COMMAND model_decode_disc_tests)
     set_tests_properties(model_decode_disc_tests PROPERTIES
+        TIMEOUT 900 LABELS "private" SKIP_RETURN_CODE 77)
+
+    add_executable(omega_gun_sub_decoder_tests
+        native/tests/gun_sub_decoder_tests.cpp
+    )
+    target_link_libraries(omega_gun_sub_decoder_tests PRIVATE
+        omega_content
+        omega_core
+        omega_retail_formats
+    )
+    target_compile_features(omega_gun_sub_decoder_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(omega_gun_sub_decoder_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(omega_gun_sub_decoder_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME omega_gun_sub_decoder_tests
+        COMMAND omega_gun_sub_decoder_tests)
+    set_tests_properties(omega_gun_sub_decoder_tests PROPERTIES
+        TIMEOUT 30)
+
+    add_executable(gun_sub_disc_tests
+        native/tests/gun_sub_disc_tests.cpp
+    )
+    target_link_libraries(gun_sub_disc_tests PRIVATE
+        omega_content
+        omega_core
+        omega_retail_formats
+    )
+    target_compile_features(gun_sub_disc_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(gun_sub_disc_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(gun_sub_disc_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME gun_sub_disc_tests COMMAND gun_sub_disc_tests)
+    set_tests_properties(gun_sub_disc_tests PROPERTIES
         TIMEOUT 900 LABELS "private" SKIP_RETURN_CODE 77)
 
     add_executable(actor_bundle_disc_tests

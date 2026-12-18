@@ -23,6 +23,7 @@
 namespace
 {
 using omega::app::kMissionPlayerColliderRadius;
+using omega::app::MissionNpcAwareness;
 using omega::app::TacticalGameplaySession;
 using omega::app::TacticalMissionWorld;
 using omega::app::TacticalStepInput;
@@ -35,6 +36,8 @@ using omega::gameplay::ApplyDamageToHealth;
 using omega::gameplay::CoverHeight;
 using omega::gameplay::CoverSegment;
 using omega::gameplay::LoadoutSlot;
+using omega::gameplay::MissionFailureReason;
+using omega::gameplay::MissionOutcome;
 using omega::gameplay::NpcState;
 using omega::persistence::SaveDatabase;
 using omega::persistence::SaveDatabaseConfig;
@@ -680,6 +683,336 @@ void TestPopDrivenWorldAndCheckpointReplay()
     Check(run_a == run_b && final_a == final_b && final_a != before_pickup,
         "POP-driven 20-step replay produces bit-exact results and snapshot");
 }
+
+void TestNpcAwarenessProgressionAndObjectiveTarget()
+{
+    const std::array<SpatialMeshIR, 1U> meshes{MakeArenaSpatialMesh(true, false)};
+
+    TacticalMissionWorld world;
+    world.BuildCollisionFromSpatialMeshes(meshes);
+
+    // NPC 0 patrols clear of the wall (y = 24) facing -X; NPC 1 is farther away (+X).
+    world.AddPatrolNpc({45.0F, 24.0F, kMissionPlayerColliderRadius},
+        {35.0F, 24.0F, kMissionPlayerColliderRadius}, 40.0F);
+    world.AddPatrolNpc({95.0F, 24.0F, kMissionPlayerColliderRadius},
+        {105.0F, 24.0F, kMissionPlayerColliderRadius}, 40.0F);
+    world.ConfigureDefaultMissionGraph(
+        {10.0F, 12.0F, kMissionPlayerColliderRadius}, {10.0F, -40.0F, kMissionPlayerColliderRadius});
+
+    TacticalGameplaySession session;
+    session.Initialize({10.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    Check(world.max_npc_awareness() == MissionNpcAwareness::Hidden &&
+              world.defeated_npc_count() == 0U && world.collected_pickup_count() == 0U,
+        "fresh mission starts Hidden with zero defeated NPCs and zero collected pickups");
+
+    const auto phase1_target = world.active_objective_target();
+    Check(phase1_target.has_value() && std::fabs(phase1_target->x - 10.0F) <= 1.0e-3F &&
+              std::fabs(phase1_target->y - 12.0F) <= 1.0e-3F,
+        "Phase 1 active_objective_target points to un-fired Infiltrate zone");
+
+    // Step once inside Infiltrate trigger radius (18m) -> transitions to Phase 2 (Neutralize).
+    const TacticalWorldStepResult infiltrate_step = world.StepWorld(
+        session, TacticalStepInput{.step_ms = 16U}, {0.0F, 1.0F, 0.0F}, false);
+    Check(infiltrate_step.objective_advanced && world.completed_objective_count() == 1U,
+        "reaching Infiltrate advances to Neutralize elimination phase");
+
+    const auto phase2_target_initial = world.active_objective_target();
+    Check(phase2_target_initial.has_value() &&
+              std::fabs(phase2_target_initial->x - world.npcs()[0].character.position.x) <=
+                  1.0e-3F &&
+              std::fabs(phase2_target_initial->y - world.npcs()[0].character.position.y) <=
+                  1.0e-3F,
+        "Phase 2 active_objective_target selects nearest alive NPC over distant NPC");
+
+    // Step into NPC 0's direct line of sight on +X side of wall -> Alert.
+    session.character.position = {.x = 30.0F, .y = 24.0F, .z = kMissionPlayerColliderRadius};
+    const TacticalWorldStepResult spotted_step = world.StepWorld(
+        session, TacticalStepInput{.step_ms = 50U}, {1.0F, 0.0F, 0.0F}, false);
+    Check(spotted_step.npc_alerted && world.max_npc_awareness() == MissionNpcAwareness::Alert,
+        "NPC sightline escalates max_npc_awareness to Alert");
+
+    // Hide behind the solid BVH wall (x = 25, y in [-20, 20]) so LOS stays occluded while NPC 0
+    // checks last-seen (30, 24), drops into Searching (Suspicious), then returns to Patrol (Hidden).
+    session.character.position = {.x = 10.0F, .y = 0.0F, .z = kMissionPlayerColliderRadius};
+    bool reached_suspicious = false;
+    for (int i = 0; i < 60; ++i)
+    {
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.step_ms = 50U}, {1.0F, 0.0F, 0.0F}, false));
+        if (world.max_npc_awareness() == MissionNpcAwareness::Suspicious)
+        {
+            reached_suspicious = true;
+            break;
+        }
+    }
+    Check(reached_suspicious && world.npcs()[0].ai.state == NpcState::Searching,
+        "breaking LOS behind solid wall degrades max_npc_awareness from Alert to Suspicious");
+
+    bool returned_hidden = false;
+    for (int i = 0; i < 100; ++i)
+    {
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.step_ms = 50U}, {1.0F, 0.0F, 0.0F}, false));
+        if (world.max_npc_awareness() == MissionNpcAwareness::Hidden)
+        {
+            returned_hidden = true;
+            break;
+        }
+    }
+    Check(returned_hidden && world.npcs()[0].ai.state == NpcState::Patrol,
+        "staying hidden through search timeout degrades max_npc_awareness back to Hidden");
+
+    // Eliminate NPC 0 -> defeated_npc_count becomes 1 and compass switches to NPC 1.
+    session.character.position = {.x = 28.0F, .y = 24.0F, .z = kMissionPlayerColliderRadius};
+    for (int s = 0; s < 3 && world.npcs()[0].health.alive; ++s)
+    {
+        const std::array<float, 3> aim =
+            AimFromTo(session.character.position, world.npcs()[0].character.position);
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim, false));
+    }
+    const auto phase2_target_second = world.active_objective_target();
+    Check(world.defeated_npc_count() == 1U && world.live_npc_count() == 1U &&
+              phase2_target_second.has_value() &&
+              std::fabs(phase2_target_second->x - world.npcs()[1].character.position.x) <=
+                  1.0e-3F,
+        "defeating first hostile increments defeated_npc_count and targets remaining alive NPC");
+
+    // Eliminate NPC 1 -> defeated_npc_count becomes 2 and compass points to Extract zone.
+    for (int s = 0; s < 3 && world.npcs()[1].health.alive; ++s)
+    {
+        const std::array<float, 3> aim =
+            AimFromTo(session.character.position, world.npcs()[1].character.position);
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim, false));
+    }
+    const auto phase3_target = world.active_objective_target();
+    Check(world.defeated_npc_count() == 2U && world.live_npc_count() == 0U &&
+              phase3_target.has_value() && std::fabs(phase3_target->x - 10.0F) <= 1.0e-3F &&
+              std::fabs(phase3_target->y - (-40.0F)) <= 1.0e-3F,
+        "defeating all hostiles advances compass active_objective_target to Extract zone");
+
+    // Complete extraction -> active_objective_target clears to std::nullopt.
+    session.character.position = {.x = 10.0F, .y = -40.0F, .z = kMissionPlayerColliderRadius};
+    const TacticalWorldStepResult complete_step = world.StepWorld(
+        session, TacticalStepInput{.step_ms = 16U}, {0.0F, -1.0F, 0.0F}, false);
+    Check(complete_step.mission_just_completed && world.mission_completed() &&
+              !world.active_objective_target().has_value(),
+        "completed mission clears active_objective_target to nullopt");
+}
+
+void TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism()
+{
+    const std::array<SpatialMeshIR, 1U> floor_meshes{MakeArenaSpatialMesh(false, false)};
+
+    // 1. Exposed return fire + mid-cooldown weapon state checkpoint determinism.
+    TacticalMissionWorld combat_world;
+    combat_world.BuildCollisionFromSpatialMeshes(floor_meshes);
+    // Stationary guard at origin permanently facing +X toward exposed player at x = 18.
+    combat_world.AddPatrolNpc({0.0F, 0.0F, kMissionPlayerColliderRadius},
+        {0.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+
+    TacticalGameplaySession combat_session;
+    combat_session.Initialize({18.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    TacticalWorldStepResult first_shot_result{};
+    int shot_frame = -1;
+    for (int i = 0; i < 25; ++i)
+    {
+        const TacticalWorldStepResult step = combat_world.StepWorld(
+            combat_session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false);
+        if (step.npc_fired)
+        {
+            first_shot_result = step;
+            shot_frame = i;
+            break;
+        }
+    }
+    Check(shot_frame >= 0 && first_shot_result.npc_fired && first_shot_result.player_hit &&
+              std::fabs(combat_session.health.hitpoints - 92.0F) <= 1.0e-3F &&
+              combat_world.npcs()[0].weapon.cooldown_seconds > 0.0F &&
+              combat_world.npcs()[0].weapon.aim_seconds > 0.0F,
+        "alerted NPC aims up and fires return shot dealing 8 HP damage to exposed player");
+
+    // Advance 5 steps into cooldown so weapon state is actively mid-countdown, then snapshot.
+    for (int i = 0; i < 5; ++i)
+    {
+        static_cast<void>(combat_world.StepWorld(
+            combat_session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false));
+    }
+    const TacticalWorldSnapshot mid_cooldown_checkpoint =
+        combat_world.CaptureCheckpoint(combat_session);
+    Check(mid_cooldown_checkpoint.npcs[0].weapon.cooldown_seconds > 0.0F &&
+              mid_cooldown_checkpoint.npcs[0].weapon.aim_seconds > 0.0F,
+        "checkpoint captures active NPC weapon aim and cooldown state");
+
+    // Corrupt weapon state / params must fail closed without mutating live world.
+    TacticalWorldSnapshot bad_aim = mid_cooldown_checkpoint;
+    bad_aim.npcs[0].weapon.aim_seconds = -0.25F;
+    Check(!combat_world.RestoreCheckpoint(combat_session, bad_aim) &&
+              combat_world.CaptureCheckpoint(combat_session) == mid_cooldown_checkpoint,
+        "RestoreCheckpoint fails closed on negative NPC weapon aim_seconds");
+
+    TacticalWorldSnapshot bad_cd = mid_cooldown_checkpoint;
+    bad_cd.npcs[0].weapon.cooldown_seconds = std::numeric_limits<float>::quiet_NaN();
+    Check(!combat_world.RestoreCheckpoint(combat_session, bad_cd) &&
+              combat_world.CaptureCheckpoint(combat_session) == mid_cooldown_checkpoint,
+        "RestoreCheckpoint fails closed on NaN NPC weapon cooldown_seconds");
+
+    TacticalWorldSnapshot bad_params = mid_cooldown_checkpoint;
+    bad_params.npcs[0].weapon_params.damage = -4.0F;
+    Check(!combat_world.RestoreCheckpoint(combat_session, bad_params) &&
+              combat_world.CaptureCheckpoint(combat_session) == mid_cooldown_checkpoint,
+        "RestoreCheckpoint fails closed on negative NPC weapon_params.damage");
+
+    // Diverge across another return-fire cycle, restore, and prove bit-exact 25-step replay.
+    for (int i = 0; i < 20; ++i)
+    {
+        static_cast<void>(combat_world.StepWorld(
+            combat_session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false));
+    }
+    Check(combat_world.CaptureCheckpoint(combat_session) != mid_cooldown_checkpoint &&
+              combat_world.RestoreCheckpoint(combat_session, mid_cooldown_checkpoint) &&
+              combat_world.CaptureCheckpoint(combat_session) == mid_cooldown_checkpoint,
+        "RestoreCheckpoint reverts diverged NPC weapon cooldown and player HP bit-identically");
+
+    auto run_combat_replay =
+        [&](std::vector<TacticalWorldStepResult>& out, int& out_fire_count) -> TacticalWorldSnapshot
+    {
+        out.clear();
+        out.reserve(25U);
+        out_fire_count = 0;
+        for (int i = 0; i < 25; ++i)
+        {
+            const TacticalWorldStepResult r = combat_world.StepWorld(
+                combat_session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false);
+            if (r.npc_fired && r.player_hit)
+                ++out_fire_count;
+            out.push_back(r);
+        }
+        return combat_world.CaptureCheckpoint(combat_session);
+    };
+
+    std::vector<TacticalWorldStepResult> combat_run_a;
+    int fire_count_a = 0;
+    const TacticalWorldSnapshot combat_final_a = run_combat_replay(combat_run_a, fire_count_a);
+    Check(combat_world.RestoreCheckpoint(combat_session, mid_cooldown_checkpoint),
+        "second RestoreCheckpoint succeeds before combat replay B");
+    std::vector<TacticalWorldStepResult> combat_run_b;
+    int fire_count_b = 0;
+    const TacticalWorldSnapshot combat_final_b = run_combat_replay(combat_run_b, fire_count_b);
+
+    Check(fire_count_a >= 1 && fire_count_a == fire_count_b && combat_run_a == combat_run_b &&
+              combat_final_a == combat_final_b,
+        "mid-cooldown combat replay reproduces identical npc_fired/player_hit timings and final snapshot");
+
+    // 2. Suppressive return fire beyond direct-hit range (24m < 26m <= 28m): fires without hit.
+    TacticalMissionWorld range_world;
+    range_world.BuildCollisionFromSpatialMeshes(floor_meshes);
+    range_world.AddPatrolNpc({0.0F, 0.0F, kMissionPlayerColliderRadius},
+        {0.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+    TacticalGameplaySession range_session;
+    range_session.Initialize({26.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    bool suppressive_fired = false;
+    bool suppressive_hit = false;
+    for (int i = 0; i < 25; ++i)
+    {
+        const TacticalWorldStepResult step = range_world.StepWorld(
+            range_session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false);
+        suppressive_fired = suppressive_fired || step.npc_fired;
+        suppressive_hit = suppressive_hit || step.player_hit;
+    }
+    Check(suppressive_fired && !suppressive_hit && range_session.health.hitpoints == 100.0F,
+        "NPC between 24m and 28m fires suppressive shots without scoring a direct hit");
+
+    // 3. Cover mitigation: crouched LowCover blocks fire completely; standing LowCover halves damage.
+    TacticalMissionWorld cover_world;
+    cover_world.BuildCollisionFromSpatialMeshes(floor_meshes);
+    Check(cover_world.AddCoverSegment(CoverSegment{
+              .id = 77U,
+              .start = {.x = 12.0F, .y = -15.0F, .z = kMissionPlayerColliderRadius},
+              .end = {.x = 12.0F, .y = 15.0F, .z = kMissionPlayerColliderRadius},
+              .outward_normal = {.x = 1.0F, .y = 0.0F, .z = 0.0F},
+              .height = CoverHeight::LowCover,
+          }),
+        "cover return-fire test registers LowCover segment cleanly");
+    cover_world.AddPatrolNpc({0.0F, 0.0F, kMissionPlayerColliderRadius},
+        {0.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+    TacticalGameplaySession cover_session;
+    cover_session.Initialize({16.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    const TacticalWorldStepResult snap_step = cover_world.StepWorld(
+        cover_session, TacticalStepInput{.crouch_held = true, .step_ms = 50U},
+        {-1.0F, 0.0F, 0.0F}, true);
+    bool hard_cover_fired = snap_step.npc_fired;
+    bool hard_cover_hit = snap_step.player_hit;
+    for (int i = 0; i < 30; ++i)
+    {
+        const TacticalWorldStepResult step = cover_world.StepWorld(
+            cover_session, TacticalStepInput{.crouch_held = true, .step_ms = 50U},
+            {-1.0F, 0.0F, 0.0F}, false);
+        hard_cover_fired = hard_cover_fired || step.npc_fired;
+        hard_cover_hit = hard_cover_hit || step.player_hit;
+    }
+    Check(snap_step.cover_snapped && cover_world.in_cover() && !hard_cover_fired &&
+              !hard_cover_hit && cover_session.health.hitpoints == 100.0F,
+        "crouched LowCover completely blocks NPC return fire");
+
+    TacticalWorldStepResult partial_cover_shot{};
+    for (int i = 0; i < 25; ++i)
+    {
+        const TacticalWorldStepResult step = cover_world.StepWorld(
+            cover_session, TacticalStepInput{.crouch_held = false, .step_ms = 50U},
+            {-1.0F, 0.0F, 0.0F}, false);
+        if (step.npc_fired)
+        {
+            partial_cover_shot = step;
+            break;
+        }
+    }
+    Check(cover_world.in_cover() && partial_cover_shot.npc_fired && partial_cover_shot.player_hit &&
+              std::fabs(cover_session.health.hitpoints - 96.0F) <= 1.0e-3F,
+        "standing while snapped to LowCover mitigates NPC return-fire damage by half (4 HP)");
+
+    // 4. Player defeat at 0 HP triggers MissionGraphRuntime::NotifyPlayerDefeated().
+    TacticalMissionWorld defeat_world;
+    defeat_world.BuildCollisionFromSpatialMeshes(floor_meshes);
+    defeat_world.AddPatrolNpc({0.0F, 0.0F, kMissionPlayerColliderRadius},
+        {0.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+    defeat_world.ConfigureDefaultMissionGraph(
+        {60.0F, 0.0F, kMissionPlayerColliderRadius}, {100.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    TacticalGameplaySession defeat_session;
+    defeat_session.Initialize({16.0F, 0.0F, kMissionPlayerColliderRadius});
+    defeat_session.health = ApplyDamageToHealth(defeat_session.health, 92.0F);
+    Check(defeat_session.health.alive &&
+              std::fabs(defeat_session.health.hitpoints - 8.0F) <= 1.0e-3F,
+        "setup lowers player to 8 HP before lethal NPC return shot");
+
+    TacticalWorldStepResult lethal_step{};
+    for (int i = 0; i < 25 && defeat_session.health.alive; ++i)
+    {
+        lethal_step = defeat_world.StepWorld(
+            defeat_session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false);
+    }
+    const TacticalWorldSnapshot failed_snap = defeat_world.CaptureCheckpoint(defeat_session);
+    Check(lethal_step.npc_fired && lethal_step.player_hit && !defeat_session.health.alive &&
+              defeat_session.health.hitpoints == 0.0F && defeat_world.mission_failed() &&
+              failed_snap.mission_checkpoint.outcome == MissionOutcome::Failed &&
+              failed_snap.mission_checkpoint.failure_reason ==
+                  MissionFailureReason::PlayerDefeated &&
+              !defeat_world.active_objective_target().has_value(),
+        "lethal NPC return fire kills player at 0 HP, fails mission graph via NotifyPlayerDefeated, and clears objective target");
+
+    const TacticalWorldStepResult post_death_step = defeat_world.StepWorld(
+        defeat_session, TacticalStepInput{.fire_pressed = true, .step_ms = 50U},
+        {-1.0F, 0.0F, 0.0F}, false);
+    Check(!post_death_step.npc_fired && !post_death_step.player_hit &&
+              !post_death_step.player_result.fired,
+        "dead player ignores subsequent StepWorld ticks cleanly");
+}
 } // namespace
 
 int main()
@@ -689,6 +1022,8 @@ int main()
     TestFullThreePhaseObjectiveDagAndCampaignPersistence();
     TestGoldenCheckpointCaptureDivergeRestoreAndBitExactReplay();
     TestPopDrivenWorldAndCheckpointReplay();
+    TestNpcAwarenessProgressionAndObjectiveTarget();
+    TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism();
 
     if (g_failures != 0)
     {

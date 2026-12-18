@@ -59,6 +59,19 @@ inline constexpr float kMissionOccludedNoiseAttenuation = 0.55F;
 inline constexpr float kMissionPickupCollectRadius = 2.5F;
 inline constexpr float kMissionPickupHealAmount = 15.0F;
 inline constexpr std::uint16_t kMissionPickupAmmoBonus = 15U;
+inline constexpr float kMissionNpcWeaponDamage = 8.0F;
+inline constexpr float kMissionNpcWeaponAimUpSeconds = 0.8F;
+inline constexpr float kMissionNpcWeaponCooldownSeconds = 0.85F;
+inline constexpr float kMissionNpcWeaponRange = 28.0F;
+inline constexpr float kMissionNpcDirectHitRange = 24.0F;
+inline constexpr float kMissionNpcCoverDamageScale = 0.5F;
+
+enum class MissionNpcAwareness : std::uint8_t
+{
+    Hidden = 0U,
+    Suspicious = 1U,
+    Alert = 2U,
+};
 
 struct MissionPickupState final
 {
@@ -77,6 +90,12 @@ struct MissionNpcEntry final
     gameplay::CharacterState character{};
     gameplay::NpcAwarenessState ai{};
     gameplay::HealthState health{};
+    gameplay::WeaponState weapon{};
+    gameplay::WeaponParams weapon_params{
+        .damage = kMissionNpcWeaponDamage,
+        .aim_up_seconds = kMissionNpcWeaponAimUpSeconds,
+        .cooldown_seconds = kMissionNpcWeaponCooldownSeconds,
+    };
     asset::Float3IR facing{.x = 1.0F, .y = 0.0F, .z = 0.0F};
     std::array<float, 3> patrol_a{0.0F, 0.0F, 0.0F};
     std::array<float, 3> patrol_b{0.0F, 0.0F, 0.0F};
@@ -132,6 +151,8 @@ struct TacticalWorldStepResult final
     bool hit_npc = false;
     bool defeated_npc = false;
     bool npc_alerted = false;
+    bool npc_fired = false;
+    bool player_hit = false;
     bool cover_snapped = false;
     bool pickup_collected = false;
     bool objective_advanced = false;
@@ -391,6 +412,7 @@ public:
         }
 
         session.Initialize({spawn.x, spawn.y, spawn.z});
+        last_player_position_ = session.character.position;
 
         // 2. WPN: bounded deterministic reserve-ammo scaling when loadouts exist.
         if (!pop.weapon_loadouts.empty())
@@ -614,9 +636,11 @@ public:
             (kTacticalBaseMoveSpeed * kTacticalSprintSpeedScale * dt) + 8.0F;
         QueryNearbyTriangles(session.character.position, player_query_pad);
         result.player_result = session.Step(input, nearby_triangles_);
+        last_player_position_ = session.character.position;
 
         // 2. Tactical cover snap / release.
         UpdatePlayerCover(session, input, toggle_cover_pressed, result);
+        last_player_position_ = session.character.position;
 
         // 2b. Collect nearby INV: world pickups (bounded heal + reserve ammo).
         UpdatePickups(session, result);
@@ -765,6 +789,7 @@ public:
 
         in_cover_ = snapshot.in_cover;
         active_cover_segment_index_ = snapshot.active_cover_segment_index;
+        last_player_position_ = snapshot.character.position;
         npcs_ = std::move(npcs_copy);
         triggers_ = std::move(triggers_copy);
         pickups_ = std::move(pickups_copy);
@@ -796,15 +821,80 @@ public:
 
     [[nodiscard]] std::size_t pickup_count() const noexcept { return pickups_.size(); }
 
-    [[nodiscard]] std::size_t collected_pickup_count() const noexcept
+    [[nodiscard]] std::uint32_t collected_pickup_count() const noexcept
     {
-        std::size_t count = 0U;
+        std::uint32_t count = 0U;
         for (const MissionPickupState& pickup : pickups_)
         {
             if (pickup.collected)
                 ++count;
         }
         return count;
+    }
+
+    [[nodiscard]] std::uint32_t defeated_npc_count() const noexcept
+    {
+        std::uint32_t count = 0U;
+        for (const MissionNpcEntry& npc : npcs_)
+        {
+            if (npc.defeated || !npc.health.alive)
+                ++count;
+        }
+        return count;
+    }
+
+    [[nodiscard]] MissionNpcAwareness max_npc_awareness() const noexcept
+    {
+        MissionNpcAwareness highest = MissionNpcAwareness::Hidden;
+        for (const MissionNpcEntry& npc : npcs_)
+        {
+            if (npc.defeated || !npc.health.alive)
+                continue;
+            if (npc.ai.state == gameplay::NpcState::Alerted ||
+                npc.ai.state == gameplay::NpcState::Chasing)
+            {
+                return MissionNpcAwareness::Alert;
+            }
+            if (npc.ai.state == gameplay::NpcState::Searching)
+            {
+                highest = MissionNpcAwareness::Suspicious;
+            }
+        }
+        return highest;
+    }
+
+    [[nodiscard]] std::optional<asset::Float3IR> active_objective_target() const noexcept
+    {
+        if (mission_graph_.has_value())
+        {
+            if (mission_graph_->Outcome() != gameplay::MissionOutcome::InProgress)
+                return std::nullopt;
+
+            for (const MissionTriggerEntry& trigger : triggers_)
+            {
+                if (trigger.triggered || !IsFiniteArray3(trigger.center))
+                    continue;
+                const auto state = mission_graph_->StateOf(trigger.objective_id);
+                if (state.has_value() && *state == gameplay::MissionObjectiveState::Active)
+                    return ToFloat3(trigger.center);
+            }
+
+            if (const auto neutralize_state =
+                    mission_graph_->StateOf(kMissionNeutralizeObjectiveId);
+                neutralize_state.has_value() &&
+                *neutralize_state == gameplay::MissionObjectiveState::Active)
+            {
+                return NearestAliveNpcPosition();
+            }
+        }
+
+        for (const MissionTriggerEntry& trigger : triggers_)
+        {
+            if (!trigger.triggered && IsFiniteArray3(trigger.center))
+                return ToFloat3(trigger.center);
+        }
+
+        return NearestAliveNpcPosition();
     }
 
     [[nodiscard]] bool used_pop_player_spawn() const noexcept { return used_pop_player_spawn_; }
@@ -841,6 +931,12 @@ public:
     {
         return mission_graph_.has_value() &&
                mission_graph_->Outcome() == gameplay::MissionOutcome::Succeeded;
+    }
+
+    [[nodiscard]] bool mission_failed() const noexcept
+    {
+        return mission_graph_.has_value() &&
+               mission_graph_->Outcome() == gameplay::MissionOutcome::Failed;
     }
 
     [[nodiscard]] std::uint32_t active_checkpoint_mask() const noexcept
@@ -911,6 +1007,19 @@ private:
             return false;
         if (!std::isfinite(npc.health.hitpoints) || npc.health.hitpoints < 0.0F)
             return false;
+        if (!std::isfinite(npc.weapon.aim_seconds) || npc.weapon.aim_seconds < 0.0F ||
+            !std::isfinite(npc.weapon.cooldown_seconds) || npc.weapon.cooldown_seconds < 0.0F)
+        {
+            return false;
+        }
+        if (!std::isfinite(npc.weapon_params.damage) || npc.weapon_params.damage < 0.0F ||
+            !std::isfinite(npc.weapon_params.aim_up_seconds) ||
+            npc.weapon_params.aim_up_seconds < 0.0F ||
+            !std::isfinite(npc.weapon_params.cooldown_seconds) ||
+            npc.weapon_params.cooldown_seconds < 0.0F)
+        {
+            return false;
+        }
         if (npc.defeated && npc.health.alive)
             return false;
         if (!npc.defeated && !npc.health.alive)
@@ -1281,8 +1390,31 @@ private:
         return hit.has_value();
     }
 
+    [[nodiscard]] std::optional<asset::Float3IR> NearestAliveNpcPosition() const noexcept
+    {
+        std::optional<asset::Float3IR> best;
+        double best_dist_sq = std::numeric_limits<double>::infinity();
+        const asset::Float3IR ref_pos =
+            IsFiniteFloat3(last_player_position_) ? last_player_position_ : asset::Float3IR{};
+        for (const MissionNpcEntry& npc : npcs_)
+        {
+            if (npc.defeated || !npc.health.alive || !IsFiniteFloat3(npc.character.position))
+                continue;
+            const double dx = static_cast<double>(npc.character.position.x) - ref_pos.x;
+            const double dy = static_cast<double>(npc.character.position.y) - ref_pos.y;
+            const double dz = static_cast<double>(npc.character.position.z) - ref_pos.z;
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if (std::isfinite(d2) && (!best.has_value() || d2 < best_dist_sq))
+            {
+                best_dist_sq = d2;
+                best = npc.character.position;
+            }
+        }
+        return best;
+    }
+
     void StepNpcs(
-        const TacticalGameplaySession& session,
+        TacticalGameplaySession& session,
         const float dt,
         TacticalWorldStepResult& result)
     {
@@ -1393,6 +1525,57 @@ private:
                 npc.character, npc_input, npc_params, nearby_triangles_, dt);
             if (nearby_triangles_.empty())
                 npc.character.grounded = true;
+
+            const float dx_to_player = session.character.position.x - npc.character.position.x;
+            const float dy_to_player = session.character.position.y - npc.character.position.y;
+            const float dz_to_player = session.character.position.z - npc.character.position.z;
+            const float dist_to_player = std::sqrt(
+                dx_to_player * dx_to_player + dy_to_player * dy_to_player +
+                dz_to_player * dz_to_player);
+            const bool in_weapon_range =
+                std::isfinite(dist_to_player) && dist_to_player <= kMissionNpcWeaponRange;
+            const bool engaging = session.health.alive &&
+                                  (npc.ai.state == gameplay::NpcState::Alerted ||
+                                      npc.ai.state == gameplay::NpcState::Chasing) &&
+                                  sees_player && in_weapon_range;
+            const gameplay::WeaponStep npc_shot =
+                gameplay::StepNpcWeapon(npc.weapon, engaging, dt, npc.weapon_params);
+            npc.weapon = npc_shot.state;
+            if (npc_shot.fired)
+            {
+                result.npc_fired = true;
+                const bool cover_blocked =
+                    in_cover_ && active_cover_segment_index_.has_value() &&
+                    *active_cover_segment_index_ < cover_segments_.size() &&
+                    gameplay::IsFireBlockedByCover(
+                        npc.character.position,
+                        session.character.position,
+                        cover_segments_[*active_cover_segment_index_],
+                        session.crouching);
+                const asset::Float3IR eye{
+                    .x = npc.character.position.x + vision_params.up.x * vision_params.eye_height,
+                    .y = npc.character.position.y + vision_params.up.y * vision_params.eye_height,
+                    .z = npc.character.position.z + vision_params.up.z * vision_params.eye_height,
+                };
+                const bool los_clear = !IsSegmentOccludedByBvh(eye, session.character.position);
+                if (session.health.alive && los_clear && !cover_blocked &&
+                    std::isfinite(dist_to_player) &&
+                    dist_to_player <= kMissionNpcDirectHitRange)
+                {
+                    const float applied_damage = in_cover_
+                                                     ? (npc.weapon_params.damage *
+                                                           kMissionNpcCoverDamageScale)
+                                                     : npc.weapon_params.damage;
+                    if (std::isfinite(applied_damage) && applied_damage > 0.0F)
+                    {
+                        session.health =
+                            gameplay::ApplyDamageToHealth(session.health, applied_damage);
+                        result.player_hit = true;
+                        if (!session.health.alive && mission_graph_.has_value())
+                            mission_graph_->NotifyPlayerDefeated();
+                    }
+                }
+            }
         }
     }
 
@@ -1516,6 +1699,7 @@ private:
     std::optional<gameplay::MissionGraphRuntime> mission_graph_{};
     bool in_cover_ = false;
     std::optional<std::uint32_t> active_cover_segment_index_{};
+    asset::Float3IR last_player_position_{};
     bool used_pop_player_spawn_ = false;
     std::size_t nav_linked_npc_count_ = 0U;
     float resolved_initial_yaw_radians_ = 0.0F;

@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -22,6 +23,10 @@ inline constexpr std::size_t kScreenshotRgba8ByteCount =
 inline constexpr std::size_t kScreenshotBmpHeaderByteCount = 54U;
 inline constexpr std::size_t kScreenshotBmpByteCount =
     kScreenshotBmpHeaderByteCount + kScreenshotRgba8ByteCount;
+inline constexpr std::uint32_t kScaledScreenshotMinWidth = 64U;
+inline constexpr std::uint32_t kScaledScreenshotMinHeight = 64U;
+inline constexpr std::uint32_t kScaledScreenshotMaxWidth = 2560U;
+inline constexpr std::uint32_t kScaledScreenshotMaxHeight = 1792U;
 
 using ScreenshotRgba8Pixels =
     std::vector<runtime::RenderClearColorRgba8>;
@@ -127,4 +132,30 @@ WriteScreenshotBmp(const std::filesystem::path& directory,
 [[nodiscard]] std::expected<ScreenshotWriteResult, ScreenshotErrorCode>
 WriteScreenshotBmpToDefaultDirectory(
     std::span<const runtime::RenderClearColorRgba8> pixels) noexcept;
+
+// [any thread; reentrant] Produces one bounded 32-bit BI_RGB BMP from a
+// row-major flat RGBA8 buffer with dimensions in [64..2560] x [64..1792].
+// Matches EncodeScreenshotBmp's 32-bit bottom-up BGRA layout; errors stay
+// path-free categorical strings.
+[[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string>
+EncodeScaledScreenshotBmp(std::span<const std::uint8_t> rgba8_pixels,
+    std::uint32_t width, std::uint32_t height);
+
+// [main thread; no concurrent calls for the same directory] Writes one scaled
+// 32-bit BMP into `directory` via exclusive same-directory temp file, durable
+// flush, and no-replace atomic publication starting from `sequence_number`
+// (clamped to >= 1). Rejects dot traversal and links/reparse points.
+[[nodiscard]] std::expected<std::filesystem::path, std::string>
+WriteScaledScreenshotBmp(const std::filesystem::path& directory,
+    std::span<const std::uint8_t> rgba8_pixels,
+    std::uint32_t width, std::uint32_t height,
+    std::uint32_t sequence_number);
+
+// [main thread] Captures platform roots from the process environment only when
+// explicitly called, then delegates to WriteScaledScreenshotBmp.
+[[nodiscard]] std::expected<std::filesystem::path, std::string>
+WriteScaledScreenshotBmpToDefaultDirectory(
+    std::span<const std::uint8_t> rgba8_pixels,
+    std::uint32_t width, std::uint32_t height,
+    std::uint32_t sequence_number);
 } // namespace omega::app

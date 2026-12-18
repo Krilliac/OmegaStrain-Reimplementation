@@ -135,6 +135,15 @@ public:
         std::vector<runtime::RenderClearColorRgba8>, std::string>
     CaptureFrameRgba8(const runtime::RenderFramePacket& packet);
 
+    // [main/render thread] Counter-neutral synchronous offscreen replay of one
+    // already-validated renderer-neutral packet into a caller-requested RGBA8
+    // extent within [64..2560] x [64..1792]. Referenced generations remain
+    // caller-retained and host-resident; all temporary GPU targets are released
+    // before return and only the bounded flat RGBA8 byte vector escapes.
+    [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string>
+    CaptureScaledFrameRgba8(const runtime::RenderFramePacket& packet,
+        std::uint32_t width, std::uint32_t height) const;
+
     // [main/render thread] Enables or disables SDL relative mouse mode on the host window.
     // Returns false cleanly when headless or moved-from (no window).
     bool SetRelativeMouseMode(bool enabled) noexcept;

@@ -2051,6 +2051,90 @@ enum class CheckerSwatch
         return Fail("Enhanced PC lighting/tonemap/2x supersample did not lift shadows cleanly or restore PS2 Classic");
     }
 
+    // 11. Wave 27 High-Res Scaled GPU Capture: verifies CaptureScaledFrameRgba8(1280x896)
+    // renders 3D mesh + 2D HUD overlay cleanly (with 2x supersampling active), returns exact
+    // 1280 * 896 * 4 RGBA8 bytes with non-uniform pixels, rejects out-of-bounds dimensions
+    // counter-neutrally, and leaves zero GPU leaks on teardown.
+    packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+    packet.atmosphere = {};
+    packet.atmosphere.fog_max_strength = 0.0F;
+    packet.atmosphere.internal_render_scale_percent = 200U;
+    const std::array scaled_mesh_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *unit_quad,
+        .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *split_rg_tex,
+    }};
+    if (!packet.mesh_draw_list.Assign(scaled_mesh_cmd))
+        return Fail("Scaled capture mesh draw-list assignment failed");
+    constexpr omega::runtime::RenderSourceRectQ16 scaled_full_source{
+        .left = 0U,
+        .top = 0U,
+        .right = omega::runtime::kNormalizedRenderExtent,
+        .bottom = omega::runtime::kNormalizedRenderExtent,
+    };
+    const std::array scaled_overlay_cmds{
+        omega::runtime::RenderTextureBlitCommand{
+            .texture = *white_tex,
+            .source = scaled_full_source,
+            .destination = omega::runtime::RenderTargetRectQ16{
+                .left = 0U,
+                .top = 0U,
+                .right = omega::runtime::kNormalizedRenderExtent / 8U,
+                .bottom = omega::runtime::kNormalizedRenderExtent / 8U,
+            },
+            .fit_mode = omega::runtime::RenderTextureFitMode::Stretch,
+            .filter_mode = omega::runtime::RenderTextureFilterMode::Nearest,
+        },
+    };
+    auto scaled_overlay_list = omega::runtime::RenderDrawList::Create(scaled_overlay_cmds);
+    if (!scaled_overlay_list)
+        return Fail("Scaled capture overlay draw-list creation failed");
+    packet.draw_list = *scaled_overlay_list;
+
+    const omega::app::GpuHostSnapshot before_scaled = host.Snapshot();
+    if (host.CaptureScaledFrameRgba8(packet, 0U, 0U) ||
+        host.CaptureScaledFrameRgba8(packet, 4096U, 4096U) ||
+        host.CaptureScaledFrameRgba8(packet, 63U, 64U) ||
+        host.CaptureScaledFrameRgba8(packet, 2561U, 64U) ||
+        host.CaptureScaledFrameRgba8(packet, 64U, 1793U))
+    {
+        return Fail("CaptureScaledFrameRgba8 accepted out-of-bounds dimensions");
+    }
+    if (host.Snapshot() != before_scaled)
+        return Fail("Out-of-bounds CaptureScaledFrameRgba8 mutated host counters or residency");
+
+    constexpr std::uint32_t kScaledWidth = 1280U;
+    constexpr std::uint32_t kScaledHeight = 896U;
+    constexpr std::size_t kExpectedScaledBytes =
+        static_cast<std::size_t>(kScaledWidth) * static_cast<std::size_t>(kScaledHeight) * 4U;
+    auto scaled_rb = host.CaptureScaledFrameRgba8(packet, kScaledWidth, kScaledHeight);
+    if (!scaled_rb)
+        return Fail("CaptureScaledFrameRgba8(1280x896) failed", scaled_rb.error());
+    if (scaled_rb->size() != kExpectedScaledBytes)
+        return Fail("CaptureScaledFrameRgba8(1280x896) returned unexpected byte count");
+    if (host.Snapshot() != before_scaled)
+        return Fail("CaptureScaledFrameRgba8(1280x896) mutated host counters or residency");
+
+    const auto scaled_pixel_offset = [](const std::uint32_t x, const std::uint32_t y) noexcept
+    {
+        return (static_cast<std::size_t>(y) * static_cast<std::size_t>(kScaledWidth) +
+                static_cast<std::size_t>(x)) * 4U;
+    };
+    const std::size_t left_off = scaled_pixel_offset(320U, 448U);
+    const std::size_t right_off = scaled_pixel_offset(960U, 448U);
+    const std::size_t hud_off = scaled_pixel_offset(16U, 16U);
+    if ((*scaled_rb)[left_off + 0U] < 200U || (*scaled_rb)[left_off + 1U] > 30U ||
+        (*scaled_rb)[right_off + 1U] < 200U || (*scaled_rb)[right_off + 0U] > 30U ||
+        (*scaled_rb)[hud_off + 0U] < 200U || (*scaled_rb)[hud_off + 1U] < 200U ||
+        (*scaled_rb)[hud_off + 2U] < 200U)
+    {
+        return Fail(
+            "CaptureScaledFrameRgba8(1280x896) pixels were uniform or missing 3D/2D overlay");
+    }
+    packet.draw_list = {};
+
     if (!host.ReleaseRenderMesh(*unit_quad) || !host.ReleaseRenderMesh(*overbright_quad) ||
         !host.ReleaseRenderMesh(*far_flat_quad) || !host.ReleaseRenderMesh(*wrap_quad) ||
         !host.ReleaseRenderMesh(*dark_quad) ||

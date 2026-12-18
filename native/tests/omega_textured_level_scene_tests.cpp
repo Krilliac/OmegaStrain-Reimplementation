@@ -438,6 +438,109 @@ struct OmegaAppTestAccess final
     {
         app.ReleaseDiagnosticScenePresentation();
     }
+
+    static void TriggerNonSandboxDebrief(OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ != nullptr &&
+            app.diagnostic_scene_presentation_->tactical_runtime != nullptr)
+        {
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open = true;
+            app.RefreshNonSandboxHudStrip(*app.diagnostic_scene_presentation_);
+        }
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxCollectedPickups(const OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr ||
+            app.diagnostic_scene_presentation_->tactical_runtime == nullptr ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->tactical_runtime->mission_world
+            ->collected_pickup_count();
+    }
+
+    [[nodiscard]] static std::size_t NonSandboxSubtitleNextIndex(const OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr ||
+            app.diagnostic_scene_presentation_->tactical_runtime == nullptr)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->tactical_runtime->next_subtitle_index;
+    }
+
+    [[nodiscard]] static bool ExerciseCreateAgentTurntable(OmegaApp& app) noexcept
+    {
+        if (!app.host_)
+            return false;
+        std::array<std::byte, 4U * 4U * 4U> px{};
+        for (std::size_t i = 0U; i < px.size(); i += 4U)
+            px[i + 3U] = std::byte{255U};
+        auto uploaded = app.host_->UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+            .width = 4U,
+            .height = 4U,
+            .pixels = px,
+        });
+        if (!uploaded)
+            return false;
+        const runtime::RenderTextureHandle saved_tex = app.retail_front_end_texture_;
+        const bool saved_tex_valid = app.retail_front_end_texture_valid_;
+        const bool saved_ready = app.retail_front_end_ready_;
+        const auto saved_draw = app.retail_front_end_draw_list_;
+        const auto saved_nav = app.retail_nav_;
+        const auto saved_composed = app.retail_composed_nav_;
+        const auto saved_mode = app.front_end_state_.mode;
+
+        const std::array<runtime::RenderTextureBlitCommand, 1U> full{{
+            runtime::RenderTextureBlitCommand{
+                .texture = *uploaded,
+                .source = {0U, 0U, runtime::kNormalizedRenderExtent, runtime::kNormalizedRenderExtent},
+                .destination = {0U, 0U, runtime::kNormalizedRenderExtent, runtime::kNormalizedRenderExtent},
+            },
+        }};
+        auto full_list = runtime::RenderDrawList::Create(full);
+        if (!full_list)
+        {
+            static_cast<void>(app.host_->ReleaseTexture(*uploaded));
+            return false;
+        }
+
+        app.retail_front_end_texture_ = *uploaded;
+        app.retail_front_end_texture_valid_ = true;
+        app.retail_front_end_draw_list_ = std::move(*full_list);
+        app.retail_front_end_ready_ = true;
+        app.front_end_state_.mode = FrontEndMode::Main;
+        app.retail_nav_ = {.screen = content::FrontEndScreenKey::CreateAgent, .selected = 0U};
+        app.retail_composed_nav_ = app.retail_nav_;
+
+        app.UpdateCreateAgentTurntable(0.016F, 0.25F);
+        const bool active_v0 = app.CreateAgentTurntableActive();
+        const std::size_t strip_count = app.CurrentFrontEndDrawList().commands().size();
+        const std::size_t mesh_count = app.CurrentFrontEndMeshDrawList().commands().size();
+
+        // Cycle variant and verify turntable stays valid with rotated transform.
+        app.active_agent_variant_index_ = 1U;
+        app.UpdateCreateAgentTurntable(0.016F, 0.35F);
+        const bool active_v1 = app.CreateAgentTurntableActive();
+
+        app.ReleaseCreateAgentTurntable();
+        const bool released_clean = !app.CreateAgentTurntableActive();
+
+        app.retail_front_end_draw_list_ = saved_draw;
+        app.retail_front_end_texture_ = saved_tex;
+        app.retail_front_end_texture_valid_ = saved_tex_valid;
+        app.retail_front_end_ready_ = saved_ready;
+        app.retail_nav_ = saved_nav;
+        app.retail_composed_nav_ = saved_composed;
+        app.front_end_state_.mode = saved_mode;
+        app.active_agent_variant_index_ = 0U;
+        static_cast<void>(app.host_->ReleaseTexture(*uploaded));
+
+        return active_v0 && active_v1 && released_clean &&
+            strip_count == 4U && mesh_count >= 1U;
+    }
 };
 } // namespace omega::app::detail
 
@@ -5164,6 +5267,367 @@ void TestWave26CrossLevelPcSaveResumeAndAgentVariant(
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 26 teardown releases all multi-level and variant actor GPU meshes with zero leaks");
 }
+
+void TestWave27WeaponsFlashlightPickupsHudDebriefAndFrontEndTurntable(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "wave27_full_stack_root";
+    const std::filesystem::path level_dir = root / "GAMEDATA" / "MINSK";
+    const std::filesystem::path shared_dir = root / "GAMEDATA" / "SHARED";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "ITALY", 2U, true, false),
+        "Wave 27 root header + ITALY target level write cleanly");
+
+    const std::vector<std::byte> col_floor = MakeWalkableFloorCol(40.0F, 0.0F);
+    const std::vector<std::byte> vum0 =
+        MakeVumMaterialMatchedUsn1WithBlend("M000.TGA", -6.0F, -2.0F, -4.0F, 0.0F, false, 0U);
+    const std::vector<std::byte> vum1 =
+        MakeVumMaterialMatchedUsn1WithBlend("M001.TGA", 2.0F, 6.0F, -4.0F, 0.0F, false, 0U);
+
+    auto push_u8 = [](std::vector<std::byte>& b, const std::uint8_t v) {
+        b.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& b, const std::uint16_t v) {
+        push_u8(b, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(b, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    auto make_skm_with_verts = [&](const std::size_t quad_count, const std::int16_t extent) {
+        std::vector<std::byte> chunk;
+        auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num, const std::uint16_t imm) {
+            AppendU32(chunk, static_cast<std::uint32_t>(imm) |
+                                 (static_cast<std::uint32_t>(num) << 16U) |
+                                 (static_cast<std::uint32_t>(cmd) << 24U));
+        };
+        const std::uint16_t vcount = static_cast<std::uint16_t>(quad_count * 4U);
+        push_vif(0x6CU, 1U, 117U);
+        AppendF32(chunk, 0.0F);
+        AppendF32(chunk, 1.0F);
+        AppendF32(chunk, -1.0F);
+        AppendF32(chunk, 16.0F);
+        push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
+        push_u16(chunk, 0U);
+        push_u16(chunk, vcount);
+        push_u16(chunk, 140U);
+        push_u16(chunk, 0U);
+        push_u16(chunk, vcount);
+        push_u16(chunk, vcount);
+        push_u16(chunk, 1U);
+        push_u16(chunk, 3U);
+        push_vif(0x05U, 0U, 1U);
+        push_vif(0x6DU, static_cast<std::uint8_t>(vcount * 2U), 0x4004U);
+        for (std::size_t q = 0U; q < quad_count; ++q)
+        {
+            const std::int16_t yo = static_cast<std::int16_t>(q * 64);
+            const std::array<std::array<std::int16_t, 3>, 4> pts{{
+                {0, yo, 0},
+                {extent, yo, 0},
+                {0, yo, extent},
+                {extent, yo, extent},
+            }};
+            for (const auto& p : pts)
+            {
+                push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[0]) + 32768));
+                push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[1]) + 32768));
+                push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[2]) + 32768));
+                push_u16(chunk, 32768U);
+                push_u16(chunk, 32768U);
+                push_u16(chunk, 32768U);
+                push_u16(chunk, 32768U);
+                push_u16(chunk, 33024U);
+            }
+        }
+        push_vif(0x05U, 0U, 0U);
+        push_vif(0x6EU, static_cast<std::uint8_t>(quad_count), 80U);
+        for (std::size_t q = 0U; q < quad_count; ++q)
+        {
+            const std::uint8_t base = static_cast<std::uint8_t>(q * 4U);
+            push_u8(chunk, static_cast<std::uint8_t>(0x80U | (base + 0U)));
+            push_u8(chunk, static_cast<std::uint8_t>(0x80U | (base + 1U)));
+            push_u8(chunk, static_cast<std::uint8_t>(base + 2U));
+            push_u8(chunk, static_cast<std::uint8_t>(base + 3U));
+        }
+        push_vif(0x14U, 0U, 0U);
+        while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+            AppendU32(chunk, 0U);
+        std::vector<std::byte> file;
+        push_u8(file, 1U);
+        push_u8(file, 3U);
+        push_u8(file, static_cast<std::uint8_t>(chunk.size() / 16U));
+        push_u8(file, static_cast<std::uint8_t>(vcount));
+        while ((file.size() % 16U) != 0U)
+            push_u8(file, 0U);
+        file.insert(file.end(), chunk.begin(), chunk.end());
+        return file;
+    };
+
+    std::vector<std::byte> skel_file;
+    AppendU32(skel_file, 21U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    for (std::uint32_t i = 0U; i < 21U; ++i)
+    {
+        push_u8(skel_file, i == 0U ? static_cast<std::uint8_t>(0xFFU)
+                                   : static_cast<std::uint8_t>(i - 1U));
+        push_u8(skel_file, static_cast<std::uint8_t>(i));
+        push_u8(skel_file, 0U);
+        push_u8(skel_file, 0U);
+        AppendU32(skel_file, 0U);
+        AppendF32(skel_file, i == 20U ? 0.35F : 0.0F);
+        AppendF32(skel_file, i == 20U ? 0.25F : 0.0F);
+        AppendF32(skel_file, i == 0U ? 0.0F : 0.1F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+    }
+
+    const std::string skl_text =
+        "HERO_BON\r\n"
+        "PRESET0\r\n"
+        "HERO_BODY\r\n"
+        "HUMANOID.SKEL\r\n"
+        "HERO_BODY\r\n"
+        "HERO_TEX_A\r\n"
+        "HERO_BODY\r\n"
+        "HERO_TEX_A\r\n"
+        "HERO_BODY\r\n"
+        "HERO_TEX_A\r\n";
+    std::vector<std::byte> skl_file;
+    for (const char ch : skl_text)
+        skl_file.push_back(static_cast<std::byte>(ch));
+
+    // Sector-padded (2048 B) CRLF .SUB timed subtitle script with 2 cues.
+    const std::string sub_text =
+        "# Wave 27 synthetic subtitle script\r\n"
+        "\r\n"
+        "0:00:01 0:03:00 COMM BRIEF\r\n"
+        "Move to target zone\r\n"
+        "\r\n"
+        "0:00:04 0:04:00 AGENT OK\r\n"
+        "Proceeding to objective\r\n";
+    std::vector<std::byte> sub_file(2048U, std::byte{0U});
+    for (std::size_t i = 0U; i < sub_text.size(); ++i)
+        sub_file[i] = static_cast<std::byte>(static_cast<unsigned char>(sub_text[i]));
+
+    // Build MINSK DATA.POP with 2 TER cells, 1 PLR, 1 PNT light, and 2 INV pickups.
+    std::vector<std::byte> pop;
+    AppendU32(pop, 70U);
+    AppendText(pop, "TER:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t i = 0U; i < 2U; ++i)
+    {
+        AppendU32(pop, 4U);
+        AppendU32(pop, 10U * (i + 1U));
+        AppendText(pop, i == 0U ? "C000.VUM" : "C001.VUM");
+        pop.push_back(std::byte{0U});
+        while ((pop.size() % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+    }
+    AppendText(pop, "GOB:");
+    for (const std::string_view tag : {"SND:", "INL:", "NPC:", "WPN:"})
+    {
+        AppendText(pop, tag);
+        AppendU32(pop, 0U);
+    }
+    AppendText(pop, "PLR:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t rec_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 7401U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLAYER_START");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - rec_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        constexpr std::array<float, 9U> kId3{
+            1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kId3)
+            AppendF32(pop, v);
+    }
+    AppendText(pop, "SKY:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "PNT:");
+    AppendU32(pop, 1U);
+    {
+        std::vector<std::byte> pnt(88U, std::byte{0U});
+        WriteU32(pnt, 0U, 101U);
+        WriteF32(pnt, 8U, 0.0F);
+        WriteF32(pnt, 12U, 10.0F);
+        WriteF32(pnt, 16U, 4.0F);
+        WriteF32(pnt, 24U, 0.4F);
+        WriteF32(pnt, 28U, 0.6F);
+        WriteF32(pnt, 32U, 0.9F);
+        WriteF32(pnt, 44U, 2.0F);
+        WriteF32(pnt, 48U, 20.0F);
+        pop.insert(pop.end(), pnt.begin(), pnt.end());
+    }
+    for (const std::string_view tag : {"DIR:", "ENV:", "NOD:", "CAM:", "NIS:"})
+    {
+        AppendText(pop, tag);
+        AppendU32(pop, 0U);
+    }
+    AppendText(pop, "INV:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t i = 0U; i < 2U; ++i)
+    {
+        std::vector<std::byte> inv(84U, std::byte{0U});
+        WriteU32(inv, 0U, 900U + i);
+        WriteF32(inv, 8U, i == 0U ? 3.0F : 18.0F);
+        WriteF32(inv, 12U, 0.0F);
+        WriteF32(inv, 16U, 0.0F);
+        WriteU32(inv, 24U, i);
+        WriteU32(inv, 28U, 1U);
+        pop.insert(pop.end(), inv.begin(), inv.end());
+    }
+    AppendText(pop, "BUG:");
+    AppendU32(pop, 0U);
+
+    const std::array<HogMember, 2U> c0_members{{
+        {.name = "C000.VUM", .payload = vum0},
+        {.name = "F000.COL", .payload = col_floor},
+    }};
+    const std::array<HogMember, 2U> c1_members{{
+        {.name = "C001.VUM", .payload = vum1},
+        {.name = "F001.COL", .payload = col_floor},
+    }};
+    const std::vector<HogMember> data_members{
+        {.name = "C000.HOG", .payload = MakeHog(c0_members, 11U)},
+        {.name = "C001.HOG", .payload = MakeHog(c1_members, 11U)},
+        {.name = "HERO.SKL", .payload = skl_file},
+        {.name = "HERO_BODY.SKM", .payload = make_skm_with_verts(1U, 256)},
+        {.name = "RIFLE.SKM", .payload = make_skm_with_verts(2U, 128)},
+        {.name = "PISTOL.SKM", .payload = make_skm_with_verts(2U, 96)},
+        {.name = "MINSK.SUB", .payload = sub_file},
+    };
+    const std::vector<HogMember> tex_members{
+        {.name = "M000.TDX", .payload = MakeDirect24Tdx8x8(0U)},
+        {.name = "M001.TDX", .payload = MakeDirect24Tdx8x8(64U)},
+        {.name = "HERO_TEX_A.TDX", .payload = MakeDirect24Tdx8x8(32U)},
+        {.name = "RIFLE.TDX", .payload = MakeDirect24Tdx8x8(120U)},
+    };
+    const std::vector<HogMember> shared_members{
+        {.name = "HUMANOID.SKEL", .payload = skel_file},
+    };
+    Check(WriteFileBytes(level_dir / "DATA.POP", pop) &&
+              WriteFileBytes(level_dir / "DATA.HOG", MakeHog(data_members)) &&
+              WriteFileBytes(level_dir / "TEX.HOG", MakeHog(tex_members)) &&
+              WriteFileBytes(level_dir / "MAPTEX.HOG", MakeHog({})) &&
+              WriteFileBytes(shared_dir / "COMMON.HOG", MakeHog(shared_members)),
+        "Wave 27 MINSK level + weapon .SKMs + .SUB + INV pickups fixture writes cleanly");
+
+    omega::runtime::RuntimeSettings w27_settings = settings;
+    w27_settings.accessibility.audio_cue_captions = true;
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && config.has_value(), "Wave 27 content starts cleanly");
+    if (!started || !config)
+        return;
+
+    auto created = Access::CreateNonSandbox(std::move(*config), w27_settings, std::move(*started));
+    Check(created.has_value(), "Wave 27 non-sandbox app boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 27 enters DiagnosticPlay cleanly");
+
+    // (a) Verify 2 standalone ISO weapons + 2 .SUB cues + 2 INV pickups loaded and drawn.
+    const std::size_t initial_draws = Access::ActiveMeshDrawList(app).commands().size();
+    Check(app.LoadedPlayerWeaponCount() == 2U &&
+              app.LoadedLevelSubtitleCount() == 2U &&
+              app.NonSandboxPickupCount() == 2U &&
+              initial_draws >= 6U,
+        "Wave 27 loads 2 ISO weapon meshes, 2 .SUB cues, and renders player weapon + 2 INV pickups");
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, w27_settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto tap = [&](const SDL_Scancode key) {
+        return PushKey(key, true) && step_one() && PushKey(key, false) && step_one();
+    };
+
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        // (a2) Tactical flashlight (H key) injects cool-white slot-0 beam into ActiveRenderAtmosphere.
+        Check(!app.flashlight_enabled(), "flashlight starts OFF");
+        Check(tap(SDL_SCANCODE_H) && app.flashlight_enabled(), "H key toggles flashlight ON");
+        const auto atm_flash = app.ActiveRenderAtmosphere();
+        Check(atm_flash.point_light_count >= 2U &&
+                  std::fabs(atm_flash.point_lights[0U].color_rgb.z - 1.05F) < 0.01F,
+            "flashlight injects cool-white beam into point_lights[0] while shifting POP light");
+
+        // (a3) Weapon fire (F key) triggers warm muzzle flash point light.
+        Check(PushKey(SDL_SCANCODE_F, true) && step_one(), "F key fires player weapon");
+        const auto atm_muzzle = app.ActiveRenderAtmosphere();
+        Check(atm_muzzle.point_light_count >= 3U &&
+                  std::fabs(atm_muzzle.point_lights[1U].color_rgb.x - 1.0F) < 0.01F &&
+                  std::fabs(atm_muzzle.point_lights[1U].color_rgb.y - 0.82F) < 0.01F,
+            "player fire injects warm muzzle-flash dynamic point light alongside flashlight");
+        Check(PushKey(SDL_SCANCODE_F, false) && step_one(), "F key releases cleanly");
+        Check(tap(SDL_SCANCODE_H) && !app.flashlight_enabled(), "second H toggles flashlight OFF");
+
+        // (a4) Enhanced PC sky dome + directional projected shadows toggle cleanly via INS.
+        const std::size_t meshes_classic = Access::HostMeshSnapshot(app).resident_slots;
+        Check(tap(SDL_SCANCODE_INSERT) &&
+                  app.active_graphics_settings() == omega::runtime::GraphicsSettings::MakeEnhancedPc() &&
+                  Access::HostMeshSnapshot(app).resident_slots == meshes_classic + 2U,
+            "INS switches to Enhanced PC and lazily allocates sky dome + contact shadow meshes");
+        Check(tap(SDL_SCANCODE_INSERT) &&
+                  app.active_graphics_settings() == omega::runtime::GraphicsSettings::MakeRetailPs2() &&
+                  Access::HostMeshSnapshot(app).resident_slots == meshes_classic,
+            "second INS reverts to PS2 Classic and frees both sky dome + contact shadow meshes");
+
+        // (b) Walk onto pickup 0 at (3.0, 0.0, 0.0) -> collects pickup and removes its 3D draw!
+        Access::SetNonSandboxPlayerPosition(app, omega::asset::Float3IR{.x = 3.0F, .y = 0.0F, .z = 0.0F});
+        for (int s = 0; s < 6; ++s)
+            Check(step_one(), "Wave 27 step advances clock and pickup collection");
+        Check(Access::NonSandboxCollectedPickups(app) >= 1U &&
+                  Access::ActiveMeshDrawList(app).commands().size() + 1U == initial_draws,
+            "collecting INV pickup increments collected_pickup_count and removes its 3D world mesh draw");
+
+        // (d) Dynamic .SUB subtitle cues fed as mission clock advances past start_ms!
+        Check(Access::NonSandboxSubtitleNextIndex(app) >= 2U,
+            "dynamic .SUB cues feed SubtitleQueue as mission clock crosses cue start_ms");
+
+        // (c) Non-sandbox live HUD strip (F3 toggle) + Mission Debrief ENTER next-level advance.
+        Check(!app.telemetry_hud_enabled(), "non-sandbox HUD strip starts hidden");
+        Check(tap(SDL_SCANCODE_F3) && app.telemetry_hud_enabled() &&
+                  !Access::ActiveOverlayDrawList(app).commands().empty(),
+            "F3 enables non-sandbox live compass/stealth HUD strip");
+        Check(tap(SDL_SCANCODE_F3) && !app.telemetry_hud_enabled(),
+            "second F3 disables non-sandbox HUD strip cleanly");
+
+        // (e) CreateAgent 4-strip turntable draw-list + variant cycling + clean release!
+        Check(Access::ExerciseCreateAgentTurntable(app),
+            "CreateAgent live 3D ISO turntable builds 4-strip border cutout, rotates actor, cycles variant, and releases cleanly");
+
+        // (c2) Mission debrief -> ENTER advances MINSK -> ITALY automatically!
+        Access::TriggerNonSandboxDebrief(app);
+        Check(app.non_sandbox_debrief_open() &&
+                  !Access::ActiveOverlayDrawList(app).commands().empty(),
+            "mission debrief latches HUD debrief banner automatically");
+        Check(tap(SDL_SCANCODE_RETURN) &&
+                  Access::NonSandboxActiveLevelCode(app) == "ITALY",
+            "ENTER during mission debrief advances non-sandbox play MINSK -> ITALY");
+    }
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 27 teardown releases all weapon, pickup, sky dome, shadow, actor, and level GPU meshes with zero leaks");
+}
 } // namespace
 
 int main()
@@ -5203,6 +5667,7 @@ int main()
         TestWave23PcSaveSlotsMultiPartIsoActorAndBlendPromotion(settings, work_dir);
         TestWave25GraphicsPresetSwitchLivePage4AndActorShadows(settings, work_dir);
         TestWave26CrossLevelPcSaveResumeAndAgentVariant(settings, work_dir);
+        TestWave27WeaponsFlashlightPickupsHudDebriefAndFrontEndTurntable(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }
