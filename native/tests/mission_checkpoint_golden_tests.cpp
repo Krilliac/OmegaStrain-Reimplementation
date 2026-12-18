@@ -830,10 +830,11 @@ void TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism()
         }
     }
     Check(shot_frame >= 0 && first_shot_result.npc_fired && first_shot_result.player_hit &&
-              std::fabs(combat_session.health.hitpoints - 92.0F) <= 1.0e-3F &&
+              combat_world.player_armor() == 92U && combat_world.player_armor_percent() == 92U &&
+              combat_session.health.hitpoints == 100.0F && combat_world.danger_level() >= 0.99F &&
               combat_world.npcs()[0].weapon.cooldown_seconds > 0.0F &&
               combat_world.npcs()[0].weapon.aim_seconds > 0.0F,
-        "alerted NPC aims up and fires return shot dealing 8 HP damage to exposed player");
+        "alerted NPC aims up and fires return shot absorbed by armor (100->92) while raising danger");
 
     // Advance 5 steps into cooldown so weapon state is actively mid-countdown, then snapshot.
     for (int i = 0; i < 5; ++i)
@@ -973,10 +974,10 @@ void TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism()
         }
     }
     Check(cover_world.in_cover() && partial_cover_shot.npc_fired && partial_cover_shot.player_hit &&
-              std::fabs(cover_session.health.hitpoints - 96.0F) <= 1.0e-3F,
-        "standing while snapped to LowCover mitigates NPC return-fire damage by half (4 HP)");
+              cover_world.player_armor() == 96U && cover_session.health.hitpoints == 100.0F,
+        "standing while snapped to LowCover mitigates NPC return-fire damage by half (4 armor)");
 
-    // 4. Player defeat at 0 HP triggers MissionGraphRuntime::NotifyPlayerDefeated().
+    // 4. Player defeat at 0 HP (with depleted armor) triggers MissionGraphRuntime::NotifyPlayerDefeated().
     TacticalMissionWorld defeat_world;
     defeat_world.BuildCollisionFromSpatialMeshes(floor_meshes);
     defeat_world.AddPatrolNpc({0.0F, 0.0F, kMissionPlayerColliderRadius},
@@ -986,10 +987,13 @@ void TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism()
 
     TacticalGameplaySession defeat_session;
     defeat_session.Initialize({16.0F, 0.0F, kMissionPlayerColliderRadius});
-    defeat_session.health = ApplyDamageToHealth(defeat_session.health, 92.0F);
-    Check(defeat_session.health.alive &&
+    TacticalWorldSnapshot depleted_armor_setup = defeat_world.CaptureCheckpoint(defeat_session);
+    depleted_armor_setup.player_armor = 0U;
+    depleted_armor_setup.health = ApplyDamageToHealth(depleted_armor_setup.health, 92.0F);
+    Check(defeat_world.RestoreCheckpoint(defeat_session, depleted_armor_setup) &&
+              defeat_world.player_armor() == 0U && defeat_session.health.alive &&
               std::fabs(defeat_session.health.hitpoints - 8.0F) <= 1.0e-3F,
-        "setup lowers player to 8 HP before lethal NPC return shot");
+        "setup depletes player armor to 0 and lowers HP to 8 before lethal NPC return shot");
 
     TacticalWorldStepResult lethal_step{};
     for (int i = 0; i < 25 && defeat_session.health.alive; ++i)
@@ -1134,8 +1138,8 @@ void TestPopCoverVolumesHitMarkersAndGroundSteps()
         }
     }
     Check(world.in_cover() && standing_box_shot.npc_fired && standing_box_shot.player_hit &&
-              std::fabs(session.health.hitpoints - 96.0F) <= 1.0e-3F,
-        "standing while snapped to PopCoverBox mitigates NPC return-fire damage by half (4 HP)");
+              world.player_armor() == 96U && session.health.hitpoints == 100.0F,
+        "standing while snapped to PopCoverBox mitigates NPC return-fire damage by half (4 armor)");
 
     // Restore PopCoverBox checkpoint and verify 20-step deterministic replay equivalence.
     auto run_box_replay =
@@ -1197,6 +1201,200 @@ void TestPopCoverVolumesHitMarkersAndGroundSteps()
               hit_lethal.player_eliminated_enemy && world.defeated_npc_count() == 1U,
         "lethal player shot sets both player_hit_enemy and player_eliminated_enemy");
 }
+
+void TestPlayerArmorAbsorptionPickupRefillDangerMeterAndCheckpoint()
+{
+    const std::array<SpatialMeshIR, 1U> floor_meshes{MakeArenaSpatialMesh(false, false)};
+
+    // 1. Armor absorption, partial-armor health overflow, and INV: pickup +35 armor refill.
+    omega::retail::PopGameObjectsIR pop{};
+    omega::retail::PopPlayerSpawn plr{};
+    plr.id = 1U;
+    plr.name = "ARMOR_SPAWN";
+    plr.position = Float3IR{.x = 12.0F, .y = 0.0F, .z = 2.0F};
+    pop.player_spawns.push_back(plr);
+    pop.plr_section_count = 1U;
+    pop.inventory_placements.push_back(omega::retail::PopInventoryPlacement{
+        .id = 501U,
+        .position = Float3IR{.x = 16.0F, .y = 0.0F, .z = kMissionPlayerColliderRadius},
+        .category_word = 1U,
+        .subtype_word = 1U,
+    });
+    pop.inventory_placements.push_back(omega::retail::PopInventoryPlacement{
+        .id = 502U,
+        .position = Float3IR{.x = 20.0F, .y = 0.0F, .z = kMissionPlayerColliderRadius},
+        .category_word = 1U,
+        .subtype_word = 2U,
+    });
+    pop.inv_section_count = 2U;
+
+    TacticalMissionWorld world;
+    TacticalGameplaySession session;
+    world.InitializeFromPop(pop, floor_meshes, Float3IR{}, session);
+    world.ClearNpcs();
+    world.AddPatrolNpc({0.0F, 0.0F, kMissionPlayerColliderRadius},
+        {0.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+
+    Check(world.player_armor() == 100U && world.player_armor_percent() == 100U &&
+              world.danger_level() == 0.0F,
+        "InitializeFromPop resets player armor to 100 and danger_level to 0.0");
+
+    // Partial armor (3U): an 8.0F return shot breaks remaining 3 armor and overflows 5.0F to HP.
+    TacticalWorldSnapshot low_armor_snap = world.CaptureCheckpoint(session);
+    low_armor_snap.player_armor = 3U;
+    low_armor_snap.danger_level = 0.25F;
+    Check(world.RestoreCheckpoint(session, low_armor_snap) && world.player_armor() == 3U &&
+              std::fabs(world.danger_level() - 0.25F) <= 1.0e-5F,
+        "RestoreCheckpoint accepts valid partial player_armor and danger_level");
+
+    TacticalWorldStepResult overflow_shot{};
+    for (int i = 0; i < 25; ++i)
+    {
+        const TacticalWorldStepResult step = world.StepWorld(
+            session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false);
+        if (step.player_hit)
+        {
+            overflow_shot = step;
+            break;
+        }
+    }
+    Check(overflow_shot.npc_fired && overflow_shot.player_hit && world.player_armor() == 0U &&
+              std::fabs(session.health.hitpoints - 95.0F) <= 1.0e-3F &&
+              world.danger_level() >= 0.99F,
+        "partial armor (3) absorbs 3 damage and overflows remaining 5 damage to player HP (100->95)");
+
+    // Fail-closed corrupt armor / danger_level snapshots leave live state untouched.
+    const TacticalWorldSnapshot valid_snap = world.CaptureCheckpoint(session);
+    TacticalWorldSnapshot bad_armor = valid_snap;
+    bad_armor.player_armor = 101U;
+    Check(!world.RestoreCheckpoint(session, bad_armor) &&
+              world.CaptureCheckpoint(session) == valid_snap,
+        "RestoreCheckpoint fails closed on player_armor > 100");
+
+    TacticalWorldSnapshot bad_danger_nan = valid_snap;
+    bad_danger_nan.danger_level = std::numeric_limits<float>::quiet_NaN();
+    Check(!world.RestoreCheckpoint(session, bad_danger_nan) &&
+              world.CaptureCheckpoint(session) == valid_snap,
+        "RestoreCheckpoint fails closed on NaN danger_level");
+
+    TacticalWorldSnapshot bad_danger_neg = valid_snap;
+    bad_danger_neg.danger_level = -0.05F;
+    Check(!world.RestoreCheckpoint(session, bad_danger_neg) &&
+              world.CaptureCheckpoint(session) == valid_snap,
+        "RestoreCheckpoint fails closed on negative danger_level");
+
+    TacticalWorldSnapshot bad_danger_high = valid_snap;
+    bad_danger_high.danger_level = 1.05F;
+    Check(!world.RestoreCheckpoint(session, bad_danger_high) &&
+              world.CaptureCheckpoint(session) == valid_snap,
+        "RestoreCheckpoint fails closed on danger_level > 1.0");
+
+    // INV: pickup replenishes armor by +35 (40 -> 75, then 75 -> 100 clamped).
+    world.ClearNpcs();
+    TacticalWorldSnapshot refill_start = world.CaptureCheckpoint(session);
+    refill_start.player_armor = 40U;
+    refill_start.character.position = {.x = 12.0F, .y = 0.0F, .z = kMissionPlayerColliderRadius};
+    Check(world.RestoreCheckpoint(session, refill_start) && world.player_armor() == 40U,
+        "setup sets player_armor to 40 before walking through INV: pickups");
+
+    bool hit_first_pickup = false;
+    for (int i = 0; i < 6 && !hit_first_pickup; ++i)
+    {
+        const TacticalWorldStepResult step = world.StepWorld(
+            session, TacticalStepInput{.move_right = 1.0F, .step_ms = 50U},
+            {1.0F, 0.0F, 0.0F}, false);
+        hit_first_pickup = step.pickup_collected;
+    }
+    Check(hit_first_pickup && world.collected_pickup_count() == 1U && world.player_armor() == 75U,
+        "collecting first INV: pickup replenishes player_armor by +35 (40 -> 75)");
+
+    bool hit_second_pickup = false;
+    for (int i = 0; i < 8 && !hit_second_pickup; ++i)
+    {
+        const TacticalWorldStepResult step = world.StepWorld(
+            session, TacticalStepInput{.move_right = 1.0F, .step_ms = 50U},
+            {1.0F, 0.0F, 0.0F}, false);
+        hit_second_pickup = step.pickup_collected;
+    }
+    Check(hit_second_pickup && world.collected_pickup_count() == 2U && world.player_armor() == 100U,
+        "collecting second INV: pickup clamps replenished player_armor at 100");
+
+    // 2. Danger meter escalation (0 -> 1.0 exposed), cover/wall decay (1.0 -> 0.55), and calm decay (-> 0.0).
+    const std::array<SpatialMeshIR, 1U> wall_meshes{MakeArenaSpatialMesh(true, false)};
+    TacticalMissionWorld danger_world;
+    danger_world.BuildCollisionFromSpatialMeshes(wall_meshes);
+    danger_world.AddPatrolNpc({45.0F, 24.0F, kMissionPlayerColliderRadius},
+        {35.0F, 24.0F, kMissionPlayerColliderRadius}, 100.0F);
+    TacticalGameplaySession danger_session;
+    danger_session.Initialize({30.0F, 24.0F, kMissionPlayerColliderRadius});
+
+    for (int i = 0; i < 8; ++i)
+    {
+        static_cast<void>(danger_world.StepWorld(
+            danger_session, TacticalStepInput{.step_ms = 50U}, {1.0F, 0.0F, 0.0F}, false));
+    }
+    Check(std::fabs(danger_world.danger_level() - 1.0F) <= 1.0e-3F,
+        "exposed direct threat ramps danger_level smoothly to 1.0");
+
+    // Duck behind solid BVH wall (x = 25, y in [-20, 20]): NPC still Chasing -> indirect target 0.55.
+    danger_session.character.position = {.x = 10.0F, .y = 0.0F, .z = kMissionPlayerColliderRadius};
+    for (int i = 0; i < 15; ++i)
+    {
+        static_cast<void>(danger_world.StepWorld(
+            danger_session, TacticalStepInput{.step_ms = 50U}, {1.0F, 0.0F, 0.0F}, false));
+    }
+    Check(std::fabs(danger_world.danger_level() - 0.55F) <= 1.0e-3F,
+        "breaking LOS behind cover decays danger_level smoothly from 1.0 down to 0.55");
+
+    // Wait out search timeout until Patrol + calm decay -> danger_level settles back to 0.0.
+    for (int i = 0; i < 160; ++i)
+    {
+        static_cast<void>(danger_world.StepWorld(
+            danger_session, TacticalStepInput{.step_ms = 50U}, {1.0F, 0.0F, 0.0F}, false));
+    }
+    Check(danger_world.max_npc_awareness() == MissionNpcAwareness::Hidden &&
+              danger_world.danger_level() == 0.0F,
+        "returning to Hidden patrol decays danger_level cleanly back to 0.0");
+
+    // 3. Bit-exact 20-step checkpoint replay with live player_armor and danger_level.
+    TacticalMissionWorld replay_world;
+    replay_world.BuildCollisionFromSpatialMeshes(floor_meshes);
+    replay_world.AddPatrolNpc({0.0F, 0.0F, kMissionPlayerColliderRadius},
+        {0.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+    TacticalGameplaySession replay_session;
+    replay_session.Initialize({16.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    TacticalWorldSnapshot replay_chk = replay_world.CaptureCheckpoint(replay_session);
+    replay_chk.player_armor = 12U;
+    replay_chk.danger_level = 0.35F;
+    Check(replay_world.RestoreCheckpoint(replay_session, replay_chk),
+        "RestoreCheckpoint prepares mid-armor/mid-danger replay checkpoint");
+
+    auto run_20_armor =
+        [&](std::vector<TacticalWorldStepResult>& out) -> TacticalWorldSnapshot
+    {
+        out.clear();
+        out.reserve(20U);
+        for (int i = 0; i < 20; ++i)
+        {
+            out.push_back(replay_world.StepWorld(
+                replay_session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false));
+        }
+        return replay_world.CaptureCheckpoint(replay_session);
+    };
+
+    std::vector<TacticalWorldStepResult> armor_run_a;
+    const TacticalWorldSnapshot armor_final_a = run_20_armor(armor_run_a);
+    Check(replay_world.RestoreCheckpoint(replay_session, replay_chk),
+        "RestoreCheckpoint reverts before armor/danger replay B");
+    std::vector<TacticalWorldStepResult> armor_run_b;
+    const TacticalWorldSnapshot armor_final_b = run_20_armor(armor_run_b);
+
+    Check(armor_run_a == armor_run_b && armor_final_a == armor_final_b &&
+              armor_final_a.player_armor < replay_chk.player_armor &&
+              armor_final_a.danger_level > replay_chk.danger_level,
+        "20-step armor and danger_level replay is bit-exact across capture/restore");
+}
 } // namespace
 
 int main()
@@ -1209,6 +1407,7 @@ int main()
     TestNpcAwarenessProgressionAndObjectiveTarget();
     TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism();
     TestPopCoverVolumesHitMarkersAndGroundSteps();
+    TestPlayerArmorAbsorptionPickupRefillDangerMeterAndCheckpoint();
 
     if (g_failures != 0)
     {

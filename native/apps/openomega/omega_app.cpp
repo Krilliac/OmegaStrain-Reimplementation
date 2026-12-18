@@ -4582,6 +4582,12 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
         for (std::uint32_t i = 0U; i < pickup_count; ++i)
             push_u8(snap.pickups[i].collected ? 1U : 0U);
 
+        // Optional tail extension (v1-compatible): player armor [0..100] + danger meter [0..1].
+        push_u32(std::min<std::uint32_t>(snap.player_armor, kMaxMissionPlayerArmor));
+        push_f32(std::isfinite(snap.danger_level)
+                     ? std::clamp(snap.danger_level, 0.0F, 1.0F)
+                     : 0.0F);
+
         if (out.size() > persistence::kMaxPcSaveCheckpointBlobBytes)
             return std::nullopt;
         return out;
@@ -4671,6 +4677,7 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
     static_cast<void>(in_cover);
     decoded.in_cover = false;
     decoded.active_cover_segment_index.reset();
+    decoded.active_pop_cover_box_index.reset();
 
     std::uint32_t active_slot = 0U;
     std::uint32_t item_count = 0U;
@@ -4742,9 +4749,71 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
         if (i < decoded.pickups.size())
             decoded.pickups[i].collected = (collected != 0U);
     }
+    if (cursor + 8U <= blob.size())
+    {
+        std::uint32_t saved_armor = kMaxMissionPlayerArmor;
+        float saved_danger = 0.0F;
+        if (!read_u32(saved_armor) || !read_f32(saved_danger))
+            return false;
+        if (saved_armor > kMaxMissionPlayerArmor || !std::isfinite(saved_danger) ||
+            saved_danger < 0.0F || saved_danger > 1.0F)
+        {
+            return false;
+        }
+        decoded.player_armor = saved_armor;
+        decoded.danger_level = saved_danger;
+    }
     if (cursor != blob.size())
         return false;
     snap = std::move(decoded);
+    return true;
+}
+
+[[nodiscard]] bool ProjectWorldPointToHud640x448(
+    const asset::SceneCameraIR& camera,
+    const asset::Float3IR& world_pos,
+    const bool apply_zup_orient,
+    std::uint32_t& out_x,
+    std::uint32_t& out_y) noexcept
+{
+    if (!std::isfinite(world_pos.x) || !std::isfinite(world_pos.y) ||
+        !std::isfinite(world_pos.z))
+    {
+        return false;
+    }
+    const asset::SceneCameraIR oriented =
+        apply_zup_orient ? OrientMountedZUpCamera(camera) : camera;
+    const auto clip = runtime::ComposeObjectToClip(oriented, asset::kIdentityMatrix4x4IR);
+    if (!clip)
+        return false;
+    const auto& m = clip->row_major;
+    const float cx = m[0U] * world_pos.x + m[1U] * world_pos.y + m[2U] * world_pos.z + m[3U];
+    const float cy = m[4U] * world_pos.x + m[5U] * world_pos.y + m[6U] * world_pos.z + m[7U];
+    const float cz = m[8U] * world_pos.x + m[9U] * world_pos.y + m[10U] * world_pos.z + m[11U];
+    const float cw = m[12U] * world_pos.x + m[13U] * world_pos.y + m[14U] * world_pos.z + m[15U];
+    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) ||
+        !std::isfinite(cw) || !(cw > 1.0e-4F))
+    {
+        return false;
+    }
+    const float ndc_x = cx / cw;
+    const float ndc_y = cy / cw;
+    const float ndc_z = cz / cw;
+    if (ndc_x < -1.0F || ndc_x > 1.0F || ndc_y < -1.0F || ndc_y > 1.0F ||
+        ndc_z < 0.0F || ndc_z > 1.0F)
+    {
+        return false;
+    }
+    const float sx = std::clamp(
+        (ndc_x * 0.5F + 0.5F) * static_cast<float>(kEnhancedHudWidth),
+        0.0F, static_cast<float>(kEnhancedHudWidth - 1U));
+    const float sy = std::clamp(
+        (0.5F - ndc_y * 0.5F) * static_cast<float>(kEnhancedHudHeight),
+        0.0F, static_cast<float>(kEnhancedHudHeight - 1U));
+    out_x = std::min<std::uint32_t>(
+        static_cast<std::uint32_t>(sx + 0.5F), kEnhancedHudWidth - 1U);
+    out_y = std::min<std::uint32_t>(
+        static_cast<std::uint32_t>(sy + 0.5F), kEnhancedHudHeight - 1U);
     return true;
 }
 
@@ -10668,6 +10737,10 @@ void OmegaApp::ReleaseDiagnosticScenePresentation() noexcept
     ClosePcControls();
     CloseMpLobby(true);
     CloseSaveSlotsPanel();
+    ClosePauseMenu();
+    ReleaseEnhancedTacticalHud();
+    if (telemetry_and_panel_state_ != nullptr)
+        telemetry_and_panel_state_->ps2_classic_enhanced_hud_enabled = false;
     ReleaseCaptionStrip();
     if (telemetry_and_panel_state_ != nullptr)
         telemetry_and_panel_state_->subtitle_queue.Clear();
@@ -13811,6 +13884,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         }
                         if (world_result.objective_advanced)
                         {
+                            objective_banner_remaining_seconds_ = 3.5F;
                             PushAccessibilityCaption(runtime::SubtitlePriority::Objective,
                                 "OBJ", "OBJECTIVE UPDATED");
                         }
@@ -13885,6 +13959,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         std::max(0.0F, muzzle_flash_remaining_seconds_ - dt_seconds);
                     hit_marker_remaining_seconds_ =
                         std::max(0.0F, hit_marker_remaining_seconds_ - dt_seconds);
+                    objective_banner_remaining_seconds_ =
+                        std::max(0.0F, objective_banner_remaining_seconds_ - dt_seconds);
                     {
                         std::size_t write_t = 0U;
                         for (std::size_t ti = 0U; ti < rt.tracer_count; ++ti)
@@ -13921,8 +13997,48 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     const bool player_crouching = tactical_input.crouch_held;
                     const bool player_aiming =
                         fired_this_step || tactical_input.fire_pressed ||
-                        input_snapshot.IsHeld(kSandboxAimAction);
+                        input_snapshot.IsHeld(kSandboxAimAction) || debug_target_held_;
                     rt.player_aiming = player_aiming;
+                    if (debug_target_held_ && rt.mission_world != nullptr)
+                    {
+                        const auto& npcs = rt.mission_world->npcs();
+                        const bool existing_alive =
+                            rt.locked_npc_index.has_value() &&
+                            *rt.locked_npc_index < npcs.size() &&
+                            npcs[*rt.locked_npc_index].health.alive;
+                        if (!existing_alive)
+                        {
+                            rt.locked_npc_index.reset();
+                            const float px = rt.session.character.position.x;
+                            const float py = rt.session.character.position.y;
+                            const float ax = rt.aim_forward[0U];
+                            const float ay = rt.aim_forward[1U];
+                            float best_score = 1.0e9F;
+                            constexpr float kMaxLockDistSq = 45.0F * 45.0F;
+                            for (std::size_t ni = 0U; ni < npcs.size(); ++ni)
+                            {
+                                if (!npcs[ni].health.alive)
+                                    continue;
+                                const float dx = npcs[ni].character.position.x - px;
+                                const float dy = npcs[ni].character.position.y - py;
+                                const float dist_sq = dx * dx + dy * dy;
+                                if (!(dist_sq <= kMaxLockDistSq))
+                                    continue;
+                                const float fwd_dot = dx * ax + dy * ay;
+                                const float penalty = fwd_dot >= 0.0F ? 0.0F : 10000.0F;
+                                const float score = dist_sq + penalty;
+                                if (score < best_score)
+                                {
+                                    best_score = score;
+                                    rt.locked_npc_index = ni;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        rt.locked_npc_index.reset();
+                    }
                     if (rt.iso_actor_bundle.has_value() && rt.iso_actor_gpu.valid() &&
                         host_ != nullptr)
                     {
@@ -14240,7 +14356,32 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             }
             if (input_snapshot.WasPressed(kToggleTelemetryHudAction))
             {
-                static_cast<void>(ToggleTelemetryHud());
+                if (textured_level_scene_active() &&
+                    graphics_settings_.preset != runtime::RenderingPreset::EnhancedPc &&
+                    telemetry_and_panel_state_ != nullptr)
+                {
+                    // Non-sandbox PS2 Classic F3 cycle:
+                    // Off -> Debug Telemetry Strip (preserves Wave 27 F3 assertions)
+                    //     -> Authentic Agency HUD -> Off.
+                    if (!telemetry_hud_enabled() &&
+                        !telemetry_and_panel_state_->ps2_classic_enhanced_hud_enabled)
+                    {
+                        static_cast<void>(ToggleTelemetryHud());
+                    }
+                    else if (telemetry_hud_enabled())
+                    {
+                        static_cast<void>(ToggleTelemetryHud());
+                        telemetry_and_panel_state_->ps2_classic_enhanced_hud_enabled = true;
+                    }
+                    else
+                    {
+                        telemetry_and_panel_state_->ps2_classic_enhanced_hud_enabled = false;
+                    }
+                }
+                else
+                {
+                    static_cast<void>(ToggleTelemetryHud());
+                }
                 if (diagnostic_scene_presentation_ != nullptr)
                     RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
                 RefreshEnhancedTacticalHud();
@@ -16538,16 +16679,22 @@ const runtime::RenderMeshDrawList& OmegaApp::CurrentFrontEndMeshDrawList() const
 {
     static const runtime::RenderMeshDrawList kEmpty{};
     if (telemetry_and_panel_state_ &&
-        (telemetry_and_panel_state_->pc_controls || telemetry_and_panel_state_->pc_mp_lobby ||
-         telemetry_and_panel_state_->pc_save_slots ||
-         telemetry_and_panel_state_->pc_pause_menu))
+        (telemetry_and_panel_state_->pc_controls || telemetry_and_panel_state_->pc_mp_lobby))
+    {
         return kEmpty;
+    }
     if (sandbox_3d_active() && diagnostic_scene_presentation_->sandbox->level_details_open)
         return kEmpty;
     // A live full-frame preview owns the complete presentation except on CreateAgent
-    // when the live 3D ISO turntable renders through the right-side 4-strip cutout.
+    // when the live 3D ISO turntable renders on top of the full-screen backdrop quad.
     if (RetailPreviewActive())
     {
+        if (telemetry_and_panel_state_ &&
+            (telemetry_and_panel_state_->pc_save_slots ||
+             telemetry_and_panel_state_->pc_pause_menu))
+        {
+            return kEmpty;
+        }
         if (CreateAgentTurntableActive())
             return telemetry_and_panel_state_->create_agent_turntable->mesh_draw_list;
         return kEmpty;
@@ -16566,11 +16713,6 @@ const runtime::RenderMeshDrawList& OmegaApp::CurrentFrontEndMeshDrawList() const
 
 runtime::RenderClearColorRgba8 OmegaApp::CurrentRenderClearColor() const noexcept
 {
-    if (CreateAgentTurntableActive())
-    {
-        return runtime::RenderClearColorRgba8{
-            .red = 8U, .green = 20U, .blue = 38U, .alpha = 255U};
-    }
     if (!RetailPreviewActive() &&
         front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
         (sandbox_3d_active() || canonical_level_viewer_active() ||
@@ -17021,6 +17163,12 @@ bool OmegaApp::CycleNonSandboxPopCameraPreset() noexcept
 
 runtime::RenderSceneAtmosphere OmegaApp::CurrentRenderAtmosphere() const noexcept
 {
+    if (CreateAgentTurntableActive())
+    {
+        runtime::RenderSceneAtmosphere atm{};
+        atm.alpha_cutout_threshold = 0.0F;
+        return atm;
+    }
     if (!RetailPreviewActive() &&
         front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
         diagnostic_scene_presentation_ != nullptr &&
@@ -17440,6 +17588,7 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
         runtime_state->available_level_codes = std::move(available_level_codes);
         runtime_state->level_switch_count = prior_switch_count;
         runtime_state->campaign_progress_saves = prior_campaign_saves;
+        objective_banner_remaining_seconds_ = 3.5F;
 
         // Build bounded heap-owned mission world (.COL SpatialBvh, .POP entities,
         // stealth cover segments, and 3-phase objective DAG).
@@ -17873,6 +18022,7 @@ void OmegaApp::InitializeCookedNonSandboxTacticalRuntime(
         runtime_state->uses_cooked_package = true;
         runtime_state->cooked_reload_count = prior_reload_count;
         runtime_state->campaign_progress_saves = prior_campaign_saves;
+        objective_banner_remaining_seconds_ = 3.5F;
 
         auto world = std::make_unique<TacticalMissionWorld>();
         if (!cooked_scene.spatial.terrain_cells.empty())
@@ -19037,6 +19187,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         std::max(0.0F, muzzle_flash_remaining_seconds_ - dt);
     hit_marker_remaining_seconds_ =
         std::max(0.0F, hit_marker_remaining_seconds_ - dt);
+    objective_banner_remaining_seconds_ =
+        std::max(0.0F, objective_banner_remaining_seconds_ - dt);
 
     Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
     if (sandbox.level_details_open)
@@ -23240,6 +23392,7 @@ bool OmegaApp::RefreshPcControls()
         .destination = {0U, 0U, edge, edge},
         .fit_mode = runtime::RenderTextureFitMode::Contain,
         .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+        .alpha_blend = true,
     }};
     auto draw_list = runtime::RenderDrawList::Create(commands);
     if (!draw_list)
@@ -23905,6 +24058,11 @@ void OmegaApp::ApplyGraphicsSettingsLive(
     const bool sky_disabled =
         graphics_settings_.enhanced_lighting && !next.enhanced_lighting;
     graphics_settings_ = next;
+    if (next.preset != runtime::RenderingPreset::EnhancedPc &&
+        telemetry_and_panel_state_ != nullptr)
+    {
+        telemetry_and_panel_state_->ps2_classic_enhanced_hud_enabled = false;
+    }
     try
     {
         if (pc_text_changed && RetailPreviewActive())
@@ -24252,6 +24410,7 @@ bool OmegaApp::RefreshPcMpLobby()
         .destination = {0U, 0U, edge, edge},
         .fit_mode = runtime::RenderTextureFitMode::Contain,
         .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+        .alpha_blend = true,
     }};
     auto list = runtime::RenderDrawList::Create(commands);
     if (!list)
@@ -25014,12 +25173,18 @@ bool OmegaApp::RefreshPcSaveSlotsPanel()
         return false;
     panel.texture = *uploaded;
     constexpr auto edge = runtime::kNormalizedRenderExtent;
+    const bool over_live_3d =
+        !RetailPreviewActive() &&
+        front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
+        (textured_level_scene_active() || sandbox_3d_active());
     const std::array commands{runtime::RenderTextureBlitCommand{
         .texture = panel.texture,
         .source = {0U, 0U, edge, edge},
         .destination = {0U, 0U, edge, edge},
         .fit_mode = runtime::RenderTextureFitMode::Contain,
-        .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+        .filter_mode = over_live_3d ? runtime::RenderTextureFilterMode::Linear
+                                    : runtime::RenderTextureFilterMode::Nearest,
+        .alpha_blend = true,
     }};
     auto list = runtime::RenderDrawList::Create(commands);
     if (!list)
@@ -25723,6 +25888,40 @@ std::uint32_t OmegaApp::NonSandboxFootstepsPlayed() const noexcept
     return diagnostic_scene_presentation_->tactical_runtime->footsteps_played;
 }
 
+std::uint32_t OmegaApp::NonSandboxPlayerArmorPercent() const noexcept
+{
+    if (!textured_level_scene_active() ||
+        diagnostic_scene_presentation_->tactical_runtime == nullptr ||
+        diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+    {
+        return 0U;
+    }
+    return diagnostic_scene_presentation_->tactical_runtime->mission_world->player_armor_percent();
+}
+
+float OmegaApp::NonSandboxDangerLevel() const noexcept
+{
+    if (!textured_level_scene_active() ||
+        diagnostic_scene_presentation_->tactical_runtime == nullptr ||
+        diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+    {
+        return 0.0F;
+    }
+    return diagnostic_scene_presentation_->tactical_runtime->mission_world->danger_level();
+}
+
+std::optional<std::vector<std::byte>> OmegaApp::EncodeTacticalWorldSnapshotBlobForTest(
+    const TacticalWorldSnapshot& snap) noexcept
+{
+    return EncodeTacticalWorldSnapshotBlob(snap);
+}
+
+bool OmegaApp::ApplyTacticalWorldSnapshotBlobForTest(
+    const std::span<const std::byte> blob, TacticalWorldSnapshot& snap) noexcept
+{
+    return ApplyTacticalWorldSnapshotBlob(blob, snap);
+}
+
 std::size_t OmegaApp::LoadedPlayerWeaponCount() const noexcept
 {
     return diagnostic_scene_presentation_ != nullptr
@@ -25742,8 +25941,8 @@ bool OmegaApp::CreateAgentTurntableActive() const noexcept
 {
     return telemetry_and_panel_state_ != nullptr &&
         telemetry_and_panel_state_->create_agent_turntable != nullptr &&
+        telemetry_and_panel_state_->create_agent_turntable->backdrop_mesh.valid() &&
         telemetry_and_panel_state_->create_agent_turntable->actor_gpu.valid() &&
-        !telemetry_and_panel_state_->create_agent_turntable->border_draw_list.empty() &&
         !telemetry_and_panel_state_->create_agent_turntable->mesh_draw_list.empty();
 }
 
@@ -26345,6 +26544,18 @@ void OmegaApp::ReleaseCreateAgentTurntable() noexcept
     state->border_draw_list = {};
     state->mesh_draw_list = {};
     ReleaseIsoActorGpu(host_.get(), state->actor_gpu);
+    const runtime::RenderMeshHandle backdrop = state->backdrop_mesh;
+    state->backdrop_mesh = {};
+    if (host_ != nullptr && backdrop.valid())
+    {
+        try
+        {
+            static_cast<void>(host_->ReleaseRenderMesh(backdrop));
+        }
+        catch (...)
+        {
+        }
+    }
 }
 
 void OmegaApp::UpdateCreateAgentTurntable(
@@ -26365,6 +26576,43 @@ void OmegaApp::UpdateCreateAgentTurntable(
         auto& slot = telemetry_and_panel_state_->create_agent_turntable;
         if (!slot)
             slot = std::make_unique<CreateAgentTurntableState>();
+
+        if (!slot->backdrop_mesh.valid())
+        {
+            constexpr std::array<asset::Float3IR, 4U> kBackdropPositions{{
+                {.x = -1.0F, .y = 1.0F, .z = 0.999F},
+                {.x = 1.0F, .y = 1.0F, .z = 0.999F},
+                {.x = 1.0F, .y = -1.0F, .z = 0.999F},
+                {.x = -1.0F, .y = -1.0F, .z = 0.999F},
+            }};
+            constexpr std::array<std::array<float, 2U>, 4U> kBackdropUvs{{
+                {0.0F, 0.0F},
+                {1.0F, 0.0F},
+                {1.0F, 1.0F},
+                {0.0F, 1.0F},
+            }};
+            constexpr std::array<asset::Float3IR, 4U> kBackdropColors{{
+                {.x = 1.0F, .y = 1.0F, .z = 1.0F},
+                {.x = 1.0F, .y = 1.0F, .z = 1.0F},
+                {.x = 1.0F, .y = 1.0F, .z = 1.0F},
+                {.x = 1.0F, .y = 1.0F, .z = 1.0F},
+            }};
+            constexpr std::array<std::uint32_t, 6U> kBackdropIndices{{0U, 2U, 1U, 0U, 3U, 2U}};
+            auto uploaded_backdrop = host_->UploadRenderMesh(
+                runtime::RenderMeshUploadView{
+                    .positions = kBackdropPositions,
+                    .triangle_indices = kBackdropIndices,
+                    .uvs = kBackdropUvs,
+                    .vertex_colors = kBackdropColors,
+                },
+                TexturedMeshLighting::VertexOnly);
+            if (!uploaded_backdrop)
+            {
+                ReleaseCreateAgentTurntable();
+                return;
+            }
+            slot->backdrop_mesh = *uploaded_backdrop;
+        }
 
         if (!slot->actor_gpu.valid() || slot->loaded_variant != active_agent_variant_index_)
         {
@@ -26423,38 +26671,9 @@ void OmegaApp::UpdateCreateAgentTurntable(
         slot->yaw_radians += safe_dt * 0.65F + SanitizeFiniteOrZero(manual_yaw_delta);
         slot->anim_time += safe_dt;
 
-        // 4 non-overlapping Q16 border strips around CreateAgent's right-side spotlight
-        // window [340..596] x [64..352] in 640x448 screen space.
-        constexpr std::uint32_t kFull = runtime::kNormalizedRenderExtent;
-        constexpr std::uint32_t kLeft = 34816U;
-        constexpr std::uint32_t kRight = 61030U;
-        constexpr std::uint32_t kTop = 9362U;
-        constexpr std::uint32_t kBottom = 51492U;
-        auto make_strip = [&](const std::uint32_t l, const std::uint32_t t,
-                              const std::uint32_t r, const std::uint32_t b) {
-            return runtime::RenderTextureBlitCommand{
-                .texture = retail_front_end_texture_,
-                .source = {.left = l, .top = t, .right = r, .bottom = b},
-                .destination = {.left = l, .top = t, .right = r, .bottom = b},
-                .fit_mode = runtime::RenderTextureFitMode::Stretch,
-                .filter_mode = runtime::RenderTextureFilterMode::Nearest,
-            };
-        };
-        const std::array<runtime::RenderTextureBlitCommand, 4U> strips{{
-            make_strip(0U, 0U, kFull, kTop),
-            make_strip(0U, kBottom, kFull, kFull),
-            make_strip(0U, kTop, kLeft, kBottom),
-            make_strip(kRight, kTop, kFull, kBottom),
-        }};
-        auto border_list = runtime::RenderDrawList::Create(strips);
-        if (!border_list)
-        {
-            ReleaseCreateAgentTurntable();
-            return;
-        }
-
-        // Project the upright 5.26-unit agent cleanly into NDC subrect [340..596] x [64..352].
-        const auto proj = runtime::PerspectiveProjection(0.72F, 256.0F / 288.0F, 0.25F, 80.0F);
+        // Project the upright 5.26-unit agent seamlessly into CreateAgent's right-hand
+        // spotlight above the full-screen retail backdrop quad (z = 0.999).
+        const auto proj = runtime::PerspectiveProjection(0.72F, 256.0F / 288.0F, 0.5F, 40.0F);
         const auto view = runtime::LookAtViewMatrix(
             asset::Float3IR{.x = 0.0F, .y = -9.2F, .z = 3.0F},
             asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 2.65F},
@@ -26466,10 +26685,10 @@ void OmegaApp::UpdateCreateAgentTurntable(
         }
         asset::SceneCameraIR cam{.world_to_view = *view, .view_to_clip = *proj};
         cam = OrientMountedZUpCamera(cam);
-        constexpr float kSx = 0.40F;
-        constexpr float kCx = 0.4625F;
-        constexpr float kSy = 0.642857F;
-        constexpr float kCy = 0.071429F;
+        constexpr float kSx = 0.38F;
+        constexpr float kCx = 0.455F;
+        constexpr float kSy = 0.68F;
+        constexpr float kCy = 0.05F;
         for (std::size_t col = 0U; col < 4U; ++col)
         {
             const float w = cam.view_to_clip.row_major[12U + col];
@@ -26486,7 +26705,16 @@ void OmegaApp::UpdateCreateAgentTurntable(
             return;
         }
         std::vector<runtime::RenderMeshDrawCommand> cmds;
-        cmds.reserve(slot->actor_gpu.parts.size());
+        cmds.reserve(1U + slot->actor_gpu.parts.size());
+        cmds.push_back(runtime::RenderMeshDrawCommand{
+            .mesh = slot->backdrop_mesh,
+            .object_to_clip = asset::kIdentityMatrix4x4IR,
+            .color = runtime::RenderMeshColorRgba8{255U, 255U, 255U, 255U},
+            .raster_mode = runtime::RenderMeshRasterMode::Fill,
+            .texture = retail_front_end_texture_,
+            .address_mode = runtime::RenderMeshAddressMode::Clamp,
+            .fog_enabled = false,
+        });
         for (const UploadedIsoActorPart& part : slot->actor_gpu.parts)
         {
             if (!part.mesh.valid())
@@ -26511,7 +26739,7 @@ void OmegaApp::UpdateCreateAgentTurntable(
             ReleaseCreateAgentTurntable();
             return;
         }
-        slot->border_draw_list = std::move(*border_list);
+        slot->border_draw_list = {};
         slot->mesh_draw_list = std::move(*mesh_list);
     }
     catch (...)
@@ -26956,12 +27184,18 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             return false;
         panel.texture = *uploaded;
         constexpr auto edge = runtime::kNormalizedRenderExtent;
+        const bool over_live_3d =
+            !RetailPreviewActive() &&
+            front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
+            (textured_level_scene_active() || sandbox_3d_active());
         const std::array commands{runtime::RenderTextureBlitCommand{
             .texture = panel.texture,
             .source = {0U, 0U, edge, edge},
             .destination = {0U, 0U, edge, edge},
             .fit_mode = runtime::RenderTextureFitMode::Contain,
-            .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+            .filter_mode = over_live_3d ? runtime::RenderTextureFilterMode::Linear
+                                        : runtime::RenderTextureFilterMode::Nearest,
+            .alpha_blend = true,
         }};
         auto list = runtime::RenderDrawList::Create(commands);
         if (!list)
@@ -27171,8 +27405,11 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
         textured_level_scene_active() &&
         diagnostic_scene_presentation_->tactical_runtime != nullptr &&
         !diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open;
+    const bool hud_requested =
+        graphics_settings_.preset == runtime::RenderingPreset::EnhancedPc ||
+        (non_sandbox_live && telemetry_and_panel_state_->ps2_classic_enhanced_hud_enabled);
     const bool should_show =
-        graphics_settings_.preset == runtime::RenderingPreset::EnhancedPc &&
+        hud_requested &&
         !RetailPreviewActive() &&
         front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
         !telemetry_hud_enabled() &&
@@ -27189,8 +27426,10 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
         EnhancedTacticalHudData data{};
         data.flashlight_on = flashlight_enabled_;
         data.hit_marker_active = hit_marker_remaining_seconds_ > 0.0F;
+        data.objective_banner_active = objective_banner_remaining_seconds_ > 0.0F;
         data.high_contrast = accessibility_settings_.high_contrast_hud;
-        data.enhanced_preset = true;
+        data.enhanced_preset =
+            graphics_settings_.preset == runtime::RenderingPreset::EnhancedPc;
 
         std::string level_code_storage;
         auto slot_to_index_and_label =
@@ -27214,6 +27453,17 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                 }
             };
 
+        constexpr float kPi = 3.14159265358979323846F;
+        auto normalize_angle = [](float angle) noexcept -> float {
+            if (!std::isfinite(angle))
+                return 0.0F;
+            while (angle > kPi)
+                angle -= 2.0F * kPi;
+            while (angle < -kPi)
+                angle += 2.0F * kPi;
+            return angle;
+        };
+
         if (non_sandbox_live)
         {
             const auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
@@ -27223,14 +27473,27 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                 ? std::clamp(rt.session.health.hitpoints, 0.0F, 100.0F)
                 : 0.0F;
             data.health_percent = static_cast<std::uint32_t>(hp_clamped + 0.5F);
+            data.aiming = rt.player_aiming;
             slot_to_index_and_label(rt.session.loadout.active_slot, data.weapon_slot, data.weapon_label);
             if (const auto item = gameplay::GetActiveItem(rt.session.loadout))
             {
                 data.ammo_in_mag = item->magazine_ammo;
                 data.ammo_reserve = item->reserve_ammo;
             }
+            const float aim_len = std::hypot(rt.aim_forward[0U], rt.aim_forward[1U]);
+            const float sin_y = (std::isfinite(aim_len) && aim_len > 1.0e-4F)
+                ? (rt.aim_forward[0U] / aim_len)
+                : 0.0F;
+            const float cos_y = (std::isfinite(aim_len) && aim_len > 1.0e-4F)
+                ? (rt.aim_forward[1U] / aim_len)
+                : 1.0F;
+            const float player_yaw = std::atan2(sin_y, cos_y);
+            const float px = rt.session.character.position.x;
+            const float py = rt.session.character.position.y;
             if (rt.mission_world != nullptr)
             {
+                data.armor_percent = rt.mission_world->player_armor_percent();
+                data.danger_level = rt.mission_world->danger_level();
                 data.in_cover = rt.mission_world->in_cover();
                 switch (rt.mission_world->max_npc_awareness())
                 {
@@ -27245,11 +27508,11 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     static_cast<std::uint32_t>(rt.mission_world->total_objective_count());
                 if (const auto target = rt.mission_world->active_objective_target())
                 {
-                    const float dx = target->x - rt.session.character.position.x;
-                    const float dy = target->y - rt.session.character.position.y;
+                    const float dx = target->x - px;
+                    const float dy = target->y - py;
                     const float dist = std::hypot(dx, dy);
-                    const float forward_dot = dx * rt.aim_forward[0U] + dy * rt.aim_forward[1U];
-                    const float right_dot = dx * rt.aim_forward[1U] - dy * rt.aim_forward[0U];
+                    const float forward_dot = dx * sin_y + dy * cos_y;
+                    const float right_dot = dx * cos_y - dy * sin_y;
                     char arrow = '^';
                     if (std::fabs(right_dot) > std::fabs(forward_dot))
                         arrow = right_dot >= 0.0F ? '>' : '<';
@@ -27259,6 +27522,83 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     data.objective_distance_meters = static_cast<std::uint32_t>(
                         std::clamp(dist + 0.5F, 0.0F, 9999.0F));
                     data.objective_bearing_arrow = arrow;
+                    data.objective_bearing_radians =
+                        normalize_angle(std::atan2(dx, dy) - player_yaw);
+                }
+
+                // Populate up to 16 rotating tactical radar blips (live NPCs then pickups).
+                for (const MissionNpcEntry& n : rt.mission_world->npcs())
+                {
+                    if (data.radar_blip_count >= data.radar_blips.size())
+                        break;
+                    if (!n.health.alive)
+                        continue;
+                    const float dx = n.character.position.x - px;
+                    const float dy = n.character.position.y - py;
+                    if (!std::isfinite(dx) || !std::isfinite(dy))
+                        continue;
+                    std::uint8_t kind = 0U;
+                    if (n.ai.state == gameplay::NpcState::Alerted ||
+                        n.ai.state == gameplay::NpcState::Chasing)
+                    {
+                        kind = 2U;
+                    }
+                    else if (n.ai.state == gameplay::NpcState::Searching)
+                    {
+                        kind = 1U;
+                    }
+                    data.radar_blips[data.radar_blip_count++] = EnhancedHudRadarBlip{
+                        .right_meters = dx * cos_y - dy * sin_y,
+                        .forward_meters = dx * sin_y + dy * cos_y,
+                        .kind = kind,
+                    };
+                }
+                for (const MissionPickupState& p : rt.mission_world->pickups())
+                {
+                    if (data.radar_blip_count >= data.radar_blips.size())
+                        break;
+                    if (p.collected)
+                        continue;
+                    const float dx = p.position.x - px;
+                    const float dy = p.position.y - py;
+                    if (!std::isfinite(dx) || !std::isfinite(dy))
+                        continue;
+                    data.radar_blips[data.radar_blip_count++] = EnhancedHudRadarBlip{
+                        .right_meters = dx * cos_y - dy * sin_y,
+                        .forward_meters = dx * sin_y + dy * cos_y,
+                        .kind = 3U,
+                    };
+                }
+
+                // Project locked NPC chest to 640x448 screen space when T target-lock is active.
+                if (rt.locked_npc_index.has_value() &&
+                    *rt.locked_npc_index < rt.mission_world->npcs().size())
+                {
+                    const MissionNpcEntry& locked_npc =
+                        rt.mission_world->npcs()[*rt.locked_npc_index];
+                    if (locked_npc.health.alive)
+                    {
+                        const asset::Float3IR chest{
+                            .x = locked_npc.character.position.x,
+                            .y = locked_npc.character.position.y,
+                            .z = locked_npc.character.position.z + 2.4F,
+                        };
+                        std::uint32_t lx = 320U;
+                        std::uint32_t ly = 224U;
+                        if (ProjectWorldPointToHud640x448(
+                                diagnostic_scene_presentation_->camera, chest,
+                                /*apply_zup_orient=*/true, lx, ly))
+                        {
+                            data.target_locked = true;
+                            data.target_lock_x = lx;
+                            data.target_lock_y = ly;
+                            const float npc_hp = std::isfinite(locked_npc.health.hitpoints)
+                                ? std::clamp(locked_npc.health.hitpoints, 0.0F, 100.0F)
+                                : 0.0F;
+                            data.target_health_percent =
+                                static_cast<std::uint32_t>(npc_hp + 0.5F);
+                        }
+                    }
                 }
             }
         }
@@ -27271,6 +27611,7 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                 ? std::clamp(sb.player_health.hitpoints, 0.0F, 100.0F)
                 : 0.0F;
             data.health_percent = static_cast<std::uint32_t>(hp_clamped + 0.5F);
+            data.armor_percent = 100U;
             slot_to_index_and_label(sb.loadout.active_slot, data.weapon_slot, data.weapon_label);
             if (const auto item = gameplay::GetActiveItem(sb.loadout))
             {
@@ -27279,18 +27620,76 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             }
             data.in_cover = sb.player_in_cover;
             data.aiming = sb.player_aiming;
+            const asset::Float3IR fwd = SandboxPlayerForward(sb.player_yaw);
+            const float sin_y = fwd.x;
+            const float cos_y = fwd.y;
+            const float px = sb.player_state.position.x;
+            const float py = sb.player_state.position.y;
+            std::optional<std::size_t> best_lock_idx;
+            float best_lock_dist_sq = 45.0F * 45.0F;
             for (std::uint32_t i = 0U; i < sb.npc_count; ++i)
             {
                 if (!sb.npcs[i].health.alive)
                     continue;
+                std::uint8_t kind = 0U;
                 if (sb.npcs[i].awareness.state == gameplay::NpcState::Alerted ||
                     sb.npcs[i].awareness.state == gameplay::NpcState::Chasing)
                 {
                     data.awareness_level = 2U;
-                    break;
+                    kind = 2U;
                 }
-                if (sb.npcs[i].awareness.state == gameplay::NpcState::Searching)
+                else if (sb.npcs[i].awareness.state == gameplay::NpcState::Searching)
+                {
                     data.awareness_level = std::max<std::uint8_t>(data.awareness_level, 1U);
+                    kind = 1U;
+                }
+                const float dx = sb.npcs[i].character.position.x - px;
+                const float dy = sb.npcs[i].character.position.y - py;
+                if (std::isfinite(dx) && std::isfinite(dy))
+                {
+                    const float right_m = dx * cos_y - dy * sin_y;
+                    const float fwd_m = dx * sin_y + dy * cos_y;
+                    if (data.radar_blip_count < data.radar_blips.size())
+                    {
+                        data.radar_blips[data.radar_blip_count++] = EnhancedHudRadarBlip{
+                            .right_meters = right_m,
+                            .forward_meters = fwd_m,
+                            .kind = kind,
+                        };
+                    }
+                    const float dist_sq = dx * dx + dy * dy;
+                    if (fwd_m > 0.0F && dist_sq < best_lock_dist_sq)
+                    {
+                        best_lock_dist_sq = dist_sq;
+                        best_lock_idx = i;
+                    }
+                }
+            }
+            data.danger_level = (data.awareness_level == 2U)
+                ? 0.85F
+                : ((data.awareness_level == 1U) ? 0.45F : 0.0F);
+            if ((sb.player_aiming || debug_target_held_) && best_lock_idx.has_value())
+            {
+                const auto& locked_npc = sb.npcs[*best_lock_idx];
+                const asset::Float3IR chest{
+                    .x = locked_npc.character.position.x,
+                    .y = locked_npc.character.position.y,
+                    .z = locked_npc.character.position.z + 2.4F,
+                };
+                std::uint32_t lx = 320U;
+                std::uint32_t ly = 224U;
+                if (ProjectWorldPointToHud640x448(
+                        diagnostic_scene_presentation_->camera, chest,
+                        /*apply_zup_orient=*/false, lx, ly))
+                {
+                    data.target_locked = true;
+                    data.target_lock_x = lx;
+                    data.target_lock_y = ly;
+                    const float npc_hp = std::isfinite(locked_npc.health.hitpoints)
+                        ? std::clamp(locked_npc.health.hitpoints, 0.0F, 100.0F)
+                        : 0.0F;
+                    data.target_health_percent = static_cast<std::uint32_t>(npc_hp + 0.5F);
+                }
             }
             if (sb.mission_graph)
             {
@@ -27310,6 +27709,11 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
         for (const char ch : data.level_code)
             mix(static_cast<std::uint8_t>(ch));
         mix(data.health_percent);
+        mix(data.armor_percent);
+        const float clamped_danger = std::isfinite(data.danger_level)
+            ? std::clamp(data.danger_level, 0.0F, 1.0F)
+            : 0.0F;
+        mix(static_cast<std::uint64_t>(clamped_danger * 100.0F + 0.5F));
         mix(data.ammo_in_mag);
         mix(data.ammo_reserve);
         mix(data.weapon_slot);
@@ -27317,13 +27721,39 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
         mix(data.objectives_total);
         mix(data.objective_distance_meters);
         mix(static_cast<std::uint8_t>(data.objective_bearing_arrow));
+        const float clamped_bearing = std::isfinite(data.objective_bearing_radians)
+            ? std::clamp(data.objective_bearing_radians, -kPi, kPi)
+            : 0.0F;
+        mix(static_cast<std::uint64_t>(
+            static_cast<std::int64_t>(clamped_bearing * 64.0F) + 512));
         mix(static_cast<std::uint64_t>(data.has_objective_target ? 1U : 0U) |
             (static_cast<std::uint64_t>(data.awareness_level) << 2U) |
             (static_cast<std::uint64_t>(data.in_cover ? 1U : 0U) << 5U) |
             (static_cast<std::uint64_t>(data.flashlight_on ? 1U : 0U) << 6U) |
             (static_cast<std::uint64_t>(data.aiming ? 1U : 0U) << 7U) |
             (static_cast<std::uint64_t>(data.hit_marker_active ? 1U : 0U) << 8U) |
-            (static_cast<std::uint64_t>(data.high_contrast ? 1U : 0U) << 9U));
+            (static_cast<std::uint64_t>(data.high_contrast ? 1U : 0U) << 9U) |
+            (static_cast<std::uint64_t>(data.objective_banner_active ? 1U : 0U) << 10U) |
+            (static_cast<std::uint64_t>(data.enhanced_preset ? 1U : 0U) << 11U) |
+            (static_cast<std::uint64_t>(data.target_locked ? 1U : 0U) << 12U));
+        if (data.target_locked)
+        {
+            mix(data.target_lock_x);
+            mix(data.target_lock_y);
+            mix(data.target_health_percent);
+        }
+        mix(data.radar_blip_count);
+        for (std::size_t bi = 0U; bi < data.radar_blip_count; ++bi)
+        {
+            const auto& b = data.radar_blips[bi];
+            const auto rq = static_cast<std::int64_t>(
+                std::clamp(b.right_meters, -100.0F, 100.0F) * 4.0F);
+            const auto fq = static_cast<std::int64_t>(
+                std::clamp(b.forward_meters, -100.0F, 100.0F) * 4.0F);
+            mix(static_cast<std::uint64_t>(rq + 1024));
+            mix(static_cast<std::uint64_t>(fq + 1024));
+            mix(b.kind);
+        }
 
         auto& slot = telemetry_and_panel_state_->enhanced_hud;
         if (!slot)
@@ -27364,26 +27794,17 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                 return;
             }
             slot->texture = *uploaded;
-            constexpr std::uint64_t kQ16 = runtime::kNormalizedRenderExtent;
-            auto to_q16 = [](const std::uint32_t px, const std::uint32_t dim) noexcept -> std::uint32_t {
-                return static_cast<std::uint32_t>((static_cast<std::uint64_t>(px) * kQ16) / dim);
-            };
-            std::array<runtime::RenderTextureBlitCommand, kEnhancedHudSubRectCount> blits{};
-            for (std::size_t i = 0U; i < kEnhancedHudSubRectCount; ++i)
-            {
-                const EnhancedHudSubRect& r = kEnhancedHudSubRects[i];
-                const std::uint32_t l = to_q16(r.x, kEnhancedHudWidth);
-                const std::uint32_t t = to_q16(r.y, kEnhancedHudHeight);
-                const std::uint32_t ri = to_q16(r.x + r.width, kEnhancedHudWidth);
-                const std::uint32_t b = to_q16(r.y + r.height, kEnhancedHudHeight);
-                blits[i] = runtime::RenderTextureBlitCommand{
+            constexpr std::uint32_t kFull = runtime::kNormalizedRenderExtent;
+            const std::array<runtime::RenderTextureBlitCommand, 1U> blits{{
+                runtime::RenderTextureBlitCommand{
                     .texture = slot->texture,
-                    .source = {.left = l, .top = t, .right = ri, .bottom = b},
-                    .destination = {.left = l, .top = t, .right = ri, .bottom = b},
+                    .source = {.left = 0U, .top = 0U, .right = kFull, .bottom = kFull},
+                    .destination = {.left = 0U, .top = 0U, .right = kFull, .bottom = kFull},
                     .fit_mode = runtime::RenderTextureFitMode::Stretch,
-                    .filter_mode = runtime::RenderTextureFilterMode::Nearest,
-                };
-            }
+                    .filter_mode = runtime::RenderTextureFilterMode::Linear,
+                    .alpha_blend = true,
+                },
+            }};
             auto list = runtime::RenderDrawList::Create(blits);
             if (!list)
             {

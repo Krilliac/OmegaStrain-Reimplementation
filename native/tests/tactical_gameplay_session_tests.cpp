@@ -366,12 +366,13 @@ void TestRecordMissionCompletionPersistence()
 void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
 {
     TacticalMissionWorld world;
-    // Empty world has Hidden awareness, zero counts, and no objective target.
+    // Empty world has Hidden awareness, zero counts, full armor, zero danger, and no objective target.
     Check(world.max_npc_awareness() == MissionNpcAwareness::Hidden &&
               world.collected_pickup_count() == 0U && world.defeated_npc_count() == 0U &&
-              world.pop_cover_box_count() == 0U &&
+              world.pop_cover_box_count() == 0U && world.player_armor() == 100U &&
+              world.player_armor_percent() == 100U && world.danger_level() == 0.0F &&
               !world.active_objective_target().has_value(),
-        "empty TacticalMissionWorld reports Hidden awareness, zero counts, and nullopt target");
+        "empty TacticalMissionWorld reports Hidden awareness, full armor, zero danger, zero counts, and nullopt target");
 
     // Stationary hostile at origin facing +X toward player at x = 16.
     world.AddPatrolNpc({0.0F, 0.0F, kMissionPlayerColliderRadius},
@@ -386,22 +387,44 @@ void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
     Check(obj_target.has_value() && std::fabs(obj_target->x - 50.0F) <= 1.0e-3F,
         "active_objective_target returns initial Infiltrate waypoint before combat");
 
-    // Let hostile spot player and land one return-fire shot (-8 HP -> 92 HP).
-    TacticalWorldStepResult hit_step{};
+    // First return-fire shot is absorbed by player armor (100 -> 92) and escalates danger_level.
+    TacticalWorldStepResult armored_hit_step{};
     for (int i = 0; i < 25; ++i)
     {
         const TacticalWorldStepResult step = world.StepWorld(
             session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false);
         if (step.player_hit)
         {
-            hit_step = step;
+            armored_hit_step = step;
             break;
         }
     }
-    Check(hit_step.npc_fired && hit_step.player_hit &&
+    Check(armored_hit_step.npc_fired && armored_hit_step.player_hit &&
               world.max_npc_awareness() == MissionNpcAwareness::Alert &&
+              world.player_armor() == 92U && session.health.hitpoints == kTacticalMaxHitpoints &&
+              world.danger_level() >= 0.99F,
+        "first hostile return shot depletes 8 player armor while keeping HP intact and raising danger");
+
+    // Deplete armor to 0 and take one unarmored hit (-8 HP -> 92 HP), then heal with medkit gadget.
+    omega::app::TacticalWorldSnapshot unarmored_snap = world.CaptureCheckpoint(session);
+    unarmored_snap.player_armor = 0U;
+    Check(world.RestoreCheckpoint(session, unarmored_snap) && world.player_armor() == 0U,
+        "deplete player armor to 0 before unarmored return-fire hit");
+
+    TacticalWorldStepResult unarmored_hit_step{};
+    for (int i = 0; i < 25; ++i)
+    {
+        const TacticalWorldStepResult step = world.StepWorld(
+            session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false);
+        if (step.player_hit)
+        {
+            unarmored_hit_step = step;
+            break;
+        }
+    }
+    Check(unarmored_hit_step.npc_fired && unarmored_hit_step.player_hit &&
               std::fabs(session.health.hitpoints - 92.0F) <= 1.0e-3F,
-        "session loses 8 HP to alerted hostile return fire");
+        "unarmored session loses 8 HP to alerted hostile return fire");
 
     // Use medkit gadget to recover back to full health, then neutralize the hostile.
     const TacticalWorldStepResult heal_step = world.StepWorld(
@@ -433,6 +456,14 @@ void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
               world.defeated_npc_count() == 1U && world.live_npc_count() == 0U &&
               world.max_npc_awareness() == MissionNpcAwareness::Hidden,
         "neutralizing hostile reports hit/elimination flags, increments defeated_npc_count, and drops awareness to Hidden");
+
+    for (int i = 0; i < 20; ++i)
+    {
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false));
+    }
+    Check(world.danger_level() == 0.0F,
+        "danger_level decays cleanly to 0.0 after all hostiles are neutralized");
 }
 } // namespace
 

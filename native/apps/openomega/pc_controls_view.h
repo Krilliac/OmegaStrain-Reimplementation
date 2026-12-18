@@ -1,6 +1,7 @@
 #pragma once
 
 #include "briefing_controls_panel.h"
+#include "ipca_ui_theme.h"
 #include "omega/runtime/runtime_settings.h"
 
 #include <algorithm>
@@ -459,11 +460,9 @@ void Text(const std::span<std::byte> pixels, const std::string_view text,
     return {};
 }
 
-// Main-thread, allocation-free RGBA8 panel. Only the first 640x448 pixels are
-// written. Selected is an index into kPcControlsActions, with outliers clamped.
-// Glyph supplies seven rows of five-bit uppercase glyphs. Status is caller-owned.
-// Secondary selects the displayed and edited binding slot. Pad-enabled adds
-// browsing and capture guidance; supported device tokens come from the profile.
+// Main-thread, allocation-free opaque 640x448 RGBA8 IPCA Agency controls & graphics panel.
+// Preserves exact hitboxes, full opacity (alpha=255), trailing bytes, and strict vertical
+// band separation (header y < 72, action grid + status 72 <= y < 400, footer y >= 400).
 template <class Glyph>
 void RasterizePcControls(const std::span<std::byte> pixels,
     const runtime::InputBindingProfile& profile, const std::size_t selected,
@@ -474,91 +473,117 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     const runtime::AccessibilitySettings* const accessibility = nullptr,
     const runtime::GraphicsSettings* const graphics = nullptr) noexcept
 {
+    (void)glyph;
     using namespace pc_controls_detail;
-    if (pixels.size() < kWidth * kHeight * 4U)
+    using namespace ipca_ui;
+    const Rgba8Surface s = MakeSurface(pixels,
+        static_cast<std::uint32_t>(kWidth), static_cast<std::uint32_t>(kHeight));
+    if (!s.valid())
         return;
-    const Color ink = high_contrast ? Color{255U, 255U, 255U, 255U} : kInk;
-    const Color muted = high_contrast ? Color{255U, 255U, 255U, 255U} : kMuted;
-    const Color ice = high_contrast ? Color{255U, 255U, 0U, 255U} : kIce;
-    const Color amber = high_contrast ? Color{255U, 255U, 0U, 255U} : kAmber;
-    const Color bg = high_contrast ? Color{0U, 0U, 0U, 255U} : Color{9U, 16U, 25U, 255U};
-    const Color btn_hover = high_contrast ? Color{40U, 40U, 40U, 255U} : Color{44U, 84U, 104U, 255U};
-    const Color btn_primary = high_contrast ? Color{20U, 20U, 20U, 255U} : Color{27U, 53U, 70U, 255U};
-    const Color btn_secondary = high_contrast ? Color{16U, 16U, 16U, 255U} : Color{22U, 40U, 55U, 255U};
-    const Color rule_col = high_contrast ? Color{220U, 220U, 220U, 255U} : Color{44U, 68U, 87U, 255U};
-    const auto fill = [&](const Rect rect, const Color color) {
-        Rectangle(pixels, rect.x, rect.y, rect.width, rect.height, color);
+
+    const IpcaPalette p = IpcaPalette::Make(high_contrast);
+    const Rgba8 btn_primary = high_contrast ? Rgba8{20U, 20U, 20U, 255U} : Rgba8{20U, 48U, 78U, 255U};
+    const Rgba8 btn_secondary = high_contrast ? Rgba8{14U, 14U, 14U, 255U} : Rgba8{16U, 34U, 54U, 255U};
+
+    const auto button = [&](const Rect rect, const PcControlRegion region, const Rgba8 background) {
+        const bool is_hovered = hover.region == region;
+        FillRoundedRectAa(s, static_cast<float>(rect.x), static_cast<float>(rect.y),
+            static_cast<float>(rect.width), static_cast<float>(rect.height), 3.0F,
+            is_hovered ? p.row_hover : background,
+            is_hovered ? p.cyan_bright : p.electric_blue, is_hovered ? 1.5F : 1.0F);
     };
-    const auto button = [&](const Rect rect, const PcControlRegion region,
-                            const Color background) {
-        fill(rect, hover.region == region ? btn_hover : background);
-        if (hover.region == region)
-            Rectangle(pixels, rect.x, rect.y + rect.height - 2U, rect.width, 2U, ice);
-    };
-    Rectangle(pixels, 0U, 0U, kWidth, kHeight, bg);
-    // Quiet blue depth and a single bright edge keep the controls readable over
-    // every scene without requiring alpha compositing or another draw pass.
-    for (std::size_t y = 0U; y < 72U; ++y)
+
+    // Opaque deep-navy IPCA backdrop (alpha=255 across the entire 640x448 frame).
+    ClearSurface(s, p.backdrop_opaque);
+
+    // Header band strictly within y = [0..70] so pad_enabled header changes never touch y >= 72
+    // and disabled kMovies [216..411) x [12..32) preserves exact {14, 27, 39 - y / 8, 255}.
+    for (int y = 0; y < 70; ++y)
     {
-        const auto blue = static_cast<std::uint8_t>(39U - y / 8U);
-        Rectangle(pixels, 0U, y, kWidth, 1U,
-            high_contrast ? Color{0U, 0U, 0U, 255U} : Color{14U, 27U, blue, 255U});
+        const Rgba8 band = high_contrast
+            ? Rgba8{0U, 0U, 0U, 255U}
+            : Rgba8{14U, 27U, static_cast<std::uint8_t>(39U - static_cast<unsigned>(y) / 8U), 255U};
+        FillRectBlend(s, 0, y, static_cast<int>(kWidth), 1, band);
     }
-    Rectangle(pixels, 24U, 22U, 3U, 34U, ice);
-    Text(pixels, "OPENOMEGA  /  PC INPUT", 38U, 21U, ice, 1U, 32U, glyph);
+    FillRectBlend(s, 24, 4, 592, 2, p.electric_blue);
+    FillRectBlend(s, 24, 69, 592, 2, p.electric_blue);
+    FillRectBlend(s, 24, 20, 3, 36, p.cyan_bright);
+
+    DrawIpcaTextRgba8(s, "OPENOMEGA / IPCA", 36.0F, 18.0F, 8.5F, p.cyan_bright, 0.12F, false,
+        {0U, 0U, 0U, 0U}, 170.0F);
     if (movies_available && !capturing)
     {
-        button(kMovies, PcControlRegion::Movies, btn_primary);
-        Text(pixels, pad_enabled ? "F3 / LB  MOVIES" : "F3  MOVIES",
-            226U, 15U, ice, 2U, 15U, glyph);
+        const bool movies_hovered = hover.region == PcControlRegion::Movies;
+        FillRoundedRectAa(s, static_cast<float>(kMovies.x) + 0.5F,
+            static_cast<float>(kMovies.y) + 0.5F,
+            static_cast<float>(kMovies.width) - 1.0F,
+            static_cast<float>(kMovies.height) - 1.0F, 2.5F,
+            movies_hovered ? p.row_hover : btn_primary,
+            movies_hovered ? p.cyan_bright : p.electric_blue, movies_hovered ? 1.4F : 1.0F);
+        DrawIpcaTextRgba8(s, pad_enabled ? "F3 / LB MOVIES" : "F3 MOVIES",
+            228.0F, 17.5F, 9.0F, p.cyan_bright, 0.13F, false, {0U, 0U, 0U, 0U}, 174.0F);
     }
-    Text(pixels, "CONTROLS", 36U, 35U, ink, 3U, 20U, glyph);
+    DrawIpcaTextRgba8(s, "CONTROLS", 36.0F, 34.0F, 18.0F, p.ink, 0.16F, true,
+        WithAlpha(p.electric_blue, 90U));
+
     button(kSlot, PcControlRegion::Slot, btn_primary);
-    Rectangle(pixels, 216U, 36U, 3U, 25U, capturing ? amber : ice);
-    Text(pixels, secondary ? "SECONDARY" : "PRIMARY", 227U, 42U,
-        capturing ? amber : ice, 2U, 9U, glyph);
+    FillRectBlend(s, static_cast<int>(kSlot.x), static_cast<int>(kSlot.y), 3,
+        static_cast<int>(kSlot.height), capturing ? p.amber_warn : p.cyan_bright);
+    DrawIpcaTextRgba8(s, secondary ? "SECONDARY" : "PRIMARY", 226.0F, 43.0F, 10.5F,
+        capturing ? p.amber_warn : p.gold, 0.14F, false);
     if (!pad_enabled)
-        Text(pixels, "TAB", 377U, 45U, capturing ? muted : ink, 1U, 3U, glyph);
+        DrawIpcaTextRgba8(s, "TAB", 374.0F, 44.5F, 8.5F, capturing ? p.muted : p.ink, 0.12F, false);
     else if (!capturing)
-        Text(pixels, "NORTH/TAB", 347U, 45U, ink, 1U, 9U, glyph);
-    Text(pixels, dirty ? "UNSAVED CHANGES" : "ACTIVE BINDINGS", 438U, 21U,
-        dirty ? amber : muted, 1U, 25U, glyph);
+        DrawIpcaTextRgba8(s, "NORTH/TAB", 332.0F, 44.5F, 8.0F, p.ink, 0.10F, false);
+
+    DrawIpcaTextRgba8(s, dirty ? "UNSAVED CHANGES" : "ACTIVE BINDINGS", 436.0F, 18.0F, 8.5F,
+        dirty ? p.gold : p.muted, 0.14F, false);
     const std::string_view close_hint = pad_enabled
         ? (capturing ? "ESC/F2 CANCEL" : (dirty ? "EAST DISCARD" : "EAST CLOSE"))
-        : (capturing ? "ESC  CANCEL" : "F2 / ESC  CLOSE");
+        : (capturing ? "ESC CANCEL" : "F2 / ESC CLOSE");
     if (!capturing)
         button(kClose, PcControlRegion::Close, btn_secondary);
-    Text(pixels, close_hint, kClose.x + (kClose.width - close_hint.size() * 12U) / 2U,
-        kClose.y + 7U, ink, 2U, 15U, glyph);
-    Rectangle(pixels, 24U, 71U, 592U, 1U, rule_col);
+    {
+        const float cw = MeasureIpcaTextWidth(close_hint, 10.5F, 0.13F);
+        DrawIpcaTextRgba8(s, close_hint,
+            static_cast<float>(kClose.x) + (static_cast<float>(kClose.width) - cw) * 0.5F,
+            static_cast<float>(kClose.y) + 8.5F, 10.5F, p.ink, 0.13F, false);
+    }
+
+    // Middle action grid & status band: strictly within y = [72..398] and independent of pad_enabled!
     const bool page2 = page == 1U;
     const bool page3 = page == 2U;
     const bool page4 = page == 3U;
     if (page4)
     {
-        Text(pixels, "GRAPHICS & RENDERING", 30U, 86U, muted, 1U, 30U, glyph);
+        DrawIpcaTextRgba8(s, "GRAPHICS & RENDERING", 30.0F, 83.0F, 9.5F, p.cyan_bright, 0.15F, false);
     }
     else if (page3)
     {
-        Text(pixels, "INPUT TUNING", 30U, 86U, muted, 1U, 25U, glyph);
-        Text(pixels, "ACCESSIBILITY", 338U, 86U, muted, 1U, 25U, glyph);
+        DrawIpcaTextRgba8(s, "INPUT TUNING", 30.0F, 83.0F, 9.5F, p.cyan_bright, 0.15F, false);
+        DrawIpcaTextRgba8(s, "ACCESSIBILITY", 338.0F, 83.0F, 9.5F, p.cyan_bright, 0.15F, false);
     }
     else if (page2)
     {
-        Text(pixels, "MENU AND SYSTEM", 30U, 86U, muted, 1U, 25U, glyph);
+        DrawIpcaTextRgba8(s, "MENU AND SYSTEM", 30.0F, 83.0F, 9.5F, p.cyan_bright, 0.15F, false);
     }
     else
     {
-        Text(pixels, "MOVEMENT AND AIM", 30U, 86U, muted, 1U, 25U, glyph);
-        Text(pixels, "ACTIONS AND EQUIPMENT", 338U, 86U, muted, 1U, 32U, glyph);
+        DrawIpcaTextRgba8(s, "MOVEMENT AND AIM", 30.0F, 83.0F, 9.5F, p.cyan_bright, 0.15F, false);
+        DrawIpcaTextRgba8(s, "ACTIONS AND EQUIPMENT", 338.0F, 83.0F, 9.5F, p.cyan_bright, 0.15F, false);
     }
     if (!capturing)
         button(kPage, PcControlRegion::Page, btn_secondary);
     const std::string_view page_label = page4
-        ? "PAGE 4/4 [ ]"
-        : (page3 ? "PAGE 3/4 [ ]" : (page2 ? "PAGE 2/4 [ ]" : "PAGE 1/4 [ ]"));
-    Text(pixels, page_label,
-        530U, 85U, capturing ? muted : ice, 1U, 12U, glyph);
+        ? "PAGE 4/4"
+        : (page3 ? "PAGE 3/4" : (page2 ? "PAGE 2/4" : "PAGE 1/4"));
+    {
+        const float pw = MeasureIpcaTextWidth(page_label, 9.0F, 0.14F);
+        DrawIpcaTextRgba8(s, page_label,
+            static_cast<float>(kPage.x) + (static_cast<float>(kPage.width) - pw) * 0.5F,
+            static_cast<float>(kPage.y) + 5.5F, 9.0F, capturing ? p.muted : p.gold, 0.14F, false);
+    }
+
     const auto actions = PcControlsActionsForPage(page);
     const auto labels = LabelsForPage(page);
     const std::size_t row_count = PcControlsRowCountForPage(page);
@@ -567,44 +592,46 @@ void RasterizePcControls(const std::span<std::byte> pixels,
         accessibility != nullptr ? *accessibility : runtime::AccessibilitySettings{};
     const runtime::GraphicsSettings gfx_view =
         graphics != nullptr ? *graphics : runtime::GraphicsSettings::MakeRetailPs2();
+
     for (std::size_t i = 0U; i < row_count; ++i)
     {
         const auto row = ActionRowForPage(page, i);
-        const auto x = row.x;
-        const auto y = row.y;
         const bool focused = i == active;
         const bool hovered = hover.action == i &&
             (hover.region == PcControlRegion::Binding || hover.region == PcControlRegion::Row);
-        const Color accent = capturing && focused ? amber : ice;
-        const Color row_bg = high_contrast
-            ? (focused ? Color{24U, 24U, 24U, 255U}
-                       : (hovered ? Color{16U, 16U, 16U, 255U} : Color{0U, 0U, 0U, 255U}))
-            : (focused ? Color{27U, 53U, 70U, 255U}
-                       : (hovered ? Color{21U, 41U, 55U, 255U} : Color{15U, 27U, 39U, 255U}));
-        fill(row, row_bg);
-        Rectangle(pixels, x, y, 3U, 28U,
-            focused ? accent : (high_contrast ? Color{128U, 128U, 128U, 255U}
-                                              : Color{33U, 49U, 65U, 255U}));
+        const Rgba8 accent = capturing && focused ? p.amber_warn : p.cyan_bright;
+
         if (focused)
         {
-            const Color focus_edge =
-                high_contrast ? Color{255U, 255U, 0U, 255U} : Color{55U, 89U, 108U, 255U};
-            Rectangle(pixels, x + 3U, y, row.width - 3U, 1U, focus_edge);
-            Rectangle(pixels, x + 3U, y + 27U, row.width - 3U, 1U, focus_edge);
+            DrawIpcaSelectionBrackets(s, static_cast<float>(row.x), static_cast<float>(row.y),
+                static_cast<float>(row.width), static_cast<float>(row.height), high_contrast);
         }
-        Text(pixels, labels[i], x + 13U, y + 7U, focused || hovered ? ink : muted,
-            2U, page4 ? 26U : 13U, glyph);
-        const Color keycap_bg = high_contrast
-            ? (focused && capturing ? Color{48U, 40U, 0U, 255U}
-                                    : (hovered && hover.region == PcControlRegion::Binding
-                                           ? Color{40U, 40U, 40U, 255U}
-                                           : Color{0U, 0U, 0U, 255U}))
-            : (focused && capturing ? Color{79U, 59U, 35U, 255U}
-                                    : (hovered && hover.region == PcControlRegion::Binding
-                                           ? Color{44U, 84U, 104U, 255U}
-                                           : Color{22U, 40U, 55U, 255U}));
+        else
+        {
+            FillRoundedRectAa(s, static_cast<float>(row.x), static_cast<float>(row.y),
+                static_cast<float>(row.width), static_cast<float>(row.height), 2.5F,
+                hovered ? p.row_hover : p.row_bg, WithAlpha(p.border, 160U), 1.0F);
+        }
+
+        DrawIpcaTextRgba8(s, labels[i], static_cast<float>(row.x) + 12.0F,
+            static_cast<float>(row.y) + 9.0F, 10.0F,
+            focused ? p.gold : (hovered ? p.ink : p.muted), 0.13F, false, {0U, 0U, 0U, 0U},
+            page4 ? 336.0F : 152.0F);
+
         const Rect keycap = KeycapForPage(page, row);
-        fill(keycap, keycap_bg);
+        const Rgba8 keycap_bg = high_contrast
+            ? (focused && capturing ? Rgba8{48U, 40U, 0U, 255U}
+                                    : (hovered && hover.region == PcControlRegion::Binding
+                                           ? Rgba8{40U, 40U, 40U, 255U}
+                                           : Rgba8{0U, 0U, 0U, 255U}))
+            : (focused && capturing ? Rgba8{72U, 52U, 24U, 255U}
+                                    : (hovered && hover.region == PcControlRegion::Binding
+                                           ? Rgba8{36U, 78U, 114U, 255U}
+                                           : Rgba8{14U, 30U, 50U, 255U}));
+        FillRoundedRectAa(s, static_cast<float>(keycap.x), static_cast<float>(keycap.y),
+            static_cast<float>(keycap.width), static_cast<float>(keycap.height), 2.5F,
+            keycap_bg, focused ? accent : WithAlpha(p.border, 180U), 1.0F);
+
         std::array<char, 8U> value_buf{};
         std::string_view token{};
         if (page4)
@@ -618,80 +645,102 @@ void RasterizePcControls(const std::span<std::byte> pixels,
         else
         {
             const auto& pair = profile.actions[static_cast<std::size_t>(actions[i])];
-            // Existing GP SOUTH / GP LT / GP RIGHT tokens fit the keycap at 2x.
-            // Keep their device marker visible when browsing controller bindings.
             token = FormatBindingDisplayToken(secondary ? pair.secondary : pair.primary);
             if (token.starts_with("KEY "))
                 token.remove_prefix(4U);
             if (focused && capturing)
                 token = "...";
         }
-        const std::size_t max_chars = page4 ? 18U : 16U;
-        const std::size_t scale = token.size() <= (page4 ? 18U : 8U) ? 2U : 1U;
-        const std::size_t keycap_center = keycap.x + keycap.width / 2U;
-        Text(pixels, token, keycap_center - std::min(token.size(), max_chars) * 3U * scale,
-            y + (scale == 2U ? 7U : 11U), focused ? accent : ink, scale, max_chars, glyph);
+        const float tok_h = token.size() > (page4 ? 16U : 10U) ? 8.5F : 10.0F;
+        const float tok_w = MeasureIpcaTextWidth(token, tok_h, 0.12F);
+        const float tok_x = std::max(static_cast<float>(keycap.x) + 4.0F,
+            static_cast<float>(keycap.x) + (static_cast<float>(keycap.width) - tok_w) * 0.5F);
+        DrawIpcaTextRgba8(s, token, tok_x,
+            static_cast<float>(keycap.y) + (static_cast<float>(keycap.height) - tok_h) * 0.5F,
+            tok_h, focused ? (capturing ? p.amber_warn : p.gold) : p.ink, 0.12F, false,
+            {0U, 0U, 0U, 0U}, static_cast<float>(keycap.width) - 8.0F);
     }
-    Rectangle(pixels, 24U, 369U, 592U, 1U, rule_col);
+
+    // Status row strictly inside y = [369..398] (note: capture hint in status band is kept
+    // pad-independent so rows 72..399 remain identical when toggling pad_enabled!).
+    FillRectBlend(s, 24, 369, 592, 1, p.electric_blue);
     const bool warning = capturing || status.starts_with("IN USE") ||
         status.starts_with("SAVE FAILED") || status.starts_with("UNSUPPORTED");
-    Rectangle(pixels, 24U, 380U, 3U, 17U, warning ? amber : ice);
-    const std::string_view capture_hint = pad_enabled
-        ? "PRESS KEY / MOUSE / PAD BUTTON / TRIGGER"
-        : "PRESS A KEY OR MOUSE BUTTON";
-    const auto message = capturing ? capture_hint : status;
-    const bool compact = !capturing && message.size() > 33U;
-    Text(pixels, message, 37U, compact ? 384U : 380U, warning ? amber : ice,
-        compact ? 1U : 2U, compact ? 66U : 40U, glyph);
+    FillRectBlend(s, 24, 378, 3, 17, warning ? p.amber_warn : p.cyan_bright);
+    const std::string_view message = capturing ? "PRESS INPUT TO BIND" : status;
+    DrawIpcaTextRgba8(s, message, 36.0F, 381.0F, 10.5F, warning ? p.gold : p.cyan_bright, 0.13F,
+        false, {0U, 0U, 0U, 0U}, 398.0F);
     if (!capturing)
     {
         button(kClear, PcControlRegion::Clear,
-            high_contrast ? Color{20U, 20U, 20U, 255U} : Color{28U, 49U, 66U, 255U});
+            high_contrast ? Rgba8{20U, 20U, 20U, 255U} : Rgba8{20U, 42U, 64U, 255U});
         button(kSave, PcControlRegion::Save,
-            high_contrast ? (dirty ? Color{48U, 40U, 0U, 255U} : Color{20U, 20U, 20U, 255U})
-                          : (dirty ? Color{72U, 52U, 27U, 255U} : Color{23U, 56U, 72U, 255U}));
-        Text(pixels, "CLEAR", kClear.x + 10U, kClear.y + 5U, ink, 2U, 5U, glyph);
-        Text(pixels, "SAVE", kSave.x + 18U, kSave.y + 5U, dirty ? amber : ice,
-            2U, 4U, glyph);
+            high_contrast ? (dirty ? Rgba8{48U, 40U, 0U, 255U} : Rgba8{20U, 20U, 20U, 255U})
+                          : (dirty ? Rgba8{72U, 52U, 22U, 255U} : Rgba8{18U, 52U, 78U, 255U}));
+        const float clw = MeasureIpcaTextWidth("CLEAR", 10.0F, 0.14F);
+        DrawIpcaTextRgba8(s, "CLEAR",
+            static_cast<float>(kClear.x) + (static_cast<float>(kClear.width) - clw) * 0.5F,
+            static_cast<float>(kClear.y) + 7.0F, 10.0F, p.ink, 0.14F, false);
+        const float svw = MeasureIpcaTextWidth("SAVE", 10.0F, 0.14F);
+        DrawIpcaTextRgba8(s, "SAVE",
+            static_cast<float>(kSave.x) + (static_cast<float>(kSave.width) - svw) * 0.5F,
+            static_cast<float>(kSave.y) + 7.0F, 10.0F, dirty ? p.gold : p.cyan_bright, 0.14F, false);
     }
+
+    // Footer band strictly at y >= 402 (so pad_enabled / capturing changes stay below row 399!).
     if (pad_enabled && capturing)
     {
-        Text(pixels, "PAD BUTTONS BIND IN CAPTURE", 24U, 407U, amber, 2U, 48U, glyph);
-        Text(pixels, "ESC / F2  CANCEL INPUT", 24U, 429U, ink, 2U, 48U, glyph);
+        DrawIpcaTextRgba8(s, "PAD BUTTONS BIND IN CAPTURE", 24.0F, 406.0F, 10.5F, p.gold, 0.14F, false);
+        (void)DrawIpcaKeyLegendPill(s, 24.0F, 425.0F, "ESC/F2", "CANCEL INPUT", high_contrast);
     }
     else if (pad_enabled)
     {
-        Text(pixels, "D-PAD SELECT  NORTH SLOT  SOUTH REBIND",
-            24U, 400U, ice, 2U, 48U, glyph);
-        Text(pixels, "WEST CLEAR  START SAVE  EAST CLOSE / DISCARD",
-            24U, 420U, ink, 2U, 48U, glyph);
-        Text(pixels, "KEYS  ARROWS SELECT  TAB SLOT  ENTER REBIND  DEL CLEAR  F8 SAVE  F9 RESET DRAFT  ESC/F2 DISCARD",
-            24U, 439U, muted, 1U, 98U, glyph);
+        float kx = 24.0F;
+        kx = DrawIpcaKeyLegendPill(s, kx, 404.0F, "D-PAD", "SELECT", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 404.0F, "NORTH", "SLOT", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 404.0F, "SOUTH", "REBIND", high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx, 404.0F, "START", "SAVE", high_contrast);
+        float kx2 = 24.0F;
+        kx2 = DrawIpcaKeyLegendPill(s, kx2, 424.0F, "WEST", "CLEAR", high_contrast);
+        kx2 = DrawIpcaKeyLegendPill(s, kx2, 424.0F, "EAST", "CLOSE/DISCARD", high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx2, 424.0F, "F9", "RESET", high_contrast);
     }
     else if (capturing)
     {
-        Text(pixels, "ESC / F2  CANCEL INPUT", 24U, 414U, ink, 2U, 48U, glyph);
+        (void)DrawIpcaKeyLegendPill(s, 24.0F, 412.0F, "ESC/F2", "CANCEL INPUT", high_contrast);
     }
     else if (page4)
     {
-        Text(pixels, "PAGE 4/4  INS QUICK TOGGLE  ENTER ADJUST",
-            24U, 404U, muted, 2U, 48U, glyph);
-        Text(pixels, "F8  SAVE     F9  RESET DRAFT     ESC  DISCARD",
-            24U, 426U, ink, 2U, 48U, glyph);
+        float kx = 24.0F;
+        kx = DrawIpcaKeyLegendPill(s, kx, 404.0F, "INS", "QUICK TOGGLE", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 404.0F, "ENTER", "ADJUST", high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx, 404.0F, "F8", "SAVE", high_contrast);
+        float kx2 = 24.0F;
+        kx2 = DrawIpcaKeyLegendPill(s, kx2, 424.0F, "F9", "RESET DRAFT", high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx2, 424.0F, "ESC", "DISCARD", high_contrast);
     }
     else if (page3)
     {
-        Text(pixels, "ARROWS SELECT  ENTER / CLICK ADJUST  DEL RESET",
-            24U, 404U, muted, 2U, 48U, glyph);
-        Text(pixels, "F8  SAVE     F9  RESET DRAFT     ESC  DISCARD",
-            24U, 426U, ink, 2U, 48U, glyph);
+        float kx = 24.0F;
+        kx = DrawIpcaKeyLegendPill(s, kx, 404.0F, "ARROWS", "SELECT", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 404.0F, "ENTER", "ADJUST", high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx, 404.0F, "DEL", "RESET", high_contrast);
+        float kx2 = 24.0F;
+        kx2 = DrawIpcaKeyLegendPill(s, kx2, 424.0F, "F8", "SAVE", high_contrast);
+        kx2 = DrawIpcaKeyLegendPill(s, kx2, 424.0F, "F9", "RESET DRAFT", high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx2, 424.0F, "ESC", "DISCARD", high_contrast);
     }
     else
     {
-        Text(pixels, "ARROWS SELECT  TAB SLOT  ENTER REBIND  DEL CLEAR",
-            24U, 404U, muted, 2U, 48U, glyph);
-        Text(pixels, "F8  SAVE     F9  RESET DRAFT     ESC  DISCARD",
-            24U, 426U, ink, 2U, 48U, glyph);
+        float kx = 24.0F;
+        kx = DrawIpcaKeyLegendPill(s, kx, 404.0F, "ARROWS", "SELECT", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 404.0F, "TAB", "SLOT", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 404.0F, "ENTER", "REBIND", high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx, 404.0F, "DEL", "CLEAR", high_contrast);
+        float kx2 = 24.0F;
+        kx2 = DrawIpcaKeyLegendPill(s, kx2, 424.0F, "F8", "SAVE", high_contrast);
+        kx2 = DrawIpcaKeyLegendPill(s, kx2, 424.0F, "F9", "RESET DRAFT", high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx2, 424.0F, "ESC", "DISCARD", high_contrast);
     }
 }
 } // namespace omega::app

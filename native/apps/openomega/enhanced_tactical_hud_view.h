@@ -1,8 +1,10 @@
 #pragma once
 
+#include "ipca_ui_theme.h"
+
 #include <algorithm>
 #include <array>
-#include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -22,12 +24,8 @@ struct EnhancedHudSubRect
     std::uint32_t height = 0U;
 };
 
-// 5 compact 640x448 sub-rects (total blits = 5 <= kMaximumRenderTextureBlitsPerFrame = 8):
-// [0] Top Objective Compass Bar:     x=96,  y=8,   w=448, h=24
-// [1] Bottom-Left Health/Stealth:    x=14,  y=386, w=204, h=50
-// [2] Bottom-Right Weapon/Ammo Card: x=422, y=386, w=204, h=50
-// [3] Center Horizontal Reticle Bar: x=310, y=223, w=20,  h=2
-// [4] Center Vertical Reticle Bar:   x=319, y=214, w=2,   h=20
+// Preserved legacy sub-rect table for source compatibility; Wave 29 composites
+// the authentic full-screen transparent RGBA8 HUD in a single alpha-blended blit.
 inline constexpr std::array<EnhancedHudSubRect, kEnhancedHudSubRectCount> kEnhancedHudSubRects{{
     {96U, 8U, 448U, 24U},
     {14U, 386U, 204U, 50U},
@@ -36,10 +34,19 @@ inline constexpr std::array<EnhancedHudSubRect, kEnhancedHudSubRectCount> kEnhan
     {319U, 214U, 2U, 20U},
 }};
 
+struct EnhancedHudRadarBlip
+{
+    float right_meters = 0.0F;
+    float forward_meters = 0.0F;
+    std::uint8_t kind = 0U; // 0=patrol yellow, 1=search amber, 2=alert red, 3=pickup green
+};
+
 struct EnhancedTacticalHudData
 {
     std::string_view level_code;
     std::uint32_t health_percent = 100U;
+    std::uint32_t armor_percent = 100U;
+    float danger_level = 0.0F; // [0..1]
     std::uint32_t ammo_in_mag = 0U;
     std::uint32_t ammo_reserve = 0U;
     std::uint32_t weapon_slot = 0U;
@@ -47,343 +54,374 @@ struct EnhancedTacticalHudData
     std::uint32_t objectives_completed = 0U;
     std::uint32_t objectives_total = 0U;
     std::uint32_t objective_distance_meters = 0U;
+    float objective_bearing_radians = 0.0F;
     char objective_bearing_arrow = '^';
     bool has_objective_target = false;
+    bool objective_banner_active = false;
     std::uint8_t awareness_level = 0U; // 0=HIDDEN, 1=SEARCH, 2=ALERT
     bool in_cover = false;
     bool flashlight_on = false;
     bool aiming = false;
+    bool target_locked = false;
+    std::uint32_t target_lock_x = 320U;
+    std::uint32_t target_lock_y = 224U;
+    std::uint32_t target_health_percent = 100U;
     bool hit_marker_active = false;
     bool high_contrast = false;
     bool enhanced_preset = true;
+    std::array<EnhancedHudRadarBlip, 16U> radar_blips{};
+    std::size_t radar_blip_count = 0U;
 };
 
 namespace enhanced_tactical_hud_detail
 {
-using Color = std::array<std::uint8_t, 4U>;
-
-struct StackLine final
+inline void DrawWeaponSilhouette(const ipca_ui::Rgba8Surface s, const float x, const float y,
+    const std::uint32_t slot, const ipca_ui::Rgba8 fill, const ipca_ui::Rgba8 edge) noexcept
 {
-    std::array<char, 96U> buf{};
-    std::size_t len = 0U;
-
-    void Append(const std::string_view sv) noexcept
+    using namespace ipca_ui;
+    if (slot == 0U)
     {
-        const std::size_t avail = buf.size() - len;
-        const std::size_t count = std::min(avail, sv.size());
-        for (std::size_t i = 0U; i < count; ++i)
-            buf[len + i] = sv[i];
-        len += count;
+        // Compact side-profile tactical carbine silhouette.
+        FillRoundedRectAa(s, x + 2.0F, y + 6.0F, 12.0F, 7.0F, 1.5F, fill, edge, 0.8F); // stock
+        FillRoundedRectAa(s, x + 13.0F, y + 4.0F, 24.0F, 7.5F, 1.5F, fill, edge, 0.8F); // receiver
+        FillRoundedRectAa(s, x + 19.0F, y + 1.0F, 11.0F, 3.0F, 1.0F, fill, edge, 0.6F); // optic
+        FillRoundedRectAa(s, x + 36.0F, y + 5.5F, 18.0F, 3.2F, 1.0F, fill, edge, 0.7F); // barrel
+        DrawLineAa(s, x + 16.0F, y + 11.0F, x + 13.5F, y + 17.5F, 3.0F, fill); // grip
+        DrawLineAa(s, x + 27.0F, y + 11.0F, x + 29.0F, y + 18.0F, 3.2F, fill); // magazine
     }
-
-    void AppendChar(const char ch) noexcept
+    else if (slot == 1U)
     {
-        if (len < buf.size())
-            buf[len++] = ch;
+        // Compact side-profile 92F sidearm silhouette.
+        FillRoundedRectAa(s, x + 16.0F, y + 3.0F, 25.0F, 6.0F, 1.4F, fill, edge, 0.8F); // slide
+        FillRoundedRectAa(s, x + 40.0F, y + 4.5F, 5.0F, 2.5F, 0.8F, fill, edge, 0.6F); // muzzle
+        DrawLineAa(s, x + 20.0F, y + 9.0F, x + 16.5F, y + 18.0F, 4.4F, fill); // angled grip
+        DrawLineAa(s, x + 23.0F, y + 12.0F, x + 29.0F, y + 12.0F, 1.3F, edge); // trigger guard
+        DrawLineAa(s, x + 29.0F, y + 9.0F, x + 29.0F, y + 12.0F, 1.3F, edge);
     }
-
-    void AppendU32(const std::uint32_t value) noexcept
+    else
     {
-        std::array<char, 16U> tmp{};
-        const auto [ptr, ec] = std::to_chars(tmp.data(), tmp.data() + tmp.size(), value);
-        if (ec == std::errc{})
-            Append(std::string_view(tmp.data(), static_cast<std::size_t>(ptr - tmp.data())));
-    }
-
-    [[nodiscard]] std::string_view View() const noexcept
-    {
-        return std::string_view(buf.data(), len);
-    }
-};
-
-inline void FillClippedRect(const std::span<std::uint8_t> pixels, const std::uint32_t canvas_w,
-    const std::uint32_t canvas_h, const EnhancedHudSubRect clip, const std::uint32_t x,
-    const std::uint32_t y, const std::uint32_t width, const std::uint32_t height,
-    const Color color) noexcept
-{
-    if (width == 0U || height == 0U || clip.width == 0U || clip.height == 0U)
-        return;
-    const std::uint32_t clip_right = std::min(canvas_w, clip.x + clip.width);
-    const std::uint32_t clip_bottom = std::min(canvas_h, clip.y + clip.height);
-    if (clip.x >= clip_right || clip.y >= clip_bottom)
-        return;
-    const std::uint32_t start_x = std::max(x, clip.x);
-    const std::uint32_t start_y = std::max(y, clip.y);
-    if (start_x >= clip_right || start_y >= clip_bottom)
-        return;
-    const std::uint32_t end_x = std::min(clip_right, x + std::min(width, clip_right - x));
-    const std::uint32_t end_y = std::min(clip_bottom, y + std::min(height, clip_bottom - y));
-    for (std::uint32_t py = start_y; py < end_y; ++py)
-    {
-        const std::size_t row_base = static_cast<std::size_t>(py) * canvas_w;
-        for (std::uint32_t px = start_x; px < end_x; ++px)
-        {
-            const std::size_t offset = (row_base + px) * 4U;
-            pixels[offset + 0U] = color[0U];
-            pixels[offset + 1U] = color[1U];
-            pixels[offset + 2U] = color[2U];
-            pixels[offset + 3U] = color[3U];
-        }
+        // Tactical agency field gadget silhouette (compact housing + emitter lens).
+        FillRoundedRectAa(s, x + 18.0F, y + 4.0F, 20.0F, 12.0F, 2.5F, fill, edge, 0.9F);
+        DrawLineAa(s, x + 22.0F, y + 4.0F, x + 22.0F, y + 0.5F, 1.6F, edge);
+        DrawFilledCircleAa(s, x + 31.0F, y + 10.0F, 3.0F, edge);
     }
 }
 
-inline void StrokeClippedRect(const std::span<std::uint8_t> pixels, const std::uint32_t canvas_w,
-    const std::uint32_t canvas_h, const EnhancedHudSubRect clip, const std::uint32_t x,
-    const std::uint32_t y, const std::uint32_t width, const std::uint32_t height,
-    const std::uint32_t thickness, const Color color) noexcept
+inline void DrawFlashlightIcon(const ipca_ui::Rgba8Surface s, const float x, const float y,
+    const bool active, const bool high_contrast) noexcept
 {
-    if (width == 0U || height == 0U || thickness == 0U)
-        return;
-    const std::uint32_t t = std::min(thickness, std::min(width, height));
-    FillClippedRect(pixels, canvas_w, canvas_h, clip, x, y, width, t, color);
-    FillClippedRect(pixels, canvas_w, canvas_h, clip, x, y + height - t, width, t, color);
-    FillClippedRect(pixels, canvas_w, canvas_h, clip, x, y, t, height, color);
-    FillClippedRect(pixels, canvas_w, canvas_h, clip, x + width - t, y, t, height, color);
-}
+    using namespace ipca_ui;
+    const IpcaPalette p = IpcaPalette::Make(high_contrast);
+    const Rgba8 outline = active
+        ? (high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{198U, 246U, 255U, 255U})
+        : WithAlpha(p.electric_blue, 175U);
+    const Rgba8 glow = active ? WithAlpha(p.cyan_bright, 170U) : WithAlpha(p.electric_blue, 60U);
+    const float glow_r = active ? 3.2F : 1.5F;
 
-template <typename GlyphFn>
-inline void DrawClippedText(const std::span<std::uint8_t> pixels, const std::uint32_t canvas_w,
-    const std::uint32_t canvas_h, const EnhancedHudSubRect clip, const std::string_view text,
-    const std::uint32_t x, const std::uint32_t y, const Color color, const std::uint32_t scale,
-    const std::size_t max_chars, GlyphFn&& glyph) noexcept
-{
-    if (scale == 0U)
-        return;
-    const std::uint32_t clip_right = std::min(canvas_w, clip.x + clip.width);
-    if (x >= clip_right)
-        return;
-    std::uint32_t cursor = x;
-    for (char ch : text.substr(0U, max_chars))
+    // Handle cylinder + flared bezel.
+    DrawLineAa(s, x, y + 3.0F, x + 12.0F, y + 3.0F, 1.5F, outline, glow, glow_r);
+    DrawLineAa(s, x, y + 9.0F, x + 12.0F, y + 9.0F, 1.5F, outline, glow, glow_r);
+    DrawLineAa(s, x, y + 3.0F, x, y + 9.0F, 1.5F, outline, glow, glow_r);
+    DrawLineAa(s, x + 12.0F, y + 3.0F, x + 17.0F, y + 0.5F, 1.5F, outline, glow, glow_r);
+    DrawLineAa(s, x + 12.0F, y + 9.0F, x + 17.0F, y + 11.5F, 1.5F, outline, glow, glow_r);
+    DrawLineAa(s, x + 17.0F, y + 0.5F, x + 17.0F, y + 11.5F, 1.6F, outline, glow, glow_r);
+
+    if (active)
     {
-        if (cursor >= clip_right || 5U * scale > clip_right - cursor)
-            break;
-        if (ch >= 'a' && ch <= 'z')
-            ch = static_cast<char>(ch - ('a' - 'A'));
-        const auto rows = glyph(ch);
-        for (std::uint32_t gy = 0U; gy < 7U; ++gy)
-        {
-            for (std::uint32_t gx = 0U; gx < 5U; ++gx)
-            {
-                if ((rows[gy] & (1U << (4U - gx))) != 0U)
-                {
-                    FillClippedRect(pixels, canvas_w, canvas_h, clip, cursor + gx * scale,
-                        y + gy * scale, scale, scale, color);
-                }
-            }
-        }
-        if (6U * scale > clip_right - cursor)
-            break;
-        cursor += 6U * scale;
+        // Glowing beam rays radiating from lens.
+        DrawLineAa(s, x + 20.0F, y + 6.0F, x + 29.0F, y + 6.0F, 1.5F, outline, glow, 3.0F);
+        DrawLineAa(s, x + 20.0F, y + 3.0F, x + 28.0F, y + 0.5F, 1.3F, outline, glow, 2.4F);
+        DrawLineAa(s, x + 20.0F, y + 9.0F, x + 28.0F, y + 11.5F, 1.3F, outline, glow, 2.4F);
     }
-}
-
-[[nodiscard]] constexpr char SanitizeBearingArrow(const char ch) noexcept
-{
-    if (ch == '^' || ch == 'v' || ch == 'V' || ch == '<' || ch == '>')
-        return ch;
-    return '^';
 }
 } // namespace enhanced_tactical_hud_detail
 
-// [game/main/render thread; pure, allocation-free] Rasterizes the 5-sub-rect
-// Enhanced Tactical HUD directly into `kEnhancedHudSubRects` inside a caller-provided
-// RGBA8 buffer (typically 640x448). Pixels outside the 5 sub-rects are never modified.
+// [game/main/render thread; pure, allocation-free] Rasterizes the authentic transparent-exterior
+// tactical HUD (circular bottom-left radar, glowing bottom-right C-arc weapon/armor/health/
+// flashlight cluster, optional top-left objective callout, and context-sensitive reticle/target
+// lock) into a caller-provided RGBA8 buffer (640x448). Trailing bytes are never modified.
 template <typename GlyphFn>
 inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
     const std::uint32_t width, const std::uint32_t height,
     const EnhancedTacticalHudData& data, GlyphFn&& glyph_fn) noexcept
 {
-    if (width == 0U || height == 0U)
+    (void)glyph_fn;
+    using namespace ipca_ui;
+    const Rgba8Surface s = MakeSurface(rgba8_out, width, height);
+    if (!s.valid())
         return;
-    const std::uint64_t required_bytes =
-        static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4ULL;
-    if (rgba8_out.size() < required_bytes)
-        return;
 
-    using namespace enhanced_tactical_hud_detail;
-    const bool hc = data.high_contrast;
-    const Color card_bg = hc ? Color{0U, 0U, 0U, 255U} : Color{10U, 18U, 28U, 255U};
-    const Color border = hc ? Color{255U, 255U, 0U, 255U} : Color{66U, 128U, 160U, 255U};
-    const Color accent = hc ? Color{255U, 255U, 0U, 255U}
-                            : (data.enhanced_preset ? Color{126U, 219U, 235U, 255U}
-                                                    : Color{170U, 200U, 216U, 255U});
-    const Color ink = hc ? Color{255U, 255U, 255U, 255U} : Color{230U, 242U, 248U, 255U};
-    const Color muted = hc ? Color{210U, 210U, 210U, 255U} : Color{130U, 156U, 174U, 255U};
-    const Color track_bg = hc ? Color{28U, 28U, 28U, 255U} : Color{24U, 36U, 50U, 255U};
-    const Color dark_ink = Color{8U, 14U, 20U, 255U};
-    const Color green = hc ? Color{0U, 255U, 128U, 255U} : Color{76U, 214U, 132U, 255U};
-    const Color amber = hc ? Color{255U, 255U, 0U, 255U} : Color{255U, 198U, 76U, 255U};
-    const Color crimson = hc ? Color{255U, 64U, 64U, 255U} : Color{238U, 72U, 72U, 255U};
+    // 100% transparent exterior so the 3D scene stays completely unobscured.
+    ClearSurface(s, Rgba8{0U, 0U, 0U, 0U});
 
-    // [0] Top Objective Compass Bar (x=96, y=8, w=448, h=24).
+    const IpcaPalette p = IpcaPalette::Make(data.high_contrast);
+    const float danger = std::isfinite(data.danger_level)
+        ? std::clamp(data.danger_level, 0.0F, 1.0F)
+        : 0.0F;
+
+    // 1. Bottom-Left Circular Tactical Radar (cx=74, cy=374, r=52) — ZERO rectangular box.
     {
-        const EnhancedHudSubRect r = kEnhancedHudSubRects[0U];
-        FillClippedRect(rgba8_out, width, height, r, r.x, r.y, r.width, r.height, card_bg);
-        StrokeClippedRect(rgba8_out, width, height, r, r.x, r.y, r.width, r.height, 1U, border);
-        FillClippedRect(rgba8_out, width, height, r, r.x, r.y, r.width, 2U, accent);
+        constexpr float kCx = 74.0F;
+        constexpr float kCy = 374.0F;
+        constexpr float kRadius = 52.0F;
+        constexpr float kRadarRangeMeters = 45.0F;
 
-        StackLine top;
-        top.Append(data.level_code.empty() ? std::string_view{"OP"} : data.level_code);
-        top.Append(" | OBJ ");
-        top.AppendU32(data.objectives_completed);
-        top.AppendChar('/');
-        top.AppendU32(data.objectives_total);
-        top.Append(" | ");
-        if (data.has_objective_target)
+        const Rgba8 radar_fill =
+            data.high_contrast ? Rgba8{0U, 0U, 0U, 212U} : Rgba8{7U, 15U, 28U, 168U};
+        DrawFilledCircleAa(s, kCx, kCy, kRadius, radar_fill);
+
+        // Inner tactical range ring & subtle cardinal ticks.
+        const Rgba8 inner_ring = WithAlpha(p.electric_blue, data.high_contrast ? 160U : 96U);
+        DrawGlowingCircleRingAa(s, kCx, kCy, 22.0F, 1.0F, inner_ring, {0U, 0U, 0U, 0U}, 0.0F);
+        DrawLineAa(s, kCx, kCy - kRadius + 2.0F, kCx, kCy - kRadius + 8.0F, 1.2F, inner_ring);
+        DrawLineAa(s, kCx, kCy + kRadius - 8.0F, kCx, kCy + kRadius - 2.0F, 1.2F, inner_ring);
+        DrawLineAa(s, kCx - kRadius + 2.0F, kCy, kCx - kRadius + 8.0F, kCy, 1.2F, inner_ring);
+        DrawLineAa(s, kCx + kRadius - 8.0F, kCy, kCx + kRadius - 2.0F, kCy, 1.2F, inner_ring);
+
+        // Glowing electric-blue outer ring (tints subtly toward alert red at high awareness/danger).
+        const Rgba8 ring_core = data.awareness_level >= 2U
+            ? LerpColor(p.electric_blue, p.danger_red, 0.35F + 0.45F * danger)
+            : p.electric_blue;
+        const Rgba8 ring_glow = WithAlpha(ring_core, 130U);
+        DrawGlowingCircleRingAa(s, kCx, kCy, kRadius, 2.3F, ring_core, ring_glow, 4.5F);
+
+        // Rotating relative radar blips (capped at 16).
+        const std::size_t blip_count = std::min(data.radar_blip_count, data.radar_blips.size());
+        constexpr float kMaxBlipRadius = 45.0F;
+        constexpr float kMetersToPixels = kMaxBlipRadius / kRadarRangeMeters;
+        for (std::size_t i = 0U; i < blip_count; ++i)
         {
-            top.AppendU32(data.objective_distance_meters);
-            top.Append("M ");
-            top.AppendChar(SanitizeBearingArrow(data.objective_bearing_arrow));
-        }
-        else
-        {
-            top.Append("CLEAR");
-        }
-        top.Append(" | P:MENU F2:GFX");
-        DrawClippedText(rgba8_out, width, height, r, top.View(), r.x + 8U, r.y + 9U, ink, 1U,
-            72U, glyph_fn);
-    }
-
-    // [1] Bottom-Left Health / Stealth Card (x=14, y=386, w=204, h=50).
-    {
-        const EnhancedHudSubRect r = kEnhancedHudSubRects[1U];
-        const Color awareness_col =
-            data.awareness_level >= 2U ? crimson : (data.awareness_level == 1U ? amber : green);
-        const std::string_view awareness_label = data.awareness_level >= 2U
-            ? std::string_view{"STL:ALERT"}
-            : (data.awareness_level == 1U ? std::string_view{"STL:SEARCH"}
-                                          : std::string_view{"STL:HIDDEN"});
-
-        const std::uint32_t hp = std::min(data.health_percent, 100U);
-        const Color hp_col = hp >= 60U ? green : (hp >= 25U ? amber : crimson);
-
-        FillClippedRect(rgba8_out, width, height, r, r.x, r.y, r.width, r.height, card_bg);
-        StrokeClippedRect(rgba8_out, width, height, r, r.x, r.y, r.width, r.height, 1U, border);
-        FillClippedRect(rgba8_out, width, height, r, r.x, r.y, 3U, r.height, awareness_col);
-
-        StackLine hp_line;
-        hp_line.Append("HP ");
-        hp_line.AppendU32(hp);
-        hp_line.AppendChar('%');
-        DrawClippedText(rgba8_out, width, height, r, hp_line.View(), r.x + 9U, r.y + 6U, hp_col,
-            1U, 12U, glyph_fn);
-
-        // Cover (CVR) and Flashlight (FL) indicator pills.
-        const std::uint32_t cvr_x = r.x + 132U;
-        const std::uint32_t fl_x = r.x + 166U;
-        FillClippedRect(rgba8_out, width, height, r, cvr_x, r.y + 4U, 28U, 11U,
-            data.in_cover ? accent : track_bg);
-        StrokeClippedRect(rgba8_out, width, height, r, cvr_x, r.y + 4U, 28U, 11U, 1U,
-            data.in_cover ? accent : border);
-        DrawClippedText(rgba8_out, width, height, r, "CVR", cvr_x + 5U, r.y + 6U,
-            data.in_cover ? dark_ink : muted, 1U, 3U, glyph_fn);
-
-        FillClippedRect(rgba8_out, width, height, r, fl_x, r.y + 4U, 26U, 11U,
-            data.flashlight_on ? amber : track_bg);
-        StrokeClippedRect(rgba8_out, width, height, r, fl_x, r.y + 4U, 26U, 11U, 1U,
-            data.flashlight_on ? amber : border);
-        DrawClippedText(rgba8_out, width, height, r, "FL", fl_x + 7U, r.y + 6U,
-            data.flashlight_on ? dark_ink : muted, 1U, 2U, glyph_fn);
-
-        // 10-segment color-coded health bar.
-        const std::uint32_t bar_x = r.x + 9U;
-        const std::uint32_t bar_y = r.y + 19U;
-        FillClippedRect(rgba8_out, width, height, r, bar_x, bar_y, 186U, 10U, track_bg);
-        for (std::uint32_t seg = 0U; seg < 10U; ++seg)
-        {
-            const std::uint32_t seg_x = bar_x + 4U + seg * 18U;
-            const std::uint32_t seg_min = seg * 10U;
-            if (hp > seg_min)
+            const EnhancedHudRadarBlip& blip = data.radar_blips[i];
+            if (!std::isfinite(blip.right_meters) || !std::isfinite(blip.forward_meters))
+                continue;
+            float rx = blip.right_meters * kMetersToPixels;
+            float ry = -blip.forward_meters * kMetersToPixels; // +forward is UP
+            const float dist = std::hypot(rx, ry);
+            if (dist > kMaxBlipRadius)
             {
-                const std::uint32_t seg_hp = std::min(hp - seg_min, 10U);
-                const std::uint32_t fill_w = (16U * seg_hp + 9U) / 10U;
-                FillClippedRect(
-                    rgba8_out, width, height, r, seg_x, bar_y + 2U, fill_w, 6U, hp_col);
+                const float inv = kMaxBlipRadius / dist;
+                rx *= inv;
+                ry *= inv;
+            }
+            const float bx = kCx + rx;
+            const float by = kCy + ry;
+            if (blip.kind == 3U)
+            {
+                // Pickup dot (emerald green).
+                DrawFilledCircleAa(s, bx, by, 2.6F, p.green_ok);
+            }
+            else
+            {
+                // Enemy triangle (0=patrol yellow, 1=search amber, 2=alert red).
+                const Rgba8 blip_col = blip.kind >= 2U
+                    ? p.danger_red
+                    : (blip.kind == 1U ? p.amber_warn : p.gold);
+                DrawFilledTriangleAa(s, bx, by - 3.6F, bx - 3.2F, by + 2.8F, bx + 3.2F, by + 2.8F,
+                    blip_col);
             }
         }
 
-        DrawClippedText(rgba8_out, width, height, r, awareness_label, r.x + 9U, r.y + 35U,
-            awareness_col, 1U, 24U, glyph_fn);
-    }
+        // Center hollow electric-blue player chevron (Δ pointing up).
+        const Rgba8 chevron_col = p.cyan_bright;
+        const Rgba8 chevron_glow = WithAlpha(p.electric_blue, 140U);
+        DrawLineAa(s, kCx, kCy - 7.5F, kCx - 5.5F, kCy + 5.5F, 1.5F, chevron_col, chevron_glow, 1.8F);
+        DrawLineAa(s, kCx, kCy - 7.5F, kCx + 5.5F, kCy + 5.5F, 1.5F, chevron_col, chevron_glow, 1.8F);
+        DrawLineAa(s, kCx - 5.5F, kCy + 5.5F, kCx, kCy + 2.0F, 1.3F, chevron_col);
+        DrawLineAa(s, kCx + 5.5F, kCy + 5.5F, kCx, kCy + 2.0F, 1.3F, chevron_col);
 
-    // [2] Bottom-Right Weapon / Ammo Card (x=422, y=386, w=204, h=50).
-    {
-        const EnhancedHudSubRect r = kEnhancedHudSubRects[2U];
-        FillClippedRect(rgba8_out, width, height, r, r.x, r.y, r.width, r.height, card_bg);
-        StrokeClippedRect(rgba8_out, width, height, r, r.x, r.y, r.width, r.height, 1U, border);
-        FillClippedRect(
-            rgba8_out, width, height, r, r.x + r.width - 3U, r.y, 3U, r.height, accent);
-
-        const std::string_view label =
-            data.weapon_label.empty() ? std::string_view{"PRIMARY"} : data.weapon_label;
-        DrawClippedText(
-            rgba8_out, width, height, r, label, r.x + 8U, r.y + 7U, ink, 1U, 18U, glyph_fn);
-
-        const std::uint32_t active_slot = data.weapon_slot < 3U ? data.weapon_slot : 0U;
-        for (std::uint32_t s = 0U; s < 3U; ++s)
+        // Directional objective rim wedge + orange diamond (◆).
+        if (data.has_objective_target && std::isfinite(data.objective_bearing_radians))
         {
-            const std::uint32_t pill_x = r.x + 124U + s * 24U;
-            const bool is_active = (s == active_slot);
-            FillClippedRect(rgba8_out, width, height, r, pill_x, r.y + 4U, 20U, 13U,
-                is_active ? accent : track_bg);
-            StrokeClippedRect(rgba8_out, width, height, r, pill_x, r.y + 4U, 20U, 13U, 1U,
-                is_active ? accent : border);
-            StackLine slot_str;
-            slot_str.AppendChar(static_cast<char>('1' + s));
-            DrawClippedText(rgba8_out, width, height, r, slot_str.View(), pill_x + 7U, r.y + 7U,
-                is_active ? dark_ink : muted, 1U, 1U, glyph_fn);
+            const float b = data.objective_bearing_radians;
+            const float dir_x = std::sin(b);
+            const float dir_y = -std::cos(b);
+            const float perp_x = -dir_y;
+            const float perp_y = dir_x;
+            const float ox = kCx + dir_x * (kRadius - 1.5F);
+            const float oy = kCy + dir_y * (kRadius - 1.5F);
+
+            // Bright cyan directional rim wedge.
+            const float tip_x = kCx + dir_x * (kRadius + 4.5F);
+            const float tip_y = kCy + dir_y * (kRadius + 4.5F);
+            const float base_x = kCx + dir_x * (kRadius - 4.5F);
+            const float base_y = kCy + dir_y * (kRadius - 4.5F);
+            DrawFilledTriangleAa(s, tip_x, tip_y,
+                base_x + perp_x * 4.5F, base_y + perp_y * 4.5F,
+                base_x - perp_x * 4.5F, base_y - perp_y * 4.5F, p.cyan_bright);
+
+            // Orange objective diamond (◆) nested inside the rim.
+            const float dx = kCx + dir_x * (kRadius - 8.5F);
+            const float dy = kCy + dir_y * (kRadius - 8.5F);
+            const Rgba8 diamond_col =
+                data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{255U, 152U, 36U, 255U};
+            DrawFilledTriangleAa(s, dx, dy - 3.8F, dx - 3.4F, dy, dx + 3.4F, dy, diamond_col);
+            DrawFilledTriangleAa(s, dx, dy + 3.8F, dx - 3.4F, dy, dx + 3.4F, dy, diamond_col);
+            (void)ox;
+            (void)oy;
         }
 
-        FillClippedRect(rgba8_out, width, height, r, r.x + 8U, r.y + 22U, r.width - 16U, 1U,
-            border);
-
-        StackLine ammo;
-        ammo.Append("AMMO ");
-        ammo.AppendU32(data.ammo_in_mag);
-        ammo.AppendChar('/');
-        ammo.AppendU32(data.ammo_reserve);
-        const Color ammo_col =
-            data.ammo_in_mag == 0U ? crimson : (data.ammo_in_mag <= 3U ? amber : ink);
-        DrawClippedText(
-            rgba8_out, width, height, r, ammo.View(), r.x + 8U, r.y + 29U, ammo_col, 2U, 15U,
-            glyph_fn);
+        // Subtle CVR pill on upper-right radar rim ONLY when in_cover is true.
+        if (data.in_cover)
+        {
+            FillRoundedRectAa(s, kCx + 34.0F, kCy - 49.0F, 30.0F, 13.0F, 3.0F,
+                data.high_contrast ? Rgba8{0U, 0U, 0U, 240U} : Rgba8{12U, 36U, 62U, 224U},
+                p.cyan_bright, 1.1F);
+            DrawIpcaTextRgba8(s, "CVR", kCx + 39.0F, kCy - 46.2F, 7.5F, p.cyan_bright, 0.12F, false);
+        }
     }
 
-    // [3] Horizontal Reticle Bar (310, 223, 20, 2) & [4] Vertical Reticle Bar (319, 214, 2, 20).
-    // Floating crosshair with zero dark background box around the center of the 3D viewport.
+    // 2. Bottom-Right Glowing Blue Crescent Cluster (arc center (576, 380), r=54).
     {
-        const EnhancedHudSubRect hbar = kEnhancedHudSubRects[3U];
-        const EnhancedHudSubRect vbar = kEnhancedHudSubRects[4U];
-        const Color gap_col = hc ? Color{0U, 0U, 0U, 255U} : Color{20U, 28U, 36U, 255U};
-        const Color center_pip = Color{255U, 255U, 255U, 255U};
-        const Color tick_col = data.hit_marker_active
-            ? (hc ? Color{255U, 0U, 0U, 255U} : Color{255U, 48U, 56U, 255U})
-            : (data.aiming
-                  ? (hc ? Color{0U, 255U, 255U, 255U} : Color{255U, 214U, 92U, 255U})
-                  : (hc ? Color{255U, 255U, 0U, 255U} : Color{224U, 246U, 255U, 255U}));
+        constexpr float kAcx = 576.0F;
+        constexpr float kAcy = 380.0F;
+        constexpr float kArcRadius = 54.0F;
 
-        // Horizontal bar: normal leaves a 4px inner gap on each side of center pip;
-        // aiming tightens to 2px; hit-marker flashes full bar crimson.
-        const std::uint32_t inner_gap = data.hit_marker_active ? 0U : (data.aiming ? 2U : 4U);
-        const std::uint32_t tick_len = 9U - inner_gap;
+        // Translucent circular/crescent backdrop strictly inside the arc silhouette.
+        const Rgba8 arc_fill =
+            data.high_contrast ? Rgba8{0U, 0U, 0U, 212U} : Rgba8{7U, 15U, 28U, 168U};
+        DrawFilledCircleAa(s, kAcx, kAcy, kArcRadius - 1.0F, arc_fill);
 
-        FillClippedRect(
-            rgba8_out, width, height, hbar, hbar.x, hbar.y, hbar.width, hbar.height, gap_col);
-        FillClippedRect(
-            rgba8_out, width, height, hbar, hbar.x, hbar.y, tick_len, hbar.height, tick_col);
-        FillClippedRect(rgba8_out, width, height, hbar, hbar.x + hbar.width - tick_len, hbar.y,
-            tick_len, hbar.height, tick_col);
-        FillClippedRect(rgba8_out, width, height, hbar, hbar.x + 9U, hbar.y, 2U, hbar.height,
-            center_pip);
+        // Left-opening glowing C-arc shifting smoothly from electric blue -> danger crimson-orange.
+        const Rgba8 arc_core = LerpColor(p.electric_blue, p.danger_red, danger);
+        const Rgba8 arc_glow = WithAlpha(arc_core, static_cast<std::uint8_t>(135U + danger * 75.0F));
+        const float arc_glow_r = 4.6F + danger * 3.0F;
+        DrawGlowingArcAa(s, kAcx, kAcy, kArcRadius, -0.62F * kPi, 0.62F * kPi, 2.8F,
+            arc_core, arc_glow, arc_glow_r);
+        DrawGlowingArcAa(s, kAcx, kAcy, kArcRadius - 5.0F, -0.56F * kPi, 0.56F * kPi, 1.0F,
+            WithAlpha(arc_core, 110U), {0U, 0U, 0U, 0U}, 0.0F);
 
-        FillClippedRect(
-            rgba8_out, width, height, vbar, vbar.x, vbar.y, vbar.width, vbar.height, gap_col);
-        FillClippedRect(
-            rgba8_out, width, height, vbar, vbar.x, vbar.y, vbar.width, tick_len, tick_col);
-        FillClippedRect(rgba8_out, width, height, vbar, vbar.x, vbar.y + vbar.height - tick_len,
-            vbar.width, tick_len, tick_col);
-        FillClippedRect(rgba8_out, width, height, vbar, vbar.x, vbar.y + 9U, vbar.width, 2U,
-            center_pip);
+        // Anti-aliased weapon silhouette in upper crescent.
+        const Rgba8 wpn_fill =
+            data.high_contrast ? Rgba8{255U, 255U, 255U, 255U} : Rgba8{186U, 224U, 248U, 242U};
+        const Rgba8 wpn_edge = p.cyan_bright;
+        enhanced_tactical_hud_detail::DrawWeaponSilhouette(
+            s, 545.0F, 340.0F, data.weapon_slot, wpn_fill, wpn_edge);
+
+        // Crisp anti-aliased ammo numerals ("30/220").
+        StackText ammo_text;
+        ammo_text.AppendU32(data.ammo_in_mag);
+        ammo_text.AppendChar('/');
+        ammo_text.AppendU32(data.ammo_reserve);
+        const Rgba8 ammo_col = data.ammo_in_mag == 0U
+            ? p.danger_red
+            : (data.ammo_in_mag <= 3U ? p.amber_warn : p.ink);
+        const float ammo_w = MeasureIpcaTextWidth(ammo_text.View(), 12.5F, 0.12F);
+        DrawIpcaTextRgba8(s, ammo_text.View(), std::max(536.0F, 616.0F - ammo_w), 364.0F, 12.5F,
+            ammo_col, 0.12F, true, WithAlpha(p.electric_blue, 70U));
+
+        // Stacked 45-degree beveled parallelogram gauges:
+        // Upper Blue Armor Bar (#2E7FB5) + Lower Crimson Health Bar (#BD2B26).
+        const float armor_frac =
+            static_cast<float>(std::min(data.armor_percent, 100U)) / 100.0F;
+        const float health_frac =
+            static_cast<float>(std::min(data.health_percent, 100U)) / 100.0F;
+        const Rgba8 track_col =
+            data.high_contrast ? Rgba8{18U, 18U, 18U, 225U} : Rgba8{10U, 19U, 33U, 200U};
+        const Rgba8 bar_border = WithAlpha(arc_core, 210U);
+        DrawAngledParallelogramBarAa(s, 466.0F, 384.0F, 106.0F, 11.0F, 11.0F, armor_frac,
+            p.armor_blue, track_col, bar_border);
+        DrawAngledParallelogramBarAa(s, 456.0F, 399.0F, 116.0F, 11.0F, 11.0F, health_frac,
+            p.health_crimson, track_col, bar_border);
+
+        // Bottom glowing blue Flashlight outline icon.
+        enhanced_tactical_hud_detail::DrawFlashlightIcon(
+            s, 560.0F, 415.0F, data.flashlight_on, data.high_contrast);
+    }
+
+    // 3. Top-Left Slim IPCA Objective Callout ONLY when objective_banner_active == true.
+    // Top of screen remains 100% CLEAR (alpha == 0) during normal gameplay!
+    if (data.objective_banner_active)
+    {
+        constexpr float kBx = 18.0F;
+        constexpr float kBy = 14.0F;
+        constexpr float kBw = 286.0F;
+        constexpr float kBh = 28.0F;
+        FillRoundedRectAa(s, kBx, kBy, kBw, kBh, 3.0F,
+            data.high_contrast ? Rgba8{0U, 0U, 0U, 236U} : Rgba8{8U, 18U, 34U, 204U},
+            WithAlpha(p.electric_blue, 210U), 1.1F);
+        DrawLineAa(s, kBx + 2.0F, kBy + 3.0F, kBx + 2.0F, kBy + kBh - 3.0F, 2.4F,
+            p.cyan_bright, p.electric_glow, 2.2F);
+
+        StackText banner;
+        banner.Append("OBJ ");
+        banner.AppendU32(data.objectives_completed);
+        banner.AppendChar('/');
+        banner.AppendU32(data.objectives_total);
+        if (!data.level_code.empty())
+        {
+            banner.Append("  //  ");
+            banner.Append(data.level_code);
+        }
+        if (data.has_objective_target)
+        {
+            banner.Append("  ");
+            banner.AppendU32(data.objective_distance_meters);
+            banner.AppendChar('M');
+        }
+        DrawIpcaTextRgba8(s, banner.View(), kBx + 12.0F, kBy + 8.5F, 10.5F, p.gold, 0.14F, true,
+            WithAlpha(p.electric_blue, 70U), kBw - 20.0F);
+    }
+
+    // 4. Context-Sensitive Reticle & Target-Lock Overlay:
+    // ZERO center '+' clutter while walking idle!
+    if (data.aiming)
+    {
+        const float cx = static_cast<float>(width) * 0.5F;
+        const float cy = static_cast<float>(height) * 0.5F;
+        const Rgba8 ret_core =
+            data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{192U, 242U, 255U, 245U};
+        const Rgba8 ret_glow = WithAlpha(p.electric_blue, 140U);
+        DrawLineAa(s, cx - 14.0F, cy, cx - 4.0F, cy, 1.3F, ret_core, ret_glow, 1.8F);
+        DrawLineAa(s, cx + 4.0F, cy, cx + 14.0F, cy, 1.3F, ret_core, ret_glow, 1.8F);
+        DrawLineAa(s, cx, cy - 14.0F, cx, cy - 4.0F, 1.3F, ret_core, ret_glow, 1.8F);
+        DrawLineAa(s, cx, cy + 4.0F, cx, cy + 14.0F, 1.3F, ret_core, ret_glow, 1.8F);
+        DrawFilledCircleAa(s, cx, cy, 1.2F, Rgba8{255U, 255U, 255U, 255U});
+    }
+
+    if (data.target_locked)
+    {
+        const float tx = static_cast<float>(
+            std::clamp<std::uint32_t>(data.target_lock_x, 24U, width > 24U ? width - 24U : width));
+        const float ty = static_cast<float>(
+            std::clamp<std::uint32_t>(data.target_lock_y, 24U, height > 24U ? height - 24U : height));
+        constexpr float kHalf = 16.0F;
+        constexpr float kLeg = 6.5F;
+        const Rgba8 lock_col =
+            data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{255U, 96U, 64U, 255U};
+        const Rgba8 lock_glow = WithAlpha(lock_col, 140U);
+
+        // 4-corner Syphon Filter target-lock brackets.
+        DrawLineAa(s, tx - kHalf, ty - kHalf, tx - kHalf + kLeg, ty - kHalf, 1.8F, lock_col, lock_glow, 2.0F);
+        DrawLineAa(s, tx - kHalf, ty - kHalf, tx - kHalf, ty - kHalf + kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+        DrawLineAa(s, tx + kHalf, ty - kHalf, tx + kHalf - kLeg, ty - kHalf, 1.8F, lock_col, lock_glow, 2.0F);
+        DrawLineAa(s, tx + kHalf, ty - kHalf, tx + kHalf, ty - kHalf + kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+        DrawLineAa(s, tx - kHalf, ty + kHalf, tx - kHalf + kLeg, ty + kHalf, 1.8F, lock_col, lock_glow, 2.0F);
+        DrawLineAa(s, tx - kHalf, ty + kHalf, tx - kHalf, ty + kHalf - kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+        DrawLineAa(s, tx + kHalf, ty + kHalf, tx + kHalf - kLeg, ty + kHalf, 1.8F, lock_col, lock_glow, 2.0F);
+        DrawLineAa(s, tx + kHalf, ty + kHalf, tx + kHalf, ty + kHalf - kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+
+        // Inner lock diamond.
+        DrawLineAa(s, tx, ty - 6.0F, tx + 6.0F, ty, 1.2F, p.gold);
+        DrawLineAa(s, tx + 6.0F, ty, tx, ty + 6.0F, 1.2F, p.gold);
+        DrawLineAa(s, tx, ty + 6.0F, tx - 6.0F, ty, 1.2F, p.gold);
+        DrawLineAa(s, tx - 6.0F, ty, tx, ty - 6.0F, 1.2F, p.gold);
+
+        // Target HP strip underneath.
+        const float thp = static_cast<float>(std::min(data.target_health_percent, 100U)) / 100.0F;
+        DrawAngledParallelogramBarAa(s, tx - 16.0F, ty + kHalf + 4.0F, 32.0F, 4.5F, 2.0F, thp,
+            p.health_crimson, Rgba8{12U, 18U, 26U, 200U}, WithAlpha(lock_col, 200U));
+    }
+
+    if (data.hit_marker_active)
+    {
+        const float cx = static_cast<float>(width) * 0.5F;
+        const float cy = static_cast<float>(height) * 0.5F;
+        const Rgba8 hit_col = p.danger_red;
+        const Rgba8 hit_glow = WithAlpha(p.danger_red, 165U);
+        DrawLineAa(s, cx - 10.0F, cy - 10.0F, cx - 4.0F, cy - 4.0F, 1.8F, hit_col, hit_glow, 2.0F);
+        DrawLineAa(s, cx + 4.0F, cy - 4.0F, cx + 10.0F, cy - 10.0F, 1.8F, hit_col, hit_glow, 2.0F);
+        DrawLineAa(s, cx - 10.0F, cy + 10.0F, cx - 4.0F, cy + 4.0F, 1.8F, hit_col, hit_glow, 2.0F);
+        DrawLineAa(s, cx + 4.0F, cy + 4.0F, cx + 10.0F, cy + 10.0F, 1.8F, hit_col, hit_glow, 2.0F);
     }
 }
 } // namespace omega::app

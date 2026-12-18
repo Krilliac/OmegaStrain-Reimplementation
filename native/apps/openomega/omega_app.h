@@ -516,6 +516,12 @@ public:
     [[nodiscard]] std::size_t NonSandboxPopCoverBoxCount() const noexcept;
     [[nodiscard]] std::uint32_t NonSandboxTracersSpawned() const noexcept;
     [[nodiscard]] std::uint32_t NonSandboxFootstepsPlayed() const noexcept;
+    [[nodiscard]] std::uint32_t NonSandboxPlayerArmorPercent() const noexcept;
+    [[nodiscard]] float NonSandboxDangerLevel() const noexcept;
+    [[nodiscard]] bool objective_banner_active() const noexcept
+    {
+        return objective_banner_remaining_seconds_ > 0.0F;
+    }
     [[nodiscard]] bool hit_marker_active() const noexcept
     {
         return hit_marker_remaining_seconds_ > 0.0F;
@@ -624,6 +630,11 @@ public:
 
 private:
     friend struct detail::OmegaAppTestAccess;
+
+    [[nodiscard]] static std::optional<std::vector<std::byte>>
+    EncodeTacticalWorldSnapshotBlobForTest(const TacticalWorldSnapshot& snap) noexcept;
+    [[nodiscard]] static bool ApplyTacticalWorldSnapshotBlobForTest(
+        std::span<const std::byte> blob, TacticalWorldSnapshot& snap) noexcept;
 
     static constexpr std::uint32_t kQuitAction = 1U;
     static constexpr std::uint32_t kCanonicalViewerPreviousPageAction = 10U;
@@ -1410,6 +1421,7 @@ private:
             std::uint32_t checkpoint_restores = 0U;
             std::array<float, 3> aim_forward{0.0F, 1.0F, 0.0F};
             bool player_aiming = false;
+            std::optional<std::size_t> locked_npc_index{};
             std::string active_level_code{};
             std::vector<std::string> available_level_codes{};
             std::uint32_t level_switch_count = 0U;
@@ -1629,6 +1641,7 @@ private:
     struct CreateAgentTurntableState final
     {
         std::optional<content::LoadedSkinnedActorBundle> bundle{};
+        runtime::RenderMeshHandle backdrop_mesh{};
         UploadedIsoActorGpu actor_gpu{};
         std::uint32_t loaded_variant = 0xFFFFFFFFU;
         float yaw_radians = 3.14159265F + 0.25F;
@@ -1645,6 +1658,7 @@ private:
     {
         runtime::FrameTimeTracker frame_time_tracker{};
         bool telemetry_hud_enabled = false;
+        bool ps2_classic_enhanced_hud_enabled = false;
         std::string canonical_viewer_hud_last_text{};
         std::vector<std::byte> canonical_viewer_hud_pixels{};
         BriefingRoomSession briefing_room_session{};
@@ -2219,6 +2233,7 @@ private:
     float muzzle_flash_remaining_seconds_ = 0.0F;
     asset::Float3IR muzzle_flash_world_pos_{};
     float hit_marker_remaining_seconds_ = 0.0F;
+    float objective_banner_remaining_seconds_ = 0.0F;
     std::uint32_t hires_screenshot_sequence_ = 0U;
     // Optional OOCOOK01 file path and transactional generation cache for --cooked-package
     // F5 / ReloadCookedSandboxPackage hot-reload.

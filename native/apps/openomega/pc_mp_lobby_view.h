@@ -1,11 +1,11 @@
 #pragma once
 
+#include "ipca_ui_theme.h"
 #include "omega/multiplayer/mp_lobby_controller.h"
 #include "omega/multiplayer/mp_menu.h"
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -71,13 +71,6 @@ struct Rect final
     }
 };
 
-using Color = std::array<std::uint8_t, 4U>;
-
-inline constexpr Color kInk{229U, 240U, 246U, 255U};
-inline constexpr Color kMuted{137U, 163U, 183U, 255U};
-inline constexpr Color kIce{126U, 219U, 235U, 255U};
-inline constexpr Color kAmber{255U, 204U, 123U, 255U};
-
 inline constexpr Rect kCloseButton{430U, 34U, 186U, 28U};
 inline constexpr Rect kReadyButton{24U, 332U, 184U, 30U};
 inline constexpr Rect kStartButton{228U, 332U, 184U, 30U};
@@ -104,93 +97,6 @@ inline constexpr Rect kLeaveButton{432U, 332U, 184U, 30U};
         return PcMpLobbyRegion::None;
     }
 }
-
-inline void FillRect(const std::span<std::byte> pixels, const std::uint32_t x,
-    const std::uint32_t y, const std::uint32_t width, const std::uint32_t height,
-    const Color color) noexcept
-{
-    if (x >= kMpLobbyWidth || y >= kMpLobbyHeight)
-        return;
-    const std::uint32_t end_x = x + std::min(width, kMpLobbyWidth - x);
-    const std::uint32_t end_y = y + std::min(height, kMpLobbyHeight - y);
-    for (std::uint32_t py = y; py < end_y; ++py)
-    {
-        for (std::uint32_t px = x; px < end_x; ++px)
-        {
-            const std::size_t offset =
-                (static_cast<std::size_t>(py) * kMpLobbyWidth + px) * 4U;
-            for (std::size_t c = 0U; c < 4U; ++c)
-                pixels[offset + c] = static_cast<std::byte>(color[c]);
-        }
-    }
-}
-
-inline void StrokeRect(const std::span<std::byte> pixels, const Rect rect,
-    const std::uint32_t thickness, const Color color) noexcept
-{
-    if (rect.width == 0U || rect.height == 0U || thickness == 0U)
-        return;
-    const std::uint32_t t = std::min(thickness, std::min(rect.width, rect.height));
-    FillRect(pixels, rect.x, rect.y, rect.width, t, color);
-    FillRect(pixels, rect.x, rect.y + rect.height - t, rect.width, t, color);
-    FillRect(pixels, rect.x, rect.y, t, rect.height, color);
-    FillRect(pixels, rect.x + rect.width - t, rect.y, t, rect.height, color);
-}
-
-template <typename GlyphFn>
-inline void DrawText(const std::span<std::byte> pixels, const std::string_view text,
-    const std::uint32_t x, const std::uint32_t y, const Color color, const std::uint32_t scale,
-    const std::size_t max_chars, GlyphFn&& glyph) noexcept
-{
-    std::uint32_t cursor = x;
-    for (char ch : text.substr(0U, max_chars))
-    {
-        if (cursor >= kMpLobbyWidth || 5U * scale > kMpLobbyWidth - cursor)
-            break;
-        if (ch >= 'a' && ch <= 'z')
-            ch = static_cast<char>(ch - ('a' - 'A'));
-        const auto rows = glyph(ch);
-        for (std::uint32_t gy = 0U; gy < 7U; ++gy)
-        {
-            for (std::uint32_t gx = 0U; gx < 5U; ++gx)
-            {
-                if ((rows[gy] & (1U << (4U - gx))) != 0U)
-                {
-                    FillRect(pixels, cursor + gx * scale, y + gy * scale, scale, scale, color);
-                }
-            }
-        }
-        cursor += 6U * scale;
-    }
-}
-
-struct StackLine final
-{
-    std::array<char, 96U> buf{};
-    std::size_t len = 0U;
-
-    void Append(const std::string_view sv) noexcept
-    {
-        const std::size_t avail = buf.size() - len;
-        const std::size_t count = std::min(avail, sv.size());
-        for (std::size_t i = 0U; i < count; ++i)
-            buf[len + i] = sv[i];
-        len += count;
-    }
-
-    void AppendU32(const std::uint32_t value) noexcept
-    {
-        std::array<char, 16U> tmp{};
-        const auto [ptr, ec] = std::to_chars(tmp.data(), tmp.data() + tmp.size(), value);
-        if (ec == std::errc{})
-            Append(std::string_view(tmp.data(), static_cast<std::size_t>(ptr - tmp.data())));
-    }
-
-    [[nodiscard]] std::string_view View() const noexcept
-    {
-        return std::string_view(buf.data(), len);
-    }
-};
 
 [[nodiscard]] constexpr std::string_view SessionStateLabel(
     const multiplayer::MpSessionState state) noexcept
@@ -315,62 +221,76 @@ struct StackLine final
     return PcMpLobbyRegion::None;
 }
 
-// [any thread; allocation-free] Rasterizes the 640x448 RGBA8 multiplayer menu
-// or live lobby view into `rgba8`. Leaves trailing bytes beyond 640x448*4 untouched.
+// [any thread; allocation-free] Rasterizes the opaque 640x448 RGBA8 IPCA Agency
+// multiplayer menu or live lobby view into `rgba8`. Trailing bytes untouched.
 template <typename GlyphFn>
 inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
     const PcMpLobbyRenderData& data, GlyphFn&& glyph_5x7)
 {
+    (void)glyph_5x7;
     using namespace pc_mp_lobby_detail;
-    constexpr std::size_t kRequiredBytes =
-        static_cast<std::size_t>(kMpLobbyWidth) * kMpLobbyHeight * 4U;
-    if (rgba8.size() < kRequiredBytes)
+    using namespace ipca_ui;
+    const Rgba8Surface s = MakeSurface(rgba8, kMpLobbyWidth, kMpLobbyHeight);
+    if (!s.valid())
         return;
 
     const bool hc = data.high_contrast;
-    const Color ink = hc ? Color{255U, 255U, 255U, 255U} : kInk;
-    const Color muted = hc ? Color{255U, 255U, 255U, 255U} : kMuted;
-    const Color ice = hc ? Color{255U, 255U, 0U, 255U} : kIce;
-    const Color amber = hc ? Color{255U, 255U, 0U, 255U} : kAmber;
-    const Color bg = hc ? Color{0U, 0U, 0U, 255U} : Color{9U, 16U, 25U, 255U};
-    const Color btn_hover = hc ? Color{40U, 40U, 40U, 255U} : Color{44U, 84U, 104U, 255U};
-    const Color btn_primary = hc ? Color{20U, 20U, 20U, 255U} : Color{27U, 53U, 70U, 255U};
-    const Color btn_secondary = hc ? Color{16U, 16U, 16U, 255U} : Color{22U, 40U, 55U, 255U};
-    const Color btn_disabled = hc ? Color{8U, 8U, 8U, 255U} : Color{14U, 24U, 34U, 255U};
-    const Color rule_col = hc ? Color{220U, 220U, 220U, 255U} : Color{44U, 68U, 87U, 255U};
+    const IpcaPalette p = IpcaPalette::Make(hc);
+    const Rgba8 amber_edit{255U, 204U, 123U, 255U};
+
+    // Opaque deep-navy IPCA Agency backdrop (alpha=255 everywhere).
+    ClearSurface(s, p.backdrop_opaque);
+
+    // Top header band (y = 0..71) with glowing electric-blue rules & left accent bar at x=24..26.
+    for (int y = 0; y < 71; ++y)
+    {
+        const float t = static_cast<float>(y) / 71.0F;
+        const Rgba8 band = hc
+            ? Rgba8{0U, 0U, 0U, 255U}
+            : LerpColor(Rgba8{15U, 38U, 68U, 255U}, Rgba8{9U, 19U, 33U, 255U}, t);
+        FillRectBlend(s, 0, y, static_cast<int>(kMpLobbyWidth), 1, band);
+    }
+    FillRectBlend(s, 24, 22, 3, 34, hc ? Rgba8{255U, 255U, 0U, 255U} : p.cyan_bright);
+    DrawLineAa(s, 24.0F, 5.5F, 616.0F, 5.5F, 1.4F,
+        p.electric_blue, p.electric_glow, 2.0F);
+    DrawLineAa(s, 24.0F, 71.0F, 616.0F, 71.0F, 1.4F, p.electric_blue, p.electric_glow, 2.0F);
+
+    DrawIpcaTextRgba8(s, "OPENOMEGA  //  IPCA MULTIPLAYER", 38.0F, 19.0F, 9.5F, p.cyan_bright,
+        0.16F, false);
+    DrawIpcaTextRgba8(s, data.in_session ? "SQUAD LOBBY" : "LAN MULTIPLAYER", 36.0F, 34.0F, 18.0F,
+        p.ink, 0.16F, true, WithAlpha(p.electric_blue, 95U));
 
     const auto draw_button = [&](const Rect rect, const PcMpLobbyRegion region,
-                                 const Color base_bg, const bool enabled) {
+                                 const Rgba8 base_bg, const bool enabled) {
         const bool is_hovered = enabled && data.hovered == region;
-        FillRect(rgba8, rect.x, rect.y, rect.width, rect.height,
-            enabled ? (is_hovered ? btn_hover : base_bg) : btn_disabled);
-        if (is_hovered)
-            FillRect(rgba8, rect.x, rect.y + rect.height - 2U, rect.width, 2U, ice);
+        const Rgba8 fill = !enabled
+            ? (hc ? Rgba8{8U, 8U, 8U, 255U} : Rgba8{12U, 22U, 34U, 255U})
+            : (is_hovered ? p.row_hover : base_bg);
+        const Rgba8 border_col = !enabled
+            ? p.dimmed
+            : (is_hovered ? p.cyan_bright : p.electric_blue);
+        FillRoundedRectAa(s, static_cast<float>(rect.x), static_cast<float>(rect.y),
+            static_cast<float>(rect.width), static_cast<float>(rect.height), 3.0F,
+            fill, border_col, is_hovered ? 1.5F : 1.0F);
     };
 
-    // Background and quiet top header band.
-    FillRect(rgba8, 0U, 0U, kMpLobbyWidth, kMpLobbyHeight, bg);
-    for (std::uint32_t y = 0U; y < 72U; ++y)
-    {
-        const auto blue = static_cast<std::uint8_t>(39U - y / 8U);
-        FillRect(rgba8, 0U, y, kMpLobbyWidth, 1U,
-            hc ? Color{0U, 0U, 0U, 255U} : Color{14U, 27U, blue, 255U});
-    }
-    FillRect(rgba8, 24U, 22U, 3U, 34U, ice);
-    DrawText(rgba8, "OPENOMEGA  /  MULTIPLAYER", 38U, 21U, ice, 1U, 32U, glyph_5x7);
-    DrawText(rgba8, data.in_session ? "MP LOBBY" : "MP MENU", 36U, 35U, ink, 3U, 16U, glyph_5x7);
+    const Rgba8 btn_primary = hc ? Rgba8{20U, 20U, 20U, 255U} : Rgba8{20U, 48U, 78U, 255U};
+    const Rgba8 btn_secondary = hc ? Rgba8{14U, 14U, 14U, 255U} : Rgba8{16U, 34U, 54U, 255U};
 
     draw_button(kCloseButton, PcMpLobbyRegion::CloseButton, btn_secondary, true);
-    DrawText(rgba8, "ESC CLOSE", kCloseButton.x + 39U, kCloseButton.y + 7U, ink, 2U, 12U,
-        glyph_5x7);
-    FillRect(rgba8, 24U, 71U, 592U, 1U, rule_col);
+    {
+        const float w = MeasureIpcaTextWidth("ESC CLOSE", 11.5F, 0.14F);
+        DrawIpcaTextRgba8(s, "ESC CLOSE",
+            static_cast<float>(kCloseButton.x) + (static_cast<float>(kCloseButton.width) - w) * 0.5F,
+            static_cast<float>(kCloseButton.y) + 8.5F, 11.5F, p.ink, 0.14F, true);
+    }
 
     if (!data.in_session)
     {
         const multiplayer::MpScreen screen =
             multiplayer::IsKnownMpScreen(data.menu.screen) ? data.menu.screen
                                                            : multiplayer::MpScreen::Root;
-        DrawText(rgba8, ScreenTitle(screen), 30U, 86U, muted, 1U, 48U, glyph_5x7);
+        DrawIpcaTextRgba8(s, ScreenTitle(screen), 30.0F, 86.0F, 10.0F, p.cyan_bright, 0.16F, false);
 
         const std::uint32_t row_count =
             std::min<std::uint32_t>(multiplayer::MpScreenRowCount(screen), 4U);
@@ -386,40 +306,42 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                 multiplayer::MpRowIsTextField(screen, static_cast<std::uint8_t>(i));
             const bool editing_row = focused && is_text_row && data.menu.editing;
 
-            const Color row_bg = hc
-                ? (focused ? Color{24U, 24U, 24U, 255U}
-                           : (hovered ? Color{16U, 16U, 16U, 255U} : Color{0U, 0U, 0U, 255U}))
-                : (focused ? Color{27U, 53U, 70U, 255U}
-                           : (hovered ? Color{21U, 41U, 55U, 255U} : Color{15U, 27U, 39U, 255U}));
-            FillRect(rgba8, rect.x, rect.y, rect.width, rect.height, row_bg);
-            FillRect(rgba8, rect.x, rect.y, 3U, rect.height,
-                editing_row ? amber : (focused ? ice : rule_col));
-
             if (editing_row)
             {
-                StrokeRect(rgba8, rect, 2U, amber);
+                FillRectBlend(s, static_cast<int>(rect.x), static_cast<int>(rect.y),
+                    static_cast<int>(rect.width), static_cast<int>(rect.height), p.row_selected);
+                // Exact 2px crisp amber edit border (preserves editing border inspection at Row1 top).
+                FillRectBlend(s, static_cast<int>(rect.x), static_cast<int>(rect.y),
+                    static_cast<int>(rect.width), 2, amber_edit);
+                FillRectBlend(s, static_cast<int>(rect.x),
+                    static_cast<int>(rect.y + rect.height - 2U),
+                    static_cast<int>(rect.width), 2, amber_edit);
+                FillRectBlend(s, static_cast<int>(rect.x), static_cast<int>(rect.y),
+                    2, static_cast<int>(rect.height), amber_edit);
+                FillRectBlend(s, static_cast<int>(rect.x + rect.width - 2U),
+                    static_cast<int>(rect.y), 2, static_cast<int>(rect.height), amber_edit);
             }
             else if (focused)
             {
-                const Color focus_edge =
-                    hc ? Color{255U, 255U, 0U, 255U} : Color{55U, 89U, 108U, 255U};
-                FillRect(rgba8, rect.x + 3U, rect.y, rect.width - 3U, 1U, focus_edge);
-                FillRect(
-                    rgba8, rect.x + 3U, rect.y + rect.height - 1U, rect.width - 3U, 1U, focus_edge);
+                DrawIpcaSelectionBrackets(s, static_cast<float>(rect.x),
+                    static_cast<float>(rect.y), static_cast<float>(rect.width),
+                    static_cast<float>(rect.height), hc);
+            }
+            else
+            {
+                FillRoundedRectAa(s, static_cast<float>(rect.x), static_cast<float>(rect.y),
+                    static_cast<float>(rect.width), static_cast<float>(rect.height), 3.0F,
+                    hovered ? p.row_hover : p.row_bg, WithAlpha(p.border, 175U), 1.0F);
             }
 
-            StackLine label;
+            StackText label;
             switch (screen)
             {
             case multiplayer::MpScreen::Root:
-                if (i == 0U)
-                    label.Append("HOST GAME");
-                else if (i == 1U)
-                    label.Append("DIRECT CONNECT");
-                else if (i == 2U)
-                    label.Append("SERVER LIST");
-                else
-                    label.Append("BACK");
+                if (i == 0U) label.Append("HOST GAME");
+                else if (i == 1U) label.Append("DIRECT CONNECT");
+                else if (i == 2U) label.Append("SERVER LIST");
+                else label.Append("BACK");
                 break;
             case multiplayer::MpScreen::HostGame:
                 if (i == 0U)
@@ -435,14 +357,8 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                     if (editing_row)
                         label.Append("_");
                 }
-                else if (i == 2U)
-                {
-                    label.Append("START HOST");
-                }
-                else
-                {
-                    label.Append("BACK");
-                }
+                else if (i == 2U) label.Append("START HOST");
+                else label.Append("BACK");
                 break;
             case multiplayer::MpScreen::DirectConnect:
                 if (i == 0U)
@@ -454,14 +370,8 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                     if (editing_row)
                         label.Append("_");
                 }
-                else if (i == 1U)
-                {
-                    label.Append("CONNECT");
-                }
-                else
-                {
-                    label.Append("BACK");
-                }
+                else if (i == 1U) label.Append("CONNECT");
+                else label.Append("BACK");
                 break;
             case multiplayer::MpScreen::ServerList:
                 if (i == 0U)
@@ -477,66 +387,62 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                                          : data.discovered_servers[idx].name);
                     }
                 }
-                else if (i == 1U)
-                {
-                    label.Append("REFRESH LIST");
-                }
-                else
-                {
-                    label.Append("BACK");
-                }
+                else if (i == 1U) label.Append("REFRESH LIST");
+                else label.Append("BACK");
                 break;
             }
-            DrawText(rgba8, label.View(), rect.x + 14U, rect.y + 12U,
-                editing_row ? amber : (focused ? ink : muted), 2U, 46U, glyph_5x7);
+            const Rgba8 txt_col = editing_row ? amber_edit : (focused ? p.gold : p.ink);
+            DrawIpcaTextRgba8(s, label.View(), static_cast<float>(rect.x) + 18.0F,
+                static_cast<float>(rect.y) + 12.5F, 13.0F, txt_col, 0.15F, true,
+                focused ? WithAlpha(p.electric_blue, 95U) : Rgba8{0U, 0U, 0U, 0U}, 556.0F);
         }
 
         if (screen == multiplayer::MpScreen::ServerList && !data.discovered_servers.empty())
         {
-            DrawText(rgba8, "DISCOVERED LAN / LOOPBACK SERVERS", 30U, 256U, muted, 1U, 48U,
-                glyph_5x7);
+            DrawIpcaTextRgba8(s, "DISCOVERED LAN / LOOPBACK SERVERS", 30.0F, 256.0F, 9.0F,
+                p.cyan_bright, 0.15F, false);
             const std::size_t visible =
                 std::min<std::size_t>(data.discovered_servers.size(), 4U);
             const std::size_t sel = std::min(data.selected_server_index, visible - 1U);
-            for (std::size_t s = 0U; s < visible; ++s)
+            for (std::size_t si = 0U; si < visible; ++si)
             {
-                const auto& entry = data.discovered_servers[s];
-                const std::uint32_t sy = 270U + static_cast<std::uint32_t>(s) * 24U;
-                const bool is_sel = (s == sel);
-                const Color srv_bg = hc
-                    ? (is_sel ? Color{24U, 24U, 24U, 255U} : Color{0U, 0U, 0U, 255U})
-                    : (is_sel ? Color{27U, 53U, 70U, 255U} : Color{15U, 27U, 39U, 255U});
-                FillRect(rgba8, 24U, sy, 592U, 21U, srv_bg);
-                FillRect(rgba8, 24U, sy, 3U, 21U, is_sel ? ice : rule_col);
-                StackLine line;
+                const auto& entry = data.discovered_servers[si];
+                const float sy = 270.0F + static_cast<float>(si) * 24.0F;
+                const bool is_sel = (si == sel);
+                FillRoundedRectAa(s, 24.0F, sy, 592.0F, 21.0F, 2.5F,
+                    is_sel ? p.row_selected : p.row_bg,
+                    is_sel ? p.cyan_bright : WithAlpha(p.border, 150U), 1.0F);
+                StackText line;
                 line.Append(entry.name.empty() ? "OPENOMEGA" : entry.name);
-                line.Append("  ");
+                line.Append("  //  ");
                 line.Append(entry.address);
-                line.Append("  ");
+                line.Append("  //  ");
                 line.AppendU32(entry.players);
-                line.Append("/");
+                line.AppendChar('/');
                 line.AppendU32(entry.max_players);
                 line.Append(entry.in_match ? "  MATCH" : "  LOBBY");
-                DrawText(rgba8, line.View(), 34U, sy + 7U, is_sel ? ink : muted, 1U, 92U,
-                    glyph_5x7);
+                DrawIpcaTextRgba8(s, line.View(), 34.0F, sy + 6.0F, 9.5F,
+                    is_sel ? p.gold : p.ink, 0.13F, false, {0U, 0U, 0U, 0U}, 572.0F);
             }
         }
 
-        // Footer bar.
-        FillRect(rgba8, 24U, 374U, 592U, 1U, rule_col);
+        DrawLineAa(s, 24.0F, 374.0F, 616.0F, 374.0F, 1.2F, p.electric_blue, p.electric_glow, 1.8F);
         const std::string_view footer_status = !data.status_line.empty()
             ? data.status_line
             : (data.menu.editing ? "EDITING TEXT  ENTER DONE  ESC CANCEL"
-                                 : "UP/DOWN SELECT  ENTER CONFIRM  ESC BACK");
-        DrawText(rgba8, footer_status, 30U, 392U,
-            !data.status_line.empty() || data.menu.editing ? amber : ice, 1U, 90U, glyph_5x7);
-        DrawText(rgba8, "LAWFUL CLEAN-ROOM UDP LOBBY  NO RETAIL ONLINE PROTOCOL", 30U, 418U, muted,
-            1U, 90U, glyph_5x7);
+                                 : "LAWFUL CLEAN-ROOM UDP LOBBY  NO RETAIL ONLINE PROTOCOL");
+        DrawIpcaTextRgba8(s, footer_status, 30.0F, 384.0F, 9.5F,
+            !data.status_line.empty() || data.menu.editing ? p.gold : p.cyan_bright, 0.14F, false,
+            {0U, 0U, 0U, 0U}, 580.0F);
+        float kx = 30.0F;
+        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "UP/DN", "SELECT", hc);
+        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "ENTER", "CONFIRM", hc);
+        (void)DrawIpcaKeyLegendPill(s, kx, 408.0F, "ESC", "BACK", hc);
         return;
     }
 
     // Live Lobby view (in_session == true).
-    StackLine header_meta;
+    StackText header_meta;
     header_meta.Append(data.is_host ? "HOST  |  " : "CLIENT  |  ");
     header_meta.Append(SessionStateLabel(data.lobby.state));
     header_meta.Append(" / ");
@@ -548,7 +454,8 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
     header_meta.Append("  |  SQUAD ");
     header_meta.AppendU32(data.lobby.connected_count);
     header_meta.Append("/4");
-    DrawText(rgba8, header_meta.View(), 28U, 86U, ice, 1U, 94U, glyph_5x7);
+    DrawIpcaTextRgba8(s, header_meta.View(), 28.0F, 85.0F, 9.5F, p.cyan_bright, 0.14F, false,
+        {0U, 0U, 0U, 0U}, 584.0F);
 
     bool local_ready = false;
     for (std::uint32_t i = 0U; i < multiplayer::kMpMaxSquadSlots; ++i)
@@ -559,17 +466,24 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
         if (is_local)
             local_ready = slot.ready;
 
-        const Color row_bg = hc
-            ? (is_local ? Color{24U, 24U, 24U, 255U} : Color{0U, 0U, 0U, 255U})
-            : (is_local ? Color{27U, 53U, 70U, 255U} : Color{15U, 27U, 39U, 255U});
-        FillRect(rgba8, rect.x, rect.y, rect.width, rect.height, row_bg);
-        FillRect(rgba8, rect.x, rect.y, 3U, rect.height,
-            slot.occupied ? (slot.ready ? ice : amber) : rule_col);
+        if (is_local)
+        {
+            DrawIpcaSelectionBrackets(s, static_cast<float>(rect.x), static_cast<float>(rect.y),
+                static_cast<float>(rect.width), static_cast<float>(rect.height), hc);
+        }
+        else
+        {
+            FillRoundedRectAa(s, static_cast<float>(rect.x), static_cast<float>(rect.y),
+                static_cast<float>(rect.width), static_cast<float>(rect.height), 3.0F, p.row_bg,
+                WithAlpha(slot.occupied ? (slot.ready ? p.cyan_bright : p.amber_warn) : p.border,
+                    175U),
+                1.0F);
+        }
 
-        StackLine row_text;
+        StackText row_text;
         row_text.Append("SLOT ");
         row_text.AppendU32(i + 1U);
-        row_text.Append("  ");
+        row_text.Append("  //  ");
         if (slot.occupied)
         {
             const std::string_view name = slot.player_name.view();
@@ -581,13 +495,16 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
         {
             row_text.Append("OPEN SLOT");
         }
-        DrawText(rgba8, row_text.View(), rect.x + 14U, rect.y + 12U,
-            slot.occupied ? ink : muted, 2U, 32U, glyph_5x7);
+        DrawIpcaTextRgba8(s, row_text.View(), static_cast<float>(rect.x) + 18.0F,
+            static_cast<float>(rect.y) + 12.5F, 12.5F,
+            is_local ? p.gold : (slot.occupied ? p.ink : p.muted), 0.14F, true,
+            {0U, 0U, 0U, 0U}, 450.0F);
 
         if (slot.occupied)
         {
-            DrawText(rgba8, slot.ready ? "READY" : "WAIT", rect.x + 486U, rect.y + 12U,
-                slot.ready ? ice : amber, 2U, 8U, glyph_5x7);
+            DrawIpcaTextRgba8(s, slot.ready ? "READY" : "WAIT",
+                static_cast<float>(rect.x) + 506.0F, static_cast<float>(rect.y) + 12.5F, 12.0F,
+                slot.ready ? p.green_ok : p.amber_warn, 0.14F, true);
         }
     }
 
@@ -596,19 +513,21 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                                data.lobby.state == multiplayer::MpSessionState::Lobby;
 
     draw_button(kReadyButton, PcMpLobbyRegion::ReadyButton, btn_primary, ready_enabled);
-    DrawText(rgba8, local_ready ? "UNREADY [R]" : "READY [R]", kReadyButton.x + 26U,
-        kReadyButton.y + 8U, ready_enabled ? ice : muted, 2U, 12U, glyph_5x7);
+    DrawIpcaTextRgba8(s, local_ready ? "UNREADY [R]" : "READY [R]",
+        static_cast<float>(kReadyButton.x) + 28.0F, static_cast<float>(kReadyButton.y) + 9.0F,
+        11.5F, ready_enabled ? p.cyan_bright : p.muted, 0.14F, true);
 
     draw_button(kStartButton, PcMpLobbyRegion::StartButton, btn_primary, start_enabled);
-    DrawText(rgba8, "START [F5]", kStartButton.x + 32U, kStartButton.y + 8U,
-        start_enabled ? amber : muted, 2U, 12U, glyph_5x7);
+    DrawIpcaTextRgba8(s, "START [F5]",
+        static_cast<float>(kStartButton.x) + 38.0F, static_cast<float>(kStartButton.y) + 9.0F,
+        11.5F, start_enabled ? p.gold : p.muted, 0.14F, true);
 
     draw_button(kLeaveButton, PcMpLobbyRegion::LeaveButton, btn_secondary, true);
-    DrawText(rgba8, "LEAVE [DEL]", kLeaveButton.x + 26U, kLeaveButton.y + 8U, ink, 2U, 12U,
-        glyph_5x7);
+    DrawIpcaTextRgba8(s, "LEAVE [DEL]",
+        static_cast<float>(kLeaveButton.x) + 34.0F, static_cast<float>(kLeaveButton.y) + 9.0F,
+        11.5F, p.ink, 0.14F, true);
 
-    // Status footer.
-    FillRect(rgba8, 24U, 374U, 592U, 1U, rule_col);
+    DrawLineAa(s, 24.0F, 374.0F, 616.0F, 374.0F, 1.2F, p.electric_blue, p.electric_glow, 1.8F);
     std::string_view footer = data.status_line;
     if (footer.empty())
     {
@@ -619,14 +538,17 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
         else if (data.lobby.last_error_code)
             footer = multiplayer::MpSessionErrorName(*data.lobby.last_error_code);
         else
-            footer = "R READY   F5 START MATCH   DEL LEAVE LOBBY";
+            footer = "CLEAN-ROOM UDP LOBBY  UP TO 4 SQUAD SLOTS";
     }
     const bool highlight_status = !data.status_line.empty() ||
                                   data.lobby.last_reject_reason.has_value() ||
                                   data.lobby.last_disconnect_reason.has_value() ||
                                   data.lobby.last_error_code.has_value();
-    DrawText(rgba8, footer, 30U, 392U, highlight_status ? amber : ice, 1U, 94U, glyph_5x7);
-    DrawText(rgba8, "CLEAN-ROOM UDP LOBBY  UP TO 4 SQUAD SLOTS", 30U, 418U, muted, 1U, 94U,
-        glyph_5x7);
+    DrawIpcaTextRgba8(s, footer, 30.0F, 384.0F, 9.5F, highlight_status ? p.gold : p.cyan_bright,
+        0.14F, false, {0U, 0U, 0U, 0U}, 580.0F);
+    float kx = 30.0F;
+    kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "R", "READY", hc);
+    kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "F5", "START MATCH", hc);
+    (void)DrawIpcaKeyLegendPill(s, kx, 408.0F, "DEL", "LEAVE", hc);
 }
 } // namespace omega::app

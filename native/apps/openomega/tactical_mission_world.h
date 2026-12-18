@@ -60,6 +60,11 @@ inline constexpr float kMissionOccludedNoiseAttenuation = 0.55F;
 inline constexpr float kMissionPickupCollectRadius = 2.5F;
 inline constexpr float kMissionPickupHealAmount = 15.0F;
 inline constexpr std::uint16_t kMissionPickupAmmoBonus = 15U;
+inline constexpr std::uint32_t kMaxMissionPlayerArmor = 100U;
+inline constexpr std::uint32_t kMissionPickupArmorBonus = 35U;
+inline constexpr float kMissionDangerIndirectTarget = 0.55F;
+inline constexpr float kMissionDangerRiseRate = 3.5F;
+inline constexpr float kMissionDangerDecayRate = 1.4F;
 inline constexpr float kMissionNpcWeaponDamage = 8.0F;
 inline constexpr float kMissionNpcWeaponAimUpSeconds = 0.8F;
 inline constexpr float kMissionNpcWeaponCooldownSeconds = 0.85F;
@@ -158,6 +163,8 @@ struct TacticalWorldSnapshot final
     std::size_t nav_linked_npc_count = 0U;
     float resolved_initial_yaw_radians = 0.0F;
     std::uint32_t active_checkpoint_mask = 0U;
+    std::uint32_t player_armor = kMaxMissionPlayerArmor;
+    float danger_level = 0.0F;
 
     [[nodiscard]] bool operator==(const TacticalWorldSnapshot&) const = default;
 };
@@ -187,6 +194,8 @@ struct TacticalWorldStepResult final
 class TacticalMissionWorld final
 {
 public:
+    static constexpr std::uint32_t kMaxPlayerArmor = kMaxMissionPlayerArmor;
+
     void BuildCollisionFromSpatialMeshes(const std::span<const asset::SpatialMeshIR> meshes)
     {
         bvh_ = {};
@@ -382,6 +391,8 @@ public:
         triggers_.clear();
         mission_graph_.reset();
         active_pop_cover_box_index_.reset();
+        player_armor_ = kMaxMissionPlayerArmor;
+        danger_level_ = 0.0F;
         used_pop_player_spawn_ = false;
         nav_linked_npc_count_ = 0U;
         resolved_initial_yaw_radians_ = 0.0F;
@@ -733,6 +744,8 @@ public:
         snapshot.used_pop_player_spawn = used_pop_player_spawn_;
         snapshot.nav_linked_npc_count = nav_linked_npc_count_;
         snapshot.resolved_initial_yaw_radians = resolved_initial_yaw_radians_;
+        snapshot.player_armor = player_armor_;
+        snapshot.danger_level = danger_level_;
         return snapshot;
     }
 
@@ -759,7 +772,10 @@ public:
         if (snapshot.npcs.size() > kMaxMissionNpcs ||
             snapshot.triggers.size() > kMaxMissionTriggers ||
             snapshot.pickups.size() > kMaxMissionPickups ||
-            !std::isfinite(snapshot.resolved_initial_yaw_radians))
+            !std::isfinite(snapshot.resolved_initial_yaw_radians) ||
+            snapshot.player_armor > kMaxPlayerArmor ||
+            !std::isfinite(snapshot.danger_level) || snapshot.danger_level < 0.0F ||
+            snapshot.danger_level > 1.0F)
         {
             return false;
         }
@@ -846,6 +862,8 @@ public:
         used_pop_player_spawn_ = snapshot.used_pop_player_spawn;
         nav_linked_npc_count_ = snapshot.nav_linked_npc_count;
         resolved_initial_yaw_radians_ = snapshot.resolved_initial_yaw_radians;
+        player_armor_ = snapshot.player_armor;
+        danger_level_ = snapshot.danger_level;
         if (restored_graph.has_value())
             mission_graph_ = std::move(*restored_graph);
 
@@ -986,6 +1004,12 @@ public:
     }
 
     [[nodiscard]] bool in_cover() const noexcept { return in_cover_; }
+
+    [[nodiscard]] std::uint32_t player_armor() const noexcept { return player_armor_; }
+
+    [[nodiscard]] std::uint32_t player_armor_percent() const noexcept { return player_armor_; }
+
+    [[nodiscard]] float danger_level() const noexcept { return danger_level_; }
 
     [[nodiscard]] bool mission_completed() const noexcept
     {
@@ -1657,6 +1681,53 @@ private:
         return best;
     }
 
+    void ApplyNpcDamageToPlayer(
+        TacticalGameplaySession& session,
+        const float raw_damage) noexcept
+    {
+        if (!session.health.alive || !std::isfinite(raw_damage) || !(raw_damage > 0.0F))
+            return;
+
+        float remaining_health_damage = raw_damage;
+        if (player_armor_ > 0U)
+        {
+            const float armor_available = static_cast<float>(player_armor_);
+            const float absorbed = std::min(armor_available, raw_damage);
+            const std::uint32_t armor_cost = std::min<std::uint32_t>(
+                player_armor_, static_cast<std::uint32_t>(std::ceil(absorbed)));
+            player_armor_ -= armor_cost;
+            remaining_health_damage = std::max(0.0F, raw_damage - absorbed);
+        }
+
+        if (remaining_health_damage > 0.0F)
+        {
+            session.health =
+                gameplay::ApplyDamageToHealth(session.health, remaining_health_damage);
+            if (!session.health.alive && mission_graph_.has_value())
+                mission_graph_->NotifyPlayerDefeated();
+        }
+    }
+
+    void UpdateDangerLevel(const float target, const float dt) noexcept
+    {
+        if (!std::isfinite(dt) || !(dt > 0.0F))
+            return;
+        const float clean_current =
+            std::isfinite(danger_level_) ? std::clamp(danger_level_, 0.0F, 1.0F) : 0.0F;
+        const float clean_target =
+            std::isfinite(target) ? std::clamp(target, 0.0F, 1.0F) : 0.0F;
+        float next = clean_current;
+        if (clean_target > clean_current)
+        {
+            next = std::min(clean_target, clean_current + (kMissionDangerRiseRate * dt));
+        }
+        else if (clean_target < clean_current)
+        {
+            next = std::max(clean_target, clean_current - (kMissionDangerDecayRate * dt));
+        }
+        danger_level_ = std::isfinite(next) ? std::clamp(next, 0.0F, 1.0F) : 0.0F;
+    }
+
     void StepNpcs(
         TacticalGameplaySession& session,
         const float dt,
@@ -1664,6 +1735,8 @@ private:
     {
         const gameplay::NpcVisionParams vision_params{};
         const gameplay::NpcAwarenessParams awareness_params{};
+        bool any_direct_threat = false;
+        bool any_indirect_threat = false;
 
         for (MissionNpcEntry& npc : npcs_)
         {
@@ -1777,6 +1850,16 @@ private:
                                   (npc.ai.state == gameplay::NpcState::Alerted ||
                                       npc.ai.state == gameplay::NpcState::Chasing) &&
                                   sees_player && in_weapon_range;
+            if (engaging)
+            {
+                any_direct_threat = true;
+            }
+            else if (npc.ai.state == gameplay::NpcState::Alerted ||
+                     npc.ai.state == gameplay::NpcState::Chasing ||
+                     npc.ai.state == gameplay::NpcState::Searching)
+            {
+                any_indirect_threat = true;
+            }
             const gameplay::WeaponStep npc_shot =
                 gameplay::StepNpcWeapon(npc.weapon, engaging, dt, npc.weapon_params);
             npc.weapon = npc_shot.state;
@@ -1803,15 +1886,18 @@ private:
                                                      : npc.weapon_params.damage;
                     if (std::isfinite(applied_damage) && applied_damage > 0.0F)
                     {
-                        session.health =
-                            gameplay::ApplyDamageToHealth(session.health, applied_damage);
+                        ApplyNpcDamageToPlayer(session, applied_damage);
                         result.player_hit = true;
-                        if (!session.health.alive && mission_graph_.has_value())
-                            mission_graph_->NotifyPlayerDefeated();
                     }
                 }
             }
         }
+
+        const float threat_target =
+            (result.player_hit || any_direct_threat)
+                ? 1.0F
+                : (any_indirect_threat ? kMissionDangerIndirectTarget : 0.0F);
+        UpdateDangerLevel(threat_target, dt);
     }
 
     void EvaluateActiveTriggers(const asset::Float3IR& player_pos) noexcept
@@ -1921,6 +2007,11 @@ private:
                         kTacticalMaxHitpoints,
                         session.health.hitpoints + kMissionPickupHealAmount);
                 }
+                const std::uint32_t next_armor =
+                    (player_armor_ > kMaxPlayerArmor - kMissionPickupArmorBonus)
+                        ? kMaxPlayerArmor
+                        : (player_armor_ + kMissionPickupArmorBonus);
+                player_armor_ = std::min<std::uint32_t>(kMaxPlayerArmor, next_armor);
                 AddReserveAmmoBounded(session.loadout, kMissionPickupAmmoBonus);
             }
         }
@@ -1937,6 +2028,8 @@ private:
     std::optional<std::uint32_t> active_cover_segment_index_{};
     std::optional<std::uint32_t> active_pop_cover_box_index_{};
     asset::Float3IR last_player_position_{};
+    std::uint32_t player_armor_ = kMaxMissionPlayerArmor;
+    float danger_level_ = 0.0F;
     bool used_pop_player_spawn_ = false;
     std::size_t nav_linked_npc_count_ = 0U;
     float resolved_initial_yaw_radians_ = 0.0F;

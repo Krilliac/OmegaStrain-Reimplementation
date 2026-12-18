@@ -81,6 +81,7 @@ struct RenderTextureBlitCommand
     RenderTargetRectQ16 destination;
     RenderTextureFitMode fit_mode = RenderTextureFitMode::Contain;
     RenderTextureFilterMode filter_mode = RenderTextureFilterMode::Nearest;
+    bool alpha_blend = false;
 
     friend constexpr bool operator==(
         const RenderTextureBlitCommand&, const RenderTextureBlitCommand&) noexcept = default;

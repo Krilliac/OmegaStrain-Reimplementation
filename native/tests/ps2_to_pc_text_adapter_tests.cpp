@@ -99,10 +99,10 @@ void TestStandalonePcKeyLegendHints()
           "standalone Previous maps compactly with default back_label");
     Check(AdaptPs2TextForPc("Save") == "Save (E)",
           "standalone Save maps compactly with default action_label");
-    Check(AdaptPs2TextForPc("Modify") == "Edit (Q/E)",
-          "standalone Modify maps compactly to Edit (Q/E)");
-    Check(AdaptPs2TextForPc("Rotate") == "Turn (A/D)",
-          "standalone Rotate maps compactly to Turn (A/D)");
+    Check(AdaptPs2TextForPc("Modify") == "(Q/E)",
+          "standalone Modify maps compactly to (Q/E)");
+    Check(AdaptPs2TextForPc("Rotate") == "(A/D)",
+          "standalone Rotate maps compactly to (A/D)");
 
     // Multi-word UI labels must NOT be altered.
     Check(AdaptPs2TextForPc("SAVE GAME") == "SAVE GAME" &&

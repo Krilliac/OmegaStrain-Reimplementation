@@ -253,23 +253,28 @@ std::string AdaptPs2TextForPc(const std::string_view input,
         }
         else if (equals_ci(trimmed, "modify"))
         {
-            short_label = "Edit";
             hint = "Q/E";
         }
         else if (equals_ci(trimmed, "rotate"))
         {
-            short_label = "Turn";
             hint = "A/D";
         }
 
-        if (!short_label.empty() && !hint.empty())
+        if (!hint.empty())
         {
             const std::string prefix = out.substr(0U, trim_begin);
             const std::string suffix = out.substr(trim_end);
             out.clear();
             AppendBounded(out, prefix);
-            AppendBounded(out, short_label);
-            AppendBounded(out, " (");
+            if (!short_label.empty())
+            {
+                AppendBounded(out, short_label);
+                AppendBounded(out, " (");
+            }
+            else
+            {
+                AppendBounded(out, "(");
+            }
             AppendBounded(out, hint);
             AppendBounded(out, ")");
             AppendBounded(out, suffix);

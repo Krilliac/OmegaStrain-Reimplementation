@@ -515,10 +515,25 @@ struct OmegaAppTestAccess final
         app.retail_nav_ = {.screen = content::FrontEndScreenKey::CreateAgent, .selected = 0U};
         app.retail_composed_nav_ = app.retail_nav_;
 
+        const std::size_t meshes_before = app.host_->MeshSnapshot().resident_slots;
         app.UpdateCreateAgentTurntable(0.016F, 0.25F);
         const bool active_v0 = app.CreateAgentTurntableActive();
         const std::size_t strip_count = app.CurrentFrontEndDrawList().commands().size();
-        const std::size_t mesh_count = app.CurrentFrontEndMeshDrawList().commands().size();
+        const auto& mesh_cmds = app.CurrentFrontEndMeshDrawList().commands();
+        const std::size_t mesh_count = mesh_cmds.size();
+        const bool backdrop_cmd_ok =
+            mesh_count >= 2U &&
+            mesh_cmds[0U].texture == *uploaded &&
+            mesh_cmds[0U].object_to_clip == asset::kIdentityMatrix4x4IR &&
+            !mesh_cmds[0U].fog_enabled;
+        const auto atm = app.CurrentRenderAtmosphere();
+        const bool atm_neutral =
+            atm.enhanced_lighting_strength == 0.0F &&
+            atm.filmic_tonemap_strength == 0.0F &&
+            atm.point_light_count == 0U &&
+            atm.alpha_cutout_threshold == 0.0F;
+        const bool clear_default =
+            app.CurrentRenderClearColor() == runtime::kDefaultRenderClearColor;
 
         // Cycle variant and verify turntable stays valid with rotated transform.
         app.active_agent_variant_index_ = 1U;
@@ -526,7 +541,8 @@ struct OmegaAppTestAccess final
         const bool active_v1 = app.CreateAgentTurntableActive();
 
         app.ReleaseCreateAgentTurntable();
-        const bool released_clean = !app.CreateAgentTurntableActive();
+        const bool released_clean = !app.CreateAgentTurntableActive() &&
+            app.host_->MeshSnapshot().resident_slots == meshes_before;
 
         app.retail_front_end_draw_list_ = saved_draw;
         app.retail_front_end_texture_ = saved_tex;
@@ -539,13 +555,31 @@ struct OmegaAppTestAccess final
         static_cast<void>(app.host_->ReleaseTexture(*uploaded));
 
         return active_v0 && active_v1 && released_clean &&
-            strip_count == 4U && mesh_count >= 1U;
+            strip_count == 0U && backdrop_cmd_ok && atm_neutral && clear_default;
+    }
+
+    [[nodiscard]] static const runtime::RenderDrawList& ActiveFrontEndDrawList(
+        const OmegaApp& app) noexcept
+    {
+        return app.CurrentFrontEndDrawList();
     }
 
     [[nodiscard]] static std::size_t ActiveFrontEndDrawCommandCount(
         const OmegaApp& app) noexcept
     {
         return app.CurrentFrontEndDrawList().commands().size();
+    }
+
+    [[nodiscard]] static std::optional<std::vector<std::byte>> EncodeTacticalWorldSnapshotBlob(
+        const TacticalWorldSnapshot& snap) noexcept
+    {
+        return OmegaApp::EncodeTacticalWorldSnapshotBlobForTest(snap);
+    }
+
+    [[nodiscard]] static bool ApplyTacticalWorldSnapshotBlob(
+        const std::span<const std::byte> blob, TacticalWorldSnapshot& snap) noexcept
+    {
+        return OmegaApp::ApplyTacticalWorldSnapshotBlobForTest(blob, snap);
     }
 
     [[nodiscard]] static std::optional<asset::Float3IR> FirstNonSandboxNpcPosition(
@@ -5651,9 +5685,9 @@ void TestWave27WeaponsFlashlightPickupsHudDebriefAndFrontEndTurntable(
         Check(tap(SDL_SCANCODE_F3) && !app.telemetry_hud_enabled(),
             "second F3 disables non-sandbox HUD strip cleanly");
 
-        // (e) CreateAgent 4-strip turntable draw-list + variant cycling + clean release!
+        // (e) CreateAgent seamless backdrop quad + 3D ISO turntable + variant cycling + clean release!
         Check(Access::ExerciseCreateAgentTurntable(app),
-            "CreateAgent live 3D ISO turntable builds 4-strip border cutout, rotates actor, cycles variant, and releases cleanly");
+            "CreateAgent live 3D ISO turntable draws full-screen backdrop quad + 3D agent with 0 2D strips and releases cleanly");
 
         // (c2) Mission debrief -> ENTER advances MINSK -> ITALY automatically!
         Access::TriggerNonSandboxDebrief(app);
@@ -5826,7 +5860,7 @@ void TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(
         const ScopedWindowFocusLossDisabled focus_guard;
         SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
 
-        // (a) Enhanced PC 5-sub-rect Enhanced Tactical HUD + floating reticle, ground footsteps,
+        // (a) Enhanced PC single-blit alpha_blend Authentic Tactical HUD, ground footsteps,
         //     non-sandbox tracers, additive muzzle-flash star, hit marker, and 0-leak PS2 Classic revert!
         const std::size_t meshes_classic = Access::HostMeshSnapshot(app).resident_slots;
         const std::size_t textures_classic = Access::HostGpuSnapshot(app).textures.resident_slots;
@@ -5834,8 +5868,9 @@ void TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(
         Check(tap(SDL_SCANCODE_INSERT) &&
                   app.active_graphics_settings() == omega::runtime::GraphicsSettings::MakeEnhancedPc() &&
                   app.enhanced_hud_active() &&
-                  Access::ActiveFrontEndDrawCommandCount(app) == 5U,
-            "INS switches to Enhanced PC and activates 5-sub-rect Enhanced Tactical HUD + floating reticle");
+                  Access::ActiveFrontEndDrawCommandCount(app) == 1U &&
+                  Access::ActiveFrontEndDrawList(app).commands()[0U].alpha_blend,
+            "INS switches to Enhanced PC and activates single-blit alpha_blend Enhanced Tactical HUD");
 
         // Ground footsteps while walking forward (W).
         Check(PushKey(SDL_SCANCODE_W, true), "Wave 28 W keydown enqueues");
@@ -5903,6 +5938,399 @@ void TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 28 teardown leaves zero resident GPU meshes");
 }
+
+void TestWave29AuthenticHudAlphaOverlayArmorDangerAndSeamlessCreateAgent(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "wave29_authentic_hud_root";
+    const std::filesystem::path level_dir = root / "GAMEDATA" / "MINSK";
+    const std::filesystem::path shared_dir = root / "GAMEDATA" / "SHARED";
+    const std::filesystem::path save_dir = work_dir / "wave29_saves";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "ITALY", 2U, true, false),
+        "Wave 29 root header + ITALY target level write cleanly");
+
+    const std::vector<std::byte> col_floor = MakeWalkableFloorCol(40.0F, 0.0F);
+    const std::vector<std::byte> vum0 =
+        MakeVumMaterialMatchedUsn1WithBlend("M000.TGA", -6.0F, -2.0F, -4.0F, 0.0F, false, 0U);
+    const std::vector<std::byte> vum1 =
+        MakeVumMaterialMatchedUsn1WithBlend("M001.TGA", 2.0F, 6.0F, -4.0F, 0.0F, false, 0U);
+
+    auto push_u8 = [](std::vector<std::byte>& b, const std::uint8_t v) {
+        b.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& b, const std::uint16_t v) {
+        push_u8(b, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(b, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    auto make_hero_skm = [&]() {
+        std::vector<std::byte> chunk;
+        auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num, const std::uint16_t imm) {
+            AppendU32(chunk, static_cast<std::uint32_t>(imm) |
+                                 (static_cast<std::uint32_t>(num) << 16U) |
+                                 (static_cast<std::uint32_t>(cmd) << 24U));
+        };
+        constexpr std::uint16_t kVCount = 4U;
+        push_vif(0x6CU, 1U, 117U);
+        AppendF32(chunk, 0.0F);
+        AppendF32(chunk, 1.0F);
+        AppendF32(chunk, -1.0F);
+        AppendF32(chunk, 16.0F);
+        push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
+        push_u16(chunk, 0U);
+        push_u16(chunk, kVCount);
+        push_u16(chunk, 140U);
+        push_u16(chunk, 0U);
+        push_u16(chunk, kVCount);
+        push_u16(chunk, kVCount);
+        push_u16(chunk, 1U);
+        push_u16(chunk, 3U);
+        push_vif(0x05U, 0U, 1U);
+        push_vif(0x6DU, static_cast<std::uint8_t>(kVCount * 2U), 0x4004U);
+        constexpr std::array<std::array<std::int16_t, 3>, 4> kPts{{
+            {0, 0, 0},
+            {256, 0, 0},
+            {0, 0, 256},
+            {256, 0, 256},
+        }};
+        for (const auto& p : kPts)
+        {
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[0]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[1]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[2]) + 32768));
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 33024U);
+        }
+        push_vif(0x05U, 0U, 0U);
+        push_vif(0x6EU, 1U, 80U);
+        push_u8(chunk, 0x80U);
+        push_u8(chunk, 0x81U);
+        push_u8(chunk, 0x02U);
+        push_u8(chunk, 0x03U);
+        push_vif(0x14U, 0U, 0U);
+        while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+            AppendU32(chunk, 0U);
+        std::vector<std::byte> file;
+        push_u8(file, 1U);
+        push_u8(file, 3U);
+        push_u8(file, static_cast<std::uint8_t>(chunk.size() / 16U));
+        push_u8(file, static_cast<std::uint8_t>(kVCount));
+        while ((file.size() % 16U) != 0U)
+            push_u8(file, 0U);
+        file.insert(file.end(), chunk.begin(), chunk.end());
+        return file;
+    };
+
+    std::vector<std::byte> skel_file;
+    AppendU32(skel_file, 21U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    for (std::uint32_t i = 0U; i < 21U; ++i)
+    {
+        push_u8(skel_file, i == 0U ? static_cast<std::uint8_t>(0xFFU)
+                                   : static_cast<std::uint8_t>(i - 1U));
+        push_u8(skel_file, static_cast<std::uint8_t>(i));
+        push_u8(skel_file, 0U);
+        push_u8(skel_file, 0U);
+        AppendU32(skel_file, 0U);
+        AppendF32(skel_file, i == 20U ? 0.35F : 0.0F);
+        AppendF32(skel_file, i == 20U ? 0.25F : 0.0F);
+        AppendF32(skel_file, i == 0U ? 0.0F : 0.1F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+    }
+    const std::string skl_text =
+        "HERO_BON\r\n"
+        "PRESET0\r\n"
+        "HERO_BODY\r\n"
+        "HUMANOID.SKEL\r\n"
+        "HERO_BODY\r\n"
+        "HERO_TEX_A\r\n";
+    std::vector<std::byte> skl_file;
+    for (const char ch : skl_text)
+        skl_file.push_back(static_cast<std::byte>(ch));
+
+    // Build MINSK DATA.POP with 2 TER cells, 1 NPC, 1 PLR, and 1 INV pickup.
+    std::vector<std::byte> pop;
+    AppendU32(pop, 70U);
+    AppendText(pop, "TER:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t i = 0U; i < 2U; ++i)
+    {
+        AppendU32(pop, 4U);
+        AppendU32(pop, 10U * (i + 1U));
+        AppendText(pop, i == 0U ? "C000.VUM" : "C001.VUM");
+        pop.push_back(std::byte{0U});
+        while ((pop.size() % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+    }
+    AppendText(pop, "GOB:");
+    AppendText(pop, "SND:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "INL:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "NPC:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t npc_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 200U);
+        AppendText(pop, "HERO");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - npc_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0U);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 12.0F);
+        AppendF32(pop, 0.0F);
+    }
+    AppendText(pop, "WPN:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "PLR:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t plr_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 7401U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLAYER_START");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - plr_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        constexpr std::array<float, 9U> kId3{
+            1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kId3)
+            AppendF32(pop, v);
+    }
+    for (const std::string_view tag : {"SKY:", "PNT:", "DIR:", "ENV:", "NOD:", "CAM:", "NIS:"})
+    {
+        AppendText(pop, tag);
+        AppendU32(pop, 0U);
+    }
+    AppendText(pop, "INV:");
+    AppendU32(pop, 1U);
+    {
+        std::vector<std::byte> inv(84U, std::byte{0U});
+        WriteU32(inv, 0U, 950U);
+        WriteF32(inv, 8U, 6.0F);
+        WriteF32(inv, 12U, 4.0F);
+        WriteF32(inv, 16U, 0.0F);
+        WriteU32(inv, 24U, 0U);
+        WriteU32(inv, 28U, 1U);
+        pop.insert(pop.end(), inv.begin(), inv.end());
+    }
+    AppendText(pop, "BUG:");
+    AppendU32(pop, 0U);
+
+    const std::array<HogMember, 2U> c0_members{{
+        {.name = "C000.VUM", .payload = vum0},
+        {.name = "F000.COL", .payload = col_floor},
+    }};
+    const std::array<HogMember, 2U> c1_members{{
+        {.name = "C001.VUM", .payload = vum1},
+        {.name = "F001.COL", .payload = col_floor},
+    }};
+    const std::vector<HogMember> data_members{
+        {.name = "C000.HOG", .payload = MakeHog(c0_members, 11U)},
+        {.name = "C001.HOG", .payload = MakeHog(c1_members, 11U)},
+        {.name = "HERO.SKL", .payload = skl_file},
+        {.name = "HERO_BODY.SKM", .payload = make_hero_skm()},
+    };
+    const std::vector<HogMember> tex_members{
+        {.name = "M000.TDX", .payload = MakeDirect24Tdx8x8(0U)},
+        {.name = "M001.TDX", .payload = MakeDirect24Tdx8x8(64U)},
+        {.name = "HERO_TEX_A.TDX", .payload = MakeDirect24Tdx8x8(32U)},
+    };
+    const std::vector<HogMember> shared_members{
+        {.name = "HUMANOID.SKEL", .payload = skel_file},
+    };
+    Check(WriteFileBytes(level_dir / "DATA.POP", pop) &&
+              WriteFileBytes(level_dir / "DATA.HOG", MakeHog(data_members)) &&
+              WriteFileBytes(level_dir / "TEX.HOG", MakeHog(tex_members)) &&
+              WriteFileBytes(level_dir / "MAPTEX.HOG", MakeHog({})) &&
+              WriteFileBytes(shared_dir / "COMMON.HOG", MakeHog(shared_members)),
+        "Wave 29 MINSK fixture with ISO actor, NPC, and INV pickup writes cleanly");
+
+    omega::persistence::SaveDatabaseLimits wide_limits{};
+    wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+    auto bootstrapped = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(bootstrapped.has_value() && started.has_value() && config.has_value(),
+        "Wave 29 content and persistence bootstrap cleanly");
+    if (!bootstrapped || !started || !config)
+        return;
+
+    auto created = Access::CreateNonSandbox(std::move(*config), settings, std::move(*started),
+        false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {},
+        std::nullopt, std::nullopt,
+        std::make_unique<omega::app::NativePersistence>(std::move(*bootstrapped)));
+    Check(created.has_value(), "Wave 29 non-sandbox app boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value() &&
+              Access::NonSandboxActiveLevelCode(app) == "MINSK" &&
+              app.NonSandboxPlayerArmorPercent() == 100U &&
+              app.NonSandboxDangerLevel() == 0.0F &&
+              app.objective_banner_active(),
+        "Wave 29 boots on MINSK with 100% armor, 0.0 danger, and initial objective banner active");
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto tap = [&](const SDL_Scancode key) {
+        return PushKey(key, true) && step_one() && PushKey(key, false) && step_one();
+    };
+
+    // (b) Encode/ApplyTacticalWorldSnapshotBlob round-trip for player_armor & danger_level,
+    //     backward-compatible v1 blob parsing, and fail-closed corrupt-tail rejection.
+    {
+        omega::app::TacticalWorldSnapshot src{};
+        src.character.position = {.x = 4.0F, .y = 6.0F, .z = 0.0F};
+        src.health.hitpoints = 82.0F;
+        src.health.alive = true;
+        src.active_pop_cover_box_index = 2U;
+        src.player_armor = 63U;
+        src.danger_level = 0.72F;
+        const auto encoded = Access::EncodeTacticalWorldSnapshotBlob(src);
+        Check(encoded.has_value() && encoded->size() > 8U,
+            "Wave 29 EncodeTacticalWorldSnapshotBlob succeeds with armor/danger tail");
+        if (encoded)
+        {
+            omega::app::TacticalWorldSnapshot dst{};
+            dst.active_pop_cover_box_index = 5U;
+            dst.active_cover_segment_index = 1U;
+            Check(Access::ApplyTacticalWorldSnapshotBlob(*encoded, dst) &&
+                      dst.player_armor == 63U &&
+                      std::fabs(dst.danger_level - 0.72F) < 1.0e-5F &&
+                      !dst.active_pop_cover_box_index.has_value() &&
+                      !dst.active_cover_segment_index.has_value(),
+                "Wave 29 ApplyTacticalWorldSnapshotBlob round-trips player_armor & danger_level and clears cover indices");
+
+            // Legacy v1 blob (without 8-byte tail) must still parse cleanly with defaults.
+            std::vector<std::byte> v1_blob(encoded->begin(), encoded->end() - 8);
+            omega::app::TacticalWorldSnapshot v1_dst{};
+            Check(Access::ApplyTacticalWorldSnapshotBlob(v1_blob, v1_dst) &&
+                      v1_dst.player_armor == omega::app::kMaxMissionPlayerArmor &&
+                      v1_dst.danger_level == 0.0F,
+                "Wave 29 ApplyTacticalWorldSnapshotBlob remains backward-compatible with v1 blobs");
+
+            // Corrupt tail (armor > 100) and truncated 4-byte tail must reject fail-closed.
+            std::vector<std::byte> bad_armor = *encoded;
+            const std::size_t tail_off = bad_armor.size() - 8U;
+            bad_armor[tail_off + 0U] = std::byte{150U};
+            bad_armor[tail_off + 1U] = std::byte{0U};
+            bad_armor[tail_off + 2U] = std::byte{0U};
+            bad_armor[tail_off + 3U] = std::byte{0U};
+            omega::app::TacticalWorldSnapshot corrupt_dst{};
+            corrupt_dst.player_armor = 44U;
+            Check(!Access::ApplyTacticalWorldSnapshotBlob(bad_armor, corrupt_dst) &&
+                      corrupt_dst.player_armor == 44U,
+                "Wave 29 ApplyTacticalWorldSnapshotBlob rejects player_armor > 100 fail-closed");
+
+            std::vector<std::byte> truncated_tail(encoded->begin(), encoded->end() - 4);
+            Check(!Access::ApplyTacticalWorldSnapshotBlob(truncated_tail, corrupt_dst) &&
+                      corrupt_dst.player_armor == 44U,
+                "Wave 29 ApplyTacticalWorldSnapshotBlob rejects partial 4-byte tail fail-closed");
+        }
+    }
+
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        // (a) Single-blit alpha_blend = true Enhanced HUD across INS EnhancedPc toggle +
+        //     0-leak PS2 Classic revert + PS2 Classic F3 3-state cycle!
+        const std::size_t meshes_classic = Access::HostMeshSnapshot(app).resident_slots;
+        const std::size_t textures_classic = Access::HostGpuSnapshot(app).textures.resident_slots;
+        Check(!app.enhanced_hud_active(), "Wave 29 HUD starts OFF in PS2 Classic");
+        Check(tap(SDL_SCANCODE_INSERT) &&
+                  app.active_graphics_settings() == omega::runtime::GraphicsSettings::MakeEnhancedPc() &&
+                  app.enhanced_hud_active() &&
+                  Access::ActiveFrontEndDrawCommandCount(app) == 1U &&
+                  Access::ActiveFrontEndDrawList(app).commands()[0U].alpha_blend &&
+                  Access::ActiveFrontEndDrawList(app).commands()[0U].filter_mode ==
+                      omega::runtime::RenderTextureFilterMode::Linear,
+            "Wave 29 INS activates 1-blit Linear alpha_blend=true Authentic Tactical HUD");
+
+        // Hold T (target lock) while Enhanced HUD is active and verify HUD stays clean 1-blit.
+        Check(PushKey(SDL_SCANCODE_T, true) && step_one() &&
+                  app.enhanced_hud_active() &&
+                  Access::ActiveFrontEndDrawCommandCount(app) == 1U &&
+                  Access::ActiveFrontEndDrawList(app).commands()[0U].alpha_blend,
+            "Wave 29 T target-lock refreshes 1-blit alpha_blend HUD cleanly");
+        Check(PushKey(SDL_SCANCODE_T, false) && step_one(), "T target-lock releases cleanly");
+
+        Check(tap(SDL_SCANCODE_INSERT) &&
+                  app.active_graphics_settings() == omega::runtime::GraphicsSettings::MakeRetailPs2() &&
+                  !app.enhanced_hud_active() &&
+                  Access::HostMeshSnapshot(app).resident_slots == meshes_classic &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == textures_classic,
+            "Wave 29 second INS reverts cleanly to PS2 Classic with zero GPU leaks");
+
+        // PS2 Classic F3 cycle: Off -> Debug Telemetry -> Authentic HUD -> Off (0 leaks).
+        Check(tap(SDL_SCANCODE_F3) && app.telemetry_hud_enabled() && !app.enhanced_hud_active(),
+            "Wave 29 PS2 Classic F3 #1 enables Debug Telemetry Strip");
+        Check(tap(SDL_SCANCODE_F3) && !app.telemetry_hud_enabled() && app.enhanced_hud_active() &&
+                  Access::ActiveFrontEndDrawCommandCount(app) == 1U &&
+                  Access::ActiveFrontEndDrawList(app).commands()[0U].alpha_blend,
+            "Wave 29 PS2 Classic F3 #2 enables 1-blit alpha_blend Authentic HUD");
+        Check(tap(SDL_SCANCODE_F3) && !app.telemetry_hud_enabled() && !app.enhanced_hud_active() &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == textures_classic,
+            "Wave 29 PS2 Classic F3 #3 returns to Off with zero texture leaks");
+
+        // (c) P Pause Menu and F8 Save Slots submit alpha_blend = true Linear glass overlay
+        //     ON TOP OF non-empty live 3D ActiveMeshDrawList!
+        const std::size_t live_3d_draws = Access::ActiveMeshDrawList(app).commands().size();
+        Check(live_3d_draws > 0U, "Wave 29 live 3D scene has active mesh draws");
+        Check(tap(SDL_SCANCODE_P) && app.pause_menu_open() &&
+                  Access::ActiveFrontEndDrawCommandCount(app) == 1U &&
+                  Access::ActiveFrontEndDrawList(app).commands()[0U].alpha_blend &&
+                  Access::ActiveFrontEndDrawList(app).commands()[0U].filter_mode ==
+                      omega::runtime::RenderTextureFilterMode::Linear &&
+                  Access::ActiveMeshDrawList(app).commands().size() == live_3d_draws,
+            "Wave 29 P Pause Menu submits alpha_blend Linear glass overlay over live 3D mesh draws");
+        Check(tap(SDL_SCANCODE_P) && !app.pause_menu_open(),
+            "Wave 29 second P closes Pause Menu cleanly");
+
+        Check(tap(SDL_SCANCODE_F8) && app.save_slots_panel_open() &&
+                  Access::ActiveFrontEndDrawCommandCount(app) == 1U &&
+                  Access::ActiveFrontEndDrawList(app).commands()[0U].alpha_blend &&
+                  Access::ActiveFrontEndDrawList(app).commands()[0U].filter_mode ==
+                      omega::runtime::RenderTextureFilterMode::Linear &&
+                  Access::ActiveMeshDrawList(app).commands().size() == live_3d_draws,
+            "Wave 29 F8 Save Slots submits alpha_blend Linear glass overlay over live 3D mesh draws");
+        Check(tap(SDL_SCANCODE_F8) && !app.save_slots_panel_open(),
+            "Wave 29 second F8 closes Save Slots cleanly");
+
+        // (d) Seamless CreateAgent rendering retail_front_end_texture_ backdrop + 3D agent
+        //     with CurrentFrontEndDrawList() empty, neutral atmosphere, and 0 GPU leaks.
+        Check(Access::ExerciseCreateAgentTurntable(app),
+            "Wave 29 CreateAgent renders seamless backdrop quad + 3D agent with 0 2D strips and 0 leaks");
+    }
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 29 teardown releases all GPU meshes with zero leaks");
+}
 } // namespace
 
 int main()
@@ -5944,6 +6372,7 @@ int main()
         TestWave26CrossLevelPcSaveResumeAndAgentVariant(settings, work_dir);
         TestWave27WeaponsFlashlightPickupsHudDebriefAndFrontEndTurntable(settings, work_dir);
         TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(settings, work_dir);
+        TestWave29AuthenticHudAlphaOverlayArmorDangerAndSeamlessCreateAgent(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

@@ -1576,8 +1576,8 @@ enum class CheckerSwatch
 
     auto created_host = omega::app::SdlGpuHost::Create(platform, false,
         omega::runtime::RenderTexturePoolConfig{
-            .slot_capacity = 5U,
-            .maximum_resident_logical_bytes = 5U * kTextureBytes,
+            .slot_capacity = 6U,
+            .maximum_resident_logical_bytes = 6U * kTextureBytes,
         },
         omega::runtime::RenderMeshPoolConfig{
             .slot_capacity = 5U,
@@ -2135,12 +2135,114 @@ enum class CheckerSwatch
     }
     packet.draw_list = {};
 
+    // 12. Wave 29 True GPU Alpha-Blended 2D Overlay: render a colored 3D mesh, composite an
+    // alpha_blend=true overlay with alpha=0, alpha=128, and alpha=255 columns, and verify via
+    // BOTH CaptureFrameRgba8 (640x448) and CaptureScaledFrameRgba8 (1280x896) that alpha=0
+    // preserves 3D pixels verbatim, alpha=128 blends ~50/50 within +-3, and alpha=255 matches
+    // the overlay color, with zero RenderMeshPool/RenderTexturePool leaks.
+    std::array<std::byte, kTextureBytes> alpha_overlay_pixels{};
+    for (std::uint32_t y = 0U; y < kTextureExtent; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kTextureExtent; ++x)
+        {
+            const std::uint8_t alpha = (x < 2U) ? 0U : ((x < 6U) ? 128U : 255U);
+            const std::size_t off = (static_cast<std::size_t>(y) * kTextureExtent + x) * 4U;
+            alpha_overlay_pixels[off + 0U] = std::byte{20U};
+            alpha_overlay_pixels[off + 1U] = std::byte{120U};
+            alpha_overlay_pixels[off + 2U] = std::byte{240U};
+            alpha_overlay_pixels[off + 3U] = std::byte{alpha};
+        }
+    }
+    auto alpha_overlay_tex = host.UploadRgba8Texture(
+        {.width = kTextureExtent, .height = kTextureExtent, .pixels = alpha_overlay_pixels});
+    if (!alpha_overlay_tex)
+        return Fail("Alpha overlay texture upload failed", alpha_overlay_tex.error());
+
+    packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+    packet.atmosphere = {};
+    packet.atmosphere.fog_max_strength = 0.0F;
+    const std::array alpha_bg_mesh_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *far_flat_quad,
+        .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+        .color = {.red = 200U, .green = 40U, .blue = 20U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+    }};
+    if (!packet.mesh_draw_list.Assign(alpha_bg_mesh_cmd))
+        return Fail("Alpha overlay background mesh draw-list assignment failed");
+    const std::array alpha_overlay_cmds{
+        omega::runtime::RenderTextureBlitCommand{
+            .texture = *alpha_overlay_tex,
+            .source = scaled_full_source,
+            .destination = omega::runtime::RenderTargetRectQ16{
+                .left = 0U,
+                .top = 0U,
+                .right = omega::runtime::kNormalizedRenderExtent,
+                .bottom = omega::runtime::kNormalizedRenderExtent,
+            },
+            .fit_mode = omega::runtime::RenderTextureFitMode::Stretch,
+            .filter_mode = omega::runtime::RenderTextureFilterMode::Nearest,
+            .alpha_blend = true,
+        },
+    };
+    auto alpha_overlay_list = omega::runtime::RenderDrawList::Create(alpha_overlay_cmds);
+    if (!alpha_overlay_list)
+        return Fail("Alpha overlay draw-list creation failed");
+    packet.draw_list = *alpha_overlay_list;
+
+    const omega::app::GpuHostSnapshot before_alpha_overlay = host.Snapshot();
+    auto alpha_640 = host.CaptureFrameRgba8(packet);
+    if (!alpha_640 || alpha_640->size() != 640U * 448U)
+        return Fail("Alpha overlay CaptureFrameRgba8(640x448) failed");
+    auto alpha_1280 = host.CaptureScaledFrameRgba8(packet, kScaledWidth, kScaledHeight);
+    if (!alpha_1280 || alpha_1280->size() != kExpectedScaledBytes)
+        return Fail("Alpha overlay CaptureScaledFrameRgba8(1280x896) failed");
+    if (host.Snapshot() != before_alpha_overlay)
+        return Fail("Alpha overlay capture mutated RenderMeshPool/RenderTexturePool state");
+
+    const auto check_alpha_triplet = [&](const std::uint8_t r0, const std::uint8_t g0,
+                                         const std::uint8_t b0, const std::uint8_t a0,
+                                         const std::uint8_t r1, const std::uint8_t g1,
+                                         const std::uint8_t b1, const std::uint8_t a1,
+                                         const std::uint8_t r2, const std::uint8_t g2,
+                                         const std::uint8_t b2, const std::uint8_t a2) noexcept
+    {
+        const bool ok_a0 = (r0 == 200U && g0 == 40U && b0 == 20U && a0 == 255U);
+        const bool ok_a128 = (abs_diff_u8(r1, 110U) <= 3 && abs_diff_u8(g1, 80U) <= 3 &&
+                              abs_diff_u8(b1, 130U) <= 3 && a1 == 255U);
+        const bool ok_a255 = (r2 == 20U && g2 == 120U && b2 == 240U && a2 == 255U);
+        return ok_a0 && ok_a128 && ok_a255;
+    };
+
+    const auto px640_0 = (*alpha_640)[224U * 640U + 80U];
+    const auto px640_128 = (*alpha_640)[224U * 640U + 320U];
+    const auto px640_255 = (*alpha_640)[224U * 640U + 560U];
+    if (!check_alpha_triplet(px640_0.red, px640_0.green, px640_0.blue, px640_0.alpha,
+            px640_128.red, px640_128.green, px640_128.blue, px640_128.alpha,
+            px640_255.red, px640_255.green, px640_255.blue, px640_255.alpha))
+    {
+        return Fail("Alpha overlay 640x448 blend verification failed for alpha=0/128/255");
+    }
+
+    const std::size_t off1280_0 = scaled_pixel_offset(160U, 448U);
+    const std::size_t off1280_128 = scaled_pixel_offset(640U, 448U);
+    const std::size_t off1280_255 = scaled_pixel_offset(1120U, 448U);
+    if (!check_alpha_triplet((*alpha_1280)[off1280_0 + 0U], (*alpha_1280)[off1280_0 + 1U],
+            (*alpha_1280)[off1280_0 + 2U], (*alpha_1280)[off1280_0 + 3U],
+            (*alpha_1280)[off1280_128 + 0U], (*alpha_1280)[off1280_128 + 1U],
+            (*alpha_1280)[off1280_128 + 2U], (*alpha_1280)[off1280_128 + 3U],
+            (*alpha_1280)[off1280_255 + 0U], (*alpha_1280)[off1280_255 + 1U],
+            (*alpha_1280)[off1280_255 + 2U], (*alpha_1280)[off1280_255 + 3U]))
+    {
+        return Fail("Alpha overlay 1280x896 blend verification failed for alpha=0/128/255");
+    }
+    packet.draw_list = {};
+
     if (!host.ReleaseRenderMesh(*unit_quad) || !host.ReleaseRenderMesh(*overbright_quad) ||
         !host.ReleaseRenderMesh(*far_flat_quad) || !host.ReleaseRenderMesh(*wrap_quad) ||
         !host.ReleaseRenderMesh(*dark_quad) ||
         !host.ReleaseTexture(*gray_tex) || !host.ReleaseTexture(*white_tex) ||
         !host.ReleaseTexture(*cutout50_tex) || !host.ReleaseTexture(*blend_red_tex) ||
-        !host.ReleaseTexture(*split_rg_tex))
+        !host.ReleaseTexture(*split_rg_tex) || !host.ReleaseTexture(*alpha_overlay_tex))
     {
         return Fail("PS2 GS rules resource release failed");
     }
@@ -2152,11 +2254,11 @@ enum class CheckerSwatch
         after_release.meshes.resident_uvs != 0U ||
         after_release.meshes.resident_logical_bytes != 0U ||
         after_release.successful_mesh_releases != 5U ||
-        after_release.textures.slot_capacity != 5U || after_release.textures.free_slots != 5U ||
+        after_release.textures.slot_capacity != 6U || after_release.textures.free_slots != 6U ||
         after_release.textures.resident_slots != 0U ||
         after_release.textures.reserved_slots != 0U ||
         after_release.textures.resident_logical_bytes != 0U ||
-        after_release.successful_releases != 5U)
+        after_release.successful_releases != 6U)
     {
         return Fail("PS2 GS rules teardown left residual GPU residency");
     }
