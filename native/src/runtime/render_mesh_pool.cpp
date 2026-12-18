@@ -59,12 +59,14 @@ struct UploadFacts
     if (upload.positions.empty() || upload.triangle_indices.empty() ||
         upload.triangle_indices.size() % 3U != 0U)
         return std::unexpected(Error(RenderMeshErrorCode::InvalidMesh));
-    // UVs and vertex colors are optional, but a partial stream is never acceptable: both
+    // UVs, vertex colors, and normals are optional, but a partial stream is never acceptable: all
     // attributes are bound index-parallel with positions, so a short or long stream would read
     // outside the mesh.
     if (!upload.uvs.empty() && upload.uvs.size() != upload.positions.size())
         return std::unexpected(Error(RenderMeshErrorCode::InvalidMesh));
     if (!upload.vertex_colors.empty() && upload.vertex_colors.size() != upload.positions.size())
+        return std::unexpected(Error(RenderMeshErrorCode::InvalidMesh));
+    if (!upload.normals.empty() && upload.normals.size() != upload.positions.size())
         return std::unexpected(Error(RenderMeshErrorCode::InvalidMesh));
 
     const std::uint64_t position_count = static_cast<std::uint64_t>(upload.positions.size());
@@ -73,6 +75,7 @@ struct UploadFacts
     const std::uint64_t uv_count = static_cast<std::uint64_t>(upload.uvs.size());
     const std::uint64_t vertex_color_count =
         static_cast<std::uint64_t>(upload.vertex_colors.size());
+    const std::uint64_t normal_count = static_cast<std::uint64_t>(upload.normals.size());
     constexpr std::uint64_t addressable_positions =
         static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) + 1U;
     if (position_count > addressable_positions)
@@ -99,15 +102,22 @@ struct UploadFacts
         if (!std::isfinite(color.x) || !std::isfinite(color.y) || !std::isfinite(color.z))
             return std::unexpected(Error(RenderMeshErrorCode::InvalidMesh));
     }
+    for (const asset::Float3IR& normal : upload.normals)
+    {
+        if (!std::isfinite(normal.x) || !std::isfinite(normal.y) || !std::isfinite(normal.z))
+            return std::unexpected(Error(RenderMeshErrorCode::InvalidMesh));
+    }
 
     std::uint64_t position_bytes = 0U;
     std::uint64_t index_bytes = 0U;
     std::uint64_t uv_bytes = 0U;
     std::uint64_t vertex_color_bytes = 0U;
+    std::uint64_t normal_bytes = 0U;
     if (!Multiply(position_count, sizeof(asset::Float3IR), position_bytes) ||
         !Multiply(triangle_index_count, sizeof(std::uint32_t), index_bytes) ||
         !Multiply(uv_count, sizeof(std::array<float, 2>), uv_bytes) ||
         !Multiply(vertex_color_count, sizeof(asset::Float3IR), vertex_color_bytes) ||
+        !Multiply(normal_count, sizeof(asset::Float3IR), normal_bytes) ||
         index_bytes > std::numeric_limits<std::uint64_t>::max() - position_bytes)
         return std::unexpected(Error(RenderMeshErrorCode::InvalidMesh));
     const std::uint64_t base_bytes = position_bytes + index_bytes;
@@ -116,11 +126,14 @@ struct UploadFacts
     const std::uint64_t with_uv_bytes = base_bytes + uv_bytes;
     if (vertex_color_bytes > std::numeric_limits<std::uint64_t>::max() - with_uv_bytes)
         return std::unexpected(Error(RenderMeshErrorCode::InvalidMesh));
+    const std::uint64_t with_vc_bytes = with_uv_bytes + vertex_color_bytes;
+    if (normal_bytes > std::numeric_limits<std::uint64_t>::max() - with_vc_bytes)
+        return std::unexpected(Error(RenderMeshErrorCode::InvalidMesh));
     return UploadFacts{
         .position_count = position_count,
         .triangle_index_count = triangle_index_count,
         .uv_count = uv_count,
-        .logical_bytes = with_uv_bytes + vertex_color_bytes,
+        .logical_bytes = with_vc_bytes + normal_bytes,
     };
 }
 } // namespace

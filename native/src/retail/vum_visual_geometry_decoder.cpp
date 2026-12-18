@@ -158,11 +158,19 @@ constexpr std::uint32_t kHeaderMarkerHighBit = 0x8000U;
     return (value + 3U) & ~static_cast<std::uint32_t>(3U);
 }
 
+struct MiddlePayloadAlphaScan
+{
+    std::optional<VumBlendHint> alpha_blend_hint{};
+    std::optional<std::uint8_t> gs_fixed_alpha{};
+    bool has_additive_reflection_pass = false;
+    std::uint8_t reflection_fix_alpha = 0U;
+};
+
 struct MaterialSpan
 {
     std::uint32_t final_rel = 0U;
     std::optional<std::uint32_t> material_index;
-    std::optional<VumBlendHint> alpha_blend_hint;
+    MiddlePayloadAlphaScan alpha{};
 };
 
 struct QRecordSpan
@@ -171,7 +179,7 @@ struct QRecordSpan
     std::uint32_t middle_begin = 0U;
     std::uint32_t final_rel = 0U;
     bool has_final_rel = false;
-    std::optional<VumBlendHint> alpha_blend_hint;
+    MiddlePayloadAlphaScan alpha{};
 };
 
 [[nodiscard]] std::uint64_t ReadU64(const std::span<const std::byte> bytes,
@@ -181,16 +189,18 @@ struct QRecordSpan
            (static_cast<std::uint64_t>(ReadU32(bytes, offset + 4U)) << 32U);
 }
 
-// Scans a Q-record middle-payload span for the first 16-byte-aligned PS2 GS A+D pair targeting
-// ALPHA_1 (register 0x42) and maps its Pass-0 low byte into a provisional VumBlendHint (matching
-// single-pass mat.name_indices[0] base-layer binding rather than overwriting with later multipass
-// reflection/detail layers).
-[[nodiscard]] std::optional<VumBlendHint> ScanMiddlePayloadAlphaBlendHint(
+// Scans a Q-record middle-payload span for 16-byte-aligned PS2 GS A+D pairs targeting ALPHA_1
+// (register 0x42). Preserves Pass-0 (first recognized ALPHA_1 selector) as `alpha_blend_hint`,
+// records `gs_fixed_alpha = min((val >> 32) & 0xFF, 128)` when Pass-0 low byte is 0x64U, and
+// continues scanning subsequent ALPHA_1 writes to detect a 2-layer Pass-1+ 0x68U additive
+// reflection coat (clearing it if a subsequent 0x62U subtractive detail/emboss pass follows).
+[[nodiscard]] MiddlePayloadAlphaScan ScanMiddlePayloadAlphaBlendHint(
     const std::span<const std::byte> vum_bytes, const std::uint32_t mid_begin,
     const std::uint32_t mid_end) noexcept
 {
+    MiddlePayloadAlphaScan out{};
     if (mid_end <= mid_begin || mid_end > vum_bytes.size())
-        return std::nullopt;
+        return out;
     for (std::uint64_t off = mid_begin; off + 16U <= mid_end; off += 16U)
     {
         const std::uint64_t reg = ReadU64(vum_bytes, static_cast<std::size_t>(off + 8U));
@@ -198,14 +208,44 @@ struct QRecordSpan
             continue;
         const std::uint64_t val = ReadU64(vum_bytes, static_cast<std::size_t>(off));
         const std::uint8_t low_byte = static_cast<std::uint8_t>(val & 0xFFULL);
-        if (low_byte == 0x68U || low_byte == 0x48U)
-            return VumBlendHint::Additive;
+        const auto fix_alpha = static_cast<std::uint8_t>(
+            std::min<std::uint64_t>((val >> 32U) & 0xFFULL, 128ULL));
+
+        if (!out.alpha_blend_hint.has_value())
+        {
+            if (low_byte == 0x68U || low_byte == 0x48U)
+            {
+                out.alpha_blend_hint = VumBlendHint::Additive;
+            }
+            else if (low_byte == 0x62U)
+            {
+                out.alpha_blend_hint = VumBlendHint::Subtractive;
+            }
+            else if (low_byte == 0x44U)
+            {
+                out.alpha_blend_hint = VumBlendHint::AlphaBlend;
+            }
+            else if (low_byte == 0x64U)
+            {
+                out.alpha_blend_hint = VumBlendHint::AlphaBlend;
+                out.gs_fixed_alpha = fix_alpha;
+            }
+            continue;
+        }
+
         if (low_byte == 0x62U)
-            return VumBlendHint::Subtractive;
-        if (low_byte == 0x44U || low_byte == 0x64U)
-            return VumBlendHint::AlphaBlend;
+        {
+            out.has_additive_reflection_pass = false;
+            out.reflection_fix_alpha = 0U;
+            break;
+        }
+        if (low_byte == 0x68U && !out.has_additive_reflection_pass)
+        {
+            out.has_additive_reflection_pass = true;
+            out.reflection_fix_alpha = fix_alpha;
+        }
     }
-    return std::nullopt;
+    return out;
 }
 
 // Accumulated attribute blocks for one geometry batch, in stream order.
@@ -606,7 +646,7 @@ struct RetainedBudget
         }
     }
 
-    std::optional<VumBlendHint> span_alpha_hint;
+    const MaterialSpan* covering_span = nullptr;
     if (!t_material_spans.empty())
     {
         const auto it = std::upper_bound(
@@ -616,19 +656,31 @@ struct RetainedBudget
             });
         if (it != t_material_spans.begin())
         {
-            const MaterialSpan& span = *std::prev(it);
-            mesh.material_index = span.material_index;
-            span_alpha_hint = span.alpha_blend_hint;
+            covering_span = &(*std::prev(it));
+            mesh.material_index = covering_span->material_index;
         }
     }
 
     mesh.gs_fog_enabled = batch.gs_fog_enabled;
     if (!batch.gs_abe_enabled)
+    {
         mesh.blend_hint = VumBlendHint::OpaqueCutout;
-    else if (span_alpha_hint.has_value())
-        mesh.blend_hint = *span_alpha_hint;
+    }
+    else if (covering_span != nullptr && covering_span->alpha.alpha_blend_hint.has_value())
+    {
+        mesh.blend_hint = *covering_span->alpha.alpha_blend_hint;
+        mesh.gs_fixed_alpha = covering_span->alpha.gs_fixed_alpha;
+    }
     else
+    {
         mesh.blend_hint = VumBlendHint::AlphaBlend;
+    }
+
+    if (covering_span != nullptr && covering_span->alpha.has_additive_reflection_pass)
+    {
+        mesh.has_additive_reflection_pass = true;
+        mesh.reflection_fix_alpha = covering_span->alpha.reflection_fix_alpha;
+    }
 
     return mesh;
 }
@@ -1102,7 +1154,7 @@ asset::DecodeResult<VumVisualGeometryIR> DecodeVumVisualGeometry(
                     : layout->final_payload_begin;
                 if (mid_end <= mid_begin)
                     continue;
-                q_records[pair].alpha_blend_hint =
+                q_records[pair].alpha =
                     ScanMiddlePayloadAlphaBlendHint(vum_bytes, mid_begin, mid_end);
                 const std::uint32_t middle_span_bytes = mid_end - mid_begin;
                 const bool grouped = (middle_span_bytes != 16U);
@@ -1146,7 +1198,7 @@ asset::DecodeResult<VumVisualGeometryIR> DecodeVumVisualGeometry(
                             .material_index = (mat_idx < layout->material_count)
                                                   ? std::optional<std::uint32_t>{mat_idx}
                                                   : std::nullopt,
-                            .alpha_blend_hint = it->alpha_blend_hint,
+                            .alpha = it->alpha,
                         });
                     }
                 }

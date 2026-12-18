@@ -53,6 +53,11 @@ struct VumVisualMeshIR
     VumBlendHint blend_hint = VumBlendHint::OpaqueCutout;
     // Provisional fog-enable bit derived from GIFtag PRIM.FGE (bit 52).
     bool gs_fog_enabled = false;
+    // Provisional PS2 GS ALPHA_1 (0x42) FIX byte (clamped to 0..128) when Pass-0 low byte is 0x64U.
+    std::optional<std::uint8_t> gs_fixed_alpha{};
+    // Provisional Pass-1+ ALPHA_1 (0x42) 0x68U additive reflection detection and clamped FIX byte.
+    bool has_additive_reflection_pass = false;
+    std::uint8_t reflection_fix_alpha = 0U;
 
     bool operator==(const VumVisualMeshIR&) const = default;
 };

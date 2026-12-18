@@ -2,14 +2,15 @@
 //
 // SDL GPU HLSL binding convention (D3D12/DXIL): fragment textures and samplers
 // live in register space2; fragment uniform buffers live in register space3.
-// Samples one bound texture using per-vertex UV (location 2) and modulates the
+// Samples one bound texture using per-vertex UV (location 2) or view-space
+// spherical reflection UVs (when ReflectionFlag > 0.5) and modulates the
 // sampled albedo by per-vertex RGB color (location 3, uniform white when omitted)
 // using PS2 GS MODULATE + COLCLAMP=1 saturation so vertex values > 1.0 (up to
 // 255/128 ~= 1.992x) overbrighten albedo cleanly without channel wraparound.
 //
-// Scene fog, key-light direction, alpha-cutout threshold, and blend-mode output
-// alpha selection are supplied via FragUBO (defaults match the prior diagnostic
-// curve bit-for-bit; data-driven scenes populate them from decoded level params).
+// Optional smooth per-vertex normals (location 4 -> SmoothNormal) override the
+// screen-space derivative face normal whenever non-zero, eliminating faceted
+// shading on curved skinned actors while keeping zero-normal meshes bit-exact.
 
 Texture2D<float4> t0 : register(t0, space2);
 SamplerState s0 : register(s0, space2);
@@ -19,7 +20,7 @@ cbuffer FragUBO : register(b0, space3)
     float4 FogColorAndCutout;      // xyz = fog_color, w = alpha_cutout_threshold
     float4 FogRangeAndStrength;    // x = fog_near, y = fog_far, z = fog_max_strength, w = fog_enabled_flag (>0.5 enabled)
     float4 KeyLightAndFlags;       // xyz = normalized key_light_direction, w = blend_mode_flag (0=opaque, 1=alpha-blend, 2=additive, 3=subtractive)
-    float4 PointLightMeta;         // x = point_light_count [0..4], y = enhanced_lighting_strength [0..1], z = filmic_tonemap_strength [0..1], w = reserved
+    float4 PointLightMeta;         // x = point_light_count [0..4], y = enhanced_lighting_strength [0..1], z = filmic_tonemap_strength [0..1], w = draw_opacity_scale [0..1]
     float4 PointLightPosInner[4];  // xyz = object/world position, w = inner_radius
     float4 PointLightColorOuter[4]; // xyz = rgb, w = outer_radius
     float4 CameraWorldPosAndRim;   // xyz = camera world position, w = reserved
@@ -33,21 +34,59 @@ struct VSOutput
     float3 VertexColor : TEXCOORD3;
     float4 FadeOffset : TEXCOORD4;
     nointerpolation float VertexOnly : TEXCOORD5;
+    float3 SmoothNormal : TEXCOORD6;
+    nointerpolation float ReflectionFlag : TEXCOORD7;
     float4 Position : SV_Position;
 };
 
 float4 main(VSOutput input) : SV_Target0
 {
-    // Object-space face normal from screen-space derivatives, guarded against
-    // degenerate triangles so normalize never emits NaN.
+    // World/object-space face normal from screen-space derivatives, guarded against
+    // degenerate triangles so normalize never emits NaN. Smooth per-vertex normals
+    // take precedence when present (length^2 > 1e-4).
     float3 dpx = ddx(input.ObjectPos);
     float3 dpy = ddy(input.ObjectPos);
     float3 raw_normal = cross(dpx, dpy);
     float normal_len_sq = dot(raw_normal, raw_normal);
-    float3 face_normal =
+    float3 flat_normal =
         normal_len_sq > 1e-12f ? raw_normal * rsqrt(normal_len_sq) : float3(0.0f, 0.0f, 1.0f);
+    float smooth_len_sq = dot(input.SmoothNormal, input.SmoothNormal);
+    float3 face_normal =
+        smooth_len_sq > 1e-4f ? input.SmoothNormal * rsqrt(smooth_len_sq) : flat_normal;
 
-    float4 albedo = t0.Sample(s0, input.Uv);
+    // View-dependent direction and two-sided shading normal (CULLMODE_NONE) so
+    // flipped-winding triangles orient toward the camera cleanly.
+    float3 view_vec = CameraWorldPosAndRim.xyz - input.ObjectPos;
+    float view_len_sq = dot(view_vec, view_vec);
+    float3 view_dir =
+        view_len_sq > 1e-8f ? view_vec * rsqrt(view_len_sq) : float3(0.0f, 1.0f, 0.0f);
+    float3 shading_normal =
+        dot(face_normal, view_dir) < 0.0f ? -face_normal : face_normal;
+
+    float2 sample_uv = input.Uv;
+    if (input.ReflectionFlag > 0.5f)
+    {
+        // View-space spherical environment reflection UV mapping derived from
+        // reflect(-view_dir, shading_normal) in Z-up world coordinates.
+        float3 refl = reflect(-view_dir, shading_normal);
+        float refl_len_sq = dot(refl, refl);
+        refl = refl_len_sq > 1e-8f ? refl * rsqrt(refl_len_sq) : float3(0.0f, 1.0f, 0.0f);
+        float3 up_ref =
+            abs(view_dir.z) < 0.99f ? float3(0.0f, 0.0f, 1.0f) : float3(0.0f, 1.0f, 0.0f);
+        float3 cam_right_raw = cross(up_ref, view_dir);
+        float cam_right_len_sq = dot(cam_right_raw, cam_right_raw);
+        float3 cam_right = cam_right_len_sq > 1e-8f
+            ? cam_right_raw * rsqrt(cam_right_len_sq)
+            : float3(1.0f, 0.0f, 0.0f);
+        float3 cam_up = cross(view_dir, cam_right);
+        float rx = dot(refl, cam_right);
+        float ry = dot(refl, cam_up);
+        float rz = dot(refl, view_dir);
+        float m = 2.0f * sqrt(max(rx * rx + ry * ry + (rz + 1.0f) * (rz + 1.0f), 1e-6f));
+        sample_uv = saturate(float2(rx / m + 0.5f, 0.5f - ry / m));
+    }
+
+    float4 albedo = t0.Sample(s0, sample_uv);
     // For opaque cutout draws (blend_mode_flag <= 0.5), discard cutout texels
     // below alpha_cutout_threshold before color and depth writes. Translucent
     // AlphaBlend/Additive/Subtractive pipelines skip opaque alpha-test clipping.
@@ -78,16 +117,17 @@ float4 main(VSOutput input) : SV_Target0
     float3 lit_rgb;
 
     // Keep Additive (2.0) and Subtractive (3.0) effects on the clean linear PS2 GS branch
-    // so hemi bounce / specular / filmic lift never inflate REVERSE_SUBTRACT road decals.
+    // so hemi bounce / specular / filmic lift never inflate REVERSE_SUBTRACT road decals
+    // or additive reflection overlays.
     if (KeyLightAndFlags.w > 1.5f || (enhanced_str <= 0.001f && filmic_str <= 0.001f))
     {
         // PS2 Classic exact path: GS MODULATE (TEX0.TFX=0) + COLCLAMP=1 saturation.
         lit_rgb = saturate(albedo.rgb * input.VertexColor);
-        if (input.VertexOnly == 0.0f)
+        if (input.VertexOnly == 0.0f && input.ReflectionFlag <= 0.5f)
             lit_rgb = saturate(lit_rgb * lambert);
 
         // Dynamic nearest-4 point light accumulation (squared linear falloff, COLCLAMP=1).
-        if (PointLightMeta.x > 0.5f)
+        if (PointLightMeta.x > 0.5f && input.ReflectionFlag <= 0.5f)
         {
             int light_count = min(int(PointLightMeta.x + 0.5f), 4);
             float3 point_accum = float3(0.0f, 0.0f, 0.0f);
@@ -111,7 +151,7 @@ float4 main(VSOutput input) : SV_Target0
     else
     {
         // Enhanced PC HDR path: unclamped accumulation, hemisphere bounce, view-dependent
-        // Blinn-Phong specular + soft Fresnel rim, and pre-fog ACES filmic tonemapping.
+        // Blinn-Phong specular + soft Fresnel rim, and pre-fog Extended Reinhard tonemapping.
         float3 hdr_rgb = albedo.rgb * input.VertexColor;
         if (input.VertexOnly == 0.0f)
             hdr_rgb *= lambert;
@@ -141,15 +181,6 @@ float4 main(VSOutput input) : SV_Target0
 
         if (enhanced_str > 0.001f)
         {
-            // View-dependent direction and two-sided shading normal (CULLMODE_NONE) so
-            // flipped-winding retail triangles orient toward the camera cleanly.
-            float3 view_vec = CameraWorldPosAndRim.xyz - input.ObjectPos;
-            float view_len_sq = dot(view_vec, view_vec);
-            float3 view_dir =
-                view_len_sq > 1e-8f ? view_vec * rsqrt(view_len_sq) : float3(0.0f, 1.0f, 0.0f);
-            float3 shading_normal =
-                dot(face_normal, view_dir) < 0.0f ? -face_normal : face_normal;
-
             // Tamed hemisphere sky/ground bounce ambient so dark alleys lift cleanly
             // while bright interiors retain rich contrast.
             float hemi_t = saturate(shading_normal.z * 0.5f + 0.5f);
@@ -205,6 +236,15 @@ float4 main(VSOutput input) : SV_Target0
         KeyLightAndFlags.w > 1.5f ? float3(0.0f, 0.0f, 0.0f) : FogColorAndCutout.xyz;
     float3 final_rgb = lerp(lit_rgb, fog_target, fog_factor);
 
-    float output_alpha = KeyLightAndFlags.w > 0.5f ? albedo.a : 1.0f;
+    // Per-draw opacity scaling (PS2 GS 0x64 / 0x68 FIX/128 via draw.color.alpha / 255).
+    // All blended pipelines (AlphaBlend, Additive, Subtractive) multiply source color by
+    // SRC_ALPHA in hardware, so scaling output_alpha applies the exact linear factor once.
+    float opacity_scale = saturate(PointLightMeta.w);
+    float output_alpha = 1.0f;
+    if (KeyLightAndFlags.w > 0.5f)
+    {
+        output_alpha =
+            input.ReflectionFlag > 0.5f ? opacity_scale : saturate(albedo.a * opacity_scale);
+    }
     return float4(final_rgb, output_alpha);
 }

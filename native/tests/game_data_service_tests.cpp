@@ -3600,7 +3600,9 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
     };
 
     auto build_quad_skm = [&](const std::uint32_t bone_index, const float x0,
-                              const float z0, const float z1) {
+                              const float z0, const float z1,
+                              const std::int16_t nx_fp = 0, const std::int16_t ny_fp = 256,
+                              const std::int16_t nz_fp = 0) {
         const auto to_fp = [](const float v) -> std::int16_t {
             return static_cast<std::int16_t>(std::lround(v * 256.0F));
         };
@@ -3636,11 +3638,11 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[0]) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[1]) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[2]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nz_fp) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
-            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
-            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
-            push_u16(chunk, static_cast<std::uint16_t>(256 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nx_fp) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(ny_fp) + 32768));
         }
 
         push_vif(chunk, 0x05U, 0U, 0U);
@@ -3784,11 +3786,14 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
         HogMember{.name = "SB_ARMR.SKM", .payload = build_quad_skm(20U, 2.0F, 0.2F, 1.0F)},
         HogMember{.name = "SB_LEGL.SKM", .payload = build_quad_skm(12U, 2.0F, -3.0F, 0.0F)},
         HogMember{.name = "SB_LEGR.SKM", .payload = build_quad_skm(16U, 2.0F, -3.0F, 0.0F)},
-        // Head clusters on joint 14
+        // Head clusters on joint 14 (HEAD_B* carry distinct +Z normals to test modular normal merge)
         HogMember{.name = "HEAD_A.SKM", .payload = build_quad_skm(14U, 0.0F, 1.6F, 2.10F)},
-        HogMember{.name = "HEAD_B1.SKM", .payload = build_quad_skm(14U, 0.25F, 1.6F, 2.00F)},
-        HogMember{.name = "HEAD_B2.SKM", .payload = build_quad_skm(14U, 0.25F, 2.00F, 2.35F)},
-        HogMember{.name = "HEAD_OTHER.SKM", .payload = build_quad_skm(14U, -1.0F, 1.6F, 2.90F)},
+        HogMember{.name = "HEAD_B1.SKM",
+            .payload = build_quad_skm(14U, 0.25F, 1.6F, 2.00F, 0, 0, 256)},
+        HogMember{.name = "HEAD_B2.SKM",
+            .payload = build_quad_skm(14U, 0.25F, 2.00F, 2.35F, 0, 0, 256)},
+        HogMember{.name = "HEAD_OTHER.SKM",
+            .payload = build_quad_skm(14U, -1.0F, 1.6F, 2.90F, 256, 0, 0)},
         // 1. AGENT_A.SKL (headed on HERO_0.SKEL: 8 Suit A + 1 HEAD_A = 9 parts)
         HogMember{
             .name = "A_AGENT1.SKL",
@@ -3840,6 +3845,85 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
     std::filesystem::create_directories(root / "GAMEDATA" / "COMMON", dir_error);
     std::filesystem::create_directories(root / "GAMEDATA" / "MINSK", dir_error);
     std::filesystem::create_directories(root / "GAMEDATA" / "QUIET", dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "WPNTEST", dir_error);
+
+    auto build_strip_skm = [&](const std::uint8_t vert_count, const float x0, const float x1,
+                               const float y1, const float z1, const std::int16_t nx_fp,
+                               const std::int16_t ny_fp, const std::int16_t nz_fp) {
+        const auto to_fp = [](const float v) -> std::int16_t {
+            return static_cast<std::int16_t>(std::lround(v * 256.0F));
+        };
+        std::vector<std::byte> chunk;
+        push_vif(chunk, 0x6CU, 1U, 117U);
+        push_f32(chunk, 0.0F);
+        push_f32(chunk, 1.0F);
+        push_f32(chunk, -1.0F);
+        push_f32(chunk, 16.0F);
+        push_vif(chunk, 0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | (104U - 2U)));
+        push_u16(chunk, 0U);
+        push_u16(chunk, vert_count);
+        push_u16(chunk, 133U);
+        push_u16(chunk, 0U);
+        push_u16(chunk, vert_count);
+        push_u16(chunk, vert_count);
+        push_u16(chunk, 1U);
+        push_u16(chunk, 3U);
+        push_vif(chunk, 0x05U, 0U, 1U);
+        push_vif(chunk, 0x6DU, static_cast<std::uint8_t>(vert_count * 2U), 0x4004U);
+        for (std::uint8_t i = 0U; i < vert_count; ++i)
+        {
+            const float t = vert_count > 1U
+                                ? static_cast<float>(i) / static_cast<float>(vert_count - 1U)
+                                : 0.0F;
+            const float px = x0 + (x1 - x0) * t;
+            const float py = (i & 1U) != 0U ? y1 : 0.0F;
+            const float pz = (i & 2U) != 0U ? z1 : 0.0F;
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(px)) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(py)) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(pz)) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nz_fp) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nx_fp) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(ny_fp) + 32768));
+        }
+        push_vif(chunk, 0x05U, 0U, 0U);
+        const auto adc_qwords = static_cast<std::uint8_t>((vert_count + 3U) / 4U);
+        push_vif(chunk, 0x6EU, adc_qwords, 80U);
+        for (std::uint8_t vi = 0U; vi < adc_qwords * 4U; ++vi)
+        {
+            if (vi < vert_count)
+                push_u8(chunk, static_cast<std::uint8_t>((vi < 2U ? 0x80U : 0x00U) | vi));
+            else
+                push_u8(chunk, 0x80U);
+        }
+        push_vif(chunk, 0x14U, 0U, 0U);
+        while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+            push_u32(chunk, 0U);
+        std::vector<std::byte> skm;
+        push_u8(skm, 1U);
+        push_u8(skm, 3U);
+        push_u8(skm, static_cast<std::uint8_t>(chunk.size() / 16U));
+        push_u8(skm, vert_count);
+        while ((skm.size() % 16U) != 0U)
+            push_u8(skm, 0U);
+        skm.insert(skm.end(), chunk.begin(), chunk.end());
+        return skm;
+    };
+    const auto wpn_hog = MakeHog({
+        HogMember{.name = "GUNSKL.GUN", .payload = build_gun_rig(2.40F)},
+        HogMember{
+            .name = "GUNSKL.SKL",
+            .payload = build_skl_manifest(
+                "GUNSKL.SKEL", {{"GS_A", "NONE_TEX"}, {"GS_B", "NONE_TEX"}, {"GS_B", "NONE_TEX"}}),
+        },
+        HogMember{.name = "GS_A.SKM",
+            .payload = build_strip_skm(28U, 0.0F, 1.0F, 0.20F, 0.20F, 0, 256, 0)},
+        HogMember{.name = "GS_B.SKM",
+            .payload = build_strip_skm(4U, 1.0F, 1.2F, 0.20F, 0.20F, 0, 0, 256)},
+        HogMember{.name = "COMPACT.SKM",
+            .payload = build_strip_skm(8U, 0.0F, 0.85F, 0.18F, 0.18F, 0, 0, -256)},
+    });
     const auto vag_single = MakeSyntheticVag(0x01U, 0x35U);
     const auto level_sfx_hog = MakeHog({
         HogMember{.name = "ONLY.VAG", .payload = vag_single},
@@ -3854,7 +3938,9 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
         WriteBytes(root / "GAMEDATA" / "COMMON" / "CHARS.HOG", MakeHog(char_members)) &&
         WriteBytes(root / "GAMEDATA" / "MINSK" / "DATA.POP", MakePop()) &&
         WriteBytes(root / "GAMEDATA" / "MINSK" / "SFX.HOG", level_sfx_hog) &&
-        WriteBytes(root / "GAMEDATA" / "QUIET" / "DATA.POP", MakePop());
+        WriteBytes(root / "GAMEDATA" / "QUIET" / "DATA.POP", MakePop()) &&
+        WriteBytes(root / "GAMEDATA" / "WPNTEST" / "DATA.POP", MakePop()) &&
+        WriteBytes(root / "GAMEDATA" / "WPNTEST" / "WPN.HOG", wpn_hog);
     Check(ok, "Wave 30 modular actor / .GUN / .BNK synthetic fixture written");
     if (!ok)
         return;
@@ -3919,7 +4005,33 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                       has_joint_14(*v_2_1) && has_joint_14(*v_2_2) &&
                       v_2_1->model.mesh.positions != v_2_2->model.mesh.positions,
                 "headless full-body base suit D_BASESUIT.SKL composes distinct HERO_0 head clusters cleanly");
+
+            Check(v_0_0->part_normals.size() == v_0_0->model.mesh.positions.size() &&
+                      v_0_1->part_normals.size() == v_0_1->model.mesh.positions.size() &&
+                      v_1_1->part_normals.size() == v_1_1->model.mesh.positions.size() &&
+                      v_2_1->part_normals.size() == v_2_1->model.mesh.positions.size() &&
+                      v_2_2->part_normals.size() == v_2_2->model.mesh.positions.size(),
+                "LoadSkinnedActorBundle populates part_normals index-parallel with positions across all modular variants");
+            Check(std::fabs(v_0_1->part_normals[0].y - 1.0F) < 1.0e-4F &&
+                      std::fabs(v_0_1->part_normals[31].y - 1.0F) < 1.0e-4F &&
+                      std::fabs(v_0_1->part_normals[32].z - 1.0F) < 1.0e-4F &&
+                      std::fabs(v_0_1->part_normals[39].z - 1.0F) < 1.0e-4F &&
+                      std::fabs(v_1_1->part_normals[32].x - 1.0F) < 1.0e-4F,
+                "modular head swap preserves Suit A (+Y) body normals and merges swapped head (+Z/+X) normals");
         }
+
+        const auto wpn_meshes = svc->LoadWeaponPreviewMeshes("WPNTEST", 3U);
+        Check(wpn_meshes.has_value() && wpn_meshes->size() == 2U &&
+                  (*wpn_meshes)[0].stem == "GUNSKL" &&
+                  (*wpn_meshes)[0].normals.size() == (*wpn_meshes)[0].model.mesh.positions.size() &&
+                  (*wpn_meshes)[0].normals.size() == 36U &&
+                  std::fabs((*wpn_meshes)[0].normals[0].y - 1.0F) < 1.0e-4F &&
+                  std::fabs((*wpn_meshes)[0].normals[28].z - 1.0F) < 1.0e-4F &&
+                  (*wpn_meshes)[1].stem == "COMPACT" &&
+                  (*wpn_meshes)[1].normals.size() == (*wpn_meshes)[1].model.mesh.positions.size() &&
+                  (*wpn_meshes)[1].normals.size() == 8U &&
+                  std::fabs((*wpn_meshes)[1].normals[0].z - (-1.0F)) < 1.0e-4F,
+            "LoadWeaponPreviewMeshes populates .SKM smooth normals across multi-part .GUN .SKL and standalone .SKM");
 
         // 2. .GUN weapon curves tests
         const auto curves = svc->LoadLevelWeaponCurves("MINSK", 8U);

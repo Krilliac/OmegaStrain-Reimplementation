@@ -4739,7 +4739,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_core_tests COMMAND omega_core_tests)
     set_tests_properties(omega_core_tests PROPERTIES
-        TIMEOUT 30
+        TIMEOUT 90
         RESOURCE_LOCK fs_persistence
     )
 

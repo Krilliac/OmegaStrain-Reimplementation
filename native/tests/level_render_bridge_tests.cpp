@@ -1051,6 +1051,80 @@ void TestMaterialIndexResolutionAndCache()
                       "preview batch preserves material_index bindings and legacy positional fallback");
             }
 
+            // Secondary reflection texture resolution (`mat.name_indices[1]`) when
+            // `has_additive_reflection_pass` is true and `mat.name_count == 2U` (excluding 3-name
+            // [2, 12, 14] detail/emboss materials).
+            {
+                MaterialCatalogIR refl_catalog = catalog;
+                refl_catalog.materials.push_back(
+                    MaterialCatalogEntryIR{.name_indices = {1U, 2U, 2U}, .name_count = 3U});
+
+                VumVisualGeometryIR refl_geom;
+                auto rm0 = MakeValidTriangleMesh(0.0F);
+                rm0.material_index = 1U; // materials[1] = {1 ("BETA"), 2 ("ALPHA.TDX")} (count=2)
+                rm0.blend_hint = VumBlendHint::AlphaBlend;
+                rm0.gs_fixed_alpha = std::uint8_t{64U};
+                rm0.has_additive_reflection_pass = true;
+                rm0.reflection_fix_alpha = 32U;
+
+                auto rm1 = MakeValidTriangleMesh(1.0F);
+                rm1.material_index = 1U; // same 2-name material, but no reflection pass
+                rm1.has_additive_reflection_pass = false;
+
+                auto rm2 = MakeValidTriangleMesh(2.0F);
+                rm2.material_index = 0U; // materials[0] has name_count == 1 -> no name_indices[1]
+                rm2.has_additive_reflection_pass = true;
+                rm2.reflection_fix_alpha = 48U;
+
+                auto rm3 = MakeValidTriangleMesh(3.0F);
+                rm3.material_index = 5U; // materials[5] has name_count == 3 -> excluded
+                rm3.has_additive_reflection_pass = true;
+                rm3.reflection_fix_alpha = 64U;
+
+                refl_geom.meshes = {rm0, rm1, rm2, rm3};
+                const auto refl_built =
+                    BuildLevelRenderMeshes(refl_geom, &refl_catalog, &*store, kPolicy);
+                Check(refl_built.has_value() && refl_built->size() == 4U,
+                      "BuildLevelRenderMeshes resolves secondary reflection texture indices");
+                if (refl_built && refl_built->size() == 4U)
+                {
+                    Check((*refl_built)[0].texture_index == beta_idx &&
+                              (*refl_built)[0].reflection_texture_index == alpha_idx &&
+                              (*refl_built)[0].gs_fixed_alpha ==
+                                  std::optional<std::uint8_t>{std::uint8_t{64U}} &&
+                              (*refl_built)[0].has_additive_reflection_pass &&
+                              (*refl_built)[0].reflection_fix_alpha == 32U,
+                          "2-layer reflection mesh resolves primary BETA and reflection ALPHA.TDX");
+                    Check((*refl_built)[1].texture_index == beta_idx &&
+                              !(*refl_built)[1].reflection_texture_index.has_value() &&
+                              !(*refl_built)[1].has_additive_reflection_pass,
+                          "non-reflection mesh leaves reflection_texture_index unset");
+                    Check((*refl_built)[2].texture_index == alpha_idx &&
+                              !(*refl_built)[2].reflection_texture_index.has_value() &&
+                              (*refl_built)[2].has_additive_reflection_pass &&
+                              (*refl_built)[2].reflection_fix_alpha == 48U,
+                          "1-name material with reflection flag fails soft on reflection_texture_index");
+                    Check((*refl_built)[3].texture_index == beta_idx &&
+                              !(*refl_built)[3].reflection_texture_index.has_value() &&
+                              (*refl_built)[3].has_additive_reflection_pass,
+                          "3-name [2,12,14] detail material excludes reflection_texture_index");
+                }
+
+                const std::array<VumVisualGeometryIR, 1U> refl_cells{refl_geom};
+                const std::array<MaterialCatalogIR, 1U> refl_cats{refl_catalog};
+                const auto refl_batch =
+                    BuildLevelVisualPreviewBatch(refl_cells, refl_cats, &*store, kPolicy);
+                Check(refl_batch.has_value() && refl_batch->meshes.size() == 4U &&
+                          refl_batch->meshes[0].texture_index == beta_idx &&
+                          refl_batch->meshes[0].reflection_texture_index == alpha_idx &&
+                          refl_batch->meshes[0].gs_fixed_alpha ==
+                              std::optional<std::uint8_t>{std::uint8_t{64U}} &&
+                          !refl_batch->meshes[1].reflection_texture_index.has_value() &&
+                          !refl_batch->meshes[2].reflection_texture_index.has_value() &&
+                          !refl_batch->meshes[3].reflection_texture_index.has_value(),
+                      "BuildLevelVisualPreviewBatch propagates fixed-alpha and 2-name reflection_texture_index");
+            }
+
             // Preflight max_output_bytes in BuildLevelVisualPreviewBatch accounts the resolved
             // material_index name length ("BETA" = 4B), NOT names[0] (35B), plus vertex colors.
             {
@@ -2126,6 +2200,19 @@ void TestVumBlendHintAndFogPropagation()
               ResolveEffectiveVumBlendHint(VumBlendHint::Subtractive, &opaque_cutout_tex) ==
                   VumBlendHint::Subtractive,
           "ResolveEffectiveVumBlendHint promotes opaque/cutout AlphaBlend only");
+    Check(ResolveEffectiveVumBlendHint(
+                  VumBlendHint::AlphaBlend, &opaque_cutout_tex, std::uint8_t{64U}) ==
+                  VumBlendHint::AlphaBlend &&
+              ResolveEffectiveVumBlendHint(
+                  VumBlendHint::AlphaBlend, &opaque_cutout_tex, std::uint8_t{0U}) ==
+                  VumBlendHint::AlphaBlend &&
+              ResolveEffectiveVumBlendHint(
+                  VumBlendHint::AlphaBlend, &opaque_cutout_tex, std::uint8_t{128U}) ==
+                  VumBlendHint::OpaqueCutout &&
+              ResolveEffectiveVumBlendHint(
+                  VumBlendHint::Additive, &opaque_cutout_tex, std::uint8_t{64U}) ==
+                  VumBlendHint::Additive,
+          "ResolveEffectiveVumBlendHint preserves translucent 0x64 AlphaBlend when gs_fixed_alpha < 128");
 }
 
 void TestLoadSkinnedActorBundleSynthetic()

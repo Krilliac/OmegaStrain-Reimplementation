@@ -1557,14 +1557,24 @@ int main()
             Check(res_2layer.has_value() && res_2layer->meshes.size() == 3U &&
                       res_2layer->meshes[0].blend_hint ==
                           omega::retail::VumBlendHint::OpaqueCutout &&
+                      !res_2layer->meshes[0].gs_fixed_alpha.has_value() &&
+                      !res_2layer->meshes[0].has_additive_reflection_pass &&
+                      res_2layer->meshes[0].reflection_fix_alpha == 0U &&
                       res_2layer->meshes[1].blend_hint ==
                           omega::retail::VumBlendHint::AlphaBlend &&
+                      !res_2layer->meshes[1].gs_fixed_alpha.has_value() &&
+                      res_2layer->meshes[1].has_additive_reflection_pass &&
+                      res_2layer->meshes[1].reflection_fix_alpha == 0x20U &&
                       res_2layer->meshes[2].blend_hint ==
-                          omega::retail::VumBlendHint::AlphaBlend,
-                  "2-layer ALPHA_1 (0x44 -> 0x68) retains Pass 0 AlphaBlend instead of Pass 1 Additive");
+                          omega::retail::VumBlendHint::AlphaBlend &&
+                      res_2layer->meshes[2].has_additive_reflection_pass &&
+                      res_2layer->meshes[2].reflection_fix_alpha == 0x20U,
+                  "2-layer ALPHA_1 (0x44 -> 0x68) retains Pass 0 AlphaBlend and records Pass 1 reflection FIX");
         }
 
         // 3-layer: Pass 0 0x44 (AlphaBlend) -> Pass 1 0x68 (Additive) -> Pass 2 0x62 (Subtractive).
+        // Balanced +0x68/-0x62 3-layer road detail/emboss pairs must NOT flag an uncancelled
+        // 2-layer [2, 11] additive reflection pass.
         {
             auto vum_3layer = vum_default;
             write_alpha_ad(vum_3layer, 576U, 0x44U, 0U);
@@ -1576,9 +1586,81 @@ int main()
                           omega::retail::VumBlendHint::OpaqueCutout &&
                       res_3layer->meshes[1].blend_hint ==
                           omega::retail::VumBlendHint::AlphaBlend &&
+                      !res_3layer->meshes[1].has_additive_reflection_pass &&
+                      res_3layer->meshes[1].reflection_fix_alpha == 0U &&
                       res_3layer->meshes[2].blend_hint ==
-                          omega::retail::VumBlendHint::AlphaBlend,
-                  "3-layer ALPHA_1 (0x44 -> 0x68 -> 0x62) retains Pass 0 AlphaBlend instead of Pass 2 Subtractive");
+                          omega::retail::VumBlendHint::AlphaBlend &&
+                      !res_3layer->meshes[2].has_additive_reflection_pass &&
+                      res_3layer->meshes[2].reflection_fix_alpha == 0U,
+                  "3-layer ALPHA_1 (0x44 -> 0x68 -> 0x62) retains Pass 0 AlphaBlend and clears reflection pass");
+        }
+
+        // Pass 0 0x64 fixed-alpha glass/lanterns: extracts clamped FIX (0..128) on ABE=1 spans,
+        // leaves ABE=0 batches without gs_fixed_alpha, and supports Pass 1+ 0x68 reflection coat.
+        {
+            auto vum_fixed64 = vum_default;
+            write_alpha_ad(vum_fixed64, 576U, 0x64U, 0x4CU);
+            write_alpha_ad(vum_fixed64, 592U, 0x68U, 0xE0U); // > 128 clamps to 128
+            const auto res_64 = omega::retail::DecodeVumVisualGeometry(vum_fixed64);
+            Check(res_64.has_value() && res_64->meshes.size() == 3U &&
+                      res_64->meshes[0].blend_hint ==
+                          omega::retail::VumBlendHint::OpaqueCutout &&
+                      !res_64->meshes[0].gs_fixed_alpha.has_value() &&
+                      res_64->meshes[1].blend_hint ==
+                          omega::retail::VumBlendHint::AlphaBlend &&
+                      res_64->meshes[1].gs_fixed_alpha ==
+                          std::optional<std::uint8_t>{std::uint8_t{0x4CU}} &&
+                      res_64->meshes[1].has_additive_reflection_pass &&
+                      res_64->meshes[1].reflection_fix_alpha == 128U &&
+                      res_64->meshes[2].gs_fixed_alpha ==
+                          std::optional<std::uint8_t>{std::uint8_t{0x4CU}} &&
+                      res_64->meshes[2].has_additive_reflection_pass &&
+                      res_64->meshes[2].reflection_fix_alpha == 128U,
+                  "ALPHA_1 0x64 extracts gs_fixed_alpha on ABE=1 only and clamps Pass 1 0x68 FIX to 128");
+
+            // ABE=0 batch inside Q1's grouped 0x64 + 0x68 span keeps OpaqueCutout with
+            // gs_fixed_alpha == std::nullopt while still recording Pass 1+ 0x68 reflection.
+            std::vector<std::byte> payload_q1_abe0;
+            AppendU32(payload_q1_abe0, 0x70000000U);
+            AppendU32(payload_q1_abe0, 0U);
+            AppendU32(payload_q1_abe0, 0U);
+            AppendU32(payload_q1_abe0, 0U);
+            payload_q1_abe0.insert(payload_q1_abe0.end(), b0.begin(), b0.end());
+            Pad16(payload_q1_abe0);
+            const auto abe0_span1_rel = static_cast<std::uint32_t>(payload_q1_abe0.size());
+            payload_q1_abe0.insert(payload_q1_abe0.end(), b0.begin(), b0.end()); // ABE=0 in Q1
+            Pad16(payload_q1_abe0);
+            auto vum_q1_abe0 =
+                BuildSyntheticTwoSpanVum(payload_q1_abe0, abe0_span1_rel, 0U, 1U, std::nullopt);
+            write_alpha_ad(vum_q1_abe0, 576U, 0x64U, 0x40U);
+            write_alpha_ad(vum_q1_abe0, 592U, 0x68U, 0x20U);
+            const auto res_q1_abe0 = omega::retail::DecodeVumVisualGeometry(vum_q1_abe0);
+            Check(res_q1_abe0.has_value() && res_q1_abe0->meshes.size() == 2U &&
+                      res_q1_abe0->meshes[1].blend_hint ==
+                          omega::retail::VumBlendHint::OpaqueCutout &&
+                      !res_q1_abe0->meshes[1].gs_fixed_alpha.has_value() &&
+                      res_q1_abe0->meshes[1].has_additive_reflection_pass &&
+                      res_q1_abe0->meshes[1].reflection_fix_alpha == 0x20U,
+                  "ABE=0 batch inside 0x64+0x68 span stays OpaqueCutout without gs_fixed_alpha");
+
+            auto vum_64_clamp = vum_default;
+            write_alpha_ad(vum_64_clamp, 576U, 0x64U, 0xFFU);
+            const auto res_64_clamp = omega::retail::DecodeVumVisualGeometry(vum_64_clamp);
+            Check(res_64_clamp.has_value() && res_64_clamp->meshes.size() == 3U &&
+                      res_64_clamp->meshes[1].gs_fixed_alpha ==
+                          std::optional<std::uint8_t>{std::uint8_t{128U}} &&
+                      !res_64_clamp->meshes[1].has_additive_reflection_pass,
+                  "ALPHA_1 0x64 clamps Pass-0 gs_fixed_alpha to 128 without spurious reflection flag");
+
+            auto vum_single_68 = vum_default;
+            write_alpha_ad(vum_single_68, 576U, 0x68U, 0x40U);
+            const auto res_single_68 = omega::retail::DecodeVumVisualGeometry(vum_single_68);
+            Check(res_single_68.has_value() && res_single_68->meshes.size() == 3U &&
+                      res_single_68->meshes[1].blend_hint ==
+                          omega::retail::VumBlendHint::Additive &&
+                      !res_single_68->meshes[1].gs_fixed_alpha.has_value() &&
+                      !res_single_68->meshes[1].has_additive_reflection_pass,
+                  "Single-pass Pass-0 0x68 Additive does not set secondary has_additive_reflection_pass");
         }
     }
 

@@ -79,6 +79,9 @@ struct RenderMeshDrawCommand
     RenderMeshBlendMode blend_mode = RenderMeshBlendMode::OpaqueCutout;
     RenderMeshAddressMode address_mode = RenderMeshAddressMode::Repeat;
     bool fog_enabled = true;
+    asset::Float3IR world_origin{};
+    float normal_yaw_radians = 0.0F;
+    bool spherical_reflection_uv = false;
 
     friend constexpr bool operator==(
         const RenderMeshDrawCommand&, const RenderMeshDrawCommand&) noexcept = default;

@@ -85,6 +85,24 @@ namespace
     return {};
 }
 
+[[nodiscard]] std::string_view ResolveCatalogReflectionCandidateName(
+    const asset::MaterialCatalogIR* const catalog,
+    const retail::VumVisualMeshIR& src) noexcept
+{
+    if (catalog == nullptr || !src.has_additive_reflection_pass ||
+        !src.material_index.has_value())
+    {
+        return {};
+    }
+    if (*src.material_index < catalog->materials.size())
+    {
+        const asset::MaterialCatalogEntryIR& mat = catalog->materials[*src.material_index];
+        if (mat.name_count == 2U && mat.name_indices[1] < catalog->names.size())
+            return catalog->names[mat.name_indices[1]];
+    }
+    return {};
+}
+
 [[nodiscard]] constexpr bool IsValidRgbOrder(const DiagnosticRgbOrder value) noexcept
 {
     switch (value)
@@ -685,6 +703,9 @@ BuildLevelRenderMeshes(
                 mesh.colors = src.colors;
             mesh.blend_hint = src.blend_hint;
             mesh.gs_fog_enabled = src.gs_fog_enabled;
+            mesh.gs_fixed_alpha = src.gs_fixed_alpha;
+            mesh.has_additive_reflection_pass = src.has_additive_reflection_pass;
+            mesh.reflection_fix_alpha = src.reflection_fix_alpha;
 
             asset::Float3IR bmin = src.positions.front();
             asset::Float3IR bmax = src.positions.front();
@@ -712,6 +733,15 @@ BuildLevelRenderMeshes(
                         return std::unexpected(resolved.error());
                     mesh.texture_index = *resolved;
                 }
+            }
+            const std::string_view reflection_name =
+                ResolveCatalogReflectionCandidateName(optional_material_catalog, src);
+            if (!reflection_name.empty() && texture_lookup.has_value())
+            {
+                const auto resolved_refl = texture_lookup->Resolve(std::string(reflection_name));
+                if (!resolved_refl.has_value())
+                    return std::unexpected(resolved_refl.error());
+                mesh.reflection_texture_index = *resolved_refl;
             }
 
             result.push_back(std::move(mesh));
@@ -953,6 +983,9 @@ std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualP
                     mesh.colors = src.colors;
                 mesh.blend_hint = src.blend_hint;
                 mesh.gs_fog_enabled = src.gs_fog_enabled;
+                mesh.gs_fixed_alpha = src.gs_fixed_alpha;
+                mesh.has_additive_reflection_pass = src.has_additive_reflection_pass;
+                mesh.reflection_fix_alpha = src.reflection_fix_alpha;
 
                 asset::Float3IR bmin = src.positions.front();
                 asset::Float3IR bmax = src.positions.front();
@@ -980,6 +1013,16 @@ std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualP
                             return std::unexpected(resolved.error());
                         mesh.texture_index = *resolved;
                     }
+                }
+                const std::string_view reflection_name =
+                    ResolveCatalogReflectionCandidateName(catalog, src);
+                if (!reflection_name.empty() && texture_lookup.has_value())
+                {
+                    const auto resolved_refl =
+                        texture_lookup->Resolve(std::string(reflection_name));
+                    if (!resolved_refl.has_value())
+                        return std::unexpected(resolved_refl.error());
+                    mesh.reflection_texture_index = *resolved_refl;
                 }
 
                 if (mesh.texture_index.has_value())
@@ -1629,8 +1672,14 @@ bool IsOpaqueOrBinaryCutoutRgba8Texture(const OwnedRgba8Texture& texture) noexce
 
 retail::VumBlendHint ResolveEffectiveVumBlendHint(
     const retail::VumBlendHint blend_hint,
-    const OwnedRgba8Texture* const optional_texture) noexcept
+    const OwnedRgba8Texture* const optional_texture,
+    const std::optional<std::uint8_t> gs_fixed_alpha) noexcept
 {
+    if (blend_hint == retail::VumBlendHint::AlphaBlend && gs_fixed_alpha.has_value() &&
+        *gs_fixed_alpha < 128U)
+    {
+        return retail::VumBlendHint::AlphaBlend;
+    }
     if (blend_hint == retail::VumBlendHint::AlphaBlend && optional_texture != nullptr &&
         IsOpaqueOrBinaryCutoutRgba8Texture(*optional_texture))
     {

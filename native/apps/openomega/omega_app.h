@@ -1343,6 +1343,8 @@ private:
             environment_blend_modes{};
         std::array<bool, runtime::kMaximumRenderMeshDrawsPerFrame>
             environment_fog_enabled{};
+        std::array<bool, runtime::kMaximumRenderMeshDrawsPerFrame>
+            environment_spherical_reflection{};
         std::size_t environment_mesh_count = 0U;
         // Retained per-frame draw-command scratch pre-reserved to
         // kMaximumRenderMeshDrawsPerFrame at scene creation so draw-list
@@ -1557,6 +1559,7 @@ private:
         std::uint32_t level_fallback_batch_count = 0U;
         std::uint32_t vum_blended_batch_count = 0U;
         std::uint32_t vum_fog_disabled_batch_count = 0U;
+        std::uint32_t vum_reflection_batch_count = 0U;
         runtime::RenderSceneAtmosphere scene_atmosphere{};
         std::optional<runtime::RenderClearColorRgba8> scene_clear_color{};
         std::vector<retail::PopCameraPlacement> pop_cameras{};
@@ -1821,6 +1824,10 @@ private:
         std::uint32_t loaded_variant = 0xFFFFFFFFU;
         float yaw_radians = 3.14159265F + 0.25F;
         float anim_time = 0.0F;
+        runtime::RenderTextureHandle pill_texture{};
+        std::uint32_t pill_variant = 0xFFFFFFFFU;
+        bool pill_high_contrast = false;
+        std::vector<std::uint8_t> pill_pixels{};
         runtime::RenderDrawList border_draw_list{};
         runtime::RenderMeshDrawList mesh_draw_list{};
     };
@@ -2192,6 +2199,11 @@ private:
     [[nodiscard]] static std::optional<content::OwnedRgba8Texture>
     ExpandSandboxTextureRgba8ForTest(
         const asset::TextureStorageIR& storage, bool mounted_material = false);
+    [[nodiscard]] static std::vector<asset::Float3IR>
+    EvaluateSkinnedActorNormalsForTest(
+        const content::LoadedSkinnedActorBundle& bundle,
+        const asset::CookedAnimationClipIR* clip = nullptr,
+        float time_seconds = 0.0F);
     void OpenPcControlsDirect(std::uint8_t page, bool open_movies) noexcept;
     void RefreshEnhancedTacticalHud() noexcept;
     void ReleaseEnhancedTacticalHud() noexcept;

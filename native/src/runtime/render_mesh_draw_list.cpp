@@ -181,7 +181,8 @@ std::expected<void, RenderMeshDrawListError> RenderMeshDrawList::Assign(
     {
         if (!command.mesh.valid())
             return std::unexpected(Error(RenderMeshDrawListErrorCode::InvalidMeshHandle));
-        if (!IsFinite(command.object_to_clip))
+        if (!IsFinite(command.object_to_clip) || !IsFinite(command.world_origin) ||
+            !std::isfinite(command.normal_yaw_radians))
             return std::unexpected(Error(RenderMeshDrawListErrorCode::NonFiniteTransform));
         if (!IsValidRasterMode(command.raster_mode))
             return std::unexpected(Error(RenderMeshDrawListErrorCode::InvalidRasterMode));

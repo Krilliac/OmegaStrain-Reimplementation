@@ -19,6 +19,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -92,6 +93,7 @@ inline constexpr float kMissionNpcCoverFlankDotThreshold = 0.65F;
 inline constexpr float kMissionNpcCoverStandOff = 0.85F;
 inline constexpr float kMissionNpcCoverMinPlayerSeparation = 3.5F;
 inline constexpr float kMissionNpcCoverBurstCooldownSeconds = 0.30F;
+inline constexpr float kMissionNpcMuzzleHeightOffset = 1.45F;
 inline constexpr std::uint8_t kMissionNpcCoverBurstShots = 2U;
 inline constexpr std::size_t kMaxNpcsPerPopCoverBox = 2U;
 
@@ -210,6 +212,7 @@ struct TacticalWorldStepResult final
     bool objective_advanced = false;
     bool mission_just_completed = false;
     std::uint32_t active_checkpoint_mask = 0U;
+    std::optional<asset::Float3IR> firing_npc_muzzle_pos{};
 
     [[nodiscard]] bool operator==(const TacticalWorldStepResult&) const = default;
 };
@@ -1069,6 +1072,49 @@ public:
         }
 
         return NearestAliveNpcPosition();
+    }
+
+    [[nodiscard]] std::string_view active_objective_stage_label() const noexcept
+    {
+        if (mission_graph_.has_value())
+        {
+            if (mission_graph_->Outcome() == gameplay::MissionOutcome::Succeeded)
+                return "COMPLETE";
+            if (mission_graph_->Outcome() == gameplay::MissionOutcome::Failed)
+                return "FAILED";
+
+            const auto is_active = [&](const std::uint32_t objective_id) noexcept -> bool {
+                const auto state = mission_graph_->StateOf(objective_id);
+                return state.has_value() &&
+                       *state == gameplay::MissionObjectiveState::Active;
+            };
+
+            if (is_active(kMissionInfiltrateObjectiveId))
+                return "BREACH";
+            if (is_active(kMissionNeutralizeObjectiveId))
+                return "NEUTRALIZE";
+            if (is_active(kMissionIntelRelayObjectiveId))
+                return "INTEL RELAY";
+            if (is_active(kMissionExtractObjectiveId))
+                return "EXTRACT";
+        }
+
+        for (const MissionTriggerEntry& trigger : triggers_)
+        {
+            if (trigger.triggered)
+                continue;
+            if (trigger.objective_id == kMissionInfiltrateObjectiveId)
+                return "BREACH";
+            if (trigger.objective_id == kMissionNeutralizeObjectiveId)
+                return "NEUTRALIZE";
+            if (trigger.objective_id == kMissionIntelRelayObjectiveId)
+                return "INTEL RELAY";
+            if (trigger.objective_id == kMissionExtractObjectiveId)
+                return "EXTRACT";
+        }
+        if (live_npc_count() > 0U)
+            return "NEUTRALIZE";
+        return "BREACH";
     }
 
     [[nodiscard]] bool used_pop_player_spawn() const noexcept { return used_pop_player_spawn_; }
@@ -2801,6 +2847,15 @@ private:
             if (shot_fired)
             {
                 result.npc_fired = true;
+                if (!result.firing_npc_muzzle_pos.has_value() &&
+                    IsFiniteFloat3(npc.character.position))
+                {
+                    result.firing_npc_muzzle_pos = asset::Float3IR{
+                        .x = npc.character.position.x,
+                        .y = npc.character.position.y,
+                        .z = npc.character.position.z + kMissionNpcMuzzleHeightOffset,
+                    };
+                }
                 const bool cover_blocked = IsFireBlockedByActiveCover(
                     npc.character.position,
                     session.character.position,

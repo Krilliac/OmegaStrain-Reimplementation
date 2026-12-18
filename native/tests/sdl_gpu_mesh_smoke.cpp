@@ -2267,6 +2267,139 @@ enum class CheckerSwatch
     if (auto idle = host.WaitForIdle(); !idle)
         return Fail("PS2 GS rules idle wait failed", idle.error());
 
+    // 13. Wave 31 Smooth Per-Vertex Normals, WorldOrigin/Yaw Rotation, 0x64 Fixed-Alpha Glass,
+    // and [2, 11] Spherical Reflection Additive Overlay.
+    {
+        constexpr float kDiag = 0.70710678F;
+        constexpr std::array<omega::asset::Float3IR, 4U> tilted_normals{
+            omega::asset::Float3IR{.x = kDiag, .y = 0.0F, .z = kDiag},
+            omega::asset::Float3IR{.x = kDiag, .y = 0.0F, .z = kDiag},
+            omega::asset::Float3IR{.x = kDiag, .y = 0.0F, .z = kDiag},
+            omega::asset::Float3IR{.x = kDiag, .y = 0.0F, .z = kDiag},
+        };
+        auto smooth_quad = host.UploadRenderMesh(
+            {.positions = near_positions,
+             .triangle_indices = quad_indices,
+             .uvs = quad_uvs,
+             .vertex_colors = unit_colors,
+             .normals = tilted_normals},
+            omega::app::TexturedMeshLighting::Directional);
+        auto w31_white_tex = host.UploadRgba8Texture(
+            {.width = kTextureExtent, .height = kTextureExtent, .pixels = white_px});
+        auto w31_split_tex = host.UploadRgba8Texture(
+            {.width = kTextureExtent, .height = kTextureExtent, .pixels = split_rg_px});
+        if (!smooth_quad || !w31_white_tex || !w31_split_tex)
+            return Fail("Wave 31 smooth-normal / reflection resource upload failed");
+
+        // 13a. Smooth normals override flat (0,0,1) derivative normal & rotate with normal_yaw_radians.
+        packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+        packet.atmosphere = {};
+        packet.atmosphere.fog_max_strength = 0.0F;
+        packet.atmosphere.key_light_direction = {.x = 1.0F, .y = 0.0F, .z = 0.0F};
+        const std::array smooth_lit_cmd{omega::runtime::RenderMeshDrawCommand{
+            .mesh = *smooth_quad,
+            .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+            .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            .texture = *w31_white_tex,
+            .world_origin = {.x = 0.0F, .y = 0.0F, .z = 0.0F},
+            .normal_yaw_radians = 0.0F,
+        }};
+        const std::array smooth_away_cmd{omega::runtime::RenderMeshDrawCommand{
+            .mesh = *smooth_quad,
+            .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+            .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            .texture = *w31_white_tex,
+            .world_origin = {.x = 0.0F, .y = 0.0F, .z = 0.0F},
+            .normal_yaw_radians = 3.14159265F,
+        }};
+        auto lit_rb = readback(smooth_lit_cmd);
+        auto away_rb = readback(smooth_away_cmd);
+        if (!lit_rb || !away_rb)
+            return Fail("Wave 31 smooth-normal readback failed");
+        const auto lit_px = (*lit_rb)[0U];
+        const auto away_px = (*away_rb)[0U];
+        // At yaw=0: dot((0.707,0,0.707), (1,0,0)) = 0.707 -> lambert = 0.918 -> ~234.
+        // At yaw=pi: dot((-0.707,0,0.707), (1,0,0)) = -0.707 -> lambert = 0.600 -> ~153.
+        if (lit_px.red < 215U || away_px.red > 170U || lit_px.red <= away_px.red + 55U)
+            return Fail("Wave 31 slot-4 smooth normals or normal_yaw_radians rotation did not shade distinctly");
+
+        // 13b. 0x64 fixed-alpha glass: opaque white texture with draw.color.alpha = 128 (~50%) over blue.
+        packet.clear_color = {.red = 0U, .green = 0U, .blue = 200U, .alpha = 255U};
+        packet.atmosphere = {};
+        packet.atmosphere.fog_max_strength = 0.0F;
+        packet.atmosphere.key_light_direction = {.x = 0.70710678F, .y = 0.0F, .z = 0.70710678F};
+        const std::array fixed_alpha_cmd{omega::runtime::RenderMeshDrawCommand{
+            .mesh = *smooth_quad,
+            .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+            .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 128U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            .texture = *w31_white_tex,
+            .blend_mode = omega::runtime::RenderMeshBlendMode::AlphaBlend,
+        }};
+        auto glass_rb = readback(fixed_alpha_cmd);
+        if (!glass_rb)
+            return Fail("Wave 31 0x64 fixed-alpha glass readback failed");
+        const auto glass_px = (*glass_rb)[0U];
+        if (glass_px.red < 110U || glass_px.red > 145U || glass_px.blue < 210U || glass_px.blue > 245U)
+            return Fail("Wave 31 0x64 draw.color.alpha did not scale AlphaBlend translucency to ~50%");
+
+        // 13c. [2, 11] spherical reflection Additive pass with draw.color.alpha = 64 (~25%):
+        // yaw=0 reflects to +X (u~=0.85 -> right green half), yaw=pi reflects to -X (u~=0.15 -> left red half).
+        packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+        packet.atmosphere = {};
+        packet.atmosphere.fog_max_strength = 0.0F;
+        packet.atmosphere.camera_world_position = {.x = 0.0F, .y = -6.0F, .z = 6.0F};
+        const std::array refl_pos_cmd{omega::runtime::RenderMeshDrawCommand{
+            .mesh = *smooth_quad,
+            .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+            .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 64U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            .texture = *w31_split_tex,
+            .blend_mode = omega::runtime::RenderMeshBlendMode::Additive,
+            .address_mode = omega::runtime::RenderMeshAddressMode::Clamp,
+            .normal_yaw_radians = 0.0F,
+            .spherical_reflection_uv = true,
+        }};
+        const std::array refl_neg_cmd{omega::runtime::RenderMeshDrawCommand{
+            .mesh = *smooth_quad,
+            .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+            .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 64U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            .texture = *w31_split_tex,
+            .blend_mode = omega::runtime::RenderMeshBlendMode::Additive,
+            .address_mode = omega::runtime::RenderMeshAddressMode::Clamp,
+            .normal_yaw_radians = 3.14159265F,
+            .spherical_reflection_uv = true,
+        }};
+        auto refl_pos_rb = readback(refl_pos_cmd);
+        auto refl_neg_rb = readback(refl_neg_cmd);
+        if (!refl_pos_rb || !refl_neg_rb)
+            return Fail("Wave 31 spherical reflection readback failed");
+        const auto rp_px = (*refl_pos_rb)[0U];
+        const auto rn_px = (*refl_neg_rb)[0U];
+        if (rp_px.green < 50U || rp_px.green > 80U || rp_px.red > 8U ||
+            rn_px.red < 50U || rn_px.red > 80U || rn_px.green > 8U)
+        {
+            return Fail("Wave 31 spherical reflection UV or Additive alpha=64 scaling did not match");
+        }
+
+        if (!host.ReleaseRenderMesh(*smooth_quad) ||
+            !host.ReleaseTexture(*w31_white_tex) || !host.ReleaseTexture(*w31_split_tex))
+        {
+            return Fail("Wave 31 resource release failed");
+        }
+        const omega::app::GpuHostSnapshot after_w31 = host.Snapshot();
+        if (after_w31.meshes.resident_slots != 0U || after_w31.meshes.resident_logical_bytes != 0U ||
+            after_w31.textures.resident_slots != 0U || after_w31.textures.resident_logical_bytes != 0U)
+        {
+            return Fail("Wave 31 teardown left residual GPU residency");
+        }
+        if (auto idle2 = host.WaitForIdle(); !idle2)
+            return Fail("Wave 31 idle wait failed", idle2.error());
+    }
+
     std::cout << "omega_sdl_gpu_mesh_smoke: PS2 GS rules passed driver=" << driver
               << " overbright_r=" << static_cast<unsigned>(ob_px.red)
               << " alpha_blend_rb=(" << static_cast<unsigned>(ab_px.red) << ','

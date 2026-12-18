@@ -619,6 +619,68 @@ void TestEnhancedTacticalHudSubRectsAndStates()
     const auto hc_rim = PixelAtU8(hc_frame, kW, 22U, 374U);
     Check(hc_ext[3U] == 0U && hc_rim[0U] > 200U && hc_rim[1U] > 200U && hc_rim[2U] < 30U,
         "authentic HUD high-contrast preserves alpha=0 exterior with high-contrast yellow rings");
+
+    // Wave 31: stage-specific objective banner + bonus badge and projected/edge-clamped objective diamond.
+    EnhancedTacticalHudData stage_data = fl_data;
+    stage_data.objectives_completed = 2U;
+    stage_data.objectives_total = 4U;
+    stage_data.objective_stage_label = "INTEL RELAY";
+    stage_data.bonus_completed = 1U;
+    stage_data.bonus_total = 1U;
+    std::vector<std::uint8_t> stage_frame(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(stage_frame, kW, kH, stage_data, TestGlyph);
+    const auto bonus_pill_px = PixelAtU8(stage_frame, kW, 355U, 26U);
+    Check(stage_frame != fl_frame && bonus_pill_px[3U] > 180U &&
+              PixelAtU8(stage_frame, kW, 450U, 24U)[3U] == 0U,
+        "stage banner expands cleanly with stage label and bonus badge while keeping right top transparent");
+
+    EnhancedTacticalHudData proj_on = data;
+    proj_on.has_projected_objective = true;
+    proj_on.projected_objective_clamped = false;
+    proj_on.projected_objective_x = 320.0F;
+    proj_on.projected_objective_y = 180.0F;
+    std::vector<std::uint8_t> proj_on_frame(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(proj_on_frame, kW, kH, proj_on, TestGlyph);
+    const auto diamond_center = PixelAtU8(proj_on_frame, kW, 320U, 180U);
+    Check(diamond_center[0U] > 200U && diamond_center[3U] > 200U &&
+              PixelAtU8(proj_on_frame, kW, 320U, 20U)[3U] == 0U,
+        "on-screen projected objective renders glowing amber diamond without touching top band");
+
+    EnhancedTacticalHudData proj_clamped = data;
+    proj_clamped.has_projected_objective = true;
+    proj_clamped.projected_objective_clamped = true;
+    proj_clamped.projected_objective_x = 1200.0F;
+    proj_clamped.projected_objective_y = -80.0F;
+    std::vector<std::uint8_t> proj_clamped_frame(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(proj_clamped_frame, kW, kH, proj_clamped, TestGlyph);
+    const auto clamped_center = PixelAtU8(proj_clamped_frame, kW, 604U, 58U);
+    Check(clamped_center[0U] > 200U && clamped_center[3U] > 200U &&
+              proj_clamped_frame != proj_on_frame &&
+              PixelAtU8(proj_clamped_frame, kW, 604U, 20U)[3U] == 0U,
+        "off-screen projected objective clamps cleanly to [36..604]x[58..304] with edge chevron");
+
+    EnhancedTacticalHudData proj_bottom = data;
+    proj_bottom.has_projected_objective = true;
+    proj_bottom.projected_objective_clamped = true;
+    proj_bottom.projected_objective_x = 1200.0F;
+    proj_bottom.projected_objective_y = 900.0F;
+    std::vector<std::uint8_t> proj_bottom_frame(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(proj_bottom_frame, kW, kH, proj_bottom, TestGlyph);
+    const auto clamped_bottom = PixelAtU8(proj_bottom_frame, kW, 604U, 304U);
+    Check(clamped_bottom[0U] > 200U && clamped_bottom[3U] > 200U &&
+              PixelAtU8(proj_bottom_frame, kW, 604U, 332U) == PixelAtU8(idle_frame, kW, 604U, 332U),
+        "bottom-right off-screen objective clamps to y=304 without overlapping lower HUD rings");
+
+    // Non-finite projected coordinates fail soft without mutating idle clear zones.
+    EnhancedTacticalHudData proj_nan = data;
+    proj_nan.has_projected_objective = true;
+    proj_nan.projected_objective_x = std::numeric_limits<float>::quiet_NaN();
+    proj_nan.projected_objective_y = std::numeric_limits<float>::infinity();
+    std::vector<std::uint8_t> proj_nan_frame(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(proj_nan_frame, kW, kH, proj_nan, TestGlyph);
+    Check(std::equal(idle_frame.begin(), idle_frame.begin() + static_cast<std::ptrdiff_t>(kBytes),
+              proj_nan_frame.begin()),
+        "non-finite projected objective coordinates are safely ignored");
 }
 } // namespace
 

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace omega::app
@@ -71,6 +72,13 @@ struct EnhancedTacticalHudData
     bool enhanced_preset = true;
     std::array<EnhancedHudRadarBlip, 16U> radar_blips{};
     std::size_t radar_blip_count = 0U;
+    std::string objective_stage_label;
+    std::uint32_t bonus_completed = 0U;
+    std::uint32_t bonus_total = 0U;
+    bool has_projected_objective = false;
+    bool projected_objective_clamped = false;
+    float projected_objective_x = 0.0F;
+    float projected_objective_y = 0.0F;
 };
 
 namespace enhanced_tactical_hud_detail
@@ -334,8 +342,10 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
     {
         constexpr float kBx = 18.0F;
         constexpr float kBy = 14.0F;
-        constexpr float kBw = 286.0F;
         constexpr float kBh = 28.0F;
+        const bool has_stage = !data.objective_stage_label.empty();
+        const bool has_bonus = data.bonus_total > 0U;
+        const float kBw = has_bonus ? 386.0F : (has_stage ? 332.0F : 286.0F);
         FillRoundedRectAa(s, kBx, kBy, kBw, kBh, 3.0F,
             data.high_contrast ? Rgba8{0U, 0U, 0U, 236U} : Rgba8{8U, 18U, 34U, 204U},
             WithAlpha(p.electric_blue, 210U), 1.1F);
@@ -343,14 +353,32 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             p.cyan_bright, p.electric_glow, 2.2F);
 
         StackText banner;
-        banner.Append("OBJ ");
-        banner.AppendU32(data.objectives_completed);
-        banner.AppendChar('/');
-        banner.AppendU32(data.objectives_total);
-        if (!data.level_code.empty())
+        if (has_stage)
         {
-            banner.Append("  //  ");
-            banner.Append(data.level_code);
+            banner.Append("STAGE ");
+            if (data.objectives_total > 0U)
+            {
+                const std::uint32_t active_stage = data.objectives_completed < data.objectives_total
+                    ? (data.objectives_completed + 1U)
+                    : data.objectives_total;
+                banner.AppendU32(active_stage);
+                banner.AppendChar('/');
+                banner.AppendU32(data.objectives_total);
+                banner.Append(": ");
+            }
+            banner.Append(data.objective_stage_label);
+        }
+        else
+        {
+            banner.Append("OBJ ");
+            banner.AppendU32(data.objectives_completed);
+            banner.AppendChar('/');
+            banner.AppendU32(data.objectives_total);
+            if (!data.level_code.empty())
+            {
+                banner.Append("  //  ");
+                banner.Append(data.level_code);
+            }
         }
         if (data.has_objective_target)
         {
@@ -358,8 +386,32 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             banner.AppendU32(data.objective_distance_meters);
             banner.AppendChar('M');
         }
-        DrawIpcaTextRgba8(s, banner.View(), kBx + 12.0F, kBy + 8.5F, 10.5F, p.gold, 0.14F, true,
-            WithAlpha(p.electric_blue, 70U), kBw - 20.0F);
+        const float text_max_w = has_bonus ? (kBw - 108.0F) : (kBw - 20.0F);
+        DrawIpcaTextRgba8(s, banner.View(), kBx + 12.0F, kBy + 8.5F, 10.0F, p.gold, 0.13F, true,
+            WithAlpha(p.electric_blue, 70U), text_max_w);
+
+        if (has_bonus)
+        {
+            const bool bonus_done = data.bonus_completed >= data.bonus_total;
+            const Rgba8 bonus_col = bonus_done ? p.green_ok : p.cyan_bright;
+            const Rgba8 bonus_bg = data.high_contrast
+                ? Rgba8{20U, 20U, 0U, 244U}
+                : (bonus_done ? Rgba8{16U, 54U, 42U, 224U} : Rgba8{14U, 34U, 58U, 220U});
+            constexpr float kPillW = 82.0F;
+            constexpr float kPillH = 18.0F;
+            const float px = kBx + kBw - kPillW - 6.0F;
+            const float py = kBy + 5.0F;
+            FillRoundedRectAa(s, px, py, kPillW, kPillH, 2.5F, bonus_bg,
+                WithAlpha(bonus_col, 215U), 1.0F);
+            StackText bonus_txt;
+            bonus_txt.Append("BONUS ");
+            bonus_txt.AppendU32(data.bonus_completed);
+            bonus_txt.AppendChar('/');
+            bonus_txt.AppendU32(data.bonus_total);
+            const float bw = MeasureIpcaTextWidth(bonus_txt.View(), 7.8F, 0.10F);
+            DrawIpcaTextRgba8(s, bonus_txt.View(), px + (kPillW - bw) * 0.5F, py + 5.0F, 7.8F,
+                bonus_done ? p.gold : bonus_col, 0.10F, false, {0U, 0U, 0U, 0U}, kPillW - 6.0F);
+        }
     }
 
     // 4. Context-Sensitive Reticle & Target-Lock Overlay:
@@ -422,6 +474,83 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         DrawLineAa(s, cx + 4.0F, cy - 4.0F, cx + 10.0F, cy - 10.0F, 1.8F, hit_col, hit_glow, 2.0F);
         DrawLineAa(s, cx - 10.0F, cy + 10.0F, cx - 4.0F, cy + 4.0F, 1.8F, hit_col, hit_glow, 2.0F);
         DrawLineAa(s, cx + 4.0F, cy + 4.0F, cx + 10.0F, cy + 10.0F, 1.8F, hit_col, hit_glow, 2.0F);
+    }
+
+    // 5. Projected 3D / Edge-Clamped IPCA Objective Waypoint Diamond + Distance Pill.
+    // Gated strictly on has_projected_objective so default idle HUD stays 100% clear.
+    if (data.has_projected_objective &&
+        std::isfinite(data.projected_objective_x) &&
+        std::isfinite(data.projected_objective_y))
+    {
+        const float ox = std::clamp(data.projected_objective_x, 36.0F, 604.0F);
+        const float oy = std::clamp(data.projected_objective_y, 58.0F, 304.0F);
+        const Rgba8 amber_core =
+            data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{255U, 174U, 42U, 255U};
+        const Rgba8 amber_glow = WithAlpha(amber_core, 150U);
+        const Rgba8 halo_fill =
+            data.high_contrast ? Rgba8{0U, 0U, 0U, 216U} : Rgba8{7U, 16U, 30U, 152U};
+
+        // Recessed translucent circular halo so the waypoint remains legible over bright sky.
+        DrawFilledCircleAa(s, ox, oy, 9.5F, halo_fill);
+
+        // Glowing outer cyan diamond frame.
+        constexpr float kOuterR = 8.5F;
+        DrawLineAa(s, ox, oy - kOuterR, ox + kOuterR, oy, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
+        DrawLineAa(s, ox + kOuterR, oy, ox, oy + kOuterR, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
+        DrawLineAa(s, ox, oy + kOuterR, ox - kOuterR, oy, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
+        DrawLineAa(s, ox - kOuterR, oy, ox, oy - kOuterR, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
+
+        // Inner glowing amber/gold objective diamond.
+        constexpr float kInnerR = 4.4F;
+        DrawFilledTriangleAa(s, ox, oy - kInnerR, ox - kInnerR, oy, ox + kInnerR, oy, amber_core);
+        DrawFilledTriangleAa(s, ox, oy + kInnerR, ox - kInnerR, oy, ox + kInnerR, oy, amber_core);
+
+        // Directional edge-clamp chevron when the objective projects outside the viewport.
+        if (data.projected_objective_clamped)
+        {
+            float dx = ox - static_cast<float>(width) * 0.5F;
+            float dy = oy - static_cast<float>(height) * 0.5F;
+            const float len = std::hypot(dx, dy);
+            if (len > 1.0e-3F)
+            {
+                dx /= len;
+                dy /= len;
+            }
+            else
+            {
+                dx = 0.0F;
+                dy = -1.0F;
+            }
+            const float px = -dy;
+            const float py = dx;
+            const float tip_x = ox + dx * 15.0F;
+            const float tip_y = oy + dy * 15.0F;
+            const float base_x = ox + dx * 10.2F;
+            const float base_y = oy + dy * 10.2F;
+            DrawFilledTriangleAa(s, tip_x, tip_y,
+                base_x + px * 4.0F, base_y + py * 4.0F,
+                base_x - px * 4.0F, base_y - py * 4.0F, amber_core);
+            DrawLineAa(s, tip_x, tip_y, base_x + px * 4.0F, base_y + py * 4.0F, 1.0F,
+                p.cyan_bright, amber_glow, 1.4F);
+            DrawLineAa(s, tip_x, tip_y, base_x - px * 4.0F, base_y - py * 4.0F, 1.0F,
+                p.cyan_bright, amber_glow, 1.4F);
+        }
+
+        // Compact distance pill underneath the diamond.
+        StackText dist_txt;
+        dist_txt.AppendU32(data.objective_distance_meters);
+        dist_txt.AppendChar('M');
+        const float dw = MeasureIpcaTextWidth(dist_txt.View(), 7.5F, 0.11F);
+        const float pill_w = std::max(28.0F, dw + 10.0F);
+        const float pill_h = 12.5F;
+        const float pill_x = std::clamp(ox - pill_w * 0.5F, 8.0F,
+            std::max(8.0F, static_cast<float>(width) - pill_w - 8.0F));
+        const float pill_y = oy + 11.5F;
+        FillRoundedRectAa(s, pill_x, pill_y, pill_w, pill_h, 2.5F,
+            data.high_contrast ? Rgba8{0U, 0U, 0U, 236U} : Rgba8{8U, 18U, 34U, 200U},
+            WithAlpha(amber_core, 210U), 1.0F);
+        DrawIpcaTextRgba8(s, dist_txt.View(), pill_x + (pill_w - dw) * 0.5F, pill_y + 2.5F,
+            7.5F, data.high_contrast ? p.ink : p.gold, 0.11F, false);
     }
 }
 } // namespace omega::app

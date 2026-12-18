@@ -177,6 +177,7 @@ struct LoadedSkinnedActorBundle
     std::size_t decoded_part_count = 0U;
     std::size_t total_triangles = 0U;
     bool has_skeleton = false;
+    std::vector<asset::Float3IR> part_normals;
 };
 
 // Owned compact handheld weapon/equipment visual mesh decoded from a non-humanoid standalone .SKM
@@ -188,6 +189,7 @@ struct LoadedWeaponMesh
     std::vector<std::array<float, 2>> uvs;
     std::optional<OwnedRgba8Texture> texture;
     std::string stem;
+    std::vector<asset::Float3IR> normals;
 };
 
 inline constexpr std::uint32_t kMaxAgentBodyVariants = 12U;

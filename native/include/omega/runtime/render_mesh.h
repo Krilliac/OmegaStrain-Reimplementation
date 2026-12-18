@@ -47,6 +47,11 @@ struct RenderMeshUploadView
     // means uniform white {1, 1, 1} on upload (preserving bit-exact behavior for all existing
     // callers); a non-empty span must have positions.size() finite RGB triples.
     std::span<const asset::Float3IR> vertex_colors{};
+    // Optional per-vertex smooth shading normals, index-parallel with positions. An empty span
+    // means the mesh carries no smooth normals (preserving bit-exact logical_bytes and zero-filled
+    // slot-4 normals on upload so the textured pixel shader falls back to derivative face normals);
+    // a non-empty span must have positions.size() finite triples.
+    std::span<const asset::Float3IR> normals{};
 };
 
 struct RenderMeshPoolConfig
@@ -55,8 +60,8 @@ struct RenderMeshPoolConfig
     std::size_t slot_capacity = 64U;
     std::uint64_t maximum_resident_positions = 4ULL << 20U;
     std::uint64_t maximum_resident_triangle_indices = 12ULL << 20U;
-    // Position, index, and (when present) UV and vertex-color payload bytes only; not allocator
-    // capacity, transfer storage, process RSS, or GPU allocation size.
+    // Position, index, and (when present) UV, vertex-color, and normal payload bytes only; not
+    // allocator capacity, transfer storage, process RSS, or GPU allocation size.
     std::uint64_t maximum_resident_logical_bytes = 128ULL * 1024ULL * 1024ULL;
 };
 

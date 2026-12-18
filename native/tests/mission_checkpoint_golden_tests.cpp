@@ -1919,6 +1919,204 @@ void TestMultiStagePopObjectiveDagOptionalBonusAndTelemetryCheckpoint()
             "sparse .POP lacking distinct spatial anchors falls back seamlessly to 3-stage default DAG");
     }
 }
+
+void TestFiringNpcMuzzlePosAndObjectiveStageLabels()
+{
+    const std::array<SpatialMeshIR, 1U> floor_meshes{MakeArenaSpatialMesh(false, false)};
+
+    // 1. Verify firing_npc_muzzle_pos matches the exact peeking/firing NPC (npc.pos + z + 1.45F)
+    //    while non-firing NPCs and non-firing ticks yield std::nullopt.
+    {
+        omega::retail::PopGameObjectsIR pop{};
+        omega::retail::PopPlayerSpawn plr{};
+        plr.id = 1U;
+        plr.position = Float3IR{.x = 22.0F, .y = 0.0F, .z = 2.0F};
+        pop.player_spawns.push_back(plr);
+        pop.plr_section_count = 1U;
+
+        omega::retail::PopInstanceLink inl{};
+        inl.id = 10U;
+        inl.aabb_min = Float3IR{.x = 10.0F, .y = -2.5F, .z = 0.0F};
+        inl.aabb_max = Float3IR{.x = 12.0F, .y = 2.5F, .z = 1.6F};
+        inl.position = Float3IR{.x = 11.0F, .y = 0.0F, .z = 0.0F};
+        pop.instance_links.push_back(inl);
+        pop.inl_section_count = 1U;
+
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        world.InitializeFromPop(pop, floor_meshes, Float3IR{}, session);
+        world.ClearNpcs();
+        // NPC 0: distant non-alerted patrol guard at (-90, 90, 4) facing away.
+        world.AddPatrolNpc({-90.0F, 90.0F, kMissionPlayerColliderRadius},
+            {-90.0F, 110.0F, kMissionPlayerColliderRadius}, 100.0F);
+        // NPC 1: combat guard at (4, 0, 4) facing +X toward player, claims PopCoverBox 0 and peeks.
+        world.AddPatrolNpc({4.0F, 0.0F, kMissionPlayerColliderRadius},
+            {5.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+
+        bool saw_hide_nullopt = false;
+        bool saw_peek_muzzle = false;
+        Float3IR recorded_muzzle{};
+        Float3IR expected_npc1_pos{};
+
+        for (int i = 0; i < 45; ++i)
+        {
+            const TacticalWorldStepResult step = world.StepWorld(
+                session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false);
+            if (!step.npc_fired)
+            {
+                if (world.npcs()[1].in_cover && !world.npcs()[1].peeking_from_cover)
+                    saw_hide_nullopt = !step.firing_npc_muzzle_pos.has_value();
+                Check(!step.firing_npc_muzzle_pos.has_value(),
+                    "non-firing step keeps firing_npc_muzzle_pos at std::nullopt");
+            }
+            else if (!saw_peek_muzzle)
+            {
+                saw_peek_muzzle = step.firing_npc_muzzle_pos.has_value() &&
+                                  world.npcs()[1].peeking_from_cover;
+                if (step.firing_npc_muzzle_pos.has_value())
+                {
+                    recorded_muzzle = *step.firing_npc_muzzle_pos;
+                    expected_npc1_pos = world.npcs()[1].character.position;
+                }
+            }
+        }
+
+        Check(saw_hide_nullopt && saw_peek_muzzle &&
+                  std::fabs(recorded_muzzle.x - expected_npc1_pos.x) <= 1.0e-4F &&
+                  std::fabs(recorded_muzzle.y - expected_npc1_pos.y) <= 1.0e-4F &&
+                  std::fabs(recorded_muzzle.z -
+                            (expected_npc1_pos.z + omega::app::kMissionNpcMuzzleHeightOffset)) <=
+                      1.0e-4F,
+            "firing_npc_muzzle_pos matches exact peeking/firing NPC position + z + 1.45F");
+    }
+
+    // 2. Verify active_objective_stage_label() progression on 3-stage default DAG + checkpoint restore.
+    {
+        TacticalMissionWorld world3;
+        world3.BuildCollisionFromSpatialMeshes(floor_meshes);
+        world3.AddPatrolNpc({20.0F, 24.0F, kMissionPlayerColliderRadius},
+            {20.0F, 30.0F, kMissionPlayerColliderRadius}, 20.0F);
+        world3.ConfigureDefaultMissionGraph(
+            {0.0F, 12.0F, kMissionPlayerColliderRadius},
+            {0.0F, 48.0F, kMissionPlayerColliderRadius});
+
+        TacticalGameplaySession session3;
+        session3.Initialize({0.0F, 0.0F, kMissionPlayerColliderRadius});
+        Check(world3.active_objective_stage_label() == "BREACH",
+            "3-stage default DAG starts at BREACH");
+
+        session3.character.position = {.x = 0.0F, .y = 12.0F, .z = kMissionPlayerColliderRadius};
+        static_cast<void>(world3.StepWorld(
+            session3, TacticalStepInput{.step_ms = 16U}, {0.0F, 1.0F, 0.0F}, false));
+        Check(world3.active_objective_stage_label() == "NEUTRALIZE",
+            "3-stage default DAG advances BREACH -> NEUTRALIZE");
+        const TacticalWorldSnapshot stage2_chk = world3.CaptureCheckpoint(session3);
+
+        const std::array<float, 3> aim =
+            AimFromTo(session3.character.position, world3.npcs()[0].character.position);
+        static_cast<void>(world3.StepWorld(
+            session3, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim, false));
+        Check(world3.active_objective_stage_label() == "EXTRACT",
+            "3-stage default DAG advances NEUTRALIZE -> EXTRACT");
+
+        session3.character.position = {.x = 0.0F, .y = 48.0F, .z = kMissionPlayerColliderRadius};
+        static_cast<void>(world3.StepWorld(
+            session3, TacticalStepInput{.step_ms = 16U}, {0.0F, 1.0F, 0.0F}, false));
+        Check(world3.mission_completed() && world3.active_objective_stage_label() == "COMPLETE",
+            "3-stage default DAG transitions EXTRACT -> COMPLETE on mission completion");
+
+        Check(world3.RestoreCheckpoint(session3, stage2_chk) &&
+                  world3.active_objective_stage_label() == "NEUTRALIZE",
+            "RestoreCheckpoint reverts active_objective_stage_label() deterministically");
+    }
+
+    // 3. Verify active_objective_stage_label() progression on 4-stage .POP DAG (+ OptionalBonus) + restore.
+    {
+        omega::retail::PopGameObjectsIR pop4{};
+        omega::retail::PopPlayerSpawn plr{};
+        plr.id = 1U;
+        plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 2.0F};
+        pop4.player_spawns.push_back(plr);
+        pop4.plr_section_count = 1U;
+
+        pop4.inventory_placements.push_back(omega::retail::PopInventoryPlacement{
+            .id = 801U,
+            .position = Float3IR{.x = 0.0F, .y = -4.5F, .z = kMissionPlayerColliderRadius},
+            .category_word = 1U,
+            .subtype_word = 1U,
+        });
+        pop4.inv_section_count = 1U;
+
+        omega::retail::PopInstanceLink inl{};
+        inl.id = 802U;
+        inl.aabb_min = Float3IR{.x = -1.0F, .y = 13.0F, .z = 0.0F};
+        inl.aabb_max = Float3IR{.x = 1.0F, .y = 15.0F, .z = 1.5F};
+        inl.position = Float3IR{.x = 0.0F, .y = 14.0F, .z = 0.0F};
+        pop4.instance_links.push_back(inl);
+        pop4.inl_section_count = 1U;
+
+        omega::retail::PopCameraPlacement cam{};
+        cam.id = 803U;
+        cam.params[0] = 0.0F;
+        cam.params[1] = 34.0F;
+        cam.params[2] = 6.0F;
+        pop4.cameras.push_back(cam);
+        pop4.cam_section_count = 1U;
+
+        pop4.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 804U,
+            .position = Float3IR{.x = 0.0F, .y = 62.0F, .z = kMissionPlayerColliderRadius},
+        });
+        pop4.nav_node_count = 1U;
+
+        pop4.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+            .id = 805U,
+            .model = "patrol_b.skl",
+            .position = Float3IR{.x = 20.0F, .y = 22.0F, .z = kMissionPlayerColliderRadius},
+        });
+        pop4.npc_section_count = 1U;
+
+        TacticalMissionWorld world4;
+        TacticalGameplaySession session4;
+        world4.InitializeFromPop(pop4, floor_meshes, Float3IR{}, session4);
+        Check(world4.total_objective_count() == 4U &&
+                  world4.active_objective_stage_label() == "BREACH",
+            "4-stage .POP DAG starts at BREACH even with concurrent active OptionalBonus");
+
+        session4.character.position = {.x = 0.0F, .y = 14.0F, .z = kMissionPlayerColliderRadius};
+        static_cast<void>(world4.StepWorld(
+            session4, TacticalStepInput{.step_ms = 16U}, {0.0F, 1.0F, 0.0F}, false));
+        Check(world4.active_objective_stage_label() == "NEUTRALIZE",
+            "4-stage .POP DAG advances BREACH -> NEUTRALIZE");
+
+        for (int s = 0; s < 6 && world4.live_npc_count() > 0U; ++s)
+        {
+            const std::array<float, 3> aim =
+                AimFromTo(session4.character.position, world4.npcs()[0].character.position);
+            static_cast<void>(world4.StepWorld(
+                session4, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim, false));
+        }
+        Check(world4.active_objective_stage_label() == "INTEL RELAY",
+            "4-stage .POP DAG advances NEUTRALIZE -> INTEL RELAY");
+        const TacticalWorldSnapshot intel_chk = world4.CaptureCheckpoint(session4);
+
+        session4.character.position = {.x = 0.0F, .y = 34.0F, .z = kMissionPlayerColliderRadius};
+        static_cast<void>(world4.StepWorld(
+            session4, TacticalStepInput{.step_ms = 16U}, {0.0F, 1.0F, 0.0F}, false));
+        Check(world4.active_objective_stage_label() == "EXTRACT",
+            "4-stage .POP DAG advances INTEL RELAY -> EXTRACT");
+
+        session4.character.position = {.x = 0.0F, .y = 62.0F, .z = kMissionPlayerColliderRadius};
+        static_cast<void>(world4.StepWorld(
+            session4, TacticalStepInput{.step_ms = 16U}, {0.0F, 1.0F, 0.0F}, false));
+        Check(world4.mission_completed() && world4.active_objective_stage_label() == "COMPLETE",
+            "4-stage .POP DAG transitions EXTRACT -> COMPLETE");
+
+        Check(world4.RestoreCheckpoint(session4, intel_chk) &&
+                  world4.active_objective_stage_label() == "INTEL RELAY",
+            "RestoreCheckpoint reverts 4-stage .POP active_objective_stage_label() back to INTEL RELAY");
+    }
+}
 } // namespace
 
 int main()
@@ -1935,6 +2133,7 @@ int main()
     TestWeaponCurvesRangeSpreadAndApplyWeaponSpecsDeterminism();
     TestInlNpcCoverClaimHideMitigationPeekBurstAndFlankRelease();
     TestMultiStagePopObjectiveDagOptionalBonusAndTelemetryCheckpoint();
+    TestFiringNpcMuzzlePosAndObjectiveStageLabels();
 
     if (g_failures != 0)
     {

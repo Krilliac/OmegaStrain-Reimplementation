@@ -535,6 +535,10 @@ struct MeshBackendSlot
     // Float3IR per position), filled with uniform white {1, 1, 1} when the upload carried no
     // vertex_colors so textured draws always bind a valid slot-3 buffer safely.
     SDL_GPUBuffer* vertex_colors = nullptr;
+    // Per-vertex smooth shading normals (slot 4 on the textured pipeline). Always created (one
+    // Float3IR per position), zero-filled {0, 0, 0} when the upload carried no normals so the
+    // textured pixel shader falls back bit-identically to derivative face normals.
+    SDL_GPUBuffer* normals = nullptr;
     std::uint32_t position_count = 0U;
     std::uint32_t triangle_index_count = 0U;
     // Uploaded UV count: zero when the mesh carried none (backed by the zero-filled buffer above).
@@ -567,6 +571,7 @@ struct ResolvedMeshDraw
     SDL_GPUBuffer* triangle_indices = nullptr;
     SDL_GPUBuffer* uvs = nullptr;
     SDL_GPUBuffer* vertex_colors = nullptr;
+    SDL_GPUBuffer* normals = nullptr;
     std::uint32_t triangle_index_count = 0U;
     ResolvedAlbedo albedo{};
     TexturedMeshLighting lighting = TexturedMeshLighting::Directional;
@@ -719,7 +724,8 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
 {
     // Flat fill and wireframe pipelines declare 3 vertex input slots (0 = position, 1 = per-draw
     // color, 2 = per-vertex UV) matching SDL's pinned testgpu shader. The project-authored textured
-    // pipeline declares slot 3 (per-vertex RGB tint/lighting color) as well.
+    // pipeline declares slot 3 (per-vertex RGB tint/lighting color) and slot 4 (optional per-vertex
+    // smooth shading normal) as well.
     constexpr std::array vertex_buffers{
         SDL_GPUVertexBufferDescription{
             .slot = 0U,
@@ -741,6 +747,12 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         },
         SDL_GPUVertexBufferDescription{
             .slot = 3U,
+            .pitch = static_cast<std::uint32_t>(sizeof(asset::Float3IR)),
+            .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX,
+            .instance_step_rate = 0U,
+        },
+        SDL_GPUVertexBufferDescription{
+            .slot = 4U,
             .pitch = static_cast<std::uint32_t>(sizeof(asset::Float3IR)),
             .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX,
             .instance_step_rate = 0U,
@@ -771,8 +783,14 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
             .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
             .offset = 0U,
         },
+        SDL_GPUVertexAttribute{
+            .location = 4U,
+            .buffer_slot = 4U,
+            .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+            .offset = 0U,
+        },
     };
-    const std::uint32_t vertex_slot_count = include_vertex_color_slot ? 4U : 3U;
+    const std::uint32_t vertex_slot_count = include_vertex_color_slot ? 5U : 3U;
     SDL_GPUColorTargetBlendState blend_state{};
     blend_state.color_write_mask = static_cast<SDL_GPUColorComponentFlags>(
         SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G |
@@ -1008,19 +1026,23 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
             draw.raster_mode == runtime::RenderMeshRasterMode::Fill &&
             resolved.albedo.texture != nullptr && textured_pipeline != nullptr &&
             sampler != nullptr;
-        // The flat pipeline still reads just the matrix. Always send the
-        // complete textured block, including zero radius on ordinary draws.
+        // The flat pipeline still reads just the 64 B matrix. Always send the
+        // complete 112 B textured block, including zero radius/origin/yaw on ordinary draws.
         struct Uniforms
         {
             std::array<float, 16U> matrix;
             std::array<float, 4U> cutout_fade;
             std::array<float, 4U> lighting;
+            std::array<float, 4U> world_origin_and_yaw;
         };
-        static_assert(sizeof(Uniforms) == 96U);
+        static_assert(sizeof(Uniforms) == 112U);
         const auto& fade = draw.cutout_fade;
         const Uniforms uniforms{ToShaderMatrix(draw.object_to_clip),
             {fade.center.x, fade.center.y, fade.center.z, fade.radius},
-            {resolved.lighting == TexturedMeshLighting::VertexOnly ? 1.0F : 0.0F, 0.0F, 0.0F, 0.0F}};
+            {resolved.lighting == TexturedMeshLighting::VertexOnly ? 1.0F : 0.0F, 0.0F,
+                draw.spherical_reflection_uv ? 1.0F : 0.0F, 0.0F},
+            {draw.world_origin.x, draw.world_origin.y, draw.world_origin.z,
+                draw.normal_yaw_radians}};
         SDL_PushGPUVertexUniformData(commands, 0U, &uniforms,
             static_cast<std::uint32_t>(use_textured ? sizeof(uniforms) : sizeof(uniforms.matrix)));
 
@@ -1072,8 +1094,8 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
                 .fog_range_and_strength =
                     {fog_near, fog_far, fog_strength, draw.fog_enabled ? 1.0F : 0.0F},
                 .key_light_and_flags = {light_x, light_y, light_z, blend_mode_flag},
-                .point_light_meta =
-                    {static_cast<float>(valid_point_lights), enhanced_strength, filmic_strength, 0.0F},
+                .point_light_meta = {static_cast<float>(valid_point_lights), enhanced_strength,
+                    filmic_strength, RenderColorChannelToFloat(draw.color.alpha)},
                 .point_light_pos_inner = point_light_pos_inner,
                 .point_light_color_outer = point_light_color_outer,
                 .camera_world_pos_and_rim = {cam_x, cam_y, cam_z, 0.0F},
@@ -1125,8 +1147,12 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
                 .buffer = resolved.vertex_colors,
                 .offset = 0U,
             },
+            SDL_GPUBufferBinding{
+                .buffer = resolved.normals,
+                .offset = 0U,
+            },
         };
-        SDL_BindGPUVertexBuffers(pass, 0U, vertex_bindings.data(), use_textured ? 4U : 3U);
+        SDL_BindGPUVertexBuffers(pass, 0U, vertex_bindings.data(), use_textured ? 5U : 3U);
         const SDL_GPUBufferBinding index_binding{
             .buffer = resolved.triangle_indices,
             .offset = 0U,
@@ -1169,6 +1195,7 @@ struct OverlayAlphaContext
     SDL_GPUBuffer* indices = nullptr;
     SDL_GPUBuffer* color = nullptr;
     SDL_GPUBuffer* vertex_colors = nullptr;
+    SDL_GPUBuffer* normals = nullptr;
     SDL_GPUBuffer* uvs = nullptr;
     SDL_GPUSampler* clamp_nearest_sampler = nullptr;
     SDL_GPUSampler* clamp_linear_sampler = nullptr;
@@ -1178,9 +1205,9 @@ struct OverlayAlphaContext
     [[nodiscard]] bool ready() const noexcept
     {
         return pipeline != nullptr && positions != nullptr && indices != nullptr &&
-               color != nullptr && vertex_colors != nullptr && uvs != nullptr &&
-               clamp_nearest_sampler != nullptr && clamp_linear_sampler != nullptr &&
-               target_width > 0U && target_height > 0U;
+               color != nullptr && vertex_colors != nullptr && normals != nullptr &&
+               uvs != nullptr && clamp_nearest_sampler != nullptr &&
+               clamp_linear_sampler != nullptr && target_width > 0U && target_height > 0U;
     }
 };
 
@@ -1259,8 +1286,9 @@ void RecordTextureBlits(SDL_GPUCommandBuffer* commands,
         std::array<float, 16U> matrix;
         std::array<float, 4U> cutout_fade;
         std::array<float, 4U> lighting;
+        std::array<float, 4U> world_origin_and_yaw;
     };
-    static_assert(sizeof(OverlayVertexUniforms) == 96U);
+    static_assert(sizeof(OverlayVertexUniforms) == 112U);
     struct OverlayFragUniforms
     {
         std::array<float, 4U> fog_color_and_cutout;
@@ -1276,7 +1304,7 @@ void RecordTextureBlits(SDL_GPUCommandBuffer* commands,
         .fog_color_and_cutout = {0.0F, 0.0F, 0.0F, 0.0F},
         .fog_range_and_strength = {0.0F, 1.0F, 0.0F, 0.0F},
         .key_light_and_flags = {0.0F, 0.0F, 1.0F, 1.0F},
-        .point_light_meta = {0.0F, 0.0F, 0.0F, 0.0F},
+        .point_light_meta = {0.0F, 0.0F, 0.0F, 1.0F},
         .point_light_pos_inner = {},
         .point_light_color_outer = {},
         .camera_world_pos_and_rim = {0.0F, 0.0F, 0.0F, 0.0F},
@@ -1328,6 +1356,7 @@ void RecordTextureBlits(SDL_GPUCommandBuffer* commands,
                 .matrix = ToShaderMatrix(mvp),
                 .cutout_fade = {0.0F, 0.0F, 0.0F, 0.0F},
                 .lighting = {1.0F, 0.0F, 0.0F, 0.0F},
+                .world_origin_and_yaw = {0.0F, 0.0F, 0.0F, 0.0F},
             };
             SDL_PushGPUVertexUniformData(commands, 0U, &vert_uniforms,
                 static_cast<std::uint32_t>(sizeof(vert_uniforms)));
@@ -1360,8 +1389,12 @@ void RecordTextureBlits(SDL_GPUCommandBuffer* commands,
                     .buffer = alpha_ctx->vertex_colors,
                     .offset = 0U,
                 },
+                SDL_GPUBufferBinding{
+                    .buffer = alpha_ctx->normals,
+                    .offset = 0U,
+                },
             };
-            SDL_BindGPUVertexBuffers(pass, 0U, vertex_bindings.data(), 4U);
+            SDL_BindGPUVertexBuffers(pass, 0U, vertex_bindings.data(), 5U);
             const SDL_GPUBufferBinding index_binding{
                 .buffer = alpha_ctx->indices,
                 .offset = 0U,
@@ -1412,6 +1445,8 @@ struct SdlGpuHost::Impl
                     SDL_ReleaseGPUBuffer(device, mesh.uvs);
                 if (mesh.vertex_colors != nullptr)
                     SDL_ReleaseGPUBuffer(device, mesh.vertex_colors);
+                if (mesh.normals != nullptr)
+                    SDL_ReleaseGPUBuffer(device, mesh.normals);
                 mesh = {};
             }
             if (mesh_color_buffer != nullptr)
@@ -1538,6 +1573,11 @@ struct SdlGpuHost::Impl
                 SDL_ReleaseGPUBuffer(device, overlay_quad_vertex_colors);
                 overlay_quad_vertex_colors = nullptr;
             }
+            if (overlay_quad_normals != nullptr)
+            {
+                SDL_ReleaseGPUBuffer(device, overlay_quad_normals);
+                overlay_quad_normals = nullptr;
+            }
             if (overlay_quad_uvs != nullptr)
             {
                 SDL_ReleaseGPUBuffer(device, overlay_quad_uvs);
@@ -1610,6 +1650,7 @@ struct SdlGpuHost::Impl
     SDL_GPUBuffer* overlay_quad_indices = nullptr;
     SDL_GPUBuffer* overlay_quad_color = nullptr;
     SDL_GPUBuffer* overlay_quad_vertex_colors = nullptr;
+    SDL_GPUBuffer* overlay_quad_normals = nullptr;
     SDL_GPUBuffer* overlay_quad_uvs = nullptr;
     SDL_GPUTransferBuffer* overlay_uv_transfer = nullptr;
     std::string driver;
@@ -1793,12 +1834,14 @@ bool SdlGpuHost::Impl::PrepareOverlayAlpha(const SDL_GPUTextureFormat target_for
             {.x = 1.0F, .y = 1.0F, .z = 1.0F},
             {.x = 1.0F, .y = 1.0F, .z = 1.0F},
         }};
+        constexpr std::array<asset::Float3IR, 4U> kQuadNormals{};
         constexpr std::uint32_t kPosBytes = static_cast<std::uint32_t>(sizeof(kQuadPositions));
         constexpr std::uint32_t kIdxBytes = static_cast<std::uint32_t>(sizeof(kQuadIndices));
         constexpr std::uint32_t kColBytes = static_cast<std::uint32_t>(sizeof(kWhiteColor));
         constexpr std::uint32_t kVcBytes = static_cast<std::uint32_t>(sizeof(kQuadVertexColors));
+        constexpr std::uint32_t kNormBytes = static_cast<std::uint32_t>(sizeof(kQuadNormals));
         constexpr std::uint32_t kTotalStaticBytes =
-            kPosBytes + kIdxBytes + kColBytes + kVcBytes;
+            kPosBytes + kIdxBytes + kColBytes + kVcBytes + kNormBytes;
 
         const SDL_GPUBufferCreateInfo pos_info{
             .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = kPosBytes, .props = 0};
@@ -1827,6 +1870,13 @@ bool SdlGpuHost::Impl::PrepareOverlayAlpha(const SDL_GPUTextureFormat target_for
         if (new_vc == nullptr)
             return false;
         BufferGuard vc_guard(device, new_vc);
+
+        const SDL_GPUBufferCreateInfo norm_info{
+            .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = kNormBytes, .props = 0};
+        SDL_GPUBuffer* new_norm = SDL_CreateGPUBuffer(device, &norm_info);
+        if (new_norm == nullptr)
+            return false;
+        BufferGuard norm_guard(device, new_norm);
 
         const SDL_GPUBufferCreateInfo uv_info{
             .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = kUvBufferBytes, .props = 0};
@@ -1858,6 +1908,8 @@ bool SdlGpuHost::Impl::PrepareOverlayAlpha(const SDL_GPUTextureFormat target_for
         std::memcpy(dst_bytes + kPosBytes + kIdxBytes, &kWhiteColor, kColBytes);
         std::memcpy(dst_bytes + kPosBytes + kIdxBytes + kColBytes,
             kQuadVertexColors.data(), kVcBytes);
+        std::memcpy(dst_bytes + kPosBytes + kIdxBytes + kColBytes + kVcBytes,
+            kQuadNormals.data(), kNormBytes);
         SDL_UnmapGPUTransferBuffer(device, static_tx);
 
         SDL_GPUCommandBuffer* init_cmds = SDL_AcquireGPUCommandBuffer(device);
@@ -1882,6 +1934,10 @@ bool SdlGpuHost::Impl::PrepareOverlayAlpha(const SDL_GPUTextureFormat target_for
             .transfer_buffer = static_tx, .offset = kPosBytes + kIdxBytes + kColBytes};
         const SDL_GPUBufferRegion vc_dst{.buffer = new_vc, .offset = 0U, .size = kVcBytes};
         SDL_UploadToGPUBuffer(copy, &vc_src, &vc_dst, false);
+        const SDL_GPUTransferBufferLocation norm_src{
+            .transfer_buffer = static_tx, .offset = kPosBytes + kIdxBytes + kColBytes + kVcBytes};
+        const SDL_GPUBufferRegion norm_dst{.buffer = new_norm, .offset = 0U, .size = kNormBytes};
+        SDL_UploadToGPUBuffer(copy, &norm_src, &norm_dst, false);
         SDL_EndGPUCopyPass(copy);
         if (!init_guard.Submit())
             return false;
@@ -1890,12 +1946,14 @@ bool SdlGpuHost::Impl::PrepareOverlayAlpha(const SDL_GPUTextureFormat target_for
         overlay_quad_indices = new_idx;
         overlay_quad_color = new_col;
         overlay_quad_vertex_colors = new_vc;
+        overlay_quad_normals = new_norm;
         overlay_quad_uvs = new_uvs;
         overlay_uv_transfer = new_uv_tx;
         pos_guard.Dismiss();
         idx_guard.Dismiss();
         col_guard.Dismiss();
         vc_guard.Dismiss();
+        norm_guard.Dismiss();
         uv_guard.Dismiss();
         uv_tx_guard.Dismiss();
     }
@@ -1929,6 +1987,7 @@ bool SdlGpuHost::Impl::PrepareOverlayAlpha(const SDL_GPUTextureFormat target_for
         .indices = overlay_quad_indices,
         .color = overlay_quad_color,
         .vertex_colors = overlay_quad_vertex_colors,
+        .normals = overlay_quad_normals,
         .uvs = overlay_quad_uvs,
         .clamp_nearest_sampler = overlay_clamp_nearest_sampler,
         .clamp_linear_sampler = overlay_clamp_linear_sampler,
@@ -2649,7 +2708,7 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
         const MeshBackendSlot& existing = impl_->mesh_slots[slot_index];
         if (existing.positions != nullptr || existing.triangle_indices != nullptr ||
             existing.uvs != nullptr || existing.vertex_colors != nullptr ||
-            existing.position_count != 0U ||
+            existing.normals != nullptr || existing.position_count != 0U ||
             existing.triangle_index_count != 0U || existing.uv_count != 0U)
         {
             return std::unexpected("render mesh backend slot invariant failed");
@@ -2661,19 +2720,25 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             reservation->position_count * sizeof(asset::Float3IR);
         const std::uint64_t index_bytes =
             reservation->triangle_index_count * sizeof(std::uint32_t);
-        // The slot-2 UV buffer (zero-filled when upload.uvs is empty) and slot-3 vertex-color
-        // buffer (uniform white {1, 1, 1} when upload.vertex_colors is empty) are always sized
-        // from position_count so every draw binds valid buffers matching its pipeline layout.
+        // The slot-2 UV buffer (zero-filled when upload.uvs is empty), slot-3 vertex-color
+        // buffer (uniform white {1, 1, 1} when upload.vertex_colors is empty), and slot-4 normal
+        // buffer (zero-filled {0, 0, 0} when upload.normals is empty) are always sized from
+        // position_count so every draw binds valid buffers matching its pipeline layout.
         const std::uint64_t uv_bytes = reservation->position_count * sizeof(MeshUvF);
         const std::uint64_t vertex_color_bytes =
             reservation->position_count * sizeof(asset::Float3IR);
+        const std::uint64_t normal_bytes =
+            reservation->position_count * sizeof(asset::Float3IR);
         if (position_bytes > maximum_transfer_bytes || index_bytes > maximum_transfer_bytes ||
             uv_bytes > maximum_transfer_bytes || vertex_color_bytes > maximum_transfer_bytes ||
+            normal_bytes > maximum_transfer_bytes ||
             reservation->logical_bytes > maximum_transfer_bytes ||
             index_bytes > maximum_transfer_bytes - position_bytes ||
             uv_bytes > maximum_transfer_bytes - (position_bytes + index_bytes) ||
             vertex_color_bytes >
                 maximum_transfer_bytes - (position_bytes + index_bytes + uv_bytes) ||
+            normal_bytes > maximum_transfer_bytes -
+                               (position_bytes + index_bytes + uv_bytes + vertex_color_bytes) ||
             reservation->position_count > std::numeric_limits<std::uint32_t>::max() ||
             reservation->triangle_index_count > std::numeric_limits<std::uint32_t>::max())
         {
@@ -2681,7 +2746,7 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
                 "render mesh upload exceeds the SDL buffer size limit");
         }
         const std::uint64_t transfer_bytes =
-            position_bytes + index_bytes + uv_bytes + vertex_color_bytes;
+            position_bytes + index_bytes + uv_bytes + vertex_color_bytes + normal_bytes;
 
         const SDL_GPUBufferCreateInfo position_info{
             .usage = SDL_GPU_BUFFERUSAGE_VERTEX,
@@ -2722,6 +2787,16 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
         if (vertex_colors == nullptr)
             return std::unexpected(SdlError("render mesh vertex-color buffer create"));
         BufferGuard vertex_color_guard(impl_->device, vertex_colors);
+
+        const SDL_GPUBufferCreateInfo normal_info{
+            .usage = SDL_GPU_BUFFERUSAGE_VERTEX,
+            .size = static_cast<std::uint32_t>(normal_bytes),
+            .props = 0,
+        };
+        SDL_GPUBuffer* normals = SDL_CreateGPUBuffer(impl_->device, &normal_info);
+        if (normals == nullptr)
+            return std::unexpected(SdlError("render mesh normal buffer create"));
+        BufferGuard normal_guard(impl_->device, normals);
 
         const SDL_GPUTransferBufferCreateInfo transfer_info{
             .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
@@ -2764,6 +2839,13 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             std::memcpy(vertex_color_staging, upload.vertex_colors.data(),
                 static_cast<std::size_t>(vertex_color_bytes));
         }
+        std::byte* const normal_staging =
+            vertex_color_staging + static_cast<std::size_t>(vertex_color_bytes);
+        if (upload.normals.empty())
+            std::memset(normal_staging, 0, static_cast<std::size_t>(normal_bytes));
+        else
+            std::memcpy(normal_staging, upload.normals.data(),
+                static_cast<std::size_t>(normal_bytes));
         SDL_UnmapGPUTransferBuffer(impl_->device, transfer);
 
         SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(impl_->device);
@@ -2819,6 +2901,17 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             .size = static_cast<std::uint32_t>(vertex_color_bytes),
         };
         SDL_UploadToGPUBuffer(copy, &vertex_color_source, &vertex_color_target, false);
+        const SDL_GPUTransferBufferLocation normal_source{
+            .transfer_buffer = transfer,
+            .offset = static_cast<std::uint32_t>(
+                position_bytes + index_bytes + uv_bytes + vertex_color_bytes),
+        };
+        const SDL_GPUBufferRegion normal_target{
+            .buffer = normals,
+            .offset = 0U,
+            .size = static_cast<std::uint32_t>(normal_bytes),
+        };
+        SDL_UploadToGPUBuffer(copy, &normal_source, &normal_target, false);
         SDL_EndGPUCopyPass(copy);
         if (!command_guard.Submit())
             return std::unexpected(SdlError("render mesh command-buffer submit"));
@@ -2837,6 +2930,7 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             .triangle_indices = triangle_indices,
             .uvs = uvs,
             .vertex_colors = vertex_colors,
+            .normals = normals,
             .position_count = static_cast<std::uint32_t>(reservation->position_count),
             .triangle_index_count =
                 static_cast<std::uint32_t>(reservation->triangle_index_count),
@@ -2847,6 +2941,7 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
         index_guard.Dismiss();
         uv_guard.Dismiss();
         vertex_color_guard.Dismiss();
+        normal_guard.Dismiss();
         reservation_guard.Dismiss();
         SaturatingIncrement(impl_->successful_mesh_uploads);
         SaturatingAdd(
@@ -2898,6 +2993,7 @@ std::expected<void, std::string> SdlGpuHost::ReleaseRenderMesh(
             const MeshBackendSlot& mesh = impl_->mesh_slots[slot_index];
             if (mesh.positions == nullptr || mesh.triangle_indices == nullptr ||
                 mesh.uvs == nullptr || mesh.vertex_colors == nullptr ||
+                mesh.normals == nullptr ||
                 mesh.position_count != metadata->position_count ||
                 mesh.triangle_index_count != metadata->triangle_index_count ||
                 mesh.uv_count != metadata->uv_count)
@@ -2918,6 +3014,7 @@ std::expected<void, std::string> SdlGpuHost::ReleaseRenderMesh(
             SDL_ReleaseGPUBuffer(impl_->device, mesh.triangle_indices);
             SDL_ReleaseGPUBuffer(impl_->device, mesh.uvs);
             SDL_ReleaseGPUBuffer(impl_->device, mesh.vertex_colors);
+            SDL_ReleaseGPUBuffer(impl_->device, mesh.normals);
             impl_->mesh_slots[slot_index] = {};
             SaturatingIncrement(impl_->successful_mesh_releases);
             return {};
@@ -3414,6 +3511,7 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
             const MeshBackendSlot& mesh = impl_->mesh_slots[slot_index];
             if (mesh.positions == nullptr || mesh.triangle_indices == nullptr ||
                 mesh.uvs == nullptr || mesh.vertex_colors == nullptr ||
+                mesh.normals == nullptr ||
                 mesh.position_count != metadata->position_count ||
                 mesh.triangle_index_count != metadata->triangle_index_count ||
                 mesh.uv_count != metadata->uv_count)
@@ -3423,6 +3521,7 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
                 .triangle_indices = mesh.triangle_indices,
                 .uvs = mesh.uvs,
                 .vertex_colors = mesh.vertex_colors,
+                .normals = mesh.normals,
                 .triangle_index_count = mesh.triangle_index_count,
                 .albedo = impl_->ResolveTextureSlot(draw.texture),
                 .lighting = mesh.lighting,
@@ -3860,6 +3959,7 @@ SdlGpuHost::CaptureScaledFrameRgba8(const runtime::RenderFramePacket& packet,
             const MeshBackendSlot& mesh = impl_->mesh_slots[slot_index];
             if (mesh.positions == nullptr || mesh.triangle_indices == nullptr ||
                 mesh.uvs == nullptr || mesh.vertex_colors == nullptr ||
+                mesh.normals == nullptr ||
                 mesh.position_count != metadata->position_count ||
                 mesh.triangle_index_count != metadata->triangle_index_count ||
                 mesh.uv_count != metadata->uv_count)
@@ -3871,6 +3971,7 @@ SdlGpuHost::CaptureScaledFrameRgba8(const runtime::RenderFramePacket& packet,
                 .triangle_indices = mesh.triangle_indices,
                 .uvs = mesh.uvs,
                 .vertex_colors = mesh.vertex_colors,
+                .normals = mesh.normals,
                 .triangle_index_count = mesh.triangle_index_count,
                 .albedo = impl_->ResolveTextureSlot(draw.texture),
                 .lighting = mesh.lighting,
@@ -4352,6 +4453,7 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
             const MeshBackendSlot& mesh = impl_->mesh_slots[slot_index];
             if (mesh.positions == nullptr || mesh.triangle_indices == nullptr ||
                 mesh.uvs == nullptr || mesh.vertex_colors == nullptr ||
+                mesh.normals == nullptr ||
                 mesh.position_count != metadata->position_count ||
                 mesh.triangle_index_count != metadata->triangle_index_count ||
                 mesh.uv_count != metadata->uv_count)
@@ -4365,6 +4467,7 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                 .triangle_indices = mesh.triangle_indices,
                 .uvs = mesh.uvs,
                 .vertex_colors = mesh.vertex_colors,
+                .normals = mesh.normals,
                 .triangle_index_count = mesh.triangle_index_count,
                 .albedo = impl_->ResolveTextureSlot(draw.texture),
                 .lighting = mesh.lighting,

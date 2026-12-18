@@ -570,6 +570,46 @@ int main()
         CheckError(RenderMeshDrawList::Create(bad_address),
             RenderMeshDrawListErrorCode::InvalidAddressMode,
             "Create rejects invalid address_mode");
+
+        // Wave 31 world_origin, normal_yaw_radians, and spherical_reflection_uv round-trip & validation.
+        Check(RenderMeshDrawCommand{}.world_origin == Float3IR{} &&
+                  RenderMeshDrawCommand{}.normal_yaw_radians == 0.0F &&
+                  !RenderMeshDrawCommand{}.spherical_reflection_uv,
+            "default draw command zero-initializes world_origin, normal_yaw_radians, and spherical_reflection_uv");
+
+        auto world_cmds = valid_cmds;
+        world_cmds[0].world_origin = Float3IR{.x = 12.5F, .y = -8.25F, .z = 3.0F};
+        world_cmds[0].normal_yaw_radians = 1.5707963F;
+        world_cmds[1].spherical_reflection_uv = true;
+        Check(list->Assign(world_cmds).has_value() &&
+                  std::ranges::equal(list->commands(), world_cmds) &&
+                  list->commands()[0].world_origin == Float3IR{.x = 12.5F, .y = -8.25F, .z = 3.0F} &&
+                  list->commands()[0].normal_yaw_radians == 1.5707963F &&
+                  list->commands()[1].spherical_reflection_uv,
+            "finite world_origin, normal_yaw_radians, and spherical_reflection_uv round-trip cleanly");
+
+        const auto check_nonfinite = [&](auto mutate, const std::string_view msg) {
+            auto bad = world_cmds;
+            mutate(bad[0]);
+            CheckError(list->Assign(bad), RenderMeshDrawListErrorCode::NonFiniteTransform, msg);
+            Check(std::ranges::equal(list->commands(), world_cmds),
+                "rejected non-finite world_origin/yaw leaves prior draw list intact");
+        };
+        check_nonfinite([](RenderMeshDrawCommand& c) {
+            c.world_origin.x = std::numeric_limits<float>::quiet_NaN();
+        }, "NaN world_origin.x fails closed with NonFiniteTransform");
+        check_nonfinite([](RenderMeshDrawCommand& c) {
+            c.world_origin.y = std::numeric_limits<float>::infinity();
+        }, "infinite world_origin.y fails closed with NonFiniteTransform");
+        check_nonfinite([](RenderMeshDrawCommand& c) {
+            c.world_origin.z = -std::numeric_limits<float>::infinity();
+        }, "negative-infinite world_origin.z fails closed with NonFiniteTransform");
+        check_nonfinite([](RenderMeshDrawCommand& c) {
+            c.normal_yaw_radians = std::numeric_limits<float>::quiet_NaN();
+        }, "NaN normal_yaw_radians fails closed with NonFiniteTransform");
+        check_nonfinite([](RenderMeshDrawCommand& c) {
+            c.normal_yaw_radians = std::numeric_limits<float>::infinity();
+        }, "infinite normal_yaw_radians fails closed with NonFiniteTransform");
     }
     if (failures == 0)
         std::cout << "omega_render_mesh_draw_list_tests: all checks passed\n";

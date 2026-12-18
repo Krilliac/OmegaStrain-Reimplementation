@@ -45,6 +45,10 @@ constexpr std::uint64_t kTriangleVertexColorLogicalBytes =
     kTriangleLogicalBytes + 3U * sizeof(Float3IR);
 constexpr std::uint64_t kTriangleUvVertexColorLogicalBytes =
     kTriangleUvLogicalBytes + 3U * sizeof(Float3IR);
+constexpr std::uint64_t kTriangleNormalLogicalBytes =
+    kTriangleLogicalBytes + 3U * sizeof(Float3IR);
+constexpr std::uint64_t kTriangleAllAttributesLogicalBytes =
+    kTriangleUvVertexColorLogicalBytes + 3U * sizeof(Float3IR);
 
 int failures = 0;
 
@@ -103,6 +107,11 @@ struct TriangleFixture
         Float3IR{.x = 1.0F, .y = 0.5F, .z = 0.25F},
         Float3IR{.x = 0.5F, .y = 0.5F, .z = 0.5F},
     };
+    std::array<Float3IR, 3> normals{
+        Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+        Float3IR{.x = 1.0F, .y = 0.0F, .z = 0.0F},
+        Float3IR{.x = 0.0F, .y = 1.0F, .z = 0.0F},
+    };
 
     [[nodiscard]] RenderMeshUploadView View() const noexcept
     {
@@ -134,6 +143,26 @@ struct TriangleFixture
             .triangle_indices = indices,
             .uvs = uvs,
             .vertex_colors = vertex_colors,
+        };
+    }
+
+    [[nodiscard]] RenderMeshUploadView NormalView() const noexcept
+    {
+        return RenderMeshUploadView{
+            .positions = positions,
+            .triangle_indices = indices,
+            .normals = normals,
+        };
+    }
+
+    [[nodiscard]] RenderMeshUploadView AllAttributesView() const noexcept
+    {
+        return RenderMeshUploadView{
+            .positions = positions,
+            .triangle_indices = indices,
+            .uvs = uvs,
+            .vertex_colors = vertex_colors,
+            .normals = normals,
         };
     }
 };
@@ -574,6 +603,95 @@ void CheckVertexColorAttribute()
         "the same geometry without vertex colors still fits that budget");
 }
 
+void CheckNormalAttribute()
+{
+    TriangleFixture fixture;
+    auto created = RenderMeshPool::Create(Config(1U, 3U, 3U, kTriangleAllAttributesLogicalBytes));
+    Check(created.has_value(), "normal attribute pool is created");
+    if (!created)
+        return;
+    RenderMeshPool pool = std::move(*created);
+
+    const std::array<Float3IR, 2> short_normals{
+        Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+        Float3IR{.x = 0.0F, .y = 1.0F, .z = 0.0F},
+    };
+    const std::array<Float3IR, 4> long_normals{
+        Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+        Float3IR{.x = 0.0F, .y = 1.0F, .z = 0.0F},
+        Float3IR{.x = 1.0F, .y = 0.0F, .z = 0.0F},
+        Float3IR{.x = 0.0F, .y = 0.0F, .z = -1.0F},
+    };
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .normals = short_normals}),
+        RenderMeshErrorCode::InvalidMesh, "fewer normals than positions is rejected");
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .normals = long_normals}),
+        RenderMeshErrorCode::InvalidMesh, "more normals than positions is rejected");
+
+    auto nonfinite_normals = fixture.normals;
+    nonfinite_normals[0].x = std::numeric_limits<float>::quiet_NaN();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .normals = nonfinite_normals}),
+        RenderMeshErrorCode::InvalidMesh, "a NaN normal x component is rejected");
+    nonfinite_normals = fixture.normals;
+    nonfinite_normals[1].y = std::numeric_limits<float>::infinity();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .normals = nonfinite_normals}),
+        RenderMeshErrorCode::InvalidMesh, "an infinite normal y component is rejected");
+    nonfinite_normals = fixture.normals;
+    nonfinite_normals[2].z = -std::numeric_limits<float>::infinity();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .normals = nonfinite_normals}),
+        RenderMeshErrorCode::InvalidMesh, "a negative-infinite normal z component is rejected");
+    Check(pool.Snapshot() == RenderMeshPoolSnapshot{
+                                 .slot_capacity = 1U,
+                                 .free_slots = 1U,
+                             },
+        "rejected normal uploads consume no slot or residency budget");
+
+    // Normals-only upload charges positions*12 + indices*4 + normals*12 logical bytes.
+    auto normal_only = pool.Reserve(fixture.NormalView());
+    Check(normal_only && normal_only->position_count == 3U &&
+              normal_only->triangle_index_count == 3U && normal_only->uv_count == 0U &&
+              normal_only->logical_bytes == kTriangleNormalLogicalBytes,
+        "a normals-only upload charges positions*12 + indices*4 + normals*12 logical bytes");
+    if (!normal_only)
+        return;
+    Check(pool.Rollback(*normal_only).has_value(), "a normals-only reservation rolls back cleanly");
+
+    // All five streams (positions, indices, uvs, vertex_colors, normals) publish and release cleanly.
+    auto combined = pool.Reserve(fixture.AllAttributesView());
+    Check(combined && combined->logical_bytes == kTriangleAllAttributesLogicalBytes,
+        "a uv+vertex-color+normal upload charges all five streams in logical_bytes");
+    if (!combined)
+        return;
+    auto handle = pool.Publish(*combined);
+    Check(handle.has_value(), "all-attribute reservation publishes");
+    if (!handle)
+        return;
+    auto released = pool.Release(*handle);
+    Check(released && released->logical_bytes == kTriangleAllAttributesLogicalBytes &&
+              pool.Snapshot() == RenderMeshPoolSnapshot{.slot_capacity = 1U, .free_slots = 1U},
+        "releasing an all-attribute mesh returns exact logical bytes and zero-residual counters");
+
+    // Tight logical-byte budget proves empty normals keeps logical_bytes bit-identical.
+    auto tight = RenderMeshPool::Create(Config(1U, 3U, 3U, kTriangleNormalLogicalBytes - 1U));
+    Check(tight.has_value(), "one-byte-short normal pool is created");
+    if (!tight)
+        return;
+    CheckError(tight->Reserve(fixture.NormalView()),
+        RenderMeshErrorCode::LogicalByteBudgetExceeded,
+        "one below the exact normal logical-byte budget is rejected");
+    Check(tight->Reserve(fixture.View()).has_value(),
+        "empty normals keeps logical_bytes bit-identical and fits tight budget");
+}
+
 void CheckForeignMoveAndRetirement()
 {
     TriangleFixture fixture;
@@ -678,6 +796,7 @@ int main()
     CheckBudgetsAndTransactions();
     CheckUvAttribute();
     CheckVertexColorAttribute();
+    CheckNormalAttribute();
     CheckForeignMoveAndRetirement();
     if (failures == 0)
         std::cout << "omega_render_mesh_pool_tests: all checks passed\n";

@@ -518,16 +518,27 @@ struct OmegaAppTestAccess final
         app.retail_composed_nav_ = app.retail_nav_;
 
         const std::size_t meshes_before = app.host_->MeshSnapshot().resident_slots;
+        const std::size_t tex_before = app.host_->Snapshot().textures.resident_slots;
         app.UpdateCreateAgentTurntable(0.016F, 0.25F);
         const bool active_v0 = app.CreateAgentTurntableActive();
-        const std::size_t strip_count = app.CurrentFrontEndDrawList().commands().size();
+        const auto& front_cmds = app.CurrentFrontEndDrawList().commands();
+        const std::size_t strip_count = front_cmds.size();
+        constexpr auto kFull = runtime::kNormalizedRenderExtent;
+        const bool pill_cmd_ok =
+            strip_count == 1U &&
+            front_cmds[0U].alpha_blend &&
+            front_cmds[0U].destination.left == (348U * kFull + 320U) / 640U &&
+            front_cmds[0U].destination.top == (56U * kFull + 224U) / 448U &&
+            front_cmds[0U].destination.right == ((348U + 264U) * kFull + 320U) / 640U &&
+            front_cmds[0U].destination.bottom == ((56U + 20U) * kFull + 224U) / 448U;
         const auto& mesh_cmds = app.CurrentFrontEndMeshDrawList().commands();
         const std::size_t mesh_count = mesh_cmds.size();
         const bool backdrop_cmd_ok =
             mesh_count >= 2U &&
             mesh_cmds[0U].texture == *uploaded &&
             mesh_cmds[0U].object_to_clip == asset::kIdentityMatrix4x4IR &&
-            !mesh_cmds[0U].fog_enabled;
+            !mesh_cmds[0U].fog_enabled &&
+            std::isfinite(mesh_cmds[1U].normal_yaw_radians);
         const auto atm = app.CurrentRenderAtmosphere();
         const bool atm_neutral =
             atm.enhanced_lighting_strength == 0.0F &&
@@ -544,7 +555,8 @@ struct OmegaAppTestAccess final
 
         app.ReleaseCreateAgentTurntable();
         const bool released_clean = !app.CreateAgentTurntableActive() &&
-            app.host_->MeshSnapshot().resident_slots == meshes_before;
+            app.host_->MeshSnapshot().resident_slots == meshes_before &&
+            app.host_->Snapshot().textures.resident_slots == tex_before;
 
         app.retail_front_end_draw_list_ = saved_draw;
         app.retail_front_end_texture_ = saved_tex;
@@ -557,7 +569,7 @@ struct OmegaAppTestAccess final
         static_cast<void>(app.host_->ReleaseTexture(*uploaded));
 
         return active_v0 && active_v1 && released_clean &&
-            strip_count == 0U && backdrop_cmd_ok && atm_neutral && clear_default;
+            pill_cmd_ok && backdrop_cmd_ok && atm_neutral && clear_default;
     }
 
     [[nodiscard]] static const runtime::RenderDrawList& ActiveFrontEndDrawList(
@@ -750,6 +762,73 @@ struct OmegaAppTestAccess final
             app.telemetry_and_panel_state_->ipca_preview->width,
             app.telemetry_and_panel_state_->ipca_preview->height,
         };
+    }
+
+    [[nodiscard]] static std::vector<asset::Float3IR>
+    EvaluateSkinnedActorNormals(
+        const content::LoadedSkinnedActorBundle& bundle,
+        const asset::CookedAnimationClipIR* const clip = nullptr,
+        const float time_seconds = 0.0F)
+    {
+        return OmegaApp::EvaluateSkinnedActorNormalsForTest(bundle, clip, time_seconds);
+    }
+
+    [[nodiscard]] static std::uint32_t VumReflectionBatchCount(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+            ? app.diagnostic_scene_presentation_->vum_reflection_batch_count
+            : 0U;
+    }
+
+    [[nodiscard]] static std::optional<std::uint64_t>
+    EnhancedHudStateHash(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->enhanced_hud == nullptr ||
+            !app.telemetry_and_panel_state_->enhanced_hud->has_hash)
+        {
+            return std::nullopt;
+        }
+        return app.telemetry_and_panel_state_->enhanced_hud->last_state_hash;
+    }
+
+    static void RefreshEnhancedHudDirect(OmegaApp& app) noexcept
+    {
+        app.RefreshEnhancedTacticalHud();
+    }
+
+    [[nodiscard]] static float ObjectiveBannerSeconds(const OmegaApp& app) noexcept
+    {
+        return app.objective_banner_remaining_seconds_;
+    }
+
+    static void SetObjectiveBannerSeconds(OmegaApp& app, const float seconds) noexcept
+    {
+        app.objective_banner_remaining_seconds_ = seconds;
+    }
+
+    [[nodiscard]] static bool SetNonSandboxNpcCoverState(
+        OmegaApp& app, const std::size_t npc_index, const int cover_box_index,
+        const bool in_cover, const bool peeking) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        if (rt.mission_world == nullptr || npc_index >= rt.mission_world->npcs().size())
+            return false;
+        TacticalWorldSnapshot snap = rt.mission_world->CaptureCheckpoint(rt.session);
+        if (npc_index >= snap.npcs.size())
+            return false;
+        snap.npcs[npc_index].cover_box_index =
+            static_cast<std::int16_t>(in_cover ? cover_box_index : -1);
+        snap.npcs[npc_index].in_cover = in_cover;
+        snap.npcs[npc_index].peeking_from_cover = in_cover ? peeking : false;
+        snap.npcs[npc_index].cover_cycle_seconds = in_cover ? 0.5F : 0.0F;
+        snap.npcs[npc_index].burst_shots_remaining = 0U;
+        if (!rt.mission_world->RestoreCheckpoint(rt.session, snap))
+            return false;
+        return app.ApplyTexturedLevelSceneCamera(
+            app.diagnostic_scene_presentation_->camera).has_value();
     }
 };
 } // namespace omega::app::detail
@@ -7348,6 +7427,635 @@ void TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(
         }
     }
 }
+
+[[nodiscard]] std::vector<std::byte> MakeVumGlassOrReflectiveUsn1(
+    const std::string_view base_tex_name,
+    const std::optional<std::string_view> refl_tex_name,
+    const float min_x, const float max_x, const float min_y, const float max_y,
+    const std::uint32_t pass0_alpha_low, const std::uint32_t pass0_fix,
+    const std::uint32_t pass1_alpha_low, const std::uint32_t pass1_fix)
+{
+    constexpr std::string_view kUnusedName = "UNUSED.TGA";
+    std::size_t raw_names_bytes = (kUnusedName.size() + 1U) + (base_tex_name.size() + 1U);
+    if (refl_tex_name.has_value())
+        raw_names_bytes += refl_tex_name->size() + 1U;
+    const std::uint32_t name_count = refl_tex_name.has_value() ? 3U : 2U;
+    const std::uint32_t names_end =
+        static_cast<std::uint32_t>(112U + ((raw_names_bytes + 3U) & ~std::size_t{3U}));
+    const std::uint32_t first_material = names_end;
+    const std::uint32_t second_material = names_end + 92U;
+    const std::uint32_t materials_end = names_end + 184U;
+    const std::uint32_t metadata_t = materials_end;
+    const std::uint32_t metadata_q = materials_end + 16U;
+    const std::uint32_t metadata_p = materials_end + 32U;
+    const std::uint32_t metadata_end = materials_end + 48U;
+    const std::uint32_t payload_a = (metadata_end + 15U) & ~std::uint32_t{15U};
+    const std::uint32_t payload_b = payload_a + 256U;
+
+    auto append_vif_code = [](std::vector<std::byte>& out,
+                              const std::uint8_t cmd,
+                              const std::uint8_t num,
+                              const std::uint16_t immediate) {
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(immediate & 0xFFU)));
+        out.push_back(
+            static_cast<std::byte>(static_cast<std::uint8_t>((immediate >> 8U) & 0xFFU)));
+        out.push_back(static_cast<std::byte>(num));
+        out.push_back(static_cast<std::byte>(cmd));
+    };
+    auto append_u16 = [](std::vector<std::byte>& out, const std::uint16_t value) {
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(value & 0xFFU)));
+        out.push_back(
+            static_cast<std::byte>(static_cast<std::uint8_t>((value >> 8U) & 0xFFU)));
+    };
+    auto pad_to = [](std::vector<std::byte>& out, const std::size_t align) {
+        while ((out.size() % align) != 0U)
+            out.push_back(std::byte{0U});
+    };
+
+    std::vector<std::byte> final_payload;
+    AppendU32(final_payload, 0x70000000U);
+    AppendU32(final_payload, 0U);
+    AppendU32(final_payload, 0U);
+    AppendU32(final_payload, 0U);
+
+    append_vif_code(final_payload, 0x6CU, 6U, 0U);
+    AppendF32(final_payload, min_x);
+    AppendF32(final_payload, min_y);
+    AppendF32(final_payload, 0.0F);
+    AppendF32(final_payload, 1.0F);
+    AppendF32(final_payload, max_x);
+    AppendF32(final_payload, max_y);
+    AppendF32(final_payload, 1.0F);
+    AppendF32(final_payload, 1.0F);
+    for (int slot = 0; slot < 12; ++slot)
+        AppendU32(final_payload, 2U);
+    AppendU32(final_payload, 0x8004U);
+    AppendU32(final_payload, (std::uint32_t{1U} << 21U) | (std::uint32_t{1U} << 20U));
+    AppendU32(final_payload, 0U);
+    AppendU32(final_payload, 0U);
+
+    constexpr std::uint8_t kVertexCount = 4U;
+    const auto dx_u16 = static_cast<std::uint16_t>((max_x - min_x) * 256.0F);
+    const auto dy_u16 = static_cast<std::uint16_t>((max_y - min_y) * 256.0F);
+    append_vif_code(final_payload, 0x69U, kVertexCount, 0x4000U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dx_u16);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dy_u16);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dx_u16);
+    append_u16(final_payload, dy_u16);
+    append_u16(final_payload, 0U);
+    pad_to(final_payload, 4U);
+
+    append_vif_code(final_payload, 0x6AU, kVertexCount, 0x4000U);
+    for (std::uint8_t i = 0U; i < kVertexCount; ++i)
+    {
+        final_payload.push_back(std::byte{255U});
+        final_payload.push_back(std::byte{255U});
+        final_payload.push_back(std::byte{255U});
+    }
+    pad_to(final_payload, 4U);
+
+    append_vif_code(final_payload, 0x65U, kVertexCount, 0x4000U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 4096U);
+
+    AppendU32(final_payload, 0x4C43534DU);
+    pad_to(final_payload, 16U);
+    final_payload.resize(final_payload.size() + 32U, std::byte{0U});
+
+    const std::uint32_t primary_end =
+        payload_b + static_cast<std::uint32_t>(final_payload.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0U});
+    WriteText(bytes, 0U, "VUMS");
+    WriteU32(bytes, 4U, 2U);
+    WriteU32(bytes, 12U, 3U);
+    WriteU32(bytes, 16U, 1U);
+    WriteU32(bytes, 20U, name_count);
+    WriteU32(bytes, 24U, 2U);
+    WriteU32(bytes, 28U, 1U);
+    WriteU32(bytes, 80U, names_end);
+    WriteU32(bytes, 84U, materials_end);
+    WriteU32(bytes, 88U, primary_end);
+    WriteU32(bytes, 92U, payload_a);
+    WriteU32(bytes, 96U, payload_b);
+
+    std::size_t name_cursor = 112U;
+    WriteText(bytes, name_cursor, kUnusedName);
+    name_cursor += kUnusedName.size() + 1U;
+    WriteText(bytes, name_cursor, base_tex_name);
+    name_cursor += base_tex_name.size() + 1U;
+    if (refl_tex_name.has_value())
+        WriteText(bytes, name_cursor, *refl_tex_name);
+
+    constexpr std::uint32_t kInactive = 0xFFFFFFFFU;
+    WriteText(bytes, first_material, "MTRL");
+    WriteU32(bytes, first_material + 56U, 0U);
+    WriteU32(bytes, first_material + 60U, kInactive);
+    WriteU32(bytes, first_material + 64U, kInactive);
+    WriteU32(bytes, first_material + 68U, kInactive);
+    WriteU32(bytes, first_material + 72U, 2U);
+    WriteU32(bytes, first_material + 76U, kInactive);
+    WriteU32(bytes, first_material + 80U, kInactive);
+    WriteU32(bytes, first_material + 84U, kInactive);
+    WriteU32(bytes, first_material + 88U, 1U);
+
+    WriteText(bytes, second_material, "MTRL");
+    WriteU32(bytes, second_material + 56U, 1U);
+    WriteU32(bytes, second_material + 60U, refl_tex_name.has_value() ? 2U : kInactive);
+    WriteU32(bytes, second_material + 64U, kInactive);
+    WriteU32(bytes, second_material + 68U, kInactive);
+    WriteU32(bytes, second_material + 72U, 2U);
+    WriteU32(bytes, second_material + 76U, refl_tex_name.has_value() ? 11U : kInactive);
+    WriteU32(bytes, second_material + 80U, kInactive);
+    WriteU32(bytes, second_material + 84U, kInactive);
+    WriteU32(bytes, second_material + 88U, refl_tex_name.has_value() ? 2U : 1U);
+
+    WriteU32(bytes, metadata_t + 8U, metadata_q);
+    WriteU32(bytes, metadata_t + 12U, 1U);
+    WriteU32(bytes, metadata_q + 4U, payload_a);
+    if (pass0_alpha_low != 0U)
+    {
+        WriteU32(bytes, payload_a + 0x20U, pass0_alpha_low);
+        WriteU32(bytes, payload_a + 0x24U, pass0_fix);
+        WriteU32(bytes, payload_a + 0x28U, 0x42U);
+        WriteU32(bytes, payload_a + 0x2CU, 0U);
+    }
+    if (pass1_alpha_low != 0U)
+    {
+        WriteU32(bytes, payload_a + 0x30U, pass1_alpha_low);
+        WriteU32(bytes, payload_a + 0x34U, pass1_fix);
+        WriteU32(bytes, payload_a + 0x38U, 0x42U);
+        WriteU32(bytes, payload_a + 0x3CU, 0U);
+    }
+    WriteU32(bytes, payload_a + 0x74U, payload_b + 16U);
+    WriteU32(bytes, metadata_q + 12U, primary_end - 28U);
+    WriteU32(bytes, metadata_p, primary_end - 24U);
+    WriteU32(bytes, payload_a + 0xF4U, primary_end - 16U);
+    WriteU32(bytes, metadata_p + 8U, primary_end - 8U);
+    WriteU32(bytes, metadata_p + 12U, primary_end - 4U);
+    std::copy(final_payload.begin(), final_payload.end(),
+        bytes.begin() + static_cast<std::ptrdiff_t>(payload_b));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5U});
+    return bytes;
+}
+
+void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    // 1. Smooth .SKM Actor Normals: verify both authored `part_normals` linear-blend skinning
+    //    and 1e-4f position-welded smooth normal fallback across split-index VU1 seam vertices.
+    {
+        omega::content::LoadedSkinnedActorBundle split_seam_bundle{};
+        // Two angled triangles meeting at seam x=0 with DUPLICATED vertex indices (1 & 3 at (0,0,0),
+        // 2 & 4 at (0,1,0)), modeling a VU1 sub-chunk / UV seam without authored normals.
+        split_seam_bundle.model.mesh.positions = {
+            {.x = -1.0F, .y = 0.0F, .z = -0.5F}, // 0
+            {.x = 0.0F, .y = 0.0F, .z = 0.0F},   // 1 (seam A0)
+            {.x = 0.0F, .y = 1.0F, .z = 0.0F},   // 2 (seam A1)
+            {.x = 0.0F, .y = 0.0F, .z = 0.0F},   // 3 (seam B0, duplicate of 1)
+            {.x = 0.0F, .y = 1.0F, .z = 0.0F},   // 4 (seam B1, duplicate of 2)
+            {.x = 1.0F, .y = 0.0F, .z = -0.5F},  // 5
+        };
+        split_seam_bundle.model.mesh.triangle_indices = {0U, 1U, 2U, 3U, 5U, 4U};
+        const auto welded_normals = Access::EvaluateSkinnedActorNormals(split_seam_bundle);
+        Check(welded_normals.size() == 6U,
+            "Wave 31 split-seam actor normal evaluation produces 6 unit normals");
+        if (welded_normals.size() == 6U)
+        {
+            const auto& n1 = welded_normals[1U];
+            const auto& n3 = welded_normals[3U];
+            const float len1 = std::sqrt(n1.x * n1.x + n1.y * n1.y + n1.z * n1.z);
+            const float dot13 = n1.x * n3.x + n1.y * n3.y + n1.z * n3.z;
+            Check(std::fabs(len1 - 1.0F) < 1.0e-4F &&
+                      std::fabs(dot13 - 1.0F) < 1.0e-4F &&
+                      std::fabs(n1.x) < 1.0e-4F,
+                "Wave 31 1e-4f position welding produces identical smooth unit normals across duplicated VU1 seam vertices");
+        }
+
+        // Authored part_normals rotated by a 90-degree Z joint in skin_palette.
+        omega::content::LoadedSkinnedActorBundle skinned_norm_bundle = split_seam_bundle;
+        skinned_norm_bundle.part_normals.assign(
+            6U, omega::asset::Float3IR{.x = 1.0F, .y = 0.0F, .z = 0.0F});
+        omega::asset::JointIR root_joint{};
+        root_joint.name = "root";
+        root_joint.local_bind_transform = omega::asset::kIdentityMatrix4x4IR;
+        skinned_norm_bundle.model.skeleton.emplace();
+        skinned_norm_bundle.model.skeleton->joints.push_back(root_joint);
+        omega::asset::SkinInfluenceIR inf{};
+        inf.used_influences = 1U;
+        inf.joint_indices[0U] = 0U;
+        inf.weights[0U] = 1.0F;
+        skinned_norm_bundle.model.skin_influences.emplace(6U, inf);
+
+        omega::asset::CookedAnimationClipIR rot_clip{};
+        rot_clip.clip_name = "idle";
+        rot_clip.duration_seconds = 1.0F;
+        omega::asset::CookedAnimationTrackIR track{};
+        track.joint_index = 0U;
+        omega::asset::CookedAnimationKeyframeIR kf{};
+        kf.time_seconds = 0.0F;
+        kf.translation = {0.0F, 0.0F, 0.0F};
+        // +90 deg around +Z: q = (0, 0, sin(pi/4), cos(pi/4)) rotates +X -> +Y!
+        kf.rotation_xyzw = {0.0F, 0.0F, 0.70710678F, 0.70710678F};
+        kf.scale = {1.0F, 1.0F, 1.0F};
+        track.keyframes.push_back(kf);
+        rot_clip.tracks.push_back(std::move(track));
+
+        const auto rotated_normals =
+            Access::EvaluateSkinnedActorNormals(skinned_norm_bundle, &rot_clip, 0.0F);
+        Check(rotated_normals.size() == 6U &&
+                  std::fabs(rotated_normals[0U].x) < 1.0e-3F &&
+                  std::fabs(rotated_normals[0U].y - 1.0F) < 1.0e-3F,
+            "Wave 31 skin_palette linear 3x3 basis rotates authored .SKM part_normals (+X -> +Y)");
+    }
+
+    // 2. VUM 0x64 Fixed-Alpha Glass + [2, 11] Specular Reflection Overlay + NPC Cover Crouch
+    //    + Attached NPC Weapon + INV: Pickup Feedback + Stage/Diamond HUD Dirty Hash!
+    const std::filesystem::path root = work_dir / "wave31_glass_refl_cover_hud_root";
+    const std::filesystem::path level_dir = root / "GAMEDATA" / "MINSK";
+    const std::filesystem::path shared_dir = root / "GAMEDATA" / "SHARED";
+    Check(WriteMountedRootHeader(root), "Wave 31 root header writes cleanly");
+
+    const std::vector<std::byte> col_floor = MakeWalkableFloorCol(48.0F, 0.0F);
+    // Cell 0: 0x64 fixed-alpha glass (FIX = 64 -> opacity_alpha = 128, stays AlphaBlend on opaque TDX!).
+    const std::vector<std::byte> vum_glass = MakeVumGlassOrReflectiveUsn1(
+        "M000.TGA", std::nullopt, -8.0F, -2.0F, 8.0F, 14.0F, 0x64U, 64U, 0U, 0U);
+    // Cell 1: 2-layer [2, 11] reflective surface (Pass 0 = 0x44 OpaqueCutout + Pass 1 = 0x68 FIX=32 -> alpha=64 Additive spherical reflection!).
+    const std::vector<std::byte> vum_reflective = MakeVumGlassOrReflectiveUsn1(
+        "M001.TGA", "REFL0.TGA", 2.0F, 8.0F, 8.0F, 14.0F, 0x44U, 0U, 0x68U, 32U);
+
+    auto push_u8 = [](std::vector<std::byte>& b, const std::uint8_t v) {
+        b.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& b, const std::uint16_t v) {
+        push_u8(b, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(b, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    auto make_skm_quads = [&](const std::size_t quad_count, const std::int16_t extent) {
+        std::vector<std::byte> chunk;
+        auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num, const std::uint16_t imm) {
+            AppendU32(chunk, static_cast<std::uint32_t>(imm) |
+                                 (static_cast<std::uint32_t>(num) << 16U) |
+                                 (static_cast<std::uint32_t>(cmd) << 24U));
+        };
+        const std::uint16_t vcount = static_cast<std::uint16_t>(quad_count * 4U);
+        push_vif(0x6CU, 1U, 117U);
+        AppendF32(chunk, 0.0F);
+        AppendF32(chunk, 1.0F);
+        AppendF32(chunk, -1.0F);
+        AppendF32(chunk, 16.0F);
+        push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
+        push_u16(chunk, 0U);
+        push_u16(chunk, vcount);
+        push_u16(chunk, 140U);
+        push_u16(chunk, 0U);
+        push_u16(chunk, vcount);
+        push_u16(chunk, vcount);
+        push_u16(chunk, 1U);
+        push_u16(chunk, 3U);
+        push_vif(0x05U, 0U, 1U);
+        push_vif(0x6DU, static_cast<std::uint8_t>(vcount * 2U), 0x4004U);
+        for (std::size_t q = 0U; q < quad_count; ++q)
+        {
+            const std::int16_t yo = static_cast<std::int16_t>(q * 64);
+            const std::array<std::array<std::int16_t, 3U>, 4U> pts{{
+                {0, yo, 0},
+                {extent, yo, 0},
+                {0, yo, extent},
+                {extent, yo, extent},
+            }};
+            for (const auto& p : pts)
+            {
+                push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[0]) + 32768));
+                push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[1]) + 32768));
+                push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[2]) + 32768));
+                push_u16(chunk, 32768U);
+                push_u16(chunk, 32512U); // normal -Y (256)
+                push_u16(chunk, 32768U);
+                push_u16(chunk, 33024U);
+                push_u16(chunk, 33280U);
+            }
+        }
+        push_vif(0x05U, 0U, 0U);
+        push_vif(0x6EU, static_cast<std::uint8_t>(quad_count), 80U);
+        for (std::size_t q = 0U; q < quad_count; ++q)
+        {
+            const std::uint8_t base = static_cast<std::uint8_t>(q * 4U);
+            push_u8(chunk, static_cast<std::uint8_t>(0x80U | (base + 0U)));
+            push_u8(chunk, static_cast<std::uint8_t>(0x80U | (base + 1U)));
+            push_u8(chunk, static_cast<std::uint8_t>(base + 2U));
+            push_u8(chunk, static_cast<std::uint8_t>(base + 3U));
+        }
+        push_vif(0x14U, 0U, 0U);
+        while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+            AppendU32(chunk, 0U);
+        std::vector<std::byte> file;
+        push_u8(file, 1U);
+        push_u8(file, 3U);
+        push_u8(file, static_cast<std::uint8_t>(chunk.size() / 16U));
+        push_u8(file, static_cast<std::uint8_t>(vcount));
+        while ((file.size() % 16U) != 0U)
+            push_u8(file, 0U);
+        file.insert(file.end(), chunk.begin(), chunk.end());
+        return file;
+    };
+
+    std::vector<std::byte> skel_file;
+    AppendU32(skel_file, 21U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    for (std::uint32_t i = 0U; i < 21U; ++i)
+    {
+        push_u8(skel_file, i == 0U ? static_cast<std::uint8_t>(0xFFU)
+                                   : static_cast<std::uint8_t>(i - 1U));
+        push_u8(skel_file, static_cast<std::uint8_t>(i));
+        push_u8(skel_file, 0U);
+        push_u8(skel_file, 0U);
+        AppendU32(skel_file, 0U);
+        AppendF32(skel_file, i == 20U ? 0.35F : 0.0F);
+        AppendF32(skel_file, i == 20U ? 0.25F : 0.0F);
+        AppendF32(skel_file, i == 0U ? 0.0F : 0.1F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+    }
+
+    const std::string skl_text =
+        "HERO_BON\r\nPRESET0\r\nHERO_BODY\r\nHUMANOID.SKEL\r\n"
+        "HERO_BODY\r\nHERO_TEX\r\nHERO_BODY\r\nHERO_TEX\r\nHERO_BODY\r\nHERO_TEX\r\n";
+    std::vector<std::byte> skl_file;
+    for (const char ch : skl_text)
+        skl_file.push_back(static_cast<std::byte>(ch));
+
+    // Build DATA.POP with TER:, INL: cover box, NPC:, WPN:, PLR:, and INV: supply pickup!
+    std::vector<std::byte> pop;
+    AppendU32(pop, 70U);
+    AppendText(pop, "TER:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t i = 0U; i < 2U; ++i)
+    {
+        AppendU32(pop, 4U);
+        AppendU32(pop, 10U * (i + 1U));
+        AppendText(pop, i == 0U ? "C000.VUM" : "C001.VUM");
+        pop.push_back(std::byte{0U});
+        while ((pop.size() % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+    }
+    AppendText(pop, "GOB:");
+    AppendText(pop, "SND:");
+    AppendU32(pop, 0U);
+
+    // INL: 1 cover box near NPC at y = 14.5..15.8.
+    AppendText(pop, "INL:");
+    AppendU32(pop, 1U);
+    {
+        AppendU32(pop, 7U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 2U);
+        AppendF32(pop, -1.5F);
+        AppendF32(pop, 14.5F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 1.5F);
+        AppendF32(pop, 15.8F);
+        AppendF32(pop, 1.5F);
+    }
+
+    // NPC: 1 guard behind cover at (0.0, 16.5, 0.0).
+    AppendText(pop, "NPC:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t npc_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 200U);
+        AppendText(pop, "HERO");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - npc_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0U);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 16.5F);
+        AppendF32(pop, 0.0F);
+    }
+
+    AppendText(pop, "WPN:");
+    AppendU32(pop, 0U);
+
+    // PLR: player start at (0.0, 0.0, 0.0).
+    AppendText(pop, "PLR:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t plr_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 7401U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLAYER_START");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - plr_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        constexpr std::array<float, 9U> kId3{
+            1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kId3)
+            AppendF32(pop, v);
+    }
+
+    for (const std::string_view tag : {"SKY:", "PNT:", "DIR:", "ENV:", "NOD:", "CAM:", "NIS:"})
+    {
+        AppendText(pop, tag);
+        AppendU32(pop, 0U);
+    }
+
+    // INV: 1 supply pickup at (4.0, 0.0, 0.0).
+    AppendText(pop, "INV:");
+    AppendU32(pop, 1U);
+    {
+        std::vector<std::byte> inv(84U, std::byte{0U});
+        WriteU32(inv, 0U, 950U);
+        WriteF32(inv, 8U, 4.0F);
+        WriteF32(inv, 12U, 0.0F);
+        WriteF32(inv, 16U, 0.0F);
+        WriteU32(inv, 24U, 0U);
+        WriteU32(inv, 28U, 1U);
+        pop.insert(pop.end(), inv.begin(), inv.end());
+    }
+    AppendText(pop, "BUG:");
+    AppendU32(pop, 0U);
+
+    const std::array<HogMember, 2U> c0_members{{
+        {.name = "C000.VUM", .payload = vum_glass},
+        {.name = "F000.COL", .payload = col_floor},
+    }};
+    const std::array<HogMember, 2U> c1_members{{
+        {.name = "C001.VUM", .payload = vum_reflective},
+        {.name = "F001.COL", .payload = col_floor},
+    }};
+    const std::vector<HogMember> data_members{
+        {.name = "C000.HOG", .payload = MakeHog(c0_members, 11U)},
+        {.name = "C001.HOG", .payload = MakeHog(c1_members, 11U)},
+        {.name = "HERO.SKL", .payload = skl_file},
+        {.name = "HERO_BODY.SKM", .payload = make_skm_quads(1U, 256)},
+        {.name = "RIFLE.SKM", .payload = make_skm_quads(2U, 128)},
+    };
+    const std::vector<HogMember> tex_members{
+        {.name = "M000.TDX", .payload = MakeDirect24Tdx8x8(40U)},
+        {.name = "M001.TDX", .payload = MakeDirect24Tdx8x8(96U)},
+        {.name = "REFL0.TDX", .payload = MakeDirect24Tdx8x8(180U)},
+        {.name = "HERO_TEX.TDX", .payload = MakeDirect24Tdx8x8(64U)},
+        {.name = "RIFLE.TDX", .payload = MakeDirect24Tdx8x8(120U)},
+    };
+    const std::vector<HogMember> shared_members{
+        {.name = "HUMANOID.SKEL", .payload = skel_file},
+    };
+    Check(WriteFileBytes(level_dir / "DATA.POP", pop) &&
+              WriteFileBytes(level_dir / "DATA.HOG", MakeHog(data_members)) &&
+              WriteFileBytes(level_dir / "TEX.HOG", MakeHog(tex_members)) &&
+              WriteFileBytes(level_dir / "MAPTEX.HOG", MakeHog({})) &&
+              WriteFileBytes(shared_dir / "COMMON.HOG", MakeHog(shared_members)),
+        "Wave 31 synthetic glass + reflection + cover + pickup fixture writes cleanly");
+
+    omega::runtime::RuntimeSettings w31_settings = settings;
+    w31_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w31_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && cfg.has_value(), "Wave 31 content starts cleanly");
+    if (!started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w31_settings, std::move(*started));
+    Check(created.has_value(), "Wave 31 app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 31 enters DiagnosticPlay cleanly");
+
+    // Verify VUM 0x64 fixed-alpha glass (AlphaBlend, alpha == 128) & [2, 11] spherical reflection
+    // overlay (Additive, spherical_reflection_uv == true, alpha == 64), plus attached player + NPC weapons!
+    {
+        const auto& cmds = Access::ActiveMeshDrawList(app).commands();
+        bool saw_fixed_glass = false;
+        bool saw_spherical_refl = false;
+        std::size_t weapon_draws = 0U;
+        bool actor_world_origin_ok = false;
+        for (const auto& c : cmds)
+        {
+            if (c.blend_mode == omega::runtime::RenderMeshBlendMode::AlphaBlend &&
+                c.color.alpha == 128U && !c.spherical_reflection_uv)
+            {
+                saw_fixed_glass = true;
+            }
+            if (c.blend_mode == omega::runtime::RenderMeshBlendMode::Additive &&
+                c.spherical_reflection_uv && c.color.alpha == 64U)
+            {
+                saw_spherical_refl = true;
+            }
+            if (std::fabs(c.world_origin.y - 16.5F) < 0.25F &&
+                std::isfinite(c.normal_yaw_radians))
+            {
+                actor_world_origin_ok = true;
+            }
+            if (app.LoadedPlayerWeaponCount() > 0U &&
+                std::fabs(c.world_origin.z) > 0.01F &&
+                !c.spherical_reflection_uv)
+            {
+                ++weapon_draws;
+            }
+        }
+        Check(saw_fixed_glass,
+            "Wave 31 0x64 (FIX=64) VUM glass batch preserves AlphaBlend with draw.color.alpha == 128");
+        Check(saw_spherical_refl && Access::VumReflectionBatchCount(app) == 1U,
+            "Wave 31 [2, 11] (FIX=32) VUM reflection pass emits 1 Additive draw with spherical_reflection_uv and alpha == 64");
+        Check(actor_world_origin_ok && app.LoadedPlayerWeaponCount() >= 1U && weapon_draws >= 2U,
+            "Wave 31 actor and weapon draws populate finite world_origin + normal_yaw_radians and attach weapon to both player and alive NPC");
+    }
+
+    // Verify NPC cover-crouch z_scale (0.68F while hiding vs 1.0F when peeking_from_cover)!
+    {
+        auto find_npc_clip = [&]() -> std::optional<omega::asset::Matrix4x4IR> {
+            for (const auto& c : Access::ActiveMeshDrawList(app).commands())
+            {
+                if (std::fabs(c.world_origin.y - 16.5F) < 0.25F)
+                    return c.object_to_clip;
+            }
+            return std::nullopt;
+        };
+        const auto standing_clip = find_npc_clip();
+        Check(Access::SetNonSandboxNpcCoverState(app, 0U, 0, true, false),
+            "Wave 31 sets NPC into hiding cover state");
+        const auto crouching_clip = find_npc_clip();
+        Check(Access::SetNonSandboxNpcCoverState(app, 0U, 0, true, true),
+            "Wave 31 sets NPC into peeking_from_cover state");
+        const auto peeking_clip = find_npc_clip();
+        Check(standing_clip.has_value() && crouching_clip.has_value() && peeking_clip.has_value() &&
+                  *crouching_clip != *standing_clip &&
+                  *peeking_clip == *standing_clip,
+            "Wave 31 hiding NPC crouches at z_scale=0.68F behind INL: cover and pops back to 1.0F when peeking_from_cover");
+    }
+
+    // Verify Enhanced HUD stage label + projected objective diamond dirty-hash sensitivity!
+    {
+        Access::RefreshEnhancedHudDirect(app);
+        const auto hash_initial = Access::EnhancedHudStateHash(app);
+        // Move player laterally so projected objective diamond X/clamping shifts on screen.
+        Access::SetNonSandboxPlayerPosition(
+            app, omega::asset::Float3IR{.x = 12.0F, .y = 0.0F, .z = 0.0F});
+        Access::RefreshEnhancedHudDirect(app);
+        const auto hash_shifted = Access::EnhancedHudStateHash(app);
+        Check(hash_initial.has_value() && hash_shifted.has_value() &&
+                  *hash_initial != *hash_shifted,
+            "Wave 31 EnhancedTacticalHud dirty hash updates when projected objective diamond position shifts");
+    }
+
+    // Verify INV: pickup_collected plays audio cue, pulses objective banner, and pushes SUPPLY ACQUIRED caption!
+    {
+        Access::SetObjectiveBannerSeconds(app, 0.0F);
+        const std::uint64_t audio_before = Access::NonSandboxAudioEnqueued(app);
+        Access::SetNonSandboxPlayerPosition(
+            app, omega::asset::Float3IR{.x = 4.0F, .y = 0.0F, .z = 0.0F});
+        Access::SetNextRunElapsedOverride(app, w31_settings.frame.simulation_step);
+        Check(app.Run(1).has_value(), "Wave 31 pickup collection step runs cleanly");
+        Check(Access::NonSandboxCollectedPickups(app) == 1U &&
+                  Access::NonSandboxAudioEnqueued(app) > audio_before &&
+                  Access::ObjectiveBannerSeconds(app) >= 3.0F &&
+                  Access::HasCaptionStripTexture(app),
+            "Wave 31 collecting INV: pickup enqueues audio cue, pulses objective banner, and publishes SUPPLY ACQUIRED caption");
+    }
+
+    // Verify CreateAgent modular "BODY X/12  //  HEAD Y/12" pill 0-leak teardown!
+    Check(Access::ExerciseCreateAgentTurntable(app),
+        "Wave 31 CreateAgent turntable renders translucent BODY/HEAD pill at {348,56,264,20} and releases with 0 GPU leaks");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 31 teardown releases all GPU meshes with zero leaks");
+}
 } // namespace
 
 int main()
@@ -7392,6 +8100,7 @@ int main()
         TestWave29AuthenticHudAlphaOverlayArmorDangerAndSeamlessCreateAgent(settings, work_dir);
         TestWave30ModularCreateAgentGunBnkAndIpcaDebrief(settings, work_dir);
         TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(settings, work_dir);
+        TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

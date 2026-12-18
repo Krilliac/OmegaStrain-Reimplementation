@@ -119,6 +119,14 @@ struct OwnedTexturedMeshGeometry final
     retail::VumBlendHint blend_hint = retail::VumBlendHint::OpaqueCutout;
     // Provisional PS2 GS fog-enable bit propagated from retail::VumVisualMeshIR.
     bool gs_fog_enabled = false;
+    // Provisional Pass-0 PS2 GS ALPHA_1 (0x42) FIX byte (0..128) when Pass-0 low byte is 0x64U.
+    std::optional<std::uint8_t> gs_fixed_alpha{};
+    // Provisional Pass-1+ PS2 GS ALPHA_1 (0x42) 0x68U additive reflection metadata.
+    bool has_additive_reflection_pass = false;
+    std::uint8_t reflection_fix_alpha = 0U;
+    // Optional resolved LevelTextureStore index for catalog->materials[idx].name_indices[1] when
+    // has_additive_reflection_pass is true; std::nullopt when unmatched or unavailable.
+    std::optional<std::size_t> reflection_texture_index{};
 
     [[nodiscard]] bool operator==(const OwnedTexturedMeshGeometry&) const = default;
 };
@@ -295,11 +303,14 @@ ExpandTextureStorageToRgba8(const asset::TextureStorageIR& storage,
     const OwnedRgba8Texture& texture) noexcept;
 
 // [any thread; pure] Resolves the effective VumBlendHint for a bridged mesh
-// given its optional expanded RGBA8 texture: promotes VumBlendHint::AlphaBlend
-// to VumBlendHint::OpaqueCutout when the matched texture has no semi-transparent
-// pixels so hardware depth writes remain enabled. Leaves genuinely translucent
-// AlphaBlend, Additive, and Subtractive hints unchanged.
+// given its optional expanded RGBA8 texture: preserves AlphaBlend when
+// gs_fixed_alpha < 128U (translucent 0x64 fixed-alpha glass/lanterns), otherwise
+// promotes VumBlendHint::AlphaBlend to VumBlendHint::OpaqueCutout when the
+// matched texture has no semi-transparent pixels so hardware depth writes
+// remain enabled. Leaves genuinely translucent AlphaBlend, Additive, and
+// Subtractive hints unchanged.
 [[nodiscard]] retail::VumBlendHint ResolveEffectiveVumBlendHint(
     retail::VumBlendHint blend_hint,
-    const OwnedRgba8Texture* optional_texture) noexcept;
+    const OwnedRgba8Texture* optional_texture,
+    std::optional<std::uint8_t> gs_fixed_alpha = std::nullopt) noexcept;
 } // namespace omega::content

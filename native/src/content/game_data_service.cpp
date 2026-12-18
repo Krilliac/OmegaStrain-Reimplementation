@@ -5018,6 +5018,13 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 return tex_idx;
             };
 
+            bool any_part_has_normals = false;
+            auto sanitize_part_normal = [](const asset::Float3IR& n) noexcept -> asset::Float3IR {
+                if (!std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z))
+                    return asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F};
+                return n;
+            };
+
             for (std::size_t pi = 0U; pi < skm_names.size() && bundle.decoded_part_count < kMaxActorParts;
                  ++pi)
             {
@@ -5055,6 +5062,19 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     bundle.part_uvs.insert(bundle.part_uvs.end(),
                         part_model.mesh.positions.size(), std::array<float, 2>{0.0F, 0.0F});
                 }
+                if (skm->normals.size() == part_model.mesh.positions.size())
+                {
+                    for (const asset::Float3IR& n : skm->normals)
+                        bundle.part_normals.push_back(sanitize_part_normal(n));
+                    if (!skm->normals.empty())
+                        any_part_has_normals = true;
+                }
+                else
+                {
+                    bundle.part_normals.insert(bundle.part_normals.end(),
+                        part_model.mesh.positions.size(),
+                        asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F});
+                }
                 for (const std::uint32_t idx : part_model.mesh.triangle_indices)
                     bundle.model.mesh.triangle_indices.push_back(base_vertex + idx);
                 if (bundle.has_skeleton && part_model.skin_influences.has_value())
@@ -5079,6 +5099,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             {
                 return std::nullopt;
             }
+            if (!any_part_has_normals)
+                bundle.part_normals.clear();
 
             if (bundle.part_textures.empty())
             {
@@ -6538,6 +6560,12 @@ GameDataService::LoadWeaponPreviewMeshes(
         weapons.reserve(target_max);
         std::set<std::string> selected_stems;
 
+        auto sanitize_weapon_normal = [](const asset::Float3IR& n) noexcept -> asset::Float3IR {
+            if (!std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z))
+                return asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F};
+            return n;
+        };
+
         // Pass 0a: assemble .SKL manifests whose stem matches a .GUN rig table.
         for (const std::size_t si : gun_skl_indices)
         {
@@ -6559,6 +6587,7 @@ GameDataService::LoadWeaponPreviewMeshes(
             std::string first_part_tdx_stem;
             std::string first_part_skm_stem;
             bool overflowed = false;
+            bool any_part_has_normals = false;
 
             for (const retail::SklPartBinding& part : manifest->parts)
             {
@@ -6599,6 +6628,19 @@ GameDataService::LoadWeaponPreviewMeshes(
                     combined.uvs.insert(combined.uvs.end(), part_model.mesh.positions.size(),
                         std::array<float, 2>{0.0F, 0.0F});
                 }
+                if (skm->normals.size() == part_model.mesh.positions.size())
+                {
+                    for (const asset::Float3IR& n : skm->normals)
+                        combined.normals.push_back(sanitize_weapon_normal(n));
+                    if (!skm->normals.empty())
+                        any_part_has_normals = true;
+                }
+                else
+                {
+                    combined.normals.insert(combined.normals.end(),
+                        part_model.mesh.positions.size(),
+                        asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F});
+                }
 
                 if (first_part_skm_stem.empty())
                     first_part_skm_stem = pstem;
@@ -6630,6 +6672,8 @@ GameDataService::LoadWeaponPreviewMeshes(
             if (decoded_texture.has_value() && !has_mostly_opaque_texture(*decoded_texture))
                 continue;
 
+            if (!any_part_has_normals)
+                combined.normals.clear();
             combined.texture = std::move(decoded_texture);
             selected_stems.insert(skl_ref.stem);
             for (const std::string& pstem : merged_part_stems)
@@ -6683,6 +6727,12 @@ GameDataService::LoadWeaponPreviewMeshes(
                     item.uvs = skm->uvs;
                 else
                     item.uvs.assign(item.model.mesh.positions.size(), std::array<float, 2>{0.0F, 0.0F});
+                if (skm->normals.size() == item.model.mesh.positions.size() && !skm->normals.empty())
+                {
+                    item.normals.reserve(skm->normals.size());
+                    for (const asset::Float3IR& n : skm->normals)
+                        item.normals.push_back(sanitize_weapon_normal(n));
+                }
                 item.texture = std::move(decoded_texture);
                 item.stem = ref.stem;
                 selected_stems.insert(ref.stem);
