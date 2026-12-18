@@ -692,6 +692,27 @@ constexpr float kSandboxFreeFlyPitchLimit = 1.55F;
     };
 }
 
+// Retail .SKM/.SKEL/.SKA actor rigs face local +Y (180 degrees opposite the
+// procedural diagnostic rig). Rotate both horizontal axes so local +Y follows
+// (sin(yaw), cos(yaw), 0) and local +X follows (cos(yaw), -sin(yaw), 0) with
+// positive determinant (+scale_xy^2 * scale_z).
+[[nodiscard]] asset::Matrix4x4IR MakeIsoActorYawScaleTransform(
+    const asset::Float3IR& position, const float yaw_radians,
+    const float scale_xy, const float scale_z) noexcept
+{
+    const float yaw = SanitizeFiniteOrZero(yaw_radians);
+    const float c = std::cos(yaw);
+    const float s = std::sin(yaw);
+    return asset::Matrix4x4IR{
+        .row_major = {
+            c * scale_xy, s * scale_xy, 0.0F, position.x,
+            -s * scale_xy, c * scale_xy, 0.0F, position.y,
+            0.0F, 0.0F, scale_z, position.z,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+}
+
 [[nodiscard]] float ResolveSandboxTriggerVisualPadZ(
     const gameplay::SpatialBvh& bvh,
     const asset::Float3IR& trigger_position,
@@ -6238,7 +6259,7 @@ OmegaApp::SandboxFollowCameraRig OmegaApp::ComputeClippedSandboxFollowRig(
 
     asset::Float3IR base_target = SandboxFollowTarget(player_pos, player_radius);
     if (sb.HasMountedGeometry())
-        base_target.z = (player_pos.z - player_radius) + 3.2F;
+        base_target.z = (player_pos.z - player_radius) + 3.3F;
     if (stance_offset != 0.0F)
         base_target.z += stance_offset * 0.7F;
 
@@ -7401,7 +7422,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 sandbox.collision_bvh = std::move(*built_level_bvh);
                 sandbox.uses_loaded_level_geometry = true;
                 sandbox.uses_cooked_package_geometry = (cooked_scene != nullptr);
-                sandbox.follow_height = 5.5F;
+                sandbox.follow_distance = 13.5F;
+                sandbox.follow_height = 4.9F;
                 spawn_origin = *loaded_spawn;
                 loaded_geometry_ready = true;
             }
@@ -8545,9 +8567,12 @@ OmegaApp::BuildSandbox3DScenePresentation(
         .y = sandbox.player_state.position.y,
         .z = sandbox.player_state.position.z - sandbox.player_params.radius,
     };
-    const auto player_clip = runtime::ComposeObjectToClip(initial_camera,
-        MakeSandboxYawScaleTransform(
-            player_feet, sandbox.player_yaw, kSandboxHumanoidScale, kSandboxHumanoidScale));
+    const asset::Matrix4x4IR player_world = sandbox.iso_player_gpu.valid()
+        ? MakeIsoActorYawScaleTransform(
+              player_feet, sandbox.player_yaw, kSandboxHumanoidScale, kSandboxHumanoidScale)
+        : MakeSandboxYawScaleTransform(
+              player_feet, sandbox.player_yaw, kSandboxHumanoidScale, kSandboxHumanoidScale);
+    const auto player_clip = runtime::ComposeObjectToClip(initial_camera, player_world);
     if (!player_clip)
     {
         return std::unexpected(
@@ -8577,9 +8602,12 @@ OmegaApp::BuildSandbox3DScenePresentation(
         };
         const float npc_yaw = std::atan2(
             sandbox.npcs[i].facing.x, sandbox.npcs[i].facing.y);
-        const auto npc_clip = runtime::ComposeObjectToClip(initial_camera,
-            MakeSandboxYawScaleTransform(
-                npc_feet, npc_yaw, kSandboxHumanoidScale, kSandboxHumanoidScale));
+        const asset::Matrix4x4IR npc_world = sandbox.iso_npc_gpu.valid()
+            ? MakeIsoActorYawScaleTransform(
+                  npc_feet, npc_yaw, kSandboxHumanoidScale, kSandboxHumanoidScale)
+            : MakeSandboxYawScaleTransform(
+                  npc_feet, npc_yaw, kSandboxHumanoidScale, kSandboxHumanoidScale);
+        const auto npc_clip = runtime::ComposeObjectToClip(initial_camera, npc_world);
         if (!npc_clip)
         {
             return std::unexpected(
@@ -15998,7 +16026,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             };
             if (const auto player_clip = runtime::ComposeObjectToClip(
                     oriented_camera,
-                    MakeSandboxYawScaleTransform(player_feet, player_yaw, 1.0F, 1.0F)))
+                    MakeIsoActorYawScaleTransform(player_feet, player_yaw, 1.0F, 1.0F)))
             {
                 emit_actor_gpu_parts(rt.iso_actor_gpu, *player_clip,
                     runtime::RenderMeshColorRgba8{
@@ -16055,7 +16083,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 };
                 if (const auto npc_clip = runtime::ComposeObjectToClip(
                         oriented_camera,
-                        MakeSandboxYawScaleTransform(npc_feet, npc_yaw, 1.0F, z_scale)))
+                        MakeIsoActorYawScaleTransform(npc_feet, npc_yaw, 1.0F, z_scale)))
                 {
                     emit_actor_gpu_parts(
                         *npc_gpu, *npc_clip, textured_tint, untextured_tint);
@@ -20075,10 +20103,12 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         .y = sandbox.player_state.position.y,
         .z = sandbox.player_state.position.z - sandbox.player_params.radius,
     };
-    const auto player_clip = runtime::ComposeObjectToClip(next_camera,
-        MakeSandboxYawScaleTransform(
-            player_feet, sandbox.player_yaw, kSandboxHumanoidScale,
-            kSandboxHumanoidScale));
+    const asset::Matrix4x4IR player_world = sandbox.iso_player_gpu.valid()
+        ? MakeIsoActorYawScaleTransform(
+              player_feet, sandbox.player_yaw, kSandboxHumanoidScale, kSandboxHumanoidScale)
+        : MakeSandboxYawScaleTransform(
+              player_feet, sandbox.player_yaw, kSandboxHumanoidScale, kSandboxHumanoidScale);
+    const auto player_clip = runtime::ComposeObjectToClip(next_camera, player_world);
     if (!player_clip)
     {
         return std::unexpected(
@@ -20120,9 +20150,12 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             .z = npc.character.position.z - sandbox.player_params.radius,
         };
         const float npc_yaw = std::atan2(npc.facing.x, npc.facing.y);
-        const auto npc_clip = runtime::ComposeObjectToClip(next_camera,
-            MakeSandboxYawScaleTransform(
-                npc_feet, npc_yaw, kSandboxHumanoidScale, z_scale));
+        const asset::Matrix4x4IR npc_world = sandbox.iso_npc_gpu.valid()
+            ? MakeIsoActorYawScaleTransform(
+                  npc_feet, npc_yaw, kSandboxHumanoidScale, z_scale)
+            : MakeSandboxYawScaleTransform(
+                  npc_feet, npc_yaw, kSandboxHumanoidScale, z_scale);
+        const auto npc_clip = runtime::ComposeObjectToClip(next_camera, npc_world);
         if (!npc_clip)
         {
             return std::unexpected(

@@ -4561,6 +4561,29 @@ void TestWave23PcSaveSlotsMultiPartIsoActorAndBlendPromotion(
                   draws[2U].texture.valid() && draws[3U].texture.valid() &&
                   draws[2U].texture != draws[3U].texture,
             "draw list promotes opaque AlphaBlend to OpaqueCutout and binds distinct per-part actor textures");
+        if (draws.size() >= 3U)
+        {
+            // At yaw=0 (PLAYER_START identity basis -> aim_forward={0,+1,0}), retail ISO actor
+            // local +X/+Y/+Z must align with world +X/+Y/+Z (not 180-deg reversed to -X/-Y).
+            // Since draws[0] uses VP*Identity and draws[2] uses VP*M_actor, columns 0, 1, 2 of
+            // draws[2].object_to_clip must match +columns 0, 1, 2 of draws[0].object_to_clip.
+            const auto& env_m = draws[0U].object_to_clip.row_major;
+            const auto& act_m = draws[2U].object_to_clip.row_major;
+            float env_col1_norm_sq = 0.0F;
+            float max_basis_err = 0.0F;
+            for (std::size_t row = 0U; row < 4U; ++row)
+            {
+                const float e1 = env_m[row * 4U + 1U];
+                env_col1_norm_sq += e1 * e1;
+                for (std::size_t col = 0U; col < 3U; ++col)
+                {
+                    max_basis_err = std::max(
+                        max_basis_err, std::fabs(act_m[row * 4U + col] - env_m[row * 4U + col]));
+                }
+            }
+            Check(env_col1_norm_sq > 1.0e-6F && max_basis_err < 1.0e-4F,
+                "ISO player actor draw transform maps local +Y forward at yaw=0 to world +Y (non-mirrored)");
+        }
 
         const std::size_t tex_before_panel =
             Access::HostGpuSnapshot(app).textures.resident_slots;

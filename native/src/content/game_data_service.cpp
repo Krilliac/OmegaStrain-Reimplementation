@@ -4710,6 +4710,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
         std::uint64_t size = 0U;
         std::string stem;
         std::string ext;
+        bool from_shared_scope = false;
     };
 
     struct VfsReadContext final
@@ -4736,7 +4737,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
     std::size_t total_indexed = 0U;
 
     auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
-                             const std::uint64_t sz, const std::string_view member_name) {
+                             const std::uint64_t sz, const std::string_view member_name,
+                             const bool from_shared_scope) {
         if (total_indexed >= kMaxIndexedMembers || sz == 0U || sz > kMaxMemberReadBytes)
             return;
         std::string stem;
@@ -4746,47 +4748,54 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             return;
         if (ext == ".SKL")
         {
-            skl_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem), std::move(ext)});
+            skl_refs.push_back(MemberRef{
+                vfs_path, off, sz, std::move(stem), std::move(ext), from_shared_scope});
             ++total_indexed;
         }
         else if (ext == ".SKM")
         {
             const std::size_t idx = skm_refs.size();
             skm_by_stem.try_emplace(stem, idx);
-            skm_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem), std::move(ext)});
+            skm_refs.push_back(MemberRef{
+                vfs_path, off, sz, std::move(stem), std::move(ext), from_shared_scope});
             ++total_indexed;
         }
         else if (ext == ".SKEL")
         {
             const std::size_t idx = skel_refs.size();
             skel_by_stem.try_emplace(stem, idx);
-            skel_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem), std::move(ext)});
+            skel_refs.push_back(MemberRef{
+                vfs_path, off, sz, std::move(stem), std::move(ext), from_shared_scope});
             ++total_indexed;
         }
         else if (ext == ".BON")
         {
             const std::size_t idx = bon_refs.size();
             bon_by_stem.try_emplace(stem, idx);
-            bon_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem), std::move(ext)});
+            bon_refs.push_back(MemberRef{
+                vfs_path, off, sz, std::move(stem), std::move(ext), from_shared_scope});
             ++total_indexed;
         }
         else if (ext == ".TDX")
         {
             const std::size_t idx = tdx_refs.size();
             tdx_by_stem.try_emplace(stem, idx);
-            tdx_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem), std::move(ext)});
+            tdx_refs.push_back(MemberRef{
+                vfs_path, off, sz, std::move(stem), std::move(ext), from_shared_scope});
             ++total_indexed;
         }
         else if (ext == ".SKA")
         {
-            ska_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem), std::move(ext)});
+            ska_refs.push_back(MemberRef{
+                vfs_path, off, sz, std::move(stem), std::move(ext), from_shared_scope});
             ++total_indexed;
         }
     };
 
     auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
                                   const std::uint64_t base_off, const std::uint64_t span_size,
-                                  const std::uint32_t depth) -> void {
+                                  const std::uint32_t depth,
+                                  const bool from_shared_scope) -> void {
         if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
             return;
         const archive::HogReadSource read_src{
@@ -4812,16 +4821,16 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             extract_stem_and_ext(entry.name, estem, eext);
             if (eext == ".HOG")
             {
-                self(self, ctx, root_size, child_off, entry.size, depth + 1U);
+                self(self, ctx, root_size, child_off, entry.size, depth + 1U, from_shared_scope);
             }
             else
             {
-                record_member(ctx.path, child_off, entry.size, entry.name);
+                record_member(ctx.path, child_off, entry.size, entry.name, from_shared_scope);
             }
         }
     };
 
-    auto scan_scope = [&](const std::string& scope_prefix) {
+    auto scan_scope = [&](const std::string& scope_prefix, const bool from_shared_scope) {
         const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
         if (!listed)
             return;
@@ -4840,23 +4849,24 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             if (eext == ".HOG")
             {
                 VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
-                scan_hog_recursive(
-                    scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size, 0U);
+                scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
+                    0U, from_shared_scope);
             }
             else
             {
-                record_member(entry.game_path, 0U, entry.byte_size, entry.game_path);
+                record_member(
+                    entry.game_path, 0U, entry.byte_size, entry.game_path, from_shared_scope);
             }
         }
     };
 
     try
     {
-        // Level scope first (highest precedence), then shared scopes (COMMON on retail disc,
-        // SHARED for synthetic fixtures).
-        scan_scope("GAMEDATA/" + *normalized_level);
-        scan_scope("GAMEDATA/COMMON");
-        scan_scope("GAMEDATA/SHARED");
+        // Level scope first (highest precedence for explicit model_stem overrides), then shared
+        // scopes (COMMON on retail disc, SHARED for synthetic fixtures).
+        scan_scope("GAMEDATA/" + *normalized_level, false);
+        scan_scope("GAMEDATA/COMMON", true);
+        scan_scope("GAMEDATA/SHARED", true);
 
         auto read_ref = [&](const MemberRef& ref) -> std::optional<std::vector<std::byte>> {
             if (ref.size == 0U || ref.size > kMaxMemberReadBytes)
@@ -5106,6 +5116,87 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 }
                 return false;
             };
+            // Pure kinematic frame-0 FK posture check (zero filename dependence): ensures
+            // standing locomotion clips (idle/walk/aim) have an upright head-to-foot span
+            // and standing pelvis height rather than kneeling/crouched poses.
+            auto is_upright_standing_pose = [](const retail::SkaAnimationIR& ska,
+                                               const asset::SkeletonIR& skel) -> bool {
+                const std::size_t jc = skel.joints.size();
+                if (jc < 4U || ska.frames.empty())
+                    return true;
+                const retail::SkaFrameIR& f0 = ska.frames.front();
+                std::vector<std::array<float, 4>> local_q(jc, std::array<float, 4>{0.0F, 0.0F, 0.0F, 1.0F});
+                for (std::size_t ch = 0U;
+                     ch < ska.active_bone_indices.size() && ch < f0.bone_rotations_xyzw.size();
+                     ++ch)
+                {
+                    const std::uint32_t j = ska.active_bone_indices[ch];
+                    if (j < jc)
+                        local_q[j] = f0.bone_rotations_xyzw[ch];
+                }
+
+                std::vector<std::array<float, 16>> world(jc);
+                float min_z = std::numeric_limits<float>::infinity();
+                float max_z = -std::numeric_limits<float>::infinity();
+                for (std::size_t j = 0U; j < jc; ++j)
+                {
+                    const auto& q = local_q[j];
+                    const float xx = q[0] * q[0];
+                    const float yy = q[1] * q[1];
+                    const float zz = q[2] * q[2];
+                    const float xy = q[0] * q[1];
+                    const float xz = q[0] * q[2];
+                    const float yz = q[1] * q[2];
+                    const float wx = q[3] * q[0];
+                    const float wy = q[3] * q[1];
+                    const float wz = q[3] * q[2];
+
+                    const auto& bind = skel.joints[j].local_bind_transform.row_major;
+                    const float tx = (j == 0U) ? f0.root_translation.x : bind[3];
+                    const float ty = (j == 0U) ? f0.root_translation.y : bind[7];
+                    const float tz = (j == 0U) ? f0.root_translation.z : bind[11];
+
+                    const std::array<float, 16> local{
+                        1.0F - 2.0F * (yy + zz), 2.0F * (xy - wz), 2.0F * (xz + wy), tx,
+                        2.0F * (xy + wz), 1.0F - 2.0F * (xx + zz), 2.0F * (yz - wx), ty,
+                        2.0F * (xz - wy), 2.0F * (yz + wx), 1.0F - 2.0F * (xx + yy), tz,
+                        0.0F, 0.0F, 0.0F, 1.0F,
+                    };
+
+                    const std::optional<std::uint32_t> parent = skel.joints[j].parent_index;
+                    if (parent.has_value() && static_cast<std::size_t>(*parent) < j)
+                    {
+                        const auto& p = world[static_cast<std::size_t>(*parent)];
+                        auto& w = world[j];
+                        for (std::size_t r = 0U; r < 4U; ++r)
+                        {
+                            for (std::size_t c = 0U; c < 4U; ++c)
+                            {
+                                w[r * 4U + c] =
+                                    p[r * 4U + 0U] * local[0U * 4U + c] +
+                                    p[r * 4U + 1U] * local[1U * 4U + c] +
+                                    p[r * 4U + 2U] * local[2U * 4U + c] +
+                                    p[r * 4U + 3U] * local[3U * 4U + c];
+                            }
+                        }
+                    }
+                    else
+                    {
+                        world[j] = local;
+                    }
+
+                    const float jz = world[j][11];
+                    if (!std::isfinite(jz))
+                        return false;
+                    min_z = std::min(min_z, jz);
+                    max_z = std::max(max_z, jz);
+                }
+
+                const float pelvis_z = world[0][11];
+                return std::isfinite(min_z) && std::isfinite(max_z) && std::isfinite(pelvis_z) &&
+                       (max_z - min_z) >= 4.4F && pelvis_z >= 2.5F && min_z >= -1.0F;
+            };
+
             auto classify_locomotion_role = [&](const std::string_view raw_stem) -> std::size_t {
                 const std::string lower = to_lower_ascii(raw_stem);
                 const bool avoid_prone = has_any_substr(
@@ -5113,39 +5204,78 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 if (!avoid_prone &&
                     has_any_substr(lower, {"crouch", "duck", "kneel"}))
                     return 2U;
-                if (!avoid_prone && has_any_substr(lower, {"aim", "fire", "shoot"}))
+                const bool avoid_non_standing = avoid_prone ||
+                    has_any_substr(lower, {"low", "sneak", "cover", "sit", "hang", "ledge",
+                                           "climb", "swim", "roll", "dive", "stair", "ladder"});
+                if (!avoid_non_standing &&
+                    has_any_substr(lower, {"aim", "fire", "shoot", "combat", "gun", "rifle",
+                                           "pistol", "weapon", "ready"}))
                     return 3U;
-                if (!avoid_prone && has_any_substr(lower, {"walk", "run", "jog", "move"}))
+                if (!avoid_non_standing && has_any_substr(lower, {"walk", "run", "jog", "move"}))
                     return 1U;
-                if (!avoid_prone && has_any_substr(lower, {"idle", "stand", "wait"}))
+                if (!avoid_non_standing && has_any_substr(lower, {"stand", "idle", "wait"}))
                     return 0U;
                 return 4U;
             };
 
             std::array<std::vector<std::size_t>, 5U> role_buckets;
+            std::vector<std::size_t> idle_secondary;
             for (std::size_t si = 0U; si < ska_refs.size(); ++si)
-                role_buckets[classify_locomotion_role(ska_refs[si].stem)].push_back(si);
+            {
+                const std::size_t role = classify_locomotion_role(ska_refs[si].stem);
+                if (role == 0U)
+                {
+                    // Prefer explicit "stand" clips ahead of generic "idle"/"wait" clips.
+                    const std::string lower = to_lower_ascii(ska_refs[si].stem);
+                    if (lower.find("stand") != std::string::npos)
+                        role_buckets[0U].push_back(si);
+                    else
+                        idle_secondary.push_back(si);
+                }
+                else
+                {
+                    role_buckets[role].push_back(si);
+                }
+            }
+            role_buckets[0U].insert(
+                role_buckets[0U].end(), idle_secondary.begin(), idle_secondary.end());
 
-            std::vector<std::uint8_t> ska_attempted(ska_refs.size(), std::uint8_t{0U});
-            auto try_load_ska_index = [&](const std::size_t si) -> bool {
+            std::vector<std::uint8_t> ska_selected(ska_refs.size(), std::uint8_t{0U});
+            std::vector<std::uint8_t> ska_invalid(ska_refs.size(), std::uint8_t{0U});
+            auto try_load_ska_index = [&](const std::size_t si,
+                                          const bool require_upright) -> bool {
                 if (bundle.clips.size() >= kMaxActorClips || si >= ska_refs.size() ||
-                    ska_attempted[si] != 0U)
+                    ska_selected[si] != 0U || ska_invalid[si] != 0U)
                 {
                     return false;
                 }
-                ska_attempted[si] = 1U;
                 const MemberRef& sref = ska_refs[si];
                 const auto sbytes = read_ref(sref);
                 if (!sbytes)
+                {
+                    ska_invalid[si] = 1U;
                     return false;
+                }
                 const auto ska = retail::DecodeSkaAnimation(*sbytes, decode_limits);
                 if (!ska || ska->frames.empty())
+                {
+                    ska_invalid[si] = 1U;
                     return false;
+                }
                 for (const std::uint32_t bone : ska->active_bone_indices)
                 {
                     if (bone >= clip_joint_count)
+                    {
+                        ska_invalid[si] = 1U;
                         return false;
+                    }
                 }
+                if (require_upright && bundle.has_skeleton && bundle.model.skeleton.has_value() &&
+                    !is_upright_standing_pose(*ska, *bundle.model.skeleton))
+                {
+                    return false;
+                }
+                ska_selected[si] = 1U;
                 const std::string clip_name =
                     sref.stem.empty() ? ("actor_clip_" + std::to_string(bundle.clips.size()))
                                       : sref.stem;
@@ -5154,42 +5284,146 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 return true;
             };
 
-            // Pass 1: pick one standing locomotion clip per role (idle, walk/run, crouch, aim).
+            // Pass 1: pick one locomotion clip per role (idle, walk/run, crouch, aim).
+            // Standing roles (0, 1, 3) require upright frame-0 FK posture first, falling back
+            // to non-filtered role matches only if zero upright clips exist (e.g. tiny rigs).
             for (std::size_t role = 0U; role < 4U && bundle.clips.size() < kMaxActorClips; ++role)
             {
+                const bool standing_role = (role != 2U);
+                bool picked = false;
                 for (const std::size_t si : role_buckets[role])
                 {
-                    if (try_load_ska_index(si))
+                    if (try_load_ska_index(si, standing_role))
+                    {
+                        picked = true;
                         break;
+                    }
+                }
+                if (!picked && standing_role)
+                {
+                    for (const std::size_t si : role_buckets[role])
+                    {
+                        if (try_load_ska_index(si, false))
+                            break;
+                    }
                 }
             }
-            // Pass 2: fill remaining slots with additional locomotion clips, then archive order.
+            // Pass 2: fill remaining slots with additional upright locomotion clips, then fallback.
             for (std::size_t role = 0U; role < 5U && bundle.clips.size() < kMaxActorClips; ++role)
             {
+                const bool standing_role = (role == 0U || role == 1U || role == 3U);
                 for (const std::size_t si : role_buckets[role])
                 {
                     if (bundle.clips.size() >= kMaxActorClips)
                         break;
-                    (void)try_load_ska_index(si);
+                    (void)try_load_ska_index(si, standing_role);
+                }
+            }
+            if (bundle.clips.size() < kMaxActorClips)
+            {
+                for (std::size_t role = 0U; role < 5U && bundle.clips.size() < kMaxActorClips;
+                     ++role)
+                {
+                    for (const std::size_t si : role_buckets[role])
+                    {
+                        if (bundle.clips.size() >= kMaxActorClips)
+                            break;
+                        (void)try_load_ska_index(si, false);
+                    }
                 }
             }
 
             return bundle;
         };
 
-        // 1. Try .SKL manifests (matching target_stem when requested, else first valid actor).
-        for (const MemberRef& skl_ref : skl_refs)
+        // 1. Try .SKL manifests:
+        //    - When target_stem is explicit, search level scope first then shared scope.
+        //    - When target_stem is empty (default player load), prefer shared-scope (COMMON)
+        //      full multi-part character manifests (>= 9 parts, >= 4 textures) while
+        //      deprioritizing generic NPC role tokens, falling back to any decodable .SKL.
+        auto to_lower_stem = [](const std::string_view s) {
+            std::string out;
+            out.reserve(s.size());
+            for (const char ch : s)
+            {
+                if (ch >= 'A' && ch <= 'Z')
+                    out.push_back(static_cast<char>(ch - 'A' + 'a'));
+                else
+                    out.push_back(ch);
+            }
+            return out;
+        };
+        auto is_generic_npc_stem = [&](const std::string_view raw_stem) {
+            const std::string lower = to_lower_stem(raw_stem);
+            for (const std::string_view tok :
+                 {"civ", "guard", "sol", "ter", "cop", "worker", "sec", "enemy", "boss", "vip",
+                  "hostage", "doc", "sci", "tech"})
+            {
+                if (lower.find(tok) != std::string::npos)
+                    return true;
+            }
+            return false;
+        };
+
+        std::vector<std::size_t> skl_order(skl_refs.size());
+        for (std::size_t i = 0U; i < skl_refs.size(); ++i)
+            skl_order[i] = i;
+
+        if (target_stem.empty() && skl_refs.size() > 1U)
         {
-            if (!target_stem.empty() && skl_ref.stem != target_stem)
-                continue;
+            auto skl_tier = [&](const std::size_t idx) -> int {
+                const MemberRef& ref = skl_refs[idx];
+                const bool npc = is_generic_npc_stem(ref.stem);
+                if (ref.from_shared_scope && !npc)
+                    return 0;
+                if (ref.from_shared_scope && npc)
+                    return 1;
+                if (!ref.from_shared_scope && !npc)
+                    return 2;
+                return 3;
+            };
+            std::stable_sort(skl_order.begin(), skl_order.end(),
+                [&](const std::size_t a, const std::size_t b) {
+                    return skl_tier(a) < skl_tier(b);
+                });
+        }
+
+        auto try_assemble_skl = [&](const MemberRef& skl_ref,
+                                    const bool require_full_multipart)
+            -> std::optional<LoadedSkinnedActorBundle> {
             const auto skl_bytes = read_ref(skl_ref);
             if (!skl_bytes)
-                continue;
+                return std::nullopt;
             const auto manifest = retail::DecodeSklManifest(*skl_bytes, decode_limits);
             if (!manifest)
-                continue;
-            const auto skeleton = load_skeleton_by_name(manifest->skel_filename);
+                return std::nullopt;
 
+            if (require_full_multipart)
+            {
+                std::size_t resolvable_parts = 0U;
+                std::set<std::string> unique_tdx;
+                for (const retail::SklPartBinding& part : manifest->parts)
+                {
+                    std::string mstem;
+                    std::string mext;
+                    extract_stem_and_ext(part.skm_name, mstem, mext);
+                    if (skm_by_stem.find(mstem) == skm_by_stem.end())
+                        continue;
+                    ++resolvable_parts;
+                    if (!part.tdx_name.empty())
+                    {
+                        std::string tstem;
+                        std::string text;
+                        extract_stem_and_ext(part.tdx_name, tstem, text);
+                        if (tdx_by_stem.find(tstem) != tdx_by_stem.end())
+                            unique_tdx.insert(std::move(tstem));
+                    }
+                }
+                if (resolvable_parts < 9U || unique_tdx.size() < 4U)
+                    return std::nullopt;
+            }
+
+            const auto skeleton = load_skeleton_by_name(manifest->skel_filename);
             std::vector<std::string> skm_names;
             std::vector<std::string> tdx_names;
             for (const retail::SklPartBinding& part : manifest->parts)
@@ -5197,19 +5431,95 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 skm_names.push_back(part.skm_name);
                 tdx_names.push_back(part.tdx_name);
             }
+            auto is_headed_full_body = [](const LoadedSkinnedActorBundle& bundle) noexcept -> bool {
+                if (!bundle.model.skeleton.has_value() || bundle.model.skeleton->joints.size() < 21U)
+                    return true;
+                if (!bundle.model.skin_influences.has_value() ||
+                    bundle.model.mesh.positions.empty())
+                {
+                    return false;
+                }
+                float bind_min_z = std::numeric_limits<float>::infinity();
+                float bind_max_z = -std::numeric_limits<float>::infinity();
+                for (const asset::Float3IR& pt : bundle.model.mesh.positions)
+                {
+                    if (!std::isfinite(pt.z))
+                        continue;
+                    bind_min_z = std::min(bind_min_z, pt.z);
+                    bind_max_z = std::max(bind_max_z, pt.z);
+                }
+                if (!std::isfinite(bind_min_z) || !std::isfinite(bind_max_z))
+                    return false;
+
+                bool has_head_joint = false;
+                bool has_torso = false;
+                bool has_arms = false;
+                bool has_feet_joint = false;
+                for (const asset::SkinInfluenceIR& inf : *bundle.model.skin_influences)
+                {
+                    const std::size_t count = std::min<std::size_t>(
+                        inf.used_influences, asset::kMaximumSkinInfluencesPerVertex);
+                    for (std::size_t k = 0U; k < count; ++k)
+                    {
+                        if (!std::isfinite(inf.weights[k]) || !(inf.weights[k] > 0.0F))
+                            continue;
+                        const std::uint32_t j = inf.joint_indices[k];
+                        if (j == 14U)
+                            has_head_joint = true;
+                        else if (j == 2U || j == 5U || j == 8U || j == 9U || j == 10U)
+                            has_torso = true;
+                        else if (j >= 17U && j <= 20U)
+                            has_arms = true;
+                        else if (j == 12U || j == 16U)
+                            has_feet_joint = true;
+                    }
+                }
+                const bool has_head = has_head_joint && bind_max_z >= 1.75F;
+                const bool has_feet = has_feet_joint || bind_min_z <= -2.8F;
+                return has_head && has_torso && has_arms && has_feet;
+            };
+
             if (auto assembled =
                     assemble_from_skm_list(skm_names, tdx_names, skeleton, manifest->bon_stem))
             {
-                return std::move(*assembled);
+                if (!require_full_multipart ||
+                    (assembled->decoded_part_count >= 9U && assembled->part_textures.size() >= 4U &&
+                     is_headed_full_body(*assembled)))
+                {
+                    return assembled;
+                }
             }
-            if (!manifest->shadow_skm.empty())
+            if (!require_full_multipart && !manifest->shadow_skm.empty())
             {
                 if (auto assembled = assemble_from_skm_list(
                         {manifest->shadow_skm}, {}, skeleton, manifest->bon_stem))
                 {
-                    return std::move(*assembled);
+                    return assembled;
                 }
             }
+            return std::nullopt;
+        };
+
+        if (target_stem.empty())
+        {
+            // Pass A: prefer full multi-part non-NPC shared character first.
+            for (const std::size_t idx : skl_order)
+            {
+                const MemberRef& skl_ref = skl_refs[idx];
+                if (!skl_ref.from_shared_scope || is_generic_npc_stem(skl_ref.stem))
+                    continue;
+                if (auto assembled = try_assemble_skl(skl_ref, true))
+                    return std::move(*assembled);
+            }
+        }
+        // Pass B: explicit target_stem lookup or general fallback across ranked .SKL manifests.
+        for (const std::size_t idx : skl_order)
+        {
+            const MemberRef& skl_ref = skl_refs[idx];
+            if (!target_stem.empty() && skl_ref.stem != target_stem)
+                continue;
+            if (auto assembled = try_assemble_skl(skl_ref, false))
+                return std::move(*assembled);
         }
 
         // 2. Fallback: standalone .SKM (matching target_stem when requested, else first valid).
