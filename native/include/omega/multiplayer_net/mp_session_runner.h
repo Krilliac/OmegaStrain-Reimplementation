@@ -9,6 +9,7 @@
 // headers, ZERO SDL headers, ZERO retail DNAS/PS Rewired logic.
 
 #include "omega/multiplayer/mp_coop_events.h"
+#include "omega/multiplayer/mp_discovery.h"
 #include "omega/multiplayer/mp_lobby_controller.h"
 #include "omega/multiplayer/mp_sandbox_sync.h"
 #include "omega/multiplayer_net/mp_udp_transport.h"
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <expected>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -147,6 +149,7 @@ struct MpSessionRunnerStats final
     std::uint64_t coop_event_packets_rejected = 0U;
     std::uint64_t coop_events_deduplicated = 0U;
     std::uint64_t coop_events_dropped_overflow = 0U;
+    std::uint64_t discovery_probes_answered = 0U;
 
     bool operator==(const MpSessionRunnerStats&) const noexcept = default;
 };
@@ -252,6 +255,7 @@ private:
         const MpUdpDatagram& datagram,
         std::uint64_t now_ms) noexcept;
     void HandleInboundCoopEventDatagram(const MpUdpDatagram& datagram) noexcept;
+    void HandleInboundDiscoveryDatagram(const MpUdpDatagram& datagram) noexcept;
     void FlushOutboundLobbyDatagrams(std::uint64_t now_ms) noexcept;
     void StepClientHelloRetry(std::uint64_t now_ms) noexcept;
     void ReconcileDisconnectedSlots() noexcept;
@@ -300,4 +304,22 @@ private:
     std::uint32_t shared_checkpoint_mask_ = 0U;
     MpSessionRunnerStats stats_{};
 };
+
+struct DiscoveredLanServer final
+{
+    MpIpv4Endpoint endpoint{};
+    omega::multiplayer::MpDiscoveryBeacon beacon{};
+
+    bool operator==(const DiscoveredLanServer&) const noexcept = default;
+};
+
+// Sends clean-room OODISC01 discovery probes to explicit IPv4 targets and an
+// optional LAN broadcast port (0 disables broadcast), waits up to timeout_ms
+// for valid nonce-matched CRC-32 beacons, deduplicates by endpoint, and
+// returns at most max_results entries.
+[[nodiscard]] std::vector<DiscoveredLanServer> DiscoverLanServers(
+    std::span<const MpIpv4Endpoint> explicit_targets,
+    std::uint16_t broadcast_port = 0U,
+    std::uint32_t timeout_ms = 80U,
+    std::size_t max_results = 8U);
 } // namespace omega::multiplayer_net

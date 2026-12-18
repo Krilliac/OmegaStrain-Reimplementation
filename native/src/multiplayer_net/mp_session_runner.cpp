@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -331,6 +333,10 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StepAt(
         else if (HasMagicPrefix(datagram.bytes, omega::multiplayer::kMpCoopProtocolMagic))
         {
             HandleInboundCoopEventDatagram(datagram);
+        }
+        else if (omega::multiplayer::IsMpDiscoveryDatagram(datagram.bytes))
+        {
+            HandleInboundDiscoveryDatagram(datagram);
         }
         else
         {
@@ -1112,5 +1118,186 @@ void MpSessionRunner::FlushOutboundCoopEvents() noexcept
 
     outbound_coop_events_.clear();
     relay_coop_events_.clear();
+}
+
+void MpSessionRunner::HandleInboundDiscoveryDatagram(
+    const MpUdpDatagram& datagram) noexcept
+{
+    if (role_ != omega::multiplayer::MpSessionRole::Host)
+        return;
+
+    const auto probe = omega::multiplayer::DecodeMpDiscoveryProbe(datagram.bytes);
+    if (!probe)
+        return;
+
+    const auto vm = controller_.ViewModel();
+    const std::uint16_t game_port = transport_.bound_endpoint().port;
+    if (!vm.active || vm.session_id == 0U || game_port == 0U ||
+        !datagram.sender.IsValidSendTarget())
+    {
+        return;
+    }
+
+    const std::string_view lobby_name_text =
+        vm.lobby_name.empty() ? std::string_view("OPENOMEGA HOST") : vm.lobby_name.view();
+
+    const omega::multiplayer::MpDiscoveryBeacon beacon{
+        .nonce = probe->nonce,
+        .session_id = vm.session_id,
+        .game_port = game_port,
+        .connected_count = vm.connected_count,
+        .max_slots = omega::multiplayer::kMpMaxSquadSlots,
+        .in_match = (vm.state == omega::multiplayer::MpSessionState::InMatch),
+        .lobby_name = omega::multiplayer::MakeMpDiscoveryLobbyName(lobby_name_text),
+    };
+
+    const auto encoded = omega::multiplayer::EncodeMpDiscoveryBeacon(beacon);
+    if (encoded && transport_.SendTo(datagram.sender, *encoded).has_value())
+        ++stats_.discovery_probes_answered;
+}
+
+std::vector<DiscoveredLanServer> DiscoverLanServers(
+    const std::span<const MpIpv4Endpoint> explicit_targets,
+    const std::uint16_t broadcast_port,
+    const std::uint32_t timeout_ms,
+    const std::size_t max_results)
+{
+    constexpr std::size_t kMaxResultsCap = 32U;
+    constexpr std::size_t kMaxExplicitTargets = 64U;
+    constexpr std::uint32_t kMaxTimeoutMs = 5000U;
+
+    std::vector<DiscoveredLanServer> results;
+    if (max_results == 0U || (explicit_targets.empty() && broadcast_port == 0U))
+        return results;
+
+    const std::size_t effective_max = std::min(max_results, kMaxResultsCap);
+    const std::uint32_t effective_timeout_ms = std::min(timeout_ms, kMaxTimeoutMs);
+
+    std::vector<MpIpv4Endpoint> valid_targets;
+    valid_targets.reserve(std::min(explicit_targets.size(), kMaxExplicitTargets));
+    bool all_loopback = (broadcast_port == 0U);
+    for (const MpIpv4Endpoint& target : explicit_targets)
+    {
+        if (valid_targets.size() >= kMaxExplicitTargets)
+            break;
+        if (!target.IsValidSendTarget())
+            continue;
+        if (std::find(valid_targets.begin(), valid_targets.end(), target) != valid_targets.end())
+            continue;
+        if (!target.IsLoopback())
+            all_loopback = false;
+        valid_targets.push_back(target);
+    }
+
+    if (valid_targets.empty() && broadcast_port == 0U)
+        return results;
+
+    MpUdpTransportOptions transport_opts{};
+    transport_opts.bind_endpoint =
+        (all_loopback && !valid_targets.empty())
+            ? MpIpv4Endpoint::Loopback(0U)
+            : MpIpv4Endpoint::Any(0U);
+    transport_opts.auto_register_inbound_peers = false;
+    transport_opts.allow_broadcast = (broadcast_port != 0U);
+
+    auto bound = MpUdpTransport::Bind(transport_opts);
+    if (!bound)
+        return results;
+    MpUdpTransport socket = std::move(*bound);
+
+    static std::atomic<std::uint32_t> g_discovery_nonce{0x4F4F4401U};
+    std::uint32_t nonce = g_discovery_nonce.fetch_add(1U, std::memory_order_relaxed);
+    if (nonce == 0U)
+        nonce = g_discovery_nonce.fetch_add(1U, std::memory_order_relaxed);
+    if (nonce == 0U)
+        nonce = 1U;
+
+    const auto probe_bytes =
+        omega::multiplayer::EncodeMpDiscoveryProbe(omega::multiplayer::MpDiscoveryProbe{
+            .nonce = nonce,
+        });
+    if (!probe_bytes)
+        return results;
+
+    for (const MpIpv4Endpoint& target : valid_targets)
+        (void)socket.SendTo(target, *probe_bytes);
+    if (broadcast_port != 0U)
+        (void)socket.SendBroadcast(broadcast_port, *probe_bytes);
+
+    results.reserve(effective_max);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(effective_timeout_ms);
+
+    const std::size_t max_batch = socket.options().max_receive_batch;
+    for (;;)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        std::uint32_t wait_ms = 0U;
+        if (now < deadline)
+        {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            wait_ms = static_cast<std::uint32_t>(
+                std::clamp<long long>(remaining, 1LL, 10LL));
+        }
+
+        const auto readable = socket.WaitReadable(wait_ms);
+        if (readable && *readable)
+        {
+            for (std::size_t i = 0U; i < max_batch && results.size() < effective_max; ++i)
+            {
+                auto received = socket.TryReceive();
+                if (!received)
+                {
+                    if (received.error() == MpUdpTransportError::PacketEmpty ||
+                        received.error() == MpUdpTransportError::PacketTooLarge)
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                if (!received->has_value())
+                    break;
+
+                const MpUdpDatagram& datagram = **received;
+                if (!omega::multiplayer::IsMpDiscoveryDatagram(datagram.bytes))
+                    continue;
+                const auto beacon =
+                    omega::multiplayer::DecodeMpDiscoveryBeacon(datagram.bytes);
+                if (!beacon || beacon->nonce != nonce || beacon->session_id == 0U ||
+                    beacon->game_port == 0U)
+                {
+                    continue;
+                }
+
+                MpIpv4Endpoint server_endpoint = datagram.sender;
+                server_endpoint.port = beacon->game_port;
+                if (!server_endpoint.IsValidSendTarget())
+                    continue;
+
+                const bool duplicate = std::any_of(
+                    results.begin(),
+                    results.end(),
+                    [&](const DiscoveredLanServer& existing)
+                    { return existing.endpoint == server_endpoint; });
+                if (!duplicate)
+                {
+                    results.push_back(DiscoveredLanServer{
+                        .endpoint = server_endpoint,
+                        .beacon = *beacon,
+                    });
+                }
+            }
+        }
+
+        if (results.size() >= effective_max)
+            break;
+        if (broadcast_port == 0U && results.size() >= valid_targets.size())
+            break;
+        if (std::chrono::steady_clock::now() >= deadline)
+            break;
+    }
+
+    return results;
 }
 } // namespace omega::multiplayer_net

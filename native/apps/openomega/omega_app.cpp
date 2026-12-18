@@ -8744,6 +8744,18 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
     presentation->sandbox.reset();
     if (presentation->tactical_runtime)
     {
+        if (presentation->tactical_runtime->mp_session)
+        {
+            if (presentation->tactical_runtime->mp_session->IsRunning())
+            {
+                presentation->tactical_runtime->mp_session->Stop(
+                    presentation->tactical_runtime->mp_session->current_time_ms());
+            }
+            presentation->tactical_runtime->mp_session.reset();
+        }
+        presentation->tactical_runtime->mp_remote_peer_count = 0U;
+        presentation->tactical_runtime->mp_is_host = false;
+        presentation->tactical_runtime->mp_bound_port = 0U;
         if (presentation->tactical_runtime->audio_attached)
         {
             if (audio_ != nullptr && !audio_->DetachRealtimeMixStream() &&
@@ -11277,11 +11289,19 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             }
                         }
                     };
+                    bool fired_this_step = false;
+                    bool hit_npc_this_step = false;
+                    bool defeated_npc_this_step = false;
+                    std::uint32_t current_objective_mask = 0U;
                     if (rt.mission_world != nullptr)
                     {
                         const TacticalWorldStepResult world_result =
                             rt.mission_world->StepWorld(rt.session, tactical_input,
                                 rt.aim_forward, toggle_cover_pressed);
+                        fired_this_step = world_result.player_result.fired;
+                        hit_npc_this_step = world_result.hit_npc;
+                        defeated_npc_this_step = world_result.defeated_npc;
+                        current_objective_mask = world_result.active_checkpoint_mask;
                         if (world_result.player_result.fired)
                         {
                             enqueue_ns_cue(rt.fire_clip, 0.8F);
@@ -11328,6 +11348,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     else
                     {
                         const TacticalStepResult step_result = rt.session.Step(tactical_input);
+                        fired_this_step = step_result.fired;
                         if (step_result.fired)
                         {
                             enqueue_ns_cue(rt.fire_clip, 0.8F);
@@ -11345,6 +11366,130 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             enqueue_ns_cue(rt.reload_clip, 0.7F);
                             PushAccessibilityCaption(runtime::SubtitlePriority::Action,
                                 "SFX", "WEAPON RELOAD");
+                        }
+                    }
+
+                    // Live non-sandbox UDP co-op sync: publish OOPOSE01 pose + OOCOOP01
+                    // combat/objective events and drain validated inbound peer updates.
+                    if (rt.mp_session && rt.mp_session->IsRunning())
+                    {
+                        const std::optional<gameplay::InventoryItem> active_item =
+                            gameplay::GetActiveItem(rt.session.loadout);
+                        const std::uint16_t weapon_item_id =
+                            active_item ? active_item->spec.item_id : std::uint16_t{0U};
+                        if (fired_this_step)
+                        {
+                            static_cast<void>(QueueNonSandboxCoopEventIfInMatch(rt,
+                                multiplayer::CoopGameplayEvent{
+                                    .kind = multiplayer::CoopEventKind::WeaponShot,
+                                    .weapon_item_id = weapon_item_id,
+                                    .vec_a = {
+                                        rt.session.character.position.x,
+                                        rt.session.character.position.y,
+                                        rt.session.character.position.z,
+                                    },
+                                    .vec_b = rt.aim_forward,
+                                }));
+                        }
+                        if (hit_npc_this_step)
+                        {
+                            static_cast<void>(QueueNonSandboxCoopEventIfInMatch(rt,
+                                multiplayer::CoopGameplayEvent{
+                                    .kind = multiplayer::CoopEventKind::NpcDamaged,
+                                    .flags = defeated_npc_this_step
+                                        ? multiplayer::kCoopEventFlagNeutralized
+                                        : std::uint8_t{0U},
+                                    .weapon_item_id = weapon_item_id,
+                                    .target_index = 0U,
+                                    .scalar_a = active_item ? active_item->spec.base_damage : 20.0F,
+                                    .scalar_b = defeated_npc_this_step ? 0.0F : 50.0F,
+                                }));
+                        }
+                        const std::uint32_t newly_completed =
+                            current_objective_mask & ~rt.mp_last_published_objective_mask;
+                        if (newly_completed != 0U)
+                        {
+                            std::uint32_t node_id = 0U;
+                            for (std::uint32_t bit = 0U; bit < 32U; ++bit)
+                            {
+                                if ((newly_completed & (std::uint32_t{1U} << bit)) != 0U)
+                                {
+                                    node_id = bit + 1U;
+                                    break;
+                                }
+                            }
+                            if (QueueNonSandboxCoopEventIfInMatch(rt,
+                                    multiplayer::CoopGameplayEvent{
+                                        .kind = multiplayer::CoopEventKind::ObjectiveCompleted,
+                                        .target_index = node_id,
+                                        .mask = current_objective_mask,
+                                    }))
+                            {
+                                rt.mp_last_published_objective_mask = current_objective_mask;
+                            }
+                        }
+
+                        const auto clamp_pose_coord = [](const float v) noexcept -> float {
+                            return std::clamp(SanitizeFiniteOrZero(v),
+                                -multiplayer::kMpPoseMaxCoordinateAbs,
+                                multiplayer::kMpPoseMaxCoordinateAbs);
+                        };
+                        const multiplayer::MpLobbyViewModel mp_vm = rt.mp_session->ViewModel();
+                        const std::uint8_t local_slot =
+                            mp_vm.local_slot < multiplayer::kMpMaxSquadSlots
+                                ? mp_vm.local_slot
+                                : std::uint8_t{0U};
+                        std::uint8_t pose_flags = 0U;
+                        if (tactical_input.move_forward != 0.0F ||
+                            tactical_input.move_right != 0.0F)
+                        {
+                            pose_flags |= multiplayer::kSandboxPoseFlagMoving;
+                        }
+                        if ((rt.session.crouching ||
+                                (rt.mission_world != nullptr && rt.mission_world->in_cover())) &&
+                            rt.session.health.alive)
+                        {
+                            pose_flags |= multiplayer::kSandboxPoseFlagCrouching;
+                        }
+                        if (fired_this_step && rt.session.health.alive)
+                            pose_flags |= multiplayer::kSandboxPoseFlagFiring;
+                        if (!rt.session.health.alive)
+                            pose_flags |= multiplayer::kSandboxPoseFlagNeutralized;
+                        const float aim_yaw = std::atan2(
+                            SanitizeFiniteOrZero(rt.aim_forward[1U]),
+                            SanitizeFiniteOrZero(rt.aim_forward[0U]));
+                        const multiplayer::SandboxActorPoseFrame local_pose{
+                            .peer_slot = local_slot,
+                            .tick = ++rt.mp_local_pose_tick,
+                            .pos = {
+                                clamp_pose_coord(rt.session.character.position.x),
+                                clamp_pose_coord(rt.session.character.position.y),
+                                clamp_pose_coord(rt.session.character.position.z),
+                            },
+                            .yaw_radians = multiplayer::WrapSandboxYawRadians(aim_yaw),
+                            .anim_phase = std::clamp(
+                                static_cast<float>(rt.session.mission_elapsed_ms % 60000U) *
+                                    0.001F,
+                                0.0F, multiplayer::kMpPoseMaxAnimPhase),
+                            .hp = std::clamp(SanitizeFiniteOrZero(rt.session.health.hitpoints),
+                                0.0F, multiplayer::kMpPoseMaxHp),
+                            .flags = pose_flags,
+                            .objective_mask = current_objective_mask,
+                        };
+                        if (rt.mp_session->Step(static_cast<double>(step_ms) * 0.001, local_pose))
+                        {
+                            rt.mp_remote_peer_count =
+                                rt.mp_session->RemotePeerSnapshots().size();
+                            const std::vector<multiplayer::CoopGameplayEvent> received =
+                                rt.mp_session->DrainReceivedCoopEvents();
+                            for (const multiplayer::CoopGameplayEvent& ev : received)
+                            {
+                                ++rt.mp_coop_events_received;
+                                if (ev.kind == multiplayer::CoopEventKind::WeaponShot)
+                                    enqueue_ns_cue(rt.fire_clip, 0.65F);
+                                else if (ev.kind == multiplayer::CoopEventKind::NpcDamaged)
+                                    enqueue_ns_cue(rt.hit_clip, 0.65F);
+                            }
                         }
                     }
                 }
@@ -17966,6 +18111,38 @@ bool OmegaApp::QueueCoopEventIfInMatch(
     return true;
 }
 
+bool OmegaApp::QueueNonSandboxCoopEventIfInMatch(
+    DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt,
+    multiplayer::CoopGameplayEvent ev) noexcept
+{
+    if (!rt.mp_session || !rt.mp_session->IsRunning() ||
+        rt.mp_session->ViewModel().state != multiplayer::MpSessionState::InMatch)
+    {
+        return false;
+    }
+    const auto clamp_coord = [](const float v) noexcept -> float {
+        return std::clamp(SanitizeFiniteOrZero(v),
+            -multiplayer::kMpCoopMaxCoordinateAbs,
+            multiplayer::kMpCoopMaxCoordinateAbs);
+    };
+    for (float& c : ev.vec_a)
+        c = clamp_coord(c);
+    for (float& c : ev.vec_b)
+        c = clamp_coord(c);
+    const float max_scalar_a =
+        (ev.kind == multiplayer::CoopEventKind::ThrowableToss)
+            ? multiplayer::kMpCoopMaxFuseSeconds
+            : multiplayer::kMpCoopMaxDamageOrHp;
+    ev.scalar_a = std::clamp(SanitizeFiniteOrZero(ev.scalar_a), 0.0F, max_scalar_a);
+    ev.scalar_b = std::clamp(
+        SanitizeFiniteOrZero(ev.scalar_b), 0.0F, multiplayer::kMpCoopMaxDamageOrHp);
+    ev.tick = rt.mp_local_pose_tick;
+    if (!rt.mp_session->QueueLocalCoopEvent(ev).has_value())
+        return false;
+    ++rt.mp_coop_events_sent;
+    return true;
+}
+
 void OmegaApp::SetTelemetryHudEnabled(const bool enabled) noexcept
 {
     if (telemetry_and_panel_state_ == nullptr ||
@@ -18286,6 +18463,11 @@ std::expected<void, std::string> OmegaApp::CaptureNonSandboxCheckpoint()
     auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
     rt.session_checkpoint = rt.mission_world->CaptureCheckpoint(rt.session);
     ++rt.checkpoint_captures;
+    static_cast<void>(QueueNonSandboxCoopEventIfInMatch(rt,
+        multiplayer::CoopGameplayEvent{
+            .kind = multiplayer::CoopEventKind::CheckpointSynced,
+            .mask = rt.mission_world->active_checkpoint_mask(),
+        }));
     PushAccessibilityCaption(runtime::SubtitlePriority::Action,
         "SYSTEM", "CHECKPOINT SAVED");
     return {};
@@ -19269,6 +19451,21 @@ bool OmegaApp::RefreshPcMpLobby()
         static_cast<std::size_t>(kMpLobbyHeight) * 4U;
     panel.pixels.resize(kLobbyBytes);
 
+    std::array<PcMpDiscoveredServerEntry, PcMpLobbyPanel::kMaxDiscoveredServers> discovered_views{};
+    const std::size_t discovered_count = std::min(
+        panel.discovered_servers.size(), discovered_views.size());
+    for (std::size_t i = 0U; i < discovered_count; ++i)
+    {
+        const auto& row = panel.discovered_servers[i];
+        discovered_views[i] = PcMpDiscoveredServerEntry{
+            .name = row.name,
+            .address = row.address,
+            .players = row.players,
+            .max_players = row.max_players,
+            .in_match = row.in_match,
+        };
+    }
+
     PcMpLobbyRenderData data{
         .menu = panel.menu,
         .in_session = panel.runner != nullptr && panel.runner->IsRunning(),
@@ -19280,6 +19477,9 @@ bool OmegaApp::RefreshPcMpLobby()
         .status_line = panel.status,
         .high_contrast = accessibility_settings_.high_contrast_hud,
         .hovered = panel.hover,
+        .discovered_servers = std::span<const PcMpDiscoveredServerEntry>(
+            discovered_views.data(), discovered_count),
+        .selected_server_index = panel.selected_server_index,
     };
     RasterizePcMpLobby(panel.pixels, data, SandboxHudGlyph5x7);
 
@@ -19477,9 +19677,94 @@ void OmegaApp::HandlePcMpLobby(const InputPumpResult& events)
                 break;
             }
             case multiplayer::MpMenuActionType::RefreshServerList:
-            case multiplayer::MpMenuActionType::JoinSelectedServer:
-                panel.status = "NO LAN SERVERS FOUND";
+            {
+                panel.discovered_servers.clear();
+                panel.selected_server_index = 0U;
+                const auto& targets = telemetry_and_panel_state_->mp_discovery_probe_targets;
+                const std::uint16_t bcast_port =
+                    telemetry_and_panel_state_->mp_discovery_broadcast_port;
+                if (!targets.empty() || bcast_port != 0U)
+                {
+                    const auto found = multiplayer_net::DiscoverLanServers(
+                        targets, bcast_port, 80U, PcMpLobbyPanel::kMaxDiscoveredServers);
+                    for (const auto& srv : found)
+                    {
+                        if (panel.discovered_servers.size() >=
+                            PcMpLobbyPanel::kMaxDiscoveredServers)
+                        {
+                            break;
+                        }
+                        multiplayer_net::MpIpv4Endpoint connect_ep = srv.endpoint;
+                        if (srv.beacon.game_port != 0U)
+                            connect_ep.port = srv.beacon.game_port;
+                        const auto formatted = connect_ep.Format();
+                        panel.discovered_servers.push_back(PcMpLobbyPanel::DiscoveredServerRow{
+                            .endpoint = connect_ep,
+                            .name = std::string(srv.beacon.lobby_name.view()),
+                            .address = std::string(formatted.view()),
+                            .players = srv.beacon.connected_count,
+                            .max_players = srv.beacon.max_slots,
+                            .in_match = srv.beacon.in_match,
+                        });
+                    }
+                }
+                if (panel.discovered_servers.empty())
+                {
+                    panel.status = "NO LAN SERVERS FOUND";
+                }
+                else
+                {
+                    panel.status = "FOUND " +
+                        std::to_string(panel.discovered_servers.size()) + " SERVER(S)";
+                }
                 break;
+            }
+            case multiplayer::MpMenuActionType::JoinSelectedServer:
+            {
+                if (panel.discovered_servers.empty())
+                {
+                    panel.status = "NO LAN SERVERS FOUND";
+                    break;
+                }
+                const std::size_t idx = std::min(
+                    panel.selected_server_index, panel.discovered_servers.size() - 1U);
+                const multiplayer_net::MpIpv4Endpoint target =
+                    panel.discovered_servers[idx].endpoint;
+                if (!target.IsValidSendTarget())
+                {
+                    panel.status = "INVALID SERVER TARGET";
+                    break;
+                }
+                auto runner = std::make_unique<multiplayer_net::MpSessionRunner>();
+                const std::string_view client_name =
+                    (mp_player_name_.has_value() && !mp_player_name_->empty())
+                        ? std::string_view{*mp_player_name_}
+                        : std::string_view{"Client"};
+                const multiplayer_net::MpSessionRunnerClientConfig cfg{
+                    .host_endpoint = target,
+                    .bind_endpoint = target.IsLoopback()
+                        ? multiplayer_net::MpIpv4Endpoint::Loopback(0U)
+                        : multiplayer_net::MpIpv4Endpoint::Any(0U),
+                    .player_name = client_name,
+                    .client_nonce = 1U,
+                    .auto_ready = false,
+                };
+                const auto started = runner->StartClient(cfg, 0U);
+                if (started)
+                {
+                    panel.bound_port = runner->bound_endpoint().port;
+                    panel.is_host = false;
+                    panel.local_ready = false;
+                    panel.runner = std::move(runner);
+                    panel.status = "CONNECTING...";
+                }
+                else
+                {
+                    panel.status = "CONNECT FAILED: " +
+                        std::string(multiplayer_net::MpSessionRunnerErrorName(started.error()));
+                }
+                break;
+            }
             case multiplayer::MpMenuActionType::None:
                 break;
             }
@@ -19526,6 +19811,19 @@ void OmegaApp::HandlePcMpLobby(const InputPumpResult& events)
                         panel.menu.selection = row_idx;
                         panel.menu.editing = false;
                         apply_menu_step(multiplayer::MpMenuInput{.primary = true});
+                    }
+                }
+                else if (panel.menu.screen == multiplayer::MpScreen::ServerList &&
+                         !panel.discovered_servers.empty() && mapped &&
+                         mapped->x >= 24.0 && mapped->x < 616.0 &&
+                         mapped->y >= 270.0 && mapped->y < static_cast<double>(kMpLobbyHeight))
+                {
+                    const auto rel_y = static_cast<std::uint32_t>(mapped->y - 270.0);
+                    const std::size_t srv_idx = static_cast<std::size_t>(rel_y / 24U);
+                    if ((rel_y % 24U) < 21U && srv_idx < panel.discovered_servers.size())
+                    {
+                        panel.selected_server_index = srv_idx;
+                        panel.dirty = true;
                     }
                 }
             }
@@ -19605,6 +19903,24 @@ void OmegaApp::TickPcMpLobby(const double dt_seconds)
                 sb.mp_bound_port = panel.bound_port;
                 sb.mp_remote_peer_count = 0U;
                 static_cast<void>(RefreshSandbox3DDrawList());
+                CloseMpLobby(/*stop_runner=*/false);
+                return;
+            }
+            if (textured_level_scene_active() &&
+                diagnostic_scene_presentation_->tactical_runtime != nullptr)
+            {
+                auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
+                if (rt.mp_session && rt.mp_session->IsRunning())
+                    rt.mp_session->Stop(rt.mp_session->current_time_ms());
+                rt.mp_session = std::move(panel.runner);
+                rt.mp_is_host = panel.is_host;
+                rt.mp_bound_port = panel.bound_port;
+                rt.mp_local_pose_tick = 0U;
+                rt.mp_remote_peer_count = 0U;
+                rt.mp_coop_events_sent = 0U;
+                rt.mp_coop_events_received = 0U;
+                rt.mp_last_published_objective_mask =
+                    (rt.mission_world != nullptr) ? rt.mission_world->active_checkpoint_mask() : 0U;
                 CloseMpLobby(/*stop_runner=*/false);
                 return;
             }

@@ -1280,6 +1280,30 @@ if(BUILD_TESTING)
     add_test(NAME omega_mp_coop_events_tests COMMAND omega_mp_coop_events_tests)
     set_tests_properties(omega_mp_coop_events_tests PROPERTIES TIMEOUT 10)
 
+    add_executable(omega_mp_discovery_tests
+        native/tests/mp_discovery_tests.cpp
+    )
+    target_link_libraries(omega_mp_discovery_tests PRIVATE omega_multiplayer)
+    if(MSVC)
+        target_compile_options(omega_mp_discovery_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_mp_discovery_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+        )
+    endif()
+    add_test(NAME omega_mp_discovery_tests COMMAND omega_mp_discovery_tests)
+    set_tests_properties(omega_mp_discovery_tests PROPERTIES TIMEOUT 10)
+
     add_executable(omega_mp_session_runner_tests
         native/tests/mp_session_runner_tests.cpp
     )

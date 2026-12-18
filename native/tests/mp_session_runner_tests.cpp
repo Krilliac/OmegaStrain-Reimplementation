@@ -1,6 +1,7 @@
 #include "omega/multiplayer_net/mp_session_runner.h"
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -2346,6 +2347,119 @@ int main()
 
         manual_client.Stop(manual_client.current_time_ms() + 10U);
         manual_host.Stop(manual_host.current_time_ms() + 10U);
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. OODISC01 LAN/loopback server discovery + non-interference with OOMP0001
+    // -------------------------------------------------------------------------
+    {
+        // Empty targets with broadcast_port=0 returns empty immediately.
+        const auto empty_scan = DiscoverLanServers({}, 0U, 20U, 8U);
+        Check(empty_scan.empty(),
+              "DiscoverLanServers returns empty when no targets or broadcast port given");
+
+        MpSessionRunner disc_host;
+        MpSessionRunnerHostConfig dh_cfg{};
+        dh_cfg.bind_endpoint = MpIpv4Endpoint::Loopback(0U);
+        dh_cfg.session_id = 9191U;
+        dh_cfg.lobby_name = "LanDiscoveryHost";
+        dh_cfg.host_player_name = "BeaconHost";
+        dh_cfg.match_seed = 919U;
+        dh_cfg.tick_rate_hz = 60U;
+        dh_cfg.auto_start_when_ready = true;
+        dh_cfg.min_players_to_auto_start = 2U;
+
+        Check(disc_host.StartHost(dh_cfg, 100U).has_value(),
+              "disc_host binds on loopback for OODISC01 discovery test");
+        const MpIpv4Endpoint host_ep = disc_host.bound_endpoint();
+
+        // Pump host briefly on a worker thread while DiscoverLanServers runs synchronously.
+        std::atomic<bool> stop_pumping{false};
+        std::thread host_pumper([&]() {
+            std::uint32_t tick = 1U;
+            while (!stop_pumping.load(std::memory_order_relaxed))
+            {
+                (void)disc_host.Step(0.01, MakePose(0U, tick++, 0.0F, 0.0F, 0.0F, 0.0F));
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            }
+        });
+
+        const std::array<MpIpv4Endpoint, 2U> targets{host_ep, host_ep};
+        const auto lobby_found = DiscoverLanServers(targets, 0U, 250U, 8U);
+        stop_pumping.store(true, std::memory_order_relaxed);
+        host_pumper.join();
+
+        Check(lobby_found.size() == 1U,
+              "DiscoverLanServers discovers loopback host and deduplicates duplicate target");
+        if (!lobby_found.empty())
+        {
+            const DiscoveredLanServer& found = lobby_found[0];
+            Check(found.endpoint == host_ep &&
+                      found.beacon.session_id == 9191U &&
+                      found.beacon.game_port == host_ep.port &&
+                      found.beacon.connected_count == 1U &&
+                      found.beacon.max_slots == kMpMaxSquadSlots &&
+                      !found.beacon.in_match &&
+                      found.beacon.lobby_name.view() == "LanDiscoveryHost",
+                  "discovered lobby beacon carries exact session_id, port, slots, state, and name");
+        }
+        Check(disc_host.Stats().discovery_probes_answered >= 1U &&
+                  disc_host.Stats().lobby_packets_rejected == 0U &&
+                  disc_host.Stats().unknown_packets_dropped == 0U,
+              "OODISC01 probe answered cleanly without polluting OOMP0001 lobby stats");
+
+        // Join a real client via OOMP0001 and verify match starts cleanly after discovery.
+        MpSessionRunner disc_client;
+        MpSessionRunnerClientConfig dc_cfg{};
+        dc_cfg.host_endpoint = host_ep;
+        dc_cfg.player_name = "BrowserJoiner";
+        dc_cfg.client_nonce = 9192U;
+        dc_cfg.auto_ready = true;
+        Check(disc_client.StartClient(dc_cfg, 100U).has_value(),
+              "client joins discovered loopback host");
+
+        bool match_started = false;
+        std::uint32_t match_tick = 100U;
+        for (int round = 0; round < 50; ++round)
+        {
+            ++match_tick;
+            Check(disc_host.Step(0.02, MakePose(0U, match_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "disc_host Step during client join");
+            Check(disc_client.Step(0.02, MakePose(1U, match_tick, 2.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "disc_client Step during client join");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            if (disc_host.ViewModel().state == MpSessionState::InMatch &&
+                disc_client.ViewModel().state == MpSessionState::InMatch)
+            {
+                match_started = true;
+                break;
+            }
+        }
+        Check(match_started && disc_host.ViewModel().connected_count == 2U,
+              "OOMP0001 join and InMatch transition work unaffected after OODISC01 probes");
+
+        // Second discovery pass while InMatch must report connected_count=2 and in_match=true.
+        std::atomic<bool> stop_pumping2{false};
+        std::thread host_pumper2([&]() {
+            std::uint32_t tick = 200U;
+            while (!stop_pumping2.load(std::memory_order_relaxed))
+            {
+                (void)disc_host.Step(0.01, MakePose(0U, tick++, 0.0F, 0.0F, 0.0F, 0.0F));
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            }
+        });
+        const std::array<MpIpv4Endpoint, 1U> single_target{host_ep};
+        const auto in_match_found = DiscoverLanServers(single_target, 0U, 250U, 8U);
+        stop_pumping2.store(true, std::memory_order_relaxed);
+        host_pumper2.join();
+
+        Check(in_match_found.size() == 1U &&
+                  in_match_found[0].beacon.connected_count == 2U &&
+                  in_match_found[0].beacon.in_match,
+              "DiscoverLanServers reflects updated connected_count=2 and in_match=true");
+
+        disc_client.Stop(disc_client.current_time_ms() + 10U);
+        disc_host.Stop(disc_host.current_time_ms() + 10U);
     }
 
     if (g_failures == 0)

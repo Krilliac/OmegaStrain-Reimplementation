@@ -1107,6 +1107,61 @@ void TestRejectedHellosCannotExhaustHostPeerTable()
     Check(host_net->stats().peer_table_full_drops == 0U,
         "Zero PeerTableFull drops occurred during sequential rejected-Hello flood");
 }
+
+void TestOptInBroadcastGating()
+{
+    // IsValidSendTarget must continue rejecting 255.255.255.255 even with
+    // opt-in SendBroadcast added.
+    const MpIpv4Endpoint broadcast_ep{
+        .octets = {255U, 255U, 255U, 255U},
+        .port = 27960U,
+    };
+    Check(broadcast_ep.IsBroadcast() && !broadcast_ep.IsValidSendTarget(),
+        "IsValidSendTarget continues rejecting 255.255.255.255");
+
+    // Unbound transport rejects SendBroadcast with NotBound.
+    const std::array<std::byte, 4U> payload{
+        std::byte{'P'}, std::byte{'I'}, std::byte{'N'}, std::byte{'G'}};
+    MpUdpTransport unbound;
+    Check(unbound.SendBroadcast(27960U, payload).error() ==
+              MpUdpTransportError::NotBound,
+        "SendBroadcast fails closed on unbound transport");
+
+    // Default-bound transport (allow_broadcast == false) rejects SendBroadcast.
+    auto no_bcast = MpUdpTransport::Bind();
+    Check(no_bcast.has_value() && !no_bcast->options().allow_broadcast,
+        "default Bind leaves allow_broadcast false");
+    if (no_bcast)
+    {
+        Check(no_bcast->SendBroadcast(27960U, payload).error() ==
+                  MpUdpTransportError::SocketOptionFailed,
+            "SendBroadcast fails closed when allow_broadcast is false");
+        Check(no_bcast->SendTo(broadcast_ep, payload).error() ==
+                  MpUdpTransportError::InvalidEndpoint,
+            "SendTo still rejects broadcast endpoint");
+    }
+
+    // Opt-in allow_broadcast == true binds cleanly and validates port & size bounds.
+    MpUdpTransportOptions bcast_opts{};
+    bcast_opts.bind_endpoint = MpIpv4Endpoint::Loopback(0U);
+    bcast_opts.allow_broadcast = true;
+    auto with_bcast = MpUdpTransport::Bind(bcast_opts);
+    Check(with_bcast.has_value() && with_bcast->options().allow_broadcast,
+        "Bind with allow_broadcast=true succeeds");
+    if (with_bcast)
+    {
+        Check(with_bcast->SendBroadcast(0U, payload).error() ==
+                  MpUdpTransportError::InvalidEndpoint,
+            "SendBroadcast rejects port == 0");
+        Check(with_bcast->SendBroadcast(27960U, {}).error() ==
+                  MpUdpTransportError::PacketEmpty,
+            "SendBroadcast rejects empty payload");
+        std::vector<std::byte> too_big(kMpUdpMaxDatagramBytes + 1U, std::byte{0x41});
+        Check(with_bcast->SendBroadcast(27960U, too_big).error() ==
+                  MpUdpTransportError::PacketTooLarge,
+            "SendBroadcast rejects payload > kMpUdpMaxDatagramBytes");
+    }
+}
 } // namespace
 
 int main()
@@ -1117,6 +1172,7 @@ int main()
     TestFullHostAndTwoClientsLifecycleOverRealLoopbackUdp();
     TestClosedPeerPortDoesNotPoisonHostReceive();
     TestRejectedHellosCannotExhaustHostPeerTable();
+    TestOptInBroadcastGating();
 
     if (g_failures != 0)
     {

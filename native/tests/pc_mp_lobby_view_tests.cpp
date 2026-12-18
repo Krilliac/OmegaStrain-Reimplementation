@@ -283,6 +283,37 @@ void TestRasterizeLiveLobbyStates()
               AllOpaque(dc_frame) && AllOpaque(err_frame),
         "reject, disconnect, and session-error footer states render distinctly and opaquely");
 }
+
+void TestRasterizeDiscoveredServerList()
+{
+    PcMpLobbyRenderData empty_list{};
+    empty_list.menu.screen = MpScreen::ServerList;
+    std::vector<std::byte> empty_frame(kFrameBytes, std::byte{0U});
+    RasterizePcMpLobby(empty_frame, empty_list, TestGlyph);
+
+    const std::array<omega::app::PcMpDiscoveredServerEntry, 2U> servers{{
+        {.name = "ALPHA", .address = "127.0.0.1:41001", .players = 1U, .max_players = 4U, .in_match = false},
+        {.name = "BRAVO", .address = "127.0.0.1:41002", .players = 2U, .max_players = 4U, .in_match = true},
+    }};
+    PcMpLobbyRenderData populated = empty_list;
+    populated.discovered_servers = servers;
+    populated.selected_server_index = 0U;
+    std::vector<std::byte> pop0_frame(kFrameBytes, std::byte{0U});
+    RasterizePcMpLobby(pop0_frame, populated, TestGlyph);
+
+    populated.selected_server_index = 1U;
+    std::vector<std::byte> pop1_frame(kFrameBytes, std::byte{0U});
+    RasterizePcMpLobby(pop1_frame, populated, TestGlyph);
+
+    populated.high_contrast = true;
+    std::vector<std::byte> pop_hc_frame(kFrameBytes, std::byte{0U});
+    RasterizePcMpLobby(pop_hc_frame, populated, TestGlyph);
+
+    Check(pop0_frame != empty_frame && pop1_frame != pop0_frame &&
+              pop_hc_frame != pop1_frame && AllOpaque(pop0_frame) &&
+              AllOpaque(pop1_frame) && AllOpaque(pop_hc_frame),
+        "discovered ServerList renders entries, selection changes, and high-contrast distinctly");
+}
 } // namespace
 
 int main()
@@ -290,6 +321,7 @@ int main()
     TestHitTestingMenuAndLobbyScreens();
     TestRasterizeMenuEditingAndHighContrast();
     TestRasterizeLiveLobbyStates();
+    TestRasterizeDiscoveredServerList();
 
     if (g_failures != 0)
     {

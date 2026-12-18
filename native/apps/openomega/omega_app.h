@@ -1274,6 +1274,14 @@ private:
             std::vector<std::string> available_level_codes{};
             std::uint32_t level_switch_count = 0U;
             std::uint32_t campaign_progress_saves = 0U;
+            std::unique_ptr<multiplayer_net::MpSessionRunner> mp_session;
+            bool mp_is_host = false;
+            std::uint16_t mp_bound_port = 0U;
+            std::uint32_t mp_local_pose_tick = 0U;
+            std::size_t mp_remote_peer_count = 0U;
+            std::uint64_t mp_coop_events_sent = 0U;
+            std::uint64_t mp_coop_events_received = 0U;
+            std::uint32_t mp_last_published_objective_mask = 0U;
         };
         std::unique_ptr<NonSandboxTacticalRuntime> tactical_runtime;
         std::optional<Sandbox3DState> sandbox;
@@ -1353,6 +1361,17 @@ private:
     // overhead). Owns menu state, optional live MpSessionRunner, and modal texture.
     struct PcMpLobbyPanel final
     {
+        struct DiscoveredServerRow final
+        {
+            multiplayer_net::MpIpv4Endpoint endpoint{};
+            std::string name{};
+            std::string address{};
+            std::uint8_t players = 0U;
+            std::uint8_t max_players = 4U;
+            bool in_match = false;
+        };
+        static constexpr std::size_t kMaxDiscoveredServers = 4U;
+
         multiplayer::MpMenuState menu{};
         std::unique_ptr<multiplayer_net::MpSessionRunner> runner;
         bool is_host = false;
@@ -1360,6 +1379,8 @@ private:
         std::uint16_t bound_port = 0U;
         PcMpLobbyRegion hover = PcMpLobbyRegion::None;
         std::string status{};
+        std::vector<DiscoveredServerRow> discovered_servers{};
+        std::size_t selected_server_index = 0U;
         std::vector<std::byte> pixels;
         runtime::RenderTextureHandle texture{};
         runtime::RenderDrawList draw_list{};
@@ -1393,6 +1414,8 @@ private:
         InteractiveControlsEditor controls_editor{};
         std::unique_ptr<PcControlsPanel> pc_controls;
         std::unique_ptr<PcMpLobbyPanel> pc_mp_lobby;
+        std::vector<multiplayer_net::MpIpv4Endpoint> mp_discovery_probe_targets{};
+        std::uint16_t mp_discovery_broadcast_port = 0U;
         runtime::SubtitleQueue subtitle_queue{};
         std::unique_ptr<CaptionStripState> caption_strip;
         runtime::RenderDrawList caption_overlay_draw_list{};
@@ -1570,6 +1593,9 @@ private:
     // gameplay event when the sandbox MP session is running and InMatch.
     [[nodiscard]] static bool QueueCoopEventIfInMatch(
         Sandbox3DState& sandbox, multiplayer::CoopGameplayEvent ev) noexcept;
+    [[nodiscard]] static bool QueueNonSandboxCoopEventIfInMatch(
+        DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt,
+        multiplayer::CoopGameplayEvent ev) noexcept;
     // [game/main thread; no concurrent use] Attaches the active sandbox's
     // lock-free AudioMixStream to SdlAudioService (fail-soft if unavailable).
     void AttachSandbox3DRealtimeAudio() noexcept;

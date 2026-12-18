@@ -319,6 +319,26 @@ std::expected<MpUdpTransport, MpUdpTransportError> MpUdpTransport::Bind(
         return std::unexpected(MpUdpTransportError::SocketOptionFailed);
     }
 
+    if (options.allow_broadcast)
+    {
+#if defined(_WIN32)
+        const BOOL broadcast_enable = TRUE;
+        const int opt_result = ::setsockopt(sock, SOL_SOCKET, SO_BROADCAST,
+            reinterpret_cast<const char*>(&broadcast_enable),
+            static_cast<int>(sizeof(broadcast_enable)));
+#else
+        const int broadcast_enable = 1;
+        const int opt_result = ::setsockopt(sock, SOL_SOCKET, SO_BROADCAST,
+            &broadcast_enable,
+            static_cast<socklen_t>(sizeof(broadcast_enable)));
+#endif
+        if (opt_result != 0)
+        {
+            transport.Close();
+            return std::unexpected(MpUdpTransportError::SocketOptionFailed);
+        }
+    }
+
     const sockaddr_in bind_addr = ToSockAddrIn(options.bind_endpoint);
     if (::bind(sock, reinterpret_cast<const sockaddr*>(&bind_addr),
             static_cast<socklen_t>(sizeof(bind_addr))) != 0)
@@ -585,6 +605,60 @@ std::expected<void, MpUdpTransportError> MpUdpTransport::SendToPeer(
     if (!endpoint)
         return std::unexpected(MpUdpTransportError::UnknownPeer);
     return SendTo(*endpoint, bytes);
+}
+
+std::expected<std::size_t, MpUdpTransportError> MpUdpTransport::SendBroadcast(
+    const std::uint16_t port,
+    const std::span<const std::byte> payload) noexcept
+{
+    if (!IsOpen())
+        return std::unexpected(MpUdpTransportError::NotBound);
+    if (!options_.allow_broadcast)
+        return std::unexpected(MpUdpTransportError::SocketOptionFailed);
+    if (port == 0U)
+        return std::unexpected(MpUdpTransportError::InvalidEndpoint);
+    if (payload.empty())
+        return std::unexpected(MpUdpTransportError::PacketEmpty);
+    if (payload.size() > kMpUdpMaxDatagramBytes)
+        return std::unexpected(MpUdpTransportError::PacketTooLarge);
+
+    const MpIpv4Endpoint broadcast_endpoint{
+        .octets = {255U, 255U, 255U, 255U},
+        .port = port,
+    };
+    const sockaddr_in dest_addr = ToSockAddrIn(broadcast_endpoint);
+    const NativeSocket sock = ToNativeSocket(socket_handle_);
+
+#if defined(_WIN32)
+    const int sent = ::sendto(sock,
+        reinterpret_cast<const char*>(payload.data()),
+        static_cast<int>(payload.size()), 0,
+        reinterpret_cast<const sockaddr*>(&dest_addr),
+        static_cast<int>(sizeof(dest_addr)));
+    if (sent == SOCKET_ERROR ||
+        static_cast<std::size_t>(sent) != payload.size())
+    {
+        ++stats_.send_errors;
+        return std::unexpected(MpUdpTransportError::SendFailed);
+    }
+#else
+    ssize_t sent = -1;
+    do
+    {
+        sent = ::sendto(sock, payload.data(), payload.size(), 0,
+            reinterpret_cast<const sockaddr*>(&dest_addr),
+            static_cast<socklen_t>(sizeof(dest_addr)));
+    } while (sent < 0 && errno == EINTR);
+    if (sent < 0 || static_cast<std::size_t>(sent) != payload.size())
+    {
+        ++stats_.send_errors;
+        return std::unexpected(MpUdpTransportError::SendFailed);
+    }
+#endif
+
+    ++stats_.datagrams_sent;
+    stats_.bytes_sent += static_cast<std::uint64_t>(payload.size());
+    return payload.size();
 }
 
 std::expected<std::optional<MpUdpDatagram>, MpUdpTransportError>

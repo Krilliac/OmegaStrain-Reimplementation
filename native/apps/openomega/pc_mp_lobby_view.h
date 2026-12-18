@@ -29,6 +29,15 @@ enum class PcMpLobbyRegion : std::uint8_t
     CloseButton,
 };
 
+struct PcMpDiscoveredServerEntry
+{
+    std::string_view name{};
+    std::string_view address{};
+    std::uint8_t players = 0U;
+    std::uint8_t max_players = 4U;
+    bool in_match = false;
+};
+
 struct PcMpLobbyRenderData
 {
     multiplayer::MpMenuState menu{};
@@ -39,6 +48,8 @@ struct PcMpLobbyRenderData
     std::string_view status_line{};
     bool high_contrast = false;
     PcMpLobbyRegion hovered = PcMpLobbyRegion::None;
+    std::span<const PcMpDiscoveredServerEntry> discovered_servers{};
+    std::size_t selected_server_index = 0U;
 };
 
 namespace pc_mp_lobby_detail
@@ -454,15 +465,61 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                 break;
             case multiplayer::MpScreen::ServerList:
                 if (i == 0U)
+                {
                     label.Append("JOIN SELECTED");
+                    if (!data.discovered_servers.empty())
+                    {
+                        const std::size_t idx = std::min(
+                            data.selected_server_index, data.discovered_servers.size() - 1U);
+                        label.Append(": ");
+                        label.Append(data.discovered_servers[idx].name.empty()
+                                         ? data.discovered_servers[idx].address
+                                         : data.discovered_servers[idx].name);
+                    }
+                }
                 else if (i == 1U)
+                {
                     label.Append("REFRESH LIST");
+                }
                 else
+                {
                     label.Append("BACK");
+                }
                 break;
             }
             DrawText(rgba8, label.View(), rect.x + 14U, rect.y + 12U,
                 editing_row ? amber : (focused ? ink : muted), 2U, 46U, glyph_5x7);
+        }
+
+        if (screen == multiplayer::MpScreen::ServerList && !data.discovered_servers.empty())
+        {
+            DrawText(rgba8, "DISCOVERED LAN / LOOPBACK SERVERS", 30U, 256U, muted, 1U, 48U,
+                glyph_5x7);
+            const std::size_t visible =
+                std::min<std::size_t>(data.discovered_servers.size(), 4U);
+            const std::size_t sel = std::min(data.selected_server_index, visible - 1U);
+            for (std::size_t s = 0U; s < visible; ++s)
+            {
+                const auto& entry = data.discovered_servers[s];
+                const std::uint32_t sy = 270U + static_cast<std::uint32_t>(s) * 24U;
+                const bool is_sel = (s == sel);
+                const Color srv_bg = hc
+                    ? (is_sel ? Color{24U, 24U, 24U, 255U} : Color{0U, 0U, 0U, 255U})
+                    : (is_sel ? Color{27U, 53U, 70U, 255U} : Color{15U, 27U, 39U, 255U});
+                FillRect(rgba8, 24U, sy, 592U, 21U, srv_bg);
+                FillRect(rgba8, 24U, sy, 3U, 21U, is_sel ? ice : rule_col);
+                StackLine line;
+                line.Append(entry.name.empty() ? "OPENOMEGA" : entry.name);
+                line.Append("  ");
+                line.Append(entry.address);
+                line.Append("  ");
+                line.AppendU32(entry.players);
+                line.Append("/");
+                line.AppendU32(entry.max_players);
+                line.Append(entry.in_match ? "  MATCH" : "  LOBBY");
+                DrawText(rgba8, line.View(), 34U, sy + 7U, is_sel ? ink : muted, 1U, 92U,
+                    glyph_5x7);
+            }
         }
 
         // Footer bar.

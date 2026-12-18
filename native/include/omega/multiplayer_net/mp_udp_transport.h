@@ -26,6 +26,7 @@ namespace omega::multiplayer_net
 {
 inline constexpr std::size_t kMpUdpMaxPacketBytes =
     omega::multiplayer::kMpMaxPacketBytes;
+inline constexpr std::size_t kMpUdpMaxDatagramBytes = kMpUdpMaxPacketBytes;
 inline constexpr std::size_t kMpUdpMaxPeers = 16U;
 inline constexpr std::size_t kMpUdpDefaultMaxReceiveBatch = 64U;
 inline constexpr std::size_t kMpUdpHardMaxReceiveBatch = 256U;
@@ -205,6 +206,7 @@ struct MpUdpTransportOptions final
     std::size_t max_peers = kMpUdpMaxPeers;
     std::size_t max_receive_batch = kMpUdpDefaultMaxReceiveBatch;
     bool auto_register_inbound_peers = true;
+    bool allow_broadcast = false;
 
     [[nodiscard]] constexpr bool IsValid() const noexcept
     {
@@ -312,6 +314,14 @@ public:
 
     [[nodiscard]] std::expected<void, MpUdpTransportError> SendToPeer(
         std::uint32_t peer_id, std::span<const std::byte> bytes) noexcept;
+
+    // Opt-in IPv4 limited broadcast (255.255.255.255:port). Fails closed unless
+    // options.allow_broadcast == true, port != 0, and payload size is in
+    // [1, kMpUdpMaxDatagramBytes]. Returns bytes transmitted on success.
+    [[nodiscard]] std::expected<std::size_t, MpUdpTransportError>
+    SendBroadcast(
+        std::uint16_t port,
+        std::span<const std::byte> payload) noexcept;
 
     // Non-blocking receive of one UDP datagram. Returns std::nullopt when no
     // datagram is currently queued; returns PacketEmpty or PacketTooLarge when
