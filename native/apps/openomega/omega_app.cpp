@@ -7478,7 +7478,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
             {
                 auto loaded_profile =
                     runtime::LoadInputBindingProfileFromFile(*candidate_profile_path);
-                if (loaded_profile && sdl_input->SetBindingProfile(*loaded_profile))
+                if (loaded_profile && sdl_input->SetBindingProfile(*loaded_profile) &&
+                    sdl_input->SetInputTuning(loaded_profile->tuning))
                 {
                     input_profile_loaded_from_file = true;
                     log->Info("input_bindings",
@@ -9617,6 +9618,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             telemetry_and_panel_state_ != nullptr;
         const bool editor_available = local_controls && sandbox_3d_active() &&
             front_end_state_.mode == FrontEndMode::DiagnosticPlay && !RetailPreviewActive();
+        const bool controls_editor_available = editor_available ||
+            (local_controls && textured_level_scene_active() &&
+                front_end_state_.mode == FrontEndMode::DiagnosticPlay && !RetailPreviewActive());
         // The title opens the PC panel through Options. Until then keep
         // the menu's own pointer sampling and leave the F2 shortcut off.
         const bool title_controls = local_controls && RetailPreviewActive() &&
@@ -9624,7 +9628,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         const bool title_panel_open = title_controls &&
             telemetry_and_panel_state_->pc_controls != nullptr;
         ControlsInputMode controls_mode = ControlsInputMode::Disabled;
-        if (editor_available || title_panel_open)
+        if (controls_editor_available || title_panel_open)
         {
             const auto& panel = telemetry_and_panel_state_->pc_controls;
             controls_mode = !panel ? ControlsInputMode::Gameplay
@@ -9659,7 +9663,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             ? ControlsInputMode::TitleBrowsing : controls_mode;
         InputPumpResult events = sdl_input_->PumpEvents(
             *input_, *log_, pump_mode, pointer_preview, browser_input || details_input, checkpoint_available);
-        if ((editor_available || title_panel_open) && !events.quit_requested &&
+        if ((controls_editor_available || title_panel_open) && !events.quit_requested &&
             (events.controls_command != ControlsCommand::None ||
                 events.controls_pointer || (events.window_focus_lost &&
                     (controls_mode == ControlsInputMode::Browsing ||
@@ -17492,7 +17496,8 @@ bool OmegaApp::RefreshPcControls()
     {
         RasterizePcControls(panel.pixels, panel.draft, panel.selected, panel.capturing,
             panel.draft != sdl_input_->BindingProfile(), panel.status, SandboxHudGlyph5x7,
-            panel.secondary, sdl_input_->GamepadEnabled(), panel.hover, panel.movies_available);
+            panel.secondary, sdl_input_->GamepadEnabled(), panel.hover, panel.movies_available,
+            panel.page);
     }
     const runtime::Rgba8TextureUploadView upload{
         .width = kScreenshotWidth,
@@ -17681,7 +17686,7 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
                 ? MapPanelPointer(*pointer, kScreenshotWidth, kScreenshotHeight)
                 : std::nullopt;
             const auto hit = point ? PcControlsHitAt(point->x, point->y,
-                panel.movies_available && !panel.capturing) : PcControlHit{};
+                panel.movies_available && !panel.capturing, panel.page) : PcControlHit{};
             if (!pointer || !pointer->pressed || hit.region == PcControlRegion::None)
             {
                 // Moving to Clear or Save must not select the intervening rows.
@@ -17708,6 +17713,7 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             case PcControlRegion::Save: command = ControlsCommand::Save; break;
             case PcControlRegion::Close: command = ControlsCommand::Close; break;
             case PcControlRegion::Movies: command = ControlsCommand::Movies; break;
+            case PcControlRegion::Page: command = ControlsCommand::OtherPage; break;
             case PcControlRegion::None: return;
             }
         }
@@ -17727,21 +17733,30 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             return;
         }
         panel.hover = {};
-        const auto action = kPcControlsActions[panel.selected];
+        const auto page_actions = PcControlsActionsForPage(panel.page);
+        panel.selected = std::min(panel.selected, page_actions.size() - 1U);
+        const auto action = page_actions[panel.selected];
         panel.status.clear();
         panel.capturing = false;
         switch (command)
         {
         case ControlsCommand::Previous:
-            panel.selected = (panel.selected + kPcControlsActions.size() - 1U) %
-                             kPcControlsActions.size();
+            panel.selected = (panel.selected + page_actions.size() - 1U) %
+                             page_actions.size();
             break;
         case ControlsCommand::Next:
-            panel.selected = (panel.selected + 1U) % kPcControlsActions.size();
+            panel.selected = (panel.selected + 1U) % page_actions.size();
             break;
         case ControlsCommand::OtherColumn:
-            panel.selected = (panel.selected + kPcControlsActions.size() / 2U) %
-                             kPcControlsActions.size();
+            if (page_actions.size() > 8U)
+            {
+                panel.selected = (panel.selected + page_actions.size() / 2U) %
+                                 page_actions.size();
+            }
+            break;
+        case ControlsCommand::OtherPage:
+            panel.page = (panel.page + 1U) % kPcControlsPageCount;
+            panel.selected = 0U;
             break;
         case ControlsCommand::OtherSlot:
             panel.secondary = !panel.secondary;
@@ -17757,6 +17772,7 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             break;
         case ControlsCommand::Defaults:
             runtime::ResetToDefaults(panel.draft);
+            panel.draft.tuning = runtime::InputTuningProfile{};
             panel.status = "DEFAULTS READY / F8 TO APPLY";
             break;
         case ControlsCommand::Bind:
@@ -17801,7 +17817,8 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
                 panel.status = "SAVE FAILED / ACTIVE BINDINGS UNCHANGED";
                 break;
             }
-            if (!sdl_input_->SetBindingProfile(panel.draft))
+            if (!sdl_input_->SetBindingProfile(panel.draft) ||
+                !sdl_input_->SetInputTuning(panel.draft.tuning))
             {
                 panel.status = "SAVED / RESTART TO APPLY";
                 break;

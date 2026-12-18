@@ -639,6 +639,212 @@ void CheckCheckpointInput(const omega::app::SdlPlatformService& platform,
         }
     }
 }
+void CheckExpandedKeysAndInputTuning(const omega::app::SdlPlatformService& platform,
+    omega::runtime::LogService& log, const SDL_JoystickID primary_id,
+    const SDL_WindowID window_id)
+{
+    using namespace omega::runtime;
+    using omega::app::ControlsCommand;
+    using omega::app::ControlsInputMode;
+    using omega::app::SdlInputService;
+
+    // 1. Verify all 33 expanded NeutralKeyCode <-> SDL_SCANCODE_* mappings and Capturing round-trip.
+    constexpr std::array<std::pair<NeutralKeyCode, SDL_Scancode>, 33U> kExpandedKeys{{
+        {NeutralKeyCode::RightShift, SDL_SCANCODE_RSHIFT},
+        {NeutralKeyCode::RightCtrl, SDL_SCANCODE_RCTRL},
+        {NeutralKeyCode::LeftAlt, SDL_SCANCODE_LALT},
+        {NeutralKeyCode::RightAlt, SDL_SCANCODE_RALT},
+        {NeutralKeyCode::Home, SDL_SCANCODE_HOME},
+        {NeutralKeyCode::End, SDL_SCANCODE_END},
+        {NeutralKeyCode::Insert, SDL_SCANCODE_INSERT},
+        {NeutralKeyCode::Delete, SDL_SCANCODE_DELETE},
+        {NeutralKeyCode::Minus, SDL_SCANCODE_MINUS},
+        {NeutralKeyCode::Equals, SDL_SCANCODE_EQUALS},
+        {NeutralKeyCode::Comma, SDL_SCANCODE_COMMA},
+        {NeutralKeyCode::Period, SDL_SCANCODE_PERIOD},
+        {NeutralKeyCode::Slash, SDL_SCANCODE_SLASH},
+        {NeutralKeyCode::Semicolon, SDL_SCANCODE_SEMICOLON},
+        {NeutralKeyCode::Apostrophe, SDL_SCANCODE_APOSTROPHE},
+        {NeutralKeyCode::Backslash, SDL_SCANCODE_BACKSLASH},
+        {NeutralKeyCode::Grave, SDL_SCANCODE_GRAVE},
+        {NeutralKeyCode::CapsLock, SDL_SCANCODE_CAPSLOCK},
+        {NeutralKeyCode::Kp0, SDL_SCANCODE_KP_0},
+        {NeutralKeyCode::Kp1, SDL_SCANCODE_KP_1},
+        {NeutralKeyCode::Kp2, SDL_SCANCODE_KP_2},
+        {NeutralKeyCode::Kp3, SDL_SCANCODE_KP_3},
+        {NeutralKeyCode::Kp4, SDL_SCANCODE_KP_4},
+        {NeutralKeyCode::Kp5, SDL_SCANCODE_KP_5},
+        {NeutralKeyCode::Kp6, SDL_SCANCODE_KP_6},
+        {NeutralKeyCode::Kp7, SDL_SCANCODE_KP_7},
+        {NeutralKeyCode::Kp8, SDL_SCANCODE_KP_8},
+        {NeutralKeyCode::Kp9, SDL_SCANCODE_KP_9},
+        {NeutralKeyCode::KpPeriod, SDL_SCANCODE_KP_PERIOD},
+        {NeutralKeyCode::KpPlus, SDL_SCANCODE_KP_PLUS},
+        {NeutralKeyCode::KpMinus, SDL_SCANCODE_KP_MINUS},
+        {NeutralKeyCode::KpMultiply, SDL_SCANCODE_KP_MULTIPLY},
+        {NeutralKeyCode::KpDivide, SDL_SCANCODE_KP_DIVIDE},
+    }};
+    constexpr std::array bindings{
+        InputBinding{.device = InputDevice::Keyboard, .code = kKeyboardCode,
+            .action = kKeyboardAction},
+    };
+    auto table = InputBindingTable::FromBindings(bindings);
+    auto tracker = table ? InputTracker::Create(std::move(*table), 64U)
+                         : std::unexpected(std::string{"missing table"});
+    auto input = SdlInputService::Create(platform, true);
+    Check(tracker.has_value() && input.has_value(),
+        "expanded-key and tuning fixture initializes");
+    if (!tracker || !input)
+        return;
+
+    const auto pump = [&](const ControlsInputMode mode) {
+        const auto result = input->PumpEvents(*tracker, log, mode);
+        (void)tracker->EndFrame();
+        return result;
+    };
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    for (const auto& [neutral, scancode] : kExpandedKeys)
+    {
+        Check(SdlInputService::KeyboardScancode(neutral) ==
+                  static_cast<std::uint16_t>(scancode),
+            "KeyboardScancode maps expanded NeutralKeyCode to expected SDL scancode");
+        Check(PushKey(true, false, scancode) && PushKey(false, false, scancode),
+            "expanded capture key queues");
+        const auto captured = pump(ControlsInputMode::Capturing);
+        Check(captured.controls_command == ControlsCommand::Bind &&
+                  captured.captured_binding == NeutralControlBinding::Key(neutral),
+            "Capturing binds expanded SDL scancode to exact NeutralKeyCode");
+    }
+
+    // 2. Delete clears in Browsing and binds NeutralKeyCode::Delete in Capturing.
+    Check(PushKey(true, false, SDL_SCANCODE_DELETE) &&
+              PushKey(false, false, SDL_SCANCODE_DELETE),
+        "Delete browsing event queues");
+    Check(pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::Clear,
+        "Delete continues to issue Clear in Browsing mode");
+    Check(PushKey(true, false, SDL_SCANCODE_DELETE) &&
+              PushKey(false, false, SDL_SCANCODE_DELETE),
+        "Delete capture event queues");
+    const auto del_capture = pump(ControlsInputMode::Capturing);
+    Check(del_capture.controls_command == ControlsCommand::Bind &&
+              del_capture.captured_binding ==
+                  NeutralControlBinding::Key(NeutralKeyCode::Delete),
+        "Delete binds NeutralKeyCode::Delete in Capturing mode");
+
+    // 3. Page toggle shortcuts in Browsing ([ / ] / RB) do not interfere with Capturing.
+    for (const SDL_Scancode key : {SDL_SCANCODE_LEFTBRACKET, SDL_SCANCODE_RIGHTBRACKET})
+    {
+        Check(PushKey(true, false, key) && PushKey(false, false, key),
+            "page shortcut key queues");
+        Check(pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::OtherPage,
+            "bracket keys toggle Controls page in Browsing mode");
+    }
+    Check(PushGamepadButton(primary_id, true, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) &&
+              PushGamepadButton(primary_id, false, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER),
+        "RB page shortcut queues");
+    Check(pump(ControlsInputMode::Browsing).controls_command == ControlsCommand::OtherPage,
+        "primary pad RightShoulder toggles Controls page in Browsing mode");
+
+    // 4. InputTuningProfile validation and all 6 tuning fields.
+    InputTuningProfile bad_deadzone{};
+    bad_deadzone.gamepad_deadzone_percent = kMaxGamepadDeadzonePercent + 1U;
+    InputTuningProfile bad_look_low{};
+    bad_look_low.gamepad_look_sensitivity_percent = kMinSensitivityPercent - 1U;
+    InputTuningProfile bad_mouse_high{};
+    bad_mouse_high.mouse_sensitivity_percent = kMaxSensitivityPercent + 1U;
+    Check(!input->SetInputTuning(bad_deadzone) &&
+              !input->SetInputTuning(bad_look_low) &&
+              !input->SetInputTuning(bad_mouse_high) &&
+              input->InputTuning() == InputTuningProfile{},
+        "SetInputTuning rejects out-of-range settings fail-closed without mutating state");
+
+    InputBindingProfile bad_profile = DefaultInputBindingProfile();
+    bad_profile.tuning = bad_mouse_high;
+    Check(!input->SetBindingProfile(bad_profile),
+        "SetBindingProfile rejects a profile with out-of-range tuning");
+
+    const auto push_axis = [&](const SDL_GamepadAxis kind, const Sint16 value) {
+        SDL_Event event{};
+        event.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        event.gaxis.which = primary_id;
+        event.gaxis.axis = static_cast<Uint8>(kind);
+        event.gaxis.value = value;
+        Check(PushEvent(event), "tuning axis event queues");
+    };
+
+    // Deadzone 0% allows 10% drift; deadzone 50% zeroes 40% deflection.
+    InputTuningProfile zero_dz{};
+    zero_dz.gamepad_deadzone_percent = 0U;
+    Check(input->SetInputTuning(zero_dz), "0% deadzone applies");
+    push_axis(SDL_GAMEPAD_AXIS_LEFTX, 3277); // ~0.10
+    push_axis(SDL_GAMEPAD_AXIS_LEFTY, 0);
+    auto sample = pump(ControlsInputMode::Gameplay);
+    Check(sample.move_x > 0.09F && sample.move_x < 0.11F && sample.move_y == 0.0F,
+        "0% deadzone preserves small stick deflection without division by zero");
+
+    InputTuningProfile high_dz{};
+    high_dz.gamepad_deadzone_percent = 50U;
+    Check(input->SetInputTuning(high_dz), "50% deadzone applies");
+    push_axis(SDL_GAMEPAD_AXIS_LEFTX, 13107); // ~0.40 < 0.50
+    sample = pump(ControlsInputMode::Gameplay);
+    Check(sample.move_x == 0.0F && sample.move_y == 0.0F,
+        "50% deadzone suppresses 40% stick deflection");
+
+    // Look sensitivity (200%) + invert Y + stick swap.
+    InputTuningProfile look_tuning{};
+    look_tuning.gamepad_deadzone_percent = 0U;
+    look_tuning.gamepad_look_sensitivity_percent = 200U;
+    look_tuning.gamepad_invert_y = true;
+    look_tuning.gamepad_swap_sticks = false;
+    Check(input->SetInputTuning(look_tuning), "look sensitivity + invert Y applies");
+    push_axis(SDL_GAMEPAD_AXIS_LEFTX, 16384);   // +0.5
+    push_axis(SDL_GAMEPAD_AXIS_LEFTY, 0);
+    push_axis(SDL_GAMEPAD_AXIS_RIGHTX, 16384);  // +0.5 -> look_x ~ +1.0
+    push_axis(SDL_GAMEPAD_AXIS_RIGHTY, -16384); // up (+0.5 before invert) -> look_y ~ -1.0
+    sample = pump(ControlsInputMode::Gameplay);
+    Check(std::fabs(sample.move_x - 0.5F) < 0.02F &&
+              std::fabs(sample.look_x - 1.0F) < 0.02F &&
+              std::fabs(sample.look_y - (-1.0F)) < 0.02F,
+        "gamepad look sensitivity scales look axes and invert_y flips look_y only");
+
+    look_tuning.gamepad_swap_sticks = true;
+    Check(input->SetInputTuning(look_tuning), "stick swap applies");
+    push_axis(SDL_GAMEPAD_AXIS_LEFTX, 16384);   // now feeds look_x (~ +1.0)
+    push_axis(SDL_GAMEPAD_AXIS_LEFTY, -16384);  // now feeds look_y (~ -1.0)
+    push_axis(SDL_GAMEPAD_AXIS_RIGHTX, -16384); // now feeds move_x (~ -0.5)
+    push_axis(SDL_GAMEPAD_AXIS_RIGHTY, 0);
+    sample = pump(ControlsInputMode::Gameplay);
+    Check(std::fabs(sample.move_x - (-0.5F)) < 0.02F &&
+              std::fabs(sample.look_x - 1.0F) < 0.02F &&
+              std::fabs(sample.look_y - (-1.0F)) < 0.02F,
+        "gamepad_swap_sticks routes right stick to move and left stick to look with look tuning");
+
+    // Mouse sensitivity (200%) + invert Y, keeping right_mouse_held physical.
+    InputTuningProfile mouse_tuning{};
+    mouse_tuning.mouse_sensitivity_percent = 200U;
+    mouse_tuning.mouse_invert_y = true;
+    Check(input->SetInputTuning(mouse_tuning), "mouse sensitivity + invert Y applies");
+    Check(PushMouseButton(true, window_id, 50.0F, 50.0F, SDL_BUTTON_RIGHT) &&
+              PushMouseMotion(window_id, 60.0F, 55.0F, 10.0F, -4.0F),
+        "mouse tuning events queue");
+    sample = pump(ControlsInputMode::Gameplay);
+    Check(std::fabs(sample.mouse_delta_x - 20.0F) < 1e-4F &&
+              std::fabs(sample.mouse_delta_y - 8.0F) < 1e-4F &&
+              sample.right_mouse_held,
+        "mouse sensitivity scales deltas, invert_y flips mouse_delta_y, and right_mouse_held stays physical");
+    Check(PushMouseButton(false, window_id, 60.0F, 55.0F, SDL_BUTTON_RIGHT),
+        "RMB release queues");
+    (void)pump(ControlsInputMode::Gameplay);
+
+    // SetBindingProfile propagates profile.tuning into InputTuning().
+    InputBindingProfile tuned_profile = DefaultInputBindingProfile();
+    tuned_profile.tuning.mouse_sensitivity_percent = 50U;
+    tuned_profile.tuning.mouse_invert_y = false;
+    Check(input->SetBindingProfile(tuned_profile) &&
+              input->InputTuning() == tuned_profile.tuning,
+        "SetBindingProfile syncs embedded InputTuningProfile");
+    Check(input->SetInputTuning(InputTuningProfile{}), "restore default tuning");
+}
 } // namespace
 
 int main()
@@ -2341,6 +2547,7 @@ int main()
                 std::pair{SDL_GAMEPAD_BUTTON_EAST, ControlsCommand::Close},
                 std::pair{SDL_GAMEPAD_BUTTON_WEST, ControlsCommand::Clear},
                 std::pair{SDL_GAMEPAD_BUTTON_START, ControlsCommand::Save},
+                std::pair{SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, ControlsCommand::OtherPage},
             };
             (void)capture_pump(ControlsInputMode::Browsing);
             for (const auto& [button, command] : editor_buttons)
@@ -2373,7 +2580,7 @@ int main()
             }
             for (const auto button : {SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_GUIDE,
                      SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK,
-                     SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER})
+                     SDL_GAMEPAD_BUTTON_LEFT_SHOULDER})
             {
                 editor_button(secondary_id, button, true);
                 editor_button(secondary_id, button, false);
@@ -2788,6 +2995,7 @@ int main()
 
     CheckMovieBrowserInput(*platform, log, secondary_id, pointer_window_id);
     CheckCheckpointInput(*platform, log, secondary_id, pointer_window_id);
+    CheckExpandedKeysAndInputTuning(*platform, log, secondary_id, pointer_window_id);
 
     Check(SDL_GetGamepadFromID(secondary_id) == nullptr,
         "the input-service destructor closes its gamepad before platform teardown");

@@ -31,7 +31,7 @@ enum class CheckpointCommand { None, Open, Save, Load, Cancel };
 enum class ControlsCommand
 {
     None, Open, Close, Previous, Next, OtherColumn, OtherSlot, Capture, Clear, Save, Defaults,
-    Cancel, Bind, Unsupported, Movies, MoviePagePrevious, MoviePageNext,
+    Cancel, Bind, Unsupported, Movies, MoviePagePrevious, MoviePageNext, OtherPage,
 };
 
 // Value-owned, freely copyable/movable sample; no resource or thread affinity.
@@ -117,6 +117,15 @@ public:
     // invalid, if any two bound slots conflict, or if this service was moved from.
     [[nodiscard]] bool SetBindingProfile(
         const runtime::InputBindingProfile& profile) noexcept;
+
+    // [main thread] Validates and activates analog stick / mouse tuning settings
+    // (deadzone, sensitivity, Y-invert, stick swap). Fails closed without mutating
+    // live tuning if any range is out of bounds or this service was moved from.
+    [[nodiscard]] bool SetInputTuning(
+        const runtime::InputTuningProfile& tuning) noexcept;
+
+    // [main thread] Returns the currently active validated input tuning settings.
+    [[nodiscard]] const runtime::InputTuningProfile& InputTuning() const noexcept;
 
     // [main thread] Drain held inputs at the next pump before dispatching
     // fresh events, so camera controls cannot leak into resumed play.

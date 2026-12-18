@@ -68,15 +68,18 @@ priority. You can still save and load with F6 and F7.
 ## Change PC controls
 
 Select **Options** from the decoded title preview, or press F2 during offline
-`--3d-sandbox` DiagnosticPlay. Both open the same PC controls panel. F2 alone
-does nothing on the title. The editor stays unavailable during movies,
-capture/replay runs, fixed-step runs and multiplayer sessions. Gameplay or
-title animation pauses while the panel is open. Each of the 16 actions has
-two slots.
+DiagnosticPlay (both `--3d-sandbox` and non-sandbox mounted level scenes). Both
+open the same PC controls panel. F2 alone does nothing on the title. The editor
+stays unavailable during movies, capture/replay runs, fixed-step runs and
+multiplayer sessions. Gameplay or title animation pauses while the panel is
+open. All 22 actions have two slots across two pages (16 movement, combat and
+equipment actions on Page 1; 6 menu and system actions on Page 2: Confirm,
+Cancel/Back, Next Page, Prev Page, Wireframe and Pause/Quit).
 
 With a mouse, click an action name to select it. Click **Primary** or
-**Secondary** at the top to switch slots. Click the binding beside an
-action to start listening, then press the new key or mouse button.
+**Secondary** at the top to switch slots, or click **PAGE 1/2 [ ]** to switch
+pages. Click the binding beside an action to start listening, then press the
+new key or mouse button.
 The editor uses the **physical left button** for these clicks even if you
 remapped Fire. Moving the pointer highlights the item under it and leaves
 the selected action in place.
@@ -90,14 +93,15 @@ cancel. The Save and Clear buttons are hidden until listening ends.
 
 With a keyboard, use these shortcuts.
 
-- Up/Down selects an action. Left/Right switches columns at the same row.
+- Up/Down selects an action. Left/Right switches columns at the same row on Page 1.
+- `[` or `]` switches between Page 1 and Page 2.
 - Tab switches between primary and secondary slots on the selected action.
 - Enter listens for a key, mouse button or an enabled controller button or trigger.
-  While listening, Tab is a bindable key. Stick motion is ignored.
+  While listening, Tab and Delete are bindable keys. Stick motion is ignored.
 - Escape or F2 while listening cancels that capture and keeps the panel open.
-- Delete clears the selected slot in the draft.
+- Delete while browsing clears the selected slot in the draft.
 - F8 saves the draft and applies it immediately, keeping the panel open.
-- F9 restores defaults in the draft. F8 is required to apply that reset.
+- F9 restores default bindings and tuning in the draft. F8 is required to apply that reset.
 - Escape or F2 while browsing closes the panel and discards unsaved changes.
 
 With controller input enabled, the D-pad moves between actions and columns.
@@ -109,6 +113,7 @@ Use the face buttons according to their position on the controller.
 | South (bottom) | Start listening for a new binding |
 | West (left) | Clear the current slot in the draft |
 | East (right) | Close and discard unsaved changes |
+| Right shoulder (RB) | Switch between Page 1 and Page 2 |
 | Start | Save and apply the draft |
 
 When the panel is listening, release the button that started capture before
@@ -120,9 +125,29 @@ Clear or rebind that existing slot first. For example, to keep Space for Jump
 and add a controller shortcut, select Jump, press Tab to select Secondary,
 press Enter, press the controller's west face button, then press F8.
 Supported keyboard and mouse inputs include letters, digits, navigation and
-modifier keys, and five mouse buttons.
+editing keys (Arrows, Home, End, Insert, Delete, Page Up, Page Down, Space,
+Enter, Backspace, Tab), modifiers (Left/Right Shift, Left/Right Ctrl,
+Left/Right Alt, Caps Lock), punctuation (`-`, `=`, `[`, `]`, `\`, `;`, `'`,
+`,`, `.`, `/`, `` ` ``), Numpad keys (`0`–`9`, `.`, `+`, `-`, `*`, `/`), and
+five mouse buttons.
 Function keys and unsupported inputs cannot become bindings. F12 still captures
 a screenshot. A failed save preserves the active bindings and the editable draft.
+
+### Optional analog and mouse tuning (`input_bindings.cfg`)
+
+The `input_bindings.cfg` file (loaded from the default profile path or
+`--input-profile`) accepts six optional tuning keys alongside action bindings.
+Default values are omitted when saving. Invalid or out-of-range values reject
+the file fail-closed without changing active bindings.
+
+| Key | Allowed values | Default | Effect |
+| --- | --- | --- | --- |
+| `gamepad.deadzone_percent` | `0`–`50` | `20` | Radial stick deadzone percentage |
+| `gamepad.look_sensitivity_percent` | `25`–`400` | `100` | Look-stick scale percentage |
+| `gamepad.invert_y` | `true` / `false` | `false` | Inverts look-stick vertical axis |
+| `gamepad.swap_sticks` | `true` / `false` | `false` | Swaps movement and look sticks |
+| `mouse.sensitivity_percent` | `25`–`400` | `100` | Relative mouse look scale percentage |
+| `mouse.invert_y` | `true` / `false` | `false` | Inverts vertical mouse look delta |
 
 Outside the panel, F8/F9 cycle mounted levels, brackets select a briefing level,
 and F4 deploys it. F5 reloads a cooked package when one is active. F6/F7 save

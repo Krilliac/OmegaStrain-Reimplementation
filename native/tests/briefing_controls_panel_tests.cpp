@@ -34,6 +34,7 @@ using omega::app::BriefingSceneErrorCodeName;
 using omega::app::BuildMountedLevelBriefingScenes;
 using omega::app::DefaultProjectBriefingScenes;
 using omega::app::FormatBindingDisplayToken;
+using omega::app::FormatConflictMessage;
 using omega::app::InteractiveControlsEditor;
 using omega::app::kMaxBriefingScenes;
 using omega::persistence::SaveDatabase;
@@ -1431,6 +1432,162 @@ void TestInteractiveControlsEditorFilePersistenceAndSecurity()
 #endif
     }
 }
+
+void TestExpandedKeyDisplayTokensAndSlotRebinding()
+{
+    // 1. All 84 NeutralKeyCode display tokens are non-INVALID, unique, concise, and uppercase ASCII.
+    std::vector<std::string_view> labels;
+    labels.reserve(84U);
+    bool all_labels_valid = true;
+    for (std::uint16_t code = 1U; code <= 84U; ++code)
+    {
+        const std::string_view token = FormatBindingDisplayToken(
+            NeutralControlBinding::Key(static_cast<NeutralKeyCode>(code)));
+        if (token.empty() || token == "INVALID" || token.size() > 12U)
+            all_labels_valid = false;
+        for (const char ch : token)
+        {
+            const bool allowed =
+                (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ';
+            if (!allowed)
+                all_labels_valid = false;
+        }
+        labels.push_back(token);
+    }
+    std::sort(labels.begin(), labels.end());
+    const bool all_unique =
+        labels.size() == 84U && std::adjacent_find(labels.begin(), labels.end()) == labels.end();
+    Check(all_labels_valid && all_unique,
+        "all 84 NeutralKeyCode values have unique concise uppercase ASCII display tokens");
+    Check(FormatBindingDisplayToken(NeutralControlBinding::Key(NeutralKeyCode::RightShift)) ==
+                  "KEY RSHIFT" &&
+              FormatBindingDisplayToken(NeutralControlBinding::Key(NeutralKeyCode::Delete)) ==
+                  "KEY DEL" &&
+              FormatBindingDisplayToken(NeutralControlBinding::Key(NeutralKeyCode::Grave)) ==
+                  "KEY GRAVE" &&
+              FormatBindingDisplayToken(NeutralControlBinding::Key(NeutralKeyCode::Kp0)) ==
+                  "KEY KP0" &&
+              FormatBindingDisplayToken(NeutralControlBinding::Key(NeutralKeyCode::KpDivide)) ==
+                  "KEY KPDIV" &&
+              FormatBindingDisplayToken(NeutralControlBinding{
+                  .device = NeutralControlDevice::Keyboard, .code = 85U}) == "INVALID",
+        "spot-checked expanded PC key display tokens and out-of-range fallback match contract");
+
+    // 2. Slot selection, direct RebindSelected, ClearSelected, and FormatConflictMessage.
+    InteractiveControlsEditor editor;
+    Check(editor.selected_slot() == BindingSlot::Primary,
+        "InteractiveControlsEditor starts with Primary slot selected");
+    Check(!editor.SelectSlot(static_cast<BindingSlot>(99U)) &&
+              editor.selected_slot() == BindingSlot::Primary,
+        "SelectSlot rejects invalid BindingSlot value without mutating selection");
+    Check(editor.SelectSlot(BindingSlot::Secondary) &&
+              editor.selected_slot() == BindingSlot::Secondary,
+        "SelectSlot switches cleanly to Secondary slot");
+
+    // Bind an expanded PC key to MoveForward Secondary.
+    Check(editor.SelectAction(static_cast<std::size_t>(LogicalInputAction::MoveForward)),
+        "select MoveForward action");
+    const auto bound_sec =
+        editor.RebindSelected(NeutralControlBinding::Key(NeutralKeyCode::Kp8));
+    Check(bound_sec.has_value() &&
+              editor.profile().actions[0U].secondary ==
+                  NeutralControlBinding::Key(NeutralKeyCode::Kp8) &&
+              editor.dirty() && editor.status_label() == "MODIFIED" &&
+              DetectConflicts(editor.profile()).empty(),
+        "RebindSelected assigns expanded key to secondary slot and marks dirty");
+
+    // FormatConflictMessage formats both primary and secondary conflicts and fallback.
+    Check(FormatConflictMessage(
+              editor.profile(), NeutralControlBinding::Key(NeutralKeyCode::S)) ==
+              "IN USE BY MOVE BACK",
+        "FormatConflictMessage identifies primary action conflict");
+    Check(InteractiveControlsEditor::FormatConflictMessage(
+              editor.profile(), NeutralControlBinding::Key(NeutralKeyCode::Kp8)) ==
+              "IN USE BY SECONDARY MOVE FORWARD",
+        "InteractiveControlsEditor::FormatConflictMessage identifies secondary action conflict");
+    Check(FormatConflictMessage(
+              editor.profile(), NeutralControlBinding::Key(NeutralKeyCode::Home)) ==
+                  "BINDING UNAVAILABLE" &&
+              FormatConflictMessage(editor.profile(), NeutralControlBinding::Unbound()) ==
+                  "BINDING UNAVAILABLE" &&
+              FormatConflictMessage(editor.profile(),
+                  NeutralControlBinding{.device = NeutralControlDevice::Keyboard, .code = 999U}) ==
+                  "BINDING UNAVAILABLE",
+        "FormatConflictMessage returns BINDING UNAVAILABLE for unassigned, unbound, or invalid");
+
+    // RejectOnConflict preserves profile & dirty flag and publishes conflict status message.
+    Check(editor.LoadFromProfile(editor.profile()).has_value() && !editor.dirty(),
+        "reload valid profile to clear dirty before conflict check");
+    const InputBindingProfile before_conflict = editor.profile();
+    Check(editor.SelectAction(static_cast<std::size_t>(LogicalInputAction::Jump)) &&
+              editor.SelectSlot(BindingSlot::Primary),
+        "select Jump Primary for conflict test");
+    const auto conflict_primary = editor.RebindSelected(
+        NeutralControlBinding::Key(NeutralKeyCode::S), RebindConflictPolicy::RejectOnConflict);
+    Check(!conflict_primary &&
+              conflict_primary.error().code == InputBindingErrorCode::BindingConflict &&
+              editor.profile() == before_conflict && !editor.dirty() &&
+              editor.status_label() == "IN USE BY MOVE BACK",
+        "RebindSelected RejectOnConflict leaves profile clean and sets primary conflict message");
+
+    const auto conflict_secondary = editor.RebindSelected(
+        NeutralControlBinding::Key(NeutralKeyCode::Kp8), RebindConflictPolicy::RejectOnConflict);
+    Check(!conflict_secondary &&
+              conflict_secondary.error().code == InputBindingErrorCode::BindingConflict &&
+              editor.profile() == before_conflict && !editor.dirty() &&
+              editor.status_label() == "IN USE BY SECONDARY MOVE FORWARD",
+        "RebindSelected RejectOnConflict sets secondary conflict message");
+
+    // Invalid binding fails closed with BINDING UNAVAILABLE.
+    const auto invalid_bind = editor.RebindSelected(
+        NeutralControlBinding{.device = NeutralControlDevice::Keyboard, .code = 999U});
+    Check(!invalid_bind && invalid_bind.error().code == InputBindingErrorCode::InvalidControl &&
+              editor.profile() == before_conflict && !editor.dirty() &&
+              editor.status_label() == "BINDING UNAVAILABLE",
+        "RebindSelected rejects invalid control with BINDING UNAVAILABLE");
+
+    // SwapWithConflictingSlot and ClearConflictingSlot resolve conflicts cleanly.
+    const auto swapped = editor.RebindSelected(
+        NeutralControlBinding::Key(NeutralKeyCode::Kp8),
+        RebindConflictPolicy::SwapWithConflictingSlot);
+    Check(swapped.has_value() &&
+              editor.profile().actions[static_cast<std::size_t>(LogicalInputAction::Jump)].primary ==
+                  NeutralControlBinding::Key(NeutralKeyCode::Kp8) &&
+              editor.profile().actions[0U].secondary ==
+                  NeutralControlBinding::Key(NeutralKeyCode::Space) &&
+              editor.dirty() && editor.status_label() == "MODIFIED" &&
+              DetectConflicts(editor.profile()).empty(),
+        "RebindSelected SwapWithConflictingSlot swaps cleanly and stays conflict-free");
+
+    const auto cleared_conflict = editor.RebindSelected(
+        NeutralControlBinding::Key(NeutralKeyCode::Space),
+        RebindConflictPolicy::ClearConflictingSlot);
+    Check(cleared_conflict.has_value() &&
+              editor.profile().actions[static_cast<std::size_t>(LogicalInputAction::Jump)].primary ==
+                  NeutralControlBinding::Key(NeutralKeyCode::Space) &&
+              !editor.profile().actions[0U].secondary.IsBound() &&
+              DetectConflicts(editor.profile()).empty(),
+        "RebindSelected ClearConflictingSlot clears conflicting slot cleanly");
+
+    // ClearSelected clears Primary and Secondary slots with distinct status labels.
+    const auto clear_primary = editor.ClearSelected();
+    Check(clear_primary.has_value() &&
+              !editor.profile().actions[static_cast<std::size_t>(LogicalInputAction::Jump)]
+                   .primary.IsBound() &&
+              editor.status_label() == "PRIMARY CLEARED" && editor.dirty(),
+        "ClearSelected unbinds Primary slot and sets PRIMARY CLEARED");
+
+    Check(editor.SelectSlot(BindingSlot::Secondary), "switch to Secondary for ClearSelected");
+    Check(editor.RebindSelected(NeutralControlBinding::Key(NeutralKeyCode::RightAlt)).has_value(),
+        "bind RightAlt to Jump Secondary");
+    const auto clear_secondary = editor.ClearSelected();
+    Check(clear_secondary.has_value() &&
+              !editor.profile().actions[static_cast<std::size_t>(LogicalInputAction::Jump)]
+                   .secondary.IsBound() &&
+              editor.status_label() == "SECONDARY CLEARED" && editor.dirty() &&
+              DetectConflicts(editor.profile()).empty(),
+        "ClearSelected unbinds Secondary slot and sets SECONDARY CLEARED");
+}
 } // namespace
 
 int main()
@@ -1453,6 +1610,7 @@ int main()
     TestPcControlsHitInvalidCoordinates();
     TestPcControlsRaster();
     TestInteractiveControlsEditorCyclingAndReset();
+    TestExpandedKeyDisplayTokensAndSlotRebinding();
     TestInteractiveControlsEditorFilePersistenceAndSecurity();
 
     if (g_failures != 0)

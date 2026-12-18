@@ -646,6 +646,72 @@ std::string_view FormatBindingDisplayToken(const runtime::NeutralControlBinding 
             return "KEY 8";
         case runtime::NeutralKeyCode::Key9:
             return "KEY 9";
+        case runtime::NeutralKeyCode::RightShift:
+            return "KEY RSHIFT";
+        case runtime::NeutralKeyCode::RightCtrl:
+            return "KEY RCTRL";
+        case runtime::NeutralKeyCode::LeftAlt:
+            return "KEY LALT";
+        case runtime::NeutralKeyCode::RightAlt:
+            return "KEY RALT";
+        case runtime::NeutralKeyCode::Home:
+            return "KEY HOME";
+        case runtime::NeutralKeyCode::End:
+            return "KEY END";
+        case runtime::NeutralKeyCode::Insert:
+            return "KEY INS";
+        case runtime::NeutralKeyCode::Delete:
+            return "KEY DEL";
+        case runtime::NeutralKeyCode::Minus:
+            return "KEY MINUS";
+        case runtime::NeutralKeyCode::Equals:
+            return "KEY EQUAL";
+        case runtime::NeutralKeyCode::Comma:
+            return "KEY COMMA";
+        case runtime::NeutralKeyCode::Period:
+            return "KEY DOT";
+        case runtime::NeutralKeyCode::Slash:
+            return "KEY SLASH";
+        case runtime::NeutralKeyCode::Semicolon:
+            return "KEY SEMI";
+        case runtime::NeutralKeyCode::Apostrophe:
+            return "KEY QUOTE";
+        case runtime::NeutralKeyCode::Backslash:
+            return "KEY BSLSH";
+        case runtime::NeutralKeyCode::Grave:
+            return "KEY GRAVE";
+        case runtime::NeutralKeyCode::CapsLock:
+            return "KEY CAPS";
+        case runtime::NeutralKeyCode::Kp0:
+            return "KEY KP0";
+        case runtime::NeutralKeyCode::Kp1:
+            return "KEY KP1";
+        case runtime::NeutralKeyCode::Kp2:
+            return "KEY KP2";
+        case runtime::NeutralKeyCode::Kp3:
+            return "KEY KP3";
+        case runtime::NeutralKeyCode::Kp4:
+            return "KEY KP4";
+        case runtime::NeutralKeyCode::Kp5:
+            return "KEY KP5";
+        case runtime::NeutralKeyCode::Kp6:
+            return "KEY KP6";
+        case runtime::NeutralKeyCode::Kp7:
+            return "KEY KP7";
+        case runtime::NeutralKeyCode::Kp8:
+            return "KEY KP8";
+        case runtime::NeutralKeyCode::Kp9:
+            return "KEY KP9";
+        case runtime::NeutralKeyCode::KpPeriod:
+            return "KEY KPDOT";
+        case runtime::NeutralKeyCode::KpPlus:
+            return "KEY KPADD";
+        case runtime::NeutralKeyCode::KpMinus:
+            return "KEY KPSUB";
+        case runtime::NeutralKeyCode::KpMultiply:
+            return "KEY KPMUL";
+        case runtime::NeutralKeyCode::KpDivide:
+            return "KEY KPDIV";
         }
         return "INVALID";
     case runtime::NeutralControlDevice::MouseButton:
@@ -706,6 +772,35 @@ std::string_view FormatBindingDisplayToken(const runtime::NeutralControlBinding 
         return "INVALID";
     }
     return "INVALID";
+}
+
+std::string FormatConflictMessage(
+    const runtime::InputBindingProfile &profile, const runtime::NeutralControlBinding binding)
+{
+    if (!binding.IsBound() || !runtime::IsValidControlBinding(binding))
+        return "BINDING UNAVAILABLE";
+
+    for (std::size_t index = 0U; index < profile.actions.size(); ++index)
+    {
+        const runtime::ActionBindingPair &pair = profile.actions[index];
+        if (pair.primary != binding && pair.secondary != binding)
+            continue;
+        std::string message = pair.secondary == binding ? "IN USE BY SECONDARY " : "IN USE BY ";
+        const std::string_view action_name =
+            runtime::LogicalInputActionName(static_cast<runtime::LogicalInputAction>(index));
+        message.reserve(message.size() + action_name.size());
+        for (const char ch : action_name)
+        {
+            if (ch == '_')
+                message.push_back(' ');
+            else if (ch >= 'a' && ch <= 'z')
+                message.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                message.push_back(ch);
+        }
+        return message;
+    }
+    return "BINDING UNAVAILABLE";
 }
 
 std::expected<void, runtime::InputBindingError> InteractiveControlsEditor::LoadFromProfile(
@@ -772,6 +867,14 @@ bool InteractiveControlsEditor::SelectAction(const std::size_t index) noexcept
     return true;
 }
 
+bool InteractiveControlsEditor::SelectSlot(const runtime::BindingSlot slot) noexcept
+{
+    if (slot != runtime::BindingSlot::Primary && slot != runtime::BindingSlot::Secondary)
+        return false;
+    selected_slot_ = slot;
+    return true;
+}
+
 void InteractiveControlsEditor::CycleSelectedPrimaryBinding()
 {
     const runtime::LogicalInputAction action = selected_action();
@@ -803,6 +906,34 @@ void InteractiveControlsEditor::CycleSelectedPrimaryBinding()
     }
 }
 
+std::expected<void, runtime::InputBindingError> InteractiveControlsEditor::RebindSelected(
+    const runtime::NeutralControlBinding binding, const runtime::RebindConflictPolicy policy)
+{
+    const auto rebound =
+        runtime::RebindAction(profile_, selected_action(), selected_slot_, binding, policy);
+    if (!rebound)
+    {
+        if (rebound.error().code == runtime::InputBindingErrorCode::BindingConflict)
+            status_label_ = FormatConflictMessage(profile_, binding);
+        else
+            status_label_ = "BINDING UNAVAILABLE";
+        return std::unexpected(rebound.error());
+    }
+
+    dirty_ = true;
+    status_label_ = binding.IsBound()
+                        ? "MODIFIED"
+                        : (selected_slot_ == runtime::BindingSlot::Secondary ? "SECONDARY CLEARED"
+                                                                             : "PRIMARY CLEARED");
+    return {};
+}
+
+std::expected<void, runtime::InputBindingError> InteractiveControlsEditor::ClearSelected()
+{
+    return RebindSelected(
+        runtime::NeutralControlBinding::Unbound(), runtime::RebindConflictPolicy::RejectOnConflict);
+}
+
 void InteractiveControlsEditor::ResetToDefaults()
 {
     runtime::ResetToDefaults(profile_);
@@ -829,6 +960,12 @@ std::string_view InteractiveControlsEditor::FormatBindingDisplayToken(
     const runtime::NeutralControlBinding binding) noexcept
 {
     return omega::app::FormatBindingDisplayToken(binding);
+}
+
+std::string InteractiveControlsEditor::FormatConflictMessage(
+    const runtime::InputBindingProfile &profile, const runtime::NeutralControlBinding binding)
+{
+    return omega::app::FormatConflictMessage(profile, binding);
 }
 
 runtime::LogicalInputAction InteractiveControlsEditor::selected_action() const noexcept

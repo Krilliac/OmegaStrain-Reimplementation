@@ -147,6 +147,12 @@ private:
 [[nodiscard]] std::string_view FormatBindingDisplayToken(
     runtime::NeutralControlBinding binding) noexcept;
 
+// [any thread; reentrant] Formats an uppercase ASCII conflict status message for a control
+// binding already assigned inside `profile` (e.g. "IN USE BY MOVE BACK" or
+// "IN USE BY SECONDARY MOVE FORWARD"), or "BINDING UNAVAILABLE" when not found or invalid.
+[[nodiscard]] std::string FormatConflictMessage(
+    const runtime::InputBindingProfile &profile, runtime::NeutralControlBinding binding);
+
 // Owned UI/application session model for interactive input binding edits and
 // atomic file persistence. Externally serialized on the owning game/UI thread.
 class InteractiveControlsEditor final
@@ -172,13 +178,20 @@ public:
     void SelectNextAction() noexcept;
     void SelectPreviousAction() noexcept;
     [[nodiscard]] bool SelectAction(std::size_t index) noexcept;
+    [[nodiscard]] bool SelectSlot(runtime::BindingSlot slot) noexcept;
 
     void CycleSelectedPrimaryBinding();
+    [[nodiscard]] std::expected<void, runtime::InputBindingError> RebindSelected(
+        runtime::NeutralControlBinding binding,
+        runtime::RebindConflictPolicy policy = runtime::RebindConflictPolicy::RejectOnConflict);
+    [[nodiscard]] std::expected<void, runtime::InputBindingError> ClearSelected();
     void ResetToDefaults();
 
     [[nodiscard]] std::string FormatSelectedActionLine() const;
     [[nodiscard]] static std::string_view FormatBindingDisplayToken(
         runtime::NeutralControlBinding binding) noexcept;
+    [[nodiscard]] static std::string FormatConflictMessage(
+        const runtime::InputBindingProfile &profile, runtime::NeutralControlBinding binding);
 
     [[nodiscard]] const runtime::InputBindingProfile &profile() const noexcept
     {
@@ -189,6 +202,10 @@ public:
         return selected_action_index_;
     }
     [[nodiscard]] runtime::LogicalInputAction selected_action() const noexcept;
+    [[nodiscard]] runtime::BindingSlot selected_slot() const noexcept
+    {
+        return selected_slot_;
+    }
     [[nodiscard]] bool dirty() const noexcept
     {
         return dirty_;
@@ -201,6 +218,7 @@ public:
 private:
     runtime::InputBindingProfile profile_ = runtime::DefaultInputBindingProfile();
     std::size_t selected_action_index_ = 0U;
+    runtime::BindingSlot selected_slot_ = runtime::BindingSlot::Primary;
     bool dirty_ = false;
     std::string status_label_ = "READY";
 };

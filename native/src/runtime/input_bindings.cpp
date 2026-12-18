@@ -80,7 +80,7 @@ struct KeyToken final
     std::string_view name;
 };
 
-constexpr std::array<KeyToken, 51U> kKeyTokens{{
+constexpr std::array<KeyToken, 84U> kKeyTokens{{
     {NeutralKeyCode::W, "W"},
     {NeutralKeyCode::A, "A"},
     {NeutralKeyCode::S, "S"},
@@ -132,6 +132,39 @@ constexpr std::array<KeyToken, 51U> kKeyTokens{{
     {NeutralKeyCode::Key7, "Key7"},
     {NeutralKeyCode::Key8, "Key8"},
     {NeutralKeyCode::Key9, "Key9"},
+    {NeutralKeyCode::RightShift, "RightShift"},
+    {NeutralKeyCode::RightCtrl, "RightCtrl"},
+    {NeutralKeyCode::LeftAlt, "LeftAlt"},
+    {NeutralKeyCode::RightAlt, "RightAlt"},
+    {NeutralKeyCode::Home, "Home"},
+    {NeutralKeyCode::End, "End"},
+    {NeutralKeyCode::Insert, "Insert"},
+    {NeutralKeyCode::Delete, "Delete"},
+    {NeutralKeyCode::Minus, "Minus"},
+    {NeutralKeyCode::Equals, "Equals"},
+    {NeutralKeyCode::Comma, "Comma"},
+    {NeutralKeyCode::Period, "Period"},
+    {NeutralKeyCode::Slash, "Slash"},
+    {NeutralKeyCode::Semicolon, "Semicolon"},
+    {NeutralKeyCode::Apostrophe, "Apostrophe"},
+    {NeutralKeyCode::Backslash, "Backslash"},
+    {NeutralKeyCode::Grave, "Grave"},
+    {NeutralKeyCode::CapsLock, "CapsLock"},
+    {NeutralKeyCode::Kp0, "Kp0"},
+    {NeutralKeyCode::Kp1, "Kp1"},
+    {NeutralKeyCode::Kp2, "Kp2"},
+    {NeutralKeyCode::Kp3, "Kp3"},
+    {NeutralKeyCode::Kp4, "Kp4"},
+    {NeutralKeyCode::Kp5, "Kp5"},
+    {NeutralKeyCode::Kp6, "Kp6"},
+    {NeutralKeyCode::Kp7, "Kp7"},
+    {NeutralKeyCode::Kp8, "Kp8"},
+    {NeutralKeyCode::Kp9, "Kp9"},
+    {NeutralKeyCode::KpPeriod, "KpPeriod"},
+    {NeutralKeyCode::KpPlus, "KpPlus"},
+    {NeutralKeyCode::KpMinus, "KpMinus"},
+    {NeutralKeyCode::KpMultiply, "KpMultiply"},
+    {NeutralKeyCode::KpDivide, "KpDivide"},
 }};
 
 struct MouseToken final
@@ -291,6 +324,84 @@ constexpr std::array<GamepadToken, 16U> kGamepadTokens{{
     return std::unexpected(
         MakeError(InputBindingErrorCode::InvalidControl, "unknown control device"));
 }
+
+enum class TuningKey : std::uint8_t
+{
+    GamepadDeadzonePercent = 0U,
+    GamepadLookSensitivityPercent,
+    GamepadInvertY,
+    GamepadSwapSticks,
+    MouseSensitivityPercent,
+    MouseInvertY,
+};
+
+constexpr std::size_t kTuningKeyCount = 6U;
+
+struct TuningKeyToken final
+{
+    TuningKey key;
+    std::string_view name;
+};
+
+constexpr std::array<TuningKeyToken, kTuningKeyCount> kTuningKeyTokens{{
+    {TuningKey::GamepadDeadzonePercent, "gamepad.deadzone_percent"},
+    {TuningKey::GamepadLookSensitivityPercent, "gamepad.look_sensitivity_percent"},
+    {TuningKey::GamepadInvertY, "gamepad.invert_y"},
+    {TuningKey::GamepadSwapSticks, "gamepad.swap_sticks"},
+    {TuningKey::MouseSensitivityPercent, "mouse.sensitivity_percent"},
+    {TuningKey::MouseInvertY, "mouse.invert_y"},
+}};
+
+[[nodiscard]] std::optional<TuningKey> ParseTuningKey(const std::string_view key) noexcept
+{
+    for (const TuningKeyToken& entry : kTuningKeyTokens)
+    {
+        if (entry.name == key)
+            return entry.key;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<std::uint16_t> ParseBoundedPercent(const std::string_view value,
+    const std::uint16_t min_value, const std::uint16_t max_value) noexcept
+{
+    if (value.empty())
+        return std::nullopt;
+    if (value.front() == '0' && value.size() > 1U)
+        return std::nullopt;
+    std::uint32_t parsed = 0U;
+    for (const char ch : value)
+    {
+        if (ch < '0' || ch > '9')
+            return std::nullopt;
+        const std::uint32_t digit = static_cast<std::uint32_t>(ch - '0');
+        parsed = parsed * 10U + digit;
+        if (parsed > static_cast<std::uint32_t>(max_value))
+            return std::nullopt;
+    }
+    if (parsed < min_value || parsed > max_value)
+        return std::nullopt;
+    return static_cast<std::uint16_t>(parsed);
+}
+
+[[nodiscard]] std::optional<bool> ParseStrictBool(const std::string_view value) noexcept
+{
+    if (value == "true")
+        return true;
+    if (value == "false")
+        return false;
+    return std::nullopt;
+}
+
+[[nodiscard]] bool IsValidTuningProfile(const InputTuningProfile& tuning) noexcept
+{
+    static_assert(kMinGamepadDeadzonePercent == 0U);
+    return tuning.gamepad_deadzone_percent <= kMaxGamepadDeadzonePercent &&
+           tuning.gamepad_look_sensitivity_percent >= kMinSensitivityPercent &&
+           tuning.gamepad_look_sensitivity_percent <= kMaxSensitivityPercent &&
+           tuning.mouse_sensitivity_percent >= kMinSensitivityPercent &&
+           tuning.mouse_sensitivity_percent <= kMaxSensitivityPercent;
+}
 } // namespace
 
 std::string_view LogicalInputActionName(const LogicalInputAction action) noexcept
@@ -375,6 +486,8 @@ std::string_view InputBindingErrorCodeName(const InputBindingErrorCode code) noe
         return "unsafe-path";
     case InputBindingErrorCode::IoError:
         return "io-error";
+    case InputBindingErrorCode::InvalidSetting:
+        return "invalid-setting";
     }
     return "unknown";
 }
@@ -590,6 +703,44 @@ std::expected<std::string, InputBindingError> SerializeInputBindingProfile(
                 out.push_back('\n');
             }
         }
+        const InputTuningProfile default_tuning{};
+        if (profile.tuning.gamepad_deadzone_percent != default_tuning.gamepad_deadzone_percent)
+        {
+            out.append("gamepad.deadzone_percent=");
+            out.append(std::to_string(profile.tuning.gamepad_deadzone_percent));
+            out.push_back('\n');
+        }
+        if (profile.tuning.gamepad_look_sensitivity_percent !=
+            default_tuning.gamepad_look_sensitivity_percent)
+        {
+            out.append("gamepad.look_sensitivity_percent=");
+            out.append(std::to_string(profile.tuning.gamepad_look_sensitivity_percent));
+            out.push_back('\n');
+        }
+        if (profile.tuning.gamepad_invert_y != default_tuning.gamepad_invert_y)
+        {
+            out.append("gamepad.invert_y=");
+            out.append(profile.tuning.gamepad_invert_y ? "true" : "false");
+            out.push_back('\n');
+        }
+        if (profile.tuning.gamepad_swap_sticks != default_tuning.gamepad_swap_sticks)
+        {
+            out.append("gamepad.swap_sticks=");
+            out.append(profile.tuning.gamepad_swap_sticks ? "true" : "false");
+            out.push_back('\n');
+        }
+        if (profile.tuning.mouse_sensitivity_percent != default_tuning.mouse_sensitivity_percent)
+        {
+            out.append("mouse.sensitivity_percent=");
+            out.append(std::to_string(profile.tuning.mouse_sensitivity_percent));
+            out.push_back('\n');
+        }
+        if (profile.tuning.mouse_invert_y != default_tuning.mouse_invert_y)
+        {
+            out.append("mouse.invert_y=");
+            out.append(profile.tuning.mouse_invert_y ? "true" : "false");
+            out.push_back('\n');
+        }
         if (out.size() > kInputProfileMaximumTextBytes)
         {
             return std::unexpected(MakeError(InputBindingErrorCode::LimitExceeded,
@@ -624,6 +775,7 @@ std::expected<InputBindingProfile, InputBindingError> ParseInputBindingProfile(
 
     InputBindingProfile profile = DefaultInputBindingProfile();
     std::array<bool, kLogicalInputActionCount * 2U> seen_keys{};
+    std::array<bool, kTuningKeyCount> seen_tuning_keys{};
 
     std::size_t cursor = 0U;
     while (cursor < text.size())
@@ -651,6 +803,91 @@ std::expected<InputBindingProfile, InputBindingError> ParseInputBindingProfile(
         }
         const std::string_view key = line.substr(0U, eq);
         const std::string_view value = line.substr(eq + 1U);
+
+        if (const auto tuning_key = ParseTuningKey(key))
+        {
+            const std::size_t tuning_index = static_cast<std::size_t>(*tuning_key);
+            if (seen_tuning_keys[tuning_index])
+            {
+                return std::unexpected(MakeError(
+                    InputBindingErrorCode::DuplicateKey, "input profile contains duplicate key"));
+            }
+            seen_tuning_keys[tuning_index] = true;
+
+            switch (*tuning_key)
+            {
+            case TuningKey::GamepadDeadzonePercent:
+            {
+                const auto parsed = ParseBoundedPercent(
+                    value, kMinGamepadDeadzonePercent, kMaxGamepadDeadzonePercent);
+                if (!parsed)
+                {
+                    return std::unexpected(MakeError(InputBindingErrorCode::InvalidSetting,
+                        "gamepad.deadzone_percent must be an integer in [0, 50]"));
+                }
+                profile.tuning.gamepad_deadzone_percent = *parsed;
+                break;
+            }
+            case TuningKey::GamepadLookSensitivityPercent:
+            {
+                const auto parsed = ParseBoundedPercent(
+                    value, kMinSensitivityPercent, kMaxSensitivityPercent);
+                if (!parsed)
+                {
+                    return std::unexpected(MakeError(InputBindingErrorCode::InvalidSetting,
+                        "gamepad.look_sensitivity_percent must be an integer in [25, 400]"));
+                }
+                profile.tuning.gamepad_look_sensitivity_percent = *parsed;
+                break;
+            }
+            case TuningKey::GamepadInvertY:
+            {
+                const auto parsed = ParseStrictBool(value);
+                if (!parsed)
+                {
+                    return std::unexpected(MakeError(InputBindingErrorCode::InvalidSetting,
+                        "gamepad.invert_y must be 'true' or 'false'"));
+                }
+                profile.tuning.gamepad_invert_y = *parsed;
+                break;
+            }
+            case TuningKey::GamepadSwapSticks:
+            {
+                const auto parsed = ParseStrictBool(value);
+                if (!parsed)
+                {
+                    return std::unexpected(MakeError(InputBindingErrorCode::InvalidSetting,
+                        "gamepad.swap_sticks must be 'true' or 'false'"));
+                }
+                profile.tuning.gamepad_swap_sticks = *parsed;
+                break;
+            }
+            case TuningKey::MouseSensitivityPercent:
+            {
+                const auto parsed = ParseBoundedPercent(
+                    value, kMinSensitivityPercent, kMaxSensitivityPercent);
+                if (!parsed)
+                {
+                    return std::unexpected(MakeError(InputBindingErrorCode::InvalidSetting,
+                        "mouse.sensitivity_percent must be an integer in [25, 400]"));
+                }
+                profile.tuning.mouse_sensitivity_percent = *parsed;
+                break;
+            }
+            case TuningKey::MouseInvertY:
+            {
+                const auto parsed = ParseStrictBool(value);
+                if (!parsed)
+                {
+                    return std::unexpected(MakeError(InputBindingErrorCode::InvalidSetting,
+                        "mouse.invert_y must be 'true' or 'false'"));
+                }
+                profile.tuning.mouse_invert_y = *parsed;
+                break;
+            }
+            }
+            continue;
+        }
 
         const std::size_t dot = key.find('.');
         if (dot == std::string_view::npos || dot == 0U || dot + 1U >= key.size())
@@ -734,6 +971,12 @@ std::expected<InputBindingProfile, InputBindingError> ParseInputBindingProfile(
 std::expected<void, InputBindingError> ValidateInputBindingProfile(
     const InputBindingProfile& profile) noexcept
 {
+    if (!IsValidTuningProfile(profile.tuning))
+    {
+        return std::unexpected(MakeError(InputBindingErrorCode::InvalidSetting,
+            "input profile contains an out-of-range tuning setting"));
+    }
+
     for (std::size_t index = 0U; index < kLogicalInputActionCount; ++index)
     {
         if (!IsValidControlBinding(profile.actions[index].primary) ||

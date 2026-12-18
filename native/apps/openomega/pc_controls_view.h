@@ -22,7 +22,24 @@ inline constexpr std::array<runtime::LogicalInputAction, 16U> kPcControlsActions
     runtime::LogicalInputAction::SelectPrimary, runtime::LogicalInputAction::SelectSidearm,
 }};
 
-enum class PcControlRegion { None, Row, Binding, Slot, Clear, Save, Close, Movies };
+inline constexpr std::array<runtime::LogicalInputAction, 6U> kPcControlsPage2Actions{{
+    runtime::LogicalInputAction::Confirm, runtime::LogicalInputAction::CancelBack,
+    runtime::LogicalInputAction::NextPage, runtime::LogicalInputAction::PrevPage,
+    runtime::LogicalInputAction::ToggleWireframe, runtime::LogicalInputAction::PauseQuit,
+}};
+
+inline constexpr std::size_t kPcControlsPageCount = 2U;
+static_assert(kPcControlsActions.size() + kPcControlsPage2Actions.size() ==
+    runtime::kLogicalInputActionCount);
+
+[[nodiscard]] constexpr std::span<const runtime::LogicalInputAction>
+PcControlsActionsForPage(const std::size_t page) noexcept
+{
+    return page == 1U ? std::span<const runtime::LogicalInputAction>{kPcControlsPage2Actions}
+                      : std::span<const runtime::LogicalInputAction>{kPcControlsActions};
+}
+
+enum class PcControlRegion { None, Row, Binding, Slot, Clear, Save, Close, Movies, Page };
 
 struct PcControlHit final
 {
@@ -47,6 +64,7 @@ struct Rect final
 inline constexpr Rect kSlot{216U, 36U, 195U, 25U};
 inline constexpr Rect kMovies{216U, 12U, 195U, 20U};
 inline constexpr Rect kClose{430U, 34U, 186U, 28U};
+inline constexpr Rect kPage{516U, 78U, 100U, 20U};
 inline constexpr Rect kClear{444U, 374U, 80U, 24U};
 inline constexpr Rect kSave{532U, 374U, 84U, 24U};
 
@@ -73,6 +91,18 @@ inline constexpr std::array<std::string_view, 16U> kLabels{{
     "SPRINT", "CROUCH", "RELOAD", "COVER",
     "THROW", "MOUSE LOOK", "PRIMARY SLOT", "SIDEARM SLOT",
 }};
+inline constexpr std::array<std::string_view, 6U> kPage2Labels{{
+    "CONFIRM", "CANCEL / BACK", "NEXT PAGE", "PREV PAGE",
+    "WIREFRAME", "PAUSE / QUIT",
+}};
+static_assert(kPage2Labels.size() == kPcControlsPage2Actions.size());
+
+[[nodiscard]] constexpr std::span<const std::string_view> LabelsForPage(
+    const std::size_t page) noexcept
+{
+    return page == 1U ? std::span<const std::string_view>{kPage2Labels}
+                      : std::span<const std::string_view>{kLabels};
+}
 
 inline void Rectangle(const std::span<std::byte> pixels, const std::size_t x,
     const std::size_t y, const std::size_t width, const std::size_t height,
@@ -117,15 +147,17 @@ void Text(const std::span<std::byte> pixels, const std::string_view text,
 // Coordinates are already mapped through the same aspect-preserving blit as
 // the editor. Half-open tests reject padding, gaps and non-finite positions.
 [[nodiscard]] constexpr PcControlHit PcControlsHitAt(double x, double y,
-    const bool movies_available = false) noexcept
+    const bool movies_available = false, const std::size_t page = 0U) noexcept
 {
     using namespace pc_controls_detail;
     if (movies_available && kMovies.Contains(x, y)) return {PcControlRegion::Movies};
     if (kSlot.Contains(x, y)) return {PcControlRegion::Slot};
     if (kClose.Contains(x, y)) return {PcControlRegion::Close};
+    if (kPage.Contains(x, y)) return {PcControlRegion::Page};
     if (kClear.Contains(x, y)) return {PcControlRegion::Clear};
     if (kSave.Contains(x, y)) return {PcControlRegion::Save};
-    for (std::size_t i = 0; i < kPcControlsActions.size(); ++i)
+    const auto actions = PcControlsActionsForPage(page);
+    for (std::size_t i = 0; i < actions.size(); ++i)
     {
         const auto row = ActionRow(i);
         if (row.Contains(x, y))
@@ -145,7 +177,8 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     const runtime::InputBindingProfile& profile, const std::size_t selected,
     const bool capturing, const bool dirty, const std::string_view status, Glyph glyph,
     const bool secondary = false, const bool pad_enabled = false,
-    const PcControlHit hover = {}, const bool movies_available = false) noexcept
+    const PcControlHit hover = {}, const bool movies_available = false,
+    const std::size_t page = 0U) noexcept
 {
     using namespace pc_controls_detail;
     if (pixels.size() < kWidth * kHeight * 4U)
@@ -194,10 +227,24 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     Text(pixels, close_hint, kClose.x + (kClose.width - close_hint.size() * 12U) / 2U,
         kClose.y + 7U, kInk, 2U, 15U, glyph);
     Rectangle(pixels, 24U, 71U, 592U, 1U, {44U, 68U, 87U, 255U});
-    Text(pixels, "MOVEMENT AND AIM", 30U, 86U, kMuted, 1U, 25U, glyph);
-    Text(pixels, "ACTIONS AND EQUIPMENT", 338U, 86U, kMuted, 1U, 32U, glyph);
-    const auto active = std::min(selected, kPcControlsActions.size() - 1U);
-    for (std::size_t i = 0U; i < kPcControlsActions.size(); ++i)
+    const bool page2 = page == 1U;
+    if (page2)
+    {
+        Text(pixels, "MENU AND SYSTEM", 30U, 86U, kMuted, 1U, 25U, glyph);
+    }
+    else
+    {
+        Text(pixels, "MOVEMENT AND AIM", 30U, 86U, kMuted, 1U, 25U, glyph);
+        Text(pixels, "ACTIONS AND EQUIPMENT", 338U, 86U, kMuted, 1U, 32U, glyph);
+    }
+    if (!capturing)
+        button(kPage, PcControlRegion::Page, {22U, 40U, 55U, 255U});
+    Text(pixels, page2 ? "PAGE 2/2 [ ]" : "PAGE 1/2 [ ]",
+        530U, 85U, capturing ? kMuted : kIce, 1U, 12U, glyph);
+    const auto actions = PcControlsActionsForPage(page);
+    const auto labels = LabelsForPage(page);
+    const auto active = std::min(selected, actions.size() - 1U);
+    for (std::size_t i = 0U; i < actions.size(); ++i)
     {
         const auto row = ActionRow(i);
         const auto x = row.x;
@@ -214,12 +261,12 @@ void RasterizePcControls(const std::span<std::byte> pixels,
             Rectangle(pixels, x + 3U, y, 281U, 1U, {55U, 89U, 108U, 255U});
             Rectangle(pixels, x + 3U, y + 27U, 281U, 1U, {55U, 89U, 108U, 255U});
         }
-        Text(pixels, kLabels[i], x + 13U, y + 7U, focused || hovered ? kInk : kMuted,
+        Text(pixels, labels[i], x + 13U, y + 7U, focused || hovered ? kInk : kMuted,
             2U, 13U, glyph);
         fill(Keycap(row), focused && capturing ? Color{79U, 59U, 35U, 255U} :
             hovered && hover.region == PcControlRegion::Binding ?
                 Color{44U, 84U, 104U, 255U} : Color{22U, 40U, 55U, 255U});
-        const auto& pair = profile.actions[static_cast<std::size_t>(kPcControlsActions[i])];
+        const auto& pair = profile.actions[static_cast<std::size_t>(actions[i])];
         // Existing GP SOUTH / GP LT / GP RIGHT tokens fit the keycap at 2x.
         // Keep their device marker visible when browsing controller bindings.
         auto token = FormatBindingDisplayToken(secondary ? pair.secondary : pair.primary);

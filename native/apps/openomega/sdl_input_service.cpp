@@ -93,9 +93,22 @@ constexpr std::array kCheckpointKeys{
     return (slot_index % 2U) == 0U ? pair.primary : pair.secondary;
 }
 
+[[nodiscard]] bool IsValidInputTuning(
+    const runtime::InputTuningProfile& tuning) noexcept
+{
+    static_assert(runtime::kMinGamepadDeadzonePercent == 0U);
+    return tuning.gamepad_deadzone_percent <= runtime::kMaxGamepadDeadzonePercent &&
+           tuning.gamepad_look_sensitivity_percent >= runtime::kMinSensitivityPercent &&
+           tuning.gamepad_look_sensitivity_percent <= runtime::kMaxSensitivityPercent &&
+           tuning.mouse_sensitivity_percent >= runtime::kMinSensitivityPercent &&
+           tuning.mouse_sensitivity_percent <= runtime::kMaxSensitivityPercent;
+}
+
 [[nodiscard]] bool IsValidBindingProfile(
     const runtime::InputBindingProfile& profile) noexcept
 {
+    if (!IsValidInputTuning(profile.tuning))
+        return false;
     constexpr std::size_t kTotalSlots = runtime::kLogicalInputActionCount * 2U;
     for (std::size_t first = 0U; first < kTotalSlots; ++first)
     {
@@ -223,6 +236,72 @@ constexpr std::array kCheckpointKeys{
         return runtime::NeutralKeyCode::Key8;
     case static_cast<std::uint16_t>(SDL_SCANCODE_9):
         return runtime::NeutralKeyCode::Key9;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_RSHIFT):
+        return runtime::NeutralKeyCode::RightShift;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_RCTRL):
+        return runtime::NeutralKeyCode::RightCtrl;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_LALT):
+        return runtime::NeutralKeyCode::LeftAlt;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_RALT):
+        return runtime::NeutralKeyCode::RightAlt;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_HOME):
+        return runtime::NeutralKeyCode::Home;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_END):
+        return runtime::NeutralKeyCode::End;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_INSERT):
+        return runtime::NeutralKeyCode::Insert;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_DELETE):
+        return runtime::NeutralKeyCode::Delete;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_MINUS):
+        return runtime::NeutralKeyCode::Minus;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_EQUALS):
+        return runtime::NeutralKeyCode::Equals;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_COMMA):
+        return runtime::NeutralKeyCode::Comma;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_PERIOD):
+        return runtime::NeutralKeyCode::Period;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_SLASH):
+        return runtime::NeutralKeyCode::Slash;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_SEMICOLON):
+        return runtime::NeutralKeyCode::Semicolon;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_APOSTROPHE):
+        return runtime::NeutralKeyCode::Apostrophe;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_BACKSLASH):
+        return runtime::NeutralKeyCode::Backslash;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_GRAVE):
+        return runtime::NeutralKeyCode::Grave;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_CAPSLOCK):
+        return runtime::NeutralKeyCode::CapsLock;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_0):
+        return runtime::NeutralKeyCode::Kp0;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_1):
+        return runtime::NeutralKeyCode::Kp1;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_2):
+        return runtime::NeutralKeyCode::Kp2;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_3):
+        return runtime::NeutralKeyCode::Kp3;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_4):
+        return runtime::NeutralKeyCode::Kp4;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_5):
+        return runtime::NeutralKeyCode::Kp5;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_6):
+        return runtime::NeutralKeyCode::Kp6;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_7):
+        return runtime::NeutralKeyCode::Kp7;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_8):
+        return runtime::NeutralKeyCode::Kp8;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_9):
+        return runtime::NeutralKeyCode::Kp9;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_PERIOD):
+        return runtime::NeutralKeyCode::KpPeriod;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_PLUS):
+        return runtime::NeutralKeyCode::KpPlus;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_MINUS):
+        return runtime::NeutralKeyCode::KpMinus;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_MULTIPLY):
+        return runtime::NeutralKeyCode::KpMultiply;
+    case static_cast<std::uint16_t>(SDL_SCANCODE_KP_DIVIDE):
+        return runtime::NeutralKeyCode::KpDivide;
     default:
         return std::nullopt;
     }
@@ -337,6 +416,72 @@ constexpr std::array kCheckpointKeys{
         return static_cast<std::uint16_t>(SDL_SCANCODE_8);
     case runtime::NeutralKeyCode::Key9:
         return static_cast<std::uint16_t>(SDL_SCANCODE_9);
+    case runtime::NeutralKeyCode::RightShift:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_RSHIFT);
+    case runtime::NeutralKeyCode::RightCtrl:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_RCTRL);
+    case runtime::NeutralKeyCode::LeftAlt:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_LALT);
+    case runtime::NeutralKeyCode::RightAlt:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_RALT);
+    case runtime::NeutralKeyCode::Home:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_HOME);
+    case runtime::NeutralKeyCode::End:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_END);
+    case runtime::NeutralKeyCode::Insert:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_INSERT);
+    case runtime::NeutralKeyCode::Delete:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_DELETE);
+    case runtime::NeutralKeyCode::Minus:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_MINUS);
+    case runtime::NeutralKeyCode::Equals:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_EQUALS);
+    case runtime::NeutralKeyCode::Comma:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_COMMA);
+    case runtime::NeutralKeyCode::Period:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_PERIOD);
+    case runtime::NeutralKeyCode::Slash:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_SLASH);
+    case runtime::NeutralKeyCode::Semicolon:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_SEMICOLON);
+    case runtime::NeutralKeyCode::Apostrophe:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_APOSTROPHE);
+    case runtime::NeutralKeyCode::Backslash:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_BACKSLASH);
+    case runtime::NeutralKeyCode::Grave:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_GRAVE);
+    case runtime::NeutralKeyCode::CapsLock:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_CAPSLOCK);
+    case runtime::NeutralKeyCode::Kp0:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_0);
+    case runtime::NeutralKeyCode::Kp1:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_1);
+    case runtime::NeutralKeyCode::Kp2:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_2);
+    case runtime::NeutralKeyCode::Kp3:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_3);
+    case runtime::NeutralKeyCode::Kp4:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_4);
+    case runtime::NeutralKeyCode::Kp5:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_5);
+    case runtime::NeutralKeyCode::Kp6:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_6);
+    case runtime::NeutralKeyCode::Kp7:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_7);
+    case runtime::NeutralKeyCode::Kp8:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_8);
+    case runtime::NeutralKeyCode::Kp9:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_9);
+    case runtime::NeutralKeyCode::KpPeriod:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_PERIOD);
+    case runtime::NeutralKeyCode::KpPlus:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_PLUS);
+    case runtime::NeutralKeyCode::KpMinus:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_MINUS);
+    case runtime::NeutralKeyCode::KpMultiply:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_MULTIPLY);
+    case runtime::NeutralKeyCode::KpDivide:
+        return static_cast<std::uint16_t>(SDL_SCANCODE_KP_DIVIDE);
     }
     return std::nullopt;
 }
@@ -784,8 +929,9 @@ struct SdlInputService::Impl
         const float x = sticks[offset];
         const float y = sticks[offset + 1U];
         const float length = std::hypot(x, y);
-        constexpr float dead_zone = 0.20F;
-        if (length <= dead_zone)
+        const float dead_zone =
+            static_cast<float>(input_tuning.gamepad_deadzone_percent) * 0.01F;
+        if (length <= dead_zone || !(length > 0.0F))
             return {};
         const float gain = (std::min(length, 1.0F) - dead_zone) /
                            ((1.0F - dead_zone) * length);
@@ -889,6 +1035,7 @@ struct SdlInputService::Impl
     SDL_Gamepad* gamepad = nullptr;
     SDL_JoystickID gamepad_id = 0;
     runtime::InputBindingProfile binding_profile = DefaultProfile();
+    runtime::InputTuningProfile input_tuning = DefaultProfile().tuning;
     bool uses_default_profile = true;
     bool pending_control_reset = false;
     bool right_mouse_down = false;
@@ -928,15 +1075,34 @@ bool SdlInputService::SetBindingProfile(
 {
     if (!impl_ || !IsValidBindingProfile(profile))
         return false;
-    if (profile != impl_->binding_profile)
+    impl_->input_tuning = profile.tuning;
+    impl_->binding_profile.tuning = profile.tuning;
+    if (profile.actions != impl_->binding_profile.actions)
     {
         impl_->ClearMappedControls();
         impl_->ClearStickSamples();
-        impl_->binding_profile = profile;
-        impl_->uses_default_profile = (profile == DefaultProfile());
+        impl_->binding_profile.actions = profile.actions;
+        impl_->uses_default_profile = (profile.actions == DefaultProfile().actions);
         impl_->pending_control_reset = true;
     }
     return true;
+}
+
+bool SdlInputService::SetInputTuning(
+    const runtime::InputTuningProfile& tuning) noexcept
+{
+    if (!impl_ || !IsValidInputTuning(tuning))
+        return false;
+    impl_->input_tuning = tuning;
+    impl_->binding_profile.tuning = tuning;
+    return true;
+}
+
+const runtime::InputTuningProfile& SdlInputService::InputTuning() const noexcept
+{
+    if (!impl_)
+        return DefaultProfile().tuning;
+    return impl_->input_tuning;
 }
 
 void SdlInputService::RequestControlReset() noexcept
@@ -1316,6 +1482,10 @@ InputPumpResult SdlInputService::PumpEvents(
                 case SDL_SCANCODE_TAB: result.controls_command = ControlsCommand::OtherSlot; break;
                 case SDL_SCANCODE_RETURN: result.controls_command = ControlsCommand::Capture; break;
                 case SDL_SCANCODE_DELETE: result.controls_command = ControlsCommand::Clear; break;
+                case SDL_SCANCODE_LEFTBRACKET:
+                case SDL_SCANCODE_RIGHTBRACKET:
+                    result.controls_command = ControlsCommand::OtherPage;
+                    break;
                 case SDL_SCANCODE_F8: result.controls_command = ControlsCommand::Save; break;
                 case SDL_SCANCODE_F9: result.controls_command = ControlsCommand::Defaults; break;
                 default: break;
@@ -1353,6 +1523,9 @@ InputPumpResult SdlInputService::PumpEvents(
                     break;
                 case SDL_GAMEPAD_BUTTON_WEST:
                     result.controls_command = ControlsCommand::Clear;
+                    break;
+                case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER:
+                    result.controls_command = ControlsCommand::OtherPage;
                     break;
                 case SDL_GAMEPAD_BUTTON_START:
                     result.controls_command = ControlsCommand::Save;
@@ -1517,15 +1690,29 @@ InputPumpResult SdlInputService::PumpEvents(
             }
             impl_->Deliver(input, pending[i]);
         }
+        const float mouse_scale =
+            static_cast<float>(impl_->input_tuning.mouse_sensitivity_percent) * 0.01F;
+        result.mouse_delta_x *= mouse_scale;
+        if (result.mouse_delta_y != 0.0F)
+        {
+            result.mouse_delta_y *= mouse_scale *
+                (impl_->input_tuning.mouse_invert_y ? -1.0F : 1.0F);
+        }
     }
     if (!suppress && mode == ControlsInputMode::Gameplay)
     {
-        const auto move = impl_->Stick(0U);
-        const auto look = impl_->Stick(2U);
+        const std::size_t move_offset = impl_->input_tuning.gamepad_swap_sticks ? 2U : 0U;
+        const std::size_t look_offset = impl_->input_tuning.gamepad_swap_sticks ? 0U : 2U;
+        const auto move = impl_->Stick(move_offset);
+        const auto look = impl_->Stick(look_offset);
+        const float look_scale =
+            static_cast<float>(impl_->input_tuning.gamepad_look_sensitivity_percent) * 0.01F;
         result.move_x = move[0U];
         result.move_y = move[1U];
-        result.look_x = look[0U];
-        result.look_y = look[1U];
+        result.look_x = look[0U] * look_scale;
+        result.look_y = look[1U] == 0.0F
+            ? 0.0F
+            : look[1U] * look_scale * (impl_->input_tuning.gamepad_invert_y ? -1.0F : 1.0F);
     }
     result.right_mouse_held = impl_->right_mouse_down;
     return result;

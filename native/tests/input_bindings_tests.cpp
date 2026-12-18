@@ -1,5 +1,6 @@
 #include "omega/runtime/input_bindings.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace
 {
@@ -577,6 +579,284 @@ void TestFilePersistenceRoundTripAndSecurity()
 
     std::filesystem::remove_all(work_dir, ec);
 }
+
+void TestExpandedPcKeysAndInputTuning()
+{
+    using omega::runtime::InputTuningProfile;
+    using omega::runtime::kDefaultGamepadDeadzonePercent;
+    using omega::runtime::kDefaultSensitivityPercent;
+    using omega::runtime::kMaxGamepadDeadzonePercent;
+    using omega::runtime::kMaxSensitivityPercent;
+    using omega::runtime::kMinGamepadDeadzonePercent;
+    using omega::runtime::kMinSensitivityPercent;
+
+    static_assert(static_cast<unsigned>(NeutralKeyCode::Key9) == 51U);
+    static_assert(static_cast<unsigned>(NeutralKeyCode::RightShift) == 52U);
+    static_assert(static_cast<unsigned>(NeutralKeyCode::KpDivide) == 84U);
+
+    // 1. All 33 newly appended non-Fn PC keys serialize, parse, validate, and stay unique.
+    constexpr std::array<std::string_view, 33U> new_tokens{{
+        "RightShift", "RightCtrl", "LeftAlt", "RightAlt", "Home", "End", "Insert", "Delete",
+        "Minus", "Equals", "Comma", "Period", "Slash", "Semicolon", "Apostrophe", "Backslash",
+        "Grave", "CapsLock", "Kp0", "Kp1", "Kp2", "Kp3", "Kp4", "Kp5", "Kp6", "Kp7", "Kp8", "Kp9",
+        "KpPeriod", "KpPlus", "KpMinus", "KpMultiply", "KpDivide",
+    }};
+    for (std::size_t i = 0U; i < new_tokens.size(); ++i)
+    {
+        const auto key = static_cast<NeutralKeyCode>(
+            static_cast<std::uint16_t>(NeutralKeyCode::RightShift) + static_cast<std::uint16_t>(i));
+        const auto binding = NeutralControlBinding::Key(key);
+        Check(IsValidControlBinding(binding), "each newly appended PC key is valid");
+
+        InputBindingProfile profile{};
+        profile.actions[0U].primary = binding;
+        const auto text = SerializeInputBindingProfile(profile);
+        Check(text &&
+                  text->find("move_forward.primary=key:" + std::string(new_tokens[i]) + "\n") == 0U,
+            "each newly appended PC key serializes with its exact pre-frozen token");
+        if (text)
+        {
+            const auto loaded = ParseInputBindingProfile(*text);
+            Check(loaded && *loaded == profile,
+                "each newly appended PC key round-trips identically through parser");
+        }
+    }
+
+    // All 84 key codes have distinct serialized tokens, and F1..F11 remain excluded.
+    std::vector<std::string> seen_tokens;
+    seen_tokens.reserve(84U);
+    bool all_84_valid = true;
+    for (std::uint16_t code = 1U; code <= 84U; ++code)
+    {
+        const auto binding = NeutralControlBinding::Key(static_cast<NeutralKeyCode>(code));
+        if (!IsValidControlBinding(binding))
+        {
+            all_84_valid = false;
+            continue;
+        }
+        InputBindingProfile profile{};
+        profile.actions[0U].primary = binding;
+        const auto text = SerializeInputBindingProfile(profile);
+        if (!text)
+        {
+            all_84_valid = false;
+            continue;
+        }
+        const std::size_t nl = text->find('\n');
+        seen_tokens.push_back(text->substr(0U, nl));
+    }
+    std::sort(seen_tokens.begin(), seen_tokens.end());
+    const bool all_unique =
+        seen_tokens.size() == 84U &&
+        std::adjacent_find(seen_tokens.begin(), seen_tokens.end()) == seen_tokens.end();
+    Check(all_84_valid && all_unique,
+        "all 84 NeutralKeyCode values are valid and produce unique serialized tokens");
+    Check(!IsValidControlBinding(NeutralControlBinding{
+              .device = NeutralControlDevice::Keyboard, .code = 85U}),
+        "key code immediately past KpDivide fails validation");
+    for (const std::string_view fn_line :
+        {"move_forward.primary=key:F1\n", "move_forward.primary=key:F11\n"})
+    {
+        const auto rejected = ParseInputBindingProfile(fn_line);
+        Check(!rejected && rejected.error().code == InputBindingErrorCode::InvalidToken,
+            "function keys F1..F11 remain excluded from NeutralKeyCode");
+    }
+
+    // 2. InputTuningProfile defaults and byte-identical default serialization.
+    const InputBindingProfile defaults = DefaultInputBindingProfile();
+    Check(defaults.tuning.gamepad_deadzone_percent == kDefaultGamepadDeadzonePercent &&
+              defaults.tuning.gamepad_deadzone_percent == 20U &&
+              defaults.tuning.gamepad_look_sensitivity_percent == kDefaultSensitivityPercent &&
+              defaults.tuning.gamepad_look_sensitivity_percent == 100U &&
+              !defaults.tuning.gamepad_invert_y && !defaults.tuning.gamepad_swap_sticks &&
+              defaults.tuning.mouse_sensitivity_percent == kDefaultSensitivityPercent &&
+              defaults.tuning.mouse_sensitivity_percent == 100U &&
+              !defaults.tuning.mouse_invert_y,
+        "InputTuningProfile defaults match pre-frozen contract");
+
+    const auto default_text = SerializeInputBindingProfile(defaults);
+    Check(default_text.has_value() &&
+              default_text->find("gamepad.") == std::string::npos &&
+              default_text->find("mouse.") == std::string::npos,
+        "default profile omits all tuning lines for byte-identical compatibility");
+
+    // 3. Non-default tuning values serialize, round-trip, and reset cleanly.
+    InputBindingProfile tuned = defaults;
+    tuned.tuning.gamepad_deadzone_percent = kMinGamepadDeadzonePercent;
+    tuned.tuning.gamepad_look_sensitivity_percent = kMaxSensitivityPercent;
+    tuned.tuning.gamepad_invert_y = true;
+    tuned.tuning.gamepad_swap_sticks = true;
+    tuned.tuning.mouse_sensitivity_percent = kMinSensitivityPercent;
+    tuned.tuning.mouse_invert_y = true;
+
+    const auto tuned_text = SerializeInputBindingProfile(tuned);
+    Check(tuned_text.has_value(), "non-default tuning profile serializes");
+    if (tuned_text)
+    {
+        Check(tuned_text->find("gamepad.deadzone_percent=0\n") != std::string::npos &&
+                  tuned_text->find("gamepad.look_sensitivity_percent=400\n") != std::string::npos &&
+                  tuned_text->find("gamepad.invert_y=true\n") != std::string::npos &&
+                  tuned_text->find("gamepad.swap_sticks=true\n") != std::string::npos &&
+                  tuned_text->find("mouse.sensitivity_percent=25\n") != std::string::npos &&
+                  tuned_text->find("mouse.invert_y=true\n") != std::string::npos,
+            "serializer emits all six non-default tuning keys");
+        const auto parsed = ParseInputBindingProfile(*tuned_text);
+        Check(parsed.has_value() && *parsed == tuned,
+            "non-default tuning profile round-trips identically");
+    }
+
+    // Upper boundary on deadzone + explicit default values parse cleanly and omit defaults on save.
+    const auto explicit_defaults = ParseInputBindingProfile(
+        "gamepad.deadzone_percent=20\n"
+        "gamepad.look_sensitivity_percent=100\n"
+        "gamepad.invert_y=false\n"
+        "gamepad.swap_sticks=false\n"
+        "mouse.sensitivity_percent=100\n"
+        "mouse.invert_y=false\n");
+    Check(explicit_defaults.has_value() && *explicit_defaults == defaults,
+        "explicit default tuning lines parse to exact default profile");
+
+    const auto max_deadzone = ParseInputBindingProfile("gamepad.deadzone_percent=50\n");
+    Check(max_deadzone.has_value() &&
+              max_deadzone->tuning.gamepad_deadzone_percent == kMaxGamepadDeadzonePercent,
+        "deadzone upper bound 50 is accepted");
+
+    ResetToDefaults(tuned);
+    Check(tuned == defaults && tuned.tuning == InputTuningProfile{},
+        "ResetToDefaults resets tuning settings alongside bindings");
+
+    // 4. Error code name, out-of-range, invalid-bool, duplicate, and unknown-key rejections.
+    Check(InputBindingErrorCodeName(InputBindingErrorCode::InvalidSetting) == "invalid-setting",
+        "InvalidSetting error code name is stable");
+
+    for (const std::string_view bad_setting : {
+             "gamepad.deadzone_percent=-1\n",
+             "gamepad.deadzone_percent=+20\n",
+             "gamepad.deadzone_percent=020\n",
+             "gamepad.deadzone_percent=51\n",
+             "gamepad.deadzone_percent=99999999999\n",
+             "gamepad.deadzone_percent=abc\n",
+             "gamepad.look_sensitivity_percent=0\n",
+             "gamepad.look_sensitivity_percent=24\n",
+             "gamepad.look_sensitivity_percent=401\n",
+             "gamepad.look_sensitivity_percent=0100\n",
+             "mouse.sensitivity_percent=0\n",
+             "mouse.sensitivity_percent=24\n",
+             "mouse.sensitivity_percent=401\n",
+             "mouse.sensitivity_percent=fast\n",
+             "gamepad.invert_y=1\n",
+             "gamepad.invert_y=True\n",
+             "gamepad.swap_sticks=yes\n",
+             "mouse.invert_y=0\n",
+             "mouse.invert_y=FALSE\n",
+         })
+    {
+        const auto res = ParseInputBindingProfile(bad_setting);
+        Check(!res && res.error().code == InputBindingErrorCode::InvalidSetting,
+            "invalid tuning value or range is rejected with InvalidSetting");
+    }
+
+    for (const std::string_view dup_setting : {
+             "gamepad.deadzone_percent=10\ngamepad.deadzone_percent=15\n",
+             "gamepad.look_sensitivity_percent=100\ngamepad.look_sensitivity_percent=120\n",
+             "gamepad.invert_y=true\ngamepad.invert_y=false\n",
+             "gamepad.swap_sticks=false\ngamepad.swap_sticks=true\n",
+             "mouse.sensitivity_percent=100\nmouse.sensitivity_percent=150\n",
+             "mouse.invert_y=true\nmouse.invert_y=true\n",
+         })
+    {
+        const auto res = ParseInputBindingProfile(dup_setting);
+        Check(!res && res.error().code == InputBindingErrorCode::DuplicateKey,
+            "duplicate tuning key is rejected with DuplicateKey");
+    }
+
+    for (const std::string_view unknown_tuning : {
+             "gamepad.unknown=true\n",
+             "mouse.acceleration=100\n",
+         })
+    {
+        const auto res = ParseInputBindingProfile(unknown_tuning);
+        Check(!res && res.error().code == InputBindingErrorCode::UnknownKey,
+            "unknown gamepad/mouse setting key is rejected with UnknownKey");
+    }
+
+    // 5. ValidateInputBindingProfile & SerializeInputBindingProfile reject out-of-range tuning.
+    {
+        InputBindingProfile bad_deadzone = defaults;
+        bad_deadzone.tuning.gamepad_deadzone_percent = 51U;
+        const auto valid = ValidateInputBindingProfile(bad_deadzone);
+        const auto ser = SerializeInputBindingProfile(bad_deadzone);
+        Check(!valid && valid.error().code == InputBindingErrorCode::InvalidSetting && !ser &&
+                  ser.error().code == InputBindingErrorCode::InvalidSetting,
+            "out-of-range deadzone fails ValidateInputBindingProfile and Serialize");
+    }
+    {
+        InputBindingProfile bad_pad_sens = defaults;
+        bad_pad_sens.tuning.gamepad_look_sensitivity_percent = 24U;
+        const auto valid = ValidateInputBindingProfile(bad_pad_sens);
+        Check(!valid && valid.error().code == InputBindingErrorCode::InvalidSetting,
+            "below-minimum gamepad sensitivity fails ValidateInputBindingProfile");
+    }
+    {
+        InputBindingProfile bad_mouse_sens = defaults;
+        bad_mouse_sens.tuning.mouse_sensitivity_percent = 401U;
+        const auto valid = ValidateInputBindingProfile(bad_mouse_sens);
+        Check(!valid && valid.error().code == InputBindingErrorCode::InvalidSetting,
+            "above-maximum mouse sensitivity fails ValidateInputBindingProfile");
+    }
+
+    // 6. Legacy migration + tuning keys coexist cleanly.
+    const auto legacy_with_tuning = ParseInputBindingProfile(
+        "move_forward.primary=key:Space\n"
+        "gamepad.deadzone_percent=15\n"
+        "mouse.invert_y=true\n");
+    Check(legacy_with_tuning.has_value() &&
+              legacy_with_tuning->actions[0U].primary ==
+                  NeutralControlBinding::Key(NeutralKeyCode::Space) &&
+              !legacy_with_tuning->actions[static_cast<std::size_t>(LogicalInputAction::Jump)]
+                   .primary.IsBound() &&
+              legacy_with_tuning->tuning.gamepad_deadzone_percent == 15U &&
+              legacy_with_tuning->tuning.mouse_invert_y,
+        "legacy profiles with tuning keys keep legacy conflict migration and apply tuning");
+
+    // 7. File persistence round-trip with tuning + expanded key + fail-closed invalid tuning.
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega_input_tuning_io_test_" + std::to_string(stamp));
+    std::error_code ec;
+    std::filesystem::remove_all(work_dir, ec);
+    std::filesystem::create_directories(work_dir, ec);
+    Check(!ec, "created temporary tuning persistence test directory");
+    if (!ec)
+    {
+        InputBindingProfile custom = defaults;
+        Check(RebindAction(custom, LogicalInputAction::Jump, BindingSlot::Secondary,
+                  NeutralControlBinding::Key(NeutralKeyCode::Kp0))
+                  .has_value(),
+            "rebind Jump secondary to Kp0");
+        custom.tuning.gamepad_deadzone_percent = 35U;
+        custom.tuning.gamepad_look_sensitivity_percent = 175U;
+        custom.tuning.gamepad_invert_y = true;
+        custom.tuning.mouse_sensitivity_percent = 80U;
+
+        const std::filesystem::path cfg_path = work_dir / "tuned_bindings.cfg";
+        const auto saved = SaveInputBindingProfileToFile(cfg_path, custom);
+        const auto loaded = LoadInputBindingProfileFromFile(cfg_path);
+        Check(saved.has_value() && loaded.has_value() && *loaded == custom,
+            "file persistence round-trips expanded key and tuning profile identically");
+
+        InputBindingProfile bad = custom;
+        bad.tuning.mouse_sensitivity_percent = 10U;
+        const std::filesystem::path bad_path = work_dir / "should_not_write.cfg";
+        const auto bad_save = SaveInputBindingProfileToFile(bad_path, bad);
+        Check(!bad_save && bad_save.error().code == InputBindingErrorCode::InvalidSetting &&
+                  !std::filesystem::exists(bad_path, ec),
+            "SaveInputBindingProfileToFile fails closed on invalid tuning without creating file");
+
+        std::filesystem::remove_all(work_dir, ec);
+    }
+}
 } // namespace
 
 int main()
@@ -585,6 +865,7 @@ int main()
     TestRebindConflictPoliciesAndReset();
     TestSerializeAndParseRoundTripAndErrors();
     TestExtendedActionsKeysAndLegacyProfiles();
+    TestExpandedPcKeysAndInputTuning();
     TestFilePersistenceRoundTripAndSecurity();
 
     if (g_failures != 0)

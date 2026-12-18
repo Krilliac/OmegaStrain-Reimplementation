@@ -1210,6 +1210,7 @@ private:
     struct PcControlsPanel final
     {
         runtime::InputBindingProfile draft{};
+        std::size_t page = 0U;
         std::size_t selected = 0U;
         bool secondary = false;
         bool capturing = false;

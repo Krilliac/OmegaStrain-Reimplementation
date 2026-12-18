@@ -1,5 +1,6 @@
 #include "level_scene_framing.h"
 #include "omega_app.h"
+#include "pc_controls_view.h"
 
 #include "omega/asset/level_ir.h"
 #include "omega/content/game_data_service.h"
@@ -44,11 +45,13 @@ struct OmegaAppTestAccess final
         const runtime::FrontEndPresentationMode presentation_mode =
             runtime::FrontEndPresentationMode::DeveloperDiagnostics,
         const runtime::RenderTexturePoolConfig texture_config = {},
-        const std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt)
+        const std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt)
     {
         return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
             std::move(content), nullptr, debug_device, texture_config, std::nullopt,
-            presentation_mode, false, mesh_config, false);
+            presentation_mode, false, mesh_config, false, std::nullopt, std::nullopt,
+            std::nullopt, std::nullopt, std::move(input_profile_path));
     }
 
     [[nodiscard]] static std::expected<void, std::string> AdoptLevelContent(
@@ -102,6 +105,23 @@ struct OmegaAppTestAccess final
     {
         return app.diagnostic_scene_presentation_ != nullptr &&
                app.diagnostic_scene_presentation_->actor_mesh_handle.valid();
+    }
+
+    [[nodiscard]] static bool PcControlsOpen(const OmegaApp& app) noexcept
+    {
+        return app.telemetry_and_panel_state_ != nullptr &&
+               app.telemetry_and_panel_state_->pc_controls != nullptr;
+    }
+
+    [[nodiscard]] static std::size_t PcControlsPage(const OmegaApp& app) noexcept
+    {
+        return PcControlsOpen(app) ? app.telemetry_and_panel_state_->pc_controls->page : 0U;
+    }
+
+    [[nodiscard]] static runtime::InputTuningProfile ActiveInputTuning(
+        const OmegaApp& app) noexcept
+    {
+        return app.sdl_input_ ? app.sdl_input_->InputTuning() : runtime::InputTuningProfile{};
     }
 
     [[nodiscard]] static std::size_t LevelTextureCount(const OmegaApp& app) noexcept
@@ -1223,11 +1243,143 @@ void TestEmptyManifestLegacyContract(
         "empty-manifest LevelContent leaves default 64-slot pools, .COL path, and 26/9 bindings untouched");
     Access::ReleaseDiagnosticScene(app);
 }
+
+void TestPcControlsPage2View()
+{
+    using omega::app::PcControlRegion;
+    using omega::app::PcControlsHitAt;
+
+    Check(PcControlsHitAt(520.0, 84.0).region == PcControlRegion::Page &&
+              PcControlsHitAt(615.5, 97.5).region == PcControlRegion::Page &&
+              PcControlsHitAt(515.5, 84.0).region == PcControlRegion::None &&
+              PcControlsHitAt(616.0, 84.0).region == PcControlRegion::None,
+        "Page toggle button hitbox matches exact [516..616) x [78..98) bounds");
+    Check(PcControlsHitAt(30.0, 110.0, false, 1U).region == PcControlRegion::Row &&
+              PcControlsHitAt(30.0, 110.0, false, 1U).action == 0U &&
+              PcControlsHitAt(30.0, 270.0, false, 1U).region == PcControlRegion::Row &&
+              PcControlsHitAt(30.0, 270.0, false, 1U).action == 5U &&
+              PcControlsHitAt(30.0, 302.0, false, 1U).region == PcControlRegion::None &&
+              PcControlsHitAt(340.0, 110.0, false, 1U).region == PcControlRegion::None,
+        "Page 2 exposes exactly 6 action rows and leaves rows 6..15 inert");
+
+    constexpr std::size_t kBytes = 640U * 448U * 4U;
+    const auto glyph = [](const char ch) noexcept {
+        return ch == ' ' ? std::array<std::uint8_t, 7U>{}
+                         : std::array<std::uint8_t, 7U>{31U, 17U, 17U, 17U, 17U, 17U, 31U};
+    };
+    const auto profile = omega::runtime::DefaultInputBindingProfile();
+    std::vector<std::byte> page1(kBytes, std::byte{0U});
+    std::vector<std::byte> page2(kBytes, std::byte{0U});
+    omega::app::RasterizePcControls(page1, profile, 0U, false, false, "READY", glyph,
+        false, false, {}, false, 0U);
+    omega::app::RasterizePcControls(page2, profile, 0U, false, false, "READY", glyph,
+        false, false, {}, false, 1U);
+    Check(page1 != page2, "Page 1 and Page 2 rasterize distinct controls panels");
+}
+
+void TestNonSandboxTexturedLevelPcControlsPage2AndTuning(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "controls_page2_level";
+    const std::filesystem::path profile_path = work_dir / "page2_input_bindings.cfg";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", 2U, true, false),
+        "controls Page 2 mounted level fixture writes cleanly");
+
+    omega::runtime::InputBindingProfile seeded = omega::runtime::DefaultInputBindingProfile();
+    seeded.tuning.gamepad_deadzone_percent = 10U;
+    seeded.tuning.mouse_invert_y = true;
+    Check(omega::runtime::SaveInputBindingProfileToFile(profile_path, seeded).has_value(),
+        "seeded input profile with custom tuning writes cleanly");
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && config.has_value(), "controls Page 2 content starts cleanly");
+    if (!started || !config)
+        return;
+
+    auto created = Access::CreateNonSandbox(std::move(*config), settings, std::move(*started),
+        false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {},
+        std::nullopt, profile_path);
+    Check(created.has_value(), "non-sandbox textured level boots with custom input profile");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto gpu_before_modal = Access::HostGpuSnapshot(app);
+    Check(app.textured_level_scene_active() &&
+              Access::ActiveInputTuning(app) == seeded.tuning,
+        "startup applies embedded InputTuningProfile to SdlInputService");
+
+    auto run1 = app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+    Check(run1.has_value() && !Access::PcControlsOpen(app),
+        "non-sandbox textured level enters DiagnosticPlay cleanly");
+
+    const auto tap = [&](const SDL_Scancode key) {
+        Check(PushKey(key, true) && PushKey(key, false), "controls key tap queues");
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+        Check(app.Run(1).has_value(), "controls frame advances cleanly");
+    };
+
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        // Open PC controls panel in non-sandbox textured level play.
+        tap(SDL_SCANCODE_F2);
+        Check(Access::PcControlsOpen(app) && Access::PcControlsPage(app) == 0U &&
+                  Access::ActiveMeshDrawList(app).commands().empty(),
+            "F2 opens PC controls modal in non-sandbox textured level play and suppresses 3D draws");
+
+        // Switch to Page 2 (Confirm is row 0), bind Kp5, and save with F8.
+        tap(SDL_SCANCODE_RIGHTBRACKET);
+        Check(Access::PcControlsPage(app) == 1U, "RightBracket switches PC controls to Page 2");
+        tap(SDL_SCANCODE_RETURN);
+        tap(SDL_SCANCODE_KP_5);
+        tap(SDL_SCANCODE_F8);
+
+        const auto saved_live = app.active_input_binding_profile();
+        const auto reloaded = omega::runtime::LoadInputBindingProfileFromFile(profile_path);
+        const auto confirm_idx =
+            static_cast<std::size_t>(omega::runtime::LogicalInputAction::Confirm);
+        Check(saved_live.actions[confirm_idx].primary ==
+                  omega::runtime::NeutralControlBinding::Key(
+                      omega::runtime::NeutralKeyCode::Kp5) &&
+                  reloaded.has_value() && *reloaded == saved_live &&
+                  Access::ActiveInputTuning(app) == seeded.tuning,
+            "Page 2 Confirm rebind to Kp5 persists and applies while preserving active tuning");
+
+        // F9 resets draft (including tuning) without touching live; F8 commits defaults.
+        tap(SDL_SCANCODE_F9);
+        Check(Access::ActiveInputTuning(app) == seeded.tuning,
+            "F9 resets only the draft tuning until F8 Save");
+        tap(SDL_SCANCODE_F8);
+        Check(Access::ActiveInputTuning(app) == omega::runtime::InputTuningProfile{} &&
+                  app.active_input_binding_profile() ==
+                      omega::runtime::DefaultInputBindingProfile(),
+            "F9 followed by F8 restores default bindings and default InputTuningProfile");
+
+        // Close modal and verify textured scene resumes with zero leaked panel textures.
+        tap(SDL_SCANCODE_F2);
+        Check(!Access::PcControlsOpen(app) &&
+                  Access::ActiveMeshDrawList(app).commands().size() == 2U &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots ==
+                      gpu_before_modal.textures.resident_slots,
+            "closing PC controls restores textured level draw list and releases panel texture");
+    }
+
+    Access::ReleaseDiagnosticScene(app);
+}
 } // namespace
 
 int main()
 {
     TestLevelSceneFramingMath();
+    TestPcControlsPage2View();
 
     const auto stamp = static_cast<std::uint64_t>(
         std::chrono::steady_clock::now().time_since_epoch().count());
@@ -1244,6 +1396,7 @@ int main()
         TestNonSandboxLargeMaterialBatching(settings, work_dir);
         TestUntexturedFallbackAndTightPoolRollback(settings, work_dir);
         TestEmptyManifestLegacyContract(settings, work_dir);
+        TestNonSandboxTexturedLevelPcControlsPage2AndTuning(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

@@ -116,6 +116,39 @@ enum class NeutralKeyCode : std::uint16_t
     Key7,
     Key8,
     Key9,
+    RightShift,
+    RightCtrl,
+    LeftAlt,
+    RightAlt,
+    Home,
+    End,
+    Insert,
+    Delete,
+    Minus,
+    Equals,
+    Comma,
+    Period,
+    Slash,
+    Semicolon,
+    Apostrophe,
+    Backslash,
+    Grave,
+    CapsLock,
+    Kp0,
+    Kp1,
+    Kp2,
+    Kp3,
+    Kp4,
+    Kp5,
+    Kp6,
+    Kp7,
+    Kp8,
+    Kp9,
+    KpPeriod,
+    KpPlus,
+    KpMinus,
+    KpMultiply,
+    KpDivide,
 };
 
 enum class NeutralMouseButton : std::uint16_t
@@ -243,6 +276,7 @@ enum class InputBindingErrorCode : std::uint8_t
     NonAsciiInput,
     UnsafePath,
     IoError,
+    InvalidSetting,
 };
 
 struct InputBindingError final
@@ -257,9 +291,29 @@ inline constexpr std::size_t kInputProfileMaximumTextBytes = 8192U;
 inline constexpr std::size_t kInputProfileMaximumFileBytes = kInputProfileMaximumTextBytes;
 inline constexpr std::size_t kInputProfileMaximumLineBytes = 128U;
 
+inline constexpr std::uint16_t kMinGamepadDeadzonePercent = 0U;
+inline constexpr std::uint16_t kMaxGamepadDeadzonePercent = 50U;
+inline constexpr std::uint16_t kDefaultGamepadDeadzonePercent = 20U;
+inline constexpr std::uint16_t kMinSensitivityPercent = 25U;
+inline constexpr std::uint16_t kMaxSensitivityPercent = 400U;
+inline constexpr std::uint16_t kDefaultSensitivityPercent = 100U;
+
+struct InputTuningProfile
+{
+    std::uint16_t gamepad_deadzone_percent = kDefaultGamepadDeadzonePercent;
+    std::uint16_t gamepad_look_sensitivity_percent = kDefaultSensitivityPercent;
+    bool gamepad_invert_y = false;
+    bool gamepad_swap_sticks = false;
+    std::uint16_t mouse_sensitivity_percent = kDefaultSensitivityPercent;
+    bool mouse_invert_y = false;
+
+    [[nodiscard]] constexpr bool operator==(const InputTuningProfile&) const noexcept = default;
+};
+
 struct InputBindingProfile final
 {
     std::array<ActionBindingPair, kLogicalInputActionCount> actions{};
+    InputTuningProfile tuning{};
 
     [[nodiscard]] friend constexpr bool operator==(
         const InputBindingProfile&, const InputBindingProfile&) noexcept = default;
