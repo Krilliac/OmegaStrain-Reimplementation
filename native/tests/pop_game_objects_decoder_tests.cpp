@@ -813,10 +813,16 @@ int main()
                   "all 8 extended section counts populated accurately");
             Check(decoded->instance_links.size() == 1U &&
                       decoded->instance_links[0].id == 501U &&
+                      decoded->instance_links[0].param1 == 0U &&
+                      decoded->instance_links[0].param2 == 0U &&
+                      decoded->instance_links[0].aabb_min ==
+                          omega::asset::Float3IR{1.0F, -22.25F, 0.0F} &&
+                      decoded->instance_links[0].aabb_max ==
+                          omega::asset::Float3IR{14.5F, 2.0F, 3.75F} &&
                       decoded->instance_links[0].position.x == 14.5F &&
                       decoded->instance_links[0].position.y == -22.25F &&
                       decoded->instance_links[0].position.z == 3.75F,
-                  "INL: record decoded with exact id and position");
+                  "INL: record decoded with exact id, normalized AABB, and position");
             Check(decoded->weapon_loadouts.size() == 2U &&
                       decoded->weapon_loadouts[0].item_ids ==
                           std::vector<std::uint32_t>({10U, 20U, 30U}) &&
@@ -1023,6 +1029,75 @@ int main()
         tight_str.maximum_string_bytes = 3U;
         CheckLimitExceeded(DecodePopGameObjects(pop, tight_str),
                            "tight maximum_string_bytes rejects long SND:/SKY: name fail-closed");
+    }
+
+    // INL: AABB bounds, param1/param2 extraction, reversed-corner normalization, and non-finite skip.
+    {
+        std::vector<std::byte> pop;
+        AppendU32(pop, 70U);
+        AppendTag(pop, "TER:");
+        AppendU32(pop, 0U);
+        AppendTag(pop, "INL:");
+        AppendU32(pop, 3U);
+
+        // Record 0: ordered chest-high cover AABB with param1/param2
+        AppendU32(pop, 12U);
+        AppendU32(pop, 340U);
+        AppendU32(pop, 560U);
+        AppendF32(pop, -2.0F);
+        AppendF32(pop, 4.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 1.5F);
+        AppendF32(pop, 6.0F);
+        AppendF32(pop, 1.25F);
+
+        // Record 1: reversed synthetic corners normalized to aabb_min <= aabb_max while keeping position
+        AppendU32(pop, 13U);
+        AppendU32(pop, 7U);
+        AppendU32(pop, 8U);
+        AppendF32(pop, 10.0F);
+        AppendF32(pop, 20.0F);
+        AppendF32(pop, 5.0F);
+        AppendF32(pop, 8.0F);
+        AppendF32(pop, 18.0F);
+        AppendF32(pop, 3.0F);
+
+        // Record 2: non-finite aabb_min skipped fail-soft
+        AppendU32(pop, 14U);
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0U);
+        AppendF32(pop, std::numeric_limits<float>::quiet_NaN());
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 1.0F);
+        AppendF32(pop, 1.0F);
+        AppendF32(pop, 1.0F);
+
+        AppendTag(pop, "NPC:");
+        AppendU32(pop, 0U);
+
+        const auto decoded = DecodePopGameObjects(pop);
+        Check(decoded.has_value(), "INL: AABB test POP decodes cleanly");
+        if (decoded)
+        {
+            Check(decoded->inl_section_count == 3U && decoded->instance_links.size() == 2U,
+                  "INL: finite AABB records decoded and non-finite record skipped fail-soft");
+            if (decoded->instance_links.size() == 2U)
+            {
+                const auto& r0 = decoded->instance_links[0];
+                Check(r0.id == 12U && r0.param1 == 340U && r0.param2 == 560U &&
+                          r0.aabb_min == omega::asset::Float3IR{-2.0F, 4.0F, 0.0F} &&
+                          r0.aabb_max == omega::asset::Float3IR{1.5F, 6.0F, 1.25F} &&
+                          r0.position == omega::asset::Float3IR{1.5F, 6.0F, 1.25F},
+                      "INL: ordered AABB and params decoded verbatim");
+                const auto& r1 = decoded->instance_links[1];
+                Check(r1.id == 13U && r1.param1 == 7U && r1.param2 == 8U &&
+                          r1.aabb_min == omega::asset::Float3IR{8.0F, 18.0F, 3.0F} &&
+                          r1.aabb_max == omega::asset::Float3IR{10.0F, 20.0F, 5.0F} &&
+                          r1.position == omega::asset::Float3IR{8.0F, 18.0F, 3.0F},
+                      "INL: reversed corners normalized while preserving position");
+            }
+        }
     }
 
     if (failures != 0)

@@ -1013,6 +1013,190 @@ void TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism()
               !post_death_step.player_result.fired,
         "dead player ignores subsequent StepWorld ticks cleanly");
 }
+
+void TestPopCoverVolumesHitMarkersAndGroundSteps()
+{
+    const std::array<SpatialMeshIR, 1U> floor_meshes{MakeArenaSpatialMesh(false, false)};
+
+    auto make_inl = [](const std::uint32_t id, const Float3IR bmin, const Float3IR bmax) {
+        omega::retail::PopInstanceLink inl{};
+        inl.id = id;
+        inl.aabb_min = bmin;
+        inl.aabb_max = bmax;
+        inl.position = bmax;
+        return inl;
+    };
+
+    omega::retail::PopGameObjectsIR pop{};
+    omega::retail::PopPlayerSpawn plr{};
+    plr.id = 1U;
+    plr.name = "COVER_TEST_SPAWN";
+    plr.position = Float3IR{.x = 13.0F, .y = 0.0F, .z = 2.0F};
+    pop.player_spawns.push_back(plr);
+    pop.plr_section_count = 1U;
+
+    // Valid chest-high cover box right next to player spawn at x = [10, 12], y = [-2.5, 2.5], z = [0, 1.5].
+    pop.instance_links.push_back(
+        make_inl(10U, {.x = 10.0F, .y = -2.5F, .z = 0.0F}, {.x = 12.0F, .y = 2.5F, .z = 1.5F}));
+    // Valid reversed min/max box (must normalize cleanly).
+    pop.instance_links.push_back(
+        make_inl(11U, {.x = 32.0F, .y = 6.0F, .z = 2.0F}, {.x = 30.0F, .y = 4.0F, .z = 0.5F}));
+    // Invalid boxes: too thin horizontally (dx=0.2), too wide (dx=15), too short (dz=0.3),
+    // too tall (dz=6.0), and non-finite (NaN).
+    pop.instance_links.push_back(
+        make_inl(12U, {.x = 0.0F, .y = 0.0F, .z = 0.0F}, {.x = 0.2F, .y = 2.0F, .z = 1.5F}));
+    pop.instance_links.push_back(
+        make_inl(13U, {.x = 0.0F, .y = 0.0F, .z = 0.0F}, {.x = 15.0F, .y = 2.0F, .z = 1.5F}));
+    pop.instance_links.push_back(
+        make_inl(14U, {.x = 0.0F, .y = 0.0F, .z = 0.0F}, {.x = 2.0F, .y = 2.0F, .z = 0.3F}));
+    pop.instance_links.push_back(
+        make_inl(15U, {.x = 0.0F, .y = 0.0F, .z = 0.0F}, {.x = 2.0F, .y = 2.0F, .z = 6.0F}));
+    pop.instance_links.push_back(make_inl(
+        16U,
+        {.x = std::numeric_limits<float>::quiet_NaN(), .y = 0.0F, .z = 0.0F},
+        {.x = 2.0F, .y = 2.0F, .z = 1.5F}));
+    pop.inl_section_count = static_cast<std::uint32_t>(pop.instance_links.size());
+
+    TacticalMissionWorld world;
+    TacticalGameplaySession session;
+    world.InitializeFromPop(pop, floor_meshes, Float3IR{}, session);
+
+    Check(world.pop_cover_box_count() == 2U && world.cover_segments().empty(),
+        "InitializeFromPop extracts exactly the 2 valid chest-high INL: cover boxes and rejects invalid ones");
+
+    // Verify kMaxPopCoverBoxes (64) cap enforcement cleanly on an oversized synthetic POP.
+    {
+        omega::retail::PopGameObjectsIR capped_pop{};
+        capped_pop.player_spawns.push_back(plr);
+        capped_pop.plr_section_count = 1U;
+        for (std::uint32_t i = 0U; i < 70U; ++i)
+        {
+            const float x0 = static_cast<float>(i) * 3.0F;
+            capped_pop.instance_links.push_back(make_inl(
+                100U + i, {.x = x0, .y = 0.0F, .z = 0.0F}, {.x = x0 + 2.0F, .y = 2.0F, .z = 1.5F}));
+        }
+        capped_pop.inl_section_count = 70U;
+        TacticalMissionWorld capped_world;
+        TacticalGameplaySession capped_session;
+        capped_world.InitializeFromPop(capped_pop, floor_meshes, Float3IR{}, capped_session);
+        Check(capped_world.pop_cover_box_count() == omega::app::kMaxPopCoverBoxes,
+            "InitializeFromPop bounds extracted INL: cover volumes at kMaxPopCoverBoxes (64)");
+    }
+
+    // Place a stationary guard at origin facing +X directly across PopCoverBox 0 toward player at x=13.
+    world.ClearNpcs();
+    world.AddPatrolNpc({0.0F, 0.0F, kMissionPlayerColliderRadius},
+        {0.0F, 0.0F, kMissionPlayerColliderRadius}, 40.0F);
+
+    // Snap into PopCoverBox 0 while crouched -> blocks NPC sight & return fire completely.
+    const TacticalWorldStepResult snap_step = world.StepWorld(
+        session, TacticalStepInput{.crouch_held = true, .step_ms = 50U},
+        {-1.0F, 0.0F, 0.0F}, true);
+    bool crouched_box_fired = snap_step.npc_fired;
+    bool crouched_box_hit = snap_step.player_hit;
+    for (int i = 0; i < 25; ++i)
+    {
+        const TacticalWorldStepResult step = world.StepWorld(
+            session, TacticalStepInput{.crouch_held = true, .step_ms = 50U},
+            {-1.0F, 0.0F, 0.0F}, false);
+        crouched_box_fired = crouched_box_fired || step.npc_fired;
+        crouched_box_hit = crouched_box_hit || step.player_hit;
+    }
+    Check(snap_step.cover_snapped && world.in_cover() && !snap_step.player_stepped_on_ground &&
+              !crouched_box_fired && !crouched_box_hit && session.health.hitpoints == 100.0F,
+        "snapping into POP INL: cover box while crouched blocks NPC return fire completely");
+
+    // Capture PopCoverBox checkpoint, verify fail-closed bad box index, and verify bit-exact replay.
+    const TacticalWorldSnapshot box_cover_checkpoint = world.CaptureCheckpoint(session);
+    Check(box_cover_checkpoint.in_cover &&
+              !box_cover_checkpoint.active_cover_segment_index.has_value() &&
+              box_cover_checkpoint.active_pop_cover_box_index.has_value() &&
+              *box_cover_checkpoint.active_pop_cover_box_index == 0U,
+        "checkpoint records active_pop_cover_box_index when snapped to a PopCoverBox");
+
+    TacticalWorldSnapshot bad_box = box_cover_checkpoint;
+    bad_box.active_pop_cover_box_index = 999U;
+    Check(!world.RestoreCheckpoint(session, bad_box) &&
+              world.CaptureCheckpoint(session) == box_cover_checkpoint,
+        "RestoreCheckpoint fails closed on out-of-range active_pop_cover_box_index");
+
+    // Stand up while still snapped in PopCoverBox -> NPC fires with 0.5x cover mitigation (4 HP).
+    TacticalWorldStepResult standing_box_shot{};
+    for (int i = 0; i < 25; ++i)
+    {
+        const TacticalWorldStepResult step = world.StepWorld(
+            session, TacticalStepInput{.crouch_held = false, .step_ms = 50U},
+            {-1.0F, 0.0F, 0.0F}, false);
+        if (step.npc_fired)
+        {
+            standing_box_shot = step;
+            break;
+        }
+    }
+    Check(world.in_cover() && standing_box_shot.npc_fired && standing_box_shot.player_hit &&
+              std::fabs(session.health.hitpoints - 96.0F) <= 1.0e-3F,
+        "standing while snapped to PopCoverBox mitigates NPC return-fire damage by half (4 HP)");
+
+    // Restore PopCoverBox checkpoint and verify 20-step deterministic replay equivalence.
+    auto run_box_replay =
+        [&](std::vector<TacticalWorldStepResult>& out) -> TacticalWorldSnapshot
+    {
+        out.clear();
+        out.reserve(20U);
+        for (int i = 0; i < 20; ++i)
+        {
+            const TacticalStepInput in{
+                .move_right = (i >= 16) ? 1.0F : 0.0F,
+                .crouch_held = (i < 4),
+                .step_ms = 50U,
+            };
+            out.push_back(world.StepWorld(session, in, {-1.0F, 0.0F, 0.0F}, false));
+        }
+        return world.CaptureCheckpoint(session);
+    };
+
+    Check(world.RestoreCheckpoint(session, box_cover_checkpoint) &&
+              world.CaptureCheckpoint(session) == box_cover_checkpoint,
+        "RestoreCheckpoint reverts PopCoverBox cover state bit-identically");
+    std::vector<TacticalWorldStepResult> box_run_a;
+    const TacticalWorldSnapshot box_final_a = run_box_replay(box_run_a);
+    Check(world.RestoreCheckpoint(session, box_cover_checkpoint),
+        "second RestoreCheckpoint succeeds before PopCoverBox replay B");
+    std::vector<TacticalWorldStepResult> box_run_b;
+    const TacticalWorldSnapshot box_final_b = run_box_replay(box_run_b);
+    Check(box_run_a == box_run_b && box_final_a == box_final_b && !world.in_cover(),
+        "PopCoverBox 20-step replay is bit-exact and walking away breaks box cover cleanly");
+
+    // Verify player_stepped_on_ground: false when idle, true when walking grounded, false airborne.
+    const TacticalWorldStepResult idle_step = world.StepWorld(
+        session, TacticalStepInput{.step_ms = 32U}, {-1.0F, 0.0F, 0.0F}, false);
+    const TacticalWorldStepResult walk_step = world.StepWorld(
+        session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 32U},
+        {-1.0F, 0.0F, 0.0F}, false);
+    const TacticalWorldStepResult jump_step = world.StepWorld(
+        session, TacticalStepInput{.move_forward = 1.0F, .jump_pressed = true, .step_ms = 32U},
+        {-1.0F, 0.0F, 0.0F}, false);
+    Check(!idle_step.player_stepped_on_ground && walk_step.player_stepped_on_ground &&
+              !jump_step.player_stepped_on_ground,
+        "player_stepped_on_ground is true only when grounded with horizontal speed > 0.35");
+
+    // Verify player_hit_enemy and player_eliminated_enemy across non-lethal and lethal hits.
+    const std::array<float, 3> aim_npc =
+        AimFromTo(session.character.position, world.npcs()[0].character.position);
+    const TacticalWorldStepResult hit_non_lethal = world.StepWorld(
+        session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim_npc, false);
+    Check(hit_non_lethal.hit_npc && hit_non_lethal.player_hit_enemy &&
+              !hit_non_lethal.defeated_npc && !hit_non_lethal.player_eliminated_enemy,
+        "non-lethal player shot sets player_hit_enemy without player_eliminated_enemy");
+
+    const std::array<float, 3> aim_npc_2 =
+        AimFromTo(session.character.position, world.npcs()[0].character.position);
+    const TacticalWorldStepResult hit_lethal = world.StepWorld(
+        session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim_npc_2, false);
+    Check(hit_lethal.hit_npc && hit_lethal.player_hit_enemy && hit_lethal.defeated_npc &&
+              hit_lethal.player_eliminated_enemy && world.defeated_npc_count() == 1U,
+        "lethal player shot sets both player_hit_enemy and player_eliminated_enemy");
+}
 } // namespace
 
 int main()
@@ -1024,6 +1208,7 @@ int main()
     TestPopDrivenWorldAndCheckpointReplay();
     TestNpcAwarenessProgressionAndObjectiveTarget();
     TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism();
+    TestPopCoverVolumesHitMarkersAndGroundSteps();
 
     if (g_failures != 0)
     {

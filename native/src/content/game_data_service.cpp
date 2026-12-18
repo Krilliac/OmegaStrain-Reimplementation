@@ -5783,12 +5783,56 @@ GameDataService::LoadWeaponPreviewMeshes(
             }
         }
 
+        auto find_matching_tdx_index =
+            [&](const std::string& raw_stem) -> std::optional<std::size_t> {
+            if (const auto exact = tdx_by_stem.find(raw_stem); exact != tdx_by_stem.end())
+                return exact->second;
+
+            std::string candidate = raw_stem;
+            for (int pass = 0; pass < 4 && !candidate.empty(); ++pass)
+            {
+                const std::size_t prev_size = candidate.size();
+
+                while (!candidate.empty() && candidate.back() >= '0' && candidate.back() <= '9')
+                    candidate.pop_back();
+                if (!candidate.empty() && candidate.size() != prev_size)
+                {
+                    if (const auto it = tdx_by_stem.find(candidate); it != tdx_by_stem.end())
+                        return it->second;
+                }
+
+                while (!candidate.empty() && candidate.back() == '_')
+                    candidate.pop_back();
+                if (!candidate.empty())
+                {
+                    if (const auto it = tdx_by_stem.find(candidate); it != tdx_by_stem.end())
+                        return it->second;
+                }
+
+                for (const std::string_view suffix : {"_LOD", "_HI", "_LO"})
+                {
+                    if (candidate.size() > suffix.size() &&
+                        std::string_view(candidate).ends_with(suffix))
+                    {
+                        candidate.resize(candidate.size() - suffix.size());
+                        if (const auto it = tdx_by_stem.find(candidate); it != tdx_by_stem.end())
+                            return it->second;
+                        break;
+                    }
+                }
+
+                if (candidate.size() == prev_size)
+                    break;
+            }
+            return std::nullopt;
+        };
+
         auto try_decode_tdx_by_stem =
             [&](const std::string& tstem) -> std::optional<OwnedRgba8Texture> {
-            const auto it = tdx_by_stem.find(tstem);
-            if (it == tdx_by_stem.end())
+            const auto tdx_idx = find_matching_tdx_index(tstem);
+            if (!tdx_idx)
                 return std::nullopt;
-            const auto bytes = read_ref(tdx_refs[it->second]);
+            const auto bytes = read_ref(tdx_refs[*tdx_idx]);
             if (!bytes)
                 return std::nullopt;
             const auto storage = retail::DecodeTdxTextureStorage(*bytes, decode_limits);
@@ -5811,7 +5855,8 @@ GameDataService::LoadWeaponPreviewMeshes(
             return *expanded;
         };
 
-        // Rank standalone .SKM candidates: prefer those with an exact matching .TDX stem first.
+        // Rank standalone .SKM candidates: prefer those with an exact or suffix-stripped .TDX
+        // match first.
         std::vector<std::size_t> textured_indices;
         std::vector<std::size_t> untextured_indices;
         std::set<std::string> seen_stems;
@@ -5820,27 +5865,57 @@ GameDataService::LoadWeaponPreviewMeshes(
             const std::string& stem = skm_refs[i].stem;
             if (stem.empty() || humanoid_skm_stems.contains(stem) || !seen_stems.insert(stem).second)
                 continue;
-            if (tdx_by_stem.find(stem) != tdx_by_stem.end())
+            if (find_matching_tdx_index(stem).has_value())
                 textured_indices.push_back(i);
             else
                 untextured_indices.push_back(i);
         }
 
+        constexpr std::size_t kMinElongatedWeaponVertices = 32U;
+        constexpr std::size_t kMinElongatedWeaponTriangles = 48U;
+        constexpr float kMinElongatedWeaponExtent = 0.4F;
+        constexpr float kMinElongatedWeaponAspect = 1.8F;
+        constexpr float kMinElongatedWeaponThicknessRatio = 0.08F;
+
+        auto has_mostly_opaque_texture = [](const OwnedRgba8Texture& tex) noexcept -> bool {
+            const std::size_t total_pixels = tex.rgba8_pixels.size() / 4U;
+            if (total_pixels == 0U)
+                return false;
+            std::size_t opaque_count = 0U;
+            for (std::size_t p = 0U; p < total_pixels; ++p)
+            {
+                if (tex.rgba8_pixels[p * 4U + 3U] >= 128U)
+                    ++opaque_count;
+            }
+            return opaque_count >= (total_pixels + 1U) / 2U;
+        };
+
         std::vector<LoadedWeaponMesh> weapons;
         weapons.reserve(target_max);
+        std::set<std::string> selected_stems;
 
-        auto try_collect = [&](const std::vector<std::size_t>& candidate_indices) {
+        auto try_collect = [&](const std::vector<std::size_t>& candidate_indices,
+                               const bool require_elongated) {
+            const std::size_t min_verts =
+                require_elongated ? kMinElongatedWeaponVertices : kMinWeaponVertices;
+            const std::size_t min_tris =
+                require_elongated ? kMinElongatedWeaponTriangles : 1U;
+            const float min_extent =
+                require_elongated ? kMinElongatedWeaponExtent : kMinWeaponExtent;
+
             for (const std::size_t idx : candidate_indices)
             {
                 if (weapons.size() >= target_max)
                     break;
                 const MemberRef& ref = skm_refs[idx];
+                if (selected_stems.contains(ref.stem))
+                    continue;
                 const auto bytes = read_ref(ref);
                 if (!bytes)
                     continue;
                 const auto skm = retail::DecodeSkmVisualMesh(*bytes, decode_limits);
-                if (!skm || skm->vertex_count < kMinWeaponVertices ||
-                    skm->vertex_count > kMaxWeaponVertices || skm->triangle_count == 0U ||
+                if (!skm || skm->vertex_count < min_verts ||
+                    skm->vertex_count > kMaxWeaponVertices || skm->triangle_count < min_tris ||
                     skm->positions.empty())
                 {
                     continue;
@@ -5869,10 +5944,30 @@ GameDataService::LoadWeaponPreviewMeshes(
                 }
                 if (!all_finite)
                     continue;
-                const float max_extent =
-                    std::max({max_x - min_x, max_y - min_y, max_z - min_z});
-                if (!std::isfinite(max_extent) || max_extent <= kMinWeaponExtent ||
+
+                std::array<float, 3U> extents{max_x - min_x, max_y - min_y, max_z - min_z};
+                std::sort(extents.begin(), extents.end());
+                const float smallest_extent = extents[0U];
+                const float mid_extent = extents[1U];
+                const float max_extent = extents[2U];
+                if (!std::isfinite(smallest_extent) || !std::isfinite(max_extent) ||
+                    !std::isfinite(mid_extent) || max_extent <= min_extent ||
                     max_extent > kMaxWeaponExtent)
+                {
+                    continue;
+                }
+                if (require_elongated)
+                {
+                    if (smallest_extent < max_extent * kMinElongatedWeaponThicknessRatio)
+                        continue;
+                    const float aspect = max_extent / std::max(mid_extent, 0.05F);
+                    if (!std::isfinite(aspect) || aspect < kMinElongatedWeaponAspect)
+                        continue;
+                }
+
+                auto decoded_texture = try_decode_tdx_by_stem(ref.stem);
+                if (require_elongated && decoded_texture.has_value() &&
+                    !has_mostly_opaque_texture(*decoded_texture))
                 {
                     continue;
                 }
@@ -5883,14 +5978,22 @@ GameDataService::LoadWeaponPreviewMeshes(
                     item.uvs = skm->uvs;
                 else
                     item.uvs.assign(item.model.mesh.positions.size(), std::array<float, 2>{0.0F, 0.0F});
-                item.texture = try_decode_tdx_by_stem(ref.stem);
+                item.texture = std::move(decoded_texture);
                 item.stem = ref.stem;
+                selected_stems.insert(ref.stem);
                 weapons.push_back(std::move(item));
             }
         };
 
-        try_collect(textured_indices);
-        try_collect(untextured_indices);
+        // Pass 1: prefer elongated handheld weapon proportions (>= 32 verts, aspect >= 1.8x).
+        try_collect(textured_indices, true);
+        try_collect(untextured_indices, true);
+        // Pass 2: fallback to any compact standalone .SKM (>= 8 verts) if Pass 1 found fewer.
+        if (weapons.size() < target_max)
+        {
+            try_collect(textured_indices, false);
+            try_collect(untextured_indices, false);
+        }
         return weapons;
     }
     catch (const std::bad_alloc&)

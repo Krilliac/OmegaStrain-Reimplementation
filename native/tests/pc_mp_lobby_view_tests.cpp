@@ -1,4 +1,6 @@
+#include "enhanced_tactical_hud_view.h"
 #include "pc_mp_lobby_view.h"
+#include "pc_pause_menu_view.h"
 
 #include <algorithm>
 #include <array>
@@ -8,6 +10,7 @@
 #include <iostream>
 #include <limits>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -314,6 +317,331 @@ void TestRasterizeDiscoveredServerList()
               AllOpaque(pop1_frame) && AllOpaque(pop_hc_frame),
         "discovered ServerList renders entries, selection changes, and high-contrast distinctly");
 }
+
+[[nodiscard]] std::array<std::uint8_t, 4U> PixelAtU8(
+    const std::span<const std::uint8_t> frame, const std::uint32_t width,
+    const std::uint32_t x, const std::uint32_t y) noexcept
+{
+    const std::size_t offset = (static_cast<std::size_t>(y) * width + x) * 4U;
+    return {
+        frame[offset + 0U],
+        frame[offset + 1U],
+        frame[offset + 2U],
+        frame[offset + 3U],
+    };
+}
+
+[[nodiscard]] bool AllOpaqueU8(
+    const std::span<const std::uint8_t> frame, const std::size_t byte_count) noexcept
+{
+    for (std::size_t i = 3U; i < byte_count; i += 4U)
+    {
+        if (frame[i] != 255U)
+            return false;
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr bool RectsOverlap(
+    const omega::app::EnhancedHudSubRect a, const omega::app::EnhancedHudSubRect b) noexcept
+{
+    return a.x < b.x + b.width && b.x < a.x + a.width &&
+           a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+[[nodiscard]] constexpr bool PointInRect(
+    const omega::app::EnhancedHudSubRect r, const std::uint32_t x, const std::uint32_t y) noexcept
+{
+    return x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+}
+
+void TestPcPauseMenuMainMissionSelectAndHighContrast()
+{
+    using namespace omega::app;
+    constexpr std::uint32_t kW = kPcPauseMenuWidth;
+    constexpr std::uint32_t kH = kPcPauseMenuHeight;
+    constexpr std::size_t kBytes = static_cast<std::size_t>(kW) * kH * 4U;
+
+    PcPauseMenuViewData data{};
+    data.active_level_code = "TORONTO1";
+    data.graphics_preset_label = "ENHANCED PC";
+    data.movies_available = false;
+
+    // Undersized buffer and zero dimensions are left completely untouched.
+    std::vector<std::uint8_t> short_buf(kBytes - 1U, 0x5AU);
+    RasterizePcPauseMenuRgba8(short_buf, kW, kH, data, TestGlyph);
+    Check(std::all_of(short_buf.begin(), short_buf.end(),
+              [](const std::uint8_t b) { return b == 0x5AU; }),
+        "pause menu leaves undersized buffer untouched");
+
+    std::vector<std::uint8_t> zero_buf(64U, 0x3CU);
+    RasterizePcPauseMenuRgba8(zero_buf, 0U, kH, data, TestGlyph);
+    RasterizePcPauseMenuRgba8(zero_buf, kW, 0U, data, TestGlyph);
+    Check(std::all_of(zero_buf.begin(), zero_buf.end(),
+              [](const std::uint8_t b) { return b == 0x3CU; }),
+        "pause menu ignores zero width/height without writing");
+
+    // Main mode: full opaque 640x448 frame, sentinel tail untouched, deterministic.
+    std::vector<std::uint8_t> main0(kBytes + 8U, 0xA5U);
+    RasterizePcPauseMenuRgba8(main0, kW, kH, data, TestGlyph);
+    Check(AllOpaqueU8(main0, kBytes) &&
+              std::all_of(main0.begin() + static_cast<std::ptrdiff_t>(kBytes), main0.end(),
+                  [](const std::uint8_t b) { return b == 0xA5U; }),
+        "pause menu Main mode writes opaque frame and preserves trailing sentinel bytes");
+
+    std::vector<std::uint8_t> main0_repeat(kBytes, 0U);
+    RasterizePcPauseMenuRgba8(main0_repeat, kW, kH, data, TestGlyph);
+    Check(std::equal(main0.begin(), main0.begin() + static_cast<std::ptrdiff_t>(kBytes),
+              main0_repeat.begin()),
+        "pause menu Main mode rasterization is deterministic");
+
+    // Selection change, out-of-bounds clamp, and movies_available toggle update pixels.
+    data.selected_main_index = static_cast<std::size_t>(PcPauseMenuOption::ControlsGraphics);
+    std::vector<std::uint8_t> main_sel3(kBytes, 0U);
+    RasterizePcPauseMenuRgba8(main_sel3, kW, kH, data, TestGlyph);
+    data.movies_available = true;
+    std::vector<std::uint8_t> main_movies(kBytes, 0U);
+    RasterizePcPauseMenuRgba8(main_movies, kW, kH, data, TestGlyph);
+    data.selected_main_index = 99U; // Clamps safely to Quit
+    std::vector<std::uint8_t> main_clamped(kBytes, 0U);
+    RasterizePcPauseMenuRgba8(main_clamped, kW, kH, data, TestGlyph);
+    Check(main_sel3 != main0_repeat && main_movies != main_sel3 &&
+              main_clamped != main_movies && AllOpaqueU8(main_clamped, kBytes),
+        "pause menu selection, movies availability, and out-of-range clamp render cleanly");
+
+    // High-contrast Main mode uses pure black background and yellow frame.
+    data.selected_main_index = 0U;
+    data.high_contrast = true;
+    std::vector<std::uint8_t> main_hc(kBytes, 0U);
+    RasterizePcPauseMenuRgba8(main_hc, kW, kH, data, TestGlyph);
+    Check(PixelAtU8(main_hc, kW, 4U, 4U) == std::array<std::uint8_t, 4U>{0U, 0U, 0U, 255U} &&
+              PixelAtU8(main_hc, kW, 12U, 12U) ==
+                  std::array<std::uint8_t, 4U>{255U, 255U, 0U, 255U} &&
+              main_hc != main0_repeat,
+        "pause menu high-contrast uses black background and yellow frame");
+
+    // MissionSelect mode: empty list, then 18-level scrollable list.
+    PcPauseMenuViewData ms_empty{};
+    ms_empty.mode = PcPauseMenuMode::MissionSelect;
+    ms_empty.active_level_code = "TORONTO1";
+    std::vector<std::uint8_t> ms_empty_frame(kBytes, 0U);
+    RasterizePcPauseMenuRgba8(ms_empty_frame, kW, kH, ms_empty, TestGlyph);
+    Check(AllOpaqueU8(ms_empty_frame, kBytes),
+        "pause menu MissionSelect handles empty mission span cleanly");
+
+    std::vector<PcPauseMissionEntry> missions;
+    missions.reserve(18U);
+    for (std::uint32_t i = 0U; i < 18U; ++i)
+    {
+        PcPauseMissionEntry entry;
+        entry.code = "MISSION" + std::to_string(i + 1U);
+        entry.completed = (i < 5U);
+        entry.best_time_ms = (i < 4U) ? (60'000U + i * 12'000U) : 0U;
+        missions.push_back(std::move(entry));
+    }
+
+    PcPauseMenuViewData ms_data{};
+    ms_data.mode = PcPauseMenuMode::MissionSelect;
+    ms_data.active_level_code = "MISSION1";
+    ms_data.graphics_preset_label = "ENHANCED PC";
+    ms_data.missions = missions;
+
+    ms_data.selected_mission_index = 0U;
+    std::vector<std::uint8_t> ms_top(kBytes, 0U);
+    RasterizePcPauseMenuRgba8(ms_top, kW, kH, ms_data, TestGlyph);
+
+    ms_data.selected_mission_index = 9U;
+    std::vector<std::uint8_t> ms_mid(kBytes, 0U);
+    RasterizePcPauseMenuRgba8(ms_mid, kW, kH, ms_data, TestGlyph);
+
+    ms_data.selected_mission_index = 17U;
+    std::vector<std::uint8_t> ms_bot(kBytes, 0U);
+    RasterizePcPauseMenuRgba8(ms_bot, kW, kH, ms_data, TestGlyph);
+
+    ms_data.selected_mission_index = 999U; // Clamps cleanly to 17
+    std::vector<std::uint8_t> ms_bot_clamped(kBytes, 0U);
+    RasterizePcPauseMenuRgba8(ms_bot_clamped, kW, kH, ms_data, TestGlyph);
+
+    Check(AllOpaqueU8(ms_top, kBytes) && AllOpaqueU8(ms_mid, kBytes) &&
+              AllOpaqueU8(ms_bot, kBytes) && ms_top != ms_mid && ms_mid != ms_bot &&
+              ms_bot == ms_bot_clamped && ms_top != ms_empty_frame,
+        "18-level MissionSelect scrolls cleanly across top/mid/bottom and clamps OOB index");
+
+    ms_data.high_contrast = true;
+    std::vector<std::uint8_t> ms_hc(kBytes, 0U);
+    RasterizePcPauseMenuRgba8(ms_hc, kW, kH, ms_data, TestGlyph);
+    Check(PixelAtU8(ms_hc, kW, 4U, 4U) == std::array<std::uint8_t, 4U>{0U, 0U, 0U, 255U} &&
+              ms_hc != ms_bot,
+        "MissionSelect high-contrast mode renders black background and distinct palette");
+}
+
+void TestEnhancedTacticalHudSubRectsAndStates()
+{
+    using namespace omega::app;
+    constexpr std::uint32_t kW = kEnhancedHudWidth;
+    constexpr std::uint32_t kH = kEnhancedHudHeight;
+    constexpr std::size_t kBytes = static_cast<std::size_t>(kW) * kH * 4U;
+
+    static_assert(kEnhancedHudSubRectCount == 5U);
+    static_assert(kEnhancedHudSubRects.size() == 5U);
+    static_assert(!RectsOverlap(kEnhancedHudSubRects[0U], kEnhancedHudSubRects[1U]));
+    static_assert(!RectsOverlap(kEnhancedHudSubRects[0U], kEnhancedHudSubRects[2U]));
+    static_assert(!RectsOverlap(kEnhancedHudSubRects[1U], kEnhancedHudSubRects[2U]));
+    static_assert(!RectsOverlap(kEnhancedHudSubRects[0U], kEnhancedHudSubRects[3U]));
+    static_assert(!RectsOverlap(kEnhancedHudSubRects[0U], kEnhancedHudSubRects[4U]));
+    static_assert(!RectsOverlap(kEnhancedHudSubRects[1U], kEnhancedHudSubRects[3U]));
+    static_assert(!RectsOverlap(kEnhancedHudSubRects[1U], kEnhancedHudSubRects[4U]));
+    static_assert(!RectsOverlap(kEnhancedHudSubRects[2U], kEnhancedHudSubRects[3U]));
+    static_assert(!RectsOverlap(kEnhancedHudSubRects[2U], kEnhancedHudSubRects[4U]));
+
+    for (const EnhancedHudSubRect r : kEnhancedHudSubRects)
+    {
+        Check(r.width > 0U && r.height > 0U && r.x + r.width <= kW && r.y + r.height <= kH,
+            "every enhanced HUD sub-rect is non-empty and within 640x448 bounds");
+    }
+
+    EnhancedTacticalHudData data{};
+    data.level_code = "TORONTO1";
+    data.health_percent = 100U;
+    data.ammo_in_mag = 24U;
+    data.ammo_reserve = 96U;
+    data.weapon_slot = 0U;
+    data.weapon_label = "RIFLE";
+    data.objectives_completed = 1U;
+    data.objectives_total = 3U;
+    data.objective_distance_meters = 42U;
+    data.objective_bearing_arrow = '^';
+    data.has_objective_target = true;
+    data.awareness_level = 0U;
+
+    // Undersized buffer and zero dimensions are left untouched.
+    std::vector<std::uint8_t> short_buf(kBytes - 1U, 0x5AU);
+    RasterizeEnhancedHudPanelRgba8(short_buf, kW, kH, data, TestGlyph);
+    Check(std::all_of(short_buf.begin(), short_buf.end(),
+              [](const std::uint8_t b) { return b == 0x5AU; }),
+        "enhanced HUD leaves undersized buffer untouched");
+
+    // Strict sub-rect isolation proof: pixels outside the 5 sub-rects remain 0x5A,
+    // while every pixel inside all 5 sub-rects is opaque (alpha=255).
+    std::vector<std::uint8_t> frame(kBytes + 8U, 0x5AU);
+    RasterizeEnhancedHudPanelRgba8(frame, kW, kH, data, TestGlyph);
+    bool outside_untouched = true;
+    bool inside_opaque = true;
+    for (std::uint32_t y = 0U; y < kH; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kW; ++x)
+        {
+            bool inside = false;
+            for (const EnhancedHudSubRect r : kEnhancedHudSubRects)
+            {
+                if (PointInRect(r, x, y))
+                {
+                    inside = true;
+                    break;
+                }
+            }
+            const auto px = PixelAtU8(frame, kW, x, y);
+            if (inside)
+            {
+                if (px[3U] != 255U)
+                    inside_opaque = false;
+            }
+            else
+            {
+                if (px != std::array<std::uint8_t, 4U>{0x5AU, 0x5AU, 0x5AU, 0x5AU})
+                    outside_untouched = false;
+            }
+        }
+    }
+    const bool tail_untouched = std::all_of(
+        frame.begin() + static_cast<std::ptrdiff_t>(kBytes), frame.end(),
+        [](const std::uint8_t b) { return b == 0x5AU; });
+    Check(outside_untouched && inside_opaque && tail_untouched,
+        "enhanced HUD writes strictly inside the 5 sub-rects with opaque pixels and preserves exterior");
+
+    // Health bar fill & color progression (100% green -> 50% amber -> 15% crimson -> 0% empty).
+    // Segment 0 interior pixel at (14 + 9 + 4 + 4, 386 + 19 + 4) = (31, 409);
+    // Segment 9 interior pixel at (14 + 9 + 4 + 9*18 + 4, 409) = (193, 409).
+    const auto hp100_seg0 = PixelAtU8(frame, kW, 31U, 409U);
+    const auto hp100_seg9 = PixelAtU8(frame, kW, 193U, 409U);
+    Check(hp100_seg0[1U] > hp100_seg0[0U] && hp100_seg9 == hp100_seg0,
+        "100% health lights all 10 health bar segments in green");
+
+    data.health_percent = 50U;
+    std::vector<std::uint8_t> hp50(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(hp50, kW, kH, data, TestGlyph);
+    const auto hp50_seg0 = PixelAtU8(hp50, kW, 31U, 409U);
+    const auto hp50_seg9 = PixelAtU8(hp50, kW, 193U, 409U);
+    Check(hp50_seg0[0U] > 200U && hp50_seg0[1U] > 150U && hp50_seg9[0U] < 40U,
+        "50% health renders amber on lower segments and leaves upper segments unlit");
+
+    data.health_percent = 15U;
+    std::vector<std::uint8_t> hp15(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(hp15, kW, kH, data, TestGlyph);
+    const auto hp15_seg0 = PixelAtU8(hp15, kW, 31U, 409U);
+    const auto hp15_seg5 = PixelAtU8(hp15, kW, 121U, 409U);
+    Check(hp15_seg0[0U] > 200U && hp15_seg0[1U] < 100U && hp15_seg5[0U] < 40U,
+        "15% health renders crimson on lower segments and leaves mid segments unlit");
+
+    // Awareness colors on left accent stripe of [1] at (15, 410).
+    const auto hidden_stripe = PixelAtU8(frame, kW, 15U, 410U);
+    data.awareness_level = 1U;
+    std::vector<std::uint8_t> search_frame(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(search_frame, kW, kH, data, TestGlyph);
+    const auto search_stripe = PixelAtU8(search_frame, kW, 15U, 410U);
+    data.awareness_level = 2U;
+    std::vector<std::uint8_t> alert_frame(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(alert_frame, kW, kH, data, TestGlyph);
+    const auto alert_stripe = PixelAtU8(alert_frame, kW, 15U, 410U);
+    Check(hidden_stripe[1U] > hidden_stripe[0U] &&
+              search_stripe[0U] > 200U && search_stripe[1U] > 150U &&
+              alert_stripe[0U] > 200U && alert_stripe[1U] < 100U,
+        "awareness levels 0/1/2 render distinct green/amber/crimson stealth accents");
+
+    // Reticle states: normal vs aiming vs hit-marker on horizontal/vertical reticle bars [3]/[4].
+    const auto normal_outer = PixelAtU8(frame, kW, 311U, 223U);
+    const auto normal_inner = PixelAtU8(frame, kW, 315U, 223U);
+    const auto normal_center = PixelAtU8(frame, kW, 319U, 223U);
+
+    EnhancedTacticalHudData aim_data = data;
+    aim_data.aiming = true;
+    aim_data.hit_marker_active = false;
+    aim_data.in_cover = true;
+    aim_data.flashlight_on = true;
+    aim_data.weapon_slot = 1U;
+    std::vector<std::uint8_t> aim_frame(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(aim_frame, kW, kH, aim_data, TestGlyph);
+    const auto aim_outer = PixelAtU8(aim_frame, kW, 311U, 223U);
+    const auto aim_inner = PixelAtU8(aim_frame, kW, 315U, 223U);
+
+    EnhancedTacticalHudData hit_data = aim_data;
+    hit_data.hit_marker_active = true;
+    std::vector<std::uint8_t> hit_frame(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(hit_frame, kW, kH, hit_data, TestGlyph);
+    const auto hit_outer = PixelAtU8(hit_frame, kW, 311U, 223U);
+    const auto hit_vert = PixelAtU8(hit_frame, kW, 319U, 215U);
+    const auto hit_center = PixelAtU8(hit_frame, kW, 319U, 223U);
+
+    Check(normal_center == std::array<std::uint8_t, 4U>{255U, 255U, 255U, 255U} &&
+              hit_center == std::array<std::uint8_t, 4U>{255U, 255U, 255U, 255U} &&
+              normal_outer[2U] > 200U && normal_inner[0U] < 40U &&
+              aim_outer[0U] > 200U && aim_outer[1U] > 180U && aim_inner == aim_outer &&
+              hit_outer[0U] > 200U && hit_outer[1U] < 80U && hit_vert == hit_outer,
+        "reticle transitions cleanly between normal (wide gap), aiming (tight amber), and hit-marker (crimson)");
+
+    // High-contrast mode uses black card background and yellow border.
+    EnhancedTacticalHudData hc_data = data;
+    hc_data.high_contrast = true;
+    hc_data.has_objective_target = false;
+    hc_data.ammo_in_mag = 0U;
+    std::vector<std::uint8_t> hc_frame(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(hc_frame, kW, kH, hc_data, TestGlyph);
+    const auto hc_border = PixelAtU8(hc_frame, kW, 96U, 8U);
+    const auto hc_bg = PixelAtU8(hc_frame, kW, 98U, 12U);
+    Check(hc_border == std::array<std::uint8_t, 4U>{255U, 255U, 0U, 255U} &&
+              hc_bg == std::array<std::uint8_t, 4U>{0U, 0U, 0U, 255U},
+        "enhanced HUD high-contrast mode renders black cards with yellow borders");
+}
 } // namespace
 
 int main()
@@ -322,6 +650,8 @@ int main()
     TestRasterizeMenuEditingAndHighContrast();
     TestRasterizeLiveLobbyStates();
     TestRasterizeDiscoveredServerList();
+    TestPcPauseMenuMainMissionSelectAndHighContrast();
+    TestEnhancedTacticalHudSubRectsAndStates();
 
     if (g_failures != 0)
     {

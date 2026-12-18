@@ -42,10 +42,11 @@ disc placement alone does not establish a decoder class, system role, or out-of-
 | `.vag` | [VAG.md](VAG.md) |
 | `.vum` | [VUM.md](VUM.md) |
 
-### structural_envelope_only (8)
+### structural_envelope_only (9)
 
 | Suffix | Dossier |
 | --- | --- |
+| `.bnk` | [BNK.md](BNK.md) |
 | `.bon` | [BON.md](BON.md) |
 | `.gun` | [GUN.md](GUN.md) |
 | `.lpd` | [LPD.md](LPD.md) |
@@ -65,12 +66,11 @@ disc placement alone does not establish a decoder class, system role, or out-of-
 | `.so` | [SO.md](SO.md) |
 | `.tbl` | [TBL.md](TBL.md) |
 
-### aggregate_scanner_only (7)
+### aggregate_scanner_only (6)
 
 | Suffix | Dossier |
 | --- | --- |
 | `.bin` | [BIN.md](BIN.md) |
-| `.bnk` | [BNK.md](BNK.md) |
 | `.prn` | [PRN_.md](PRN_.md) |
 | `.pss` | [PSS.md](PSS.md) |
 | `.scc` | [SCC.md](SCC.md) |

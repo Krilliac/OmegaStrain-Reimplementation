@@ -1051,21 +1051,44 @@ struct ParsedNavRecord
     {
         const std::size_t off = static_cast<std::size_t>(i) * kInlRecordBytes;
         const auto id = ReadU32(body, off);
+        const auto param1 = ReadU32(body, off + 4U);
+        const auto param2 = ReadU32(body, off + 8U);
+        const auto min_x = ReadF32(body, off + 12U);
+        const auto min_y = ReadF32(body, off + 16U);
+        const auto min_z = ReadF32(body, off + 20U);
         const auto px = ReadF32(body, off + 24U);
         const auto py = ReadF32(body, off + 28U);
         const auto pz = ReadF32(body, off + 32U);
-        if (!id || !px || !py || !pz)
+        if (!id || !param1 || !param2 || !min_x || !min_y || !min_z || !px || !py || !pz)
             continue;
-        if (!IsFiniteCoordinate(*px) || !IsFiniteCoordinate(*py) || !IsFiniteCoordinate(*pz))
+        if (!IsFiniteCoordinate(*min_x) || !IsFiniteCoordinate(*min_y) ||
+            !IsFiniteCoordinate(*min_z) || !IsFiniteCoordinate(*px) ||
+            !IsFiniteCoordinate(*py) || !IsFiniteCoordinate(*pz))
+        {
             continue;
+        }
 
         auto charged =
             ChargeFixedObject(layout, 1U, sizeof(PopInstanceLink), limits, body_begin + off);
         if (!charged)
             return std::unexpected(charged.error());
 
+        const asset::Float3IR aabb_min{
+            .x = std::min(*min_x, *px),
+            .y = std::min(*min_y, *py),
+            .z = std::min(*min_z, *pz),
+        };
+        const asset::Float3IR aabb_max{
+            .x = std::max(*min_x, *px),
+            .y = std::max(*min_y, *py),
+            .z = std::max(*min_z, *pz),
+        };
         layout.instance_links.push_back(PopInstanceLink{
             .id = *id,
+            .param1 = *param1,
+            .param2 = *param2,
+            .aabb_min = aabb_min,
+            .aabb_max = aabb_max,
             .position = asset::Float3IR{.x = *px, .y = *py, .z = *pz},
         });
     }

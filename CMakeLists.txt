@@ -220,6 +220,7 @@ target_compile_features(omega_gameplay PUBLIC cxx_std_23)
 add_library(OpenOmega::omega_gameplay ALIAS omega_gameplay)
 
 add_library(omega_retail_formats STATIC
+    native/src/retail/bnk_sound_bank_decoder.cpp
     native/src/retail/col_spatial_mesh_decoder.cpp
     native/src/retail/container_descriptors.cpp
     native/src/retail/fnt_envelope_descriptor.cpp
@@ -5030,6 +5031,46 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME gun_sub_disc_tests COMMAND gun_sub_disc_tests)
     set_tests_properties(gun_sub_disc_tests PROPERTIES
+        TIMEOUT 900 LABELS "private" SKIP_RETURN_CODE 77)
+
+    add_executable(omega_bnk_sound_bank_decoder_tests
+        native/tests/bnk_sound_bank_decoder_tests.cpp
+    )
+    target_link_libraries(omega_bnk_sound_bank_decoder_tests PRIVATE
+        omega_retail_formats
+        omega_core
+    )
+    target_compile_features(omega_bnk_sound_bank_decoder_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(omega_bnk_sound_bank_decoder_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(omega_bnk_sound_bank_decoder_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME omega_bnk_sound_bank_decoder_tests
+        COMMAND omega_bnk_sound_bank_decoder_tests)
+    set_tests_properties(omega_bnk_sound_bank_decoder_tests PROPERTIES
+        TIMEOUT 30)
+
+    add_executable(bnk_sound_bank_disc_tests
+        native/tests/bnk_sound_bank_disc_tests.cpp
+    )
+    target_link_libraries(bnk_sound_bank_disc_tests PRIVATE
+        omega_content
+        omega_core
+        omega_retail_formats
+    )
+    target_compile_features(bnk_sound_bank_disc_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(bnk_sound_bank_disc_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(bnk_sound_bank_disc_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME bnk_sound_bank_disc_tests COMMAND bnk_sound_bank_disc_tests)
+    set_tests_properties(bnk_sound_bank_disc_tests PROPERTIES
         TIMEOUT 900 LABELS "private" SKIP_RETURN_CODE 77)
 
     add_executable(actor_bundle_disc_tests

@@ -21,6 +21,7 @@ EXPECTED_MATRIX = {
     ".tdx": "canonical_decoder",
     ".vag": "canonical_decoder",
     ".vum": "canonical_decoder",
+    ".bnk": "structural_envelope_only",
     ".bon": "structural_envelope_only",
     ".gun": "structural_envelope_only",
     ".lpd": "structural_envelope_only",
@@ -34,7 +35,6 @@ EXPECTED_MATRIX = {
     ".skm": "passive_descriptor_only",
     ".so": "passive_descriptor_only",
     ".bin": "aggregate_scanner_only",
-    ".bnk": "aggregate_scanner_only",
     ".prn": "aggregate_scanner_only",
     ".pss": "aggregate_scanner_only",
     ".scc": "aggregate_scanner_only",
@@ -66,9 +66,9 @@ EXPECTED_WHOLE_DISC = {
 
 EXPECTED_PARTITIONS = {
     "canonical_decoder": 9,
-    "structural_envelope_only": 8,
+    "structural_envelope_only": 9,
     "passive_descriptor_only": 5,
-    "aggregate_scanner_only": 7,
+    "aggregate_scanner_only": 6,
     "unknown": 2,
     "whole_disc_disposition": 16,
 }

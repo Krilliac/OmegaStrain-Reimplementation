@@ -369,6 +369,7 @@ void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
     // Empty world has Hidden awareness, zero counts, and no objective target.
     Check(world.max_npc_awareness() == MissionNpcAwareness::Hidden &&
               world.collected_pickup_count() == 0U && world.defeated_npc_count() == 0U &&
+              world.pop_cover_box_count() == 0U &&
               !world.active_objective_target().has_value(),
         "empty TacticalMissionWorld reports Hidden awareness, zero counts, and nullopt target");
 
@@ -406,19 +407,32 @@ void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
     const TacticalWorldStepResult heal_step = world.StepWorld(
         session, TacticalStepInput{.use_gadget_pressed = true, .step_ms = 16U},
         {-1.0F, 0.0F, 0.0F}, false);
-    Check(heal_step.player_result.gadget_used &&
+    Check(heal_step.player_result.gadget_used && !heal_step.player_stepped_on_ground &&
               session.health.hitpoints == kTacticalMaxHitpoints,
         "using gadget medkit heals session back to full HP after NPC return fire");
 
-    for (int s = 0; s < 3 && world.live_npc_count() > 0U; ++s)
-    {
-        static_cast<void>(world.StepWorld(
-            session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U},
-            {-1.0F, 0.0F, 0.0F}, false));
-    }
-    Check(world.defeated_npc_count() == 1U && world.live_npc_count() == 0U &&
+    // Verify ground step flag triggers when moving on ground.
+    const TacticalWorldStepResult move_step = world.StepWorld(
+        session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 16U},
+        {-1.0F, 0.0F, 0.0F}, false);
+    Check(move_step.player_stepped_on_ground,
+        "moving on ground sets player_stepped_on_ground");
+
+    // Shot 1 (non-lethal, 40 -> 18 HP) and Shot 2 (lethal, 18 -> 0 HP).
+    const std::array<float, 3> aim_to_npc{
+        world.npcs()[0].character.position.x - session.character.position.x,
+        world.npcs()[0].character.position.y - session.character.position.y,
+        world.npcs()[0].character.position.z - session.character.position.z,
+    };
+    const TacticalWorldStepResult shot1 = world.StepWorld(
+        session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim_to_npc, false);
+    const TacticalWorldStepResult shot2 = world.StepWorld(
+        session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim_to_npc, false);
+    Check(shot1.player_hit_enemy && !shot1.player_eliminated_enemy &&
+              shot2.player_hit_enemy && shot2.player_eliminated_enemy &&
+              world.defeated_npc_count() == 1U && world.live_npc_count() == 0U &&
               world.max_npc_awareness() == MissionNpcAwareness::Hidden,
-        "neutralizing hostile increments defeated_npc_count and drops max_npc_awareness to Hidden");
+        "neutralizing hostile reports hit/elimination flags, increments defeated_npc_count, and drops awareness to Hidden");
 }
 } // namespace
 

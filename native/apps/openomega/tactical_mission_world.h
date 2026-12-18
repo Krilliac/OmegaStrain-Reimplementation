@@ -35,6 +35,7 @@ inline constexpr std::size_t kMaxMissionNpcs = 24U;
 inline constexpr std::size_t kMaxMissionTriggers = 8U;
 inline constexpr std::size_t kMaxMissionPickups = 64U;
 inline constexpr std::size_t kMaxMissionCoverSegments = 64U;
+inline constexpr std::size_t kMaxPopCoverBoxes = 64U;
 inline constexpr std::size_t kMaxMissionCollisionTriangles = 262'144U;
 
 inline constexpr std::uint32_t kMissionInfiltrateObjectiveId = 1U;
@@ -65,12 +66,27 @@ inline constexpr float kMissionNpcWeaponCooldownSeconds = 0.85F;
 inline constexpr float kMissionNpcWeaponRange = 28.0F;
 inline constexpr float kMissionNpcDirectHitRange = 24.0F;
 inline constexpr float kMissionNpcCoverDamageScale = 0.5F;
+inline constexpr float kMissionPopCoverMinHoriz = 0.5F;
+inline constexpr float kMissionPopCoverMaxHoriz = 12.0F;
+inline constexpr float kMissionPopCoverMinHeight = 0.6F;
+inline constexpr float kMissionPopCoverMaxHeight = 4.0F;
+inline constexpr float kMissionPopCoverProximityHoriz = 1.6F;
+inline constexpr float kMissionPopCoverBreakHoriz = 2.4F;
+inline constexpr float kMissionGroundStepMinSpeed = 0.35F;
 
 enum class MissionNpcAwareness : std::uint8_t
 {
     Hidden = 0U,
     Suspicious = 1U,
     Alert = 2U,
+};
+
+struct PopCoverBox final
+{
+    asset::Float3IR min{};
+    asset::Float3IR max{};
+
+    [[nodiscard]] bool operator==(const PopCoverBox&) const = default;
 };
 
 struct MissionPickupState final
@@ -132,6 +148,7 @@ struct TacticalWorldSnapshot final
     bool sprinting = false;
     bool in_cover = false;
     std::optional<std::uint32_t> active_cover_segment_index{};
+    std::optional<std::uint32_t> active_pop_cover_box_index{};
     bool has_mission_graph = false;
     gameplay::MissionCheckpointSnapshot mission_checkpoint{};
     std::vector<MissionNpcEntry> npcs;
@@ -150,6 +167,9 @@ struct TacticalWorldStepResult final
     TacticalStepResult player_result{};
     bool hit_npc = false;
     bool defeated_npc = false;
+    bool player_hit_enemy = false;
+    bool player_eliminated_enemy = false;
+    bool player_stepped_on_ground = false;
     bool npc_alerted = false;
     bool npc_fired = false;
     bool player_hit = false;
@@ -173,6 +193,7 @@ public:
         cover_segments_.clear();
         in_cover_ = false;
         active_cover_segment_index_.reset();
+        active_pop_cover_box_index_.reset();
         nearby_triangle_indices_.clear();
         nearby_triangles_.clear();
 
@@ -357,8 +378,10 @@ public:
     {
         npcs_.clear();
         pickups_.clear();
+        pop_cover_boxes_.clear();
         triggers_.clear();
         mission_graph_.reset();
+        active_pop_cover_box_index_.reset();
         used_pop_player_spawn_ = false;
         nav_linked_npc_count_ = 0U;
         resolved_initial_yaw_radians_ = 0.0F;
@@ -557,6 +580,20 @@ public:
             });
         }
 
+        // 4b. INL: chest-high / prop-sized cover AABBs (bounded to kMaxPopCoverBoxes).
+        for (const auto& inl : pop.instance_links)
+        {
+            if (pop_cover_boxes_.size() >= kMaxPopCoverBoxes)
+                break;
+            if constexpr (requires {
+                              inl.aabb_min;
+                              inl.aabb_max;
+                          })
+            {
+                TryAppendPopCoverBox(inl.aabb_min, inl.aabb_max);
+            }
+        }
+
         // 5. Dynamic 3-phase MissionGraphRuntime triggers from mounted .POP entities.
         std::array<float, 3> infiltrate_point{spawn.x, spawn.y, spawn.z};
         if (!pickups_.empty())
@@ -642,6 +679,12 @@ public:
         UpdatePlayerCover(session, input, toggle_cover_pressed, result);
         last_player_position_ = session.character.position;
 
+        const float player_horiz_speed =
+            std::hypot(session.character.velocity.x, session.character.velocity.y);
+        result.player_stepped_on_ground =
+            session.character.grounded && std::isfinite(player_horiz_speed) &&
+            player_horiz_speed > kMissionGroundStepMinSpeed;
+
         // 2b. Collect nearby INV: world pickups (bounded heal + reserve ammo).
         UpdatePickups(session, result);
 
@@ -677,6 +720,7 @@ public:
         snapshot.sprinting = session.sprinting;
         snapshot.in_cover = in_cover_;
         snapshot.active_cover_segment_index = active_cover_segment_index_;
+        snapshot.active_pop_cover_box_index = active_pop_cover_box_index_;
         snapshot.has_mission_graph = mission_graph_.has_value();
         if (mission_graph_.has_value())
         {
@@ -722,11 +766,14 @@ public:
 
         if (snapshot.in_cover)
         {
-            if (!snapshot.active_cover_segment_index.has_value() ||
-                *snapshot.active_cover_segment_index >= cover_segments_.size())
-            {
+            const bool has_seg = snapshot.active_cover_segment_index.has_value();
+            const bool has_box = snapshot.active_pop_cover_box_index.has_value();
+            if (has_seg == has_box)
                 return false;
-            }
+            if (has_seg && *snapshot.active_cover_segment_index >= cover_segments_.size())
+                return false;
+            if (has_box && *snapshot.active_pop_cover_box_index >= pop_cover_boxes_.size())
+                return false;
         }
         else if (snapshot.active_cover_segment_index.has_value())
         {
@@ -788,7 +835,10 @@ public:
         session.sprinting = snapshot.sprinting;
 
         in_cover_ = snapshot.in_cover;
-        active_cover_segment_index_ = snapshot.active_cover_segment_index;
+        active_cover_segment_index_ =
+            snapshot.in_cover ? snapshot.active_cover_segment_index : std::nullopt;
+        active_pop_cover_box_index_ =
+            snapshot.in_cover ? snapshot.active_pop_cover_box_index : std::nullopt;
         last_player_position_ = snapshot.character.position;
         npcs_ = std::move(npcs_copy);
         triggers_ = std::move(triggers_copy);
@@ -812,6 +862,16 @@ public:
     [[nodiscard]] std::span<const gameplay::CoverSegment> cover_segments() const noexcept
     {
         return cover_segments_;
+    }
+
+    [[nodiscard]] std::span<const PopCoverBox> pop_cover_boxes() const noexcept
+    {
+        return pop_cover_boxes_;
+    }
+
+    [[nodiscard]] std::size_t pop_cover_box_count() const noexcept
+    {
+        return pop_cover_boxes_.size();
     }
 
     [[nodiscard]] std::span<const MissionPickupState> pickups() const noexcept
@@ -1197,6 +1257,139 @@ private:
         }
     }
 
+    void TryAppendPopCoverBox(
+        const asset::Float3IR& raw_min,
+        const asset::Float3IR& raw_max)
+    {
+        if (pop_cover_boxes_.size() >= kMaxPopCoverBoxes)
+            return;
+        if (!IsFiniteFloat3(raw_min) || !IsFiniteFloat3(raw_max))
+            return;
+
+        const asset::Float3IR box_min{
+            .x = std::min(raw_min.x, raw_max.x),
+            .y = std::min(raw_min.y, raw_max.y),
+            .z = std::min(raw_min.z, raw_max.z),
+        };
+        const asset::Float3IR box_max{
+            .x = std::max(raw_min.x, raw_max.x),
+            .y = std::max(raw_min.y, raw_max.y),
+            .z = std::max(raw_min.z, raw_max.z),
+        };
+        const float dx = box_max.x - box_min.x;
+        const float dy = box_max.y - box_min.y;
+        const float dz = box_max.z - box_min.z;
+        if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz))
+            return;
+        if (dx < kMissionPopCoverMinHoriz || dx > kMissionPopCoverMaxHoriz ||
+            dy < kMissionPopCoverMinHoriz || dy > kMissionPopCoverMaxHoriz ||
+            dz < kMissionPopCoverMinHeight || dz > kMissionPopCoverMaxHeight)
+        {
+            return;
+        }
+        pop_cover_boxes_.push_back(PopCoverBox{.min = box_min, .max = box_max});
+    }
+
+    [[nodiscard]] static float HorizontalDistanceToBox(
+        const asset::Float3IR& point,
+        const PopCoverBox& box) noexcept
+    {
+        const float clamped_x = std::clamp(point.x, box.min.x, box.max.x);
+        const float clamped_y = std::clamp(point.y, box.min.y, box.max.y);
+        return std::hypot(point.x - clamped_x, point.y - clamped_y);
+    }
+
+    [[nodiscard]] static bool IsOverlappingBoxZ(
+        const asset::Float3IR& point,
+        const PopCoverBox& box) noexcept
+    {
+        const float player_z_min = point.z - (kMissionPlayerColliderRadius + 0.5F);
+        const float player_z_max = point.z + (kMissionPlayerColliderRadius + 0.5F);
+        return box.max.z >= player_z_min && box.min.z <= player_z_max;
+    }
+
+    [[nodiscard]] static bool IsSegmentBlockedByPopCoverBox(
+        const asset::Float3IR& from,
+        const asset::Float3IR& to,
+        const PopCoverBox& box) noexcept
+    {
+        if (!IsFiniteFloat3(from) || !IsFiniteFloat3(to))
+            return false;
+        const float dx = to.x - from.x;
+        const float dy = to.y - from.y;
+        float tmin = 0.0F;
+        float tmax = 1.0F;
+        const auto slab = [&](const float p0, const float d, const float bmin,
+                              const float bmax) noexcept -> bool {
+            if (std::fabs(d) <= 1.0e-6F)
+                return p0 >= bmin && p0 <= bmax;
+            float t1 = (bmin - p0) / d;
+            float t2 = (bmax - p0) / d;
+            if (t1 > t2)
+                std::swap(t1, t2);
+            tmin = std::max(tmin, t1);
+            tmax = std::min(tmax, t2);
+            return tmin <= tmax;
+        };
+        if (!slab(from.x, dx, box.min.x, box.max.x))
+            return false;
+        if (!slab(from.y, dy, box.min.y, box.max.y))
+            return false;
+        return tmax > 0.0F && tmin < 1.0F;
+    }
+
+    [[nodiscard]] std::optional<std::uint32_t> FindNearestPopCoverBox(
+        const asset::Float3IR& pos,
+        const float max_horiz_distance) const noexcept
+    {
+        if (!IsFiniteFloat3(pos) || !std::isfinite(max_horiz_distance) ||
+            max_horiz_distance < 0.0F)
+        {
+            return std::nullopt;
+        }
+        std::optional<std::uint32_t> best_index;
+        float best_dist = std::numeric_limits<float>::infinity();
+        for (std::size_t i = 0U; i < pop_cover_boxes_.size(); ++i)
+        {
+            const PopCoverBox& box = pop_cover_boxes_[i];
+            if (!IsOverlappingBoxZ(pos, box))
+                continue;
+            const float dist = HorizontalDistanceToBox(pos, box);
+            if (std::isfinite(dist) && dist <= max_horiz_distance &&
+                (!best_index.has_value() || dist < best_dist))
+            {
+                best_dist = dist;
+                best_index = static_cast<std::uint32_t>(i);
+            }
+        }
+        return best_index;
+    }
+
+    [[nodiscard]] bool IsFireBlockedByActiveCover(
+        const asset::Float3IR& shooter_pos,
+        const asset::Float3IR& target_pos,
+        const bool target_crouching) const noexcept
+    {
+        if (!in_cover_)
+            return false;
+        if (active_cover_segment_index_.has_value() &&
+            *active_cover_segment_index_ < cover_segments_.size())
+        {
+            return gameplay::IsFireBlockedByCover(
+                shooter_pos,
+                target_pos,
+                cover_segments_[*active_cover_segment_index_],
+                target_crouching);
+        }
+        if (target_crouching && active_pop_cover_box_index_.has_value() &&
+            *active_pop_cover_box_index_ < pop_cover_boxes_.size())
+        {
+            return IsSegmentBlockedByPopCoverBox(
+                shooter_pos, target_pos, pop_cover_boxes_[*active_pop_cover_box_index_]);
+        }
+        return false;
+    }
+
     void UpdatePlayerCover(
         TacticalGameplaySession& session,
         const TacticalStepInput& input,
@@ -1209,6 +1402,7 @@ private:
             {
                 in_cover_ = false;
                 active_cover_segment_index_.reset();
+                active_pop_cover_box_index_.reset();
                 return;
             }
             if (!cover_segments_.empty())
@@ -1226,6 +1420,21 @@ private:
                     session.character.velocity.y = 0.0F;
                     in_cover_ = true;
                     active_cover_segment_index_ = snap->segment_index;
+                    active_pop_cover_box_index_.reset();
+                    result.cover_snapped = true;
+                    return;
+                }
+            }
+            if (!pop_cover_boxes_.empty())
+            {
+                if (const auto box_idx = FindNearestPopCoverBox(
+                        session.character.position, kMissionPopCoverProximityHoriz))
+                {
+                    session.character.velocity.x = 0.0F;
+                    session.character.velocity.y = 0.0F;
+                    in_cover_ = true;
+                    active_cover_segment_index_.reset();
+                    active_pop_cover_box_index_ = *box_idx;
                     result.cover_snapped = true;
                 }
             }
@@ -1234,24 +1443,56 @@ private:
 
         if (in_cover_)
         {
-            bool release = input.jump_pressed || !active_cover_segment_index_.has_value() ||
-                           *active_cover_segment_index_ >= cover_segments_.size();
+            bool release = input.jump_pressed;
             if (!release)
             {
-                const std::span<const gameplay::CoverSegment> active_seg(
-                    &cover_segments_[*active_cover_segment_index_], 1U);
-                const auto still_near = gameplay::EvaluateCoverSnap(
-                    session.character.position,
-                    kMissionPlayerColliderRadius,
-                    active_seg,
-                    kMissionCoverBreakDistance);
-                if (!still_near.has_value())
+                if (active_cover_segment_index_.has_value())
+                {
+                    if (*active_cover_segment_index_ >= cover_segments_.size())
+                    {
+                        release = true;
+                    }
+                    else
+                    {
+                        const std::span<const gameplay::CoverSegment> active_seg(
+                            &cover_segments_[*active_cover_segment_index_], 1U);
+                        const auto still_near = gameplay::EvaluateCoverSnap(
+                            session.character.position,
+                            kMissionPlayerColliderRadius,
+                            active_seg,
+                            kMissionCoverBreakDistance);
+                        if (!still_near.has_value())
+                            release = true;
+                    }
+                }
+                else if (active_pop_cover_box_index_.has_value())
+                {
+                    if (*active_pop_cover_box_index_ >= pop_cover_boxes_.size())
+                    {
+                        release = true;
+                    }
+                    else
+                    {
+                        const PopCoverBox& box = pop_cover_boxes_[*active_pop_cover_box_index_];
+                        const float dist =
+                            HorizontalDistanceToBox(session.character.position, box);
+                        if (!IsOverlappingBoxZ(session.character.position, box) ||
+                            !std::isfinite(dist) || dist > kMissionPopCoverBreakHoriz)
+                        {
+                            release = true;
+                        }
+                    }
+                }
+                else
+                {
                     release = true;
+                }
             }
             if (release)
             {
                 in_cover_ = false;
                 active_cover_segment_index_.reset();
+                active_pop_cover_box_index_.reset();
             }
         }
     }
@@ -1306,12 +1547,15 @@ private:
                 MissionNpcEntry& target = npcs_[hit.target];
                 if (!target.defeated && target.health.alive)
                 {
+                    const bool was_alive = target.health.alive;
                     target.health = gameplay::ApplyDamageToHealth(target.health, weapon_damage);
                     result.hit_npc = true;
-                    if (!target.health.alive)
+                    result.player_hit_enemy = true;
+                    if (was_alive && !target.health.alive)
                     {
                         target.defeated = true;
                         result.defeated_npc = true;
+                        result.player_eliminated_enemy = true;
                     }
                     else
                     {
@@ -1444,17 +1688,12 @@ private:
                     sees_player = false;
             }
 
-            if (sees_player && in_cover_ && active_cover_segment_index_.has_value() &&
-                *active_cover_segment_index_ < cover_segments_.size())
+            if (sees_player && IsFireBlockedByActiveCover(
+                                   npc.character.position,
+                                   session.character.position,
+                                   session.crouching))
             {
-                if (gameplay::IsFireBlockedByCover(
-                        npc.character.position,
-                        session.character.position,
-                        cover_segments_[*active_cover_segment_index_],
-                        session.crouching))
-                {
-                    sees_player = false;
-                }
+                sees_player = false;
             }
 
             const gameplay::NpcState prev_state = npc.ai.state;
@@ -1544,14 +1783,10 @@ private:
             if (npc_shot.fired)
             {
                 result.npc_fired = true;
-                const bool cover_blocked =
-                    in_cover_ && active_cover_segment_index_.has_value() &&
-                    *active_cover_segment_index_ < cover_segments_.size() &&
-                    gameplay::IsFireBlockedByCover(
-                        npc.character.position,
-                        session.character.position,
-                        cover_segments_[*active_cover_segment_index_],
-                        session.crouching);
+                const bool cover_blocked = IsFireBlockedByActiveCover(
+                    npc.character.position,
+                    session.character.position,
+                    session.crouching);
                 const asset::Float3IR eye{
                     .x = npc.character.position.x + vision_params.up.x * vision_params.eye_height,
                     .y = npc.character.position.y + vision_params.up.y * vision_params.eye_height,
@@ -1693,12 +1928,14 @@ private:
 
     gameplay::SpatialBvh bvh_{};
     std::vector<gameplay::CoverSegment> cover_segments_;
+    std::vector<PopCoverBox> pop_cover_boxes_;
     std::vector<MissionNpcEntry> npcs_;
     std::vector<MissionTriggerEntry> triggers_;
     std::vector<MissionPickupState> pickups_;
     std::optional<gameplay::MissionGraphRuntime> mission_graph_{};
     bool in_cover_ = false;
     std::optional<std::uint32_t> active_cover_segment_index_{};
+    std::optional<std::uint32_t> active_pop_cover_box_index_{};
     asset::Float3IR last_player_position_{};
     bool used_pop_player_spawn_ = false;
     std::size_t nav_linked_npc_count_ = 0U;

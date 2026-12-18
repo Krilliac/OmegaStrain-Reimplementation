@@ -541,6 +541,41 @@ struct OmegaAppTestAccess final
         return active_v0 && active_v1 && released_clean &&
             strip_count == 4U && mesh_count >= 1U;
     }
+
+    [[nodiscard]] static std::size_t ActiveFrontEndDrawCommandCount(
+        const OmegaApp& app) noexcept
+    {
+        return app.CurrentFrontEndDrawList().commands().size();
+    }
+
+    [[nodiscard]] static std::optional<asset::Float3IR> FirstNonSandboxNpcPosition(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.textured_level_scene_active() ||
+            app.diagnostic_scene_presentation_->tactical_runtime == nullptr ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world->npcs().empty())
+        {
+            return std::nullopt;
+        }
+        return app.diagnostic_scene_presentation_->tactical_runtime->mission_world
+            ->npcs().front().character.position;
+    }
+
+    [[nodiscard]] static bool ExerciseCreateAgentSaveAndDeploy(OmegaApp& app) noexcept
+    {
+        app.active_agent_variant_index_ = 2U;
+        app.retail_nav_ = {.screen = content::FrontEndScreenKey::CreateAgent, .selected = 0U};
+        app.retail_composed_nav_ = app.retail_nav_;
+        app.retail_front_end_ready_ = true;
+        app.front_end_state_.mode = FrontEndMode::Title;
+        if (!app.TryCreateAndDeployAgentFromCreateScreen())
+            return false;
+        return !app.RetailPreviewActive() &&
+            app.front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
+            app.active_agent_variant_index() == 2U &&
+            app.textured_level_scene_active();
+    }
 };
 } // namespace omega::app::detail
 
@@ -3270,8 +3305,8 @@ void TestNonSandboxPopPointLightsNearestFourAndCamPresetCycling(
               near_f(atm_initial.point_lights[3U].position.x, 4.0F),
         "ActiveRenderAtmosphere selects the 4 closest PNT lights around initial spawn");
 
-    // Move player near x=32.0 -> nearest 4 shift to x=30.0, 34.0 (tie-broken by index), 4.0, 0.0.
-    Access::SetNonSandboxPlayerPosition(app, {.x = 32.0F, .y = 0.0F, .z = 0.0F});
+    // Move player near x=32.0 (at resting floor height) -> nearest 4 shift to x=30.0, 34.0 (tie-broken by index), 4.0, 0.0.
+    Access::SetNonSandboxPlayerPosition(app, {.x = 32.0F, .y = 0.0F, .z = omega::app::kMissionPlayerColliderRadius});
     const auto atm_moved = app.ActiveRenderAtmosphere();
     Check(atm_moved.point_light_count == 4U &&
               near_f(atm_moved.point_lights[0U].position.x, 30.0F) &&
@@ -3287,6 +3322,7 @@ void TestNonSandboxPopPointLightsNearestFourAndCamPresetCycling(
         Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
         return app.Run(1).has_value();
     };
+    Check(step_one(), "PNT/CAM baseline follow camera settles on floor");
     const auto cam_tactical = Access::ActiveSceneCamera(app);
     Check(cam_tactical.has_value(), "baseline tactical camera is present");
 
@@ -5579,6 +5615,11 @@ void TestWave27WeaponsFlashlightPickupsHudDebriefAndFrontEndTurntable(
         Check(PushKey(SDL_SCANCODE_F, false) && step_one(), "F key releases cleanly");
         Check(tap(SDL_SCANCODE_H) && !app.flashlight_enabled(), "second H toggles flashlight OFF");
 
+        // Let the brief 0.12s muzzle flash and 0.14s tracer decay cleanly before measuring
+        // the pure Enhanced PC sky-dome + contact-shadow lazy mesh delta (+2 meshes).
+        for (int decay = 0; decay < 9; ++decay)
+            Check(step_one(), "brief combat FX decay step advances cleanly");
+
         // (a4) Enhanced PC sky dome + directional projected shadows toggle cleanly via INS.
         const std::size_t meshes_classic = Access::HostMeshSnapshot(app).resident_slots;
         Check(tap(SDL_SCANCODE_INSERT) &&
@@ -5628,6 +5669,240 @@ void TestWave27WeaponsFlashlightPickupsHudDebriefAndFrontEndTurntable(
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 27 teardown releases all weapon, pickup, sky dome, shadow, actor, and level GPU meshes with zero leaks");
 }
+
+void TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "wave28_full_loop_root";
+    const std::filesystem::path level_dir = root / "GAMEDATA" / "MINSK";
+    const std::filesystem::path shared_dir = root / "GAMEDATA" / "SHARED";
+    const std::filesystem::path save_dir = work_dir / "wave28_saves";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "ITALY", 2U, true, false),
+        "Wave 28 root header + ITALY target level write cleanly");
+
+    const std::vector<std::byte> col_floor = MakeWalkableFloorCol(40.0F, 0.0F);
+    const std::vector<std::byte> vum0 =
+        MakeVumMaterialMatchedUsn1WithBlend("M000.TGA", -6.0F, -2.0F, -4.0F, 0.0F, false, 0U);
+    const std::vector<std::byte> vum1 =
+        MakeVumMaterialMatchedUsn1WithBlend("M001.TGA", 2.0F, 6.0F, -4.0F, 0.0F, false, 0U);
+
+    // Build MINSK DATA.POP with 2 TER cells, 1 chest-high INL: cover box, 1 NPC, and 1 PLR.
+    std::vector<std::byte> pop;
+    AppendU32(pop, 70U);
+    AppendText(pop, "TER:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t i = 0U; i < 2U; ++i)
+    {
+        AppendU32(pop, 4U);
+        AppendU32(pop, 10U * (i + 1U));
+        AppendText(pop, i == 0U ? "C000.VUM" : "C001.VUM");
+        pop.push_back(std::byte{0U});
+        while ((pop.size() % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+    }
+    AppendText(pop, "GOB:");
+    AppendText(pop, "SND:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "INL:");
+    AppendU32(pop, 1U);
+    {
+        AppendU32(pop, 7U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 2U);
+        AppendF32(pop, 2.0F);
+        AppendF32(pop, 4.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 4.0F);
+        AppendF32(pop, 5.2F);
+        AppendF32(pop, 1.5F);
+    }
+    AppendText(pop, "NPC:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t npc_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 200U);
+        AppendText(pop, "HERO");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - npc_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        // kParamsBytesBeforePosition = 12U (3 x u32)
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0U);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 10.0F);
+        AppendF32(pop, 0.0F);
+    }
+    AppendText(pop, "WPN:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "PLR:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t plr_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 7401U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLAYER_START");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - plr_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        constexpr std::array<float, 9U> kId3{
+            1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kId3)
+            AppendF32(pop, v);
+    }
+    for (const std::string_view tag : {"SKY:", "PNT:", "DIR:", "ENV:", "NOD:", "CAM:", "NIS:", "INV:", "BUG:"})
+    {
+        AppendText(pop, tag);
+        AppendU32(pop, 0U);
+    }
+
+    const std::array<HogMember, 2U> c0_members{{
+        {.name = "C000.VUM", .payload = vum0},
+        {.name = "F000.COL", .payload = col_floor},
+    }};
+    const std::array<HogMember, 2U> c1_members{{
+        {.name = "C001.VUM", .payload = vum1},
+        {.name = "F001.COL", .payload = col_floor},
+    }};
+    const std::vector<HogMember> data_members{
+        {.name = "C000.HOG", .payload = MakeHog(c0_members, 11U)},
+        {.name = "C001.HOG", .payload = MakeHog(c1_members, 11U)},
+    };
+    const std::vector<HogMember> tex_members{
+        {.name = "M000.TDX", .payload = MakeDirect24Tdx8x8(0U)},
+        {.name = "M001.TDX", .payload = MakeDirect24Tdx8x8(64U)},
+    };
+    Check(WriteFileBytes(level_dir / "DATA.POP", pop) &&
+              WriteFileBytes(level_dir / "DATA.HOG", MakeHog(data_members)) &&
+              WriteFileBytes(level_dir / "TEX.HOG", MakeHog(tex_members)) &&
+              WriteFileBytes(level_dir / "MAPTEX.HOG", MakeHog({})) &&
+              WriteFileBytes(shared_dir / "COMMON.HOG", MakeHog({})),
+        "Wave 28 MINSK fixture with INL cover box and NPC writes cleanly");
+
+    omega::persistence::SaveDatabaseLimits wide_limits{};
+    wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+    auto bootstrapped = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(bootstrapped.has_value() && started.has_value() && config.has_value(),
+        "Wave 28 content and persistence bootstrap cleanly");
+    if (!bootstrapped || !started || !config)
+        return;
+
+    auto created = Access::CreateNonSandbox(std::move(*config), settings, std::move(*started),
+        false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {},
+        std::nullopt, std::nullopt,
+        std::make_unique<omega::app::NativePersistence>(std::move(*bootstrapped)));
+    Check(created.has_value(), "Wave 28 non-sandbox app boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value() &&
+              Access::NonSandboxActiveLevelCode(app) == "MINSK" &&
+              app.NonSandboxPopCoverBoxCount() >= 1U,
+        "Wave 28 boots on MINSK with INL: cover box extracted into TacticalMissionWorld");
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto tap = [&](const SDL_Scancode key) {
+        return PushKey(key, true) && step_one() && PushKey(key, false) && step_one();
+    };
+
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        // (a) Enhanced PC 5-sub-rect Enhanced Tactical HUD + floating reticle, ground footsteps,
+        //     non-sandbox tracers, additive muzzle-flash star, hit marker, and 0-leak PS2 Classic revert!
+        const std::size_t meshes_classic = Access::HostMeshSnapshot(app).resident_slots;
+        const std::size_t textures_classic = Access::HostGpuSnapshot(app).textures.resident_slots;
+        Check(!app.enhanced_hud_active(), "Enhanced Tactical HUD starts inactive in PS2 Classic");
+        Check(tap(SDL_SCANCODE_INSERT) &&
+                  app.active_graphics_settings() == omega::runtime::GraphicsSettings::MakeEnhancedPc() &&
+                  app.enhanced_hud_active() &&
+                  Access::ActiveFrontEndDrawCommandCount(app) == 5U,
+            "INS switches to Enhanced PC and activates 5-sub-rect Enhanced Tactical HUD + floating reticle");
+
+        // Ground footsteps while walking forward (W).
+        Check(PushKey(SDL_SCANCODE_W, true), "Wave 28 W keydown enqueues");
+        for (int s = 0; s < 8; ++s)
+            Check(step_one(), "Wave 28 grounded walk step advances");
+        Check(PushKey(SDL_SCANCODE_W, false) && step_one(), "Wave 28 W keyup processes");
+        Check(app.NonSandboxFootstepsPlayed() >= 1U,
+            "Wave 28 grounded movement plays alternating non-sandbox footsteps");
+
+        // Align player 5m directly south (-Y) of the live NPC and fire F under Enhanced PC!
+        const auto npc_pos = Access::FirstNonSandboxNpcPosition(app);
+        Check(npc_pos.has_value(), "Wave 28 MINSK NPC is spawned in TacticalMissionWorld");
+        if (npc_pos)
+        {
+            Access::SetNonSandboxPlayerPosition(app, omega::asset::Float3IR{
+                .x = npc_pos->x, .y = npc_pos->y - 5.0F, .z = npc_pos->z});
+        }
+        Check(PushKey(SDL_SCANCODE_F, true) && step_one(), "Wave 28 F key fires at NPC");
+        bool has_additive_flash = false;
+        for (const auto& cmd : Access::ActiveMeshDrawList(app).commands())
+        {
+            if (cmd.blend_mode == omega::runtime::RenderMeshBlendMode::Additive)
+                has_additive_flash = true;
+        }
+        Check(app.NonSandboxTracersSpawned() >= 1U &&
+                  has_additive_flash &&
+                  app.hit_marker_active(),
+            "Wave 28 player shot spawns non-sandbox tracer beam, additive muzzle-flash star, and active hit marker");
+        Check(PushKey(SDL_SCANCODE_F, false) && step_one(), "Wave 28 F key releases cleanly");
+
+        // Second INS reverts to PS2 Classic and frees Enhanced HUD, sky dome, shadow, tracer, and flash GPU resources with zero leaks!
+        Check(tap(SDL_SCANCODE_INSERT) &&
+                  app.active_graphics_settings() == omega::runtime::GraphicsSettings::MakeRetailPs2() &&
+                  !app.enhanced_hud_active() &&
+                  Access::HostMeshSnapshot(app).resident_slots == meshes_classic &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == textures_classic,
+            "second INS reverts to PS2 Classic and frees Enhanced HUD, sky dome, shadow, tracer, and flash GPU resources with zero leaks");
+
+        // (c) P Pause Menu + Mission Select deploying MINSK -> ITALY!
+        Check(!app.pause_menu_open(), "Pause Menu starts closed");
+        Check(tap(SDL_SCANCODE_P) && app.pause_menu_open(), "P key opens Pause Menu overlay");
+        // Select MissionSelect (row 1) -> Enter -> step to ITALY -> Enter!
+        Check(tap(SDL_SCANCODE_DOWN) && tap(SDL_SCANCODE_RETURN) && app.pause_menu_open(),
+            "Pause Menu enters Mission Select list");
+        Check(tap(SDL_SCANCODE_DOWN) && tap(SDL_SCANCODE_RETURN) &&
+                  !app.pause_menu_open() &&
+                  Access::NonSandboxActiveLevelCode(app) == "ITALY",
+            "Mission Select deploys MINSK -> ITALY and closes Pause Menu cleanly");
+
+        // (d) CreateAgent Save -> Deploy persists a PC Save Slot and transitions to live play!
+        Check(Access::ExerciseCreateAgentSaveAndDeploy(app),
+            "CreateAgent Save -> Deploy transitions cleanly to live DiagnosticPlay at variant 2");
+        if (auto* db = Access::PersistenceDatabase(app))
+        {
+            const omega::persistence::PcSaveSlotStore store(*db);
+            const auto slot0 = store.ReadSlot(0U);
+            Check(slot0.has_value() && slot0->has_value() &&
+                      (*slot0)->summary.occupied &&
+                      (*slot0)->summary.agent_variant_index == 2U,
+                "CreateAgent Save -> Deploy persists occupied PC Save Slot 0 with agent variant 2");
+        }
+    }
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 28 teardown leaves zero resident GPU meshes");
+}
 } // namespace
 
 int main()
@@ -5668,6 +5943,7 @@ int main()
         TestWave25GraphicsPresetSwitchLivePage4AndActorShadows(settings, work_dir);
         TestWave26CrossLevelPcSaveResumeAndAgentVariant(settings, work_dir);
         TestWave27WeaponsFlashlightPickupsHudDebriefAndFrontEndTurntable(settings, work_dir);
+        TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

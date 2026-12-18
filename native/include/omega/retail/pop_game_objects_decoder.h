@@ -183,6 +183,10 @@ struct PopSkyDescriptor
 struct PopInstanceLink
 {
     std::uint32_t id = 0U;
+    std::uint32_t param1 = 0U;
+    std::uint32_t param2 = 0U;
+    asset::Float3IR aabb_min{};
+    asset::Float3IR aabb_max{};
     asset::Float3IR position{};
 
     bool operator==(const PopInstanceLink&) const = default;

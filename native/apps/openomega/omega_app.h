@@ -508,9 +508,18 @@ public:
     }
     void ToggleFlashlightLive() noexcept;
     [[nodiscard]] bool non_sandbox_debrief_open() const noexcept;
+    [[nodiscard]] bool pause_menu_open() const noexcept;
+    [[nodiscard]] bool enhanced_hud_active() const noexcept;
     [[nodiscard]] std::size_t LoadedPlayerWeaponCount() const noexcept;
     [[nodiscard]] std::size_t LoadedLevelSubtitleCount() const noexcept;
     [[nodiscard]] bool CreateAgentTurntableActive() const noexcept;
+    [[nodiscard]] std::size_t NonSandboxPopCoverBoxCount() const noexcept;
+    [[nodiscard]] std::uint32_t NonSandboxTracersSpawned() const noexcept;
+    [[nodiscard]] std::uint32_t NonSandboxFootstepsPlayed() const noexcept;
+    [[nodiscard]] bool hit_marker_active() const noexcept
+    {
+        return hit_marker_remaining_seconds_ > 0.0F;
+    }
 
     // [game/main/render thread; no concurrent use] Live M8 rolling frame-time
     // telemetry and F3 HUD overlay controls (off by default).
@@ -661,6 +670,7 @@ private:
     static constexpr std::uint32_t kSaveSlotsDeleteAction = 51U;
     static constexpr std::uint32_t kToggleGraphicsPresetAction = 52U;
     static constexpr std::uint32_t kToggleFlashlightAction = 53U;
+    static constexpr std::uint32_t kTogglePauseMenuAction = 54U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -1166,6 +1176,19 @@ private:
         runtime::RenderTextureHandle iso_actor_texture_handle{};
         UploadedIsoActorGpu iso_player_gpu{};
         UploadedIsoActorGpu iso_npc_gpu{};
+        struct SandboxIsoNpcVariant final
+        {
+            std::string model_stem{};
+            std::optional<content::LoadedSkinnedActorBundle> bundle{};
+            UploadedIsoActorGpu actor_gpu{};
+            float anim_time = 0.0F;
+            std::size_t active_clip_index = 0U;
+        };
+        static constexpr std::size_t kMaxSandboxNpcActorVariants = 4U;
+        std::array<SandboxIsoNpcVariant, kMaxSandboxNpcActorVariants> npc_actor_variants{};
+        std::size_t npc_actor_variant_count = 0U;
+        std::array<std::string, kMaximumSandboxNpcs> npc_model_stems{};
+        std::array<std::uint8_t, kMaximumSandboxNpcs> npc_variant_indices{};
         runtime::RenderDrawList hud_draw_list{};
         std::vector<std::byte> hud_pixels{};
         std::string hud_last_text{};
@@ -1375,12 +1398,18 @@ private:
             runtime::AudioClipHandle reload_clip{};
             runtime::AudioClipHandle hit_clip{};
             runtime::AudioClipHandle alert_clip{};
+            runtime::AudioClipHandle footstep_clip{};
+            runtime::AudioClipHandle ui_switch_clip{};
+            float footstep_cooldown_seconds = 0.0F;
+            bool footstep_left_next = false;
+            std::uint32_t footsteps_played = 0U;
             bool audio_attached = false;
             std::uint64_t audio_enqueued = 0U;
             std::uint32_t mounted_audio_clips_loaded = 0U;
             std::uint32_t checkpoint_captures = 0U;
             std::uint32_t checkpoint_restores = 0U;
             std::array<float, 3> aim_forward{0.0F, 1.0F, 0.0F};
+            bool player_aiming = false;
             std::string active_level_code{};
             std::vector<std::string> available_level_codes{};
             std::uint32_t level_switch_count = 0U;
@@ -1427,6 +1456,19 @@ private:
             std::uint32_t spatial_emitter_triggers = 0U;
             // Lazy 3D world pickup mesh (uploaded only when mission_world has INV: pickups).
             runtime::RenderMeshHandle pickup_mesh_handle{};
+            // Lazy 8-slot tracer beam ring buffer + mesh (uploaded only on first shot).
+            struct NonSandboxTracerBeam final
+            {
+                asset::Float3IR start{};
+                asset::Float3IR end{};
+                float remaining_seconds = 0.0F;
+                bool hit_target = false;
+            };
+            static constexpr std::size_t kMaxNonSandboxTracers = 8U;
+            std::array<NonSandboxTracerBeam, kMaxNonSandboxTracers> tracers{};
+            std::size_t tracer_count = 0U;
+            std::uint32_t tracers_spawned = 0U;
+            runtime::RenderMeshHandle tracer_mesh_handle{};
             // Lazy 448x16 live HUD strip (uploaded only when F3 HUD or mission debrief is open).
             runtime::RenderTextureHandle hud_texture_handle{};
             std::vector<std::byte> hud_pixels{};
@@ -1446,6 +1488,9 @@ private:
         // Lazily uploaded ONLY when Enhanced PC enhanced_lighting is active on a mounted level.
         runtime::RenderMeshHandle sky_dome_mesh{};
         runtime::RenderTextureHandle sky_dome_texture{};
+        // Lazily uploaded ONLY when a shot fires (additive crossed-quad starburst).
+        runtime::RenderMeshHandle muzzle_flash_mesh{};
+        runtime::RenderTextureHandle muzzle_flash_texture{};
         // Up to 3 ISO weapon meshes (Primary/Sidearm/Gadget) attached to the player hand bone.
         std::array<UploadedIsoWeaponGpu, 3U> player_weapons{};
         std::size_t player_weapon_count = 0U;
@@ -1607,6 +1652,33 @@ private:
         std::unique_ptr<PcControlsPanel> pc_controls;
         std::unique_ptr<PcMpLobbyPanel> pc_mp_lobby;
         std::unique_ptr<PcSaveSlotsPanel> pc_save_slots;
+        struct PcPauseMenuPanel final
+        {
+            std::uint8_t mode = 0U; // PcPauseMenuMode (0=Main, 1=MissionSelect)
+            std::size_t selected_main_index = 0U;
+            std::size_t selected_mission_index = 0U;
+            struct MissionRow final
+            {
+                std::string code{};
+                bool completed = false;
+                std::uint32_t best_time_ms = 0U;
+            };
+            std::vector<MissionRow> missions{};
+            std::vector<std::uint8_t> pixels;
+            runtime::RenderTextureHandle texture{};
+            runtime::RenderDrawList draw_list{};
+            bool dirty = true;
+        };
+        std::unique_ptr<PcPauseMenuPanel> pc_pause_menu;
+        struct EnhancedHudOverlayState final
+        {
+            std::vector<std::uint8_t> pixels;
+            runtime::RenderTextureHandle texture{};
+            runtime::RenderDrawList draw_list{};
+            std::uint64_t last_state_hash = 0ULL;
+            bool has_hash = false;
+        };
+        std::unique_ptr<EnhancedHudOverlayState> enhanced_hud;
         std::unique_ptr<CreateAgentTurntableState> create_agent_turntable;
         std::vector<multiplayer_net::MpIpv4Endpoint> mp_discovery_probe_targets{};
         std::uint16_t mp_discovery_broadcast_port = 0U;
@@ -1865,6 +1937,19 @@ private:
         DiagnosticScenePresentation& presentation) noexcept;
     void ReleaseSkyDomeMesh(
         DiagnosticScenePresentation& presentation) noexcept;
+    [[nodiscard]] bool EnsureMuzzleFlashResources(
+        DiagnosticScenePresentation& presentation) noexcept;
+    void ReleaseMuzzleFlashResources(
+        DiagnosticScenePresentation& presentation) noexcept;
+    [[nodiscard]] bool EnsureNonSandboxTracerMesh(
+        DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt) noexcept;
+    void SpawnNonSandboxTracer(
+        DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt,
+        const asset::Float3IR& start, const asset::Float3IR& end,
+        bool hit_target) noexcept;
+    void LoadSandboxNpcActorVariants(
+        DiagnosticScenePresentation& presentation) noexcept;
+    void PlayNonSandboxUiSwitchAudio() noexcept;
     void LoadPlayerWeaponsForPresentation(
         DiagnosticScenePresentation& presentation,
         std::string_view level_code,
@@ -1882,6 +1967,17 @@ private:
     void ReleaseCreateAgentTurntable() noexcept;
     [[nodiscard]] bool TryLaunchPcSaveSlotFromLoadAgent(
         std::uint8_t slot_index) noexcept;
+    [[nodiscard]] bool TryCreateAndDeployAgentFromCreateScreen() noexcept;
+    [[nodiscard]] bool BootTexturedLevelSceneIfNeeded(
+        std::string_view level_code) noexcept;
+    [[nodiscard]] bool OpenPauseMenu() noexcept;
+    void ClosePauseMenu() noexcept;
+    [[nodiscard]] bool RefreshPcPauseMenuPanel() noexcept;
+    void HandlePcPauseMenuInput(const runtime::InputSnapshot& input_snapshot,
+        bool& quit_requested_out);
+    void OpenPcControlsDirect(std::uint8_t page, bool open_movies) noexcept;
+    void RefreshEnhancedTacticalHud() noexcept;
+    void ReleaseEnhancedTacticalHud() noexcept;
     void PushAccessibilityCaption(
         runtime::SubtitlePriority priority, std::string_view speaker,
         std::string_view text,
@@ -2122,6 +2218,7 @@ private:
     bool flashlight_enabled_ = false;
     float muzzle_flash_remaining_seconds_ = 0.0F;
     asset::Float3IR muzzle_flash_world_pos_{};
+    float hit_marker_remaining_seconds_ = 0.0F;
     std::uint32_t hires_screenshot_sequence_ = 0U;
     // Optional OOCOOK01 file path and transactional generation cache for --cooked-package
     // F5 / ReloadCookedSandboxPackage hot-reload.

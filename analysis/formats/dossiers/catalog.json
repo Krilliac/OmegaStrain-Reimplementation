@@ -10,7 +10,7 @@
     {"suffix": ".64", "dossier": "64.md", "scope": "whole_disc_disposition", "decoder_class": null},
     {"suffix": ".bd", "dossier": "BD.md", "scope": "whole_disc_disposition", "decoder_class": null},
     {"suffix": ".bin", "dossier": "BIN.md", "scope": "decoder_matrix", "decoder_class": "aggregate_scanner_only"},
-    {"suffix": ".bnk", "dossier": "BNK.md", "scope": "decoder_matrix", "decoder_class": "aggregate_scanner_only"},
+    {"suffix": ".bnk", "dossier": "BNK.md", "scope": "decoder_matrix", "decoder_class": "structural_envelope_only"},
     {"suffix": ".bon", "dossier": "BON.md", "scope": "decoder_matrix", "decoder_class": "structural_envelope_only"},
     {"suffix": ".cnf", "dossier": "CNF.md", "scope": "whole_disc_disposition", "decoder_class": null},
     {"suffix": ".col", "dossier": "COL.md", "scope": "decoder_matrix", "decoder_class": "canonical_decoder"},
