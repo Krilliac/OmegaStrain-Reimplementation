@@ -13,6 +13,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -959,6 +960,109 @@ void PumpOptionsKey(OmegaApp& app, const SDL_Scancode key, const bool pressed)
         "Options keyboard frame renders without quitting");
 }
 
+// The Options fixtures own a real, visible window, and Run drains the whole SDL
+// queue. Real cursor motion over that window would hover-select on an idle
+// frame, and a real focus loss would clear the pending command, so
+// keyboard-only scenarios disable those OS event types for their duration.
+// SDL_SetEventEnabled(type, false) also discards already-queued events of that
+// type. Construct after the app (SDL_Quit resets the enabled set) so the prior
+// state is restored before the app shuts SDL down.
+// Ownership: none; holds only the prior enabled flags. Not copyable or movable.
+// Thread affinity: the SDL event thread (the test's main thread).
+class ScopedOsPointerAndFocusEventsDisabled final
+{
+public:
+    enum class Motion : bool
+    {
+        Disabled,
+        Enabled,
+    };
+
+    explicit ScopedOsPointerAndFocusEventsDisabled(
+        const Motion motion = Motion::Disabled) noexcept
+    {
+        for (std::size_t index = 0U; index < kTypes.size(); ++index)
+        {
+            was_enabled_[index] = SDL_EventEnabled(kTypes[index]);
+            if (kTypes[index] != static_cast<Uint32>(SDL_EVENT_MOUSE_MOTION) ||
+                motion == Motion::Disabled)
+                SDL_SetEventEnabled(kTypes[index], false);
+        }
+    }
+
+    ~ScopedOsPointerAndFocusEventsDisabled() noexcept
+    {
+        for (std::size_t index = 0U; index < kTypes.size(); ++index)
+            SDL_SetEventEnabled(kTypes[index], was_enabled_[index]);
+    }
+
+    ScopedOsPointerAndFocusEventsDisabled(
+        const ScopedOsPointerAndFocusEventsDisabled&) = delete;
+    ScopedOsPointerAndFocusEventsDisabled& operator=(
+        const ScopedOsPointerAndFocusEventsDisabled&) = delete;
+
+private:
+    static constexpr std::array<Uint32, 5U> kTypes{
+        SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_BUTTON_DOWN,
+        SDL_EVENT_MOUSE_BUTTON_UP, SDL_EVENT_MOUSE_WHEEL,
+        SDL_EVENT_WINDOW_FOCUS_LOST};
+    std::array<bool, 5U> was_enabled_{};
+};
+
+enum class OsMotionDelivery
+{
+    NoWindow,
+    Dropped,
+    Queued,
+};
+
+// Delivers pointer motion over the center of the app window the way SDL's own
+// mouse sender does: it consults SDL_EventEnabled and only then queues.
+// SDL_PushEvent itself does not apply that gate, so pushing unconditionally
+// would bypass the guard above and prove nothing about real OS motion. The
+// real cursor is never moved.
+[[nodiscard]] OsMotionDelivery DeliverOsStyleMotionOverWindowCenter() noexcept
+{
+    int window_count = 0;
+    SDL_Window** const windows = SDL_GetWindows(&window_count);
+    if (windows == nullptr)
+        return OsMotionDelivery::NoWindow;
+    SDL_WindowID target = 0U;
+    int width = 0;
+    int height = 0;
+    for (int index = 0; index < window_count && target == 0U; ++index)
+    {
+        const SDL_WindowID id =
+            windows[index] != nullptr ? SDL_GetWindowID(windows[index]) : 0U;
+        if (id != 0U && SDL_GetWindowSize(windows[index], &width, &height) &&
+            width > 0 && height > 0)
+        {
+            target = id;
+        }
+    }
+    SDL_free(windows);
+    if (target == 0U)
+        return OsMotionDelivery::NoWindow;
+    if (!SDL_EventEnabled(SDL_EVENT_MOUSE_MOTION))
+        return OsMotionDelivery::Dropped;
+    SDL_Event event{};
+    event.type = SDL_EVENT_MOUSE_MOTION;
+    event.motion.windowID = target;
+    event.motion.x = static_cast<float>(width) * 0.5F;
+    event.motion.y = static_cast<float>(height) * 0.5F;
+    return SDL_PushEvent(&event) ? OsMotionDelivery::Queued
+                                 : OsMotionDelivery::NoWindow;
+}
+
+void RunOptionsIdleFrame(OmegaApp& app)
+{
+    OmegaAppTestAccess::OverrideNextRunElapsed(
+        app, OmegaAppTestAccess::FrameConfig(app).simulation_step);
+    const auto run = app.Run(1);
+    Check(run && run->rendered_frames == 1U && !run->quit_requested,
+        "Options idle frame renders without quitting");
+}
+
 void CheckPreviewOptionsModal()
 {
     using omega::content::FrontEndScreenKey;
@@ -969,6 +1073,7 @@ void CheckPreviewOptionsModal()
         Check(app.has_value(), "diagnostic host starts for Options modal coverage");
         if (!app)
             return;
+        const ScopedOsPointerAndFocusEventsDisabled os_events_disabled;
         OmegaAppTestAccess::InstallRetailBundle(
             *app, FrontEndScreenKey::Title, MakeOptionsBundle());
         OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
@@ -990,6 +1095,12 @@ void CheckPreviewOptionsModal()
             .selected = 1U};
         Check(OmegaAppTestAccess::RetailNav(*app) == selected,
             "SDL navigation selects the explicit options widget");
+        Check(DeliverOsStyleMotionOverWindowCenter() == OsMotionDelivery::Dropped,
+            "pointer motion over the window is dropped while keyboard-only coverage runs");
+        RunOptionsIdleFrame(*app);
+        Check(OmegaAppTestAccess::RetailNav(*app) == selected &&
+                  OmegaAppTestAccess::RetailComposedNav(*app) == selected,
+            "an idle frame after dropped pointer motion keeps the keyboard-selected options widget");
         PumpOptionsKey(*app, SDL_SCANCODE_RETURN, true);
         Check(OmegaAppTestAccess::PcControlsOwnPresentation(*app) &&
                   !app->sandbox_3d_active(),
@@ -1023,6 +1134,43 @@ void CheckPreviewOptionsModal()
                   OmegaAppTestAccess::RetailAnimationTick(*app) > modal_tick,
             "close and release edges do not leak or reopen; Title animation resumes");
     }
+}
+
+// Control for the guard above: with pointer motion left enabled, the same
+// delivery reaches the app and the idle frame hover-selects, so the keyboard
+// scenarios are not passing because the pointer feature is off everywhere.
+void CheckPreviewPointerMotionStillHoverSelects()
+{
+    using omega::content::FrontEndScreenKey;
+    using omega::frontend::presentation::RetailFrontEndNavState;
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "diagnostic host starts for the pointer motion control");
+    if (!app)
+        return;
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, MakeOptionsBundle());
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+    {
+        const ScopedOsPointerAndFocusEventsDisabled os_events_disabled;
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, false);
+        const RetailFrontEndNavState keyboard{.screen = FrontEndScreenKey::Title,
+            .selected = 1U};
+        Check(OmegaAppTestAccess::RetailNav(*app) == keyboard,
+            "pointer motion control starts on the keyboard-selected options widget");
+    }
+    // Buttons, wheel and focus loss stay disabled; only motion is live. Both
+    // synthetic Title buttons cover the frame, so any in-window motion hits 0.
+    const ScopedOsPointerAndFocusEventsDisabled motion_only(
+        ScopedOsPointerAndFocusEventsDisabled::Motion::Enabled);
+    Check(DeliverOsStyleMotionOverWindowCenter() == OsMotionDelivery::Queued,
+        "pointer motion over the window enqueues while pointer events are enabled");
+    RunOptionsIdleFrame(*app);
+    const RetailFrontEndNavState hovered{.screen = FrontEndScreenKey::Title,
+        .selected = 0U};
+    Check(OmegaAppTestAccess::RetailNav(*app) == hovered &&
+              OmegaAppTestAccess::RetailComposedNav(*app) == hovered,
+        "enabled pointer motion still hover-selects the button under it on an idle frame");
 }
 
 void CheckPreviewOptionsPointer()
@@ -1101,6 +1249,7 @@ void CheckMovieBrowserReturn(const bool timeout)
     Check(app.has_value(), "test host starts with a generated movie");
     if (!app)
         return;
+    const ScopedOsPointerAndFocusEventsDisabled os_events_disabled;
     Access::InstallRetailBundle(*app, FrontEndScreenKey::Title, MakeOptionsBundle());
     Access::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
 
@@ -1193,6 +1342,7 @@ void CheckPreviewOptionsRoutingBoundary()
     Check(app.has_value(), "diagnostic host starts for Options routing boundary");
     if (!app)
         return;
+    const ScopedOsPointerAndFocusEventsDisabled os_events_disabled;
     for (const auto& scenario : {
              Scenario{"unrelated-options", true, true, FrontEndScreenKey::Title},
              Scenario{"", true, true, FrontEndScreenKey::Title},
@@ -1848,6 +1998,7 @@ int main(int argc, char** argv)
     if (group.empty() || group == "--options")
     {
         CheckPreviewOptionsModal();
+        CheckPreviewPointerMotionStillHoverSelects();
         CheckPreviewOptionsPointer();
         CheckMovieBrowserReturn(false);
         CheckMovieBrowserReturn(true);
