@@ -4649,7 +4649,8 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::ScanLevelAudi
 }
 
 std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkinnedActorBundle(
-    const std::string_view level_code, const std::string_view model_stem) const
+    const std::string_view level_code, const std::string_view model_stem,
+    const std::uint32_t agent_variant_index) const
 {
     if (!impl_)
     {
@@ -5502,13 +5503,34 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
 
         if (target_stem.empty())
         {
-            // Pass A: prefer full multi-part non-NPC shared character first.
+            // Pass A: prefer full multi-part headed non-NPC shared character first.
+            // When agent_variant_index > 0, cycle across up to kMaxCheckedHeadedVariants
+            // complete headed shared characters (wrapping cleanly modulo found count).
+            constexpr std::size_t kMaxCheckedHeadedVariants = 16U;
+            const std::size_t target_variant =
+                static_cast<std::size_t>(agent_variant_index) % kMaxCheckedHeadedVariants;
+            std::vector<std::size_t> matched_headed_indices;
+            matched_headed_indices.reserve(target_variant + 1U);
             for (const std::size_t idx : skl_order)
             {
                 const MemberRef& skl_ref = skl_refs[idx];
                 if (!skl_ref.from_shared_scope || is_generic_npc_stem(skl_ref.stem))
                     continue;
                 if (auto assembled = try_assemble_skl(skl_ref, true))
+                {
+                    if (matched_headed_indices.size() == target_variant)
+                        return std::move(*assembled);
+                    matched_headed_indices.push_back(idx);
+                    if (matched_headed_indices.size() >= kMaxCheckedHeadedVariants)
+                        break;
+                }
+            }
+            if (!matched_headed_indices.empty())
+            {
+                const std::size_t wrapped_idx =
+                    matched_headed_indices[static_cast<std::size_t>(agent_variant_index) %
+                                           matched_headed_indices.size()];
+                if (auto assembled = try_assemble_skl(skl_refs[wrapped_idx], true))
                     return std::move(*assembled);
             }
         }

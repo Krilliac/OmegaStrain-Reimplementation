@@ -86,6 +86,50 @@ void TestBoundariesIdempotencyAndBounds()
     Check(bounded_expand.size() <= kMaxPs2ToPcTextBytes,
           "expanding replacements stay bounded within kMaxPs2ToPcTextBytes");
 }
+
+void TestStandalonePcKeyLegendHints()
+{
+    Check(AdaptPs2TextForPc("Navigate") == "Nav (Keys)",
+          "standalone Navigate maps compactly to Nav (Keys)");
+    Check(AdaptPs2TextForPc("Accept") == "OK (ENTER)",
+          "standalone Accept maps compactly with default accept_label");
+    Check(AdaptPs2TextForPc("Select") == "Use (ENTER)",
+          "standalone Select maps compactly with default accept_label");
+    Check(AdaptPs2TextForPc("Previous") == "Back (ESC)",
+          "standalone Previous maps compactly with default back_label");
+    Check(AdaptPs2TextForPc("Save") == "Save (E)",
+          "standalone Save maps compactly with default action_label");
+    Check(AdaptPs2TextForPc("Modify") == "Edit (Q/E)",
+          "standalone Modify maps compactly to Edit (Q/E)");
+    Check(AdaptPs2TextForPc("Rotate") == "Turn (A/D)",
+          "standalone Rotate maps compactly to Turn (A/D)");
+
+    // Multi-word UI labels must NOT be altered.
+    Check(AdaptPs2TextForPc("SAVE GAME") == "SAVE GAME" &&
+              AdaptPs2TextForPc("SELECT AGENT") == "SELECT AGENT" &&
+              AdaptPs2TextForPc("NEW AGENT") == "NEW AGENT",
+          "multi-word captions like SAVE GAME / SELECT AGENT / NEW AGENT stay untouched");
+
+    // Idempotency: calling twice never double-appends parenthetical hints.
+    for (const std::string_view label :
+         {"Navigate", "Accept", "Select", "Previous", "Save", "Modify", "Rotate"})
+    {
+        const std::string first = AdaptPs2TextForPc(label);
+        const std::string second = AdaptPs2TextForPc(first);
+        Check(first == second, "standalone legend hint is strictly idempotent");
+    }
+
+    // Custom options override accept/back/action hints.
+    PcTextAdaptationOptions custom{};
+    custom.accept_label = "Enter";
+    custom.back_label = "Esc";
+    custom.action_label = "F";
+    Check(AdaptPs2TextForPc("Accept", custom) == "OK (Enter)" &&
+              AdaptPs2TextForPc("Select", custom) == "Use (Enter)" &&
+              AdaptPs2TextForPc("Previous", custom) == "Back (Esc)" &&
+              AdaptPs2TextForPc("Save", custom) == "Save (F)",
+          "standalone legend hints honor custom PcTextAdaptationOptions");
+}
 } // namespace
 
 int main()
@@ -93,6 +137,7 @@ int main()
     TestStorageAndPlatformTerms();
     TestControllerPromptTermsAndCustomOptions();
     TestBoundariesIdempotencyAndBounds();
+    TestStandalonePcKeyLegendHints();
 
     if (g_failures == 0)
     {

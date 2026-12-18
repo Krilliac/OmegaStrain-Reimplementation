@@ -4899,6 +4899,271 @@ void TestWave25GraphicsPresetSwitchLivePage4AndActorShadows(
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 25 teardown releases all sandbox and contact shadow meshes with zero leaks");
 }
+
+void TestWave26CrossLevelPcSaveResumeAndAgentVariant(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    // 1. PcSaveSlotsViewData renders AGENT STYLE badge cleanly in standard & WCAG high-contrast modes.
+    {
+        constexpr std::size_t kBytes =
+            static_cast<std::size_t>(omega::app::kSaveSlotsWidth) *
+            omega::app::kSaveSlotsHeight * 4U;
+        const auto glyph = [](const char ch) noexcept -> std::array<std::uint8_t, 7U> {
+            if (ch == ' ')
+                return {};
+            const auto mask = static_cast<std::uint8_t>(
+                1U + (static_cast<unsigned char>(ch) % 30U));
+            return {31U, mask, 17U, mask, 17U, mask, 31U};
+        };
+        std::array<omega::persistence::PcSaveSlotSummary, omega::persistence::kMaxPcSaveSlots> slots{};
+        std::vector<std::byte> img_v0(kBytes, std::byte{0U});
+        std::vector<std::byte> img_v2(kBytes, std::byte{0U});
+        std::vector<std::byte> img_hc(kBytes, std::byte{0U});
+        omega::app::PcSaveSlotsViewData data{
+            .slots = slots,
+            .selected_slot = 2U,
+            .status_line = "AGENT STYLE #1",
+            .high_contrast = false,
+            .active_agent_variant_index = 0U,
+        };
+        omega::app::RasterizePcSaveSlotsPanelRgba8(data, img_v0, glyph);
+        data.active_agent_variant_index = 2U;
+        data.status_line = "AGENT STYLE #3";
+        omega::app::RasterizePcSaveSlotsPanelRgba8(data, img_v2, glyph);
+        data.high_contrast = true;
+        omega::app::RasterizePcSaveSlotsPanelRgba8(data, img_hc, glyph);
+        Check(img_v0 != img_v2 && img_hc != img_v2 &&
+                  img_hc[0U] == std::byte{0U} && img_hc[1U] == std::byte{0U} &&
+                  img_hc[2U] == std::byte{0U} &&
+                  ContainsRgbaPixel(img_hc, 255U, 255U, 255U, 255U) &&
+                  ContainsRgbaPixel(img_hc, 255U, 255U, 0U, 255U),
+            "PcSaveSlotsViewData renders AGENT STYLE badge distinctly in standard and WCAG high-contrast modes");
+    }
+
+    // 2. Mounted two-level (MINSK + ITALY) + shared ISO actor bundle fixture.
+    const std::filesystem::path root = work_dir / "wave26_cross_level_save_root";
+    const std::filesystem::path save_dir = work_dir / "wave26_cross_level_save_db";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", 2U, true, false) &&
+              WriteMountedLevel(root, "ITALY", 3U, true, false),
+        "Wave 26 two-level mounted fixture (MINSK + ITALY) writes cleanly");
+
+    auto push_u8 = [](std::vector<std::byte>& b, const std::uint8_t v) {
+        b.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& b, const std::uint16_t v) {
+        push_u8(b, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(b, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    std::vector<std::byte> skm_chunk;
+    auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num, const std::uint16_t imm) {
+        AppendU32(skm_chunk, static_cast<std::uint32_t>(imm) |
+                                 (static_cast<std::uint32_t>(num) << 16U) |
+                                 (static_cast<std::uint32_t>(cmd) << 24U));
+    };
+    push_vif(0x6CU, 1U, 117U);
+    AppendF32(skm_chunk, 0.0F);
+    AppendF32(skm_chunk, 1.0F);
+    AppendF32(skm_chunk, -1.0F);
+    AppendF32(skm_chunk, 16.0F);
+    push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
+    push_u16(skm_chunk, 0U);
+    push_u16(skm_chunk, 4U);
+    push_u16(skm_chunk, 140U);
+    push_u16(skm_chunk, 0U);
+    push_u16(skm_chunk, 4U);
+    push_u16(skm_chunk, 4U);
+    push_u16(skm_chunk, 1U);
+    push_u16(skm_chunk, 3U);
+    push_vif(0x05U, 0U, 1U);
+    push_vif(0x6DU, 8U, 0x4004U);
+    const std::array<std::array<std::int16_t, 3>, 4> pts{{
+        {0, 0, 0},
+        {256, 0, 0},
+        {0, 0, 512},
+        {256, 0, 512},
+    }};
+    for (const auto& p : pts)
+    {
+        push_u16(skm_chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[0]) + 32768));
+        push_u16(skm_chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[1]) + 32768));
+        push_u16(skm_chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[2]) + 32768));
+        push_u16(skm_chunk, 32768U);
+        push_u16(skm_chunk, 32768U);
+        push_u16(skm_chunk, 32768U);
+        push_u16(skm_chunk, 32768U);
+        push_u16(skm_chunk, 33024U);
+    }
+    push_vif(0x05U, 0U, 0U);
+    push_vif(0x6EU, 1U, 80U);
+    push_u8(skm_chunk, 0x80U);
+    push_u8(skm_chunk, 0x81U);
+    push_u8(skm_chunk, 0x02U);
+    push_u8(skm_chunk, 0x03U);
+    push_vif(0x14U, 0U, 0U);
+    while ((skm_chunk.size() % 16U) != 0U || skm_chunk.size() < 64U)
+        AppendU32(skm_chunk, 0U);
+
+    std::vector<std::byte> skm_file;
+    push_u8(skm_file, 1U);
+    push_u8(skm_file, 3U);
+    push_u8(skm_file, static_cast<std::uint8_t>(skm_chunk.size() / 16U));
+    push_u8(skm_file, 4U);
+    while ((skm_file.size() % 16U) != 0U)
+        push_u8(skm_file, 0U);
+    skm_file.insert(skm_file.end(), skm_chunk.begin(), skm_chunk.end());
+
+    std::vector<std::byte> skel_file;
+    AppendU32(skel_file, 21U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    for (std::uint32_t i = 0U; i < 21U; ++i)
+    {
+        push_u8(skel_file, i == 0U ? static_cast<std::uint8_t>(0xFFU)
+                                   : static_cast<std::uint8_t>(i - 1U));
+        push_u8(skel_file, static_cast<std::uint8_t>(i));
+        push_u8(skel_file, 0U);
+        push_u8(skel_file, 0U);
+        AppendU32(skel_file, 0U);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, i == 0U ? 0.0F : 0.1F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+    }
+
+    const std::string skl_text =
+        "HERO_BON\r\n"
+        "PRESET0\r\n"
+        "HERO_BODY\r\n"
+        "HUMANOID.SKEL\r\n"
+        "HERO_BODY\r\n"
+        "HERO_TEX_A\r\n"
+        "HERO_BODY\r\n"
+        "HERO_TEX_A\r\n"
+        "HERO_BODY\r\n"
+        "HERO_TEX_A\r\n";
+    std::vector<std::byte> skl_file;
+    for (const char ch : skl_text)
+        skl_file.push_back(static_cast<std::byte>(ch));
+
+    const std::vector<HogMember> shared_members{
+        {.name = "HUMANOID.SKEL", .payload = skel_file},
+        {.name = "HERO.SKL", .payload = skl_file},
+        {.name = "HERO_BODY.SKM", .payload = skm_file},
+        {.name = "HERO_TEX_A.TDX", .payload = MakeDirect24Tdx8x8(48U)},
+    };
+    Check(WriteFileBytes(root / "GAMEDATA" / "SHARED" / "COMMON.HOG", MakeHog(shared_members)),
+        "Wave 26 shared ISO actor COMMON.HOG writes cleanly");
+
+    omega::persistence::SaveDatabaseLimits wide_limits{};
+    wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+    auto bootstrapped = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(bootstrapped.has_value() && started.has_value() && config.has_value(),
+        "Wave 26 content and persistence start cleanly");
+    if (!bootstrapped || !started || !config)
+        return;
+
+    auto created = Access::CreateNonSandbox(std::move(*config), settings, std::move(*started),
+        false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {},
+        std::nullopt, std::nullopt,
+        std::make_unique<omega::app::NativePersistence>(std::move(*bootstrapped)));
+    Check(created.has_value(), "Wave 26 non-sandbox app boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value() &&
+              Access::NonSandboxActiveLevelCode(app) == "MINSK" &&
+              app.NonSandboxIsoActorLoaded() && app.active_agent_variant_index() == 0U,
+        "Wave 26 starts on MINSK with ISO actor loaded at variant 0");
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto tap = [&](const SDL_Scancode key) {
+        return PushKey(key, true) && step_one() && PushKey(key, false) && step_one();
+    };
+
+    // Move player on MINSK, cycle agent style twice via F8 Save Slots RIGHT input -> variant 2,
+    // and persist to Slot 3 (index 2).
+    Access::SetNonSandboxPlayerPosition(app, omega::asset::Float3IR{.x = 7.25F, .y = -3.5F, .z = 4.0F});
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        Check(tap(SDL_SCANCODE_F8) && app.save_slots_panel_open(),
+            "Wave 26 F8 opens PcSaveSlotsPanel");
+        Check(tap(SDL_SCANCODE_RIGHT) && tap(SDL_SCANCODE_RIGHT) &&
+                  app.active_agent_variant_index() == 2U,
+            "RIGHT x2 in PcSaveSlotsPanel cycles live ISO agent variant to 2");
+        Check(tap(SDL_SCANCODE_ESCAPE) && !app.save_slots_panel_open(),
+            "ESC closes PcSaveSlotsPanel after variant cycling");
+    }
+
+    Check(app.SaveToPcSlot(2U, "MINSK_RUN").has_value(),
+        "SaveToPcSlot writes Slot 3 on MINSK with agent_variant_index=2");
+    if (auto* db = Access::PersistenceDatabase(app))
+    {
+        const omega::persistence::PcSaveSlotStore store(*db);
+        const auto saved = store.ReadSlot(2U);
+        Check(saved.has_value() && saved->has_value() &&
+                  (*saved)->summary.level_code == "MINSK" &&
+                  (*saved)->summary.agent_variant_index == 2U,
+            "PcSaveSlotStore persists MINSK level_code and agent_variant_index=2 in Slot 3");
+    }
+
+    // Reset live variant back to 0 and deploy ITALY (leaving MINSK behind).
+    Check(app.ApplyPlayerAgentVariantLive(0U) && app.active_agent_variant_index() == 0U,
+        "ApplyPlayerAgentVariantLive resets variant back to 0");
+    app.SelectPreviousBriefingScene();
+    const auto deployed_italy = app.DeploySelectedBriefingLevel();
+    Check(deployed_italy.has_value() && *deployed_italy == "ITALY" &&
+              Access::NonSandboxActiveLevelCode(app) == "ITALY",
+        "DeploySelectedBriefingLevel switches MINSK -> ITALY before cross-level load");
+
+    // Load Slot 3 while on ITALY -> must auto-switch back to MINSK, restore variant=2 & coords!
+    const auto loaded_cross = app.LoadFromPcSlot(2U);
+    const auto* restored_session = Access::NonSandboxTacticalSession(app);
+    Check(loaded_cross.has_value() &&
+              Access::NonSandboxActiveLevelCode(app) == "MINSK" &&
+              app.active_agent_variant_index() == 2U &&
+              app.NonSandboxIsoActorLoaded() &&
+              restored_session != nullptr &&
+              std::fabs(restored_session->character.position.x - 7.25F) < 0.05F &&
+              std::fabs(restored_session->character.position.y + 3.5F) < 0.05F,
+        "LoadFromPcSlot auto-switches ITALY -> MINSK and restores agent_variant_index=2 and saved coordinates");
+
+    // Unknown level_code in a save slot must fail closed without altering active level.
+    if (auto* db = Access::PersistenceDatabase(app))
+    {
+        omega::persistence::PcSaveSlotStore store(*db);
+        omega::persistence::PcSaveSlotRecord bad_rec{};
+        bad_rec.summary.slot_index = 4U;
+        bad_rec.summary.occupied = true;
+        bad_rec.summary.label = "UNKNOWN";
+        bad_rec.summary.level_code = "NO_SUCH_LVL";
+        bad_rec.checkpoint_blob = {std::byte{1U}};
+        bad_rec.summary.checkpoint_blob_bytes = 1U;
+        Check(store.WriteSlot(4U, bad_rec).has_value(),
+            "seed unknown-level slot 5 for fail-closed check");
+    }
+    Check(!app.LoadFromPcSlot(4U).has_value() &&
+              Access::NonSandboxActiveLevelCode(app) == "MINSK",
+        "LoadFromPcSlot fails closed on unavailable level_code while preserving active level");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 26 teardown releases all multi-level and variant actor GPU meshes with zero leaks");
+}
 } // namespace
 
 int main()
@@ -4937,6 +5202,7 @@ int main()
         TestNonSandboxCookedPackageBootAndHotReload(settings, work_dir);
         TestWave23PcSaveSlotsMultiPartIsoActorAndBlendPromotion(settings, work_dir);
         TestWave25GraphicsPresetSwitchLivePage4AndActorShadows(settings, work_dir);
+        TestWave26CrossLevelPcSaveResumeAndAgentVariant(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

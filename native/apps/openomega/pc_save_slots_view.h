@@ -21,7 +21,9 @@ struct PcSaveSlotsRenderData
     std::size_t selected_slot = 0U;
     std::string_view status_line{};
     bool high_contrast = false;
+    std::uint32_t active_agent_variant_index = 0U;
 };
+using PcSaveSlotsViewData = PcSaveSlotsRenderData;
 
 namespace pc_save_slots_detail
 {
@@ -148,7 +150,11 @@ inline void RasterizePcSaveSlotsPanelRgba8(const PcSaveSlotsRenderData& data,
     StrokeRect(pixels, 12U, 12U, kSaveSlotsWidth - 24U, kSaveSlotsHeight - 24U, 2U, frame);
 
     DrawText(pixels, "NATIVE PC SAVE SLOTS", 28U, 24U, accent, 2U, 32U, glyph);
-    DrawText(pixels, "PC SAVE STORAGE 1-8", 418U, 30U, muted, 1U, 24U, glyph);
+    DrawText(pixels, "PC SAVE STORAGE 1-8", 418U, 22U, muted, 1U, 24U, glyph);
+    StackLine agent_badge;
+    agent_badge.Append("AGENT STYLE: #");
+    agent_badge.AppendU32(data.active_agent_variant_index + 1U);
+    DrawText(pixels, agent_badge.View(), 418U, 36U, accent, 1U, 24U, glyph);
 
     const std::string_view status = data.status_line.empty()
         ? std::string_view{"SELECT A SLOT TO SAVE, LOAD, OR CLEAR"}
@@ -200,7 +206,7 @@ inline void RasterizePcSaveSlotsPanelRgba8(const PcSaveSlotsRenderData& data,
 
     FillRect(pixels, 24U, 400U, 592U, 26U, row_bg);
     StrokeRect(pixels, 24U, 400U, 592U, 26U, 1U, frame);
-    DrawText(pixels, "UP/DOWN SELECT  ENTER SAVE  L LOAD  DEL CLEAR  F8/ESC CLOSE",
+    DrawText(pixels, "LEFT/RIGHT AGENT  UP/DOWN SLOT  ENTER SAVE  L LOAD  DEL CLEAR  ESC CLOSE",
         34U, 409U, accent, 1U, 92U, glyph);
 }
 } // namespace omega::app

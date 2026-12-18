@@ -78,6 +78,7 @@ struct PcSaveSlotSummary
     std::uint32_t checkpoint_blob_bytes = 0U;
     bool imported_from_ps2_card = false;
     std::string imported_ps2_save_dir;
+    std::uint32_t agent_variant_index = 0U;
 
     [[nodiscard]] bool operator==(const PcSaveSlotSummary&) const = default;
 };

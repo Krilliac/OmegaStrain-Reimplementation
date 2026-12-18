@@ -496,6 +496,12 @@ public:
     {
         return graphics_settings_;
     }
+    [[nodiscard]] std::uint32_t active_agent_variant_index() const noexcept
+    {
+        return active_agent_variant_index_;
+    }
+    [[nodiscard]] bool ApplyPlayerAgentVariantLive(
+        std::uint32_t variant_index) noexcept;
 
     // [game/main/render thread; no concurrent use] Live M8 rolling frame-time
     // telemetry and F3 HUD overlay controls (off by default).
@@ -1136,6 +1142,7 @@ private:
         std::size_t extra_environment_texture_count = 0U;
         runtime::RenderTextureHandle hud_texture_handle{};
         std::optional<content::LoadedSkinnedActorBundle> iso_actor_bundle{};
+        std::optional<content::LoadedSkinnedActorBundle> iso_npc_bundle{};
         runtime::RenderTextureHandle iso_actor_texture_handle{};
         UploadedIsoActorGpu iso_player_gpu{};
         UploadedIsoActorGpu iso_npc_gpu{};
@@ -1619,7 +1626,8 @@ private:
         runtime::LogService* log,
         const asset::CookedAssetPackage* cooked_package = nullptr,
         const asset::LevelContentIR* level_content = nullptr,
-        bool preview_audio = false, bool visual_only = false);
+        bool preview_audio = false, bool visual_only = false,
+        std::uint32_t agent_variant_index = 0U);
     // [game/main/render thread] Replaces the untextured .COL scene with the textured one
     // when the adopted level has textured batches. False (and nothing published) when it
     // does not or when any step fails; failure leaves no uploaded handle behind.
@@ -1630,7 +1638,8 @@ private:
         const runtime::CookedSandboxScene* cooked_scene,
         runtime::LogService* log,
         const asset::CookedAssetPackage* cooked_package = nullptr,
-        bool preview_audio = false);
+        bool preview_audio = false,
+        std::uint32_t agent_variant_index = 0U);
 
     struct SandboxFollowCameraRig
     {
@@ -2033,8 +2042,10 @@ private:
     // Isolated developer-only project-authored 3D sandbox flag. Active only when
     // presentation_mode_ == DeveloperDiagnostics and explicitly requested via --3d-sandbox.
     bool sandbox_3d_enabled_ = false;
+    static constexpr std::uint32_t kMaxPlayerAgentVariants = 12U;
     runtime::AccessibilitySettings accessibility_settings_{};
     runtime::GraphicsSettings graphics_settings_{};
+    std::uint32_t active_agent_variant_index_ = 0U;
     // Optional OOCOOK01 file path and transactional generation cache for --cooked-package
     // F5 / ReloadCookedSandboxPackage hot-reload.
     std::optional<std::filesystem::path> cooked_sandbox_path_;

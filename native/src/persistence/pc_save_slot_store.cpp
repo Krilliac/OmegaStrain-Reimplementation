@@ -26,14 +26,20 @@ namespace
 {
 using namespace std::string_view_literals;
 
-constexpr std::array<std::byte, 8U> kSlotMagic{
+constexpr std::array<std::byte, 8U> kSlotMagicV1{
     std::byte{'O'}, std::byte{'O'}, std::byte{'S'}, std::byte{'L'},
     std::byte{'O'}, std::byte{'T'}, std::byte{'0'}, std::byte{'1'},
 };
-constexpr std::uint32_t kSlotFormatVersion = 1U;
+constexpr std::array<std::byte, 8U> kSlotMagicV2{
+    std::byte{'O'}, std::byte{'O'}, std::byte{'S'}, std::byte{'L'},
+    std::byte{'O'}, std::byte{'T'}, std::byte{'0'}, std::byte{'2'},
+};
+constexpr std::uint32_t kSlotFormatVersionV1 = 1U;
+constexpr std::uint32_t kSlotFormatVersionV2 = 2U;
 constexpr std::uint32_t kSlotSchemaVersion = 1U;
 constexpr std::uint32_t kFlagImportedFromPs2Card = 1U << 0U;
-constexpr std::size_t kSlotHeaderBytes = 64U;
+constexpr std::size_t kSlotHeaderBytesV1 = 64U;
+constexpr std::size_t kSlotHeaderBytesV2 = 68U;
 
 constexpr std::size_t kPs2LogicalPageBytes = 512U;
 constexpr std::size_t kPs2SpareBytes = 16U;
@@ -210,9 +216,9 @@ void AppendLenPrefixedString(std::vector<std::byte>& out, const std::string_view
     const std::uint32_t flags = s.imported_from_ps2_card ? kFlagImportedFromPs2Card : 0U;
 
     std::vector<std::byte> bytes;
-    bytes.reserve(kSlotHeaderBytes + 64U + record.checkpoint_blob.size());
-    bytes.insert(bytes.end(), kSlotMagic.begin(), kSlotMagic.end());
-    AppendU32Le(bytes, kSlotFormatVersion);
+    bytes.reserve(kSlotHeaderBytesV2 + 64U + record.checkpoint_blob.size());
+    bytes.insert(bytes.end(), kSlotMagicV2.begin(), kSlotMagicV2.end());
+    AppendU32Le(bytes, kSlotFormatVersionV2);
     AppendU32Le(bytes, 0U); // CRC32 placeholder at offset 12
     AppendU32Le(bytes, static_cast<std::uint32_t>(slot_index));
     AppendU32Le(bytes, s.mission_slot);
@@ -223,6 +229,7 @@ void AppendLenPrefixedString(std::vector<std::byte>& out, const std::string_view
     AppendU32Le(bytes, s.player_ammo);
     AppendU32Le(bytes, flags);
     AppendU32Le(bytes, reported_blob_bytes);
+    AppendU32Le(bytes, s.agent_variant_index);
     AppendLenPrefixedString(bytes, s.label);
     AppendLenPrefixedString(bytes, s.agent_name);
     AppendLenPrefixedString(bytes, s.level_code);
@@ -238,12 +245,19 @@ void AppendLenPrefixedString(std::vector<std::byte>& out, const std::string_view
 [[nodiscard]] std::expected<PcSaveSlotRecord, PcSaveSlotError> DecodeSlotRecord(
     const std::size_t expected_slot_index, const std::span<const std::byte> data)
 {
-    if (data.size() < kSlotHeaderBytes + 12U)
+    if (data.size() < kSlotHeaderBytesV1 + 12U)
         return std::unexpected(MakeError(PcSaveSlotErrorCode::CorruptRecord, "truncated slot record"));
-    if (!std::equal(kSlotMagic.begin(), kSlotMagic.end(), data.begin()))
+
+    const bool is_v1 = std::equal(kSlotMagicV1.begin(), kSlotMagicV1.end(), data.begin());
+    const bool is_v2 = std::equal(kSlotMagicV2.begin(), kSlotMagicV2.end(), data.begin());
+    if (!is_v1 && !is_v2)
         return std::unexpected(MakeError(PcSaveSlotErrorCode::CorruptRecord, "bad slot magic"));
-    if (ReadU32Le(data, 8U) != kSlotFormatVersion)
+
+    const std::uint32_t version = ReadU32Le(data, 8U);
+    if ((is_v1 && version != kSlotFormatVersionV1) || (is_v2 && version != kSlotFormatVersionV2))
         return std::unexpected(MakeError(PcSaveSlotErrorCode::CorruptRecord, "unsupported slot version"));
+    if (is_v2 && data.size() < kSlotHeaderBytesV2 + 12U)
+        return std::unexpected(MakeError(PcSaveSlotErrorCode::CorruptRecord, "truncated v2 slot record"));
 
     const std::uint32_t stored_crc = ReadU32Le(data, 12U);
     const std::uint32_t computed_crc = ComputeCrc32(data.subspan(16U));
@@ -269,8 +283,9 @@ void AppendLenPrefixedString(std::vector<std::byte>& out, const std::string_view
     record.summary.player_ammo = ReadU32Le(data, 52U);
     record.summary.imported_from_ps2_card = (flags & kFlagImportedFromPs2Card) != 0U;
     record.summary.checkpoint_blob_bytes = ReadU32Le(data, 60U);
+    record.summary.agent_variant_index = is_v2 ? ReadU32Le(data, 64U) : 0U;
 
-    std::size_t cursor = kSlotHeaderBytes;
+    std::size_t cursor = is_v2 ? kSlotHeaderBytesV2 : kSlotHeaderBytesV1;
     if (!ReadLenPrefixedString(data, cursor, kMaxPcSaveSlotLabelBytes, record.summary.label) ||
         !ReadLenPrefixedString(data, cursor, kMaxPcSaveAgentNameBytes, record.summary.agent_name) ||
         !ReadLenPrefixedString(data, cursor, kMaxPcSaveLevelCodeBytes, record.summary.level_code) ||

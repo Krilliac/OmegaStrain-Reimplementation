@@ -196,6 +196,85 @@ std::string AdaptPs2TextForPc(const std::string_view input,
             ++pos;
         }
     }
+
+    // Exact standalone generic UI legend captions receive clean PC key hints
+    // (only when no '(' is already present, guaranteeing strict idempotency
+    // and leaving multi-word phrases like "SAVE GAME" or "SELECT AGENT" untouched).
+    if (out.find('(') == std::string::npos)
+    {
+        auto is_ascii_ws = [](const char ch) noexcept {
+            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+        };
+        std::size_t trim_begin = 0U;
+        while (trim_begin < out.size() && is_ascii_ws(out[trim_begin]))
+            ++trim_begin;
+        std::size_t trim_end = out.size();
+        while (trim_end > trim_begin && is_ascii_ws(out[trim_end - 1U]))
+            --trim_end;
+        const std::string_view trimmed(out.data() + trim_begin, trim_end - trim_begin);
+
+        auto equals_ci = [](const std::string_view a, const std::string_view b) noexcept {
+            if (a.size() != b.size())
+                return false;
+            for (std::size_t i = 0U; i < a.size(); ++i)
+            {
+                if (ToLowerAscii(a[i]) != b[i])
+                    return false;
+            }
+            return true;
+        };
+
+        std::string_view short_label;
+        std::string_view hint;
+        if (equals_ci(trimmed, "navigate"))
+        {
+            short_label = "Nav";
+            hint = "Keys";
+        }
+        else if (equals_ci(trimmed, "accept"))
+        {
+            short_label = "OK";
+            hint = options.accept_label;
+        }
+        else if (equals_ci(trimmed, "select"))
+        {
+            short_label = "Use";
+            hint = options.accept_label;
+        }
+        else if (equals_ci(trimmed, "previous"))
+        {
+            short_label = "Back";
+            hint = options.back_label;
+        }
+        else if (equals_ci(trimmed, "save"))
+        {
+            short_label = "Save";
+            hint = options.action_label;
+        }
+        else if (equals_ci(trimmed, "modify"))
+        {
+            short_label = "Edit";
+            hint = "Q/E";
+        }
+        else if (equals_ci(trimmed, "rotate"))
+        {
+            short_label = "Turn";
+            hint = "A/D";
+        }
+
+        if (!short_label.empty() && !hint.empty())
+        {
+            const std::string prefix = out.substr(0U, trim_begin);
+            const std::string suffix = out.substr(trim_end);
+            out.clear();
+            AppendBounded(out, prefix);
+            AppendBounded(out, short_label);
+            AppendBounded(out, " (");
+            AppendBounded(out, hint);
+            AppendBounded(out, ")");
+            AppendBounded(out, suffix);
+        }
+    }
     return out;
 }
 } // namespace omega::frontend::presentation

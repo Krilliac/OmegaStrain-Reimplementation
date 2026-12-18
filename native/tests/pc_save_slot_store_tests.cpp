@@ -184,12 +184,14 @@ void TestCrudAndPersistenceAcrossReopen()
         rec.summary.checkpoint_mask = 0x03ULL;
         rec.summary.player_health = 88U;
         rec.summary.player_ammo = 42U;
+        rec.summary.agent_variant_index = 5U;
         rec.checkpoint_blob = {std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}};
 
         const auto written = store.WriteSlot(0U, rec);
         Check(written.has_value() && written->occupied && written->slot_index == 0U &&
-                  written->label == "QUICKSAVE" && written->checkpoint_blob_bytes == 4U,
-              "WriteSlot persists slot 0 and returns canonical summary");
+                  written->label == "QUICKSAVE" && written->checkpoint_blob_bytes == 4U &&
+                  written->agent_variant_index == 5U,
+              "WriteSlot persists slot 0 with agent_variant_index and returns canonical summary");
 
         PcSaveSlotRecord slot7{};
         slot7.summary.label = "MANUAL SLOT 8";
@@ -221,8 +223,9 @@ void TestCrudAndPersistenceAcrossReopen()
                   (*read0)->checkpoint_blob[0] == std::byte{0x11} &&
                   (*read0)->checkpoint_blob[3] == std::byte{0x44} &&
                   (*read0)->summary.objective_mask == 0x05ULL &&
-                  (*read0)->summary.checkpoint_mask == 0x03ULL,
-              "ReadSlot round-trips exact checkpoint blob and metadata after reopen");
+                  (*read0)->summary.checkpoint_mask == 0x03ULL &&
+                  (*read0)->summary.agent_variant_index == 5U,
+              "ReadSlot round-trips exact checkpoint blob, agent_variant_index, and metadata after reopen");
 
         const auto del0 = store.DeleteSlot(0U);
         Check(del0.has_value() && *del0, "DeleteSlot erases occupied slot 0");
@@ -365,6 +368,87 @@ void TestPs2CardReadOnlyMetadataImport()
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+void TestLegacyV1RecordBackwardsCompatibility()
+{
+    const std::filesystem::path dir = MakeTempDir("pc_save_slot_v1_compat");
+    {
+        auto db = SaveDatabase::Open(SaveDatabaseConfig{.directory = dir});
+        Check(db.has_value(), "SaveDatabase opens for legacy OOSLOT01 compatibility test");
+        if (db)
+        {
+            auto append_u16 = [](std::vector<std::byte>& out, const std::uint16_t v) {
+                out.push_back(static_cast<std::byte>(v & 0xFFU));
+                out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+            };
+            auto append_u32 = [](std::vector<std::byte>& out, const std::uint32_t v) {
+                for (unsigned s = 0U; s < 32U; s += 8U)
+                    out.push_back(static_cast<std::byte>((v >> s) & 0xFFU));
+            };
+            auto append_u64 = [](std::vector<std::byte>& out, const std::uint64_t v) {
+                for (unsigned s = 0U; s < 64U; s += 8U)
+                    out.push_back(static_cast<std::byte>((v >> s) & 0xFFU));
+            };
+            auto append_str = [&](std::vector<std::byte>& out, const std::string_view s) {
+                append_u16(out, static_cast<std::uint16_t>(s.size()));
+                for (const char ch : s)
+                    out.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+            };
+
+            // Build exact legacy OOSLOT01 (v1, 64-byte header, no agent_variant_index field).
+            std::vector<std::byte> v1;
+            const std::string_view magic = "OOSLOT01";
+            for (const char ch : magic)
+                v1.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+            append_u32(v1, 1U);     // format version 1
+            append_u32(v1, 0U);     // CRC32 placeholder
+            append_u32(v1, 5U);     // slot_index = 5
+            append_u32(v1, 33U);    // mission_slot
+            append_u64(v1, 12345U); // saved_epoch_ms
+            append_u64(v1, 0x07U);  // objective_mask
+            append_u64(v1, 0x01U);  // checkpoint_mask
+            append_u32(v1, 91U);    // player_health
+            append_u32(v1, 24U);    // player_ammo
+            append_u32(v1, 0U);     // flags
+            append_u32(v1, 2U);     // checkpoint_blob_bytes
+            append_str(v1, "LEGACY V1");
+            append_str(v1, "OLD_AGENT");
+            append_str(v1, "TOKYO");
+            append_str(v1, "");
+            append_u32(v1, 2U);
+            v1.push_back(std::byte{0xAB});
+            v1.push_back(std::byte{0xCD});
+
+            std::uint32_t crc = 0xFFFFFFFFU;
+            for (std::size_t i = 16U; i < v1.size(); ++i)
+            {
+                crc ^= static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(v1[i]));
+                for (int bit = 0; bit < 8; ++bit)
+                    crc = (crc >> 1U) ^ ((crc & 1U) != 0U ? 0xEDB88320U : 0U);
+            }
+            StoreU32(v1, 12U, ~crc);
+
+            const std::array<SaveMutation, 1U> mut{
+                SaveMutation::Put("pc_save_slot_5", 1U, v1),
+            };
+            Check(db->Commit(mut).has_value(), "commits legacy OOSLOT01 slot 5 payload");
+
+            PcSaveSlotStore store(*db);
+            const auto decoded = store.ReadSlot(5U);
+            Check(decoded.has_value() && decoded->has_value() &&
+                      (*decoded)->summary.label == "LEGACY V1" &&
+                      (*decoded)->summary.level_code == "TOKYO" &&
+                      (*decoded)->summary.player_health == 91U &&
+                      (*decoded)->summary.agent_variant_index == 0U &&
+                      (*decoded)->checkpoint_blob.size() == 2U &&
+                      (*decoded)->checkpoint_blob[0] == std::byte{0xAB},
+                  "legacy OOSLOT01 record decodes cleanly with agent_variant_index == 0");
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
 } // namespace
 
 int main()
@@ -372,6 +456,7 @@ int main()
     TestCrudAndPersistenceAcrossReopen();
     TestValidationAndCorruptionFailClosed();
     TestPs2CardReadOnlyMetadataImport();
+    TestLegacyV1RecordBackwardsCompatibility();
 
     if (g_failures == 0)
     {
