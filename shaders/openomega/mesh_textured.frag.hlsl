@@ -1,21 +1,25 @@
 // Project-authored textured 3D mesh pixel shader.
 //
 // SDL GPU HLSL binding convention (D3D12/DXIL): fragment textures and samplers
-// live in register space2. This samples one bound texture using the mesh's
-// interpolated per-vertex UV coordinate delivered on vertex attribute location 2
-// and modulates the sampled albedo by the interpolated per-vertex RGB color on
-// attribute location 3 (uniform white (1, 1, 1) when omitted on upload).
+// live in register space2; fragment uniform buffers live in register space3.
+// Samples one bound texture using per-vertex UV (location 2) and modulates the
+// sampled albedo by per-vertex RGB color (location 3, uniform white when omitted)
+// using PS2 GS MODULATE + COLCLAMP=1 saturation so vertex values > 1.0 (up to
+// 255/128 ~= 1.992x) overbrighten albedo cleanly without channel wraparound.
 //
-// Prelit geometry uses its interpolated tint directly. Other surfaces use
-// a key light derived from screen-space derivatives of object-space position.
-// Both receive deterministic distance fog toward the diagnostic
-// dark-navy clear color over linear view depth [95, 360]. Degenerate derivatives
-// fall back cleanly to +Z without producing NaN. This is project-authored
-// diagnostic shading and depth-readability fog, not a claim of retail lighting,
-// combiner, material, or fog semantics.
+// Scene fog, key-light direction, alpha-cutout threshold, and blend-mode output
+// alpha selection are supplied via FragUBO (defaults match the prior diagnostic
+// curve bit-for-bit; data-driven scenes populate them from decoded level params).
 
 Texture2D<float4> t0 : register(t0, space2);
 SamplerState s0 : register(s0, space2);
+
+cbuffer FragUBO : register(b0, space3)
+{
+    float4 FogColorAndCutout;   // xyz = fog_color, w = alpha_cutout_threshold
+    float4 FogRangeAndStrength; // x = fog_near, y = fog_far, z = fog_max_strength, w = reserved
+    float4 KeyLightAndFlags;    // xyz = normalized key_light_direction, w = blend_mode_flag (0=opaque, 1=blend)
+};
 
 struct VSOutput
 {
@@ -40,10 +44,13 @@ float4 main(VSOutput input) : SV_Target0
         normal_len_sq > 1e-12f ? raw_normal * rsqrt(normal_len_sq) : float3(0.0f, 0.0f, 1.0f);
 
     float4 albedo = t0.Sample(s0, input.Uv);
-    // Discard cutout texels (alpha < 0.25) before color and depth writes so
-    // transparent regions reveal geometry behind them instead of writing opaque
-    // black or occluding farther surfaces.
-    clip(albedo.a - 0.25f);
+    // For opaque cutout draws (blend_mode_flag <= 0.5), discard cutout texels
+    // below alpha_cutout_threshold before color and depth writes. Translucent
+    // AlphaBlend/Additive pipelines skip opaque alpha-test clipping.
+    if (KeyLightAndFlags.w <= 0.5f)
+    {
+        clip(albedo.a - FogColorAndCutout.w);
+    }
 
     // Only selected cutout draws in front of the focus point participate.
     // Ordered coverage keeps the outer edge soft without blending, sorting
@@ -59,23 +66,23 @@ float4 main(VSOutput input) : SV_Target0
         clip(smoothstep(0.25f, 1.0f, distanceSq) - threshold);
     }
 
-    const float3 key_light = normalize(float3(0.4f, 0.9f, 0.3f));
+    float3 key_light = KeyLightAndFlags.xyz;
     float lambert = saturate(dot(face_normal, key_light)) * 0.45f + 0.6f;
 
-    float3 lit_rgb = albedo.rgb * input.VertexColor;
+    // PS2 GS MODULATE (TEX0.TFX=0) + COLCLAMP=1 saturation.
+    float3 lit_rgb = saturate(albedo.rgb * input.VertexColor);
     if (input.VertexOnly == 0.0f)
-        lit_rgb *= lambert;
+        lit_rgb = saturate(lit_rgb * lambert);
 
-    // Project-authored diagnostic depth-readability fog (not retail fog curves
-    // or parameters). In D3D12 HLSL pixel shaders, SV_Position.w carries
-    // clip-space w directly (unlike GLSL gl_FragCoord.w which is 1 / w), so
-    // ortho/clip-space draws (clip_w == 1) evaluate to view_z == 1 and get
-    // fog_factor == 0 while distant perspective geometry [95, 360] blends
-    // smoothly toward the dark-navy clear color (12, 16, 24) / 255.
+    // Distance fog over linear view depth [fog_near, fog_far]. In D3D12 HLSL pixel
+    // shaders, SV_Position.w carries clip-space w directly, so ortho/clip-space
+    // draws (clip_w == 1) evaluate to view_z == 1.
     float view_z = max(input.Position.w, 0.0f);
-    float fog_factor = saturate((view_z - 95.0f) / (360.0f - 95.0f)) * 0.65f;
-    const float3 kFogColor = float3(0.047f, 0.063f, 0.094f);
-    float3 final_rgb = lerp(lit_rgb, kFogColor, fog_factor);
+    float fog_span = max(FogRangeAndStrength.y - FogRangeAndStrength.x, 1e-4f);
+    float fog_factor =
+        saturate((view_z - FogRangeAndStrength.x) / fog_span) * FogRangeAndStrength.z;
+    float3 final_rgb = lerp(lit_rgb, FogColorAndCutout.xyz, fog_factor);
 
-    return float4(final_rgb, 1.0f);
+    float output_alpha = KeyLightAndFlags.w > 0.5f ? albedo.a : 1.0f;
+    return float4(final_rgb, output_alpha);
 }

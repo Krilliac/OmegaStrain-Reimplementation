@@ -38,6 +38,8 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import ctypes
+import ctypes.util
 import json
 import os
 import shutil
@@ -196,10 +198,111 @@ def _decompress_zstd(
             raise RuntimeError(f"zstd CLI failed: {err_preview!r}")
         return bytes(out), "zstd-cli"
 
+    ctypes_result = _decompress_zstd_ctypes(raw, max_output_bytes)
+    if ctypes_result is not None:
+        return ctypes_result
+
     raise RuntimeError(
         "no zstd decompressor available: install the 'zstandard' Python module "
         "or put the 'zstd' CLI on PATH"
     )
+
+
+class _ZstdInBuffer(ctypes.Structure):
+    _fields_ = [("src", ctypes.c_void_p), ("size", ctypes.c_size_t), ("pos", ctypes.c_size_t)]
+
+
+class _ZstdOutBuffer(ctypes.Structure):
+    _fields_ = [("dst", ctypes.c_void_p), ("size", ctypes.c_size_t), ("pos", ctypes.c_size_t)]
+
+
+def _candidate_zstd_shared_libs() -> list[str]:
+    candidates: list[str] = []
+    env_lib = os.environ.get("OPENOMEGA_ZSTD_LIB", "").strip()
+    if env_lib:
+        candidates.append(env_lib)
+    found = ctypes.util.find_library("zstd") or ctypes.util.find_library("libzstd")
+    if found:
+        candidates.append(found)
+    git_exe = shutil.which("git")
+    if git_exe:
+        git_root = Path(git_exe).resolve().parent.parent
+        for rel in ("mingw64/bin/libzstd.dll", "usr/bin/libzstd.dll"):
+            probe = git_root / rel
+            if probe.is_file():
+                candidates.append(str(probe))
+    for name in ("libzstd.dll", "zstd.dll", "libzstd.so.1", "libzstd.dylib"):
+        candidates.append(name)
+    return candidates
+
+
+def _decompress_zstd_ctypes(
+    raw: bytes, max_output_bytes: int
+) -> tuple[bytes, str] | None:
+    required_syms = (
+        "ZSTD_createDStream",
+        "ZSTD_initDStream",
+        "ZSTD_decompressStream",
+        "ZSTD_isError",
+        "ZSTD_freeDStream",
+    )
+    dll = None
+    for cand in _candidate_zstd_shared_libs():
+        try:
+            loaded = ctypes.CDLL(cand)
+            if all(hasattr(loaded, sym) for sym in required_syms):
+                dll = loaded
+                break
+        except OSError:
+            continue
+    if dll is None:
+        return None
+
+    dll.ZSTD_createDStream.restype = ctypes.c_void_p
+    dll.ZSTD_initDStream.argtypes = [ctypes.c_void_p]
+    dll.ZSTD_initDStream.restype = ctypes.c_size_t
+    dll.ZSTD_decompressStream.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_ZstdOutBuffer),
+        ctypes.POINTER(_ZstdInBuffer),
+    ]
+    dll.ZSTD_decompressStream.restype = ctypes.c_size_t
+    dll.ZSTD_isError.argtypes = [ctypes.c_size_t]
+    dll.ZSTD_isError.restype = ctypes.c_uint
+    dll.ZSTD_freeDStream.argtypes = [ctypes.c_void_p]
+    dll.ZSTD_freeDStream.restype = ctypes.c_size_t
+
+    dctx = dll.ZSTD_createDStream()
+    if not dctx:
+        return None
+    try:
+        dll.ZSTD_initDStream(dctx)
+        in_arr = (ctypes.c_char * len(raw)).from_buffer_copy(raw)
+        in_buf = _ZstdInBuffer(ctypes.addressof(in_arr), len(raw), 0)
+        chunk_sz = 1024 * 1024
+        out_arr = (ctypes.c_char * chunk_sz)()
+        out = bytearray()
+        last_ret = 0
+        while in_buf.pos < in_buf.size or last_ret != 0:
+            prev_in_pos = in_buf.pos
+            out_buf = _ZstdOutBuffer(ctypes.addressof(out_arr), chunk_sz, 0)
+            last_ret = dll.ZSTD_decompressStream(dctx, ctypes.byref(out_buf), ctypes.byref(in_buf))
+            if dll.ZSTD_isError(last_ret):
+                raise RuntimeError(f"libzstd stream error code {last_ret}")
+            if out_buf.pos:
+                out += out_arr.raw[: out_buf.pos]
+                if len(out) > max_output_bytes:
+                    raise ValueError(
+                        f"decompressed dump exceeds safety limit ({max_output_bytes} bytes)"
+                    )
+            if last_ret == 0:
+                if in_buf.pos < in_buf.size:
+                    dll.ZSTD_initDStream(dctx)
+            elif in_buf.pos == prev_in_pos and out_buf.pos == 0:
+                raise RuntimeError("truncated or stalled zstd stream")
+        return bytes(out), "ctypes-libzstd"
+    finally:
+        dll.ZSTD_freeDStream(dctx)
 
 
 def _decompress_xz(
@@ -602,6 +705,40 @@ def decode_alpha(v: int) -> dict[str, int]:
     }
 
 
+def decode_clamp(v: int) -> dict[str, int]:
+    return {
+        "WMS": _bits(v, 0, 2),
+        "WMT": _bits(v, 2, 2),
+        "MINU": _bits(v, 4, 10),
+        "MAXU": _bits(v, 14, 10),
+        "MINV": _bits(v, 24, 10),
+        "MAXV": _bits(v, 34, 10),
+    }
+
+
+def decode_tex1(v: int) -> dict[str, int]:
+    return {
+        "LCM": _bits(v, 0, 1),
+        "MXL": _bits(v, 2, 3),
+        "MMAG": _bits(v, 5, 1),
+        "MMIN": _bits(v, 6, 3),
+        "MTBA": _bits(v, 9, 1),
+        "L": _bits(v, 19, 2),
+    }
+
+
+def decode_zbuf(v: int) -> dict[str, int]:
+    return {
+        "ZBP": _bits(v, 0, 9),
+        "PSM": _bits(v, 24, 4),
+        "ZMSK": _bits(v, 32, 1),
+    }
+
+
+def decode_fogcol(v: int) -> list[int]:
+    return [_bits(v, 0, 8), _bits(v, 8, 8), _bits(v, 16, 8)]
+
+
 @dataclass
 class Vertex:
     x: int  # raw 12.4 fixed, framebuffer-absolute
@@ -643,6 +780,8 @@ class DrawCall:
     texa: int
     vsync_index: int
     break_reason: str
+    fogcol: int = 0
+    colclamp: int = 1
 
 
 class GSStateMachine:
@@ -660,6 +799,8 @@ class GSStateMachine:
         self.prmode_raw = 0
         self.ctx = [Context(), Context()]
         self.texa = 0
+        self.fogcol = 0
+        self.colclamp = 1
         self.rgba = (0, 0, 0, 0)
         self.stq = (0.0, 0.0, 1.0)
         self.uv = (0.0, 0.0)
@@ -681,6 +822,8 @@ class GSStateMachine:
         self._batch_ctx = Context()
         self._batch_ctx_index = 0
         self._batch_texa = 0
+        self._batch_fogcol = 0
+        self._batch_colclamp = 1
         self._batch_packet = 0
 
     # -- batching ---------------------------------------------------------------
@@ -692,6 +835,8 @@ class GSStateMachine:
         self._batch_ctx = Context(**vars(self.ctx[idx]))
         self._batch_ctx_index = idx
         self._batch_texa = self.texa
+        self._batch_fogcol = self.fogcol
+        self._batch_colclamp = self.colclamp
         self._batch_packet = self.packet_index
 
     def flush(self, reason: str) -> None:
@@ -711,6 +856,8 @@ class GSStateMachine:
                 texa=self._batch_texa,
                 vsync_index=self.vsync_index,
                 break_reason=reason,
+                fogcol=self._batch_fogcol,
+                colclamp=self._batch_colclamp,
             )
         )
         self.queue = []
@@ -820,6 +967,8 @@ class GSStateMachine:
         elif addr == REG_ZBUF_1: c[0].zbuf = value
         elif addr == REG_ZBUF_2: c[1].zbuf = value
         elif addr == REG_TEXA: self.texa = value
+        elif addr == REG_FOGCOL: self.fogcol = value
+        elif addr == REG_COLCLAMP: self.colclamp = value & 1
         elif addr in (REG_NOP, REG_TEXFLUSH):
             pass
         elif addr not in (
@@ -998,11 +1147,16 @@ def draw_to_json(d: DrawCall, include_vertices: bool, max_vertices: int) -> dict
         },
         "screen_centroid": {"x": sum(xs) / len(xs), "y": sum(ys) / len(ys)},
         "tex0": tex0,
+        "tex1": decode_tex1(d.ctx.tex1),
+        "clamp": decode_clamp(d.ctx.clamp),
         "texa": f"0x{d.texa:016x}",
         "frame": decode_frame(d.ctx.frame),
+        "zbuf": decode_zbuf(d.ctx.zbuf),
         "scissor": decode_scissor(d.ctx.scissor),
         "test": decode_test(d.ctx.test),
         "alpha": decode_alpha(d.ctx.alpha) if d.prim["ABE"] else None,
+        "fogcol": decode_fogcol(d.fogcol),
+        "colclamp": d.colclamp,
         "z_range": {"min": min(v.z for v in d.vertices), "max": max(v.z for v in d.vertices)},
         "rgba_first": [d.vertices[0].r, d.vertices[0].g, d.vertices[0].b, d.vertices[0].a],
     }
@@ -1014,6 +1168,7 @@ def draw_to_json(d: DrawCall, include_vertices: bool, max_vertices: int) -> dict
                 "x": round(v.x / 16.0 - ofx, 4),
                 "y": round(v.y / 16.0 - ofy, 4),
                 "z": v.z,
+                "f": v.f,
                 "u": round(v.u, 5),
                 "v": round(v.v, 5),
                 "q": round(v.q, 6),

@@ -46,6 +46,29 @@ namespace
     return false;
 }
 
+[[nodiscard]] constexpr bool IsValidBlendMode(const RenderMeshBlendMode mode) noexcept
+{
+    switch (mode)
+    {
+    case RenderMeshBlendMode::OpaqueCutout:
+    case RenderMeshBlendMode::AlphaBlend:
+    case RenderMeshBlendMode::Additive:
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsValidAddressMode(const RenderMeshAddressMode mode) noexcept
+{
+    switch (mode)
+    {
+    case RenderMeshAddressMode::Repeat:
+    case RenderMeshAddressMode::Clamp:
+        return true;
+    }
+    return false;
+}
+
 constexpr std::uint32_t kOutsideLeft = 1U << 0U;
 constexpr std::uint32_t kOutsideRight = 1U << 1U;
 constexpr std::uint32_t kOutsideBottom = 1U << 2U;
@@ -166,6 +189,10 @@ std::expected<void, RenderMeshDrawListError> RenderMeshDrawList::Assign(
         {
             return std::unexpected(Error(RenderMeshDrawListErrorCode::InvalidCutoutFade));
         }
+        if (!IsValidBlendMode(command.blend_mode))
+            return std::unexpected(Error(RenderMeshDrawListErrorCode::InvalidBlendMode));
+        if (!IsValidAddressMode(command.address_mode))
+            return std::unexpected(Error(RenderMeshDrawListErrorCode::InvalidAddressMode));
     }
     // Commands are trivially copyable. Move before clearing the tail so a
     // self-referential subspan can still supply its last active command.

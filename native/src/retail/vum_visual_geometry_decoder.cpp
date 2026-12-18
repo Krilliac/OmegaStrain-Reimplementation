@@ -511,10 +511,13 @@ struct RetainedBudget
             const auto& color = batch.colors[index];
             if (batch.colors_ps2_gs_scale)
             {
+                // PS2 GS MODULATE (TEX0.TFX=0) scales vertex RGB by 1/128, so raw bytes
+                // 129..255 intentionally overbrighten texture albedo up to 255/128 (~1.992x)
+                // before final COLCLAMP=1 saturation in the fragment stage.
                 mesh.colors.push_back(Float3IR{
-                    .x = std::min(1.0F, static_cast<float>(color[0]) / 128.0F),
-                    .y = std::min(1.0F, static_cast<float>(color[1]) / 128.0F),
-                    .z = std::min(1.0F, static_cast<float>(color[2]) / 128.0F),
+                    .x = static_cast<float>(color[0]) / 128.0F,
+                    .y = static_cast<float>(color[1]) / 128.0F,
+                    .z = static_cast<float>(color[2]) / 128.0F,
                 });
             }
             else

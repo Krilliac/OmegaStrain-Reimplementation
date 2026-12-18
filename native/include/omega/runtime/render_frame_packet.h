@@ -33,6 +33,25 @@ static_assert(sizeof(RenderClearColorRgba8) == 4U);
 static_assert(std::is_trivially_copyable_v<RenderClearColorRgba8>);
 static_assert(std::is_standard_layout_v<RenderClearColorRgba8>);
 
+// Renderer-neutral scene fog, key-light, and alpha-cutout parameters copied with the frame.
+// Default values match the diagnostic textured-mesh shader bit-for-bit; data-driven level scenes
+// override these from decoded level environment/light descriptors and hardware-calibrated rules.
+struct RenderSceneAtmosphere
+{
+    asset::Float3IR fog_color{.x = 0.047F, .y = 0.063F, .z = 0.094F};
+    float fog_near = 95.0F;
+    float fog_far = 360.0F;
+    float fog_max_strength = 0.65F;
+    asset::Float3IR key_light_direction{.x = 0.4F, .y = 0.9F, .z = 0.3F};
+    float alpha_cutout_threshold = 0.25F;
+
+    friend constexpr bool operator==(
+        const RenderSceneAtmosphere&, const RenderSceneAtmosphere&) noexcept = default;
+};
+
+static_assert(std::is_trivially_copyable_v<RenderSceneAtmosphere>);
+static_assert(std::is_standard_layout_v<RenderSceneAtmosphere>);
+
 // Owned renderer-neutral value copied at the game/render boundary. It contains only project-owned
 // host state; no component pointers, retail-format views, SDL types, or reloadable vtables escape
 // with it. The current same-thread host consumes it synchronously, but the ownership contract also
@@ -45,6 +64,8 @@ struct RenderFramePacket
     std::uint32_t alive_entities = 0;
     // Explicit project-owned target clear policy copied with the frame.
     RenderClearColorRgba8 clear_color = kDefaultRenderClearColor;
+    // Data-driven scene fog, key-light, and alpha-cutout parameters for textured mesh draws.
+    RenderSceneAtmosphere atmosphere{};
     // Owned fixed command value. Commands do not pin texture generations; the current synchronous
     // caller keeps every referenced texture resident through consumption.
     RenderDrawList draw_list;

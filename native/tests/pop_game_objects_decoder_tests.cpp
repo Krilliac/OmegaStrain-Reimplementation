@@ -661,6 +661,270 @@ int main()
             { limits.maximum_items = value; }, "non-12 combined-item");
     }
 
+    // All 8 extended sections (INL:, WPN:, PLR:, PNT:, DIR:, ENV:, CAM:+NIS:, INV:)
+    // decode cleanly with exact field values, section counts, and DecodeLimits enforcement.
+    {
+        std::vector<std::byte> pop;
+        AppendU32(pop, 70U);
+        AppendTag(pop, "TER:");
+        AppendU32(pop, 0U);
+
+        // INL: 1 record (36 B / 9 words: w0=id, w6..w8=pos)
+        AppendTag(pop, "INL:");
+        AppendU32(pop, 1U);
+        AppendU32(pop, 501U); // w0 id
+        AppendU32(pop, 0U);   // w1
+        AppendU32(pop, 0U);   // w2
+        AppendF32(pop, 1.0F); // w3
+        AppendF32(pop, 2.0F); // w4
+        AppendU32(pop, 0U);   // w5
+        AppendF32(pop, 14.5F);  // w6 pos.x
+        AppendF32(pop, -22.25F); // w7 pos.y
+        AppendF32(pop, 3.75F);  // w8 pos.z
+
+        // NPC: empty
+        AppendTag(pop, "NPC:");
+        AppendU32(pop, 0U);
+
+        // WPN: 2 variable records ([count][items...])
+        AppendTag(pop, "WPN:");
+        AppendU32(pop, 2U);
+        AppendU32(pop, 3U);
+        AppendU32(pop, 10U);
+        AppendU32(pop, 20U);
+        AppendU32(pop, 30U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 99U);
+
+        // PLR: 1 record ([w0..w3] + align4 NUL name + 48B pos + 3x3 basis)
+        AppendTag(pop, "PLR:");
+        AppendU32(pop, 1U);
+        {
+            const std::size_t rec_start = pop.size();
+            AppendU32(pop, 12U);   // w0 tag
+            AppendU32(pop, 7001U); // w1 id
+            AppendU32(pop, 1U);    // w2
+            AppendU32(pop, 0U);    // w3
+            AppendCStr(pop, "OPERATIVE_START");
+            while (((pop.size() - rec_start) % 4U) != 0U)
+                pop.push_back(std::byte{0});
+            AppendF32(pop, 100.0F); // pos.x
+            AppendF32(pop, 200.0F); // pos.y
+            AppendF32(pop, 4.0F);   // pos.z
+            const float basis[9] = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+            for (const float v : basis)
+                AppendF32(pop, v);
+        }
+
+        // SKY: empty delimiter after PLR:
+        AppendTag(pop, "SKY:");
+        AppendU32(pop, 0U);
+
+        // PNT: 1 record (88 B / 22 words)
+        AppendTag(pop, "PNT:");
+        AppendU32(pop, 1U);
+        AppendU32(pop, 301U); // w0 id
+        for (int w = 1; w <= 4; ++w)
+            AppendU32(pop, 0U);
+        AppendF32(pop, 10.0F); // w5 pos.x
+        AppendF32(pop, 20.0F); // w6 pos.y
+        AppendF32(pop, 30.0F); // w7 pos.z
+        AppendF32(pop, 0.8F);  // w8 r
+        AppendF32(pop, 0.6F);  // w9 g
+        AppendF32(pop, 0.4F);  // w10 b
+        AppendF32(pop, 12.0F); // w11 inner
+        AppendF32(pop, 48.0F); // w12 outer
+        for (int w = 13; w <= 21; ++w)
+            AppendU32(pop, 0U);
+
+        // DIR: 1 record (44 B / 11 words)
+        AppendTag(pop, "DIR:");
+        AppendU32(pop, 1U);
+        AppendU32(pop, 401U); // w0 id
+        AppendU32(pop, 0U);   // w1
+        AppendU32(pop, 0U);   // w2
+        AppendF32(pop, 0.0F); // w3 dx
+        AppendF32(pop, 0.6F); // w4 dy
+        AppendF32(pop, 0.8F); // w5 dz (|d| == 1.0)
+        AppendF32(pop, 0.9F); // w6 r
+        AppendF32(pop, 0.85F); // w7 g
+        AppendF32(pop, 0.75F); // w8 b
+        AppendU32(pop, 0U);   // w9
+        AppendF32(pop, 0.5F); // w10 intensity
+
+        // ENV: 1 record (76 B / 19 words)
+        AppendTag(pop, "ENV:");
+        AppendU32(pop, 1U);
+        AppendU32(pop, 501U); // w0 id
+        AppendU32(pop, 7U);   // w1 flags
+        AppendF32(pop, 0.25F); // w2 ambient r
+        AppendF32(pop, 0.30F); // w3 ambient g
+        AppendF32(pop, 0.35F); // w4 ambient b
+        AppendU32(pop, 0U);    // w5
+        AppendF32(pop, 0.5F);  // w6
+        AppendF32(pop, 40.0F); // w7 fog_near
+        AppendF32(pop, 220.0F); // w8 fog_far
+        AppendF32(pop, 0.10F); // w9 fog r
+        AppendF32(pop, 0.15F); // w10 fog g
+        AppendF32(pop, 0.20F); // w11 fog b
+        for (int w = 12; w <= 18; ++w)
+            AppendU32(pop, 0U);
+
+        // NOD: empty delimiter after ENV:
+        AppendTag(pop, "NOD:");
+        AppendU32(pop, 0U);
+
+        // CAM: 1 record (56 B / 14 words) followed by embedded NIS: sub-section before INV:
+        AppendTag(pop, "CAM:");
+        AppendU32(pop, 1U);
+        AppendU32(pop, 601U); // w0 id
+        AppendU32(pop, 0U);   // w1
+        for (int p = 0; p < 11; ++p)
+            AppendF32(pop, static_cast<float>(p + 1));
+        AppendF32(pop, std::numeric_limits<float>::quiet_NaN()); // sanitized to 0.0F
+        AppendTag(pop, "NIS:");
+        AppendU32(pop, 0U);
+
+        // INV: 1 record (84 B / 21 words)
+        AppendTag(pop, "INV:");
+        AppendU32(pop, 1U);
+        AppendU32(pop, 801U);  // w0 id
+        AppendU32(pop, 0U);    // w1
+        AppendF32(pop, -5.0F); // w2 pos.x
+        AppendF32(pop, 15.0F); // w3 pos.y
+        AppendF32(pop, 2.5F);  // w4 pos.z
+        AppendU32(pop, 0U);    // w5
+        AppendU32(pop, 3U);    // w6 category_word
+        AppendU32(pop, 11U);   // w7 subtype_word
+        for (int w = 8; w <= 20; ++w)
+            AppendU32(pop, 0U);
+
+        AppendTag(pop, "BUG:");
+        AppendU32(pop, 0U);
+
+        const auto decoded = DecodePopGameObjects(pop);
+        Check(decoded.has_value(), "extended 8-section POP decodes cleanly");
+        if (decoded)
+        {
+            Check(decoded->inl_section_count == 1U && decoded->wpn_section_count == 2U &&
+                      decoded->plr_section_count == 1U && decoded->pnt_section_count == 1U &&
+                      decoded->dir_section_count == 1U && decoded->env_section_count == 1U &&
+                      decoded->cam_section_count == 1U && decoded->inv_section_count == 1U,
+                  "all 8 extended section counts populated accurately");
+            Check(decoded->instance_links.size() == 1U &&
+                      decoded->instance_links[0].id == 501U &&
+                      decoded->instance_links[0].position.x == 14.5F &&
+                      decoded->instance_links[0].position.y == -22.25F &&
+                      decoded->instance_links[0].position.z == 3.75F,
+                  "INL: record decoded with exact id and position");
+            Check(decoded->weapon_loadouts.size() == 2U &&
+                      decoded->weapon_loadouts[0].item_ids ==
+                          std::vector<std::uint32_t>({10U, 20U, 30U}) &&
+                      decoded->weapon_loadouts[1].item_ids == std::vector<std::uint32_t>({99U}),
+                  "WPN: variable-length records decoded accurately");
+            Check(decoded->player_spawns.size() == 1U &&
+                      decoded->player_spawns[0].id == 7001U &&
+                      decoded->player_spawns[0].name == "OPERATIVE_START" &&
+                      decoded->player_spawns[0].position.x == 100.0F &&
+                      decoded->player_spawns[0].position.y == 200.0F &&
+                      decoded->player_spawns[0].position.z == 4.0F &&
+                      decoded->player_spawns[0].basis_3x3[0] == 1.0F &&
+                      decoded->player_spawns[0].basis_3x3[4] == 1.0F &&
+                      decoded->player_spawns[0].basis_3x3[8] == 1.0F,
+                  "PLR: record decoded with id, name, position, and 3x3 basis");
+            Check(decoded->point_lights.size() == 1U &&
+                      decoded->point_lights[0].id == 301U &&
+                      decoded->point_lights[0].position.x == 10.0F &&
+                      decoded->point_lights[0].color_rgb.x == 0.8F &&
+                      decoded->point_lights[0].inner_radius == 12.0F &&
+                      decoded->point_lights[0].outer_radius == 48.0F,
+                  "PNT: record decoded with exact position, color, and radii");
+            Check(decoded->directional_lights.size() == 1U &&
+                      decoded->directional_lights[0].id == 401U &&
+                      decoded->directional_lights[0].direction.y == 0.6F &&
+                      decoded->directional_lights[0].direction.z == 0.8F &&
+                      decoded->directional_lights[0].color_rgb.x == 0.9F &&
+                      decoded->directional_lights[0].intensity == 0.5F,
+                  "DIR: record decoded with exact direction, color, and intensity");
+            Check(decoded->environments.size() == 1U &&
+                      decoded->environments[0].id == 501U &&
+                      decoded->environments[0].flags == 7U &&
+                      decoded->environments[0].ambient_rgb.x == 0.25F &&
+                      decoded->environments[0].fog_near == 40.0F &&
+                      decoded->environments[0].fog_far == 220.0F &&
+                      decoded->environments[0].fog_rgb.z == 0.20F,
+                  "ENV: record decoded with exact ambient, fog range, and fog color");
+            Check(decoded->cameras.size() == 1U && decoded->cameras[0].id == 601U &&
+                      decoded->cameras[0].params[0] == 1.0F &&
+                      decoded->cameras[0].params[10] == 11.0F &&
+                      decoded->cameras[0].params[11] == 0.0F,
+                  "CAM: record decoded before NIS: with non-finite slot sanitized to 0");
+            Check(decoded->inventory_placements.size() == 1U &&
+                      decoded->inventory_placements[0].id == 801U &&
+                      decoded->inventory_placements[0].position.x == -5.0F &&
+                      decoded->inventory_placements[0].position.y == 15.0F &&
+                      decoded->inventory_placements[0].position.z == 2.5F &&
+                      decoded->inventory_placements[0].category_word == 3U &&
+                      decoded->inventory_placements[0].subtype_word == 11U,
+                  "INV: record decoded with exact position and category/subtype words");
+        }
+
+        // Tight string limit rejects PLR: name cleanly fail-closed.
+        auto tight_str = omega::asset::DecodeLimits{};
+        tight_str.maximum_string_bytes = 4U;
+        CheckLimitExceeded(DecodePopGameObjects(pop, tight_str),
+                           "tight maximum_string_bytes rejects long PLR: name fail-closed");
+
+        // Tight item limit rejects extended sections fail-closed.
+        auto tight_items = omega::asset::DecodeLimits{};
+        tight_items.maximum_items = 2U;
+        CheckLimitExceeded(DecodePopGameObjects(pop, tight_items),
+                           "tight maximum_items rejects extended sections fail-closed");
+    }
+
+    // Fail-soft rejection of inverted fog, zero direction vector, NaN position, and bad stride.
+    {
+        std::vector<std::byte> pop;
+        AppendU32(pop, 70U);
+        AppendTag(pop, "TER:");
+        AppendU32(pop, 0U);
+        // DIR: with zero direction vector -> skipped fail-soft.
+        AppendTag(pop, "DIR:");
+        AppendU32(pop, 1U);
+        for (int w = 0; w < 11; ++w)
+            AppendU32(pop, 0U);
+        // ENV: with fog_near > fog_far -> skipped fail-soft.
+        AppendTag(pop, "ENV:");
+        AppendU32(pop, 1U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendF32(pop, 0.2F);
+        AppendF32(pop, 0.2F);
+        AppendF32(pop, 0.2F);
+        AppendU32(pop, 0U);
+        AppendF32(pop, 0.5F);
+        AppendF32(pop, 300.0F); // fog_near > fog_far
+        AppendF32(pop, 100.0F); // fog_far
+        AppendF32(pop, 0.1F);
+        AppendF32(pop, 0.1F);
+        AppendF32(pop, 0.1F);
+        for (int w = 12; w <= 18; ++w)
+            AppendU32(pop, 0U);
+        // INV: truncated body (remainder mismatch) -> skipped fail-soft.
+        AppendTag(pop, "NOD:");
+        AppendU32(pop, 0U);
+        AppendTag(pop, "INV:");
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendTag(pop, "BUG:");
+        AppendU32(pop, 0U);
+
+        const auto decoded = DecodePopGameObjects(pop);
+        Check(decoded.has_value() && decoded->directional_lights.empty() &&
+                  decoded->environments.empty() && decoded->inventory_placements.empty(),
+              "invalid DIR zero-dir, ENV fog_near>fog_far, and truncated INV fail soft cleanly");
+    }
+
     if (failures != 0)
     {
         std::cerr << failures << " POP game-object decoder test(s) failed\n";

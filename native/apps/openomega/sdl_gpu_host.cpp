@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -626,7 +627,7 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
     create_info.entrypoint = "main";
     create_info.stage =
         vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
-    create_info.num_uniform_buffers = vertex ? 1U : 0U;
+    create_info.num_uniform_buffers = 1U;
     create_info.num_samplers = vertex ? 0U : 1U;
     return SDL_CreateGPUShader(device, &create_info);
 }
@@ -665,7 +666,9 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
 [[nodiscard]] SDL_GPUGraphicsPipeline* CreateMeshPipeline(SDL_GPUDevice* device,
     SDL_GPUShader* vertex_shader, SDL_GPUShader* fragment_shader,
     const SDL_GPUTextureFormat target_format, const SDL_GPUTextureFormat depth_format,
-    const SDL_GPUFillMode fill_mode, const bool include_vertex_color_slot) noexcept
+    const SDL_GPUFillMode fill_mode, const bool include_vertex_color_slot,
+    const runtime::RenderMeshBlendMode blend_mode =
+        runtime::RenderMeshBlendMode::OpaqueCutout) noexcept
 {
     // Flat fill and wireframe pipelines declare 3 vertex input slots (0 = position, 1 = per-draw
     // color, 2 = per-vertex UV) matching SDL's pinned testgpu shader. The project-authored textured
@@ -723,15 +726,37 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         },
     };
     const std::uint32_t vertex_slot_count = include_vertex_color_slot ? 4U : 3U;
+    SDL_GPUColorTargetBlendState blend_state{};
+    blend_state.color_write_mask = static_cast<SDL_GPUColorComponentFlags>(
+        SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G |
+        SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A);
+    if (blend_mode == runtime::RenderMeshBlendMode::AlphaBlend)
+    {
+        blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend_state.enable_blend = true;
+    }
+    else if (blend_mode == runtime::RenderMeshBlendMode::Additive)
+    {
+        blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+        blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend_state.enable_blend = true;
+    }
     const SDL_GPUColorTargetDescription color_target{
         .format = target_format,
-        .blend_state = {
-            .color_write_mask = static_cast<SDL_GPUColorComponentFlags>(
-                SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G |
-                SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A),
-        },
+        .blend_state = blend_state,
     };
     const bool has_depth_target = depth_format != SDL_GPU_TEXTUREFORMAT_INVALID;
+    const bool write_depth =
+        has_depth_target && blend_mode == runtime::RenderMeshBlendMode::OpaqueCutout;
     const SDL_GPUGraphicsPipelineCreateInfo create_info{
         .vertex_shader = vertex_shader,
         .fragment_shader = fragment_shader,
@@ -744,9 +769,9 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
         .rasterizer_state = {
             .fill_mode = fill_mode,
-            // cull_mode stays NONE: decoded COL/VUM geometry has unproven triangle
-            // winding, so backface culling could silently drop visible surfaces.
-            // Depth testing resolves occlusion without assuming winding order.
+            // Hardware PS2 GS evidence: PS2 GS has no hardware backface culling and
+            // measured gameplay VUM geometry emits 35,281 CW vs 36,172 CCW parity-corrected
+            // sub-strip triangles. Keep cull_mode NONE and resolve occlusion via depth test.
             .cull_mode = SDL_GPU_CULLMODE_NONE,
             .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
             .enable_depth_clip = true,
@@ -757,7 +782,7 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         .depth_stencil_state = {
             .compare_op = SDL_GPU_COMPAREOP_LESS,
             .enable_depth_test = has_depth_target,
-            .enable_depth_write = has_depth_target,
+            .enable_depth_write = write_depth,
         },
         .target_info = {
             .color_target_descriptions = &color_target,
@@ -793,12 +818,16 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
 
 [[nodiscard]] bool RecordMeshPass(SDL_GPUCommandBuffer* commands,
     SDL_GPUTexture* destination, const SDL_FColor clear_color,
+    const runtime::RenderSceneAtmosphere& atmosphere,
     const std::span<const runtime::RenderMeshDrawCommand> draw_commands,
     const std::span<const ResolvedMeshDraw> resolved_draws,
     SDL_GPUBuffer* color_buffer, SDL_GPUGraphicsPipeline* fill_pipeline,
     SDL_GPUGraphicsPipeline* wireframe_pipeline,
-    SDL_GPUGraphicsPipeline* textured_pipeline, SDL_GPUSampler* sampler,
-    SDL_GPUSampler* mip_sampler,
+    SDL_GPUGraphicsPipeline* textured_pipeline,
+    SDL_GPUGraphicsPipeline* textured_alpha_blend_pipeline,
+    SDL_GPUGraphicsPipeline* textured_additive_pipeline,
+    SDL_GPUSampler* sampler, SDL_GPUSampler* mip_sampler,
+    SDL_GPUSampler* clamp_sampler, SDL_GPUSampler* clamp_mip_sampler,
     SDL_GPUTexture* depth_texture, const SDL_GPUTextureFormat depth_format) noexcept
 {
     SDL_GPUColorTargetInfo target{};
@@ -823,6 +852,55 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
     if (pass == nullptr)
         return false;
 
+    const auto sanitize_unit = [](const float value, const float fallback) noexcept -> float {
+        return std::isfinite(value) ? std::clamp(value, 0.0F, 1.0F) : fallback;
+    };
+    const float fog_r = sanitize_unit(atmosphere.fog_color.x, 0.047F);
+    const float fog_g = sanitize_unit(atmosphere.fog_color.y, 0.063F);
+    const float fog_b = sanitize_unit(atmosphere.fog_color.z, 0.094F);
+    const float cutout_threshold = sanitize_unit(atmosphere.alpha_cutout_threshold, 0.25F);
+    const float fog_near =
+        (std::isfinite(atmosphere.fog_near) && atmosphere.fog_near >= 0.0F)
+            ? atmosphere.fog_near
+            : 95.0F;
+    const float raw_fog_far =
+        std::isfinite(atmosphere.fog_far) ? atmosphere.fog_far : 360.0F;
+    const float fog_far =
+        raw_fog_far > fog_near ? raw_fog_far : (fog_near + 1.0e-4F);
+    const float fog_strength = sanitize_unit(atmosphere.fog_max_strength, 0.65F);
+
+    float light_x = 0.4F;
+    float light_y = 0.9F;
+    float light_z = 0.3F;
+    if (std::isfinite(atmosphere.key_light_direction.x) &&
+        std::isfinite(atmosphere.key_light_direction.y) &&
+        std::isfinite(atmosphere.key_light_direction.z))
+    {
+        const float len_sq =
+            atmosphere.key_light_direction.x * atmosphere.key_light_direction.x +
+            atmosphere.key_light_direction.y * atmosphere.key_light_direction.y +
+            atmosphere.key_light_direction.z * atmosphere.key_light_direction.z;
+        if (std::isfinite(len_sq) && len_sq > 1.0e-12F)
+        {
+            light_x = atmosphere.key_light_direction.x;
+            light_y = atmosphere.key_light_direction.y;
+            light_z = atmosphere.key_light_direction.z;
+        }
+    }
+    const float light_inv_len =
+        1.0F / std::sqrt(light_x * light_x + light_y * light_y + light_z * light_z);
+    light_x *= light_inv_len;
+    light_y *= light_inv_len;
+    light_z *= light_inv_len;
+
+    struct FragUniforms
+    {
+        std::array<float, 4U> fog_color_and_cutout;
+        std::array<float, 4U> fog_range_and_strength;
+        std::array<float, 4U> key_light_and_flags;
+    };
+    static_assert(sizeof(FragUniforms) == 48U);
+
     for (std::size_t index = 0U; index < draw_commands.size(); ++index)
     {
         const runtime::RenderMeshDrawCommand& draw = draw_commands[index];
@@ -846,17 +924,51 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
             {resolved.lighting == TexturedMeshLighting::VertexOnly ? 1.0F : 0.0F, 0.0F, 0.0F, 0.0F}};
         SDL_PushGPUVertexUniformData(commands, 0U, &uniforms,
             static_cast<std::uint32_t>(use_textured ? sizeof(uniforms) : sizeof(uniforms.matrix)));
+
+        SDL_GPUGraphicsPipeline* selected_textured_pipeline = textured_pipeline;
+        if (use_textured)
+        {
+            if (draw.blend_mode == runtime::RenderMeshBlendMode::AlphaBlend &&
+                textured_alpha_blend_pipeline != nullptr)
+            {
+                selected_textured_pipeline = textured_alpha_blend_pipeline;
+            }
+            else if (draw.blend_mode == runtime::RenderMeshBlendMode::Additive &&
+                     textured_additive_pipeline != nullptr)
+            {
+                selected_textured_pipeline = textured_additive_pipeline;
+            }
+        }
         SDL_GPUGraphicsPipeline* pipeline =
-            use_textured ? textured_pipeline
+            use_textured ? selected_textured_pipeline
                          : (draw.raster_mode == runtime::RenderMeshRasterMode::Fill
                                    ? fill_pipeline
                                    : wireframe_pipeline);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
         if (use_textured)
         {
+            const float blend_mode_flag =
+                (selected_textured_pipeline != textured_pipeline) ? 1.0F : 0.0F;
+            const FragUniforms frag_uniforms{
+                .fog_color_and_cutout = {fog_r, fog_g, fog_b, cutout_threshold},
+                .fog_range_and_strength = {fog_near, fog_far, fog_strength, 0.0F},
+                .key_light_and_flags = {light_x, light_y, light_z, blend_mode_flag},
+            };
+            SDL_PushGPUFragmentUniformData(commands, 0U, &frag_uniforms,
+                static_cast<std::uint32_t>(sizeof(frag_uniforms)));
+
+            SDL_GPUSampler* active_sampler =
+                resolved.albedo.has_mips && mip_sampler != nullptr ? mip_sampler : sampler;
+            if (draw.address_mode == runtime::RenderMeshAddressMode::Clamp)
+            {
+                if (resolved.albedo.has_mips && clamp_mip_sampler != nullptr)
+                    active_sampler = clamp_mip_sampler;
+                else if (clamp_sampler != nullptr)
+                    active_sampler = clamp_sampler;
+            }
             const SDL_GPUTextureSamplerBinding texture_binding{
                 .texture = resolved.albedo.texture,
-                .sampler = resolved.albedo.has_mips && mip_sampler ? mip_sampler : sampler,
+                .sampler = active_sampler,
             };
             SDL_BindGPUFragmentSamplers(pass, 0U, &texture_binding, 1U);
         }
@@ -1017,6 +1129,16 @@ struct SdlGpuHost::Impl
                 SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_pipeline);
                 mesh_textured_pipeline = nullptr;
             }
+            if (mesh_textured_alpha_blend_pipeline != nullptr)
+            {
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_alpha_blend_pipeline);
+                mesh_textured_alpha_blend_pipeline = nullptr;
+            }
+            if (mesh_textured_additive_pipeline != nullptr)
+            {
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_additive_pipeline);
+                mesh_textured_additive_pipeline = nullptr;
+            }
             if (mesh_sampler != nullptr)
             {
                 SDL_ReleaseGPUSampler(device, mesh_sampler);
@@ -1026,6 +1148,16 @@ struct SdlGpuHost::Impl
             {
                 SDL_ReleaseGPUSampler(device, mesh_mip_sampler);
                 mesh_mip_sampler = nullptr;
+            }
+            if (mesh_clamp_sampler != nullptr)
+            {
+                SDL_ReleaseGPUSampler(device, mesh_clamp_sampler);
+                mesh_clamp_sampler = nullptr;
+            }
+            if (mesh_clamp_mip_sampler != nullptr)
+            {
+                SDL_ReleaseGPUSampler(device, mesh_clamp_mip_sampler);
+                mesh_clamp_mip_sampler = nullptr;
             }
             if (mesh_depth_texture != nullptr)
             {
@@ -1065,10 +1197,14 @@ struct SdlGpuHost::Impl
     SDL_GPUTransferBuffer* mesh_color_transfer = nullptr;
     SDL_GPUGraphicsPipeline* mesh_fill_pipeline = nullptr;
     SDL_GPUGraphicsPipeline* mesh_wireframe_pipeline = nullptr;
-    // Textured fill pipeline and sampler (null fail-soft on backends without DXIL).
+    // Textured fill pipelines and samplers (null fail-soft on backends without DXIL).
     SDL_GPUGraphicsPipeline* mesh_textured_pipeline = nullptr;
+    SDL_GPUGraphicsPipeline* mesh_textured_alpha_blend_pipeline = nullptr;
+    SDL_GPUGraphicsPipeline* mesh_textured_additive_pipeline = nullptr;
     SDL_GPUSampler* mesh_sampler = nullptr;
     SDL_GPUSampler* mesh_mip_sampler = nullptr;
+    SDL_GPUSampler* mesh_clamp_sampler = nullptr;
+    SDL_GPUSampler* mesh_clamp_mip_sampler = nullptr;
     SDL_GPUTextureFormat mesh_pipeline_format = SDL_GPU_TEXTUREFORMAT_INVALID;
     // Depth-stencil format resolved once at device setup so pipelines and depth textures agree.
     SDL_GPUTextureFormat mesh_depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -1257,10 +1393,12 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
         }
         PipelineGuard wireframe_guard(device, new_wireframe);
 
-        // Textured fill pipeline (DXIL only). Fail-soft: if the backend does not
-        // support DXIL or creation fails, new_textured remains null and textured
-        // draws fall back cleanly to the flat fill pipeline.
+        // Textured fill pipelines (DXIL only). Fail-soft: if the backend does not
+        // support DXIL or creation fails, textured pipelines remain null and
+        // draws fall back cleanly.
         SDL_GPUGraphicsPipeline* new_textured = nullptr;
+        SDL_GPUGraphicsPipeline* new_textured_alpha_blend = nullptr;
+        SDL_GPUGraphicsPipeline* new_textured_additive = nullptr;
         if (create_fill)
         {
             SDL_GPUShader* textured_vertex = CreateTexturedMeshShader(device, true);
@@ -1269,7 +1407,16 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
             {
                 new_textured = CreateMeshPipeline(device, textured_vertex,
                     textured_fragment, target_format, mesh_depth_format,
-                    SDL_GPU_FILLMODE_FILL, true);
+                    SDL_GPU_FILLMODE_FILL, true,
+                    runtime::RenderMeshBlendMode::OpaqueCutout);
+                new_textured_alpha_blend = CreateMeshPipeline(device, textured_vertex,
+                    textured_fragment, target_format, mesh_depth_format,
+                    SDL_GPU_FILLMODE_FILL, true,
+                    runtime::RenderMeshBlendMode::AlphaBlend);
+                new_textured_additive = CreateMeshPipeline(device, textured_vertex,
+                    textured_fragment, target_format, mesh_depth_format,
+                    SDL_GPU_FILLMODE_FILL, true,
+                    runtime::RenderMeshBlendMode::Additive);
             }
             if (textured_vertex != nullptr)
                 SDL_ReleaseGPUShader(device, textured_vertex);
@@ -1277,6 +1424,8 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
                 SDL_ReleaseGPUShader(device, textured_fragment);
         }
         PipelineGuard textured_guard(device, new_textured);
+        PipelineGuard textured_alpha_blend_guard(device, new_textured_alpha_blend);
+        PipelineGuard textured_additive_guard(device, new_textured_additive);
 
         if (mesh_sampler == nullptr)
         {
@@ -1292,6 +1441,11 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
                 .max_lod = static_cast<float>(runtime::kMaximumRenderTextureMipCount - 1U),
             };
             mesh_sampler = SDL_CreateGPUSampler(device, &sampler_info);
+            auto clamp_info = sampler_info;
+            clamp_info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+            clamp_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+            clamp_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+            mesh_clamp_sampler = SDL_CreateGPUSampler(device, &clamp_info);
             // Grazing views can cover many texels along only one axis.
             // Limit filtering to supplied chains and keep the ordinary
             // trilinear sampler as a fallback if the backend declines it.
@@ -1301,12 +1455,21 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
                 filtered.enable_anisotropy = true;
                 filtered.max_anisotropy = 4.0F;
                 mesh_mip_sampler = SDL_CreateGPUSampler(device, &filtered);
+                if (mesh_clamp_sampler != nullptr)
+                {
+                    auto filtered_clamp = clamp_info;
+                    filtered_clamp.enable_anisotropy = true;
+                    filtered_clamp.max_anisotropy = 4.0F;
+                    mesh_clamp_mip_sampler = SDL_CreateGPUSampler(device, &filtered_clamp);
+                }
             }
         }
 
         if (!same_format && (mesh_fill_pipeline != nullptr ||
                                 mesh_wireframe_pipeline != nullptr ||
-                                mesh_textured_pipeline != nullptr))
+                                mesh_textured_pipeline != nullptr ||
+                                mesh_textured_alpha_blend_pipeline != nullptr ||
+                                mesh_textured_additive_pipeline != nullptr))
         {
             if (!SDL_WaitForGPUIdle(device))
                 return std::unexpected(SdlError("render mesh pipeline format transition idle wait"));
@@ -1316,9 +1479,15 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
                 SDL_ReleaseGPUGraphicsPipeline(device, mesh_wireframe_pipeline);
             if (mesh_textured_pipeline != nullptr)
                 SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_pipeline);
+            if (mesh_textured_alpha_blend_pipeline != nullptr)
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_alpha_blend_pipeline);
+            if (mesh_textured_additive_pipeline != nullptr)
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_additive_pipeline);
             mesh_fill_pipeline = nullptr;
             mesh_wireframe_pipeline = nullptr;
             mesh_textured_pipeline = nullptr;
+            mesh_textured_alpha_blend_pipeline = nullptr;
+            mesh_textured_additive_pipeline = nullptr;
         }
 
         if (new_fill != nullptr)
@@ -1335,6 +1504,16 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
         {
             mesh_textured_pipeline = new_textured;
             textured_guard.Dismiss();
+        }
+        if (new_textured_alpha_blend != nullptr)
+        {
+            mesh_textured_alpha_blend_pipeline = new_textured_alpha_blend;
+            textured_alpha_blend_guard.Dismiss();
+        }
+        if (new_textured_additive != nullptr)
+        {
+            mesh_textured_additive_pipeline = new_textured_additive;
+            textured_additive_guard.Dismiss();
         }
         mesh_pipeline_format = target_format;
     }
@@ -2680,12 +2859,16 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
             ? RecordClearPass(
                   commands, texture, ToSdlClearColor(packet.clear_color))
             : RecordMeshPass(commands, texture,
-                  ToSdlClearColor(packet.clear_color), mesh_draws,
+                  ToSdlClearColor(packet.clear_color), packet.atmosphere, mesh_draws,
                   std::span<const ResolvedMeshDraw>{
                       resolved_draws.data(), mesh_draws.size()},
                   impl_->mesh_color_buffer, impl_->mesh_fill_pipeline,
                   impl_->mesh_wireframe_pipeline, impl_->mesh_textured_pipeline,
-                  impl_->mesh_sampler, impl_->mesh_mip_sampler, mesh_depth, impl_->mesh_depth_format);
+                  impl_->mesh_textured_alpha_blend_pipeline,
+                  impl_->mesh_textured_additive_pipeline,
+                  impl_->mesh_sampler, impl_->mesh_mip_sampler,
+                  impl_->mesh_clamp_sampler, impl_->mesh_clamp_mip_sampler,
+                  mesh_depth, impl_->mesh_depth_format);
         if (!recorded_target)
         {
             SetSdlErrorBounded(post_acquire_error, "mesh readback render-pass begin");
@@ -3058,7 +3241,7 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                                              ? RecordClearPass(
                                                    gpu_commands, swapchain, clear_color)
                                              : RecordMeshPass(gpu_commands, swapchain,
-                                                   clear_color, mesh_draws,
+                                                   clear_color, packet.atmosphere, mesh_draws,
                                                    std::span<const ResolvedMeshDraw>{
                                                        resolved_mesh_draws.data(),
                                                        mesh_draws.size()},
@@ -3066,7 +3249,11 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                                                    impl_->mesh_fill_pipeline,
                                                    impl_->mesh_wireframe_pipeline,
                                                    impl_->mesh_textured_pipeline,
-                                                   impl_->mesh_sampler, impl_->mesh_mip_sampler, mesh_depth,
+                                                   impl_->mesh_textured_alpha_blend_pipeline,
+                                                   impl_->mesh_textured_additive_pipeline,
+                                                   impl_->mesh_sampler, impl_->mesh_mip_sampler,
+                                                   impl_->mesh_clamp_sampler,
+                                                   impl_->mesh_clamp_mip_sampler, mesh_depth,
                                                    impl_->mesh_depth_format);
             if (!recorded_target)
             {

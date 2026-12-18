@@ -37,6 +37,19 @@ enum class RenderMeshRasterMode : std::uint8_t
     Wireframe = 1U,
 };
 
+enum class RenderMeshBlendMode : std::uint8_t
+{
+    OpaqueCutout = 0U,
+    AlphaBlend = 1U,
+    Additive = 2U,
+};
+
+enum class RenderMeshAddressMode : std::uint8_t
+{
+    Repeat = 0U,
+    Clamp = 1U,
+};
+
 // Owned renderer-neutral value; copying and moving preserve all fields. No thread affinity;
 // mutation requires exclusive access. Radius zero disables the effect; a positive radius uses
 // the object-space center and radius on textured fills only. All components must be finite.
@@ -62,6 +75,8 @@ struct RenderMeshDrawCommand
     // resident through synchronous consumption, matching mesh lifetime rules.
     RenderTextureHandle texture{};
     RenderMeshCutoutFade cutout_fade{};
+    RenderMeshBlendMode blend_mode = RenderMeshBlendMode::OpaqueCutout;
+    RenderMeshAddressMode address_mode = RenderMeshAddressMode::Repeat;
 
     friend constexpr bool operator==(
         const RenderMeshDrawCommand&, const RenderMeshDrawCommand&) noexcept = default;
@@ -74,6 +89,8 @@ enum class RenderMeshDrawListErrorCode
     NonFiniteTransform,
     InvalidRasterMode,
     InvalidCutoutFade,
+    InvalidBlendMode,
+    InvalidAddressMode,
 };
 
 [[nodiscard]] constexpr std::string_view RenderMeshDrawListErrorCodeName(
@@ -91,6 +108,10 @@ enum class RenderMeshDrawListErrorCode
         return "invalid-raster-mode";
     case RenderMeshDrawListErrorCode::InvalidCutoutFade:
         return "invalid-cutout-fade";
+    case RenderMeshDrawListErrorCode::InvalidBlendMode:
+        return "invalid-blend-mode";
+    case RenderMeshDrawListErrorCode::InvalidAddressMode:
+        return "invalid-address-mode";
     }
     return "unknown";
 }
@@ -110,6 +131,10 @@ enum class RenderMeshDrawListErrorCode
         return "render mesh draw list raster mode is invalid";
     case RenderMeshDrawListErrorCode::InvalidCutoutFade:
         return "render mesh draw list cutout fade is invalid";
+    case RenderMeshDrawListErrorCode::InvalidBlendMode:
+        return "render mesh draw list blend mode is invalid";
+    case RenderMeshDrawListErrorCode::InvalidAddressMode:
+        return "render mesh draw list address mode is invalid";
     }
     return "render mesh draw list error is unknown";
 }
@@ -174,6 +199,8 @@ static_assert(sizeof(RenderMeshColorRgba8) == 4U);
 static_assert(std::is_trivially_copyable_v<RenderMeshColorRgba8>);
 static_assert(std::is_standard_layout_v<RenderMeshColorRgba8>);
 static_assert(sizeof(RenderMeshRasterMode) == 1U);
+static_assert(sizeof(RenderMeshBlendMode) == 1U);
+static_assert(sizeof(RenderMeshAddressMode) == 1U);
 static_assert(std::is_trivially_copyable_v<RenderMeshCutoutFade>);
 static_assert(std::is_standard_layout_v<RenderMeshCutoutFade>);
 static_assert(std::is_trivially_copyable_v<RenderMeshDrawCommand>);

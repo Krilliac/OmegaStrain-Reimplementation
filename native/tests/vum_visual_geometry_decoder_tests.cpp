@@ -1213,7 +1213,7 @@ int main()
         }
         Pad4(stream);
 
-        // Second V3-8 block under STMOD=0, STROW.w=0x80: replaces colors with PS2 GS /128 clamp.
+        // Second V3-8 block under STMOD=0, STROW.w=0x80: replaces colors with PS2 GS /128 scale.
         AppendVifCodeWithImmediate(stream, 0x05U, 0U, 0U); // STMOD = 0
         AppendVifCode(stream, 0x30U, 0U);
         AppendU32(stream, 0U);
@@ -1225,7 +1225,7 @@ int main()
         {
             AppendU8(stream, 128U); // -> 1.0
             AppendU8(stream, 64U);  // -> 0.5
-            AppendU8(stream, 255U); // -> min(1.0, 255/128) == 1.0
+            AppendU8(stream, 255U); // -> 255/128 (~1.9921875x PS2 GS MODULATE overbright)
         }
         Pad4(stream);
 
@@ -1274,8 +1274,8 @@ int main()
             Check(mesh.colors.size() == 6U &&
                       Near(mesh.colors[0].x, 1.0F, 1e-4F) &&
                       Near(mesh.colors[0].y, 0.5F, 1e-4F) &&
-                      Near(mesh.colors[0].z, 1.0F, 1e-4F),
-                  "second V3-8 block under STMOD=0 & STROW.w=0x80 replaces colors with /128 clamp");
+                      Near(mesh.colors[0].z, 255.0F / 128.0F, 1e-4F),
+                  "second V3-8 block under STMOD=0 & STROW.w=0x80 replaces colors with PS2 GS /128 scale");
             const std::vector<std::uint32_t> expected_indices{0U, 1U, 2U, 4U, 3U, 5U};
             Check(mesh.triangle_indices == expected_indices,
                   "USN=1 strip skips degenerate stitch triangles while preserving strip winding");

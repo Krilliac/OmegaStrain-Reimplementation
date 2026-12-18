@@ -1557,6 +1557,352 @@ enum class CheckerSwatch
               << static_cast<unsigned>(far_sample.blue) << ")\n";
     return 0;
 }
+
+// Hardware-calibrated PS2 GS rendering rules GPU readback proof:
+// 1. PS2 GS MODULATE overbright vertex color (255/128 ~= 1.992x) + COLCLAMP=1 saturation.
+// 2. Data-driven alpha_cutout_threshold = 0.50F (discards 0.35, retains 0.75).
+// 3. Data-driven RenderSceneAtmosphere fog color/range/strength (100% blue fog vs 0% disabled).
+// 4. Hardware AlphaBlend (SRC_ALPHA/INV_SRC_ALPHA), Additive (SRC_ALPHA/ONE), and Clamp UVs.
+[[nodiscard]] int RunPs2GsRenderingRulesCase(const omega::app::SdlPlatformService& platform)
+{
+    constexpr std::uint32_t kTextureExtent = 8U;
+    constexpr std::size_t kTextureBytes =
+        static_cast<std::size_t>(kTextureExtent) * kTextureExtent * 4U;
+    constexpr std::uint64_t kQuadPositions = 4U;
+    constexpr std::uint64_t kQuadIndices = 6U;
+    // Full quad with positions (48) + indices (24) + uvs (32) + vertex_colors (48) = 152B.
+    constexpr std::uint64_t kFullQuadLogicalBytes = 4U * 12U + 6U * 4U + 4U * 8U + 4U * 12U;
+    static_assert(kFullQuadLogicalBytes == 152U);
+
+    auto created_host = omega::app::SdlGpuHost::Create(platform, false,
+        omega::runtime::RenderTexturePoolConfig{
+            .slot_capacity = 5U,
+            .maximum_resident_logical_bytes = 5U * kTextureBytes,
+        },
+        omega::runtime::RenderMeshPoolConfig{
+            .slot_capacity = 5U,
+            .maximum_resident_positions = 5U * kQuadPositions,
+            .maximum_resident_triangle_indices = 5U * kQuadIndices,
+            .maximum_resident_logical_bytes = 5U * kFullQuadLogicalBytes,
+        });
+    if (!created_host)
+        return Fail("PS2 GS rules host creation failed", created_host.error());
+    auto host = std::move(*created_host);
+    const std::string driver(host.driver_name());
+    if (driver != "direct3d12")
+    {
+        std::cout << "omega_sdl_gpu_mesh_smoke: PS2 GS RULES CASE SKIPPED (driver=" << driver
+                  << " has no DXIL textured pipeline)\n";
+        return 0;
+    }
+
+    const auto make_solid = [](const std::uint8_t r, const std::uint8_t g,
+                               const std::uint8_t b, const std::uint8_t a) {
+        std::array<std::byte, kTextureBytes> pixels{};
+        for (std::size_t i = 0U; i < kTextureBytes; i += 4U)
+        {
+            pixels[i + 0U] = std::byte{r};
+            pixels[i + 1U] = std::byte{g};
+            pixels[i + 2U] = std::byte{b};
+            pixels[i + 3U] = std::byte{a};
+        }
+        return pixels;
+    };
+    const auto make_split = [](const std::uint8_t lr, const std::uint8_t lg,
+                               const std::uint8_t lb, const std::uint8_t la,
+                               const std::uint8_t rr, const std::uint8_t rg,
+                               const std::uint8_t rb, const std::uint8_t ra) {
+        std::array<std::byte, kTextureBytes> pixels{};
+        for (std::uint32_t y = 0U; y < kTextureExtent; ++y)
+        {
+            for (std::uint32_t x = 0U; x < kTextureExtent; ++x)
+            {
+                const bool right = x >= kTextureExtent / 2U;
+                const std::size_t off =
+                    (static_cast<std::size_t>(y) * kTextureExtent + x) * 4U;
+                pixels[off + 0U] = std::byte{right ? rr : lr};
+                pixels[off + 1U] = std::byte{right ? rg : lg};
+                pixels[off + 2U] = std::byte{right ? rb : lb};
+                pixels[off + 3U] = std::byte{right ? ra : la};
+            }
+        }
+        return pixels;
+    };
+
+    const auto gray_px = make_solid(128U, 128U, 128U, 255U);
+    const auto white_px = make_solid(255U, 255U, 255U, 255U);
+    const auto cutout50_px = make_split(255U, 0U, 0U, 89U, 255U, 0U, 0U, 191U);
+    const auto blend_red_px = make_solid(255U, 0U, 0U, 128U);
+    const auto split_rg_px = make_split(255U, 0U, 0U, 255U, 0U, 255U, 0U, 255U);
+
+    auto gray_tex = host.UploadRgba8Texture(
+        {.width = kTextureExtent, .height = kTextureExtent, .pixels = gray_px});
+    auto white_tex = host.UploadRgba8Texture(
+        {.width = kTextureExtent, .height = kTextureExtent, .pixels = white_px});
+    auto cutout50_tex = host.UploadRgba8Texture(
+        {.width = kTextureExtent, .height = kTextureExtent, .pixels = cutout50_px});
+    auto blend_red_tex = host.UploadRgba8Texture(
+        {.width = kTextureExtent, .height = kTextureExtent, .pixels = blend_red_px});
+    auto split_rg_tex = host.UploadRgba8Texture(
+        {.width = kTextureExtent, .height = kTextureExtent, .pixels = split_rg_px});
+    if (!gray_tex || !white_tex || !cutout50_tex || !blend_red_tex || !split_rg_tex)
+        return Fail("PS2 GS rules texture upload failed");
+
+    constexpr std::array<omega::asset::Float3IR, 4U> near_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.2F},
+    };
+    constexpr std::array<omega::asset::Float3IR, 4U> far_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.7F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.7F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.7F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.7F},
+    };
+    constexpr std::array<std::array<float, 2U>, 4U> quad_uvs{
+        std::array<float, 2U>{{0.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 1.0F}},
+        std::array<float, 2U>{{0.0F, 1.0F}},
+    };
+    constexpr std::array<std::array<float, 2U>, 4U> wrap_uvs{
+        std::array<float, 2U>{{1.25F, 0.5F}},
+        std::array<float, 2U>{{1.25F, 0.5F}},
+        std::array<float, 2U>{{1.25F, 0.5F}},
+        std::array<float, 2U>{{1.25F, 0.5F}},
+    };
+    constexpr std::array<std::uint32_t, 6U> quad_indices{0U, 1U, 2U, 0U, 2U, 3U};
+    constexpr float kOverbright = 255.0F / 128.0F;
+    constexpr std::array<omega::asset::Float3IR, 4U> unit_colors{
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+    };
+    constexpr std::array<omega::asset::Float3IR, 4U> overbright_colors{
+        omega::asset::Float3IR{.x = kOverbright, .y = kOverbright, .z = kOverbright},
+        omega::asset::Float3IR{.x = kOverbright, .y = kOverbright, .z = kOverbright},
+        omega::asset::Float3IR{.x = kOverbright, .y = kOverbright, .z = kOverbright},
+        omega::asset::Float3IR{.x = kOverbright, .y = kOverbright, .z = kOverbright},
+    };
+
+    auto unit_quad = host.UploadRenderMesh(
+        {.positions = near_positions, .triangle_indices = quad_indices,
+         .uvs = quad_uvs, .vertex_colors = unit_colors},
+        omega::app::TexturedMeshLighting::VertexOnly);
+    auto overbright_quad = host.UploadRenderMesh(
+        {.positions = near_positions, .triangle_indices = quad_indices,
+         .uvs = quad_uvs, .vertex_colors = overbright_colors},
+        omega::app::TexturedMeshLighting::VertexOnly);
+    auto far_flat_quad = host.UploadRenderMesh(
+        {.positions = far_positions, .triangle_indices = quad_indices});
+    auto wrap_quad = host.UploadRenderMesh(
+        {.positions = near_positions, .triangle_indices = quad_indices,
+         .uvs = wrap_uvs, .vertex_colors = unit_colors},
+        omega::app::TexturedMeshLighting::VertexOnly);
+    if (!unit_quad || !overbright_quad || !far_flat_quad || !wrap_quad)
+        return Fail("PS2 GS rules mesh upload failed");
+
+    auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+    omega::runtime::RenderFramePacket& packet = *packet_storage;
+    const auto readback = [&](const std::span<const omega::runtime::RenderMeshDrawCommand> cmds) {
+        auto list = omega::runtime::RenderMeshDrawList::Create(cmds);
+        if (!list)
+        {
+            return std::expected<std::array<omega::runtime::RenderClearColorRgba8, 64U>,
+                std::string>(std::unexpected(std::string{"draw-list create failed"}));
+        }
+        packet.mesh_draw_list = *list;
+        return omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+    };
+
+    // 1. Overbright PS2 GS MODULATE (0.5 gray * 255/128 ~= 1.0) with COLCLAMP=1.
+    packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+    packet.atmosphere = {};
+    packet.atmosphere.fog_max_strength = 0.0F;
+    const std::array unit_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *unit_quad,
+        .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *gray_tex,
+    }};
+    const std::array overbright_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *overbright_quad,
+        .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *gray_tex,
+    }};
+    auto unit_rb = readback(unit_cmd);
+    auto overbright_rb = readback(overbright_cmd);
+    if (!unit_rb || !overbright_rb)
+        return Fail("PS2 GS overbright readback failed");
+    const auto unit_px = (*unit_rb)[0U];
+    const auto ob_px = (*overbright_rb)[0U];
+    if (unit_px.red < 120U || unit_px.red > 136U || ob_px.red < 248U || ob_px.alpha != 255U)
+        return Fail("PS2 GS overbright modulation (255/128) did not brighten 0.5 albedo to ~1.0");
+
+    // 2. Hardware alpha_cutout_threshold = 0.50F discards alpha=0.35 and keeps alpha=0.75.
+    packet.atmosphere = {};
+    packet.atmosphere.fog_max_strength = 0.0F;
+    packet.atmosphere.alpha_cutout_threshold = 0.50F;
+    const std::array cutout50_cmds{
+        omega::runtime::RenderMeshDrawCommand{
+            .mesh = *unit_quad,
+            .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+            .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            .texture = *cutout50_tex,
+        },
+        omega::runtime::RenderMeshDrawCommand{
+            .mesh = *far_flat_quad,
+            .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+            .color = {.red = 0U, .green = 255U, .blue = 0U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        },
+    };
+    auto cutout50_rb = readback(cutout50_cmds);
+    if (!cutout50_rb)
+        return Fail("PS2 GS alpha cutout 0.50 readback failed");
+    const auto c50_left = (*cutout50_rb)[4U * kTextureExtent + 1U];
+    const auto c50_right = (*cutout50_rb)[4U * kTextureExtent + 6U];
+    if (c50_left.green <= 100U || c50_left.green <= c50_left.red * 2U || c50_left.alpha != 255U ||
+        c50_right.red <= 100U || c50_right.red <= c50_right.green * 2U || c50_right.alpha != 255U)
+    {
+        return Fail("alpha_cutout_threshold=0.50F did not discard 0.35 and retain 0.75");
+    }
+
+    // 3. Data-driven RenderSceneAtmosphere fog color/range/strength at view_z = 200.
+    const omega::asset::Matrix4x4IR clip_w200{
+        .row_major = {
+            200.0F, 0.0F, 0.0F, 0.0F,
+            0.0F, 200.0F, 0.0F, 0.0F,
+            0.0F, 0.0F, 100.0F, 0.0F,
+            0.0F, 0.0F, 0.0F, 200.0F,
+        },
+    };
+    const std::array fog_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *unit_quad,
+        .object_to_clip = clip_w200,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *white_tex,
+    }};
+    packet.atmosphere = {};
+    packet.atmosphere.fog_color = {.x = 0.0F, .y = 0.0F, .z = 1.0F};
+    packet.atmosphere.fog_near = 100.0F;
+    packet.atmosphere.fog_far = 200.0F;
+    packet.atmosphere.fog_max_strength = 1.0F;
+    auto fog_on_rb = readback(fog_cmd);
+    packet.atmosphere.fog_max_strength = 0.0F;
+    auto fog_off_rb = readback(fog_cmd);
+    if (!fog_on_rb || !fog_off_rb)
+        return Fail("custom atmosphere fog readback failed");
+    const auto fog_on_px = (*fog_on_rb)[0U];
+    const auto fog_off_px = (*fog_off_rb)[0U];
+    if (fog_on_px.blue < 245U || fog_on_px.red > 10U || fog_on_px.green > 10U ||
+        fog_off_px.red < 245U || fog_off_px.green < 245U || fog_off_px.blue < 245U)
+    {
+        return Fail("custom RenderSceneAtmosphere fog did not match expected on/off readback");
+    }
+
+    // 4. Hardware AlphaBlend (SRC_ALPHA/INV_SRC_ALPHA) and Additive (SRC_ALPHA/ONE).
+    packet.clear_color = {.red = 0U, .green = 0U, .blue = 200U, .alpha = 255U};
+    packet.atmosphere = {};
+    packet.atmosphere.fog_max_strength = 0.0F;
+    const std::array alpha_blend_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *unit_quad,
+        .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *blend_red_tex,
+        .blend_mode = omega::runtime::RenderMeshBlendMode::AlphaBlend,
+    }};
+    const std::array additive_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *unit_quad,
+        .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *blend_red_tex,
+        .blend_mode = omega::runtime::RenderMeshBlendMode::Additive,
+    }};
+    auto ab_rb = readback(alpha_blend_cmd);
+    auto add_rb = readback(additive_cmd);
+    if (!ab_rb || !add_rb)
+        return Fail("AlphaBlend / Additive readback failed");
+    const auto ab_px = (*ab_rb)[0U];
+    const auto add_px = (*add_rb)[0U];
+    if (ab_px.red < 105U || ab_px.red > 150U || ab_px.blue < 80U || ab_px.blue > 125U ||
+        add_px.red < 105U || add_px.red > 150U || add_px.blue < 185U)
+    {
+        return Fail("AlphaBlend or Additive pipeline output did not match hardware blend math");
+    }
+
+    // 5. Sampler address mode: UV=(1.25, 0.5) wraps to left red under Repeat, clamps to right green under Clamp.
+    packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+    const std::array repeat_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *wrap_quad,
+        .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *split_rg_tex,
+        .address_mode = omega::runtime::RenderMeshAddressMode::Repeat,
+    }};
+    const std::array clamp_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *wrap_quad,
+        .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *split_rg_tex,
+        .address_mode = omega::runtime::RenderMeshAddressMode::Clamp,
+    }};
+    auto rep_rb = readback(repeat_cmd);
+    auto clp_rb = readback(clamp_cmd);
+    if (!rep_rb || !clp_rb)
+        return Fail("Repeat / Clamp sampler readback failed");
+    if ((*rep_rb)[0U].red < 180U || (*rep_rb)[0U].green > 40U ||
+        (*clp_rb)[0U].green < 180U || (*clp_rb)[0U].red > 40U)
+    {
+        return Fail("RenderMeshAddressMode::Clamp did not clamp UV=1.25 to edge texel");
+    }
+
+    if (!host.ReleaseRenderMesh(*unit_quad) || !host.ReleaseRenderMesh(*overbright_quad) ||
+        !host.ReleaseRenderMesh(*far_flat_quad) || !host.ReleaseRenderMesh(*wrap_quad) ||
+        !host.ReleaseTexture(*gray_tex) || !host.ReleaseTexture(*white_tex) ||
+        !host.ReleaseTexture(*cutout50_tex) || !host.ReleaseTexture(*blend_red_tex) ||
+        !host.ReleaseTexture(*split_rg_tex))
+    {
+        return Fail("PS2 GS rules resource release failed");
+    }
+    const omega::app::GpuHostSnapshot after_release = host.Snapshot();
+    if (after_release.meshes.slot_capacity != 5U || after_release.meshes.free_slots != 5U ||
+        after_release.meshes.resident_slots != 0U || after_release.meshes.reserved_slots != 0U ||
+        after_release.meshes.resident_positions != 0U ||
+        after_release.meshes.resident_triangle_indices != 0U ||
+        after_release.meshes.resident_uvs != 0U ||
+        after_release.meshes.resident_logical_bytes != 0U ||
+        after_release.successful_mesh_releases != 4U ||
+        after_release.textures.slot_capacity != 5U || after_release.textures.free_slots != 5U ||
+        after_release.textures.resident_slots != 0U ||
+        after_release.textures.reserved_slots != 0U ||
+        after_release.textures.resident_logical_bytes != 0U ||
+        after_release.successful_releases != 5U)
+    {
+        return Fail("PS2 GS rules teardown left residual GPU residency");
+    }
+    if (auto idle = host.WaitForIdle(); !idle)
+        return Fail("PS2 GS rules idle wait failed", idle.error());
+
+    std::cout << "omega_sdl_gpu_mesh_smoke: PS2 GS rules passed driver=" << driver
+              << " overbright_r=" << static_cast<unsigned>(ob_px.red)
+              << " alpha_blend_rb=(" << static_cast<unsigned>(ab_px.red) << ','
+              << static_cast<unsigned>(ab_px.blue) << ")"
+              << " additive_rb=(" << static_cast<unsigned>(add_px.red) << ','
+              << static_cast<unsigned>(add_px.blue) << ")\n";
+    return 0;
+}
 } // namespace
 
 int main()
@@ -1577,6 +1923,8 @@ int main()
         return ac_result;
     if (const int fog_result = RunAtmosphericDepthFogCase(platform); fog_result != 0)
         return fog_result;
+    if (const int gs_result = RunPs2GsRenderingRulesCase(platform); gs_result != 0)
+        return gs_result;
 
     auto created_host = omega::app::SdlGpuHost::Create(platform, false,
         omega::runtime::RenderTexturePoolConfig{

@@ -1,6 +1,7 @@
 #include "omega/retail/pop_game_objects_decoder.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -23,11 +24,14 @@ namespace
 // tag words (1..64) in the provisional structural section-delimiter contract.
 constexpr std::uint32_t kDefaultRecordTag = 12U;
 constexpr std::uint32_t kMaximumSectionRecordTag = 64U;
-// A record's model name length bound (project safety limit); also bounds the
-// search.
+// A record's name length bound (project safety limit); also bounds the search.
 constexpr std::size_t kMaximumNameBytes = 48U;
 // Reject absurd position magnitudes (project safety bound, not an observed maximum).
 constexpr float kMaximumCoordinate = 1.0e6F;
+// Color channel ceiling for ENV:/DIR:/PNT: normalized RGB components.
+constexpr float kMaximumColorChannel = 4.0F;
+// Intensity scalar ceiling for DIR: light records.
+constexpr float kMaximumLightIntensity = 16.0F;
 // The three parameter words (flags + two params) between the 4-aligned name end
 // and the position triple in the candidate NPC layout.
 constexpr std::size_t kParamsBytesBeforePosition = 12U;
@@ -41,6 +45,17 @@ constexpr std::size_t kNavNodePositionOffset = 16U;
 constexpr std::size_t kNavNodeLinkCountOffset = 52U;
 constexpr std::uint32_t kMaximumNavLinks = 64U;
 constexpr float kNavCoordinateBound = 4000.0F;
+
+// Fixed-stride section record sizes and variable caps (verified across all 18 levels).
+constexpr std::size_t kPlrPrefixBytes = 16U;
+constexpr std::size_t kPlrTransformBytes = 48U;
+constexpr std::size_t kEnvRecordBytes = 76U;
+constexpr std::size_t kDirRecordBytes = 44U;
+constexpr std::size_t kPntRecordBytes = 88U;
+constexpr std::size_t kInvRecordBytes = 84U;
+constexpr std::size_t kCamRecordBytes = 56U;
+constexpr std::size_t kInlRecordBytes = 36U;
+constexpr std::uint32_t kMaximumWeaponItemsPerEntry = 64U;
 
 struct NpcLayout
 {
@@ -58,13 +73,44 @@ struct NavNodeLayout
     asset::Float3IR position;
 };
 
+struct PlayerSpawnLayout
+{
+    std::uint32_t id = 0U;
+    std::size_t name_offset = 0U;
+    std::size_t name_length = 0U;
+    asset::Float3IR position{};
+    std::array<float, 9U> basis_3x3{};
+};
+
+struct WeaponLoadoutLayout
+{
+    std::size_t items_offset = 0U;
+    std::uint32_t item_count = 0U;
+};
+
 struct PopLayout
 {
     std::vector<NpcLayout> npc_spawns;
     std::vector<NavNodeLayout> nav_nodes;
+    std::vector<PlayerSpawnLayout> player_spawns;
+    std::vector<PopEnvironmentParams> environments;
+    std::vector<PopDirectionalLight> directional_lights;
+    std::vector<PopPointLight> point_lights;
+    std::vector<PopInventoryPlacement> inventory_placements;
+    std::vector<WeaponLoadoutLayout> weapon_loadouts;
+    std::vector<PopCameraPlacement> cameras;
+    std::vector<PopInstanceLink> instance_links;
     std::uint32_t npc_section_count = 0U;
     std::uint32_t nav_node_count = 0U;
     std::uint32_t hotbox_count = 0U;
+    std::uint32_t plr_section_count = 0U;
+    std::uint32_t wpn_section_count = 0U;
+    std::uint32_t dir_section_count = 0U;
+    std::uint32_t pnt_section_count = 0U;
+    std::uint32_t env_section_count = 0U;
+    std::uint32_t inv_section_count = 0U;
+    std::uint32_t inl_section_count = 0U;
+    std::uint32_t cam_section_count = 0U;
     std::uint64_t decoded_items = 0U;
     std::uint64_t logical_output_bytes = sizeof(PopGameObjectsIR);
     std::uint64_t scratch_bytes = 0U;
@@ -135,6 +181,30 @@ struct PopLayout
     return {};
 }
 
+[[nodiscard]] asset::DecodeResult<void> ChargeFixedObject(
+    PopLayout& layout, const std::uint64_t item_count, const std::uint64_t object_bytes,
+    const asset::DecodeLimits& limits, const std::uint64_t byte_offset)
+{
+    auto charged = Accumulate(layout.decoded_items, item_count, limits.maximum_items,
+                              "POP decoded item count overflows",
+                              "POP objects exceed the decoder item limit", byte_offset);
+    if (!charged)
+        return std::unexpected(charged.error());
+
+    charged = Accumulate(layout.logical_output_bytes, object_bytes, limits.maximum_output_bytes,
+                         "POP decoded output size overflows",
+                         "POP objects exceed the decoder output limit", byte_offset);
+    if (!charged)
+        return std::unexpected(charged.error());
+
+    charged = Accumulate(layout.scratch_bytes, object_bytes, limits.maximum_scratch_bytes,
+                         "POP decoder scratch size overflows",
+                         "POP objects exceed the decoder scratch limit", byte_offset);
+    if (!charged)
+        return std::unexpected(charged.error());
+    return {};
+}
+
 [[nodiscard]] std::optional<std::uint32_t> ReadU32(const std::span<const std::byte> bytes,
                                                    const std::size_t offset) noexcept
 {
@@ -160,19 +230,26 @@ struct PopLayout
     return (value + 3U) & ~static_cast<std::size_t>(3U);
 }
 
-// First byte offset of a 4-char section tag, or nullopt. Sections are tag-led;
-// the first occurrence is the section header (project hypothesis).
-[[nodiscard]] std::optional<std::size_t> FindTag(const std::span<const std::byte> bytes,
-                                                 const std::string_view tag) noexcept
+// First byte offset of a 4-char section tag starting at `start_offset`, or nullopt.
+[[nodiscard]] std::optional<std::size_t> FindTagFrom(const std::span<const std::byte> bytes,
+                                                     const std::size_t start_offset,
+                                                     const std::string_view tag) noexcept
 {
-    if (bytes.size() < tag.size())
+    if (tag.empty() || start_offset > bytes.size() || bytes.size() - start_offset < tag.size())
         return std::nullopt;
-    for (std::size_t i = 0U; i <= bytes.size() - tag.size(); ++i)
+    const std::size_t last_start = bytes.size() - tag.size();
+    for (std::size_t i = start_offset; i <= last_start; ++i)
     {
         if (std::memcmp(bytes.data() + i, tag.data(), tag.size()) == 0)
             return i;
     }
     return std::nullopt;
+}
+
+[[nodiscard]] std::optional<std::size_t> FindTag(const std::span<const std::byte> bytes,
+                                                 const std::string_view tag) noexcept
+{
+    return FindTagFrom(bytes, 0U, tag);
 }
 
 [[nodiscard]] std::uint32_t SectionCount(const std::span<const std::byte> bytes,
@@ -184,12 +261,52 @@ struct PopLayout
     return ReadU32(bytes, *offset + 4U).value_or(0U);
 }
 
-// Returns the content length of a NUL-terminated printable-ASCII model name at
-// `offset`. The preflight retains only a byte span; no model string is
-// allocated.
+struct SectionBodyView
+{
+    std::size_t begin = 0U;
+    std::span<const std::byte> body{};
+};
+
+[[nodiscard]] std::optional<SectionBodyView> LocateSectionBody(
+    const std::span<const std::byte> pop_bytes, const std::string_view start_tag,
+    const std::string_view end_tag) noexcept
+{
+    const auto start_offset = FindTag(pop_bytes, start_tag);
+    if (!start_offset || pop_bytes.size() - *start_offset < 8U)
+        return std::nullopt;
+    const std::size_t body_begin = *start_offset + 8U;
+    const auto end_offset = FindTagFrom(pop_bytes, body_begin, end_tag);
+    const std::size_t body_end =
+        end_offset && *end_offset >= body_begin ? *end_offset : pop_bytes.size();
+    return SectionBodyView{
+        .begin = body_begin,
+        .body = pop_bytes.subspan(body_begin, body_end - body_begin),
+    };
+}
+
+// Returns the content length of a NUL-terminated printable-ASCII name at
+// `offset`. The preflight retains only a byte span; no string is allocated.
+[[nodiscard]] std::optional<std::size_t> ReadAsciiNameLength(const std::span<const std::byte> bytes,
+                                                             const std::size_t offset,
+                                                             const std::size_t minimum_length) noexcept
+{
+    for (std::size_t i = 0U; i <= kMaximumNameBytes; ++i)
+    {
+        if (offset >= bytes.size() || i >= bytes.size() - offset)
+            return std::nullopt;
+        const auto character = static_cast<unsigned char>(bytes[offset + i]);
+        if (character == 0U)
+            return i >= minimum_length ? std::optional<std::size_t>(i) : std::nullopt;
+        if (i == kMaximumNameBytes || character < 0x20U || character > 0x7EU)
+            return std::nullopt;
+    }
+    return std::nullopt;
+}
+
 [[nodiscard]] std::optional<std::size_t> ReadModelNameLength(const std::span<const std::byte> bytes,
                                                              const std::size_t offset) noexcept
 {
+    // Preserves the exact prior NPC: model-name bound (< kMaximumNameBytes, >= 2).
     for (std::size_t i = 0U; i < kMaximumNameBytes; ++i)
     {
         if (offset >= bytes.size() || i >= bytes.size() - offset)
@@ -213,36 +330,21 @@ struct PopLayout
     return std::isfinite(value) && std::fabs(value) < kNavCoordinateBound;
 }
 
+[[nodiscard]] bool IsValidColorChannel(const float value) noexcept
+{
+    return std::isfinite(value) && value >= 0.0F && value <= kMaximumColorChannel;
+}
+
 [[nodiscard]] asset::DecodeResult<void> ChargeNpc(PopLayout& layout, const std::size_t model_length,
                                                   const asset::DecodeLimits& limits,
                                                   const std::uint64_t byte_offset)
 {
-    // maximum_items is one shared semantic budget: one NPC plus its model string.
-    auto charged = Accumulate(layout.decoded_items, 2U, limits.maximum_items,
-                              "POP decoded item count overflows",
-                              "POP objects exceed the decoder item limit", byte_offset);
-    if (!charged)
-        return std::unexpected(charged.error());
-
     std::uint64_t object_bytes = 0U;
     if (!Add(sizeof(PopNpcSpawn), model_length, object_bytes))
         return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
                                      "POP decoded output size overflows", byte_offset));
-    charged = Accumulate(layout.logical_output_bytes, object_bytes, limits.maximum_output_bytes,
-                         "POP decoded output size overflows",
-                         "POP objects exceed the decoder output limit", byte_offset);
-    if (!charged)
-        return std::unexpected(charged.error());
-
-    // Preflight descriptors are conservative semantic staging storage. Charging
-    // the corresponding output object plus characters overbounds each descriptor
-    // and makes the cumulative scratch contract independent of vector capacity.
-    charged = Accumulate(layout.scratch_bytes, object_bytes, limits.maximum_scratch_bytes,
-                         "POP decoder scratch size overflows",
-                         "POP objects exceed the decoder scratch limit", byte_offset);
-    if (!charged)
-        return std::unexpected(charged.error());
-    return {};
+    // maximum_items is one shared semantic budget: one NPC plus its model string.
+    return ChargeFixedObject(layout, 2U, object_bytes, limits, byte_offset);
 }
 
 [[nodiscard]] asset::DecodeResult<void> ChargeNavNode(PopLayout& layout,
@@ -254,11 +356,6 @@ struct PopLayout
     if (!Add(1U, link_count, item_count))
         return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
                                      "POP decoded item count overflows", byte_offset));
-    auto charged = Accumulate(layout.decoded_items, item_count, limits.maximum_items,
-                              "POP decoded item count overflows",
-                              "POP objects exceed the decoder item limit", byte_offset);
-    if (!charged)
-        return std::unexpected(charged.error());
 
     std::uint64_t link_bytes = 0U;
     std::uint64_t object_bytes = 0U;
@@ -266,17 +363,38 @@ struct PopLayout
         !Add(sizeof(PopNavNode), link_bytes, object_bytes))
         return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
                                      "POP decoded output size overflows", byte_offset));
-    charged = Accumulate(layout.logical_output_bytes, object_bytes, limits.maximum_output_bytes,
-                         "POP decoded output size overflows",
-                         "POP objects exceed the decoder output limit", byte_offset);
-    if (!charged)
-        return std::unexpected(charged.error());
-    charged = Accumulate(layout.scratch_bytes, object_bytes, limits.maximum_scratch_bytes,
-                         "POP decoder scratch size overflows",
-                         "POP objects exceed the decoder scratch limit", byte_offset);
-    if (!charged)
-        return std::unexpected(charged.error());
-    return {};
+    return ChargeFixedObject(layout, item_count, object_bytes, limits, byte_offset);
+}
+
+[[nodiscard]] asset::DecodeResult<void> ChargePlayerSpawn(PopLayout& layout,
+                                                          const std::size_t name_length,
+                                                          const asset::DecodeLimits& limits,
+                                                          const std::uint64_t byte_offset)
+{
+    std::uint64_t object_bytes = 0U;
+    if (!Add(sizeof(PopPlayerSpawn), name_length, object_bytes))
+        return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                     "POP decoded output size overflows", byte_offset));
+    return ChargeFixedObject(layout, 2U, object_bytes, limits, byte_offset);
+}
+
+[[nodiscard]] asset::DecodeResult<void> ChargeWeaponLoadout(PopLayout& layout,
+                                                            const std::uint32_t item_count,
+                                                            const asset::DecodeLimits& limits,
+                                                            const std::uint64_t byte_offset)
+{
+    std::uint64_t total_items = 0U;
+    if (!Add(1U, item_count, total_items))
+        return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                     "POP decoded item count overflows", byte_offset));
+
+    std::uint64_t id_bytes = 0U;
+    std::uint64_t object_bytes = 0U;
+    if (!Multiply(item_count, sizeof(std::uint32_t), id_bytes) ||
+        !Add(sizeof(PopWeaponLoadoutEntry), id_bytes, object_bytes))
+        return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                     "POP decoded output size overflows", byte_offset));
+    return ChargeFixedObject(layout, total_items, object_bytes, limits, byte_offset);
 }
 
 struct ParsedNpcRecord
@@ -384,17 +502,11 @@ struct ParsedNavRecord
     const std::span<const std::byte> pop_bytes, PopLayout& layout,
     const asset::DecodeLimits& limits)
 {
-    const auto npc_offset = FindTag(pop_bytes, "NPC:");
-    if (!npc_offset)
+    const auto section = LocateSectionBody(pop_bytes, "NPC:", "WPN:");
+    if (!section || section->body.empty())
         return {};
-
-    const std::size_t body_begin = *npc_offset + 8U;
-    const auto wpn_offset = FindTag(pop_bytes, "WPN:");
-    const std::size_t body_end =
-        wpn_offset && *wpn_offset > body_begin ? *wpn_offset : pop_bytes.size();
-    if (body_begin >= body_end)
-        return {};
-    const std::span<const std::byte> body = pop_bytes.subspan(body_begin, body_end - body_begin);
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
     const std::uint32_t section_record_tag = ResolveNpcSectionRecordTag(body);
 
     // Walk records: split on the resolved section record tag, and retain only
@@ -445,16 +557,11 @@ struct ParsedNavRecord
     const std::span<const std::byte> pop_bytes, PopLayout& layout,
     const asset::DecodeLimits& limits)
 {
-    const auto nod_offset = FindTag(pop_bytes, "NOD:");
-    if (!nod_offset)
+    const auto section = LocateSectionBody(pop_bytes, "NOD:", "GEN:");
+    if (!section || section->body.empty())
         return {};
-    const std::size_t body_begin = *nod_offset + 8U;
-    const auto gen_offset = FindTag(pop_bytes, "GEN:");
-    const std::size_t body_end =
-        gen_offset && *gen_offset > body_begin ? *gen_offset : pop_bytes.size();
-    if (body_begin >= body_end)
-        return {};
-    const std::span<const std::byte> body = pop_bytes.subspan(body_begin, body_end - body_begin);
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
     const std::uint32_t section_record_tag =
         ResolveNavSectionRecordTag(body, layout.nav_node_count);
 
@@ -498,6 +605,440 @@ struct ParsedNavRecord
     return {};
 }
 
+[[nodiscard]] asset::DecodeResult<void> PreflightPlayerSection(
+    const std::span<const std::byte> pop_bytes, PopLayout& layout,
+    const asset::DecodeLimits& limits)
+{
+    if (layout.plr_section_count == 0U)
+        return {};
+    const auto section = LocateSectionBody(pop_bytes, "PLR:", "SKY:");
+    if (!section || section->body.empty())
+        return {};
+
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
+    std::size_t cursor = 0U;
+
+    for (std::uint32_t record = 0U; record < layout.plr_section_count; ++record)
+    {
+        if (cursor > body.size() || body.size() - cursor < kPlrPrefixBytes)
+            break;
+        const std::uint32_t id = ReadU32(body, cursor + 4U).value_or(0U);
+        const std::size_t name_offset = cursor + kPlrPrefixBytes;
+        const auto name_length = ReadAsciiNameLength(body, name_offset, 0U);
+        if (!name_length)
+            break;
+
+        const std::size_t aligned_name_bytes = Align4(*name_length + 1U);
+        if (aligned_name_bytes > body.size() - name_offset)
+            break;
+        const std::size_t transform_offset = name_offset + aligned_name_bytes;
+        if (body.size() - transform_offset < kPlrTransformBytes)
+            break;
+
+        const auto px = ReadF32(body, transform_offset);
+        const auto py = ReadF32(body, transform_offset + 4U);
+        const auto pz = ReadF32(body, transform_offset + 8U);
+        std::array<float, 9U> basis{};
+        bool basis_ok = px && py && pz && IsFiniteCoordinate(*px) && IsFiniteCoordinate(*py) &&
+                        IsFiniteCoordinate(*pz);
+        for (std::size_t b = 0U; b < basis.size() && basis_ok; ++b)
+        {
+            const auto value = ReadF32(body, transform_offset + 12U + b * 4U);
+            if (!value || !IsFiniteCoordinate(*value))
+                basis_ok = false;
+            else
+                basis[b] = *value;
+        }
+
+        const std::size_t record_offset = cursor;
+        cursor = transform_offset + kPlrTransformBytes;
+        if (!basis_ok)
+            continue;
+
+        if (*name_length > limits.maximum_string_bytes)
+        {
+            return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
+                                         "POP player name exceeds the decoder string limit",
+                                         body_begin + name_offset));
+        }
+
+        auto charged = ChargePlayerSpawn(layout, *name_length, limits, body_begin + record_offset);
+        if (!charged)
+            return std::unexpected(charged.error());
+
+        layout.player_spawns.push_back(PlayerSpawnLayout{
+            .id = id,
+            .name_offset = body_begin + name_offset,
+            .name_length = *name_length,
+            .position = asset::Float3IR{.x = *px, .y = *py, .z = *pz},
+            .basis_3x3 = basis,
+        });
+    }
+    return {};
+}
+
+[[nodiscard]] asset::DecodeResult<void> PreflightEnvironmentSection(
+    const std::span<const std::byte> pop_bytes, PopLayout& layout,
+    const asset::DecodeLimits& limits)
+{
+    if (layout.env_section_count == 0U)
+        return {};
+    const auto section = LocateSectionBody(pop_bytes, "ENV:", "NOD:");
+    if (!section || section->body.empty())
+        return {};
+
+    std::uint64_t expected_bytes = 0U;
+    if (!Multiply(layout.env_section_count, kEnvRecordBytes, expected_bytes) ||
+        expected_bytes != section->body.size())
+    {
+        return {};
+    }
+
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
+    for (std::uint32_t i = 0U; i < layout.env_section_count; ++i)
+    {
+        const std::size_t off = static_cast<std::size_t>(i) * kEnvRecordBytes;
+        const auto id = ReadU32(body, off);
+        const auto flags = ReadU32(body, off + 4U);
+        const auto ar = ReadF32(body, off + 8U);
+        const auto ag = ReadF32(body, off + 12U);
+        const auto ab = ReadF32(body, off + 16U);
+        const auto fog_near = ReadF32(body, off + 28U);
+        const auto fog_far = ReadF32(body, off + 32U);
+        const auto fr = ReadF32(body, off + 36U);
+        const auto fg = ReadF32(body, off + 40U);
+        const auto fb = ReadF32(body, off + 44U);
+        if (!id || !flags || !ar || !ag || !ab || !fog_near || !fog_far || !fr || !fg || !fb)
+            continue;
+        if (!IsValidColorChannel(*ar) || !IsValidColorChannel(*ag) || !IsValidColorChannel(*ab) ||
+            !IsValidColorChannel(*fr) || !IsValidColorChannel(*fg) || !IsValidColorChannel(*fb) ||
+            !std::isfinite(*fog_near) || !std::isfinite(*fog_far) || *fog_near < 0.0F ||
+            *fog_near > *fog_far || *fog_far >= kMaximumCoordinate)
+        {
+            continue;
+        }
+
+        auto charged =
+            ChargeFixedObject(layout, 1U, sizeof(PopEnvironmentParams), limits, body_begin + off);
+        if (!charged)
+            return std::unexpected(charged.error());
+
+        layout.environments.push_back(PopEnvironmentParams{
+            .id = *id,
+            .flags = *flags,
+            .ambient_rgb = asset::Float3IR{.x = *ar, .y = *ag, .z = *ab},
+            .fog_near = *fog_near,
+            .fog_far = *fog_far,
+            .fog_rgb = asset::Float3IR{.x = *fr, .y = *fg, .z = *fb},
+        });
+    }
+    return {};
+}
+
+[[nodiscard]] asset::DecodeResult<void> PreflightDirectionalLightSection(
+    const std::span<const std::byte> pop_bytes, PopLayout& layout,
+    const asset::DecodeLimits& limits)
+{
+    if (layout.dir_section_count == 0U)
+        return {};
+    const auto section = LocateSectionBody(pop_bytes, "DIR:", "ENV:");
+    if (!section || section->body.empty())
+        return {};
+
+    std::uint64_t expected_bytes = 0U;
+    if (!Multiply(layout.dir_section_count, kDirRecordBytes, expected_bytes) ||
+        expected_bytes != section->body.size())
+    {
+        return {};
+    }
+
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
+    for (std::uint32_t i = 0U; i < layout.dir_section_count; ++i)
+    {
+        const std::size_t off = static_cast<std::size_t>(i) * kDirRecordBytes;
+        const auto id = ReadU32(body, off);
+        const auto dx = ReadF32(body, off + 12U);
+        const auto dy = ReadF32(body, off + 16U);
+        const auto dz = ReadF32(body, off + 20U);
+        const auto cr = ReadF32(body, off + 24U);
+        const auto cg = ReadF32(body, off + 28U);
+        const auto cb = ReadF32(body, off + 32U);
+        const auto intensity = ReadF32(body, off + 40U);
+        if (!id || !dx || !dy || !dz || !cr || !cg || !cb || !intensity)
+            continue;
+        if (!std::isfinite(*dx) || !std::isfinite(*dy) || !std::isfinite(*dz))
+            continue;
+        const float len_sq = (*dx) * (*dx) + (*dy) * (*dy) + (*dz) * (*dz);
+        if (!std::isfinite(len_sq) || !(len_sq > 1.0e-6F))
+            continue;
+        if (!IsValidColorChannel(*cr) || !IsValidColorChannel(*cg) || !IsValidColorChannel(*cb) ||
+            !std::isfinite(*intensity) || *intensity < 0.0F || *intensity > kMaximumLightIntensity)
+        {
+            continue;
+        }
+
+        auto charged =
+            ChargeFixedObject(layout, 1U, sizeof(PopDirectionalLight), limits, body_begin + off);
+        if (!charged)
+            return std::unexpected(charged.error());
+
+        layout.directional_lights.push_back(PopDirectionalLight{
+            .id = *id,
+            .direction = asset::Float3IR{.x = *dx, .y = *dy, .z = *dz},
+            .color_rgb = asset::Float3IR{.x = *cr, .y = *cg, .z = *cb},
+            .intensity = *intensity,
+        });
+    }
+    return {};
+}
+
+[[nodiscard]] asset::DecodeResult<void> PreflightPointLightSection(
+    const std::span<const std::byte> pop_bytes, PopLayout& layout,
+    const asset::DecodeLimits& limits)
+{
+    if (layout.pnt_section_count == 0U)
+        return {};
+    const auto section = LocateSectionBody(pop_bytes, "PNT:", "DIR:");
+    if (!section || section->body.empty())
+        return {};
+
+    std::uint64_t expected_bytes = 0U;
+    if (!Multiply(layout.pnt_section_count, kPntRecordBytes, expected_bytes) ||
+        expected_bytes != section->body.size())
+    {
+        return {};
+    }
+
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
+    for (std::uint32_t i = 0U; i < layout.pnt_section_count; ++i)
+    {
+        const std::size_t off = static_cast<std::size_t>(i) * kPntRecordBytes;
+        const auto id = ReadU32(body, off);
+        const auto px = ReadF32(body, off + 20U);
+        const auto py = ReadF32(body, off + 24U);
+        const auto pz = ReadF32(body, off + 28U);
+        const auto cr = ReadF32(body, off + 32U);
+        const auto cg = ReadF32(body, off + 36U);
+        const auto cb = ReadF32(body, off + 40U);
+        const auto inner = ReadF32(body, off + 44U);
+        const auto outer = ReadF32(body, off + 48U);
+        if (!id || !px || !py || !pz || !cr || !cg || !cb || !inner || !outer)
+            continue;
+        if (!IsFiniteCoordinate(*px) || !IsFiniteCoordinate(*py) || !IsFiniteCoordinate(*pz) ||
+            !IsValidColorChannel(*cr) || !IsValidColorChannel(*cg) || !IsValidColorChannel(*cb) ||
+            !std::isfinite(*inner) || !std::isfinite(*outer) || *inner < 0.0F || *outer < 0.0F ||
+            *inner >= kMaximumCoordinate || *outer >= kMaximumCoordinate)
+        {
+            continue;
+        }
+
+        auto charged =
+            ChargeFixedObject(layout, 1U, sizeof(PopPointLight), limits, body_begin + off);
+        if (!charged)
+            return std::unexpected(charged.error());
+
+        layout.point_lights.push_back(PopPointLight{
+            .id = *id,
+            .position = asset::Float3IR{.x = *px, .y = *py, .z = *pz},
+            .color_rgb = asset::Float3IR{.x = *cr, .y = *cg, .z = *cb},
+            .inner_radius = *inner,
+            .outer_radius = *outer,
+        });
+    }
+    return {};
+}
+
+[[nodiscard]] asset::DecodeResult<void> PreflightInventorySection(
+    const std::span<const std::byte> pop_bytes, PopLayout& layout,
+    const asset::DecodeLimits& limits)
+{
+    if (layout.inv_section_count == 0U)
+        return {};
+    const auto section = LocateSectionBody(pop_bytes, "INV:", "BUG:");
+    if (!section || section->body.empty())
+        return {};
+
+    std::uint64_t expected_bytes = 0U;
+    if (!Multiply(layout.inv_section_count, kInvRecordBytes, expected_bytes) ||
+        expected_bytes != section->body.size())
+    {
+        return {};
+    }
+
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
+    for (std::uint32_t i = 0U; i < layout.inv_section_count; ++i)
+    {
+        const std::size_t off = static_cast<std::size_t>(i) * kInvRecordBytes;
+        const auto id = ReadU32(body, off);
+        const auto px = ReadF32(body, off + 8U);
+        const auto py = ReadF32(body, off + 12U);
+        const auto pz = ReadF32(body, off + 16U);
+        const auto category = ReadU32(body, off + 24U);
+        const auto subtype = ReadU32(body, off + 28U);
+        if (!id || !px || !py || !pz || !category || !subtype)
+            continue;
+        if (!IsFiniteCoordinate(*px) || !IsFiniteCoordinate(*py) || !IsFiniteCoordinate(*pz))
+            continue;
+
+        auto charged =
+            ChargeFixedObject(layout, 1U, sizeof(PopInventoryPlacement), limits, body_begin + off);
+        if (!charged)
+            return std::unexpected(charged.error());
+
+        layout.inventory_placements.push_back(PopInventoryPlacement{
+            .id = *id,
+            .position = asset::Float3IR{.x = *px, .y = *py, .z = *pz},
+            .category_word = *category,
+            .subtype_word = *subtype,
+        });
+    }
+    return {};
+}
+
+[[nodiscard]] asset::DecodeResult<void> PreflightWeaponSection(
+    const std::span<const std::byte> pop_bytes, PopLayout& layout,
+    const asset::DecodeLimits& limits)
+{
+    if (layout.wpn_section_count == 0U)
+        return {};
+    const auto section = LocateSectionBody(pop_bytes, "WPN:", "PLR:");
+    if (!section || section->body.empty())
+        return {};
+
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
+    std::size_t cursor = 0U;
+
+    for (std::uint32_t record = 0U; record < layout.wpn_section_count; ++record)
+    {
+        const auto item_count = ReadU32(body, cursor);
+        if (!item_count || *item_count > kMaximumWeaponItemsPerEntry)
+            break;
+
+        const std::size_t record_bytes = 4U + static_cast<std::size_t>(*item_count) * 4U;
+        if (record_bytes > body.size() - cursor)
+            break;
+
+        auto charged = ChargeWeaponLoadout(layout, *item_count, limits, body_begin + cursor);
+        if (!charged)
+            return std::unexpected(charged.error());
+
+        layout.weapon_loadouts.push_back(WeaponLoadoutLayout{
+            .items_offset = body_begin + cursor + 4U,
+            .item_count = *item_count,
+        });
+        cursor += record_bytes;
+    }
+    return {};
+}
+
+[[nodiscard]] asset::DecodeResult<void> PreflightCameraSection(
+    const std::span<const std::byte> pop_bytes, PopLayout& layout,
+    const asset::DecodeLimits& limits)
+{
+    if (layout.cam_section_count == 0U)
+        return {};
+    const auto start_offset = FindTag(pop_bytes, "CAM:");
+    if (!start_offset || pop_bytes.size() - *start_offset < 8U)
+        return {};
+    const std::size_t body_begin = *start_offset + 8U;
+
+    std::size_t body_end = pop_bytes.size();
+    if (const auto nis_offset = FindTagFrom(pop_bytes, body_begin, "NIS:");
+        nis_offset && *nis_offset < body_end)
+    {
+        body_end = *nis_offset;
+    }
+    if (const auto inv_offset = FindTagFrom(pop_bytes, body_begin, "INV:");
+        inv_offset && *inv_offset < body_end)
+    {
+        body_end = *inv_offset;
+    }
+
+    const std::span<const std::byte> body = pop_bytes.subspan(body_begin, body_end - body_begin);
+    std::uint64_t expected_bytes = 0U;
+    if (!Multiply(layout.cam_section_count, kCamRecordBytes, expected_bytes) ||
+        expected_bytes > body.size())
+    {
+        return {};
+    }
+
+    for (std::uint32_t i = 0U; i < layout.cam_section_count; ++i)
+    {
+        const std::size_t off = static_cast<std::size_t>(i) * kCamRecordBytes;
+        const auto id = ReadU32(body, off);
+        if (!id)
+            continue;
+
+        std::array<float, 12U> params{};
+        for (std::size_t p = 0U; p < params.size(); ++p)
+        {
+            const auto value = ReadF32(body, off + 8U + p * 4U);
+            params[p] = (value && IsFiniteCoordinate(*value)) ? *value : 0.0F;
+        }
+
+        auto charged =
+            ChargeFixedObject(layout, 1U, sizeof(PopCameraPlacement), limits, body_begin + off);
+        if (!charged)
+            return std::unexpected(charged.error());
+
+        layout.cameras.push_back(PopCameraPlacement{
+            .id = *id,
+            .params = params,
+        });
+    }
+    return {};
+}
+
+[[nodiscard]] asset::DecodeResult<void> PreflightInstanceLinkSection(
+    const std::span<const std::byte> pop_bytes, PopLayout& layout,
+    const asset::DecodeLimits& limits)
+{
+    if (layout.inl_section_count == 0U)
+        return {};
+    const auto section = LocateSectionBody(pop_bytes, "INL:", "NPC:");
+    if (!section || section->body.empty())
+        return {};
+
+    std::uint64_t expected_bytes = 0U;
+    if (!Multiply(layout.inl_section_count, kInlRecordBytes, expected_bytes) ||
+        expected_bytes != section->body.size())
+    {
+        return {};
+    }
+
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
+    for (std::uint32_t i = 0U; i < layout.inl_section_count; ++i)
+    {
+        const std::size_t off = static_cast<std::size_t>(i) * kInlRecordBytes;
+        const auto id = ReadU32(body, off);
+        const auto px = ReadF32(body, off + 24U);
+        const auto py = ReadF32(body, off + 28U);
+        const auto pz = ReadF32(body, off + 32U);
+        if (!id || !px || !py || !pz)
+            continue;
+        if (!IsFiniteCoordinate(*px) || !IsFiniteCoordinate(*py) || !IsFiniteCoordinate(*pz))
+            continue;
+
+        auto charged =
+            ChargeFixedObject(layout, 1U, sizeof(PopInstanceLink), limits, body_begin + off);
+        if (!charged)
+            return std::unexpected(charged.error());
+
+        layout.instance_links.push_back(PopInstanceLink{
+            .id = *id,
+            .position = asset::Float3IR{.x = *px, .y = *py, .z = *pz},
+        });
+    }
+    return {};
+}
+
 [[nodiscard]] asset::DecodeResult<PopLayout> Preflight(const std::span<const std::byte> pop_bytes,
                                                        const asset::DecodeLimits limits)
 {
@@ -509,6 +1050,14 @@ struct ParsedNavRecord
         .npc_section_count = SectionCount(pop_bytes, "NPC:"),
         .nav_node_count = SectionCount(pop_bytes, "NOD:"),
         .hotbox_count = SectionCount(pop_bytes, "BOX:"),
+        .plr_section_count = SectionCount(pop_bytes, "PLR:"),
+        .wpn_section_count = SectionCount(pop_bytes, "WPN:"),
+        .dir_section_count = SectionCount(pop_bytes, "DIR:"),
+        .pnt_section_count = SectionCount(pop_bytes, "PNT:"),
+        .env_section_count = SectionCount(pop_bytes, "ENV:"),
+        .inv_section_count = SectionCount(pop_bytes, "INV:"),
+        .inl_section_count = SectionCount(pop_bytes, "INL:"),
+        .cam_section_count = SectionCount(pop_bytes, "CAM:"),
     };
     if (layout.logical_output_bytes > limits.maximum_output_bytes)
         return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
@@ -520,6 +1069,30 @@ struct ParsedNavRecord
         if (!decoded)
             return std::unexpected(decoded.error());
         decoded = PreflightNavSection(pop_bytes, layout, limits);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded = PreflightPlayerSection(pop_bytes, layout, limits);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded = PreflightEnvironmentSection(pop_bytes, layout, limits);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded = PreflightDirectionalLightSection(pop_bytes, layout, limits);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded = PreflightPointLightSection(pop_bytes, layout, limits);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded = PreflightInventorySection(pop_bytes, layout, limits);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded = PreflightWeaponSection(pop_bytes, layout, limits);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded = PreflightCameraSection(pop_bytes, layout, limits);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded = PreflightInstanceLinkSection(pop_bytes, layout, limits);
         if (!decoded)
             return std::unexpected(decoded.error());
         return layout;
@@ -551,6 +1124,14 @@ asset::DecodeResult<PopGameObjectsIR> DecodePopGameObjects(
             .npc_section_count = layout->npc_section_count,
             .nav_node_count = layout->nav_node_count,
             .hotbox_count = layout->hotbox_count,
+            .plr_section_count = layout->plr_section_count,
+            .wpn_section_count = layout->wpn_section_count,
+            .dir_section_count = layout->dir_section_count,
+            .pnt_section_count = layout->pnt_section_count,
+            .env_section_count = layout->env_section_count,
+            .inv_section_count = layout->inv_section_count,
+            .inl_section_count = layout->inl_section_count,
+            .cam_section_count = layout->cam_section_count,
         };
         result.npc_spawns.reserve(layout->npc_spawns.size());
         for (const NpcLayout& npc : layout->npc_spawns)
@@ -583,6 +1164,40 @@ asset::DecodeResult<PopGameObjectsIR> DecodePopGameObjects(
             }
             result.nav_nodes.push_back(std::move(node));
         }
+
+        result.player_spawns.reserve(layout->player_spawns.size());
+        for (const PlayerSpawnLayout& plr : layout->player_spawns)
+        {
+            result.player_spawns.push_back(PopPlayerSpawn{
+                .id = plr.id,
+                .name =
+                    std::string(reinterpret_cast<const char*>(pop_bytes.data() + plr.name_offset),
+                                plr.name_length),
+                .position = plr.position,
+                .basis_3x3 = plr.basis_3x3,
+            });
+        }
+
+        result.environments = std::move(layout->environments);
+        result.directional_lights = std::move(layout->directional_lights);
+        result.point_lights = std::move(layout->point_lights);
+        result.inventory_placements = std::move(layout->inventory_placements);
+        result.cameras = std::move(layout->cameras);
+        result.instance_links = std::move(layout->instance_links);
+
+        result.weapon_loadouts.reserve(layout->weapon_loadouts.size());
+        for (const WeaponLoadoutLayout& wpn : layout->weapon_loadouts)
+        {
+            PopWeaponLoadoutEntry entry{};
+            entry.item_ids.reserve(wpn.item_count);
+            for (std::uint32_t idx = 0U; idx < wpn.item_count; ++idx)
+            {
+                entry.item_ids.push_back(
+                    *ReadU32(pop_bytes, wpn.items_offset + static_cast<std::size_t>(idx) * 4U));
+            }
+            result.weapon_loadouts.push_back(std::move(entry));
+        }
+
         return result;
     }
     catch (const std::bad_alloc&)

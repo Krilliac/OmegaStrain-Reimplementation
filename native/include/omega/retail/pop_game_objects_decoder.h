@@ -3,6 +3,7 @@
 #include "omega/asset/decode.h"
 #include "omega/asset/geometry_ir.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -48,32 +49,129 @@ struct PopNavNode
     bool operator==(const PopNavNode&) const = default;
 };
 
-// Decoded POP game objects. NPC: spawn candidates and the NOD: nav-graph nodes actually decoded,
-// plus the declared section counts (a node may be skipped when its variant layout is not cleanly
-// walkable, so nav_nodes.size() <= nav_node_count always holds). BOX: is a count only.
+// One decoded player spawn candidate from the PLR: section: handle id, printable ASCII name,
+// world position, and 3x3 orientation basis matrix (9 floats).
+struct PopPlayerSpawn
+{
+    std::uint32_t id = 0U;
+    std::string name;
+    asset::Float3IR position{};
+    std::array<float, 9U> basis_3x3{};
+
+    bool operator==(const PopPlayerSpawn&) const = default;
+};
+
+// One decoded environment record from the ENV: section (76 bytes / 19 words).
+struct PopEnvironmentParams
+{
+    std::uint32_t id = 0U;
+    std::uint32_t flags = 0U;
+    asset::Float3IR ambient_rgb{};
+    float fog_near = 0.0F;
+    float fog_far = 0.0F;
+    asset::Float3IR fog_rgb{};
+
+    bool operator==(const PopEnvironmentParams&) const = default;
+};
+
+// One decoded directional light candidate from the DIR: section (44 bytes / 11 words).
+struct PopDirectionalLight
+{
+    std::uint32_t id = 0U;
+    asset::Float3IR direction{};
+    asset::Float3IR color_rgb{};
+    float intensity = 0.0F;
+
+    bool operator==(const PopDirectionalLight&) const = default;
+};
+
+// One decoded point light candidate from the PNT: section (88 bytes / 22 words).
+struct PopPointLight
+{
+    std::uint32_t id = 0U;
+    asset::Float3IR position{};
+    asset::Float3IR color_rgb{};
+    float inner_radius = 0.0F;
+    float outer_radius = 0.0F;
+
+    bool operator==(const PopPointLight&) const = default;
+};
+
+// One decoded inventory/item placement candidate from the INV: section (84 bytes / 21 words).
+struct PopInventoryPlacement
+{
+    std::uint32_t id = 0U;
+    asset::Float3IR position{};
+    std::uint32_t category_word = 0U;
+    std::uint32_t subtype_word = 0U;
+
+    bool operator==(const PopInventoryPlacement&) const = default;
+};
+
+// One decoded weapon/loadout array record from the WPN: section.
+struct PopWeaponLoadoutEntry
+{
+    std::vector<std::uint32_t> item_ids;
+
+    bool operator==(const PopWeaponLoadoutEntry&) const = default;
+};
+
+// One decoded camera placement record from the CAM: fixed 56-byte header table.
+struct PopCameraPlacement
+{
+    std::uint32_t id = 0U;
+    std::array<float, 12U> params{};
+
+    bool operator==(const PopCameraPlacement&) const = default;
+};
+
+// One decoded instance link record from the INL: section (36 bytes / 9 words).
+struct PopInstanceLink
+{
+    std::uint32_t id = 0U;
+    asset::Float3IR position{};
+
+    bool operator==(const PopInstanceLink&) const = default;
+};
+
+// Decoded POP game objects across NPC:, NOD:, PLR:, ENV:, DIR:, PNT:, INV:, WPN:, CAM:, and INL:,
+// plus declared section counts (BOX: remains a count only). Variant/malformed records are skipped
+// fail-soft so decoded vector sizes never exceed declared section counts where bounded.
 struct PopGameObjectsIR
 {
     std::vector<PopNpcSpawn> npc_spawns;
     std::vector<PopNavNode> nav_nodes;
+    std::vector<PopPlayerSpawn> player_spawns;
+    std::vector<PopEnvironmentParams> environments;
+    std::vector<PopDirectionalLight> directional_lights;
+    std::vector<PopPointLight> point_lights;
+    std::vector<PopInventoryPlacement> inventory_placements;
+    std::vector<PopWeaponLoadoutEntry> weapon_loadouts;
+    std::vector<PopCameraPlacement> cameras;
+    std::vector<PopInstanceLink> instance_links;
     std::uint32_t npc_section_count = 0U;
     std::uint32_t nav_node_count = 0U;
     std::uint32_t hotbox_count = 0U;
+    std::uint32_t plr_section_count = 0U;
+    std::uint32_t wpn_section_count = 0U;
+    std::uint32_t dir_section_count = 0U;
+    std::uint32_t pnt_section_count = 0U;
+    std::uint32_t env_section_count = 0U;
+    std::uint32_t inv_section_count = 0U;
+    std::uint32_t inl_section_count = 0U;
+    std::uint32_t cam_section_count = 0U;
 
     bool operator==(const PopGameObjectsIR&) const = default;
 };
 
 // [any worker thread; reentrant] Decodes the POP file's post-TER GOB game-object sections.
-// Locates the fixed typed sections (each: 4-char tag + u32 count) and extracts NPC: spawn
-// candidates. Each NPC record is
-//   section_tag(u32 in 1..64, defaulting to 12) + id(u32) + NUL-terminated model name + params +
-//   f32 pos[3] + orientation
-// so the world position is read at align4(8 + name_len + 1) + 12 from the record start. The walk
-// resolves each section's leading record tag (falling back fail-closed to 12), splits on that
-// delimiter, and only emits records that carry a valid model name and a finite, bounded position
-// -- fail-soft: variant / nameless records are skipped, never aborting the decode. Also reports
-// the NOD: and BOX: declared counts. Caller limits can only tighten the fixed decoder ceilings
-// (the asset::DecodeLimits defaults); a larger caller value is clamped. Errors never include
-// input-derived text.
+// Locates the fixed typed sections (each: 4-char tag + u32 count) and extracts NPC: spawns,
+// NOD: nav-graph nodes, PLR: player spawns, ENV: environment/fog params, DIR: directional lights,
+// PNT: point lights, INV: inventory placements, WPN: weapon loadout entries, CAM: camera records,
+// and INL: instance links, plus declared section counts (including BOX:). Missing or variant
+// sections fail soft without aborting already-valid sections; caller DecodeLimits can only tighten
+// the fixed decoder ceilings (the asset::DecodeLimits defaults) and fail closed on LimitExceeded
+// or Overflow. Errors never include input-derived text.
 [[nodiscard]] asset::DecodeResult<PopGameObjectsIR> DecodePopGameObjects(
     std::span<const std::byte> pop_bytes, asset::DecodeLimits limits = {});
 } // namespace omega::retail

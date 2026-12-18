@@ -215,8 +215,14 @@ class GsDumpInspectTests(unittest.TestCase):
         self.assertEqual(draw["z_range"], {"min": 1000, "max": 1200})
         self.assertEqual(draw["rgba_first"], [128, 64, 32, 128])
         self.assertIsNotNone(draw["alpha"])
+        self.assertEqual(draw["clamp"]["WMS"], 0)
+        self.assertEqual(draw["tex1"]["MMAG"], 0)
+        self.assertEqual(draw["zbuf"]["ZMSK"], 0)
+        self.assertEqual(draw["fogcol"], [0, 0, 0])
+        self.assertEqual(draw["colclamp"], 1)
         self.assertFalse(draw["vertices_truncated"])
         self.assertEqual(len(draw["vertices"]), 3)
+        self.assertEqual(draw["vertices"][0]["f"], 5)
 
     def test_xz_concatenated_streams_and_caps(self) -> None:
         packets = _packet_transfer(1, _build_triangle_gif()) + _packet_vsync(1)
@@ -355,6 +361,75 @@ class GsDumpInspectTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gdi._decompress_zstd(b"compressed", max_output_bytes=512)
         self.assertTrue(fake_proc.killed)
+
+    def test_ctypes_zstd_tail_drain_and_truncated_stream_rejection(self) -> None:
+        import ctypes as _ct
+
+        class _FakeZstdLib:
+            def __init__(self, chunks: list[tuple[int, bytes, int]]) -> None:
+                self._chunks = list(chunks)
+                self._idx = 0
+                self.init_calls = 0
+                self.free_calls = 0
+
+                class _Fn:
+                    def __init__(self, fn) -> None:
+                        self._fn = fn
+                        self.argtypes = None
+                        self.restype = None
+
+                    def __call__(self, *a):
+                        return self._fn(*a)
+
+                self.ZSTD_createDStream = _Fn(lambda: 0x1234)
+                self.ZSTD_initDStream = _Fn(self._init)
+                self.ZSTD_decompressStream = _Fn(self._decomp)
+                self.ZSTD_isError = _Fn(lambda code: 0)
+                self.ZSTD_freeDStream = _Fn(self._free)
+
+            def _init(self, _ctx: int) -> int:
+                self.init_calls += 1
+                return 0
+
+            def _free(self, _ctx: int) -> int:
+                self.free_calls += 1
+                return 0
+
+            def _decomp(self, _ctx: int, out_ptr, in_ptr) -> int:
+                in_b = in_ptr._obj
+                out_b = out_ptr._obj
+                if self._idx >= len(self._chunks):
+                    return 1
+                consume, emit, ret = self._chunks[self._idx]
+                self._idx += 1
+                in_b.pos += consume
+                if emit:
+                    _ct.memmove(out_b.dst, emit, len(emit))
+                    out_b.pos = len(emit)
+                return ret
+
+        # All input consumed on call 1, but buffered tail drains on call 2 (ret=0),
+        # then second concatenated frame consumes remaining input on call 3.
+        fake_ok = _FakeZstdLib([(4, b"ABCD", 1), (0, b"EFGH", 0), (2, b"IJ", 0)])
+        with (
+            mock.patch("tools.gs_dump_inspect._candidate_zstd_shared_libs", return_value=["fake"]),
+            mock.patch("tools.gs_dump_inspect.ctypes.CDLL", return_value=fake_ok),
+        ):
+            out, mode = gdi._decompress_zstd_ctypes(b"123456", max_output_bytes=1024)
+        self.assertEqual(mode, "ctypes-libzstd")
+        self.assertEqual(out, b"ABCDEFGHIJ")
+        self.assertEqual(fake_ok.init_calls, 2)
+        self.assertEqual(fake_ok.free_calls, 1)
+
+        # Truncated/stalled stream (ret != 0 with zero progress) must fail closed.
+        fake_trunc = _FakeZstdLib([(4, b"AB", 1), (0, b"", 1)])
+        with (
+            mock.patch("tools.gs_dump_inspect._candidate_zstd_shared_libs", return_value=["fake"]),
+            mock.patch("tools.gs_dump_inspect.ctypes.CDLL", return_value=fake_trunc),
+        ):
+            with self.assertRaises(RuntimeError):
+                gdi._decompress_zstd_ctypes(b"1234", max_output_bytes=1024)
+        self.assertEqual(fake_trunc.free_calls, 1)
 
 
 if __name__ == "__main__":
