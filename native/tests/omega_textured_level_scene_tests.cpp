@@ -1,3 +1,4 @@
+#include "level_details_view.h"
 #include "level_scene_framing.h"
 #include "omega_app.h"
 #include "pc_controls_view.h"
@@ -52,6 +53,40 @@ struct OmegaAppTestAccess final
             std::move(content), nullptr, debug_device, texture_config, std::nullopt,
             presentation_mode, false, mesh_config, false, std::nullopt, std::nullopt,
             std::nullopt, std::nullopt, std::move(input_profile_path));
+    }
+
+    [[nodiscard]] static std::expected<OmegaApp, std::string> CreateSandbox(
+        runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
+        runtime::ContentStartupState content, const bool debug_device = false,
+        const runtime::FrontEndPresentationMode presentation_mode =
+            runtime::FrontEndPresentationMode::DeveloperDiagnostics)
+    {
+        return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
+            std::move(content), nullptr, debug_device, {}, std::nullopt,
+            presentation_mode, false, std::nullopt, true, std::nullopt, std::nullopt,
+            std::nullopt, std::nullopt, std::nullopt);
+    }
+
+    [[nodiscard]] static std::span<const std::byte> SandboxHudPixels(
+        const OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr ||
+            !app.diagnostic_scene_presentation_->sandbox.has_value())
+        {
+            return {};
+        }
+        return app.diagnostic_scene_presentation_->sandbox->hud_pixels;
+    }
+
+    [[nodiscard]] static const runtime::RenderDrawList* SandboxHudDrawList(
+        const OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr ||
+            !app.diagnostic_scene_presentation_->sandbox.has_value())
+        {
+            return nullptr;
+        }
+        return &app.diagnostic_scene_presentation_->sandbox->hud_draw_list;
     }
 
     [[nodiscard]] static std::expected<void, std::string> AdoptLevelContent(
@@ -1374,12 +1409,285 @@ void TestNonSandboxTexturedLevelPcControlsPage2AndTuning(
 
     Access::ReleaseDiagnosticScene(app);
 }
+
+[[nodiscard]] bool ContainsRgbaPixel(const std::span<const std::byte> rgba,
+    const std::uint8_t r, const std::uint8_t g, const std::uint8_t b,
+    const std::uint8_t a) noexcept
+{
+    for (std::size_t i = 0U; i + 3U < rgba.size(); i += 4U)
+    {
+        if (rgba[i] == std::byte{r} && rgba[i + 1U] == std::byte{g} &&
+            rgba[i + 2U] == std::byte{b} && rgba[i + 3U] == std::byte{a})
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void TestAccessibilityHelpersAndHighContrastViews()
+{
+    using omega::app::OmegaApp;
+    using omega::runtime::RenderTargetRectQ16;
+    using omega::runtime::kNormalizedRenderExtent;
+
+    const RenderTargetRectQ16 base_hud{
+        .left = 0U, .top = 0U, .right = kNormalizedRenderExtent, .bottom = 3584U};
+    const auto scaled_100 = OmegaApp::ScaleAccessibilityHudRect(base_hud, 100U);
+    Check(scaled_100.left == base_hud.left && scaled_100.top == base_hud.top &&
+              scaled_100.right == base_hud.right && scaled_100.bottom == 3584U,
+        "100% UI scale leaves HUD rect bit-exact");
+
+    const auto scaled_150 = OmegaApp::ScaleAccessibilityHudRect(base_hud, 150U);
+    Check(scaled_150.left == 0U && scaled_150.top == 0U &&
+              scaled_150.right == kNormalizedRenderExtent && scaled_150.bottom == 5376U,
+        "150% UI scale expands HUD height deterministically");
+
+    const auto scaled_200 = OmegaApp::ScaleAccessibilityHudRect(base_hud, 200U);
+    Check(scaled_200.bottom == 7168U, "200% UI scale doubles HUD height");
+
+    const auto scaled_clamped_low = OmegaApp::ScaleAccessibilityHudRect(base_hud, 50U);
+    const auto scaled_clamped_high = OmegaApp::ScaleAccessibilityHudRect(base_hud, 400U);
+    Check(scaled_clamped_low.bottom == 3584U && scaled_clamped_high.bottom == 7168U,
+        "out-of-range UI scale clamps safely to [100, 200]");
+
+    const RenderTargetRectQ16 near_bottom{
+        .left = 0U, .top = 60000U, .right = kNormalizedRenderExtent, .bottom = 64000U};
+    Check(OmegaApp::ScaleAccessibilityHudRect(near_bottom, 200U).bottom ==
+              kNormalizedRenderExtent,
+        "scaled HUD rect clamps cleanly to normalized render extent");
+
+    bool was_held = false;
+    bool latched = true;
+    Check(!OmegaApp::ApplyAccessibilityToggleLatch(false, false, was_held, latched) &&
+              !latched && !was_held,
+        "hold mode clears any prior latch and mirrors released state");
+    Check(OmegaApp::ApplyAccessibilityToggleLatch(false, true, was_held, latched) &&
+              !latched && was_held,
+        "hold mode mirrors pressed state without latching");
+
+    was_held = false;
+    latched = false;
+    Check(OmegaApp::ApplyAccessibilityToggleLatch(true, true, was_held, latched) &&
+              latched && was_held,
+        "toggle mode latches on rising edge");
+    Check(OmegaApp::ApplyAccessibilityToggleLatch(true, true, was_held, latched) &&
+              latched,
+        "toggle mode remains latched while key stays held");
+    Check(OmegaApp::ApplyAccessibilityToggleLatch(true, false, was_held, latched) &&
+              latched && !was_held,
+        "toggle mode remains latched after key release");
+    Check(!OmegaApp::ApplyAccessibilityToggleLatch(true, true, was_held, latched) &&
+              !latched && was_held,
+        "toggle mode unlatches on second rising edge");
+    Check(!OmegaApp::ApplyAccessibilityToggleLatch(true, false, was_held, latched) &&
+              !latched && !was_held,
+        "toggle mode stays unlatched after second release");
+
+    constexpr std::size_t kBytes = 640U * 448U * 4U;
+    const auto glyph = [](const char ch) noexcept {
+        return ch == ' ' ? std::array<std::uint8_t, 7U>{}
+                         : std::array<std::uint8_t, 7U>{31U, 17U, 17U, 17U, 17U, 17U, 31U};
+    };
+    const auto profile = omega::runtime::DefaultInputBindingProfile();
+    std::vector<std::byte> controls_default(kBytes, std::byte{0U});
+    std::vector<std::byte> controls_default_explicit(kBytes, std::byte{0U});
+    std::vector<std::byte> controls_hc(kBytes, std::byte{0U});
+    omega::app::RasterizePcControls(controls_default, profile, 0U, false, false, "READY", glyph,
+        false, false, {}, false, 0U);
+    omega::app::RasterizePcControls(controls_default_explicit, profile, 0U, false, false, "READY",
+        glyph, false, false, {}, false, 0U, false);
+    omega::app::RasterizePcControls(controls_hc, profile, 0U, false, false, "READY", glyph,
+        false, false, {}, false, 0U, true);
+    Check(controls_default == controls_default_explicit,
+        "PC controls default high_contrast=false is bit-exact");
+    Check(controls_hc != controls_default &&
+              controls_hc[0U] == std::byte{0U} && controls_hc[1U] == std::byte{0U} &&
+              controls_hc[2U] == std::byte{0U} && controls_hc[3U] == std::byte{255U} &&
+              ContainsRgbaPixel(controls_hc, 255U, 255U, 255U, 255U) &&
+              ContainsRgbaPixel(controls_hc, 255U, 255U, 0U, 255U),
+        "PC controls high-contrast mode uses black background with white and yellow accents");
+
+    omega::app::LevelDetailsData details{
+        .level = "MINSK",
+        .drawn = 4U,
+        .textures = 2U,
+        .audio_eligible = 1U,
+        .preview_count = 1U,
+        .high_contrast = false,
+    };
+    std::vector<std::byte> details_default(kBytes, std::byte{0U});
+    std::vector<std::byte> details_hc(kBytes, std::byte{0U});
+    omega::app::RasterizeLevelDetails(details_default, details, glyph);
+    details.high_contrast = true;
+    omega::app::RasterizeLevelDetails(details_hc, details, glyph);
+    Check(details_hc != details_default &&
+              details_hc[0U] == std::byte{0U} && details_hc[1U] == std::byte{0U} &&
+              details_hc[2U] == std::byte{0U} && details_hc[3U] == std::byte{255U} &&
+              ContainsRgbaPixel(details_hc, 255U, 255U, 255U, 255U) &&
+              ContainsRgbaPixel(details_hc, 255U, 255U, 0U, 255U),
+        "level details high-contrast mode uses black background with white and yellow accents");
+}
+
+void TestSandboxAccessibilityHudScaleToggleAndCaptions()
+{
+    // Scope 1: Default accessibility leaves HUD rect 3584U, palette unchanged, and captions off.
+    {
+        const omega::runtime::RuntimeSettings default_settings{};
+        auto config = omega::runtime::ParseConfigText("");
+        Check(config.has_value(), "default sandbox accessibility config parses");
+        if (config)
+        {
+            auto created = Access::CreateSandbox(std::move(*config), default_settings,
+                omega::runtime::ContentStartupState{});
+            Check(created.has_value(), "default sandbox boots for accessibility baseline");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto* hud_list = Access::SandboxHudDrawList(app);
+                const auto hud_pixels = Access::SandboxHudPixels(app);
+                Check(hud_list != nullptr && hud_list->commands().size() == 1U &&
+                          hud_list->commands()[0U].destination.bottom == 3584U &&
+                          hud_pixels.size() >= 4U && hud_pixels[0U] == std::byte{14U} &&
+                          hud_pixels[1U] == std::byte{22U} && hud_pixels[2U] == std::byte{34U},
+                    "default accessibility preserves exact 3584U HUD rect and standard palette");
+
+                const ScopedWindowFocusLossDisabled focus_guard;
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay)
+                          .has_value(),
+                    "default sandbox enters DiagnosticPlay");
+                Check(PushKey(SDL_SCANCODE_F, true), "default sandbox fire down queues");
+                Access::SetNextRunElapsedOverride(app, default_settings.frame.simulation_step);
+                Check(app.Run(1).has_value(), "default sandbox fire frame runs");
+                Check(PushKey(SDL_SCANCODE_F, false), "default sandbox fire up queues");
+                const auto snap = app.sandbox_3d_snapshot();
+                Check(snap.has_value() && snap->player_shots_fired >= 1U &&
+                          snap->hud_text.find("SFX:") == std::string::npos,
+                    "default accessibility omits audio cue captions on weapon fire");
+                Access::ReleaseDiagnosticScene(app);
+            }
+        }
+    }
+
+    // Scope 2: Enabled accessibility scales HUD, paints high-contrast bar, latches toggles,
+    // resets latches on modal open, and renders SFX:FIRE caption when firing.
+    {
+        omega::runtime::RuntimeSettings a11y_settings{};
+        a11y_settings.accessibility = omega::runtime::AccessibilitySettings{
+            .ui_scale_percent = 150U,
+            .high_contrast_hud = true,
+            .toggle_aim = true,
+            .toggle_crouch = true,
+            .toggle_sprint = true,
+            .audio_cue_captions = true,
+        };
+        auto config = omega::runtime::ParseConfigText("");
+        Check(config.has_value(), "accessibility sandbox config parses");
+        if (config)
+        {
+            auto created = Access::CreateSandbox(std::move(*config), a11y_settings,
+                omega::runtime::ContentStartupState{});
+            Check(created.has_value(), "accessibility sandbox boots cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto* hud_list = Access::SandboxHudDrawList(app);
+                const auto hud_pixels = Access::SandboxHudPixels(app);
+                const std::size_t accent_offset = static_cast<std::size_t>(15U) * 448U * 4U;
+                Check(hud_list != nullptr && hud_list->commands().size() == 1U &&
+                          hud_list->commands()[0U].destination.bottom == 5376U &&
+                          hud_pixels.size() > accent_offset + 3U &&
+                          hud_pixels[0U] == std::byte{0U} && hud_pixels[1U] == std::byte{0U} &&
+                          hud_pixels[2U] == std::byte{0U} && hud_pixels[3U] == std::byte{255U} &&
+                          hud_pixels[accent_offset] == std::byte{255U} &&
+                          hud_pixels[accent_offset + 1U] == std::byte{255U} &&
+                          hud_pixels[accent_offset + 2U] == std::byte{0U},
+                    "enabled accessibility scales HUD bottom to 5376U and uses high-contrast bar");
+
+                const ScopedWindowFocusLossDisabled focus_guard;
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay)
+                          .has_value(),
+                    "accessibility sandbox enters DiagnosticPlay");
+
+                const auto step_one = [&]() {
+                    Access::SetNextRunElapsedOverride(app, a11y_settings.frame.simulation_step);
+                    return app.Run(1).has_value();
+                };
+
+                // Toggle crouch: press then release stays crouched; second press unlatches.
+                Check(PushKey(SDL_SCANCODE_LCTRL, true) && step_one(),
+                    "toggle crouch press steps");
+                Check(PushKey(SDL_SCANCODE_LCTRL, false) && step_one(),
+                    "toggle crouch release steps");
+                auto snap = app.sandbox_3d_snapshot();
+                Check(snap.has_value() && snap->player_crouching,
+                    "toggle crouch remains active after key release");
+
+                // Toggle aim: press then release stays aiming.
+                Check(PushKey(SDL_SCANCODE_V, true) && step_one(),
+                    "toggle aim press steps");
+                Check(PushKey(SDL_SCANCODE_V, false) && step_one(),
+                    "toggle aim release steps");
+                snap = app.sandbox_3d_snapshot();
+                Check(snap.has_value() && snap->player_aiming && snap->player_crouching,
+                    "toggle aim remains active alongside latched crouch after key release");
+
+                // Opening F2 PC controls modal resets toggle latches so closing returns clean.
+                Check(PushKey(SDL_SCANCODE_F2, true) && PushKey(SDL_SCANCODE_F2, false) &&
+                          step_one(),
+                    "F2 opens controls modal");
+                Check(Access::PcControlsOpen(app), "F2 modal opens in accessibility sandbox");
+                Check(PushKey(SDL_SCANCODE_F2, true) && PushKey(SDL_SCANCODE_F2, false) &&
+                          step_one() && step_one(),
+                    "F2 closes controls modal and resumes sandbox simulation");
+                snap = app.sandbox_3d_snapshot();
+                Check(snap.has_value() && !snap->player_aiming && !snap->player_crouching,
+                    "opening PC controls modal resets active toggle-aim and toggle-crouch latches");
+
+                // Audio cue captions append SFX:HIT when a straight shot hits NPC 0,
+                // and SFX:FIRE when turning away and firing a non-hit shot.
+                Check(PushKey(SDL_SCANCODE_F, true) && step_one(),
+                    "accessibility sandbox hit shot steps");
+                Check(PushKey(SDL_SCANCODE_F, false) && step_one(),
+                    "accessibility sandbox hit shot release steps");
+                snap = app.sandbox_3d_snapshot();
+                Check(snap.has_value() && snap->player_shots_fired >= 1U &&
+                          snap->player_hits_landed >= 1U &&
+                          snap->hud_text.find("SFX:HIT") != std::string::npos,
+                    "audio_cue_captions=true appends SFX:HIT badge on weapon hit");
+
+                // Turn away from NPC 0 and clear the 0.25s weapon cooldown, then fire a miss.
+                Check(PushKey(SDL_SCANCODE_L, true), "accessibility yaw turn down queues");
+                bool turn_ok = true;
+                for (int turn_step = 0; turn_step < 20; ++turn_step)
+                    turn_ok = turn_ok && step_one();
+                Check(turn_ok && PushKey(SDL_SCANCODE_L, false) && step_one(),
+                    "accessibility yaw turn and cooldown clear cleanly");
+                const std::uint32_t hits_before_miss = snap ? snap->player_hits_landed : 0U;
+                Check(PushKey(SDL_SCANCODE_F, true) && step_one(),
+                    "accessibility sandbox non-hit shot steps");
+                Check(PushKey(SDL_SCANCODE_F, false), "accessibility sandbox fire release queues");
+                snap = app.sandbox_3d_snapshot();
+                Check(snap.has_value() && snap->player_shots_fired >= 2U &&
+                          snap->player_hits_landed == hits_before_miss &&
+                          snap->hud_text.find("SFX:FIRE") != std::string::npos,
+                    "audio_cue_captions=true appends SFX:FIRE badge on non-hit weapon fire");
+
+                Access::ReleaseDiagnosticScene(app);
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
 {
     TestLevelSceneFramingMath();
     TestPcControlsPage2View();
+    TestAccessibilityHelpersAndHighContrastViews();
+    TestSandboxAccessibilityHudScaleToggleAndCaptions();
 
     const auto stamp = static_cast<std::uint64_t>(
         std::chrono::steady_clock::now().time_since_epoch().count());

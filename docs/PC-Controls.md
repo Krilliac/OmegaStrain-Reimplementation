@@ -599,3 +599,24 @@ symlinks, junctions or `..` components.
 If a legacy profile uses a new default key for another action, that assignment
 wins and the affected new slot starts unbound. Once the file contains any of
 the nine new actions, duplicate assignments must be resolved explicitly.
+
+## Accessibility options (`openomega.cfg` or `--set`)
+
+Six optional project-owned accessibility keys are accepted in `openomega.cfg`,
+the native launcher config, and `--set=KEY=VALUE` CLI overrides. All default
+values leave HUD geometry, palettes, and hold-style input behavior unchanged
+and are omitted when saving `openomega.cfg`. Invalid or out-of-range values
+fail closed without echoing raw input.
+
+| Key | Allowed values | Default | Effect |
+| --- | --- | --- | --- |
+| `accessibility.ui_scale_percent` | `100`–`200` | `100` | Scales top HUD overlay strip height without clipping past viewport bounds |
+| `accessibility.high_contrast_hud` | `true` / `false` | `false` | High-contrast palette (black background, white text, yellow accents) for the HUD strip, PC controls panel, and level details overlay |
+| `accessibility.toggle_aim` | `true` / `false` | `false` | Toggles aim on key/button press instead of requiring a continuous hold |
+| `accessibility.toggle_crouch` | `true` / `false` | `false` | Toggles crouch on key/button press instead of requiring a continuous hold |
+| `accessibility.toggle_sprint` | `true` / `false` | `false` | Toggles sprint on key/button press instead of requiring a continuous hold |
+| `accessibility.audio_cue_captions` | `true` / `false` | `false` | Shows short HUD audio cue badges (`SFX:FIRE`, `SFX:HIT`, `SFX:ALERT`, `SFX:CLIP`) when gameplay or inspector cues trigger |
+
+Active toggle latches reset cleanly on window focus loss, opening the F2
+controls or level details overlay, switching camera/inspection views, or player
+incapacitation.

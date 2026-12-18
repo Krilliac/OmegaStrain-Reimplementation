@@ -31,6 +31,12 @@ constexpr std::string_view kDataSourceKey = "content.data_root";
 constexpr std::string_view kOpeningMovieMemberKey =
     "content.opening_movie_member";
 constexpr std::string_view kGamepadEnabledKey = "input.gamepad_enabled";
+constexpr std::string_view kAccessibilityUiScaleKey = "accessibility.ui_scale_percent";
+constexpr std::string_view kAccessibilityHighContrastKey = "accessibility.high_contrast_hud";
+constexpr std::string_view kAccessibilityToggleAimKey = "accessibility.toggle_aim";
+constexpr std::string_view kAccessibilityToggleCrouchKey = "accessibility.toggle_crouch";
+constexpr std::string_view kAccessibilityToggleSprintKey = "accessibility.toggle_sprint";
+constexpr std::string_view kAccessibilityAudioCaptionsKey = "accessibility.audio_cue_captions";
 
 [[nodiscard]] bool IsContinuationByte(const unsigned char byte) noexcept
 {
@@ -388,6 +394,59 @@ std::expected<LauncherPreferences, std::string> LoadLauncherPreferences(
     if (!gamepad)
         return std::unexpected("launcher gamepad setting: " + gamepad.error());
     preferences.gamepad_enabled = gamepad->value_or(false);
+
+    auto ui_scale = store.GetInt64(kAccessibilityUiScaleKey);
+    if (!ui_scale)
+        return std::unexpected("launcher accessibility ui scale: " + ui_scale.error());
+    if (ui_scale->has_value())
+    {
+        if (**ui_scale < static_cast<std::int64_t>(runtime::kMinAccessibilityUiScalePercent) ||
+            **ui_scale > static_cast<std::int64_t>(runtime::kMaxAccessibilityUiScalePercent))
+        {
+            return std::unexpected(
+                "launcher accessibility ui scale must be between 100 and 200");
+        }
+        preferences.accessibility.ui_scale_percent = static_cast<std::uint32_t>(**ui_scale);
+    }
+
+    const auto read_accessibility_bool = [&](const std::string_view key, bool& out)
+        -> std::expected<void, std::string> {
+        auto parsed = store.GetBool(key);
+        if (!parsed)
+            return std::unexpected("launcher accessibility setting: " + parsed.error());
+        out = parsed->value_or(false);
+        return {};
+    };
+    if (auto ok = read_accessibility_bool(
+            kAccessibilityHighContrastKey, preferences.accessibility.high_contrast_hud);
+        !ok)
+    {
+        return std::unexpected(std::move(ok).error());
+    }
+    if (auto ok = read_accessibility_bool(
+            kAccessibilityToggleAimKey, preferences.accessibility.toggle_aim);
+        !ok)
+    {
+        return std::unexpected(std::move(ok).error());
+    }
+    if (auto ok = read_accessibility_bool(
+            kAccessibilityToggleCrouchKey, preferences.accessibility.toggle_crouch);
+        !ok)
+    {
+        return std::unexpected(std::move(ok).error());
+    }
+    if (auto ok = read_accessibility_bool(
+            kAccessibilityToggleSprintKey, preferences.accessibility.toggle_sprint);
+        !ok)
+    {
+        return std::unexpected(std::move(ok).error());
+    }
+    if (auto ok = read_accessibility_bool(
+            kAccessibilityAudioCaptionsKey, preferences.accessibility.audio_cue_captions);
+        !ok)
+    {
+        return std::unexpected(std::move(ok).error());
+    }
     return preferences;
 }
 
@@ -409,6 +468,11 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
         return std::unexpected(
             "launcher opening movie selection is not a valid UTF-8 config value");
     }
+    if (preferences.accessibility.ui_scale_percent < runtime::kMinAccessibilityUiScalePercent ||
+        preferences.accessibility.ui_scale_percent > runtime::kMaxAccessibilityUiScalePercent)
+    {
+        return std::unexpected("launcher accessibility ui scale must be between 100 and 200");
+    }
 
     auto existing = LoadExistingStore(config_path);
     if (!existing)
@@ -418,6 +482,14 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
     bool wrote_source = false;
     bool wrote_opening_movie_member = false;
     bool wrote_gamepad = false;
+    bool wrote_ui_scale = false;
+    bool wrote_high_contrast = false;
+    bool wrote_toggle_aim = false;
+    bool wrote_toggle_crouch = false;
+    bool wrote_toggle_sprint = false;
+    bool wrote_audio_captions = false;
+    const bool non_default_ui_scale =
+        preferences.accessibility.ui_scale_percent != runtime::kDefaultAccessibilityUiScalePercent;
     if (existing->has_value())
     {
         for (const runtime::ConfigEntry& entry : (**existing).entries())
@@ -448,6 +520,61 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
                 }
                 continue;
             }
+            if (entry.key == kAccessibilityUiScaleKey)
+            {
+                if (non_default_ui_scale)
+                {
+                    AppendEntry(candidate, kAccessibilityUiScaleKey,
+                        std::to_string(preferences.accessibility.ui_scale_percent));
+                    wrote_ui_scale = true;
+                }
+                continue;
+            }
+            if (entry.key == kAccessibilityHighContrastKey)
+            {
+                if (preferences.accessibility.high_contrast_hud)
+                {
+                    AppendEntry(candidate, kAccessibilityHighContrastKey, "true");
+                    wrote_high_contrast = true;
+                }
+                continue;
+            }
+            if (entry.key == kAccessibilityToggleAimKey)
+            {
+                if (preferences.accessibility.toggle_aim)
+                {
+                    AppendEntry(candidate, kAccessibilityToggleAimKey, "true");
+                    wrote_toggle_aim = true;
+                }
+                continue;
+            }
+            if (entry.key == kAccessibilityToggleCrouchKey)
+            {
+                if (preferences.accessibility.toggle_crouch)
+                {
+                    AppendEntry(candidate, kAccessibilityToggleCrouchKey, "true");
+                    wrote_toggle_crouch = true;
+                }
+                continue;
+            }
+            if (entry.key == kAccessibilityToggleSprintKey)
+            {
+                if (preferences.accessibility.toggle_sprint)
+                {
+                    AppendEntry(candidate, kAccessibilityToggleSprintKey, "true");
+                    wrote_toggle_sprint = true;
+                }
+                continue;
+            }
+            if (entry.key == kAccessibilityAudioCaptionsKey)
+            {
+                if (preferences.accessibility.audio_cue_captions)
+                {
+                    AppendEntry(candidate, kAccessibilityAudioCaptionsKey, "true");
+                    wrote_audio_captions = true;
+                }
+                continue;
+            }
             AppendEntry(candidate, entry.key, entry.value);
         }
     }
@@ -462,6 +589,21 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
     {
         AppendEntry(candidate, kGamepadEnabledKey, preferences.gamepad_enabled ? "true" : "false");
     }
+    if (non_default_ui_scale && !wrote_ui_scale)
+    {
+        AppendEntry(candidate, kAccessibilityUiScaleKey,
+            std::to_string(preferences.accessibility.ui_scale_percent));
+    }
+    if (preferences.accessibility.high_contrast_hud && !wrote_high_contrast)
+        AppendEntry(candidate, kAccessibilityHighContrastKey, "true");
+    if (preferences.accessibility.toggle_aim && !wrote_toggle_aim)
+        AppendEntry(candidate, kAccessibilityToggleAimKey, "true");
+    if (preferences.accessibility.toggle_crouch && !wrote_toggle_crouch)
+        AppendEntry(candidate, kAccessibilityToggleCrouchKey, "true");
+    if (preferences.accessibility.toggle_sprint && !wrote_toggle_sprint)
+        AppendEntry(candidate, kAccessibilityToggleSprintKey, "true");
+    if (preferences.accessibility.audio_cue_captions && !wrote_audio_captions)
+        AppendEntry(candidate, kAccessibilityAudioCaptionsKey, "true");
 
     auto validated = runtime::ParseConfigText(candidate);
     if (!validated)

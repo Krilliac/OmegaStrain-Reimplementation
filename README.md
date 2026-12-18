@@ -1554,8 +1554,12 @@ directory or file is created. `--set=KEY=VALUE` applies one validated command-li
 Current keys are
 `log.minimum_severity`, `log.ring_capacity`, `jobs.worker_count`, `jobs.max_pending_jobs`,
 `frame.simulation_step_ns`, `frame.max_steps_per_frame`, `frame.max_delta_ns`,
-`input.max_events_per_frame`, `input.gamepad_enabled`, `content.data_root`, and
-`content.level_code`. The gamepad key is an exact boolean and defaults to `false`. The content root plus
+`input.max_events_per_frame`, `input.gamepad_enabled`, `content.data_root`,
+`content.level_code`, `content.opening_movie_member`, `accessibility.ui_scale_percent` (`100`–`200`,
+default `100`), `accessibility.high_contrast_hud`, `accessibility.toggle_aim`,
+`accessibility.toggle_crouch`, `accessibility.toggle_sprint`, and
+`accessibility.audio_cue_captions`. The gamepad and boolean accessibility keys are exact booleans and
+default to `false`. The content root plus
 optional level form one profile; direct `--data-root`/`--level` options override that profile as one
 pair. Frame defaults are synthetic host-shell engineering values, not claims about the retail tick
 rate. A local root-level `openomega.cfg` is ignored by version control because it may contain a

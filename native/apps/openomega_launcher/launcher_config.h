@@ -1,6 +1,7 @@
 #pragma once
 
 #include "omega/runtime/crash_recovery_sentinel.h"
+#include "omega/runtime/runtime_settings.h"
 
 #include <cstdint>
 #include <expected>
@@ -43,6 +44,7 @@ struct LauncherPreferences
     // discovered, displayed, or included in launcher diagnostics.
     std::optional<std::string> opening_movie_member;
     bool gamepad_enabled = false;
+    runtime::AccessibilitySettings accessibility{};
 };
 
 // [launcher UI thread] Missing files resolve to defaults. Existing files are

@@ -1472,7 +1472,8 @@ constexpr std::uint32_t kCanonicalViewerHudTextureHeight = 16U;
 
 void RasterizeSandboxHudRgba8(
     const std::string_view text, std::vector<std::byte>& pixels, const bool show_controls,
-    const bool show_inspector, const bool show_checkpoint_shortcut = false) noexcept
+    const bool show_inspector, const bool show_checkpoint_shortcut = false,
+    const bool high_contrast = false) noexcept
 {
     constexpr std::size_t kExpectedBytes =
         static_cast<std::size_t>(kSandboxHudTextureWidth) *
@@ -1480,6 +1481,13 @@ void RasterizeSandboxHudRgba8(
     if (pixels.size() != kExpectedBytes)
         return;
 
+    const std::byte bg_r = high_contrast ? std::byte{0U} : std::byte{14U};
+    const std::byte bg_g = high_contrast ? std::byte{0U} : std::byte{22U};
+    const std::byte bg_b = high_contrast ? std::byte{0U} : std::byte{34U};
+    const std::byte bg_a = high_contrast ? std::byte{255U} : std::byte{232U};
+    const std::byte acc_r = high_contrast ? std::byte{255U} : std::byte{64U};
+    const std::byte acc_g = high_contrast ? std::byte{255U} : std::byte{180U};
+    const std::byte acc_b = high_contrast ? std::byte{0U} : std::byte{224U};
     for (std::uint32_t y = 0U; y < kSandboxHudBarHeight; ++y)
     {
         const bool accent_row = (y + 1U == kSandboxHudBarHeight);
@@ -1487,10 +1495,10 @@ void RasterizeSandboxHudRgba8(
         {
             const std::size_t idx =
                 (static_cast<std::size_t>(y) * kSandboxHudTextureWidth + x) * 4U;
-            pixels[idx + 0U] = accent_row ? std::byte{64U} : std::byte{14U};
-            pixels[idx + 1U] = accent_row ? std::byte{180U} : std::byte{22U};
-            pixels[idx + 2U] = accent_row ? std::byte{224U} : std::byte{34U};
-            pixels[idx + 3U] = accent_row ? std::byte{255U} : std::byte{232U};
+            pixels[idx + 0U] = accent_row ? acc_r : bg_r;
+            pixels[idx + 1U] = accent_row ? acc_g : bg_g;
+            pixels[idx + 2U] = accent_row ? acc_b : bg_b;
+            pixels[idx + 3U] = accent_row ? std::byte{255U} : bg_a;
         }
     }
 
@@ -1502,10 +1510,10 @@ void RasterizeSandboxHudRgba8(
     const std::uint32_t space_advance = show_checkpoint_shortcut ? 2U : (show_inspector ? 3U : 4U);
     std::uint32_t cursor_x = kStartX;
     using Ink = std::array<std::uint8_t, 3U>;
-    constexpr Ink kLabel{142U, 185U, 205U};
-    constexpr Ink kValue{241U, 250U, 255U};
-    constexpr Ink kAccent{115U, 232U, 243U};
-    constexpr Ink kWarning{255U, 200U, 113U};
+    const Ink kLabel = high_contrast ? Ink{255U, 255U, 255U} : Ink{142U, 185U, 205U};
+    const Ink kValue = high_contrast ? Ink{255U, 255U, 255U} : Ink{241U, 250U, 255U};
+    const Ink kAccent = high_contrast ? Ink{255U, 255U, 0U} : Ink{115U, 232U, 243U};
+    const Ink kWarning = high_contrast ? Ink{255U, 255U, 0U} : Ink{255U, 200U, 113U};
     Ink ink = kValue;
     for (std::size_t i = 0U; i < text.size(); ++i)
     {
@@ -1522,7 +1530,8 @@ void RasterizeSandboxHudRgba8(
         if (i == 0U || text[i - 1U] == ' ')
         {
             const auto word = text.substr(i, text.find(' ', i) - i);
-            if (word == "ALERT" || word == "CHASE" || word == "TEST" || word == "AIM")
+            if (word == "ALERT" || word == "CHASE" || word == "TEST" || word == "AIM" ||
+                word.starts_with("SFX:"))
                 ink = kWarning;
             else if (word == "F11" || word == "CLEAN" || word == "CHK" ||
                 word == "SOUTH" || word == "WEST" || word == "EAST" ||
@@ -1577,9 +1586,15 @@ void RasterizeSandboxHudRgba8(
                     glyph_pixel = column < 5U && (glyph[y - 2U] & (1U << (4U - column))) != 0U;
                 }
                 const auto idx = ((y + 2U) * kSandboxHudTextureWidth + left + x) * 4U;
-                pixels[idx] = glyph_pixel ? std::byte{14U} : std::byte{120U};
-                pixels[idx + 1U] = glyph_pixel ? std::byte{22U} : std::byte{217U};
-                pixels[idx + 2U] = glyph_pixel ? std::byte{34U} : std::byte{242U};
+                pixels[idx] = glyph_pixel
+                    ? (high_contrast ? std::byte{0U} : std::byte{14U})
+                    : (high_contrast ? std::byte{255U} : std::byte{120U});
+                pixels[idx + 1U] = glyph_pixel
+                    ? (high_contrast ? std::byte{0U} : std::byte{22U})
+                    : (high_contrast ? std::byte{255U} : std::byte{217U});
+                pixels[idx + 2U] = glyph_pixel
+                    ? (high_contrast ? std::byte{0U} : std::byte{34U})
+                    : (high_contrast ? std::byte{0U} : std::byte{242U});
                 pixels[idx + 3U] = std::byte{255U};
             }
         }
@@ -4627,7 +4642,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
     SdlGpuHost& host, const asset::LevelSpatialIR* const spatial,
     const runtime::CookedSandboxScene* const cooked_scene,
     runtime::LogService* const log,
-    const LoadedLevelSandboxAssets* const loaded_assets, const bool offline)
+    const LoadedLevelSandboxAssets* const loaded_assets, const bool offline,
+    const runtime::AccessibilitySettings accessibility)
 {
     std::unique_ptr<DiagnosticScenePresentation> presentation{
         new (std::nothrow) DiagnosticScenePresentation{}};
@@ -6487,7 +6503,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
             sandbox.player_crouching, sandbox.player_sprinting),
         sandbox.mouse_look_captured, sandbox.player_aiming);
     RasterizeSandboxHudRgba8(sandbox.hud_last_text, sandbox.hud_pixels, true,
-        sandbox.HasMountedGeometry());
+        sandbox.HasMountedGeometry(), false, accessibility.high_contrast_hud);
     auto updated_hud = host.UpdateRgba8Texture(
         sandbox.hud_texture_handle,
         runtime::Rgba8TextureUploadView{
@@ -6509,12 +6525,14 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 .right = runtime::kNormalizedRenderExtent,
                 .bottom = runtime::kNormalizedRenderExtent / 4U,
             },
-            .destination = {
-                .left = 0U,
-                .top = 0U,
-                .right = runtime::kNormalizedRenderExtent,
-                .bottom = 3584U,
-            },
+            .destination = ScaleAccessibilityHudRect(
+                runtime::RenderTargetRectQ16{
+                    .left = 0U,
+                    .top = 0U,
+                    .right = runtime::kNormalizedRenderExtent,
+                    .bottom = 3584U,
+                },
+                accessibility.ui_scale_percent),
             .fit_mode = runtime::RenderTextureFitMode::Stretch,
             .filter_mode = runtime::RenderTextureFilterMode::Nearest,
         },
@@ -8128,6 +8146,7 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         mp_host_port, mp_join_target, input_profile_loaded_from_file,
         std::move(mp_player_name), std::move(opening_movie_audio_scratch),
         std::move(telemetry_and_panel_state));
+    app.accessibility_settings_ = settings.accessibility;
 
     auto adopted = app.AdoptLevelContent(
         std::move(content_owner), std::move(diagnostic_scene_overlay_draw_list),
@@ -8829,7 +8848,7 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
             content_.get(), cooked_ptr, log_.get(), nullptr, !mp_host_port_ && !mp_join_target_);
         auto created_sandbox = BuildSandbox3DScenePresentation(
             *host_, spatial, cooked_ptr, log_.get(), loaded_assets.get(),
-            !mp_host_port_ && !mp_join_target_);
+            !mp_host_port_ && !mp_join_target_, accessibility_settings_);
         if (!created_sandbox)
         {
             log_->Error("startup", created_sandbox.error());
@@ -9034,12 +9053,14 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
                     .right = runtime::kNormalizedRenderExtent,
                     .bottom = runtime::kNormalizedRenderExtent,
                 },
-                .destination = {
-                    .left = 0U,
-                    .top = 0U,
-                    .right = runtime::kNormalizedRenderExtent,
-                    .bottom = 3584U,
-                },
+                .destination = ScaleAccessibilityHudRect(
+                    runtime::RenderTargetRectQ16{
+                        .left = 0U,
+                        .top = 0U,
+                        .right = runtime::kNormalizedRenderExtent,
+                        .bottom = 3584U,
+                    },
+                    accessibility_settings_.ui_scale_percent),
                 .fit_mode = runtime::RenderTextureFitMode::Stretch,
                 .filter_mode = runtime::RenderTextureFilterMode::Nearest,
             },
@@ -10315,6 +10336,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 host_->SetRelativeMouseMode(false);
             }
         }
+        if (sandbox_3d_active() &&
+            (!sandbox_play_active || events.window_focus_lost || controls_modal))
+        {
+            diagnostic_scene_presentation_->sandbox->ResetInputToggleLatches();
+        }
         Sandbox3DInput sandbox_frame_input{};
         bool fire_pressed = false;
         if (sandbox_play_active)
@@ -10431,6 +10457,32 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             sandbox_frame_input.aim_held =
                 input_snapshot.IsHeld(kSandboxAimAction) ||
                 input_snapshot.IsHeld(kDebugTargetAction);
+            if (diagnostic_scene_presentation_ &&
+                diagnostic_scene_presentation_->sandbox)
+            {
+                Sandbox3DState& sb = *diagnostic_scene_presentation_->sandbox;
+                if (events.window_focus_lost || sb.level_details_open ||
+                    sandbox_frame_input.toggle_camera_mode ||
+                    sb.view_mode != Sandbox3DViewMode::Diagnostics)
+                {
+                    sb.ResetInputToggleLatches();
+                }
+                else
+                {
+                    sandbox_frame_input.sprint_held = ApplyAccessibilityToggleLatch(
+                        accessibility_settings_.toggle_sprint,
+                        sandbox_frame_input.sprint_held,
+                        sb.sprint_button_was_held, sb.sprint_toggle_latched);
+                    sandbox_frame_input.crouch_held = ApplyAccessibilityToggleLatch(
+                        accessibility_settings_.toggle_crouch,
+                        sandbox_frame_input.crouch_held,
+                        sb.crouch_button_was_held, sb.crouch_toggle_latched);
+                    sandbox_frame_input.aim_held = ApplyAccessibilityToggleLatch(
+                        accessibility_settings_.toggle_aim,
+                        sandbox_frame_input.aim_held,
+                        sb.aim_button_was_held, sb.aim_toggle_latched);
+                }
+            }
             sandbox_frame_input.mouse_delta_x = pending_sandbox_mouse_dx;
             sandbox_frame_input.mouse_delta_y = pending_sandbox_mouse_dy;
             if (plan.simulation_steps > 0U)
@@ -10459,6 +10511,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 if (sb.HasMountedGeometry())
                 {
                     changed_view = true;
+                    sb.ResetInputToggleLatches();
                     switch (sb.view_mode)
                     {
                     case Sandbox3DViewMode::Diagnostics:
@@ -10685,7 +10738,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         [&](const std::size_t ordinal, const runtime::AudioClipHandle prior) {
                             return LoadLevelAudioPreviewClip(sb, ordinal, prior);
                         }))
+                {
                     ++sb.realtime_audio_enqueued;
+                    sb.audio_caption_badge = "SFX:CLIP";
+                    sb.audio_caption_seconds = 1.5F;
+                }
             }
             std::optional<runtime::FreeFlyPose> selected_view;
             if (browser_input && browser_ready && !previous_level && !next_level)
@@ -13969,6 +14026,19 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     }
 
+    if (sandbox.audio_caption_seconds > 0.0F)
+    {
+        if (std::isfinite(dt) && dt > 0.0F)
+            sandbox.audio_caption_seconds -= dt;
+        if (sandbox.audio_caption_seconds <= 0.0F)
+        {
+            sandbox.audio_caption_seconds = 0.0F;
+            sandbox.audio_caption_badge = {};
+        }
+    }
+    if (!sandbox.player_health.alive)
+        sandbox.ResetInputToggleLatches();
+
     const bool in_follow_mode =
         sandbox.camera_mode == Sandbox3DCameraMode::ThirdPersonFollow;
     if (in_follow_mode && input.jump_pressed && sandbox.player_health.alive &&
@@ -14600,6 +14670,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         {
             sandbox.loadout = ammo_fire->loadout;
             ++sandbox.player_shots_fired;
+            sandbox.audio_caption_badge = "SFX:FIRE";
+            sandbox.audio_caption_seconds = 1.5F;
             if (sandbox.audio_mixer && !sandbox.fire_cue_clip.IsNull())
             {
                 if (sandbox.audio_mixer->Play(sandbox.fire_cue_clip,
@@ -14701,7 +14773,11 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                 if (enqueue_rt_cue(sandbox.rt_hit_cue_clip, 0.72F))
                     hit_cue_played = true;
                 if (hit_cue_played)
+                {
                     ++sandbox.audio_hit_cues_triggered;
+                    sandbox.audio_caption_badge = "SFX:HIT";
+                    sandbox.audio_caption_seconds = 1.5F;
+                }
                 const float hp_before = sandbox.npcs[hit.target].health.hitpoints;
                 sandbox.npcs[hit.target].health = gameplay::ApplyDamageToHealth(
                     sandbox.npcs[hit.target].health, ammo_fire->damage);
@@ -14950,9 +15026,20 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             }
         }
         npc.sees_player = raw_sees_player && !blocked_by_player_cover;
+        const bool npc_was_alerted =
+            npc.awareness.state == gameplay::NpcState::Alerted ||
+            npc.awareness.state == gameplay::NpcState::Chasing;
         npc.awareness = gameplay::StepNpcAwarenessLoop(npc.awareness,
             npc.sees_player, sandbox.player_state.position,
             npc.awareness_params, dt);
+        const bool npc_now_alerted =
+            npc.awareness.state == gameplay::NpcState::Alerted ||
+            npc.awareness.state == gameplay::NpcState::Chasing;
+        if (!npc_was_alerted && npc_now_alerted)
+        {
+            sandbox.audio_caption_badge = "SFX:ALERT";
+            sandbox.audio_caption_seconds = 1.5F;
+        }
 
         gameplay::NpcPatrolPlan plan{
             .move = {},
@@ -15503,6 +15590,14 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
     }
 
     const auto update_hud = [&](std::string next_text) -> std::expected<void, std::string> {
+        if (accessibility_settings_.audio_cue_captions &&
+            !sandbox.checkpoint_prompt_open &&
+            !sandbox.audio_caption_badge.empty() &&
+            sandbox.audio_caption_seconds > 0.0F)
+        {
+            next_text.push_back(' ');
+            next_text.append(sandbox.audio_caption_badge);
+        }
         if (next_text != sandbox.hud_last_text)
         {
             const bool offline = !mp_host_port_ && !mp_join_target_;
@@ -15510,7 +15605,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 !sandbox.checkpoint_prompt_open;
             RasterizeSandboxHudRgba8(next_text, sandbox.hud_pixels,
                 offline && diagnostic, offline && diagnostic && sandbox.HasMountedGeometry(),
-                offline && diagnostic && sandbox.checkpoint_shortcut_visible);
+                offline && diagnostic && sandbox.checkpoint_shortcut_visible,
+                accessibility_settings_.high_contrast_hud);
             auto updated = host_->UpdateRgba8Texture(
                 sandbox.hud_texture_handle,
                 runtime::Rgba8TextureUploadView{
@@ -16697,7 +16793,8 @@ OmegaApp::ReloadCookedSandboxPackage()
     auto loaded_assets = BuildLoadedLevelSandboxAssets(
         nullptr, &staged->scene, log_.get(), &staged->package);
     auto candidate = BuildSandbox3DScenePresentation(
-        *host_, nullptr, &staged->scene, log_.get(), loaded_assets.get(), false);
+        *host_, nullptr, &staged->scene, log_.get(), loaded_assets.get(), false,
+        accessibility_settings_);
     if (!candidate)
     {
         return std::unexpected(std::move(candidate.error()));
@@ -16847,7 +16944,7 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandboxLevel(
     // rolls back every candidate GPU handle with zero leaks.
     auto candidate = BuildSandbox3DScenePresentation(
         *host_, &level_content->spatial, nullptr, log_.get(), loaded_assets.get(),
-        !mp_host_port_ && !mp_join_target_);
+        !mp_host_port_ && !mp_join_target_, accessibility_settings_);
     if (!candidate)
     {
         return std::unexpected(
@@ -17386,6 +17483,7 @@ bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
             .model_failures = models.failed, .archive_failures = models.archive_failures,
             .archive_skipped = models.archive_skipped,
             .manifest_objectives = sb.uses_manifest_objectives,
+            .high_contrast = accessibility_settings_.high_contrast_hud,
         };
         std::vector<std::byte> pixels(kScreenshotRgba8ByteCount);
         RasterizeLevelDetails(pixels, details, SandboxHudGlyph5x7);
@@ -17497,7 +17595,7 @@ bool OmegaApp::RefreshPcControls()
         RasterizePcControls(panel.pixels, panel.draft, panel.selected, panel.capturing,
             panel.draft != sdl_input_->BindingProfile(), panel.status, SandboxHudGlyph5x7,
             panel.secondary, sdl_input_->GamepadEnabled(), panel.hover, panel.movies_available,
-            panel.page);
+            panel.page, accessibility_settings_.high_contrast_hud);
     }
     const runtime::Rgba8TextureUploadView upload{
         .width = kScreenshotWidth,

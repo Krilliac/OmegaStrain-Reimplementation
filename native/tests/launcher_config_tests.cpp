@@ -294,6 +294,75 @@ int main()
             "ClearLauncherCrashRecovery rejects empty config path with sanitized diagnostic");
     }
 
+    // Accessibility preference round-trip, default omission/stripping, and fail-closed validation.
+    {
+        const std::filesystem::path acc_config = root / "accessibility.cfg";
+        Check(WriteTextFile(acc_config,
+                  "log.minimum_severity = debug\ninput.gamepad_enabled = false\n"),
+            "accessibility launcher config fixture writes cleanly");
+
+        LauncherPreferences acc_prefs{};
+        acc_prefs.accessibility.ui_scale_percent = 150U;
+        acc_prefs.accessibility.high_contrast_hud = true;
+        acc_prefs.accessibility.toggle_aim = true;
+        acc_prefs.accessibility.toggle_crouch = true;
+        acc_prefs.accessibility.toggle_sprint = true;
+        acc_prefs.accessibility.audio_cue_captions = true;
+
+        Check(SaveLauncherPreferencesAtomically(acc_config, acc_prefs).has_value(),
+            "non-default accessibility preferences save atomically");
+        const auto loaded_acc = LoadLauncherPreferences(acc_config);
+        Check(loaded_acc.has_value() && loaded_acc->accessibility == acc_prefs.accessibility,
+            "all six accessibility preferences round-trip through launcher config");
+
+        const auto non_default_store = omega::runtime::LoadConfigFile(acc_config);
+        Check(non_default_store && non_default_store->entry_count() == 8U &&
+                  non_default_store->Contains("log.minimum_severity") &&
+                  non_default_store->Contains("accessibility.ui_scale_percent") &&
+                  non_default_store->Contains("accessibility.audio_cue_captions"),
+            "non-default accessibility keys coexist with preserved unrelated entries");
+
+        acc_prefs.accessibility = omega::runtime::AccessibilitySettings{};
+        Check(SaveLauncherPreferencesAtomically(acc_config, acc_prefs).has_value(),
+            "resetting accessibility preferences to defaults saves atomically");
+        const auto reset_store = omega::runtime::LoadConfigFile(acc_config);
+        const auto reloaded_default = LoadLauncherPreferences(acc_config);
+        Check(reset_store && reset_store->entry_count() == 2U &&
+                  reset_store->Contains("log.minimum_severity") &&
+                  !reset_store->Contains("accessibility.ui_scale_percent") &&
+                  !reset_store->Contains("accessibility.high_contrast_hud") &&
+                  !reset_store->Contains("accessibility.toggle_aim") &&
+                  !reset_store->Contains("accessibility.toggle_crouch") &&
+                  !reset_store->Contains("accessibility.toggle_sprint") &&
+                  !reset_store->Contains("accessibility.audio_cue_captions") &&
+                  reloaded_default &&
+                  reloaded_default->accessibility == omega::runtime::AccessibilitySettings{},
+            "default accessibility values strip all accessibility keys while preserving unrelated entries");
+
+        LauncherPreferences low_scale{};
+        low_scale.accessibility.ui_scale_percent = 99U;
+        LauncherPreferences high_scale{};
+        high_scale.accessibility.ui_scale_percent = 201U;
+        CheckSanitizedFailure(SaveLauncherPreferencesAtomically(acc_config, low_scale),
+            "SaveLauncherPreferencesAtomically rejects ui_scale_percent < 100");
+        CheckSanitizedFailure(SaveLauncherPreferencesAtomically(acc_config, high_scale),
+            "SaveLauncherPreferencesAtomically rejects ui_scale_percent > 200");
+
+        const std::filesystem::path bad_acc_scale = root / "bad-acc-scale.cfg";
+        Check(WriteTextFile(bad_acc_scale, "accessibility.ui_scale_percent = 999\n"),
+            "out-of-range accessibility scale fixture writes");
+        CheckSanitizedFailure(LoadLauncherPreferences(bad_acc_scale),
+            "LoadLauncherPreferences rejects out-of-range accessibility.ui_scale_percent");
+
+        const std::filesystem::path bad_acc_bool = root / "bad-acc-bool.cfg";
+        Check(WriteTextFile(bad_acc_bool,
+                  "accessibility.high_contrast_hud = "
+                  "C:/" "Users/PrivateUser/SecretVault/raw-secret\n"),
+            "malformed accessibility bool fixture writes");
+        CheckSanitizedFailure(LoadLauncherPreferences(bad_acc_bool),
+            "LoadLauncherPreferences rejects malformed accessibility bool without echoing raw value");
+    }
+
     std::filesystem::remove_all(root, file_error);
     Check(!file_error, "the launcher config test directory is removed");
 

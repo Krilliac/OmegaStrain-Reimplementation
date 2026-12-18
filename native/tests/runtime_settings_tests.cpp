@@ -87,7 +87,15 @@ int RuntimeSettingsFailureCount()
                        omega::runtime::kDefaultMaxFrameDelta &&
                    defaults->max_input_events_per_frame ==
                        omega::runtime::kDefaultMaxInputEventsPerFrame &&
-                   !defaults->gamepad_enabled,
+                   !defaults->gamepad_enabled &&
+                   defaults->accessibility == omega::runtime::AccessibilitySettings{} &&
+                   defaults->accessibility.ui_scale_percent ==
+                       omega::runtime::kDefaultAccessibilityUiScalePercent &&
+                   !defaults->accessibility.high_contrast_hud &&
+                   !defaults->accessibility.toggle_aim &&
+                   !defaults->accessibility.toggle_crouch &&
+                   !defaults->accessibility.toggle_sprint &&
+                   !defaults->accessibility.audio_cue_captions,
             "the empty store resolves to explicit synthetic-shell defaults");
     }
 
@@ -100,7 +108,13 @@ int RuntimeSettingsFailureCount()
         "frame.max_steps_per_frame = 3\n"
         "frame.max_delta_ns = 5000000\n"
         "input.max_events_per_frame = 41\n"
-        "input.gamepad_enabled = true\n");
+        "input.gamepad_enabled = true\n"
+        "accessibility.ui_scale_percent = 150\n"
+        "accessibility.high_contrast_hud = true\n"
+        "accessibility.toggle_aim = true\n"
+        "accessibility.toggle_crouch = true\n"
+        "accessibility.toggle_sprint = true\n"
+        "accessibility.audio_cue_captions = true\n");
     Check(configured.has_value(), "a complete runtime configuration parses");
     if (configured)
     {
@@ -112,7 +126,13 @@ int RuntimeSettingsFailureCount()
                   resolved->frame.max_steps_per_frame == 3U &&
                   resolved->frame.max_frame_delta == std::chrono::milliseconds{5} &&
                   resolved->max_input_events_per_frame == 41U &&
-                  resolved->gamepad_enabled,
+                  resolved->gamepad_enabled &&
+                  resolved->accessibility.ui_scale_percent == 150U &&
+                  resolved->accessibility.high_contrast_hud &&
+                  resolved->accessibility.toggle_aim &&
+                  resolved->accessibility.toggle_crouch &&
+                  resolved->accessibility.toggle_sprint &&
+                  resolved->accessibility.audio_cue_captions,
             "known keys resolve without clamping or hidden defaults");
     }
 
@@ -159,6 +179,62 @@ int RuntimeSettingsFailureCount()
         CheckInputFreeError(omega::runtime::ResolveRuntimeSettings(*bad_gamepad),
             "input.gamepad_enabled: config boolean value must be exactly 'true' or 'false'",
             "gamepad opt-in rejects non-boolean values without echoing private input");
+    }
+
+    // Accessibility bounds, exact booleans, and unknown accessibility.* key rejection.
+    for (const int valid_scale : {100, 200})
+    {
+        auto cfg = omega::runtime::ParseConfigText(
+            "accessibility.ui_scale_percent = " + std::to_string(valid_scale) + "\n");
+        Check(cfg.has_value(), "boundary accessibility scale parses");
+        if (cfg)
+        {
+            auto res = omega::runtime::ResolveRuntimeSettings(*cfg);
+            Check(res.has_value() &&
+                      res->accessibility.ui_scale_percent ==
+                          static_cast<std::uint32_t>(valid_scale),
+                "accessibility.ui_scale_percent accepts exact [100, 200] boundaries");
+        }
+    }
+    for (const int invalid_scale : {99, 201})
+    {
+        auto cfg = omega::runtime::ParseConfigText(
+            "accessibility.ui_scale_percent = " + std::to_string(invalid_scale) + "\n");
+        Check(cfg.has_value(), "out-of-range accessibility scale fixture parses");
+        if (cfg)
+        {
+            CheckInputFreeError(omega::runtime::ResolveRuntimeSettings(*cfg),
+                "accessibility.ui_scale_percent must be in [100, 200]",
+                "accessibility.ui_scale_percent rejects out-of-range values without clamping");
+        }
+    }
+    for (const std::string_view bool_key : {
+             "accessibility.high_contrast_hud",
+             "accessibility.toggle_aim",
+             "accessibility.toggle_crouch",
+             "accessibility.toggle_sprint",
+             "accessibility.audio_cue_captions",
+         })
+    {
+        auto cfg = omega::runtime::ParseConfigText(
+            std::string(bool_key) + " = PrivateUser-SecretVault-raw-secret\n");
+        Check(cfg.has_value(), "private accessibility boolean fixture parses");
+        if (cfg)
+        {
+            CheckInputFreeError(omega::runtime::ResolveRuntimeSettings(*cfg),
+                std::string(bool_key) +
+                    ": config boolean value must be exactly 'true' or 'false'",
+                "accessibility boolean settings reject non-booleans without echoing raw input");
+        }
+    }
+    auto unknown_accessibility = omega::runtime::ParseConfigText(
+        "accessibility.nope = PrivateUser-SecretVault-raw-secret\n");
+    Check(unknown_accessibility.has_value(), "unknown accessibility key fixture parses");
+    if (unknown_accessibility)
+    {
+        CheckInputFreeError(omega::runtime::ResolveRuntimeSettings(*unknown_accessibility),
+            "unknown runtime setting",
+            "unknown accessibility.* keys remain rejected without echoing key or value");
     }
 
     using omega::runtime::ContentLaunchProfileErrorCode;

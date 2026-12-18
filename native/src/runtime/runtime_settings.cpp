@@ -15,7 +15,7 @@ namespace omega::runtime
 {
 namespace
 {
-constexpr std::array<std::string_view, 12> kKnownSettings{
+constexpr std::array<std::string_view, 18> kKnownSettings{
     "log.minimum_severity",
     "log.ring_capacity",
     "jobs.worker_count",
@@ -28,6 +28,12 @@ constexpr std::array<std::string_view, 12> kKnownSettings{
     "content.data_root",
     "content.level_code",
     "content.opening_movie_member",
+    "accessibility.ui_scale_percent",
+    "accessibility.high_contrast_hud",
+    "accessibility.toggle_aim",
+    "accessibility.toggle_crouch",
+    "accessibility.toggle_sprint",
+    "accessibility.audio_cue_captions",
 };
 
 constexpr std::string_view kContentDataRootKey = "content.data_root";
@@ -350,6 +356,37 @@ std::expected<RuntimeSettings, std::string> ResolveRuntimeSettings(const ConfigS
     if (!gamepad_enabled)
         return std::unexpected("input.gamepad_enabled: " + gamepad_enabled.error());
     settings.gamepad_enabled = gamepad_enabled->value_or(false);
+
+    auto ui_scale = ReadBoundedInteger(config, "accessibility.ui_scale_percent",
+        static_cast<std::int64_t>(kDefaultAccessibilityUiScalePercent),
+        static_cast<std::int64_t>(kMinAccessibilityUiScalePercent),
+        static_cast<std::int64_t>(kMaxAccessibilityUiScalePercent));
+    if (!ui_scale)
+        return std::unexpected(ui_scale.error());
+    settings.accessibility.ui_scale_percent = static_cast<std::uint32_t>(*ui_scale);
+
+    const auto read_bool = [&](const std::string_view key,
+                               bool& target) -> std::expected<void, std::string> {
+        auto parsed = config.GetBool(key);
+        if (!parsed)
+            return std::unexpected(std::string(key) + ": " + parsed.error());
+        target = parsed->value_or(false);
+        return {};
+    };
+    if (auto r = read_bool("accessibility.high_contrast_hud",
+            settings.accessibility.high_contrast_hud);
+        !r)
+        return std::unexpected(r.error());
+    if (auto r = read_bool("accessibility.toggle_aim", settings.accessibility.toggle_aim); !r)
+        return std::unexpected(r.error());
+    if (auto r = read_bool("accessibility.toggle_crouch", settings.accessibility.toggle_crouch); !r)
+        return std::unexpected(r.error());
+    if (auto r = read_bool("accessibility.toggle_sprint", settings.accessibility.toggle_sprint); !r)
+        return std::unexpected(r.error());
+    if (auto r = read_bool("accessibility.audio_cue_captions",
+            settings.accessibility.audio_cue_captions);
+        !r)
+        return std::unexpected(r.error());
     return settings;
 }
 

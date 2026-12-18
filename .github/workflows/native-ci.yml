@@ -316,7 +316,7 @@ jobs:
             $startInfo.RedirectStandardOutput = $true
             $startInfo.RedirectStandardError = $true
             foreach ($argument in $Arguments) {
-              if ($argument -cnotmatch '^--[A-Za-z0-9=-]+$') {
+              if ($argument -cnotmatch '^--[A-Za-z0-9._=-]+$') {
                 throw "$Name received an unsafe test argument"
               }
             }
@@ -430,7 +430,8 @@ jobs:
             "$packageRootName/THIRD_PARTY_NOTICES.md",
             "$packageRootName/TRADEMARKS.md",
             "$packageRootName/launch-openomega.cmd",
-            "$packageRootName/openomega.exe"
+            "$packageRootName/openomega.exe",
+            "$packageRootName/openomega_launcher.exe"
           )
           $actualPackageEntries = @(
             Get-ChildItem -LiteralPath $extractDirectory -Force -Recurse -ErrorAction Stop |
@@ -454,7 +455,7 @@ jobs:
             Compare-Object -ReferenceObject $expectedPackageEntries -DifferenceObject $actualPackageEntries -CaseSensitive
           )
           if ($packageEntryDifference.Count -ne 0) {
-            throw 'Extracted package does not match the exact two-directory/eight-file tree'
+            throw 'Extracted package does not match the exact two-directory/nine-file tree'
           }
 
           $packageRoot = Join-Path $extractDirectory $packageRootName
@@ -514,7 +515,7 @@ jobs:
           $sentinelStderr = @(
             'unknown option: --openomega-package-contract-sentinel',
             'usage: openomega [-h|--help]',
-            '       openomega [--config=PATH] [--set=KEY=VALUE ...] [--frames=N [--capture-run [--replay-capture]]] [--data-root=PATH [--level=CODE]] [--probe-only] [--opening-movie=PATH]'
+            '       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] [--frames=N [--capture-run [--replay-capture]]] [--screenshot-frame=N] [--fixed-capture-step] [--data-root=PATH [--level=CODE]] [--probe-only] [--opening-movie=PATH | --opening-movie-member=NAME] [--developer-diagnostics [--start-diagnostic-play] [--canonical-level-view | --3d-sandbox [--cooked-package=PATH] [--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]'
           ) -join "`n"
           $sentinelStderr += "`n"
           Invoke-LauncherCase `
@@ -532,4 +533,40 @@ jobs:
           Assert-TreeManifest -Name 'Unrelated working directory' -Root $unrelatedDirectory -Expected $unrelatedManifestBefore
           Assert-TreeManifest -Name 'Synthetic profile' -Root $profileDirectory -Expected $profileManifestAfterFirstNativeStartup
 
-          Write-Host 'fresh-VM portable consumer: OK (artifact, checksum, tree, native persistence, launch, immutability)'
+          Invoke-LauncherCase `
+            -Name 'accessibility overrides launch' `
+            -Comspec $comspec `
+            -Taskkill $taskkill `
+            -Launcher $launcher `
+            -WorkingDirectory $unrelatedDirectory `
+            -Arguments @(
+              '--set=accessibility.high_contrast_hud=true',
+              '--set=accessibility.ui_scale_percent=125',
+              '--set=accessibility.toggle_aim=true',
+              '--set=accessibility.audio_cue_captions=true',
+              '--frames=0'
+            ) `
+            -ExpectedExitCode 0 `
+            -ExpectedStdout "OpenOmega native persistence: profiles=0`nOpenOmega native shell: rendered_frames=0`n" `
+            -ExpectedStderr ''
+          Assert-TreeManifest -Name 'Downloaded artifact' -Root $artifactDirectory -Expected $artifactManifestBefore
+          Assert-TreeManifest -Name 'Extracted package' -Root $packageRoot -Expected $packageManifestBefore
+          Assert-TreeManifest -Name 'Unrelated working directory' -Root $unrelatedDirectory -Expected $unrelatedManifestBefore
+          Assert-TreeManifest -Name 'Synthetic profile after accessibility overrides' -Root $profileDirectory -Expected $profileManifestAfterFirstNativeStartup
+
+          Invoke-LauncherCase `
+            -Name 'invalid accessibility scale rejection' `
+            -Comspec $comspec `
+            -Taskkill $taskkill `
+            -Launcher $launcher `
+            -WorkingDirectory $unrelatedDirectory `
+            -Arguments @('--set=accessibility.ui_scale_percent=999', '--frames=0') `
+            -ExpectedExitCode 1 `
+            -ExpectedStdout '' `
+            -ExpectedStderr "runtime configuration: accessibility.ui_scale_percent must be in [100, 200]`n"
+          Assert-TreeManifest -Name 'Downloaded artifact' -Root $artifactDirectory -Expected $artifactManifestBefore
+          Assert-TreeManifest -Name 'Extracted package' -Root $packageRoot -Expected $packageManifestBefore
+          Assert-TreeManifest -Name 'Unrelated working directory' -Root $unrelatedDirectory -Expected $unrelatedManifestBefore
+          Assert-TreeManifest -Name 'Synthetic profile after invalid accessibility' -Root $profileDirectory -Expected $profileManifestAfterFirstNativeStartup
+
+          Write-Host 'fresh-VM portable consumer: OK (artifact, checksum, tree, native persistence, launch, accessibility, immutability)'

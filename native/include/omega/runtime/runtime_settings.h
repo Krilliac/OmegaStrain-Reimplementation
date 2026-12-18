@@ -27,6 +27,21 @@ inline constexpr std::uint32_t kDefaultMaxStepsPerFrame = 8U;
 inline constexpr std::chrono::nanoseconds kDefaultMaxFrameDelta{
     std::chrono::milliseconds{250}};
 inline constexpr std::size_t kDefaultMaxInputEventsPerFrame = 1024U;
+inline constexpr std::uint32_t kMinAccessibilityUiScalePercent = 100U;
+inline constexpr std::uint32_t kMaxAccessibilityUiScalePercent = 200U;
+inline constexpr std::uint32_t kDefaultAccessibilityUiScalePercent = 100U;
+
+struct AccessibilitySettings
+{
+    std::uint32_t ui_scale_percent = kDefaultAccessibilityUiScalePercent;
+    bool high_contrast_hud = false;
+    bool toggle_aim = false;
+    bool toggle_crouch = false;
+    bool toggle_sprint = false;
+    bool audio_cue_captions = false;
+
+    [[nodiscard]] bool operator==(const AccessibilitySettings&) const = default;
+};
 
 struct RuntimeSettings
 {
@@ -45,6 +60,9 @@ struct RuntimeSettings
     // Controller discovery is opt-in. Keyboard and mouse remain the complete
     // default host path even when SDL gamepad support is unavailable.
     bool gamepad_enabled = false;
+    // Project-owned M8 accessibility preferences. All defaults leave existing
+    // HUD layout, palettes, and hold-style input behavior bit-exact.
+    AccessibilitySettings accessibility{};
 };
 
 struct ContentLaunchProfile

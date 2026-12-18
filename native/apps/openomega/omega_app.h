@@ -390,6 +390,57 @@ public:
     // [game/main thread; no concurrent use] True while non-sandbox mounted level play
     // publishes a textured VUM+TDX level scene (outside --3d-sandbox and --canonical-level-view).
     [[nodiscard]] bool textured_level_scene_active() const noexcept;
+    // [any thread; reentrant] Pure accessibility HUD scaling (clamped cleanly inside
+    // [0, kNormalizedRenderExtent]) and edge-latched hold/toggle reducer.
+    [[nodiscard]] static constexpr runtime::RenderTargetRectQ16 ScaleAccessibilityHudRect(
+        const runtime::RenderTargetRectQ16 rect,
+        const std::uint32_t ui_scale_percent) noexcept
+    {
+        if (ui_scale_percent <= runtime::kDefaultAccessibilityUiScalePercent)
+            return rect;
+        const std::uint32_t clamped_scale =
+            ui_scale_percent > runtime::kMaxAccessibilityUiScalePercent
+                ? runtime::kMaxAccessibilityUiScalePercent
+                : ui_scale_percent;
+        const auto scale_extent = [clamped_scale](const std::uint32_t origin,
+                                                  const std::uint32_t end) noexcept -> std::uint32_t {
+            if (end <= origin)
+            {
+                return end > runtime::kNormalizedRenderExtent
+                    ? runtime::kNormalizedRenderExtent
+                    : end;
+            }
+            const std::uint64_t extent = static_cast<std::uint64_t>(end - origin);
+            const std::uint64_t scaled = (extent * clamped_scale) / 100ULL;
+            const std::uint64_t next = static_cast<std::uint64_t>(origin) + scaled;
+            return static_cast<std::uint32_t>(
+                next > runtime::kNormalizedRenderExtent
+                    ? runtime::kNormalizedRenderExtent
+                    : next);
+        };
+        return runtime::RenderTargetRectQ16{
+            .left = rect.left,
+            .top = rect.top,
+            .right = scale_extent(rect.left, rect.right),
+            .bottom = scale_extent(rect.top, rect.bottom),
+        };
+    }
+
+    [[nodiscard]] static constexpr bool ApplyAccessibilityToggleLatch(
+        const bool toggle_enabled, const bool raw_held,
+        bool& was_held, bool& latched) noexcept
+    {
+        if (!toggle_enabled)
+        {
+            was_held = raw_held;
+            latched = false;
+            return raw_held;
+        }
+        if (raw_held && !was_held)
+            latched = !latched;
+        was_held = raw_held;
+        return latched;
+    }
     [[nodiscard]] std::optional<Sandbox3DSnapshot> sandbox_3d_snapshot() const noexcept;
     [[nodiscard]] std::expected<void, std::string> SetSandbox3DCameraMode(
         Sandbox3DCameraMode mode);
@@ -780,6 +831,21 @@ private:
         bool player_crouching = false;
         bool player_sprinting = false;
         bool player_aiming = false;
+        bool aim_toggle_latched = false;
+        bool aim_button_was_held = false;
+        bool crouch_toggle_latched = false;
+        bool crouch_button_was_held = false;
+        bool sprint_toggle_latched = false;
+        bool sprint_button_was_held = false;
+        void ResetInputToggleLatches() noexcept
+        {
+            aim_toggle_latched = false;
+            aim_button_was_held = false;
+            crouch_toggle_latched = false;
+            crouch_button_was_held = false;
+            sprint_toggle_latched = false;
+            sprint_button_was_held = false;
+        }
         float camera_stance_height_offset = 0.0F;
         float camera_sprint_distance_offset = 0.0F;
         float camera_air_height_offset = 0.0F;
@@ -972,6 +1038,10 @@ private:
         std::vector<std::byte> hud_pixels{};
         std::string hud_last_text{};
         std::uint64_t hud_update_count = 0U;
+        // Static-literal audio caption badge (e.g. "SFX:FIRE", "SFX:HIT", "SFX:ALERT", "SFX:CLIP")
+        // shown inside the existing 448x64 sandbox HUD strip when audio_cue_captions is enabled.
+        std::string_view audio_caption_badge{};
+        float audio_caption_seconds = 0.0F;
         runtime::RenderMeshHandle player_mesh_handle{};
         std::size_t player_mesh_slot_index = 0U;
         runtime::RenderMeshHandle npc_mesh_handle{};
@@ -1344,7 +1414,8 @@ private:
         SdlGpuHost& host, const asset::LevelSpatialIR* spatial,
         const runtime::CookedSandboxScene* cooked_scene,
         runtime::LogService* log,
-        const LoadedLevelSandboxAssets* loaded_assets, bool offline);
+        const LoadedLevelSandboxAssets* loaded_assets, bool offline,
+        runtime::AccessibilitySettings accessibility = {});
     // [game/main/render thread; no concurrent use] Takes ownership of one complete
     // content-startup state and builds every level-derived scene presentation from
     // it (canonical level viewer, 3D developer sandbox, or spatial diagnostic
@@ -1662,6 +1733,7 @@ private:
     // Isolated developer-only project-authored 3D sandbox flag. Active only when
     // presentation_mode_ == DeveloperDiagnostics and explicitly requested via --3d-sandbox.
     bool sandbox_3d_enabled_ = false;
+    runtime::AccessibilitySettings accessibility_settings_{};
     // Optional OOCOOK01 file path and transactional generation cache for --cooked-package
     // F5 / ReloadCookedSandboxPackage hot-reload.
     std::optional<std::filesystem::path> cooked_sandbox_path_;
