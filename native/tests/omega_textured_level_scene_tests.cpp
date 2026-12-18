@@ -1,0 +1,1257 @@
+#include "level_scene_framing.h"
+#include "omega_app.h"
+
+#include "omega/asset/level_ir.h"
+#include "omega/content/game_data_service.h"
+#include "omega/content/level_texture_store.h"
+#include "omega/retail/frontend_tdx_decoder.h"
+#include "omega/runtime/config_service.h"
+#include "omega/runtime/content_startup.h"
+#include "omega/runtime/launch_options.h"
+#include "omega/runtime/render_frame_packet.h"
+#include "omega/runtime/render_mesh_draw_list.h"
+#include "omega/runtime/runtime_settings.h"
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace omega::app::detail
+{
+struct OmegaAppTestAccess final
+{
+    [[nodiscard]] static std::expected<OmegaApp, std::string> CreateNonSandbox(
+        runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
+        runtime::ContentStartupState content, const bool debug_device = false,
+        const runtime::FrontEndPresentationMode presentation_mode =
+            runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        const runtime::RenderTexturePoolConfig texture_config = {},
+        const std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt)
+    {
+        return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
+            std::move(content), nullptr, debug_device, texture_config, std::nullopt,
+            presentation_mode, false, mesh_config, false);
+    }
+
+    [[nodiscard]] static std::expected<void, std::string> AdoptLevelContent(
+        OmegaApp& app, runtime::ContentStartupState content)
+    {
+        return app.AdoptLevelContent(
+            std::make_unique<runtime::ContentStartupState>(std::move(content)));
+    }
+
+    [[nodiscard]] static GpuHostSnapshot HostGpuSnapshot(const OmegaApp& app) noexcept
+    {
+        return app.host_ ? app.host_->Snapshot() : GpuHostSnapshot{};
+    }
+
+    [[nodiscard]] static std::uint64_t AvailableTextureBytes(const OmegaApp& app) noexcept
+    {
+        return app.host_ ? app.host_->AvailableTextureBytes() : 0ULL;
+    }
+
+    [[nodiscard]] static runtime::RenderMeshPoolSnapshot HostMeshSnapshot(
+        const OmegaApp& app) noexcept
+    {
+        return app.host_ ? app.host_->MeshSnapshot() : runtime::RenderMeshPoolSnapshot{};
+    }
+
+    [[nodiscard]] static const runtime::RenderMeshDrawList& ActiveMeshDrawList(
+        const OmegaApp& app) noexcept
+    {
+        return app.CurrentFrontEndMeshDrawList();
+    }
+
+    [[nodiscard]] static const runtime::RenderDrawList& ActiveOverlayDrawList(
+        const OmegaApp& app) noexcept
+    {
+        return app.CurrentFrontEndDrawList();
+    }
+
+    [[nodiscard]] static runtime::RenderClearColorRgba8 ActiveClearColor(
+        const OmegaApp& app) noexcept
+    {
+        return app.CurrentRenderClearColor();
+    }
+
+    [[nodiscard]] static bool HasSandboxState(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr &&
+               app.diagnostic_scene_presentation_->sandbox.has_value();
+    }
+
+    [[nodiscard]] static bool HasActorMesh(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr &&
+               app.diagnostic_scene_presentation_->actor_mesh_handle.valid();
+    }
+
+    [[nodiscard]] static std::size_t LevelTextureCount(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->level_texture_handles.size()
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t TexturedDrawCount(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->textured_draw_count
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t LevelMipTextureCount(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->level_mip_texture_count
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t LevelFallbackBatchCount(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->level_fallback_batch_count
+                   : 0U;
+    }
+
+    [[nodiscard]] static asset::SceneCameraIR SceneCamera(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->camera
+                   : asset::SceneCameraIR{};
+    }
+
+    [[nodiscard]] static std::pair<std::size_t, std::size_t> InputBindingCounts(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.input_)
+            return {0U, 0U};
+        return {
+            app.input_->bindings().bindings().size(),
+            app.input_->bindings().actions().size(),
+        };
+    }
+
+    [[nodiscard]] static constexpr std::size_t MaximumLevelTextures() noexcept
+    {
+        return OmegaApp::Sandbox3DState::kMaximumSandboxLevelTextures;
+    }
+
+    static void SetNextRunElapsedOverride(
+        OmegaApp& app, const std::chrono::nanoseconds elapsed) noexcept
+    {
+        app.next_run_elapsed_override_for_testing_ = elapsed;
+    }
+
+    [[nodiscard]] static std::expected<
+        std::vector<runtime::RenderClearColorRgba8>, std::string>
+    CaptureCurrentFrame(OmegaApp& app)
+    {
+        if (!app.host_)
+            return std::unexpected(std::string{"GPU host is unavailable"});
+        auto packet = std::make_unique<runtime::RenderFramePacket>();
+        packet->rendered_frame_index = 0U;
+        packet->completed_simulation_steps = 0U;
+        packet->simulated_time = std::chrono::nanoseconds::zero();
+        packet->alive_entities = 1U;
+        packet->clear_color = app.CurrentRenderClearColor();
+        packet->draw_list = app.CurrentFrontEndDrawList();
+        packet->mesh_draw_list = app.CurrentFrontEndMeshDrawList();
+        return app.host_->CaptureFrameRgba8(*packet);
+    }
+
+    static void ReleaseDiagnosticScene(OmegaApp& app) noexcept
+    {
+        app.ReleaseDiagnosticScenePresentation();
+    }
+};
+} // namespace omega::app::detail
+
+namespace
+{
+using Access = omega::app::detail::OmegaAppTestAccess;
+
+int g_failures = 0;
+
+void Check(const bool condition, const std::string_view label)
+{
+    if (!condition)
+    {
+        std::cerr << "FAILED: " << label << '\n';
+        ++g_failures;
+    }
+}
+
+void WriteU16(std::vector<std::byte>& bytes, const std::size_t offset, const std::uint16_t value)
+{
+    bytes[offset + 0U] = static_cast<std::byte>(value & 0xFFU);
+    bytes[offset + 1U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+}
+
+void WriteU32(std::vector<std::byte>& bytes, const std::size_t offset, const std::uint32_t value)
+{
+    bytes[offset + 0U] = static_cast<std::byte>(value & 0xFFU);
+    bytes[offset + 1U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 2U] = static_cast<std::byte>((value >> 16U) & 0xFFU);
+    bytes[offset + 3U] = static_cast<std::byte>((value >> 24U) & 0xFFU);
+}
+
+void WriteF32(std::vector<std::byte>& bytes, const std::size_t offset, const float value)
+{
+    WriteU32(bytes, offset, std::bit_cast<std::uint32_t>(value));
+}
+
+void WriteText(std::vector<std::byte>& bytes, const std::size_t offset,
+    const std::string_view text)
+{
+    for (std::size_t i = 0U; i < text.size(); ++i)
+        bytes[offset + i] = static_cast<std::byte>(static_cast<unsigned char>(text[i]));
+}
+
+void AppendU32(std::vector<std::byte>& bytes, const std::uint32_t value)
+{
+    const std::size_t off = bytes.size();
+    bytes.resize(off + 4U, std::byte{0U});
+    WriteU32(bytes, off, value);
+}
+
+void AppendF32(std::vector<std::byte>& bytes, const float value)
+{
+    AppendU32(bytes, std::bit_cast<std::uint32_t>(value));
+}
+
+void AppendText(std::vector<std::byte>& bytes, const std::string_view text)
+{
+    for (const char ch : text)
+        bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+}
+
+[[nodiscard]] bool WriteFileBytes(
+    const std::filesystem::path& path, const std::span<const std::byte> bytes)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec)
+        return false;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out)
+        return false;
+    if (!bytes.empty())
+    {
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+    }
+    return out.good();
+}
+
+[[nodiscard]] bool WriteFileText(const std::filesystem::path& path, const std::string_view text)
+{
+    return WriteFileBytes(path, std::as_bytes(std::span<const char>{text.data(), text.size()}));
+}
+
+struct HogMember
+{
+    std::string name;
+    std::vector<std::byte> payload;
+};
+
+[[nodiscard]] std::vector<std::byte> MakeHog(
+    const std::span<const HogMember> members, const std::size_t trailing_zero_bytes = 0U)
+{
+    const std::size_t names_offset = 0x14U + 4U * (members.size() + 1U);
+    std::size_t names_end = names_offset;
+    std::size_t payload_bytes = 0U;
+    for (const HogMember& member : members)
+    {
+        names_end += member.name.size() + 1U;
+        payload_bytes += member.payload.size();
+    }
+    const std::size_t data_offset = (names_end + 15U) & ~std::size_t{15U};
+    std::vector<std::byte> bytes(data_offset, std::byte{0U});
+    WriteU32(bytes, 0x00U, 0x4052673DU);
+    WriteU32(bytes, 0x04U, static_cast<std::uint32_t>(members.size()));
+    WriteU32(bytes, 0x08U, 0x14U);
+    WriteU32(bytes, 0x0CU, static_cast<std::uint32_t>(names_offset));
+    WriteU32(bytes, 0x10U, static_cast<std::uint32_t>(data_offset));
+
+    std::size_t name_cursor = names_offset;
+    std::uint32_t payload_cursor = 0U;
+    for (std::size_t i = 0U; i < members.size(); ++i)
+    {
+        WriteU32(bytes, 0x14U + 4U * i, payload_cursor);
+        for (const char ch : members[i].name)
+            bytes[name_cursor++] = static_cast<std::byte>(static_cast<unsigned char>(ch));
+        ++name_cursor;
+        payload_cursor += static_cast<std::uint32_t>(members[i].payload.size());
+    }
+    WriteU32(bytes, 0x14U + 4U * members.size(), payload_cursor);
+    bytes.reserve(data_offset + payload_bytes + trailing_zero_bytes);
+    for (const HogMember& member : members)
+        bytes.insert(bytes.end(), member.payload.begin(), member.payload.end());
+    bytes.resize(bytes.size() + trailing_zero_bytes, std::byte{0U});
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeWalkableFloorCol(
+    const float half_extent, const float floor_z)
+{
+    std::vector<std::byte> bytes(208U, std::byte{0U});
+    bytes[0U] = std::byte{'C'};
+    bytes[1U] = std::byte{'O'};
+    bytes[2U] = std::byte{'L'};
+    bytes[3U] = std::byte{5U};
+    WriteU32(bytes, 4U, 0U);
+    WriteU32(bytes, 8U, 48U);
+    WriteU32(bytes, 12U, 1U);
+    WriteU32(bytes, 16U, 48U);
+    WriteU32(bytes, 20U, 2U);
+    WriteU32(bytes, 24U, 96U);
+    WriteU32(bytes, 28U, 4U);
+    WriteU32(bytes, 32U, 128U);
+    WriteU32(bytes, 36U, 192U);
+    WriteU32(bytes, 40U, 2U);
+    WriteU32(bytes, 44U, 208U);
+
+    WriteF32(bytes, 48U, -half_extent);
+    WriteF32(bytes, 52U, -half_extent);
+    WriteF32(bytes, 56U, floor_z);
+    WriteF32(bytes, 60U, 1.0F);
+    WriteF32(bytes, 64U, half_extent);
+    WriteF32(bytes, 68U, half_extent);
+    WriteF32(bytes, 72U, floor_z);
+    WriteF32(bytes, 76U, 1.0F);
+    WriteU32(bytes, 80U, 2U);
+    WriteU32(bytes, 84U, 192U);
+
+    WriteU16(bytes, 100U, 0U);
+    WriteU16(bytes, 102U, 1U);
+    WriteU16(bytes, 104U, 2U);
+    WriteU16(bytes, 116U, 0U);
+    WriteU16(bytes, 118U, 2U);
+    WriteU16(bytes, 120U, 3U);
+
+    auto write_vtx = [&](const std::size_t off, const float x, const float y) {
+        WriteF32(bytes, off, x);
+        WriteF32(bytes, off + 4U, y);
+        WriteF32(bytes, off + 8U, floor_z);
+        WriteF32(bytes, off + 12U, 1.0F);
+    };
+    write_vtx(128U, -half_extent, -half_extent);
+    write_vtx(144U, half_extent, -half_extent);
+    write_vtx(160U, half_extent, half_extent);
+    write_vtx(176U, -half_extent, half_extent);
+
+    WriteU32(bytes, 192U, 0U);
+    WriteU32(bytes, 196U, 1U);
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeMultiCellPop(
+    const std::span<const std::string> vum_names)
+{
+    std::vector<std::byte> bytes;
+    AppendU32(bytes, 70U);
+    AppendText(bytes, "TER:");
+    AppendU32(bytes, static_cast<std::uint32_t>(vum_names.size()));
+    std::uint32_t observed_index = 10U;
+    for (const std::string& vum_name : vum_names)
+    {
+        AppendU32(bytes, 4U);
+        AppendU32(bytes, observed_index);
+        observed_index += 10U;
+        AppendText(bytes, vum_name);
+        bytes.push_back(std::byte{0U});
+        while ((bytes.size() % 4U) != 0U)
+            bytes.push_back(std::byte{0U});
+    }
+    AppendText(bytes, "GOB:");
+    AppendText(bytes, "NPC:");
+    AppendU32(bytes, 0U);
+    AppendText(bytes, "WPN:");
+    AppendU32(bytes, 0U);
+    AppendText(bytes, "NOD:");
+    AppendU32(bytes, 0U);
+    AppendText(bytes, "GEN:");
+    AppendU32(bytes, 0U);
+    AppendText(bytes, "BOX:");
+    AppendU32(bytes, 1U);
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeVumMaterialMatchedUsn1(
+    const std::string_view matched_tex_name,
+    const float min_x, const float max_x, const float min_y, const float max_y)
+{
+    constexpr std::string_view kUnusedName = "UNUSED.TGA";
+    const std::size_t raw_names_bytes =
+        (kUnusedName.size() + 1U) + (matched_tex_name.size() + 1U);
+    const std::uint32_t names_end =
+        static_cast<std::uint32_t>(112U + ((raw_names_bytes + 3U) & ~std::size_t{3U}));
+    const std::uint32_t first_material = names_end;
+    const std::uint32_t second_material = names_end + 92U;
+    const std::uint32_t materials_end = names_end + 184U;
+    const std::uint32_t metadata_t = materials_end;
+    const std::uint32_t metadata_q = materials_end + 16U;
+    const std::uint32_t metadata_p = materials_end + 32U;
+    const std::uint32_t metadata_end = materials_end + 48U;
+    const std::uint32_t payload_a = (metadata_end + 15U) & ~std::uint32_t{15U};
+    const std::uint32_t payload_b = payload_a + 16U;
+
+    auto append_vif_code = [](std::vector<std::byte>& out,
+                              const std::uint8_t cmd,
+                              const std::uint8_t num,
+                              const std::uint16_t immediate) {
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(immediate & 0xFFU)));
+        out.push_back(
+            static_cast<std::byte>(static_cast<std::uint8_t>((immediate >> 8U) & 0xFFU)));
+        out.push_back(static_cast<std::byte>(num));
+        out.push_back(static_cast<std::byte>(cmd));
+    };
+    auto append_u16 = [](std::vector<std::byte>& out, const std::uint16_t value) {
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(value & 0xFFU)));
+        out.push_back(
+            static_cast<std::byte>(static_cast<std::uint8_t>((value >> 8U) & 0xFFU)));
+    };
+    auto pad_to = [](std::vector<std::byte>& out, const std::size_t align) {
+        while ((out.size() % align) != 0U)
+            out.push_back(std::byte{0U});
+    };
+
+    std::vector<std::byte> final_payload;
+    AppendU32(final_payload, 0x70000000U);
+    AppendU32(final_payload, 0U);
+    AppendU32(final_payload, 0U);
+    AppendU32(final_payload, 0U);
+
+    append_vif_code(final_payload, 0x6CU, 2U, 0U);
+    AppendF32(final_payload, min_x);
+    AppendF32(final_payload, min_y);
+    AppendF32(final_payload, 0.0F);
+    AppendF32(final_payload, 1.0F);
+    AppendF32(final_payload, max_x);
+    AppendF32(final_payload, max_y);
+    AppendF32(final_payload, 1.0F);
+    AppendF32(final_payload, 1.0F);
+
+    constexpr std::uint8_t kVertexCount = 4U;
+    const auto dx_u16 = static_cast<std::uint16_t>((max_x - min_x) * 256.0F);
+    const auto dy_u16 = static_cast<std::uint16_t>((max_y - min_y) * 256.0F);
+    append_vif_code(final_payload, 0x69U, kVertexCount, 0x4000U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dx_u16);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dy_u16);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dx_u16);
+    append_u16(final_payload, dy_u16);
+    append_u16(final_payload, 0U);
+    pad_to(final_payload, 4U);
+
+    append_vif_code(final_payload, 0x6AU, kVertexCount, 0x4000U);
+    for (std::uint8_t i = 0U; i < kVertexCount; ++i)
+    {
+        final_payload.push_back(std::byte{255U});
+        final_payload.push_back(std::byte{255U});
+        final_payload.push_back(std::byte{255U});
+    }
+    pad_to(final_payload, 4U);
+
+    append_vif_code(final_payload, 0x65U, kVertexCount, 0x4000U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 4096U);
+
+    AppendU32(final_payload, 0x4C43534DU);
+    pad_to(final_payload, 16U);
+    final_payload.resize(final_payload.size() + 16U, std::byte{0U});
+
+    const std::uint32_t primary_end =
+        payload_b + static_cast<std::uint32_t>(final_payload.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0U});
+    WriteText(bytes, 0U, "VUMS");
+    WriteU32(bytes, 4U, 2U);
+    WriteU32(bytes, 12U, 3U);
+    WriteU32(bytes, 16U, 1U);
+    WriteU32(bytes, 20U, 2U);
+    WriteU32(bytes, 24U, 2U);
+    WriteU32(bytes, 28U, 1U);
+    WriteU32(bytes, 80U, names_end);
+    WriteU32(bytes, 84U, materials_end);
+    WriteU32(bytes, 88U, primary_end);
+    WriteU32(bytes, 92U, payload_a);
+    WriteU32(bytes, 96U, payload_b);
+    WriteText(bytes, 112U, kUnusedName);
+    WriteText(bytes, 112U + kUnusedName.size() + 1U, matched_tex_name);
+
+    auto write_single_mtrl = [&](const std::size_t off, const std::uint32_t name_idx) {
+        constexpr std::uint32_t kInactive = 0xFFFFFFFFU;
+        WriteText(bytes, off, "MTRL");
+        WriteU32(bytes, off + 56U, name_idx);
+        WriteU32(bytes, off + 60U, kInactive);
+        WriteU32(bytes, off + 64U, kInactive);
+        WriteU32(bytes, off + 68U, kInactive);
+        WriteU32(bytes, off + 72U, 2U);
+        WriteU32(bytes, off + 76U, kInactive);
+        WriteU32(bytes, off + 80U, kInactive);
+        WriteU32(bytes, off + 84U, kInactive);
+        WriteU32(bytes, off + 88U, 1U);
+    };
+    write_single_mtrl(first_material, 0U);
+    write_single_mtrl(second_material, 1U);
+
+    WriteU32(bytes, metadata_t + 8U, metadata_q);
+    WriteU32(bytes, metadata_t + 12U, 1U);
+    WriteU32(bytes, metadata_q + 4U, payload_a);
+    WriteU32(bytes, payload_a + 4U, payload_b + 16U);
+    WriteU32(bytes, metadata_q + 12U, primary_end - 16U);
+    WriteU32(bytes, metadata_p, primary_end - 12U);
+    WriteU32(bytes, metadata_p + 8U, primary_end - 8U);
+    WriteU32(bytes, metadata_p + 12U, primary_end - 4U);
+    std::copy(final_payload.begin(), final_payload.end(),
+        bytes.begin() + static_cast<std::ptrdiff_t>(payload_b));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5U});
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeDirect24Tdx8x8(const std::uint8_t color_bias)
+{
+    constexpr std::uint16_t kWidth = 8U;
+    constexpr std::uint16_t kHeight = 8U;
+    constexpr std::uint32_t kDescriptorBytes = 128U;
+    constexpr std::uint32_t kPrimaryBase = 0x20U;
+    constexpr std::uint32_t kPrimaryStart = kPrimaryBase + kDescriptorBytes;
+    constexpr std::uint32_t kPayloadBytes = kWidth * kHeight * 3U;
+    constexpr std::uint32_t kStride = kPrimaryStart + kPayloadBytes;
+
+    std::vector<std::byte> bytes(64U, std::byte{0U});
+    WriteU16(bytes, 0x00U, 5U);
+    WriteU16(bytes, 0x02U, 0U);
+    WriteU16(bytes, 0x04U, kWidth);
+    WriteU16(bytes, 0x06U, kHeight);
+    WriteU16(bytes, 0x08U, 24U);
+    WriteU16(bytes, 0x0AU, 0x01U);
+    WriteU16(bytes, 0x0CU, 1U);
+    WriteU16(bytes, 0x0EU, 1U);
+    WriteU16(bytes, 0x22U, 1U);
+    WriteU16(bytes, 0x24U, 1U);
+    WriteU16(bytes, 0x26U, 0U);
+    WriteU16(bytes, 0x34U, static_cast<std::uint16_t>(kDescriptorBytes));
+    WriteU16(bytes, 0x36U, 0U);
+    WriteU32(bytes, 0x38U, kStride);
+
+    std::vector<std::byte> block(kStride, std::byte{0U});
+    WriteU32(block, 0x00U, 0x20U);
+    WriteU32(block, 0x18U, kPrimaryBase);
+    WriteU32(block, 0x1CU, kPrimaryBase);
+    constexpr std::size_t kObject = kPrimaryBase + 0x20U;
+    WriteU32(block, kObject + 0x04U, 0x01U << 24U);
+    WriteU32(block, kObject + 0x20U, kWidth);
+    WriteU32(block, kObject + 0x24U, kHeight);
+    WriteU32(block, kObject + 0x40U, kPayloadBytes / 4U);
+    WriteU32(block, kObject + 0x54U, 0U);
+    for (std::uint32_t y = 0U; y < kHeight; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kWidth; ++x)
+        {
+            const std::size_t off = kPrimaryStart + (y * kWidth + x) * 3U;
+            block[off + 0U] = static_cast<std::byte>(
+                static_cast<std::uint8_t>((200U - x * 12U + color_bias) & 0xFFU));
+            block[off + 1U] = static_cast<std::byte>(
+                static_cast<std::uint8_t>((64U + y * 20U + color_bias) & 0xFFU));
+            block[off + 2U] = static_cast<std::byte>(
+                static_cast<std::uint8_t>((40U + (x + y) * 10U) & 0xFFU));
+        }
+    }
+    bytes.insert(bytes.end(), block.begin(), block.end());
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeSwizzledIndexed8Tdx32x32(
+    const bool include_lower_planes)
+{
+    constexpr std::uint16_t kWidth = 32U;
+    constexpr std::uint16_t kHeight = 32U;
+    constexpr std::uint32_t kUploadWidth = 16U;
+    constexpr std::uint32_t kUploadHeight = 16U;
+    const std::uint32_t plane_count = include_lower_planes ? 3U : 1U;
+    const std::uint32_t kDescriptorBytes = plane_count * 128U;
+    constexpr std::uint32_t kPrimaryBase = 0xA0U;
+    constexpr std::uint32_t kSecondaryBase = 0x20U;
+    const std::uint32_t kPaletteTarget = kSecondaryBase + kDescriptorBytes + 128U;
+    const std::uint32_t kPrimaryStart = kPrimaryBase + kDescriptorBytes + 0x400U;
+    constexpr std::uint32_t kPrimaryBytes = kUploadWidth * kUploadHeight * 4U;
+    const std::uint32_t kStride = kPrimaryStart + kPrimaryBytes +
+        (include_lower_planes ? (8U * 8U + 4U * 4U) * 4U : 0U);
+
+    std::vector<std::byte> bytes(64U, std::byte{0U});
+    WriteU16(bytes, 0x00U, 5U);
+    WriteU16(bytes, 0x02U, 1U);
+    WriteU16(bytes, 0x04U, kWidth);
+    WriteU16(bytes, 0x06U, kHeight);
+    WriteU16(bytes, 0x08U, 8U);
+    WriteU16(bytes, 0x0AU, 0x13U);
+    WriteU16(bytes, 0x0CU, 2U);
+    WriteU16(bytes, 0x0EU, 4U);
+    WriteU16(bytes, 0x10U, 16U);
+    WriteU16(bytes, 0x12U, 16U);
+    WriteU16(bytes, 0x14U, 32U);
+    WriteU16(bytes, 0x18U, 1U);
+    WriteU16(bytes, 0x1AU, 4U);
+    WriteU16(bytes, 0x22U, 1U);
+    WriteU16(bytes, 0x24U, static_cast<std::uint16_t>(plane_count));
+    WriteU16(bytes, 0x26U, 1U);
+    WriteU16(bytes, 0x34U, static_cast<std::uint16_t>(kDescriptorBytes));
+    WriteU16(bytes, 0x36U, 128U);
+    WriteU32(bytes, 0x38U, kStride);
+
+    std::vector<std::byte> block(kStride, std::byte{0U});
+    WriteU32(block, 0x00U, 0x20U);
+    WriteU32(block, 0x14U, 0x20U);
+    WriteU32(block, 0x18U, kPrimaryBase);
+    WriteU32(block, 0x1CU, kSecondaryBase);
+
+    constexpr std::size_t kPrimaryObj = kPrimaryBase + 0x20U;
+    WriteU32(block, kPrimaryObj + 0x04U, 0x00U << 24U);
+    WriteU32(block, kPrimaryObj + 0x20U, kUploadWidth);
+    WriteU32(block, kPrimaryObj + 0x24U, kUploadHeight);
+    WriteU32(block, kPrimaryObj + 0x40U, kPrimaryBytes / 4U);
+    WriteU32(block, kPrimaryObj + 0x54U, 0U);
+
+    if (include_lower_planes)
+    {
+        std::uint32_t data_offset = kPrimaryBytes;
+        for (std::uint32_t index = 1U; index < plane_count; ++index)
+        {
+            const std::uint32_t extent = kUploadWidth >> index;
+            const std::uint32_t relative_object = 0x20U + index * 128U;
+            const std::size_t object = kPrimaryBase + relative_object;
+            WriteU32(block, index * 4U, relative_object);
+            WriteU32(block, object + 0x04U, 0U);
+            WriteU32(block, object + 0x20U, extent);
+            WriteU32(block, object + 0x24U, extent);
+            WriteU32(block, object + 0x40U, extent * extent);
+            WriteU32(block, object + 0x54U, data_offset);
+            data_offset += extent * extent * 4U;
+        }
+    }
+
+    constexpr std::size_t kPaletteObj = kSecondaryBase + 0x20U;
+    WriteU32(block, kPaletteObj + 0x04U, 0U);
+    WriteU32(block, kPaletteObj + 0x20U, 16U);
+    WriteU32(block, kPaletteObj + 0x24U, 16U);
+    WriteU32(block, kPaletteObj + 0x40U, 256U);
+    WriteU32(block, kPaletteObj + 0x54U, 0U);
+
+    for (std::uint32_t entry = 0U; entry < 256U; ++entry)
+    {
+        const std::size_t off = kPaletteTarget + static_cast<std::size_t>(entry) * 4U;
+        block[off + 0U] = static_cast<std::byte>(static_cast<std::uint8_t>((48U + entry) & 0xFFU));
+        block[off + 1U] = static_cast<std::byte>(static_cast<std::uint8_t>((96U + (entry >> 1U)) & 0xFFU));
+        block[off + 2U] = static_cast<std::byte>(static_cast<std::uint8_t>((160U ^ entry) & 0xFFU));
+        block[off + 3U] = std::byte{0x80U};
+    }
+
+    std::vector<std::byte> gs_mem(8192U, std::byte{0U});
+    for (std::uint32_t y = 0U; y < kHeight; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kWidth; ++x)
+        {
+            const auto addr = omega::retail::GsPsmt8ByteAddress(0U, 2U, x, y);
+            if (addr && *addr < gs_mem.size())
+            {
+                gs_mem[*addr] = static_cast<std::byte>(
+                    static_cast<std::uint8_t>((x * 7U + y * 11U) & 0xFFU));
+            }
+        }
+    }
+    std::size_t dst = kPrimaryStart;
+    for (std::uint32_t uy = 0U; uy < kUploadHeight; ++uy)
+    {
+        for (std::uint32_t ux = 0U; ux < kUploadWidth; ++ux)
+        {
+            const auto word_addr = omega::retail::GsPsmct32WordAddress(0U, 1U, ux, uy);
+            if (word_addr && static_cast<std::size_t>(*word_addr) * 4U + 4U <= gs_mem.size())
+            {
+                const std::size_t src = static_cast<std::size_t>(*word_addr) * 4U;
+                block[dst + 0U] = gs_mem[src + 0U];
+                block[dst + 1U] = gs_mem[src + 1U];
+                block[dst + 2U] = gs_mem[src + 2U];
+                block[dst + 3U] = gs_mem[src + 3U];
+            }
+            dst += 4U;
+        }
+    }
+    bytes.insert(bytes.end(), block.begin(), block.end());
+    return bytes;
+}
+
+[[nodiscard]] bool WriteMountedRootHeader(const std::filesystem::path& root)
+{
+    return WriteFileText(root / "SYSTEM.CNF",
+               "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n") &&
+           WriteFileText(root / "SCUS_972.64", "synthetic boot placeholder");
+}
+
+[[nodiscard]] bool WriteMountedLevel(const std::filesystem::path& root,
+    const std::string_view level_code, const std::size_t material_count,
+    const bool include_matched_textures, const bool first_texture_mipmapped)
+{
+    const std::filesystem::path level_dir = root / "GAMEDATA" / level_code;
+    std::vector<std::string> vum_names;
+    std::vector<HogMember> data_members;
+    std::vector<HogMember> tex_members;
+    vum_names.reserve(material_count);
+    data_members.reserve(material_count);
+    if (include_matched_textures)
+        tex_members.reserve(material_count);
+
+    const std::vector<std::byte> col_floor = MakeWalkableFloorCol(40.0F, 0.0F);
+    const std::vector<std::byte> mip_tdx =
+        first_texture_mipmapped ? MakeSwizzledIndexed8Tdx32x32(true) : std::vector<std::byte>{};
+    const std::vector<std::byte> plain_tdx_a = MakeDirect24Tdx8x8(0U);
+    const std::vector<std::byte> plain_tdx_b = MakeDirect24Tdx8x8(64U);
+
+    for (std::size_t i = 0U; i < material_count; ++i)
+    {
+        const std::string idx = std::to_string(1000U + i).substr(1U);
+        const std::string cell_stem = "C" + idx;
+        const std::string vum_name = cell_stem + ".VUM";
+        const std::string hog_name = cell_stem + ".HOG";
+        const std::string tex_name = "M" + idx + ".TGA";
+        const std::string tdx_name = "M" + idx + ".TDX";
+        vum_names.push_back(vum_name);
+
+        // Half-step grid offset ensures no VUM anchor vertex lands on the (0,0,0) null-slot sentinel.
+        const float x0 = -22.0F + static_cast<float>(i % 10U) * 4.0F;
+        const float y0 = -22.0F + static_cast<float>(i / 10U) * 4.0F;
+        std::vector<HogMember> cell_members;
+        cell_members.push_back(HogMember{
+            .name = vum_name,
+            .payload = MakeVumMaterialMatchedUsn1(tex_name, x0, x0 + 3.5F, y0, y0 + 3.5F),
+        });
+        cell_members.push_back(HogMember{.name = "F" + idx + ".COL", .payload = col_floor});
+        data_members.push_back(HogMember{.name = hog_name, .payload = MakeHog(cell_members, 11U)});
+
+        if (include_matched_textures)
+        {
+            tex_members.push_back(HogMember{
+                .name = tdx_name,
+                .payload = (i == 0U && first_texture_mipmapped)
+                    ? mip_tdx
+                    : ((i % 2U == 0U) ? plain_tdx_a : plain_tdx_b),
+            });
+        }
+    }
+    if (!include_matched_textures)
+    {
+        tex_members.push_back(HogMember{.name = "OTHER.TDX", .payload = plain_tdx_a});
+    }
+
+    const std::vector<std::byte> pop_bytes = MakeMultiCellPop(vum_names);
+    const std::vector<std::byte> data_hog = MakeHog(data_members);
+    const std::vector<std::byte> tex_hog = MakeHog(tex_members);
+    const std::vector<std::byte> maptex_hog = MakeHog({});
+    return WriteFileBytes(level_dir / "DATA.POP", pop_bytes) &&
+           WriteFileBytes(level_dir / "DATA.HOG", data_hog) &&
+           WriteFileBytes(level_dir / "TEX.HOG", tex_hog) &&
+           WriteFileBytes(level_dir / "MAPTEX.HOG", maptex_hog);
+}
+
+[[nodiscard]] std::size_t CountNonClearPixels(
+    const std::span<const omega::runtime::RenderClearColorRgba8> pixels,
+    const omega::runtime::RenderClearColorRgba8 clear_color) noexcept
+{
+    std::size_t count = 0U;
+    for (const auto& px : pixels)
+    {
+        if (px.red != clear_color.red || px.green != clear_color.green ||
+            px.blue != clear_color.blue)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+[[nodiscard]] bool PushKey(const SDL_Scancode scancode, const bool down) noexcept
+{
+    SDL_Event event{};
+    event.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    event.key.scancode = scancode;
+    event.key.down = down;
+    event.key.repeat = false;
+    return SDL_PushEvent(&event);
+}
+
+class ScopedWindowFocusLossDisabled final
+{
+public:
+    ScopedWindowFocusLossDisabled() noexcept
+        : prior_(SDL_EventEnabled(SDL_EVENT_WINDOW_FOCUS_LOST))
+    {
+        SDL_SetEventEnabled(SDL_EVENT_WINDOW_FOCUS_LOST, false);
+    }
+    ScopedWindowFocusLossDisabled(const ScopedWindowFocusLossDisabled&) = delete;
+    ScopedWindowFocusLossDisabled& operator=(const ScopedWindowFocusLossDisabled&) = delete;
+    ~ScopedWindowFocusLossDisabled() noexcept
+    {
+        SDL_SetEventEnabled(SDL_EVENT_WINDOW_FOCUS_LOST, prior_);
+    }
+
+private:
+    bool prior_ = true;
+};
+
+void TestLevelSceneFramingMath()
+{
+    omega::app::LevelSceneBounds empty{};
+    Check(!omega::app::FrameLevelSceneCamera(empty).has_value(),
+        "empty bounds fail closed");
+
+    const std::array<omega::asset::Float3IR, 3U> bad_and_good{{
+        {.x = std::numeric_limits<float>::quiet_NaN(), .y = 0.0F, .z = 0.0F},
+        {.x = -10.0F, .y = -5.0F, .z = 0.0F},
+        {.x = 10.0F, .y = 5.0F, .z = 4.0F},
+    }};
+    omega::app::LevelSceneBounds bounds{};
+    Check(!bounds.Include(bad_and_good) && bounds.valid &&
+              bounds.min.x == -10.0F && bounds.max.z == 4.0F,
+        "non-finite vertices are flagged while finite vertices still populate bounds");
+
+    const auto cam0 = omega::app::FrameLevelSceneCamera(bounds);
+    const auto cam_orbit = omega::app::FrameLevelSceneCamera(
+        bounds, omega::app::kLevelSceneAspectRatio, 0.25F, 0.85F);
+    Check(cam0.has_value() && cam_orbit.has_value() && *cam0 != *cam_orbit,
+        "framing and orbit/zoom produce distinct finite cameras");
+
+    Check(!omega::app::FrameLevelSceneCamera(
+               bounds, 0.0F, 0.0F, 1.0F).has_value() &&
+              !omega::app::FrameLevelSceneCamera(
+                  bounds, omega::app::kLevelSceneAspectRatio,
+                  std::numeric_limits<float>::infinity(), 1.0F).has_value() &&
+              !omega::app::FrameLevelSceneCamera(
+                  bounds, omega::app::kLevelSceneAspectRatio, 0.0F, 0.0F).has_value(),
+        "invalid aspect, orbit, or zoom fail closed");
+
+    omega::app::LevelSceneBounds point_bounds{};
+    const std::array<omega::asset::Float3IR, 1U> single{{{.x = 3.0F, .y = -2.0F, .z = 1.0F}}};
+    Check(point_bounds.Include(single) &&
+              omega::app::FrameLevelSceneCamera(point_bounds).has_value(),
+        "degenerate single-point bounds still frame cleanly");
+
+    omega::app::LevelSceneBounds inverted{
+        .min = {.x = 5.0F, .y = 0.0F, .z = 0.0F},
+        .max = {.x = -5.0F, .y = 0.0F, .z = 0.0F},
+        .valid = true,
+    };
+    Check(!omega::app::FrameLevelSceneCamera(inverted).has_value(),
+        "inverted manually-constructed bounds fail closed");
+
+    Check(Access::MaximumLevelTextures() >= 715U &&
+              omega::runtime::kMaximumRenderMeshDrawsPerFrame >= 768U,
+        "shared textured-level draw/texture budget preserves the 715+ texture / 768 draw contract");
+}
+
+void TestNonSandboxMultiTextureAndLocomotion(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "multi_tex";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", 2U, true, true) &&
+              WriteMountedLevel(root, "ITALY", 3U, true, false),
+        "multi-texture mounted directory fixture writes cleanly");
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    {
+        auto started = omega::runtime::StartContent(opts);
+        auto config = omega::runtime::ParseConfigText("");
+        Check(started.has_value() && config.has_value(), "multi-texture content starts cleanly");
+        if (!started || !config)
+            return;
+
+        auto created = Access::CreateNonSandbox(std::move(*config), settings, std::move(*started));
+        Check(created.has_value(), "non-sandbox OmegaApp boots mounted textured level");
+        if (!created)
+            return;
+        auto app = std::move(*created);
+        const auto gpu_active = Access::HostGpuSnapshot(app);
+        const auto mesh_active = Access::HostMeshSnapshot(app);
+        const auto input_counts = Access::InputBindingCounts(app);
+
+        Check(!app.sandbox_3d_active() && !app.canonical_level_viewer_active() &&
+                  app.textured_level_scene_active() && !Access::HasSandboxState(app) &&
+                  !Access::HasActorMesh(app),
+            "mounted level publishes textured scene outside --3d-sandbox and --canonical-level-view");
+        Check(gpu_active.textures.slot_capacity == 2U * omega::runtime::kMaximumRenderMeshDrawsPerFrame &&
+                  mesh_active.slot_capacity == 2U * omega::runtime::kMaximumRenderMeshDrawsPerFrame &&
+                  input_counts.first == 26U && input_counts.second == 9U,
+            "default pools widen for mounted textured level while preserving exact 26/9 non-sandbox bindings");
+        Check(Access::LevelTextureCount(app) == 2U &&
+                  Access::TexturedDrawCount(app) == 2U &&
+                  Access::LevelMipTextureCount(app) == 1U &&
+                  Access::LevelFallbackBatchCount(app) == 0U &&
+                  mesh_active.resident_slots == 2U,
+            "both matched VUM batches and mipmapped + direct textures upload cleanly");
+
+        auto run2 = app.Run(2, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+        const auto& draws = Access::ActiveMeshDrawList(app).commands();
+        const auto clear = Access::ActiveClearColor(app);
+        const auto frame = Access::CaptureCurrentFrame(app);
+        constexpr omega::runtime::RenderClearColorRgba8 kExpectedClear{
+            .red = 10U, .green = 15U, .blue = 26U, .alpha = 255U,
+        };
+        Check(run2.has_value() && run2->rendered_frames == 2 &&
+                  draws.size() == 2U && draws[0U].texture.valid() && draws[1U].texture.valid() &&
+                  draws[0U].texture != draws[1U].texture &&
+                  Access::ActiveOverlayDrawList(app).commands().empty() &&
+                  clear.red == kExpectedClear.red && clear.green == kExpectedClear.green &&
+                  clear.blue == kExpectedClear.blue && clear.alpha == kExpectedClear.alpha &&
+                  frame.has_value() && !frame->empty() &&
+                  CountNonClearPixels(*frame, clear) > 0U,
+            "DiagnosticPlay renders both distinct textured batches with tactical clear color, empty overlay, and non-clear pixels");
+
+        // Drive real debug locomotion and verify camera/object-to-clip update without leaks.
+        const auto camera_before = Access::SceneCamera(app);
+        const auto clip_before = draws[0U].object_to_clip;
+        {
+            const ScopedWindowFocusLossDisabled focus_guard;
+            SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+            Check(PushKey(SDL_SCANCODE_D, true), "locomotion key down pushes cleanly");
+            Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds(50));
+            auto moved_run = app.Run(1);
+            Check(PushKey(SDL_SCANCODE_D, false), "locomotion key up pushes cleanly");
+            Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+            auto settled_run = app.Run(1);
+            const auto& moved_draws = Access::ActiveMeshDrawList(app).commands();
+            Check(moved_run.has_value() && settled_run.has_value() &&
+                      Access::SceneCamera(app) != camera_before &&
+                      moved_draws.size() == 2U && moved_draws[0U].object_to_clip != clip_before &&
+                      Access::ActiveOverlayDrawList(app).commands().empty() &&
+                      Access::HostGpuSnapshot(app).textures.resident_slots == gpu_active.textures.resident_slots &&
+                      Access::HostMeshSnapshot(app).resident_slots == 2U,
+                "locomotion updates textured scene camera and draw transforms with zero leaks and no overlay");
+        }
+
+        // Re-adopt another mounted level (ITALY, 3 materials) and confirm prior handles release.
+        omega::runtime::LaunchOptions italy_opts{};
+        italy_opts.data_root = root;
+        italy_opts.level_code = "ITALY";
+        auto italy_started = omega::runtime::StartContent(italy_opts);
+        Check(italy_started.has_value(), "second mounted level starts cleanly");
+        if (italy_started)
+        {
+            auto adopted = Access::AdoptLevelContent(app, std::move(*italy_started));
+            const auto gpu_italy = Access::HostGpuSnapshot(app);
+            const auto mesh_italy = Access::HostMeshSnapshot(app);
+            Check(adopted.has_value() && app.textured_level_scene_active() &&
+                      Access::LevelTextureCount(app) == 3U &&
+                      Access::TexturedDrawCount(app) == 3U &&
+                      mesh_italy.resident_slots == 3U &&
+                      gpu_italy.textures.resident_slots == gpu_active.textures.resident_slots + 1U,
+                "re-adopting another level releases prior textures/meshes and publishes the new textured scene");
+        }
+
+        const std::size_t expected_released_textures = Access::LevelTextureCount(app);
+        const std::size_t tex_before_release = Access::HostGpuSnapshot(app).textures.resident_slots;
+        Access::ReleaseDiagnosticScene(app);
+        const auto gpu_after = Access::HostGpuSnapshot(app);
+        const auto mesh_after = Access::HostMeshSnapshot(app);
+        Check(!app.textured_level_scene_active() &&
+                  mesh_after.resident_slots == 0U &&
+                  gpu_after.textures.resident_slots + expected_released_textures == tex_before_release,
+            "teardown releases 100% of uploaded meshes and textures with zero residual residency");
+    }
+
+    // Verify RetailRequired with the same mounted level still fails closed (after prior SDL teardown).
+    auto retail_started = omega::runtime::StartContent(opts);
+    auto retail_cfg = omega::runtime::ParseConfigText("");
+    if (retail_started && retail_cfg)
+    {
+        auto retail_created = Access::CreateNonSandbox(std::move(*retail_cfg), settings,
+            std::move(*retail_started), false,
+            omega::runtime::FrontEndPresentationMode::RetailRequired);
+        Check(retail_created.has_value(), "RetailRequired non-sandbox app creates cleanly");
+        if (retail_created)
+        {
+            auto retail_app = std::move(*retail_created);
+            constexpr omega::runtime::RenderTexturePoolConfig kDefaultTex{};
+            Check(!retail_app.textured_level_scene_active() &&
+                      Access::LevelTextureCount(retail_app) == 0U &&
+                      Access::HostGpuSnapshot(retail_app).textures.slot_capacity ==
+                          kDefaultTex.slot_capacity &&
+                      !retail_app.Run(1).has_value(),
+                "RetailRequired neither widens pools nor adopts diagnostic textured level scenes and remains fail-closed");
+            Access::ReleaseDiagnosticScene(retail_app);
+        }
+    }
+}
+
+void TestNonSandboxLargeMaterialBatching(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    // 80 distinct materials exceed the legacy 64-slot texture and mesh pool defaults.
+    constexpr std::size_t kMaterialCount = 80U;
+    const std::filesystem::path root = work_dir / "large_batch";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", kMaterialCount, true, false),
+        "80-material mounted directory fixture writes cleanly");
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && config.has_value(), "80-material content starts cleanly");
+    if (!started || !config)
+        return;
+
+    auto created = Access::CreateNonSandbox(std::move(*config), settings, std::move(*started));
+    Check(created.has_value(), "non-sandbox OmegaApp boots 80-material mounted level");
+    if (!created)
+        return;
+    auto app = std::move(*created);
+    const std::size_t tex_before_release = Access::HostGpuSnapshot(app).textures.resident_slots;
+    Check(app.textured_level_scene_active() &&
+              Access::LevelTextureCount(app) == kMaterialCount &&
+              Access::TexturedDrawCount(app) == kMaterialCount &&
+              Access::HostMeshSnapshot(app).resident_slots == kMaterialCount,
+        "non-sandbox textured level publishes >64 distinct material batches cleanly");
+    auto run1 = app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+    Check(run1.has_value() && run1->rendered_frames == 1 &&
+              Access::ActiveMeshDrawList(app).commands().size() == kMaterialCount,
+        "80-material textured level renders cleanly outside --3d-sandbox");
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+              Access::HostGpuSnapshot(app).textures.resident_slots + kMaterialCount ==
+                  tex_before_release,
+        "80-material teardown releases every texture and mesh handle");
+}
+
+void TestUntexturedFallbackAndTightPoolRollback(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    // Part A: Empty-VUM / unmatched textures fall back cleanly to untextured .COL.
+    {
+        const std::filesystem::path root = work_dir / "unmatched_vum";
+        Check(WriteMountedRootHeader(root) &&
+                  WriteMountedLevel(root, "MINSK", 2U, false, false),
+            "unmatched-texture mounted directory fixture writes cleanly");
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(opts);
+        auto config = omega::runtime::ParseConfigText("");
+        if (started && config)
+        {
+            auto created = Access::CreateNonSandbox(
+                std::move(*config), settings, std::move(*started));
+            Check(created.has_value(), "unmatched VUM level boots cleanly via .COL fallback");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_before = Access::HostGpuSnapshot(app);
+                Check(!app.textured_level_scene_active() &&
+                          Access::HasActorMesh(app) &&
+                          Access::LevelTextureCount(app) == 0U &&
+                          Access::TexturedDrawCount(app) == 0U &&
+                          Access::HostMeshSnapshot(app).resident_slots >= 2U,
+                    "unmatched VUM falls back cleanly to BuildGlobalSpatialDiagnosticScene (.COL)");
+                auto run1 = app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+                Check(run1.has_value() && run1->rendered_frames == 1,
+                    "unmatched VUM .COL fallback renders cleanly");
+                Access::ReleaseDiagnosticScene(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots ==
+                              gpu_before.textures.resident_slots,
+                    "unmatched VUM fallback teardown leaves zero leaked handles");
+            }
+        }
+    }
+
+    // Part B: Tight custom texture pool rejects partial upload and rolls back with zero leaks.
+    {
+        const std::filesystem::path root = work_dir / "tight_pool";
+        Check(WriteMountedRootHeader(root) &&
+                  WriteMountedLevel(root, "MINSK", 2U, true, false),
+            "tight-pool mounted directory fixture writes cleanly");
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "MINSK";
+        auto probe_started = omega::runtime::StartContent(opts);
+        auto probe_cfg = omega::runtime::ParseConfigText("");
+        std::size_t baseline_app_textures = 0U;
+        if (probe_started && probe_cfg)
+        {
+            // Measure baseline non-level texture count with an unmatched level or after release.
+            auto probe = Access::CreateNonSandbox(
+                std::move(*probe_cfg), settings, std::move(*probe_started));
+            if (probe)
+            {
+                Access::ReleaseDiagnosticScene(*probe);
+                baseline_app_textures = Access::HostGpuSnapshot(*probe).textures.resident_slots;
+            }
+        }
+        Check(baseline_app_textures > 0U, "baseline app texture residency measured");
+
+        auto started = omega::runtime::StartContent(opts);
+        auto config = omega::runtime::ParseConfigText("");
+        if (started && config && baseline_app_textures > 0U)
+        {
+            // Allow room for all baseline front-end textures plus ONLY ONE of the two level
+            // textures: texture #0 uploads, texture #1 fails, and rollback must release #0!
+            const omega::runtime::RenderTexturePoolConfig tight_pool{
+                .slot_capacity = baseline_app_textures + 1U,
+                .maximum_resident_logical_bytes = 64ULL * 1024ULL * 1024ULL,
+            };
+            auto created = Access::CreateNonSandbox(std::move(*config), settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                tight_pool);
+            Check(created.has_value(),
+                "tight custom texture pool falls back cleanly to .COL instead of failing startup");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto gpu_snap = Access::HostGpuSnapshot(app);
+                Check(!app.textured_level_scene_active() &&
+                          Access::HasActorMesh(app) &&
+                          Access::LevelTextureCount(app) == 0U &&
+                          gpu_snap.textures.slot_capacity == tight_pool.slot_capacity &&
+                          gpu_snap.textures.resident_slots == baseline_app_textures,
+                    "tight texture pool is preserved, rolls back partial texture #0 with zero leaks, and keeps .COL");
+                Access::ReleaseDiagnosticScene(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots ==
+                              baseline_app_textures,
+                    "tight-pool fallback teardown leaves zero residual mesh or texture handles");
+            }
+        }
+    }
+}
+
+void TestEmptyManifestLegacyContract(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "empty_manifest";
+    const std::vector<std::byte> tdx = MakeDirect24Tdx8x8(12U);
+    const std::array<HogMember, 1U> tex_members{HogMember{.name = "A.TDX", .payload = tdx}};
+    Check(WriteMountedRootHeader(root) &&
+              WriteFileBytes(root / "GAMEDATA/TEST/TEX.HOG", MakeHog(tex_members)) &&
+              WriteFileBytes(root / "GAMEDATA/TEST/UNUSED.HOG", MakeHog({})),
+        "empty-manifest directory fixture writes cleanly");
+
+    auto opened = omega::content::GameDataService::Open({.root = root});
+    auto config = omega::runtime::ParseConfigText("");
+    Check(opened.has_value() && config.has_value(), "empty-manifest game-data opens cleanly");
+    if (!opened || !config)
+        return;
+
+    omega::runtime::ContentStartupState state;
+    state.game_data.emplace(std::move(*opened));
+    omega::asset::LevelManifestIR manifest;
+    manifest.data_hog_source = omega::asset::SourceLocator{
+        .game_path = "GAMEDATA/TEST/UNUSED.HOG",
+        .hog_entries = {},
+    };
+    manifest.texture_sources = {omega::asset::SourceLocator{
+        .game_path = "GAMEDATA/TEST/TEX.HOG",
+        .hog_entries = {},
+    }};
+    auto store = omega::content::LevelTextureStore::Open(*state.game_data, manifest);
+    Check(store.has_value(), "empty-manifest texture store opens");
+    if (!store)
+        return;
+    state.level_texture_store.emplace(std::move(*store));
+    state.level_manifest.emplace(std::move(manifest));
+    state.level_content.emplace();
+    state.debug_image.emplace(omega::runtime::DebugImage{
+        .width = 2U,
+        .height = 2U,
+        .rgba8_pixels = std::vector<std::byte>(16U, std::byte{64U}),
+    });
+
+    auto created = Access::CreateNonSandbox(std::move(*config), settings, std::move(state));
+    Check(created.has_value(), "empty-manifest LevelContent non-sandbox app creates cleanly");
+    if (!created)
+        return;
+    auto app = std::move(*created);
+    const auto gpu = Access::HostGpuSnapshot(app);
+    const auto mesh = Access::HostMeshSnapshot(app);
+    const auto bindings = Access::InputBindingCounts(app);
+    constexpr omega::runtime::RenderTexturePoolConfig kDefaultTex{};
+    constexpr omega::runtime::RenderMeshPoolConfig kDefaultMesh{};
+    Check(!app.textured_level_scene_active() &&
+              gpu.textures.slot_capacity == kDefaultTex.slot_capacity &&
+              Access::AvailableTextureBytes(app) <=
+                  kDefaultTex.maximum_resident_logical_bytes &&
+              mesh.slot_capacity == kDefaultMesh.slot_capacity &&
+              bindings.first == 26U && bindings.second == 9U,
+        "empty-manifest LevelContent leaves default 64-slot pools, .COL path, and 26/9 bindings untouched");
+    Access::ReleaseDiagnosticScene(app);
+}
+} // namespace
+
+int main()
+{
+    TestLevelSceneFramingMath();
+
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-textured-level-scene-tests-" + std::to_string(stamp));
+    std::error_code ec;
+    std::filesystem::create_directories(work_dir, ec);
+    Check(!ec, "textured level scene test temp directory creates cleanly");
+    if (!ec)
+    {
+        const omega::runtime::RuntimeSettings settings{};
+        TestNonSandboxMultiTextureAndLocomotion(settings, work_dir);
+        TestNonSandboxLargeMaterialBatching(settings, work_dir);
+        TestUntexturedFallbackAndTightPoolRollback(settings, work_dir);
+        TestEmptyManifestLegacyContract(settings, work_dir);
+        std::filesystem::remove_all(work_dir, ec);
+        Check(!ec, "textured level scene test temp directory cleans up");
+    }
+
+    if (g_failures != 0)
+    {
+        std::cerr << g_failures << " omega_textured_level_scene_tests check(s) failed\n";
+        return 1;
+    }
+    return 0;
+}

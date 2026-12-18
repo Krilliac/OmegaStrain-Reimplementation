@@ -5,6 +5,7 @@
 #include "front_end.h"
 #include "level_audio_preview.h"
 #include "level_browser_view.h"
+#include "level_scene_framing.h"
 #include "mounted_camera_geometry.h"
 #include "native_persistence.h"
 #include "opening_movie_audio_clock.h"
@@ -386,6 +387,9 @@ public:
     // --3d-sandbox inspection and controls. Always inactive under RetailRequired
     // and whenever --3d-sandbox was not requested.
     [[nodiscard]] bool sandbox_3d_active() const noexcept;
+    // [game/main thread; no concurrent use] True while non-sandbox mounted level play
+    // publishes a textured VUM+TDX level scene (outside --3d-sandbox and --canonical-level-view).
+    [[nodiscard]] bool textured_level_scene_active() const noexcept;
     [[nodiscard]] std::optional<Sandbox3DSnapshot> sandbox_3d_snapshot() const noexcept;
     [[nodiscard]] std::expected<void, std::string> SetSandbox3DCameraMode(
         Sandbox3DCameraMode mode);
@@ -1133,6 +1137,16 @@ private:
         // the caller's frame.
         runtime::RenderMeshDrawList staged_draw_list_scratch;
         runtime::RenderDrawList overlay_draw_list;
+        // Non-sandbox mounted-level scene (BuildTexturedLevelScenePresentation). The
+        // environment draw list is the whole scene: there is no actor marker, no sandbox
+        // state and no overlay. The textures below are owned here and released with the scene.
+        bool textured_level_scene = false;
+        std::vector<runtime::RenderTextureHandle> level_texture_handles{};
+        LevelSceneBounds level_scene_bounds{};
+        simulation::Position3 level_scene_last_locomotion{};
+        std::uint32_t textured_draw_count = 0U;
+        std::uint32_t level_mip_texture_count = 0U;
+        std::uint32_t level_fallback_batch_count = 0U;
         // Heap-owned command scratch pre-sized in BuildDiagnosticScenePresentation
         // so canonical camera/actor draw-list rebuilds avoid 60+ KB stack frames
         // and stay allocation-free in steady state.
@@ -1231,6 +1245,17 @@ private:
     // [game/main/render thread, startup] Validates the complete scene-to-command projection before
     // publishing any app-owned presentation. Every successfully uploaded prefix is released if a
     // later upload or draw-list validation fails.
+    struct LoadedLevelSandboxAssets;
+
+    // [game/main/render thread, startup] Uploads the mounted level's matched VUM batches and
+    // textures (the same assets the 3D sandbox shows) as a plain scene, with a camera framed
+    // from the batch bounds. Returns a null presentation when the level has no textured batches
+    // (the caller then keeps the untextured .COL scene). Every uploaded texture and mesh is
+    // released when any later step fails.
+    [[nodiscard]] static std::expected<std::unique_ptr<DiagnosticScenePresentation>,
+        std::string>
+    BuildTexturedLevelScenePresentation(
+        SdlGpuHost& host, const LoadedLevelSandboxAssets& assets, runtime::LogService* log);
     [[nodiscard]] static std::expected<std::unique_ptr<DiagnosticScenePresentation>,
         std::string>
     BuildDiagnosticScenePresentation(
@@ -1269,7 +1294,11 @@ private:
         runtime::LogService* log,
         const asset::CookedAssetPackage* cooked_package = nullptr,
         const asset::LevelContentIR* level_content = nullptr,
-        bool preview_audio = false);
+        bool preview_audio = false, bool visual_only = false);
+    // [game/main/render thread] Replaces the untextured .COL scene with the textured one
+    // when the adopted level has textured batches. False (and nothing published) when it
+    // does not or when any step fails; failure leaves no uploaded handle behind.
+    [[nodiscard]] bool TryAdoptTexturedLevelScene() noexcept;
     [[nodiscard]] static std::unique_ptr<LoadedLevelSandboxAssets>
     BuildLoadedLevelSandboxAssets(
         const runtime::ContentStartupState* content,

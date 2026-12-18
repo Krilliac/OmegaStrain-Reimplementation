@@ -3311,6 +3311,126 @@ void AdoptLevelAudioIndex(std::optional<content::LevelAudioIndex>& dest,
         preview.SetCount(0U);
     }
 }
+
+// Releases every texture still listed in `handles` unless dismissed. Ownership moves out by
+// clearing the vector, so a guard that outlives the transfer releases nothing.
+class LevelTextureRollbackGuard final
+{
+public:
+    LevelTextureRollbackGuard(
+        SdlGpuHost& host, std::vector<runtime::RenderTextureHandle>& handles) noexcept
+        : host_(&host), handles_(&handles)
+    {
+    }
+    LevelTextureRollbackGuard(const LevelTextureRollbackGuard&) = delete;
+    LevelTextureRollbackGuard& operator=(const LevelTextureRollbackGuard&) = delete;
+
+    ~LevelTextureRollbackGuard() noexcept
+    {
+        if (!active_)
+            return;
+        while (!handles_->empty())
+        {
+            const runtime::RenderTextureHandle handle = handles_->back();
+            handles_->pop_back();
+            try
+            {
+                static_cast<void>(host_->ReleaseTexture(handle));
+            }
+            catch (...)
+            {
+                // The host stays authoritative and retries any surviving backend resource.
+            }
+        }
+    }
+
+    void Dismiss() noexcept { active_ = false; }
+
+private:
+    SdlGpuHost* host_ = nullptr;
+    std::vector<runtime::RenderTextureHandle>* handles_ = nullptr;
+    bool active_ = true;
+};
+
+// Counters for one ordered texture upload. `error` is set when the upload stopped before
+// `limit`; the surface that failed is then `handles.size()`.
+struct LevelTextureUpload
+{
+    std::uint32_t mip_textures = 0U;
+    std::uint32_t mip_levels = 0U;
+    std::uint32_t mip_omitted = 0U;
+    std::uint64_t mip_logical_bytes = 0U;
+    std::optional<std::string> error;
+};
+
+// The one level-texture upload shared by the 3D sandbox and the plain mounted-level scene.
+// Uploads surfaces [0, limit) in order, appending one handle per success (slot == surface
+// ordinal), and stops at the first rejected base. Lower levels never crowd out a later base:
+// each surface may only use the bytes left after reserving every remaining base. A backend that
+// rejects the larger allocation keeps the base drawable. Reserves before the first upload, so
+// a bad_alloc leaves `handles` empty; any later throw leaves the guarded handles listed.
+[[nodiscard]] LevelTextureUpload UploadLevelTextures(SdlGpuHost& host,
+    const std::vector<SandboxSurface>& surfaces, const std::size_t limit,
+    std::vector<runtime::RenderTextureHandle>& handles)
+{
+    LevelTextureUpload stats;
+    handles.reserve(limit);
+    auto spare_bytes = host.AvailableTextureBytes();
+    for (std::size_t i = 0U; i < limit; ++i)
+    {
+        const auto& surface = surfaces[i];
+        spare_bytes -= std::min<std::uint64_t>(spare_bytes, surface.base.rgba8_pixels.size());
+        stats.mip_omitted += static_cast<std::uint32_t>(surface.lower.size());
+    }
+    for (std::size_t i = 0U; i < limit; ++i)
+    {
+        const auto& surface = surfaces[i];
+        const auto& base = surface.base;
+        std::array<runtime::Rgba8TextureMipView, runtime::kMaximumRenderTextureMipCount - 1U>
+            lower{};
+        std::size_t count = 0U;
+        std::uint64_t bytes = 0U;
+        for (const auto& image : surface.lower)
+        {
+            if (count == lower.size() || image.rgba8_pixels.size() > spare_bytes - bytes)
+                break;
+            lower[count++] = {image.width, image.height,
+                std::as_bytes(std::span(image.rgba8_pixels))};
+            bytes += image.rgba8_pixels.size();
+        }
+        runtime::Rgba8TextureUploadView upload{
+            .width = base.width,
+            .height = base.height,
+            .pixels = std::as_bytes(std::span(base.rgba8_pixels)),
+            .lower_levels = std::span(lower).first(count),
+        };
+        auto uploaded = host.UploadRgba8Texture(upload);
+        if (!uploaded && count != 0U)
+        {
+            // A backend can reject the larger allocation. The failed reservation has rolled
+            // back, so keep the base drawable.
+            upload.lower_levels = {};
+            uploaded = host.UploadRgba8Texture(upload);
+            count = 0U;
+            bytes = 0U;
+        }
+        if (!uploaded)
+        {
+            stats.error = std::move(uploaded.error());
+            break;
+        }
+        handles.push_back(*uploaded);
+        if (count != 0U)
+        {
+            spare_bytes -= bytes;
+            ++stats.mip_textures;
+            stats.mip_levels += static_cast<std::uint32_t>(count);
+            stats.mip_logical_bytes += bytes;
+            stats.mip_omitted -= static_cast<std::uint32_t>(count);
+        }
+    }
+    return stats;
+}
 } // namespace
 
 struct OmegaApp::LoadedLevelSandboxAssets
@@ -3362,7 +3482,8 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
     const runtime::CookedSandboxScene* const cooked_scene,
     runtime::LogService* const log,
     const asset::CookedAssetPackage* const cooked_package,
-    const asset::LevelContentIR* const level_content, const bool preview_audio)
+    const asset::LevelContentIR* const level_content, const bool preview_audio,
+    const bool visual_only)
 {
     try
     {
@@ -3379,7 +3500,11 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
             if (!level_code.empty())
             {
                 result->active_level_code.assign(level_code);
-                if (auto audio = game_data->LoadLevelAudioCues(level_code))
+                if (visual_only)
+                {
+                    // The textured level scene needs neither audio cues nor spawns.
+                }
+                else if (auto audio = game_data->LoadLevelAudioCues(level_code))
                 {
                     result->mounted_audio_examined = audio->examined;
                     result->mounted_audio_decoded = audio->decoded;
@@ -3404,29 +3529,32 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                     IndexLevelAudioForInspector(*game_data, level_code, result->audio_index,
                         result->mounted_audio_truncated, result->mounted_audio_read_failed);
                 }
-                if (auto pop = game_data->LoadLevelGameObjects(level_code))
+                if (!visual_only)
                 {
-                    result->provisional_pop_npc_spawn_count =
-                        static_cast<std::uint32_t>(pop->npc_spawns.size());
-                    result->provisional_pop_nav_node_count =
-                        static_cast<std::uint32_t>(pop->nav_nodes.size());
-                    constexpr std::size_t kMaxRetainedPopNpcSpawns = 128U;
-                    constexpr std::size_t kMaxRetainedPopNavNodes = 2048U;
-                    const std::size_t retain_npcs = std::min(
-                        pop->npc_spawns.size(), kMaxRetainedPopNpcSpawns);
-                    result->provisional_pop_npc_spawns.reserve(retain_npcs);
-                    for (std::size_t i = 0U; i < retain_npcs; ++i)
+                    if (auto pop = game_data->LoadLevelGameObjects(level_code))
                     {
-                        result->provisional_pop_npc_spawns.push_back(
-                            std::move(pop->npc_spawns[i]));
-                    }
-                    const std::size_t retain_navs = std::min(
-                        pop->nav_nodes.size(), kMaxRetainedPopNavNodes);
-                    result->provisional_pop_nav_nodes.reserve(retain_navs);
-                    for (std::size_t i = 0U; i < retain_navs; ++i)
-                    {
-                        result->provisional_pop_nav_nodes.push_back(
-                            std::move(pop->nav_nodes[i]));
+                        result->provisional_pop_npc_spawn_count =
+                            static_cast<std::uint32_t>(pop->npc_spawns.size());
+                        result->provisional_pop_nav_node_count =
+                            static_cast<std::uint32_t>(pop->nav_nodes.size());
+                        constexpr std::size_t kMaxRetainedPopNpcSpawns = 128U;
+                        constexpr std::size_t kMaxRetainedPopNavNodes = 2048U;
+                        const std::size_t retain_npcs = std::min(
+                            pop->npc_spawns.size(), kMaxRetainedPopNpcSpawns);
+                        result->provisional_pop_npc_spawns.reserve(retain_npcs);
+                        for (std::size_t i = 0U; i < retain_npcs; ++i)
+                        {
+                            result->provisional_pop_npc_spawns.push_back(
+                                std::move(pop->npc_spawns[i]));
+                        }
+                        const std::size_t retain_navs = std::min(
+                            pop->nav_nodes.size(), kMaxRetainedPopNavNodes);
+                        result->provisional_pop_nav_nodes.reserve(retain_navs);
+                        for (std::size_t i = 0U; i < retain_navs; ++i)
+                        {
+                            result->provisional_pop_nav_nodes.push_back(
+                                std::move(pop->nav_nodes[i]));
+                        }
                     }
                 }
             }
@@ -4017,6 +4145,177 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
             : nullptr;
     return BuildLoadedLevelSandboxAssetsFromParts(
         game_data, manifest, tex_store, cooked_scene, log, cooked_package, level_content, preview_audio);
+}
+
+std::expected<std::unique_ptr<OmegaApp::DiagnosticScenePresentation>, std::string>
+OmegaApp::BuildTexturedLevelScenePresentation(
+    SdlGpuHost& host, const LoadedLevelSandboxAssets& assets, runtime::LogService* const log)
+{
+    if (assets.vum_render_batches.empty() || assets.environment_textures.empty())
+    {
+        return std::expected<std::unique_ptr<DiagnosticScenePresentation>, std::string>{
+            std::in_place, nullptr};
+    }
+    if (assets.vum_render_batches.size() > runtime::kMaximumRenderMeshDrawsPerFrame)
+    {
+        return std::unexpected(
+            std::string{"textured level scene exceeds renderer command capacity"});
+    }
+
+    // Validate every batch and compute finite world bounds before touching GPU state.
+    LevelSceneBounds bounds;
+    for (const LoadedLevelSandboxAssets::BatchedVisualMesh& batch : assets.vum_render_batches)
+    {
+        if (batch.positions.empty() || batch.indices.empty() ||
+            batch.uvs.size() != batch.positions.size() ||
+            (!batch.vertex_colors.empty() &&
+                batch.vertex_colors.size() != batch.positions.size()))
+        {
+            return std::unexpected(
+                std::string{"textured level scene batch geometry is invalid"});
+        }
+        if (!bounds.Include(batch.positions))
+        {
+            return std::unexpected(
+                std::string{"textured level scene batch contains non-finite vertex"});
+        }
+    }
+    const auto camera = FrameLevelSceneCamera(bounds);
+    if (!camera)
+    {
+        return std::unexpected(
+            std::string{"textured level scene camera framing failed"});
+    }
+    const auto object_to_clip = runtime::ComposeObjectToClip(
+        *camera, asset::kIdentityMatrix4x4IR);
+    if (!object_to_clip)
+    {
+        return std::unexpected(
+            std::string{"textured level scene transform is non-finite"});
+    }
+
+    std::unique_ptr<DiagnosticScenePresentation> presentation{
+        new (std::nothrow) DiagnosticScenePresentation{}};
+    if (!presentation)
+    {
+        return std::unexpected(
+            std::string{"textured level scene presentation allocation failed"});
+    }
+    presentation->camera = *camera;
+    presentation->level_scene_bounds = bounds;
+    presentation->level_scene_last_locomotion = {};
+
+    DiagnosticSceneRollbackGuard mesh_rollback(
+        host, presentation->mesh_handles, presentation->mesh_count);
+    LevelTextureRollbackGuard texture_rollback(
+        host, presentation->level_texture_handles);
+
+    const std::size_t texture_limit = std::min<std::size_t>(
+        assets.environment_textures.size(), Sandbox3DState::kMaximumSandboxLevelTextures);
+    LevelTextureUpload tex_upload;
+    try
+    {
+        tex_upload = UploadLevelTextures(
+            host, assets.environment_textures, texture_limit,
+            presentation->level_texture_handles);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string{"textured level scene texture table allocation failed"});
+    }
+    if (tex_upload.error || presentation->level_texture_handles.empty())
+    {
+        return std::unexpected("textured level scene texture upload failed: " +
+            (tex_upload.error ? *tex_upload.error : std::string{"no textures uploaded"}));
+    }
+
+    const std::size_t uploaded_tex_count = presentation->level_texture_handles.size();
+    try
+    {
+        presentation->draw_command_scratch.reserve(assets.vum_render_batches.size());
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            std::string{"textured level scene draw-command scratch allocation failed"});
+    }
+
+    std::uint32_t textured_draws = 0U;
+    std::uint32_t fallback_batches = 0U;
+    for (const LoadedLevelSandboxAssets::BatchedVisualMesh& batch : assets.vum_render_batches)
+    {
+        const bool mapped = batch.texture_slot < uploaded_tex_count;
+        const auto lighting = mapped && !batch.vertex_colors.empty()
+            ? TexturedMeshLighting::VertexOnly
+            : TexturedMeshLighting::Directional;
+        auto uploaded = host.UploadRenderMesh(runtime::RenderMeshUploadView{
+            .positions = batch.positions,
+            .triangle_indices = batch.indices,
+            .uvs = mapped ? std::span<const std::array<float, 2>>{batch.uvs}
+                          : std::span<const std::array<float, 2>>{},
+            .vertex_colors = batch.vertex_colors,
+        }, lighting);
+        if (!uploaded)
+        {
+            return std::unexpected(
+                "textured level scene mesh upload failed: " + uploaded.error());
+        }
+        presentation->mesh_handles[presentation->mesh_count++] = *uploaded;
+        if (mapped)
+            ++textured_draws;
+        else
+            ++fallback_batches;
+        presentation->draw_command_scratch.push_back(runtime::RenderMeshDrawCommand{
+            .mesh = *uploaded,
+            .object_to_clip = *object_to_clip,
+            .color = kSandboxLevelMeshColor,
+            .raster_mode = runtime::RenderMeshRasterMode::Fill,
+            .texture = mapped ? presentation->level_texture_handles[batch.texture_slot]
+                              : runtime::RenderTextureHandle{},
+        });
+    }
+    if (textured_draws == 0U)
+    {
+        return std::unexpected(
+            std::string{"textured level scene produced no textured draws"});
+    }
+
+    auto created_env = AssignValidatedRenderMeshDrawList(
+        presentation->environment_draw_list, presentation->draw_command_scratch,
+        "textured level scene draw-list creation failed: ");
+    if (!created_env)
+        return std::unexpected(std::move(created_env.error()));
+    auto created_draw = AssignValidatedRenderMeshDrawList(
+        presentation->draw_list, presentation->draw_command_scratch,
+        "textured level scene draw-list creation failed: ");
+    if (!created_draw)
+        return std::unexpected(std::move(created_draw.error()));
+
+    presentation->environment_command_count = presentation->draw_command_scratch.size();
+    presentation->textured_level_scene = true;
+    presentation->textured_draw_count = textured_draws;
+    presentation->level_mip_texture_count = tex_upload.mip_textures;
+    presentation->level_fallback_batch_count = fallback_batches;
+    presentation->overlay_draw_list = {};
+
+    if (log != nullptr)
+    {
+        log->Info("level_scene",
+            "mounted textured level scene ready: level=" +
+                (assets.active_level_code.empty() ? std::string{"unknown"}
+                                                  : assets.active_level_code) +
+                " textures=" + std::to_string(uploaded_tex_count) +
+                " mip_textures=" + std::to_string(tex_upload.mip_textures) +
+                " draws=" + std::to_string(presentation->environment_command_count) +
+                " textured_draws=" + std::to_string(textured_draws) +
+                " fallback_batches=" + std::to_string(fallback_batches));
+    }
+
+    texture_rollback.Dismiss();
+    mesh_rollback.Dismiss();
+    return std::expected<std::unique_ptr<DiagnosticScenePresentation>, std::string>{
+        std::in_place, std::move(presentation)};
 }
 
 float OmegaApp::EffectiveSandboxFollowDistance(
@@ -4766,81 +5065,43 @@ OmegaApp::BuildSandbox3DScenePresentation(
             const auto& surfaces = loaded_assets->environment_textures;
             const std::size_t limit = std::min<std::size_t>(
                 surfaces.size(), Sandbox3DState::kMaximumSandboxLevelTextures);
-            // Optional levels must never crowd out a later base in this load.
-            // No other texture is reserved between this preflight and the loop.
-            auto spare_bytes = host.AvailableTextureBytes();
-            for (std::size_t i = 0U; i < limit; ++i)
+            std::vector<runtime::RenderTextureHandle> uploaded_handles;
+            LevelTextureRollbackGuard upload_guard(host, uploaded_handles);
+            try
             {
-                const auto& surface = surfaces[i];
-                spare_bytes -= std::min<std::uint64_t>(spare_bytes,
-                    surface.base.rgba8_pixels.size());
-                sandbox.mip_omitted_count += static_cast<std::uint32_t>(surface.lower.size());
-            }
-            for (std::size_t i = 0U; i < limit; ++i)
-            {
-                const auto& surface = surfaces[i];
-                const auto& base = surface.base;
-                std::array<runtime::Rgba8TextureMipView,
-                    runtime::kMaximumRenderTextureMipCount - 1U> lower{};
-                std::size_t count = 0U;
-                std::uint64_t bytes = 0U;
-                for (const auto& image : surface.lower)
+                const LevelTextureUpload upload =
+                    UploadLevelTextures(host, surfaces, limit, uploaded_handles);
+                if (!uploaded_handles.empty())
                 {
-                    if (count == lower.size() || image.rgba8_pixels.size() > spare_bytes - bytes)
-                        break;
-                    lower[count++] = {image.width, image.height,
-                        std::as_bytes(std::span(image.rgba8_pixels))};
-                    bytes += image.rgba8_pixels.size();
-                }
-                runtime::Rgba8TextureUploadView upload{
-                    .width = base.width,
-                    .height = base.height,
-                    .pixels = std::as_bytes(std::span(base.rgba8_pixels)),
-                    .lower_levels = std::span(lower).first(count),
-                };
-                auto uploaded = host.UploadRgba8Texture(upload);
-                if (!uploaded && count != 0U)
-                {
-                    // A backend can reject the larger allocation. The failed
-                    // reservation has rolled back, so keep the base drawable.
-                    upload.lower_levels = {};
-                    uploaded = host.UploadRgba8Texture(upload);
-                    count = 0U;
-                    bytes = 0U;
-                }
-                if (!uploaded)
-                {
-                    if (log != nullptr)
-                    {
-                        log->Info("sandbox_3d", i == 0U
-                            ? "loaded level texture upload fell back to procedural checker: " +
-                                uploaded.error()
-                            : "extra loaded level texture upload stopped at slot " +
-                                std::to_string(i) + ": " + uploaded.error());
-                    }
-                    break;
-                }
-                if (i == 0U)
-                {
-                    sandbox.environment_texture_handle = *uploaded;
+                    sandbox.environment_texture_handle = uploaded_handles.front();
                     sandbox.uses_loaded_level_texture = true;
-                    sandbox.loaded_level_texture_width = base.width;
-                    sandbox.loaded_level_texture_height = base.height;
+                    sandbox.loaded_level_texture_width = surfaces.front().base.width;
+                    sandbox.loaded_level_texture_height = surfaces.front().base.height;
+                    for (std::size_t i = 1U; i < uploaded_handles.size(); ++i)
+                    {
+                        sandbox.extra_environment_texture_handles
+                            [sandbox.extra_environment_texture_count++] = uploaded_handles[i];
+                    }
+                    sandbox.loaded_level_texture_count =
+                        static_cast<std::uint32_t>(uploaded_handles.size());
                 }
-                else
+                upload_guard.Dismiss();
+                sandbox.mip_texture_count = upload.mip_textures;
+                sandbox.mip_level_count = upload.mip_levels;
+                sandbox.mip_logical_bytes = upload.mip_logical_bytes;
+                sandbox.mip_omitted_count = upload.mip_omitted;
+                if (upload.error && log != nullptr)
                 {
-                    sandbox.extra_environment_texture_handles
-                        [sandbox.extra_environment_texture_count++] = *uploaded;
+                    log->Info("sandbox_3d", uploaded_handles.empty()
+                        ? "loaded level texture upload fell back to procedural checker: " +
+                            *upload.error
+                        : "extra loaded level texture upload stopped at slot " +
+                            std::to_string(uploaded_handles.size()) + ": " + *upload.error);
                 }
-                ++sandbox.loaded_level_texture_count;
-                if (count != 0U)
-                {
-                    spare_bytes -= bytes;
-                    ++sandbox.mip_texture_count;
-                    sandbox.mip_level_count += static_cast<std::uint32_t>(count);
-                    sandbox.mip_logical_bytes += bytes;
-                    sandbox.mip_omitted_count -= static_cast<std::uint32_t>(count);
-                }
+            }
+            catch (const std::bad_alloc&)
+            {
+                // upload_guard releases any partial uploads; fall back to procedural checker.
             }
         }
         if (!sandbox.environment_texture_handle.valid())
@@ -7250,11 +7511,17 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                 runtime::FrontEndPresentationMode::DeveloperDiagnostics
             ? SdlGpuWindowIdentity::DeveloperDiagnostics
             : SdlGpuWindowIdentity::NativeRuntime;
+    const bool widen_for_mounted_textured_level =
+        presentation_mode == runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
+        !sandbox_3d && !canonical_level_view &&
+        content_owner->level_content.has_value() &&
+        content_owner->level_manifest.has_value() &&
+        !content_owner->level_manifest->terrain_cells.empty();
     const runtime::RenderMeshPoolConfig effective_mesh_config = [&]() {
         if (mesh_config)
             return *mesh_config;
         runtime::RenderMeshPoolConfig defaults{};
-        if (canonical_level_view || sandbox_3d)
+        if (canonical_level_view || sandbox_3d || widen_for_mounted_textured_level)
         {
             // Keep room for both the resident page/scene and the candidate
             // page/reload before the prior generation is released.
@@ -7264,7 +7531,7 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
     }();
     const runtime::RenderTexturePoolConfig effective_texture_config = [&]() {
         constexpr runtime::RenderTexturePoolConfig kDefaultTextureConfig{};
-        if (sandbox_3d &&
+        if ((sandbox_3d || widen_for_mounted_textured_level) &&
             texture_config.slot_capacity == kDefaultTextureConfig.slot_capacity &&
             texture_config.maximum_resident_logical_bytes ==
                 kDefaultTextureConfig.maximum_resident_logical_bytes)
@@ -8340,6 +8607,39 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
             "3D sandbox environment texture");
     }
     presentation->sandbox.reset();
+    while (!presentation->level_texture_handles.empty())
+    {
+        const runtime::RenderTextureHandle handle = presentation->level_texture_handles.back();
+        presentation->level_texture_handles.pop_back();
+        if (host_ == nullptr || !handle.valid())
+            continue;
+        bool release_failed = false;
+        try
+        {
+            release_failed = !host_->ReleaseTexture(handle);
+        }
+        catch (...)
+        {
+            release_failed = true;
+        }
+        if (release_failed && log_ != nullptr)
+        {
+            try
+            {
+                log_->Warning("shutdown",
+                    "mounted level texture release failed; SDL/GPU host cleanup will retry");
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+    presentation->textured_level_scene = false;
+    presentation->level_scene_bounds = {};
+    presentation->level_scene_last_locomotion = {};
+    presentation->textured_draw_count = 0U;
+    presentation->level_mip_texture_count = 0U;
+    presentation->level_fallback_batch_count = 0U;
     presentation->environment_command_count = 0U;
     presentation->actor_mesh_handle = {};
     presentation->camera = {};
@@ -8638,6 +8938,9 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
     }
 
     if (!content_->level_content)
+        return {};
+
+    if (!canonical_level_viewer_enabled_ && TryAdoptTexturedLevelScene())
         return {};
 
     if (next_canonical_viewer)
@@ -9184,7 +9487,8 @@ std::expected<void, std::string> OmegaApp::PrepareRunStart(
     }
     if (diagnostic_scene_presentation_ == nullptr ||
         diagnostic_scene_presentation_->draw_list.empty() ||
-        !diagnostic_scene_presentation_->actor_mesh_handle.valid())
+        (!diagnostic_scene_presentation_->textured_level_scene &&
+         !diagnostic_scene_presentation_->actor_mesh_handle.valid()))
     {
         return std::unexpected(std::string{
             "diagnostic play launch failed: project-scene-unavailable"});
@@ -12581,6 +12885,62 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
             return std::unexpected(std::move(refreshed_sandbox.error()));
     }
     else if (diagnostic_scene_presentation_ &&
+             diagnostic_scene_presentation_->textured_level_scene &&
+             !diagnostic_scene_presentation_->draw_list.empty())
+    {
+        if (*position != diagnostic_scene_presentation_->level_scene_last_locomotion)
+        {
+            const float orbit_yaw = static_cast<float>(
+                std::clamp(position->x, std::int64_t{-256}, std::int64_t{256})) * 0.05F;
+            const float distance_scale = std::clamp(
+                1.0F - static_cast<float>(position->z) * 0.02F, 0.35F, 2.0F);
+            const auto updated_camera = FrameLevelSceneCamera(
+                diagnostic_scene_presentation_->level_scene_bounds,
+                kLevelSceneAspectRatio, orbit_yaw, distance_scale);
+            const auto updated_clip = updated_camera
+                ? runtime::ComposeObjectToClip(
+                      *updated_camera, asset::kIdentityMatrix4x4IR)
+                : std::unexpected(runtime::SceneTransformError::NonFiniteInput);
+            if (!updated_camera || !updated_clip)
+            {
+                return std::unexpected(
+                    std::string{"textured level scene transform is non-finite"});
+            }
+            const std::span<const runtime::RenderMeshDrawCommand> existing_commands =
+                diagnostic_scene_presentation_->environment_draw_list.commands();
+            auto& mesh_commands = diagnostic_scene_presentation_->draw_command_scratch;
+            mesh_commands.clear();
+            if (mesh_commands.capacity() < existing_commands.size())
+            {
+                try
+                {
+                    mesh_commands.reserve(existing_commands.size());
+                }
+                catch (const std::bad_alloc&)
+                {
+                    return std::unexpected(
+                        std::string{"textured level scene draw-list allocation failed"});
+                }
+            }
+            for (runtime::RenderMeshDrawCommand command : existing_commands)
+            {
+                command.object_to_clip = *updated_clip;
+                mesh_commands.push_back(command);
+            }
+            auto updated_draw_list = AssignValidatedRenderMeshDrawList(
+                diagnostic_scene_presentation_->staged_draw_list_scratch, mesh_commands,
+                "textured level scene draw-list update failed: ");
+            if (!updated_draw_list)
+            {
+                return std::unexpected(std::move(updated_draw_list.error()));
+            }
+            diagnostic_scene_presentation_->camera = *updated_camera;
+            diagnostic_scene_presentation_->level_scene_last_locomotion = *position;
+            diagnostic_scene_presentation_->draw_list =
+                diagnostic_scene_presentation_->staged_draw_list_scratch;
+        }
+    }
+    else if (diagnostic_scene_presentation_ &&
              !diagnostic_scene_presentation_->draw_list.empty())
     {
         const std::span<const runtime::RenderMeshDrawCommand> environment_commands =
@@ -12646,6 +13006,11 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
             // and suppress legacy 2D DiagnosticPlay magenta markers.
             diagnostic_scene_presentation_->overlay_draw_list =
                 canonical_viewer_hud_draw_list_;
+        }
+        else if (diagnostic_scene_presentation_->textured_level_scene)
+        {
+            // Keep the textured mounted-level scene clean of legacy 2D magenta markers.
+            diagnostic_scene_presentation_->overlay_draw_list = {};
         }
         else
         {
@@ -12765,7 +13130,8 @@ runtime::RenderClearColorRgba8 OmegaApp::CurrentRenderClearColor() const noexcep
 {
     if (!RetailPreviewActive() &&
         front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
-        (sandbox_3d_active() || canonical_level_viewer_active()))
+        (sandbox_3d_active() || canonical_level_viewer_active() ||
+         textured_level_scene_active()))
     {
         return kTactical3DClearColor;
     }
@@ -12828,6 +13194,65 @@ OmegaApp::diagnostic_actor_position() const noexcept
 FrontEndState OmegaApp::front_end_state() const noexcept
 {
     return front_end_state_;
+}
+
+bool OmegaApp::textured_level_scene_active() const noexcept
+{
+    return presentation_mode_ == runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
+           !sandbox_3d_enabled_ && !canonical_level_viewer_enabled_ &&
+           diagnostic_scene_presentation_ != nullptr &&
+           diagnostic_scene_presentation_->textured_level_scene &&
+           !diagnostic_scene_presentation_->draw_list.empty();
+}
+
+bool OmegaApp::TryAdoptTexturedLevelScene() noexcept
+{
+    if (presentation_mode_ != runtime::FrontEndPresentationMode::DeveloperDiagnostics ||
+        sandbox_3d_enabled_ || canonical_level_viewer_enabled_ ||
+        host_ == nullptr || content_ == nullptr ||
+        !content_->game_data.has_value() ||
+        !content_->level_manifest.has_value() ||
+        !content_->level_content.has_value() ||
+        content_->level_manifest->terrain_cells.empty())
+    {
+        return false;
+    }
+    try
+    {
+        const content::LevelTextureStore* const tex_store =
+            content_->level_texture_store.has_value()
+                ? &*content_->level_texture_store
+                : nullptr;
+        auto loaded_assets = BuildLoadedLevelSandboxAssetsFromParts(
+            &*content_->game_data, &*content_->level_manifest, tex_store,
+            nullptr, log_.get(), nullptr, &*content_->level_content,
+            /*preview_audio=*/false, /*visual_only=*/true);
+        if (!loaded_assets || loaded_assets->vum_render_batches.empty() ||
+            loaded_assets->environment_textures.empty())
+        {
+            return false;
+        }
+        auto textured = BuildTexturedLevelScenePresentation(
+            *host_, *loaded_assets, log_.get());
+        if (!textured)
+        {
+            if (log_ != nullptr)
+            {
+                log_->Info("level_scene",
+                    "textured level scene unavailable; using untextured spatial fallback: " +
+                        textured.error());
+            }
+            return false;
+        }
+        if (*textured == nullptr)
+            return false;
+        diagnostic_scene_presentation_ = std::move(*textured);
+        return true;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return false;
+    }
 }
 
 bool OmegaApp::canonical_level_viewer_active() const noexcept

@@ -4221,6 +4221,29 @@ if(BUILD_TESTING)
             )
         endif()
 
+        add_executable(omega_textured_level_scene_tests
+            native/tests/omega_textured_level_scene_tests.cpp
+        )
+        target_link_libraries(omega_textured_level_scene_tests PRIVATE omega_app_host)
+        if(MSVC)
+            target_compile_options(omega_textured_level_scene_tests PRIVATE
+                /W4
+                /WX
+                /permissive-
+                /Zc:__cplusplus
+                /Zc:preprocessor
+                /utf-8
+            )
+        else()
+            target_compile_options(omega_textured_level_scene_tests PRIVATE
+                -Wall
+                -Wextra
+                -Wpedantic
+                -Werror
+                -Wno-missing-field-initializers
+            )
+        endif()
+
         add_executable(omega_app_opening_movie_smoke
             native/tests/omega_app_opening_movie_smoke.cpp
         )
@@ -4314,6 +4337,15 @@ if(BUILD_TESTING)
                 omega_3d_sandbox_app_tests_material_limits PROPERTIES
                 ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
                 TIMEOUT 120
+                RUN_SERIAL TRUE
+                LABELS "gpu;integration"
+            )
+
+            add_test(NAME omega_textured_level_scene_tests
+                COMMAND omega_textured_level_scene_tests)
+            set_tests_properties(omega_textured_level_scene_tests PROPERTIES
+                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+                TIMEOUT 60
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
             )
