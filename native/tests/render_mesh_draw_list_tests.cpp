@@ -257,6 +257,11 @@ void CheckCutoutFade()
 
 void CheckCapacityOwnershipAndZeroTail()
 {
+    constexpr RenderMeshDrawCommand kZeroInactiveCommand = []() constexpr noexcept {
+        RenderMeshDrawCommand cmd{};
+        cmd.fog_enabled = false;
+        return cmd;
+    }();
     {
         auto empty = std::make_unique<RenderMeshDrawList>();
         Check(empty->empty() && empty->size() == 0U && empty->commands().empty(),
@@ -264,7 +269,7 @@ void CheckCapacityOwnershipAndZeroTail()
         const auto& empty_storage =
             omega::runtime::detail::RenderMeshDrawListTestAccess::Storage(*empty);
         for (const RenderMeshDrawCommand& command : empty_storage)
-            Check(command == RenderMeshDrawCommand{}, "default inactive commands are zero values");
+            Check(command == kZeroInactiveCommand, "default inactive commands are zero values");
         for (const std::byte byte : std::as_bytes(std::span{empty_storage}))
             Check(byte == std::byte{0}, "default inactive command bytes are zero");
     }
@@ -315,7 +320,7 @@ void CheckCapacityOwnershipAndZeroTail()
                 omega::runtime::detail::RenderMeshDrawListTestAccess::Storage(**created);
             const auto tail = std::span{storage}.subspan((*created)->size());
             for (const RenderMeshDrawCommand& command : tail)
-                Check(command == RenderMeshDrawCommand{}, "inactive tail commands remain zero values");
+                Check(command == kZeroInactiveCommand, "inactive tail commands remain zero values");
             for (const std::byte byte : std::as_bytes(tail))
                 Check(byte == std::byte{0}, "inactive tail bytes remain zero");
         }
@@ -516,8 +521,9 @@ int main()
         static_assert(sizeof(RenderMeshBlendMode) == 1U);
         static_assert(sizeof(RenderMeshAddressMode) == 1U);
         Check(RenderMeshDrawCommand{}.blend_mode == RenderMeshBlendMode::OpaqueCutout &&
-                  RenderMeshDrawCommand{}.address_mode == RenderMeshAddressMode::Repeat,
-            "default draw command selects OpaqueCutout blend and Repeat addressing");
+                  RenderMeshDrawCommand{}.address_mode == RenderMeshAddressMode::Repeat &&
+                  RenderMeshDrawCommand{}.fog_enabled,
+            "default draw command selects OpaqueCutout blend, Repeat addressing, and fog enabled");
 
         RenderMeshDrawCommand alpha_cmd = Command(1U);
         alpha_cmd.blend_mode = RenderMeshBlendMode::AlphaBlend;
@@ -525,16 +531,25 @@ int main()
         RenderMeshDrawCommand additive_cmd = Command(2U);
         additive_cmd.blend_mode = RenderMeshBlendMode::Additive;
         additive_cmd.address_mode = RenderMeshAddressMode::Repeat;
-        const std::array valid_cmds{alpha_cmd, additive_cmd};
+        RenderMeshDrawCommand subtractive_cmd = Command(3U);
+        subtractive_cmd.blend_mode = RenderMeshBlendMode::Subtractive;
+        subtractive_cmd.address_mode = RenderMeshAddressMode::Clamp;
+        subtractive_cmd.fog_enabled = false;
+        const std::array valid_cmds{alpha_cmd, additive_cmd, subtractive_cmd};
 
         auto list = std::make_unique<RenderMeshDrawList>();
         Check(list->Assign(valid_cmds).has_value() &&
                   std::ranges::equal(list->commands(), valid_cmds) &&
                   list->commands()[0].blend_mode == RenderMeshBlendMode::AlphaBlend &&
                   list->commands()[0].address_mode == RenderMeshAddressMode::Clamp &&
+                  list->commands()[0].fog_enabled &&
                   list->commands()[1].blend_mode == RenderMeshBlendMode::Additive &&
-                  list->commands()[1].address_mode == RenderMeshAddressMode::Repeat,
-            "AlphaBlend, Additive, and Clamp commands round-trip cleanly");
+                  list->commands()[1].address_mode == RenderMeshAddressMode::Repeat &&
+                  list->commands()[1].fog_enabled &&
+                  list->commands()[2].blend_mode == RenderMeshBlendMode::Subtractive &&
+                  list->commands()[2].address_mode == RenderMeshAddressMode::Clamp &&
+                  !list->commands()[2].fog_enabled,
+            "AlphaBlend, Additive, Subtractive, Clamp, and fog_enabled commands round-trip cleanly");
 
         auto bad_blend = valid_cmds;
         bad_blend[1].blend_mode = static_cast<RenderMeshBlendMode>(99U);

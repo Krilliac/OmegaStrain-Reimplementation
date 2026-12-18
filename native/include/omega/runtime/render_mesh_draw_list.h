@@ -42,6 +42,7 @@ enum class RenderMeshBlendMode : std::uint8_t
     OpaqueCutout = 0U,
     AlphaBlend = 1U,
     Additive = 2U,
+    Subtractive = 3U,
 };
 
 enum class RenderMeshAddressMode : std::uint8_t
@@ -77,6 +78,7 @@ struct RenderMeshDrawCommand
     RenderMeshCutoutFade cutout_fade{};
     RenderMeshBlendMode blend_mode = RenderMeshBlendMode::OpaqueCutout;
     RenderMeshAddressMode address_mode = RenderMeshAddressMode::Repeat;
+    bool fog_enabled = true;
 
     friend constexpr bool operator==(
         const RenderMeshDrawCommand&, const RenderMeshDrawCommand&) noexcept = default;

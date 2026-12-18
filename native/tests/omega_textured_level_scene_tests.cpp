@@ -102,6 +102,21 @@ struct OmegaAppTestAccess final
                    .valid();
     }
 
+    [[nodiscard]] static std::size_t CountNonSandboxNpcVariantTextures(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return 0U;
+        std::size_t count = 0U;
+        const auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        for (std::size_t v = 0U; v < rt.npc_actor_variant_count; ++v)
+        {
+            if (rt.npc_actor_variants[v].texture_handle.valid())
+                ++count;
+        }
+        return count;
+    }
+
     static void SetNonSandboxPlayerPosition(
         OmegaApp& app, const asset::Float3IR& position) noexcept
     {
@@ -772,7 +787,8 @@ struct HogMember
 [[nodiscard]] std::vector<std::byte> MakeVumMaterialMatchedUsn1WithBlend(
     const std::string_view matched_tex_name,
     const float min_x, const float max_x, const float min_y, const float max_y,
-    const bool enable_abe, const std::uint32_t alpha_low_byte)
+    const bool enable_abe, const std::uint32_t alpha_low_byte,
+    const bool enable_fge = false)
 {
     constexpr std::string_view kUnusedName = "UNUSED.TGA";
     const std::size_t raw_names_bytes =
@@ -831,7 +847,9 @@ struct HogMember
     for (int slot = 0; slot < 12; ++slot)
         AppendU32(final_payload, 2U);
     AppendU32(final_payload, 0x8004U);
-    AppendU32(final_payload, enable_abe ? (std::uint32_t{1U} << 21U) : 0U);
+    AppendU32(final_payload,
+        (enable_abe ? (std::uint32_t{1U} << 21U) : 0U) |
+        (enable_fge ? (std::uint32_t{1U} << 20U) : 0U));
     AppendU32(final_payload, 0U);
     AppendU32(final_payload, 0U);
 
@@ -3485,6 +3503,402 @@ void TestNonSandboxVumBlendSplitIsoSkmActorAndSpatialSndEmitters(
         "Wave 20 teardown releases all environment and ISO actor meshes and textures with zero leaks");
 }
 
+void TestNonSandboxSubtractiveFogVariantsAndClipSwitching(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "wave21_subtractive_variants_root";
+    const std::filesystem::path level_dir = root / "GAMEDATA" / "MINSK";
+    const std::filesystem::path shared_dir = root / "GAMEDATA" / "SHARED";
+    Check(WriteMountedRootHeader(root), "Wave 21 root header writes cleanly");
+
+    // 1. Three VUM cells sharing M000.TGA:
+    //    C000: Subtractive (0x62, ABE=1, FGE=0)
+    //    C001: OpaqueCutout (ABE=0, FGE=1 -> fog_enabled=true)
+    //    C002: OpaqueCutout (ABE=0, FGE=0 -> fog_enabled=false)
+    const std::vector<std::byte> col_floor = MakeWalkableFloorCol(40.0F, 0.0F);
+    const std::vector<std::byte> vum_sub =
+        MakeVumMaterialMatchedUsn1WithBlend("M000.TGA", -10.5F, -6.5F, -4.5F, -0.5F, true, 0x62U, false);
+    const std::vector<std::byte> vum_op_fog =
+        MakeVumMaterialMatchedUsn1WithBlend("M000.TGA", -4.5F, -0.5F, -4.5F, -0.5F, false, 0U, true);
+    const std::vector<std::byte> vum_op_nofog =
+        MakeVumMaterialMatchedUsn1WithBlend("M000.TGA", 1.5F, 5.5F, -4.5F, -0.5F, false, 0U, false);
+
+    // 2. Synthetic SKM, SKEL, 3 SKL manifests (HERO, ALPHA_GUARD, BETA_SNIPER), and 4 SKA clips.
+    auto push_u8 = [](std::vector<std::byte>& b, const std::uint8_t v) {
+        b.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& b, const std::uint16_t v) {
+        push_u8(b, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(b, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    auto make_skm = [&](const std::int16_t width_scale) {
+        std::vector<std::byte> chunk;
+        auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num, const std::uint16_t imm) {
+            AppendU32(chunk, static_cast<std::uint32_t>(imm) |
+                                 (static_cast<std::uint32_t>(num) << 16U) |
+                                 (static_cast<std::uint32_t>(cmd) << 24U));
+        };
+        push_vif(0x6CU, 1U, 117U);
+        AppendF32(chunk, 0.0F);
+        AppendF32(chunk, 1.0F);
+        AppendF32(chunk, -1.0F);
+        AppendF32(chunk, 16.0F);
+        push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
+        push_u16(chunk, 0U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 140U);
+        push_u16(chunk, 0U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 1U);
+        push_u16(chunk, 3U);
+        push_vif(0x05U, 0U, 1U);
+        push_vif(0x6DU, 8U, 0x4004U);
+        const std::array<std::array<std::int16_t, 3>, 4> pts{{
+            {0, 0, 0},
+            {width_scale, 0, 0},
+            {0, 0, 512},
+            {width_scale, 0, 512},
+        }};
+        for (const auto& p : pts)
+        {
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[0]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[1]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[2]) + 32768));
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 33024U);
+        }
+        push_vif(0x05U, 0U, 0U);
+        push_vif(0x6EU, 1U, 80U);
+        push_u8(chunk, 0x80U);
+        push_u8(chunk, 0x81U);
+        push_u8(chunk, 0x02U);
+        push_u8(chunk, 0x03U);
+        push_vif(0x14U, 0U, 0U);
+        while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+            AppendU32(chunk, 0U);
+
+        std::vector<std::byte> skm;
+        push_u8(skm, 1U);
+        push_u8(skm, 3U);
+        push_u8(skm, static_cast<std::uint8_t>(chunk.size() / 16U));
+        push_u8(skm, 4U);
+        while ((skm.size() % 16U) != 0U)
+            push_u8(skm, 0U);
+        skm.insert(skm.end(), chunk.begin(), chunk.end());
+        return skm;
+    };
+
+    std::vector<std::byte> skel_file;
+    AppendU32(skel_file, 21U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    for (std::uint32_t i = 0U; i < 21U; ++i)
+    {
+        push_u8(skel_file, i == 0U ? static_cast<std::uint8_t>(0xFFU)
+                                   : static_cast<std::uint8_t>(i - 1U));
+        push_u8(skel_file, static_cast<std::uint8_t>(i));
+        push_u8(skel_file, 0U);
+        push_u8(skel_file, 0U);
+        AppendU32(skel_file, 0U);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, i == 0U ? 0.0F : 0.1F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+    }
+
+    auto make_ska = [&](const float z_delta) {
+        std::vector<std::byte> ska(112U, std::byte{0U});
+        WriteU32(ska, 0U, 3U);
+        WriteU32(ska, 4U, 2U);
+        WriteU32(ska, 8U, 88U);
+        WriteU32(ska, 12U, std::bit_cast<std::uint32_t>(1.0F / 30.0F));
+        WriteU32(ska, 16U, 1U);
+        WriteU32(ska, 32U, 0x1FFFFFU);
+        for (int f = 0; f < 2; ++f)
+        {
+            AppendF32(ska, 0.0F);
+            AppendF32(ska, 0.0F);
+            AppendF32(ska, f == 0 ? 0.0F : z_delta);
+            AppendF32(ska, 0.0F);
+            for (int b = 0; b < 21; ++b)
+            {
+                AppendF32(ska, 0.0F);
+                AppendF32(ska, 0.0F);
+                AppendF32(ska, f == 0 ? 0.0F : 0.08F);
+                AppendF32(ska, f == 0 ? 1.0F : std::sqrt(1.0F - 0.0064F));
+            }
+        }
+        return ska;
+    };
+
+    auto make_skl = [&](const std::string_view part_stem, const std::string_view tex_stem) {
+        std::string txt;
+        txt += "HERO_BON\r\nPRESET0\r\n";
+        txt += part_stem;
+        txt += "\r\nHUMANOID.SKEL\r\n";
+        for (int p = 0; p < 3; ++p)
+        {
+            txt += part_stem;
+            txt += "\r\n";
+            txt += tex_stem;
+            txt += "\r\n";
+        }
+        std::vector<std::byte> out;
+        for (const char ch : txt)
+            out.push_back(static_cast<std::byte>(ch));
+        return out;
+    };
+
+    // 3. Synthetic DATA.POP with 2 distinct NPC models + SKY: + ENV: for clear-color tint.
+    std::vector<std::byte> pop;
+    AppendU32(pop, 70U);
+    AppendText(pop, "TER:");
+    AppendU32(pop, 3U);
+    for (std::uint32_t i = 0U; i < 3U; ++i)
+    {
+        AppendU32(pop, 4U);
+        AppendU32(pop, 10U * (i + 1U));
+        AppendText(pop, i == 0U ? "C000.VUM" : (i == 1U ? "C001.VUM" : "C002.VUM"));
+        pop.push_back(std::byte{0U});
+        while ((pop.size() % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+    }
+    AppendText(pop, "GOB:");
+    AppendText(pop, "NPC:");
+    AppendU32(pop, 2U);
+    const auto append_npc = [&](const std::uint32_t uid, const std::string_view model_name,
+                                const float x, const float y) {
+        const std::size_t rec_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, uid);
+        AppendText(pop, model_name);
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - rec_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendU32(pop, 0xFFFFFF00U);
+        AppendU32(pop, 200U);
+        AppendU32(pop, 100U);
+        AppendF32(pop, x);
+        AppendF32(pop, y);
+        AppendF32(pop, 0.0F);
+        for (int i = 0; i < 4; ++i)
+            AppendF32(pop, i == 3 ? 1.0F : 0.0F);
+    };
+    append_npc(0x3001U, "alpha_guard.mdl", 0.0F, 12.0F);
+    append_npc(0x3002U, "beta_sniper.mdl", 6.0F, 12.0F);
+
+    AppendText(pop, "WPN:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "PLR:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t rec_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 7301U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLAYER_START");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - rec_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        constexpr std::array<float, 9U> kId3{
+            1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kId3)
+            AppendF32(pop, v);
+    }
+
+    // SKY: 1 sky descriptor (param0 = 20.0F).
+    AppendText(pop, "SKY:");
+    AppendU32(pop, 1U);
+    {
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0x77U);
+        const std::size_t name_start = pop.size();
+        AppendText(pop, "sky_dawn");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - name_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, 20.0F);
+        AppendF32(pop, 0.0F);
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0xFFFFFF00U);
+    }
+
+    AppendText(pop, "PNT:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "DIR:");
+    AppendU32(pop, 0U);
+
+    // ENV: 1 environment with fog_rgb=(0.40, 0.50, 0.80) for SKY clear-color modulation.
+    AppendText(pop, "ENV:");
+    AppendU32(pop, 1U);
+    AppendU32(pop, 511U);
+    AppendU32(pop, 7U);
+    AppendF32(pop, 0.25F);
+    AppendF32(pop, 0.30F);
+    AppendF32(pop, 0.35F);
+    AppendU32(pop, 0U);
+    AppendF32(pop, 0.5F);
+    AppendF32(pop, 40.0F);
+    AppendF32(pop, 200.0F);
+    AppendF32(pop, 0.40F);
+    AppendF32(pop, 0.50F);
+    AppendF32(pop, 0.80F);
+    for (int w = 12; w <= 18; ++w)
+        AppendU32(pop, 0U);
+
+    AppendText(pop, "NOD:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "CAM:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "NIS:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "INV:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "BUG:");
+    AppendU32(pop, 0U);
+
+    const std::array<HogMember, 2U> c0_members{{
+        {.name = "C000.VUM", .payload = vum_sub},
+        {.name = "F000.COL", .payload = col_floor},
+    }};
+    const std::array<HogMember, 2U> c1_members{{
+        {.name = "C001.VUM", .payload = vum_op_fog},
+        {.name = "F001.COL", .payload = col_floor},
+    }};
+    const std::array<HogMember, 2U> c2_members{{
+        {.name = "C002.VUM", .payload = vum_op_nofog},
+        {.name = "F002.COL", .payload = col_floor},
+    }};
+    const std::vector<HogMember> data_members{
+        {.name = "C000.HOG", .payload = MakeHog(c0_members, 11U)},
+        {.name = "C001.HOG", .payload = MakeHog(c1_members, 11U)},
+        {.name = "C002.HOG", .payload = MakeHog(c2_members, 11U)},
+        {.name = "HERO.SKL", .payload = make_skl("HERO_BODY", "HERO_TEX")},
+        {.name = "HERO_BODY.SKM", .payload = make_skm(256)},
+        {.name = "ALPHA_GUARD.SKL", .payload = make_skl("ALPHA_BODY", "ALPHA_TEX")},
+        {.name = "ALPHA_BODY.SKM", .payload = make_skm(320)},
+        {.name = "BETA_SNIPER.SKL", .payload = make_skl("BETA_BODY", "BETA_TEX")},
+        {.name = "BETA_BODY.SKM", .payload = make_skm(192)},
+    };
+    const std::vector<HogMember> tex_members{
+        {.name = "M000.TDX", .payload = MakeDirect24Tdx8x8(0U)},
+        {.name = "HERO_TEX.TDX", .payload = MakeDirect24Tdx8x8(32U)},
+        {.name = "ALPHA_TEX.TDX", .payload = MakeDirect24Tdx8x8(96U)},
+        {.name = "BETA_TEX.TDX", .payload = MakeDirect24Tdx8x8(160U)},
+    };
+    const std::vector<HogMember> shared_members{
+        {.name = "HUMANOID.SKEL", .payload = skel_file},
+        {.name = "IDLE.SKA", .payload = make_ska(0.02F)},
+        {.name = "WALK.SKA", .payload = make_ska(0.06F)},
+        {.name = "CROUCH.SKA", .payload = make_ska(0.04F)},
+        {.name = "AIM.SKA", .payload = make_ska(0.08F)},
+    };
+    Check(WriteFileBytes(level_dir / "DATA.POP", pop) &&
+              WriteFileBytes(level_dir / "DATA.HOG", MakeHog(data_members)) &&
+              WriteFileBytes(level_dir / "TEX.HOG", MakeHog(tex_members)) &&
+              WriteFileBytes(level_dir / "MAPTEX.HOG", MakeHog({})) &&
+              WriteFileBytes(shared_dir / "COMMON.HOG", MakeHog(shared_members)),
+        "Wave 21 synthetic level + multi-variant NPCs + 4 SKA clips writes cleanly");
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && config.has_value(),
+        "Wave 21 mounted level content starts cleanly");
+    if (!started || !config)
+        return;
+
+    auto created = Access::CreateNonSandbox(std::move(*config), settings, std::move(*started));
+    Check(created.has_value(), "Wave 21 non-sandbox app boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.NonSandboxVumBlendedBatchCount() == 1U &&
+              app.NonSandboxVumFogDisabledBatchCount() == 2U,
+        "VUM Subtractive blend and per-batch PRIM.FGE fog_enabled split cleanly");
+    Check(app.NonSandboxIsoActorLoaded() && app.NonSandboxNpcVariantCount() == 2U,
+        "non-sandbox runtime loads 2 distinct PopNpcSpawn::model ISO actor variants");
+
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 21 enters DiagnosticPlay cleanly");
+
+    const auto clear = Access::ActiveClearColor(app);
+    Check(clear.blue > 60U && clear.green > 30U,
+        "POP SKY: + ENV: gently tints DiagnosticPlay clear color away from dark default");
+
+    const auto& draws = Access::ActiveMeshDrawList(app).commands();
+    Check(draws.size() == 6U &&
+              draws[0U].blend_mode == omega::runtime::RenderMeshBlendMode::OpaqueCutout &&
+              !draws[0U].fog_enabled &&
+              draws[1U].blend_mode == omega::runtime::RenderMeshBlendMode::OpaqueCutout &&
+              draws[1U].fog_enabled &&
+              draws[2U].blend_mode == omega::runtime::RenderMeshBlendMode::Subtractive &&
+              !draws[2U].fog_enabled &&
+              draws[4U].mesh != draws[5U].mesh,
+        "Subtractive + per-draw fog_enabled order cleanly and distinct NPC variants bind distinct meshes");
+
+    const std::size_t meshes_before_anim = Access::HostMeshSnapshot(app).resident_slots;
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        Check(step_one(), "Wave 21 idle step succeeds");
+        const std::size_t clip_idle = app.NonSandboxActiveActorClipIndex();
+
+        Check(PushKey(SDL_SCANCODE_W, true) && step_one(), "Wave 21 walk step succeeds");
+        const std::size_t clip_walk = app.NonSandboxActiveActorClipIndex();
+        Check(PushKey(SDL_SCANCODE_W, false) && step_one(), "Wave 21 walk release succeeds");
+
+        Check(PushKey(SDL_SCANCODE_LCTRL, true) && step_one(), "Wave 21 crouch step succeeds");
+        const std::size_t clip_crouch = app.NonSandboxActiveActorClipIndex();
+        Check(PushKey(SDL_SCANCODE_LCTRL, false) && step_one(), "Wave 21 crouch release succeeds");
+
+        Check(PushKey(SDL_SCANCODE_F, true) && step_one(), "Wave 21 fire/aim step succeeds");
+        const std::size_t clip_aim = app.NonSandboxActiveActorClipIndex();
+        Check(PushKey(SDL_SCANCODE_F, false) && step_one(), "Wave 21 fire release succeeds");
+
+        Check(clip_walk != clip_idle &&
+                  clip_crouch != clip_idle && clip_crouch != clip_walk &&
+                  clip_aim != clip_idle && clip_aim != clip_walk && clip_aim != clip_crouch,
+            "multi-clip .SKA locomotion switches distinctly across idle, walk, crouch, and aim/fire");
+    }
+    Check(Access::HostMeshSnapshot(app).resident_slots == meshes_before_anim,
+        "multi-variant + multi-clip animated re-upload leaks zero GPU mesh slots");
+
+    const std::size_t expected_released_textures =
+        Access::LevelTextureCount(app) +
+        (Access::HasNonSandboxIsoActorTexture(app) ? 1U : 0U) +
+        Access::CountNonSandboxNpcVariantTextures(app);
+    const std::size_t tex_before_release = Access::HostGpuSnapshot(app).textures.resident_slots;
+    Access::ReleaseDiagnosticScene(app);
+    Check(!app.NonSandboxIsoActorLoaded() &&
+              app.NonSandboxNpcVariantCount() == 0U &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U &&
+              Access::HostGpuSnapshot(app).textures.resident_slots +
+                      expected_released_textures ==
+                  tex_before_release,
+        "Wave 21 teardown releases all environment, default actor, and NPC variant meshes and textures cleanly");
+}
+
 void TestNonSandboxCookedPackageBootAndHotReload(
     const omega::runtime::RuntimeSettings& settings,
     const std::filesystem::path& work_dir)
@@ -3824,6 +4238,7 @@ int main()
         TestNonSandboxPopAtmosphereAndWorldWiring(work_dir);
         TestNonSandboxPopPointLightsNearestFourAndCamPresetCycling(settings, work_dir);
         TestNonSandboxVumBlendSplitIsoSkmActorAndSpatialSndEmitters(settings, work_dir);
+        TestNonSandboxSubtractiveFogVariantsAndClipSwitching(settings, work_dir);
         TestNonSandboxCookedPackageBootAndHotReload(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");

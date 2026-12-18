@@ -2230,6 +2230,28 @@ void TestLoadSkinnedActorBundleSynthetic()
         push_f32(skel_file, 0.0F);
     }
 
+    // Synthetic 21-bone .BON scale table (336 bytes):
+    // bone 1 scales Y by 2.0, bone 2 clamps 0.05 -> 0.25, bone 3 clamps 10.0 -> 4.0,
+    // bone 4 has non-positive -2.0 (ignored, remains 0.1).
+    std::vector<std::byte> bon_file;
+    bon_file.reserve(21U * 16U);
+    for (std::uint32_t b = 0U; b < 21U; ++b)
+    {
+        float sy = 1.0F;
+        if (b == 1U)
+            sy = 2.0F;
+        else if (b == 2U)
+            sy = 0.05F;
+        else if (b == 3U)
+            sy = 10.0F;
+        else if (b == 4U)
+            sy = -2.0F;
+        push_f32(bon_file, 1.0F);
+        push_f32(bon_file, sy);
+        push_f32(bon_file, 1.0F);
+        push_f32(bon_file, 1.0F);
+    }
+
     // Synthetic 2-frame .SKA (w08=88, 21 bones)
     std::vector<std::byte> ska_file(112U, std::byte{0});
     auto set32 = [&](const std::size_t off, const std::uint32_t v) {
@@ -2305,7 +2327,9 @@ void TestLoadSkinnedActorBundleSynthetic()
         write_file(root / "GAMEDATA" / "MINSK" / "DATA.HOG",
                    build_hog({{"HERO.SKL", skl_file}, {"HERO_BODY.SKM", skm_file}})) &&
         write_file(root / "GAMEDATA" / "SHARED" / "COMMON.HOG",
-                   build_hog({{"HUMANOID.SKEL", skel_file}, {"WALK.SKA", ska_file}}));
+                   build_hog({{"HUMANOID.SKEL", skel_file},
+                              {"HERO_BON.BON", bon_file},
+                              {"WALK.SKA", ska_file}}));
     Check(wrote, "synthetic mounted actor fixture written to temp dir");
 
     if (wrote)
@@ -2318,6 +2342,10 @@ void TestLoadSkinnedActorBundleSynthetic()
             Check(bundle.has_value(), "LoadSkinnedActorBundle decodes synthetic SKL/SKM/SKEL/SKA");
             if (bundle)
             {
+                const auto near_f = [](const float a, const float b) noexcept {
+                    const float d = a - b;
+                    return d > -1.0e-5F && d < 1.0e-5F;
+                };
                 Check(bundle->has_skeleton && bundle->model.skeleton.has_value() &&
                           bundle->model.skeleton->joints.size() == 21U &&
                           bundle->decoded_part_count == 3U && bundle->total_triangles == 6U &&
@@ -2327,6 +2355,17 @@ void TestLoadSkinnedActorBundleSynthetic()
                           bundle->clips.size() == 1U &&
                           bundle->clips[0].joint_count == 21U,
                       "LoadSkinnedActorBundle populates skeleton, merged parts, influences, and clips");
+                if (bundle->model.skeleton.has_value() &&
+                    bundle->model.skeleton->joints.size() >= 6U)
+                {
+                    const auto& joints = bundle->model.skeleton->joints;
+                    Check(near_f(joints[1].local_bind_transform.row_major[7], 0.20F) &&
+                              near_f(joints[2].local_bind_transform.row_major[7], 0.025F) &&
+                              near_f(joints[3].local_bind_transform.row_major[7], 0.40F) &&
+                              near_f(joints[4].local_bind_transform.row_major[7], 0.10F) &&
+                              near_f(joints[5].local_bind_transform.row_major[7], 0.10F),
+                          "LoadSkinnedActorBundle applies clamped positive .BON scales to bind translations");
+                }
             }
 
             const auto named = service->LoadSkinnedActorBundle("MINSK", "HERO");

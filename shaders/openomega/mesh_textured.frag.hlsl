@@ -17,8 +17,8 @@ SamplerState s0 : register(s0, space2);
 cbuffer FragUBO : register(b0, space3)
 {
     float4 FogColorAndCutout;      // xyz = fog_color, w = alpha_cutout_threshold
-    float4 FogRangeAndStrength;    // x = fog_near, y = fog_far, z = fog_max_strength, w = reserved
-    float4 KeyLightAndFlags;       // xyz = normalized key_light_direction, w = blend_mode_flag (0=opaque, 1=alpha-blend, 2=additive)
+    float4 FogRangeAndStrength;    // x = fog_near, y = fog_far, z = fog_max_strength, w = fog_enabled_flag (>0.5 enabled)
+    float4 KeyLightAndFlags;       // xyz = normalized key_light_direction, w = blend_mode_flag (0=opaque, 1=alpha-blend, 2=additive, 3=subtractive)
     float4 PointLightMeta;         // x = point_light_count [0..4], yzw = reserved
     float4 PointLightPosInner[4];  // xyz = object/world position, w = inner_radius
     float4 PointLightColorOuter[4]; // xyz = rgb, w = outer_radius
@@ -49,7 +49,7 @@ float4 main(VSOutput input) : SV_Target0
     float4 albedo = t0.Sample(s0, input.Uv);
     // For opaque cutout draws (blend_mode_flag <= 0.5), discard cutout texels
     // below alpha_cutout_threshold before color and depth writes. Translucent
-    // AlphaBlend/Additive pipelines skip opaque alpha-test clipping.
+    // AlphaBlend/Additive/Subtractive pipelines skip opaque alpha-test clipping.
     if (KeyLightAndFlags.w <= 0.5f)
     {
         clip(albedo.a - FogColorAndCutout.w);
@@ -101,12 +101,14 @@ float4 main(VSOutput input) : SV_Target0
 
     // Distance fog over linear view depth [fog_near, fog_far]. In D3D12 HLSL pixel
     // shaders, SV_Position.w carries clip-space w directly, so ortho/clip-space
-    // draws (clip_w == 1) evaluate to view_z == 1. Additive draws fade toward black
-    // so distant glows extinguish instead of brightening toward fog_color.
+    // draws (clip_w == 1) evaluate to view_z == 1. Additive and Subtractive draws
+    // fade toward black so distant effects extinguish instead of shifting toward
+    // fog_color. FogRangeAndStrength.w gates fog per draw (PS2 GS PRIM.FGE).
     float view_z = max(input.Position.w, 0.0f);
     float fog_span = max(FogRangeAndStrength.y - FogRangeAndStrength.x, 1e-4f);
+    float fog_gate = FogRangeAndStrength.w > 0.5f ? 1.0f : 0.0f;
     float fog_factor =
-        saturate((view_z - FogRangeAndStrength.x) / fog_span) * FogRangeAndStrength.z;
+        saturate((view_z - FogRangeAndStrength.x) / fog_span) * FogRangeAndStrength.z * fog_gate;
     float3 fog_target =
         KeyLightAndFlags.w > 1.5f ? float3(0.0f, 0.0f, 0.0f) : FogColorAndCutout.xyz;
     float3 final_rgb = lerp(lit_rgb, fog_target, fog_factor);

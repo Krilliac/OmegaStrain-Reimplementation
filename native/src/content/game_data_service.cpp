@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -4933,6 +4934,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                                           const std::optional<asset::SkeletonIR>& skeleton,
                                           const std::string_view bon_stem)
             -> std::optional<LoadedSkinnedActorBundle> {
+            std::optional<retail::BonScaleTable> bon_scales;
             if (!bon_stem.empty())
             {
                 std::string bstem;
@@ -4941,7 +4943,10 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 if (const auto it = bon_by_stem.find(bstem); it != bon_by_stem.end())
                 {
                     if (const auto bbytes = read_ref(bon_refs[it->second]))
-                        (void)retail::DecodeBonScales(*bbytes, decode_limits);
+                    {
+                        if (auto decoded_bon = retail::DecodeBonScales(*bbytes, decode_limits))
+                            bon_scales = std::move(*decoded_bon);
+                    }
                 }
             }
 
@@ -4949,6 +4954,22 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             if (skeleton.has_value() && !skeleton->joints.empty())
             {
                 bundle.model.skeleton = *skeleton;
+                if (bon_scales.has_value())
+                {
+                    const std::size_t scale_count = std::min(
+                        bundle.model.skeleton->joints.size(), bon_scales->bone_scales.size());
+                    for (std::size_t j = 0U; j < scale_count; ++j)
+                    {
+                        const auto& s = bon_scales->bone_scales[j];
+                        auto& m = bundle.model.skeleton->joints[j].local_bind_transform.row_major;
+                        if (std::isfinite(s[0]) && s[0] > 0.0F)
+                            m[3] *= std::clamp(s[0], 0.25F, 4.0F);
+                        if (std::isfinite(s[1]) && s[1] > 0.0F)
+                            m[7] *= std::clamp(s[1], 0.25F, 4.0F);
+                        if (std::isfinite(s[2]) && s[2] > 0.0F)
+                            m[11] *= std::clamp(s[2], 0.25F, 4.0F);
+                    }
+                }
                 bundle.model.skin_influences.emplace();
                 bundle.has_skeleton = true;
             }

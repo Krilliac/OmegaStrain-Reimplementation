@@ -53,6 +53,7 @@ namespace
     case RenderMeshBlendMode::OpaqueCutout:
     case RenderMeshBlendMode::AlphaBlend:
     case RenderMeshBlendMode::Additive:
+    case RenderMeshBlendMode::Subtractive:
         return true;
     }
     return false;

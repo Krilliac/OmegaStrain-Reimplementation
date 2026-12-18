@@ -1956,6 +1956,71 @@ enum class CheckerSwatch
         return Fail("Additive blend fog did not fade toward black instead of bright fog_color");
     }
 
+    // 8. Hardware Subtractive blend (REVERSE_SUBTRACT: dst - src * src_alpha) darkens the
+    // bright background cleanly, and extinguishes toward black at full fog distance.
+    packet.clear_color = {.red = 200U, .green = 200U, .blue = 200U, .alpha = 255U};
+    packet.atmosphere = {};
+    packet.atmosphere.fog_max_strength = 0.0F;
+    const std::array subtractive_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *unit_quad,
+        .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *blend_red_tex,
+        .blend_mode = omega::runtime::RenderMeshBlendMode::Subtractive,
+    }};
+    auto sub_rb = readback(subtractive_cmd);
+    const std::array subtractive_fog_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *unit_quad,
+        .object_to_clip = clip_w200,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *blend_red_tex,
+        .blend_mode = omega::runtime::RenderMeshBlendMode::Subtractive,
+    }};
+    packet.atmosphere.fog_color = {.x = 0.0F, .y = 1.0F, .z = 0.0F};
+    packet.atmosphere.fog_near = 100.0F;
+    packet.atmosphere.fog_far = 200.0F;
+    packet.atmosphere.fog_max_strength = 1.0F;
+    auto sub_fog_rb = readback(subtractive_fog_cmd);
+    if (!sub_rb || !sub_fog_rb)
+        return Fail("Subtractive blend readback failed");
+    const auto sub_px = (*sub_rb)[0U];
+    const auto sub_fog_px = (*sub_fog_rb)[0U];
+    if (sub_px.red < 50U || sub_px.red > 95U || sub_px.green < 185U || sub_px.green > 215U ||
+        sub_px.blue < 185U || sub_px.blue > 215U || sub_px.alpha != 255U ||
+        sub_fog_px.red < 185U || sub_fog_px.green < 185U || sub_fog_px.blue < 185U)
+    {
+        return Fail("Subtractive blend pipeline did not match REVERSE_SUBTRACT or fog-to-black math");
+    }
+
+    // 9. Per-draw fog_enabled=false (PS2 GS PRIM.FGE=0) suppresses fog under fog_max_strength=1.0.
+    packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+    packet.atmosphere = {};
+    packet.atmosphere.fog_color = {.x = 0.0F, .y = 0.0F, .z = 1.0F};
+    packet.atmosphere.fog_near = 100.0F;
+    packet.atmosphere.fog_far = 200.0F;
+    packet.atmosphere.fog_max_strength = 1.0F;
+    const std::array fog_disabled_cmd{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *unit_quad,
+        .object_to_clip = clip_w200,
+        .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        .texture = *white_tex,
+        .fog_enabled = false,
+    }};
+    auto fge_on_rb = readback(fog_cmd);
+    auto fge_off_rb = readback(fog_disabled_cmd);
+    if (!fge_on_rb || !fge_off_rb)
+        return Fail("Per-draw fog_enabled readback failed");
+    const auto fge_on_px = (*fge_on_rb)[0U];
+    const auto fge_off_px = (*fge_off_rb)[0U];
+    if (fge_on_px.blue < 245U || fge_on_px.red > 10U || fge_on_px.green > 10U ||
+        fge_off_px.red < 245U || fge_off_px.green < 245U || fge_off_px.blue < 245U)
+    {
+        return Fail("Per-draw fog_enabled=false did not suppress fog under fog_max_strength=1.0");
+    }
+
     if (!host.ReleaseRenderMesh(*unit_quad) || !host.ReleaseRenderMesh(*overbright_quad) ||
         !host.ReleaseRenderMesh(*far_flat_quad) || !host.ReleaseRenderMesh(*wrap_quad) ||
         !host.ReleaseRenderMesh(*dark_quad) ||
@@ -1989,7 +2054,10 @@ enum class CheckerSwatch
               << " alpha_blend_rb=(" << static_cast<unsigned>(ab_px.red) << ','
               << static_cast<unsigned>(ab_px.blue) << ")"
               << " additive_rb=(" << static_cast<unsigned>(add_px.red) << ','
-              << static_cast<unsigned>(add_px.blue) << ")\n";
+              << static_cast<unsigned>(add_px.blue) << ")"
+              << " subtractive_rg=(" << static_cast<unsigned>(sub_px.red) << ','
+              << static_cast<unsigned>(sub_px.green) << ")"
+              << " fge_off_r=" << static_cast<unsigned>(fge_off_px.red) << "\n";
     return 0;
 }
 } // namespace

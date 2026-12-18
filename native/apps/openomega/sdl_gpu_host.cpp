@@ -750,6 +750,16 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
         blend_state.enable_blend = true;
     }
+    else if (blend_mode == runtime::RenderMeshBlendMode::Subtractive)
+    {
+        blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        blend_state.color_blend_op = SDL_GPU_BLENDOP_REVERSE_SUBTRACT;
+        blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+        blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend_state.enable_blend = true;
+    }
     const SDL_GPUColorTargetDescription color_target{
         .format = target_format,
         .blend_state = blend_state,
@@ -826,6 +836,7 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
     SDL_GPUGraphicsPipeline* textured_pipeline,
     SDL_GPUGraphicsPipeline* textured_alpha_blend_pipeline,
     SDL_GPUGraphicsPipeline* textured_additive_pipeline,
+    SDL_GPUGraphicsPipeline* textured_subtractive_pipeline,
     SDL_GPUSampler* sampler, SDL_GPUSampler* mip_sampler,
     SDL_GPUSampler* clamp_sampler, SDL_GPUSampler* clamp_mip_sampler,
     SDL_GPUTexture* depth_texture, const SDL_GPUTextureFormat depth_format) noexcept
@@ -969,6 +980,11 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
             {
                 selected_textured_pipeline = textured_additive_pipeline;
             }
+            else if (draw.blend_mode == runtime::RenderMeshBlendMode::Subtractive &&
+                     textured_subtractive_pipeline != nullptr)
+            {
+                selected_textured_pipeline = textured_subtractive_pipeline;
+            }
         }
         SDL_GPUGraphicsPipeline* pipeline =
             use_textured ? selected_textured_pipeline
@@ -979,8 +995,13 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         if (use_textured)
         {
             float blend_mode_flag = 0.0F;
-            if (selected_textured_pipeline == textured_additive_pipeline &&
-                textured_additive_pipeline != nullptr)
+            if (selected_textured_pipeline == textured_subtractive_pipeline &&
+                textured_subtractive_pipeline != nullptr)
+            {
+                blend_mode_flag = 3.0F;
+            }
+            else if (selected_textured_pipeline == textured_additive_pipeline &&
+                     textured_additive_pipeline != nullptr)
             {
                 blend_mode_flag = 2.0F;
             }
@@ -991,7 +1012,8 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
             }
             const FragUniforms frag_uniforms{
                 .fog_color_and_cutout = {fog_r, fog_g, fog_b, cutout_threshold},
-                .fog_range_and_strength = {fog_near, fog_far, fog_strength, 0.0F},
+                .fog_range_and_strength =
+                    {fog_near, fog_far, fog_strength, draw.fog_enabled ? 1.0F : 0.0F},
                 .key_light_and_flags = {light_x, light_y, light_z, blend_mode_flag},
                 .point_light_meta = {static_cast<float>(valid_point_lights), 0.0F, 0.0F, 0.0F},
                 .point_light_pos_inner = point_light_pos_inner,
@@ -1182,6 +1204,11 @@ struct SdlGpuHost::Impl
                 SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_additive_pipeline);
                 mesh_textured_additive_pipeline = nullptr;
             }
+            if (mesh_textured_subtractive_pipeline != nullptr)
+            {
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_subtractive_pipeline);
+                mesh_textured_subtractive_pipeline = nullptr;
+            }
             if (mesh_sampler != nullptr)
             {
                 SDL_ReleaseGPUSampler(device, mesh_sampler);
@@ -1244,6 +1271,7 @@ struct SdlGpuHost::Impl
     SDL_GPUGraphicsPipeline* mesh_textured_pipeline = nullptr;
     SDL_GPUGraphicsPipeline* mesh_textured_alpha_blend_pipeline = nullptr;
     SDL_GPUGraphicsPipeline* mesh_textured_additive_pipeline = nullptr;
+    SDL_GPUGraphicsPipeline* mesh_textured_subtractive_pipeline = nullptr;
     SDL_GPUSampler* mesh_sampler = nullptr;
     SDL_GPUSampler* mesh_mip_sampler = nullptr;
     SDL_GPUSampler* mesh_clamp_sampler = nullptr;
@@ -1442,6 +1470,7 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
         SDL_GPUGraphicsPipeline* new_textured = nullptr;
         SDL_GPUGraphicsPipeline* new_textured_alpha_blend = nullptr;
         SDL_GPUGraphicsPipeline* new_textured_additive = nullptr;
+        SDL_GPUGraphicsPipeline* new_textured_subtractive = nullptr;
         if (create_fill)
         {
             SDL_GPUShader* textured_vertex = CreateTexturedMeshShader(device, true);
@@ -1460,6 +1489,10 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
                     textured_fragment, target_format, mesh_depth_format,
                     SDL_GPU_FILLMODE_FILL, true,
                     runtime::RenderMeshBlendMode::Additive);
+                new_textured_subtractive = CreateMeshPipeline(device, textured_vertex,
+                    textured_fragment, target_format, mesh_depth_format,
+                    SDL_GPU_FILLMODE_FILL, true,
+                    runtime::RenderMeshBlendMode::Subtractive);
             }
             if (textured_vertex != nullptr)
                 SDL_ReleaseGPUShader(device, textured_vertex);
@@ -1469,6 +1502,7 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
         PipelineGuard textured_guard(device, new_textured);
         PipelineGuard textured_alpha_blend_guard(device, new_textured_alpha_blend);
         PipelineGuard textured_additive_guard(device, new_textured_additive);
+        PipelineGuard textured_subtractive_guard(device, new_textured_subtractive);
 
         if (mesh_sampler == nullptr)
         {
@@ -1513,7 +1547,8 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
                                 mesh_wireframe_pipeline != nullptr ||
                                 mesh_textured_pipeline != nullptr ||
                                 mesh_textured_alpha_blend_pipeline != nullptr ||
-                                mesh_textured_additive_pipeline != nullptr))
+                                mesh_textured_additive_pipeline != nullptr ||
+                                mesh_textured_subtractive_pipeline != nullptr))
         {
             if (!SDL_WaitForGPUIdle(device))
                 return std::unexpected(SdlError("render mesh pipeline format transition idle wait"));
@@ -1527,11 +1562,14 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
                 SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_alpha_blend_pipeline);
             if (mesh_textured_additive_pipeline != nullptr)
                 SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_additive_pipeline);
+            if (mesh_textured_subtractive_pipeline != nullptr)
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_subtractive_pipeline);
             mesh_fill_pipeline = nullptr;
             mesh_wireframe_pipeline = nullptr;
             mesh_textured_pipeline = nullptr;
             mesh_textured_alpha_blend_pipeline = nullptr;
             mesh_textured_additive_pipeline = nullptr;
+            mesh_textured_subtractive_pipeline = nullptr;
         }
 
         if (new_fill != nullptr)
@@ -1558,6 +1596,11 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
         {
             mesh_textured_additive_pipeline = new_textured_additive;
             textured_additive_guard.Dismiss();
+        }
+        if (new_textured_subtractive != nullptr)
+        {
+            mesh_textured_subtractive_pipeline = new_textured_subtractive;
+            textured_subtractive_guard.Dismiss();
         }
         mesh_pipeline_format = target_format;
     }
@@ -2910,6 +2953,7 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
                   impl_->mesh_wireframe_pipeline, impl_->mesh_textured_pipeline,
                   impl_->mesh_textured_alpha_blend_pipeline,
                   impl_->mesh_textured_additive_pipeline,
+                  impl_->mesh_textured_subtractive_pipeline,
                   impl_->mesh_sampler, impl_->mesh_mip_sampler,
                   impl_->mesh_clamp_sampler, impl_->mesh_clamp_mip_sampler,
                   mesh_depth, impl_->mesh_depth_format);
@@ -3295,6 +3339,7 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                                                    impl_->mesh_textured_pipeline,
                                                    impl_->mesh_textured_alpha_blend_pipeline,
                                                    impl_->mesh_textured_additive_pipeline,
+                                                   impl_->mesh_textured_subtractive_pipeline,
                                                    impl_->mesh_sampler, impl_->mesh_mip_sampler,
                                                    impl_->mesh_clamp_sampler,
                                                    impl_->mesh_clamp_mip_sampler, mesh_depth,

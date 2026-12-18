@@ -546,7 +546,10 @@ public:
     [[nodiscard]] bool NonSandboxIsoActorLoaded() const noexcept;
     [[nodiscard]] std::uint32_t NonSandboxIsoActorTriangles() const noexcept;
     [[nodiscard]] std::uint32_t NonSandboxVumBlendedBatchCount() const noexcept;
+    [[nodiscard]] std::uint32_t NonSandboxVumFogDisabledBatchCount() const noexcept;
     [[nodiscard]] std::uint32_t NonSandboxSpatialEmitterTriggerCount() const noexcept;
+    [[nodiscard]] std::size_t NonSandboxNpcVariantCount() const noexcept;
+    [[nodiscard]] std::size_t NonSandboxActiveActorClipIndex() const noexcept;
 
 private:
     friend struct detail::OmegaAppTestAccess;
@@ -1078,6 +1081,8 @@ private:
             environment_texture_indices{};
         std::array<runtime::RenderMeshBlendMode, runtime::kMaximumRenderMeshDrawsPerFrame>
             environment_blend_modes{};
+        std::array<bool, runtime::kMaximumRenderMeshDrawsPerFrame>
+            environment_fog_enabled{};
         std::size_t environment_mesh_count = 0U;
         // Retained per-frame draw-command scratch pre-reserved to
         // kMaximumRenderMeshDrawsPerFrame at scene creation so draw-list
@@ -1275,7 +1280,9 @@ private:
         std::uint32_t level_mip_texture_count = 0U;
         std::uint32_t level_fallback_batch_count = 0U;
         std::uint32_t vum_blended_batch_count = 0U;
+        std::uint32_t vum_fog_disabled_batch_count = 0U;
         runtime::RenderSceneAtmosphere scene_atmosphere{};
+        std::optional<runtime::RenderClearColorRgba8> scene_clear_color{};
         std::vector<retail::PopCameraPlacement> pop_cameras{};
         std::vector<retail::PopPointLight> pop_point_lights{};
         std::optional<std::size_t> active_pop_camera_index{};
@@ -1324,6 +1331,20 @@ private:
             runtime::RenderTextureHandle iso_actor_texture_handle{};
             float iso_actor_anim_time = 0.0F;
             std::uint32_t iso_actor_triangle_count = 0U;
+            std::size_t active_actor_clip_index = 0U;
+            struct IsoNpcModelVariant final
+            {
+                std::string model_stem{};
+                std::optional<content::LoadedSkinnedActorBundle> bundle{};
+                runtime::RenderMeshHandle mesh_handle{};
+                runtime::RenderTextureHandle texture_handle{};
+                float anim_time = 0.0F;
+                std::size_t active_clip_index = 0U;
+            };
+            static constexpr std::size_t kMaxNpcActorVariants = 4U;
+            std::array<IsoNpcModelVariant, kMaxNpcActorVariants> npc_actor_variants{};
+            std::size_t npc_actor_variant_count = 0U;
+            std::vector<std::uint8_t> npc_variant_indices{};
             struct SpatialAmbientEmitter
             {
                 asset::Float3IR position{};
