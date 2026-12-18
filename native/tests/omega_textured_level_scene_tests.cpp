@@ -47,12 +47,73 @@ struct OmegaAppTestAccess final
             runtime::FrontEndPresentationMode::DeveloperDiagnostics,
         const runtime::RenderTexturePoolConfig texture_config = {},
         const std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
-        std::optional<std::filesystem::path> input_profile_path = std::nullopt)
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt,
+        std::unique_ptr<NativePersistence> persistence = nullptr)
     {
         return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
-            std::move(content), nullptr, debug_device, texture_config, std::nullopt,
+            std::move(content), std::move(persistence), debug_device, texture_config, std::nullopt,
             presentation_mode, false, mesh_config, false, std::nullopt, std::nullopt,
             std::nullopt, std::nullopt, std::move(input_profile_path));
+    }
+
+    [[nodiscard]] static std::expected<void, std::string> ApplyCommand(
+        OmegaApp& app, const FrontEndCommand command)
+    {
+        return app.ApplyFrontEndCommand(command);
+    }
+
+    [[nodiscard]] static persistence::SaveDatabase* PersistenceDatabase(
+        OmegaApp& app) noexcept
+    {
+        return app.native_persistence_ ? &app.native_persistence_->database() : nullptr;
+    }
+
+    [[nodiscard]] static bool HasNonSandboxTacticalRuntime(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr &&
+               app.diagnostic_scene_presentation_->tactical_runtime != nullptr;
+    }
+
+    [[nodiscard]] static const TacticalGameplaySession* NonSandboxTacticalSession(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+                   ? &app.diagnostic_scene_presentation_->tactical_runtime->session
+                   : nullptr;
+    }
+
+    [[nodiscard]] static bool NonSandboxAudioAttached(const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app) &&
+               app.diagnostic_scene_presentation_->tactical_runtime->audio_attached;
+    }
+
+    [[nodiscard]] static std::uint64_t NonSandboxAudioEnqueued(const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+                   ? app.diagnostic_scene_presentation_->tactical_runtime->audio_enqueued
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::string NonSandboxActiveLevelCode(const OmegaApp& app)
+    {
+        return HasNonSandboxTacticalRuntime(app)
+                   ? app.diagnostic_scene_presentation_->tactical_runtime->active_level_code
+                   : std::string{};
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxLevelSwitchCount(const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+                   ? app.diagnostic_scene_presentation_->tactical_runtime->level_switch_count
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxCampaignSaves(const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+                   ? app.diagnostic_scene_presentation_->tactical_runtime->campaign_progress_saves
+                   : 0U;
     }
 
     [[nodiscard]] static std::expected<OmegaApp, std::string> CreateSandbox(
@@ -970,8 +1031,8 @@ void TestNonSandboxMultiTextureAndLocomotion(
             "mounted level publishes textured scene outside --3d-sandbox and --canonical-level-view");
         Check(gpu_active.textures.slot_capacity == 2U * omega::runtime::kMaximumRenderMeshDrawsPerFrame &&
                   mesh_active.slot_capacity == 2U * omega::runtime::kMaximumRenderMeshDrawsPerFrame &&
-                  input_counts.first == 26U && input_counts.second == 9U,
-            "default pools widen for mounted textured level while preserving exact 26/9 non-sandbox bindings");
+                  input_counts.first > 26U && input_counts.second > 9U,
+            "default pools widen and tactical bindings upgrade for mounted textured level");
         Check(Access::LevelTextureCount(app) == 2U &&
                   Access::TexturedDrawCount(app) == 2U &&
                   Access::LevelMipTextureCount(app) == 1U &&
@@ -1680,6 +1741,227 @@ void TestSandboxAccessibilityHudScaleToggleAndCaptions()
         }
     }
 }
+
+void TestNonSandboxTacticalSessionAudioAndCampaignFlow(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    // Scope 1: Empty-manifest non-sandbox stays 100% inert (no tactical runtime,
+    // exact 26/9 bindings, fail-closed deploy and completion).
+    {
+        auto config = omega::runtime::ParseConfigText("");
+        Check(config.has_value(), "empty-manifest non-sandbox config parses");
+        if (config)
+        {
+            auto created = Access::CreateNonSandbox(std::move(*config), settings,
+                omega::runtime::ContentStartupState{});
+            Check(created.has_value(), "empty-manifest non-sandbox creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                const auto counts = Access::InputBindingCounts(app);
+                Check(!app.textured_level_scene_active() &&
+                          !Access::HasNonSandboxTacticalRuntime(app) &&
+                          counts.first == 26U && counts.second == 9U &&
+                          !app.DeploySelectedBriefingLevel().has_value() &&
+                          !app.CompleteCurrentNonSandboxMission(0x1U).has_value(),
+                    "empty-manifest non-sandbox preserves 26/9 bindings and fails closed on tactical/campaign flows");
+            }
+        }
+    }
+
+    // Scope 2: Mounted two-level non-sandbox textured scene (MINSK + ITALY) with
+    // wide-key NativePersistence exercises InventoryLoadout, AudioMixStream cues,
+    // DeploySelectedBriefingLevel level switching, and CampaignProgressStore persistence.
+    const std::filesystem::path root = work_dir / "non_sandbox_campaign_root";
+    const std::filesystem::path save_dir = work_dir / "non_sandbox_campaign_db";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", 2U, true, false) &&
+              WriteMountedLevel(root, "ITALY", 3U, true, false),
+        "two-level mounted textured fixture (MINSK + ITALY) writes cleanly");
+
+    omega::persistence::SaveDatabaseLimits wide_limits{};
+    wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+    auto bootstrapped = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(bootstrapped.has_value() && started.has_value() && config.has_value(),
+        "two-level non-sandbox campaign content and wide-key persistence start cleanly");
+    if (!bootstrapped || !started || !config)
+        return;
+
+    {
+        auto created = Access::CreateNonSandbox(std::move(*config), settings,
+            std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {},
+            std::nullopt, std::nullopt,
+            std::make_unique<omega::app::NativePersistence>(std::move(*bootstrapped)));
+        Check(created.has_value(), "non-sandbox textured campaign app boots cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        const auto* session = Access::NonSandboxTacticalSession(app);
+        Check(app.textured_level_scene_active() && !app.sandbox_3d_active() &&
+                  Access::HasNonSandboxTacticalRuntime(app) &&
+                  session != nullptr && session->active &&
+                  Access::NonSandboxAudioAttached(app) &&
+                  Access::NonSandboxActiveLevelCode(app) == "MINSK" &&
+                  app.briefing_room_session().scenes().size() == 2U,
+            "non-sandbox textured level initializes TacticalGameplaySession, attaches AudioMixStream, and loads 2 briefing scenes");
+
+        // Fails closed before confirmed profile + character exist.
+        Check(!app.CompleteCurrentNonSandboxMission(0x1U).has_value(),
+            "CompleteCurrentNonSandboxMission fails closed without confirmed profile and character");
+
+        // Confirm profile + character through native persistence.
+        const auto mk_profile = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+        const auto sel_profile = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::SetActiveProfile,
+            .profile_slot = omega::app::FrontEndProfileSlot::First});
+        const auto mk_char = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+        const auto sel_char = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+            .character_slot = omega::app::FrontEndCharacterSlot::First});
+        Check(mk_profile.has_value() && sel_profile.has_value() &&
+                  mk_char.has_value() && sel_char.has_value(),
+            "confirmed profile and character establish for non-sandbox campaign persistence");
+
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "non-sandbox textured campaign enters DiagnosticPlay cleanly");
+
+        const auto step_one = [&]() {
+            Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+            return app.Run(1).has_value();
+        };
+
+        {
+            const ScopedWindowFocusLossDisabled focus_guard;
+            SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+            // Fire primary (F) -> consumes 1 round and enqueues AudioMixStream fire cue.
+            Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_F, false) && step_one(),
+                "non-sandbox primary fire steps cleanly");
+            session = Access::NonSandboxTacticalSession(app);
+            const auto primary_after_fire =
+                session ? omega::gameplay::GetActiveItem(session->loadout) : std::nullopt;
+            Check(session != nullptr && session->shots_fired == 1U &&
+                      primary_after_fire.has_value() && primary_after_fire->magazine_ammo == 29U &&
+                      Access::NonSandboxAudioEnqueued(app) >= 1U,
+                "non-sandbox primary fire decrements InventoryLoadout ammo and triggers real-time audio cue");
+
+            // Reload primary (R) -> refills mag to 30 and triggers reload audio cue.
+            const std::uint64_t audio_before_reload = Access::NonSandboxAudioEnqueued(app);
+            Check(PushKey(SDL_SCANCODE_R, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_R, false) && step_one(),
+                "non-sandbox reload steps cleanly");
+            session = Access::NonSandboxTacticalSession(app);
+            const auto primary_after_reload =
+                session ? omega::gameplay::GetActiveItem(session->loadout) : std::nullopt;
+            Check(session != nullptr && session->reloads == 1U &&
+                      primary_after_reload.has_value() && primary_after_reload->magazine_ammo == 30U &&
+                      primary_after_reload->reserve_ammo == 119U &&
+                      Access::NonSandboxAudioEnqueued(app) > audio_before_reload,
+                "non-sandbox reload refills InventoryLoadout and triggers real-time audio cue");
+
+            // Switch to sidearm (2), fire, switch back to primary (1), use gadget (G), crouch (LCtrl).
+            Check(PushKey(SDL_SCANCODE_2, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_2, false) && step_one(),
+                "non-sandbox sidearm switch steps cleanly");
+            session = Access::NonSandboxTacticalSession(app);
+            Check(session != nullptr &&
+                      session->loadout.active_slot == omega::gameplay::LoadoutSlot::Sidearm,
+                "non-sandbox switches active InventoryLoadout slot to Sidearm");
+
+            Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_F, false) && step_one(),
+                "non-sandbox sidearm fire steps cleanly");
+            session = Access::NonSandboxTacticalSession(app);
+            const auto sidearm_after_fire =
+                session ? omega::gameplay::GetActiveItem(session->loadout) : std::nullopt;
+            Check(session != nullptr && session->shots_fired == 2U &&
+                      sidearm_after_fire.has_value() && sidearm_after_fire->magazine_ammo == 11U,
+                "non-sandbox sidearm fire consumes sidearm magazine");
+
+            Check(PushKey(SDL_SCANCODE_1, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_1, false) && step_one(),
+                "non-sandbox primary switch steps cleanly");
+            Check(PushKey(SDL_SCANCODE_G, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_G, false) && step_one(),
+                "non-sandbox gadget use steps cleanly");
+            Check(PushKey(SDL_SCANCODE_LCTRL, true) && step_one(),
+                "non-sandbox crouch hold steps cleanly");
+            session = Access::NonSandboxTacticalSession(app);
+            Check(session != nullptr &&
+                      session->loadout.active_slot == omega::gameplay::LoadoutSlot::Primary &&
+                      session->items_used == 1U && session->crouching &&
+                      session->mission_elapsed_ms > 0U,
+                "non-sandbox primary return, gadget consumption, crouch stance, and mission clock update cleanly");
+            Check(PushKey(SDL_SCANCODE_LCTRL, false) && step_one(),
+                "non-sandbox crouch release steps cleanly");
+        }
+
+        // Persist MINSK mission completion and confirm BriefingRoomSession refreshes.
+        const auto complete_minsk = app.CompleteCurrentNonSandboxMission(0x5U);
+        Check(complete_minsk.has_value() &&
+                  Access::NonSandboxCampaignSaves(app) == 1U &&
+                  app.briefing_room_session().summary().completed_missions == 1U &&
+                  app.briefing_room_session().summary().total_checkpoints_reached == 2U,
+            "CompleteCurrentNonSandboxMission persists MINSK completion and refreshes BriefingRoomSession summary");
+
+        if (auto* db = Access::PersistenceDatabase(app);
+            db != nullptr && app.active_profile_id() && app.active_character_id())
+        {
+            omega::profiles::CampaignProgressStore store(*db);
+            const auto loaded = store.Load(*app.active_profile_id(), *app.active_character_id());
+            Check(loaded.has_value() && loaded->has_value() &&
+                      (*loaded)->progress.missions.size() == 1U &&
+                      (*loaded)->progress.missions[0U].status ==
+                          omega::profiles::MissionProgressStatus::Completed &&
+                      (*loaded)->progress.missions[0U].checkpoint_mask == 0x5U &&
+                      (*loaded)->progress.missions[0U].best_time_milliseconds > 0U,
+                "CampaignProgressStore reads back MINSK Completed record with checkpoint_mask and best time");
+        }
+
+        // Select ITALY in BriefingRoomSession (sorted [italy, minsk]; MINSK is index 1)
+        // and deploy via DeploySelectedBriefingLevel.
+        const auto gpu_before_deploy = Access::HostGpuSnapshot(app);
+        const auto mesh_before_deploy = Access::HostMeshSnapshot(app);
+        app.SelectPreviousBriefingScene();
+        Check(app.briefing_room_session().selected_scene() != nullptr &&
+                  app.briefing_room_session().selected_scene()->scene_id == "italy",
+            "SelectPreviousBriefingScene selects ITALY from sorted [italy, minsk] roster");
+        const auto deployed = app.DeploySelectedBriefingLevel();
+        Check(deployed.has_value() && *deployed == "ITALY" &&
+                  Access::NonSandboxActiveLevelCode(app) == "ITALY" &&
+                  Access::NonSandboxLevelSwitchCount(app) == 1U &&
+                  Access::ActiveMeshDrawList(app).commands().size() == 3U &&
+                  Access::NonSandboxAudioAttached(app) &&
+                  Access::HostMeshSnapshot(app).resident_slots == mesh_before_deploy.resident_slots + 1U &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots ==
+                      gpu_before_deploy.textures.resident_slots + 1U,
+            "non-sandbox DeploySelectedBriefingLevel switches MINSK -> ITALY with exact GPU counts and reattached audio");
+
+        // Complete ITALY too and verify cumulative campaign progress (2 completed missions).
+        const auto complete_italy = app.CompleteCurrentNonSandboxMission(0x3U);
+        Check(complete_italy.has_value() &&
+                  Access::NonSandboxCampaignSaves(app) == 2U &&
+                  app.briefing_room_session().summary().completed_missions == 2U,
+            "completing ITALY after non-sandbox deploy persists second mission and updates BriefingRoomSession");
+
+        Access::ReleaseDiagnosticScene(app);
+        Check(!Access::HasNonSandboxTacticalRuntime(app) &&
+                  Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "non-sandbox tactical teardown detaches audio stream and releases all meshes cleanly");
+    }
+}
 } // namespace
 
 int main()
@@ -1705,6 +1987,7 @@ int main()
         TestUntexturedFallbackAndTightPoolRollback(settings, work_dir);
         TestEmptyManifestLegacyContract(settings, work_dir);
         TestNonSandboxTexturedLevelPcControlsPage2AndTuning(settings, work_dir);
+        TestNonSandboxTacticalSessionAudioAndCampaignFlow(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

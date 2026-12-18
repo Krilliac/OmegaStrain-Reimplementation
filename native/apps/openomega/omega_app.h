@@ -19,6 +19,7 @@
 #include "sdl_gpu_host.h"
 #include "sdl_input_service.h"
 #include "sdl_platform_service.h"
+#include "tactical_gameplay_session.h"
 
 #include "omega/content/front_end_screen_bundle.h"
 #include "omega/content/model_member_source.h"
@@ -493,10 +494,17 @@ public:
     void SelectNextBriefingScene() noexcept;
     void SelectPreviousBriefingScene() noexcept;
     // [game/main/render thread; no concurrent use] Deploys the currently
-    // selected BriefingRoomSession scene into the live --3d-sandbox via
-    // SwitchSandbox3DLevel when sandbox mode is active and the selected scene
-    // is unlocked and matches an available mounted level code.
+    // selected BriefingRoomSession scene into the live --3d-sandbox (via
+    // SwitchSandbox3DLevel) or an active non-sandbox mounted textured level
+    // scene when the selected scene is unlocked and matches an available
+    // mounted level code.
     [[nodiscard]] std::expected<std::string, std::string> DeploySelectedBriefingLevel();
+    // [game/main thread; no concurrent use] Persists completion for the active
+    // non-sandbox mounted textured level into native CampaignProgressStore
+    // (when confirmed profile/character persistence is active) and refreshes
+    // the BriefingRoomSession summary.
+    [[nodiscard]] std::expected<void, std::string> CompleteCurrentNonSandboxMission(
+        std::uint32_t checkpoint_mask = 0x1U);
     void SelectNextControlsAction() noexcept;
     void SelectPreviousControlsAction() noexcept;
     [[nodiscard]] std::expected<void, std::string> CycleActiveControlsBinding();
@@ -1221,6 +1229,25 @@ private:
         // so canonical camera/actor draw-list rebuilds avoid 60+ KB stack frames
         // and stay allocation-free in steady state.
         std::vector<runtime::RenderMeshDrawCommand> draw_command_scratch{};
+        // Heap-owned tactical session, procedural real-time audio stream, and
+        // multi-level campaign tracking for non-sandbox mounted textured level
+        // scenes. Null for empty-manifest, RetailRequired, canonical viewer,
+        // and --3d-sandbox modes.
+        struct NonSandboxTacticalRuntime final
+        {
+            TacticalGameplaySession session{};
+            std::unique_ptr<runtime::AudioMixStream> audio_stream;
+            runtime::AudioClipHandle fire_clip{};
+            runtime::AudioClipHandle dry_fire_clip{};
+            runtime::AudioClipHandle reload_clip{};
+            bool audio_attached = false;
+            std::uint64_t audio_enqueued = 0U;
+            std::string active_level_code{};
+            std::vector<std::string> available_level_codes{};
+            std::uint32_t level_switch_count = 0U;
+            std::uint32_t campaign_progress_saves = 0U;
+        };
+        std::unique_ptr<NonSandboxTacticalRuntime> tactical_runtime;
         std::optional<Sandbox3DState> sandbox;
     };
 
@@ -1502,6 +1529,19 @@ private:
     // [game/main/render thread; no concurrent use] Clears commands before releasing exact resident
     // generations in reverse upload order. The host remains the final cleanup authority.
     void ReleaseDiagnosticScenePresentation() noexcept;
+    // [game/main thread; no concurrent use] Non-sandbox mounted textured level
+    // tactical gameplay runtime, real-time audio mix stream, tactical input
+    // binding upgrade, and transactional level switching.
+    void InitializeNonSandboxTacticalRuntime(
+        DiagnosticScenePresentation& presentation,
+        std::string_view active_level_code,
+        std::vector<std::string> available_level_codes,
+        std::uint32_t prior_switch_count = 0U,
+        std::uint32_t prior_campaign_saves = 0U) noexcept;
+    void AttachNonSandboxRealtimeAudio() noexcept;
+    void UpgradeInputBindingsForTexturedLevelScene() noexcept;
+    [[nodiscard]] std::expected<std::string, std::string>
+    SwitchNonSandboxTexturedLevel(std::string_view level_code);
     // [game thread] Local PC input editor. Never consumes replay or movie input.
     [[nodiscard]] bool RefreshPcControls();
     // [game/main thread] Read metadata on entry, open only the explicitly

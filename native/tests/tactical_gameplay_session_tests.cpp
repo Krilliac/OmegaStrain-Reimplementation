@@ -1,0 +1,377 @@
+#include "tactical_gameplay_session.h"
+
+#include "omega/persistence/save_database.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+namespace
+{
+using omega::app::kTacticalGadgetItemId;
+using omega::app::kTacticalMaxHitpoints;
+using omega::app::kTacticalPrimaryItemId;
+using omega::app::kTacticalSidearmItemId;
+using omega::app::TacticalGameplaySession;
+using omega::app::TacticalStepInput;
+using omega::app::TacticalStepResult;
+using omega::gameplay::ApplyDamageToHealth;
+using omega::gameplay::CollisionTriangle;
+using omega::gameplay::GetActiveItem;
+using omega::gameplay::GetEquippedItem;
+using omega::gameplay::IsLoadoutValid;
+using omega::gameplay::LoadoutSlot;
+using omega::persistence::SaveDatabase;
+using omega::persistence::SaveDatabaseConfig;
+using omega::profiles::CampaignProgressStore;
+using omega::profiles::CharacterCatalog;
+using omega::profiles::CharacterId;
+using omega::profiles::CharacterMetadata;
+using omega::profiles::ComputeCampaignSummary;
+using omega::profiles::IsMissionSlotUnlocked;
+using omega::profiles::kCampaignProgressMaxMissions;
+using omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+using omega::profiles::MissionProgressStatus;
+using omega::profiles::ProfileCatalog;
+using omega::profiles::ProfileId;
+using omega::profiles::ProfileMetadata;
+
+int g_failures = 0;
+
+void Check(const bool condition, const std::string_view message)
+{
+    if (!condition)
+    {
+        std::cerr << "FAILED: " << message << '\n';
+        ++g_failures;
+    }
+}
+
+struct TempDir
+{
+    std::filesystem::path path;
+
+    explicit TempDir(const std::string_view tag)
+    {
+        static std::atomic<std::uint64_t> counter{0U};
+        const auto ticks = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::uint64_t id = counter.fetch_add(1U, std::memory_order_relaxed);
+        path = std::filesystem::temp_directory_path() /
+               ("openomega-" + std::string(tag) + "-" + std::to_string(ticks) + "-" +
+                   std::to_string(id));
+        std::filesystem::create_directories(path);
+    }
+
+    ~TempDir()
+    {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
+
+void TestInitializeAndInactiveGuard()
+{
+    TacticalGameplaySession session;
+    Check(!session.active, "fresh session starts inactive");
+    const TacticalStepResult inactive_step =
+        session.Step(TacticalStepInput{.fire_pressed = true, .move_forward = 1.0F, .step_ms = 16U});
+    Check(inactive_step == TacticalStepResult{} && session.shots_fired == 0U &&
+              session.mission_elapsed_ms == 0U,
+        "inactive session ignores Step calls cleanly");
+
+    session.Initialize({10.0F, -5.0F, 2.0F});
+    Check(session.active && session.health.alive &&
+              session.health.hitpoints == kTacticalMaxHitpoints &&
+              IsLoadoutValid(session.loadout) &&
+              session.loadout.active_slot == LoadoutSlot::Primary &&
+              session.character.position.x == 10.0F && session.character.position.y == -5.0F &&
+              session.character.position.z == 2.0F && session.character.grounded,
+        "Initialize activates session with valid loadout, full health, and spawn position");
+
+    const auto primary = GetEquippedItem(session.loadout, LoadoutSlot::Primary);
+    const auto sidearm = GetEquippedItem(session.loadout, LoadoutSlot::Sidearm);
+    const auto gadget = GetEquippedItem(session.loadout, LoadoutSlot::Gadget);
+    Check(primary && primary->spec.item_id == kTacticalPrimaryItemId &&
+              primary->magazine_ammo == 30U && primary->reserve_ammo == 120U && sidearm &&
+              sidearm->spec.item_id == kTacticalSidearmItemId && sidearm->magazine_ammo == 12U &&
+              sidearm->reserve_ammo == 48U && gadget &&
+              gadget->spec.item_id == kTacticalGadgetItemId && gadget->uses_remaining == 3U,
+        "Initialize equips tactical primary, sidearm, and gadget in slots 0..2");
+
+    // Non-finite spawn coordinates sanitize to zero rather than propagating NaN/Inf.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    session.Initialize({nan, inf, -inf});
+    Check(std::isfinite(session.character.position.x) &&
+              std::isfinite(session.character.position.y) &&
+              std::isfinite(session.character.position.z) &&
+              session.character.position.x == 0.0F && session.character.position.y == 0.0F &&
+              session.character.position.z == 0.0F,
+        "Initialize sanitizes non-finite spawn coordinates to zero");
+}
+
+void TestWeaponSwitchingFireDryFireAndReload()
+{
+    TacticalGameplaySession session;
+    session.Initialize();
+
+    const TacticalStepResult shot1 = session.Step(TacticalStepInput{.fire_pressed = true});
+    const auto primary_after_shot = GetActiveItem(session.loadout);
+    Check(shot1.fired && !shot1.dry_fire && session.shots_fired == 1U && primary_after_shot &&
+              primary_after_shot->magazine_ammo == 29U,
+        "firing primary consumes one round and increments shots_fired");
+
+    const TacticalStepResult to_sidearm = session.Step(TacticalStepInput{.select_sidearm = true});
+    Check(to_sidearm.slot_changed && session.loadout.active_slot == LoadoutSlot::Sidearm,
+        "select_sidearm switches active slot to Sidearm");
+
+    const TacticalStepResult repeat_sidearm =
+        session.Step(TacticalStepInput{.select_sidearm = true});
+    Check(!repeat_sidearm.slot_changed && session.loadout.active_slot == LoadoutSlot::Sidearm,
+        "re-selecting already active slot reports slot_changed == false");
+
+    bool all_twelve_fired = true;
+    for (int i = 0; i < 12; ++i)
+    {
+        const TacticalStepResult r = session.Step(TacticalStepInput{.fire_pressed = true});
+        all_twelve_fired = all_twelve_fired && r.fired && !r.dry_fire;
+    }
+    Check(all_twelve_fired && session.shots_fired == 13U,
+        "emptying sidearm magazine fires exactly 12 rounds");
+
+    const TacticalStepResult dry = session.Step(TacticalStepInput{.fire_pressed = true});
+    Check(!dry.fired && dry.dry_fire && session.shots_fired == 13U,
+        "firing with empty magazine reports dry_fire without incrementing shots_fired");
+
+    const TacticalStepResult reloaded = session.Step(TacticalStepInput{.reload_pressed = true});
+    const auto sidearm_after_reload = GetActiveItem(session.loadout);
+    Check(reloaded.reloaded && session.reloads == 1U && sidearm_after_reload &&
+              sidearm_after_reload->magazine_ammo == 12U &&
+              sidearm_after_reload->reserve_ammo == 36U,
+        "reloading sidearm refills magazine from reserve and increments reloads");
+
+    const TacticalStepResult full_reload = session.Step(TacticalStepInput{.reload_pressed = true});
+    Check(!full_reload.reloaded && session.reloads == 1U,
+        "reloading a full magazine is a clean no-op");
+
+    const TacticalStepResult back_primary = session.Step(TacticalStepInput{.select_primary = true});
+    const auto primary_reselected = GetActiveItem(session.loadout);
+    Check(back_primary.slot_changed && session.loadout.active_slot == LoadoutSlot::Primary &&
+              primary_reselected && primary_reselected->magazine_ammo == 29U,
+        "switching back to primary preserves its remaining magazine ammo");
+}
+
+void TestGadgetConsumptionHealingAndDeathGuard()
+{
+    TacticalGameplaySession session;
+    session.Initialize();
+
+    session.health = ApplyDamageToHealth(session.health, 40.0F);
+    Check(session.health.alive && session.health.hitpoints == 60.0F,
+        "applying non-lethal damage lowers hitpoints cleanly");
+
+    const TacticalStepResult use1 = session.Step(TacticalStepInput{.use_gadget_pressed = true});
+    const auto gadget1 = GetEquippedItem(session.loadout, LoadoutSlot::Gadget);
+    Check(use1.gadget_used && session.items_used == 1U && gadget1 &&
+              gadget1->uses_remaining == 2U && session.health.hitpoints == 85.0F,
+        "using gadget consumes one charge and restores 25 HP");
+
+    const TacticalStepResult use2 = session.Step(TacticalStepInput{.use_gadget_pressed = true});
+    Check(use2.gadget_used && session.items_used == 2U &&
+              session.health.hitpoints == kTacticalMaxHitpoints,
+        "second gadget use clamps healed hitpoints at 100");
+
+    const TacticalStepResult use3 = session.Step(TacticalStepInput{.use_gadget_pressed = true});
+    const TacticalStepResult use4 = session.Step(TacticalStepInput{.use_gadget_pressed = true});
+    Check(use3.gadget_used && !use4.gadget_used && session.items_used == 3U,
+        "gadget stops activating once all 3 charges are exhausted");
+
+    session.health = ApplyDamageToHealth(session.health, 200.0F);
+    const std::uint32_t elapsed_before_death = session.mission_elapsed_ms;
+    const TacticalStepResult dead_step = session.Step(TacticalStepInput{
+        .fire_pressed = true, .move_forward = 1.0F, .step_ms = 32U});
+    Check(!session.health.alive && dead_step == TacticalStepResult{} &&
+              session.mission_elapsed_ms == elapsed_before_death,
+        "dead actor ignores further TacticalGameplaySession::Step calls");
+}
+
+void TestLocomotionStancesAndElapsedSaturation()
+{
+    TacticalGameplaySession walk;
+    walk.Initialize();
+    static_cast<void>(walk.Step(TacticalStepInput{.move_forward = 1.0F, .step_ms = 100U}));
+
+    TacticalGameplaySession crouch;
+    crouch.Initialize();
+    static_cast<void>(crouch.Step(
+        TacticalStepInput{.move_forward = 1.0F, .sprint_held = true, .crouch_held = true, .step_ms = 100U}));
+
+    TacticalGameplaySession sprint;
+    sprint.Initialize();
+    static_cast<void>(sprint.Step(
+        TacticalStepInput{.move_forward = 1.0F, .sprint_held = true, .step_ms = 100U}));
+
+    Check(crouch.crouching && !crouch.sprinting && sprint.sprinting && !sprint.crouching &&
+              crouch.character.position.y > 0.0F &&
+              crouch.character.position.y < walk.character.position.y &&
+              walk.character.position.y < sprint.character.position.y,
+        "crouch < walk < sprint movement speeds and crouch overrides sprint");
+
+    // Non-finite movement input leaves character position finite.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto pos_before_nan = walk.character.position;
+    static_cast<void>(
+        walk.Step(TacticalStepInput{.move_forward = nan, .move_right = nan, .step_ms = 16U}));
+    Check(std::isfinite(walk.character.position.x) && std::isfinite(walk.character.position.y) &&
+              walk.character.position == pos_before_nan,
+        "non-finite movement input is treated as zero movement");
+
+    // Grounded jump over a real floor triangle imparts upward velocity.
+    const std::array<CollisionTriangle, 1U> floor{{
+        CollisionTriangle{
+            .a = {.x = -50.0F, .y = -50.0F, .z = 0.0F},
+            .b = {.x = 50.0F, .y = -50.0F, .z = 0.0F},
+            .c = {.x = 0.0F, .y = 50.0F, .z = 0.0F},
+        },
+    }};
+    TacticalGameplaySession jumper;
+    jumper.Initialize({0.0F, 0.0F, 4.0F});
+    static_cast<void>(jumper.Step(TacticalStepInput{.jump_pressed = true, .step_ms = 16U}, floor));
+    Check(jumper.character.velocity.z > 0.0F,
+        "grounded jump against floor triangles imparts positive vertical velocity");
+
+    // Elapsed time saturates safely at UINT32_MAX without unsigned wraparound.
+    walk.mission_elapsed_ms = std::numeric_limits<std::uint32_t>::max() - 10U;
+    static_cast<void>(walk.Step(TacticalStepInput{.step_ms = 50U}));
+    Check(walk.mission_elapsed_ms == std::numeric_limits<std::uint32_t>::max(),
+        "mission_elapsed_ms saturates safely at UINT32_MAX");
+}
+
+void TestRecordMissionCompletionPersistence()
+{
+    TempDir dir("tactical-session-campaign");
+    SaveDatabaseConfig cfg;
+    cfg.directory = dir.path;
+    cfg.limits.max_key_bytes = kCampaignProgressRecommendedMaxKeyBytes;
+
+    auto opened = SaveDatabase::Open(cfg);
+    Check(opened.has_value(), "open temporary SaveDatabase for campaign completion test");
+    if (!opened)
+        return;
+
+    const ProfileId profile_id = ProfileId::FromBytes(
+        {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30});
+    const CharacterId character_id = CharacterId::FromBytes(
+        {0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0});
+
+    ProfileCatalog profiles(*opened);
+    Check(profiles
+              .Create(profile_id, ProfileMetadata{.display_name = "TacticalProfile",
+                                      .created_unix_milliseconds = 1000U,
+                                      .modified_unix_milliseconds = 1000U})
+              .has_value(),
+        "create test profile");
+
+    CharacterCatalog characters(*opened);
+    Check(characters
+              .Create(profile_id, character_id,
+                  CharacterMetadata{.display_name = "TacticalOperative",
+                      .created_unix_milliseconds = 2000U,
+                      .modified_unix_milliseconds = 2000U})
+              .has_value(),
+        "create test character");
+
+    CampaignProgressStore store(*opened);
+    TacticalGameplaySession session;
+    session.Initialize();
+    session.mission_elapsed_ms = 5000U;
+
+    // Out-of-bounds slot and missing character fail closed without marking mission_completed.
+    const auto bad_slot = session.RecordMissionCompletion(
+        store, profile_id, character_id, static_cast<std::uint16_t>(kCampaignProgressMaxMissions),
+        0x1U, 3000U);
+    Check(!bad_slot && !session.mission_completed,
+        "RecordMissionCompletion rejects mission_slot >= 64");
+
+    const CharacterId unknown_char = CharacterId::FromBytes(
+        {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10});
+    const auto missing_char =
+        session.RecordMissionCompletion(store, profile_id, unknown_char, 0U, 0x1U, 3000U);
+    Check(!missing_char && !session.mission_completed,
+        "RecordMissionCompletion fails closed for unknown character");
+
+    // 1. First completion of slot 0 at 5000ms with checkpoints 0x3.
+    const auto first_save =
+        session.RecordMissionCompletion(store, profile_id, character_id, 0U, 0x3U, 3000U);
+    Check(first_save.has_value() && session.mission_completed,
+        "first mission completion persists cleanly and latches mission_completed");
+
+    // 2. Slower completion (9000ms) unions checkpoints (0x3 | 0x4 = 0x7) and preserves 5000ms best.
+    session.mission_elapsed_ms = 9000U;
+    const auto slower_save =
+        session.RecordMissionCompletion(store, profile_id, character_id, 0U, 0x4U, 4000U);
+    Check(slower_save.has_value(), "slower repeat completion updates checkpoint mask cleanly");
+    const auto after_slower = store.Load(profile_id, character_id);
+    Check(after_slower && after_slower->has_value() && (*after_slower)->progress.missions.size() == 1U &&
+              (*after_slower)->progress.missions[0].status == MissionProgressStatus::Completed &&
+              (*after_slower)->progress.missions[0].checkpoint_mask == 0x7U &&
+              (*after_slower)->progress.missions[0].best_time_milliseconds == 5000U,
+        "slower completion unions checkpoint_mask and retains faster best_time_milliseconds");
+
+    // 3. Faster completion (3200ms) replaces best_time_milliseconds and unions 0x8 -> 0xF.
+    session.mission_elapsed_ms = 3200U;
+    const auto faster_save =
+        session.RecordMissionCompletion(store, profile_id, character_id, 0U, 0x8U, 5000U);
+    Check(faster_save.has_value(), "faster repeat completion updates best time");
+    const auto after_faster = store.Load(profile_id, character_id);
+    Check(after_faster && after_faster->has_value() &&
+              (*after_faster)->progress.missions[0].checkpoint_mask == 0xFU &&
+              (*after_faster)->progress.missions[0].best_time_milliseconds == 3200U,
+        "faster completion lowers best_time_milliseconds and unions checkpoint_mask");
+
+    // 4. Complete slot 1 as well and verify multi-level campaign summary + prereq unlock for slot 2.
+    session.Initialize();
+    session.mission_elapsed_ms = 4100U;
+    const auto slot1_save =
+        session.RecordMissionCompletion(store, profile_id, character_id, 1U, 0x1U, 6000U);
+    Check(slot1_save.has_value(), "completing second mission slot succeeds");
+
+    const auto final_loaded = store.Load(profile_id, character_id);
+    Check(final_loaded && final_loaded->has_value(), "reload multi-level campaign progress");
+    if (final_loaded && final_loaded->has_value())
+    {
+        const auto summary = ComputeCampaignSummary((*final_loaded)->progress);
+        const std::array<std::uint16_t, 2U> prereqs{0U, 1U};
+        Check(summary.completed_missions == 2U && summary.total_missions_recorded == 2U &&
+                  IsMissionSlotUnlocked((*final_loaded)->progress, 2U, prereqs),
+            "multi-level completion increments completed_missions and unlocks downstream slot");
+    }
+}
+} // namespace
+
+int main()
+{
+    TestInitializeAndInactiveGuard();
+    TestWeaponSwitchingFireDryFireAndReload();
+    TestGadgetConsumptionHealingAndDeathGuard();
+    TestLocomotionStancesAndElapsedSaturation();
+    TestRecordMissionCompletionPersistence();
+
+    if (g_failures != 0)
+    {
+        std::cerr << g_failures << " tactical gameplay session test(s) failed\n";
+        return EXIT_FAILURE;
+    }
+    std::cout << "omega_tactical_gameplay_session_tests: all checks passed\n";
+    return EXIT_SUCCESS;
+}

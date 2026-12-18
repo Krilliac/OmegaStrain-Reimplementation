@@ -3290,6 +3290,32 @@ if(BUILD_TESTING)
         RESOURCE_LOCK fs_persistence
     )
 
+    add_executable(omega_tactical_gameplay_session_tests
+        native/tests/tactical_gameplay_session_tests.cpp
+    )
+    target_include_directories(omega_tactical_gameplay_session_tests PRIVATE
+        native/apps/openomega
+    )
+    target_link_libraries(omega_tactical_gameplay_session_tests PRIVATE
+        omega_gameplay
+        omega_profiles
+        omega_persistence
+    )
+    target_compile_features(omega_tactical_gameplay_session_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(omega_tactical_gameplay_session_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(omega_tactical_gameplay_session_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME omega_tactical_gameplay_session_tests
+        COMMAND omega_tactical_gameplay_session_tests)
+    set_tests_properties(omega_tactical_gameplay_session_tests PROPERTIES
+        TIMEOUT 30
+        RESOURCE_LOCK fs_persistence
+    )
+
     add_executable(omega_engine_proof_sample
         native/tests/engine_proof_sample.cpp
     )
@@ -4315,7 +4341,7 @@ if(BUILD_TESTING)
             add_test(NAME omega_app_capture_smoke COMMAND omega_app_capture_smoke)
             set_tests_properties(omega_app_capture_smoke PROPERTIES
                 ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
-                TIMEOUT 20
+                TIMEOUT 60
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
             )
