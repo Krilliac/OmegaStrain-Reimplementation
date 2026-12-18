@@ -134,4 +134,12 @@ struct ContentLaunchProfileError
 // inherits a configured level. No filesystem access or ambient profile discovery occurs here.
 [[nodiscard]] std::expected<std::optional<ContentLaunchProfile>, ContentLaunchProfileError>
 ResolveContentLaunchProfile(const LaunchOptions& options, const ConfigStore& config);
+
+// [any thread; externally serialized per path] Validates `settings`, preserves unrelated entries
+// from an existing regular config file (<= 64 KiB), writes only non-default `accessibility.*`
+// keys (stripping keys equal to defaults), and atomically replaces `config_path` via a sibling
+// temporary file. Rejects empty paths, `..` traversal, and ancestor/leaf symlinks without echoing
+// raw host paths in error diagnostics.
+[[nodiscard]] std::expected<void, std::string> SaveRuntimeAccessibilitySettingsAtomically(
+    const std::filesystem::path& config_path, const AccessibilitySettings& settings);
 } // namespace omega::runtime

@@ -695,6 +695,113 @@ int RuntimeSettingsFailureCount()
                   missing_config.error().find("SecretVault") == std::string::npos,
             "an explicit runtime configuration failure omits private path identity");
     }
+    // Atomic accessibility config persistence: round-trip, unrelated preservation, default
+    // stripping, out-of-range fail-closed, and unsafe-path rejection without path echo.
+    {
+        const auto a11y_dir = root / "nested_a11y";
+        const auto a11y_cfg = a11y_dir / "openomega.cfg";
+        omega::runtime::AccessibilitySettings custom_a11y{
+            .ui_scale_percent = 150U,
+            .high_contrast_hud = true,
+            .toggle_aim = true,
+            .toggle_crouch = false,
+            .toggle_sprint = true,
+            .audio_cue_captions = true,
+        };
+        const auto saved_new =
+            omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(a11y_cfg, custom_a11y);
+        Check(saved_new.has_value(),
+            "SaveRuntimeAccessibilitySettingsAtomically creates missing parent and writes file");
+        std::size_t file_count = 0U;
+        std::error_code dir_ec;
+        for (const auto& entry : std::filesystem::directory_iterator(a11y_dir, dir_ec))
+        {
+            (void)entry;
+            ++file_count;
+        }
+        Check(!dir_ec && file_count == 1U,
+            "atomic accessibility save leaves zero lingering temporary files");
+
+        const auto loaded_new = omega::runtime::LoadConfigFile(a11y_cfg);
+        Check(loaded_new.has_value(), "saved accessibility config loads cleanly");
+        if (loaded_new)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*loaded_new);
+            Check(resolved.has_value() && resolved->accessibility == custom_a11y &&
+                      loaded_new->entry_count() == 5U,
+                "non-default accessibility keys round-trip cleanly and omit false defaults");
+        }
+
+        // Preserve unrelated existing keys while updating and stripping defaults.
+        const auto preserve_cfg = root / "preserve_a11y.cfg";
+        Check(WriteTextFile(preserve_cfg,
+                  "log.minimum_severity = debug\n"
+                  "input.gamepad_enabled = true\n"
+                  "accessibility.ui_scale_percent = 175\n"
+                  "accessibility.high_contrast_hud = true\n"),
+            "seed existing config with unrelated and accessibility keys");
+        const auto saved_updated =
+            omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(preserve_cfg, custom_a11y);
+        Check(saved_updated.has_value(), "updating existing config succeeds");
+        const auto loaded_updated = omega::runtime::LoadConfigFile(preserve_cfg);
+        Check(loaded_updated.has_value(), "updated config loads cleanly");
+        if (loaded_updated)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*loaded_updated);
+            Check(resolved.has_value() &&
+                      resolved->minimum_log_severity == omega::runtime::LogSeverity::Debug &&
+                      resolved->gamepad_enabled && resolved->accessibility == custom_a11y,
+                "SaveRuntimeAccessibilitySettingsAtomically preserves unrelated keys");
+        }
+
+        const auto saved_defaults = omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(
+            preserve_cfg, omega::runtime::AccessibilitySettings{});
+        Check(saved_defaults.has_value(), "resetting accessibility settings to defaults succeeds");
+        const auto loaded_defaults = omega::runtime::LoadConfigFile(preserve_cfg);
+        Check(loaded_defaults.has_value() && loaded_defaults->entry_count() == 2U,
+            "saving default accessibility strips all accessibility.* keys while keeping unrelated");
+        if (loaded_defaults)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*loaded_defaults);
+            Check(resolved.has_value() &&
+                      resolved->minimum_log_severity == omega::runtime::LogSeverity::Debug &&
+                      resolved->gamepad_enabled &&
+                      resolved->accessibility == omega::runtime::AccessibilitySettings{},
+                "stripped default accessibility resolves cleanly with unrelated keys intact");
+        }
+
+        // Out-of-range ui_scale_percent fails closed without creating output file.
+        for (const std::uint32_t bad_scale : {99U, 201U})
+        {
+            omega::runtime::AccessibilitySettings bad_a11y{};
+            bad_a11y.ui_scale_percent = bad_scale;
+            const auto bad_out = root / "bad_scale_should_not_exist.cfg";
+            const auto bad_save =
+                omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(bad_out, bad_a11y);
+            std::error_code exists_ec;
+            Check(!bad_save && !std::filesystem::exists(bad_out, exists_ec),
+                "out-of-range accessibility ui_scale_percent fails closed without creating file");
+        }
+
+        // Empty path, directory path, and '..' traversal fail closed without path echo.
+        const auto empty_save = omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(
+            std::filesystem::path{}, custom_a11y);
+        Check(!empty_save, "empty path fails closed");
+        const auto dir_save =
+            omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(a11y_dir, custom_a11y);
+        Check(!dir_save && dir_save.error().find("nested_a11y") == std::string::npos,
+            "directory path fails closed without echoing host path");
+        const auto dotdot_path = a11y_dir / ".." / "PrivateUser-SecretVault-dotdot.cfg";
+        const auto dotdot_save =
+            omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(dotdot_path, custom_a11y);
+        std::error_code dotdot_ec;
+        Check(!dotdot_save &&
+                  dotdot_save.error().find("PrivateUser") == std::string::npos &&
+                  dotdot_save.error().find("SecretVault") == std::string::npos &&
+                  !std::filesystem::exists(root / "PrivateUser-SecretVault-dotdot.cfg", dotdot_ec),
+            "'..' traversal fails closed without echoing private path or creating file");
+    }
+
     std::filesystem::remove_all(root, file_error);
     Check(!file_error, "temporary runtime-settings directory is removed");
     return failures;

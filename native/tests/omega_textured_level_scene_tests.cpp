@@ -120,12 +120,20 @@ struct OmegaAppTestAccess final
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, const bool debug_device = false,
         const runtime::FrontEndPresentationMode presentation_mode =
-            runtime::FrontEndPresentationMode::DeveloperDiagnostics)
+            runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        std::optional<std::filesystem::path> input_profile_path = std::nullopt)
     {
         return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
             std::move(content), nullptr, debug_device, {}, std::nullopt,
             presentation_mode, false, std::nullopt, true, std::nullopt, std::nullopt,
-            std::nullopt, std::nullopt, std::nullopt);
+            std::nullopt, std::nullopt, std::move(input_profile_path));
+    }
+
+    static void SetResolvedRuntimeConfigPath(
+        OmegaApp& app, std::filesystem::path path)
+    {
+        if (app.telemetry_and_panel_state_ != nullptr)
+            app.telemetry_and_panel_state_->resolved_runtime_config_path = std::move(path);
     }
 
     [[nodiscard]] static std::span<const std::byte> SandboxHudPixels(
@@ -1962,12 +1970,215 @@ void TestNonSandboxTacticalSessionAudioAndCampaignFlow(
             "non-sandbox tactical teardown detaches audio stream and releases all meshes cleanly");
     }
 }
+
+void TestPcControlsPage3ViewAndSettings()
+{
+    using omega::app::AdjustPcControlsPage3Setting;
+    using omega::app::PcControlRegion;
+    using omega::app::PcControlsHitAt;
+    using omega::app::PcControlsRowCountForPage;
+    using omega::app::ResetPcControlsPage3Setting;
+
+    Check(omega::app::kPcControlsPageCount == 3U &&
+              PcControlsRowCountForPage(0U) == 16U &&
+              PcControlsRowCountForPage(1U) == 6U &&
+              PcControlsRowCountForPage(2U) == 12U,
+        "PC controls exposes 3 pages with 16/6/12 row counts");
+
+    // Page 3 hitboxes cover 6 left rows (0..5) and 6 right rows (6..11).
+    Check(PcControlsHitAt(30.0, 110.0, false, 2U).region == PcControlRegion::Row &&
+              PcControlsHitAt(30.0, 110.0, false, 2U).action == 0U &&
+              PcControlsHitAt(30.0, 270.0, false, 2U).region == PcControlRegion::Row &&
+              PcControlsHitAt(30.0, 270.0, false, 2U).action == 5U &&
+              PcControlsHitAt(30.0, 302.0, false, 2U).region == PcControlRegion::None &&
+              PcControlsHitAt(340.0, 110.0, false, 2U).region == PcControlRegion::Row &&
+              PcControlsHitAt(340.0, 110.0, false, 2U).action == 6U &&
+              PcControlsHitAt(520.0, 115.0, false, 2U).region == PcControlRegion::Binding &&
+              PcControlsHitAt(520.0, 115.0, false, 2U).action == 6U &&
+              PcControlsHitAt(340.0, 270.0, false, 2U).region == PcControlRegion::Row &&
+              PcControlsHitAt(340.0, 270.0, false, 2U).action == 11U &&
+              PcControlsHitAt(340.0, 302.0, false, 2U).region == PcControlRegion::None,
+        "Page 3 hit-testing covers 6 left tuning rows and 6 right accessibility rows");
+
+    omega::runtime::InputTuningProfile tuning{};
+    omega::runtime::AccessibilitySettings a11y{};
+    Check(AdjustPcControlsPage3Setting(0U, tuning, a11y) &&
+              tuning.gamepad_deadzone_percent == 25U,
+        "Page 3 row 0 steps gamepad deadzone +5%");
+    tuning.gamepad_deadzone_percent = 50U;
+    Check(AdjustPcControlsPage3Setting(0U, tuning, a11y) &&
+              tuning.gamepad_deadzone_percent == 0U,
+        "Page 3 row 0 wraps gamepad deadzone 50% -> 0%");
+    Check(AdjustPcControlsPage3Setting(1U, tuning, a11y) &&
+              tuning.gamepad_look_sensitivity_percent == 125U &&
+              AdjustPcControlsPage3Setting(2U, tuning, a11y) && tuning.gamepad_invert_y &&
+              AdjustPcControlsPage3Setting(3U, tuning, a11y) && tuning.gamepad_swap_sticks &&
+              AdjustPcControlsPage3Setting(4U, tuning, a11y) &&
+              tuning.mouse_sensitivity_percent == 125U &&
+              AdjustPcControlsPage3Setting(5U, tuning, a11y) && tuning.mouse_invert_y,
+        "Page 3 left column adjusts all 6 InputTuningProfile settings");
+    Check(AdjustPcControlsPage3Setting(6U, tuning, a11y) && a11y.ui_scale_percent == 125U &&
+              AdjustPcControlsPage3Setting(7U, tuning, a11y) && a11y.high_contrast_hud &&
+              AdjustPcControlsPage3Setting(8U, tuning, a11y) && a11y.toggle_aim &&
+              AdjustPcControlsPage3Setting(9U, tuning, a11y) && a11y.toggle_crouch &&
+              AdjustPcControlsPage3Setting(10U, tuning, a11y) && a11y.toggle_sprint &&
+              AdjustPcControlsPage3Setting(11U, tuning, a11y) && a11y.audio_cue_captions,
+        "Page 3 right column adjusts all 6 AccessibilitySettings values");
+    a11y.ui_scale_percent = 200U;
+    Check(AdjustPcControlsPage3Setting(6U, tuning, a11y) && a11y.ui_scale_percent == 100U &&
+              !AdjustPcControlsPage3Setting(12U, tuning, a11y) &&
+              !ResetPcControlsPage3Setting(12U, tuning, a11y),
+        "Page 3 HUD scale wraps 200% -> 100% and rejects out-of-range index 12");
+
+    for (std::size_t i = 0U; i < 12U; ++i)
+        Check(ResetPcControlsPage3Setting(i, tuning, a11y), "Page 3 single-row reset succeeds");
+    Check(tuning == omega::runtime::InputTuningProfile{} &&
+              a11y == omega::runtime::AccessibilitySettings{},
+        "ResetPcControlsPage3Setting restores all 12 settings to exact defaults");
+
+    constexpr std::size_t kBytes = 640U * 448U * 4U;
+    const auto glyph = [](const char ch) noexcept {
+        return ch == ' ' ? std::array<std::uint8_t, 7U>{}
+                         : std::array<std::uint8_t, 7U>{31U, 17U, 17U, 17U, 17U, 17U, 31U};
+    };
+    const auto profile = omega::runtime::DefaultInputBindingProfile();
+    std::vector<std::byte> page1(kBytes, std::byte{0U});
+    std::vector<std::byte> page3(kBytes, std::byte{0U});
+    std::vector<std::byte> page3_hc(kBytes, std::byte{0U});
+    omega::app::RasterizePcControls(page1, profile, 0U, false, false, "READY", glyph,
+        false, false, {}, false, 0U, false, &a11y);
+    omega::app::RasterizePcControls(page3, profile, 0U, false, false, "READY", glyph,
+        false, false, {}, false, 2U, false, &a11y);
+    omega::app::RasterizePcControls(page3_hc, profile, 0U, false, false, "READY", glyph,
+        false, false, {}, false, 2U, true, &a11y);
+    Check(page3 != page1 && page3_hc != page3 &&
+              page3_hc[0U] == std::byte{0U} && page3_hc[1U] == std::byte{0U} &&
+              page3_hc[2U] == std::byte{0U} && page3_hc[3U] == std::byte{255U} &&
+              ContainsRgbaPixel(page3_hc, 255U, 255U, 255U, 255U) &&
+              ContainsRgbaPixel(page3_hc, 255U, 255U, 0U, 255U),
+        "Page 3 rasterizes distinctly from Page 1 and supports WCAG high-contrast palette");
+}
+
+void TestSandboxPcControlsPage3LiveApplyAndPersistence(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path input_path = work_dir / "page3_input_bindings.cfg";
+    const std::filesystem::path cfg_path = work_dir / "page3_openomega.cfg";
+    Check(WriteFileText(cfg_path, "log.minimum_severity=warning\n"),
+        "seed openomega.cfg with unrelated key for Page 3 persistence test");
+
+    auto config = omega::runtime::ParseConfigText("");
+    Check(config.has_value(), "Page 3 sandbox config parses");
+    if (!config)
+        return;
+
+    auto created = Access::CreateSandbox(std::move(*config), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, input_path);
+    Check(created.has_value(), "Page 3 sandbox app boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Access::SetResolvedRuntimeConfigPath(app, cfg_path);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Page 3 sandbox enters DiagnosticPlay");
+
+    const auto tap = [&](const SDL_Scancode key) {
+        Check(PushKey(key, true) && PushKey(key, false), "Page 3 key tap queues");
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds::zero());
+        Check(app.Run(1).has_value(), "Page 3 frame advances cleanly");
+    };
+
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        // Open F2 -> cycle twice via ']' to Page 3 (index 2).
+        tap(SDL_SCANCODE_F2);
+        tap(SDL_SCANCODE_RIGHTBRACKET);
+        tap(SDL_SCANCODE_RIGHTBRACKET);
+        Check(Access::PcControlsOpen(app) && Access::PcControlsPage(app) == 2U,
+            "Page 3 opens via two RightBracket presses from Page 1");
+
+        // Row 0 (PAD DEADZONE): Enter -> 25%.
+        tap(SDL_SCANCODE_RETURN);
+        // Right -> Row 6 (HUD SCALE): Enter twice -> 150%.
+        tap(SDL_SCANCODE_RIGHT);
+        tap(SDL_SCANCODE_RETURN);
+        tap(SDL_SCANCODE_RETURN);
+        // Down -> Row 7 (HIGH CONTRAST): Enter -> ON.
+        tap(SDL_SCANCODE_DOWN);
+        tap(SDL_SCANCODE_RETURN);
+        // Down -> Row 8 (TOGGLE AIM): Enter -> ON.
+        tap(SDL_SCANCODE_DOWN);
+        tap(SDL_SCANCODE_RETURN);
+
+        // Before F8 Save, live settings remain untouched defaults.
+        Check(app.active_accessibility_settings() == omega::runtime::AccessibilitySettings{} &&
+                  Access::ActiveInputTuning(app).gamepad_deadzone_percent == 20U,
+            "Page 3 draft edits do not mutate live tuning or accessibility before F8 Save");
+
+        // F8 Save persists both files and applies tuning + accessibility + HUD scale live.
+        tap(SDL_SCANCODE_F8);
+        const auto* hud_after_save = Access::SandboxHudDrawList(app);
+        const auto live_a11y = app.active_accessibility_settings();
+        Check(live_a11y.ui_scale_percent == 150U && live_a11y.high_contrast_hud &&
+                  live_a11y.toggle_aim && !live_a11y.toggle_crouch &&
+                  Access::ActiveInputTuning(app).gamepad_deadzone_percent == 25U &&
+                  hud_after_save != nullptr && hud_after_save->commands().size() == 1U &&
+                  hud_after_save->commands()[0U].destination.bottom == 5376U,
+            "Page 3 F8 Save applies tuning, accessibility, and scaled 5376U HUD live");
+
+        // Reload saved openomega.cfg via LoadRuntimeConfig + ParseRuntimeSettings.
+        omega::runtime::LaunchOptions reload_opts{};
+        reload_opts.config_path = cfg_path;
+        auto reloaded_cfg = omega::runtime::LoadRuntimeConfig(reload_opts);
+        auto reloaded_settings = reloaded_cfg
+            ? omega::runtime::ResolveRuntimeSettings(*reloaded_cfg)
+            : std::unexpected(std::string{"config load failed"});
+        Check(reloaded_settings.has_value() &&
+                  reloaded_settings->minimum_log_severity == omega::runtime::LogSeverity::Warning &&
+                  reloaded_settings->accessibility == live_a11y,
+            "Page 3 F8 Save atomically persists accessibility.* while preserving unrelated config keys");
+
+        // F9 resets both drafts without mutating live until F8 Save.
+        tap(SDL_SCANCODE_F9);
+        Check(app.active_accessibility_settings() == live_a11y &&
+                  Access::ActiveInputTuning(app).gamepad_deadzone_percent == 25U,
+            "Page 3 F9 resets drafts only without mutating live settings before F8");
+        tap(SDL_SCANCODE_F8);
+        const auto* hud_after_reset = Access::SandboxHudDrawList(app);
+        Check(app.active_accessibility_settings() == omega::runtime::AccessibilitySettings{} &&
+                  Access::ActiveInputTuning(app) == omega::runtime::InputTuningProfile{} &&
+                  hud_after_reset != nullptr && hud_after_reset->commands().size() == 1U &&
+                  hud_after_reset->commands()[0U].destination.bottom == 3584U,
+            "Page 3 F9 + F8 restores default tuning, accessibility, and 3584U HUD rect");
+
+        auto reset_cfg = omega::runtime::LoadRuntimeConfig(reload_opts);
+        auto reset_settings = reset_cfg
+            ? omega::runtime::ResolveRuntimeSettings(*reset_cfg)
+            : std::unexpected(std::string{"config load failed"});
+        Check(reset_cfg.has_value() && reset_cfg->entry_count() == 1U &&
+                  reset_settings.has_value() &&
+                  reset_settings->minimum_log_severity == omega::runtime::LogSeverity::Warning &&
+                  reset_settings->accessibility == omega::runtime::AccessibilitySettings{},
+            "Page 3 default reset strips all accessibility.* keys while preserving unrelated keys");
+
+        tap(SDL_SCANCODE_F2);
+        Check(!Access::PcControlsOpen(app), "F2 closes Page 3 panel cleanly");
+    }
+
+    Access::ReleaseDiagnosticScene(app);
+}
 } // namespace
 
 int main()
 {
     TestLevelSceneFramingMath();
     TestPcControlsPage2View();
+    TestPcControlsPage3ViewAndSettings();
     TestAccessibilityHelpersAndHighContrastViews();
     TestSandboxAccessibilityHudScaleToggleAndCaptions();
 
@@ -1988,6 +2199,7 @@ int main()
         TestEmptyManifestLegacyContract(settings, work_dir);
         TestNonSandboxTexturedLevelPcControlsPage2AndTuning(settings, work_dir);
         TestNonSandboxTacticalSessionAudioAndCampaignFlow(settings, work_dir);
+        TestSandboxPcControlsPage3LiveApplyAndPersistence(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

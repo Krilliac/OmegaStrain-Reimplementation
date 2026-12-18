@@ -72,14 +72,18 @@ DiagnosticPlay (both `--3d-sandbox` and non-sandbox mounted level scenes). Both
 open the same PC controls panel. F2 alone does nothing on the title. The editor
 stays unavailable during movies, capture/replay runs, fixed-step runs and
 multiplayer sessions. Gameplay or title animation pauses while the panel is
-open. All 22 actions have two slots across two pages (16 movement, combat and
-equipment actions on Page 1; 6 menu and system actions on Page 2: Confirm,
-Cancel/Back, Next Page, Prev Page, Wireframe and Pause/Quit).
+open. All 22 actions have two slots across Pages 1 and 2 (16 movement, combat
+and equipment actions on Page 1; 6 menu and system actions on Page 2: Confirm,
+Cancel/Back, Next Page, Prev Page, Wireframe and Pause/Quit), and Page 3
+(**Tuning & Accessibility**) exposes all 6 input tuning controls on the left
+column and all 6 accessibility toggles/steppers on the right column.
 
 With a mouse, click an action name to select it. Click **Primary** or
-**Secondary** at the top to switch slots, or click **PAGE 1/2 [ ]** to switch
-pages. Click the binding beside an action to start listening, then press the
-new key or mouse button.
+**Secondary** at the top to switch slots, or click **PAGE 1/3 [ ]** to cycle
+pages. Click the binding beside an action on Pages 1–2 to start listening, then
+press the new key or mouse button. On Page 3, click any row (or press Enter) to
+step or toggle that setting, or click **Clear** / press Delete to reset that
+row to its default.
 The editor uses the **physical left button** for these clicks even if you
 remapped Fire. Moving the pointer highlights the item under it and leaves
 the selected action in place.
@@ -93,15 +97,16 @@ cancel. The Save and Clear buttons are hidden until listening ends.
 
 With a keyboard, use these shortcuts.
 
-- Up/Down selects an action. Left/Right switches columns at the same row on Page 1.
-- `[` or `]` switches between Page 1 and Page 2.
-- Tab switches between primary and secondary slots on the selected action.
-- Enter listens for a key, mouse button or an enabled controller button or trigger.
+- Up/Down selects a row. Left/Right switches columns at the same row on Pages 1 and 3.
+- `[` or `]` cycles through Pages 1, 2 and 3.
+- Tab switches between primary and secondary slots on Pages 1–2.
+- Enter listens for a key, mouse button or an enabled controller button or trigger
+  on Pages 1–2, or steps/toggles the selected tuning or accessibility setting on Page 3.
   While listening, Tab and Delete are bindable keys. Stick motion is ignored.
 - Escape or F2 while listening cancels that capture and keeps the panel open.
-- Delete while browsing clears the selected slot in the draft.
-- F8 saves the draft and applies it immediately, keeping the panel open.
-- F9 restores default bindings and tuning in the draft. F8 is required to apply that reset.
+- Delete while browsing clears the selected binding slot on Pages 1–2, or resets the selected setting to default on Page 3.
+- F8 saves the draft (`input_bindings.cfg` and, when accessibility changed, `openomega.cfg`) and applies it immediately, keeping the panel open.
+- F9 restores default bindings, tuning and accessibility in the draft. F8 is required to apply that reset.
 - Escape or F2 while browsing closes the panel and discards unsaved changes.
 
 With controller input enabled, the D-pad moves between actions and columns.

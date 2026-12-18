@@ -4,12 +4,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace omega::runtime
 {
@@ -388,6 +394,342 @@ std::expected<RuntimeSettings, std::string> ResolveRuntimeSettings(const ConfigS
         !r)
         return std::unexpected(r.error());
     return settings;
+}
+
+namespace
+{
+constexpr std::uint64_t kMaxSavedConfigBytes = 64ULL * 1024ULL;
+constexpr std::string_view kAccessibilityUiScaleKey = "accessibility.ui_scale_percent";
+constexpr std::string_view kAccessibilityHighContrastKey = "accessibility.high_contrast_hud";
+constexpr std::string_view kAccessibilityToggleAimKey = "accessibility.toggle_aim";
+constexpr std::string_view kAccessibilityToggleCrouchKey = "accessibility.toggle_crouch";
+constexpr std::string_view kAccessibilityToggleSprintKey = "accessibility.toggle_sprint";
+constexpr std::string_view kAccessibilityAudioCaptionsKey = "accessibility.audio_cue_captions";
+
+enum class ConfigPathCheck : std::uint8_t
+{
+    RegularFile = 0U,
+    MissingLeaf,
+    Unsafe,
+};
+
+[[nodiscard]] ConfigPathCheck InspectSafeConfigOutputPath(
+    const std::filesystem::path& raw_path, const bool create_missing_parents) noexcept
+{
+    try
+    {
+        if (raw_path.empty())
+            return ConfigPathCheck::Unsafe;
+        const std::filesystem::path leaf = raw_path.filename();
+        if (leaf.empty() || leaf == "." || leaf == "..")
+            return ConfigPathCheck::Unsafe;
+        for (const auto& part : raw_path)
+        {
+            if (part == "..")
+                return ConfigPathCheck::Unsafe;
+        }
+
+        std::error_code ec;
+        std::filesystem::path abs_path = raw_path;
+        if (!abs_path.is_absolute())
+        {
+            const auto cwd = std::filesystem::current_path(ec);
+            if (ec)
+                return ConfigPathCheck::Unsafe;
+            abs_path = cwd / abs_path;
+        }
+
+        std::vector<std::filesystem::path> components;
+        for (const auto& part : abs_path.relative_path())
+        {
+            if (part == "..")
+                return ConfigPathCheck::Unsafe;
+            if (!part.empty() && part != ".")
+                components.push_back(part);
+        }
+        if (components.empty())
+            return ConfigPathCheck::Unsafe;
+
+        std::filesystem::path current = abs_path.root_path();
+        bool missing_ancestor = false;
+        for (std::size_t i = 0U; i + 1U < components.size(); ++i)
+        {
+            current /= components[i];
+            ec.clear();
+            const auto st = std::filesystem::symlink_status(current, ec);
+            if (ec)
+            {
+                if (ec == std::errc::no_such_file_or_directory)
+                {
+                    missing_ancestor = true;
+                    break;
+                }
+                return ConfigPathCheck::Unsafe;
+            }
+            if (st.type() == std::filesystem::file_type::not_found)
+            {
+                missing_ancestor = true;
+                break;
+            }
+            if (st.type() != std::filesystem::file_type::directory)
+                return ConfigPathCheck::Unsafe;
+        }
+
+        if (missing_ancestor)
+        {
+            if (!create_missing_parents)
+                return ConfigPathCheck::Unsafe;
+            const std::filesystem::path parent = abs_path.parent_path();
+            if (!parent.empty())
+            {
+                ec.clear();
+                std::filesystem::create_directories(parent, ec);
+                if (ec)
+                    return ConfigPathCheck::Unsafe;
+            }
+            // Re-verify every ancestor directory after creation.
+            current = abs_path.root_path();
+            for (std::size_t i = 0U; i + 1U < components.size(); ++i)
+            {
+                current /= components[i];
+                ec.clear();
+                const auto st = std::filesystem::symlink_status(current, ec);
+                if (ec || st.type() != std::filesystem::file_type::directory)
+                    return ConfigPathCheck::Unsafe;
+            }
+        }
+
+        current = abs_path;
+        ec.clear();
+        const auto leaf_st = std::filesystem::symlink_status(current, ec);
+        if (ec)
+        {
+            if (ec == std::errc::no_such_file_or_directory)
+                return ConfigPathCheck::MissingLeaf;
+            return ConfigPathCheck::Unsafe;
+        }
+        if (leaf_st.type() == std::filesystem::file_type::not_found)
+            return ConfigPathCheck::MissingLeaf;
+        if (leaf_st.type() == std::filesystem::file_type::regular)
+            return ConfigPathCheck::RegularFile;
+        return ConfigPathCheck::Unsafe;
+    }
+    catch (...)
+    {
+        return ConfigPathCheck::Unsafe;
+    }
+}
+
+void AppendConfigLine(
+    std::string& out, const std::string_view key, const std::string_view value)
+{
+    out.append(key);
+    out.append(" = ");
+    out.append(value);
+    out.push_back('\n');
+}
+} // namespace
+
+std::expected<void, std::string> SaveRuntimeAccessibilitySettingsAtomically(
+    const std::filesystem::path& config_path, const AccessibilitySettings& settings)
+{
+    if (settings.ui_scale_percent < kMinAccessibilityUiScalePercent ||
+        settings.ui_scale_percent > kMaxAccessibilityUiScalePercent)
+    {
+        return std::unexpected(
+            std::string("accessibility.ui_scale_percent must be in [100, 200]"));
+    }
+
+    const ConfigPathCheck initial_check =
+        InspectSafeConfigOutputPath(config_path, /*create_missing_parents=*/true);
+    if (initial_check == ConfigPathCheck::Unsafe)
+    {
+        return std::unexpected(
+            std::string("runtime accessibility config path is unsafe or traverses a symlink"));
+    }
+
+    std::optional<ConfigStore> existing;
+    if (initial_check == ConfigPathCheck::RegularFile)
+    {
+        std::error_code size_ec;
+        const std::uintmax_t file_bytes = std::filesystem::file_size(config_path, size_ec);
+        if (size_ec)
+            return std::unexpected(std::string("unable to inspect runtime config file size"));
+        if (file_bytes > kMaxSavedConfigBytes)
+            return std::unexpected(std::string("runtime config file exceeds 64 KiB limit"));
+
+        auto loaded = LoadConfigFile(config_path);
+        if (!loaded)
+            return std::unexpected("runtime config: " + loaded.error());
+        existing = std::move(*loaded);
+    }
+
+    try
+    {
+        std::string candidate;
+        bool wrote_ui_scale = false;
+        bool wrote_high_contrast = false;
+        bool wrote_toggle_aim = false;
+        bool wrote_toggle_crouch = false;
+        bool wrote_toggle_sprint = false;
+        bool wrote_audio_captions = false;
+        const bool non_default_ui_scale =
+            settings.ui_scale_percent != kDefaultAccessibilityUiScalePercent;
+
+        if (existing.has_value())
+        {
+            for (const ConfigEntry& entry : existing->entries())
+            {
+                if (entry.key == kAccessibilityUiScaleKey)
+                {
+                    if (non_default_ui_scale)
+                    {
+                        AppendConfigLine(candidate, kAccessibilityUiScaleKey,
+                            std::to_string(settings.ui_scale_percent));
+                        wrote_ui_scale = true;
+                    }
+                    continue;
+                }
+                if (entry.key == kAccessibilityHighContrastKey)
+                {
+                    if (settings.high_contrast_hud)
+                    {
+                        AppendConfigLine(candidate, kAccessibilityHighContrastKey, "true");
+                        wrote_high_contrast = true;
+                    }
+                    continue;
+                }
+                if (entry.key == kAccessibilityToggleAimKey)
+                {
+                    if (settings.toggle_aim)
+                    {
+                        AppendConfigLine(candidate, kAccessibilityToggleAimKey, "true");
+                        wrote_toggle_aim = true;
+                    }
+                    continue;
+                }
+                if (entry.key == kAccessibilityToggleCrouchKey)
+                {
+                    if (settings.toggle_crouch)
+                    {
+                        AppendConfigLine(candidate, kAccessibilityToggleCrouchKey, "true");
+                        wrote_toggle_crouch = true;
+                    }
+                    continue;
+                }
+                if (entry.key == kAccessibilityToggleSprintKey)
+                {
+                    if (settings.toggle_sprint)
+                    {
+                        AppendConfigLine(candidate, kAccessibilityToggleSprintKey, "true");
+                        wrote_toggle_sprint = true;
+                    }
+                    continue;
+                }
+                if (entry.key == kAccessibilityAudioCaptionsKey)
+                {
+                    if (settings.audio_cue_captions)
+                    {
+                        AppendConfigLine(candidate, kAccessibilityAudioCaptionsKey, "true");
+                        wrote_audio_captions = true;
+                    }
+                    continue;
+                }
+                AppendConfigLine(candidate, entry.key, entry.value);
+            }
+        }
+
+        if (non_default_ui_scale && !wrote_ui_scale)
+        {
+            AppendConfigLine(candidate, kAccessibilityUiScaleKey,
+                std::to_string(settings.ui_scale_percent));
+        }
+        if (settings.high_contrast_hud && !wrote_high_contrast)
+            AppendConfigLine(candidate, kAccessibilityHighContrastKey, "true");
+        if (settings.toggle_aim && !wrote_toggle_aim)
+            AppendConfigLine(candidate, kAccessibilityToggleAimKey, "true");
+        if (settings.toggle_crouch && !wrote_toggle_crouch)
+            AppendConfigLine(candidate, kAccessibilityToggleCrouchKey, "true");
+        if (settings.toggle_sprint && !wrote_toggle_sprint)
+            AppendConfigLine(candidate, kAccessibilityToggleSprintKey, "true");
+        if (settings.audio_cue_captions && !wrote_audio_captions)
+            AppendConfigLine(candidate, kAccessibilityAudioCaptionsKey, "true");
+
+        if (candidate.size() > kMaxSavedConfigBytes)
+            return std::unexpected(std::string("serialized runtime config exceeds 64 KiB limit"));
+
+        auto validated = ParseConfigText(candidate);
+        if (!validated)
+            return std::unexpected("runtime config serialization: " + validated.error());
+
+        std::string canonical;
+        canonical.reserve(candidate.size());
+        for (const ConfigEntry& entry : validated->entries())
+            AppendConfigLine(canonical, entry.key, entry.value);
+
+        static std::atomic<std::uint64_t> temp_counter{0U};
+        const std::uint64_t stamp = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::uint64_t seq = temp_counter.fetch_add(1U, std::memory_order_relaxed);
+        std::filesystem::path temp_path = config_path;
+        temp_path += ".a11y.tmp." + std::to_string(stamp) + "." + std::to_string(seq);
+
+        std::error_code ec;
+        const auto temp_st = std::filesystem::symlink_status(temp_path, ec);
+        if (!ec && temp_st.type() != std::filesystem::file_type::not_found)
+        {
+            return std::unexpected(
+                std::string("runtime accessibility temporary path already exists"));
+        }
+
+        {
+            std::ofstream output(temp_path, std::ios::binary | std::ios::trunc);
+            if (!output)
+            {
+                return std::unexpected(
+                    std::string("unable to open temporary runtime accessibility config file"));
+            }
+            if (!canonical.empty())
+            {
+                output.write(
+                    canonical.data(), static_cast<std::streamsize>(canonical.size()));
+            }
+            output.flush();
+            if (!output.good())
+            {
+                output.close();
+                std::error_code rm_ec;
+                std::filesystem::remove(temp_path, rm_ec);
+                return std::unexpected(
+                    std::string("failed writing temporary runtime accessibility config file"));
+            }
+        }
+
+        if (InspectSafeConfigOutputPath(config_path, /*create_missing_parents=*/false) ==
+            ConfigPathCheck::Unsafe)
+        {
+            std::error_code rm_ec;
+            std::filesystem::remove(temp_path, rm_ec);
+            return std::unexpected(
+                std::string("runtime accessibility config path changed before commit"));
+        }
+
+        ec.clear();
+        std::filesystem::rename(temp_path, config_path, ec);
+        if (ec)
+        {
+            std::error_code rm_ec;
+            std::filesystem::remove(temp_path, rm_ec);
+            return std::unexpected(
+                std::string("failed committing runtime accessibility config file"));
+        }
+        return {};
+    }
+    catch (...)
+    {
+        return std::unexpected(
+            std::string("unable to persist runtime accessibility configuration"));
+    }
 }
 
 std::expected<std::optional<ContentLaunchProfile>, ContentLaunchProfileError>

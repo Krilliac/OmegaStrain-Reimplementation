@@ -587,7 +587,7 @@ BuildSandboxMissionGraphFromManifest(
     return graph.RestoreCheckpoint(snap).has_value();
 }
 
-[[nodiscard]] std::optional<std::filesystem::path> CaptureDefaultInputProfilePath() noexcept
+[[nodiscard]] std::optional<std::filesystem::path> CaptureDefaultRuntimeConfigPath() noexcept
 {
     try
     {
@@ -618,6 +618,21 @@ BuildSandboxMissionGraphFromManifest(
             roots.home = std::filesystem::path(home);
 #endif
         const auto cfg_path = runtime::ResolveDefaultRuntimeConfigPath(platform, roots);
+        if (!cfg_path || cfg_path->empty())
+            return std::nullopt;
+        return *cfg_path;
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+
+[[nodiscard]] std::optional<std::filesystem::path> CaptureDefaultInputProfilePath() noexcept
+{
+    try
+    {
+        const auto cfg_path = CaptureDefaultRuntimeConfigPath();
         if (!cfg_path || !cfg_path->has_parent_path())
             return std::nullopt;
         return cfg_path->parent_path() / "input_bindings.cfg";
@@ -8126,6 +8141,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
             sdl_input->BindingProfile()));
     telemetry_and_panel_state->resolved_input_profile_path =
         std::move(resolved_input_profile_path);
+    telemetry_and_panel_state->resolved_runtime_config_path =
+        CaptureDefaultRuntimeConfigPath();
 
     OmegaApp app(std::move(native_persistence), std::move(config_owner), nullptr,
         std::move(stderr_sink), std::move(ring_sink), std::move(log), std::move(jobs),
@@ -18188,10 +18205,12 @@ bool OmegaApp::RefreshPcControls()
     }
     else
     {
+        const bool dirty = panel.draft != sdl_input_->BindingProfile() ||
+            panel.a11y_draft != accessibility_settings_;
         RasterizePcControls(panel.pixels, panel.draft, panel.selected, panel.capturing,
-            panel.draft != sdl_input_->BindingProfile(), panel.status, SandboxHudGlyph5x7,
+            dirty, panel.status, SandboxHudGlyph5x7,
             panel.secondary, sdl_input_->GamepadEnabled(), panel.hover, panel.movies_available,
-            panel.page, accessibility_settings_.high_contrast_hud);
+            panel.page, panel.a11y_draft.high_contrast_hud, &panel.a11y_draft);
     }
     const runtime::Rgba8TextureUploadView upload{
         .width = kScreenshotWidth,
@@ -18354,6 +18373,7 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
                 return;
             state.pc_controls = std::make_unique<PcControlsPanel>();
             state.pc_controls->draft = sdl_input_->BindingProfile();
+            state.pc_controls->a11y_draft = accessibility_settings_;
             state.pc_controls->movies_available = RetailPreviewActive() &&
                 retail_nav_.screen == content::FrontEndScreenKey::Title &&
                 content_ && content_->game_data && !mp_host_port_ && !mp_join_target_;
@@ -18399,7 +18419,7 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             case PcControlRegion::Row:
             case PcControlRegion::Binding:
                 panel.selected = hit.action;
-                if (hit.region == PcControlRegion::Binding)
+                if (panel.page == 2U || hit.region == PcControlRegion::Binding)
                     command = ControlsCommand::Capture;
                 break;
             case PcControlRegion::Slot: command = ControlsCommand::OtherSlot; break;
@@ -18427,25 +18447,31 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             return;
         }
         panel.hover = {};
+        const bool is_page3 = panel.page == 2U;
         const auto page_actions = PcControlsActionsForPage(panel.page);
-        panel.selected = std::min(panel.selected, page_actions.size() - 1U);
-        const auto action = page_actions[panel.selected];
+        const std::size_t row_count = PcControlsRowCountForPage(panel.page);
+        panel.selected = std::min(panel.selected, row_count - 1U);
+        const auto action = !is_page3
+            ? page_actions[panel.selected]
+            : runtime::LogicalInputAction::MoveForward;
         panel.status.clear();
         panel.capturing = false;
         switch (command)
         {
         case ControlsCommand::Previous:
-            panel.selected = (panel.selected + page_actions.size() - 1U) %
-                             page_actions.size();
+            panel.selected = (panel.selected + row_count - 1U) % row_count;
             break;
         case ControlsCommand::Next:
-            panel.selected = (panel.selected + 1U) % page_actions.size();
+            panel.selected = (panel.selected + 1U) % row_count;
             break;
         case ControlsCommand::OtherColumn:
-            if (page_actions.size() > 8U)
+            if (is_page3)
             {
-                panel.selected = (panel.selected + page_actions.size() / 2U) %
-                                 page_actions.size();
+                panel.selected = (panel.selected + row_count / 2U) % row_count;
+            }
+            else if (row_count > 8U)
+            {
+                panel.selected = (panel.selected + row_count / 2U) % row_count;
             }
             break;
         case ControlsCommand::OtherPage:
@@ -18453,10 +18479,24 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             panel.selected = 0U;
             break;
         case ControlsCommand::OtherSlot:
-            panel.secondary = !panel.secondary;
+            if (is_page3)
+                panel.status = "ENTER OR CLICK TO ADJUST";
+            else
+                panel.secondary = !panel.secondary;
             break;
         case ControlsCommand::Capture:
-            panel.capturing = true;
+            if (is_page3)
+            {
+                if (AdjustPcControlsPage3Setting(
+                        panel.selected, panel.draft.tuning, panel.a11y_draft, true))
+                {
+                    panel.status = "SETTING UPDATED / F8 TO SAVE";
+                }
+            }
+            else
+            {
+                panel.capturing = true;
+            }
             break;
         case ControlsCommand::Unsupported:
             panel.status = "UNSUPPORTED OR RESERVED INPUT";
@@ -18467,11 +18507,22 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
         case ControlsCommand::Defaults:
             runtime::ResetToDefaults(panel.draft);
             panel.draft.tuning = runtime::InputTuningProfile{};
+            panel.a11y_draft = runtime::AccessibilitySettings{};
             panel.status = "DEFAULTS READY / F8 TO APPLY";
             break;
         case ControlsCommand::Bind:
         case ControlsCommand::Clear:
         {
+            if (is_page3)
+            {
+                if (command == ControlsCommand::Clear &&
+                    ResetPcControlsPage3Setting(
+                        panel.selected, panel.draft.tuning, panel.a11y_draft))
+                {
+                    panel.status = "SETTING RESET / F8 TO SAVE";
+                }
+                break;
+            }
             const auto key = command == ControlsCommand::Clear
                 ? runtime::NeutralControlBinding::Unbound() : events.captured_binding;
             const auto changed = runtime::RebindAction(panel.draft, action,
@@ -18501,8 +18552,9 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
         }
         case ControlsCommand::Save:
         {
-            // Save the validated draft first. A rejected path or write leaves
-            // the live profile untouched and the draft available for retry.
+            // Save the validated drafts first. Any rejected path or write leaves
+            // live bindings and accessibility settings untouched for retry.
+            const bool a11y_changed = panel.a11y_draft != accessibility_settings_;
             InteractiveControlsEditor candidate = state.controls_editor;
             if (!state.resolved_input_profile_path ||
                 !candidate.LoadFromProfile(panel.draft) ||
@@ -18510,6 +18562,16 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             {
                 panel.status = "SAVE FAILED / ACTIVE BINDINGS UNCHANGED";
                 break;
+            }
+            if (a11y_changed && state.resolved_runtime_config_path)
+            {
+                const auto saved_a11y = runtime::SaveRuntimeAccessibilitySettingsAtomically(
+                    *state.resolved_runtime_config_path, panel.a11y_draft);
+                if (!saved_a11y)
+                {
+                    panel.status = "SAVE FAILED / ACCESSIBILITY UNCHANGED";
+                    break;
+                }
             }
             if (!sdl_input_->SetBindingProfile(panel.draft) ||
                 !sdl_input_->SetInputTuning(panel.draft.tuning))
@@ -18524,6 +18586,8 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
                 sandbox.input_profile = panel.draft;
                 sandbox.input_profile_conflict_free = true;
             }
+            if (a11y_changed)
+                ApplyAccessibilitySettingsLive(panel.a11y_draft);
             panel.status = "SAVED AND APPLIED";
             break;
         }
@@ -18536,8 +18600,12 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
             break;
         }
         if (panel.status.empty())
-            panel.status = panel.secondary ? "SECONDARY CONTROLS / F8 TO SAVE" :
-                "PRIMARY CONTROLS / F8 TO SAVE";
+        {
+            panel.status = panel.page == 2U
+                ? "TUNING & ACCESSIBILITY / F8 TO SAVE"
+                : (panel.secondary ? "SECONDARY CONTROLS / F8 TO SAVE"
+                                   : "PRIMARY CONTROLS / F8 TO SAVE");
+        }
         if (RefreshPcControls())
             return;
     }
@@ -18547,6 +18615,82 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
     }
     ClosePcControls();
     log_->Warning("input_bindings", "PC controls panel unavailable");
+}
+
+void OmegaApp::ApplyAccessibilitySettingsLive(
+    const runtime::AccessibilitySettings& next) noexcept
+{
+    accessibility_settings_ = next;
+    try
+    {
+        if (sandbox_3d_active())
+        {
+            auto& sb = *diagnostic_scene_presentation_->sandbox;
+            if (!next.toggle_aim)
+                sb.aim_toggle_latched = false;
+            if (!next.toggle_crouch)
+                sb.crouch_toggle_latched = false;
+            if (!next.toggle_sprint)
+                sb.sprint_toggle_latched = false;
+            if (sb.hud_texture_handle.valid())
+            {
+                const std::array hud_commands{
+                    runtime::RenderTextureBlitCommand{
+                        .texture = sb.hud_texture_handle,
+                        .source = {
+                            .left = 0U,
+                            .top = 0U,
+                            .right = runtime::kNormalizedRenderExtent,
+                            .bottom = runtime::kNormalizedRenderExtent / 4U,
+                        },
+                        .destination = ScaleAccessibilityHudRect(
+                            runtime::RenderTargetRectQ16{
+                                .left = 0U,
+                                .top = 0U,
+                                .right = runtime::kNormalizedRenderExtent,
+                                .bottom = 3584U,
+                            },
+                            next.ui_scale_percent),
+                        .fit_mode = runtime::RenderTextureFitMode::Stretch,
+                        .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+                    },
+                };
+                if (auto updated_list = runtime::RenderDrawList::Create(hud_commands))
+                    sb.hud_draw_list = std::move(*updated_list);
+            }
+            sb.hud_last_text.clear();
+        }
+        if (canonical_level_viewer_active() && canonical_viewer_hud_texture_.valid())
+        {
+            const std::array viewer_hud_commands{
+                runtime::RenderTextureBlitCommand{
+                    .texture = canonical_viewer_hud_texture_,
+                    .source = {
+                        .left = 0U,
+                        .top = 0U,
+                        .right = runtime::kNormalizedRenderExtent,
+                        .bottom = runtime::kNormalizedRenderExtent,
+                    },
+                    .destination = ScaleAccessibilityHudRect(
+                        runtime::RenderTargetRectQ16{
+                            .left = 0U,
+                            .top = 0U,
+                            .right = runtime::kNormalizedRenderExtent,
+                            .bottom = 3584U,
+                        },
+                        next.ui_scale_percent),
+                    .fit_mode = runtime::RenderTextureFitMode::Stretch,
+                    .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+                },
+            };
+            if (auto updated_viewer = runtime::RenderDrawList::Create(viewer_hud_commands))
+                canonical_viewer_hud_draw_list_ = std::move(*updated_viewer);
+        }
+    }
+    catch (...)
+    {
+        // Fail-soft: preserve updated scalar settings even if HUD list allocation fails.
+    }
 }
 
 bool OmegaApp::mp_lobby_open() const noexcept

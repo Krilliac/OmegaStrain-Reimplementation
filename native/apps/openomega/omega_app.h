@@ -480,6 +480,11 @@ public:
     // SdlInputService on startup, and returns the active validated profile.
     [[nodiscard]] bool input_profile_loaded_from_file() const noexcept;
     [[nodiscard]] runtime::InputBindingProfile active_input_binding_profile() const noexcept;
+    [[nodiscard]] const runtime::AccessibilitySettings&
+    active_accessibility_settings() const noexcept
+    {
+        return accessibility_settings_;
+    }
 
     // [game/main/render thread; no concurrent use] Live M8 rolling frame-time
     // telemetry and F3 HUD overlay controls (off by default).
@@ -1315,6 +1320,7 @@ private:
     struct PcControlsPanel final
     {
         runtime::InputBindingProfile draft{};
+        runtime::AccessibilitySettings a11y_draft{};
         std::size_t page = 0U;
         std::size_t selected = 0U;
         bool secondary = false;
@@ -1360,6 +1366,7 @@ private:
         std::unique_ptr<PcControlsPanel> pc_controls;
         std::unique_ptr<PcMpLobbyPanel> pc_mp_lobby;
         std::optional<std::filesystem::path> resolved_input_profile_path{};
+        std::optional<std::filesystem::path> resolved_runtime_config_path{};
         // Heap-owned per-frame packet scratch allocated once at startup so
         // RunLoop keeps the 60+ KB RenderFramePacket off the call stack while
         // preserving zero per-frame heap allocations.
@@ -1578,6 +1585,8 @@ private:
     void HandlePcMovieBrowser(PcControlsPanel& panel, const InputPumpResult& events);
     void HandlePcControls(const InputPumpResult& events);
     void ClosePcControls() noexcept;
+    void ApplyAccessibilitySettingsLive(
+        const runtime::AccessibilitySettings& next) noexcept;
     [[nodiscard]] bool RefreshPcMpLobby();
     void HandlePcMpLobby(const InputPumpResult& events);
     void TickPcMpLobby(double dt_seconds);

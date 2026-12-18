@@ -1,6 +1,7 @@
 #pragma once
 
 #include "briefing_controls_panel.h"
+#include "omega/runtime/runtime_settings.h"
 
 #include <algorithm>
 #include <array>
@@ -28,15 +29,125 @@ inline constexpr std::array<runtime::LogicalInputAction, 6U> kPcControlsPage2Act
     runtime::LogicalInputAction::ToggleWireframe, runtime::LogicalInputAction::PauseQuit,
 }};
 
-inline constexpr std::size_t kPcControlsPageCount = 2U;
+inline constexpr std::size_t kPcControlsPageCount = 3U;
+inline constexpr std::size_t kPcControlsPage3SettingCount = 12U;
 static_assert(kPcControlsActions.size() + kPcControlsPage2Actions.size() ==
     runtime::kLogicalInputActionCount);
 
 [[nodiscard]] constexpr std::span<const runtime::LogicalInputAction>
 PcControlsActionsForPage(const std::size_t page) noexcept
 {
-    return page == 1U ? std::span<const runtime::LogicalInputAction>{kPcControlsPage2Actions}
-                      : std::span<const runtime::LogicalInputAction>{kPcControlsActions};
+    if (page == 1U)
+        return std::span<const runtime::LogicalInputAction>{kPcControlsPage2Actions};
+    if (page == 2U)
+        return {};
+    return std::span<const runtime::LogicalInputAction>{kPcControlsActions};
+}
+
+[[nodiscard]] constexpr std::size_t PcControlsRowCountForPage(
+    const std::size_t page) noexcept
+{
+    if (page == 1U)
+        return kPcControlsPage2Actions.size();
+    if (page == 2U)
+        return kPcControlsPage3SettingCount;
+    return kPcControlsActions.size();
+}
+
+// Steps (wrapping at bounds) or toggles one Page 3 tuning/accessibility setting.
+constexpr bool AdjustPcControlsPage3Setting(const std::size_t index,
+    runtime::InputTuningProfile& tuning,
+    runtime::AccessibilitySettings& accessibility,
+    const bool increase = true) noexcept
+{
+    const auto step_wrap = [increase](const std::uint32_t current,
+                                      const std::uint32_t min_val,
+                                      const std::uint32_t max_val,
+                                      const std::uint32_t step) noexcept -> std::uint32_t {
+        const auto cur = static_cast<std::int64_t>(current);
+        const auto lo = static_cast<std::int64_t>(min_val);
+        const auto hi = static_cast<std::int64_t>(max_val);
+        const auto delta = static_cast<std::int64_t>(step);
+        if (cur < lo || cur > hi)
+            return min_val;
+        if (increase)
+            return static_cast<std::uint32_t>((cur + delta > hi) ? lo : (cur + delta));
+        return static_cast<std::uint32_t>((cur - delta < lo) ? hi : (cur - delta));
+    };
+    switch (index)
+    {
+    case 0U:
+        tuning.gamepad_deadzone_percent = static_cast<std::uint16_t>(step_wrap(
+            tuning.gamepad_deadzone_percent,
+            runtime::kMinGamepadDeadzonePercent, runtime::kMaxGamepadDeadzonePercent, 5U));
+        return true;
+    case 1U:
+        tuning.gamepad_look_sensitivity_percent = static_cast<std::uint16_t>(step_wrap(
+            tuning.gamepad_look_sensitivity_percent,
+            runtime::kMinSensitivityPercent, runtime::kMaxSensitivityPercent, 25U));
+        return true;
+    case 2U:
+        tuning.gamepad_invert_y = !tuning.gamepad_invert_y;
+        return true;
+    case 3U:
+        tuning.gamepad_swap_sticks = !tuning.gamepad_swap_sticks;
+        return true;
+    case 4U:
+        tuning.mouse_sensitivity_percent = static_cast<std::uint16_t>(step_wrap(
+            tuning.mouse_sensitivity_percent,
+            runtime::kMinSensitivityPercent, runtime::kMaxSensitivityPercent, 25U));
+        return true;
+    case 5U:
+        tuning.mouse_invert_y = !tuning.mouse_invert_y;
+        return true;
+    case 6U:
+        accessibility.ui_scale_percent = step_wrap(accessibility.ui_scale_percent,
+            runtime::kMinAccessibilityUiScalePercent,
+            runtime::kMaxAccessibilityUiScalePercent, 25U);
+        return true;
+    case 7U:
+        accessibility.high_contrast_hud = !accessibility.high_contrast_hud;
+        return true;
+    case 8U:
+        accessibility.toggle_aim = !accessibility.toggle_aim;
+        return true;
+    case 9U:
+        accessibility.toggle_crouch = !accessibility.toggle_crouch;
+        return true;
+    case 10U:
+        accessibility.toggle_sprint = !accessibility.toggle_sprint;
+        return true;
+    case 11U:
+        accessibility.audio_cue_captions = !accessibility.audio_cue_captions;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Resets one Page 3 tuning/accessibility setting back to its project default.
+constexpr bool ResetPcControlsPage3Setting(const std::size_t index,
+    runtime::InputTuningProfile& tuning,
+    runtime::AccessibilitySettings& accessibility) noexcept
+{
+    constexpr runtime::InputTuningProfile kDefaultTuning{};
+    constexpr runtime::AccessibilitySettings kDefaultA11y{};
+    switch (index)
+    {
+    case 0U: tuning.gamepad_deadzone_percent = kDefaultTuning.gamepad_deadzone_percent; return true;
+    case 1U: tuning.gamepad_look_sensitivity_percent = kDefaultTuning.gamepad_look_sensitivity_percent; return true;
+    case 2U: tuning.gamepad_invert_y = kDefaultTuning.gamepad_invert_y; return true;
+    case 3U: tuning.gamepad_swap_sticks = kDefaultTuning.gamepad_swap_sticks; return true;
+    case 4U: tuning.mouse_sensitivity_percent = kDefaultTuning.mouse_sensitivity_percent; return true;
+    case 5U: tuning.mouse_invert_y = kDefaultTuning.mouse_invert_y; return true;
+    case 6U: accessibility.ui_scale_percent = kDefaultA11y.ui_scale_percent; return true;
+    case 7U: accessibility.high_contrast_hud = kDefaultA11y.high_contrast_hud; return true;
+    case 8U: accessibility.toggle_aim = kDefaultA11y.toggle_aim; return true;
+    case 9U: accessibility.toggle_crouch = kDefaultA11y.toggle_crouch; return true;
+    case 10U: accessibility.toggle_sprint = kDefaultA11y.toggle_sprint; return true;
+    case 11U: accessibility.audio_cue_captions = kDefaultA11y.audio_cue_captions; return true;
+    default: return false;
+    }
 }
 
 enum class PcControlRegion { None, Row, Binding, Slot, Clear, Save, Close, Movies, Page };
@@ -73,6 +184,18 @@ inline constexpr Rect kSave{532U, 374U, 84U, 24U};
     return {24U + (index / 8U) * 308U, 104U + (index % 8U) * 32U, 284U, 28U};
 }
 
+[[nodiscard]] constexpr Rect ActionRowForPage(
+    const std::size_t page, const std::size_t index) noexcept
+{
+    if (page == 2U)
+    {
+        const std::size_t col = index / 6U;
+        const std::size_t row = index % 6U;
+        return {24U + col * 308U, 104U + row * 32U, 284U, 28U};
+    }
+    return ActionRow(index);
+}
+
 [[nodiscard]] constexpr Rect Keycap(const Rect row) noexcept
 {
     return {row.x + 171U, row.y + 3U, 106U, 22U};
@@ -95,13 +218,56 @@ inline constexpr std::array<std::string_view, 6U> kPage2Labels{{
     "CONFIRM", "CANCEL / BACK", "NEXT PAGE", "PREV PAGE",
     "WIREFRAME", "PAUSE / QUIT",
 }};
+inline constexpr std::array<std::string_view, 12U> kPage3Labels{{
+    "PAD DEADZONE", "PAD LOOK SENS", "PAD INVERT Y", "SWAP STICKS",
+    "MOUSE SENS", "MOUSE INVERT Y",
+    "HUD SCALE", "HIGH CONTRAST", "TOGGLE AIM", "TOGGLE CROUCH",
+    "TOGGLE SPRINT", "AUDIO CAPTIONS",
+}};
 static_assert(kPage2Labels.size() == kPcControlsPage2Actions.size());
+static_assert(kPage3Labels.size() == kPcControlsPage3SettingCount);
 
 [[nodiscard]] constexpr std::span<const std::string_view> LabelsForPage(
     const std::size_t page) noexcept
 {
-    return page == 1U ? std::span<const std::string_view>{kPage2Labels}
-                      : std::span<const std::string_view>{kLabels};
+    if (page == 1U)
+        return std::span<const std::string_view>{kPage2Labels};
+    if (page == 2U)
+        return std::span<const std::string_view>{kPage3Labels};
+    return std::span<const std::string_view>{kLabels};
+}
+
+[[nodiscard]] inline std::string_view FormatPage3Value(const std::size_t index,
+    const runtime::InputTuningProfile& tuning,
+    const runtime::AccessibilitySettings& accessibility,
+    std::array<char, 8U>& buffer) noexcept
+{
+    const auto fmt_pct = [&](std::uint32_t value) noexcept -> std::string_view {
+        std::size_t pos = buffer.size();
+        buffer[--pos] = '%';
+        do
+        {
+            buffer[--pos] = static_cast<char>('0' + (value % 10U));
+            value /= 10U;
+        } while (value != 0U && pos > 0U);
+        return std::string_view{buffer.data() + pos, buffer.size() - pos};
+    };
+    switch (index)
+    {
+    case 0U: return fmt_pct(tuning.gamepad_deadzone_percent);
+    case 1U: return fmt_pct(tuning.gamepad_look_sensitivity_percent);
+    case 2U: return tuning.gamepad_invert_y ? "ON" : "OFF";
+    case 3U: return tuning.gamepad_swap_sticks ? "ON" : "OFF";
+    case 4U: return fmt_pct(tuning.mouse_sensitivity_percent);
+    case 5U: return tuning.mouse_invert_y ? "ON" : "OFF";
+    case 6U: return fmt_pct(accessibility.ui_scale_percent);
+    case 7U: return accessibility.high_contrast_hud ? "ON" : "OFF";
+    case 8U: return accessibility.toggle_aim ? "ON" : "OFF";
+    case 9U: return accessibility.toggle_crouch ? "ON" : "OFF";
+    case 10U: return accessibility.toggle_sprint ? "ON" : "OFF";
+    case 11U: return accessibility.audio_cue_captions ? "ON" : "OFF";
+    default: return "";
+    }
 }
 
 inline void Rectangle(const std::span<std::byte> pixels, const std::size_t x,
@@ -156,10 +322,10 @@ void Text(const std::span<std::byte> pixels, const std::string_view text,
     if (kPage.Contains(x, y)) return {PcControlRegion::Page};
     if (kClear.Contains(x, y)) return {PcControlRegion::Clear};
     if (kSave.Contains(x, y)) return {PcControlRegion::Save};
-    const auto actions = PcControlsActionsForPage(page);
-    for (std::size_t i = 0; i < actions.size(); ++i)
+    const std::size_t row_count = PcControlsRowCountForPage(page);
+    for (std::size_t i = 0U; i < row_count; ++i)
     {
-        const auto row = ActionRow(i);
+        const auto row = ActionRowForPage(page, i);
         if (row.Contains(x, y))
             return {Keycap(row).Contains(x, y) ? PcControlRegion::Binding :
                                                PcControlRegion::Row, i};
@@ -178,7 +344,8 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     const bool capturing, const bool dirty, const std::string_view status, Glyph glyph,
     const bool secondary = false, const bool pad_enabled = false,
     const PcControlHit hover = {}, const bool movies_available = false,
-    const std::size_t page = 0U, const bool high_contrast = false) noexcept
+    const std::size_t page = 0U, const bool high_contrast = false,
+    const runtime::AccessibilitySettings* const accessibility = nullptr) noexcept
 {
     using namespace pc_controls_detail;
     if (pixels.size() < kWidth * kHeight * 4U)
@@ -238,7 +405,13 @@ void RasterizePcControls(const std::span<std::byte> pixels,
         kClose.y + 7U, ink, 2U, 15U, glyph);
     Rectangle(pixels, 24U, 71U, 592U, 1U, rule_col);
     const bool page2 = page == 1U;
-    if (page2)
+    const bool page3 = page == 2U;
+    if (page3)
+    {
+        Text(pixels, "INPUT TUNING", 30U, 86U, muted, 1U, 25U, glyph);
+        Text(pixels, "ACCESSIBILITY", 338U, 86U, muted, 1U, 25U, glyph);
+    }
+    else if (page2)
     {
         Text(pixels, "MENU AND SYSTEM", 30U, 86U, muted, 1U, 25U, glyph);
     }
@@ -249,14 +422,19 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     }
     if (!capturing)
         button(kPage, PcControlRegion::Page, btn_secondary);
-    Text(pixels, page2 ? "PAGE 2/2 [ ]" : "PAGE 1/2 [ ]",
+    const std::string_view page_label =
+        page3 ? "PAGE 3/3 [ ]" : (page2 ? "PAGE 2/3 [ ]" : "PAGE 1/3 [ ]");
+    Text(pixels, page_label,
         530U, 85U, capturing ? muted : ice, 1U, 12U, glyph);
     const auto actions = PcControlsActionsForPage(page);
     const auto labels = LabelsForPage(page);
-    const auto active = std::min(selected, actions.size() - 1U);
-    for (std::size_t i = 0U; i < actions.size(); ++i)
+    const std::size_t row_count = PcControlsRowCountForPage(page);
+    const auto active = std::min(selected, row_count - 1U);
+    const runtime::AccessibilitySettings a11y_view =
+        accessibility != nullptr ? *accessibility : runtime::AccessibilitySettings{};
+    for (std::size_t i = 0U; i < row_count; ++i)
     {
-        const auto row = ActionRow(i);
+        const auto row = ActionRowForPage(page, i);
         const auto x = row.x;
         const auto y = row.y;
         const bool focused = i == active;
@@ -291,14 +469,23 @@ void RasterizePcControls(const std::span<std::byte> pixels,
                                            ? Color{44U, 84U, 104U, 255U}
                                            : Color{22U, 40U, 55U, 255U}));
         fill(Keycap(row), keycap_bg);
-        const auto& pair = profile.actions[static_cast<std::size_t>(actions[i])];
-        // Existing GP SOUTH / GP LT / GP RIGHT tokens fit the keycap at 2x.
-        // Keep their device marker visible when browsing controller bindings.
-        auto token = FormatBindingDisplayToken(secondary ? pair.secondary : pair.primary);
-        if (token.starts_with("KEY "))
-            token.remove_prefix(4U);
-        if (focused && capturing)
-            token = "...";
+        std::array<char, 8U> value_buf{};
+        std::string_view token{};
+        if (page3)
+        {
+            token = FormatPage3Value(i, profile.tuning, a11y_view, value_buf);
+        }
+        else
+        {
+            const auto& pair = profile.actions[static_cast<std::size_t>(actions[i])];
+            // Existing GP SOUTH / GP LT / GP RIGHT tokens fit the keycap at 2x.
+            // Keep their device marker visible when browsing controller bindings.
+            token = FormatBindingDisplayToken(secondary ? pair.secondary : pair.primary);
+            if (token.starts_with("KEY "))
+                token.remove_prefix(4U);
+            if (focused && capturing)
+                token = "...";
+        }
         const std::size_t scale = token.size() <= 8U ? 2U : 1U;
         Text(pixels, token, x + 224U - std::min(token.size(), std::size_t{16U}) * 3U * scale,
             y + (scale == 2U ? 7U : 11U), focused ? accent : ink, scale, 16U, glyph);
@@ -342,6 +529,13 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     else if (capturing)
     {
         Text(pixels, "ESC / F2  CANCEL INPUT", 24U, 414U, ink, 2U, 48U, glyph);
+    }
+    else if (page3)
+    {
+        Text(pixels, "ARROWS SELECT  ENTER / CLICK ADJUST  DEL RESET",
+            24U, 404U, muted, 2U, 48U, glyph);
+        Text(pixels, "F8  SAVE     F9  RESET DRAFT     ESC  DISCARD",
+            24U, 426U, ink, 2U, 48U, glyph);
     }
     else
     {
