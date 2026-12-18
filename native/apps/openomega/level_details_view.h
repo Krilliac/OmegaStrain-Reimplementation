@@ -142,15 +142,26 @@ void RasterizeLevelDetails(const std::span<std::byte> pixels,
         data.preview_count <= LevelAudioPreview::kCapacity;
     if (previewable)
     {
-        Text(pixels, "CLIP", 130U, 257U, kMuted, 1U, 5U, glyph);
-        Number(pixels, data.preview_selected + 1U, 169U, 257U, kIce, 1U, glyph);
-        Text(pixels, "/", 174U, 257U, kMuted, 1U, 1U, glyph);
-        Number(pixels, data.preview_count, 196U, 257U, kIce, 1U, glyph);
-        const bool busy = data.preview_status == LevelAudioStatus::Busy;
+        // Selection and count are right aligned for up to three digits each.
+        Text(pixels, "CLIP", 112U, 257U, kMuted, 1U, 4U, glyph);
+        Number(pixels, data.preview_selected + 1U, 160U, 257U, kIce, 1U, glyph);
+        Text(pixels, "/", 164U, 257U, kMuted, 1U, 1U, glyph);
+        Number(pixels, data.preview_count, 190U, 257U, kIce, 1U, glyph);
         const bool silent = data.preview_status == LevelAudioStatus::Unavailable;
-        const auto status = silent ? "NO OUTPUT" : busy ? "BUSY" :
-            data.preview_status == LevelAudioStatus::Queued ? "SENT" : "READY";
-        Text(pixels, status, 238U, 257U, busy || silent ? kAmber : kGreen, 1U, 10U, glyph);
+        std::string_view status = "READY";
+        switch (data.preview_status)
+        {
+        case LevelAudioStatus::Ready: break;
+        case LevelAudioStatus::Queued: status = "SENT"; break;
+        case LevelAudioStatus::Busy: status = "BUSY"; break;
+        case LevelAudioStatus::Unavailable: status = "NO OUTPUT"; break;
+        case LevelAudioStatus::TooLong: status = "TOO LONG"; break;
+        case LevelAudioStatus::BadClip: status = "BAD CLIP"; break;
+        case LevelAudioStatus::NoRoom: status = "NO ROOM"; break;
+        }
+        const bool ok = data.preview_status == LevelAudioStatus::Ready ||
+            data.preview_status == LevelAudioStatus::Queued;
+        Text(pixels, status, 238U, 257U, ok ? kGreen : kAmber, 1U, 10U, glyph);
         for (const auto& button : kLevelAudioButtons)
         {
             const bool play = button.action == LevelAudioAction::Play;
@@ -164,7 +175,7 @@ void RasterizeLevelDetails(const std::span<std::byte> pixels,
         }
     }
     else
-        Text(pixels, "NO SHORT CLIPS", 38U, 317U, kMuted, 2U, 20U, glyph);
+        Text(pixels, "NO CLIPS", 38U, 317U, kMuted, 2U, 20U, glyph);
     // Independent status slots preserve both warnings when they occur together.
     Text(pixels, data.audio_truncated || data.audio_read_failed ? "SCAN LIMITED" : "SCAN COMPLETE",
         38U, 357U, data.audio_truncated || data.audio_read_failed ? kAmber : kMuted, 1U, 20U, glyph);

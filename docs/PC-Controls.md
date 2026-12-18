@@ -325,8 +325,8 @@ Use **F11**, then **F1**, in an offline mounted scene.
 | --- | --- |
 | F1 | Return to the inspection strip |
 | F3 | Switch the model counts between this level and the shared library |
-| Left / Right or the directional pad | Select the previous or next short clip |
-| F5 or controller West | Play the selected clip once |
+| Left / Right or the directional pad | Select the previous or next listed clip |
+| F5 or controller West | Decode and play the selected clip once |
 | F8 / F9 | Change levels and keep the selected model scope |
 | F11 | Close the panel and show clean scenery |
 | F12 | Save a private screenshot |
@@ -361,19 +361,35 @@ most 0.45 seconds.
 used for diagnostic gameplay. The length check cannot identify a sound's
 intended use. A limited search may leave other suitable sounds unexamined.
 
-**CLIP** shows the current selection and how many sounds are available
-for preview. The inspector keeps up to 32 short clips in discovery
-order, subject to the live mixer's sample budget. Use the left and
-right movement controls or click **PREV** and **NEXT**. To listen, press
-**F5**, press the controller's west face button, or click **F5 PLAY**
-with the mouse button assigned to Fire. These controls leave the player,
-camera and mission paused.
+**CLIP** shows the current selection and how many sounds the level lists.
+The list comes from a separate directory-only pass over the level's sound
+files, in the same order as the search above, for up to 512 clips. It
+includes long clips and clips beyond the search windows, and it works even
+when the search above failed. A listing capped at 512 clips shows **SCAN
+LIMITED**, and a listing that fails shows **READ FAILED**. Listing reads no sound data. The viewer reads
+and decodes a clip only when you press Play, so a damaged clip fails only
+when selected. Use the left and right movement controls or click **PREV**
+and **NEXT**. To listen, press **F5**, press the controller's west face
+button, or click **F5 PLAY** with the mouse button assigned to Fire. These
+controls leave the player, camera and mission paused.
+
+The viewer keeps one decoded preview clip at a time and replaces it when you
+play a different clip. Playing the same clip again reuses it. A first play of a
+new clip briefly pauses the audio device while the clip is swapped in. Previews
+never interrupt a gameplay sound.
 
 **SENT** means the audio stream accepted the request. **BUSY** means
 another sound or command is still active. Wait for it to finish and
 press Play again. **NO OUTPUT** means the stream is unavailable.
-**NO SHORT CLIPS** leaves Play inactive. Previews never substitute a
-generated effect for an absent clip. Leaving the page resets the selection.
+**TOO LONG** means the clip lasts more than 0.45 seconds, so it is not
+played. **BAD CLIP** means the clip could not be read or decoded.
+**NO ROOM** means the live mixer's sample budget or clip bank could not
+hold it.
+**NO CLIPS** means the level lists no sounds (or the list could not be
+built) and leaves Play inactive.
+Previews never substitute a generated effect for an absent clip. Leaving
+the page resets the selection. Changing level rebuilds the list from the new
+level and drops any decoded preview clip.
 
 The model section shows successful structural inspections of SKM, SKL, SKA
 and SKAS files. The scope label applies only to those counts. A skipped archive

@@ -841,6 +841,9 @@ private:
         bool realtime_audio_attached = false;
         std::uint64_t realtime_audio_enqueued = 0U;
         LevelAudioPreview audio_preview{};
+        // Directory-only references bound to the mount that made them. Rebuilt with the
+        // scene on every level switch; the service rejects a foreign or re-mounted source.
+        std::optional<content::LevelAudioIndex> audio_index{};
 
         using ZoneTrigger = SandboxCheckpointTrigger;
         using Checkpoint = SandboxCheckpoint;
@@ -1378,6 +1381,14 @@ private:
     // [game/main thread; no concurrent use] Attaches the active sandbox's
     // lock-free AudioMixStream to SdlAudioService (fail-soft if unavailable).
     void AttachSandbox3DRealtimeAudio() noexcept;
+    // [game/main thread; no concurrent use] Inspector preview only. Decodes ONE indexed
+    // clip of the active mount, then swaps it into the scene's stream as the single scratch
+    // clip while the SDL callback is excluded (DetachRealtimeMixStream ... Attach), the only
+    // time AudioMixStream::LoadClip/UnloadClip is legal. Never allocates in the callback.
+    // Always leaves the stream attached unless reattachment itself fails (then
+    // realtime_audio_attached is cleared and the panel reports NO OUTPUT).
+    [[nodiscard]] LevelAudioPreview::LoadResult LoadLevelAudioPreviewClip(
+        Sandbox3DState& sandbox, std::size_t ordinal, runtime::AudioClipHandle prior) noexcept;
     // [game/main thread; no concurrent use] Starts the live UDP MpSessionRunner
     // when --mp-host or --mp-join was configured for --3d-sandbox (fail-soft on
     // socket/bind failure so local sandbox play continues cleanly).

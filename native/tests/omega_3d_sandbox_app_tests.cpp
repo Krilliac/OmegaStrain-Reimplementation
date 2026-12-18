@@ -132,6 +132,31 @@ struct OmegaAppTestAccess final
         return app.diagnostic_scene_presentation_->sandbox->audio_preview;
     }
 
+    // The same call the inspector input path makes, without the key plumbing.
+    static bool PreviewAction(OmegaApp& app, const omega::app::LevelAudioAction action)
+    {
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        return sb.audio_preview.Handle(action,
+            sb.realtime_audio_attached ? sb.realtime_audio_stream.get() : nullptr,
+            [&](const std::size_t ordinal, const omega::runtime::AudioClipHandle prior) {
+                return app.LoadLevelAudioPreviewClip(sb, ordinal, prior);
+            });
+    }
+
+    // Moves the selection with the public Previous/Next actions only.
+    static void SelectPreview(OmegaApp& app, const std::size_t ordinal)
+    {
+        const auto count = AudioPreview(app).count;
+        while (ordinal < count && AudioPreview(app).selected != ordinal)
+            (void)PreviewAction(app, omega::app::LevelAudioAction::Next);
+    }
+
+    static std::size_t AudioIndexSize(const OmegaApp& app)
+    {
+        const auto& index = app.diagnostic_scene_presentation_->sandbox->audio_index;
+        return index ? index->size() : 0U;
+    }
+
     static std::size_t RememberedLevelCount(const OmegaApp& app)
     {
         const auto& slots = app.diagnostic_scene_presentation_->sandbox->level_model_counts;
@@ -6061,6 +6086,12 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                     const auto panel_gpu = Access::HostGpuSnapshot(app);
                     panel_key(SDL_SCANCODE_RIGHT);
                     Check(Access::AudioPreview(app).selected == 1U, "next selects the second mounted clip");
+                    const auto clips_before_play = Access::SandboxAudioClipCounts(app);
+                    Check(Access::AudioIndexSize(app) == 2U && Access::AudioPreview(app).count == 2U &&
+                              Access::AudioPreview(app).scratch_ordinal ==
+                                  omega::app::LevelAudioPreview::kNone &&
+                              clips_before_play.second == clip_counts.second,
+                        "listing the mounted clips decodes and loads none of them");
                     panel_key(SDL_SCANCODE_F5);
                     const auto previewed = app.sandbox_3d_snapshot();
                     Check(before_preview && previewed && previewed->level_details_open &&
@@ -6073,6 +6104,11 @@ void TestSyntheticIsoAndCookedLevelLiveAssets(
                               Access::HostGpuSnapshot(app).textures.resident_slots ==
                                   panel_gpu.textures.resident_slots,
                         "F5 queues a single source preview and reuses the panel without advancing gameplay");
+                    Check(previewed && previewed->realtime_audio_attached &&
+                              Access::AudioPreview(app).scratch_ordinal == 1U &&
+                              Access::SandboxAudioClipCounts(app).second ==
+                                  clips_before_play.second + 1U,
+                        "the selected clip alone is decoded into one scratch slot and output is reattached");
                     Check(PushKey(SDL_SCANCODE_F5, true) && PushKey(SDL_SCANCODE_F5, false),
                         "enqueue play together with back");
                     panel_key(SDL_SCANCODE_F1);
@@ -8193,6 +8229,94 @@ void TestMountedPcCheckpoint(const omega::runtime::RuntimeSettings& settings,
     Access::ReleaseDiagnosticScene(app);
 }
 
+// Outlined from the W14 test, whose Debug frame is already large.
+void CheckAudioPreviewAcrossLevelSwitch(const omega::runtime::RuntimeSettings& settings,
+    const SyntheticIsoDir& iso_root, const std::filesystem::path& work_dir,
+    const std::uint32_t long_vag_frames)
+{
+    const std::array<IsoHogMember, 3U> italy_members{
+        IsoHogMember{.name = "I_A_SHORT.VAG",
+            .payload = MakeIsoSyntheticVag(0x02U, 0x52U, 4U)},
+        IsoHogMember{.name = "I_B_LONG.VAG",
+            .payload = MakeIsoSyntheticVag(0x00U, 0x31U, long_vag_frames)},
+        IsoHogMember{.name = "I_C_SHORT.VAG",
+            .payload = MakeIsoSyntheticVag(0x02U, 0x42U, 5U)},
+    };
+    // This fixture's base level holds only long clips: give each level its own list.
+    const std::array<IsoHogMember, 2U> minsk_members{
+        IsoHogMember{.name = "M_A_SHORT.VAG",
+            .payload = MakeIsoSyntheticVag(0x02U, 0x52U, 4U)},
+        IsoHogMember{.name = "M_B_SHORT.VAG",
+            .payload = MakeIsoSyntheticVag(0x00U, 0x31U, 5U)},
+    };
+    SyntheticIsoDir two_level_root = iso_root;
+    two_level_root.subdirs[0U].subdirs[0U].files[4U].payload =
+        MakeIsoMultiMemberHog(minsk_members);
+    SyntheticIsoDir italy_level = two_level_root.subdirs[0U].subdirs[0U];
+    italy_level.name = "ITALY";
+    italy_level.files[4U].payload = MakeIsoMultiMemberHog(italy_members);
+    two_level_root.subdirs[0U].subdirs.push_back(std::move(italy_level));
+    const auto two_level_path = work_dir / "synthetic_w25_two_level_audio.iso";
+    Check(WriteFixtureBytes(two_level_path, BuildSyntheticIso9660Image(two_level_root)),
+        "audio level-switch ISO writes cleanly");
+    omega::runtime::LaunchOptions two_level_opts{};
+    two_level_opts.data_root = two_level_path;
+    two_level_opts.level_code = "MINSK";
+    auto two_level_started = omega::runtime::StartContent(two_level_opts);
+    auto two_level_cfg = omega::runtime::ParseConfigText("");
+    Check(two_level_started.has_value() && two_level_cfg.has_value(),
+        "audio level-switch content initializes");
+    if (two_level_started && two_level_cfg)
+    {
+        auto two_level_created = Access::CreateSandbox(std::move(*two_level_cfg), settings,
+            std::move(*two_level_started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+        Check(two_level_created.has_value(), "audio level-switch sandbox boots cleanly");
+        if (two_level_created)
+        {
+            auto app = std::move(*two_level_created);
+            using omega::app::LevelAudioAction;
+            using omega::app::LevelAudioStatus;
+            Access::SelectPreview(app, 1U);
+            Check(Access::AudioPreview(app).count == 2U &&
+                      Access::PreviewAction(app, LevelAudioAction::Play) &&
+                      Access::AudioPreview(app).scratch_ordinal == 1U,
+                "the first level previews its own second clip");
+            const auto switched = app.SwitchSandbox3DLevel("ITALY");
+            const auto clips_after_switch = Access::SandboxAudioClipCounts(app);
+            Check(switched.has_value() && Access::AudioPreview(app).count == 3U &&
+                      Access::AudioIndexSize(app) == 3U &&
+                      Access::AudioPreview(app).selected == 0U &&
+                      Access::AudioPreview(app).scratch_ordinal ==
+                          omega::app::LevelAudioPreview::kNone &&
+                      Access::AudioPreview(app).status == LevelAudioStatus::Ready,
+                "a level switch replaces the list and clears the selection and scratch clip");
+            // A queued preview keeps the stream busy until the callback drains it, so
+            // refuse the long clip first and play a short one last.
+            Access::SelectPreview(app, 1U);
+            Check(!Access::PreviewAction(app, LevelAudioAction::Play) &&
+                      Access::AudioPreview(app).status == LevelAudioStatus::TooLong &&
+                      Access::SandboxAudioClipCounts(app).second == clips_after_switch.second,
+                "the new level's long clip is refused and loads nothing");
+            Access::SelectPreview(app, 0U);
+            Check(Access::PreviewAction(app, LevelAudioAction::Play) &&
+                      Access::AudioPreview(app).scratch_ordinal == 0U &&
+                      Access::SandboxAudioClipCounts(app).second ==
+                          clips_after_switch.second + 1U &&
+                      app.sandbox_3d_snapshot()->realtime_audio_attached &&
+                      Access::AudioSnapshot(app).realtime_mix_attached,
+                "the new level's first clip plays from the new scene's stream");
+            const auto returned = app.SwitchSandbox3DLevel("MINSK");
+            Check(returned.has_value() && Access::AudioPreview(app).count == 2U &&
+                      Access::AudioPreview(app).selected == 0U &&
+                      Access::AudioPreview(app).scratch_ordinal ==
+                          omega::app::LevelAudioPreview::kNone,
+                "returning to the first level rebuilds a fresh list");
+            Access::ReleaseDiagnosticScene(app);
+        }
+    }
+}
+
 void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
     const omega::runtime::RuntimeSettings& settings)
 {
@@ -8395,6 +8519,21 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                           snap->mounted_audio_eligible == 1U &&
                           !snap->mounted_audio_truncated && !snap->mounted_audio_read_failed,
                     "W14-A mixed archive reports one eligible cue in its complete catalog");
+                // The inspector lists every clip but only plays short ones, decoding on demand.
+                const auto mixed_before = Access::SandboxAudioClipCounts(app);
+                Check(Access::AudioIndexSize(app) == 2U && Access::AudioPreview(app).count == 2U,
+                    "W14-A the inspector lists the long and the short clip");
+                Check(!Access::PreviewAction(app, omega::app::LevelAudioAction::Play) &&
+                          Access::AudioPreview(app).status == omega::app::LevelAudioStatus::TooLong &&
+                          Access::SandboxAudioClipCounts(app).second == mixed_before.second,
+                    "W14-A a long clip is refused after its on-demand decode and nothing is kept");
+                Access::SelectPreview(app, 1U);
+                Check(Access::PreviewAction(app, omega::app::LevelAudioAction::Play) &&
+                          Access::AudioPreview(app).status == omega::app::LevelAudioStatus::Queued &&
+                          Access::AudioPreview(app).scratch_ordinal == 1U &&
+                          Access::SandboxAudioClipCounts(app).second == mixed_before.second + 1U &&
+                          app.sandbox_3d_snapshot()->realtime_audio_attached,
+                    "W14-A the short clip plays from one scratch slot with output reattached");
                 Access::ReleaseDiagnosticScene(app);
             }
         }
@@ -8580,10 +8719,29 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
                       snap->loaded_level_audio_clip_count == test_case.eligible &&
                       clip_counts.first == 6U && clip_counts.second == 9U,
                 test_case.label);
-            Check(Access::AudioPreview(app).count == test_case.eligible,
-                "uncommitted and procedural sounds cannot enter the preview list");
+            Check(Access::AudioPreview(app).count == test_case.total &&
+                      Access::AudioIndexSize(app) == test_case.total &&
+                      clip_counts.second == 9U,
+                "the inspector lists every clip, past the eager window and any eager failure, without loading any");
+            if (test_case.malformed != kNoMember)
+            {
+                Access::SelectPreview(app, test_case.malformed);
+                Check(!Access::PreviewAction(app, omega::app::LevelAudioAction::Play) &&
+                          Access::AudioPreview(app).status == omega::app::LevelAudioStatus::BadClip &&
+                          Access::SandboxAudioClipCounts(app).second == clip_counts.second,
+                    "a malformed listed clip fails only when selected and loads nothing");
+            }
+            Access::SelectPreview(app, test_case.second_short);
+            Check(test_case.second_short >= test_case.total ||
+                      (Access::PreviewAction(app, omega::app::LevelAudioAction::Play) &&
+                          Access::AudioPreview(app).scratch_ordinal == test_case.second_short &&
+                          Access::SandboxAudioClipCounts(app).second == clip_counts.second + 1U),
+                "a late short clip beyond the eager window decodes on demand into one slot");
             Access::ReleaseDiagnosticScene(app);
         }
+
+        // The list, selection and scratch clip belong to one mounted scene.
+        CheckAudioPreviewAcrossLevelSwitch(settings, iso_root, work_dir, kLongVagFrames);
     }
 
     // Test W14-B: Material-matched VUM visual mesh multi-texture rendering.
@@ -13097,39 +13255,95 @@ void TestLevelAudioPreview()
     if (!stream)
         return;
     auto& output = **stream;
+    using Load = omega::app::LevelAudioPreview::LoadResult;
+    constexpr std::size_t kPositive = 0U, kNegative = 1U, kLong = 2U, kBad = 3U, kBig = 4U;
+    std::vector<std::size_t> loads;
+    // Stand-in for the app loader. A real one excludes the callback; this stream has none.
+    const auto load = [&](const std::size_t ordinal, const omega::runtime::AudioClipHandle prior) -> Load {
+        loads.push_back(ordinal);
+        if (ordinal == kLong)
+            return std::unexpected(Status::TooLong);
+        if (ordinal == kBad)
+            return std::unexpected(Status::BadClip);
+        if (!prior.IsNull() && output.HasClip(prior))
+            (void)output.UnloadClip(prior);
+        const std::size_t samples = ordinal == kBig ? 200U : 64U;
+        const std::int16_t level = ordinal == kNegative ? -12000 : 12000;
+        const auto handle = output.LoadClip({48000U, std::vector<std::int16_t>(samples, level), {}});
+        if (!handle)
+            return std::unexpected(Status::NoRoom);
+        return *handle;
+    };
     omega::app::LevelAudioPreview audio;
-    audio.Add({});
-    Check(!audio.Handle(Action::Play, &output) && audio.count == 0U &&
-              output.Stats().queued_commands == 0U, "empty list is silent");
-    const auto positive = output.LoadClip({48000U, std::vector<std::int16_t>(64U, 12000), {}});
-    const auto negative = output.LoadClip({48000U, std::vector<std::int16_t>(64U, -12000), {}});
-    Check(positive && negative, "generated preview clips loaded");
-    if (!positive || !negative)
-        return;
-    audio.Add(*positive);
-    audio.Add(*negative);
-    Check(!audio.Handle(Action::Previous, &output) && audio.selected == 1U && audio.dirty &&
-              !audio.Handle(Action::Play, nullptr) && audio.status == Status::Unavailable,
-        "reverse wrap and unavailable device neither play nor lose the selection");
-    Check(audio.Handle(Action::Play, &output) && audio.status == Status::Queued &&
-              !audio.Handle(Action::Play, &output) && audio.status == Status::Busy &&
-              output.Stats().queued_commands == 1U, "a second request cannot stack pending clips");
+    Check(!audio.Handle(Action::Play, &output, load) && audio.count == 0U && loads.empty() &&
+              output.Stats().queued_commands == 0U, "an empty list is silent and decodes nothing");
+    audio.SetCount(5U);
+    Check(audio.count == 5U && loads.empty() && output.LoadedClipCount() == 0U,
+        "listing clips decodes none of them");
+    Check(!audio.Handle(Action::Previous, &output, load) && audio.selected == 4U && audio.dirty &&
+              !audio.Handle(Action::Play, nullptr, load) && audio.status == Status::Unavailable &&
+              loads.empty(),
+        "reverse wrap and an unavailable device neither decode, play nor lose the selection");
+    Check(!audio.Handle(Action::Next, &output, load) && audio.selected == 0U && loads.empty(),
+        "forward wrap selects the first clip without decoding it");
+
+    Check(audio.Handle(Action::Play, &output, load) && audio.status == Status::Queued &&
+              loads == std::vector<std::size_t>{kPositive} && output.LoadedClipCount() == 1U &&
+              output.Stats().queued_commands == 1U,
+        "play decodes only the selected clip");
+    Check(!audio.Handle(Action::Play, &output, load) && audio.status == Status::Busy &&
+              loads.size() == 1U && output.Stats().queued_commands == 1U,
+        "a second request cannot stack pending clips or decode while busy");
     std::array<std::int16_t, 16U> head{};
     std::array<std::int16_t, 160U> tail{};
-    Check(output.ProcessAndMixStereoPcm16(head) == 8U && head[0] < 0 &&
-              !audio.Handle(Action::Play, &output) && audio.status == Status::Busy,
-        "the selected source is heard and a live voice is not interrupted");
+    Check(output.ProcessAndMixStereoPcm16(head) == 8U && head[0] > 0 &&
+              !audio.Handle(Action::Play, &output, load) && audio.status == Status::Busy &&
+              loads.size() == 1U,
+        "the selected clip is heard and a live voice is not interrupted");
     (void)output.ProcessAndMixStereoPcm16(tail);
-    Check(!audio.Handle(Action::Next, &output) && audio.selected == 0U &&
-              audio.Handle(Action::Play, &output) &&
-              output.ProcessAndMixStereoPcm16(tail) == 80U && tail[0] > 0 &&
-              output.Stats().commands_processed == 2U && output.ActiveVoiceCount() == 0U,
-        "forward wrap plays the first clip exactly once without looping");
-    for (std::size_t i = 0U; i < 40U; ++i)
-        audio.Add(*positive);
+    Check(audio.Handle(Action::Play, &output, load) && loads.size() == 1U &&
+              output.LoadedClipCount() == 1U,
+        "replaying the same selection reuses its decoded clip");
+    (void)output.ProcessAndMixStereoPcm16(tail);
+    (void)output.ProcessAndMixStereoPcm16(tail);
+
+    Check(!audio.Handle(Action::Next, &output, load) && audio.selected == 1U &&
+              audio.Handle(Action::Play, &output, load) &&
+              loads == std::vector<std::size_t>{kPositive, kNegative} &&
+              output.LoadedClipCount() == 1U &&
+              output.ProcessAndMixStereoPcm16(tail) == 80U && tail[0] < 0,
+        "a new selection replaces the scratch clip and plays the right payload");
+    (void)output.ProcessAndMixStereoPcm16(tail);
+
+    Check(!audio.Handle(Action::Next, &output, load) && audio.selected == 2U &&
+              !audio.Handle(Action::Play, &output, load) && audio.status == Status::TooLong &&
+              output.Stats().queued_commands == 0U && output.LoadedClipCount() == 1U,
+        "an over-long clip is refused without losing the scratch clip");
+    Check(!audio.Handle(Action::Next, &output, load) && audio.status == Status::Ready &&
+              !audio.Handle(Action::Play, &output, load) && audio.status == Status::BadClip &&
+              output.Stats().queued_commands == 0U,
+        "a malformed clip reports a decode failure and navigation clears it");
+    Check(!audio.Handle(Action::Next, &output, load) && audio.selected == 4U &&
+              !audio.Handle(Action::Play, &output, load) && audio.status == Status::NoRoom &&
+              output.Stats().queued_commands == 0U,
+        "a clip over the sample budget reports no room");
+    const auto before_return = loads.size();
+    Check(!audio.Handle(Action::Previous, &output, load) && !audio.Handle(Action::Previous, &output, load) &&
+              !audio.Handle(Action::Previous, &output, load) && audio.selected == 1U &&
+              output.LoadedClipCount() == 0U,
+        "a failed swap that released the scratch clip leaves nothing resident");
+    Check(audio.Handle(Action::Play, &output, load) && loads.size() == before_return + 1U &&
+              output.LoadedClipCount() == 1U && output.ProcessAndMixStereoPcm16(tail) == 80U &&
+              tail[0] < 0,
+        "a lost scratch clip is decoded again on the next play");
+
     audio.ResetSelection();
-    Check(audio.count == audio.clips.size() && !audio.dirty && audio.selected == 0U &&
-              audio.status == Status::Ready, "closing resets the selection and retains a bounded bank");
+    Check(audio.selected == 0U && !audio.dirty && audio.status == Status::Ready && audio.count == 5U,
+        "closing resets the selection and keeps the list");
+    audio.SetCount(10'000U);
+    Check(audio.count == audio.kCapacity && audio.selected == 0U && audio.scratch.IsNull() &&
+              audio.scratch_ordinal == audio.kNone,
+        "a new list is bounded and forgets the old scratch clip");
 }
 } // namespace
 

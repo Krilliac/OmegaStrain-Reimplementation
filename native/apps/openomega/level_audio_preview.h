@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <string_view>
 
 namespace omega::app
@@ -36,30 +37,53 @@ inline constexpr std::array<LevelAudioButton, 3U> kLevelAudioButtons{{
     return LevelAudioAction::None;
 }
 
-enum class LevelAudioStatus { Ready, Queued, Busy, Unavailable };
+enum class LevelAudioStatus { Ready, Queued, Busy, Unavailable, TooLong, BadClip, NoRoom };
 
-// Game thread only. The scene's stream owns the PCM. Keep just handles
-// from this load, in discovery order. Never touch the callback's mixer.
+// Game thread only. The preview lists clips by ordinal in a directory-only
+// index (owned by the scene) and keeps at most ONE decoded clip, the scratch
+// clip, loaded in the scene's stream. Nothing is decoded until Play, and the
+// scratch clip is replaced by the next different selection. Never touch the
+// callback's mixer from here: the loader owns any detach/reattach protocol.
 struct LevelAudioPreview
 {
-    static constexpr std::size_t kCapacity = 32U;
-    std::array<runtime::AudioClipHandle, kCapacity> clips{};
+    // Matches content::kHardMaximumLevelAudioClips (asserted where both are visible).
+    static constexpr std::size_t kCapacity = 512U;
+    static constexpr std::size_t kNone = static_cast<std::size_t>(-1);
+
+    // Decodes one ordinal into the stream. `prior` is the previous scratch handle
+    // (possibly null or stale): on success the loader must have released it, on
+    // failure it may have released it or left it untouched. The loader reports
+    // why it could not provide a clip; it never plays anything.
+    using LoadResult = std::expected<runtime::AudioClipHandle, LevelAudioStatus>;
+
     std::size_t count = 0U;
     std::size_t selected = 0U;
     LevelAudioStatus status = LevelAudioStatus::Ready;
     bool dirty = false;
+    std::size_t scratch_ordinal = kNone;
+    runtime::AudioClipHandle scratch{};
 
-    void Add(const runtime::AudioClipHandle clip) noexcept
+    // Replaces the list. The scratch clip belongs to the old list, so forget it
+    // (the stream is released with the scene that owns it).
+    void SetCount(const std::size_t clips) noexcept
     {
-        if (!clip.IsNull() && count < clips.size())
-            clips[count++] = clip;
+        count = clips < kCapacity ? clips : kCapacity;
+        selected = 0U;
+        status = LevelAudioStatus::Ready;
+        dirty = false;
+        scratch_ordinal = kNone;
+        scratch = {};
     }
 
     // True only for a successfully queued play. A busy stream keeps its
-    // existing voices. Preview commands never interrupt a gameplay cue.
-    [[nodiscard]] bool Handle(LevelAudioAction action, runtime::AudioMixStream* stream) noexcept
+    // existing voices and is never touched, so a preview never interrupts a
+    // gameplay cue. The loader runs only for an idle stream and a changed or
+    // lost selection.
+    template <class Loader>
+    [[nodiscard]] bool Handle(
+        const LevelAudioAction action, runtime::AudioMixStream* const stream, Loader&& load)
     {
-        if (count > clips.size() || selected >= count || (action != LevelAudioAction::Previous &&
+        if (count > kCapacity || selected >= count || (action != LevelAudioAction::Previous &&
                 action != LevelAudioAction::Next && action != LevelAudioAction::Play))
             return false;
         dirty = true;
@@ -75,8 +99,23 @@ struct LevelAudioPreview
             return false;
         }
         const auto stats = stream->Stats();
-        if (stats.queued_commands != 0U || stats.active_voices != 0U ||
-            !stream->TryEnqueuePlay(clips[selected], {.gain = 0.5F}))
+        if (stats.queued_commands != 0U || stats.active_voices != 0U)
+        {
+            status = LevelAudioStatus::Busy;
+            return false;
+        }
+        if (scratch_ordinal != selected || !stream->HasClip(scratch))
+        {
+            const auto loaded = load(selected, scratch);
+            if (!loaded)
+            {
+                status = loaded.error();
+                return false;
+            }
+            scratch = *loaded;
+            scratch_ordinal = selected;
+        }
+        if (!stream->TryEnqueuePlay(scratch, {.gain = 0.5F}))
         {
             status = LevelAudioStatus::Busy;
             return false;

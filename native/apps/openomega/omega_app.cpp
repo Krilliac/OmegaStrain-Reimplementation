@@ -3276,6 +3276,43 @@ OmegaApp::BuildSandboxBoxProjectedMesh(
     }
 }
 
+namespace
+{
+// Outlined so the Debug frames of the deep scene-build chain carry none of this.
+// Directory-only listing of one level's clips for the offline inspector. Failure
+// leaves `dest` empty and sets `failed`; a capped listing sets `truncated`.
+void IndexLevelAudioForInspector(const content::GameDataService& game_data,
+    const std::string_view level_code, std::optional<content::LevelAudioIndex>& dest,
+    bool& truncated, bool& failed)
+{
+    auto index = game_data.IndexLevelAudio(level_code);
+    if (!index)
+    {
+        failed = true;
+        return;
+    }
+    truncated |= index->truncated();
+    dest.emplace(std::move(*index));
+}
+
+// Copies the references into the scene and sizes the preview list. A copy failure
+// leaves the page empty rather than refusing to open the level.
+void AdoptLevelAudioIndex(std::optional<content::LevelAudioIndex>& dest,
+    LevelAudioPreview& preview, const std::optional<content::LevelAudioIndex>& source) noexcept
+{
+    try
+    {
+        dest = source;
+        preview.SetCount(dest ? dest->size() : 0U);
+    }
+    catch (const std::bad_alloc&)
+    {
+        dest.reset();
+        preview.SetCount(0U);
+    }
+}
+} // namespace
+
 struct OmegaApp::LoadedLevelSandboxAssets
 {
     struct BatchedVisualMesh
@@ -3290,6 +3327,9 @@ struct OmegaApp::LoadedLevelSandboxAssets
 
     std::vector<SandboxSurface> environment_textures;
     std::vector<asset::MonoPcm16IR> audio_clips;
+    // Offline inspector only: directory-only references to every clip of the mounted level.
+    // Independent of the eager gameplay search above. Never decoded here.
+    std::optional<content::LevelAudioIndex> audio_index;
     std::uint32_t mounted_audio_examined = 0U;
     std::uint32_t mounted_audio_decoded = 0U;
     std::uint32_t mounted_audio_eligible = 0U;
@@ -3339,8 +3379,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
             if (!level_code.empty())
             {
                 result->active_level_code.assign(level_code);
-                if (auto audio = preview_audio ? game_data->LoadLevelAudioPreviews(level_code)
-                                              : game_data->LoadLevelAudioCues(level_code))
+                if (auto audio = game_data->LoadLevelAudioCues(level_code))
                 {
                     result->mounted_audio_examined = audio->examined;
                     result->mounted_audio_decoded = audio->decoded;
@@ -3357,6 +3396,13 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                 else
                 {
                     result->mounted_audio_read_failed = true;
+                }
+                if (preview_audio)
+                {
+                    // Listing the clips is independent of the eager gameplay search: it
+                    // reaches clips beyond that window and survives its decode failures.
+                    IndexLevelAudioForInspector(*game_data, level_code, result->audio_index,
+                        result->mounted_audio_truncated, result->mounted_audio_read_failed);
                 }
                 if (auto pop = game_data->LoadLevelGameObjects(level_code))
                 {
@@ -4417,15 +4463,13 @@ OmegaApp::BuildSandbox3DScenePresentation(
         }
         sandbox.audio_mixer.emplace(std::move(*created_mixer));
 
-        // The first two mounted sounds also serve the diagnostic cue slots.
-        // Reserve only handle storage for extra previews. Neither the sample
-        // budget nor the number of simultaneous voices increases.
-        static_assert(LevelAudioPreview::kCapacity == content::kDefaultMaximumLevelAudioClips);
-        const auto preview_slots = offline && !cooked_scene && loaded_assets
-            ? std::min(loaded_assets->audio_clips.size(), sandbox.audio_preview.clips.size()) : 0U;
+        // The first two mounted sounds also serve the diagnostic cue slots. Inspector
+        // previews add no handle storage up front: a selection decodes into ONE scratch
+        // slot on demand. Neither the sample budget nor the voice count increases.
+        static_assert(LevelAudioPreview::kCapacity == content::kHardMaximumLevelAudioClips);
         auto created_stream = runtime::AudioMixStream::Create(runtime::AudioMixerConfig{
             .output_sample_rate_hz = static_cast<std::uint32_t>(SdlAudioService::kSampleRate),
-            .max_clips = std::max(16U, 7U + static_cast<std::uint32_t>(preview_slots)),
+            .max_clips = 16U,
             .max_voices = 16U,
             .max_total_samples = 1'000'000ULL,
         });
@@ -4523,6 +4567,12 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 *loaded_mixer, *loaded_rt};
         };
 
+        // Offline inspector list: references only, no PCM.
+        if (offline && cooked_scene == nullptr && loaded_assets != nullptr &&
+            loaded_assets->audio_index.has_value())
+            AdoptLevelAudioIndex(sandbox.audio_index, sandbox.audio_preview,
+                loaded_assets->audio_index);
+
         if (cooked_scene != nullptr && !cooked_scene->audio_clips.empty())
         {
             const asset::MonoPcm16IR& cooked_fire = cooked_scene->audio_clips.front();
@@ -4558,8 +4608,6 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     {
                         sandbox.fire_cue_clip = loaded->first;
                         sandbox.rt_fire_cue_clip = loaded->second;
-                        if (offline)
-                            sandbox.audio_preview.Add(loaded->second);
                         sandbox.uses_loaded_level_audio = true;
                         ++sandbox.loaded_level_audio_clip_count;
                     }
@@ -4574,29 +4622,12 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     {
                         sandbox.objective_cue_clip = loaded->first;
                         sandbox.rt_objective_cue_clip = loaded->second;
-                        if (offline)
-                            sandbox.audio_preview.Add(loaded->second);
                         sandbox.uses_loaded_level_audio = true;
                         ++sandbox.loaded_level_audio_clip_count;
                     }
                     else
                     {
                         ++skipped_budget_clips;
-                    }
-                }
-                else if (offline && sandbox.audio_preview.count < sandbox.audio_preview.clips.size())
-                {
-                    // Both gameplay slots are already satisfied. Load extra
-                    // short sounds into the live bank before SDL attaches it.
-                    // Optional previews must never prevent a level from opening.
-                    try
-                    {
-                        if (const auto handle = sandbox.realtime_audio_stream->LoadClip(clip))
-                            sandbox.audio_preview.Add(*handle);
-                    }
-                    catch (const std::bad_alloc&)
-                    {
-                        break;
                     }
                 }
             }
@@ -10342,7 +10373,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         action = LevelAudioHit(point->x, point->y);
                 }
                 if (sb.audio_preview.Handle(action,
-                        sb.realtime_audio_attached ? sb.realtime_audio_stream.get() : nullptr))
+                        sb.realtime_audio_attached ? sb.realtime_audio_stream.get() : nullptr,
+                        [&](const std::size_t ordinal, const runtime::AudioClipHandle prior) {
+                            return LoadLevelAudioPreviewClip(sb, ordinal, prior);
+                        }))
                     ++sb.realtime_audio_enqueued;
             }
             std::optional<runtime::FreeFlyPose> selected_view;
@@ -15692,6 +15726,70 @@ std::expected<void, std::string> OmegaApp::StepSandbox3D(
     if (!stepped)
         return std::unexpected(std::move(stepped.error()));
     return RefreshSandbox3DDrawList();
+}
+
+LevelAudioPreview::LoadResult OmegaApp::LoadLevelAudioPreviewClip(
+    Sandbox3DState& sandbox, const std::size_t ordinal,
+    const runtime::AudioClipHandle prior) noexcept
+{
+    using Status = LevelAudioStatus;
+    // Nothing below touches the stream until the clip is decoded and checked, so a
+    // missing output, a stale mount, a long or malformed clip leaves the scene exactly as is.
+    if (audio_ == nullptr || !sandbox.realtime_audio_stream || !sandbox.realtime_audio_attached ||
+        !sandbox.audio_index || content_ == nullptr || !content_->game_data.has_value())
+        return std::unexpected(Status::Unavailable);
+    runtime::AudioMixStream& stream = *sandbox.realtime_audio_stream;
+    try
+    {
+        // The service rejects an index from another mount or service instance.
+        auto pcm = content_->game_data->LoadIndexedLevelAudio(*sandbox.audio_index, ordinal);
+        if (!pcm)
+            return std::unexpected(Status::BadClip);
+        if (!content::IsShortLevelAudioCue(*pcm))
+            return std::unexpected(Status::TooLong);
+
+        // LoadClip/UnloadClip are legal only while the SDL callback cannot run. Detach
+        // excludes it through SDL's stream lock. If detach reports failure but the stream is
+        // still attached, the callback may still be running: do not touch the bank.
+        if (!audio_->DetachRealtimeMixStream() && audio_->Snapshot().realtime_mix_attached)
+        {
+            // Detach may have paused the device before its lock failed: resume it.
+            static_cast<void>(audio_->AttachRealtimeMixStream(&stream));
+            return std::unexpected(Status::Unavailable);
+        }
+        sandbox.realtime_audio_attached = false;
+
+        // Only one scratch clip is ever resident, so selections cannot exhaust the bank.
+        if (!prior.IsNull() && stream.HasClip(prior))
+            static_cast<void>(stream.UnloadClip(prior));
+        std::expected<runtime::AudioClipHandle, runtime::AudioMixerError> loaded =
+            std::unexpected(runtime::AudioMixerError{
+                runtime::AudioMixerErrorCode::InvalidClip, "clip load did not run"});
+        try
+        {
+            loaded = stream.LoadClip(std::move(*pcm));
+        }
+        catch (const std::bad_alloc&)
+        {
+        }
+
+        // Always restore output before reporting, whatever the load did.
+        sandbox.realtime_audio_attached = audio_->AttachRealtimeMixStream(&stream);
+        if (!sandbox.realtime_audio_attached)
+            return std::unexpected(Status::Unavailable);
+        if (!loaded)
+        {
+            const auto code = loaded.error().code;
+            return std::unexpected(code == runtime::AudioMixerErrorCode::ClipBankFull ||
+                    code == runtime::AudioMixerErrorCode::SampleBudgetExceeded
+                ? Status::NoRoom : Status::BadClip);
+        }
+        return *loaded;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Status::BadClip);
+    }
 }
 
 void OmegaApp::AttachSandbox3DRealtimeAudio() noexcept
