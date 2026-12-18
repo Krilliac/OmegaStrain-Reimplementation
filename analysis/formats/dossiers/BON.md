@@ -3,11 +3,9 @@
 ## 1. Identity
 
 `.bon` is a recurring game-asset suffix found inside the title's HOG archive
-containers. At the current evidence level it is an **uncharacterized
-suffix**: it is enumerated by the recursive asset scanner as a distinct
-extension bucket, but no tracked source defines a header magic, field
-grammar, or semantic role for it. No stronger identity claim is supportable
-from tracked evidence.
+containers. It now has a provisional bounded structural decoder (`DecodeBonScales`)
+in `native/include/omega/retail/skel_animation_decoder.h` that validates a 21 × `float4`
+payload with zero-only trailing padding, without claiming verified retail playback parity.
 
 ## 2. Occurrence evidence
 
@@ -38,7 +36,7 @@ appear as loose top-level disc files.
 | C-3 | `asset-fingerprints.json`'s `formats` object (the per-format structural-aggregate section) has no `bon` key — only `col`, `lpd`, `par`, `ska`, `skas`, `skl`, `skm`, `tdx`, `vag`, `vpk`, `vum` are present | `analysis/formats/asset-fingerprints.json` (`formats` top-level key) |
 | C-4 | No published grammar document exists for `.bon` among the tracked `analysis/formats/*.md` files (`ASSET-RECON.md`, `COL.md`, `FRONTEND-TOPOLOGY.md`, `HOG.md`, `LPD.md`, `PAR.md`, `POP.md`, `SKAS.md`, `SO.md`, `TDX.md`, `VAG.md`, `VPK.md`, `VUM.md` — none mention `.bon`) | Directory listing of `analysis/formats/*.md`; grep of `HOG.md` and `ASSET-RECON.md` for `.bon` returns no matches |
 | C-5 | No entry for `.bon` exists in the evidence ledger | `analysis/evidence/ledger.jsonl` (grep for `bon`/`BON` returns no matches) |
-| C-6 | No native decoder, descriptor header, source file, or CMake/test registration references `.bon` or a "bon"-named asset type. The only "bon"-substring hits in `native/` are `native/include/omega/retail/ska_container_descriptor.h` and `native/tests/skl_container_descriptor_tests.cpp`, both matching the unrelated `BONENOSCALE` magic literal used by the SKA/SKL skeleton-container decoders, not a `.bon` file format | `native/include/omega/retail/ska_container_descriptor.h`; `native/tests/skl_container_descriptor_tests.cpp`; `tools/fingerprint_assets.py` line 312–313 (`BONENOSCALE` check inside `fingerprint_skl`) |
+| C-6 | Provisional bounded native decoder `DecodeBonScales` → `BonScaleTable` is declared in `native/include/omega/retail/skel_animation_decoder.h`, implemented in `native/src/retail/skel_animation_decoder.cpp` (registered in `omega_retail_formats`), and covered by `native/tests/skm_ska_skel_decoder_tests.cpp` (`omega_skm_ska_skel_decoder_tests`) without claiming verified retail playback parity | `native/include/omega/retail/skel_animation_decoder.h`; `native/src/retail/skel_animation_decoder.cpp`; `native/tests/skm_ska_skel_decoder_tests.cpp`; `CMakeLists.txt` |
 | C-7 | `hog-validation.json` records the top-level-HOG member-suffix count for `.bon` as exactly 156, with no further structural detail | `analysis/formats/hog-validation.json` (`".bon": 156`) |
 
 ## 4. Aggregate-only facts
@@ -77,30 +75,20 @@ remains UNKNOWN.
 
 ## 7. Decoder/tooling status
 
-**Classification: `aggregate_scanner_only`**
+**Classification: `structural_envelope_only`**
 
 `.bon` spans are visited by the generic scanning loop in
-`tools/fingerprint_assets.py::scan_asset()` (lines 514–538) — every asset
-span, regardless of extension, passes through the top-level-count and
-compression-magic checks — but `.bon` is absent from `FORMAT_HANDLERS`
-(lines 499–511), so no format-specific aggregate (header layout, magic,
-size distribution, alignment) is ever computed for it. It appears solely as
-a generic suffix count in `scan.extensions` and the top-level HOG
-member-suffix table.
+`tools/fingerprint_assets.py::scan_asset()` (lines 514–538) and remain absent
+from `FORMAT_HANDLERS` (lines 499–511), so the Python scanner still records only
+generic suffix counts in `scan.extensions` and the top-level HOG member-suffix
+table.
 
-There is no native decoder, descriptor, or struct for `.bon` anywhere under
-`native/` — the only "bon"-substring matches in that tree
-(`native/include/omega/retail/ska_container_descriptor.h`,
-`native/tests/skl_container_descriptor_tests.cpp`) are unrelated hits on the
-`BONENOSCALE` magic literal consumed by the existing SKA/SKL skeleton
-decoders, not a `.bon`-file decoder. `CMakeLists.txt` registers no
-`.bon`-related source or test target (no `.bon`-referencing target exists to
-check against, since no `.bon` source file exists to register).
-
-There is consequently no adversarial or resource-boundary test to gap-check
-— test coverage is a null set for a format with no decoder. This is not a
-regression or an oversight to flag against existing coverage; it simply
-means `.bon` has not yet entered the decoder pipeline at all.
+On the native side, `DecodeBonScales` (`native/include/omega/retail/skel_animation_decoder.h`,
+`native/src/retail/skel_animation_decoder.cpp`, registered in `omega_retail_formats`)
+provides a bounded provisional structural candidate decoder validating 21 × `float4`
+scale tables and zero-only trailing padding, with synthetic positive and malformed
+tests in `native/tests/skm_ska_skel_decoder_tests.cpp` (`omega_skm_ska_skel_decoder_tests`).
+No claim of verified retail playback parity is made.
 
 ## 8. Codex work order
 
