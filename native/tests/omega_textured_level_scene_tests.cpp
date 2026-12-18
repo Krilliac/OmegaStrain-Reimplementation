@@ -2,11 +2,13 @@
 #include "level_scene_framing.h"
 #include "omega_app.h"
 #include "pc_controls_view.h"
+#include "pc_save_slots_view.h"
 
 #include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/level_ir.h"
 #include "omega/content/game_data_service.h"
 #include "omega/content/level_texture_store.h"
+#include "omega/persistence/pc_save_slot_store.h"
 #include "omega/retail/frontend_tdx_decoder.h"
 #include "omega/runtime/config_service.h"
 #include "omega/runtime/content_startup.h"
@@ -111,8 +113,19 @@ struct OmegaAppTestAccess final
         const auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
         for (std::size_t v = 0U; v < rt.npc_actor_variant_count; ++v)
         {
-            if (rt.npc_actor_variants[v].texture_handle.valid())
+            if (rt.npc_actor_variants[v].actor_gpu.valid())
+            {
+                for (const runtime::RenderTextureHandle& th :
+                     rt.npc_actor_variants[v].actor_gpu.textures)
+                {
+                    if (th.valid())
+                        ++count;
+                }
+            }
+            else if (rt.npc_actor_variants[v].texture_handle.valid())
+            {
                 ++count;
+            }
         }
         return count;
     }
@@ -998,6 +1011,61 @@ struct HogMember
                 static_cast<std::uint8_t>((64U + y * 20U + color_bias) & 0xFFU));
             block[off + 2U] = static_cast<std::byte>(
                 static_cast<std::uint8_t>((40U + (x + y) * 10U) & 0xFFU));
+        }
+    }
+    bytes.insert(bytes.end(), block.begin(), block.end());
+    return bytes;
+}
+
+[[nodiscard]] std::vector<std::byte> MakeTranslucent32Tdx8x8(
+    const std::uint8_t color_bias, const std::uint8_t gs_alpha)
+{
+    constexpr std::uint16_t kWidth = 8U;
+    constexpr std::uint16_t kHeight = 8U;
+    constexpr std::uint32_t kDescriptorBytes = 128U;
+    constexpr std::uint32_t kPrimaryBase = 0x20U;
+    constexpr std::uint32_t kPrimaryStart = kPrimaryBase + kDescriptorBytes;
+    constexpr std::uint32_t kPayloadBytes = kWidth * kHeight * 4U;
+    constexpr std::uint32_t kStride = kPrimaryStart + kPayloadBytes;
+
+    std::vector<std::byte> bytes(64U, std::byte{0U});
+    WriteU16(bytes, 0x00U, 5U);
+    WriteU16(bytes, 0x02U, 0U);
+    WriteU16(bytes, 0x04U, kWidth);
+    WriteU16(bytes, 0x06U, kHeight);
+    WriteU16(bytes, 0x08U, 32U);
+    WriteU16(bytes, 0x0AU, 0x00U);
+    WriteU16(bytes, 0x0CU, 1U);
+    WriteU16(bytes, 0x0EU, 1U);
+    WriteU16(bytes, 0x22U, 1U);
+    WriteU16(bytes, 0x24U, 1U);
+    WriteU16(bytes, 0x26U, 0U);
+    WriteU16(bytes, 0x34U, static_cast<std::uint16_t>(kDescriptorBytes));
+    WriteU16(bytes, 0x36U, 0U);
+    WriteU32(bytes, 0x38U, kStride);
+
+    std::vector<std::byte> block(kStride, std::byte{0U});
+    WriteU32(block, 0x00U, 0x20U);
+    WriteU32(block, 0x18U, kPrimaryBase);
+    WriteU32(block, 0x1CU, kPrimaryBase);
+    constexpr std::size_t kObject = kPrimaryBase + 0x20U;
+    WriteU32(block, kObject + 0x04U, 0x00U << 24U);
+    WriteU32(block, kObject + 0x20U, kWidth);
+    WriteU32(block, kObject + 0x24U, kHeight);
+    WriteU32(block, kObject + 0x40U, kPayloadBytes / 4U);
+    WriteU32(block, kObject + 0x54U, 0U);
+    for (std::uint32_t y = 0U; y < kHeight; ++y)
+    {
+        for (std::uint32_t x = 0U; x < kWidth; ++x)
+        {
+            const std::size_t off = kPrimaryStart + (y * kWidth + x) * 4U;
+            block[off + 0U] = static_cast<std::byte>(
+                static_cast<std::uint8_t>((200U - x * 12U + color_bias) & 0xFFU));
+            block[off + 1U] = static_cast<std::byte>(
+                static_cast<std::uint8_t>((64U + y * 20U + color_bias) & 0xFFU));
+            block[off + 2U] = static_cast<std::byte>(
+                static_cast<std::uint8_t>((40U + (x + y) * 10U) & 0xFFU));
+            block[off + 3U] = static_cast<std::byte>(gs_alpha);
         }
     }
     bytes.insert(bytes.end(), block.begin(), block.end());
@@ -3427,7 +3495,7 @@ void TestNonSandboxVumBlendSplitIsoSkmActorAndSpatialSndEmitters(
         {.name = "HERO_BODY.SKM", .payload = skm_file},
     };
     const std::vector<HogMember> tex_members{
-        {.name = "M000.TDX", .payload = MakeDirect24Tdx8x8(0U)},
+        {.name = "M000.TDX", .payload = MakeTranslucent32Tdx8x8(0U, 0x40U)},
         {.name = "HERO_TEX.TDX", .payload = MakeDirect24Tdx8x8(48U)},
     };
     const std::vector<HogMember> shared_members{
@@ -4204,6 +4272,402 @@ void TestSubtitleQueueAndLazyCaptionStrip()
         }
     }
 }
+
+void TestWave23PcSaveSlotsMultiPartIsoActorAndBlendPromotion(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    // 1. Pure PcSaveSlotsView rasterization (standard vs high-contrast).
+    {
+        std::array<omega::persistence::PcSaveSlotSummary, omega::persistence::kMaxPcSaveSlots>
+            slots{};
+        slots[0U].slot_index = 0U;
+        slots[0U].occupied = true;
+        slots[0U].label = "QUICKSAVE";
+        slots[0U].level_code = "MINSK";
+        slots[0U].player_health = 85U;
+        slots[0U].player_ammo = 42U;
+        constexpr std::size_t kBytes =
+            static_cast<std::size_t>(omega::app::kSaveSlotsWidth) *
+            omega::app::kSaveSlotsHeight * 4U;
+        std::vector<std::byte> std_pixels(kBytes, std::byte{0U});
+        std::vector<std::byte> hc_pixels(kBytes, std::byte{0U});
+        const auto test_glyph = [](const char) noexcept {
+            return std::array<std::uint8_t, 7U>{0x1FU, 0x11U, 0x11U, 0x1FU, 0x11U, 0x11U, 0x1FU};
+        };
+        omega::app::RasterizePcSaveSlotsPanelRgba8(
+            omega::app::PcSaveSlotsRenderData{
+                .slots = slots,
+                .selected_slot = 0U,
+                .status_line = "READY",
+                .high_contrast = false,
+            },
+            std_pixels, test_glyph);
+        omega::app::RasterizePcSaveSlotsPanelRgba8(
+            omega::app::PcSaveSlotsRenderData{
+                .slots = slots,
+                .selected_slot = 0U,
+                .status_line = "READY",
+                .high_contrast = true,
+            },
+            hc_pixels, test_glyph);
+        Check(std_pixels != hc_pixels && hc_pixels[0U] == std::byte{0U} &&
+                  hc_pixels[3U] == std::byte{245U},
+            "PcSaveSlotsView rasterizes distinct standard vs WCAG high-contrast 640x448 frames");
+    }
+
+    // 2. Build mounted fixture with:
+    //    - Opaque-texture AlphaBlend VUM cell (MUST promote to OpaqueCutout via ResolveEffectiveVumBlendHint)
+    //    - Multi-part .SKL with 2 .SKM meshes referencing 2 distinct .TDX textures + real UVs
+    const std::filesystem::path root = work_dir / "wave23_save_slots_multipart_root";
+    const std::filesystem::path save_dir = work_dir / "wave23_save_slots_db";
+    const std::filesystem::path level_dir = root / "GAMEDATA" / "MINSK";
+    const std::filesystem::path shared_dir = root / "GAMEDATA" / "SHARED";
+    Check(WriteMountedRootHeader(root), "Wave 23 root header writes cleanly");
+
+    const std::vector<std::byte> col_floor = MakeWalkableFloorCol(40.0F, 0.0F);
+    const std::vector<std::byte> vum_alpha_on_opaque =
+        MakeVumMaterialMatchedUsn1WithBlend("M000.TGA", -6.0F, 0.0F, -6.0F, 6.0F, true, 0x44U, false);
+    const std::vector<std::byte> vum_opaque =
+        MakeVumMaterialMatchedUsn1WithBlend("M001.TGA", 0.0F, 6.0F, -6.0F, 6.0F, false, 0U, false);
+
+    auto push_u8 = [](std::vector<std::byte>& b, const std::uint8_t v) {
+        b.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& b, const std::uint16_t v) {
+        push_u8(b, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(b, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    auto make_skm = [&](const std::int16_t z_bias) {
+        std::vector<std::byte> chunk;
+        auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num, const std::uint16_t imm) {
+            AppendU32(chunk, static_cast<std::uint32_t>(imm) |
+                                 (static_cast<std::uint32_t>(num) << 16U) |
+                                 (static_cast<std::uint32_t>(cmd) << 24U));
+        };
+        push_vif(0x6CU, 1U, 117U);
+        AppendF32(chunk, 0.0F);
+        AppendF32(chunk, 1.0F);
+        AppendF32(chunk, -1.0F);
+        AppendF32(chunk, 16.0F);
+        push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
+        push_u16(chunk, 0U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 140U);
+        push_u16(chunk, 0U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 1U);
+        push_u16(chunk, 3U);
+        push_vif(0x05U, 0U, 1U);
+        push_vif(0x6DU, 8U, 0x4004U);
+        const std::array<std::array<std::int16_t, 3U>, 4U> verts{{
+            {0, 0, static_cast<std::int16_t>(z_bias)},
+            {400, 0, static_cast<std::int16_t>(z_bias)},
+            {0, 0, static_cast<std::int16_t>(z_bias + 512)},
+            {400, 0, static_cast<std::int16_t>(z_bias + 512)},
+        }};
+        for (const auto& p : verts)
+        {
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[0]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[1]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[2]) + 32768));
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 33024U);
+            push_u16(chunk, 33280U);
+        }
+        push_vif(0x05U, 0U, 0U);
+        push_vif(0x6EU, 1U, 80U);
+        push_u8(chunk, 0x80U);
+        push_u8(chunk, 0x81U);
+        push_u8(chunk, 0x02U);
+        push_u8(chunk, 0x03U);
+        push_vif(0x14U, 0U, 0U);
+        while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+            AppendU32(chunk, 0U);
+
+        std::vector<std::byte> file;
+        push_u8(file, 1U);
+        push_u8(file, 3U);
+        push_u8(file, static_cast<std::uint8_t>(chunk.size() / 16U));
+        push_u8(file, 4U);
+        while ((file.size() % 16U) != 0U)
+            push_u8(file, 0U);
+        file.insert(file.end(), chunk.begin(), chunk.end());
+        return file;
+    };
+
+    std::vector<std::byte> skel_file;
+    AppendU32(skel_file, 21U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    for (std::uint32_t i = 0U; i < 21U; ++i)
+    {
+        push_u8(skel_file, i == 0U ? static_cast<std::uint8_t>(0xFFU)
+                                   : static_cast<std::uint8_t>(i - 1U));
+        push_u8(skel_file, static_cast<std::uint8_t>(i));
+        push_u8(skel_file, 0U);
+        push_u8(skel_file, 0U);
+        AppendU32(skel_file, 0U);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, i == 0U ? 0.0F : 0.1F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+    }
+
+    // SKL containers require >= 10 records (4 header lines + >= 3 part/texture pairs);
+    // pairs 0 & 2 share HERO_TEX_A and pair 1 uses HERO_TEX_B -> 2 distinct texture-grouped GPU parts.
+    const std::string skl_text =
+        "HERO_BON\r\n"
+        "PRESET0\r\n"
+        "HERO_BODY\r\n"
+        "HUMANOID.SKEL\r\n"
+        "HERO_BODY\r\n"
+        "HERO_TEX_A\r\n"
+        "HERO_HEAD\r\n"
+        "HERO_TEX_B\r\n"
+        "HERO_BODY\r\n"
+        "HERO_TEX_A\r\n";
+    std::vector<std::byte> skl_file;
+    for (const char ch : skl_text)
+        skl_file.push_back(static_cast<std::byte>(ch));
+
+    std::vector<std::byte> pop;
+    AppendU32(pop, 70U);
+    AppendText(pop, "TER:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t i = 0U; i < 2U; ++i)
+    {
+        AppendU32(pop, 4U);
+        AppendU32(pop, 10U * (i + 1U));
+        AppendText(pop, i == 0U ? "C000.VUM" : "C001.VUM");
+        pop.push_back(std::byte{0U});
+        while ((pop.size() % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+    }
+    AppendText(pop, "GOB:");
+    for (const std::string_view tag : {"SND:", "INL:", "NPC:", "WPN:"})
+    {
+        AppendText(pop, tag);
+        AppendU32(pop, 0U);
+    }
+    AppendText(pop, "PLR:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t rec_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 7401U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLAYER_START");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - rec_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        constexpr std::array<float, 9U> kId3{
+            1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kId3)
+            AppendF32(pop, v);
+    }
+    for (const std::string_view tag :
+         {"SKY:", "PNT:", "DIR:", "ENV:", "NOD:", "CAM:", "NIS:", "INV:", "BUG:"})
+    {
+        AppendText(pop, tag);
+        AppendU32(pop, 0U);
+    }
+
+    const std::array<HogMember, 2U> c0_members{{
+        {.name = "C000.VUM", .payload = vum_alpha_on_opaque},
+        {.name = "F000.COL", .payload = col_floor},
+    }};
+    const std::array<HogMember, 2U> c1_members{{
+        {.name = "C001.VUM", .payload = vum_opaque},
+        {.name = "F001.COL", .payload = col_floor},
+    }};
+    const std::vector<HogMember> data_members{
+        {.name = "C000.HOG", .payload = MakeHog(c0_members, 11U)},
+        {.name = "C001.HOG", .payload = MakeHog(c1_members, 11U)},
+        {.name = "HERO.SKL", .payload = skl_file},
+        {.name = "HERO_BODY.SKM", .payload = make_skm(0)},
+        {.name = "HERO_HEAD.SKM", .payload = make_skm(600)},
+    };
+    const std::vector<HogMember> tex_members{
+        {.name = "M000.TDX", .payload = MakeDirect24Tdx8x8(0U)},
+        {.name = "M001.TDX", .payload = MakeDirect24Tdx8x8(64U)},
+        {.name = "HERO_TEX_A.TDX", .payload = MakeDirect24Tdx8x8(32U)},
+        {.name = "HERO_TEX_B.TDX", .payload = MakeDirect24Tdx8x8(144U)},
+    };
+    const std::vector<HogMember> shared_members{
+        {.name = "HUMANOID.SKEL", .payload = skel_file},
+    };
+    Check(WriteFileBytes(level_dir / "DATA.POP", pop) &&
+              WriteFileBytes(level_dir / "DATA.HOG", MakeHog(data_members)) &&
+              WriteFileBytes(level_dir / "TEX.HOG", MakeHog(tex_members)) &&
+              WriteFileBytes(level_dir / "MAPTEX.HOG", MakeHog({})) &&
+              WriteFileBytes(shared_dir / "COMMON.HOG", MakeHog(shared_members)),
+        "Wave 23 synthetic level + multi-part actor fixture writes cleanly");
+
+    const auto make_persisted_app = [&]() -> std::expected<omega::app::OmegaApp, std::string> {
+        omega::persistence::SaveDatabaseLimits wide_limits{};
+        wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+        auto bootstrapped = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+        if (!bootstrapped)
+            return std::unexpected(std::string{"Wave 23 persistence bootstrap failed"});
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(opts);
+        auto config = omega::runtime::ParseConfigText("");
+        if (!started || !config)
+            return std::unexpected(std::string{"Wave 23 content/config start failed"});
+        return Access::CreateNonSandbox(std::move(*config), settings, std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {},
+            std::nullopt, std::nullopt,
+            std::make_unique<omega::app::NativePersistence>(std::move(*bootstrapped)));
+    };
+
+    // Session 1: verify multi-part actor, opaque AlphaBlend->OpaqueCutout promotion,
+    // lazy PcSaveSlotsPanel residency, and F6 disk quicksave to Slot 0.
+    {
+        auto created = make_persisted_app();
+        Check(created.has_value(), "Wave 23 session 1 boots cleanly");
+        if (!created)
+            return;
+        auto app = std::move(*created);
+        Check(app.textured_level_scene_active() && Access::HasNonSandboxTacticalRuntime(app),
+            "Wave 23 session 1 adopts textured level scene and tactical runtime");
+        Check(app.NonSandboxVumBlendedBatchCount() == 0U,
+            "opaque 24-bit TDX AlphaBlend VUM batch promotes to depth-writing OpaqueCutout");
+        Check(app.NonSandboxIsoActorLoaded() &&
+                  app.NonSandboxIsoActorPartCount() == 2U &&
+                  app.NonSandboxIsoActorTextureCount() == 2U,
+            "multi-part .SKL loads 2 distinct .SKM parts and 2 distinct .TDX textures");
+        Check(!app.save_slots_panel_open(),
+            "PcSaveSlotsPanel is closed at startup with zero GPU allocation");
+
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "Wave 23 session 1 enters DiagnosticPlay cleanly");
+        const auto& draws = Access::ActiveMeshDrawList(app).commands();
+        Check(draws.size() >= 4U &&
+                  draws[0U].blend_mode == omega::runtime::RenderMeshBlendMode::OpaqueCutout &&
+                  draws[1U].blend_mode == omega::runtime::RenderMeshBlendMode::OpaqueCutout &&
+                  draws[2U].texture.valid() && draws[3U].texture.valid() &&
+                  draws[2U].texture != draws[3U].texture,
+            "draw list promotes opaque AlphaBlend to OpaqueCutout and binds distinct per-part actor textures");
+
+        const std::size_t tex_before_panel =
+            Access::HostGpuSnapshot(app).textures.resident_slots;
+        Check(app.OpenSaveSlotsPanel() && app.save_slots_panel_open() &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == tex_before_panel + 1U,
+            "OpenSaveSlotsPanel lazily allocates 1 RGBA8 texture");
+        app.CloseSaveSlotsPanel();
+        Check(!app.save_slots_panel_open() &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == tex_before_panel,
+            "CloseSaveSlotsPanel releases panel texture cleanly with zero leaks");
+
+        // Move player and save via F6 (CaptureNonSandboxCheckpoint -> Disk Slot 0).
+        Access::SetNonSandboxPlayerPosition(app, omega::asset::Float3IR{.x = 9.5F, .y = -4.25F, .z = 4.0F});
+        Check(app.CaptureNonSandboxCheckpoint().has_value(),
+            "Wave 23 F6 CaptureNonSandboxCheckpoint writes disk Slot 0 QUICKSAVE");
+
+        const std::size_t expected_released_textures =
+            Access::LevelTextureCount(app) + app.NonSandboxIsoActorTextureCount();
+        const std::size_t tex_before_release =
+            Access::HostGpuSnapshot(app).textures.resident_slots;
+        Access::ReleaseDiagnosticScene(app);
+        Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots +
+                          expected_released_textures ==
+                      tex_before_release,
+            "Wave 23 session 1 teardown releases all multi-part actor meshes and textures cleanly");
+    }
+
+    // Session 2 (fresh OmegaApp on same SaveDatabase): verify cross-restart F7 load
+    // from Disk Slot 0 and interactive F8 Save Slots modal (DOWN, ENTER, L, DEL, ESC).
+    {
+        auto created = make_persisted_app();
+        Check(created.has_value(), "Wave 23 session 2 boots cleanly on persisted SaveDatabase");
+        if (!created)
+            return;
+        auto app = std::move(*created);
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "Wave 23 session 2 enters DiagnosticPlay cleanly");
+
+        Check(app.RestoreNonSandboxCheckpoint().has_value(),
+            "fresh session F7 RestoreNonSandboxCheckpoint falls back to persisted Disk Slot 0");
+        const auto* restored_session = Access::NonSandboxTacticalSession(app);
+        Check(restored_session != nullptr &&
+                  std::fabs(restored_session->character.position.x - 9.5F) < 0.05F &&
+                  std::fabs(restored_session->character.position.y + 4.25F) < 0.05F,
+            "cross-restart F7 restores persisted player coordinates accurately");
+
+        const auto step_one = [&]() {
+            Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
+            return app.Run(1).has_value();
+        };
+        const auto tap = [&](const SDL_Scancode key) {
+            return PushKey(key, true) && step_one() && PushKey(key, false) && step_one();
+        };
+        {
+            const ScopedWindowFocusLossDisabled focus_guard;
+            SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+            // F8 opens modal -> DOWN selects Slot 2 (index 1) -> ENTER saves Slot 2.
+            Check(tap(SDL_SCANCODE_F8) && app.save_slots_panel_open(),
+                "F8 opens PcSaveSlotsPanel in non-sandbox textured play");
+            Check(tap(SDL_SCANCODE_DOWN) && tap(SDL_SCANCODE_RETURN),
+                "DOWN + ENTER saves current tactical state to PC Save Slot 2");
+            if (auto* db_check = Access::PersistenceDatabase(app))
+            {
+                const omega::persistence::PcSaveSlotStore store(*db_check);
+                const auto saved_slot2 = store.ReadSlot(1U);
+                Check(saved_slot2.has_value() && saved_slot2->has_value() &&
+                          (*saved_slot2)->summary.occupied,
+                    "DOWN + ENTER persists occupied PC Save Slot 2 record in SaveDatabase");
+            }
+
+            // Close, move player elsewhere, reopen, load Slot 2 via L, verify restore.
+            Check(tap(SDL_SCANCODE_ESCAPE) && !app.save_slots_panel_open() &&
+                      app.textured_level_scene_active(),
+                "ESC closes PcSaveSlotsPanel while preserving DiagnosticPlay");
+            Access::SetNonSandboxPlayerPosition(
+                app, omega::asset::Float3IR{.x = -12.0F, .y = 11.0F, .z = 4.0F});
+            Check(tap(SDL_SCANCODE_F8) && app.save_slots_panel_open() &&
+                      tap(SDL_SCANCODE_DOWN) && tap(SDL_SCANCODE_L),
+                "reopening F8 + DOWN + L loads PC Save Slot 2");
+            const auto* slot2_session = Access::NonSandboxTacticalSession(app);
+            Check(slot2_session != nullptr &&
+                      std::fabs(slot2_session->character.position.x - 9.5F) < 0.05F &&
+                      std::fabs(slot2_session->character.position.y + 4.25F) < 0.05F,
+                "loading PC Save Slot 2 restores saved player coordinates");
+
+            // DELETE clears Slot 2; verify cleared in SaveDatabase; F8 closes cleanly.
+            Check(tap(SDL_SCANCODE_DELETE), "DELETE clears selected PC Save Slot 2");
+            auto* db = Access::PersistenceDatabase(app);
+            Check(db != nullptr, "Wave 23 session 2 exposes live SaveDatabase");
+            if (db != nullptr)
+            {
+                const omega::persistence::PcSaveSlotStore store(*db);
+                const auto read_slot2 = store.ReadSlot(1U);
+                Check(read_slot2.has_value() && !read_slot2->has_value(),
+                    "DELETE permanently erases PC Save Slot 2 from SaveDatabase");
+            }
+            Check(tap(SDL_SCANCODE_F8) && !app.save_slots_panel_open(),
+                "F8 toggles PcSaveSlotsPanel closed cleanly");
+        }
+        Access::ReleaseDiagnosticScene(app);
+        Check(!app.save_slots_panel_open() &&
+                  Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "Wave 23 session 2 tears down cleanly with zero leaked GPU resources");
+    }
+}
 } // namespace
 
 int main()
@@ -4240,6 +4704,7 @@ int main()
         TestNonSandboxVumBlendSplitIsoSkmActorAndSpatialSndEmitters(settings, work_dir);
         TestNonSandboxSubtractiveFogVariantsAndClipSwitching(settings, work_dir);
         TestNonSandboxCookedPackageBootAndHotReload(settings, work_dir);
+        TestWave23PcSaveSlotsMultiPartIsoActorAndBlendPromotion(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

@@ -10,6 +10,7 @@
 
 #include "omega/content/game_data_service.h"
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -100,6 +101,10 @@ int main()
         if (bundle->model.mesh.positions.empty() || bundle->model.mesh.triangle_indices.empty() ||
             (bundle->model.mesh.triangle_indices.size() % 3U) != 0U ||
             bundle->decoded_part_count == 0U || bundle->total_triangles == 0U ||
+            bundle->part_uvs.size() != bundle->model.mesh.positions.size() ||
+            bundle->part_ranges.empty() ||
+            bundle->part_ranges.size() != bundle->decoded_part_count ||
+            bundle->part_textures.empty() ||
             !bundle->has_skeleton || !bundle->model.skeleton.has_value() ||
             bundle->model.skeleton->joints.empty() || !bundle->model.skin_influences.has_value() ||
             bundle->model.skin_influences->size() != bundle->model.mesh.positions.size() ||
@@ -113,6 +118,34 @@ int main()
         for (const asset::Float3IR& p : bundle->model.mesh.positions)
         {
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+            {
+                valid_geom = false;
+                break;
+            }
+        }
+        for (const std::array<float, 2>& uv : bundle->part_uvs)
+        {
+            if (!std::isfinite(uv[0]) || !std::isfinite(uv[1]))
+            {
+                valid_geom = false;
+                break;
+            }
+        }
+        const std::size_t icount = bundle->model.mesh.triangle_indices.size();
+        for (const content::LoadedActorPartRange& range : bundle->part_ranges)
+        {
+            if (range.first_index > icount || range.index_count > icount - range.first_index ||
+                (range.index_count % 3U) != 0U ||
+                (range.texture_index != static_cast<std::size_t>(-1) &&
+                 range.texture_index >= bundle->part_textures.size()))
+            {
+                valid_geom = false;
+                break;
+            }
+        }
+        for (const asset::CookedAnimationClipIR& clip : bundle->clips)
+        {
+            if (clip.clip_name.empty() || clip.clip_name.rfind("actor_clip_", 0U) == 0U)
             {
                 valid_geom = false;
                 break;

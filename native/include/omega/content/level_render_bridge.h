@@ -287,4 +287,19 @@ ExpandTextureStorageToRgba8(const asset::TextureStorageIR& storage,
     const DiagnosticProjectionPolicy& policy,
     const OwnedRgba8Texture& base,
     LevelRenderBridgeLimits limits = {});
+
+// [any thread; pure] Returns true when `texture` carries valid non-empty RGBA8
+// pixels and every texel alpha is either binary transparent (<= 5) or opaque
+// (>= 250), with no partial translucency (5 < alpha < 250).
+[[nodiscard]] bool IsOpaqueOrBinaryCutoutRgba8Texture(
+    const OwnedRgba8Texture& texture) noexcept;
+
+// [any thread; pure] Resolves the effective VumBlendHint for a bridged mesh
+// given its optional expanded RGBA8 texture: promotes VumBlendHint::AlphaBlend
+// to VumBlendHint::OpaqueCutout when the matched texture has no semi-transparent
+// pixels so hardware depth writes remain enabled. Leaves genuinely translucent
+// AlphaBlend, Additive, and Subtractive hints unchanged.
+[[nodiscard]] retail::VumBlendHint ResolveEffectiveVumBlendHint(
+    retail::VumBlendHint blend_hint,
+    const OwnedRgba8Texture* optional_texture) noexcept;
 } // namespace omega::content

@@ -2097,6 +2097,35 @@ void TestVumBlendHintAndFogPropagation()
                   "BuildLevelVisualPreviewBatch preserves exact VumBlendHint and gs_fog_enabled");
         }
     }
+
+    // Opaque / binary-cutout AlphaBlend promotion keeps depth writes enabled,
+    // while genuinely translucent AlphaBlend, Additive, and Subtractive stay untouched.
+    OwnedRgba8Texture opaque_cutout_tex{
+        .width = 2U,
+        .height = 1U,
+        .rgba8_pixels = {255U, 255U, 255U, 255U, 10U, 20U, 30U, 0U},
+    };
+    OwnedRgba8Texture translucent_tex{
+        .width = 2U,
+        .height = 1U,
+        .rgba8_pixels = {255U, 255U, 255U, 255U, 10U, 20U, 30U, 128U},
+    };
+    OwnedRgba8Texture empty_tex{};
+    Check(IsOpaqueOrBinaryCutoutRgba8Texture(opaque_cutout_tex) &&
+              !IsOpaqueOrBinaryCutoutRgba8Texture(translucent_tex) &&
+              !IsOpaqueOrBinaryCutoutRgba8Texture(empty_tex),
+          "IsOpaqueOrBinaryCutoutRgba8Texture distinguishes binary cutout/opaque from translucent");
+    Check(ResolveEffectiveVumBlendHint(VumBlendHint::AlphaBlend, &opaque_cutout_tex) ==
+                  VumBlendHint::OpaqueCutout &&
+              ResolveEffectiveVumBlendHint(VumBlendHint::AlphaBlend, &translucent_tex) ==
+                  VumBlendHint::AlphaBlend &&
+              ResolveEffectiveVumBlendHint(VumBlendHint::AlphaBlend, nullptr) ==
+                  VumBlendHint::AlphaBlend &&
+              ResolveEffectiveVumBlendHint(VumBlendHint::Additive, &opaque_cutout_tex) ==
+                  VumBlendHint::Additive &&
+              ResolveEffectiveVumBlendHint(VumBlendHint::Subtractive, &opaque_cutout_tex) ==
+                  VumBlendHint::Subtractive,
+          "ResolveEffectiveVumBlendHint promotes opaque/cutout AlphaBlend only");
 }
 
 void TestLoadSkinnedActorBundleSynthetic()

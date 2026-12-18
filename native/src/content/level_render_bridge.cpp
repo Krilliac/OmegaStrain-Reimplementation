@@ -1613,4 +1613,29 @@ std::vector<OwnedRgba8Texture> ExpandDiagnosticMipLevels(
     }
     return levels;
 }
+
+bool IsOpaqueOrBinaryCutoutRgba8Texture(const OwnedRgba8Texture& texture) noexcept
+{
+    if (texture.rgba8_pixels.empty() || (texture.rgba8_pixels.size() % 4U) != 0U)
+        return false;
+    for (std::size_t i = 3U; i < texture.rgba8_pixels.size(); i += 4U)
+    {
+        const std::uint8_t alpha = texture.rgba8_pixels[i];
+        if (alpha > 5U && alpha < 250U)
+            return false;
+    }
+    return true;
+}
+
+retail::VumBlendHint ResolveEffectiveVumBlendHint(
+    const retail::VumBlendHint blend_hint,
+    const OwnedRgba8Texture* const optional_texture) noexcept
+{
+    if (blend_hint == retail::VumBlendHint::AlphaBlend && optional_texture != nullptr &&
+        IsOpaqueOrBinaryCutoutRgba8Texture(*optional_texture))
+    {
+        return retail::VumBlendHint::OpaqueCutout;
+    }
+    return blend_hint;
+}
 } // namespace omega::content

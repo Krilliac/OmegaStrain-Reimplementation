@@ -526,26 +526,50 @@ asset::DecodeResult<SkmVisualMeshIR> DecodeSkmVisualMesh(
                 vu_slot_to_mesh[base_slot + k] = chunk_vert_base + k;
 
             // Populate per-vertex skin influences from sub-batches (and optional V4-32 blend weights).
-            std::size_t weight_cursor = 0U;
-            for (const SkmSubBatch& sb : sub_batches)
+            // Retail PS2 .SKM stores V4-32 blend weights in REVERSE sub_batches order (N-1..0),
+            // each sub-batch padded to a 4-float qword boundary: (sb.count + 3U) & ~3U.
+            // Sub-batch col3 (`weight_flag`) carries `start_vert - base_slot` (often 0), not a flag.
+            if (chunk_blend_weights.empty())
             {
-                const std::uint32_t bone = DecodeBoneIndex(sb.vu1_mat_reg);
-                for (std::uint32_t k = 0U; k < sb.count; ++k)
+                for (const SkmSubBatch& sb : sub_batches)
                 {
-                    const std::uint32_t slot = static_cast<std::uint32_t>(sb.start_vert) + k;
-                    if (slot >= kSkmVu1VertexCacheSlots || !vu_slot_to_mesh[slot].has_value())
-                        continue;
-                    const std::uint32_t mesh_v = *vu_slot_to_mesh[slot];
-                    if (mesh_v < chunk_vert_base)
-                        continue;
-                    float w = 1.0F;
-                    if (sb.weight_flag != 0U && weight_cursor < chunk_blend_weights.size())
+                    const std::uint32_t bone = DecodeBoneIndex(sb.vu1_mat_reg);
+                    for (std::uint32_t k = 0U; k < sb.count; ++k)
                     {
-                        const float candidate = chunk_blend_weights[weight_cursor++];
-                        if (candidate > 0.0F)
-                            w = candidate;
+                        const std::uint32_t slot = static_cast<std::uint32_t>(sb.start_vert) + k;
+                        if (slot >= kSkmVu1VertexCacheSlots || !vu_slot_to_mesh[slot].has_value())
+                            continue;
+                        const std::uint32_t mesh_v = *vu_slot_to_mesh[slot];
+                        if (mesh_v < chunk_vert_base)
+                            continue;
+                        AddInfluence(out.skin_influences[mesh_v], bone, 1.0F);
                     }
-                    AddInfluence(out.skin_influences[mesh_v], bone, w);
+                }
+            }
+            else
+            {
+                std::size_t weight_cursor = 0U;
+                for (std::size_t sb_idx = sub_batches.size(); sb_idx-- > 0U;)
+                {
+                    const SkmSubBatch& sb = sub_batches[sb_idx];
+                    const std::uint32_t bone = DecodeBoneIndex(sb.vu1_mat_reg);
+                    for (std::uint32_t k = 0U; k < sb.count; ++k)
+                    {
+                        const std::size_t w_idx = weight_cursor + k;
+                        const float w = (w_idx < chunk_blend_weights.size())
+                                            ? chunk_blend_weights[w_idx]
+                                            : 0.0F;
+                        if (!std::isfinite(w) || !(w > 0.0F))
+                            continue;
+                        const std::uint32_t slot = static_cast<std::uint32_t>(sb.start_vert) + k;
+                        if (slot >= kSkmVu1VertexCacheSlots || !vu_slot_to_mesh[slot].has_value())
+                            continue;
+                        const std::uint32_t mesh_v = *vu_slot_to_mesh[slot];
+                        if (mesh_v < chunk_vert_base)
+                            continue;
+                        AddInfluence(out.skin_influences[mesh_v], bone, w);
+                    }
+                    weight_cursor += (static_cast<std::size_t>(sb.count) + 3U) & ~std::size_t{3U};
                 }
             }
             for (std::uint32_t k = 0U; k < sec; ++k)

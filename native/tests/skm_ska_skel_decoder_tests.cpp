@@ -307,13 +307,15 @@ void TestSkmVisualMeshDecoder()
         {.x = 512, .y = 256, .z = 0, .nx = 256, .ny = 0, .nz = 0, .u = 2048, .v = 4096},
     };
     const std::vector<std::uint8_t> c1_strip{0x82U, 0x84U, 0x05U};
+    // Retail V4-32 blend weights are stored in REVERSE sub-batch order (N-1..0), each padded
+    // to a 4-float qword boundary, regardless of sub-batch col3 (`weight_flag == 0`).
     const auto c1_payload = BuildSkmChunkPayload(
         false,
         {
-            SynthSubBatch{.start_vert = 4U, .count = 2U, .vu1_reg = 140U, .weight_flag = 1U},
-            SynthSubBatch{.start_vert = 4U, .count = 2U, .vu1_reg = 147U, .weight_flag = 1U},
+            SynthSubBatch{.start_vert = 4U, .count = 2U, .vu1_reg = 140U, .weight_flag = 0U},
+            SynthSubBatch{.start_vert = 4U, .count = 2U, .vu1_reg = 147U, .weight_flag = 0U},
         },
-        c1_verts, {0.75F, 0.6F, 0.25F, 0.4F}, c1_strip);
+        c1_verts, {0.25F, 0.4F, 0.0F, 0.0F, 0.75F, 0.6F, 0.0F, 0.0F}, c1_strip);
 
     const auto skm_bytes = BuildSyntheticSkm({
         {std::uint8_t{4U}, c0_payload},
@@ -334,11 +336,56 @@ void TestSkmVisualMeshDecoder()
                   decoded->uvs[3][0] == 1.0F && decoded->uvs[3][1] == 1.0F,
             "SKM positions and UVs decode with exact fixed-point scaling");
         Check(decoded->skin_influences[4].used_influences == 2U &&
-                  decoded->skin_influences[4].joint_indices[0] == 1U &&
-                  decoded->skin_influences[4].joint_indices[1] == 2U &&
-                  std::fabs(decoded->skin_influences[4].weights[0] - 0.75F) < 1e-4F &&
-                  std::fabs(decoded->skin_influences[4].weights[1] - 0.25F) < 1e-4F,
-            "SKM multi-bone sub-batches decode normalized skin weights and bone indices");
+                  decoded->skin_influences[4].joint_indices[0] == 2U &&
+                  decoded->skin_influences[4].joint_indices[1] == 1U &&
+                  std::fabs(decoded->skin_influences[4].weights[0] - 0.25F) < 1e-4F &&
+                  std::fabs(decoded->skin_influences[4].weights[1] - 0.75F) < 1e-4F &&
+                  decoded->skin_influences[5].used_influences == 2U &&
+                  std::fabs(decoded->skin_influences[5].weights[0] - 0.40F) < 1e-4F &&
+                  std::fabs(decoded->skin_influences[5].weights[1] - 0.60F) < 1e-4F,
+            "SKM reverse-ordered 4-float-padded weights decode even when weight_flag == 0");
+    }
+
+    // Regression: 3-vertex sub-batches padded to 4 floats, zero-weight skipping, and all-zero
+    // vertex falling back cleanly to root bone 0 with weight 1.0.
+    {
+        const std::vector<SynthVertex> w_verts{
+            {.x = 0, .y = 0, .z = 0},
+            {.x = 256, .y = 0, .z = 0},
+            {.x = 0, .y = 256, .z = 0},
+        };
+        // Sub-batch 1 (bone 3, reg 154) weights: [0.0, 0.2, 0.0] + pad 0.0
+        // Sub-batch 0 (bone 1, reg 140) weights: [1.0, 0.8, 0.0] + pad 0.0
+        // Vertex 0: bone 1 only (bone 3 weight 0.0 skipped!)
+        // Vertex 1: bone 3 (0.2) + bone 1 (0.8)
+        // Vertex 2: all weights 0.0 -> falls back to root bone 0 (weight 1.0)
+        const auto w_chunk = BuildSkmChunkPayload(
+            true,
+            {
+                SynthSubBatch{.start_vert = 0U, .count = 3U, .vu1_reg = 140U, .weight_flag = 0U},
+                SynthSubBatch{.start_vert = 0U, .count = 3U, .vu1_reg = 154U, .weight_flag = 0U},
+            },
+            w_verts, {0.0F, 0.2F, 0.0F, 0.0F, 1.0F, 0.8F, 0.0F, 0.0F}, {0x80U, 0x81U, 0x02U});
+        const auto w_skm = BuildSyntheticSkm({{std::uint8_t{3U}, w_chunk}});
+        const auto w_dec = retail::DecodeSkmVisualMesh(w_skm);
+        Check(w_dec.has_value() && w_dec->skin_influences.size() == 3U,
+            "SKM reverse 4-float-padded zero-weight regression decodes cleanly");
+        if (w_dec && w_dec->skin_influences.size() == 3U)
+        {
+            const auto& i0 = w_dec->skin_influences[0];
+            const auto& i1 = w_dec->skin_influences[1];
+            const auto& i2 = w_dec->skin_influences[2];
+            Check(i0.used_influences == 1U && i0.joint_indices[0] == 1U &&
+                      std::fabs(i0.weights[0] - 1.0F) < 1e-4F,
+                "SKM skips zero-weight sub-batch entry instead of assigning 1.0");
+            Check(i1.used_influences == 2U && i1.joint_indices[0] == 3U &&
+                      i1.joint_indices[1] == 1U && std::fabs(i1.weights[0] - 0.2F) < 1e-4F &&
+                      std::fabs(i1.weights[1] - 0.8F) < 1e-4F,
+                "SKM advances 3-vertex sub-batch weight cursor by 4-float qword boundary");
+            Check(i2.used_influences == 1U && i2.joint_indices[0] == 0U &&
+                      std::fabs(i2.weights[0] - 1.0F) < 1e-4F,
+                "SKM vertex with all-zero weights falls back to root bone 0 with weight 1.0");
+        }
     }
 
     // Reject unpopulated VU1 slot reference.

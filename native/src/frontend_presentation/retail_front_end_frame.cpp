@@ -1,4 +1,5 @@
 #include "omega/frontend_presentation/retail_front_end_frame.h"
+#include "omega/frontend_presentation/ps2_to_pc_text_adapter.h"
 
 #include "omega/asset/frontend_ir.h"
 #include "omega/content/front_end_screen_bundle.h"
@@ -776,6 +777,7 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
     const asset::FrontendWidgetIR& widget, const std::uint32_t depth,
     const std::string_view selected_identifier,
     std::span<const std::string_view>& remaining_labels,
+    const bool adapt_ps2_text_for_pc,
     TriangleAppendBudget& budget,
     RetailFrontEndFrameDiagnostics* const diag,
     std::vector<RetailFrontEndRasterTriangle>& out)
@@ -805,6 +807,7 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
             ++diag->text_widgets_seen;
 
         std::string_view text;
+        std::string adapted_text;
         bool supplied_by_pc = false;
         // Retail localization convention (matches game_data_service's validation):
         // a widget text reference is a "$name" key; the string-table lookup strips
@@ -815,7 +818,15 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
             lookup_key.remove_prefix(1U);
         if (const auto* const entry = bundle.strings().Find(lookup_key))
         {
-            text = entry->value;
+            if (adapt_ps2_text_for_pc)
+            {
+                adapted_text = AdaptPs2TextForPc(entry->value);
+                text = adapted_text;
+            }
+            else
+            {
+                text = entry->value;
+            }
             if (diag != nullptr)
                 ++diag->strings_resolved;
         }
@@ -974,7 +985,7 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
     for (const auto& child : widget.children)
     {
         AppendGuiTextTriangles(bundle, child, depth + 1U, selected_identifier,
-            remaining_labels, budget, diag, out);
+            remaining_labels, adapt_ps2_text_for_pc, budget, diag, out);
         if (budget.exceeded)
             return;
     }
@@ -1001,7 +1012,8 @@ RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
     const std::string_view selected_widget_identifier,
     const std::uint32_t animation_tick,
     const RetailFrontEndRasterExecutor executor,
-    std::span<const std::string_view> pc_profile_labels) noexcept
+    std::span<const std::string_view> pc_profile_labels,
+    const bool adapt_ps2_text_for_pc) noexcept
 {
     if (diagnostics != nullptr)
         *diagnostics = {};
@@ -1073,8 +1085,8 @@ RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
         if (bundle.key() != content::FrontEndScreenKey::LoadAgent)
             pc_profile_labels = {};
         AppendGuiTextTriangles(bundle, bundle.widget_document().root, 0U,
-            selected_widget_identifier, pc_profile_labels, triangle_budget,
-            diagnostics, triangles);
+            selected_widget_identifier, pc_profile_labels, adapt_ps2_text_for_pc,
+            triangle_budget, diagnostics, triangles);
         if (triangle_budget.exceeded)
             return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
     }

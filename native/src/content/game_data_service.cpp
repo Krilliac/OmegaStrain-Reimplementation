@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <set>
@@ -4664,10 +4665,11 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
     constexpr std::size_t kMaxScopeFiles = 8192U;
     constexpr std::size_t kMaxIndexedMembers = 32768U;
     constexpr std::uint64_t kMaxMemberReadBytes = 16ULL * 1024ULL * 1024ULL;
-    constexpr std::size_t kMaxActorParts = 8U;
+    constexpr std::size_t kMaxActorParts = 32U;
     constexpr std::size_t kMaxActorVertices = 65536U;
     constexpr std::size_t kMaxActorTriangles = 131072U;
-    constexpr std::size_t kMaxActorClips = 4U;
+    constexpr std::size_t kMaxActorClips = 8U;
+    constexpr std::size_t kMaxActorPartTextures = 24U;
 
     auto to_upper_ascii = [](const std::string_view s) {
         std::string out;
@@ -4974,6 +4976,35 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 bundle.has_skeleton = true;
             }
 
+            constexpr std::size_t kNoTextureIndex = static_cast<std::size_t>(-1);
+            std::unordered_map<std::string, std::size_t> part_tex_by_stem;
+            auto resolve_part_texture = [&](const std::string_view raw_tdx_name) -> std::size_t {
+                if (raw_tdx_name.empty())
+                    return kNoTextureIndex;
+                std::string tstem;
+                std::string text;
+                extract_stem_and_ext(raw_tdx_name, tstem, text);
+                if (tstem.empty())
+                    return kNoTextureIndex;
+                if (const auto cached = part_tex_by_stem.find(tstem);
+                    cached != part_tex_by_stem.end())
+                {
+                    return cached->second;
+                }
+                if (bundle.part_textures.size() >= kMaxActorPartTextures)
+                    return kNoTextureIndex;
+                auto decoded_tex = try_decode_tdx(raw_tdx_name);
+                if (!decoded_tex)
+                {
+                    part_tex_by_stem.emplace(std::move(tstem), kNoTextureIndex);
+                    return kNoTextureIndex;
+                }
+                const std::size_t tex_idx = bundle.part_textures.size();
+                bundle.part_textures.push_back(std::move(*decoded_tex));
+                part_tex_by_stem.emplace(std::move(tstem), tex_idx);
+                return tex_idx;
+            };
+
             for (std::size_t pi = 0U; pi < skm_names.size() && bundle.decoded_part_count < kMaxActorParts;
                  ++pi)
             {
@@ -4998,8 +5029,19 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 const asset::ModelIR part_model = retail::BuildModelIrFromSkm(*skm, skeleton);
                 const auto base_vertex =
                     static_cast<std::uint32_t>(bundle.model.mesh.positions.size());
+                const std::size_t first_index = bundle.model.mesh.triangle_indices.size();
                 bundle.model.mesh.positions.insert(bundle.model.mesh.positions.end(),
                     part_model.mesh.positions.begin(), part_model.mesh.positions.end());
+                if (skm->uvs.size() == part_model.mesh.positions.size())
+                {
+                    bundle.part_uvs.insert(
+                        bundle.part_uvs.end(), skm->uvs.begin(), skm->uvs.end());
+                }
+                else
+                {
+                    bundle.part_uvs.insert(bundle.part_uvs.end(),
+                        part_model.mesh.positions.size(), std::array<float, 2>{0.0F, 0.0F});
+                }
                 for (const std::uint32_t idx : part_model.mesh.triangle_indices)
                     bundle.model.mesh.triangle_indices.push_back(base_vertex + idx);
                 if (bundle.has_skeleton && part_model.skin_influences.has_value())
@@ -5007,11 +5049,16 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     bundle.model.skin_influences->insert(bundle.model.skin_influences->end(),
                         part_model.skin_influences->begin(), part_model.skin_influences->end());
                 }
+                std::size_t part_tex_index = kNoTextureIndex;
+                if (pi < tdx_names.size() && !tdx_names[pi].empty())
+                    part_tex_index = resolve_part_texture(tdx_names[pi]);
+                bundle.part_ranges.push_back(LoadedActorPartRange{
+                    .first_index = first_index,
+                    .index_count = part_model.mesh.triangle_indices.size(),
+                    .texture_index = part_tex_index,
+                });
                 ++bundle.decoded_part_count;
                 bundle.total_triangles += skm->triangle_count;
-
-                if (!bundle.texture.has_value() && pi < tdx_names.size() && !tdx_names[pi].empty())
-                    bundle.texture = try_decode_tdx(tdx_names[pi]);
             }
 
             if (bundle.decoded_part_count == 0U || bundle.model.mesh.positions.empty() ||
@@ -5020,45 +5067,111 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 return std::nullopt;
             }
 
-            if (!bundle.texture.has_value())
+            if (bundle.part_textures.empty())
             {
                 for (const std::string& tname : tdx_names)
                 {
                     if (tname.empty())
                         continue;
-                    bundle.texture = try_decode_tdx(tname);
-                    if (bundle.texture.has_value())
+                    if (resolve_part_texture(tname) != kNoTextureIndex)
                         break;
                 }
             }
+            if (!bundle.part_textures.empty())
+                bundle.texture = bundle.part_textures.front();
 
             const std::uint32_t clip_joint_count =
                 bundle.has_skeleton
                     ? static_cast<std::uint32_t>(bundle.model.skeleton->joints.size())
                     : retail::kBonExpectedBoneCount;
-            for (const MemberRef& sref : ska_refs)
-            {
-                if (bundle.clips.size() >= kMaxActorClips)
-                    break;
+
+            auto to_lower_ascii = [](const std::string_view s) {
+                std::string out;
+                out.reserve(s.size());
+                for (const char ch : s)
+                {
+                    if (ch >= 'A' && ch <= 'Z')
+                        out.push_back(static_cast<char>(ch - 'A' + 'a'));
+                    else
+                        out.push_back(ch);
+                }
+                return out;
+            };
+            auto has_any_substr = [](const std::string_view hay,
+                                     const std::initializer_list<std::string_view> needles) {
+                for (const std::string_view n : needles)
+                {
+                    if (hay.find(n) != std::string_view::npos)
+                        return true;
+                }
+                return false;
+            };
+            auto classify_locomotion_role = [&](const std::string_view raw_stem) -> std::size_t {
+                const std::string lower = to_lower_ascii(raw_stem);
+                const bool avoid_prone = has_any_substr(
+                    lower, {"prone", "crawl", "dead", "death", "die", "hurt", "hit", "fall"});
+                if (!avoid_prone &&
+                    has_any_substr(lower, {"crouch", "duck", "kneel"}))
+                    return 2U;
+                if (!avoid_prone && has_any_substr(lower, {"aim", "fire", "shoot"}))
+                    return 3U;
+                if (!avoid_prone && has_any_substr(lower, {"walk", "run", "jog", "move"}))
+                    return 1U;
+                if (!avoid_prone && has_any_substr(lower, {"idle", "stand", "wait"}))
+                    return 0U;
+                return 4U;
+            };
+
+            std::array<std::vector<std::size_t>, 5U> role_buckets;
+            for (std::size_t si = 0U; si < ska_refs.size(); ++si)
+                role_buckets[classify_locomotion_role(ska_refs[si].stem)].push_back(si);
+
+            std::vector<std::uint8_t> ska_attempted(ska_refs.size(), std::uint8_t{0U});
+            auto try_load_ska_index = [&](const std::size_t si) -> bool {
+                if (bundle.clips.size() >= kMaxActorClips || si >= ska_refs.size() ||
+                    ska_attempted[si] != 0U)
+                {
+                    return false;
+                }
+                ska_attempted[si] = 1U;
+                const MemberRef& sref = ska_refs[si];
                 const auto sbytes = read_ref(sref);
                 if (!sbytes)
-                    continue;
+                    return false;
                 const auto ska = retail::DecodeSkaAnimation(*sbytes, decode_limits);
                 if (!ska || ska->frames.empty())
-                    continue;
-                bool fits_skeleton = true;
+                    return false;
                 for (const std::uint32_t bone : ska->active_bone_indices)
                 {
                     if (bone >= clip_joint_count)
-                    {
-                        fits_skeleton = false;
-                        break;
-                    }
+                        return false;
                 }
-                if (!fits_skeleton)
-                    continue;
-                bundle.clips.push_back(ska->ToCookedAnimationClipIR(
-                    "actor_clip_" + std::to_string(bundle.clips.size()), clip_joint_count, true));
+                const std::string clip_name =
+                    sref.stem.empty() ? ("actor_clip_" + std::to_string(bundle.clips.size()))
+                                      : sref.stem;
+                bundle.clips.push_back(
+                    ska->ToCookedAnimationClipIR(clip_name, clip_joint_count, true));
+                return true;
+            };
+
+            // Pass 1: pick one standing locomotion clip per role (idle, walk/run, crouch, aim).
+            for (std::size_t role = 0U; role < 4U && bundle.clips.size() < kMaxActorClips; ++role)
+            {
+                for (const std::size_t si : role_buckets[role])
+                {
+                    if (try_load_ska_index(si))
+                        break;
+                }
+            }
+            // Pass 2: fill remaining slots with additional locomotion clips, then archive order.
+            for (std::size_t role = 0U; role < 5U && bundle.clips.size() < kMaxActorClips; ++role)
+            {
+                for (const std::size_t si : role_buckets[role])
+                {
+                    if (bundle.clips.size() >= kMaxActorClips)
+                        break;
+                    (void)try_load_ska_index(si);
+                }
             }
 
             return bundle;

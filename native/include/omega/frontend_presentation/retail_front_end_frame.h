@@ -151,5 +151,6 @@ struct RetailFrontEndFrameDiagnostics final
     std::string_view selected_widget_identifier = {},
     std::uint32_t animation_tick = 0U,
     RetailFrontEndRasterExecutor executor = {},
-    std::span<const std::string_view> pc_profile_labels = {}) noexcept;
+    std::span<const std::string_view> pc_profile_labels = {},
+    bool adapt_ps2_text_for_pc = false) noexcept;
 } // namespace omega::frontend::presentation

@@ -14,6 +14,7 @@
 #include "pc_controls_view.h"
 #include "pc_movie_browser.h"
 #include "pc_mp_lobby_view.h"
+#include "pc_save_slots_view.h"
 #include "run_capture.h"
 #include "sandbox_checkpoint.h"
 #include "sdl_audio_service.h"
@@ -40,6 +41,7 @@
 #include "omega/multiplayer/mp_coop_events.h"
 #include "omega/multiplayer/mp_sandbox_sync.h"
 #include "omega/multiplayer_net/mp_session_runner.h"
+#include "omega/persistence/pc_save_slot_store.h"
 #include "omega/profiles/campaign_progress.h"
 #include "omega/retail/pop_game_objects_decoder.h"
 #include "omega/runtime/animated_actor_mesh.h"
@@ -532,6 +534,21 @@ public:
     [[nodiscard]] bool OpenMpLobby() noexcept;
     void CloseMpLobby(bool stop_runner = true) noexcept;
     [[nodiscard]] bool mp_lobby_open() const noexcept;
+    // [game/main/render thread; no concurrent use] Lazy-allocated 8-slot Native
+    // PC Save Slots modal (F8 in non-sandbox textured play, Shift+F8 in
+    // --3d-sandbox, or direct API). Zero startup GPU allocation; fails closed in
+    // RetailRequired or during boot movies.
+    [[nodiscard]] bool OpenSaveSlotsPanel() noexcept;
+    void CloseSaveSlotsPanel() noexcept;
+    [[nodiscard]] bool save_slots_panel_open() const noexcept;
+    [[nodiscard]] std::expected<void, std::string> SaveToPcSlot(
+        std::uint8_t slot_index, std::string_view label = {});
+    [[nodiscard]] std::expected<void, std::string> LoadFromPcSlot(
+        std::uint8_t slot_index);
+    [[nodiscard]] std::expected<void, std::string> DeletePcSlot(
+        std::uint8_t slot_index);
+    [[nodiscard]] std::size_t NonSandboxIsoActorPartCount() const noexcept;
+    [[nodiscard]] std::size_t NonSandboxIsoActorTextureCount() const noexcept;
     [[nodiscard]] runtime::RenderSceneAtmosphere ActiveRenderAtmosphere() const noexcept;
     [[nodiscard]] std::size_t PopCameraCount() const noexcept;
     [[nodiscard]] std::optional<std::size_t> ActivePopCameraPresetIndex() const noexcept;
@@ -550,6 +567,21 @@ public:
     [[nodiscard]] std::uint32_t NonSandboxSpatialEmitterTriggerCount() const noexcept;
     [[nodiscard]] std::size_t NonSandboxNpcVariantCount() const noexcept;
     [[nodiscard]] std::size_t NonSandboxActiveActorClipIndex() const noexcept;
+
+    struct UploadedIsoActorPart final
+    {
+        runtime::RenderMeshHandle mesh{};
+        std::size_t texture_index = static_cast<std::size_t>(-1);
+    };
+
+    struct UploadedIsoActorGpu final
+    {
+        std::vector<UploadedIsoActorPart> parts{};
+        std::vector<runtime::RenderTextureHandle> textures{};
+        std::uint32_t total_triangles = 0U;
+
+        [[nodiscard]] bool valid() const noexcept { return !parts.empty(); }
+    };
 
 private:
     friend struct detail::OmegaAppTestAccess;
@@ -594,6 +626,9 @@ private:
     static constexpr std::uint32_t kSandboxCycleViewAction = 46U;
     static constexpr std::uint32_t kSandboxPadPreviousLevelAction = 47U;
     static constexpr std::uint32_t kSandboxPadNextLevelAction = 48U;
+    static constexpr std::uint32_t kSaveSlotsToggleAction = 49U;
+    static constexpr std::uint32_t kSaveSlotsLoadAction = 50U;
+    static constexpr std::uint32_t kSaveSlotsDeleteAction = 51U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -1096,6 +1131,8 @@ private:
         runtime::RenderTextureHandle hud_texture_handle{};
         std::optional<content::LoadedSkinnedActorBundle> iso_actor_bundle{};
         runtime::RenderTextureHandle iso_actor_texture_handle{};
+        UploadedIsoActorGpu iso_player_gpu{};
+        UploadedIsoActorGpu iso_npc_gpu{};
         runtime::RenderDrawList hud_draw_list{};
         std::vector<std::byte> hud_pixels{};
         std::string hud_last_text{};
@@ -1329,6 +1366,7 @@ private:
             std::optional<content::LoadedSkinnedActorBundle> iso_actor_bundle{};
             runtime::RenderMeshHandle iso_actor_mesh_handle{};
             runtime::RenderTextureHandle iso_actor_texture_handle{};
+            UploadedIsoActorGpu iso_actor_gpu{};
             float iso_actor_anim_time = 0.0F;
             std::uint32_t iso_actor_triangle_count = 0U;
             std::size_t active_actor_clip_index = 0U;
@@ -1338,6 +1376,7 @@ private:
                 std::optional<content::LoadedSkinnedActorBundle> bundle{};
                 runtime::RenderMeshHandle mesh_handle{};
                 runtime::RenderTextureHandle texture_handle{};
+                UploadedIsoActorGpu actor_gpu{};
                 float anim_time = 0.0F;
                 std::size_t active_clip_index = 0U;
             };
@@ -1458,6 +1497,19 @@ private:
         bool dirty = true;
     };
 
+    // Allocated lazily ONLY while the 8-slot Native PC Save Slots panel is open
+    // (0 startup GPU overhead; texture released immediately on close or teardown).
+    struct PcSaveSlotsPanel final
+    {
+        std::array<persistence::PcSaveSlotSummary, persistence::kMaxPcSaveSlots> slots{};
+        std::size_t selected_slot = 0U;
+        std::string status{};
+        std::vector<std::byte> pixels;
+        runtime::RenderTextureHandle texture{};
+        runtime::RenderDrawList draw_list{};
+        bool dirty = true;
+    };
+
     // Allocated lazily ONLY while audio_cue_captions is enabled and
     // subtitle_queue is non-empty (0 startup GPU overhead; released immediately
     // on expiry, disable, or teardown). Never touches hud_pixels 448x64 atlas.
@@ -1485,6 +1537,7 @@ private:
         InteractiveControlsEditor controls_editor{};
         std::unique_ptr<PcControlsPanel> pc_controls;
         std::unique_ptr<PcMpLobbyPanel> pc_mp_lobby;
+        std::unique_ptr<PcSaveSlotsPanel> pc_save_slots;
         std::vector<multiplayer_net::MpIpv4Endpoint> mp_discovery_probe_targets{};
         std::uint16_t mp_discovery_broadcast_port = 0U;
         runtime::SubtitleQueue subtitle_queue{};
@@ -1738,6 +1791,9 @@ private:
     [[nodiscard]] bool RefreshPcMpLobby();
     void HandlePcMpLobby(const InputPumpResult& events);
     void TickPcMpLobby(double dt_seconds);
+    [[nodiscard]] bool RefreshPcSaveSlotsPanel();
+    void HandlePcSaveSlotsInput(const runtime::InputSnapshot& input_snapshot,
+        bool sandbox_mode);
     void ReleaseDiagnosticScenePresentation(
         std::unique_ptr<DiagnosticScenePresentation>& presentation) noexcept;
 

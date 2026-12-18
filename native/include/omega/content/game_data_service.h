@@ -151,6 +151,15 @@ struct LevelAudioCues
     bool read_failed = false;
 };
 
+struct LoadedActorPartRange
+{
+    std::size_t first_index = 0U;
+    std::size_t index_count = 0U;
+    std::size_t texture_index = static_cast<std::size_t>(-1);
+
+    [[nodiscard]] constexpr bool operator==(const LoadedActorPartRange&) const noexcept = default;
+};
+
 // Owned skinned/animated actor bundle decoded dynamically from mounted retail archives
 // (.SKL -> .SKEL/.BON/.SKM/.TDX + bounded .SKA animation clips). Provisional diagnostic
 // reconstruction; makes zero retail gameplay or rendering parity claims.
@@ -159,6 +168,9 @@ struct LoadedSkinnedActorBundle
     asset::ModelIR model;
     std::vector<asset::CookedAnimationClipIR> clips;
     std::optional<OwnedRgba8Texture> texture;
+    std::vector<std::array<float, 2>> part_uvs;
+    std::vector<LoadedActorPartRange> part_ranges;
+    std::vector<OwnedRgba8Texture> part_textures;
     std::size_t decoded_part_count = 0U;
     std::size_t total_triangles = 0U;
     bool has_skeleton = false;

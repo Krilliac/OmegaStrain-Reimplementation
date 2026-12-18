@@ -65,6 +65,7 @@ target_compile_features(omega_core PUBLIC cxx_std_23)
 
 add_library(omega_persistence STATIC
     native/src/persistence/native_save_path.cpp
+    native/src/persistence/pc_save_slot_store.cpp
     native/src/persistence/save_database.cpp
 )
 target_include_directories(omega_persistence
@@ -280,6 +281,7 @@ target_link_libraries(omega_content PUBLIC omega_assets PRIVATE omega_core omega
 target_compile_features(omega_content PUBLIC cxx_std_23)
 
 add_library(omega_frontend_presentation STATIC
+    native/src/frontend_presentation/ps2_to_pc_text_adapter.cpp
     native/src/frontend_presentation/retail_frontend_cpu_raster.cpp
     native/src/frontend_presentation/retail_presentation_requirements.cpp
     native/src/frontend_presentation/retail_root_visual_layer.cpp
@@ -3338,6 +3340,38 @@ if(BUILD_TESTING)
         RESOURCE_LOCK fs_persistence
     )
 
+    add_executable(omega_pc_save_slot_store_tests
+        native/tests/pc_save_slot_store_tests.cpp
+    )
+    target_link_libraries(omega_pc_save_slot_store_tests PRIVATE
+        omega_persistence
+        omega_ps2_compat
+    )
+    target_compile_features(omega_pc_save_slot_store_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(omega_pc_save_slot_store_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_pc_save_slot_store_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_pc_save_slot_store_tests COMMAND omega_pc_save_slot_store_tests)
+    set_tests_properties(omega_pc_save_slot_store_tests PROPERTIES
+        TIMEOUT 30
+        RESOURCE_LOCK fs_persistence
+    )
+
     add_executable(omega_tactical_gameplay_session_tests
         native/tests/tactical_gameplay_session_tests.cpp
     )
@@ -5193,6 +5227,34 @@ if(BUILD_TESTING)
     set_tests_properties(omega_retail_front_end_frame_tests
         omega_retail_front_end_backdrop_tests omega_retail_front_end_pc_label_tests
         PROPERTIES TIMEOUT 10)
+
+    add_executable(omega_ps2_to_pc_text_adapter_tests
+        native/tests/ps2_to_pc_text_adapter_tests.cpp
+    )
+    target_link_libraries(omega_ps2_to_pc_text_adapter_tests PRIVATE
+        omega_frontend_presentation
+    )
+    target_compile_features(omega_ps2_to_pc_text_adapter_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(omega_ps2_to_pc_text_adapter_tests PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /Zc:preprocessor
+            /utf-8
+        )
+    else()
+        target_compile_options(omega_ps2_to_pc_text_adapter_tests PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Werror
+            -Wno-missing-field-initializers
+        )
+    endif()
+    add_test(NAME omega_ps2_to_pc_text_adapter_tests COMMAND omega_ps2_to_pc_text_adapter_tests)
+    set_tests_properties(omega_ps2_to_pc_text_adapter_tests PROPERTIES TIMEOUT 10)
 
     add_executable(omega_retail_presentation_requirements_tests
         native/tests/retail_presentation_requirements_tests.cpp
