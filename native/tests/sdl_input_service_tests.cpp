@@ -845,6 +845,157 @@ void CheckExpandedKeysAndInputTuning(const omega::app::SdlPlatformService& platf
         "SetBindingProfile syncs embedded InputTuningProfile");
     Check(input->SetInputTuning(InputTuningProfile{}), "restore default tuning");
 }
+
+void CheckLobbyInput(const omega::app::SdlPlatformService& platform,
+    omega::runtime::LogService& log, const SDL_JoystickID pad_id)
+{
+    using omega::app::ControlsCommand;
+    using omega::app::ControlsInputMode;
+    using omega::app::LobbyCommand;
+    using omega::app::SdlInputService;
+    using omega::runtime::InputBinding;
+    using omega::runtime::InputBindingTable;
+    using omega::runtime::InputDevice;
+    using omega::runtime::InputTracker;
+
+    auto input = SdlInputService::Create(platform, true);
+    Check(input.has_value(), "lobby input test creates SdlInputService");
+    constexpr std::array bindings{
+        InputBinding{.device = InputDevice::Keyboard,
+            .code = static_cast<std::uint16_t>(SDL_SCANCODE_W),
+            .action = 10U},
+        InputBinding{.device = InputDevice::Keyboard,
+            .code = static_cast<std::uint16_t>(SDL_SCANCODE_F10),
+            .action = 11U},
+    };
+    auto table = InputBindingTable::FromBindings(bindings);
+    auto tracker = table ? InputTracker::Create(std::move(*table), 64U)
+                         : std::unexpected(std::string{});
+    Check(tracker.has_value(), "lobby input test creates tracker");
+    if (!input || !tracker)
+        return;
+
+    const auto push_key_mod = [](const SDL_Scancode scancode, const bool down,
+                                  const SDL_Keymod mod = SDL_KMOD_NONE) {
+        SDL_Event event{};
+        event.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+        event.key.scancode = scancode;
+        event.key.mod = mod;
+        event.key.down = down;
+        event.key.repeat = false;
+        return PushEvent(event);
+    };
+
+    const auto pump = [&](const ControlsInputMode mode) {
+        const auto res = input->PumpEvents(*tracker, log, mode);
+        return std::pair{res, tracker->EndFrame()};
+    };
+
+    // Shift+F2 toggles lobby in Gameplay while plain F2 still opens PC Controls and F10 still quits.
+    Check(push_key_mod(SDL_SCANCODE_F2, true, SDL_KMOD_LSHIFT) &&
+              push_key_mod(SDL_SCANCODE_F2, false, SDL_KMOD_LSHIFT),
+        "Shift+F2 events queue");
+    auto [shift_f2, snap0] = pump(ControlsInputMode::Gameplay);
+    Check(shift_f2.lobby_command == LobbyCommand::TogglePanel &&
+              shift_f2.controls_command == ControlsCommand::None,
+        "Shift+F2 emits LobbyCommand::TogglePanel in Gameplay without opening PC Controls");
+
+    Check(push_key_mod(SDL_SCANCODE_F2, true) && push_key_mod(SDL_SCANCODE_F2, false),
+        "plain F2 events queue");
+    auto [plain_f2, snap1] = pump(ControlsInputMode::Gameplay);
+    Check(plain_f2.controls_command == ControlsCommand::Open &&
+              plain_f2.lobby_command == LobbyCommand::None,
+        "plain F2 still emits ControlsCommand::Open in Gameplay");
+
+    Check(push_key_mod(SDL_SCANCODE_F10, true) && push_key_mod(SDL_SCANCODE_F10, false),
+        "F10 events queue");
+    auto [f10_res, snap_f10] = pump(ControlsInputMode::Gameplay);
+    Check(f10_res.lobby_command == LobbyCommand::None && snap_f10.WasPressed(11U),
+        "F10 quit action stays completely untouched in Gameplay");
+
+    // LobbyMenu maps navigation, ready, start, leave, cancel, and suppresses gameplay W.
+    const std::array menu_cases{
+        std::pair{SDL_SCANCODE_UP, LobbyCommand::Previous},
+        std::pair{SDL_SCANCODE_DOWN, LobbyCommand::Next},
+        std::pair{SDL_SCANCODE_RETURN, LobbyCommand::Primary},
+        std::pair{SDL_SCANCODE_ESCAPE, LobbyCommand::Cancel},
+        std::pair{SDL_SCANCODE_R, LobbyCommand::ReadyToggle},
+        std::pair{SDL_SCANCODE_F5, LobbyCommand::StartMatch},
+        std::pair{SDL_SCANCODE_DELETE, LobbyCommand::Leave},
+    };
+    for (const auto& [code, expected] : menu_cases)
+    {
+        Check(push_key_mod(SDL_SCANCODE_W, true) && push_key_mod(code, true) &&
+                  push_key_mod(code, false) && push_key_mod(SDL_SCANCODE_W, false),
+            "LobbyMenu key events queue");
+        auto [res, snap] = pump(ControlsInputMode::LobbyMenu);
+        Check(res.lobby_command == expected && !snap.WasPressed(10U) && !snap.IsHeld(10U),
+            "LobbyMenu dispatches expected command and suppresses gameplay action");
+    }
+
+    // LobbyTextEdit captures "127.0.0.1:33333", Backspace, Return, Escape while suppressing W.
+    const std::array<std::pair<SDL_Scancode, bool>, 15U> addr_keys{{
+        {SDL_SCANCODE_1, false}, {SDL_SCANCODE_2, false},
+        {SDL_SCANCODE_7, false}, {SDL_SCANCODE_PERIOD, false},
+        {SDL_SCANCODE_0, false}, {SDL_SCANCODE_PERIOD, false},
+        {SDL_SCANCODE_0, false}, {SDL_SCANCODE_PERIOD, false},
+        {SDL_SCANCODE_1, false}, {SDL_SCANCODE_SEMICOLON, true},
+        {SDL_SCANCODE_3, false}, {SDL_SCANCODE_3, false},
+        {SDL_SCANCODE_3, false}, {SDL_SCANCODE_3, false},
+        {SDL_SCANCODE_3, false},
+    }};
+    std::string typed;
+    for (const auto& [code, shift] : addr_keys)
+    {
+        const SDL_Keymod mod = shift ? SDL_KMOD_LSHIFT : SDL_KMOD_NONE;
+        Check(push_key_mod(code, true, mod) && push_key_mod(code, false, mod),
+            "LobbyTextEdit address character queues");
+        auto [res, snap] = pump(ControlsInputMode::LobbyTextEdit);
+        if (res.lobby_text_char != '\0')
+            typed.push_back(res.lobby_text_char);
+        Check(res.lobby_command == LobbyCommand::None && !snap.WasPressed(10U),
+            "LobbyTextEdit character produces no command and suppresses gameplay");
+    }
+    Check(typed == "127.0.0.1:33333",
+        "LobbyTextEdit translates full IPv4:port string cleanly without SDL_StartTextInput");
+
+    // Lowercase and uppercase letter + underscore + Backspace + Primary + Cancel.
+    Check(push_key_mod(SDL_SCANCODE_W, true, SDL_KMOD_LSHIFT) &&
+              push_key_mod(SDL_SCANCODE_W, false, SDL_KMOD_LSHIFT),
+        "LobbyTextEdit Shift+W queues");
+    auto [upper_w, snap_w] = pump(ControlsInputMode::LobbyTextEdit);
+    Check(upper_w.lobby_text_char == 'W' && !snap_w.WasPressed(10U),
+        "LobbyTextEdit translates Shift+W to 'W' while suppressing MoveForward");
+
+    Check(push_key_mod(SDL_SCANCODE_BACKSPACE, true) &&
+              push_key_mod(SDL_SCANCODE_BACKSPACE, false),
+        "LobbyTextEdit Backspace queues");
+    auto [bs_res, snap_bs] = pump(ControlsInputMode::LobbyTextEdit);
+    Check(bs_res.lobby_command == LobbyCommand::Backspace && bs_res.lobby_text_char == '\0',
+        "LobbyTextEdit Backspace emits LobbyCommand::Backspace");
+
+    Check(push_key_mod(SDL_SCANCODE_RETURN, true) &&
+              push_key_mod(SDL_SCANCODE_RETURN, false),
+        "LobbyTextEdit Return queues");
+    auto [ret_res, snap_ret] = pump(ControlsInputMode::LobbyTextEdit);
+    Check(ret_res.lobby_command == LobbyCommand::Primary,
+        "LobbyTextEdit Return emits LobbyCommand::Primary");
+
+    Check(push_key_mod(SDL_SCANCODE_ESCAPE, true) &&
+              push_key_mod(SDL_SCANCODE_ESCAPE, false),
+        "LobbyTextEdit Escape queues");
+    auto [esc_res, snap_esc] = pump(ControlsInputMode::LobbyTextEdit);
+    Check(esc_res.lobby_command == LobbyCommand::Cancel,
+        "LobbyTextEdit Escape emits LobbyCommand::Cancel");
+
+    // Gamepad D-pad / West / Start in LobbyMenu.
+    Check(PushGamepadButton(pad_id, true, SDL_GAMEPAD_BUTTON_WEST) &&
+              PushGamepadButton(pad_id, false, SDL_GAMEPAD_BUTTON_WEST),
+        "LobbyMenu pad West queues");
+    auto [pad_ready, snap_pad] = pump(ControlsInputMode::LobbyMenu);
+    Check(pad_ready.lobby_command == LobbyCommand::ReadyToggle,
+        "LobbyMenu pad West emits LobbyCommand::ReadyToggle");
+}
 } // namespace
 
 int main()
@@ -2996,6 +3147,7 @@ int main()
     CheckMovieBrowserInput(*platform, log, secondary_id, pointer_window_id);
     CheckCheckpointInput(*platform, log, secondary_id, pointer_window_id);
     CheckExpandedKeysAndInputTuning(*platform, log, secondary_id, pointer_window_id);
+    CheckLobbyInput(*platform, log, secondary_id);
 
     Check(SDL_GetGamepadFromID(secondary_id) == nullptr,
         "the input-service destructor closes its gamepad before platform teardown");

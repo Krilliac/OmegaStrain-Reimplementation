@@ -8380,6 +8380,7 @@ OmegaApp::~OmegaApp() noexcept
 void OmegaApp::ReleaseDiagnosticScenePresentation() noexcept
 {
     ClosePcControls();
+    CloseMpLobby(true);
     ReleaseDiagnosticScenePresentation(diagnostic_scene_presentation_);
     if (host_ != nullptr && host_->RelativeMouseMode())
         host_->SetRelativeMouseMode(false);
@@ -9669,8 +9670,17 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             retail_nav_.screen == content::FrontEndScreenKey::Title;
         const bool title_panel_open = title_controls &&
             telemetry_and_panel_state_->pc_controls != nullptr;
+        const bool lobby_panel_open = local_controls &&
+            telemetry_and_panel_state_->pc_mp_lobby != nullptr;
         ControlsInputMode controls_mode = ControlsInputMode::Disabled;
-        if (controls_editor_available || title_panel_open)
+        if (lobby_panel_open)
+        {
+            const auto& lobby_panel = *telemetry_and_panel_state_->pc_mp_lobby;
+            controls_mode = (!lobby_panel.runner && lobby_panel.menu.editing)
+                ? ControlsInputMode::LobbyTextEdit
+                : ControlsInputMode::LobbyMenu;
+        }
+        else if (controls_editor_available || title_panel_open)
         {
             const auto& panel = telemetry_and_panel_state_->pc_controls;
             controls_mode = !panel ? ControlsInputMode::Gameplay
@@ -9680,6 +9690,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         else if (!movie_was_active)
         {
             ClosePcControls();
+            if (!local_controls)
+                CloseMpLobby(true);
         }
         // Capture files store logical edges, not the event's drawable size or
         // mouse-down position. Keep capture/replay on the shared edge path.
@@ -9705,17 +9717,43 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             ? ControlsInputMode::TitleBrowsing : controls_mode;
         InputPumpResult events = sdl_input_->PumpEvents(
             *input_, *log_, pump_mode, pointer_preview, browser_input || details_input, checkpoint_available);
-        if ((controls_editor_available || title_panel_open) && !events.quit_requested &&
-            (events.controls_command != ControlsCommand::None ||
-                events.controls_pointer || (events.window_focus_lost &&
-                    (controls_mode == ControlsInputMode::Browsing ||
-                     controls_mode == ControlsInputMode::MovieBrowser))))
-            HandlePcControls(events);
+        if (!events.quit_requested)
+        {
+            if (events.lobby_command == LobbyCommand::TogglePanel)
+            {
+                if (lobby_panel_open)
+                    CloseMpLobby(true);
+                else if (controls_editor_available)
+                    static_cast<void>(OpenMpLobby());
+            }
+            else if (lobby_panel_open &&
+                     (events.lobby_command != LobbyCommand::None ||
+                         events.lobby_text_char != '\0' || events.controls_pointer ||
+                         events.window_focus_lost))
+            {
+                HandlePcMpLobby(events);
+            }
+            else if (!lobby_panel_open && (controls_editor_available || title_panel_open) &&
+                     (events.controls_command != ControlsCommand::None ||
+                         events.controls_pointer || (events.window_focus_lost &&
+                             (controls_mode == ControlsInputMode::Browsing ||
+                              controls_mode == ControlsInputMode::MovieBrowser))))
+            {
+                HandlePcControls(events);
+            }
+        }
         // Keep play paused through the commit/cancel frame. In particular,
         // a face button must not move the newly restored player.
         const bool checkpoint_modal = controls_mode == ControlsInputMode::Checkpoint ||
             events.checkpoint_command == CheckpointCommand::Open;
-        const bool controls_modal = checkpoint_modal || controls_mode == ControlsInputMode::Browsing ||
+        const bool lobby_modal =
+            (telemetry_and_panel_state_ != nullptr &&
+                telemetry_and_panel_state_->pc_mp_lobby != nullptr) ||
+            controls_mode == ControlsInputMode::LobbyMenu ||
+            controls_mode == ControlsInputMode::LobbyTextEdit ||
+            events.lobby_command == LobbyCommand::TogglePanel;
+        const bool controls_modal = checkpoint_modal || lobby_modal ||
+            controls_mode == ControlsInputMode::Browsing ||
             controls_mode == ControlsInputMode::MovieBrowser ||
             controls_mode == ControlsInputMode::Capturing ||
             events.controls_command == ControlsCommand::Open;
@@ -9911,6 +9949,15 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     .capture_error = captured.error(),
                 };
             }
+        }
+
+        if (telemetry_and_panel_state_ != nullptr &&
+            telemetry_and_panel_state_->pc_mp_lobby != nullptr &&
+            !events.quit_requested)
+        {
+            const double lobby_dt = std::clamp(
+                std::chrono::duration<double>(elapsed).count(), 0.0, 0.25);
+            TickPcMpLobby(lobby_dt);
         }
 
         const bool diagnostic_play_input_context =
@@ -13182,10 +13229,15 @@ const runtime::RenderDrawList &OmegaApp::CurrentFrontEndDrawList() const noexcep
     // this predicate.
     if (RetailPreviewActive())
     {
+        if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_mp_lobby)
+            return telemetry_and_panel_state_->pc_mp_lobby->draw_list;
         if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_controls)
             return telemetry_and_panel_state_->pc_controls->draw_list;
         return retail_front_end_draw_list_;
     }
+
+    if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_mp_lobby)
+        return telemetry_and_panel_state_->pc_mp_lobby->draw_list;
 
     const FrontEndView view = BuildFrontEndView(
         front_end_state_, content_stage_, front_end_startup_model_,
@@ -13261,7 +13313,8 @@ const runtime::RenderDrawList &OmegaApp::CurrentFrontEndDrawList() const noexcep
 const runtime::RenderMeshDrawList& OmegaApp::CurrentFrontEndMeshDrawList() const noexcept
 {
     static const runtime::RenderMeshDrawList kEmpty{};
-    if (telemetry_and_panel_state_ && telemetry_and_panel_state_->pc_controls)
+    if (telemetry_and_panel_state_ &&
+        (telemetry_and_panel_state_->pc_controls || telemetry_and_panel_state_->pc_mp_lobby))
         return kEmpty;
     if (sandbox_3d_active() && diagnostic_scene_presentation_->sandbox->level_details_open)
         return kEmpty;
@@ -18494,6 +18547,437 @@ void OmegaApp::HandlePcControls(const InputPumpResult& events)
     }
     ClosePcControls();
     log_->Warning("input_bindings", "PC controls panel unavailable");
+}
+
+bool OmegaApp::mp_lobby_open() const noexcept
+{
+    return telemetry_and_panel_state_ != nullptr &&
+           telemetry_and_panel_state_->pc_mp_lobby != nullptr;
+}
+
+bool OmegaApp::OpenMpLobby() noexcept
+{
+    if (presentation_mode_ != runtime::FrontEndPresentationMode::DeveloperDiagnostics ||
+        IsBootSequenceActive(boot_sequence_state_) ||
+        mp_host_port_.has_value() || mp_join_target_.has_value() ||
+        host_ == nullptr || telemetry_and_panel_state_ == nullptr)
+    {
+        return false;
+    }
+    if (telemetry_and_panel_state_->pc_mp_lobby != nullptr)
+        return true;
+
+    ClosePcControls();
+    try
+    {
+        auto panel = std::make_unique<PcMpLobbyPanel>();
+        panel->status = "SELECT HOST OR CONNECT";
+        telemetry_and_panel_state_->pc_mp_lobby = std::move(panel);
+        if (RefreshPcMpLobby())
+            return true;
+    }
+    catch (...)
+    {
+    }
+    CloseMpLobby(true);
+    return false;
+}
+
+void OmegaApp::CloseMpLobby(const bool stop_runner) noexcept
+{
+    if (!telemetry_and_panel_state_ || !telemetry_and_panel_state_->pc_mp_lobby)
+        return;
+    auto panel = std::move(telemetry_and_panel_state_->pc_mp_lobby);
+    if (stop_runner && panel->runner)
+    {
+        if (panel->runner->IsRunning())
+            panel->runner->Stop(panel->runner->current_time_ms());
+        panel->runner.reset();
+    }
+    if (host_ && panel->texture.valid())
+    {
+        try
+        {
+            static_cast<void>(host_->ReleaseTexture(panel->texture));
+        }
+        catch (...)
+        {
+            // The GPU host retains and releases any surviving slot at shutdown.
+        }
+    }
+}
+
+bool OmegaApp::RefreshPcMpLobby()
+{
+    if (!telemetry_and_panel_state_ || !telemetry_and_panel_state_->pc_mp_lobby ||
+        host_ == nullptr)
+    {
+        return false;
+    }
+    auto& panel = *telemetry_and_panel_state_->pc_mp_lobby;
+    constexpr std::size_t kLobbyBytes =
+        static_cast<std::size_t>(kMpLobbyWidth) *
+        static_cast<std::size_t>(kMpLobbyHeight) * 4U;
+    panel.pixels.resize(kLobbyBytes);
+
+    PcMpLobbyRenderData data{
+        .menu = panel.menu,
+        .in_session = panel.runner != nullptr && panel.runner->IsRunning(),
+        .is_host = panel.is_host,
+        .bound_port = panel.bound_port,
+        .lobby = (panel.runner && panel.runner->IsRunning())
+            ? panel.runner->ViewModel()
+            : multiplayer::MpLobbyViewModel{},
+        .status_line = panel.status,
+        .high_contrast = accessibility_settings_.high_contrast_hud,
+        .hovered = panel.hover,
+    };
+    RasterizePcMpLobby(panel.pixels, data, SandboxHudGlyph5x7);
+
+    const runtime::Rgba8TextureUploadView upload{
+        .width = kMpLobbyWidth,
+        .height = kMpLobbyHeight,
+        .pixels = panel.pixels,
+    };
+    if (panel.texture.valid())
+    {
+        if (!host_->UpdateRgba8Texture(panel.texture, upload).has_value())
+            return false;
+        panel.dirty = false;
+        return true;
+    }
+
+    auto texture = host_->UploadRgba8Texture(upload);
+    if (!texture)
+        return false;
+    panel.texture = *texture;
+    constexpr auto edge = runtime::kNormalizedRenderExtent;
+    const std::array commands{runtime::RenderTextureBlitCommand{
+        .texture = panel.texture,
+        .source = {0U, 0U, edge, edge},
+        .destination = {0U, 0U, edge, edge},
+        .fit_mode = runtime::RenderTextureFitMode::Contain,
+        .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+    }};
+    auto list = runtime::RenderDrawList::Create(commands);
+    if (!list)
+        return false;
+    panel.draw_list = std::move(*list);
+    panel.dirty = false;
+    return true;
+}
+
+void OmegaApp::HandlePcMpLobby(const InputPumpResult& events)
+{
+    if (!telemetry_and_panel_state_ || !telemetry_and_panel_state_->pc_mp_lobby)
+        return;
+
+    try
+    {
+        auto& panel = *telemetry_and_panel_state_->pc_mp_lobby;
+        if (events.window_focus_lost)
+        {
+            if (panel.hover != PcMpLobbyRegion::None)
+            {
+                panel.hover = PcMpLobbyRegion::None;
+                panel.dirty = true;
+            }
+            return;
+        }
+
+        const auto toggle_ready = [&]() {
+            if (!panel.runner || !panel.runner->IsRunning())
+                return;
+            const bool next_ready = !panel.local_ready;
+            const auto res = panel.runner->SetReady(
+                next_ready, panel.runner->current_time_ms());
+            if (res)
+            {
+                panel.local_ready = next_ready;
+                panel.status = panel.local_ready ? "READY" : "NOT READY";
+            }
+            else
+            {
+                panel.status = "READY FAILED: " +
+                    std::string(multiplayer_net::MpSessionRunnerErrorName(res.error()));
+            }
+            panel.dirty = true;
+        };
+
+        const auto start_match = [&]() {
+            if (!panel.runner || !panel.runner->IsRunning())
+                return;
+            if (!panel.is_host)
+            {
+                panel.status = "HOST ONLY";
+                panel.dirty = true;
+                return;
+            }
+            const auto res = panel.runner->RequestStartMatch(
+                panel.runner->current_time_ms());
+            if (res)
+            {
+                panel.status = "MATCH STARTING";
+            }
+            else
+            {
+                panel.status = "CANNOT START: " +
+                    std::string(multiplayer_net::MpSessionRunnerErrorName(res.error()));
+            }
+            panel.dirty = true;
+        };
+
+        const auto leave_session = [&]() {
+            if (panel.runner)
+            {
+                if (panel.runner->IsRunning())
+                    panel.runner->Stop(panel.runner->current_time_ms());
+                panel.runner.reset();
+            }
+            panel.is_host = false;
+            panel.local_ready = false;
+            panel.bound_port = 0U;
+            panel.status = "LEFT LOBBY";
+            panel.dirty = true;
+        };
+
+        const auto apply_menu_step = [&](const multiplayer::MpMenuInput& menu_in) {
+            const auto step = multiplayer::StepMpMenu(panel.menu, menu_in);
+            panel.menu = step.state;
+            panel.dirty = true;
+            if (panel.menu.exit_requested)
+            {
+                CloseMpLobby(true);
+                return;
+            }
+            switch (step.action.type)
+            {
+            case multiplayer::MpMenuActionType::StartHost:
+            {
+                auto runner = std::make_unique<multiplayer_net::MpSessionRunner>();
+                const std::string_view lobby_name = step.action.server_name.empty()
+                    ? std::string_view{"OpenOmegaLobby"}
+                    : step.action.server_name.view();
+                const std::string_view host_name =
+                    (mp_player_name_.has_value() && !mp_player_name_->empty())
+                        ? std::string_view{*mp_player_name_}
+                        : std::string_view{"Host"};
+                const multiplayer_net::MpSessionRunnerHostConfig cfg{
+                    .bind_endpoint = multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+                    .session_id = 1U,
+                    .lobby_name = lobby_name,
+                    .host_player_name = host_name,
+                    .match_seed = 1U,
+                    .tick_rate_hz = 60U,
+                    .auto_start_when_ready = false,
+                    .min_players_to_auto_start = 2U,
+                };
+                const auto started = runner->StartHost(cfg, 0U);
+                if (started)
+                {
+                    panel.bound_port = runner->bound_endpoint().port;
+                    panel.is_host = true;
+                    panel.local_ready = false;
+                    panel.runner = std::move(runner);
+                    panel.status = "HOSTING PORT " + std::to_string(panel.bound_port);
+                }
+                else
+                {
+                    panel.status = "HOST FAILED: " +
+                        std::string(multiplayer_net::MpSessionRunnerErrorName(started.error()));
+                }
+                break;
+            }
+            case multiplayer::MpMenuActionType::Connect:
+            {
+                const auto parsed = multiplayer_net::MpIpv4Endpoint::ParseHostPort(
+                    step.action.connection_target.view());
+                if (!parsed || parsed->port == 0U)
+                {
+                    panel.status = "INVALID TARGET (USE HOST:PORT)";
+                    break;
+                }
+                auto runner = std::make_unique<multiplayer_net::MpSessionRunner>();
+                const std::string_view client_name =
+                    (mp_player_name_.has_value() && !mp_player_name_->empty())
+                        ? std::string_view{*mp_player_name_}
+                        : std::string_view{"Client"};
+                const multiplayer_net::MpSessionRunnerClientConfig cfg{
+                    .host_endpoint = *parsed,
+                    .bind_endpoint = parsed->IsLoopback()
+                        ? multiplayer_net::MpIpv4Endpoint::Loopback(0U)
+                        : multiplayer_net::MpIpv4Endpoint::Any(0U),
+                    .player_name = client_name,
+                    .client_nonce = 1U,
+                    .auto_ready = false,
+                };
+                const auto started = runner->StartClient(cfg, 0U);
+                if (started)
+                {
+                    panel.bound_port = runner->bound_endpoint().port;
+                    panel.is_host = false;
+                    panel.local_ready = false;
+                    panel.runner = std::move(runner);
+                    panel.status = "CONNECTING...";
+                }
+                else
+                {
+                    panel.status = "CONNECT FAILED: " +
+                        std::string(multiplayer_net::MpSessionRunnerErrorName(started.error()));
+                }
+                break;
+            }
+            case multiplayer::MpMenuActionType::RefreshServerList:
+            case multiplayer::MpMenuActionType::JoinSelectedServer:
+                panel.status = "NO LAN SERVERS FOUND";
+                break;
+            case multiplayer::MpMenuActionType::None:
+                break;
+            }
+        };
+
+        if (events.controls_pointer)
+        {
+            const auto mapped = MapPanelPointer(
+                *events.controls_pointer, kMpLobbyWidth, kMpLobbyHeight);
+            const PcMpLobbyRegion hit = mapped
+                ? PcMpLobbyHitAt(static_cast<int>(mapped->x), static_cast<int>(mapped->y),
+                      panel.runner != nullptr && panel.runner->IsRunning(),
+                      panel.menu.screen)
+                : PcMpLobbyRegion::None;
+            if (panel.hover != hit)
+            {
+                panel.hover = hit;
+                panel.dirty = true;
+            }
+            if (events.controls_pointer->pressed)
+            {
+                if (hit == PcMpLobbyRegion::CloseButton)
+                {
+                    CloseMpLobby(true);
+                    return;
+                }
+                if (panel.runner && panel.runner->IsRunning())
+                {
+                    if (hit == PcMpLobbyRegion::ReadyButton)
+                        toggle_ready();
+                    else if (hit == PcMpLobbyRegion::StartButton)
+                        start_match();
+                    else if (hit == PcMpLobbyRegion::LeaveButton)
+                        leave_session();
+                }
+                else if (hit == PcMpLobbyRegion::Row0 || hit == PcMpLobbyRegion::Row1 ||
+                         hit == PcMpLobbyRegion::Row2 || hit == PcMpLobbyRegion::Row3)
+                {
+                    const auto row_idx = static_cast<std::uint8_t>(
+                        static_cast<std::uint8_t>(hit) -
+                        static_cast<std::uint8_t>(PcMpLobbyRegion::Row0));
+                    if (row_idx < multiplayer::MpScreenRowCount(panel.menu.screen))
+                    {
+                        panel.menu.selection = row_idx;
+                        panel.menu.editing = false;
+                        apply_menu_step(multiplayer::MpMenuInput{.primary = true});
+                    }
+                }
+            }
+            return;
+        }
+
+        if (panel.runner && panel.runner->IsRunning())
+        {
+            switch (events.lobby_command)
+            {
+            case LobbyCommand::ReadyToggle:
+            case LobbyCommand::Primary:
+                toggle_ready();
+                break;
+            case LobbyCommand::StartMatch:
+                start_match();
+                break;
+            case LobbyCommand::Leave:
+            case LobbyCommand::Cancel:
+                leave_session();
+                break;
+            case LobbyCommand::TogglePanel:
+                CloseMpLobby(true);
+                return;
+            case LobbyCommand::Previous:
+            case LobbyCommand::Next:
+            case LobbyCommand::Backspace:
+            case LobbyCommand::None:
+                break;
+            }
+            return;
+        }
+
+        const multiplayer::MpMenuInput menu_in{
+            .up = events.lobby_command == LobbyCommand::Previous,
+            .down = events.lobby_command == LobbyCommand::Next,
+            .primary = events.lobby_command == LobbyCommand::Primary,
+            .cancel = events.lobby_command == LobbyCommand::Cancel,
+            .backspace = events.lobby_command == LobbyCommand::Backspace,
+            .text_char = events.lobby_text_char,
+        };
+        if (menu_in != multiplayer::MpMenuInput{})
+            apply_menu_step(menu_in);
+    }
+    catch (const std::bad_alloc&)
+    {
+        CloseMpLobby(true);
+        if (log_ != nullptr)
+            log_->Warning("multiplayer", "MP lobby panel unavailable");
+    }
+}
+
+void OmegaApp::TickPcMpLobby(const double dt_seconds)
+{
+    if (!telemetry_and_panel_state_ || !telemetry_and_panel_state_->pc_mp_lobby)
+        return;
+
+    auto& panel = *telemetry_and_panel_state_->pc_mp_lobby;
+    if (panel.runner && panel.runner->IsRunning())
+    {
+        const auto prev_vm = panel.runner->ViewModel();
+        static_cast<void>(panel.runner->Step(
+            dt_seconds, multiplayer::SandboxActorPoseFrame{}));
+        const auto vm = panel.runner->ViewModel();
+        if (vm != prev_vm)
+            panel.dirty = true;
+        if (vm.state == multiplayer::MpSessionState::InMatch)
+        {
+            if (sandbox_3d_active())
+            {
+                auto& sb = *diagnostic_scene_presentation_->sandbox;
+                if (sb.mp_session && sb.mp_session->IsRunning())
+                    sb.mp_session->Stop(sb.mp_session->current_time_ms());
+                sb.mp_session = std::move(panel.runner);
+                sb.mp_host_mode = panel.is_host;
+                sb.mp_client_mode = !panel.is_host;
+                sb.mp_bound_port = panel.bound_port;
+                sb.mp_remote_peer_count = 0U;
+                static_cast<void>(RefreshSandbox3DDrawList());
+                CloseMpLobby(/*stop_runner=*/false);
+                return;
+            }
+            if (panel.status != "IN MATCH")
+            {
+                panel.status = "IN MATCH";
+                panel.dirty = true;
+            }
+        }
+    }
+    if (panel.dirty)
+    {
+        try
+        {
+            if (!RefreshPcMpLobby())
+                CloseMpLobby(true);
+        }
+        catch (const std::bad_alloc&)
+        {
+            CloseMpLobby(true);
+        }
+    }
 }
 
 void OmegaApp::SelectNextControlsAction() noexcept

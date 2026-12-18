@@ -2193,6 +2193,161 @@ int main()
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Manual lobby ready gating (SetReady + can_start_match + RequestStartMatch)
+    // -------------------------------------------------------------------------
+    {
+        MpSessionRunner stopped;
+        Check(stopped.SetReady(true, 10U).error() == MpSessionRunnerError::NotRunning,
+              "SetReady fails closed with NotRunning when runner is stopped");
+
+        MpSessionRunner manual_host;
+        MpSessionRunner manual_client;
+
+        MpSessionRunnerHostConfig mh_cfg{};
+        mh_cfg.bind_endpoint = MpIpv4Endpoint::Loopback(0U);
+        mh_cfg.session_id = 7777U;
+        mh_cfg.lobby_name = "ManualLobby";
+        mh_cfg.host_player_name = "ManualHost";
+        mh_cfg.match_seed = 777U;
+        mh_cfg.tick_rate_hz = 60U;
+        mh_cfg.auto_start_when_ready = false;
+
+        Check(manual_host.StartHost(mh_cfg, 200U).has_value(),
+              "manual_host starts with auto_start_when_ready=false");
+        Check(manual_host.SetReady(true, 199U).error() == MpSessionRunnerError::ClockRegression,
+              "SetReady rejects backward clock timestamps with ClockRegression");
+        Check(!manual_host.ViewModel().can_start_match &&
+                  !manual_host.ViewModel().slots[0U].ready,
+              "manual_host starts unready and cannot start match yet");
+
+        MpSessionRunnerClientConfig mc_cfg{};
+        mc_cfg.host_endpoint = manual_host.bound_endpoint();
+        mc_cfg.player_name = "ManualPeer";
+        mc_cfg.client_nonce = 888U;
+        mc_cfg.auto_ready = false;
+        Check(manual_client.StartClient(mc_cfg, 200U).has_value(),
+              "manual_client starts with auto_ready=false");
+
+        // Client still Connecting before Welcome cannot SetReady yet.
+        Check(manual_client.SetReady(true, 200U).error() ==
+                  MpSessionRunnerError::ControllerFailed,
+              "SetReady fails closed with ControllerFailed while client is still Connecting");
+
+        std::uint32_t m_tick = 1U;
+        bool both_in_lobby = false;
+        for (int round = 0; round < 40; ++round)
+        {
+            ++m_tick;
+            Check(manual_host.Step(0.02, MakePose(0U, m_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "manual_host Step succeeds during lobby join");
+            Check(manual_client.Step(0.02, MakePose(1U, m_tick, 1.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "manual_client Step succeeds during lobby join");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            if (manual_host.ViewModel().connected_count == 2U &&
+                manual_client.ViewModel().state == MpSessionState::Lobby)
+            {
+                both_in_lobby = true;
+                break;
+            }
+        }
+        Check(both_in_lobby && manual_host.ViewModel().state == MpSessionState::Lobby &&
+                  !manual_host.ViewModel().can_start_match,
+              "manual host and client join Lobby without auto-readying or auto-starting");
+
+        // Host readies up, client still unready -> can_start_match remains false.
+        Check(manual_host.SetReady(true, manual_host.current_time_ms()).has_value(),
+              "manual_host SetReady(true) succeeds");
+        Check(manual_host.ViewModel().slots[0U].ready &&
+                  !manual_host.ViewModel().can_start_match,
+              "host ready alone does not satisfy can_start_match while client is unready");
+
+        // Client readies up -> host receives ready and enables can_start_match.
+        Check(manual_client.SetReady(true, manual_client.current_time_ms()).has_value(),
+              "manual_client SetReady(true) succeeds in Lobby");
+        bool ready_synced = false;
+        for (int round = 0; round < 30; ++round)
+        {
+            ++m_tick;
+            Check(manual_host.Step(0.02, MakePose(0U, m_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "manual_host Step during ready sync");
+            Check(manual_client.Step(0.02, MakePose(1U, m_tick, 1.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "manual_client Step during ready sync");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            if (manual_host.ViewModel().can_start_match)
+            {
+                ready_synced = true;
+                break;
+            }
+        }
+        Check(ready_synced && manual_host.ViewModel().state == MpSessionState::Lobby,
+              "client SetReady(true) enables host can_start_match without auto-starting");
+
+        // Client toggles back to unready -> can_start_match clears again.
+        Check(manual_client.SetReady(false, manual_client.current_time_ms()).has_value(),
+              "manual_client SetReady(false) succeeds");
+        bool unready_synced = false;
+        for (int round = 0; round < 30; ++round)
+        {
+            ++m_tick;
+            Check(manual_host.Step(0.02, MakePose(0U, m_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "manual_host Step during unready sync");
+            Check(manual_client.Step(0.02, MakePose(1U, m_tick, 1.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "manual_client Step during unready sync");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            if (!manual_host.ViewModel().can_start_match)
+            {
+                unready_synced = true;
+                break;
+            }
+        }
+        Check(unready_synced, "client SetReady(false) clears host can_start_match");
+
+        // Client readies again -> host triggers RequestStartMatch -> both enter InMatch.
+        Check(manual_client.SetReady(true, manual_client.current_time_ms()).has_value(),
+              "manual_client re-readies cleanly");
+        bool re_ready_synced = false;
+        for (int round = 0; round < 30; ++round)
+        {
+            ++m_tick;
+            Check(manual_host.Step(0.02, MakePose(0U, m_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "manual_host Step during re-ready sync");
+            Check(manual_client.Step(0.02, MakePose(1U, m_tick, 1.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "manual_client Step during re-ready sync");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            if (manual_host.ViewModel().can_start_match)
+            {
+                re_ready_synced = true;
+                break;
+            }
+        }
+        Check(re_ready_synced, "host observes can_start_match after client re-readies");
+        Check(manual_host.RequestStartMatch(manual_host.current_time_ms()).has_value(),
+              "manual_host RequestStartMatch succeeds once all peers are ready");
+
+        bool both_in_match = false;
+        for (int round = 0; round < 30; ++round)
+        {
+            ++m_tick;
+            Check(manual_host.Step(0.02, MakePose(0U, m_tick, 0.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "manual_host Step waiting for InMatch");
+            Check(manual_client.Step(0.02, MakePose(1U, m_tick, 1.0F, 0.0F, 0.0F, 0.0F)).has_value(),
+                  "manual_client Step waiting for InMatch");
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            if (manual_host.ViewModel().state == MpSessionState::InMatch &&
+                manual_client.ViewModel().state == MpSessionState::InMatch)
+            {
+                both_in_match = true;
+                break;
+            }
+        }
+        Check(both_in_match,
+              "manual RequestStartMatch transitions both host and client to InMatch");
+
+        manual_client.Stop(manual_client.current_time_ms() + 10U);
+        manual_host.Stop(manual_host.current_time_ms() + 10U);
+    }
+
     if (g_failures == 0)
         std::cout << "omega_mp_session_runner_tests: all checks passed\n";
     return g_failures == 0 ? 0 : 1;

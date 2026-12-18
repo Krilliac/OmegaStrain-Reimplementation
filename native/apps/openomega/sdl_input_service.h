@@ -24,6 +24,7 @@ class SdlPlatformService;
 enum class ControlsInputMode
 {
     Disabled, Gameplay, Browsing, Capturing, Checkpoint, MovieBrowser, TitleBrowsing,
+    LobbyMenu, LobbyTextEdit,
 };
 
 // Value-only main-thread modal result; freely copyable/movable, owns no resources.
@@ -32,6 +33,19 @@ enum class ControlsCommand
 {
     None, Open, Close, Previous, Next, OtherColumn, OtherSlot, Capture, Clear, Save, Defaults,
     Cancel, Bind, Unsupported, Movies, MoviePagePrevious, MoviePageNext, OtherPage,
+};
+enum class LobbyCommand : std::uint8_t
+{
+    None = 0U,
+    TogglePanel,
+    Previous,
+    Next,
+    Primary,
+    Cancel,
+    Backspace,
+    ReadyToggle,
+    StartMatch,
+    Leave,
 };
 
 // Value-owned, freely copyable/movable sample; no resource or thread affinity.
@@ -61,6 +75,8 @@ struct InputPumpResult
     bool level_browser_view_pressed = false;
     ControlsCommand controls_command = ControlsCommand::None;
     CheckpointCommand checkpoint_command = CheckpointCommand::None;
+    LobbyCommand lobby_command = LobbyCommand::None;
+    char lobby_text_char = '\0';
     runtime::NeutralControlBinding captured_binding{};
     bool quit_requested = false;
     // True only when this pump consumed a fresh physical keyboard or mouse

@@ -78,6 +78,39 @@ constexpr std::array kCheckpointKeys{
            event.key.scancode == SDL_SCANCODE_F12;
 }
 
+[[nodiscard]] char TranslateLobbyTextScancode(
+    const SDL_Scancode scancode, const SDL_Keymod mod) noexcept
+{
+    if ((mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0U)
+        return '\0';
+    const bool shift = (mod & SDL_KMOD_SHIFT) != 0U;
+    if (scancode >= SDL_SCANCODE_A && scancode <= SDL_SCANCODE_Z)
+    {
+        const char base = shift ? 'A' : 'a';
+        return static_cast<char>(base + (scancode - SDL_SCANCODE_A));
+    }
+    if (scancode >= SDL_SCANCODE_1 && scancode <= SDL_SCANCODE_9)
+    {
+        if (shift)
+            return '\0';
+        return static_cast<char>('1' + (scancode - SDL_SCANCODE_1));
+    }
+    if (scancode >= SDL_SCANCODE_KP_1 && scancode <= SDL_SCANCODE_KP_9)
+        return static_cast<char>('1' + (scancode - SDL_SCANCODE_KP_1));
+    switch (scancode)
+    {
+    case SDL_SCANCODE_0: return shift ? '\0' : '0';
+    case SDL_SCANCODE_KP_0: return '0';
+    case SDL_SCANCODE_SPACE: return ' ';
+    case SDL_SCANCODE_PERIOD: return shift ? '\0' : '.';
+    case SDL_SCANCODE_KP_PERIOD: return '.';
+    case SDL_SCANCODE_SEMICOLON: return shift ? ':' : '\0';
+    case SDL_SCANCODE_MINUS: return shift ? '_' : '-';
+    case SDL_SCANCODE_KP_MINUS: return '-';
+    default: return '\0';
+    }
+}
+
 [[nodiscard]] const runtime::InputBindingProfile& DefaultProfile() noexcept
 {
     static const runtime::InputBindingProfile kDefault =
@@ -1176,12 +1209,14 @@ InputPumpResult SdlInputService::PumpEvents(
     std::size_t pending_count = 0U;
     const bool browsing = mode == ControlsInputMode::Browsing ||
         mode == ControlsInputMode::TitleBrowsing;
-    bool suppress = browsing ||
+    const bool lobby_mode = mode == ControlsInputMode::LobbyMenu ||
+        mode == ControlsInputMode::LobbyTextEdit;
+    bool suppress = browsing || lobby_mode ||
         mode == ControlsInputMode::MovieBrowser || mode == ControlsInputMode::Capturing ||
         checkpoint_mode;
     bool disarmed = false;
     bool browser_view_disarmed = false;
-    bool controls_pointer_disarmed = !browsing &&
+    bool controls_pointer_disarmed = !browsing && !lobby_mode &&
         mode != ControlsInputMode::MovieBrowser;
     bool preview_disarmed = !((collect_preview_pointer && mode == ControlsInputMode::Disabled) ||
         (browser_collection && !browser_reset));
@@ -1244,6 +1279,8 @@ InputPumpResult SdlInputService::PumpEvents(
         }
         if (!controls_pointer_disarmed &&
             result.controls_command == ControlsCommand::None &&
+            result.lobby_command == LobbyCommand::None &&
+            result.lobby_text_char == '\0' &&
             (!result.controls_pointer || !result.controls_pointer->pressed))
         {
             if (event.type == SDL_EVENT_MOUSE_MOTION)
@@ -1452,18 +1489,95 @@ InputPumpResult SdlInputService::PumpEvents(
             pending_count = 0U;
             result.controls_command = mode == ControlsInputMode::Capturing
                 ? ControlsCommand::Cancel : ControlsCommand::None;
+            result.lobby_command = LobbyCommand::None;
+            result.lobby_text_char = '\0';
             result.captured_binding = {};
         }
         if (!disarmed && !screenshot_key_event &&
             result.checkpoint_command == CheckpointCommand::None &&
             (!result.controls_pointer || !result.controls_pointer->pressed) &&
-            result.controls_command == ControlsCommand::None)
+            result.controls_command == ControlsCommand::None &&
+            result.lobby_command == LobbyCommand::None &&
+            result.lobby_text_char == '\0')
         {
             if (mode == ControlsInputMode::Gameplay && fresh_key &&
                 event.key.scancode == SDL_SCANCODE_F2)
             {
-                result.controls_command = ControlsCommand::Open;
+                if ((event.key.mod & SDL_KMOD_SHIFT) != 0U)
+                    result.lobby_command = LobbyCommand::TogglePanel;
+                else
+                    result.controls_command = ControlsCommand::Open;
                 suppress = true;
+            }
+            else if (mode == ControlsInputMode::LobbyMenu && fresh_key)
+            {
+                switch (event.key.scancode)
+                {
+                case SDL_SCANCODE_F2:
+                    if ((event.key.mod & SDL_KMOD_SHIFT) != 0U)
+                        result.lobby_command = LobbyCommand::TogglePanel;
+                    break;
+                case SDL_SCANCODE_UP: result.lobby_command = LobbyCommand::Previous; break;
+                case SDL_SCANCODE_DOWN: result.lobby_command = LobbyCommand::Next; break;
+                case SDL_SCANCODE_RETURN:
+                case SDL_SCANCODE_KP_ENTER: result.lobby_command = LobbyCommand::Primary; break;
+                case SDL_SCANCODE_ESCAPE:
+                case SDL_SCANCODE_BACKSPACE: result.lobby_command = LobbyCommand::Cancel; break;
+                case SDL_SCANCODE_R: result.lobby_command = LobbyCommand::ReadyToggle; break;
+                case SDL_SCANCODE_F5: result.lobby_command = LobbyCommand::StartMatch; break;
+                case SDL_SCANCODE_DELETE: result.lobby_command = LobbyCommand::Leave; break;
+                default: break;
+                }
+            }
+            else if (mode == ControlsInputMode::LobbyMenu && fresh_button)
+            {
+                switch (event.gbutton.button)
+                {
+                case SDL_GAMEPAD_BUTTON_DPAD_UP: result.lobby_command = LobbyCommand::Previous; break;
+                case SDL_GAMEPAD_BUTTON_DPAD_DOWN: result.lobby_command = LobbyCommand::Next; break;
+                case SDL_GAMEPAD_BUTTON_SOUTH: result.lobby_command = LobbyCommand::Primary; break;
+                case SDL_GAMEPAD_BUTTON_EAST: result.lobby_command = LobbyCommand::Cancel; break;
+                case SDL_GAMEPAD_BUTTON_WEST: result.lobby_command = LobbyCommand::ReadyToggle; break;
+                case SDL_GAMEPAD_BUTTON_START: result.lobby_command = LobbyCommand::StartMatch; break;
+                default: break;
+                }
+            }
+            else if (mode == ControlsInputMode::LobbyTextEdit && fresh_key)
+            {
+                if (event.key.scancode == SDL_SCANCODE_F2 &&
+                    (event.key.mod & SDL_KMOD_SHIFT) != 0U)
+                {
+                    result.lobby_command = LobbyCommand::TogglePanel;
+                }
+                else if (event.key.scancode == SDL_SCANCODE_RETURN ||
+                         event.key.scancode == SDL_SCANCODE_KP_ENTER)
+                {
+                    result.lobby_command = LobbyCommand::Primary;
+                }
+                else if (event.key.scancode == SDL_SCANCODE_ESCAPE)
+                {
+                    result.lobby_command = LobbyCommand::Cancel;
+                }
+                else if (event.key.scancode == SDL_SCANCODE_BACKSPACE)
+                {
+                    result.lobby_command = LobbyCommand::Backspace;
+                }
+                else
+                {
+                    const char ch =
+                        TranslateLobbyTextScancode(event.key.scancode, event.key.mod);
+                    if (ch != '\0')
+                        result.lobby_text_char = ch;
+                }
+            }
+            else if (mode == ControlsInputMode::LobbyTextEdit && fresh_button)
+            {
+                switch (event.gbutton.button)
+                {
+                case SDL_GAMEPAD_BUTTON_SOUTH: result.lobby_command = LobbyCommand::Primary; break;
+                case SDL_GAMEPAD_BUTTON_EAST: result.lobby_command = LobbyCommand::Cancel; break;
+                default: break;
+                }
             }
             else if (browsing && fresh_key)
             {
@@ -1584,7 +1698,9 @@ InputPumpResult SdlInputService::PumpEvents(
                 }
             }
         }
-        if (result.controls_command != ControlsCommand::None)
+        if (result.controls_command != ControlsCommand::None ||
+            result.lobby_command != LobbyCommand::None ||
+            result.lobby_text_char != '\0')
             result.controls_pointer.reset();
         if (suppress || consume_browser_west || consume_checkpoint_button ||
             (allow_checkpoint_prompt && duplicate_checkpoint_key))

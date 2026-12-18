@@ -189,6 +189,11 @@ public:
         std::uint64_t now_ms,
         const omega::multiplayer::SandboxActorPoseFrame& local_pose) noexcept;
 
+    // Manual lobby ready toggle for host or client sessions (typically used with
+    // auto_start_when_ready == false / auto_ready == false).
+    [[nodiscard]] std::expected<void, MpSessionRunnerError> SetReady(
+        bool ready, std::uint64_t now_ms) noexcept;
+
     // Manual match-start trigger for hosts with auto_start_when_ready == false.
     [[nodiscard]] std::expected<void, MpSessionRunnerError> RequestStartMatch(
         std::uint64_t now_ms) noexcept;

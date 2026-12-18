@@ -1137,6 +1137,26 @@ if(BUILD_TESTING)
     add_test(NAME omega_mp_menu_tests COMMAND omega_mp_menu_tests)
     set_tests_properties(omega_mp_menu_tests PROPERTIES TIMEOUT 10)
 
+    add_executable(omega_pc_mp_lobby_view_tests
+        native/tests/pc_mp_lobby_view_tests.cpp
+    )
+    target_include_directories(omega_pc_mp_lobby_view_tests PRIVATE
+        native/apps/openomega
+    )
+    target_link_libraries(omega_pc_mp_lobby_view_tests PRIVATE
+        omega_multiplayer
+    )
+    target_compile_features(omega_pc_mp_lobby_view_tests PRIVATE cxx_std_23)
+    if(MSVC)
+        target_compile_options(omega_pc_mp_lobby_view_tests PRIVATE
+            /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+    else()
+        target_compile_options(omega_pc_mp_lobby_view_tests PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME omega_pc_mp_lobby_view_tests COMMAND omega_pc_mp_lobby_view_tests)
+    set_tests_properties(omega_pc_mp_lobby_view_tests PROPERTIES TIMEOUT 10)
+
     add_executable(omega_mp_protocol_session_tests
         native/tests/mp_protocol_session_tests.cpp
     )
@@ -4270,6 +4290,18 @@ if(BUILD_TESTING)
             )
         endif()
 
+        add_executable(omega_mp_lobby_app_tests
+            native/tests/omega_mp_lobby_app_tests.cpp
+        )
+        target_link_libraries(omega_mp_lobby_app_tests PRIVATE omega_app_host)
+        if(MSVC)
+            target_compile_options(omega_mp_lobby_app_tests PRIVATE
+                /W4 /WX /permissive- /Zc:__cplusplus /Zc:preprocessor /utf-8)
+        else()
+            target_compile_options(omega_mp_lobby_app_tests PRIVATE
+                -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+        endif()
+
         add_executable(omega_app_opening_movie_smoke
             native/tests/omega_app_opening_movie_smoke.cpp
         )
@@ -4370,6 +4402,15 @@ if(BUILD_TESTING)
             add_test(NAME omega_textured_level_scene_tests
                 COMMAND omega_textured_level_scene_tests)
             set_tests_properties(omega_textured_level_scene_tests PROPERTIES
+                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+                TIMEOUT 60
+                RUN_SERIAL TRUE
+                LABELS "gpu;integration"
+            )
+
+            add_test(NAME omega_mp_lobby_app_tests
+                COMMAND omega_mp_lobby_app_tests)
+            set_tests_properties(omega_mp_lobby_app_tests PROPERTIES
                 ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
                 TIMEOUT 60
                 RUN_SERIAL TRUE

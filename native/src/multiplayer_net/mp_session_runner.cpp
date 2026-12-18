@@ -375,6 +375,23 @@ std::expected<void, MpSessionRunnerError> MpSessionRunner::StepAt(
     return {};
 }
 
+std::expected<void, MpSessionRunnerError> MpSessionRunner::SetReady(
+    const bool ready, const std::uint64_t now_ms) noexcept
+{
+    if (!running_)
+        return std::unexpected(MpSessionRunnerError::NotRunning);
+    if (now_ms < current_time_ms_)
+        return std::unexpected(MpSessionRunnerError::ClockRegression);
+    current_time_ms_ = now_ms;
+    const auto updated = controller_.SetReady(ready, now_ms);
+    if (!updated)
+        return std::unexpected(MpSessionRunnerError::ControllerFailed);
+    if (role_ == omega::multiplayer::MpSessionRole::Client)
+        client_ready_sent_ = ready;
+    FlushOutboundLobbyDatagrams(now_ms);
+    return {};
+}
+
 std::expected<void, MpSessionRunnerError> MpSessionRunner::RequestStartMatch(
     const std::uint64_t now_ms) noexcept
 {

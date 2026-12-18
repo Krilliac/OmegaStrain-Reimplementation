@@ -13,6 +13,7 @@
 #include "pc_agent_menu.h"
 #include "pc_controls_view.h"
 #include "pc_movie_browser.h"
+#include "pc_mp_lobby_view.h"
 #include "run_capture.h"
 #include "sandbox_checkpoint.h"
 #include "sdl_audio_service.h"
@@ -510,6 +511,13 @@ public:
     [[nodiscard]] std::expected<void, std::string> CycleActiveControlsBinding();
     [[nodiscard]] std::expected<void, std::string> SaveActiveControlsProfile(
         std::optional<std::filesystem::path> explicit_path = std::nullopt);
+    // [game/main/render thread; no concurrent use] Lazy-allocated multiplayer
+    // menu & live UDP lobby modal (Shift+F2 in offline DeveloperDiagnostics
+    // play, or direct API). Allocates its 640x448 RGBA8 texture only while
+    // open and fails closed in RetailRequired or during boot movies.
+    [[nodiscard]] bool OpenMpLobby() noexcept;
+    void CloseMpLobby(bool stop_runner = true) noexcept;
+    [[nodiscard]] bool mp_lobby_open() const noexcept;
 
 private:
     friend struct detail::OmegaAppTestAccess;
@@ -1320,6 +1328,23 @@ private:
         runtime::RenderDrawList draw_list{};
     };
 
+    // Allocated only while the multiplayer lobby panel is open (0 startup GPU
+    // overhead). Owns menu state, optional live MpSessionRunner, and modal texture.
+    struct PcMpLobbyPanel final
+    {
+        multiplayer::MpMenuState menu{};
+        std::unique_ptr<multiplayer_net::MpSessionRunner> runner;
+        bool is_host = false;
+        bool local_ready = false;
+        std::uint16_t bound_port = 0U;
+        PcMpLobbyRegion hover = PcMpLobbyRegion::None;
+        std::string status{};
+        std::vector<std::byte> pixels;
+        runtime::RenderTextureHandle texture{};
+        runtime::RenderDrawList draw_list{};
+        bool dirty = true;
+    };
+
     // Heap-owned telemetry, canonical-viewer HUD scratch, briefing-room session,
     // and interactive-controls editor state. Indirection keeps FrameTimeTracker
     // and panel models out of OmegaApp value/expected stack storage; allocated
@@ -1333,6 +1358,7 @@ private:
         BriefingRoomSession briefing_room_session{};
         InteractiveControlsEditor controls_editor{};
         std::unique_ptr<PcControlsPanel> pc_controls;
+        std::unique_ptr<PcMpLobbyPanel> pc_mp_lobby;
         std::optional<std::filesystem::path> resolved_input_profile_path{};
         // Heap-owned per-frame packet scratch allocated once at startup so
         // RunLoop keeps the 60+ KB RenderFramePacket off the call stack while
@@ -1552,6 +1578,9 @@ private:
     void HandlePcMovieBrowser(PcControlsPanel& panel, const InputPumpResult& events);
     void HandlePcControls(const InputPumpResult& events);
     void ClosePcControls() noexcept;
+    [[nodiscard]] bool RefreshPcMpLobby();
+    void HandlePcMpLobby(const InputPumpResult& events);
+    void TickPcMpLobby(double dt_seconds);
     void ReleaseDiagnosticScenePresentation(
         std::unique_ptr<DiagnosticScenePresentation>& presentation) noexcept;
 
