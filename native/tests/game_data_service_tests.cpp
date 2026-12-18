@@ -1,6 +1,7 @@
 #include "omega/content/game_data_service.h"
 #include "omega/runtime/content_startup.h"
 #include "omega/runtime/content_startup_diagnostic.h"
+#include "omega/vfs/virtual_file_system.h"
 #include "pop_commands.h"
 
 #include <algorithm>
@@ -679,6 +680,18 @@ void CheckDecodeError(const std::expected<Value, omega::content::GameDataError>&
 {
     Check(!result && result.error().code == omega::content::GameDataErrorCode::DecodeFailed &&
               result.error().decode_error && result.error().decode_error->code == code,
+        message);
+}
+
+// Exact failure path: DecodeFailed + LimitExceeded and the specific decode detail message.
+template <typename Value>
+void CheckLimit(const std::expected<Value, omega::content::GameDataError>& result,
+    const std::string_view detail, const std::string_view message)
+{
+    Check(!result && result.error().code == omega::content::GameDataErrorCode::DecodeFailed &&
+              result.error().decode_error &&
+              result.error().decode_error->code == omega::asset::DecodeErrorCode::LimitExceeded &&
+              result.error().decode_error->message == detail,
         message);
 }
 
@@ -1627,10 +1640,12 @@ void RunLevelAudioCueTests(const std::int64_t nonce)
     const auto root = std::filesystem::temp_directory_path() /
         ("openomega-audio-cues-" + std::to_string(nonce));
     Check(MakeValidTree(root), "cue discovery synthetic tree is created");
-    const auto long_vag = [] {
+    // Long clips differ only by their ADPCM nibble byte, so each decodes to distinct samples while
+    // keeping identical sizes and item counts for the budget-boundary tests.
+    const auto long_vag_with = [](const std::uint8_t nibble_byte) {
         // Repeat the existing one-frame synthetic fixture, using the same
         // 48-byte header / 16-byte frame layout as vag_adpcm_decoder_tests.
-        const auto frame = MakeSyntheticVag(0x02U, 0x31U);
+        const auto frame = MakeSyntheticVag(0x02U, nibble_byte);
         auto bytes = frame;
         constexpr std::uint32_t frame_count = 355U;
         for (std::uint32_t i = 1U; i < frame_count; ++i)
@@ -1639,7 +1654,8 @@ void RunLevelAudioCueTests(const std::int64_t nonce)
         for (unsigned i = 0U; i < 4U; ++i)
             bytes[0x0CU + i] = static_cast<std::byte>(payload_bytes >> (24U - i * 8U));
         return bytes;
-    }();
+    };
+    const auto long_vag = long_vag_with(0x31U);
     const auto make_files = [&](const std::size_t count,
                                 const std::initializer_list<std::size_t> eligible) {
         std::vector<SyntheticIsoFile> files;
@@ -1651,7 +1667,7 @@ void RunLevelAudioCueTests(const std::int64_t nonce)
             files.push_back({.name = "A" + number + ".VAG",
                 .payload = is_short ? MakeSyntheticVag(static_cast<std::uint8_t>(i % 8U),
                                           static_cast<std::uint8_t>(0x11U + i % 64U))
-                                    : long_vag});
+                                    : long_vag_with(static_cast<std::uint8_t>(0x11U + i))});
         }
         return files;
     };
@@ -1684,7 +1700,7 @@ void RunLevelAudioCueTests(const std::int64_t nonce)
     install("MANY", make_files(20U, {0U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U}));
     auto preview_limit = make_files(70U, {});
     for (std::size_t i = 32U; i < preview_limit.size(); ++i)
-        preview_limit[i].payload = MakeSyntheticVag(0x02U, static_cast<std::uint8_t>(i));
+        preview_limit[i].payload = MakeSyntheticVag(0x02U, static_cast<std::uint8_t>(0x80U + i));
     install("PREVIEW", preview_limit);
     install("ONE", make_files(33U, {0U}));
 
@@ -1705,6 +1721,35 @@ void RunLevelAudioCueTests(const std::int64_t nonce)
     install("BEFORE", quiet);
     quiet.back().name = "Z_TAIL.VAG";
     install("GAP", quiet);
+
+    // A top-level archive of clips followed by a direct clip later in sort order.
+    const auto short_file = [](std::string name, const std::uint8_t flags,
+                               const std::uint8_t nibble_byte) {
+        return SyntheticIsoFile{.name = std::move(name),
+            .payload = MakeSyntheticVag(flags, nibble_byte)};
+    };
+    install("TOPCLIPS", {
+        {.name = "B_CLIPS.HOG", .payload = as_hog({short_file("A1.VAG", 0x00U, 0x51U),
+             short_file("A2.VAG", 0x01U, 0x52U), short_file("A3.VAG", 0x02U, 0x53U)})},
+        short_file("C_LATE.VAG", 0x03U, 0x54U)});
+    // A nested archive that sorts between two clips of its parent archive.
+    install("NESTMID", {{.name = "A_OUTER.HOG", .payload = as_hog({
+        short_file("A1000.VAG", 0x00U, 0x61U),
+        {.name = "M_INNER.HOG", .payload = as_hog({short_file("B1.VAG", 0x01U, 0x62U),
+             short_file("B2.VAG", 0x02U, 0x63U)})},
+        short_file("Z1000.VAG", 0x03U, 0x64U)})}});
+    // Index-mode limit fixtures. Every archive here has a 48-byte directory prefix.
+    const auto simple_hog = [&] {
+        return as_hog({short_file("A.VAG", 0x00U, 0x71U)});
+    };
+    const auto nested_hog = [&] {
+        return as_hog({{.name = "N.HOG", .payload = simple_hog()}});
+    };
+    install("HOGDIR1", {{.name = "A.HOG", .payload = simple_hog()}});
+    install("HOGNEST", {{.name = "A.HOG", .payload = nested_hog()}});
+    // Equal-length names keep the per-entry listing charge identical.
+    install("HOGSCR1", {{.name = "A.HOG", .payload = simple_hog()}});
+    install("HOGSCR2", {{.name = "A.HOG", .payload = nested_hog()}});
 
     auto corrupt = make_files(11U, {0U, 8U, 9U});
     corrupt.back().payload = Bytes("bad-vag");
@@ -1808,10 +1853,178 @@ void RunLevelAudioCueTests(const std::int64_t nonce)
             "cue discovery rejects invalid level codes");
         CheckError(service->LoadLevelAudioCues("ABSENT"), GameDataErrorCode::MissingRequiredFile,
             "cue discovery propagates missing-level errors");
+        // Indexing is independent of PCM validity. Only a selected entry
+        // is decoded, in the same order as the eager catalog.
+        for (const auto level : {"EMPTY", "MIXED", "MANY", "TOPPROBE", "NESTPROB", "GAP", "TOPCLIPS",
+                 "NESTMID", "NINE", "EXACT128"})
+        {
+            const auto catalog = service->LoadLevelAudioClips(level, 128U);
+            const auto index = service->IndexLevelAudio(level);
+            Check(catalog && index && !index->truncated() && index->size() == catalog->clips.size(),
+                "indexed audio matches complete direct and archived catalogs");
+            if (!catalog || !index || index->size() != catalog->clips.size())
+                continue;
+            // Clip identity must be observable: no two clips of a level decode identically,
+            // so a swap of any pair would fail the reverse comparison below.
+            for (std::size_t a = 0U; a < catalog->clips.size(); ++a)
+                for (std::size_t b = a + 1U; b < catalog->clips.size(); ++b)
+                    if (catalog->clips[a].pcm == catalog->clips[b].pcm)
+                        Check(false, "synthetic audio clips are pairwise distinct: " +
+                                         std::string(level));
+            if (std::string_view(level) == "TOPCLIPS" || std::string_view(level) == "NESTMID")
+                Check(index->size() == 4U, "mixed archive fixture indexes four clips");
+            for (std::size_t i = index->size(); i > 0U; --i)
+            {
+                auto selected = service->LoadIndexedLevelAudio(*index, i - 1U);
+                Check(selected && *selected == catalog->clips[i - 1U].pcm,
+                    "reverse selection matches eager samples and source frame flags");
+            }
+            CheckError(service->LoadIndexedLevelAudio(*index, index->size()),
+                GameDataErrorCode::InvalidConfiguration, "one-past-end selection is rejected");
+        }
+        auto prefix = service->IndexLevelAudio("NESTPROB", 9U);
+        auto exact = service->IndexLevelAudio("NESTPROB", 10U);
+        Check(prefix && prefix->size() == 9U && prefix->truncated() &&
+                  exact && exact->size() == 10U && !exact->truncated(),
+            "nested lookahead distinguishes a capped index from an exact fit");
+        auto partial = service->IndexLevelAudio("FAIL10");
+        Check(partial && partial->size() == 11U &&
+                  service->LoadIndexedLevelAudio(*partial, 9U).has_value(),
+            "a later malformed sound does not prevent earlier selections");
+        if (partial)
+            CheckError(service->LoadIndexedLevelAudio(*partial, 10U), GameDataErrorCode::DecodeFailed,
+                "malformed selected sound fails during decode");
+        CheckError(service->IndexLevelAudio("MIXED", 0U), GameDataErrorCode::InvalidConfiguration,
+            "zero index capacity rejected");
+        CheckError(service->IndexLevelAudio("MIXED", 513U), GameDataErrorCode::InvalidConfiguration,
+            "excess index capacity rejected");
+        auto other = GameDataService::Open({.root = root});
+        Check(other.has_value(), "second mount opens");
+        if (other && prefix)
+            CheckError(other->LoadIndexedLevelAudio(*prefix, 0U), GameDataErrorCode::ForeignService,
+                "a second mount of the same source cannot resolve an index");
         auto moved = std::move(*service);
+        if (prefix)
+        {
+            CheckError(service->LoadIndexedLevelAudio(*prefix, 0U), GameDataErrorCode::ForeignService,
+                "moved-from mount cannot resolve its previous index");
+            Check(moved.LoadIndexedLevelAudio(*prefix, 8U).has_value(),
+                "audio index follows the service implementation after a move");
+        }
         CheckError(service->LoadLevelAudioCues("NINE"), GameDataErrorCode::ForeignService,
             "moved-from service rejects cue discovery");
         compare(moved, "NINE", 9U, 0U, false, false, 9U);
+    }
+    {
+        auto config = omega::content::GameDataServiceConfig{.root = root};
+        config.decode_limits.maximum_input_bytes = long_vag.size();
+        auto one = GameDataService::Open(config);
+        Check(one.has_value(), "single sound budget opens");
+        if (one)
+        {
+            const auto index = one->IndexLevelAudio("NINE");
+            Check(index && index->size() == 9U && one->LoadIndexedLevelAudio(*index, 8U),
+                "only the chosen direct file consumes the clip read budget");
+        }
+        config.decode_limits.maximum_input_bytes = 19U;
+        auto tight = GameDataService::Open(config);
+        Check(tight.has_value(), "narrow directory budget opens");
+        if (tight)
+        {
+            CheckError(tight->IndexLevelAudio("NESTPROB"), GameDataErrorCode::DecodeFailed,
+                "archive preflight observes the directory input ceiling");
+            const auto index = tight->IndexLevelAudio("NINE");
+            Check(index.has_value(), "tight input budget still indexes direct files");
+            if (index)
+                CheckLimit(tight->LoadIndexedLevelAudio(*index, 0U),
+                    "selected clip exceeds the read limit",
+                    "an oversized selected member is rejected before allocation");
+        }
+    }
+    // Index-mode directory limits. Directory-prefix size is 48 bytes for every fixture:
+    // top-level cost = 20 (header preflight) + 20 (header read) + 48 (directory read) = 88,
+    // each nested archive adds the same 88 again (its own preflight + header + directory).
+    {
+        const auto open_limited = [&](const std::uint64_t input, const std::uint64_t scratch) {
+            auto config = omega::content::GameDataServiceConfig{.root = root};
+            config.decode_limits.maximum_input_bytes = input;
+            config.decode_limits.maximum_scratch_bytes = scratch;
+            return GameDataService::Open(std::move(config));
+        };
+        constexpr std::uint64_t default_scratch = 72ULL * 1024ULL * 1024ULL;
+        constexpr std::string_view read_budget = "audio directory exceeds the read budget";
+        constexpr std::string_view input_limit = "audio directory input limit";
+        const auto expect_index = [&](const std::string_view level, const std::uint64_t input,
+                                      const std::uint64_t scratch, const std::string_view detail,
+                                      const std::string_view label) {
+            auto limited = open_limited(input, scratch);
+            Check(limited.has_value(), "index limit fixture opens: " + std::string(label));
+            if (!limited)
+                return;
+            const auto result = limited->IndexLevelAudio(level);
+            if (detail.empty())
+                Check(result.has_value() && result->size() == 1U, label);
+            else
+                CheckLimit(result, detail, label);
+        };
+        // data_offset must fit in the remaining input once the 20-byte header is paid.
+        expect_index("HOGDIR1", 67U, default_scratch, read_budget,
+            "top-level data_offset beyond remaining input is rejected");
+        // Header and prefix pass the pre-check, then the directory read hits the ceiling.
+        expect_index("HOGDIR1", 68U, default_scratch, input_limit,
+            "top-level directory read at the input ceiling (lower bound) is limited");
+        expect_index("HOGDIR1", 87U, default_scratch, input_limit,
+            "top-level directory read one byte short of the ceiling is limited");
+        expect_index("HOGDIR1", 88U, default_scratch, {}, "top-level exact input fit indexes");
+        // Nested: 88 for the parent, then 20 preflight + 20 header + 48 directory.
+        expect_index("HOGNEST", 155U, default_scratch, read_budget,
+            "nested data_offset beyond remaining input is rejected");
+        expect_index("HOGNEST", 156U, default_scratch, input_limit,
+            "nested directory read at the input ceiling (lower bound) is limited");
+        expect_index("HOGNEST", 175U, default_scratch, input_limit,
+            "nested directory read one byte short of the ceiling is limited");
+        expect_index("HOGNEST", 176U, default_scratch, {}, "nested exact input fit indexes");
+
+        // Directory scratch: per-entry listing charge, then per-archive estimates.
+        const std::uint64_t listing = sizeof(omega::vfs::VfsFileEntry) +
+            std::string_view("GAMEDATA/HOGSCR1/A.HOG").size();
+        constexpr std::uint64_t huge_input = 72ULL * 1024ULL * 1024ULL;
+        expect_index("HOGSCR1", huge_input, listing - 1U, "audio listing exceeds scratch limit",
+            "listing charge one byte short of scratch is rejected");
+        expect_index("HOGSCR1", huge_input, 1U, "audio listing exceeds scratch limit",
+            "listing charge with minimal scratch is rejected");
+        // The archive estimate is 4 * data_offset + count * (entry bytes + 64); find the smallest
+        // scratch that admits one simple archive rather than hardcoding library struct sizes.
+        const auto admits = [&](const std::uint64_t scratch) {
+            auto limited = open_limited(huge_input, scratch);
+            return limited && limited->IndexLevelAudio("HOGSCR1").has_value();
+        };
+        std::uint64_t one_archive = 0U;
+        if (admits(listing + 4096U) && !admits(listing))
+        {
+            std::uint64_t low = listing;         // rejected
+            std::uint64_t high = listing + 4096U; // admitted
+            while (high - low > 1U)
+            {
+                const std::uint64_t mid = low + (high - low) / 2U;
+                (admits(mid) ? high : low) = mid;
+            }
+            one_archive = high;
+        }
+        Check(one_archive >= listing + 4U * 48U + 64U,
+            "per-archive scratch estimate is at least the 4x directory plus per-entry slack");
+        if (one_archive != 0U)
+        {
+            expect_index("HOGSCR1", huge_input, one_archive - 1U, read_budget,
+                "per-archive scratch estimate one byte short is rejected");
+            expect_index("HOGSCR1", huge_input, one_archive, {},
+                "per-archive scratch estimate exact fit indexes");
+            // Same listing size, but two archives: the second estimate must be charged cumulatively.
+            expect_index("HOGSCR2", huge_input, one_archive, read_budget,
+                "nested archive estimate is charged in addition to its parent's");
+            expect_index("HOGSCR2", huge_input, 2U * one_archive - listing, {},
+                "two archive estimates fit when scratch covers both");
+        }
     }
     for (const auto maximum : {8U, 9U})
     {
@@ -1840,6 +2053,8 @@ void RunLevelAudioCueTests(const std::int64_t nonce)
     // One directory item per loose file or HOG member, plus one item for
     // each PCM header and each frame. Probe charges cannot be counted twice.
     constexpr std::uint64_t long_items = 1U + 355U;
+    // long_vag_with keeps every long clip the same size as the shared long_vag fixture.
+    Check(long_vag_with(0x11U).size() == long_vag.size(), "long clip variants keep one size");
     constexpr std::uint64_t short_items = 1U + 1U;
     const auto item_boundary = [&](std::string_view level, std::uint64_t exact,
                                    std::uint32_t length, std::uint32_t eligible) {

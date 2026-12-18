@@ -1,0 +1,35 @@
+# Retail parity ledger
+
+Working ledger for the persistent parity goal (started 2026-12-17). Sources: the "Remaining
+gaps" lines in [03-Milestones.md](03-Milestones.md) and the Codex goal thread of 2026-12-17.
+Scope: the runtime loads and handles the owner's disc data. It never ships, recreates or copies
+retail assets (see [01-Clean-Room-Method.md](01-Clean-Room-Method.md)).
+
+Status values: `open`, `in-progress`, `done` (with commit), `blocked` (with reason).
+Every failure (build, test, review BLOCKING item, refused step) gets a row under Failures.
+
+## Gaps
+
+| ID | Milestone | Gap | Status | Evidence / commit |
+| --- | --- | --- | --- | --- |
+| P-01 | M4 audio | Indexed level audio: directory-only index plus single-clip decode (`IndexLevelAudio`, `LoadIndexedLevelAudio`) | done | Committed on `codex/native-compat` (commit message "Index level audio by directory and decode one selected clip"). Two reviews (production PASS; test BLOCKING fixed). Opt-in disc test `level_audio_index_disc_tests` (Debug, 2026-12-17): ISO and folder each `levels=18 total_clips=2398 mismatches=0 errors=0`; 17 levels match the eager catalog clip for clip; BELARUS2 eager hits the level-wide 72 MiB input budget by design, all 194 indexed clips decode and the 144-clip eager prefix matches exactly. `omega_core_tests` passes |
+| P-02 | M4 audio | Native range reader and viewer integration of indexed audio | open | |
+| P-03 | M3 scene | Evidence-backed retail coordinate, winding, lighting and visibility rules | open | |
+| P-04 | M3 scene | Shipping textured level wiring outside the diagnostic viewer | open | |
+| P-05 | M3 scene | PCSX2 frame parity for level scenes | open | |
+| P-06 | M4 actors | SKM mesh and SKA animation decode to replace the placeholder player proxy | open | 2,759 containers recognized structurally; no playback |
+| P-07 | M4 actors | Shipping actor, audio and input-profile composition (non-diagnostic) | open | |
+| P-08 | M4 actors | Retail actor, camera, AI, combat and audio behavior parity | open | |
+| P-09 | M5 mission | Wire `InventoryLoadout` into shipping gameplay outside `--3d-sandbox` | open | |
+| P-10 | M5 mission | Retail mission script behavior and checkpoint golden parity | open | |
+| P-11 | M6 campaign | Shipping multi-level campaign flow and save/progression equivalence | open | |
+| P-12 | M7 online | Multiplayer UI/lobby flow and a lawful replacement protocol | open | |
+| P-13 | M8 ship | Accessibility, clean-machine release verification | open | |
+| P-14 | M8 ship | PC controls parity: full key and controller remapping ([PC-Controls.md](PC-Controls.md)) | open | |
+
+## Failures
+
+| Date | Item | What failed | Status |
+| --- | --- | --- | --- |
+| 2026-12-17 | P-01 | Codex turn stopped on the OpenAI usage limit before the disc comparison ran | handed to Claude session; open |
+| 2026-12-17 | suite | Debug `omega_app_preview_options_smoke` fails 5 checks (title Options navigation, Enter/Escape/F2), alone and under load; `omega_core_tests` passes with the P-01 diff | diagnosed: not a code regression. The test's visible SDL window takes real OS mouse motion, which hover-selects button 0 (`omega_app.cpp` hover on idle frames, since c956fe0). Passes with a still cursor, fails 5/5 checks with the cursor nudged. Fix queued on its own branch: disable OS pointer/focus events around keyboard-only scenarios in `omega_app_retail_presentation_smoke.cpp`; check sibling windowed smokes |

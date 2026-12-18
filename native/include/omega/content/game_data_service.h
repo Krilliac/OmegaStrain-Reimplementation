@@ -113,6 +113,28 @@ struct LevelAudioCatalogIR
     [[nodiscard]] bool operator==(const LevelAudioCatalogIR&) const = default;
 };
 
+// Ordered, immutable references to one mounted level. No encoded data,
+// decoder state or PCM is retained. Only the owning service can resolve them.
+class LevelAudioIndex final
+{
+public:
+    [[nodiscard]] std::size_t size() const noexcept { return clips_.size(); }
+    [[nodiscard]] bool truncated() const noexcept { return truncated_; }
+
+private:
+    friend class GameDataService;
+    struct Clip
+    {
+        std::string path;
+        std::uint64_t offset;
+        std::uint64_t bytes;
+        std::uint32_t depth;
+    };
+    std::weak_ptr<const void> source_;
+    std::vector<Clip> clips_;
+    bool truncated_ = false;
+};
+
 // Owned viewer candidates. Examined/eligible/truncated describe only the last
 // successful window. Decoded also includes successful decodes in a later
 // window that failed. The two totals never count a clip twice.
@@ -324,12 +346,21 @@ public:
     [[nodiscard]] std::expected<LevelAudioCues, GameDataError> LoadLevelAudioPreviews(
         std::string_view level_code) const;
 
+    // [any worker after Open; reentrant] Directory-only discovery. A later
+    // read checks the mount and ordinal and decodes only the chosen range.
+    // Malformed clip payloads fail at selection, not at index creation.
+    [[nodiscard]] std::expected<LevelAudioIndex, GameDataError> IndexLevelAudio(
+        std::string_view level_code, std::size_t max_clips = kHardMaximumLevelAudioClips) const;
+    [[nodiscard]] std::expected<asset::MonoPcm16IR, GameDataError> LoadIndexedLevelAudio(
+        const LevelAudioIndex& index, std::size_t ordinal) const;
+
 private:
     struct CueSearch;
     [[nodiscard]] std::expected<LevelAudioCues, GameDataError> DiscoverLevelAudio(
         std::string_view level_code, bool previews) const;
     [[nodiscard]] std::expected<LevelAudioCatalogIR, GameDataError> ScanLevelAudio(
-        std::string_view level_code, std::size_t max_clips, CueSearch* search) const;
+        std::string_view level_code, std::size_t max_clips, CueSearch* search,
+        LevelAudioIndex* index = nullptr) const;
 
     // Opaque non-owning source identity. It follows the service implementation across moves but
     // cannot keep the service or its VFS alive.
