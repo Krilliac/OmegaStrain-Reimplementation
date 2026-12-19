@@ -13145,7 +13145,8 @@ std::expected<void, std::string> OmegaApp::PrepareRunStart(
          (telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::DebriefFailed &&
              textured_level_scene_active()) ||
          ((telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::HudDynamic ||
-              telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::HudGadget) &&
+              telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::HudGadget ||
+              telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::HudCaptions) &&
              textured_level_scene_active()) ||
          ((telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::Pause ||
               telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::Controls ||
@@ -15184,11 +15185,30 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             PushAccessibilityCaption(runtime::SubtitlePriority::Action,
                                 "ITEM", "SUPPLY ACQUIRED");
                         }
+                        bool stage_transition_advanced = false;
                         if (world_result.objective_advanced)
                         {
+                            stage_transition_advanced = true;
                             objective_banner_remaining_seconds_ = 3.5F;
+                            const std::size_t total_obj = std::max<std::size_t>(
+                                1U, rt.mission_world->total_objective_count());
+                            const std::size_t stage_num = std::min<std::size_t>(
+                                rt.mission_world->completed_objective_count() + 1U, total_obj);
+                            const std::string_view stage_label =
+                                rt.mission_world->active_objective_stage_label();
+                            std::string stage_caption;
+                            if (!stage_label.empty())
+                            {
+                                stage_caption = "STAGE " + std::to_string(stage_num) + "/" +
+                                                std::to_string(total_obj) + ": ";
+                                stage_caption.append(stage_label);
+                            }
+                            else
+                            {
+                                stage_caption = "OBJECTIVE UPDATED";
+                            }
                             PushAccessibilityCaption(runtime::SubtitlePriority::Objective,
-                                "OBJ", "OBJECTIVE UPDATED");
+                                "OBJ", stage_caption, 3200U);
                         }
                         if (world_result.mission_just_completed)
                         {
@@ -15198,6 +15218,32 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 "OBJ", "MISSION COMPLETE");
                             static_cast<void>(CompleteCurrentNonSandboxMission(
                                 world_result.active_checkpoint_mask));
+                        }
+                        if (stage_transition_advanced &&
+                            rt.next_subtitle_index < rt.level_subtitles.size())
+                        {
+                            const retail::SubCueIR& upcoming =
+                                rt.level_subtitles[rt.next_subtitle_index];
+                            if (upcoming.start_ms <= rt.session.mission_elapsed_ms + 4000U ||
+                                rt.next_subtitle_index == 0U)
+                            {
+                                ++rt.next_subtitle_index;
+                                if (!upcoming.text.empty())
+                                {
+                                    const std::uint32_t raw_dur =
+                                        upcoming.end_ms > upcoming.start_ms
+                                            ? (upcoming.end_ms - upcoming.start_ms)
+                                            : 3000U;
+                                    const std::uint32_t dur_ms = std::clamp(
+                                        raw_dur + 3200U, 4500U,
+                                        runtime::SubtitleQueue::kMaxDurationMs);
+                                    PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                        upcoming.speaker_tag.empty()
+                                            ? std::string_view{"COMM"}
+                                            : std::string_view{upcoming.speaker_tag},
+                                        upcoming.text, dur_ms);
+                                }
+                            }
                         }
                     }
                     else
@@ -16153,7 +16199,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     static_cast<void>(OpenMpLobby());
                 }
                 else if ((pmode == IpcaPreviewViewMode::HudDynamic ||
-                          pmode == IpcaPreviewViewMode::HudGadget) &&
+                          pmode == IpcaPreviewViewMode::HudGadget ||
+                          pmode == IpcaPreviewViewMode::HudCaptions) &&
                          textured_level_scene_active() &&
                          diagnostic_scene_presentation_->tactical_runtime != nullptr)
                 {
@@ -16185,6 +16232,32 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         rt_dyn.player_aiming = true;
                         objective_banner_remaining_seconds_ = 4.0F;
                         RefreshEnhancedTacticalHud();
+                    }
+                    else if (pmode == IpcaPreviewViewMode::HudCaptions && !rt_dyn.hud_captions_preview_seeded)
+                    {
+                        rt_dyn.hud_captions_preview_seeded = true;
+                        accessibility_settings_.audio_cue_captions = true;
+                        flashlight_enabled_ = true;
+                        rt_dyn.player_aiming = true;
+                        objective_banner_remaining_seconds_ = 4.0F;
+                        if (!rt_dyn.level_subtitles.empty() && !rt_dyn.level_subtitles[0U].text.empty())
+                        {
+                            const retail::SubCueIR& first_cue = rt_dyn.level_subtitles[0U];
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                first_cue.speaker_tag.empty()
+                                    ? std::string_view{"COMM"}
+                                    : std::string_view{first_cue.speaker_tag},
+                                first_cue.text, 6500U);
+                        }
+                        else
+                        {
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "COMM", "PERIMETER BREACHED - PROCEED TO TARGET", 6500U);
+                        }
+                        PushAccessibilityCaption(runtime::SubtitlePriority::Objective,
+                            "OBJ", "STAGE 2/4: NEUTRALIZE", 3200U);
+                        RefreshEnhancedTacticalHud();
+                        RefreshCaptionStrip();
                     }
                 }
             }
@@ -25488,6 +25561,13 @@ std::expected<void, std::string> OmegaApp::RestoreNonSandboxCheckpoint()
     }
     ++rt.checkpoint_restores;
     rt.mission_debrief_open = rt.session.mission_completed;
+    rt.next_subtitle_index = 0U;
+    while (rt.next_subtitle_index < rt.level_subtitles.size() &&
+           rt.level_subtitles[rt.next_subtitle_index].start_ms <=
+               rt.session.mission_elapsed_ms)
+    {
+        ++rt.next_subtitle_index;
+    }
     RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
     PushAccessibilityCaption(runtime::SubtitlePriority::Action,
         "SYSTEM", "CHECKPOINT LOADED");
@@ -27011,8 +27091,13 @@ void OmegaApp::RefreshCaptionStrip() noexcept
 
         // Compose active base DiagnosticPlay overlay commands + bottom-center caption strip.
         std::vector<runtime::RenderTextureBlitCommand> commands;
-        if (diagnostic_scene_presentation_ &&
-            !diagnostic_scene_presentation_->draw_list.empty())
+        if (enhanced_hud_active())
+        {
+            const auto base_cmds = state.enhanced_hud->draw_list.commands();
+            commands.assign(base_cmds.begin(), base_cmds.end());
+        }
+        else if (diagnostic_scene_presentation_ &&
+                 !diagnostic_scene_presentation_->draw_list.empty())
         {
             const auto base_cmds = diagnostic_scene_presentation_->overlay_draw_list.commands();
             commands.assign(base_cmds.begin(), base_cmds.end());
@@ -27043,13 +27128,14 @@ void OmegaApp::RefreshCaptionStrip() noexcept
                 .bottom = runtime::kNormalizedRenderExtent,
             },
             .destination = {
-                .left = 8192U,
+                .left = 15360U,
                 .top = caption_top,
-                .right = 57344U,
+                .right = 50176U,
                 .bottom = kCaptionBottom,
             },
             .fit_mode = runtime::RenderTextureFitMode::Stretch,
             .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+            .alpha_blend = true,
         });
         if (auto created_list = runtime::RenderDrawList::Create(commands))
         {
@@ -28525,6 +28611,13 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
         rt.session_checkpoint = std::move(restored_snap);
         ++rt.checkpoint_restores;
         rt.mission_debrief_open = rt.session.mission_completed;
+        rt.next_subtitle_index = 0U;
+        while (rt.next_subtitle_index < rt.level_subtitles.size() &&
+               rt.level_subtitles[rt.next_subtitle_index].start_ms <=
+                   rt.session.mission_elapsed_ms)
+        {
+            ++rt.next_subtitle_index;
+        }
         RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
         static_cast<void>(ApplyTexturedLevelSceneCamera(diagnostic_scene_presentation_->camera));
         PushAccessibilityCaption(runtime::SubtitlePriority::Action,
@@ -30958,7 +31051,7 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
         mode == IpcaPreviewViewMode::DebriefFailed || mode == IpcaPreviewViewMode::Pause ||
         mode == IpcaPreviewViewMode::Controls || mode == IpcaPreviewViewMode::SaveSlots ||
         mode == IpcaPreviewViewMode::MpLobby || mode == IpcaPreviewViewMode::HudDynamic ||
-        mode == IpcaPreviewViewMode::HudGadget)
+        mode == IpcaPreviewViewMode::HudGadget || mode == IpcaPreviewViewMode::HudCaptions)
     {
         ReleaseIpcaPreviewPanel();
         return false;
@@ -32422,7 +32515,8 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     };
                 }
             }
-            if (rt.hud_dynamic_preview_seeded || rt.hud_gadget_preview_seeded)
+            if (rt.hud_dynamic_preview_seeded || rt.hud_gadget_preview_seeded ||
+                rt.hud_captions_preview_seeded)
             {
                 data.aiming = true;
                 if (!data.has_objective_target)

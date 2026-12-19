@@ -640,6 +640,7 @@ public:
         MpLobby,
         HudDynamic,
         HudGadget,
+        HudCaptions,
     };
     [[nodiscard]] static constexpr IpcaPreviewViewMode ParseIpcaPreviewViewSpec(
         std::string_view spec) noexcept
@@ -687,6 +688,8 @@ public:
             return IpcaPreviewViewMode::HudDynamic;
         if (eq_ci(spec, "hud_gadget") || eq_ci(spec, "hud-gadget"))
             return IpcaPreviewViewMode::HudGadget;
+        if (eq_ci(spec, "hud_captions") || eq_ci(spec, "hud-captions"))
+            return IpcaPreviewViewMode::HudCaptions;
         return IpcaPreviewViewMode::None;
     }
     [[nodiscard]] bool ipca_preview_panel_active() const noexcept;
@@ -1729,6 +1732,7 @@ private:
             gameplay::DebriefTab debrief_tab = gameplay::DebriefTab::Completed;
             bool hud_dynamic_preview_seeded = false;
             bool hud_gadget_preview_seeded = false;
+            bool hud_captions_preview_seeded = false;
             // Timed .SUB cues for this level fed into SubtitleQueue as mission clock advances.
             std::vector<retail::SubCueIR> level_subtitles{};
             std::size_t next_subtitle_index = 0U;

@@ -1183,6 +1183,46 @@ struct OmegaAppTestAccess final
     {
         return app.ActiveProfileIsConfirmed();
     }
+
+    static void SeedNonSandboxLevelSubtitlesForTest(
+        OmegaApp& app, std::vector<retail::SubCueIR> cues)
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return;
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        rt.level_subtitles = std::move(cues);
+        rt.next_subtitle_index = 0U;
+    }
+
+    [[nodiscard]] static bool MoveNonSandboxPlayerToActiveObjective(
+        OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        if (rt.mission_world == nullptr)
+            return false;
+        const auto pos = rt.mission_world->active_objective_target();
+        if (!pos.has_value())
+            return false;
+        rt.session.character.position.x = pos->x;
+        rt.session.character.position.y = pos->y;
+        rt.session.character.position.z = pos->z;
+        return true;
+    }
+
+    [[nodiscard]] static float NonSandboxObjectiveBannerRemainingSeconds(
+        const OmegaApp& app) noexcept
+    {
+        return app.objective_banner_remaining_seconds_;
+    }
+
+    static void SetAudioCueCaptionsLiveForTest(OmegaApp& app, const bool enabled) noexcept
+    {
+        omega::runtime::AccessibilitySettings next = app.accessibility_settings_;
+        next.audio_cue_captions = enabled;
+        app.ApplyAccessibilitySettingsLive(next);
+    }
 };
 } // namespace omega::app::detail
 
@@ -10699,6 +10739,182 @@ void TestWave37HudTargetLockGadgetClearedRingAndNpcWeapons(
         }
     }
 }
+
+void TestWave38StageSubtitlesAndAudioCueCaptions(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    using omega::app::OmegaApp;
+    Check(OmegaApp::ParseIpcaPreviewViewSpec("hud_captions") ==
+              OmegaApp::IpcaPreviewViewMode::HudCaptions &&
+              OmegaApp::ParseIpcaPreviewViewSpec("hud-captions") ==
+                  OmegaApp::IpcaPreviewViewMode::HudCaptions,
+        "Wave 38 ParseIpcaPreviewViewSpec parses hud_captions and hud-captions");
+
+    const std::filesystem::path root = work_dir / "wave37_yemen1_root";
+
+    // 1. Live stage-transition Objective caption preempts Action .SUB dialogue cues,
+    //    queues upcoming briefing .SUB cue right behind it, and disabling audio_cue_captions
+    //    clears subtitle_queue and releases the caption_strip GPU texture with 0 leaks.
+    {
+        omega::runtime::RuntimeSettings cap_settings = settings;
+        cap_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        cap_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        cap_settings.accessibility.audio_cue_captions = true;
+
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "YEMEN1";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(), "Wave 38 YEMEN1 content starts cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateNonSandbox(
+                std::move(*cfg), cap_settings, std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                {}, std::nullopt, std::nullopt);
+            Check(created.has_value(), "Wave 38 non-sandbox app creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+                    "Wave 38 enters DiagnosticPlay cleanly");
+
+                // Seed 2 synthetic .SUB cues: cue 0 fires immediately (0ms), cue 1 is upcoming (2000ms).
+                Access::SeedNonSandboxLevelSubtitlesForTest(app, {
+                    omega::retail::SubCueIR{
+                        .start_ms = 0U,
+                        .end_ms = 4000U,
+                        .speaker_tag = "COMM",
+                        .text = "BREACH OUTER GATE",
+                    },
+                    omega::retail::SubCueIR{
+                        .start_ms = 2000U,
+                        .end_ms = 6000U,
+                        .speaker_tag = "HQ",
+                        .text = "NEUTRALIZE HOSTILE SQUAD",
+                    },
+                });
+
+                const auto step_one = [&]() {
+                    Access::SetNextRunElapsedOverride(app, cap_settings.frame.simulation_step);
+                    return app.Run(1).has_value();
+                };
+
+                Check(step_one() &&
+                          Access::HasCaptionStripTexture(app) &&
+                          Access::CaptionStripLastLine(app) == "[COMM] BREACH OUTER GATE",
+                    "Wave 38 timed .SUB cue 0 renders on caption strip at Action priority");
+
+                // Move player into active BREACH objective zone -> objective_advanced triggers!
+                Check(Access::MoveNonSandboxPlayerToActiveObjective(app) && step_one(),
+                    "Wave 38 steps player into active BREACH objective trigger");
+                Check(Access::NonSandboxObjectiveBannerRemainingSeconds(app) > 3.0F &&
+                          Access::CaptionStripLastLine(app).find("[OBJ] STAGE ") == 0U,
+                    "Wave 38 stage advance activates objective banner and preempts Action .SUB with Objective stage caption");
+
+                // After 3300ms Objective TTL expires, upcoming .SUB cue 1 surfaces cleanly!
+                Access::AdvanceSubtitlesAndRefresh(app, 3300U);
+                Check(Access::HasCaptionStripTexture(app) &&
+                          Access::CaptionStripLastLine(app) == "[HQ] NEUTRALIZE HOSTILE SQUAD",
+                    "Wave 38 after Objective stage caption expires, queued briefing .SUB cue displays smoothly");
+
+                // Verify caption overlay composes Enhanced HUD + safe bottom-center channel (no Radar/Weapon overlap).
+                const auto& ov_cmds = Access::ActiveOverlayDrawList(app).commands();
+                Check(ov_cmds.size() == 2U &&
+                          ov_cmds[1U].destination.left == 15360U &&
+                          ov_cmds[1U].destination.right == 50176U &&
+                          ov_cmds[1U].alpha_blend,
+                    "Wave 38 caption overlay preserves Enhanced HUD and uses safe bottom-center channel");
+
+                // Disabling audio_cue_captions clears queue and releases caption_strip GPU texture with 0 leaks!
+                const std::size_t tex_with_caption =
+                    Access::HostGpuSnapshot(app).textures.resident_slots;
+                Access::SetAudioCueCaptionsLiveForTest(app, false);
+                Check(!Access::HasCaptionStripTexture(app) &&
+                          Access::CaptionStripLastLine(app).empty() &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots + 1U ==
+                              tex_with_caption,
+                    "Wave 38 disabling audio_cue_captions clears subtitle_queue and frees caption GPU texture (0 leaks)");
+
+                Access::ReleaseDiagnosticScene(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Wave 38 non-sandbox teardown leaves 0 GPU mesh leaks");
+            }
+        }
+    }
+
+    // 2. OPENOMEGA_PREVIEW_IPCA_VIEW=hud_captions:
+    //    DeveloperDiagnostics renders Enhanced HUD + bottom-center stage caption cleanly;
+    //    RetailRequired remains strictly fail-closed.
+    {
+        omega::runtime::RuntimeSettings prev_settings = settings;
+        prev_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        prev_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+
+        // 2a. DeveloperDiagnostics
+        {
+            const ScopedProcessEnvVar env_guard("OPENOMEGA_PREVIEW_IPCA_VIEW", "hud_captions");
+            omega::runtime::LaunchOptions opts{};
+            opts.data_root = root;
+            opts.level_code = "YEMEN1";
+            auto started = omega::runtime::StartContent(opts);
+            auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+            Check(started.has_value() && cfg.has_value(), "Wave 38 hud_captions content starts cleanly");
+            if (started && cfg)
+            {
+                auto created = Access::CreateNonSandbox(
+                    std::move(*cfg), prev_settings, std::move(*started), false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    {}, std::nullopt, std::nullopt);
+                Check(created.has_value(), "Wave 38 hud_captions DevDiag app creates cleanly");
+                if (created)
+                {
+                    auto app = std::move(*created);
+                    Access::InstallRetailBundleForTest(app,
+                        omega::content::FrontEndScreenKey::Title,
+                        MakeSyntheticVanillaFontTitleBundle());
+                    Check(app.Run(3).has_value() &&
+                              Access::HasCaptionStripTexture(app) &&
+                              Access::CaptionStripLastLine(app) == "[OBJ] STAGE 2/4: NEUTRALIZE" &&
+                              Access::ActiveOverlayDrawList(app).commands().size() == 2U,
+                        "Wave 38 DevDiag hud_captions renders Enhanced HUD + Objective stage caption strip");
+                    Access::ReleaseDiagnosticScene(app);
+                    Check(!Access::HasCaptionStripTexture(app) &&
+                              Access::HostMeshSnapshot(app).resident_slots == 0U,
+                        "Wave 38 hud_captions teardown releases caption & mesh slots with 0 leaks");
+                }
+            }
+        }
+
+        // 2b. RetailRequired fail-closed
+        {
+            const ScopedProcessEnvVar env_guard("OPENOMEGA_PREVIEW_IPCA_VIEW", "hud_captions");
+            omega::runtime::LaunchOptions opts{};
+            opts.data_root = root;
+            opts.level_code = "YEMEN1";
+            auto started = omega::runtime::StartContent(opts);
+            auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+            if (started && cfg)
+            {
+                auto created = Access::CreateNonSandbox(
+                    std::move(*cfg), prev_settings, std::move(*started), false,
+                    omega::runtime::FrontEndPresentationMode::RetailRequired,
+                    {}, std::nullopt, std::nullopt);
+                Check(created.has_value(), "Wave 38 RetailRequired app creates cleanly with hud_captions env");
+                if (created)
+                {
+                    auto app = std::move(*created);
+                    Check(!app.ipca_preview_panel_active() &&
+                              !Access::HasCaptionStripTexture(app) &&
+                              Access::CaptionStripLastLine(app).empty(),
+                        "Wave 38 RetailRequired ignores OPENOMEGA_PREVIEW_IPCA_VIEW=hud_captions (fail-closed)");
+                }
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -10748,6 +10964,7 @@ int main()
         TestWave33VanillaDiscVsCustomIpcaUiSwitch(settings, work_dir);
         TestWave36CommandCenterModalsDebriefAndCombatWiring(settings, work_dir);
         TestWave37HudTargetLockGadgetClearedRingAndNpcWeapons(settings, work_dir);
+        TestWave38StageSubtitlesAndAudioCueCaptions(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }
