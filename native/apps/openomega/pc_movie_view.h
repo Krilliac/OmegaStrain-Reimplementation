@@ -2,6 +2,7 @@
 
 #include "ipca_ui_theme.h"
 #include "pc_controls_view.h"
+#include "vanilla_fnt_text_renderer.h"
 
 #include <algorithm>
 #include <array>
@@ -86,7 +87,8 @@ template <class Glyph>
 void RasterizePcMovies(const std::span<std::byte> pixels,
     const std::span<const PcMovieRow> rows, const std::size_t total,
     const std::size_t selected, const std::string_view status, Glyph glyph,
-    const bool pad_enabled, const PcMovieHit hover = {}, const bool truncated = false) noexcept
+    const bool pad_enabled, const PcMovieHit hover = {}, const bool truncated = false,
+    const VanillaDiscPanelStyle& vanilla_style = {}) noexcept
 {
     using namespace pc_controls_detail;
     using namespace pc_movie_detail;
@@ -96,13 +98,224 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
     if (!s.valid())
         return;
 
-    const IpcaPalette p = IpcaPalette::Make(false);
     const auto count = std::min(total, std::size_t{512U});
     const auto active = count == 0U ? 0U : std::min(selected, count - 1U);
     const auto page = active / kPcMoviePageSize;
     const auto pages = count == 0U ? 1U : (count + kPcMoviePageSize - 1U) / kPcMoviePageSize;
     const auto visible = std::min({rows.size(), kPcMoviePageSize,
         count - page * kPcMoviePageSize});
+
+    if (vanilla_style.vanilla_disc_style)
+    {
+        vanilla_fnt_detail::DrawPs2DiscModalBackdropRgba8(s, vanilla_style.disc_backdrop_rgba8,
+            vanilla_style.disc_backdrop_width, vanilla_style.disc_backdrop_height, 255U, false);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, 626.0F, 5.5F);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 70.5F);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 372.0F);
+
+        const Rgba8 ps2_white{238U, 246U, 255U, 255U};
+        const Rgba8 ps2_ice{148U, 214U, 252U, 255U};
+        const Rgba8 ps2_silver{186U, 212U, 232U, 244U};
+        const Rgba8 ps2_muted{128U, 162U, 192U, 232U};
+        const Rgba8 ps2_gold{248U, 214U, 96U, 255U};
+        const Rgba8 ps2_glow{54U, 152U, 238U, 108U};
+        const Rgba8 ps2_hairline{122U, 160U, 194U, 96U};
+
+        const auto draw_vbtn = [&](const Rect rect, const PcMovieRegion region,
+                                   const std::string_view label, const Rgba8 fg,
+                                   const bool enabled) {
+            const bool hov = enabled && hover.region == region;
+            FillRoundedRectAa(s, static_cast<float>(rect.x), static_cast<float>(rect.y),
+                static_cast<float>(rect.width), static_cast<float>(rect.height), 2.0F,
+                hov ? Rgba8{18U, 52U, 86U, 235U} : Rgba8{7U, 20U, 34U, 224U},
+                hov ? ps2_ice : (enabled ? Rgba8{120U, 162U, 198U, 220U} : Rgba8{66U, 88U, 110U, 180U}),
+                hov ? 1.4F : 1.0F);
+            const float max_w = static_cast<float>(rect.width) - 10.0F;
+            const float tw = std::min(max_w,
+                MeasureVanillaBitmapTextWidth(vanilla_style.vanilla_font, label, 9.2F, 1.0F));
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, label,
+                static_cast<float>(rect.x) + (static_cast<float>(rect.width) - tw) * 0.5F,
+                static_cast<float>(rect.y) + (static_cast<float>(rect.height) - 9.2F) * 0.5F,
+                9.2F, enabled ? fg : ps2_muted, true, {0U, 0U, 0U, 0U}, max_w);
+        };
+
+        TraceGlyphText("OPENOMEGA  /  MOUNTED MEDIA", 40U, glyph);
+        DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "IPCA MEDIA // MOUNTED ARCHIVE",
+            28.0F, 17.5F, 8.6F, ps2_ice, true, {0U, 0U, 0U, 0U}, 380.0F);
+        TraceGlyphText("MOVIES", 20U, glyph);
+        DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "MOVIES",
+            28.0F, 34.0F, 14.5F, ps2_white, true, ps2_glow, 360.0F);
+
+        const std::string_view back_text = pad_enabled ? "EAST/ESC BACK" : "ESC  BACK";
+        TraceGlyphText(back_text, 14U, glyph);
+        draw_vbtn(kBack, PcMovieRegion::Back, back_text, ps2_white, true);
+
+        TraceGlyphText("NO.", 3U, glyph);
+        TraceGlyphText("DISPLAY NAME", 16U, glyph);
+        TraceGlyphText("SIZE", 6U, glyph);
+        DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "NO.",
+            34.0F, 84.0F, 8.4F, ps2_ice, true, {0U, 0U, 0U, 0U}, 40.0F);
+        DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "DISPLAY NAME",
+            80.0F, 84.0F, 8.4F, ps2_ice, true, {0U, 0U, 0U, 0U}, 200.0F);
+        DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "SIZE",
+            548.0F, 84.0F, 8.4F, ps2_ice, true, {0U, 0U, 0U, 0U}, 64.0F);
+
+        for (std::size_t row = 0U; row < visible; ++row)
+        {
+            const auto rect = MovieRow(row);
+            const bool focused = page * kPcMoviePageSize + row == active;
+            const bool hovered = hover.region == PcMovieRegion::Row && hover.row == row;
+            if (focused)
+            {
+                vanilla_fnt_detail::DrawPs2SelectionBrackets(s,
+                    static_cast<float>(rect.x) + 8.0F, static_cast<float>(rect.y) + 6.0F,
+                    static_cast<float>(rect.width) - 16.0F, 11.5F);
+            }
+            else
+            {
+                DrawLineAa(s, static_cast<float>(rect.x),
+                    static_cast<float>(rect.y + rect.height),
+                    static_cast<float>(rect.x + rect.width),
+                    static_cast<float>(rect.y + rect.height), 0.7F, ps2_hairline);
+            }
+            FillRectBlend(s, static_cast<int>(rect.x), static_cast<int>(rect.y),
+                3, static_cast<int>(rect.height),
+                focused ? ps2_ice : (hovered ? Rgba8{74U, 154U, 224U, 255U} : Rgba8{52U, 88U, 122U, 255U}));
+
+            std::array<char, 20U> num_buf{};
+            const auto ord_sv = FormatU64(page * kPcMoviePageSize + row + 1U, num_buf);
+            TraceGlyphText(ord_sv, ord_sv.size(), glyph);
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, ord_sv,
+                34.0F, static_cast<float>(rect.y) + 7.5F, 9.2F,
+                focused ? ps2_gold : ps2_muted, true, {0U, 0U, 0U, 0U}, 40.0F);
+
+            const std::string_view label =
+                rows[row].label.empty() ? std::string_view{"UNTITLED"} : rows[row].label;
+            const std::size_t limit = label.size() <= 37U ? 37U : 74U;
+            const std::size_t prefix = label.size() > limit ? (limit - 3U) : limit;
+            TraceGlyphText(label, prefix, glyph);
+            if (label.size() > limit)
+                TraceGlyphText("...", 3U, glyph);
+            StackText shown_label;
+            shown_label.Append(label.substr(0U, prefix));
+            if (label.size() > limit)
+                shown_label.Append("...");
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, shown_label.View(),
+                80.0F, static_cast<float>(rect.y) + 7.2F, 9.5F,
+                focused ? ps2_gold : (hovered ? ps2_white : ps2_silver), true,
+                focused ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, 452.0F);
+
+            auto size = rows[row].byte_size;
+            constexpr std::array<std::string_view, 7U> units{"B", "KB", "MB", "GB", "TB", "PB", "EB"};
+            std::size_t unit = 0U;
+            while (size >= 1024U && unit + 1U < units.size())
+            {
+                size /= 1024U;
+                ++unit;
+            }
+            std::array<char, 20U> size_buf{};
+            const auto size_sv = FormatU64(size, size_buf);
+            TraceGlyphText(size_sv, size_sv.size(), glyph);
+            TraceGlyphText(units[unit], 2U, glyph);
+            StackText size_lbl;
+            size_lbl.Append(size_sv);
+            size_lbl.AppendChar(' ');
+            size_lbl.Append(units[unit]);
+            const float sz_w = std::min(68.0F,
+                MeasureVanillaBitmapTextWidth(vanilla_style.vanilla_font, size_lbl.View(), 8.6F, 1.0F));
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, size_lbl.View(),
+                std::max(538.0F, 606.0F - sz_w), static_cast<float>(rect.y) + 7.5F,
+                8.6F, focused ? ps2_ice : ps2_muted, true, {0U, 0U, 0U, 0U}, 68.0F);
+        }
+
+        if (visible == 0U)
+        {
+            TraceGlyphText("NO MOUNTED MOVIES", 28U, glyph);
+            TraceGlyphText("RETURN TO CONTROLS WITH BACK", 44U, glyph);
+            const float tw1 = std::min(460.0F,
+                MeasureVanillaBitmapTextWidth(vanilla_style.vanilla_font, "NO MOUNTED MOVIES", 12.0F, 1.0F));
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "NO MOUNTED MOVIES",
+                320.0F - tw1 * 0.5F, 182.0F, 12.0F, ps2_white, true, ps2_glow, 460.0F);
+            const float tw2 = std::min(460.0F,
+                MeasureVanillaBitmapTextWidth(vanilla_style.vanilla_font, "RETURN TO CONTROLS WITH BACK", 8.8F, 1.0F));
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "RETURN TO CONTROLS WITH BACK",
+                320.0F - tw2 * 0.5F, 208.0F, 8.8F, ps2_muted, true, {0U, 0U, 0U, 0U}, 460.0F);
+        }
+
+        const bool has_prev = page > 0U;
+        const bool has_next = page + 1U < pages;
+        const bool playable = visible > active % kPcMoviePageSize;
+        TraceGlyphText("< PREVIOUS", 16U, glyph);
+        TraceGlyphText("NEXT >", 12U, glyph);
+        draw_vbtn(kPrevious, PcMovieRegion::PreviousPage, "< PREVIOUS", ps2_ice, has_prev);
+        draw_vbtn(kNext, PcMovieRegion::NextPage, "NEXT >", ps2_ice, has_next);
+
+        TraceGlyphText("PAGE", 4U, glyph);
+        TraceU64(page + 1U, glyph);
+        TraceGlyphText("/", 1U, glyph);
+        TraceU64(pages, glyph);
+        TraceU64(count, glyph);
+        TraceGlyphText(truncated ? "MOVIES / LIMITED" : "MOVIES", 16U, glyph);
+        {
+            StackText pg_line;
+            pg_line.Append("PAGE ");
+            pg_line.AppendU32(static_cast<std::uint32_t>(page + 1U));
+            pg_line.Append(" / ");
+            pg_line.AppendU32(static_cast<std::uint32_t>(pages));
+            const float pgw = std::min(150.0F,
+                MeasureVanillaBitmapTextWidth(vanilla_style.vanilla_font, pg_line.View(), 8.4F, 1.0F));
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, pg_line.View(),
+                343.0F - pgw * 0.5F, 338.0F, 8.4F, ps2_ice, true, {0U, 0U, 0U, 0U}, 150.0F);
+
+            StackText cnt_line;
+            cnt_line.AppendU32(static_cast<std::uint32_t>(count));
+            cnt_line.Append(truncated ? " MOVIES / LIMITED" : " MOVIES");
+            const float cw = std::min(150.0F,
+                MeasureVanillaBitmapTextWidth(vanilla_style.vanilla_font, cnt_line.View(), 7.8F, 1.0F));
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, cnt_line.View(),
+                343.0F - cw * 0.5F, 352.0F, 7.8F, truncated ? ps2_gold : ps2_muted, true,
+                {0U, 0U, 0U, 0U}, 150.0F);
+        }
+
+        const std::string_view play_text = pad_enabled ? "SOUTH  PLAY" : "ENTER  PLAY";
+        TraceGlyphText(play_text, 14U, glyph);
+        draw_vbtn(kPlay, PcMovieRegion::Play, play_text, ps2_gold, playable);
+
+        const std::string_view status_shown = status.empty()
+            ? (playable ? std::string_view{"SELECT A MOVIE AND PRESS PLAY"}
+                        : std::string_view{"NO SELECTION"})
+            : status.substr(0U, 44U);
+        TraceGlyphText(status_shown, 44U, glyph);
+        DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, status_shown,
+            28.0F, 383.0F, 9.2F, ps2_ice, true, {0U, 0U, 0U, 0U}, 584.0F);
+
+        if (pad_enabled)
+        {
+            TraceGlyphText("D-PAD SELECT / PAGE  SOUTH PLAY  EAST BACK", 98U, glyph);
+            TraceGlyphText("SKIP WITH SOUTH / ENTER / SPACE", 98U, glyph);
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font,
+                "[D-PAD] SELECT/PAGE   [SOUTH] PLAY   [EAST] BACK",
+                28.0F, 409.0F, 8.5F, ps2_silver, true, {0U, 0U, 0U, 0U}, 584.0F);
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font,
+                "SKIP WITH SOUTH / ENTER / SPACE",
+                28.0F, 426.0F, 8.2F, ps2_muted, true, {0U, 0U, 0U, 0U}, 584.0F);
+        }
+        else
+        {
+            TraceGlyphText("UP/DOWN SELECT  LEFT/RIGHT PAGE  ENTER PLAY  ESC BACK", 98U, glyph);
+            TraceGlyphText("CLICK ROW TO SELECT  CLICK PLAY TO WATCH", 98U, glyph);
+            TraceGlyphText("SKIP WITH ENTER / ESC / SPACE", 98U, glyph);
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font,
+                "[UP/DN] SELECT   [L/R] PAGE   [ENTER] PLAY   [ESC] BACK",
+                28.0F, 409.0F, 8.5F, ps2_silver, true, {0U, 0U, 0U, 0U}, 584.0F);
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font,
+                "CLICK ROW TO SELECT   //   SKIP WITH ENTER / ESC / SPACE",
+                28.0F, 426.0F, 8.2F, ps2_muted, true, {0U, 0U, 0U, 0U}, 584.0F);
+        }
+        return;
+    }
+
+    const IpcaPalette p = IpcaPalette::Make(false);
 
     const auto draw_button = [&](const Rect rect, const PcMovieRegion region,
                                  const bool enabled, const bool primary = false) noexcept {

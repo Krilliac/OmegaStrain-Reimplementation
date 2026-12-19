@@ -570,6 +570,104 @@ std::string FormatCampaignBriefLine(const CampaignProgressState &progress) {
   return line;
 }
 
+CampaignAgencyRankInfo
+ComputeCampaignAgencyRank(const CampaignSummary &summary,
+                          const std::uint32_t total_campaign_missions) noexcept {
+  const std::uint32_t capped_total =
+      total_campaign_missions > 0U ? total_campaign_missions : 18U;
+  const std::uint32_t completed =
+      std::min(summary.completed_missions, capped_total);
+
+  std::uint32_t tier = 1U;
+  std::string_view code = "R1";
+  std::string_view title = "FIELD TRAINEE";
+  if (completed >= capped_total) {
+    tier = 8U;
+    code = "R8";
+    title = "DIRECTOR";
+  } else if (completed >= 15U) {
+    tier = 7U;
+    code = "R7";
+    title = "SECTION CHIEF";
+  } else if (completed >= 12U) {
+    tier = 6U;
+    code = "R6";
+    title = "LEAD OPERATIVE";
+  } else if (completed >= 9U) {
+    tier = 5U;
+    code = "R5";
+    title = "SPECIALIST";
+  } else if (completed >= 6U) {
+    tier = 4U;
+    code = "R4";
+    title = "SENIOR AGENT";
+  } else if (completed >= 3U) {
+    tier = 3U;
+    code = "R3";
+    title = "FIELD AGENT";
+  } else if (completed >= 1U) {
+    tier = 2U;
+    code = "R2";
+    title = "JUNIOR AGENT";
+  }
+
+  return CampaignAgencyRankInfo{
+      .rank_tier = tier,
+      .completed_missions = completed,
+      .total_campaign_missions = capped_total,
+      .total_best_score = summary.total_best_score,
+      .total_best_time_ms = summary.total_play_milliseconds,
+      .rank_code = code,
+      .rank_title = title,
+  };
+}
+
+std::string FormatCampaignBestTime(const std::uint64_t total_best_time_ms) {
+  if (total_best_time_ms == 0ULL) {
+    return "--:--";
+  }
+  const std::uint64_t total_seconds = total_best_time_ms / 1000ULL;
+  const std::uint64_t hours = total_seconds / 3600ULL;
+  const std::uint64_t minutes = (total_seconds % 3600ULL) / 60ULL;
+  const std::uint64_t seconds = total_seconds % 60ULL;
+  auto push_two = [](std::string &out, const std::uint64_t value) {
+    out.push_back(static_cast<char>('0' + (value / 10ULL) % 10ULL));
+    out.push_back(static_cast<char>('0' + (value % 10ULL)));
+  };
+  std::string out;
+  out.reserve(12U);
+  if (hours > 0ULL) {
+    out += std::to_string(hours);
+    out.push_back(':');
+  }
+  push_two(out, minutes);
+  out.push_back(':');
+  push_two(out, seconds);
+  return out;
+}
+
+std::string FormatCampaignStatsLine(const CampaignSummary &summary,
+                                    const std::uint32_t total_campaign_missions) {
+  const CampaignAgencyRankInfo rank =
+      ComputeCampaignAgencyRank(summary, total_campaign_missions);
+  std::string out;
+  out.reserve(48U);
+  if (rank.completed_missions < 10U) {
+    out.push_back('0');
+  }
+  out += std::to_string(rank.completed_missions);
+  out.push_back('/');
+  if (rank.total_campaign_missions < 10U) {
+    out.push_back('0');
+  }
+  out += std::to_string(rank.total_campaign_missions);
+  out += " CLEARED  BEST ";
+  out += FormatCampaignBestTime(rank.total_best_time_ms);
+  out += "  SCORE ";
+  out += std::to_string(rank.total_best_score);
+  return out;
+}
+
 std::string_view
 MissionProgressStatusName(const MissionProgressStatus status) noexcept {
   switch (status) {

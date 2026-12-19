@@ -519,7 +519,78 @@ inline void DrawPs2SelectionBrackets(const ipca_ui::Rgba8Surface s,
     DrawLineAa(s, bx1 - leg, by0, bx1, by0, kStroke, core, glow, kGlow);
     DrawLineAa(s, bx1 - leg, by1, bx1, by1, kStroke, core, glow, kGlow);
 }
+
+// Composites an optional disc-composed RGBA8 screen frame as the modal backdrop under a
+// subtle midnight-teal readability veil, or falls back cleanly to DrawPs2PdaBackdropRgba8.
+inline void DrawPs2DiscModalBackdropRgba8(const ipca_ui::Rgba8Surface s,
+    const std::uint8_t* const disc_backdrop_rgba8,
+    const std::uint32_t disc_backdrop_width,
+    const std::uint32_t disc_backdrop_height,
+    const std::uint8_t base_alpha = 255U,
+    const bool draw_globe_rings = false) noexcept
+{
+    using namespace ipca_ui;
+    if (!s.valid() || base_alpha == 0U)
+        return;
+
+    const bool has_disc =
+        disc_backdrop_rgba8 != nullptr &&
+        disc_backdrop_width > 0U && disc_backdrop_height > 0U &&
+        disc_backdrop_width <= kMaxAtlasDimension &&
+        disc_backdrop_height <= kMaxAtlasDimension;
+    if (!has_disc)
+    {
+        ClearSurface(s, Rgba8{0U, 0U, 0U, 0U});
+        DrawPs2PdaBackdropRgba8(s, 0, 0, static_cast<int>(s.width), static_cast<int>(s.height),
+            base_alpha, draw_globe_rings);
+        return;
+    }
+
+    // Midnight-teal anchor under the disc frame + subtle 56% readability veil so .FNT rows pop.
+    constexpr float kVeilA = 0.56F;
+    constexpr float kInvVeilA = 1.0F - kVeilA;
+    constexpr float kBaseR = 3.0F;
+    constexpr float kBaseG = 10.0F;
+    constexpr float kBaseB = 18.0F;
+
+    for (std::uint32_t py = 0U; py < s.height; ++py)
+    {
+        const std::uint32_t sy = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(py) * disc_backdrop_height) / s.height);
+        for (std::uint32_t px = 0U; px < s.width; ++px)
+        {
+            const std::uint32_t sx = static_cast<std::uint32_t>(
+                (static_cast<std::uint64_t>(px) * disc_backdrop_width) / s.width);
+            const std::size_t src_off =
+                (static_cast<std::size_t>(sy) * disc_backdrop_width + sx) * 4U;
+            const float sr = static_cast<float>(disc_backdrop_rgba8[src_off + 0U]);
+            const float sg = static_cast<float>(disc_backdrop_rgba8[src_off + 1U]);
+            const float sb = static_cast<float>(disc_backdrop_rgba8[src_off + 2U]);
+            const float sa = static_cast<float>(disc_backdrop_rgba8[src_off + 3U]) / 255.0F;
+
+            const float cr = sr * sa + kBaseR * (1.0F - sa);
+            const float cg = sg * sa + kBaseG * (1.0F - sa);
+            const float cb = sb * sa + kBaseB * (1.0F - sa);
+
+            const std::size_t dst_off =
+                (static_cast<std::size_t>(py) * s.width + px) * 4U;
+            s.data[dst_off + 0U] = ClampByte(cr * kInvVeilA + kBaseR * kVeilA);
+            s.data[dst_off + 1U] = ClampByte(cg * kInvVeilA + kBaseG * kVeilA);
+            s.data[dst_off + 2U] = ClampByte(cb * kInvVeilA + kBaseB * kVeilA);
+            s.data[dst_off + 3U] = base_alpha;
+        }
+    }
+}
 } // namespace vanilla_fnt_detail
+
+struct VanillaDiscPanelStyle
+{
+    bool vanilla_disc_style = false;
+    VanillaBitmapFontView vanilla_font{};
+    const std::uint8_t* disc_backdrop_rgba8 = nullptr;
+    std::uint32_t disc_backdrop_width = 0U;
+    std::uint32_t disc_backdrop_height = 0U;
+};
 
 // [any thread; pure, bounded] Expands an indexed PS2 font atlas (1 byte per pixel + 4-byte
 // raw GS RGBA palette entries) into straight RGBA8 pixels. Fails closed on dimension overflow,
@@ -699,6 +770,8 @@ struct VanillaCommandCenterViewData
     bool selected_zone_locked = false;
     bool vanilla_style = true;
     VanillaBitmapFontView vanilla_font{};
+    std::string_view agency_rank_label{};
+    std::string_view campaign_stats_line{};
 };
 
 inline constexpr std::uint32_t kVanillaCommandCenterWidth = 640U;
@@ -779,19 +852,24 @@ inline void RasterizeVanillaCommandCenterRgba8(
         agent_val.AppendChar('/');
         agent_val.AppendU32(var_count);
 
-        std::string_view rank_label = "FIELD AGENT";
-        if (data.zones_completed >= 14U ||
-            (data.zones_total > 0U && data.zones_completed >= data.zones_total))
+        std::string_view rank_label = !data.agency_rank_label.empty()
+            ? data.agency_rank_label
+            : std::string_view{"FIELD AGENT"};
+        if (data.agency_rank_label.empty())
         {
-            rank_label = "FIELD SUPERVISOR";
-        }
-        else if (data.zones_completed >= 8U)
-        {
-            rank_label = "INTELLIGENCE OFFICER";
-        }
-        else if (data.zones_completed >= 3U)
-        {
-            rank_label = "FIELD OFFICER";
+            if (data.zones_completed >= 14U ||
+                (data.zones_total > 0U && data.zones_completed >= data.zones_total))
+            {
+                rank_label = "FIELD SUPERVISOR";
+            }
+            else if (data.zones_completed >= 8U)
+            {
+                rank_label = "INTELLIGENCE OFFICER";
+            }
+            else if (data.zones_completed >= 3U)
+            {
+                rank_label = "FIELD OFFICER";
+            }
         }
 
         StackText zones_val;
@@ -836,6 +914,13 @@ inline void RasterizeVanillaCommandCenterRgba8(
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font, status_txt,
                 fw - 22.0F - stw, 64.0F, 8.8F,
                 data.selected_zone_locked ? ps2_amber : ps2_ice, true, {0U, 0U, 0U, 0U}, 190.0F);
+
+            if (!data.campaign_stats_line.empty())
+            {
+                const float csw = std::min(260.0F, measure_txt(data.campaign_stats_line, 7.6F));
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, data.campaign_stats_line,
+                    fw - 22.0F - csw, 79.5F, 7.6F, ps2_silver, true, {0U, 0U, 0U, 0U}, 260.0F);
+            }
         }
     }
 

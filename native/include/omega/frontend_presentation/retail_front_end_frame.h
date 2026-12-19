@@ -171,6 +171,10 @@ struct RetailCommandCenterFrameParams final
     std::string_view secondary_title;
     std::uint32_t animation_tick = 0U;
     bool adapt_ps2_text_for_pc = false;
+    std::size_t selected_mission_index = 0U;
+    std::size_t mission_count = 18U;
+    std::string_view campaign_stats_line{};
+    std::string_view agency_rank_label{};
 };
 
 // [any thread; stateless/reentrant] Composes the genuine disc Command Center
@@ -216,6 +220,9 @@ struct RetailMissionSummaryFrameParams final
     std::string_view missed_notice;
     std::string_view continue_prompt;
     bool adapt_ps2_text_for_pc = false;
+    std::span<const std::string_view> failed_lines{};
+    std::string_view agency_rank_label{};
+    std::string_view campaign_progress_line{};
 };
 
 // [any thread; stateless/reentrant] Composes the genuine disc Post-Mission

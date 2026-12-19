@@ -1058,6 +1058,108 @@ struct OmegaAppTestAccess final
         }
         return app.telemetry_and_panel_state_->ipca_preview->pixels;
     }
+
+    [[nodiscard]] static std::span<const std::uint8_t>
+    VanillaCommandCenterPixels(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->vanilla_command_center == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->vanilla_command_center->pixels;
+    }
+
+    [[nodiscard]] static std::span<const std::byte>
+    PcControlsPixels(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_controls == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->pc_controls->pixels;
+    }
+
+    [[nodiscard]] static std::span<const std::byte>
+    PcSaveSlotsPixels(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_save_slots == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->pc_save_slots->pixels;
+    }
+
+    [[nodiscard]] static std::span<const std::byte>
+    PcMpLobbyPixels(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_mp_lobby == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->pc_mp_lobby->pixels;
+    }
+
+    static void OpenPcControlsWithMoviesForTest(OmegaApp& app) noexcept
+    {
+        app.OpenPcControlsDirect(0U, true);
+    }
+
+    static void ClosePcControlsForTest(OmegaApp& app) noexcept
+    {
+        app.ClosePcControls();
+    }
+
+    [[nodiscard]] static bool OpenMpLobbyForTest(OmegaApp& app) noexcept
+    {
+        return app.OpenMpLobby();
+    }
+
+    static void CloseMpLobbyForTest(OmegaApp& app) noexcept
+    {
+        app.CloseMpLobby(true);
+    }
+
+    [[nodiscard]] static bool OpenSaveSlotsForTest(OmegaApp& app) noexcept
+    {
+        return app.OpenSaveSlotsPanel();
+    }
+
+    static void CloseSaveSlotsForTest(OmegaApp& app) noexcept
+    {
+        app.CloseSaveSlotsPanel();
+    }
+
+    [[nodiscard]] static gameplay::DebriefTab NonSandboxDebriefTab(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return gameplay::DebriefTab::Completed;
+        return app.diagnostic_scene_presentation_->tactical_runtime->debrief_tab;
+    }
+
+    [[nodiscard]] static gameplay::RecoilKickState NonSandboxRecoilState(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return {};
+        return app.diagnostic_scene_presentation_->tactical_runtime->recoil_kick_state;
+    }
+
+    static void SeedCampaignSummaryForTest(
+        OmegaApp& app, const profiles::CampaignProgress& progress)
+    {
+        if (app.telemetry_and_panel_state_ != nullptr)
+            app.telemetry_and_panel_state_->briefing_room_session.UpdateCampaignProgress(progress);
+    }
+
+    [[nodiscard]] static bool RefreshDebriefDirect(OmegaApp& app) noexcept
+    {
+        return app.RefreshPcDebriefPanel();
+    }
 };
 } // namespace omega::app::detail
 
@@ -9810,6 +9912,310 @@ void TestWave33VanillaDiscVsCustomIpcaUiSwitch(
         }
     }
 }
+
+void TestWave36CommandCenterModalsDebriefAndCombatWiring(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    using omega::app::OmegaApp;
+    Check(OmegaApp::ParseIpcaPreviewViewSpec("debrief_failed") ==
+              OmegaApp::IpcaPreviewViewMode::DebriefFailed &&
+              OmegaApp::ParseIpcaPreviewViewSpec("controls") ==
+                  OmegaApp::IpcaPreviewViewMode::Controls &&
+              OmegaApp::ParseIpcaPreviewViewSpec("save_slots") ==
+                  OmegaApp::IpcaPreviewViewMode::SaveSlots &&
+              OmegaApp::ParseIpcaPreviewViewSpec("mp_lobby") ==
+                  OmegaApp::IpcaPreviewViewMode::MpLobby &&
+              OmegaApp::ParseIpcaPreviewViewSpec("hud_dynamic") ==
+                  OmegaApp::IpcaPreviewViewMode::HudDynamic,
+        "Wave 36 ParseIpcaPreviewViewSpec parses debrief_failed, modal, and hud_dynamic preview modes");
+
+    const std::filesystem::path root = work_dir / "wave36_app";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", 2U, true, false),
+        "Wave 36 mounted level fixture writes cleanly");
+
+    // 1. Live modal VanillaDisc <-> CustomIpca switching (Controls, Movies, SaveSlots, MpLobby),
+    //    Debrief 01 COMPLETED <-> 02 FAILED tab toggle, Pause Dossier campaign rank/stats,
+    //    and transient recoil kick + dynamic HUD updates with 0 GPU leaks.
+    {
+        omega::runtime::RuntimeSettings w36_settings = settings;
+        w36_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        w36_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(), "Wave 36 content starts cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateNonSandbox(std::move(*cfg), w36_settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                {}, std::nullopt, std::nullopt);
+            Check(created.has_value(), "Wave 36 non-sandbox app creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+                    "Wave 36 enters DiagnosticPlay cleanly");
+
+                const ScopedWindowFocusLossDisabled focus_guard;
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                Access::InstallRetailBundleForTest(app,
+                    omega::content::FrontEndScreenKey::Title,
+                    MakeSyntheticVanillaFontTitleBundle());
+
+                const auto step_one = [&]() {
+                    Access::SetNextRunElapsedOverride(app, w36_settings.frame.simulation_step);
+                    return app.Run(1).has_value();
+                };
+                const auto tap = [&](const SDL_Scancode code) {
+                    if (!PushKey(code, true) || !PushKey(code, false))
+                        return false;
+                    return step_one();
+                };
+
+                const std::size_t tex_baseline =
+                    Access::HostGpuSnapshot(app).textures.resident_slots;
+
+                // Controls modal live VanillaDisc <-> CustomIpca switch.
+                Check(tap(SDL_SCANCODE_F2) && Access::PcControlsOpen(app),
+                    "Wave 36 F2 opens Controls modal in VanillaDisc");
+                const auto ctrl_vanilla_span = Access::PcControlsPixels(app);
+                const std::vector<std::byte> ctrl_vanilla(
+                    ctrl_vanilla_span.begin(), ctrl_vanilla_span.end());
+                app.ToggleUiThemeLive();
+                const auto ctrl_custom_span = Access::PcControlsPixels(app);
+                Check(!ctrl_vanilla.empty() &&
+                          ctrl_custom_span.size() == ctrl_vanilla.size() &&
+                          !std::equal(ctrl_custom_span.begin(), ctrl_custom_span.end(),
+                              ctrl_vanilla.begin(), ctrl_vanilla.end()),
+                    "Wave 36 Controls modal re-rasterizes live on VanillaDisc <-> CustomIpca switch");
+                app.ToggleUiThemeLive();
+                Access::ClosePcControlsForTest(app);
+
+                // Movies modal live VanillaDisc <-> CustomIpca switch.
+                Access::OpenPcControlsWithMoviesForTest(app);
+                Check(Access::PcControlsOpen(app), "Wave 36 Movies modal opens cleanly");
+                const auto mov_vanilla_span = Access::PcControlsPixels(app);
+                const std::vector<std::byte> mov_vanilla(
+                    mov_vanilla_span.begin(), mov_vanilla_span.end());
+                app.ToggleUiThemeLive();
+                const auto mov_custom_span = Access::PcControlsPixels(app);
+                Check(!mov_vanilla.empty() &&
+                          mov_custom_span.size() == mov_vanilla.size() &&
+                          !std::equal(mov_custom_span.begin(), mov_custom_span.end(),
+                              mov_vanilla.begin(), mov_vanilla.end()),
+                    "Wave 36 Movies modal re-rasterizes live on VanillaDisc <-> CustomIpca switch");
+                app.ToggleUiThemeLive();
+                Access::ClosePcControlsForTest(app);
+
+                // SaveSlots modal live VanillaDisc <-> CustomIpca switch via HOME key!
+                Check(Access::OpenSaveSlotsForTest(app) && app.save_slots_panel_open(),
+                    "Wave 36 SaveSlots modal opens cleanly in VanillaDisc");
+                const auto slots_vanilla_span = Access::PcSaveSlotsPixels(app);
+                const std::vector<std::byte> slots_vanilla(
+                    slots_vanilla_span.begin(), slots_vanilla_span.end());
+                Check(tap(SDL_SCANCODE_HOME) &&
+                          app.active_ui_theme_style() == omega::runtime::UiThemeStyle::CustomIpca &&
+                          app.save_slots_panel_open(),
+                    "Wave 36 HOME toggles SaveSlots modal live to CustomIpca");
+                const auto slots_custom_span = Access::PcSaveSlotsPixels(app);
+                Check(!slots_vanilla.empty() &&
+                          slots_custom_span.size() == slots_vanilla.size() &&
+                          !std::equal(slots_custom_span.begin(), slots_custom_span.end(),
+                              slots_vanilla.begin(), slots_vanilla.end()),
+                    "Wave 36 SaveSlots modal renders distinct pixels in VanillaDisc vs CustomIpca");
+                Check(tap(SDL_SCANCODE_HOME) &&
+                          app.active_ui_theme_style() == omega::runtime::UiThemeStyle::VanillaDisc,
+                    "Wave 36 HOME restores SaveSlots modal back to VanillaDisc");
+                Access::CloseSaveSlotsForTest(app);
+
+                // MpLobby modal live VanillaDisc <-> CustomIpca switch.
+                Check(Access::OpenMpLobbyForTest(app) && !Access::PcMpLobbyPixels(app).empty(),
+                    "Wave 36 MpLobby modal opens cleanly in VanillaDisc");
+                const auto mp_vanilla_span = Access::PcMpLobbyPixels(app);
+                const std::vector<std::byte> mp_vanilla(
+                    mp_vanilla_span.begin(), mp_vanilla_span.end());
+                app.ToggleUiThemeLive();
+                const auto mp_custom_span = Access::PcMpLobbyPixels(app);
+                Check(mp_custom_span.size() == mp_vanilla.size() &&
+                          !std::equal(mp_custom_span.begin(), mp_custom_span.end(),
+                              mp_vanilla.begin(), mp_vanilla.end()),
+                    "Wave 36 MpLobby modal re-rasterizes live on VanillaDisc <-> CustomIpca switch");
+                app.ToggleUiThemeLive();
+                Access::CloseMpLobbyForTest(app);
+
+                Check(Access::HostGpuSnapshot(app).textures.resident_slots == tex_baseline,
+                    "Wave 36 closing all 4 modals restores exact GPU texture slot baseline (0 leaks)");
+
+                // Dynamic Arcade HUD: flashlight + Sidearm swap produces distinct HUD pixels.
+                Access::RefreshEnhancedHudDirect(app);
+                const auto hud_base_span = Access::EnhancedHudPixels(app);
+                const std::vector<std::uint8_t> hud_base(
+                    hud_base_span.begin(), hud_base_span.end());
+                app.ToggleFlashlightLive();
+                Check(tap(SDL_SCANCODE_2), "Wave 36 selects Sidearm slot cleanly");
+                Access::RefreshEnhancedHudDirect(app);
+                const auto hud_dyn_span = Access::EnhancedHudPixels(app);
+                Check(!hud_base.empty() && hud_dyn_span.size() == hud_base.size() &&
+                          !std::equal(hud_dyn_span.begin(), hud_dyn_span.end(),
+                              hud_base.begin(), hud_base.end()),
+                    "Wave 36 dynamic Arcade HUD updates on flashlight + Sidearm swap");
+
+                // Track B: Firing applies transient recoil kick that recovers while checkpoint stays unchanged.
+                Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+                          PushKey(SDL_SCANCODE_F, false) && step_one(),
+                    "Wave 36 fire input steps cleanly");
+                const auto recoil_after_fire = Access::NonSandboxRecoilState(app);
+                Check(recoil_after_fire.pitch_radians > 0.0F,
+                    "Wave 36 firing applies positive transient recoil pitch kick");
+                for (int i = 0; i < 6; ++i)
+                    static_cast<void>(step_one());
+                const auto recoil_recovered = Access::NonSandboxRecoilState(app);
+                Check(recoil_recovered.pitch_radians < recoil_after_fire.pitch_radians,
+                    "Wave 36 transient recoil decays smoothly over subsequent steps");
+
+                // Pause Dossier campaign rank/stats passing: 0 completions vs 5 completions differ!
+                Check(tap(SDL_SCANCODE_P) && app.pause_menu_open(),
+                    "Wave 36 Pause Menu opens at 0 campaign completions");
+                const auto pause_r1_span = Access::PcPauseMenuPixels(app);
+                const std::vector<std::uint8_t> pause_r1(
+                    pause_r1_span.begin(), pause_r1_span.end());
+                Check(tap(SDL_SCANCODE_P) && !app.pause_menu_open(),
+                    "Wave 36 Pause Menu closes cleanly");
+
+                omega::profiles::CampaignProgress progressed{};
+                for (std::uint16_t s = 0U; s < 5U; ++s)
+                {
+                    progressed.missions.push_back(omega::profiles::MissionProgressRecord{
+                        .mission_slot = s,
+                        .status = omega::profiles::MissionProgressStatus::Completed,
+                        .best_score = 92U,
+                        .best_time_milliseconds = 185'000U,
+                        .checkpoint_mask = 0x3U,
+                    });
+                }
+                Access::SeedCampaignSummaryForTest(app, progressed);
+                Check(tap(SDL_SCANCODE_P) && app.pause_menu_open(),
+                    "Wave 36 Pause Menu re-opens after seeding campaign progress");
+                const auto pause_r3_span = Access::PcPauseMenuPixels(app);
+                Check(!pause_r1.empty() && pause_r3_span.size() == pause_r1.size() &&
+                          !std::equal(pause_r3_span.begin(), pause_r3_span.end(),
+                              pause_r1.begin(), pause_r1.end()),
+                    "Wave 36 Pause Dossier reflects updated campaign rank/stats");
+                Check(tap(SDL_SCANCODE_P) && !app.pause_menu_open(),
+                    "Wave 36 Pause Menu closes cleanly after campaign rank check");
+
+                // Track C: Debrief 01 COMPLETED <-> 02 FAILED interactive tab toggle!
+                Access::TriggerNonSandboxDebrief(app);
+                Check(Access::RefreshDebriefDirect(app) &&
+                          Access::NonSandboxDebriefTab(app) == omega::gameplay::DebriefTab::Completed,
+                    "Wave 36 Debrief starts on COMPLETED (01) tab");
+                const auto deb_completed_span = Access::PcDebriefPixels(app);
+                const std::vector<std::uint8_t> deb_completed(
+                    deb_completed_span.begin(), deb_completed_span.end());
+
+                Check(tap(SDL_SCANCODE_RIGHT) &&
+                          Access::NonSandboxDebriefTab(app) == omega::gameplay::DebriefTab::Failed,
+                    "Wave 36 Right key switches Debrief tab to FAILED (02)");
+                const auto deb_failed_span = Access::PcDebriefPixels(app);
+                Check(!deb_completed.empty() &&
+                          deb_failed_span.size() == deb_completed.size() &&
+                          !std::equal(deb_failed_span.begin(), deb_failed_span.end(),
+                              deb_completed.begin(), deb_completed.end()),
+                    "Wave 36 Debrief COMPLETED (01) and FAILED (02) tabs render distinct pixels");
+
+                Check(tap(SDL_SCANCODE_LEFT) &&
+                          Access::NonSandboxDebriefTab(app) == omega::gameplay::DebriefTab::Completed,
+                    "Wave 36 Left key switches Debrief tab back to COMPLETED (01)");
+                const auto deb_back_span = Access::PcDebriefPixels(app);
+                Check(std::equal(deb_back_span.begin(), deb_back_span.end(),
+                          deb_completed.begin(), deb_completed.end()),
+                    "Wave 36 switching Debrief back to COMPLETED (01) reproduces exact pixels");
+
+                Access::ReleaseDiagnosticScene(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Wave 36 in-game test tears down with 0 GPU mesh leaks");
+            }
+        }
+    }
+
+    // 2. Command Center mission selection sync & persistent campaign rank/stats rendering.
+    {
+        omega::runtime::RuntimeSettings cc_settings = settings;
+        cc_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        omega::persistence::SaveDatabaseLimits cc_limits{};
+        cc_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+        auto cc_persistence = omega::app::NativePersistence::Bootstrap(
+            work_dir / "wave36_cc_persistence_db", cc_limits);
+        auto cfg_cc = omega::runtime::ParseConfigText("");
+        Check(cc_persistence.has_value() && cfg_cc.has_value(),
+            "Wave 36 Command Center persistence + config bootstrap cleanly");
+        if (cc_persistence && cfg_cc)
+        {
+            auto created_cc = Access::CreateNonSandbox(
+                std::move(*cfg_cc), cc_settings, omega::runtime::ContentStartupState{},
+                false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                {}, std::nullopt, std::nullopt,
+                std::make_unique<omega::app::NativePersistence>(std::move(*cc_persistence)));
+            Check(created_cc.has_value(), "Wave 36 Command Center app creates cleanly");
+            if (created_cc)
+            {
+                auto app_cc = std::move(*created_cc);
+                Access::InstallRetailBundleForTest(app_cc,
+                    omega::content::FrontEndScreenKey::Title,
+                    MakeSyntheticVanillaFontTitleBundle());
+                const auto p1 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+                const auto p2 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::SetActiveProfile,
+                    .profile_slot = omega::app::FrontEndProfileSlot::First});
+                const auto c1 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+                const auto c2 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+                    .character_slot = omega::app::FrontEndCharacterSlot::First});
+                Check(p1.has_value() && p2.has_value() && c1.has_value() && c2.has_value(),
+                    "Wave 36 Command Center confirms profile + character cleanly");
+
+                Access::SetFrontEndModeForTest(app_cc, omega::app::FrontEndMode::BriefingRoom);
+                Check(app_cc.Run(1).has_value() && app_cc.vanilla_command_center_active(),
+                    "Wave 36 BriefingRoom activates Vanilla Command Center");
+                const auto cc_m0_span = Access::VanillaCommandCenterPixels(app_cc);
+                const std::vector<std::uint8_t> cc_m0(cc_m0_span.begin(), cc_m0_span.end());
+
+                app_cc.SelectNextBriefingScene();
+                const auto cc_m1_span = Access::VanillaCommandCenterPixels(app_cc);
+                const std::vector<std::uint8_t> cc_m1(cc_m1_span.begin(), cc_m1_span.end());
+                Check(!cc_m0.empty() && cc_m1.size() == cc_m0.size() && cc_m1 != cc_m0,
+                    "Wave 36 Command Center updates ring/mission display when mission selection advances");
+
+                omega::profiles::CampaignProgress camp{};
+                for (std::uint16_t s = 0U; s < 9U; ++s)
+                {
+                    camp.missions.push_back(omega::profiles::MissionProgressRecord{
+                        .mission_slot = s,
+                        .status = omega::profiles::MissionProgressStatus::Completed,
+                        .best_score = 95U,
+                        .best_time_milliseconds = 210'000U,
+                        .checkpoint_mask = 0x3U,
+                    });
+                }
+                Access::SeedCampaignSummaryForTest(app_cc, camp);
+                Check(app_cc.Run(1).has_value(), "Wave 36 Command Center refreshes after campaign stats update");
+                const auto cc_prog_span = Access::VanillaCommandCenterPixels(app_cc);
+                Check(cc_prog_span.size() == cc_m1.size() &&
+                          !std::equal(cc_prog_span.begin(), cc_prog_span.end(),
+                              cc_m1.begin(), cc_m1.end()),
+                    "Wave 36 Command Center updates rendered pixels with campaign rank/stats progression");
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -9857,6 +10263,7 @@ int main()
         TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(settings, work_dir);
         TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(settings, work_dir);
         TestWave33VanillaDiscVsCustomIpcaUiSwitch(settings, work_dir);
+        TestWave36CommandCenterModalsDebriefAndCombatWiring(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

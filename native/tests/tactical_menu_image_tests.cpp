@@ -3,7 +3,9 @@
 #include "enhanced_tactical_hud_view.h"
 #include "pc_controls_view.h"
 #include "pc_debrief_view.h"
+#include "pc_movie_view.h"
 #include "pc_pause_menu_view.h"
+#include "pc_save_slots_view.h"
 #include "vanilla_fnt_text_renderer.h"
 
 #include <algorithm>
@@ -937,6 +939,173 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
             !ResetPcControlsPage4Setting(8U, gfx),
         "Page 4 preset toggle/reset preserves both pc_adapted_text and "
         "ui_style while row 7 reset restores CustomIpca and index 8 fails closed");
+
+  // 6. Wave 36: VanillaDisc modal parity (Controls, SaveSlots, Movies),
+  //    Debrief 01 COMPLETED vs 02 FAILED tabs, and Pause Dossier campaign rank.
+  std::vector<std::uint8_t> synth_disc_bg(64U * 48U * 4U, 0U);
+  for (std::size_t i = 0U; i < 64U * 48U; ++i) {
+    synth_disc_bg[i * 4U + 0U] = 18U;
+    synth_disc_bg[i * 4U + 1U] = 74U;
+    synth_disc_bg[i * 4U + 2U] = 128U;
+    synth_disc_bg[i * 4U + 3U] = 255U;
+  }
+  const VanillaDiscPanelStyle van_modal_fb{
+      .vanilla_disc_style = true,
+      .vanilla_font = font_view,
+  };
+  const VanillaDiscPanelStyle van_modal_disc{
+      .vanilla_disc_style = true,
+      .vanilla_font = font_view,
+      .disc_backdrop_rgba8 = synth_disc_bg.data(),
+      .disc_backdrop_width = 64U,
+      .disc_backdrop_height = 48U,
+  };
+
+  // 6a. PcControlsView VanillaDisc (fallback & disc-backed) vs CustomIpca + HC preservation.
+  {
+    const omega::runtime::InputBindingProfile profile{};
+    constexpr std::size_t kCtrlBytes = 640U * 448U * 4U;
+    std::vector<std::byte> ctrl_custom(kCtrlBytes, std::byte{0U});
+    std::vector<std::byte> ctrl_van(kCtrlBytes, std::byte{0U});
+    std::vector<std::byte> ctrl_van_disc(kCtrlBytes, std::byte{0U});
+    std::vector<std::byte> ctrl_hc(kCtrlBytes, std::byte{0U});
+    std::vector<std::byte> ctrl_van_hc(kCtrlBytes, std::byte{0U});
+    RasterizePcControls(ctrl_custom, profile, 0U, false, false, "READY",
+                        TestBitmapGlyph, false, false, {}, false, 3U, false,
+                        nullptr, &gfx);
+    RasterizePcControls(ctrl_van, profile, 0U, false, false, "READY",
+                        TestBitmapGlyph, false, false, {}, false, 3U, false,
+                        nullptr, &gfx, van_modal_fb);
+    RasterizePcControls(ctrl_van_disc, profile, 0U, false, false, "READY",
+                        TestBitmapGlyph, false, false, {}, false, 3U, false,
+                        nullptr, &gfx, van_modal_disc);
+    RasterizePcControls(ctrl_hc, profile, 0U, false, false, "READY",
+                        TestBitmapGlyph, false, false, {}, false, 3U, true,
+                        nullptr, &gfx);
+    RasterizePcControls(ctrl_van_hc, profile, 0U, false, false, "READY",
+                        TestBitmapGlyph, false, false, {}, false, 3U, true,
+                        nullptr, &gfx, van_modal_disc);
+    bool all_opaque = true;
+    for (std::size_t off = 3U; off < kCtrlBytes; off += 4U) {
+      if (ctrl_van_disc[off] != std::byte{255U}) {
+        all_opaque = false;
+        break;
+      }
+    }
+    Check(ctrl_van != ctrl_custom && ctrl_van_disc != ctrl_van &&
+              ctrl_van_hc == ctrl_hc && all_opaque,
+          "PcControlsView renders distinct VanillaDisc (PDA & disc-backed), "
+          "stays fully opaque, and preserves WCAG high_contrast");
+  }
+
+  // 6b. PcSaveSlotsPanel VanillaDisc (fallback & disc-backed) vs CustomIpca + HC preservation.
+  {
+    constexpr std::size_t kSaveBytes =
+        static_cast<std::size_t>(kSaveSlotsWidth) * kSaveSlotsHeight * 4U;
+    std::vector<std::byte> sv_custom(kSaveBytes, std::byte{0U});
+    std::vector<std::byte> sv_van(kSaveBytes, std::byte{0U});
+    std::vector<std::byte> sv_van_disc(kSaveBytes, std::byte{0U});
+    std::vector<std::byte> sv_hc(kSaveBytes, std::byte{0U});
+    std::vector<std::byte> sv_van_hc(kSaveBytes, std::byte{0U});
+    PcSaveSlotsRenderData sv_data{};
+    sv_data.selected_slot = 1U;
+    sv_data.status_line = "SLOT READY";
+    RasterizePcSaveSlotsPanelRgba8(sv_data, sv_custom, TestBitmapGlyph);
+    PcSaveSlotsRenderData sv_v = sv_data;
+    sv_v.vanilla_disc_style = true;
+    sv_v.vanilla_font = font_view;
+    RasterizePcSaveSlotsPanelRgba8(sv_v, sv_van, TestBitmapGlyph);
+    sv_v.disc_backdrop_rgba8 = synth_disc_bg.data();
+    sv_v.disc_backdrop_width = 64U;
+    sv_v.disc_backdrop_height = 48U;
+    RasterizePcSaveSlotsPanelRgba8(sv_v, sv_van_disc, TestBitmapGlyph);
+    PcSaveSlotsRenderData sv_h = sv_data;
+    sv_h.high_contrast = true;
+    RasterizePcSaveSlotsPanelRgba8(sv_h, sv_hc, TestBitmapGlyph);
+    sv_v.high_contrast = true;
+    RasterizePcSaveSlotsPanelRgba8(sv_v, sv_van_hc, TestBitmapGlyph);
+    Check(sv_van != sv_custom && sv_van_disc != sv_van && sv_van_hc == sv_hc,
+          "PcSaveSlotsPanel renders distinct VanillaDisc (PDA & disc-backed) "
+          "and preserves WCAG high_contrast");
+  }
+
+  // 6c. PcMovieBrowser VanillaDisc (fallback & disc-backed) vs CustomIpca + opacity.
+  {
+    constexpr std::size_t kMovBytes = 640U * 448U * 4U;
+    const std::array<PcMovieRow, 2U> mov_rows{{
+        {.label = "OPENING_BRIEF", .byte_size = 4'194'304ULL},
+        {.label = "SECTOR_DEBRIEF", .byte_size = 2'097'152ULL},
+    }};
+    std::vector<std::byte> mv_custom(kMovBytes, std::byte{0U});
+    std::vector<std::byte> mv_van(kMovBytes, std::byte{0U});
+    std::vector<std::byte> mv_van_disc(kMovBytes, std::byte{0U});
+    RasterizePcMovies(mv_custom, mov_rows, mov_rows.size(), 0U, "READY",
+                      TestBitmapGlyph, false);
+    RasterizePcMovies(mv_van, mov_rows, mov_rows.size(), 0U, "READY",
+                      TestBitmapGlyph, false, {}, false, van_modal_fb);
+    RasterizePcMovies(mv_van_disc, mov_rows, mov_rows.size(), 0U, "READY",
+                      TestBitmapGlyph, false, {}, false, van_modal_disc);
+    Check(mv_van != mv_custom && mv_van_disc != mv_van &&
+              mv_van_disc[3U] == std::byte{255U},
+          "PcMovieBrowser renders distinct opaque VanillaDisc (PDA & disc-backed)");
+  }
+
+  // 6d. PcDebriefView 01 COMPLETED vs 02 FAILED tab toggle & persistent campaign stats.
+  {
+    const std::array<std::string_view, 2U> failed_list{
+        "MISSED SECONDARY INTEL",
+        "ALARM TRIGGERED IN COURTYARD",
+    };
+    PcDebriefSummary deb_c_comp = debrief;
+    deb_c_comp.agency_rank_label = "FIELD OFFICER";
+    deb_c_comp.campaign_progress_line = "CAMPAIGN 6/18";
+    deb_c_comp.best_time_label = "01:52.34";
+    deb_c_comp.show_failed_tab = false;
+    PcDebriefSummary deb_c_fail = deb_c_comp;
+    deb_c_fail.show_failed_tab = true;
+    deb_c_fail.failed_objectives = failed_list;
+
+    PcDebriefSummary deb_v_comp = deb_c_comp;
+    deb_v_comp.vanilla_style = true;
+    deb_v_comp.vanilla_font = font_view;
+    PcDebriefSummary deb_v_fail = deb_c_fail;
+    deb_v_fail.vanilla_style = true;
+    deb_v_fail.vanilla_font = font_view;
+
+    Check(render_debrief(deb_c_comp) != render_debrief(deb_c_fail) &&
+              render_debrief(deb_v_comp) != render_debrief(deb_v_fail) &&
+              render_debrief(deb_c_comp) != deb_custom,
+          "PcDebriefView toggles visually between 01 COMPLETED and 02 FAILED "
+          "tabs and displays persistent agency rank/campaign stats in both styles");
+  }
+
+  // 6e. PcPauseMenuView persistent campaign rank & stats in VanillaDisc and CustomIpca
+  //     with clean gutter/margin bounds.
+  {
+    PcPauseMenuViewData p_camp = pause;
+    p_camp.dossier.agency_rank_label = "INTELLIGENCE OFFICER";
+    p_camp.dossier.campaign_progress_line = "CAMPAIGN 9/18";
+    p_camp.dossier.best_time_label = "14:20";
+    const auto p_camp_custom = render_pause(p_camp);
+
+    PcPauseMenuViewData p_camp_van = p_camp;
+    p_camp_van.vanilla_style = true;
+    p_camp_van.vanilla_font = font_view;
+    const auto p_camp_van_frame = render_pause(p_camp_van);
+
+    const auto g_ref = PixelAtRgba8(p_camp_custom, kPauseW, 286U, 392U);
+    bool g_clean = true;
+    for (std::uint32_t y = 74U; y <= 388U; ++y) {
+      if (PixelAtRgba8(p_camp_custom, kPauseW, 286U, y) != g_ref) {
+        g_clean = false;
+        break;
+      }
+    }
+    Check(p_camp_custom != pause_custom &&
+              p_camp_van_frame != pause_van_fnt && g_clean,
+          "PcPauseMenuView renders persistent agency rank & campaign progress "
+          "in both CustomIpca and VanillaDisc without gutter bleed");
+  }
 }
 } // namespace
 

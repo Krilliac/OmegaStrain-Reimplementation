@@ -2209,6 +2209,278 @@ void CheckExtendedDiscUiCompositors()
         Check(composed->pixels[wpn_off + 3U] >= 240U,
               "3D weapon software rasterizer draws solid silhouette into PCSX2 weapon slot");
     }
+
+    // Wave 36: Arcade HUD dynamic flashlight (fl_on/fl_off), aiming reticle
+    // (target_lock/straight_reticle), dangermeter crimson arc, allied co-op radar
+    // blip draw-order priority + non-finite blip safety, and 3D weapon swap.
+    {
+        omega::asset::FrontendVisualNodeIR rg{};
+        rg.identifier = "radargroup";
+        rg.transform_values = {
+            1.0F, 0.0F, 0.0F,
+            0.0F, 0.0F, 1.0F,
+            0.0F, 1.0F, 0.0F,
+            -250.0F, 0.0F, -150.0F,
+        };
+        omega::asset::FrontendVisualNodeIR dm{};
+        dm.identifier = "dangermeter";
+        dm.transform_values = kIdentityAffineTransform12.column_vectors;
+        // Mirror real IARCADEN.IE: base frame-0 vertices are collapsed (0% danger),
+        // and the VERTEX track sweeps out the danger arc as danger_level rises.
+        dm.positions = {{0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F},
+                        {0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F}};
+        dm.uvs = {{0.0F, 0.0F}, {1.0F, 0.0F}, {1.0F, 1.0F}, {0.0F, 1.0F}};
+        dm.colors = {{255U, 255U, 255U, 255U}};
+        dm.triangles = {{{0U, 1U, 2U}, {0U, 1U, 2U}, {0U, 0U, 0U}},
+                        {{0U, 2U, 3U}, {0U, 2U, 3U}, {0U, 0U, 0U}}};
+        {
+            omega::asset::FrontendVertexAnimationTrackIR dm_vt{};
+            const std::array<Float3IR, 4U> end_pts{{
+                {-10.0F, -10.0F, 0.0F}, {10.0F, -10.0F, 0.0F},
+                {10.0F, 10.0F, 0.0F}, {-10.0F, 10.0F, 0.0F},
+            }};
+            for (const auto& ep : end_pts)
+            {
+                omega::asset::FrontendVertexAnimationSubtrackIR sub{};
+                sub.keys.push_back({.timeline_tick = 0.0F, .position = {0.0F, 0.0F, 0.0F}});
+                sub.keys.push_back({.timeline_tick = 22.0F, .position = ep});
+                dm_vt.position_subtracks.push_back(std::move(sub));
+            }
+            dm.animation_tracks.push_back(std::move(dm_vt));
+        }
+        rg.children.push_back(std::move(dm));
+        hud.visuals.root.children.push_back(std::move(rg));
+
+        omega::asset::FrontendVisualNodeIR gi{};
+        gi.identifier = "gadgeticon";
+        gi.transform_values = {
+            1.0F, 0.0F, 0.0F,
+            0.0F, 0.0F, 1.0F,
+            0.0F, 1.0F, 0.0F,
+            180.0F, 0.0F, -150.0F,
+        };
+        auto make_quad_node = [](std::string id, const omega::asset::FrontendColorRgba8IR col,
+                                 const bool xy_plane) {
+            omega::asset::FrontendVisualNodeIR n{};
+            n.identifier = std::move(id);
+            n.transform_values = kIdentityAffineTransform12.column_vectors;
+            if (xy_plane)
+            {
+                n.positions = {{-8.0F, -8.0F, 0.0F}, {8.0F, -8.0F, 0.0F},
+                               {8.0F, 8.0F, 0.0F}, {-8.0F, 8.0F, 0.0F}};
+            }
+            else
+            {
+                n.positions = {{-8.0F, 0.0F, -8.0F}, {8.0F, 0.0F, -8.0F},
+                               {8.0F, 0.0F, 8.0F}, {-8.0F, 0.0F, 8.0F}};
+            }
+            n.uvs = {{0.0F, 0.0F}, {1.0F, 0.0F}, {1.0F, 1.0F}, {0.0F, 1.0F}};
+            n.colors = {col};
+            n.triangles = {{{0U, 1U, 2U}, {0U, 1U, 2U}, {0U, 0U, 0U}},
+                           {{0U, 2U, 3U}, {0U, 2U, 3U}, {0U, 0U, 0U}}};
+            return n;
+        };
+        gi.children.push_back(make_quad_node("fl_on", {255U, 240U, 120U, 255U}, true));
+        gi.children.push_back(make_quad_node("fl_off", {60U, 80U, 110U, 255U}, true));
+        hud.visuals.root.children.push_back(std::move(gi));
+
+        omega::asset::FrontendVisualNodeIR tl{};
+        tl.identifier = "target_lock";
+        tl.transform_values = kIdentityAffineTransform12.column_vectors;
+        tl.children.push_back(make_quad_node("straight_reticle", {60U, 240U, 90U, 255U}, false));
+        hud.visuals.root.children.push_back(std::move(tl));
+
+        omega::content::LoadedWeaponMesh gadget{};
+        gadget.stem = "GADGET_TEST";
+        gadget.model.mesh.positions = {
+            {-0.35F, -0.45F, -0.35F},
+            {0.35F, -0.45F, -0.35F},
+            {0.35F, 0.45F, 0.35F},
+            {-0.35F, 0.45F, 0.35F},
+        };
+        gadget.model.mesh.triangle_indices = {0U, 1U, 2U, 0U, 2U, 3U};
+
+        const std::array<RetailHudRadarBlip, 3U> overlap_blips{{
+            {.right_meters = 10.0F, .forward_meters = 10.0F, .kind = 4U},
+            {.right_meters = 10.0F, .forward_meters = 10.0F, .kind = 2U},
+            {.right_meters = std::numeric_limits<float>::quiet_NaN(),
+             .forward_meters = std::numeric_limits<float>::infinity(), .kind = 4U},
+        }};
+        const auto hud_calm = ComposeRetailArcadeHudFrame(hud, RetailArcadeHudFrameParams{
+            .danger_level = 0.0F,
+            .flashlight_on = false,
+            .aiming = false,
+            .radar_blips = overlap_blips,
+            .active_weapon_mesh = &weapon,
+        });
+        const auto hud_alert = ComposeRetailArcadeHudFrame(hud, RetailArcadeHudFrameParams{
+            .danger_level = 0.85F,
+            .flashlight_on = true,
+            .aiming = true,
+            .radar_blips = overlap_blips,
+            .active_weapon_mesh = &gadget,
+        });
+        Check(hud_calm.has_value() && hud_alert.has_value() &&
+                  hud_calm->pixels != hud_alert->pixels,
+              "ComposeRetailArcadeHudFrame updates pixels across danger/flashlight/aiming/weapon swap");
+        if (hud_calm && hud_alert)
+        {
+            // Allied blip at (+10m, +10m) sits at (69.8 + 9.67, 378.5 - 9.67) ~= (79, 369)
+            // and draws cyan on top of the overlapping enemy blip.
+            const auto ally_px = Pixel(*hud_calm, 79U, 369U);
+            const auto aim_calm = Pixel(*hud_calm, 320U, 224U);
+            const auto aim_hot = Pixel(*hud_alert, 320U, 224U);
+            const auto dm_calm = Pixel(*hud_calm, 70U, 364U);
+            const auto dm_hot = Pixel(*hud_alert, 70U, 364U);
+            Check(ally_px[2U] > 200U && ally_px[1U] > 180U && ally_px[3U] > 220U &&
+                      aim_calm[3U] == 0U && aim_hot[1U] > 180U && aim_hot[3U] > 200U &&
+                      dm_calm[3U] == 0U && dm_hot[0U] > 180U && dm_hot[3U] > 180U,
+                  "allied co-op radar blip, VERTEX-animated crimson dangermeter, and aiming reticle render cleanly");
+        }
+    }
+
+    // Wave 36: Command Center dynamic mission-ring cursor halo/node & band-texture sync.
+    {
+        using omega::asset::IndexedImageEncoding;
+        using omega::asset::IndexedImageIR;
+        using omega::asset::RawGsRgba8;
+        using omega::content::FrontEndTextureAlphaMode;
+        using omega::frontend::presentation::ComposeRetailCommandCenterFrame;
+        using omega::frontend::presentation::RetailCommandCenterFrameParams;
+
+        const auto make_tex = [](const std::uint8_t r, const std::uint8_t g, const std::uint8_t b) {
+            IndexedImageIR img{
+                .width = 2U, .height = 2U,
+                .source_encoding = IndexedImageEncoding::Indexed8,
+                .indices = {0U, 0U, 0U, 0U},
+                .palette = std::vector<RawGsRgba8>(256U,
+                    RawGsRgba8{.red = r, .green = g, .blue = b, .alpha = 0x80U}),
+            };
+            return FrontEndScreenBundleTestAccess::MakeTextureBinding(
+                std::move(img), IndexedImageEncoding::Indexed8,
+                FrontEndTextureAlphaMode::UsesPaletteAlpha);
+        };
+
+        FrontEndVisualScope::TextureMap tex_map;
+        tex_map.emplace("TORONTO1.TDX", make_tex(30U, 120U, 210U));
+        tex_map.emplace("TOKYO.TDX", make_tex(210U, 60U, 90U));
+        tex_map.emplace("IPCACENTER1_UNLOCKED.TDX", make_tex(40U, 90U, 140U));
+        tex_map.emplace("BUTTON.TDX", make_tex(120U, 160U, 200U));
+        tex_map.emplace("BUTTON_HIGHLIGHT.TDX", make_tex(160U, 230U, 255U));
+        tex_map.emplace("IPCA_LOGO.TDX", make_tex(80U, 210U, 255U));
+        tex_map.emplace("MULTI_ICON.TDX", make_tex(255U, 230U, 120U));
+
+        FrontendVisualNodeIR cmd_root{
+            .identifier = "CMDCENTR_root",
+            .transform_values = kIdentityAffineTransform12.column_vectors,
+        };
+        FrontEndScreenBundle::VisualScopeMap scopes;
+        scopes.emplace("CMDCENTR", FrontEndScreenBundleTestAccess::MakeScope(
+            omega::asset::FrontendVisualDocumentIR{.root = std::move(cmd_root)},
+            FrontEndVisualScope::ResourceSet{}, std::move(tex_map)));
+        const auto cmd_bundle = FrontEndScreenBundleTestAccess::MakeBundle(
+            FrontEndScreenKey::Title,
+            omega::asset::FrontendWidgetDocumentIR{.root = MakeWidget("ROOT")},
+            "CMDCENTR", std::move(scopes),
+            RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+
+        const auto cc_m0 = ComposeRetailCommandCenterFrame(cmd_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "4/18 CLEAR  BEST 14:22",
+            .agency_rank_label = "FIELD OFFICER",
+        });
+        const auto cc_m5 = ComposeRetailCommandCenterFrame(cmd_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TOKYO",
+            .selected_mission_index = 5U,
+            .mission_count = 18U,
+            .campaign_stats_line = "4/18 CLEAR  BEST 14:22",
+            .agency_rank_label = "FIELD OFFICER",
+        });
+        const auto cc_m17 = ComposeRetailCommandCenterFrame(cmd_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 17U,
+            .mission_count = 18U,
+        });
+        Check(cc_m0.has_value() && cc_m5.has_value() && cc_m17.has_value() &&
+                  cc_m0->pixels != cc_m5->pixels && cc_m0->pixels != cc_m17->pixels,
+              "ComposeRetailCommandCenterFrame updates ring cursor node & band texture across 18 levels");
+    }
+
+    // Wave 36: Mission Summary 01 COMPLETED vs 02 FAILED tab switching.
+    {
+        using omega::frontend::presentation::ComposeRetailMissionSummaryFrame;
+        using omega::frontend::presentation::RetailMissionSummaryFrameParams;
+
+        auto make_summary_bundle = []() {
+            FrontendVisualNodeIR root_v = MakeQuad("SUM_root", 320.0F, 224.0F,
+                FrontendColorRgba8IR{10U, 24U, 42U, 255U});
+            root_v.children.push_back(MakeQuad("TAB01", 60.0F, 14.0F,
+                FrontendColorRgba8IR{40U, 190U, 255U, 255U}));
+            root_v.children.push_back(MakeQuad("TAB02", 60.0F, 14.0F,
+                FrontendColorRgba8IR{255U, 120U, 60U, 255U}));
+            FrontEndScreenBundle::VisualScopeMap scopes;
+            scopes.emplace("SUMMARY", FrontEndScreenBundleTestAccess::MakeScope(
+                omega::asset::FrontendVisualDocumentIR{.root = std::move(root_v)},
+                FrontEndVisualScope::ResourceSet{"SUM_root", "TAB01", "TAB02"}, {}));
+            FrontendWidgetIR w_root = MakeWidget("ROOT");
+            FrontendWidgetIR tab1 = MakeWidget("01");
+            tab1.binding = FrontendWidgetBindingIR{
+                .scope_reference = "SUMMARY", .resource_reference = "TAB01",
+                .transform_values = TranslationTransform(-100.0F, 120.0F, 0.0F)};
+            FrontendWidgetIR tab2 = MakeWidget("02");
+            tab2.binding = FrontendWidgetBindingIR{
+                .scope_reference = "SUMMARY", .resource_reference = "TAB02",
+                .transform_values = TranslationTransform(100.0F, 120.0F, 0.0F)};
+            FrontendWidgetIR list2 = MakeWidget("objective_list2");
+            list2.binding.reset();
+            list2.rectangle = {.left = -220.0F, .top = 60.0F, .width = 440.0F, .height = 120.0F};
+            FrontendWidgetIR list3 = MakeWidget("objective_list3");
+            list3.binding.reset();
+            list3.rectangle = {.left = -220.0F, .top = 60.0F, .width = 440.0F, .height = 120.0F};
+            w_root.children.push_back(std::move(tab1));
+            w_root.children.push_back(std::move(tab2));
+            w_root.children.push_back(std::move(list2));
+            w_root.children.push_back(std::move(list3));
+            FrontEndScreenBundle::FontMap fonts;
+            fonts.emplace("DEFAULT.FNT", MakeFont());
+            FrontEndScreenBundle::TextureMap atlases;
+            atlases.emplace("SYNTHFNT.TDX", MakeFontAtlas());
+            return FrontEndScreenBundleTestAccess::MakeBundleWithFonts(
+                FrontEndScreenKey::Title,
+                omega::asset::FrontendWidgetDocumentIR{.root = std::move(w_root)},
+                "SUMMARY", std::move(scopes), std::move(fonts), std::move(atlases),
+                RetailStringTableIR{},
+                RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+        };
+        const auto sum_bundle = make_summary_bundle();
+        const std::array<std::string_view, 1U> comp_lines{"PRIMARY SECURED"};
+        const std::array<std::string_view, 1U> fail_lines{"BONUS INTEL MISSED"};
+        const auto f_comp = ComposeRetailMissionSummaryFrame(sum_bundle, sum_bundle,
+            RetailMissionSummaryFrameParams{
+                .show_failed_tab = false,
+                .summary_lines = comp_lines,
+                .failed_lines = fail_lines,
+            });
+        const auto f_fail = ComposeRetailMissionSummaryFrame(sum_bundle, sum_bundle,
+            RetailMissionSummaryFrameParams{
+                .show_failed_tab = true,
+                .summary_lines = comp_lines,
+                .failed_lines = fail_lines,
+            });
+        const auto f_fail_empty = ComposeRetailMissionSummaryFrame(sum_bundle, sum_bundle,
+            RetailMissionSummaryFrameParams{
+                .show_failed_tab = true,
+                .summary_lines = comp_lines,
+                .failed_lines = {},
+            });
+        Check(f_comp.has_value() && f_fail.has_value() && f_fail_empty.has_value() &&
+                  f_comp->pixels != f_fail->pixels &&
+                  f_fail_empty->pixels != f_fail->pixels &&
+                  f_fail_empty->pixels != f_comp->pixels,
+              "ComposeRetailMissionSummaryFrame toggles 01 COMPLETED vs 02 FAILED and renders empty-failed notice without falling back to summary_lines");
+    }
 }
 } // namespace
 

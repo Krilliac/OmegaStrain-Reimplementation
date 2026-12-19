@@ -264,6 +264,10 @@ public:
     [[nodiscard]] std::uint32_t ActivePhase() const noexcept { return active_phase_; }
     [[nodiscard]] double MissionElapsedSeconds() const noexcept { return mission_elapsed_seconds_; }
     [[nodiscard]] std::size_t NodeCount() const noexcept { return node_count_; }
+    [[nodiscard]] std::span<const MissionObjectiveNode> Nodes() const noexcept
+    {
+        return std::span<const MissionObjectiveNode>(nodes_.data(), node_count_);
+    }
     [[nodiscard]] std::size_t ActiveCount() const noexcept;
     [[nodiscard]] std::size_t CompletedRequiredCount() const noexcept;
     [[nodiscard]] std::size_t TotalRequiredCount() const noexcept { return total_required_count_; }

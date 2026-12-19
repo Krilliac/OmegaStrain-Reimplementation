@@ -461,5 +461,18 @@ public:
         mission_completed = true;
         return {};
     }
+
+    // [any thread; reentrant] Returns sanitized recoil kick (radians) for the
+    // currently active equipped item, or 0.0F when unequipped/non-finite.
+    [[nodiscard]] float ActiveWeaponRecoilKickRadians() const noexcept
+    {
+        const auto item = gameplay::GetActiveItem(loadout);
+        if (!item.has_value() || !std::isfinite(item->spec.recoil_kick_radians) ||
+            item->spec.recoil_kick_radians <= 0.0F)
+        {
+            return 0.0F;
+        }
+        return std::min(item->spec.recoil_kick_radians, gameplay::kMaxRecoilKickRadians);
+    }
 };
 } // namespace omega::app

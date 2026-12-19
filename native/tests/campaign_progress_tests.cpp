@@ -20,6 +20,7 @@ using omega::persistence::SaveDatabase;
 using omega::persistence::SaveDatabaseConfig;
 using omega::persistence::SaveMutation;
 using omega::persistence::SaveWriteCondition;
+using omega::profiles::CampaignAgencyRankInfo;
 using omega::profiles::CampaignProgress;
 using omega::profiles::CampaignProgressError;
 using omega::profiles::CampaignProgressErrorCode;
@@ -29,8 +30,11 @@ using omega::profiles::CampaignSummary;
 using omega::profiles::CharacterCatalog;
 using omega::profiles::CharacterId;
 using omega::profiles::CharacterMetadata;
+using omega::profiles::ComputeCampaignAgencyRank;
 using omega::profiles::ComputeCampaignSummary;
+using omega::profiles::FormatCampaignBestTime;
 using omega::profiles::FormatCampaignBriefLine;
+using omega::profiles::FormatCampaignStatsLine;
 using omega::profiles::IsMissionSlotUnlocked;
 using omega::profiles::IsMissionUnlocked;
 using omega::profiles::kCampaignProgressKeyBytes;
@@ -504,6 +508,47 @@ void TestCampaignSummaryUnlockQueriesAndBriefLine() {
     const CampaignSummary clean_sum = ComputeCampaignSummary(dirty);
     Check(clean_sum == sum,
           "ComputeCampaignSummary ignores duplicate, out-of-range, and invalid-status records");
+  }
+
+  // 6. Agency rank tiering and campaign stats/best-time formatting.
+  {
+    const CampaignAgencyRankInfo empty_rank =
+        ComputeCampaignAgencyRank(CampaignSummary{}, 18U);
+    Check(empty_rank.rank_tier == 1U && empty_rank.rank_code == "R1" &&
+              empty_rank.rank_title == "FIELD TRAINEE" &&
+              empty_rank.completed_missions == 0U &&
+              empty_rank.total_campaign_missions == 18U &&
+              empty_rank.total_best_time_ms == 0U,
+          "empty summary maps to rank R1 FIELD TRAINEE");
+
+    const CampaignAgencyRankInfo mid_rank = ComputeCampaignAgencyRank(sum, 18U);
+    Check(mid_rank.rank_tier == 2U && mid_rank.rank_code == "R2" &&
+              mid_rank.rank_title == "JUNIOR AGENT" &&
+              mid_rank.completed_missions == 2U &&
+              mid_rank.total_best_score == 10'000U &&
+              mid_rank.total_best_time_ms == 190'000U,
+          "2-mission summary maps to rank R2 JUNIOR AGENT with summed score/time");
+
+    CampaignSummary full_sum{};
+    full_sum.completed_missions = 22U;
+    full_sum.total_best_score = 99'000U;
+    full_sum.total_play_milliseconds = 3'665'000ULL;
+    const CampaignAgencyRankInfo top_rank =
+        ComputeCampaignAgencyRank(full_sum, 18U);
+    Check(top_rank.rank_tier == 8U && top_rank.rank_code == "R8" &&
+              top_rank.rank_title == "DIRECTOR" &&
+              top_rank.completed_missions == 18U,
+          "completed count clamps to campaign total and reaches R8 DIRECTOR");
+
+    Check(FormatCampaignBestTime(0ULL) == "--:--",
+          "zero best time formats as --:--");
+    Check(FormatCampaignBestTime(190'000ULL) == "03:10",
+          "190s best time formats as 03:10");
+    Check(FormatCampaignBestTime(3'665'000ULL) == "1:01:05",
+          "over-1h best time formats as 1:01:05");
+    Check(FormatCampaignStatsLine(sum, 18U) ==
+              "02/18 CLEARED  BEST 03:10  SCORE 10000",
+          "FormatCampaignStatsLine produces compact deterministic summary");
   }
 }
 } // namespace

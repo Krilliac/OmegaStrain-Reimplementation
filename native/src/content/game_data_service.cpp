@@ -131,6 +131,34 @@ struct FrontEndRoute final
             .gui_member = "SUMMARY.GUI",
             .visual_member = "SUMMARY.IE",
         };
+    case RetailUiScreenKey::OptionsMenu:
+        return FrontEndRoute{
+            .scope = "GAMEOPT",
+            .archive_member = "GAMEOPT.HOG",
+            .gui_member = "GAMEOPT.GUI",
+            .visual_member = "GAMEOPT.IE",
+        };
+    case RetailUiScreenKey::AgentMenu:
+        return FrontEndRoute{
+            .scope = "AGENTOPN",
+            .archive_member = "AGENTOPN.HOG",
+            .gui_member = "AGENTOPN.GUI",
+            .visual_member = "AGENTOPN.IE",
+        };
+    case RetailUiScreenKey::ShellModal:
+        return FrontEndRoute{
+            .scope = "SHELL",
+            .archive_member = "SHELL.HOG",
+            .gui_member = "SHELL.GUI",
+            .visual_member = "SHELL.IE",
+        };
+    case RetailUiScreenKey::MpJoinLobby:
+        return FrontEndRoute{
+            .scope = "JOINMIS",
+            .archive_member = "JOINMIS.HOG",
+            .gui_member = "JOINMIS.GUI",
+            .visual_member = "JOINMIS.IE",
+        };
     }
     return std::nullopt;
 }
@@ -8027,11 +8055,14 @@ GameDataService::LoadLevelWeaponCurves(
             std::uint8_t band = 0U;
         };
 
-        auto map_span_to_curve = [](std::string stem, const float span) -> CandidateCurve {
+        auto map_span_to_curve = [](std::string stem, const float span,
+                                    const std::size_t joint_count) -> CandidateCurve {
             LoadedWeaponCurve curve{};
             curve.stem = std::move(stem);
             curve.barrel_span = span;
             curve.archetype = ClassifyWeaponArchetypeFromBarrelSpan(span);
+            const float rig_factor =
+                std::clamp(static_cast<float>(joint_count) / 16.0F, 0.0F, 1.0F);
             std::uint8_t band = 2U;
             if (span < 1.85F)
             {
@@ -8042,6 +8073,8 @@ GameDataService::LoadLevelWeaponCurves(
                 curve.spread_radians = 0.012F;
                 curve.effective_range = 240.0F;
                 curve.is_sidearm = true;
+                curve.recoil_kick_radians =
+                    std::clamp(0.022F + rig_factor * 0.006F, 0.008F, 0.065F);
                 band = 0U;
             }
             else if (span < 2.28F)
@@ -8053,6 +8086,8 @@ GameDataService::LoadLevelWeaponCurves(
                 curve.spread_radians = 0.026F;
                 curve.effective_range = 230.0F;
                 curve.is_sidearm = false;
+                curve.recoil_kick_radians =
+                    std::clamp(0.014F + rig_factor * 0.004F, 0.008F, 0.065F);
                 band = 1U;
             }
             else if (span <= 2.65F)
@@ -8064,6 +8099,8 @@ GameDataService::LoadLevelWeaponCurves(
                 curve.spread_radians = 0.016F;
                 curve.effective_range = 360.0F;
                 curve.is_sidearm = false;
+                curve.recoil_kick_radians =
+                    std::clamp(0.020F + rig_factor * 0.006F, 0.008F, 0.065F);
                 band = 2U;
             }
             else
@@ -8075,6 +8112,8 @@ GameDataService::LoadLevelWeaponCurves(
                 curve.spread_radians = 0.005F;
                 curve.effective_range = 480.0F;
                 curve.is_sidearm = false;
+                curve.recoil_kick_radians =
+                    std::clamp(0.036F + rig_factor * 0.008F, 0.008F, 0.065F);
                 band = 3U;
             }
             return CandidateCurve{.curve = std::move(curve), .band = band};
@@ -8100,7 +8139,7 @@ GameDataService::LoadLevelWeaponCurves(
             const float span = retail::ComputeGunRigBarrelSpan(*rig);
             if (!std::isfinite(span) || span < 0.0F)
                 continue;
-            candidates.push_back(map_span_to_curve(ref.stem, span));
+            candidates.push_back(map_span_to_curve(ref.stem, span, rig->joints.size()));
         }
 
         if (candidates.empty())

@@ -2,6 +2,7 @@
 
 #include "briefing_controls_panel.h"
 #include "ipca_ui_theme.h"
+#include "vanilla_fnt_text_renderer.h"
 #include "omega/runtime/runtime_settings.h"
 
 #include <algorithm>
@@ -485,7 +486,8 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     const PcControlHit hover = {}, const bool movies_available = false,
     const std::size_t page = 0U, const bool high_contrast = false,
     const runtime::AccessibilitySettings* const accessibility = nullptr,
-    const runtime::GraphicsSettings* const graphics = nullptr) noexcept
+    const runtime::GraphicsSettings* const graphics = nullptr,
+    const VanillaDiscPanelStyle& vanilla_style = {}) noexcept
 {
     (void)glyph;
     using namespace pc_controls_detail;
@@ -494,6 +496,204 @@ void RasterizePcControls(const std::span<std::byte> pixels,
         static_cast<std::uint32_t>(kWidth), static_cast<std::uint32_t>(kHeight));
     if (!s.valid())
         return;
+
+    if (vanilla_style.vanilla_disc_style && !high_contrast)
+    {
+        vanilla_fnt_detail::DrawPs2DiscModalBackdropRgba8(s, vanilla_style.disc_backdrop_rgba8,
+            vanilla_style.disc_backdrop_width, vanilla_style.disc_backdrop_height, 255U, false);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, 626.0F, 5.0F);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 69.5F);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 369.5F);
+
+        const Rgba8 ps2_white{238U, 246U, 255U, 255U};
+        const Rgba8 ps2_ice{148U, 214U, 252U, 255U};
+        const Rgba8 ps2_silver{186U, 212U, 232U, 244U};
+        const Rgba8 ps2_muted{128U, 162U, 192U, 232U};
+        const Rgba8 ps2_gold{248U, 214U, 96U, 255U};
+        const Rgba8 ps2_amber{255U, 204U, 123U, 255U};
+        const Rgba8 ps2_glow{54U, 152U, 238U, 108U};
+        const Rgba8 ps2_hairline{122U, 160U, 194U, 96U};
+
+        const auto draw_vbtn = [&](const Rect rect, const PcControlRegion region,
+                                   const std::string_view label, const Rgba8 fg) {
+            const bool is_hovered = hover.region == region;
+            FillRoundedRectAa(s, static_cast<float>(rect.x), static_cast<float>(rect.y),
+                static_cast<float>(rect.width), static_cast<float>(rect.height), 2.0F,
+                is_hovered ? Rgba8{18U, 52U, 86U, 235U} : Rgba8{7U, 20U, 34U, 224U},
+                is_hovered ? ps2_ice : Rgba8{120U, 162U, 198U, 220U}, is_hovered ? 1.4F : 1.0F);
+            const float tw = std::min(static_cast<float>(rect.width) - 10.0F,
+                MeasureVanillaBitmapTextWidth(vanilla_style.vanilla_font, label, 8.8F, 1.0F));
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, label,
+                static_cast<float>(rect.x) + (static_cast<float>(rect.width) - tw) * 0.5F,
+                static_cast<float>(rect.y) + (static_cast<float>(rect.height) - 8.8F) * 0.5F,
+                8.8F, fg, true, {0U, 0U, 0U, 0U}, static_cast<float>(rect.width) - 10.0F);
+        };
+
+        // Header band (y < 70)
+        DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "IPCA OPTIONS",
+            28.0F, 17.0F, 8.6F, ps2_ice, true, {0U, 0U, 0U, 0U}, 176.0F);
+        DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "CONTROLS",
+            28.0F, 34.0F, 14.5F, ps2_white, true, ps2_glow, 176.0F);
+        if (movies_available && !capturing)
+        {
+            draw_vbtn(kMovies, PcControlRegion::Movies,
+                pad_enabled ? "F3 / LB MOVIES" : "F3 MOVIES", ps2_ice);
+        }
+        draw_vbtn(kSlot, PcControlRegion::Slot,
+            secondary ? "SECONDARY [TAB]" : "PRIMARY [TAB]",
+            capturing ? ps2_amber : ps2_gold);
+        DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font,
+            dirty ? "UNSAVED CHANGES" : "ACTIVE BINDINGS",
+            432.0F, 17.0F, 8.4F, dirty ? ps2_gold : ps2_muted, true, {0U, 0U, 0U, 0U}, 184.0F);
+        const std::string_view close_hint = pad_enabled
+            ? (capturing ? "ESC/F2 CANCEL" : (dirty ? "EAST DISCARD" : "EAST CLOSE"))
+            : (capturing ? "ESC CANCEL" : "F2 / ESC CLOSE");
+        if (!capturing)
+            draw_vbtn(kClose, PcControlRegion::Close, close_hint, ps2_white);
+        else
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, close_hint,
+                438.0F, 43.0F, 9.0F, ps2_amber, true, {0U, 0U, 0U, 0U}, 172.0F);
+
+        // Middle band (72 <= y < 400)
+        const bool page2 = page == 1U;
+        const bool page3 = page == 2U;
+        const bool page4 = page == 3U;
+        if (page4)
+        {
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "GRAPHICS & RENDERING",
+                28.0F, 82.0F, 9.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, 460.0F);
+        }
+        else if (page3)
+        {
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "INPUT TUNING",
+                28.0F, 82.0F, 9.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, 260.0F);
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "ACCESSIBILITY",
+                336.0F, 82.0F, 9.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, 170.0F);
+        }
+        else if (page2)
+        {
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "MENU AND SYSTEM",
+                28.0F, 82.0F, 9.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, 460.0F);
+        }
+        else
+        {
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "MOVEMENT AND AIM",
+                28.0F, 82.0F, 9.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, 260.0F);
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, "ACTIONS AND EQUIPMENT",
+                336.0F, 82.0F, 9.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, 172.0F);
+        }
+        const std::string_view page_label = page4
+            ? "PAGE 4/4"
+            : (page3 ? "PAGE 3/4" : (page2 ? "PAGE 2/4" : "PAGE 1/4"));
+        if (!capturing)
+            draw_vbtn(kPage, PcControlRegion::Page, page_label, ps2_gold);
+        else
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, page_label,
+                524.0F, 83.0F, 8.6F, ps2_muted, true, {0U, 0U, 0U, 0U}, 88.0F);
+
+        const auto actions = PcControlsActionsForPage(page);
+        const auto labels = LabelsForPage(page);
+        const std::size_t row_count = PcControlsRowCountForPage(page);
+        const auto active = std::min(selected, row_count - 1U);
+        const runtime::AccessibilitySettings a11y_view =
+            accessibility != nullptr ? *accessibility : runtime::AccessibilitySettings{};
+        const runtime::GraphicsSettings gfx_view =
+            graphics != nullptr ? *graphics : runtime::GraphicsSettings::MakeRetailPs2();
+
+        for (std::size_t i = 0U; i < row_count; ++i)
+        {
+            const auto row = ActionRowForPage(page, i);
+            const bool focused = i == active;
+            const bool hovered = hover.action == i &&
+                (hover.region == PcControlRegion::Binding || hover.region == PcControlRegion::Row);
+            if (focused)
+            {
+                vanilla_fnt_detail::DrawPs2SelectionBrackets(s,
+                    static_cast<float>(row.x) + 8.0F,
+                    static_cast<float>(row.y) + 6.0F,
+                    static_cast<float>(row.width) - 16.0F,
+                    static_cast<float>(row.height) - 12.0F);
+            }
+            else
+            {
+                DrawLineAa(s, static_cast<float>(row.x),
+                    static_cast<float>(row.y + row.height),
+                    static_cast<float>(row.x + row.width),
+                    static_cast<float>(row.y + row.height), 0.7F, ps2_hairline);
+            }
+
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, labels[i],
+                static_cast<float>(row.x) + 12.0F,
+                static_cast<float>(row.y) + (static_cast<float>(row.height) - 9.2F) * 0.5F,
+                9.2F, focused ? ps2_gold : (hovered ? ps2_white : ps2_silver), true,
+                focused ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, page4 ? 336.0F : 152.0F);
+
+            const Rect keycap = KeycapForPage(page, row);
+            FillRoundedRectAa(s, static_cast<float>(keycap.x), static_cast<float>(keycap.y),
+                static_cast<float>(keycap.width), static_cast<float>(keycap.height), 1.5F,
+                focused && capturing ? Rgba8{66U, 46U, 18U, 235U} : Rgba8{6U, 18U, 32U, 224U},
+                focused ? (capturing ? ps2_amber : ps2_ice) : Rgba8{108U, 146U, 180U, 185U}, 1.0F);
+
+            std::array<char, 8U> value_buf{};
+            std::string_view token{};
+            if (page4)
+            {
+                token = FormatPage4Value(i, gfx_view, value_buf);
+            }
+            else if (page3)
+            {
+                token = FormatPage3Value(i, profile.tuning, a11y_view, value_buf);
+            }
+            else
+            {
+                const auto& pair = profile.actions[static_cast<std::size_t>(actions[i])];
+                token = FormatBindingDisplayToken(secondary ? pair.secondary : pair.primary);
+                if (token.starts_with("KEY "))
+                    token.remove_prefix(4U);
+                if (focused && capturing)
+                    token = "...";
+            }
+            const float tok_h = token.size() > (page4 ? 16U : 10U) ? 8.0F : 9.0F;
+            const float max_tw = static_cast<float>(keycap.width) - 8.0F;
+            const float tok_w = std::min(max_tw,
+                MeasureVanillaBitmapTextWidth(vanilla_style.vanilla_font, token, tok_h, 1.0F));
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, token,
+                static_cast<float>(keycap.x) + (static_cast<float>(keycap.width) - tok_w) * 0.5F,
+                static_cast<float>(keycap.y) + (static_cast<float>(keycap.height) - tok_h) * 0.5F,
+                tok_h, focused ? (capturing ? ps2_amber : ps2_gold) : ps2_white, true,
+                {0U, 0U, 0U, 0U}, max_tw);
+        }
+
+        const bool warning = capturing || status.starts_with("IN USE") ||
+            status.starts_with("SAVE FAILED") || status.starts_with("UNSUPPORTED");
+        const std::string_view message = capturing ? "PRESS INPUT TO BIND" : status;
+        DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, message,
+            28.0F, 381.0F, 9.2F, warning ? ps2_gold : ps2_ice, true, {0U, 0U, 0U, 0U}, 404.0F);
+        if (!capturing)
+        {
+            draw_vbtn(kClear, PcControlRegion::Clear, "CLEAR", ps2_white);
+            draw_vbtn(kSave, PcControlRegion::Save, "SAVE", dirty ? ps2_gold : ps2_ice);
+        }
+
+        // Footer band strictly at y >= 402
+        const std::string_view footer_line1 = pad_enabled
+            ? (capturing ? "PAD BUTTONS BIND IN CAPTURE   [ESC/F2] CANCEL"
+                         : "[D-PAD] SELECT  [NORTH] SLOT  [SOUTH] REBIND  [START] SAVE")
+            : (capturing ? "[ESC/F2] CANCEL INPUT"
+                         : (page4 ? "[INS] QUICK TOGGLE  [ENTER] ADJUST  [F8] SAVE  [ESC] DISCARD"
+                                  : "[ARROWS] SELECT  [TAB] SLOT  [ENTER] ADJUST  [F8] SAVE"));
+        DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, footer_line1,
+            28.0F, 408.0F, 8.6F, ps2_silver, true, {0U, 0U, 0U, 0U}, 584.0F);
+        if (!capturing)
+        {
+            const std::string_view footer_line2 = pad_enabled
+                ? "[WEST] CLEAR    [EAST] CLOSE/DISCARD    [F9] RESET"
+                : "[DEL] CLEAR/RESET    [F9] RESET DRAFT    [ESC] DISCARD";
+            DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, footer_line2,
+                28.0F, 425.0F, 8.4F, ps2_muted, true, {0U, 0U, 0U, 0U}, 584.0F);
+        }
+        return;
+    }
 
     const IpcaPalette p = IpcaPalette::Make(high_contrast);
     const Rgba8 btn_primary = high_contrast ? Rgba8{20U, 20U, 20U, 255U} : Rgba8{20U, 48U, 78U, 255U};

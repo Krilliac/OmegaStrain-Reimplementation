@@ -38,6 +38,12 @@ struct PcDebriefSummary
     bool vanilla_style = false;
     VanillaBitmapFontView vanilla_font{};
     std::span<const std::uint8_t> disc_composed_rgba8{};
+    bool show_failed_tab = false;
+    std::string_view agency_rank_label{};
+    std::string_view campaign_progress_line{};
+    std::string_view best_time_label{};
+    std::span<const std::string_view> completed_objectives{};
+    std::span<const std::string_view> failed_objectives{};
 };
 
 namespace pc_debrief_detail
@@ -129,6 +135,26 @@ inline void DrawCenteredText(const ipca_ui::Rgba8Surface s, const std::string_vi
     const float draw_w = (max_width > 0.0F) ? std::min(tw, max_width) : tw;
     ipca_ui::DrawIpcaTextRgba8(s, text, center_x - draw_w * 0.5F, y, pixel_height, color,
         tracking, drop_shadow, glow_color, max_width > 0.0F ? max_width : 1.0e6F);
+}
+
+inline void DrawCenteredIpcaFitted(const ipca_ui::Rgba8Surface s, const std::string_view text,
+    const float center_x, const float y, const float pixel_height, const ipca_ui::Rgba8 color,
+    const float max_width, const float tracking = 0.12F, const float min_height = 4.6F) noexcept
+{
+    if (!s.valid() || text.empty() || max_width <= 0.0F || pixel_height <= 0.0F)
+        return;
+    const float measured = ipca_ui::MeasureIpcaTextWidth(text, pixel_height, tracking);
+    float eff_h = pixel_height;
+    float eff_y = y;
+    float eff_w = measured;
+    if (measured > max_width && measured > 1.0e-3F)
+    {
+        eff_h = std::max(min_height, pixel_height * (max_width / measured));
+        eff_y = y + (pixel_height - eff_h) * 0.5F;
+        eff_w = std::min(max_width, ipca_ui::MeasureIpcaTextWidth(text, eff_h, tracking));
+    }
+    ipca_ui::DrawIpcaTextRgba8(s, text, center_x - eff_w * 0.5F, eff_y, eff_h, color,
+        tracking, false, {0U, 0U, 0U, 0U}, max_width);
 }
 
 inline void DrawDebriefText(const ipca_ui::Rgba8Surface s, const std::string_view text,
@@ -244,9 +270,28 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
         ps2_ice, true, {0U, 0U, 0U, 0U}, 564.0F);
     vanilla_fnt_detail::DrawPs2MetallicRule(s, 30.0F, 610.0F, 66.0F);
 
-    // 4. Mission Statistics tabular strip (Solo Time, Par Time 12:00.00, Collateral, Objectives, Bonus).
+    // 4. Mission Statistics tabular strip + interactive 01 COMPLETED / 02 FAILED tab strip.
     DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "MISSION STATISTICS", 38.0F, 74.0F, 9.2F,
-        ps2_ice, true, {0U, 0U, 0U, 0U}, 240.0F);
+        ps2_ice, true, {0U, 0U, 0U, 0U}, 220.0F);
+    {
+        const std::string_view tab1_lbl = "01 COMPLETED";
+        const std::string_view tab2_lbl = "02 FAILED";
+        constexpr float kTabH = 8.4F;
+        const float t1_w = std::min(110.0F, measure_txt(tab1_lbl, kTabH));
+        const float t2_w = std::min(88.0F, measure_txt(tab2_lbl, kTabH));
+        const float t2_x = 594.0F - t2_w;
+        const float t1_x = t2_x - 24.0F - t1_w;
+        if (!data.show_failed_tab)
+            vanilla_fnt_detail::DrawPs2SelectionBrackets(s, t1_x, 73.5F, t1_w, kTabH);
+        else
+            vanilla_fnt_detail::DrawPs2SelectionBrackets(s, t2_x, 73.5F, t2_w, kTabH);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, tab1_lbl, t1_x, 73.5F, kTabH,
+            !data.show_failed_tab ? ps2_gold : ps2_muted, true,
+            !data.show_failed_tab ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, 110.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, tab2_lbl, t2_x, 73.5F, kTabH,
+            data.show_failed_tab ? Rgba8{255U, 152U, 108U, 255U} : ps2_muted, true,
+            data.show_failed_tab ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, 88.0F);
+    }
     DrawLineAa(s, 38.0F, 87.5F, 602.0F, 87.5F, 0.9F, ps2_hairline);
 
     {
@@ -297,102 +342,150 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
     // 5. Lower Split: Left Performance Breakdown + Right IPCA Agency Evaluation (NO S/A/B/C box).
     vanilla_fnt_detail::DrawPs2MetallicVerticalRule(s, 374.0F, 144.0F, 360.0F);
 
-    // Left Column: Performance Breakdown (x=38..360).
+    // Left Column: Tab 01 Performance Breakdown OR Tab 02 Failed / Missed Objectives (x=38..360).
     {
         constexpr float kLx = 38.0F;
         constexpr float kLr = 360.0F;
         constexpr float kLw = kLr - kLx;
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "PERFORMANCE BREAKDOWN", kLx, 146.0F, 9.2F,
-            ps2_ice, true, {0U, 0U, 0U, 0U}, kLw);
-        DrawLineAa(s, kLx, 159.5F, kLr, 159.5F, 0.9F, ps2_hairline);
+        if (data.show_failed_tab)
+        {
+            const Rgba8 ps2_coral{255U, 164U, 118U, 255U};
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "FAILED / MISSED OBJECTIVES",
+                kLx, 146.0F, 9.2F, ps2_coral, true, {0U, 0U, 0U, 0U}, kLw);
+            DrawLineAa(s, kLx, 159.5F, kLr, 159.5F, 0.9F, ps2_hairline);
 
-        const auto draw_bar_row = [&](const float ry, const std::string_view label,
-                                      const std::string_view val, const float frac,
-                                      const Rgba8 val_col, const Rgba8 bar_col) noexcept {
-            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label, kLx + 4.0F, ry, 8.5F,
-                ps2_muted, true, {0U, 0U, 0U, 0U}, 168.0F);
-            const float vw = std::min(148.0F, measure_txt(val, 8.6F));
-            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, val, kLr - vw, ry, 8.6F,
-                val_col, true, {0U, 0U, 0U, 0U}, 148.0F);
-            FillRoundedRectAa(s, kLx + 4.0F, ry + 13.5F, kLw - 4.0F, 5.5F, 0.8F,
-                Rgba8{6U, 13U, 24U, 224U}, Rgba8{146U, 172U, 196U, 205U}, 0.85F);
-            const float clamped = std::clamp(frac, 0.0F, 1.0F);
-            if (clamped > 0.005F)
+            if (!data.failed_objectives.empty())
             {
-                FillRoundedRectAa(s, kLx + 5.2F, ry + 14.7F, (kLw - 6.4F) * clamped, 3.1F, 0.5F,
-                    bar_col);
+                const std::size_t max_rows = std::min<std::size_t>(data.failed_objectives.size(), 7U);
+                for (std::size_t i = 0U; i < max_rows; ++i)
+                {
+                    StackText line;
+                    line.Append("- ");
+                    line.Append(data.failed_objectives[i]);
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, line.View(),
+                        kLx + 6.0F, 172.0F + static_cast<float>(i) * 24.0F, 8.8F,
+                        ps2_coral, true, {0U, 0U, 0U, 0U}, kLw - 8.0F);
+                }
             }
-        };
-
-        StackText acc_val;
-        acc_val.AppendU32(rating.accuracy_percent);
-        acc_val.Append("%  ");
-        if (data.shots_fired == 0U)
-        {
-            acc_val.Append("STEALTH");
+            else if (data.objectives_total > data.objectives_completed)
+            {
+                StackText missed_txt;
+                missed_txt.Append("INCOMPLETE OBJECTIVES: ");
+                missed_txt.AppendU32(data.objectives_total - data.objectives_completed);
+                missed_txt.Append(" / ");
+                missed_txt.AppendU32(data.objectives_total);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, missed_txt.View(),
+                    kLx + 6.0F, 174.0F, 9.2F, ps2_gold, true, {0U, 0U, 0U, 0U}, kLw - 8.0F);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+                    "REPLAY SECTOR TO COMPLETE ALL PARAMETERS",
+                    kLx + 6.0F, 198.0F, 8.4F, ps2_silver, true, {0U, 0U, 0U, 0U}, kLw - 8.0F);
+            }
+            else
+            {
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+                    "NONE - ALL OBJECTIVES COMPLETED",
+                    kLx + 6.0F, 174.0F, 9.2F, ps2_green, true, {0U, 0U, 0U, 0U}, kLw - 8.0F);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+                    "ZERO FAILED OR MISSED PARAMETERS RECORDED",
+                    kLx + 6.0F, 198.0F, 8.4F, ps2_silver, true, {0U, 0U, 0U, 0U}, kLw - 8.0F);
+            }
         }
         else
         {
-            acc_val.AppendChar('(');
-            acc_val.AppendU32(data.shots_hit);
-            acc_val.AppendChar('/');
-            acc_val.AppendU32(data.shots_fired);
-            acc_val.AppendChar(')');
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "PERFORMANCE BREAKDOWN", kLx, 146.0F, 9.2F,
+                ps2_ice, true, {0U, 0U, 0U, 0U}, kLw);
+            DrawLineAa(s, kLx, 159.5F, kLr, 159.5F, 0.9F, ps2_hairline);
+
+            const auto draw_bar_row = [&](const float ry, const std::string_view label,
+                                          const std::string_view val, const float frac,
+                                          const Rgba8 val_col, const Rgba8 bar_col) noexcept {
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label, kLx + 4.0F, ry, 8.5F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 168.0F);
+                const float vw = std::min(148.0F, measure_txt(val, 8.6F));
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, val, kLr - vw, ry, 8.6F,
+                    val_col, true, {0U, 0U, 0U, 0U}, 148.0F);
+                FillRoundedRectAa(s, kLx + 4.0F, ry + 13.5F, kLw - 4.0F, 5.5F, 0.8F,
+                    Rgba8{6U, 13U, 24U, 224U}, Rgba8{146U, 172U, 196U, 205U}, 0.85F);
+                const float clamped = std::clamp(frac, 0.0F, 1.0F);
+                if (clamped > 0.005F)
+                {
+                    FillRoundedRectAa(s, kLx + 5.2F, ry + 14.7F, (kLw - 6.4F) * clamped, 3.1F, 0.5F,
+                        bar_col);
+                }
+            };
+
+            StackText acc_val;
+            acc_val.AppendU32(rating.accuracy_percent);
+            acc_val.Append("%  ");
+            if (data.shots_fired == 0U)
+            {
+                acc_val.Append("STEALTH");
+            }
+            else
+            {
+                acc_val.AppendChar('(');
+                acc_val.AppendU32(data.shots_hit);
+                acc_val.AppendChar('/');
+                acc_val.AppendU32(data.shots_fired);
+                acc_val.AppendChar(')');
+            }
+            draw_bar_row(170.0F, "ACCURACY", acc_val.View(),
+                static_cast<float>(rating.accuracy_percent) / 100.0F,
+                rating.accuracy_percent >= 80U ? ps2_gold : ps2_white,
+                rating.accuracy_percent >= 80U ? ps2_gold : ps2_armor);
+
+            StackText npc_val;
+            npc_val.AppendU32(data.npcs_neutralized);
+            if (data.total_npcs > 0U)
+            {
+                npc_val.Append(" / ");
+                npc_val.AppendU32(data.total_npcs);
+            }
+            const float npc_frac = data.total_npcs == 0U
+                ? (data.npcs_neutralized > 0U ? 1.0F : 0.0F)
+                : static_cast<float>(std::min(data.npcs_neutralized, data.total_npcs)) /
+                      static_cast<float>(data.total_npcs);
+            draw_bar_row(204.0F, "HOSTILES NEUTRALIZED", npc_val.View(), npc_frac, ps2_white, ps2_ice);
+
+            StackText dmg_val;
+            dmg_val.AppendU32(data.damage_taken);
+            dmg_val.Append(" HP");
+            const bool untouched = data.damage_taken == 0U;
+            const float integrity_frac =
+                1.0F - static_cast<float>(std::min(data.damage_taken, 100U)) / 100.0F;
+            const Rgba8 dmg_col = untouched
+                ? ps2_green
+                : (data.damage_taken <= 40U ? ps2_armor : ps2_life);
+            draw_bar_row(238.0F, "DAMAGE TAKEN", dmg_val.View(), integrity_frac,
+                untouched ? ps2_green : ps2_white, dmg_col);
+
+            const auto draw_kv_row = [&](const float ry, const std::string_view label,
+                                         const std::string_view val, const Rgba8 val_col) noexcept {
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label, kLx + 4.0F, ry, 8.5F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 150.0F);
+                const float vw = std::min(166.0F, measure_txt(val, 8.6F));
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, val, kLr - vw, ry, 8.6F,
+                    val_col, true, {0U, 0U, 0U, 0U}, 166.0F);
+            };
+
+            StackText best_str;
+            if (!data.best_time_label.empty())
+                best_str.Append(data.best_time_label);
+            else if (data.best_time_ms > 0U)
+                AppendDurationMs(best_str, data.best_time_ms);
+            else
+                best_str.Append("--:--.--");
+            draw_kv_row(274.0F, "BEST SOLO TIME", best_str.View(), ps2_ice);
+
+            draw_kv_row(298.0F, "RECORD STATUS",
+                is_new_record ? "NEW AGENCY RECORD" : "TIME LOGGED",
+                is_new_record ? ps2_gold : ps2_silver);
+
+            const std::string_view contact_note = untouched
+                ? "UNTOUCHED // GHOST"
+                : (data.damage_taken <= 40U ? "LIGHT CONTACT" : "HEAVY RESISTANCE");
+            draw_kv_row(322.0F, "CONTACT RATING", contact_note, untouched ? ps2_green : ps2_silver);
         }
-        draw_bar_row(170.0F, "ACCURACY", acc_val.View(),
-            static_cast<float>(rating.accuracy_percent) / 100.0F,
-            rating.accuracy_percent >= 80U ? ps2_gold : ps2_white,
-            rating.accuracy_percent >= 80U ? ps2_gold : ps2_armor);
-
-        StackText npc_val;
-        npc_val.AppendU32(data.npcs_neutralized);
-        if (data.total_npcs > 0U)
-        {
-            npc_val.Append(" / ");
-            npc_val.AppendU32(data.total_npcs);
-        }
-        const float npc_frac = data.total_npcs == 0U
-            ? (data.npcs_neutralized > 0U ? 1.0F : 0.0F)
-            : static_cast<float>(std::min(data.npcs_neutralized, data.total_npcs)) /
-                  static_cast<float>(data.total_npcs);
-        draw_bar_row(204.0F, "HOSTILES NEUTRALIZED", npc_val.View(), npc_frac, ps2_white, ps2_ice);
-
-        StackText dmg_val;
-        dmg_val.AppendU32(data.damage_taken);
-        dmg_val.Append(" HP");
-        const bool untouched = data.damage_taken == 0U;
-        const float integrity_frac =
-            1.0F - static_cast<float>(std::min(data.damage_taken, 100U)) / 100.0F;
-        const Rgba8 dmg_col = untouched
-            ? ps2_green
-            : (data.damage_taken <= 40U ? ps2_armor : ps2_life);
-        draw_bar_row(238.0F, "DAMAGE TAKEN", dmg_val.View(), integrity_frac,
-            untouched ? ps2_green : ps2_white, dmg_col);
-
-        const auto draw_kv_row = [&](const float ry, const std::string_view label,
-                                     const std::string_view val, const Rgba8 val_col) noexcept {
-            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label, kLx + 4.0F, ry, 8.5F,
-                ps2_muted, true, {0U, 0U, 0U, 0U}, 150.0F);
-            const float vw = std::min(166.0F, measure_txt(val, 8.6F));
-            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, val, kLr - vw, ry, 8.6F,
-                val_col, true, {0U, 0U, 0U, 0U}, 166.0F);
-        };
-
-        StackText best_str;
-        if (data.best_time_ms > 0U)
-            AppendDurationMs(best_str, data.best_time_ms);
-        else
-            best_str.Append("--:--.--");
-        draw_kv_row(274.0F, "BEST SOLO TIME", best_str.View(), ps2_ice);
-
-        draw_kv_row(298.0F, "RECORD STATUS",
-            is_new_record ? "NEW AGENCY RECORD" : "TIME LOGGED",
-            is_new_record ? ps2_gold : ps2_silver);
-
-        const std::string_view contact_note = untouched
-            ? "UNTOUCHED // GHOST"
-            : (data.damage_taken <= 40U ? "LIGHT CONTACT" : "HEAVY RESISTANCE");
-        draw_kv_row(322.0F, "CONTACT RATING", contact_note, untouched ? ps2_green : ps2_silver);
     }
 
     // Right Column: IPCA Agency Evaluation (x=388..602) — authentic PS2 rank titles, NO S/A/B/C box.
@@ -409,7 +502,9 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
         DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "AGENT RANK", kRx + 2.0F, 174.0F, 8.0F,
             ps2_muted, true, {0U, 0U, 0U, 0U}, kRw);
 
-        const std::string_view rank_title = VanillaAgencyRankTitle(rating.score);
+        const std::string_view rank_title = !data.agency_rank_label.empty()
+            ? data.agency_rank_label
+            : VanillaAgencyRankTitle(rating.score);
         const Rgba8 rank_col = rating.score >= 88U
             ? ps2_gold
             : (rating.score >= 70U ? ps2_ice : ps2_white);
@@ -449,8 +544,11 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
             true, {0U, 0U, 0U, 0U}, kRw);
 
         DrawLineAa(s, kRx, 326.0F, kRr, 326.0F, 0.85F, ps2_hairline);
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "CLEARANCE: IPCA VERIFIED", kRx + 2.0F, 336.0F,
-            8.2F, ps2_ice, true, {0U, 0U, 0U, 0U}, kRw);
+        const std::string_view clearance_line = !data.campaign_progress_line.empty()
+            ? data.campaign_progress_line
+            : std::string_view{"CLEARANCE: IPCA VERIFIED"};
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, clearance_line, kRx + 2.0F, 336.5F,
+            7.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, kRw);
     }
 
     // 6. Clean PS2 footer prompts below metallic rule (y=368).
@@ -458,13 +556,15 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
     StackText footer;
     if (data.gamepad_mode)
     {
-        footer.Append(data.has_next_mission ? "[SOUTH] NEXT MISSION" : "[SOUTH] BRIEFING");
-        footer.Append("    [WEST] REPLAY    [EAST] BRIEFING");
+        footer.Append("[L/R] TABS   ");
+        footer.Append(data.has_next_mission ? "[SOUTH] NEXT" : "[SOUTH] BRIEFING");
+        footer.Append("   [WEST] REPLAY   [EAST] BRIEFING");
     }
     else
     {
-        footer.Append(data.has_next_mission ? "[ENTER] NEXT MISSION" : "[ENTER] BRIEFING");
-        footer.Append("    [R] REPLAY    [ESC] BRIEFING");
+        footer.Append("[L/R] TABS   ");
+        footer.Append(data.has_next_mission ? "[ENTER] NEXT" : "[ENTER] BRIEFING");
+        footer.Append("   [R] REPLAY   [ESC] BRIEFING");
     }
     const float fw_txt = std::min(560.0F, measure_txt(footer.View(), 9.2F));
     DrawVanillaBitmapTextRgba8(s, data.vanilla_font, footer.View(),
@@ -621,7 +721,25 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
             subtitle.Append("CLASSIFIED OPERATION");
         }
         DrawIpcaTextRgba8(s, subtitle.View(), 42.0F, 50.5F, 9.0F, p.cyan_bright, 0.15F, false,
-            {0U, 0U, 0U, 0U}, 556.0F);
+            {0U, 0U, 0U, 0U}, 362.0F);
+
+        // Interactive 01 COMPLETED / 02 FAILED tab pills inside header right band.
+        const auto draw_tab_pill = [&](const float tx, const float tw, const std::string_view lbl,
+                                       const bool active, const bool failed_accent) noexcept {
+            const Rgba8 active_bd = failed_accent ? (hc ? p.gold : p.amber_warn)
+                                                  : (hc ? p.gold : p.cyan_bright);
+            const Rgba8 fill = active
+                ? (hc ? Rgba8{36U, 36U, 0U, 248U}
+                      : (failed_accent ? Rgba8{66U, 32U, 24U, 232U} : Rgba8{18U, 54U, 88U, 232U}))
+                : (hc ? Rgba8{12U, 12U, 12U, 236U} : Rgba8{10U, 24U, 42U, 200U});
+            FillRoundedRectAa(s, tx, 47.0F, tw, 19.0F, 2.5F, fill,
+                active ? active_bd : WithAlpha(ui_border, 165U), active ? 1.3F : 0.9F);
+            pc_debrief_detail::DrawCenteredText(s, lbl, tx + tw * 0.5F, 52.5F, 8.0F,
+                active ? (failed_accent ? (hc ? p.gold : p.amber_warn) : ui_gold) : ui_muted,
+                0.11F, false, {0U, 0U, 0U, 0U}, false, {}, tw - 8.0F);
+        };
+        draw_tab_pill(412.0F, 102.0F, "01 COMPLETED", !data.show_failed_tab, false);
+        draw_tab_pill(520.0F, 84.0F, "02 FAILED", data.show_failed_tab, true);
     }
 
     // 4. Mission Timing & Record Strip.
@@ -647,7 +765,9 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         DrawIpcaTextRgba8(s, "BEST TIME", kTx + 210.0F, kTy + 5.5F, 7.5F,
             ui_muted, 0.14F, false, {0U, 0U, 0U, 0U}, 170.0F);
         StackText best_str;
-        if (data.best_time_ms > 0U)
+        if (!data.best_time_label.empty())
+            best_str.Append(data.best_time_label);
+        else if (data.best_time_ms > 0U)
             pc_debrief_detail::AppendDurationMs(best_str, data.best_time_ms);
         else
             best_str.Append("--:--.--");
@@ -668,7 +788,7 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
             0.14F, false, {0U, 0U, 0U, 0U}, false, {}, 126.0F);
     }
 
-    // 5. Two-Column Telemetry Cards (2x2 Grid, x=36..428, y=128..358).
+    // 5. Left Telemetry Area: Tab 01 2x2 Cards OR Tab 02 Failed / Missed Objectives Dossier.
     const auto draw_card_shell = [&](const float x, const float y, const float w, const float h,
                                      const Rgba8 accent) noexcept {
         FillRoundedRectAa(s, x, y, w, h, 4.0F, ui_card_bg, WithAlpha(ui_border, 195U), 1.0F);
@@ -676,6 +796,59 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         FillRectBlend(s, static_cast<int>(x), static_cast<int>(y + 6.0F), 3, 22, accent);
     };
     const Rgba8 bar_track = hc ? Rgba8{18U, 18U, 18U, 235U} : Rgba8{8U, 16U, 28U, 220U};
+
+    if (data.show_failed_tab)
+    {
+        constexpr float fx = 36.0F;
+        constexpr float fy = 128.0F;
+        constexpr float fw = 392.0F;
+        constexpr float fh = 230.0F;
+        const bool has_missed =
+            !data.failed_objectives.empty() || data.objectives_total > data.objectives_completed;
+        const Rgba8 accent = has_missed ? p.amber_warn : p.green_ok;
+        draw_card_shell(fx, fy, fw, fh, accent);
+        DrawIpcaTextRgba8(s, "02 // FAILED & MISSED OBJECTIVES", fx + 14.0F, fy + 12.0F, 9.0F,
+            accent, 0.14F, false, {0U, 0U, 0U, 0U}, fw - 28.0F);
+        DrawLineAa(s, fx + 14.0F, fy + 28.0F, fx + fw - 14.0F, fy + 28.0F, 1.0F,
+            WithAlpha(ui_border, 175U));
+
+        if (!data.failed_objectives.empty())
+        {
+            const std::size_t max_rows = std::min<std::size_t>(data.failed_objectives.size(), 7U);
+            for (std::size_t i = 0U; i < max_rows; ++i)
+            {
+                const float ry = fy + 38.0F + static_cast<float>(i) * 25.0F;
+                FillRoundedRectAa(s, fx + 14.0F, ry, fw - 28.0F, 21.0F, 2.5F, ui_row_bg,
+                    WithAlpha(p.amber_warn, 160U), 0.9F);
+                StackText row;
+                row.Append("- ");
+                row.Append(data.failed_objectives[i]);
+                DrawIpcaTextRgba8(s, row.View(), fx + 22.0F, ry + 6.0F, 9.0F, ui_ink,
+                    0.12F, false, {0U, 0U, 0U, 0U}, fw - 44.0F);
+            }
+        }
+        else if (data.objectives_total > data.objectives_completed)
+        {
+            StackText miss;
+            miss.Append("INCOMPLETE OBJECTIVES: ");
+            miss.AppendU32(data.objectives_total - data.objectives_completed);
+            miss.Append(" / ");
+            miss.AppendU32(data.objectives_total);
+            DrawIpcaTextRgba8(s, miss.View(), fx + 16.0F, fy + 44.0F, 11.0F, p.amber_warn,
+                0.13F, true, {0U, 0U, 0U, 0U}, fw - 32.0F);
+            DrawIpcaTextRgba8(s, "REPLAY MISSION TO COMPLETE ALL PRIMARY PARAMETERS",
+                fx + 16.0F, fy + 70.0F, 8.8F, ui_muted, 0.12F, false, {0U, 0U, 0U, 0U}, fw - 32.0F);
+        }
+        else
+        {
+            DrawIpcaTextRgba8(s, "NONE - ALL OBJECTIVES COMPLETED", fx + 16.0F, fy + 46.0F, 11.0F,
+                p.green_ok, 0.13F, true, {0U, 0U, 0U, 0U}, fw - 32.0F);
+            DrawIpcaTextRgba8(s, "NO FAILED OR MISSED MISSION PARAMETERS LOGGED",
+                fx + 16.0F, fy + 72.0F, 8.8F, ui_muted, 0.12F, false, {0U, 0U, 0U, 0U}, fw - 32.0F);
+        }
+    }
+    else
+    {
 
     // Card (0,0): Objectives + Bonus badge.
     {
@@ -833,6 +1006,7 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         DrawIpcaTextRgba8(s, dmg_note, cx + 12.0F, cy + 80.0F, 8.5F,
             untouched ? p.green_ok : ui_muted, 0.12F, false, {0U, 0U, 0U, 0U}, 168.0F);
     }
+    }
 
     // 6. Tactical Rank Medallion Card (S / A / B / C inside glowing circular arc emblem).
     {
@@ -896,7 +1070,10 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         DrawIpcaTextRgba8(s, rank_sv, mcx - visual_w * 0.5F, mcy - letter_h * 0.5F,
             letter_h, rank_col, 0.0F, true, rank_glow);
 
-        pc_debrief_detail::DrawCenteredText(s, rating.designation, mcx, 289.0F, 9.0F,
+        const std::string_view rank_title = !data.agency_rank_label.empty()
+            ? data.agency_rank_label
+            : rating.designation;
+        pc_debrief_detail::DrawCenteredText(s, rank_title, mcx, 289.0F, 9.0F,
             rank_col, 0.13F, false, {0U, 0U, 0U, 0U}, false, {}, rw - 14.0F);
 
         FillRoundedRectAa(s, rx + 12.0F, 309.0F, rw - 24.0F, 22.0F, 3.0F,
@@ -908,8 +1085,12 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         pc_debrief_detail::DrawCenteredText(s, score_txt.View(), mcx, 315.5F, 8.5F,
             ui_ink, 0.12F, false, {0U, 0U, 0U, 0U}, false, {}, rw - 30.0F);
 
-        pc_debrief_detail::DrawCenteredText(s, "IPCA VERIFIED", mcx, 339.5F, 7.5F,
-            ui_muted, 0.16F, false, {0U, 0U, 0U, 0U}, false, {}, rw - 16.0F);
+        const std::string_view badge_footer = !data.campaign_progress_line.empty()
+            ? data.campaign_progress_line
+            : std::string_view{"IPCA VERIFIED"};
+        pc_debrief_detail::DrawCenteredIpcaFitted(s, badge_footer, mcx, 339.5F, 7.5F,
+            !data.campaign_progress_line.empty() ? ui_accent : ui_muted,
+            rw - 14.0F, 0.12F, 4.6F);
     }
 
     // 7. Footer Key-Badge Pill Bar (keyboard or gamepad).
@@ -922,16 +1103,18 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
             WithAlpha(p.electric_blue, 195U), 1.1F);
 
         const std::string_view primary_act =
-            data.has_next_mission ? "NEXT MISSION" : "BRIEFING";
-        float kx = fx + 18.0F;
+            data.has_next_mission ? "NEXT" : "BRIEFING";
+        float kx = fx + 14.0F;
         if (data.gamepad_mode)
         {
+            kx = DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "L/R", "TABS", hc);
             kx = DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "SOUTH", primary_act, hc);
             kx = DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "WEST", "REPLAY", hc);
             (void)DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "EAST", "BRIEFING", hc);
         }
         else
         {
+            kx = DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "L/R", "TABS", hc);
             kx = DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "ENTER", primary_act, hc);
             kx = DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "R", "REPLAY", hc);
             (void)DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "ESC", "BRIEFING", hc);

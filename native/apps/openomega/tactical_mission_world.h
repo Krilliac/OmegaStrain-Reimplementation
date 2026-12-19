@@ -4,6 +4,7 @@
 
 #include "omega/gameplay/character_controller.h"
 #include "omega/gameplay/combat.h"
+#include "omega/gameplay/debrief_objectives.h"
 #include "omega/gameplay/inventory_loadout.h"
 #include "omega/gameplay/mission_graph.h"
 #include "omega/gameplay/npc_ai.h"
@@ -1421,6 +1422,15 @@ public:
         const std::size_t total_nodes = mission_graph_->NodeCount();
         const std::size_t req_nodes = mission_graph_->TotalRequiredCount();
         return total_nodes >= req_nodes ? (total_nodes - req_nodes) : 0U;
+    }
+
+    // [any thread; reentrant] Pure read-only partition of live mission graph
+    // objectives into Completed (01) vs Failed/Pending (02) buckets for Debrief.
+    [[nodiscard]] gameplay::DebriefObjectivePartition BuildDebriefObjectivePartition() const noexcept
+    {
+        if (!mission_graph_.has_value())
+            return {};
+        return gameplay::PartitionMissionGraphObjectives(*mission_graph_);
     }
 
 private:

@@ -114,6 +114,39 @@ ComputeCampaignSummary(const CampaignProgressState &progress) noexcept;
 [[nodiscard]] std::string
 FormatCampaignBriefLine(const CampaignProgressState &progress);
 
+// Clean-room operative rank and aggregate campaign stats derived purely from
+// CampaignSummary (zero retail rank tables or campaign identifiers).
+struct CampaignAgencyRankInfo final {
+  std::uint32_t rank_tier = 1U;
+  std::uint32_t completed_missions = 0U;
+  std::uint32_t total_campaign_missions = 18U;
+  std::uint64_t total_best_score = 0U;
+  std::uint64_t total_best_time_ms = 0U;
+  std::string_view rank_code{};
+  std::string_view rank_title{};
+
+  [[nodiscard]] bool
+  operator==(const CampaignAgencyRankInfo &) const noexcept = default;
+};
+
+// [any thread; reentrant] Computes a clean-room agency rank tier (R1..R8) and
+// aggregate campaign progression metrics from `summary`.
+[[nodiscard]] CampaignAgencyRankInfo
+ComputeCampaignAgencyRank(const CampaignSummary &summary,
+                          std::uint32_t total_campaign_missions = 18U) noexcept;
+
+// [any thread; reentrant] Formats a compact MM:SS or H:MM:SS best-time label
+// ("--:--" when `total_best_time_ms` is 0).
+[[nodiscard]] std::string
+FormatCampaignBestTime(std::uint64_t total_best_time_ms);
+
+// [any thread; reentrant] Formats a compact ASCII campaign progression summary
+// line ("NN/MM CLEARED  BEST MM:SS  SCORE N") suitable for Command Center and
+// Pause Dossier panels.
+[[nodiscard]] std::string
+FormatCampaignStatsLine(const CampaignSummary &summary,
+                        std::uint32_t total_campaign_missions = 18U);
+
 struct CampaignProgressSnapshot {
   ProfileId profile_id;
   CharacterId character_id;

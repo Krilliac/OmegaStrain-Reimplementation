@@ -1,6 +1,9 @@
 #include "tactical_gameplay_session.h"
 #include "tactical_mission_world.h"
 
+#include "omega/content/actor_pose_blend.h"
+#include "omega/gameplay/combat_audio_cues.h"
+#include "omega/gameplay/debrief_objectives.h"
 #include "omega/persistence/save_database.h"
 
 #include <array>
@@ -585,6 +588,237 @@ void TestConfigureWeaponSpecsAndCadenceCooldown()
     Check(reload_reset.reloaded && session.fire_cooldown_seconds == 0.0F,
         "reloading resets fire_cooldown_seconds to 0.0");
 }
+
+void TestActorPoseClipSelectionAndCrossfadeBlend()
+{
+    using omega::asset::CookedAnimationClipIR;
+    using omega::asset::CookedAnimationKeyframeIR;
+    using omega::asset::CookedAnimationTrackIR;
+    using omega::asset::JointIR;
+    using omega::asset::Matrix4x4IR;
+    using omega::asset::SkeletonIR;
+    using omega::gameplay::ActorClipQuery;
+    using omega::gameplay::ActorPoseBlendState;
+    using omega::gameplay::ActorWeaponStance;
+    using omega::gameplay::ComputeActorBlendAlpha;
+    using omega::gameplay::EvaluateBlendedLocalMatrices;
+    using omega::gameplay::SelectActorClipIndex;
+    using omega::gameplay::SlerpQuaternionXyzw;
+    using omega::gameplay::StepActorPoseBlend;
+    using omega::gameplay::WeaponStanceFromArchetypeId;
+
+    Check(WeaponStanceFromArchetypeId(1U) == ActorWeaponStance::Rifle &&
+              WeaponStanceFromArchetypeId(2U) == ActorWeaponStance::Rifle &&
+              WeaponStanceFromArchetypeId(3U) == ActorWeaponStance::Rifle &&
+              WeaponStanceFromArchetypeId(4U) == ActorWeaponStance::Sidearm &&
+              WeaponStanceFromArchetypeId(5U) == ActorWeaponStance::Gadget &&
+              WeaponStanceFromArchetypeId(0U) == ActorWeaponStance::Unarmed,
+        "WeaponStanceFromArchetypeId maps WeaponMeshArchetype codes cleanly");
+
+    SkeletonIR skel{};
+    skel.joints.push_back(JointIR{.name = "root"});
+    skel.joints.push_back(JointIR{.name = "spine", .parent_index = 0U});
+    skel.joints[1U].local_bind_transform.row_major[11U] = 1.2F;
+
+    auto make_clip = [](const char* name, const float root_x, const float spine_rot_z) {
+        CookedAnimationClipIR clip{};
+        clip.clip_name = name;
+        clip.duration_seconds = 1.0F;
+        clip.looping = true;
+        clip.joint_count = 2U;
+        const float half = spine_rot_z * 0.5F;
+        clip.tracks.push_back(CookedAnimationTrackIR{
+            .joint_index = 0U,
+            .keyframes = {CookedAnimationKeyframeIR{
+                .time_seconds = 0.0F,
+                .translation = {root_x, 0.0F, 0.0F},
+            }},
+        });
+        clip.tracks.push_back(CookedAnimationTrackIR{
+            .joint_index = 1U,
+            .keyframes = {CookedAnimationKeyframeIR{
+                .time_seconds = 0.0F,
+                .rotation_xyzw = {0.0F, 0.0F, std::sin(half), std::cos(half)},
+            }},
+        });
+        return clip;
+    };
+
+    const std::array<CookedAnimationClipIR, 7U> clips{{
+        make_clip("stand_idle", 0.0F, 0.0F),
+        make_clip("walk_rifle", 0.5F, 0.2F),
+        make_clip("crouch_idle", 0.0F, 0.4F),
+        make_clip("aim_rifle", 0.0F, 0.6F),
+        make_clip("aim_pistol", 0.0F, 1.0F),
+        make_clip("reload_pistol", 0.0F, 1.2F),
+        make_clip("death_fall", 0.0F, 1.57F),
+    }};
+
+    Check(SelectActorClipIndex(clips, ActorClipQuery{}) == 0U &&
+              SelectActorClipIndex(clips, ActorClipQuery{.moving = true, .weapon_stance = ActorWeaponStance::Rifle}) == 1U &&
+              SelectActorClipIndex(clips, ActorClipQuery{.crouching = true}) == 2U &&
+              SelectActorClipIndex(clips, ActorClipQuery{.aiming_or_firing = true, .weapon_stance = ActorWeaponStance::Rifle}) == 3U &&
+              SelectActorClipIndex(clips, ActorClipQuery{.aiming_or_firing = true, .weapon_stance = ActorWeaponStance::Sidearm}) == 4U &&
+              SelectActorClipIndex(clips, ActorClipQuery{.reloading = true, .weapon_stance = ActorWeaponStance::Sidearm}) == 5U &&
+              SelectActorClipIndex(clips, ActorClipQuery{.aiming_or_firing = true, .downed = true}) == 6U,
+        "SelectActorClipIndex picks stance-matched idle/move/crouch/aim/reload/downed clips");
+
+    // Shortest-path slerp across antipodal quaternions stays unit-length without flipping.
+    const std::array<float, 4U> q_pos{0.0F, 0.0F, 0.0F, 1.0F};
+    const std::array<float, 4U> q_neg{0.0F, 0.0F, 0.0F, -1.0F};
+    const auto q_mid = SlerpQuaternionXyzw(q_pos, q_neg, 0.5F);
+    const float q_len = std::sqrt(
+        q_mid[0U] * q_mid[0U] + q_mid[1U] * q_mid[1U] +
+        q_mid[2U] * q_mid[2U] + q_mid[3U] * q_mid[3U]);
+    Check(std::fabs(q_len - 1.0F) <= 1.0e-5F && std::fabs(std::fabs(q_mid[3U]) - 1.0F) <= 1.0e-5F,
+        "SlerpQuaternionXyzw handles antipodal quaternions via shortest path");
+
+    ActorPoseBlendState blend{};
+    StepActorPoseBlend(blend, 0U, 0.016F, 0.14F);
+    Check(blend.initialized && !blend.has_previous && ComputeActorBlendAlpha(blend) == 1.0F,
+        "first StepActorPoseBlend snaps cleanly to initial clip");
+
+    StepActorPoseBlend(blend, 1U, 0.07F, 0.14F);
+    const float mid_alpha = ComputeActorBlendAlpha(blend);
+    Check(blend.has_previous && blend.previous_clip_index == 0U &&
+              blend.active_clip_index == 1U &&
+              std::fabs(mid_alpha - 0.5F) <= 1.0e-4F,
+        "clip transition blends smoothly at half duration (alpha ~ 0.5)");
+
+    std::array<Matrix4x4IR, 2U> local_mats{};
+    EvaluateBlendedLocalMatrices(
+        skel, &clips[0U], 0.0F, &clips[1U], 0.0F, mid_alpha, local_mats);
+    Check(std::fabs(local_mats[0U].row_major[3U] - 0.25F) <= 1.0e-4F &&
+              std::fabs(local_mats[1U].row_major[11U] - 1.2F) <= 1.0e-4F,
+        "EvaluateBlendedLocalMatrices crossfades root translation and preserves child bind offset");
+
+    StepActorPoseBlend(blend, 1U, 0.10F, 0.14F);
+    Check(!blend.has_previous && ComputeActorBlendAlpha(blend) == 1.0F,
+        "pose blend settles cleanly once blend_duration_seconds elapses");
+}
+
+void TestGunRecoilKickAudioCooldownAndDebriefPartition()
+{
+    using omega::gameplay::ApplyRecoilKick;
+    using omega::gameplay::CombatAudioCooldownGate;
+    using omega::gameplay::CombatAudioCueKind;
+    using omega::gameplay::DebriefObjectivePartition;
+    using omega::gameplay::DebriefTab;
+    using omega::gameplay::InventoryItemSpec;
+    using omega::gameplay::IsItemSpecValid;
+    using omega::gameplay::kMaxRecoilKickRadians;
+    using omega::gameplay::PartitionObjectiveTracker;
+    using omega::gameplay::RecoilKickParams;
+    using omega::gameplay::RecoilKickState;
+    using omega::gameplay::SelectCombatAudioSlot;
+    using omega::gameplay::StepDebriefTab;
+    using omega::gameplay::StepRecoilRecovery;
+    using omega::gameplay::ToggleDebriefTab;
+
+    InventoryItemSpec valid_recoil{
+        .item_id = 301U,
+        .slot = LoadoutSlot::Primary,
+        .magazine_capacity = 30U,
+        .max_reserve_ammo = 120U,
+        .base_damage = 22.0F,
+        .recoil_kick_radians = 0.04F,
+    };
+    InventoryItemSpec neg_recoil = valid_recoil;
+    neg_recoil.recoil_kick_radians = -0.01F;
+    InventoryItemSpec over_recoil = valid_recoil;
+    over_recoil.recoil_kick_radians = kMaxRecoilKickRadians + 0.1F;
+    InventoryItemSpec nan_recoil = valid_recoil;
+    nan_recoil.recoil_kick_radians = std::numeric_limits<float>::quiet_NaN();
+    Check(IsItemSpecValid(valid_recoil) && !IsItemSpecValid(neg_recoil) &&
+              !IsItemSpecValid(over_recoil) && !IsItemSpecValid(nan_recoil),
+        "IsItemSpecValid validates recoil_kick_radians bounds and rejects negative/NaN");
+
+    TacticalGameplaySession session;
+    session.Initialize();
+    Check(session.ConfigureWeaponSpecs(valid_recoil,
+              InventoryItemSpec{
+                  .item_id = kTacticalSidearmItemId,
+                  .slot = LoadoutSlot::Sidearm,
+                  .magazine_capacity = 12U,
+                  .max_reserve_ammo = 48U,
+                  .base_damage = 16.0F,
+                  .recoil_kick_radians = 0.025F,
+              }) &&
+              std::fabs(session.ActiveWeaponRecoilKickRadians() - 0.04F) <= 1.0e-5F,
+        "ActiveWeaponRecoilKickRadians returns configured primary recoil");
+
+    const RecoilKickParams kick_params{.max_pitch_radians = 0.10F, .recovery_rate_per_second = 8.0F};
+    const RecoilKickState stand_kick = ApplyRecoilKick(RecoilKickState{}, 0.04F, 1U, false, kick_params);
+    const RecoilKickState crouch_kick = ApplyRecoilKick(RecoilKickState{}, 0.04F, 1U, true, kick_params);
+    Check(stand_kick.pitch_radians == 0.04F && crouch_kick.pitch_radians < stand_kick.pitch_radians &&
+              std::fabs(crouch_kick.pitch_radians - 0.04F * 0.65F) <= 1.0e-5F,
+        "ApplyRecoilKick scales recoil when crouched/in cover");
+
+    const RecoilKickState clamped_kick = ApplyRecoilKick(
+        RecoilKickState{.pitch_radians = 0.09F, .yaw_jitter_radians = 0.0F},
+        0.04F, 2U, false, kick_params);
+    const RecoilKickState recovered = StepRecoilRecovery(clamped_kick, 0.25F, kick_params);
+    Check(clamped_kick.pitch_radians == 0.10F &&
+              recovered.pitch_radians < clamped_kick.pitch_radians &&
+              recovered.pitch_radians > 0.0F,
+        "ApplyRecoilKick clamps at max_pitch_radians and StepRecoilRecovery decays smoothly");
+
+    // Combat audio cue cooldown & fallback slot selection.
+    CombatAudioCooldownGate audio_gate{};
+    Check(audio_gate.TryTrigger(CombatAudioCueKind::Fire) &&
+              !audio_gate.TryTrigger(CombatAudioCueKind::Fire) &&
+              audio_gate.TryTrigger(CombatAudioCueKind::Hit),
+        "CombatAudioCooldownGate blocks same-frame Fire spam while allowing Hit");
+    audio_gate.Step(0.05F);
+    Check(audio_gate.TryTrigger(CombatAudioCueKind::Fire),
+        "CombatAudioCooldownGate clears Fire cooldown after elapsed step");
+
+    const std::array<bool, 7U> slots_with_fallback{true, false, false, false, false, false, true};
+    const auto crouch_slot = SelectCombatAudioSlot(CombatAudioCueKind::Crouch, slots_with_fallback);
+    const auto missing_alert = SelectCombatAudioSlot(CombatAudioCueKind::Alert, slots_with_fallback);
+    Check(crouch_slot.has_value() && *crouch_slot == 6U && !missing_alert.has_value(),
+        "SelectCombatAudioSlot picks fallback slot when available and nullopt otherwise");
+
+    // Track C Debrief tab toggle & objective partition (zero checkpoint mutation).
+    Check(ToggleDebriefTab(DebriefTab::Completed) == DebriefTab::Failed &&
+              ToggleDebriefTab(DebriefTab::Failed) == DebriefTab::Completed &&
+              StepDebriefTab(DebriefTab::Completed, 1) == DebriefTab::Failed &&
+              StepDebriefTab(DebriefTab::Failed, -1) == DebriefTab::Completed,
+        "DebriefTab toggle and Left/Right stepping transition cleanly");
+
+    TacticalMissionWorld world;
+    world.ConfigureDefaultMissionGraph({10.0F, 0.0F, 0.0F}, {50.0F, 0.0F, 0.0F});
+    const auto snap_before = world.CaptureCheckpoint(session);
+    const DebriefObjectivePartition part0 = world.BuildDebriefObjectivePartition();
+    const auto snap_after = world.CaptureCheckpoint(session);
+    Check(snap_before == snap_after && part0.required_total_count == 3U &&
+              part0.completed_count == 0U && part0.failed_or_pending_count == 3U &&
+              part0.pending_count == 3U && part0.failed_count == 0U &&
+              part0.VisibleIdsForTab(DebriefTab::Completed).empty() &&
+              part0.VisibleIdsForTab(DebriefTab::Failed).size() == 3U,
+        "BuildDebriefObjectivePartition partitions pending/completed without mutating checkpoint");
+
+    // ObjectiveTracker partition separates Complete, Failed, and Pending.
+    const std::array<omega::gameplay::ObjectiveDef, 3U> defs{{
+        {.id = 1U, .kind = omega::gameplay::ObjectiveKind::Primary},
+        {.id = 2U, .kind = omega::gameplay::ObjectiveKind::Primary},
+        {.id = 3U, .kind = omega::gameplay::ObjectiveKind::Optional},
+    }};
+    const omega::gameplay::MissionData mdata{.label = "debrief_test", .objectives = defs};
+    omega::gameplay::ObjectiveState ostate = omega::gameplay::InitialObjectiveState(mdata);
+    ostate.status[0U] = omega::gameplay::ObjectiveStatus::Complete;
+    ostate.status[1U] = omega::gameplay::ObjectiveStatus::Failed;
+    ostate.status[2U] = omega::gameplay::ObjectiveStatus::Complete;
+    const DebriefObjectivePartition tracked = PartitionObjectiveTracker(mdata, ostate);
+    Check(tracked.completed_count == 2U && tracked.failed_or_pending_count == 1U &&
+              tracked.failed_count == 1U && tracked.pending_count == 0U &&
+              tracked.required_completed_count == 1U && tracked.required_total_count == 2U &&
+              tracked.bonus_completed_count == 1U && tracked.bonus_total_count == 1U &&
+              tracked.VisibleIdsForTab(DebriefTab::Completed).size() == 2U &&
+              tracked.VisibleIdsForTab(DebriefTab::Failed).size() == 1U &&
+              tracked.VisibleIdsForTab(DebriefTab::Failed)[0U] == 2U,
+        "PartitionObjectiveTracker accurately splits Complete vs Failed primary/bonus objectives");
+}
 } // namespace
 
 int main()
@@ -596,6 +830,8 @@ int main()
     TestRecordMissionCompletionPersistence();
     TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors();
     TestConfigureWeaponSpecsAndCadenceCooldown();
+    TestActorPoseClipSelectionAndCrossfadeBlend();
+    TestGunRecoilKickAudioCooldownAndDebriefPartition();
 
     if (g_failures != 0)
     {

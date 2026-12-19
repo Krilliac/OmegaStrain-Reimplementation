@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ipca_ui_theme.h"
+#include "vanilla_fnt_text_renderer.h"
 #include "omega/multiplayer/mp_lobby_controller.h"
 #include "omega/multiplayer/mp_menu.h"
 
@@ -50,6 +51,11 @@ struct PcMpLobbyRenderData
     PcMpLobbyRegion hovered = PcMpLobbyRegion::None;
     std::span<const PcMpDiscoveredServerEntry> discovered_servers{};
     std::size_t selected_server_index = 0U;
+    bool vanilla_disc_style = false;
+    VanillaBitmapFontView vanilla_font{};
+    const std::uint8_t* disc_backdrop_rgba8 = nullptr;
+    std::uint32_t disc_backdrop_width = 0U;
+    std::uint32_t disc_backdrop_height = 0U;
 };
 
 namespace pc_mp_lobby_detail
@@ -235,6 +241,299 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
         return;
 
     const bool hc = data.high_contrast;
+    if (data.vanilla_disc_style && !hc)
+    {
+        vanilla_fnt_detail::DrawPs2DiscModalBackdropRgba8(s, data.disc_backdrop_rgba8,
+            data.disc_backdrop_width, data.disc_backdrop_height, 255U, false);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, 626.0F, 11.5F);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, 626.0F, 436.5F);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 71.0F);
+
+        const Rgba8 ps2_white{238U, 246U, 255U, 255U};
+        const Rgba8 ps2_ice{148U, 214U, 252U, 255U};
+        const Rgba8 ps2_silver{186U, 212U, 232U, 244U};
+        const Rgba8 ps2_muted{128U, 162U, 192U, 232U};
+        const Rgba8 ps2_gold{248U, 214U, 96U, 255U};
+        const Rgba8 ps2_green{92U, 218U, 148U, 255U};
+        const Rgba8 ps2_amber{255U, 204U, 123U, 255U};
+        const Rgba8 ps2_glow{54U, 152U, 238U, 108U};
+        const Rgba8 ps2_hairline{122U, 160U, 194U, 110U};
+
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "IPCA NETWORK // CO-OP LAN",
+            28.0F, 19.0F, 8.8F, ps2_ice, true, {0U, 0U, 0U, 0U}, 380.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+            data.in_session ? "SQUAD LOBBY" : "LAN MULTIPLAYER",
+            28.0F, 35.0F, 14.5F, ps2_white, true, ps2_glow, 380.0F);
+
+        const auto draw_vbtn = [&](const Rect rect, const PcMpLobbyRegion region,
+                                   const std::string_view label, const Rgba8 fg,
+                                   const bool enabled) {
+            const bool hov = enabled && data.hovered == region;
+            FillRoundedRectAa(s, static_cast<float>(rect.x), static_cast<float>(rect.y),
+                static_cast<float>(rect.width), static_cast<float>(rect.height), 2.0F,
+                hov ? Rgba8{18U, 52U, 86U, 235U} : Rgba8{7U, 20U, 34U, 224U},
+                hov ? ps2_ice : (enabled ? Rgba8{120U, 162U, 198U, 220U} : Rgba8{66U, 88U, 110U, 180U}),
+                hov ? 1.4F : 1.0F);
+            const float tw = std::min(static_cast<float>(rect.width) - 12.0F,
+                MeasureVanillaBitmapTextWidth(data.vanilla_font, label, 9.6F, 1.0F));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label,
+                static_cast<float>(rect.x) + (static_cast<float>(rect.width) - tw) * 0.5F,
+                static_cast<float>(rect.y) + (static_cast<float>(rect.height) - 9.6F) * 0.5F,
+                9.6F, enabled ? fg : ps2_muted, true, {0U, 0U, 0U, 0U},
+                static_cast<float>(rect.width) - 12.0F);
+        };
+        draw_vbtn(kCloseButton, PcMpLobbyRegion::CloseButton, "ESC CLOSE", ps2_white, true);
+
+        if (!data.in_session)
+        {
+            const multiplayer::MpScreen screen =
+                multiplayer::IsKnownMpScreen(data.menu.screen) ? data.menu.screen
+                                                               : multiplayer::MpScreen::Root;
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ScreenTitle(screen),
+                28.0F, 84.0F, 9.5F, ps2_ice, true, {0U, 0U, 0U, 0U}, 580.0F);
+
+            const std::uint32_t row_count =
+                std::min<std::uint32_t>(multiplayer::MpScreenRowCount(screen), 4U);
+            const std::uint32_t selected =
+                row_count > 0U ? std::min<std::uint32_t>(data.menu.selection, row_count - 1U) : 0U;
+
+            for (std::uint32_t i = 0U; i < row_count; ++i)
+            {
+                const Rect rect = RowRect(i);
+                const bool focused = i == selected;
+                const bool is_text_row =
+                    multiplayer::MpRowIsTextField(screen, static_cast<std::uint8_t>(i));
+                const bool editing_row = focused && is_text_row && data.menu.editing;
+                if (editing_row)
+                {
+                    FillRectBlend(s, static_cast<int>(rect.x), static_cast<int>(rect.y),
+                        static_cast<int>(rect.width), static_cast<int>(rect.height),
+                        Rgba8{16U, 42U, 68U, 232U});
+                    FillRectBlend(s, static_cast<int>(rect.x), static_cast<int>(rect.y),
+                        static_cast<int>(rect.width), 2, ps2_amber);
+                    FillRectBlend(s, static_cast<int>(rect.x),
+                        static_cast<int>(rect.y + rect.height - 2U),
+                        static_cast<int>(rect.width), 2, ps2_amber);
+                    FillRectBlend(s, static_cast<int>(rect.x), static_cast<int>(rect.y),
+                        2, static_cast<int>(rect.height), ps2_amber);
+                    FillRectBlend(s, static_cast<int>(rect.x + rect.width - 2U),
+                        static_cast<int>(rect.y), 2, static_cast<int>(rect.height), ps2_amber);
+                }
+                else if (focused)
+                {
+                    vanilla_fnt_detail::DrawPs2SelectionBrackets(s,
+                        static_cast<float>(rect.x) + 8.0F, static_cast<float>(rect.y) + 11.0F,
+                        static_cast<float>(rect.width) - 16.0F, 13.0F);
+                }
+                else
+                {
+                    DrawLineAa(s, static_cast<float>(rect.x),
+                        static_cast<float>(rect.y + rect.height),
+                        static_cast<float>(rect.x + rect.width),
+                        static_cast<float>(rect.y + rect.height), 0.75F, ps2_hairline);
+                }
+
+                StackText label;
+                switch (screen)
+                {
+                case multiplayer::MpScreen::Root:
+                    if (i == 0U) label.Append("HOST GAME");
+                    else if (i == 1U) label.Append("DIRECT CONNECT");
+                    else if (i == 2U) label.Append("SERVER LIST");
+                    else label.Append("BACK");
+                    break;
+                case multiplayer::MpScreen::HostGame:
+                    if (i == 0U)
+                    {
+                        label.Append("HOST MODE: ");
+                        label.Append(multiplayer::HostModeName(data.menu.host_mode));
+                    }
+                    else if (i == 1U)
+                    {
+                        label.Append("LOBBY NAME: ");
+                        label.Append(data.menu.server_name.empty() ? "OPENOMEGACOOP"
+                                                                   : data.menu.server_name.view());
+                        if (editing_row) label.Append("_");
+                    }
+                    else if (i == 2U) label.Append("START HOST");
+                    else label.Append("BACK");
+                    break;
+                case multiplayer::MpScreen::DirectConnect:
+                    if (i == 0U)
+                    {
+                        label.Append("TARGET: ");
+                        label.Append(data.menu.connection_target.empty()
+                                         ? "127.0.0.1:0"
+                                         : data.menu.connection_target.view());
+                        if (editing_row) label.Append("_");
+                    }
+                    else if (i == 1U) label.Append("CONNECT");
+                    else label.Append("BACK");
+                    break;
+                case multiplayer::MpScreen::ServerList:
+                    if (i == 0U)
+                    {
+                        label.Append("JOIN SELECTED");
+                        if (!data.discovered_servers.empty())
+                        {
+                            const std::size_t idx = std::min(
+                                data.selected_server_index, data.discovered_servers.size() - 1U);
+                            label.Append(": ");
+                            label.Append(data.discovered_servers[idx].name.empty()
+                                             ? data.discovered_servers[idx].address
+                                             : data.discovered_servers[idx].name);
+                        }
+                    }
+                    else if (i == 1U) label.Append("REFRESH LIST");
+                    else label.Append("BACK");
+                    break;
+                }
+                const Rgba8 txt_col = editing_row ? ps2_amber : (focused ? ps2_gold : ps2_silver);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label.View(),
+                    static_cast<float>(rect.x) + 18.0F, static_cast<float>(rect.y) + 12.5F,
+                    11.5F, txt_col, true, focused ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, 556.0F);
+            }
+
+            if (screen == multiplayer::MpScreen::ServerList && !data.discovered_servers.empty())
+            {
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "DISCOVERED LAN / LOOPBACK SERVERS",
+                    28.0F, 256.0F, 8.6F, ps2_ice, true, {0U, 0U, 0U, 0U}, 580.0F);
+                const std::size_t visible =
+                    std::min<std::size_t>(data.discovered_servers.size(), 4U);
+                const std::size_t sel = std::min(data.selected_server_index, visible - 1U);
+                for (std::size_t si = 0U; si < visible; ++si)
+                {
+                    const auto& entry = data.discovered_servers[si];
+                    const float sy = 270.0F + static_cast<float>(si) * 24.0F;
+                    const bool is_sel = (si == sel);
+                    if (is_sel)
+                        vanilla_fnt_detail::DrawPs2SelectionBrackets(s, 30.0F, sy + 5.0F, 580.0F, 9.5F);
+                    StackText line;
+                    line.Append(entry.name.empty() ? "OPENOMEGA" : entry.name);
+                    line.Append("  -  ");
+                    line.Append(entry.address);
+                    line.Append("  -  ");
+                    line.AppendU32(entry.players);
+                    line.AppendChar('/');
+                    line.AppendU32(entry.max_players);
+                    line.Append(entry.in_match ? "  MATCH" : "  LOBBY");
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, line.View(),
+                        34.0F, sy + 5.5F, 9.0F, is_sel ? ps2_gold : ps2_silver, true,
+                        {0U, 0U, 0U, 0U}, 572.0F);
+                }
+            }
+
+            vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 374.0F);
+            const std::string_view footer_status = !data.status_line.empty()
+                ? data.status_line
+                : (data.menu.editing ? "EDITING TEXT  ENTER DONE  ESC CANCEL"
+                                     : "CLEAN-ROOM UDP LOBBY  NO RETAIL ONLINE PROTOCOL");
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, footer_status,
+                28.0F, 384.0F, 8.8F,
+                !data.status_line.empty() || data.menu.editing ? ps2_gold : ps2_ice,
+                true, {0U, 0U, 0U, 0U}, 584.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+                "[UP/DN] SELECT    [ENTER] CONFIRM    [ESC] BACK",
+                28.0F, 410.0F, 8.6F, ps2_silver, true, {0U, 0U, 0U, 0U}, 584.0F);
+            return;
+        }
+
+        StackText header_meta;
+        header_meta.Append(data.is_host ? "HOST  |  " : "CLIENT  |  ");
+        header_meta.Append(SessionStateLabel(data.lobby.state));
+        header_meta.Append(" / ");
+        header_meta.Append(LobbyPhaseLabel(data.lobby.phase));
+        header_meta.Append("  |  SID ");
+        header_meta.AppendU32(data.lobby.session_id);
+        header_meta.Append("  |  PORT ");
+        header_meta.AppendU32(data.bound_port);
+        header_meta.Append("  |  SQUAD ");
+        header_meta.AppendU32(data.lobby.connected_count);
+        header_meta.Append("/4");
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, header_meta.View(),
+            28.0F, 84.0F, 8.8F, ps2_ice, true, {0U, 0U, 0U, 0U}, 584.0F);
+
+        bool local_ready = false;
+        for (std::uint32_t i = 0U; i < multiplayer::kMpMaxSquadSlots; ++i)
+        {
+            const Rect rect = RowRect(i);
+            const multiplayer::MpLobbySlotView& slot = data.lobby.slots[i];
+            const bool is_local = slot.occupied && slot.slot_index == data.lobby.local_slot;
+            if (is_local)
+                local_ready = slot.ready;
+            if (is_local)
+            {
+                vanilla_fnt_detail::DrawPs2SelectionBrackets(s,
+                    static_cast<float>(rect.x) + 8.0F, static_cast<float>(rect.y) + 11.0F,
+                    static_cast<float>(rect.width) - 16.0F, 13.0F);
+            }
+            else
+            {
+                DrawLineAa(s, static_cast<float>(rect.x),
+                    static_cast<float>(rect.y + rect.height),
+                    static_cast<float>(rect.x + rect.width),
+                    static_cast<float>(rect.y + rect.height), 0.75F, ps2_hairline);
+            }
+            StackText row_text;
+            row_text.Append("SLOT ");
+            row_text.AppendU32(i + 1U);
+            row_text.Append("  -  ");
+            if (slot.occupied)
+            {
+                const std::string_view name = slot.player_name.view();
+                row_text.Append(name.empty() ? "OPERATIVE" : name);
+                if (slot.is_host)
+                    row_text.Append(" [HOST]");
+            }
+            else
+            {
+                row_text.Append("OPEN SLOT");
+            }
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, row_text.View(),
+                static_cast<float>(rect.x) + 18.0F, static_cast<float>(rect.y) + 12.5F,
+                11.0F, is_local ? ps2_gold : (slot.occupied ? ps2_white : ps2_muted), true,
+                is_local ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, 450.0F);
+            if (slot.occupied)
+            {
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, slot.ready ? "READY" : "WAIT",
+                    static_cast<float>(rect.x) + 506.0F, static_cast<float>(rect.y) + 12.5F,
+                    10.5F, slot.ready ? ps2_green : ps2_amber, true, {0U, 0U, 0U, 0U}, 84.0F);
+            }
+        }
+
+        const bool ready_enabled = data.lobby.state == multiplayer::MpSessionState::Lobby;
+        const bool start_enabled = data.is_host && data.lobby.can_start_match &&
+                                   data.lobby.state == multiplayer::MpSessionState::Lobby;
+        draw_vbtn(kReadyButton, PcMpLobbyRegion::ReadyButton,
+            local_ready ? "UNREADY [R]" : "READY [R]", ps2_ice, ready_enabled);
+        draw_vbtn(kStartButton, PcMpLobbyRegion::StartButton, "START [F5]", ps2_gold, start_enabled);
+        draw_vbtn(kLeaveButton, PcMpLobbyRegion::LeaveButton, "LEAVE [DEL]", ps2_white, true);
+
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 374.0F);
+        std::string_view footer = data.status_line;
+        if (footer.empty())
+        {
+            if (data.lobby.last_reject_reason)
+                footer = RejectReasonLabel(*data.lobby.last_reject_reason);
+            else if (data.lobby.last_disconnect_reason)
+                footer = DisconnectReasonLabel(*data.lobby.last_disconnect_reason);
+            else if (data.lobby.last_error_code)
+                footer = multiplayer::MpSessionErrorName(*data.lobby.last_error_code);
+            else
+                footer = "CLEAN-ROOM UDP LOBBY  UP TO 4 SQUAD SLOTS";
+        }
+        const bool highlight_status = !data.status_line.empty() ||
+                                      data.lobby.last_reject_reason.has_value() ||
+                                      data.lobby.last_disconnect_reason.has_value() ||
+                                      data.lobby.last_error_code.has_value();
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, footer,
+            28.0F, 384.0F, 8.8F, highlight_status ? ps2_gold : ps2_ice, true,
+            {0U, 0U, 0U, 0U}, 584.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+            "[R] READY    [F5] START MATCH    [DEL] LEAVE",
+            28.0F, 410.0F, 8.6F, ps2_silver, true, {0U, 0U, 0U, 0U}, 584.0F);
+        return;
+    }
     const IpcaPalette p = IpcaPalette::Make(hc);
     const Rgba8 amber_edit{255U, 204U, 123U, 255U};
 

@@ -72,6 +72,11 @@ struct PcPauseMissionDossier
     std::uint32_t agent_variant_count = 12U;
     std::uint32_t coop_peer_count = 0U;
     bool coop_is_host = false;
+    bool show_failed_tab = false;
+    std::string_view agency_rank_label{};
+    std::string_view campaign_progress_line{};
+    std::string_view best_time_label{};
+    std::span<const std::string_view> failed_objectives{};
 };
 
 struct PcPauseMenuViewData
@@ -607,6 +612,34 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
                 }
                 DrawVanillaBitmapTextRgba8(s, data.vanilla_font, coop_txt.View(), val_x, 314.0F, 8.6F,
                     coop_active ? ps2_ice : ps2_silver, true, {0U, 0U, 0U, 0U}, val_w);
+
+                // Row 7: Persistent Agency Rank & Campaign Progression (when provided)
+                if (!d.agency_rank_label.empty())
+                {
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "RANK:", kRx + 8.0F, 333.0F, 8.4F,
+                        ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, d.agency_rank_label,
+                        val_x, 333.0F, 8.4F, ps2_gold, true, {0U, 0U, 0U, 0U}, val_w);
+                }
+                if (!d.campaign_progress_line.empty() || !d.best_time_label.empty())
+                {
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "CAMPAIGN:", kRx + 8.0F, 350.0F, 8.4F,
+                        ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                    StackText camp_txt;
+                    if (!d.campaign_progress_line.empty())
+                        camp_txt.Append(d.campaign_progress_line);
+                    const bool has_best_already =
+                        d.campaign_progress_line.find("BEST ") != std::string_view::npos;
+                    if (!d.best_time_label.empty() && !has_best_already)
+                    {
+                        if (!d.campaign_progress_line.empty())
+                            camp_txt.Append("  //  ");
+                        camp_txt.Append("BEST ");
+                        camp_txt.Append(d.best_time_label);
+                    }
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, camp_txt.View(),
+                        val_x, 350.5F, 7.2F, ps2_ice, true, {0U, 0U, 0U, 0U}, val_w);
+                }
             }
             else
             {
@@ -622,6 +655,32 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
                     ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
                 DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "IPCA PDA ONLINE", val_x, 244.0F, 8.8F,
                     ps2_ice, true, {0U, 0U, 0U, 0U}, val_w);
+                if (!d.agency_rank_label.empty())
+                {
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "RANK:", kRx + 8.0F, 266.0F, 8.6F,
+                        ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, d.agency_rank_label,
+                        val_x, 266.0F, 8.6F, ps2_gold, true, {0U, 0U, 0U, 0U}, val_w);
+                }
+                if (!d.campaign_progress_line.empty() || !d.best_time_label.empty())
+                {
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "CAMPAIGN:", kRx + 8.0F, 288.0F, 8.6F,
+                        ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                    StackText camp_txt;
+                    if (!d.campaign_progress_line.empty())
+                        camp_txt.Append(d.campaign_progress_line);
+                    const bool has_best_already =
+                        d.campaign_progress_line.find("BEST ") != std::string_view::npos;
+                    if (!d.best_time_label.empty() && !has_best_already)
+                    {
+                        if (!d.campaign_progress_line.empty())
+                            camp_txt.Append("  //  ");
+                        camp_txt.Append("BEST ");
+                        camp_txt.Append(d.best_time_label);
+                    }
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, camp_txt.View(),
+                        val_x, 288.5F, 7.2F, ps2_ice, true, {0U, 0U, 0U, 0U}, val_w);
+                }
             }
 
             // Bottom summary strip inside right pane at y=378 (manual_n17.jpg).
@@ -1156,9 +1215,17 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
     }
     DrawLineAa(s, ix, dy + 232.0F, ir, dy + 232.0F, 1.0F, div_col);
 
-    // Section 4: OPERATIVE (BODY X/12 // HEAD Y/12 + Co-Op LAN status pill).
+    // Section 4: OPERATIVE (BODY X/12 // HEAD Y/12 + Agency Rank + Co-Op LAN + Campaign stats).
     DrawIpcaTextFitted(s, "04 // OPERATIVE", ix, dy + 238.0F, 7.2F, eyebrow_col,
-        iw, 0.14F, false, {0U, 0U, 0U, 0U}, 5.8F);
+        dossier.agency_rank_label.empty() ? iw : 112.0F, 0.14F, false, {0U, 0U, 0U, 0U}, 5.8F);
+    if (!dossier.agency_rank_label.empty())
+    {
+        const float max_rw = std::max(60.0F, iw - 118.0F);
+        const float raw_rw = MeasureIpcaTextWidth(dossier.agency_rank_label, 7.2F, 0.11F);
+        const float eff_rw = std::min(raw_rw, max_rw);
+        DrawIpcaTextFitted(s, dossier.agency_rank_label, ir - eff_rw, dy + 238.0F, 7.2F,
+            gold_col, max_rw, 0.11F, false, {0U, 0U, 0U, 0U}, 5.6F);
+    }
     {
         const std::uint32_t var_count = std::max<std::uint32_t>(1U, dossier.agent_variant_count);
         const std::uint32_t body_var =
@@ -1222,6 +1289,23 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
         }
         DrawIpcaTextFitted(s, coop_txt.View(), pill_x + 7.0F + dot_pad, pill_y + 5.5F, 8.0F,
             pill_fg, pill_w - 14.0F - dot_pad, 0.12F, false, {0U, 0U, 0U, 0U}, 6.2F);
+    }
+    if (!dossier.campaign_progress_line.empty() || !dossier.best_time_label.empty())
+    {
+        StackText camp_line;
+        if (!dossier.campaign_progress_line.empty())
+            camp_line.Append(dossier.campaign_progress_line);
+        const bool has_best_already =
+            dossier.campaign_progress_line.find("BEST ") != std::string_view::npos;
+        if (!dossier.best_time_label.empty() && !has_best_already)
+        {
+            if (!dossier.campaign_progress_line.empty())
+                camp_line.Append("  //  ");
+            camp_line.Append("BEST ");
+            camp_line.Append(dossier.best_time_label);
+        }
+        DrawIpcaTextFitted(s, camp_line.View(), ix, dy + 303.0F, 6.8F, accent_fg,
+            iw, 0.11F, false, {0U, 0U, 0U, 0U}, 5.0F);
     }
 }
 } // namespace pc_pause_menu_detail

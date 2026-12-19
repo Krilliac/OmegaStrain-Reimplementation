@@ -210,6 +210,10 @@ enum class RetailUiScreenKey : std::uint8_t
     InGameBaseShell,
     InGamePauseMenu,
     MissionSummary,
+    OptionsMenu,
+    AgentMenu,
+    ShellModal,
+    MpJoinLobby,
 };
 
 struct RetailArcadeHudBundle
@@ -284,6 +288,7 @@ struct LoadedWeaponCurve
     float effective_range = 360.0F;
     bool is_sidearm = false;
     WeaponMeshArchetype archetype = WeaponMeshArchetype::Unknown;
+    float recoil_kick_radians = 0.0F;
 
     [[nodiscard]] bool operator==(const LoadedWeaponCurve&) const = default;
 };
@@ -418,7 +423,8 @@ public:
 
     // [any worker thread after Open(); thread-safe] Resolves extended UI
     // screen bundles from GAMEDATA/FRONTEND/NTSC.HOG (CMDCENTR, GAME, INGAMENU,
-    // SUMMARY), retaining all decodable primary .TDX assets plus bound scopes.
+    // SUMMARY, GAMEOPT, AGENTOPN, SHELL, JOINMIS), retaining all decodable
+    // primary .TDX assets plus bound scopes.
     [[nodiscard]] std::expected<FrontEndScreenBundle, GameDataError>
     LoadRetailUiScreen(RetailUiScreenKey key) const;
 

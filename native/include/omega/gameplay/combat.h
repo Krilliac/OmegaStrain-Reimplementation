@@ -147,4 +147,38 @@ struct HealthState
 // resolved into a death, so a corrupt value never silently kills an actor.
 [[nodiscard]] HealthState ApplyDamageToHealth(
     HealthState prev, float amount) noexcept;
+
+// Presentation-only weapon recoil kick parameters and transient state.
+// Never serialized into MissionCheckpoint snapshots so checkpoint replay stays
+// bit-exact.
+struct RecoilKickParams
+{
+    float max_pitch_radians = 0.18F;
+    float recovery_rate_per_second = 10.0F;
+    float crouch_scale = 0.65F;
+
+    [[nodiscard]] bool operator==(const RecoilKickParams&) const = default;
+};
+
+struct RecoilKickState
+{
+    float pitch_radians = 0.0F;
+    float yaw_jitter_radians = 0.0F;
+
+    [[nodiscard]] bool operator==(const RecoilKickState&) const = default;
+};
+
+// [any thread; reentrant] Applies one shot's transient recoil kick, scaled when
+// crouched or in cover and clamped to `params.max_pitch_radians`. Non-finite or
+// negative inputs leave `prev` unchanged (fail-soft). Pure.
+[[nodiscard]] RecoilKickState ApplyRecoilKick(
+    RecoilKickState prev, float kick_radians, std::uint32_t shot_sequence,
+    bool crouching_or_in_cover, const RecoilKickParams& params = {}) noexcept;
+
+// [any thread; reentrant] Exponentially decays transient recoil back toward
+// zero over `dt_seconds`. Non-finite or non-positive inputs leave `prev`
+// unchanged (fail-soft). Pure.
+[[nodiscard]] RecoilKickState StepRecoilRecovery(
+    RecoilKickState prev, float dt_seconds,
+    const RecoilKickParams& params = {}) noexcept;
 } // namespace omega::gameplay

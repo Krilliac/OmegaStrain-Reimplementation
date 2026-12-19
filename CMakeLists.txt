@@ -996,7 +996,7 @@ if(BUILD_TESTING)
     target_include_directories(omega_tactical_menu_image_tests PRIVATE
         native/apps/openomega
     )
-    target_link_libraries(omega_tactical_menu_image_tests PRIVATE omega_runtime)
+    target_link_libraries(omega_tactical_menu_image_tests PRIVATE omega_app_core)
     if(MSVC)
         target_compile_options(omega_tactical_menu_image_tests PRIVATE
             /W4

@@ -29,8 +29,11 @@
 #include "omega/content/game_data_service.h"
 #include "omega/content/model_member_source.h"
 #include "omega/frontend_presentation/retail_front_end_nav.h"
+#include "omega/content/actor_pose_blend.h"
 #include "omega/gameplay/character_controller.h"
 #include "omega/gameplay/combat.h"
+#include "omega/gameplay/combat_audio_cues.h"
+#include "omega/gameplay/debrief_objectives.h"
 #include "omega/gameplay/diagnostic_mission_lifecycle.h"
 #include "omega/gameplay/diagnostic_proximity_trigger.h"
 #include "omega/gameplay/diagnostic_target_fire.h"
@@ -628,9 +631,14 @@ public:
         TacticalTitle,
         TacticalBriefing,
         Debrief,
+        DebriefFailed,
         LevelDetails,
         Movies,
         Pause,
+        Controls,
+        SaveSlots,
+        MpLobby,
+        HudDynamic,
     };
     [[nodiscard]] static constexpr IpcaPreviewViewMode ParseIpcaPreviewViewSpec(
         std::string_view spec) noexcept
@@ -660,12 +668,22 @@ public:
             return IpcaPreviewViewMode::TacticalBriefing;
         if (eq_ci(spec, "debrief"))
             return IpcaPreviewViewMode::Debrief;
+        if (eq_ci(spec, "debrief_failed") || eq_ci(spec, "debrief-failed"))
+            return IpcaPreviewViewMode::DebriefFailed;
         if (eq_ci(spec, "level_details"))
             return IpcaPreviewViewMode::LevelDetails;
         if (eq_ci(spec, "movies"))
             return IpcaPreviewViewMode::Movies;
         if (eq_ci(spec, "pause") || eq_ci(spec, "pause_menu"))
             return IpcaPreviewViewMode::Pause;
+        if (eq_ci(spec, "controls") || eq_ci(spec, "settings"))
+            return IpcaPreviewViewMode::Controls;
+        if (eq_ci(spec, "save_slots") || eq_ci(spec, "saves"))
+            return IpcaPreviewViewMode::SaveSlots;
+        if (eq_ci(spec, "mp_lobby") || eq_ci(spec, "lobby"))
+            return IpcaPreviewViewMode::MpLobby;
+        if (eq_ci(spec, "hud_dynamic") || eq_ci(spec, "hud-dynamic"))
+            return IpcaPreviewViewMode::HudDynamic;
         return IpcaPreviewViewMode::None;
     }
     [[nodiscard]] bool ipca_preview_panel_active() const noexcept;
@@ -1648,6 +1666,12 @@ private:
             float iso_actor_anim_time = 0.0F;
             std::uint32_t iso_actor_triangle_count = 0U;
             std::size_t active_actor_clip_index = 0U;
+            gameplay::ActorPoseBlendState iso_actor_pose_blend{};
+            float player_reload_anim_remaining_seconds = 0.0F;
+            gameplay::RecoilKickState recoil_kick_state{};
+            std::uint32_t recoil_shot_sequence = 0U;
+            gameplay::CombatAudioCooldownGate combat_audio_gate{};
+            bool prev_player_crouching = false;
             struct IsoNpcModelVariant final
             {
                 static constexpr std::size_t kMaxExtraPoseSlots = 3U;
@@ -1661,6 +1685,7 @@ private:
                 std::array<std::uint8_t, 5U> bucket_to_slot{0U, 0U, 0U, 0U, 0U};
                 std::array<std::size_t, 4U> slot_clip_indices{0U, 0U, 0U, 0U};
                 std::array<float, 4U> slot_eval_times{-1.0F, -1.0F, -1.0F, -1.0F};
+                std::array<gameplay::ActorPoseBlendState, 4U> slot_pose_blends{};
                 float anim_time = 0.0F;
                 std::size_t active_clip_index = 0U;
             };
@@ -1698,6 +1723,8 @@ private:
             std::string hud_last_text{};
             bool mission_debrief_open = false;
             bool debrief_preview_seeded = false;
+            gameplay::DebriefTab debrief_tab = gameplay::DebriefTab::Completed;
+            bool hud_dynamic_preview_seeded = false;
             // Timed .SUB cues for this level fed into SubtitleQueue as mission clock advances.
             std::vector<retail::SubCueIR> level_subtitles{};
             std::size_t next_subtitle_index = 0U;
@@ -1895,6 +1922,8 @@ private:
                 std::uint32_t best_time_ms = 0U;
             };
             std::vector<MissionRow> missions{};
+            profiles::CampaignSummary campaign_summary{};
+            bool has_campaign_summary = false;
             std::vector<std::uint8_t> pixels;
             runtime::RenderTextureHandle texture{};
             runtime::RenderDrawList draw_list{};
@@ -1922,6 +1951,8 @@ private:
             runtime::UiThemeStyle built_ui_style = runtime::UiThemeStyle::CustomIpca;
             bool built_high_contrast = false;
             bool built_vanilla_font_valid = false;
+            std::size_t built_selected_mission_index = 0U;
+            std::uint64_t built_campaign_hash = 0ULL;
         };
         std::unique_ptr<IpcaPreviewPanel> ipca_preview;
         struct VanillaCommandCenterPanel final
@@ -1935,6 +1966,7 @@ private:
         std::unique_ptr<VanillaCommandCenterPanel> vanilla_command_center;
         IpcaPreviewViewMode ipca_preview_mode = IpcaPreviewViewMode::None;
         bool pause_preview_opened = false;
+        bool modal_preview_opened = false;
         struct EnhancedHudOverlayState final
         {
             std::vector<std::uint8_t> pixels;
@@ -1963,7 +1995,27 @@ private:
             std::optional<content::FrontEndScreenBundle> in_game_pause{};
             std::optional<content::FrontEndScreenBundle> mission_summary{};
             std::optional<content::RetailArcadeHudBundle> arcade_hud{};
+            std::optional<content::FrontEndScreenBundle> options_menu{};
+            std::optional<content::FrontEndScreenBundle> agent_menu{};
+            std::optional<content::FrontEndScreenBundle> shell_modal{};
+            std::optional<content::FrontEndScreenBundle> mp_join_lobby{};
+            std::vector<std::uint8_t> options_backdrop_rgba8{};
+            std::uint32_t options_backdrop_w = 0U;
+            std::uint32_t options_backdrop_h = 0U;
+            std::vector<std::uint8_t> agent_backdrop_rgba8{};
+            std::uint32_t agent_backdrop_w = 0U;
+            std::uint32_t agent_backdrop_h = 0U;
+            std::vector<std::uint8_t> shell_backdrop_rgba8{};
+            std::uint32_t shell_backdrop_w = 0U;
+            std::uint32_t shell_backdrop_h = 0U;
+            std::vector<std::uint8_t> mp_lobby_backdrop_rgba8{};
+            std::uint32_t mp_lobby_backdrop_w = 0U;
+            std::uint32_t mp_lobby_backdrop_h = 0U;
             bool disk_load_attempted = false;
+            bool options_load_attempted = false;
+            bool agent_load_attempted = false;
+            bool shell_load_attempted = false;
+            bool mp_lobby_load_attempted = false;
         };
         std::unique_ptr<CachedVanillaDiscUiBundles> vanilla_disc_ui;
         std::unique_ptr<CreateAgentTurntableState> create_agent_turntable;
@@ -2266,11 +2318,17 @@ private:
     void ReleasePcDebriefPanel() noexcept;
     [[nodiscard]] bool RefreshIpcaPreviewPanel() noexcept;
     void ReleaseIpcaPreviewPanel() noexcept;
+    [[nodiscard]] VanillaDiscPanelStyle BuildVanillaDiscPanelStyle(
+        content::RetailUiScreenKey screen_key,
+        bool allow_vanilla_disc,
+        bool high_contrast) noexcept;
     [[nodiscard]] VanillaCommandCenterViewData BuildVanillaCommandCenterViewData(
         std::string_view fallback_level_code,
         std::uint32_t selected_row,
         std::string& out_code_storage,
-        std::string& out_label_storage) const;
+        std::string& out_label_storage,
+        std::string* out_rank_storage = nullptr,
+        std::string* out_stats_storage = nullptr) const;
     [[nodiscard]] bool RefreshVanillaCommandCenterPanel() noexcept;
     void ReleaseVanillaCommandCenterPanel() noexcept;
     [[nodiscard]] static std::optional<content::OwnedRgba8Texture>

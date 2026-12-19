@@ -95,6 +95,11 @@ bool IsItemSpecValid(const InventoryItemSpec& spec) noexcept
     {
         return false;
     }
+    if (!std::isfinite(spec.recoil_kick_radians) || spec.recoil_kick_radians < 0.0F ||
+        spec.recoil_kick_radians > kMaxRecoilKickRadians)
+    {
+        return false;
+    }
     if (!std::isfinite(spec.effective_range) || !(spec.effective_range > 0.0F) ||
         spec.effective_range > kMaxEffectiveRange)
     {

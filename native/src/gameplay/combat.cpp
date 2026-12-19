@@ -195,4 +195,64 @@ HealthState ApplyDamageToHealth(const HealthState prev, const float amount) noex
     next.alive = next.hitpoints > 0.0F;
     return next;
 }
+
+RecoilKickState ApplyRecoilKick(
+    const RecoilKickState prev, const float kick_radians, const std::uint32_t shot_sequence,
+    const bool crouching_or_in_cover, const RecoilKickParams& params) noexcept
+{
+    if (!std::isfinite(prev.pitch_radians) || !std::isfinite(prev.yaw_jitter_radians) ||
+        !std::isfinite(kick_radians) || kick_radians <= 0.0F ||
+        !std::isfinite(params.max_pitch_radians) || params.max_pitch_radians <= 0.0F ||
+        !std::isfinite(params.crouch_scale) || params.crouch_scale < 0.0F)
+    {
+        return prev;
+    }
+
+    const float scale = crouching_or_in_cover ? std::clamp(params.crouch_scale, 0.0F, 1.0F) : 1.0F;
+    const float scaled_kick = kick_radians * scale;
+    const float next_pitch = std::clamp(
+        std::max(0.0F, prev.pitch_radians) + scaled_kick, 0.0F, params.max_pitch_radians);
+
+    // Deterministic horizontal micro-kick alternating direction from shot_sequence.
+    const std::uint32_t hashed = (shot_sequence * 0x9E3779B9U) ^ (shot_sequence >> 16U);
+    const float sign = ((hashed & 1U) == 0U) ? 1.0F : -1.0F;
+    const float jitter_mag = 0.22F * scaled_kick;
+    const float max_yaw = params.max_pitch_radians * 0.5F;
+    const float next_yaw = std::clamp(
+        prev.yaw_jitter_radians + sign * jitter_mag, -max_yaw, max_yaw);
+
+    return RecoilKickState{
+        .pitch_radians = next_pitch,
+        .yaw_jitter_radians = next_yaw,
+    };
+}
+
+RecoilKickState StepRecoilRecovery(
+    const RecoilKickState prev, const float dt_seconds,
+    const RecoilKickParams& params) noexcept
+{
+    if (!std::isfinite(prev.pitch_radians) || !std::isfinite(prev.yaw_jitter_radians) ||
+        !std::isfinite(dt_seconds) || dt_seconds <= 0.0F ||
+        !std::isfinite(params.recovery_rate_per_second) ||
+        params.recovery_rate_per_second <= 0.0F)
+    {
+        return prev;
+    }
+
+    const float decay = std::exp(-params.recovery_rate_per_second * dt_seconds);
+    if (!std::isfinite(decay))
+        return prev;
+
+    float next_pitch = prev.pitch_radians * decay;
+    float next_yaw = prev.yaw_jitter_radians * decay;
+    if (std::fabs(next_pitch) < 1.0e-5F)
+        next_pitch = 0.0F;
+    if (std::fabs(next_yaw) < 1.0e-5F)
+        next_yaw = 0.0F;
+
+    return RecoilKickState{
+        .pitch_radians = next_pitch,
+        .yaw_jitter_radians = next_yaw,
+    };
+}
 } // namespace omega::gameplay
