@@ -11989,6 +11989,117 @@ void TestWave44CheckpointRestoreClearsTransientRecoilTracersAndRefreshesHud(
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 44 zero-decay F7 restore test tears down with 0 GPU mesh leaks");
 }
+
+void TestWave45LoadFromPcSlotClearsTransientCombatVfxAndRefreshesHud(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave45_slot_vfx_root";
+    const std::filesystem::path save_dir = work_dir / "wave45_saves";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 45 copies isolated wave30_full_parity_root fixture cleanly");
+        if (copy_ec)
+            return;
+    }
+
+    omega::persistence::SaveDatabaseLimits wide_limits{};
+    wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+    auto db = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+
+    omega::runtime::RuntimeSettings w45_settings = settings;
+    w45_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w45_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w45_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(db.has_value() && started.has_value() && cfg.has_value(),
+        "Wave 45 persistence, MINSK content, and config bootstrap cleanly");
+    if (!db || !started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w45_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, std::nullopt,
+        std::make_unique<omega::app::NativePersistence>(std::move(*db)));
+    Check(created.has_value(), "Wave 45 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 45 enters DiagnosticPlay cleanly");
+
+    const ScopedWindowFocusLossDisabled focus_guard;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, w45_settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+
+    Check(step_one(), "Wave 45 initial step activates CustomIpca EnhancedTacticalHud");
+    // Expire any spawn-in Objective caption/banner so later Action slot-loaded caption surfaces cleanly.
+    Access::AdvanceSubtitlesAndRefresh(app, 3300U);
+    Access::SetObjectiveBannerSeconds(app, 0.0F);
+    Access::RefreshEnhancedHudDirect(app);
+    const auto slot_hud_span = Access::EnhancedHudPixels(app);
+    const std::vector<std::uint8_t> slot_hud_px(slot_hud_span.begin(), slot_hud_span.end());
+    Check(!slot_hud_px.empty(), "Wave 45 captures non-empty CustomIpca baseline HUD pixels");
+
+    Check(app.SaveToPcSlot(1U, "W45_VFX").has_value(),
+        "Wave 45 SaveToPcSlot(1, W45_VFX) persists cleanly");
+
+    // Fire + reload in rapid succession with zero extra decay steps.
+    Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+              PushKey(SDL_SCANCODE_F, false) && step_one() &&
+              PushKey(SDL_SCANCODE_R, true) && step_one() &&
+              PushKey(SDL_SCANCODE_R, false),
+        "Wave 45 fires and reloads immediately after SaveToPcSlot");
+    const auto mut_hud_span = Access::EnhancedHudPixels(app);
+    Check(Access::NonSandboxReloadAnimRemainingSeconds(app) > 1.0F &&
+              Access::NonSandboxActiveTracerCount(app) >= 1U &&
+              Access::NonSandboxRecoilState(app).pitch_radians > 0.0F &&
+              mut_hud_span.size() == slot_hud_px.size() &&
+              !std::equal(mut_hud_span.begin(), mut_hud_span.end(),
+                  slot_hud_px.begin(), slot_hud_px.end()),
+        "Wave 45 active reload, tracer, recoil tilt, and mutated CustomIpca HUD pixels are live before LoadFromPcSlot");
+
+    // Directly call LoadFromPcSlot(1) with ZERO extra steps and WITHOUT calling RefreshEnhancedHudDirect!
+    Check(app.LoadFromPcSlot(1U).has_value(),
+        "Wave 45 LoadFromPcSlot(1) succeeds directly with zero decay steps");
+    const auto restored_hud_span = Access::EnhancedHudPixels(app);
+    Check(Access::NonSandboxReloadAnimRemainingSeconds(app) == 0.0F &&
+              Access::NonSandboxActiveTracerCount(app) == 0U &&
+              Access::NonSandboxRecoilState(app).pitch_radians == 0.0F &&
+              Access::NonSandboxRecoilState(app).yaw_jitter_radians == 0.0F,
+        "Wave 45 LoadFromPcSlot immediately clears transient reload, tracer, and recoil camera tilt state");
+    Check(restored_hud_span.size() == slot_hud_px.size() &&
+              std::equal(restored_hud_span.begin(), restored_hud_span.end(),
+                  slot_hud_px.begin(), slot_hud_px.end()),
+        "Wave 45 LoadFromPcSlot auto-refreshes CustomIpca HUD to match baseline pixels byte-for-byte without manual refresh");
+
+    Access::AdvanceSubtitlesAndRefresh(app, 0U);
+    Check(Access::CaptionStripLastLine(app).find("PC SAVE SLOT LOADED") != std::string::npos,
+        "Wave 45 LoadFromPcSlot emits PC SAVE SLOT LOADED accessibility caption");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::HasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 45 LoadFromPcSlot VFX reset test tears down with 0 caption or GPU mesh leaks");
+}
 } // namespace
 
 int main()
@@ -12045,6 +12156,7 @@ int main()
         TestWave42CoopCombatEventAudioAndCooldownParity(settings, work_dir);
         TestWave43CheckpointArmorDangerAndGadgetLoadoutRestoreParity(settings, work_dir);
         TestWave44CheckpointRestoreClearsTransientRecoilTracersAndRefreshesHud(settings, work_dir);
+        TestWave45LoadFromPcSlotClearsTransientCombatVfxAndRefreshesHud(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

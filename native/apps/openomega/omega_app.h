@@ -2314,6 +2314,9 @@ private:
         DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt) noexcept;
     void RefreshNonSandboxHudStrip(
         DiagnosticScenePresentation& presentation) noexcept;
+    void FinalizeNonSandboxCheckpointRestore(
+        DiagnosticScenePresentation& presentation,
+        std::string_view caption_text) noexcept;
     void ReleaseNonSandboxHudStrip(
         DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt) noexcept;
     void UpdateCreateAgentTurntable(

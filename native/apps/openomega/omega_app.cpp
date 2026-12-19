@@ -25578,6 +25578,37 @@ std::expected<void, std::string> OmegaApp::CaptureNonSandboxCheckpoint()
     return {};
 }
 
+void OmegaApp::FinalizeNonSandboxCheckpointRestore(
+    DiagnosticScenePresentation& presentation,
+    const std::string_view caption_text) noexcept
+{
+    if (presentation.tactical_runtime == nullptr)
+        return;
+    auto& rt = *presentation.tactical_runtime;
+    ++rt.checkpoint_restores;
+    rt.recoil_kick_state = {};
+    rt.player_reload_anim_remaining_seconds = 0.0F;
+    rt.tracer_count = 0U;
+    muzzle_flash_remaining_seconds_ = 0.0F;
+    hit_marker_remaining_seconds_ = 0.0F;
+    rt.mission_debrief_open = rt.session.mission_completed;
+    rt.next_subtitle_index = 0U;
+    while (rt.next_subtitle_index < rt.level_subtitles.size() &&
+           rt.level_subtitles[rt.next_subtitle_index].start_ms <=
+               rt.session.mission_elapsed_ms)
+    {
+        ++rt.next_subtitle_index;
+    }
+    RefreshNonSandboxHudStrip(presentation);
+    static_cast<void>(RefreshDiagnosticActorDrawList(std::nullopt));
+    RefreshEnhancedTacticalHud();
+    if (telemetry_and_panel_state_ != nullptr)
+        telemetry_and_panel_state_->subtitle_queue.Clear();
+    PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+        "SYSTEM", caption_text);
+    RefreshCaptionStrip();
+}
+
 std::expected<void, std::string> OmegaApp::RestoreNonSandboxCheckpoint()
 {
     if (!textured_level_scene_active() ||
@@ -25603,24 +25634,8 @@ std::expected<void, std::string> OmegaApp::RestoreNonSandboxCheckpoint()
         return std::unexpected(
             std::string{"non-sandbox checkpoint snapshot failed validation"});
     }
-    ++rt.checkpoint_restores;
-    rt.recoil_kick_state = {};
-    rt.player_reload_anim_remaining_seconds = 0.0F;
-    rt.tracer_count = 0U;
-    muzzle_flash_remaining_seconds_ = 0.0F;
-    hit_marker_remaining_seconds_ = 0.0F;
-    rt.mission_debrief_open = rt.session.mission_completed;
-    rt.next_subtitle_index = 0U;
-    while (rt.next_subtitle_index < rt.level_subtitles.size() &&
-           rt.level_subtitles[rt.next_subtitle_index].start_ms <=
-               rt.session.mission_elapsed_ms)
-    {
-        ++rt.next_subtitle_index;
-    }
-    RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
-    RefreshEnhancedTacticalHud();
-    PushAccessibilityCaption(runtime::SubtitlePriority::Action,
-        "SYSTEM", "CHECKPOINT LOADED");
+    FinalizeNonSandboxCheckpointRestore(
+        *diagnostic_scene_presentation_, "CHECKPOINT LOADED");
     return {};
 }
 
@@ -28685,19 +28700,10 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
         if (!rt.mission_world->RestoreCheckpoint(rt.session, restored_snap))
             return std::unexpected(std::string{"PC save slot checkpoint failed validation"});
         rt.session_checkpoint = std::move(restored_snap);
-        ++rt.checkpoint_restores;
-        rt.mission_debrief_open = rt.session.mission_completed;
-        rt.next_subtitle_index = 0U;
-        while (rt.next_subtitle_index < rt.level_subtitles.size() &&
-               rt.level_subtitles[rt.next_subtitle_index].start_ms <=
-                   rt.session.mission_elapsed_ms)
-        {
-            ++rt.next_subtitle_index;
-        }
-        RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
-        static_cast<void>(ApplyTexturedLevelSceneCamera(diagnostic_scene_presentation_->camera));
-        PushAccessibilityCaption(runtime::SubtitlePriority::Action,
-            "SYSTEM", "PC SAVE SLOT LOADED");
+        static_cast<void>(ApplyTexturedLevelSceneCamera(
+            diagnostic_scene_presentation_->camera));
+        FinalizeNonSandboxCheckpointRestore(
+            *diagnostic_scene_presentation_, "PC SAVE SLOT LOADED");
         if (save_slots_panel_open())
             static_cast<void>(RefreshPcSaveSlotsPanel());
         return {};
