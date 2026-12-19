@@ -876,6 +876,23 @@ struct OmegaAppTestAccess final
             app.diagnostic_scene_presentation_->camera).has_value();
     }
 
+    [[nodiscard]] static bool SetNonSandboxArmorAndDanger(
+        OmegaApp& app, const std::uint32_t armor, const float danger) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        if (rt.mission_world == nullptr)
+            return false;
+        TacticalWorldSnapshot snap = rt.mission_world->CaptureCheckpoint(rt.session);
+        snap.player_armor = armor;
+        snap.danger_level = danger;
+        if (!rt.mission_world->RestoreCheckpoint(rt.session, snap))
+            return false;
+        app.RefreshEnhancedTacticalHud();
+        return true;
+    }
+
     [[nodiscard]] static std::span<const std::uint8_t> PcPauseMenuPixels(
         const OmegaApp& app) noexcept
     {
@@ -11731,6 +11748,134 @@ void TestWave42CoopCombatEventAudioAndCooldownParity(
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 42 co-op combat audio test tears down with 0 GPU mesh leaks");
 }
+
+void TestWave43CheckpointArmorDangerAndGadgetLoadoutRestoreParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave43_chk_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 43 copies isolated wave30_full_parity_root fixture cleanly");
+        if (copy_ec)
+            return;
+    }
+
+    omega::runtime::RuntimeSettings w43_settings = settings;
+    w43_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w43_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(), "Wave 43 MINSK content + config start cleanly");
+    if (!started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w43_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, std::nullopt);
+    Check(created.has_value(), "Wave 43 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Access::InstallRetailBundleForTest(app,
+        omega::content::FrontEndScreenKey::Title,
+        MakeSyntheticVanillaFontTitleBundle());
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 43 enters DiagnosticPlay cleanly");
+
+    const ScopedWindowFocusLossDisabled focus_guard;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, w43_settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto tap = [&](const SDL_Scancode code) {
+        if (!PushKey(code, true) || !PushKey(code, false))
+            return false;
+        return step_one();
+    };
+    const auto tap_zero_sim = [&](const SDL_Scancode code) {
+        if (!PushKey(code, true) || !PushKey(code, false))
+            return false;
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+        return app.Run(1).has_value();
+    };
+
+    Check(step_one(), "Wave 43 initial step activates non-sandbox world");
+    Access::SetObjectiveBannerSeconds(app, 0.0F);
+    Access::RefreshEnhancedHudDirect(app);
+
+    // Switch to Gadget, set armor=42 & danger=0.64, snapshot baseline HUD pixels.
+    Check(tap(SDL_SCANCODE_3) &&
+              Access::NonSandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Gadget,
+        "Wave 43 selects LoadoutSlot::Gadget cleanly");
+    Access::SetObjectiveBannerSeconds(app, 0.0F);
+    Check(Access::SetNonSandboxArmorAndDanger(app, 42U, 0.64F),
+        "Wave 43 sets armor=42 and danger=0.64 cleanly");
+    Access::RefreshEnhancedHudDirect(app);
+    const auto chk_hud_span = Access::EnhancedHudPixels(app);
+    const std::vector<std::uint8_t> chk_hud_px(chk_hud_span.begin(), chk_hud_span.end());
+    Check(!chk_hud_px.empty(), "Wave 43 captures non-empty baseline checkpoint HUD pixels");
+
+    // Capture live checkpoint via F6 (zero sim steps so danger_level=0.64 does not decay).
+    Check(tap_zero_sim(SDL_SCANCODE_F6) &&
+              Access::NonSandboxCheckpointCaptures(app) == 1U,
+        "Wave 43 F6 captures live non-sandbox checkpoint cleanly");
+
+    // Mutate live state away from checkpoint: Primary slot, armor=91, danger=0.12, fire weapon.
+    Check(tap(SDL_SCANCODE_1) &&
+              Access::NonSandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Primary,
+        "Wave 43 switches mutated state to LoadoutSlot::Primary");
+    Check(Access::SetNonSandboxArmorAndDanger(app, 91U, 0.12F) &&
+              PushKey(SDL_SCANCODE_F, true) && step_one() &&
+              PushKey(SDL_SCANCODE_F, false) && step_one(),
+        "Wave 43 mutates armor=91, danger=0.12, and fires Primary weapon");
+    for (int decay = 0; decay < 12; ++decay)
+        Check(step_one(), "Wave 43 decays transient muzzle/hit marker timer before F7");
+    Access::SetObjectiveBannerSeconds(app, 0.0F);
+    Access::RefreshEnhancedHudDirect(app);
+    const auto mut_hud_span = Access::EnhancedHudPixels(app);
+    Check(mut_hud_span.size() == chk_hud_px.size() &&
+              !std::equal(mut_hud_span.begin(), mut_hud_span.end(),
+                  chk_hud_px.begin(), chk_hud_px.end()),
+        "Wave 43 mutated Primary/armor/danger state renders distinct HUD pixels from checkpoint");
+
+    // Restore checkpoint via F7 (zero sim steps -> exact armor, danger, Gadget slot, and HUD pixels!).
+    Check(tap_zero_sim(SDL_SCANCODE_F7) &&
+              Access::NonSandboxCheckpointRestores(app) == 1U,
+        "Wave 43 F7 restores live non-sandbox checkpoint cleanly");
+    Access::SetObjectiveBannerSeconds(app, 0.0F);
+    Access::RefreshEnhancedHudDirect(app);
+    const auto* const world = Access::NonSandboxMissionWorld(app);
+    const auto restored_hud_span = Access::EnhancedHudPixels(app);
+    Check(world != nullptr &&
+              world->player_armor() == 42U &&
+              std::fabs(world->danger_level() - 0.64F) < 1.0e-5F &&
+              Access::NonSandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Gadget,
+        "Wave 43 F7 restore recovers exact armor=42, danger=0.64, and LoadoutSlot::Gadget");
+    Check(restored_hud_span.size() == chk_hud_px.size() &&
+              std::equal(restored_hud_span.begin(), restored_hud_span.end(),
+                  chk_hud_px.begin(), chk_hud_px.end()),
+        "Wave 43 F7 restore reproduces exact checkpoint EnhancedHudPixels byte-for-byte");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 43 checkpoint parity test tears down with 0 GPU mesh leaks");
+}
 } // namespace
 
 int main()
@@ -11785,6 +11930,7 @@ int main()
         TestWave40CoopPeerWeaponSlotSync(settings, work_dir);
         TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(settings, work_dir);
         TestWave42CoopCombatEventAudioAndCooldownParity(settings, work_dir);
+        TestWave43CheckpointArmorDangerAndGadgetLoadoutRestoreParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }
