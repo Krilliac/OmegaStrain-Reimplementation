@@ -5,6 +5,7 @@
 #include "pc_save_slots_view.h"
 
 #include "omega/asset/cooked_asset_container.h"
+#include "omega/asset/interchange_exporters.h"
 #include "omega/asset/level_ir.h"
 #include "omega/content/game_data_service.h"
 #include "omega/content/level_render_bridge.h"
@@ -963,6 +964,14 @@ struct OmegaAppTestAccess final
             if (part.mesh == handle)
                 return true;
         }
+        for (const auto& peer_slot : rt.mp_remote_peer_pose_slots)
+        {
+            for (const auto& part : peer_slot.actor_gpu.parts)
+            {
+                if (part.mesh == handle)
+                    return true;
+            }
+        }
         return false;
     }
 
@@ -1232,6 +1241,73 @@ struct OmegaAppTestAccess final
     [[nodiscard]] static bool ActiveProfileConfirmed(const OmegaApp& app) noexcept
     {
         return app.ActiveProfileIsConfirmed();
+    }
+
+    [[nodiscard]] static std::uint64_t NonSandboxMpRemoteNpcHitsApplied(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+            ? app.diagnostic_scene_presentation_->tactical_runtime->mp_remote_npc_hits_applied
+            : 0ULL;
+    }
+
+    [[nodiscard]] static std::uint64_t NonSandboxMpCoopObjectiveSyncs(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+            ? app.diagnostic_scene_presentation_->tactical_runtime->mp_coop_objective_syncs
+            : 0ULL;
+    }
+
+    [[nodiscard]] static std::size_t NonSandboxLiveNpcCount(const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app) ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->tactical_runtime->mission_world->live_npc_count();
+    }
+
+    [[nodiscard]] static std::size_t NonSandboxCompletedObjectiveCount(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app) ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->tactical_runtime->mission_world
+            ->completed_objective_count();
+    }
+
+    [[nodiscard]] static float NonSandboxSlotWeaponReloadDuration(
+        const OmegaApp& app, const std::size_t slot_idx) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app) || slot_idx >= 3U)
+            return 0.0F;
+        return app.diagnostic_scene_presentation_->tactical_runtime
+            ->slot_weapon_reload_durations[slot_idx];
+    }
+
+    [[nodiscard]] static bool NonSandboxRemotePeerPoseGpuValid(
+        const OmegaApp& app, const std::size_t peer_idx) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        const auto& slots =
+            app.diagnostic_scene_presentation_->tactical_runtime->mp_remote_peer_pose_slots;
+        return peer_idx < slots.size() && slots[peer_idx].actor_gpu.valid();
+    }
+
+    [[nodiscard]] static std::size_t NonSandboxRemotePeerActiveClipIndex(
+        const OmegaApp& app, const std::size_t peer_idx) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return 0U;
+        const auto& slots =
+            app.diagnostic_scene_presentation_->tactical_runtime->mp_remote_peer_pose_slots;
+        return peer_idx < slots.size() ? slots[peer_idx].active_clip_index : 0U;
     }
 
     static void SeedNonSandboxLevelSubtitlesForTest(
@@ -10556,17 +10632,17 @@ void TestWave37HudTargetLockGadgetClearedRingAndNpcWeapons(
                     return step_one();
                 };
 
-                // Primary (Carbine -> Rifle stance = 1.45s reload anim).
+                // Primary (Carbine .GUN curve reload duration ~1.55-1.85s, clamped [0.90, 2.40]).
                 Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
                           PushKey(SDL_SCANCODE_F, false) && step_one() &&
                           PushKey(SDL_SCANCODE_R, true) && step_one() &&
                           PushKey(SDL_SCANCODE_R, false),
                     "Wave 37 fires and reloads Primary (Carbine)");
                 const float reload_primary = Access::NonSandboxReloadAnimRemainingSeconds(app);
-                Check(reload_primary > 1.30F && reload_primary <= 1.46F,
-                    "Wave 37 Primary Carbine reload anim duration scales to ~1.45s (Rifle stance)");
+                Check(reload_primary >= 1.50F && reload_primary <= 1.90F,
+                    "Wave 37 Primary Carbine reload anim duration tracks .GUN Carbine curve (~1.74s)");
 
-                // Switch to Sidearm (Pistol -> Sidearm stance = 1.05s reload anim).
+                // Switch to Sidearm (Pistol .GUN curve reload duration ~1.05-1.35s, < Primary).
                 Check(tap(SDL_SCANCODE_2) &&
                           PushKey(SDL_SCANCODE_F, true) && step_one() &&
                           PushKey(SDL_SCANCODE_F, false) && step_one() &&
@@ -10574,9 +10650,9 @@ void TestWave37HudTargetLockGadgetClearedRingAndNpcWeapons(
                           PushKey(SDL_SCANCODE_R, false),
                     "Wave 37 switches to Sidearm, fires, and reloads");
                 const float reload_sidearm = Access::NonSandboxReloadAnimRemainingSeconds(app);
-                Check(reload_sidearm > 0.90F && reload_sidearm < 1.15F &&
+                Check(reload_sidearm >= 0.95F && reload_sidearm <= 1.35F &&
                           reload_sidearm < reload_primary,
-                    "Wave 37 Sidearm reload anim duration scales to ~1.05s (< Primary Rifle)");
+                    "Wave 37 Sidearm reload anim duration tracks .GUN Sidearm curve (< Primary Carbine)");
 
                 // Multi-slot NPC held weapon binding: alive NPCs 0..2 hold slot 0 Carbine
                 // while alive NPC 3 (npc_index % 4 == 3 scout role) holds slot 1 Sidearm!
@@ -12794,6 +12870,482 @@ void TestWave50DebriefExitAndPauseSubmenuCleanupParity(
         }
     }
 }
+
+void TestWave51CoopNpcDamageObjectiveSyncAndSquadHudParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    // Part 1: Full non-sandbox OOCOOP01 drain/sync, .GUN reload duration curves,
+    //         Enhanced HUD squad strip & Pause Dossier telemetry, and 640x448 PNG export.
+    {
+        const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+        const std::filesystem::path root = work_dir / "wave51_coop_root";
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 51 copies isolated wave30_full_parity_root fixture cleanly");
+        if (!copy_ec)
+        {
+            omega::runtime::RuntimeSettings w51_settings = settings;
+            w51_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+            w51_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+            w51_settings.accessibility.audio_cue_captions = true;
+
+            omega::runtime::LaunchOptions opts{};
+            opts.data_root = root;
+            opts.level_code = "MINSK";
+            auto started = omega::runtime::StartContent(opts);
+            auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+            Check(started.has_value() && cfg.has_value(),
+                "Wave 51 MINSK content + config start cleanly");
+            if (started && cfg)
+            {
+                auto created = Access::CreateNonSandbox(
+                    std::move(*cfg), w51_settings, std::move(*started), false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    {}, std::nullopt, std::nullopt);
+                Check(created.has_value(), "Wave 51 non-sandbox host app creates cleanly");
+                if (created)
+                {
+                    auto app = std::move(*created);
+                    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay)
+                              .has_value(),
+                        "Wave 51 enters DiagnosticPlay cleanly");
+
+                    const ScopedWindowFocusLossDisabled focus_guard;
+                    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                    const auto step_one = [&]() {
+                        Access::SetNextRunElapsedOverride(app, w51_settings.frame.simulation_step);
+                        return app.Run(1).has_value();
+                    };
+                    const auto tap_zero_sim = [&](const SDL_Scancode code) {
+                        if (!PushKey(code, true) || !PushKey(code, false))
+                            return false;
+                        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+                        return app.Run(1).has_value();
+                    };
+
+                    // Keep player clear of infiltrate zone so bit 0 starts incomplete.
+                    Access::SetNonSandboxPlayerPosition(
+                        app, omega::asset::Float3IR{.x = 0.0F, .y = -8.0F, .z = 0.0F});
+                    Check(step_one(), "Wave 51 baseline step succeeds");
+
+                    // 1. Verify .GUN reload_duration_seconds drives NonSandboxReloadAnimRemainingSeconds.
+                    const float gun_reload_primary =
+                        Access::NonSandboxSlotWeaponReloadDuration(app, 0U);
+                    const float gun_reload_sidearm =
+                        Access::NonSandboxSlotWeaponReloadDuration(app, 1U);
+                    Check(gun_reload_primary >= 0.90F && gun_reload_primary <= 2.40F &&
+                              gun_reload_sidearm >= 0.90F && gun_reload_sidearm <= 2.40F &&
+                              gun_reload_sidearm < gun_reload_primary,
+                        "Wave 51 .GUN reload_duration_seconds populates bounded Carbine & Sidearm curves");
+
+                    Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+                              PushKey(SDL_SCANCODE_F, false) && step_one() &&
+                              PushKey(SDL_SCANCODE_R, true) && step_one() &&
+                              PushKey(SDL_SCANCODE_R, false),
+                        "Wave 51 fires and reloads Primary to verify .GUN reload curve");
+                    const float active_reload_primary =
+                        Access::NonSandboxReloadAnimRemainingSeconds(app);
+                    Check(active_reload_primary >= 0.90F && active_reload_primary <= 2.40F &&
+                              std::fabs(active_reload_primary - gun_reload_primary) < 0.10F,
+                        "Wave 51 Primary reload timer matches .GUN reload_duration_seconds");
+
+                    Check(PushKey(SDL_SCANCODE_2, true) && step_one() &&
+                              PushKey(SDL_SCANCODE_2, false) &&
+                              PushKey(SDL_SCANCODE_F, true) && step_one() &&
+                              PushKey(SDL_SCANCODE_F, false) && step_one() &&
+                              PushKey(SDL_SCANCODE_R, true) && step_one() &&
+                              PushKey(SDL_SCANCODE_R, false),
+                        "Wave 51 switches to Sidearm, fires, and reloads");
+                    const float active_reload_sidearm =
+                        Access::NonSandboxReloadAnimRemainingSeconds(app);
+                    Check(active_reload_sidearm >= 0.90F && active_reload_sidearm <= 2.40F &&
+                              std::fabs(active_reload_sidearm - gun_reload_sidearm) < 0.10F &&
+                              active_reload_sidearm < active_reload_primary,
+                        "Wave 51 Sidearm reload timer matches .GUN curve (< Primary)");
+
+                    // Capture 0-peer HUD & Pause Dossier baselines.
+                    Access::RefreshEnhancedHudDirect(app);
+                    const auto hud_no_peer_span = Access::EnhancedHudPixels(app);
+                    const std::vector<std::uint8_t> hud_no_peer(
+                        hud_no_peer_span.begin(), hud_no_peer_span.end());
+                    Check(hud_no_peer.size() == 640U * 448U * 4U,
+                        "Wave 51 0-peer EnhancedHudPixels has 640x448 RGBA8 layout");
+
+                    Check(tap_zero_sim(SDL_SCANCODE_P) && app.pause_menu_open(),
+                        "Wave 51 opens Pause Menu for 0-peer Dossier baseline");
+                    const auto pause_no_peer_span = Access::PcPauseMenuPixels(app);
+                    const std::vector<std::uint8_t> pause_no_peer(
+                        pause_no_peer_span.begin(), pause_no_peer_span.end());
+                    Check(!pause_no_peer.empty() &&
+                              tap_zero_sim(SDL_SCANCODE_P) && !app.pause_menu_open(),
+                        "Wave 51 captures 0-peer Pause Dossier baseline and closes Pause");
+
+                    // 2. Start loopback UDP host (app) + client (ext_client).
+                    auto app_host = std::make_unique<omega::multiplayer_net::MpSessionRunner>();
+                    const omega::multiplayer_net::MpSessionRunnerHostConfig host_cfg{
+                        .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+                        .session_id = 5101U,
+                        .lobby_name = "W51COOP",
+                        .host_player_name = "AlphaHost",
+                        .match_seed = 51U,
+                        .tick_rate_hz = 60U,
+                        .auto_start_when_ready = true,
+                        .min_players_to_auto_start = 2U,
+                    };
+                    Check(app_host->StartHost(host_cfg, 0U).has_value() &&
+                              app_host->SetReady(true, app_host->current_time_ms()).has_value(),
+                        "Wave 51 loopback host runner starts cleanly");
+                    const std::uint16_t host_port = app_host->bound_endpoint().port;
+
+                    omega::multiplayer_net::MpSessionRunner ext_client;
+                    const omega::multiplayer_net::MpSessionRunnerClientConfig client_cfg{
+                        .host_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(host_port),
+                        .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+                        .player_name = "BravoClient",
+                        .client_nonce = 5177U,
+                        .auto_ready = true,
+                        .interpolation_delay_ms = 0U,
+                    };
+                    Check(ext_client.StartClient(client_cfg, 0U).has_value(),
+                        "Wave 51 loopback client runner starts cleanly");
+
+                    bool in_match = false;
+                    for (int i = 0; i < 80 && !in_match; ++i)
+                    {
+                        static_cast<void>(app_host->Step(0.02, {}));
+                        static_cast<void>(ext_client.Step(0.02, {}));
+                        if (app_host->ViewModel().state ==
+                                omega::multiplayer::MpSessionState::InMatch &&
+                            ext_client.ViewModel().state ==
+                                omega::multiplayer::MpSessionState::InMatch)
+                        {
+                            in_match = true;
+                        }
+                    }
+                    Check(in_match &&
+                              Access::AttachNonSandboxMpSessionForTest(
+                                  app, std::move(app_host), true),
+                        "Wave 51 loopback host attaches to OmegaApp in InMatch state");
+
+                    std::uint32_t client_tick = 10U;
+                    std::uint32_t ev_seq = 0U;
+                    float client_hp = 82.0F;
+                    std::uint8_t client_flags = static_cast<std::uint8_t>(
+                        omega::multiplayer::kSandboxPoseFlagMoving |
+                        omega::multiplayer::kSandboxPoseFlagFiring);
+
+                    const auto make_client_pose = [&]() {
+                        return omega::multiplayer::SandboxActorPoseFrame{
+                            .peer_slot = 1U,
+                            .tick = ++client_tick,
+                            .pos = {4.0F, 6.0F, 0.0F},
+                            .yaw_radians = 0.25F,
+                            .anim_phase = 0.20F,
+                            .hp = client_hp,
+                            .flags = client_flags,
+                            .objective_mask = 0U,
+                        };
+                    };
+
+                    for (int i = 0; i < 16; ++i)
+                    {
+                        static_cast<void>(ext_client.Step(0.02, make_client_pose()));
+                        Check(step_one(), "Wave 51 healthy peer pose delivery step succeeds");
+                    }
+
+                    // 3. Verify HUD changes with healthy connected peer + export validated 640x448 PNG.
+                    Access::RefreshEnhancedHudDirect(app);
+                    const auto hud_healthy_span = Access::EnhancedHudPixels(app);
+                    const std::vector<std::uint8_t> hud_healthy(
+                        hud_healthy_span.begin(), hud_healthy_span.end());
+                    Check(hud_healthy.size() == 640U * 448U * 4U &&
+                              hud_healthy != hud_no_peer,
+                        "Wave 51 EnhancedHudPixels updates cleanly when co-op squadmate connects");
+
+                    const auto png_bytes = omega::asset::ExportRgba8ToPng(
+                        640U, 448U, std::span<const std::uint8_t>{hud_healthy});
+                    Check(png_bytes.has_value() &&
+                              omega::asset::ValidatePngContainer(*png_bytes).has_value(),
+                        "Wave 51 640x448 Co-Op Squad HUD exports and validates cleanly as PNG");
+                    if (png_bytes.has_value())
+                    {
+                        std::string out_env_val;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+                        if (const char* const out_env =
+                                std::getenv("OPENOMEGA_TEST_W51_HUD_PNG");
+                            out_env != nullptr && *out_env != '\0')
+                        {
+                            out_env_val = out_env;
+                        }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+                        if (!out_env_val.empty())
+                        {
+                            const std::filesystem::path out_path(out_env_val);
+                            std::error_code dir_ec;
+                            if (out_path.has_parent_path())
+                                std::filesystem::create_directories(out_path.parent_path(), dir_ec);
+                            Check(WriteFileBytes(out_path, *png_bytes),
+                                "Wave 51 writes optional OPENOMEGA_TEST_W51_HUD_PNG capture cleanly");
+                        }
+                    }
+
+                    // 4. Verify Pause Dossier renders distinct squad HP pixels when peer connected.
+                    Check(tap_zero_sim(SDL_SCANCODE_P) && app.pause_menu_open(),
+                        "Wave 51 opens Pause Menu with live co-op peer");
+                    const auto pause_with_peer_span = Access::PcPauseMenuPixels(app);
+                    const std::vector<std::uint8_t> pause_with_peer(
+                        pause_with_peer_span.begin(), pause_with_peer_span.end());
+                    Check(pause_with_peer.size() == pause_no_peer.size() &&
+                              pause_with_peer != pause_no_peer &&
+                              tap_zero_sim(SDL_SCANCODE_P) && !app.pause_menu_open(),
+                        "Wave 51 Pause Dossier renders distinct squad telemetry when peer is connected");
+
+                    // 5. Client drops HP / enters Neutralized (DOWN) -> HUD pixels update again.
+                    client_hp = 0.0F;
+                    client_flags = omega::multiplayer::kSandboxPoseFlagNeutralized;
+                    for (int i = 0; i < 16; ++i)
+                    {
+                        static_cast<void>(ext_client.Step(0.02, make_client_pose()));
+                        Check(step_one(), "Wave 51 downed peer pose delivery step succeeds");
+                    }
+                    Access::RefreshEnhancedHudDirect(app);
+                    const auto hud_downed_span = Access::EnhancedHudPixels(app);
+                    const std::vector<std::uint8_t> hud_downed(
+                        hud_downed_span.begin(), hud_downed_span.end());
+                    Check(hud_downed.size() == hud_healthy.size() &&
+                              hud_downed != hud_healthy,
+                        "Wave 51 EnhancedHudPixels updates cleanly when peer enters DOWN state");
+
+                    // 6. Client sends OOCOOP01 NpcDamaged (Neutralized) -> host applies damage & caption.
+                    // Expire earlier spawn-in STAGE 2/3 Objective (3U) caption so Alert (2U) surfaces cleanly.
+                    Access::AdvanceSubtitlesAndRefresh(app, 3500U);
+                    const std::size_t live_npcs_before = Access::NonSandboxLiveNpcCount(app);
+                    const std::uint64_t hits_before = Access::NonSandboxMpRemoteNpcHitsApplied(app);
+                    Check(live_npcs_before >= 1U, "Wave 51 host has live NPC prior to remote hit");
+                    const omega::multiplayer::CoopGameplayEvent npc_kill_ev{
+                        .peer_slot = 1U,
+                        .event_seq = ++ev_seq,
+                        .tick = client_tick + 1U,
+                        .kind = omega::multiplayer::CoopEventKind::NpcDamaged,
+                        .flags = omega::multiplayer::kCoopEventFlagNeutralized,
+                        .weapon_item_id = 1U,
+                        .target_index = 0U,
+                        .mask = 0U,
+                        .vec_a = {0.0F, 0.0F, 0.0F},
+                        .vec_b = {0.0F, 0.0F, 0.0F},
+                        .scalar_a = 120.0F,
+                        .scalar_b = 0.0F,
+                    };
+                    Check(ext_client.QueueLocalCoopEvent(npc_kill_ev).has_value(),
+                        "Wave 51 client queues OOCOOP01 NpcDamaged (Neutralized) cleanly");
+                    for (int i = 0;
+                         i < 24 && Access::NonSandboxMpRemoteNpcHitsApplied(app) == hits_before;
+                         ++i)
+                    {
+                        static_cast<void>(ext_client.Step(0.02, make_client_pose()));
+                        Check(step_one(), "Wave 51 NpcDamaged delivery step succeeds");
+                    }
+                    Check(Access::NonSandboxMpRemoteNpcHitsApplied(app) >= hits_before + 1ULL &&
+                              Access::NonSandboxLiveNpcCount(app) + 1U == live_npcs_before &&
+                              Access::CaptionStripLastLine(app).find("HOSTILE DOWN") !=
+                                  std::string_view::npos,
+                        "Wave 51 OOCOOP01 NpcDamaged neutralizes host NPC and emits HOSTILE DOWN caption");
+
+                    // 7. Client sends OOCOOP01 ObjectiveCompleted -> host syncs shared objective mask.
+                    // Move player outside extract_point {0, 10, 0} radius (18m) so StepWorld does
+                    // not self-complete extract_node before SyncSharedObjectiveMask receives 0x4U.
+                    Access::SetNonSandboxPlayerPosition(
+                        app, omega::asset::Float3IR{.x = 0.0F, .y = -24.0F, .z = 0.0F});
+                    const std::size_t obj_before = Access::NonSandboxCompletedObjectiveCount(app);
+                    const std::uint64_t syncs_before = Access::NonSandboxMpCoopObjectiveSyncs(app);
+                    const omega::multiplayer::CoopGameplayEvent obj_ev{
+                        .peer_slot = 1U,
+                        .event_seq = ++ev_seq,
+                        .tick = client_tick + 1U,
+                        .kind = omega::multiplayer::CoopEventKind::ObjectiveCompleted,
+                        .flags = 0U,
+                        .weapon_item_id = 0U,
+                        .target_index = 1U,
+                        .mask = 0x4U,
+                        .vec_a = {0.0F, 0.0F, 0.0F},
+                        .vec_b = {0.0F, 0.0F, 0.0F},
+                        .scalar_a = 0.0F,
+                        .scalar_b = 0.0F,
+                    };
+                    Check(ext_client.QueueLocalCoopEvent(obj_ev).has_value(),
+                        "Wave 51 client queues OOCOOP01 ObjectiveCompleted cleanly");
+                    for (int i = 0;
+                         i < 24 && Access::NonSandboxMpCoopObjectiveSyncs(app) == syncs_before;
+                         ++i)
+                    {
+                        static_cast<void>(ext_client.Step(0.02, make_client_pose()));
+                        Check(step_one(), "Wave 51 ObjectiveCompleted delivery step succeeds");
+                    }
+                    Check(Access::NonSandboxMpCoopObjectiveSyncs(app) >= syncs_before + 1ULL &&
+                              Access::NonSandboxCompletedObjectiveCount(app) > obj_before &&
+                              Access::CaptionStripLastLine(app).find("OBJECTIVE SYNCED") !=
+                                  std::string_view::npos,
+                        "Wave 51 OOCOOP01 ObjectiveCompleted advances host mission graph and emits OBJECTIVE SYNCED caption");
+
+                    ext_client.Stop(ext_client.current_time_ms());
+                    Access::ReleaseDiagnosticScene(app);
+                    Check(!Access::HasCaptionStripTexture(app) &&
+                              Access::HostMeshSnapshot(app).resident_slots == 0U,
+                        "Wave 51 Part 1 tears down with 0 caption or GPU mesh leaks");
+                }
+            }
+        }
+    }
+
+    // Part 2: Remote peer .SKA pose evaluation on multi-clip YEMEN1 (Moving -> Neutralized) + 0 leaks.
+    {
+        const std::filesystem::path src_root = work_dir / "wave32_full_tracks_abcd_root";
+        const std::filesystem::path root = work_dir / "wave51_ska_peer_root";
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 51 Part 2 copies isolated wave32_full_tracks_abcd_root cleanly");
+        if (!copy_ec)
+        {
+            omega::runtime::RuntimeSettings w51_ska_settings = settings;
+            w51_ska_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+            omega::runtime::LaunchOptions opts{};
+            opts.data_root = root;
+            opts.level_code = "YEMEN1";
+            auto started = omega::runtime::StartContent(opts);
+            auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+            if (started && cfg)
+            {
+                auto created = Access::CreateNonSandbox(
+                    std::move(*cfg), w51_ska_settings, std::move(*started), false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    {}, std::nullopt, std::nullopt);
+                Check(created.has_value(), "Wave 51 Part 2 YEMEN1 app creates cleanly");
+                if (created)
+                {
+                    auto app = std::move(*created);
+                    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay)
+                              .has_value(),
+                        "Wave 51 Part 2 enters DiagnosticPlay cleanly");
+                    const auto step_one = [&]() {
+                        Access::SetNextRunElapsedOverride(
+                            app, w51_ska_settings.frame.simulation_step);
+                        return app.Run(1).has_value();
+                    };
+
+                    auto app_host = std::make_unique<omega::multiplayer_net::MpSessionRunner>();
+                    const omega::multiplayer_net::MpSessionRunnerHostConfig host_cfg{
+                        .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+                        .session_id = 5102U,
+                        .lobby_name = "W51SKA",
+                        .host_player_name = "AlphaHost",
+                        .match_seed = 52U,
+                        .tick_rate_hz = 60U,
+                        .auto_start_when_ready = true,
+                        .min_players_to_auto_start = 2U,
+                    };
+                    Check(app_host->StartHost(host_cfg, 0U).has_value() &&
+                              app_host->SetReady(true, app_host->current_time_ms()).has_value(),
+                        "Wave 51 Part 2 host runner starts cleanly");
+                    const std::uint16_t host_port = app_host->bound_endpoint().port;
+
+                    omega::multiplayer_net::MpSessionRunner ext_client;
+                    const omega::multiplayer_net::MpSessionRunnerClientConfig client_cfg{
+                        .host_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(host_port),
+                        .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+                        .player_name = "BravoPeer",
+                        .client_nonce = 5188U,
+                        .auto_ready = true,
+                        .interpolation_delay_ms = 0U,
+                    };
+                    Check(ext_client.StartClient(client_cfg, 0U).has_value(),
+                        "Wave 51 Part 2 client runner starts cleanly");
+                    bool in_match = false;
+                    for (int i = 0; i < 80 && !in_match; ++i)
+                    {
+                        static_cast<void>(app_host->Step(0.02, {}));
+                        static_cast<void>(ext_client.Step(0.02, {}));
+                        if (app_host->ViewModel().state ==
+                                omega::multiplayer::MpSessionState::InMatch &&
+                            ext_client.ViewModel().state ==
+                                omega::multiplayer::MpSessionState::InMatch)
+                        {
+                            in_match = true;
+                        }
+                    }
+                    Check(in_match &&
+                              Access::AttachNonSandboxMpSessionForTest(
+                                  app, std::move(app_host), true),
+                        "Wave 51 Part 2 attaches InMatch host runner cleanly");
+
+                    std::uint32_t c_tick = 1U;
+                    for (int i = 0; i < 16; ++i)
+                    {
+                        const omega::multiplayer::SandboxActorPoseFrame pose{
+                            .peer_slot = 1U,
+                            .tick = ++c_tick,
+                            .pos = {4.0F, 8.0F, 0.0F},
+                            .yaw_radians = 0.0F,
+                            .anim_phase = 0.15F,
+                            .hp = 100.0F,
+                            .flags = omega::multiplayer::kSandboxPoseFlagMoving,
+                            .objective_mask = 0U,
+                        };
+                        static_cast<void>(ext_client.Step(0.02, pose));
+                        Check(step_one(), "Wave 51 Part 2 Moving peer pose step succeeds");
+                    }
+                    const bool peer_gpu_valid_moving =
+                        Access::NonSandboxRemotePeerPoseGpuValid(app, 0U);
+                    const std::size_t clip_moving =
+                        Access::NonSandboxRemotePeerActiveClipIndex(app, 0U);
+
+                    for (int i = 0; i < 16; ++i)
+                    {
+                        const omega::multiplayer::SandboxActorPoseFrame pose{
+                            .peer_slot = 1U,
+                            .tick = ++c_tick,
+                            .pos = {4.0F, 8.0F, 0.0F},
+                            .yaw_radians = 0.0F,
+                            .anim_phase = 0.15F,
+                            .hp = 0.0F,
+                            .flags = omega::multiplayer::kSandboxPoseFlagNeutralized,
+                            .objective_mask = 0U,
+                        };
+                        static_cast<void>(ext_client.Step(0.02, pose));
+                        Check(step_one(), "Wave 51 Part 2 Neutralized peer pose step succeeds");
+                    }
+                    const bool peer_gpu_valid_downed =
+                        Access::NonSandboxRemotePeerPoseGpuValid(app, 0U);
+                    const std::size_t clip_downed =
+                        Access::NonSandboxRemotePeerActiveClipIndex(app, 0U);
+                    Check(peer_gpu_valid_moving && peer_gpu_valid_downed &&
+                              clip_moving != clip_downed,
+                        "Wave 51 Part 2 remote peer .SKA GPU slot activates and switches clip Moving -> Neutralized");
+
+                    ext_client.Stop(ext_client.current_time_ms());
+                    Access::ReleaseDiagnosticScene(app);
+                    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+                        "Wave 51 Part 2 releases remote peer .SKA GPU pose slots with 0 leaks");
+                }
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -12856,6 +13408,7 @@ int main()
         TestWave48InteractivePauseMenuFreezeAndRestartResetParity(settings, work_dir);
         TestWave49PauseReturnToTitleClearsHudAndCaptionsParity(settings, work_dir);
         TestWave50DebriefExitAndPauseSubmenuCleanupParity(settings, work_dir);
+        TestWave51CoopNpcDamageObjectiveSyncAndSquadHudParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

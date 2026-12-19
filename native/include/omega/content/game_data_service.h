@@ -289,6 +289,7 @@ struct LoadedWeaponCurve
     bool is_sidearm = false;
     WeaponMeshArchetype archetype = WeaponMeshArchetype::Unknown;
     float recoil_kick_radians = 0.0F;
+    float reload_duration_seconds = 1.60F;
 
     [[nodiscard]] bool operator==(const LoadedWeaponCurve&) const = default;
 };

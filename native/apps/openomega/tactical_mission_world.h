@@ -1007,6 +1007,148 @@ public:
         return result;
     }
 
+    // [simulation thread; zero-alloc] Applies a replicated remote peer damage
+    // event to `npcs_[npc_index]`. Bounds-checked and fail-closed on invalid
+    // index, negative/non-finite damage, or already-defeated NPCs. Returns true
+    // iff live NPC state changed.
+    [[nodiscard]] bool ApplyRemoteNpcDamage(
+        const std::size_t npc_index,
+        const float damage,
+        const bool neutralized) noexcept
+    {
+        if (npc_index >= npcs_.size())
+            return false;
+        MissionNpcEntry& target = npcs_[npc_index];
+        if (target.defeated || !target.health.alive ||
+            !std::isfinite(target.health.hitpoints))
+        {
+            return false;
+        }
+        if (!std::isfinite(damage) || damage < 0.0F)
+            return false;
+
+        const float clamped_damage = std::clamp(damage, 0.0F, 1000.0F);
+        if (clamped_damage <= 0.0F && !neutralized)
+            return false;
+
+        const float prev_hp = target.health.hitpoints;
+        target.health.hitpoints =
+            neutralized ? 0.0F : gameplay::ApplyDamage(prev_hp, clamped_damage);
+        if (neutralized || !(target.health.hitpoints > 0.0F))
+        {
+            target.health.hitpoints = 0.0F;
+            target.health.alive = false;
+            target.defeated = true;
+            ReleaseNpcCover(target);
+            if (npcs_neutralized_ < std::numeric_limits<std::uint32_t>::max())
+                ++npcs_neutralized_;
+            if (mission_graph_.has_value())
+            {
+                if (const auto neutralize_state =
+                        mission_graph_->StateOf(kMissionNeutralizeObjectiveId);
+                    neutralize_state.has_value() &&
+                    *neutralize_state == gameplay::MissionObjectiveState::Active &&
+                    live_npc_count() == 0U)
+                {
+                    (void)mission_graph_->NotifyGroupEliminated(kMissionHostileGroupId);
+                }
+            }
+            return true;
+        }
+        return target.health.hitpoints != prev_hp;
+    }
+
+    // [simulation thread; zero-alloc] Deterministically completes active
+    // MissionGraphRuntime nodes whose checkpoint_bit (or node index fallback)
+    // is set in `shared_mask` using a bounded fixed-point loop so chained
+    // prerequisites unlock cleanly. Idempotent on repeat calls; returns count
+    // of newly completed objective nodes.
+    [[nodiscard]] std::size_t SyncSharedObjectiveMask(
+        TacticalGameplaySession& session,
+        const std::uint32_t shared_mask) noexcept
+    {
+        if (!mission_graph_.has_value() || shared_mask == 0U ||
+            mission_graph_->Outcome() != gameplay::MissionOutcome::InProgress)
+        {
+            return 0U;
+        }
+
+        const std::uint32_t initial_completed = mission_graph_->CompletedMask();
+        for (std::size_t pass = 0U; pass < gameplay::kMaxMissionObjectives; ++pass)
+        {
+            bool progressed = false;
+            const std::span<const gameplay::MissionObjectiveNode> nodes =
+                mission_graph_->Nodes();
+            const std::uint32_t active_mask = mission_graph_->ActiveMask();
+            const std::size_t node_count =
+                std::min(nodes.size(), gameplay::kMaxMissionObjectives);
+
+            for (std::size_t i = 0U; i < node_count; ++i)
+            {
+                const std::uint32_t node_bit =
+                    std::uint32_t{1U} << static_cast<std::uint32_t>(i);
+                if ((active_mask & node_bit) == 0U)
+                    continue;
+
+                const std::uint32_t mask_bit =
+                    (nodes[i].checkpoint_bit.has_value() && *nodes[i].checkpoint_bit < 32U)
+                        ? (std::uint32_t{1U} << static_cast<std::uint32_t>(*nodes[i].checkpoint_bit))
+                        : node_bit;
+                if ((shared_mask & mask_bit) == 0U)
+                    continue;
+
+                std::size_t completed_now = 0U;
+                switch (nodes[i].kind)
+                {
+                case gameplay::MissionObjectiveKind::ReachZone:
+                    completed_now = mission_graph_->NotifyZoneReached(nodes[i].target_id);
+                    break;
+                case gameplay::MissionObjectiveKind::EliminateGroup:
+                    completed_now = mission_graph_->NotifyGroupEliminated(nodes[i].target_id);
+                    break;
+                case gameplay::MissionObjectiveKind::Interact:
+                    completed_now = mission_graph_->NotifyInteracted(nodes[i].target_id);
+                    break;
+                case gameplay::MissionObjectiveKind::OptionalBonus:
+                    completed_now =
+                        mission_graph_->NotifyOptionalBonusCompleted(nodes[i].target_id);
+                    break;
+                case gameplay::MissionObjectiveKind::SurviveTimer:
+                    if (nodes[i].time_limit_seconds > 0.0F)
+                    {
+                        const std::uint32_t before = mission_graph_->CompletedMask();
+                        (void)mission_graph_->Step(nodes[i].time_limit_seconds);
+                        if ((mission_graph_->CompletedMask() & ~before) != 0U)
+                            completed_now = 1U;
+                    }
+                    break;
+                }
+                if (completed_now > 0U)
+                {
+                    progressed = true;
+                    for (MissionTriggerEntry& trigger : triggers_)
+                    {
+                        if (trigger.objective_id == nodes[i].id)
+                            trigger.triggered = true;
+                    }
+                }
+            }
+
+            if (!progressed ||
+                mission_graph_->Outcome() != gameplay::MissionOutcome::InProgress)
+            {
+                break;
+            }
+        }
+
+        if (mission_graph_->Outcome() == gameplay::MissionOutcome::Succeeded)
+            session.mission_completed = true;
+
+        const std::uint32_t newly_completed =
+            mission_graph_->CompletedMask() & ~initial_completed;
+        return static_cast<std::size_t>(std::popcount(newly_completed));
+    }
+
     [[nodiscard]] TacticalWorldSnapshot CaptureCheckpoint(
         const TacticalGameplaySession& session) const
     {

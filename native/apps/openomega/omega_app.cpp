@@ -12160,6 +12160,13 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
         presentation->tactical_runtime->audio_stream.reset();
         if (host_ != nullptr)
         {
+            for (auto& peer_slot : presentation->tactical_runtime->mp_remote_peer_pose_slots)
+            {
+                ReleaseIsoActorGpu(host_.get(), peer_slot.actor_gpu);
+                peer_slot.active_clip_index = 0U;
+                peer_slot.last_eval_time = -1.0F;
+                peer_slot.pose_blend = {};
+            }
             if (presentation->tactical_runtime->iso_actor_gpu.valid())
             {
                 presentation->tactical_runtime->iso_actor_mesh_handle = {};
@@ -15105,6 +15112,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             slot_idx = 1U;
                         else if (rt.session.loadout.active_slot != gameplay::LoadoutSlot::Primary)
                             slot_idx = 2U;
+                        const float gun_reload = rt.slot_weapon_reload_durations[slot_idx];
+                        if (std::isfinite(gun_reload) && gun_reload > 0.0F)
+                            return std::clamp(gun_reload, 0.90F, 2.40F);
                         return gameplay::ReloadAnimDurationForStance(
                             gameplay::WeaponStanceFromArchetypeId(
                                 static_cast<std::uint8_t>(rt.slot_weapon_archetypes[slot_idx])));
@@ -15802,7 +15812,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                         .mask = current_objective_mask,
                                     }))
                             {
-                                rt.mp_last_published_objective_mask = current_objective_mask;
+                                rt.mp_last_published_objective_mask |= current_objective_mask;
                             }
                         }
 
@@ -15858,20 +15868,218 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         const std::size_t prior_peer_count = rt.mp_remote_peer_count;
                         if (rt.mp_session->Step(static_cast<double>(step_ms) * 0.001, local_pose))
                         {
-                            rt.mp_remote_peer_count =
-                                rt.mp_session->RemotePeerSnapshots().size();
+                            const auto& remote_peers = rt.mp_session->RemotePeerSnapshots();
+                            rt.mp_remote_peer_count = remote_peers.size();
+                            bool remote_npc_changed = false;
+                            bool coop_hud_dirty = false;
+                            bool coop_debrief_opened = false;
                             const std::vector<multiplayer::CoopGameplayEvent> received =
                                 rt.mp_session->DrainReceivedCoopEvents();
                             for (const multiplayer::CoopGameplayEvent& ev : received)
                             {
                                 ++rt.mp_coop_events_received;
-                                if (ev.kind == multiplayer::CoopEventKind::WeaponShot)
+                                switch (ev.kind)
+                                {
+                                case multiplayer::CoopEventKind::WeaponShot:
                                     enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Fire, 0.65F);
-                                else if (ev.kind == multiplayer::CoopEventKind::NpcDamaged)
+                                    break;
+                                case multiplayer::CoopEventKind::ThrowableToss:
+                                    enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Throw, 0.65F);
+                                    break;
+                                case multiplayer::CoopEventKind::NpcDamaged:
+                                {
+                                    const float clamped_dmg = std::isfinite(ev.scalar_a)
+                                        ? std::clamp(ev.scalar_a, 0.0F,
+                                              multiplayer::kMpCoopMaxDamageOrHp)
+                                        : 0.0F;
+                                    const bool neutralized_flag =
+                                        (ev.flags & multiplayer::kCoopEventFlagNeutralized) != 0U;
+                                    bool applied_hit = false;
+                                    bool npc_downed_now = false;
+                                    if (rt.mission_world != nullptr)
+                                    {
+                                        const std::size_t prev_live_npcs =
+                                            rt.mission_world->live_npc_count();
+                                        applied_hit = rt.mission_world->ApplyRemoteNpcDamage(
+                                            ev.target_index, clamped_dmg, neutralized_flag);
+                                        if (applied_hit)
+                                        {
+                                            ++rt.mp_remote_npc_hits_applied;
+                                            remote_npc_changed = true;
+                                            npc_downed_now = neutralized_flag ||
+                                                rt.mission_world->live_npc_count() < prev_live_npcs;
+                                        }
+                                    }
                                     enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Hit, 0.65F);
+                                    if (applied_hit && npc_downed_now)
+                                    {
+                                        PushAccessibilityCaption(runtime::SubtitlePriority::Alert,
+                                            "SQUAD", "HOSTILE DOWN");
+                                    }
+                                    break;
+                                }
+                                case multiplayer::CoopEventKind::ObjectiveCompleted:
+                                case multiplayer::CoopEventKind::CheckpointSynced:
+                                    break;
+                                }
                             }
-                            if (rt.mp_remote_peer_count > 0U || prior_peer_count > 0U)
+                            if (rt.mission_world != nullptr)
+                            {
+                                const std::uint32_t shared_mask =
+                                    rt.mp_session->shared_objective_mask() |
+                                    rt.mp_session->shared_checkpoint_mask();
+                                if (shared_mask != 0U)
+                                {
+                                    const std::size_t synced =
+                                        rt.mission_world->SyncSharedObjectiveMask(
+                                            rt.session, shared_mask);
+                                    if (synced > 0U)
+                                    {
+                                        rt.mp_coop_objective_syncs +=
+                                            static_cast<std::uint64_t>(synced);
+                                        rt.mp_last_published_objective_mask |=
+                                            rt.mission_world->active_checkpoint_mask();
+                                        PushAccessibilityCaption(
+                                            runtime::SubtitlePriority::Objective,
+                                            "CO-OP", "OBJECTIVE SYNCED");
+                                        if (rt.session.mission_completed &&
+                                            !rt.mission_debrief_open)
+                                        {
+                                            rt.mission_debrief_open = true;
+                                            rt.debrief_tab = gameplay::DebriefTab::Completed;
+                                            coop_debrief_opened = true;
+                                            static_cast<void>(CompleteCurrentNonSandboxMission(
+                                                rt.mission_world->active_checkpoint_mask()));
+                                        }
+                                        coop_hud_dirty = true;
+                                    }
+                                }
+                            }
+                            if (rt.iso_actor_bundle.has_value() &&
+                                !rt.iso_actor_bundle->clips.empty() &&
+                                rt.iso_actor_gpu.valid() && host_ != nullptr)
+                            {
+                                const std::size_t clip_count = rt.iso_actor_bundle->clips.size();
+                                for (std::size_t pi = 0U;
+                                     pi < rt.mp_remote_peer_pose_slots.size(); ++pi)
+                                {
+                                    auto& peer_slot = rt.mp_remote_peer_pose_slots[pi];
+                                    if (pi >= remote_peers.size() || !remote_peers[pi].has_pose)
+                                    {
+                                        if (peer_slot.actor_gpu.valid())
+                                            ReleaseIsoActorGpu(host_.get(), peer_slot.actor_gpu);
+                                        peer_slot.active_clip_index = 0U;
+                                        peer_slot.last_eval_time = -1.0F;
+                                        peer_slot.pose_blend = {};
+                                        continue;
+                                    }
+                                    const multiplayer::SandboxActorPoseFrame& peer_pose =
+                                        remote_peers[pi].interpolated_pose;
+                                    const bool peer_down =
+                                        (peer_pose.flags &
+                                            multiplayer::kSandboxPoseFlagNeutralized) != 0U;
+                                    const bool peer_crouch = !peer_down &&
+                                        ((peer_pose.flags &
+                                             multiplayer::kSandboxPoseFlagCrouching) != 0U);
+                                    const bool peer_firing = !peer_down &&
+                                        ((peer_pose.flags &
+                                             multiplayer::kSandboxPoseFlagFiring) != 0U);
+                                    const bool peer_moving = !peer_down &&
+                                        ((peer_pose.flags &
+                                             multiplayer::kSandboxPoseFlagMoving) != 0U);
+                                    const gameplay::LoadoutSlot peer_loadout =
+                                        PoseFlagsToLoadoutSlot(peer_pose.flags);
+                                    std::size_t peer_slot_idx = 0U;
+                                    if (peer_loadout == gameplay::LoadoutSlot::Sidearm)
+                                        peer_slot_idx = 1U;
+                                    else if (peer_loadout != gameplay::LoadoutSlot::Primary)
+                                        peer_slot_idx = 2U;
+                                    const std::size_t target_clip_idx =
+                                        gameplay::SelectActorClipIndex(
+                                            rt.iso_actor_bundle->clips,
+                                            gameplay::ActorClipQuery{
+                                                .moving = peer_moving,
+                                                .crouching = peer_crouch,
+                                                .aiming_or_firing = peer_firing,
+                                                .reloading = false,
+                                                .downed = peer_down,
+                                                .weapon_stance =
+                                                    gameplay::WeaponStanceFromArchetypeId(
+                                                        static_cast<std::uint8_t>(
+                                                            rt.slot_weapon_archetypes
+                                                                [peer_slot_idx])),
+                                            });
+                                    std::size_t safe_active_idx = target_clip_idx % clip_count;
+                                    const asset::CookedAnimationClipIR* from_clip = nullptr;
+                                    float from_time = 0.0F;
+                                    float blend_alpha = 1.0F;
+                                    float eval_time = 0.0F;
+                                    if (peer_down)
+                                    {
+                                        const asset::CookedAnimationClipIR& down_clip =
+                                            rt.iso_actor_bundle->clips[safe_active_idx];
+                                        eval_time =
+                                            (std::isfinite(down_clip.duration_seconds) &&
+                                                down_clip.duration_seconds > 1.0e-3F)
+                                                ? (down_clip.duration_seconds * 0.98F)
+                                                : 0.0F;
+                                        peer_slot.pose_blend = {};
+                                        peer_slot.pose_blend.active_clip_index = safe_active_idx;
+                                    }
+                                    else
+                                    {
+                                        gameplay::StepActorPoseBlend(
+                                            peer_slot.pose_blend, safe_active_idx, dt_seconds);
+                                        safe_active_idx =
+                                            (peer_slot.pose_blend.active_clip_index < clip_count)
+                                                ? peer_slot.pose_blend.active_clip_index
+                                                : safe_active_idx;
+                                        blend_alpha = gameplay::ComputeActorBlendAlpha(
+                                            peer_slot.pose_blend);
+                                        eval_time = (std::isfinite(peer_pose.anim_phase) &&
+                                                        peer_pose.anim_phase >= 0.0F)
+                                            ? peer_pose.anim_phase
+                                            : peer_slot.pose_blend.active_time_seconds;
+                                        if (peer_slot.pose_blend.has_previous &&
+                                            peer_slot.pose_blend.previous_clip_index < clip_count &&
+                                            peer_slot.pose_blend.previous_clip_index !=
+                                                safe_active_idx &&
+                                            blend_alpha < 0.999F)
+                                        {
+                                            from_clip = &rt.iso_actor_bundle->clips
+                                                             [peer_slot.pose_blend
+                                                                     .previous_clip_index];
+                                            from_time = peer_slot.pose_blend.previous_time_seconds;
+                                        }
+                                    }
+                                    if (peer_slot.actor_gpu.valid() && from_clip == nullptr &&
+                                        peer_slot.active_clip_index == safe_active_idx &&
+                                        peer_slot.last_eval_time >= 0.0F &&
+                                        std::fabs(peer_slot.last_eval_time - eval_time) < 1.0e-5F)
+                                    {
+                                        continue;
+                                    }
+                                    if (ReuploadIsoActorMeshesTransactional(
+                                            *host_, peer_slot.actor_gpu, *rt.iso_actor_bundle,
+                                            &rt.iso_actor_bundle->clips[safe_active_idx], eval_time,
+                                            kIsoActorNativeHeight, nullptr,
+                                            rt.iso_actor_gpu.textures, from_clip, from_time,
+                                            blend_alpha))
+                                    {
+                                        peer_slot.active_clip_index = safe_active_idx;
+                                        peer_slot.last_eval_time = eval_time;
+                                    }
+                                }
+                            }
+                            if (remote_npc_changed || coop_hud_dirty || coop_debrief_opened)
+                                RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
+                            if (coop_debrief_opened)
+                                static_cast<void>(RefreshPcDebriefPanel());
+                            if (coop_hud_dirty || remote_npc_changed ||
+                                rt.mp_remote_peer_count > 0U || prior_peer_count > 0U)
+                            {
                                 RefreshEnhancedTacticalHud();
+                            }
                         }
                     }
                 }
@@ -18860,16 +19068,31 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     ? kSandboxNpcNeutralizedColor
                     : runtime::RenderMeshColorRgba8{
                           .red = 64U, .green = 224U, .blue = 248U, .alpha = 255U};
+                const bool use_peer_pose_gpu =
+                    pi < rt.mp_remote_peer_pose_slots.size() &&
+                    rt.mp_remote_peer_pose_slots[pi].actor_gpu.valid();
+                const UploadedIsoActorGpu& peer_gpu = use_peer_pose_gpu
+                    ? rt.mp_remote_peer_pose_slots[pi].actor_gpu
+                    : rt.iso_actor_gpu;
+                const std::span<const runtime::RenderTextureHandle> peer_shared_tex =
+                    use_peer_pose_gpu
+                        ? std::span<const runtime::RenderTextureHandle>{rt.iso_actor_gpu.textures}
+                        : std::span<const runtime::RenderTextureHandle>{};
                 const asset::Matrix4x4IR peer_world =
                     MakeIsoActorYawScaleTransform(peer_feet, peer_yaw, 1.0F, peer_z_scale);
                 if (const auto peer_clip = runtime::ComposeObjectToClip(
                         oriented_camera, peer_world))
                 {
-                    emit_actor_gpu_parts(rt.iso_actor_gpu, *peer_clip,
-                        peer_textured_tint, peer_untextured_tint, peer_feet, peer_yaw);
+                    emit_actor_gpu_parts(peer_gpu, *peer_clip,
+                        peer_textured_tint, peer_untextured_tint, peer_feet, peer_yaw,
+                        peer_shared_tex);
+                    const std::optional<asset::Matrix4x4IR>& peer_grip =
+                        peer_gpu.hand_grip_transform.has_value()
+                            ? peer_gpu.hand_grip_transform
+                            : rt.iso_actor_gpu.hand_grip_transform;
                     if (!peer_down &&
                         presentation.player_weapon_count > 0U &&
-                        rt.iso_actor_gpu.hand_grip_transform.has_value() &&
+                        peer_grip.has_value() &&
                         mesh_commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
                     {
                         const HeldWeaponDrawBinding held_peer = ResolveActiveHeldWeaponBinding(
@@ -18883,7 +19106,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                                 MakeSandboxTranslationScale({}, 1.0F, 1.0F, inv_z);
                             const asset::Matrix4x4IR peer_weapon_world = MultiplyMat4(
                                 peer_world,
-                                MultiplyMat4(*rt.iso_actor_gpu.hand_grip_transform,
+                                MultiplyMat4(*peer_grip,
                                     MultiplyMat4(local_z_unscale, held_peer.local_slot_transform)));
                             if (const auto peer_weapon_clip = runtime::ComposeObjectToClip(
                                     oriented_camera, peer_weapon_world))
@@ -19852,12 +20075,24 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                             {
                                 runtime_state->slot_weapon_archetypes[0U] = primary_curve_arch;
                                 runtime_state->slot_weapon_from_gun[0U] = true;
+                                const float p_reload =
+                                    (*curves)[*best_primary_idx].reload_duration_seconds;
+                                runtime_state->slot_weapon_reload_durations[0U] =
+                                    (std::isfinite(p_reload) && p_reload > 0.0F)
+                                        ? std::clamp(p_reload, 0.90F, 2.40F)
+                                        : 0.0F;
                             }
                             if (best_sidearm_idx.has_value())
                             {
                                 runtime_state->slot_weapon_archetypes[1U] =
                                     content::WeaponMeshArchetype::Sidearm;
                                 runtime_state->slot_weapon_from_gun[1U] = true;
+                                const float s_reload =
+                                    (*curves)[*best_sidearm_idx].reload_duration_seconds;
+                                runtime_state->slot_weapon_reload_durations[1U] =
+                                    (std::isfinite(s_reload) && s_reload > 0.0F)
+                                        ? std::clamp(s_reload, 0.90F, 2.40F)
+                                        : 0.0F;
                             }
                         }
                     }
@@ -28561,6 +28796,13 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
                 if (old_tex.valid())
                     static_cast<void>(host_->ReleaseTexture(old_tex));
             }
+            for (auto& peer_slot : rt.mp_remote_peer_pose_slots)
+            {
+                ReleaseIsoActorGpu(host_.get(), peer_slot.actor_gpu);
+                peer_slot.active_clip_index = 0U;
+                peer_slot.last_eval_time = -1.0F;
+                peer_slot.pose_blend = {};
+            }
             active_agent_variant_index_ = clamped;
             return true;
         }
@@ -31890,6 +32132,32 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             dossier.coop_peer_count =
                 static_cast<std::uint32_t>(std::min<std::size_t>(live_peers, 99U));
             dossier.coop_is_host = rt.mp_is_host;
+            if (rt.mp_session != nullptr && rt.mp_session->IsRunning())
+            {
+                dossier.coop_peer_health_percents.fill(100U);
+                dossier.coop_peer_downed.fill(false);
+                const auto& peers = rt.mp_session->RemotePeerSnapshots();
+                std::size_t out_idx = 0U;
+                for (const multiplayer_net::RemotePeerPoseSnapshot& peer : peers)
+                {
+                    if (out_idx >= dossier.coop_peer_health_percents.size())
+                        break;
+                    if (!peer.has_pose)
+                        continue;
+                    const float peer_hp = std::isfinite(peer.interpolated_pose.hp)
+                        ? std::clamp(peer.interpolated_pose.hp, 0.0F, 100.0F)
+                        : 0.0F;
+                    const bool peer_down =
+                        (peer.interpolated_pose.flags &
+                            multiplayer::kSandboxPoseFlagNeutralized) != 0U ||
+                        !(peer_hp > 0.0F);
+                    dossier.coop_peer_health_percents[out_idx] = peer_down
+                        ? std::uint8_t{0U}
+                        : static_cast<std::uint8_t>(std::clamp(std::lround(peer_hp), 0L, 100L));
+                    dossier.coop_peer_downed[out_idx] = peer_down;
+                    ++out_idx;
+                }
+            }
         }
 
         const profiles::CampaignSummary& pause_camp_summary =
@@ -32615,9 +32883,31 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     peers.size(), Sandbox3DState::kMaximumSandboxRemotePeers);
                 for (std::size_t pi = 0U; pi < peer_limit; ++pi)
                 {
-                    if (data.radar_blip_count >= data.radar_blips.size())
-                        break;
                     if (!peers[pi].has_pose)
+                        continue;
+                    if (data.squad_mate_count < data.squad_mates.size())
+                    {
+                        const float peer_hp = std::isfinite(peers[pi].interpolated_pose.hp)
+                            ? std::clamp(peers[pi].interpolated_pose.hp, 0.0F, 100.0F)
+                            : 0.0F;
+                        const bool peer_down =
+                            (peers[pi].interpolated_pose.flags &
+                                multiplayer::kSandboxPoseFlagNeutralized) != 0U ||
+                            !(peer_hp > 0.0F);
+                        const bool peer_fire = !peer_down &&
+                            ((peers[pi].interpolated_pose.flags &
+                                 multiplayer::kSandboxPoseFlagFiring) != 0U);
+                        data.squad_mates[data.squad_mate_count++] = EnhancedHudSquadMate{
+                            .slot = peers[pi].slot_index,
+                            .health_percent = peer_down
+                                ? std::uint8_t{0U}
+                                : static_cast<std::uint8_t>(
+                                      std::clamp(std::lround(peer_hp), 0L, 100L)),
+                            .downed = peer_down,
+                            .firing = peer_fire,
+                        };
+                    }
+                    if (data.radar_blip_count >= data.radar_blips.size())
                         continue;
                     const float dx =
                         SanitizeFiniteOrZero(peers[pi].interpolated_pose.pos[0U]) - px;
@@ -32770,9 +33060,30 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                                      p < Sandbox3DState::kMaximumSandboxRemotePeers;
                  ++p)
             {
-                if (data.radar_blip_count >= data.radar_blips.size())
-                    break;
                 if (!sb.mp_remote_peers[p].has_pose)
+                    continue;
+                if (data.squad_mate_count < data.squad_mates.size())
+                {
+                    const float peer_hp = std::isfinite(sb.mp_remote_peers[p].interpolated_pose.hp)
+                        ? std::clamp(sb.mp_remote_peers[p].interpolated_pose.hp, 0.0F, 100.0F)
+                        : 0.0F;
+                    const bool peer_down =
+                        (sb.mp_remote_peers[p].interpolated_pose.flags &
+                            multiplayer::kSandboxPoseFlagNeutralized) != 0U ||
+                        !(peer_hp > 0.0F);
+                    const bool peer_fire = !peer_down &&
+                        ((sb.mp_remote_peers[p].interpolated_pose.flags &
+                             multiplayer::kSandboxPoseFlagFiring) != 0U);
+                    data.squad_mates[data.squad_mate_count++] = EnhancedHudSquadMate{
+                        .slot = sb.mp_remote_peers[p].slot_index,
+                        .health_percent = peer_down
+                            ? std::uint8_t{0U}
+                            : static_cast<std::uint8_t>(std::clamp(std::lround(peer_hp), 0L, 100L)),
+                        .downed = peer_down,
+                        .firing = peer_fire,
+                    };
+                }
+                if (data.radar_blip_count >= data.radar_blips.size())
                     continue;
                 const float dx =
                     SanitizeFiniteOrZero(sb.mp_remote_peers[p].interpolated_pose.pos[0U]) - px;
@@ -32944,6 +33255,14 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             mix(static_cast<std::uint64_t>(rq + 1024));
             mix(static_cast<std::uint64_t>(fq + 1024));
             mix(b.kind);
+        }
+        mix(data.squad_mate_count);
+        for (std::size_t si = 0U; si < data.squad_mate_count && si < data.squad_mates.size(); ++si)
+        {
+            const auto& sm = data.squad_mates[si];
+            mix(sm.slot);
+            mix(sm.health_percent);
+            mix((sm.downed ? 1ULL : 0ULL) | (sm.firing ? 2ULL : 0ULL));
         }
 
         auto& slot = telemetry_and_panel_state_->enhanced_hud;

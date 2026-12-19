@@ -4292,6 +4292,32 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                                   omega::content::WeaponMeshArchetype::Sidearm &&
                               (*gun_over_prop)[2].stem == "LONG_PIPE_PROP",
                         "LoadWeaponPreviewMeshes ranks COMMON .GUN rifle and untextured .GUN sidearm strictly ahead of textured non-.GUN level Carbine prop in Slots 0/1");
+
+                    const auto multi_band_curves = sort_svc->LoadLevelWeaponCurves("MINSK", 8U);
+                    Check(multi_band_curves.has_value() && multi_band_curves->size() == 3U,
+                        "LoadLevelWeaponCurves loads Marksman/SMG/Carbine curves for MINSK");
+                    if (multi_band_curves && multi_band_curves->size() == 3U)
+                    {
+                        // Sorted alphabetically: MARK_RIFLE, SMG_UNIT, Z_CARBINE
+                        const auto& marksman = (*multi_band_curves)[0];
+                        const auto& smg = (*multi_band_curves)[1];
+                        const auto& carbine = (*multi_band_curves)[2];
+                        Check(marksman.stem == "MARK_RIFLE" &&
+                                  smg.stem == "SMG_UNIT" &&
+                                  carbine.stem == "Z_CARBINE" &&
+                                  std::isfinite(smg.reload_duration_seconds) &&
+                                  std::isfinite(carbine.reload_duration_seconds) &&
+                                  std::isfinite(marksman.reload_duration_seconds) &&
+                                  smg.reload_duration_seconds >= 0.90F &&
+                                  smg.reload_duration_seconds <= 2.40F &&
+                                  carbine.reload_duration_seconds >= 0.90F &&
+                                  carbine.reload_duration_seconds <= 2.40F &&
+                                  marksman.reload_duration_seconds >= 0.90F &&
+                                  marksman.reload_duration_seconds <= 2.40F &&
+                                  smg.reload_duration_seconds < carbine.reload_duration_seconds &&
+                                  carbine.reload_duration_seconds < marksman.reload_duration_seconds,
+                            "LoadLevelWeaponCurves computes bounded deterministic reload_duration_seconds ordered SMG < Carbine < Marksman");
+                    }
                 }
             }
             std::filesystem::remove_all(sort_root, sort_err);
@@ -4309,14 +4335,21 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                       std::isfinite((*curves)[0].recoil_kick_radians) &&
                       (*curves)[0].recoil_kick_radians >= 0.008F &&
                       (*curves)[0].recoil_kick_radians <= 0.065F &&
+                      std::isfinite((*curves)[0].reload_duration_seconds) &&
+                      (*curves)[0].reload_duration_seconds >= 0.90F &&
+                      (*curves)[0].reload_duration_seconds <= 2.40F &&
                       (*curves)[1].stem == "SIDEARM" && (*curves)[1].is_sidearm &&
                       (*curves)[1].archetype == omega::content::WeaponMeshArchetype::Sidearm &&
                       (*curves)[1].magazine_capacity == 15U &&
                       std::isfinite((*curves)[1].recoil_kick_radians) &&
                       (*curves)[1].recoil_kick_radians >= 0.008F &&
                       (*curves)[1].recoil_kick_radians <= 0.065F &&
-                      (*curves)[0].recoil_kick_radians != (*curves)[1].recoil_kick_radians,
-                "LoadLevelWeaponCurves sorts stems deterministically and assigns curve specs, archetypes, and bounded recoil");
+                      std::isfinite((*curves)[1].reload_duration_seconds) &&
+                      (*curves)[1].reload_duration_seconds >= 0.90F &&
+                      (*curves)[1].reload_duration_seconds <= 2.40F &&
+                      (*curves)[0].recoil_kick_radians != (*curves)[1].recoil_kick_radians &&
+                      (*curves)[1].reload_duration_seconds < (*curves)[0].reload_duration_seconds,
+                "LoadLevelWeaponCurves sorts stems deterministically and assigns curve specs, archetypes, bounded recoil, and ordered reload duration");
         }
         const auto no_curves = svc->LoadLevelWeaponCurves("QUIET", 8U);
         Check(no_curves.has_value() && no_curves->empty(),

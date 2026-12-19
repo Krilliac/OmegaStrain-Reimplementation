@@ -1114,6 +1114,139 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
           "PcPauseMenuView renders persistent agency rank & campaign progress "
           "in both CustomIpca and VanillaDisc without gutter bleed");
   }
+
+  // 6f. Wave 51: Co-Op Squad HUD Strip (0-mate bit-exact baseline + healthy/downed
+  //     across CustomIpca, WCAG high_contrast, VanillaDisc procedural & disc-backed)
+  //     and Pause Dossier live peer HP/DOWN telemetry.
+  {
+    EnhancedTacticalHudData hud_zero = hud;
+    hud_zero.squad_mate_count = 0U;
+    hud_zero.squad_mates[0U] = {.slot = 1U, .health_percent = 85U, .downed = false, .firing = true};
+    Check(render_hud(hud_zero) == hud_custom,
+          "EnhancedTacticalHudView squad_mate_count==0U is bit-exact identical to baseline");
+
+    EnhancedTacticalHudData hud_van_zero = hud_van_fnt_data;
+    hud_van_zero.squad_mate_count = 0U;
+    Check(render_hud(hud_van_zero) == hud_van_fnt,
+          "VanillaDisc EnhancedTacticalHudView squad_mate_count==0U is bit-exact identical");
+
+    EnhancedTacticalHudData hud_sq_healthy = hud;
+    hud_sq_healthy.squad_mate_count = 2U;
+    hud_sq_healthy.squad_mates[0U] = {.slot = 1U, .health_percent = 92U, .downed = false, .firing = false};
+    hud_sq_healthy.squad_mates[1U] = {.slot = 2U, .health_percent = 54U, .downed = false, .firing = true};
+
+    EnhancedTacticalHudData hud_sq_downed = hud_sq_healthy;
+    hud_sq_downed.squad_mates[1U] = {.slot = 2U, .health_percent = 0U, .downed = true, .firing = false};
+
+    const auto sq_c_ok = render_hud(hud_sq_healthy);
+    const auto sq_c_dn = render_hud(hud_sq_downed);
+    const std::size_t sq_c_top_right_diff =
+        RegionDifferenceBytes(hud_custom, sq_c_ok, kHudW, 464U, 16U, 162U, 32U);
+    const std::size_t sq_c_radar_diff =
+        RegionDifferenceBytes(hud_custom, sq_c_ok, kHudW, 0U, 300U, 200U, 148U);
+    Check(sq_c_ok != hud_custom && sq_c_dn != sq_c_ok &&
+              sq_c_top_right_diff > 400U && sq_c_radar_diff == 0U,
+          "CustomIpca squad HUD strip renders distinct healthy vs downed top-right "
+          "without disturbing bottom-left radar");
+
+    EnhancedTacticalHudData hud_sq_hc_ok = hud_sq_healthy;
+    hud_sq_hc_ok.high_contrast = true;
+    EnhancedTacticalHudData hud_sq_hc_dn = hud_sq_downed;
+    hud_sq_hc_dn.high_contrast = true;
+    const auto sq_hc_ok = render_hud(hud_sq_hc_ok);
+    const auto sq_hc_dn = render_hud(hud_sq_hc_dn);
+    const auto hud_hc_base = render_hud(hud_custom_hc_data);
+    Check(sq_hc_ok != hud_hc_base && sq_hc_dn != sq_hc_ok && sq_hc_ok != sq_c_ok,
+          "WCAG high_contrast squad HUD strip renders distinct healthy vs downed pixels");
+
+    EnhancedTacticalHudData hud_sq_van_ok = hud_sq_healthy;
+    hud_sq_van_ok.vanilla_style = true;
+    hud_sq_van_ok.vanilla_font = font_view;
+    EnhancedTacticalHudData hud_sq_van_dn = hud_sq_downed;
+    hud_sq_van_dn.vanilla_style = true;
+    hud_sq_van_dn.vanilla_font = font_view;
+    const auto sq_v_ok = render_hud(hud_sq_van_ok);
+    const auto sq_v_dn = render_hud(hud_sq_van_dn);
+    Check(sq_v_ok != hud_van_fnt && sq_v_dn != sq_v_ok &&
+              RegionDifferenceBytes(hud_van_fnt, sq_v_ok, kHudW, 0U, 300U, 200U, 148U) == 0U,
+          "VanillaDisc procedural squad HUD strip renders distinct healthy vs downed "
+          "top-right pills without touching radar");
+
+    // VanillaDisc disc_composed_rgba8 path: bit-exact when 0 mates, overlays top-right when >0.
+    std::vector<std::uint8_t> synth_disc_hud(kHudBytes, 0U);
+    for (std::uint32_t y = 340U; y < 420U; ++y) {
+      for (std::uint32_t x = 20U; x < 120U; ++x) {
+        const std::size_t off = (static_cast<std::size_t>(y) * kHudW + x) * 4U;
+        synth_disc_hud[off + 0U] = 24U;
+        synth_disc_hud[off + 1U] = 88U;
+        synth_disc_hud[off + 2U] = 160U;
+        synth_disc_hud[off + 3U] = 255U;
+      }
+    }
+    EnhancedTacticalHudData hud_disc_zero = hud_van_fnt_data;
+    hud_disc_zero.disc_composed_rgba8 = synth_disc_hud;
+    hud_disc_zero.squad_mate_count = 0U;
+    EnhancedTacticalHudData hud_disc_sq = hud_sq_van_ok;
+    hud_disc_sq.disc_composed_rgba8 = synth_disc_hud;
+    const auto disc_zero_out = render_hud(hud_disc_zero);
+    const auto disc_sq_out = render_hud(hud_disc_sq);
+    Check(disc_zero_out == synth_disc_hud && disc_sq_out != synth_disc_hud &&
+              RegionDifferenceBytes(synth_disc_hud, disc_sq_out, kHudW, 20U, 340U, 100U, 80U) == 0U &&
+              RegionDifferenceBytes(synth_disc_hud, disc_sq_out, kHudW, 464U, 16U, 162U, 32U) > 300U,
+          "VanillaDisc disc_composed_rgba8 stays bit-exact at 0 mates and overlays "
+          "top-right squad pills without disturbing disc backdrop/radar");
+
+    // PcPauseMenuView Co-Op peer HP / DOWN telemetry across CustomIpca, HC, and VanillaDisc.
+    PcPauseMenuViewData p_solo = pause;
+    p_solo.dossier.coop_peer_count = 0U;
+    p_solo.dossier.coop_is_host = false;
+    p_solo.dossier.coop_peer_health_percents = {90U, 40U, 0U};
+    p_solo.dossier.coop_peer_downed = {false, true, false};
+    Check(render_pause(p_solo) == pause_custom,
+          "PcPauseMenuView coop_peer_count==0U ignores peer HP arrays bit-exact");
+
+    PcPauseMenuViewData p_coop_ok = pause;
+    p_coop_ok.dossier.coop_is_host = true;
+    p_coop_ok.dossier.coop_peer_count = 2U;
+    p_coop_ok.dossier.coop_peer_health_percents = {92U, 64U, 0U};
+    p_coop_ok.dossier.coop_peer_downed = {false, false, false};
+    PcPauseMenuViewData p_coop_dn = p_coop_ok;
+    p_coop_dn.dossier.coop_peer_health_percents = {92U, 0U, 0U};
+    p_coop_dn.dossier.coop_peer_downed = {false, true, false};
+
+    const auto p_c_ok = render_pause(p_coop_ok);
+    const auto p_c_dn = render_pause(p_coop_dn);
+    PcPauseMenuViewData p_hc_ok = p_coop_ok;
+    p_hc_ok.high_contrast = true;
+    PcPauseMenuViewData p_hc_dn = p_coop_dn;
+    p_hc_dn.high_contrast = true;
+    const auto p_h_ok = render_pause(p_hc_ok);
+    const auto p_h_dn = render_pause(p_hc_dn);
+
+    PcPauseMenuViewData p_van_ok = p_coop_ok;
+    p_van_ok.vanilla_style = true;
+    p_van_ok.vanilla_font = font_view;
+    PcPauseMenuViewData p_van_dn = p_coop_dn;
+    p_van_dn.vanilla_style = true;
+    p_van_dn.vanilla_font = font_view;
+    const auto p_v_ok = render_pause(p_van_ok);
+    const auto p_v_dn = render_pause(p_van_dn);
+
+    const auto p_g_ref = PixelAtRgba8(p_c_dn, kPauseW, 286U, 392U);
+    const auto p_r_ref = PixelAtRgba8(p_c_dn, kPauseW, 622U, 392U);
+    bool p_coop_bounds_clean = true;
+    for (std::uint32_t y = 74U; y <= 388U; ++y) {
+      if (PixelAtRgba8(p_c_dn, kPauseW, 286U, y) != p_g_ref ||
+          PixelAtRgba8(p_c_dn, kPauseW, 622U, y) != p_r_ref) {
+        p_coop_bounds_clean = false;
+        break;
+      }
+    }
+    Check(p_c_ok != pause_custom && p_c_dn != p_c_ok &&
+              p_h_dn != p_h_ok && p_v_dn != p_v_ok && p_coop_bounds_clean,
+          "PcPauseMenuView renders distinct live Co-Op peer HP/DOWN telemetry "
+          "across CustomIpca, high_contrast, and VanillaDisc with clean bounds");
+  }
 }
 } // namespace
 

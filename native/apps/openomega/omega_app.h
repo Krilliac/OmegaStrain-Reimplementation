@@ -1645,6 +1645,7 @@ private:
                 content::WeaponMeshArchetype::Gadget,
             };
             std::array<bool, 3U> slot_weapon_from_gun{false, false, false};
+            std::array<float, 3U> slot_weapon_reload_durations{0.0F, 0.0F, 0.0F};
             std::uint32_t checkpoint_captures = 0U;
             std::uint32_t checkpoint_restores = 0U;
             std::array<float, 3> aim_forward{0.0F, 1.0F, 0.0F};
@@ -1662,6 +1663,17 @@ private:
             std::uint64_t mp_coop_events_sent = 0U;
             std::uint64_t mp_coop_events_received = 0U;
             std::uint32_t mp_last_published_objective_mask = 0U;
+            std::uint64_t mp_remote_npc_hits_applied = 0ULL;
+            std::uint64_t mp_coop_objective_syncs = 0ULL;
+            struct RemotePeerPoseSlot final
+            {
+                UploadedIsoActorGpu actor_gpu{};
+                std::size_t active_clip_index = 0U;
+                float last_eval_time = -1.0F;
+                gameplay::ActorPoseBlendState pose_blend{};
+            };
+            std::array<RemotePeerPoseSlot, Sandbox3DState::kMaximumSandboxRemotePeers>
+                mp_remote_peer_pose_slots{};
             bool uses_cooked_package = false;
             runtime::CookedGenerationId cooked_cache_generation = 0U;
             std::uint32_t cooked_reload_count = 0U;

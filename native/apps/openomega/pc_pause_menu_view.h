@@ -77,6 +77,8 @@ struct PcPauseMissionDossier
     std::string_view campaign_progress_line{};
     std::string_view best_time_label{};
     std::span<const std::string_view> failed_objectives{};
+    std::array<std::uint8_t, 3U> coop_peer_health_percents{};
+    std::array<bool, 3U> coop_peer_downed{};
 };
 
 struct PcPauseMenuViewData
@@ -595,6 +597,7 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
                 DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "SQUAD LINK:", kRx + 8.0F, 314.0F, 8.6F,
                     ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
                 const bool coop_active = d.coop_is_host || d.coop_peer_count > 0U;
+                bool any_peer_downed = false;
                 StackText coop_txt;
                 if (!coop_active)
                 {
@@ -610,8 +613,38 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
                     coop_txt.Append("CO-OP PEER +");
                     coop_txt.AppendU32(d.coop_peer_count);
                 }
-                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, coop_txt.View(), val_x, 314.0F, 8.6F,
-                    coop_active ? ps2_ice : ps2_silver, true, {0U, 0U, 0U, 0U}, val_w);
+                if (d.coop_peer_count > 0U)
+                {
+                    const std::size_t peer_n = std::min<std::size_t>(
+                        d.coop_peer_count, d.coop_peer_health_percents.size());
+                    coop_txt.Append(" [");
+                    for (std::size_t pi = 0U; pi < peer_n; ++pi)
+                    {
+                        if (pi > 0U)
+                            coop_txt.AppendChar(' ');
+                        coop_txt.AppendChar('P');
+                        coop_txt.AppendU32(static_cast<std::uint32_t>(pi + 2U));
+                        coop_txt.AppendChar(':');
+                        if (d.coop_peer_downed[pi])
+                        {
+                            coop_txt.Append("DOWN");
+                            any_peer_downed = true;
+                        }
+                        else
+                        {
+                            coop_txt.AppendU32(
+                                std::min<std::uint32_t>(d.coop_peer_health_percents[pi], 100U));
+                            coop_txt.AppendChar('%');
+                        }
+                    }
+                    coop_txt.AppendChar(']');
+                }
+                const Rgba8 coop_col = any_peer_downed
+                    ? Rgba8{255U, 126U, 112U, 255U}
+                    : (coop_active ? ps2_ice : ps2_silver);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, coop_txt.View(), val_x, 314.0F,
+                    d.coop_peer_count > 0U ? 7.6F : 8.6F,
+                    coop_col, true, {0U, 0U, 0U, 0U}, val_w);
 
                 // Row 7: Persistent Agency Rank & Campaign Progression (when provided)
                 if (!d.agency_rank_label.empty())
@@ -1250,10 +1283,11 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
 
     {
         const float pill_y = dy + 281.5F;
-        DrawIpcaTextFitted(s, "SQUAD LINK", ix, pill_y + 5.5F, 7.4F, p.muted, 80.0F, 0.12F, false,
+        DrawIpcaTextFitted(s, "SQUAD LINK", ix, pill_y + 5.5F, 7.4F, p.muted, 66.0F, 0.12F, false,
             {0U, 0U, 0U, 0U}, 5.8F);
 
         const bool coop_active = dossier.coop_is_host || dossier.coop_peer_count > 0U;
+        bool any_peer_downed = false;
         StackText coop_txt;
         if (!coop_active)
         {
@@ -1261,34 +1295,67 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
         }
         else if (dossier.coop_is_host)
         {
-            coop_txt.Append("CO-OP HOST +");
+            coop_txt.Append(dossier.coop_peer_count > 0U ? "HOST +" : "CO-OP HOST +");
             coop_txt.AppendU32(dossier.coop_peer_count);
         }
         else
         {
-            coop_txt.Append("CO-OP PEER +");
+            coop_txt.Append(dossier.coop_peer_count > 0U ? "PEER +" : "CO-OP PEER +");
             coop_txt.AppendU32(dossier.coop_peer_count);
+        }
+        if (dossier.coop_peer_count > 0U)
+        {
+            const std::size_t peer_n = std::min<std::size_t>(
+                dossier.coop_peer_count, dossier.coop_peer_health_percents.size());
+            coop_txt.Append(" | ");
+            for (std::size_t pi = 0U; pi < peer_n; ++pi)
+            {
+                if (pi > 0U)
+                    coop_txt.AppendChar(' ');
+                coop_txt.AppendChar('P');
+                coop_txt.AppendU32(static_cast<std::uint32_t>(pi + 2U));
+                coop_txt.AppendChar(':');
+                if (dossier.coop_peer_downed[pi])
+                {
+                    coop_txt.Append("DOWN");
+                    any_peer_downed = true;
+                }
+                else
+                {
+                    coop_txt.AppendU32(
+                        std::min<std::uint32_t>(dossier.coop_peer_health_percents[pi], 100U));
+                    coop_txt.AppendChar('%');
+                }
+            }
         }
 
         const float cw = MeasureIpcaTextWidth(coop_txt.View(), 8.0F, 0.12F);
         const float dot_pad = coop_active ? 10.0F : 0.0F;
-        const float pill_w = std::min(iw - 84.0F, cw + 14.0F + dot_pad);
+        const float max_pill_w = dossier.coop_peer_count > 0U ? (iw - 72.0F) : (iw - 84.0F);
+        const float pill_w = std::min(max_pill_w, cw + 14.0F + dot_pad);
         const float pill_x = ir - pill_w;
         const Rgba8 pill_bg = coop_active
-            ? (high_contrast ? Rgba8{20U, 20U, 0U, 255U} : Rgba8{12U, 46U, 66U, 232U})
+            ? (high_contrast ? Rgba8{20U, 20U, 0U, 255U}
+                             : (any_peer_downed ? Rgba8{54U, 18U, 24U, 232U}
+                                                : Rgba8{12U, 46U, 66U, 232U}))
             : tile_bg;
-        const Rgba8 pill_bd = coop_active ? accent_fg : WithAlpha(border_col, 175U);
-        const Rgba8 pill_fg = coop_active
-            ? (high_contrast ? p.gold : p.cyan_bright)
-            : (high_contrast ? p.ink : p.muted);
+        const Rgba8 pill_bd = any_peer_downed
+            ? p.danger_red
+            : (coop_active ? accent_fg : WithAlpha(border_col, 175U));
+        const Rgba8 pill_fg = any_peer_downed
+            ? (high_contrast ? Rgba8{255U, 84U, 84U, 255U} : Rgba8{255U, 148U, 138U, 255U})
+            : (coop_active ? (high_contrast ? p.gold : p.cyan_bright)
+                           : (high_contrast ? p.ink : p.muted));
         FillRoundedRectAa(s, pill_x, pill_y, pill_w, 19.0F, 3.0F, pill_bg, pill_bd, 1.1F);
         if (coop_active)
         {
-            const Rgba8 dot_col = dossier.coop_peer_count > 0U ? p.green_ok : accent_fg;
+            const Rgba8 dot_col = any_peer_downed
+                ? p.danger_red
+                : (dossier.coop_peer_count > 0U ? p.green_ok : accent_fg);
             DrawFilledCircleAa(s, pill_x + 8.5F, pill_y + 9.5F, 2.5F, dot_col);
         }
         DrawIpcaTextFitted(s, coop_txt.View(), pill_x + 7.0F + dot_pad, pill_y + 5.5F, 8.0F,
-            pill_fg, pill_w - 14.0F - dot_pad, 0.12F, false, {0U, 0U, 0U, 0U}, 6.2F);
+            pill_fg, pill_w - 14.0F - dot_pad, 0.11F, false, {0U, 0U, 0U, 0U}, 5.4F);
     }
     if (!dossier.campaign_progress_line.empty() || !dossier.best_time_label.empty())
     {

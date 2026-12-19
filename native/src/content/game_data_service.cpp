@@ -8116,6 +8116,38 @@ GameDataService::LoadLevelWeaponCurves(
                     std::clamp(0.036F + rig_factor * 0.008F, 0.008F, 0.065F);
                 band = 3U;
             }
+            const float clamped_span =
+                std::isfinite(span) ? std::clamp(span, 0.0F, 4.0F) : 0.0F;
+            const float mag_factor =
+                std::clamp(static_cast<float>(curve.magazine_capacity) / 32.0F, 0.0F, 1.0F);
+            float base_reload = 1.60F;
+            switch (curve.archetype)
+            {
+            case WeaponMeshArchetype::Sidearm:
+                base_reload = 1.05F + (clamped_span / 1.85F) * 0.18F + mag_factor * 0.10F;
+                break;
+            case WeaponMeshArchetype::Gadget:
+                base_reload = 1.10F;
+                break;
+            case WeaponMeshArchetype::Smg:
+                base_reload =
+                    1.30F + ((clamped_span - 1.85F) / (2.28F - 1.85F)) * 0.15F + mag_factor * 0.10F;
+                break;
+            case WeaponMeshArchetype::Carbine:
+                base_reload =
+                    1.55F + ((clamped_span - 2.28F) / (2.65F - 2.28F)) * 0.20F + mag_factor * 0.10F;
+                break;
+            case WeaponMeshArchetype::Marksman:
+                base_reload =
+                    1.85F + std::clamp((clamped_span - 2.65F) / 1.35F, 0.0F, 1.0F) * 0.32F +
+                    mag_factor * 0.08F;
+                break;
+            case WeaponMeshArchetype::Unknown:
+            default:
+                base_reload = 1.60F;
+                break;
+            }
+            curve.reload_duration_seconds = std::clamp(base_reload, 0.90F, 2.40F);
             return CandidateCurve{.curve = std::move(curve), .band = band};
         };
 

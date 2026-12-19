@@ -798,6 +798,53 @@ void TestGunRecoilKickAudioCooldownAndDebriefPartition()
     Check(crouch_slot.has_value() && *crouch_slot == 6U && !missing_alert.has_value(),
         "SelectCombatAudioSlot picks fallback slot when available and nullopt otherwise");
 
+    // Wave 51: Throw & Detonate slot selection and independent cooldown gates.
+    {
+        using omega::gameplay::DefaultCombatAudioCueCooldownSeconds;
+        using omega::gameplay::GetCombatAudioSlotSpec;
+
+        const auto throw_spec = GetCombatAudioSlotSpec(CombatAudioCueKind::Throw);
+        const auto detonate_spec = GetCombatAudioSlotSpec(CombatAudioCueKind::Detonate);
+        Check(throw_spec.primary_slot == 5U && throw_spec.fallback_slot == 6U &&
+                  std::fabs(throw_spec.default_gain - 0.65F) <= 1.0e-5F &&
+                  std::fabs(DefaultCombatAudioCueCooldownSeconds(CombatAudioCueKind::Throw) -
+                            0.180F) <= 1.0e-5F &&
+                  detonate_spec.primary_slot == 0U && detonate_spec.fallback_slot == 1U &&
+                  std::fabs(detonate_spec.default_gain - 0.90F) <= 1.0e-5F &&
+                  std::fabs(DefaultCombatAudioCueCooldownSeconds(CombatAudioCueKind::Detonate) -
+                            0.120F) <= 1.0e-5F,
+            "Throw and Detonate cue specs and default cooldowns match contract");
+
+        const std::array<bool, 7U> primary_slots{true, false, false, false, false, true, false};
+        const std::array<bool, 7U> fallback_slots{false, true, false, false, false, false, true};
+        const std::array<bool, 7U> empty_slots{};
+        const auto throw_p = SelectCombatAudioSlot(CombatAudioCueKind::Throw, primary_slots);
+        const auto throw_f = SelectCombatAudioSlot(CombatAudioCueKind::Throw, fallback_slots);
+        const auto det_p = SelectCombatAudioSlot(CombatAudioCueKind::Detonate, primary_slots);
+        const auto det_f = SelectCombatAudioSlot(CombatAudioCueKind::Detonate, fallback_slots);
+        Check(throw_p.has_value() && *throw_p == 5U &&
+                  throw_f.has_value() && *throw_f == 6U &&
+                  !SelectCombatAudioSlot(CombatAudioCueKind::Throw, empty_slots).has_value() &&
+                  det_p.has_value() && *det_p == 0U &&
+                  det_f.has_value() && *det_f == 1U &&
+                  !SelectCombatAudioSlot(CombatAudioCueKind::Detonate, empty_slots).has_value(),
+            "SelectCombatAudioSlot resolves Throw and Detonate primary/fallback slots cleanly");
+
+        CombatAudioCooldownGate td_gate{};
+        Check(td_gate.TryTrigger(CombatAudioCueKind::Throw) &&
+                  !td_gate.TryTrigger(CombatAudioCueKind::Throw) &&
+                  td_gate.TryTrigger(CombatAudioCueKind::Detonate) &&
+                  !td_gate.TryTrigger(CombatAudioCueKind::Detonate),
+            "Throw and Detonate maintain independent cooldown gates");
+        td_gate.Step(0.130F);
+        Check(td_gate.TryTrigger(CombatAudioCueKind::Detonate) &&
+                  !td_gate.TryTrigger(CombatAudioCueKind::Throw),
+            "Detonate (0.120s) recovers before Throw (0.180s)");
+        td_gate.Step(0.060F);
+        Check(td_gate.TryTrigger(CombatAudioCueKind::Throw),
+            "Throw recovers once full 0.180s cooldown elapses");
+    }
+
     // Track C Debrief tab toggle & objective partition (zero checkpoint mutation).
     Check(ToggleDebriefTab(DebriefTab::Completed) == DebriefTab::Failed &&
               ToggleDebriefTab(DebriefTab::Failed) == DebriefTab::Completed &&

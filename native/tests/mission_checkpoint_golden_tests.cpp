@@ -2972,6 +2972,105 @@ void TestWave32UndersideSlabSubFloorRescueTableStepOffAndDeadEndYawGuard()
             "empty collision_bvh with empty PLR: preserves exact raw fallback_spawn");
     }
 }
+
+void TestWave51CoopRemoteNpcDamageAndSharedObjectiveMaskSync()
+{
+    const std::array<SpatialMeshIR, 1U> meshes{MakeArenaSpatialMesh(false, false)};
+    TacticalMissionWorld world;
+    world.BuildCollisionFromSpatialMeshes(meshes);
+    world.ConfigureDefaultMissionGraph(
+        {20.0F, 0.0F, kMissionPlayerColliderRadius},
+        {80.0F, 0.0F, kMissionPlayerColliderRadius});
+    world.AddPatrolNpc(
+        {40.0F, 0.0F, kMissionPlayerColliderRadius},
+        {40.0F, 0.0F, kMissionPlayerColliderRadius}, 40.0F);
+    world.AddPatrolNpc(
+        {48.0F, 0.0F, kMissionPlayerColliderRadius},
+        {48.0F, 0.0F, kMissionPlayerColliderRadius}, 40.0F);
+
+    TacticalGameplaySession session;
+    session.Initialize({0.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    // 1. Out-of-bounds, negative, zero, and NaN remote NPC damage fail closed cleanly.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    Check(!world.ApplyRemoteNpcDamage(99U, 15.0F, false) &&
+              !world.ApplyRemoteNpcDamage(0U, -5.0F, false) &&
+              !world.ApplyRemoteNpcDamage(0U, 0.0F, false) &&
+              !world.ApplyRemoteNpcDamage(0U, nan, false) &&
+              world.live_npc_count() == 2U && world.npcs_neutralized() == 0U,
+        "ApplyRemoteNpcDamage fails closed on OOB, negative, zero, and NaN inputs");
+
+    // 2. Partial remote hit lowers HP without neutralizing.
+    const float hp0_before = world.npcs()[0U].health.hitpoints;
+    Check(world.ApplyRemoteNpcDamage(0U, 12.0F, false) &&
+              std::fabs(world.npcs()[0U].health.hitpoints - (hp0_before - 12.0F)) <= 1.0e-4F &&
+              !world.npcs()[0U].defeated && world.live_npc_count() == 2U &&
+              world.npcs_neutralized() == 0U,
+        "ApplyRemoteNpcDamage applies bounded non-lethal hit cleanly");
+
+    // 3. Lethal remote neutralization + duplicate call on already-defeated NPC.
+    Check(world.ApplyRemoteNpcDamage(0U, 2000.0F, false) &&
+              world.npcs()[0U].defeated && !world.npcs()[0U].health.alive &&
+              world.npcs()[0U].health.hitpoints == 0.0F &&
+              world.live_npc_count() == 1U && world.npcs_neutralized() == 1U &&
+              !world.ApplyRemoteNpcDamage(0U, 10.0F, true) &&
+              world.npcs_neutralized() == 1U,
+        "ApplyRemoteNpcDamage clamps lethal damage, neutralizes once, and ignores already-defeated NPC");
+
+    // 4. SyncSharedObjectiveMask unlocks chained prerequisites cleanly and is idempotent.
+    // Advance Infiltrate (bit 0) -> unlocks Neutralize (bit 1), which is still blocked by 1 live NPC,
+    // then neutralizing the last NPC via ApplyRemoteNpcDamage completes Neutralize (bit 1)!
+    Check(world.SyncSharedObjectiveMask(session, 0U) == 0U &&
+              world.SyncSharedObjectiveMask(session, 0x1U) == 1U &&
+              world.active_checkpoint_mask() == 0x1U &&
+              world.SyncSharedObjectiveMask(session, 0x1U) == 0U &&
+              !session.mission_completed,
+        "SyncSharedObjectiveMask completes root Infiltrate bit and is idempotent on repeat");
+
+    Check(world.ApplyRemoteNpcDamage(1U, 0.0F, true) &&
+              world.live_npc_count() == 0U && world.npcs_neutralized() == 2U &&
+              (world.active_checkpoint_mask() & 0x3U) == 0x3U &&
+              !session.mission_completed,
+        "ApplyRemoteNpcDamage neutralizing last hostile advances active Neutralize objective");
+
+    // Syncing bit 2 (Extract) + bit 0/1 chained on a fresh world verifies fixed-point chained unlock.
+    Check(world.SyncSharedObjectiveMask(session, 0x4U) == 1U &&
+              world.mission_completed() && session.mission_completed &&
+              world.active_checkpoint_mask() == 0x7U &&
+              world.SyncSharedObjectiveMask(session, 0x7U) == 0U,
+        "SyncSharedObjectiveMask completes Extract bit and latches mission_completed");
+
+    // Chained multi-bit sync on fresh world + untouched deterministic checkpoint replay.
+    TacticalMissionWorld chained_world;
+    chained_world.BuildCollisionFromSpatialMeshes(meshes);
+    chained_world.ConfigureDefaultMissionGraph(
+        {20.0F, 0.0F, kMissionPlayerColliderRadius},
+        {80.0F, 0.0F, kMissionPlayerColliderRadius});
+    TacticalGameplaySession chained_session;
+    chained_session.Initialize({0.0F, 0.0F, kMissionPlayerColliderRadius});
+    const TacticalWorldSnapshot before_sync = chained_world.CaptureCheckpoint(chained_session);
+
+    Check(chained_world.SyncSharedObjectiveMask(chained_session, 0x3U) == 2U &&
+              chained_world.active_checkpoint_mask() == 0x3U &&
+              !chained_session.mission_completed,
+        "SyncSharedObjectiveMask unlocks chained Infiltrate->Neutralize in one call");
+
+    Check(chained_world.RestoreCheckpoint(chained_session, before_sync) &&
+              chained_world.active_checkpoint_mask() == 0U &&
+              !chained_world.mission_completed(),
+        "RestoreCheckpoint rolls back SyncSharedObjectiveMask deterministically");
+
+    const TacticalWorldStepResult step_a = chained_world.StepWorld(
+        chained_session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 32U},
+        {0.0F, 1.0F, 0.0F}, false);
+    Check(chained_world.RestoreCheckpoint(chained_session, before_sync),
+        "RestoreCheckpoint succeeds before deterministic replay check");
+    const TacticalWorldStepResult step_b = chained_world.StepWorld(
+        chained_session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 32U},
+        {0.0F, 1.0F, 0.0F}, false);
+    Check(step_a == step_b,
+        "single-player StepWorld replay remains bit-exact after checkpoint restore");
+}
 } // namespace
 
 int main()
@@ -2993,6 +3092,7 @@ int main()
     TestWave32UnflooredPlrFallbackCrateAvoidanceAndCorridorRadius();
     TestWave32DeterministicStaggeredNpcCoverPhasesAnimPosesAndReplay();
     TestWave32UndersideSlabSubFloorRescueTableStepOffAndDeadEndYawGuard();
+    TestWave51CoopRemoteNpcDamageAndSharedObjectiveMaskSync();
 
     if (g_failures != 0)
     {

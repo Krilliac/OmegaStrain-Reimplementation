@@ -43,6 +43,14 @@ struct EnhancedHudRadarBlip
     std::uint8_t kind = 0U; // 0=patrol yellow, 1=search amber, 2=alert red, 3=pickup green, 4=allied co-op teammate cyan
 };
 
+struct EnhancedHudSquadMate
+{
+    std::uint8_t slot = 0U;
+    std::uint8_t health_percent = 100U;
+    bool downed = false;
+    bool firing = false;
+};
+
 enum class EnhancedHudWeaponSilhouette : std::uint8_t
 {
     Auto = 0U,
@@ -94,6 +102,8 @@ struct EnhancedTacticalHudData
     bool vanilla_style = false;
     VanillaBitmapFontView vanilla_font{};
     std::span<const std::uint8_t> disc_composed_rgba8{};
+    std::array<EnhancedHudSquadMate, 3U> squad_mates{};
+    std::size_t squad_mate_count = 0U;
 };
 
 namespace enhanced_tactical_hud_detail
@@ -257,6 +267,184 @@ inline void DrawFlashlightIcon(const ipca_ui::Rgba8Surface s, const float x, con
         DrawLineAa(s, x + 20.0F, y + 9.0F, x + 28.0F, y + 11.5F, 1.3F, outline, glow, 2.4F);
     }
 }
+
+inline void DrawEnhancedHudSquadStrip(const ipca_ui::Rgba8Surface s,
+    const EnhancedTacticalHudData& data, const bool vanilla_mode) noexcept
+{
+    if (data.squad_mate_count == 0U || !s.valid())
+        return;
+
+    using namespace ipca_ui;
+    const std::size_t count = std::min(data.squad_mate_count, data.squad_mates.size());
+    constexpr float kTopY = 16.0F;
+    constexpr float kRowStep = 16.0F;
+
+    if (vanilla_mode)
+    {
+        // Compact, non-intrusive cyan .FNT teammate pills top-right (strictly y >= 16)
+        // so VanillaDisc base backdrop, radar, and weapon bars stay undisturbed.
+        constexpr float kPillX = 472.0F;
+        constexpr float kPillW = 152.0F;
+        constexpr float kPillH = 14.0F;
+        for (std::size_t i = 0U; i < count; ++i)
+        {
+            const EnhancedHudSquadMate& mate = data.squad_mates[i];
+            const std::uint32_t hp =
+                mate.downed ? 0U : std::min<std::uint32_t>(mate.health_percent, 100U);
+            const float ry = kTopY + static_cast<float>(i) * kRowStep;
+
+            const Rgba8 pill_border = mate.downed
+                ? Rgba8{214U, 48U, 48U, 232U}
+                : Rgba8{66U, 158U, 238U, 224U};
+            FillRoundedRectAa(s, kPillX, ry, kPillW, kPillH, 2.0F,
+                Rgba8{4U, 13U, 24U, 206U}, pill_border, 1.0F);
+
+            const Rgba8 dot_col = mate.downed
+                ? Rgba8{232U, 54U, 54U, 255U}
+                : (mate.firing
+                    ? Rgba8{255U, 217U, 51U, 255U}
+                    : (hp <= 35U ? Rgba8{244U, 184U, 56U, 255U} : Rgba8{116U, 218U, 255U, 255U}));
+            DrawFilledCircleAa(s, kPillX + 7.0F, ry + 7.0F, 2.0F, dot_col);
+
+            StackText label;
+            label.AppendChar('P');
+            label.AppendU32(static_cast<std::uint32_t>(mate.slot) + 1U);
+            label.AppendChar(' ');
+            if (mate.downed)
+            {
+                label.Append("DOWN");
+            }
+            else
+            {
+                label.AppendU32(hp);
+                label.AppendChar('%');
+            }
+
+            const Rgba8 text_col = mate.downed
+                ? Rgba8{255U, 128U, 128U, 255U}
+                : Rgba8{166U, 228U, 255U, 255U};
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label.View(),
+                kPillX + 13.0F, ry + 3.0F, 8.0F, text_col, false, Rgba8{0U, 0U, 0U, 0U}, 84.0F);
+
+            constexpr float kBarX = 572.0F;
+            constexpr float kBarW = 46.0F;
+            constexpr float kBarH = 5.0F;
+            const float bar_y = ry + 4.5F;
+            FillRoundedRectAa(s, kBarX, bar_y, kBarW, kBarH, 1.0F,
+                Rgba8{8U, 22U, 40U, 230U}, Rgba8{66U, 158U, 238U, 165U}, 0.75F);
+            if (mate.downed)
+            {
+                FillRoundedRectAa(s, kBarX + 1.0F, bar_y + 1.0F, kBarW - 2.0F, kBarH - 2.0F, 0.75F,
+                    Rgba8{204U, 38U, 44U, 232U});
+            }
+            else if (hp > 0U)
+            {
+                const float fill_w = std::max(
+                    2.0F, (kBarW - 2.0F) * (static_cast<float>(hp) / 100.0F));
+                const Rgba8 fill_col = hp <= 35U
+                    ? Rgba8{244U, 184U, 56U, 255U}
+                    : Rgba8{84U, 208U, 255U, 255U};
+                FillRoundedRectAa(s, kBarX + 1.0F, bar_y + 1.0F, fill_w, kBarH - 2.0F, 0.75F,
+                    fill_col);
+            }
+        }
+        return;
+    }
+
+    const IpcaPalette p = IpcaPalette::Make(data.high_contrast);
+    bool any_downed = false;
+    for (std::size_t i = 0U; i < count; ++i)
+    {
+        if (data.squad_mates[i].downed)
+            any_downed = true;
+    }
+
+    constexpr float kStripX = 464.0F;
+    constexpr float kStripW = 162.0F;
+    const float strip_h = static_cast<float>(count) * kRowStep;
+    const Rgba8 strip_fill = data.high_contrast
+        ? Rgba8{0U, 0U, 0U, 240U}
+        : Rgba8{7U, 15U, 28U, 196U};
+    const Rgba8 strip_border = data.high_contrast
+        ? Rgba8{255U, 255U, 255U, 255U}
+        : (any_downed ? WithAlpha(p.danger_red, 224U) : WithAlpha(p.electric_blue, 210U));
+    FillRoundedRectAa(s, kStripX, kTopY, kStripW, strip_h, 3.0F, strip_fill, strip_border, 1.1F);
+
+    for (std::size_t i = 0U; i < count; ++i)
+    {
+        const EnhancedHudSquadMate& mate = data.squad_mates[i];
+        const std::uint32_t hp =
+            mate.downed ? 0U : std::min<std::uint32_t>(mate.health_percent, 100U);
+        const float ry = kTopY + static_cast<float>(i) * kRowStep;
+
+        if (i > 0U)
+        {
+            const Rgba8 sep_col = data.high_contrast
+                ? Rgba8{176U, 176U, 176U, 190U}
+                : WithAlpha(p.electric_blue, 84U);
+            DrawLineAa(s, kStripX + 5.0F, ry, kStripX + kStripW - 5.0F, ry, 0.75F, sep_col);
+        }
+
+        const Rgba8 dot_col = mate.downed
+            ? (data.high_contrast ? Rgba8{255U, 96U, 96U, 255U} : p.danger_red)
+            : (mate.firing
+                ? (data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : p.gold)
+                : (hp <= 35U
+                    ? (data.high_contrast ? Rgba8{255U, 214U, 0U, 255U} : p.amber_warn)
+                    : (data.high_contrast ? Rgba8{0U, 255U, 255U, 255U} : p.cyan_bright)));
+        DrawFilledCircleAa(s, kStripX + 8.0F, ry + 8.0F, 2.4F, dot_col);
+
+        StackText label;
+        label.AppendChar('P');
+        label.AppendU32(static_cast<std::uint32_t>(mate.slot) + 1U);
+        label.AppendChar(' ');
+        if (mate.downed)
+        {
+            label.Append("DOWN");
+        }
+        else
+        {
+            label.AppendU32(hp);
+            label.AppendChar('%');
+        }
+
+        const Rgba8 text_col = mate.downed
+            ? (data.high_contrast ? Rgba8{255U, 120U, 120U, 255U} : Rgba8{255U, 118U, 118U, 255U})
+            : (data.high_contrast ? Rgba8{255U, 255U, 255U, 255U} : p.ink);
+        DrawIpcaTextRgba8(s, label.View(), kStripX + 14.0F, ry + 4.2F, 7.5F,
+            text_col, 0.11F, false);
+
+        constexpr float kBarX = 562.0F;
+        constexpr float kBarW = 56.0F;
+        constexpr float kBarH = 5.5F;
+        const float bar_y = ry + 5.2F;
+        const Rgba8 track_fill = data.high_contrast
+            ? Rgba8{40U, 40U, 40U, 255U}
+            : Rgba8{14U, 28U, 46U, 224U};
+        const Rgba8 track_border = data.high_contrast
+            ? Rgba8{220U, 220U, 220U, 255U}
+            : WithAlpha(p.electric_blue, 140U);
+        FillRoundedRectAa(s, kBarX, bar_y, kBarW, kBarH, 1.2F, track_fill, track_border, 0.75F);
+
+        if (mate.downed)
+        {
+            const Rgba8 downed_fill = data.high_contrast
+                ? Rgba8{255U, 82U, 82U, 255U}
+                : Rgba8{196U, 36U, 44U, 236U};
+            FillRoundedRectAa(s, kBarX + 1.0F, bar_y + 1.0F, kBarW - 2.0F, kBarH - 2.0F, 0.8F,
+                downed_fill);
+        }
+        else if (hp > 0U)
+        {
+            const float fill_w = std::max(
+                2.0F, (kBarW - 2.0F) * (static_cast<float>(hp) / 100.0F));
+            const Rgba8 fill_col = hp <= 35U
+                ? (data.high_contrast ? Rgba8{255U, 214U, 0U, 255U} : p.amber_warn)
+                : (data.high_contrast ? Rgba8{0U, 255U, 255U, 255U} : p.cyan_bright);
+            FillRoundedRectAa(s, kBarX + 1.0F, bar_y + 1.0F, fill_w, kBarH - 2.0F, 0.8F, fill_col);
+        }
+    }
+}
 } // namespace enhanced_tactical_hud_detail
 
 // [game/main/render thread; pure, allocation-free] Rasterizes the authentic transparent-exterior
@@ -283,6 +471,10 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U)
     {
         std::copy(data.disc_composed_rgba8.begin(), data.disc_composed_rgba8.end(), rgba8_out.begin());
+        if (data.squad_mate_count > 0U)
+        {
+            enhanced_tactical_hud_detail::DrawEnhancedHudSquadStrip(s, data, true);
+        }
         return;
     }
 
@@ -956,6 +1148,11 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             WithAlpha(amber_core, 210U), 1.0F);
         DrawIpcaTextRgba8(s, dist_txt.View(), pill_x + (pill_w - dw) * 0.5F, pill_y + 2.5F,
             7.5F, data.high_contrast ? p.ink : p.gold, 0.11F, false);
+    }
+
+    if (data.squad_mate_count > 0U)
+    {
+        enhanced_tactical_hud_detail::DrawEnhancedHudSquadStrip(s, data, vanilla_mode);
     }
 }
 } // namespace omega::app

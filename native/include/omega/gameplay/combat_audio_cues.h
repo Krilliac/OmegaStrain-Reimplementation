@@ -26,9 +26,11 @@ enum class CombatAudioCueKind : std::uint8_t
     Crouch = 6U,
     Pickup = 7U,
     UiSwitch = 8U,
+    Throw = 9U,
+    Detonate = 10U,
 };
 
-inline constexpr std::size_t kCombatAudioCueCount = 9U;
+inline constexpr std::size_t kCombatAudioCueCount = 11U;
 inline constexpr std::size_t kCombatAudioClipSlotCount = 7U;
 
 // Canonical slot indices matching runtime_state combat/UI clip handles:
@@ -66,6 +68,10 @@ struct CombatAudioSlotSpec final
         return CombatAudioSlotSpec{.primary_slot = 2U, .fallback_slot = 6U, .default_gain = 0.70F};
     case CombatAudioCueKind::UiSwitch:
         return CombatAudioSlotSpec{.primary_slot = 6U, .fallback_slot = 3U, .default_gain = 0.45F};
+    case CombatAudioCueKind::Throw:
+        return CombatAudioSlotSpec{.primary_slot = 5U, .fallback_slot = 6U, .default_gain = 0.65F};
+    case CombatAudioCueKind::Detonate:
+        return CombatAudioSlotSpec{.primary_slot = 0U, .fallback_slot = 1U, .default_gain = 0.90F};
     }
     return CombatAudioSlotSpec{};
 }
@@ -93,6 +99,10 @@ struct CombatAudioSlotSpec final
         return 0.150F;
     case CombatAudioCueKind::UiSwitch:
         return 0.080F;
+    case CombatAudioCueKind::Throw:
+        return 0.180F;
+    case CombatAudioCueKind::Detonate:
+        return 0.120F;
     }
     return 0.100F;
 }
