@@ -639,6 +639,7 @@ public:
         SaveSlots,
         MpLobby,
         HudDynamic,
+        HudGadget,
     };
     [[nodiscard]] static constexpr IpcaPreviewViewMode ParseIpcaPreviewViewSpec(
         std::string_view spec) noexcept
@@ -684,6 +685,8 @@ public:
             return IpcaPreviewViewMode::MpLobby;
         if (eq_ci(spec, "hud_dynamic") || eq_ci(spec, "hud-dynamic"))
             return IpcaPreviewViewMode::HudDynamic;
+        if (eq_ci(spec, "hud_gadget") || eq_ci(spec, "hud-gadget"))
+            return IpcaPreviewViewMode::HudGadget;
         return IpcaPreviewViewMode::None;
     }
     [[nodiscard]] bool ipca_preview_panel_active() const noexcept;
@@ -1725,6 +1728,7 @@ private:
             bool debrief_preview_seeded = false;
             gameplay::DebriefTab debrief_tab = gameplay::DebriefTab::Completed;
             bool hud_dynamic_preview_seeded = false;
+            bool hud_gadget_preview_seeded = false;
             // Timed .SUB cues for this level fed into SubtitleQueue as mission clock advances.
             std::vector<retail::SubCueIR> level_subtitles{};
             std::size_t next_subtitle_index = 0U;
@@ -2191,6 +2195,13 @@ private:
     // [game/main thread; no concurrent use] Fail-soft refresh of the live
     // BriefingRoomSession from CampaignProgressStore when an active confirmed
     // profile+character exists on a wide-key database.
+    struct CampaignReadOwner final
+    {
+        profiles::ProfileId profile_id;
+        profiles::CharacterId character_id;
+    };
+    [[nodiscard]] std::optional<CampaignReadOwner> ResolveCampaignReadOwner(
+        bool allow_diagnostic_persisted_fallback) const noexcept;
     void TryRefreshBriefingRoomFromPersistence() noexcept;
     // [game/main thread; no concurrent use] Fail-soft synchronization of the
     // live BriefingRoomSession scene roster to mounted GameDataService level

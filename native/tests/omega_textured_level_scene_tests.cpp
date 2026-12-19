@@ -1160,6 +1160,29 @@ struct OmegaAppTestAccess final
     {
         return app.RefreshPcDebriefPanel();
     }
+
+    [[nodiscard]] static float NonSandboxReloadAnimRemainingSeconds(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return 0.0F;
+        return app.diagnostic_scene_presentation_->tactical_runtime
+            ->player_reload_anim_remaining_seconds;
+    }
+
+    [[nodiscard]] static gameplay::LoadoutSlot NonSandboxActiveLoadoutSlot(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return gameplay::LoadoutSlot::Primary;
+        return app.diagnostic_scene_presentation_->tactical_runtime
+            ->session.loadout.active_slot;
+    }
+
+    [[nodiscard]] static bool ActiveProfileConfirmed(const OmegaApp& app) noexcept
+    {
+        return app.ActiveProfileIsConfirmed();
+    }
 };
 } // namespace omega::app::detail
 
@@ -10216,6 +10239,466 @@ void TestWave36CommandCenterModalsDebriefAndCombatWiring(
         }
     }
 }
+
+void TestWave37HudTargetLockGadgetClearedRingAndNpcWeapons(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    using omega::app::OmegaApp;
+    Check(OmegaApp::ParseIpcaPreviewViewSpec("hud_gadget") ==
+              OmegaApp::IpcaPreviewViewMode::HudGadget &&
+              OmegaApp::ParseIpcaPreviewViewSpec("hud-gadget") ==
+                  OmegaApp::IpcaPreviewViewMode::HudGadget,
+        "Wave 37 ParseIpcaPreviewViewSpec parses hud_gadget and hud-gadget");
+
+    const std::filesystem::path src_root = work_dir / "wave32_full_tracks_abcd_root";
+    const std::filesystem::path root = work_dir / "wave37_yemen1_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        const std::filesystem::path pop_path = root / "GAMEDATA" / "YEMEN1" / "DATA.POP";
+        std::ifstream pop_in(pop_path, std::ios::binary);
+        std::vector<std::byte> pop_bytes;
+        if (pop_in)
+        {
+            const std::string raw((std::istreambuf_iterator<char>(pop_in)),
+                std::istreambuf_iterator<char>());
+            pop_bytes.resize(raw.size());
+            for (std::size_t i = 0U; i < raw.size(); ++i)
+                pop_bytes[i] = static_cast<std::byte>(static_cast<unsigned char>(raw[i]));
+        }
+        const auto find_tag = [&](const std::string_view tag) -> std::optional<std::size_t> {
+            if (pop_bytes.size() < tag.size())
+                return std::nullopt;
+            for (std::size_t i = 0U; i + tag.size() <= pop_bytes.size(); ++i)
+            {
+                bool match = true;
+                for (std::size_t j = 0U; j < tag.size(); ++j)
+                {
+                    if (pop_bytes[i + j] !=
+                        static_cast<std::byte>(static_cast<unsigned char>(tag[j])))
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match)
+                    return i;
+            }
+            return std::nullopt;
+        };
+        const auto npc_tag = find_tag("NPC:");
+        const auto wpn_tag = find_tag("WPN:");
+        bool patched_pop = false;
+        if (!copy_ec && npc_tag.has_value() && wpn_tag.has_value() &&
+            *npc_tag + 8U <= *wpn_tag)
+        {
+            WriteU32(pop_bytes, *npc_tag + 4U, 4U);
+            std::vector<std::byte> npc4;
+            AppendU32(npc4, 12U);
+            AppendU32(npc4, 0x4104U);
+            AppendText(npc4, "alpha_guard.mdl");
+            npc4.push_back(std::byte{0U});
+            while ((npc4.size() % 4U) != 0U)
+                npc4.push_back(std::byte{0U});
+            AppendU32(npc4, 0xFFFFFF00U);
+            AppendU32(npc4, 200U);
+            AppendU32(npc4, 100U);
+            AppendF32(npc4, 3.0F);
+            AppendF32(npc4, 18.0F);
+            AppendF32(npc4, 0.0F);
+            pop_bytes.insert(
+                pop_bytes.begin() + static_cast<std::ptrdiff_t>(*wpn_tag),
+                npc4.begin(), npc4.end());
+            patched_pop = WriteFileBytes(pop_path, pop_bytes);
+        }
+        Check(patched_pop, "Wave 37 isolated 4-NPC YEMEN1 fixture writes cleanly without mutating Wave 32");
+    }
+
+    // 1. OPENOMEGA_PREVIEW_IPCA_VIEW=hud_dynamic vs hud_gadget (DeveloperDiagnostics-only):
+    //    pins aiming + objective waypoint, equips Sidearm vs Gadget, projects off-center
+    //    target_lock at (410, 196) in hud_gadget, and tears down with 0 GPU leaks.
+    {
+        omega::runtime::RuntimeSettings hud_settings = settings;
+        hud_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        hud_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+
+        auto capture_preview_hud =
+            [&](const char* const mode_name,
+                const omega::gameplay::LoadoutSlot expected_slot,
+                std::vector<std::uint8_t>& out_pixels) {
+                const ScopedProcessEnvVar env_guard("OPENOMEGA_PREVIEW_IPCA_VIEW", mode_name);
+                omega::runtime::LaunchOptions opts{};
+                opts.data_root = root;
+                opts.level_code = "YEMEN1";
+                auto started = omega::runtime::StartContent(opts);
+                auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+                Check(started.has_value() && cfg.has_value(),
+                    std::string("Wave 37 ") + mode_name + " content + config start cleanly");
+                if (!started || !cfg)
+                    return;
+                auto created = Access::CreateNonSandbox(
+                    std::move(*cfg), hud_settings, std::move(*started), false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    {}, std::nullopt, std::nullopt);
+                Check(created.has_value(),
+                    std::string("Wave 37 ") + mode_name + " app creates cleanly");
+                if (!created)
+                    return;
+                auto app = std::move(*created);
+                Access::InstallRetailBundleForTest(app,
+                    omega::content::FrontEndScreenKey::Title,
+                    MakeSyntheticVanillaFontTitleBundle());
+                const auto run_res = app.Run(3);
+                Check(run_res.has_value() &&
+                          Access::NonSandboxActiveLoadoutSlot(app) == expected_slot,
+                    std::string("Wave 37 ") + mode_name +
+                        " auto-enters DiagnosticPlay with expected loadout slot");
+                Access::RefreshEnhancedHudDirect(app);
+                const auto px = Access::EnhancedHudPixels(app);
+                out_pixels.assign(px.begin(), px.end());
+                Check(!out_pixels.empty(),
+                    std::string("Wave 37 ") + mode_name + " produces non-empty VanillaDisc HUD pixels");
+                Access::ReleaseDiagnosticScene(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    std::string("Wave 37 ") + mode_name + " tears down with 0 GPU mesh leaks");
+            };
+
+        std::vector<std::uint8_t> dyn_pixels;
+        std::vector<std::uint8_t> gadget_pixels;
+        capture_preview_hud("hud_dynamic", omega::gameplay::LoadoutSlot::Sidearm, dyn_pixels);
+        capture_preview_hud("hud_gadget", omega::gameplay::LoadoutSlot::Gadget, gadget_pixels);
+        Check(!dyn_pixels.empty() && gadget_pixels.size() == dyn_pixels.size() &&
+                  gadget_pixels != dyn_pixels,
+            "Wave 37 hud_gadget renders distinct VanillaDisc HUD pixels vs hud_dynamic (Gadget + off-center target lock)");
+
+        // Verify RetailRequired ignores OPENOMEGA_PREVIEW_IPCA_VIEW=hud_gadget (fail-closed).
+        {
+            const ScopedProcessEnvVar env_guard("OPENOMEGA_PREVIEW_IPCA_VIEW", "hud_gadget");
+            omega::runtime::LaunchOptions opts{};
+            opts.data_root = root;
+            opts.level_code = "YEMEN1";
+            auto started = omega::runtime::StartContent(opts);
+            auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+            if (started && cfg)
+            {
+                auto created = Access::CreateNonSandbox(
+                    std::move(*cfg), hud_settings, std::move(*started), false,
+                    omega::runtime::FrontEndPresentationMode::RetailRequired,
+                    {}, std::nullopt, std::nullopt);
+                Check(created.has_value(),
+                    "Wave 37 RetailRequired app creates cleanly even with hud_gadget env set");
+                if (created)
+                {
+                    auto app = std::move(*created);
+                    Check(!app.ipca_preview_panel_active() &&
+                              Access::NonSandboxActiveLoadoutSlot(app) ==
+                                  omega::gameplay::LoadoutSlot::Primary,
+                        "Wave 37 RetailRequired ignores OPENOMEGA_PREVIEW_IPCA_VIEW=hud_gadget");
+                }
+            }
+        }
+    }
+
+    // 2. Archetype reload duration scaling (Carbine 1.45s vs Sidearm 1.05s) and
+    //    multi-slot NPC held weapon binding via SelectNpcHeldWeaponSlotIndex.
+    {
+        omega::runtime::RuntimeSettings combat_settings = settings;
+        combat_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        combat_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "YEMEN1";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(), "Wave 37 YEMEN1 content starts cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateNonSandbox(
+                std::move(*cfg), combat_settings, std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                {}, std::nullopt, std::nullopt);
+            Check(created.has_value(), "Wave 37 YEMEN1 app creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+                    "Wave 37 YEMEN1 enters DiagnosticPlay cleanly");
+
+                const ScopedWindowFocusLossDisabled focus_guard;
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                const auto step_one = [&]() {
+                    Access::SetNextRunElapsedOverride(app, combat_settings.frame.simulation_step);
+                    return app.Run(1).has_value();
+                };
+                const auto tap = [&](const SDL_Scancode code) {
+                    if (!PushKey(code, true) || !PushKey(code, false))
+                        return false;
+                    return step_one();
+                };
+
+                // Primary (Carbine -> Rifle stance = 1.45s reload anim).
+                Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+                          PushKey(SDL_SCANCODE_F, false) && step_one() &&
+                          PushKey(SDL_SCANCODE_R, true) && step_one() &&
+                          PushKey(SDL_SCANCODE_R, false),
+                    "Wave 37 fires and reloads Primary (Carbine)");
+                const float reload_primary = Access::NonSandboxReloadAnimRemainingSeconds(app);
+                Check(reload_primary > 1.30F && reload_primary <= 1.46F,
+                    "Wave 37 Primary Carbine reload anim duration scales to ~1.45s (Rifle stance)");
+
+                // Switch to Sidearm (Pistol -> Sidearm stance = 1.05s reload anim).
+                Check(tap(SDL_SCANCODE_2) &&
+                          PushKey(SDL_SCANCODE_F, true) && step_one() &&
+                          PushKey(SDL_SCANCODE_F, false) && step_one() &&
+                          PushKey(SDL_SCANCODE_R, true) && step_one() &&
+                          PushKey(SDL_SCANCODE_R, false),
+                    "Wave 37 switches to Sidearm, fires, and reloads");
+                const float reload_sidearm = Access::NonSandboxReloadAnimRemainingSeconds(app);
+                Check(reload_sidearm > 0.90F && reload_sidearm < 1.15F &&
+                          reload_sidearm < reload_primary,
+                    "Wave 37 Sidearm reload anim duration scales to ~1.05s (< Primary Rifle)");
+
+                // Multi-slot NPC held weapon binding: alive NPCs 0..2 hold slot 0 Carbine
+                // while alive NPC 3 (npc_index % 4 == 3 scout role) holds slot 1 Sidearm!
+                const auto wpn_mesh0 = Access::NonSandboxPlayerWeaponMesh(app, 0U);
+                const auto wpn_mesh1 = Access::NonSandboxPlayerWeaponMesh(app, 1U);
+                Check(app.LoadedPlayerWeaponCount() >= 2U &&
+                          wpn_mesh0.valid() && wpn_mesh1.valid() && wpn_mesh0 != wpn_mesh1,
+                    "Wave 37 YEMEN1 loads 2 distinct weapon GPU meshes");
+
+                bool saw_npc_primary = false;
+                bool saw_npc_sidearm = false;
+                for (const auto& c : Access::ActiveMeshDrawList(app).commands())
+                {
+                    if (std::fabs(c.world_origin.y - 15.0F) < 9.0F)
+                    {
+                        if (c.mesh == wpn_mesh0)
+                            saw_npc_primary = true;
+                        else if (c.mesh == wpn_mesh1)
+                            saw_npc_sidearm = true;
+                    }
+                }
+                Check(saw_npc_primary && saw_npc_sidearm,
+                    "Wave 37 alive NPCs bind both Primary (slots 0..2) and Sidearm (slot 3 scout) weapon meshes");
+
+                Access::ReleaseDiagnosticScene(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Wave 37 YEMEN1 test tears down with 0 GPU mesh leaks");
+            }
+        }
+    }
+
+    // 3. Command Center completed_mission_mask: two 1-mission progress states with identical
+    //    zones_completed/rank/time but different canonical ring slots (32+2 vs 32+10) must
+    //    produce distinct VanillaCommandCenterPixels!
+    {
+        omega::runtime::RuntimeSettings cc_settings = settings;
+        cc_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        omega::persistence::SaveDatabaseLimits cc_limits{};
+        cc_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+        auto cc_persistence = omega::app::NativePersistence::Bootstrap(
+            work_dir / "wave37_cc_mask_persistence_db", cc_limits);
+        auto cfg_cc = omega::runtime::ParseConfigText("");
+        Check(cc_persistence.has_value() && cfg_cc.has_value(),
+            "Wave 37 Command Center persistence + config bootstrap cleanly");
+        if (cc_persistence && cfg_cc)
+        {
+            auto created_cc = Access::CreateNonSandbox(
+                std::move(*cfg_cc), cc_settings, omega::runtime::ContentStartupState{},
+                false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                {}, std::nullopt, std::nullopt,
+                std::make_unique<omega::app::NativePersistence>(std::move(*cc_persistence)));
+            Check(created_cc.has_value(), "Wave 37 Command Center app creates cleanly");
+            if (created_cc)
+            {
+                auto app_cc = std::move(*created_cc);
+                Access::InstallRetailBundleForTest(app_cc,
+                    omega::content::FrontEndScreenKey::Title,
+                    MakeSyntheticVanillaFontTitleBundle());
+                const auto p1 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+                const auto p2 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::SetActiveProfile,
+                    .profile_slot = omega::app::FrontEndProfileSlot::First});
+                const auto c1 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+                const auto c2 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+                    .character_slot = omega::app::FrontEndCharacterSlot::First});
+                Check(p1.has_value() && p2.has_value() && c1.has_value() && c2.has_value(),
+                    "Wave 37 Command Center confirms profile + character cleanly");
+
+                Access::SetFrontEndModeForTest(app_cc, omega::app::FrontEndMode::BriefingRoom);
+                Check(app_cc.Run(1).has_value() && app_cc.vanilla_command_center_active(),
+                    "Wave 37 BriefingRoom activates Vanilla Command Center");
+
+                omega::profiles::CampaignProgress prog_slot2{};
+                prog_slot2.missions.push_back(omega::profiles::MissionProgressRecord{
+                    .mission_slot = static_cast<std::uint16_t>(32U + 2U),
+                    .status = omega::profiles::MissionProgressStatus::Completed,
+                    .best_score = 90U,
+                    .best_time_milliseconds = 200'000U,
+                    .checkpoint_mask = 0x3U,
+                });
+                Access::SeedCampaignSummaryForTest(app_cc, prog_slot2);
+                Check(app_cc.Run(1).has_value(), "Wave 37 Command Center refreshes with slot 2 cleared");
+                const auto mask2_span = Access::VanillaCommandCenterPixels(app_cc);
+                const std::vector<std::uint8_t> mask2_px(mask2_span.begin(), mask2_span.end());
+
+                omega::profiles::CampaignProgress prog_slot10{};
+                prog_slot10.missions.push_back(omega::profiles::MissionProgressRecord{
+                    .mission_slot = static_cast<std::uint16_t>(32U + 10U),
+                    .status = omega::profiles::MissionProgressStatus::Completed,
+                    .best_score = 90U,
+                    .best_time_milliseconds = 200'000U,
+                    .checkpoint_mask = 0x3U,
+                });
+                Access::SeedCampaignSummaryForTest(app_cc, prog_slot10);
+                Check(app_cc.Run(1).has_value(), "Wave 37 Command Center refreshes with slot 10 cleared");
+                const auto mask10_span = Access::VanillaCommandCenterPixels(app_cc);
+                Check(!mask2_px.empty() && mask10_span.size() == mask2_px.size() &&
+                          !std::equal(mask10_span.begin(), mask10_span.end(),
+                              mask2_px.begin(), mask2_px.end()),
+                    "Wave 37 Command Center completed_mission_mask updates ring cleared nodes even at identical mission count/rank");
+            }
+        }
+    }
+
+    // 4. Read-only diagnostic campaign hydration under OPENOMEGA_PREVIEW_IPCA_VIEW=briefing:
+    //    DeveloperDiagnostics hydrates persisted confirmed profile/character progress (5/18)
+    //    WITHOUT mutating active_profile_id_ (!ActiveProfileIsConfirmed()), while RetailRequired
+    //    stays strictly fail-closed (0/18).
+    {
+        const std::filesystem::path db_dir = work_dir / "wave37_diag_hydration_db";
+        omega::persistence::SaveDatabaseLimits h_limits{};
+        h_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+        {
+            auto seed_db = omega::app::NativePersistence::Bootstrap(db_dir, h_limits);
+            Check(seed_db.has_value(), "Wave 37 hydration seed DB bootstraps cleanly");
+            if (seed_db)
+            {
+                auto cfg_seed = omega::runtime::ParseConfigText("");
+                auto created_seed = Access::CreateNonSandbox(
+                    std::move(*cfg_seed), settings, omega::runtime::ContentStartupState{},
+                    false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    {}, std::nullopt, std::nullopt,
+                    std::make_unique<omega::app::NativePersistence>(std::move(*seed_db)));
+                Check(created_seed.has_value(), "Wave 37 hydration seed app creates cleanly");
+                if (created_seed)
+                {
+                    auto app_seed = std::move(*created_seed);
+                    const auto p1 = Access::ApplyCommand(app_seed, omega::app::FrontEndCommand{
+                        .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+                    const auto p2 = Access::ApplyCommand(app_seed, omega::app::FrontEndCommand{
+                        .type = omega::app::FrontEndCommandType::SetActiveProfile,
+                        .profile_slot = omega::app::FrontEndProfileSlot::First});
+                    const auto c1 = Access::ApplyCommand(app_seed, omega::app::FrontEndCommand{
+                        .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+                    const auto c2 = Access::ApplyCommand(app_seed, omega::app::FrontEndCommand{
+                        .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+                        .character_slot = omega::app::FrontEndCharacterSlot::First});
+                    Check(p1.has_value() && p2.has_value() && c1.has_value() && c2.has_value(),
+                        "Wave 37 hydration seed confirms profile + character cleanly");
+                }
+            }
+            // Write 5/18 canonical cleared missions directly into CampaignProgressStore for the confirmed owner.
+            auto reopen_seed = omega::app::NativePersistence::Bootstrap(db_dir, h_limits);
+            Check(reopen_seed.has_value() &&
+                      reopen_seed->persisted_confirmed_profile_id().has_value() &&
+                      reopen_seed->persisted_confirmed_character_id().has_value(),
+                "Wave 37 hydration seed persists confirmed profile + character IDs");
+            if (reopen_seed &&
+                reopen_seed->persisted_confirmed_profile_id().has_value() &&
+                reopen_seed->persisted_confirmed_character_id().has_value())
+            {
+                omega::profiles::CampaignProgress prog{};
+                prog.updated_unix_milliseconds = 1'700'000'000'000ULL;
+                const std::array<std::uint16_t, 5U> cleared_slots{32U, 33U, 36U, 41U, 46U};
+                for (const std::uint16_t slot : cleared_slots)
+                {
+                    prog.missions.push_back(omega::profiles::MissionProgressRecord{
+                        .mission_slot = slot,
+                        .status = omega::profiles::MissionProgressStatus::Completed,
+                        .best_score = 92U,
+                        .best_time_milliseconds = 185'000U,
+                        .checkpoint_mask = 0x7U,
+                    });
+                }
+                omega::profiles::CampaignProgressStore store(reopen_seed->database());
+                const auto saved = store.Save(
+                    *reopen_seed->persisted_confirmed_profile_id(),
+                    *reopen_seed->persisted_confirmed_character_id(),
+                    prog, std::nullopt);
+                Check(saved.has_value(), "Wave 37 hydration seed saves 5/18 CampaignProgress cleanly");
+            }
+        }
+
+        // 4a. DeveloperDiagnostics + OPENOMEGA_PREVIEW_IPCA_VIEW=briefing hydrates 5/18 read-only.
+        {
+            const ScopedProcessEnvVar env_guard("OPENOMEGA_PREVIEW_IPCA_VIEW", "briefing");
+            auto db_dev = omega::app::NativePersistence::Bootstrap(db_dir, h_limits);
+            auto cfg_dev = omega::runtime::ParseConfigText("");
+            omega::runtime::RuntimeSettings dev_settings = settings;
+            dev_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+            Check(db_dev.has_value() && cfg_dev.has_value(),
+                "Wave 37 DevDiag hydration DB reopens cleanly");
+            if (db_dev && cfg_dev)
+            {
+                auto created_dev = Access::CreateNonSandbox(
+                    std::move(*cfg_dev), dev_settings, omega::runtime::ContentStartupState{},
+                    false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    {}, std::nullopt, std::nullopt,
+                    std::make_unique<omega::app::NativePersistence>(std::move(*db_dev)));
+                Check(created_dev.has_value(), "Wave 37 DevDiag hydration app creates cleanly");
+                if (created_dev)
+                {
+                    auto app_dev = std::move(*created_dev);
+                    Access::InstallRetailBundleForTest(app_dev,
+                        omega::content::FrontEndScreenKey::Title,
+                        MakeSyntheticVanillaFontTitleBundle());
+                    Check(app_dev.Run(1).has_value() &&
+                              !Access::ActiveProfileConfirmed(app_dev) &&
+                              app_dev.briefing_room_session().summary().completed_missions == 5U &&
+                              app_dev.briefing_room_session().progress().missions.size() == 5U,
+                        "Wave 37 DevDiag briefing preview hydrates 5/18 persisted progress read-only without confirming active profile");
+                }
+            }
+        }
+
+        // 4b. RetailRequired + OPENOMEGA_PREVIEW_IPCA_VIEW=briefing stays fail-closed (0/18).
+        {
+            const ScopedProcessEnvVar env_guard("OPENOMEGA_PREVIEW_IPCA_VIEW", "briefing");
+            auto db_ret = omega::app::NativePersistence::Bootstrap(db_dir, h_limits);
+            auto cfg_ret = omega::runtime::ParseConfigText("");
+            Check(db_ret.has_value() && cfg_ret.has_value(),
+                "Wave 37 RetailRequired hydration DB reopens cleanly");
+            if (db_ret && cfg_ret)
+            {
+                auto created_ret = Access::CreateNonSandbox(
+                    std::move(*cfg_ret), settings, omega::runtime::ContentStartupState{},
+                    false, omega::runtime::FrontEndPresentationMode::RetailRequired,
+                    {}, std::nullopt, std::nullopt,
+                    std::make_unique<omega::app::NativePersistence>(std::move(*db_ret)));
+                Check(created_ret.has_value(), "Wave 37 RetailRequired hydration app creates cleanly");
+                if (created_ret)
+                {
+                    auto app_ret = std::move(*created_ret);
+                    Check(!Access::ActiveProfileConfirmed(app_ret) &&
+                              app_ret.briefing_room_session().summary().completed_missions == 0U &&
+                              app_ret.briefing_room_session().progress().missions.empty(),
+                        "Wave 37 RetailRequired keeps briefing progress fail-closed (0/18) without confirmed profile");
+                }
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -10264,6 +10747,7 @@ int main()
         TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(settings, work_dir);
         TestWave33VanillaDiscVsCustomIpcaUiSwitch(settings, work_dir);
         TestWave36CommandCenterModalsDebriefAndCombatWiring(settings, work_dir);
+        TestWave37HudTargetLockGadgetClearedRingAndNpcWeapons(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

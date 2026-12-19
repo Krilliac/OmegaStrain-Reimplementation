@@ -13144,7 +13144,8 @@ std::expected<void, std::string> OmegaApp::PrepareRunStart(
              textured_level_scene_active()) ||
          (telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::DebriefFailed &&
              textured_level_scene_active()) ||
-         (telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::HudDynamic &&
+         ((telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::HudDynamic ||
+              telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::HudGadget) &&
              textured_level_scene_active()) ||
          ((telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::Pause ||
               telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::Controls ||
@@ -15062,6 +15063,16 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         rt.recoil_kick_state = gameplay::ApplyRecoilKick(
                             rt.recoil_kick_state, kick, ++rt.recoil_shot_sequence, stabilized);
                     };
+                    auto active_reload_anim_duration = [&]() noexcept -> float {
+                        std::size_t slot_idx = 0U;
+                        if (rt.session.loadout.active_slot == gameplay::LoadoutSlot::Sidearm)
+                            slot_idx = 1U;
+                        else if (rt.session.loadout.active_slot != gameplay::LoadoutSlot::Primary)
+                            slot_idx = 2U;
+                        return gameplay::ReloadAnimDurationForStance(
+                            gameplay::WeaponStanceFromArchetypeId(
+                                static_cast<std::uint8_t>(rt.slot_weapon_archetypes[slot_idx])));
+                    };
                     if (rt.mission_world != nullptr)
                     {
                         const TacticalWorldStepResult world_result =
@@ -15101,7 +15112,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         }
                         if (world_result.player_result.reloaded)
                         {
-                            rt.player_reload_anim_remaining_seconds = 0.65F;
+                            rt.player_reload_anim_remaining_seconds = active_reload_anim_duration();
                             enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Reload, 0.7F);
                             PushAccessibilityCaption(runtime::SubtitlePriority::Action,
                                 "SFX", "WEAPON RELOAD");
@@ -15220,7 +15231,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         }
                         if (step_result.reloaded)
                         {
-                            rt.player_reload_anim_remaining_seconds = 0.65F;
+                            rt.player_reload_anim_remaining_seconds = active_reload_anim_duration();
                             enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Reload, 0.7F);
                             PushAccessibilityCaption(runtime::SubtitlePriority::Action,
                                 "SFX", "WEAPON RELOAD");
@@ -16141,24 +16152,40 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     telemetry_and_panel_state_->modal_preview_opened = true;
                     static_cast<void>(OpenMpLobby());
                 }
-                else if (pmode == IpcaPreviewViewMode::HudDynamic &&
+                else if ((pmode == IpcaPreviewViewMode::HudDynamic ||
+                          pmode == IpcaPreviewViewMode::HudGadget) &&
                          textured_level_scene_active() &&
-                         diagnostic_scene_presentation_->tactical_runtime != nullptr &&
-                         !diagnostic_scene_presentation_->tactical_runtime->hud_dynamic_preview_seeded)
+                         diagnostic_scene_presentation_->tactical_runtime != nullptr)
                 {
                     auto& rt_dyn = *diagnostic_scene_presentation_->tactical_runtime;
-                    rt_dyn.hud_dynamic_preview_seeded = true;
-                    if (const auto sel = gameplay::SelectActiveSlot(
-                            rt_dyn.session.loadout, gameplay::LoadoutSlot::Sidearm))
+                    if (pmode == IpcaPreviewViewMode::HudDynamic && !rt_dyn.hud_dynamic_preview_seeded)
                     {
-                        rt_dyn.session.loadout = *sel;
+                        rt_dyn.hud_dynamic_preview_seeded = true;
+                        if (const auto sel = gameplay::SelectActiveSlot(
+                                rt_dyn.session.loadout, gameplay::LoadoutSlot::Sidearm))
+                        {
+                            rt_dyn.session.loadout = *sel;
+                        }
+                        flashlight_enabled_ = true;
+                        rt_dyn.player_aiming = true;
+                        objective_banner_remaining_seconds_ = 4.0F;
+                        if (rt_dyn.mission_world != nullptr && !rt_dyn.mission_world->npcs().empty())
+                            rt_dyn.locked_npc_index = 0U;
+                        RefreshEnhancedTacticalHud();
                     }
-                    flashlight_enabled_ = true;
-                    rt_dyn.player_aiming = true;
-                    objective_banner_remaining_seconds_ = 4.0F;
-                    if (rt_dyn.mission_world != nullptr && !rt_dyn.mission_world->npcs().empty())
-                        rt_dyn.locked_npc_index = 0U;
-                    RefreshEnhancedTacticalHud();
+                    else if (pmode == IpcaPreviewViewMode::HudGadget && !rt_dyn.hud_gadget_preview_seeded)
+                    {
+                        rt_dyn.hud_gadget_preview_seeded = true;
+                        if (const auto sel = gameplay::SelectActiveSlot(
+                                rt_dyn.session.loadout, gameplay::LoadoutSlot::Gadget))
+                        {
+                            rt_dyn.session.loadout = *sel;
+                        }
+                        flashlight_enabled_ = true;
+                        rt_dyn.player_aiming = true;
+                        objective_banner_remaining_seconds_ = 4.0F;
+                        RefreshEnhancedTacticalHud();
+                    }
                 }
             }
         }
@@ -18630,27 +18657,43 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                         npc_gpu->hand_grip_transform.has_value() &&
                         mesh_commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
                     {
-                        const UploadedIsoWeaponGpu& npc_weapon =
-                            presentation.player_weapons[0U];
-                        if (npc_weapon.valid())
+                        const std::size_t npc_slot = gameplay::SelectNpcHeldWeaponSlotIndex(
+                            npc_idx, presentation.player_weapon_count, npc.in_cover);
+                        const gameplay::LoadoutSlot npc_loadout_slot =
+                            (npc_slot == 1U)
+                                ? gameplay::LoadoutSlot::Sidearm
+                                : ((npc_slot >= 2U) ? gameplay::LoadoutSlot::Gadget
+                                                    : gameplay::LoadoutSlot::Primary);
+                        HeldWeaponDrawBinding held = ResolveActiveHeldWeaponBinding(
+                            presentation.player_weapons, presentation.player_weapon_count,
+                            npc_loadout_slot);
+                        if ((held.weapon == nullptr || !held.weapon->valid()) &&
+                            presentation.player_weapons[0U].valid())
+                        {
+                            held = ResolveActiveHeldWeaponBinding(
+                                presentation.player_weapons, presentation.player_weapon_count,
+                                gameplay::LoadoutSlot::Primary);
+                        }
+                        if (held.weapon != nullptr && held.weapon->valid())
                         {
                             const float inv_z = (z_scale > 0.1F) ? (1.0F / z_scale) : 1.0F;
                             const asset::Matrix4x4IR local_z_unscale =
                                 MakeSandboxTranslationScale({}, 1.0F, 1.0F, inv_z);
                             const asset::Matrix4x4IR npc_weapon_world = MultiplyMat4(
                                 npc_world,
-                                MultiplyMat4(*npc_gpu->hand_grip_transform, local_z_unscale));
+                                MultiplyMat4(*npc_gpu->hand_grip_transform,
+                                    MultiplyMat4(local_z_unscale, held.local_slot_transform)));
                             if (const auto npc_weapon_clip =
                                     runtime::ComposeObjectToClip(oriented_camera, npc_weapon_world))
                             {
                                 mesh_commands.push_back(runtime::RenderMeshDrawCommand{
-                                    .mesh = npc_weapon.mesh,
+                                    .mesh = held.weapon->mesh,
                                     .object_to_clip = *npc_weapon_clip,
-                                    .color = npc_weapon.texture.valid()
+                                    .color = held.weapon->texture.valid()
                                         ? runtime::RenderMeshColorRgba8{255U, 255U, 255U, 255U}
                                         : runtime::RenderMeshColorRgba8{188U, 200U, 214U, 255U},
                                     .raster_mode = runtime::RenderMeshRasterMode::Fill,
-                                    .texture = npc_weapon.texture,
+                                    .texture = held.weapon->texture,
                                     .world_origin = ExtractTranslationOrZero(npc_weapon_world),
                                     .normal_yaw_radians =
                                         ExtractHorizontalYawFromMat4(npc_weapon_world, npc_yaw),
@@ -18709,9 +18752,10 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                         rt.iso_actor_gpu.hand_grip_transform.has_value() &&
                         mesh_commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
                     {
-                        const UploadedIsoWeaponGpu& peer_weapon =
-                            presentation.player_weapons[0U];
-                        if (peer_weapon.valid())
+                        const HeldWeaponDrawBinding held_peer = ResolveActiveHeldWeaponBinding(
+                            presentation.player_weapons, presentation.player_weapon_count,
+                            gameplay::LoadoutSlot::Primary);
+                        if (held_peer.weapon != nullptr && held_peer.weapon->valid())
                         {
                             const float inv_z =
                                 (peer_z_scale > 0.1F) ? (1.0F / peer_z_scale) : 1.0F;
@@ -18720,20 +18764,20 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                             const asset::Matrix4x4IR peer_weapon_world = MultiplyMat4(
                                 peer_world,
                                 MultiplyMat4(*rt.iso_actor_gpu.hand_grip_transform,
-                                    local_z_unscale));
+                                    MultiplyMat4(local_z_unscale, held_peer.local_slot_transform)));
                             if (const auto peer_weapon_clip = runtime::ComposeObjectToClip(
                                     oriented_camera, peer_weapon_world))
                             {
                                 mesh_commands.push_back(runtime::RenderMeshDrawCommand{
-                                    .mesh = peer_weapon.mesh,
+                                    .mesh = held_peer.weapon->mesh,
                                     .object_to_clip = *peer_weapon_clip,
-                                    .color = peer_weapon.texture.valid()
+                                    .color = held_peer.weapon->texture.valid()
                                         ? runtime::RenderMeshColorRgba8{
                                               196U, 244U, 255U, 255U}
                                         : runtime::RenderMeshColorRgba8{
                                               156U, 224U, 242U, 255U},
                                     .raster_mode = runtime::RenderMeshRasterMode::Fill,
-                                    .texture = peer_weapon.texture,
+                                    .texture = held_peer.weapon->texture,
                                     .world_origin =
                                         ExtractTranslationOrZero(peer_weapon_world),
                                     .normal_yaw_radians = ExtractHorizontalYawFromMat4(
@@ -23648,27 +23692,46 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 npc_iso_gpu->hand_grip_transform.has_value() &&
                 commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
             {
-                const UploadedIsoWeaponGpu& weapon =
-                    diagnostic_scene_presentation_->player_weapons[0U];
-                if (weapon.valid())
+                const std::size_t sb_npc_slot = gameplay::SelectNpcHeldWeaponSlotIndex(
+                    static_cast<std::size_t>(i),
+                    diagnostic_scene_presentation_->player_weapon_count, false);
+                const gameplay::LoadoutSlot sb_npc_loadout_slot =
+                    (sb_npc_slot == 1U)
+                        ? gameplay::LoadoutSlot::Sidearm
+                        : ((sb_npc_slot >= 2U) ? gameplay::LoadoutSlot::Gadget
+                                               : gameplay::LoadoutSlot::Primary);
+                HeldWeaponDrawBinding held = ResolveActiveHeldWeaponBinding(
+                    diagnostic_scene_presentation_->player_weapons,
+                    diagnostic_scene_presentation_->player_weapon_count,
+                    sb_npc_loadout_slot);
+                if ((held.weapon == nullptr || !held.weapon->valid()) &&
+                    diagnostic_scene_presentation_->player_weapons[0U].valid())
+                {
+                    held = ResolveActiveHeldWeaponBinding(
+                        diagnostic_scene_presentation_->player_weapons,
+                        diagnostic_scene_presentation_->player_weapon_count,
+                        gameplay::LoadoutSlot::Primary);
+                }
+                if (held.weapon != nullptr && held.weapon->valid())
                 {
                     const float inv_sb = 1.0F / kSandboxHumanoidScale;
                     const asset::Matrix4x4IR local_scale = MakeSandboxTranslationScale(
                         {}, inv_sb, inv_sb, inv_sb);
                     const asset::Matrix4x4IR weapon_world = MultiplyMat4(
                         npc_world,
-                        MultiplyMat4(*npc_iso_gpu->hand_grip_transform, local_scale));
+                        MultiplyMat4(*npc_iso_gpu->hand_grip_transform,
+                            MultiplyMat4(local_scale, held.local_slot_transform)));
                     if (const auto weapon_clip = runtime::ComposeObjectToClip(
                             next_camera, weapon_world))
                     {
                         commands.push_back(runtime::RenderMeshDrawCommand{
-                            .mesh = weapon.mesh,
+                            .mesh = held.weapon->mesh,
                             .object_to_clip = *weapon_clip,
-                            .color = weapon.texture.valid()
+                            .color = held.weapon->texture.valid()
                                 ? runtime::RenderMeshColorRgba8{255U, 255U, 255U, 255U}
                                 : runtime::RenderMeshColorRgba8{188U, 200U, 214U, 255U},
                             .raster_mode = runtime::RenderMeshRasterMode::Fill,
-                            .texture = weapon.texture,
+                            .texture = held.weapon->texture,
                             .world_origin = ExtractTranslationOrZero(weapon_world),
                             .normal_yaw_radians =
                                 ExtractHorizontalYawFromMat4(weapon_world, npc_yaw),
@@ -23745,9 +23808,11 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 sandbox.iso_player_gpu.hand_grip_transform.has_value() &&
                 commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
             {
-                const UploadedIsoWeaponGpu& weapon =
-                    diagnostic_scene_presentation_->player_weapons[0U];
-                if (weapon.valid())
+                const HeldWeaponDrawBinding held_peer = ResolveActiveHeldWeaponBinding(
+                    diagnostic_scene_presentation_->player_weapons,
+                    diagnostic_scene_presentation_->player_weapon_count,
+                    gameplay::LoadoutSlot::Primary);
+                if (held_peer.weapon != nullptr && held_peer.weapon->valid())
                 {
                     const float inv_xy = 1.0F / kSandboxHumanoidScale;
                     const float inv_z = (peer_z_scale > 0.1F) ? (1.0F / peer_z_scale) : inv_xy;
@@ -23755,18 +23820,19 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                         {}, inv_xy, inv_xy, inv_z);
                     const asset::Matrix4x4IR weapon_world = MultiplyMat4(
                         peer_world,
-                        MultiplyMat4(*sandbox.iso_player_gpu.hand_grip_transform, local_scale));
+                        MultiplyMat4(*sandbox.iso_player_gpu.hand_grip_transform,
+                            MultiplyMat4(local_scale, held_peer.local_slot_transform)));
                     if (const auto weapon_clip =
                             runtime::ComposeObjectToClip(next_camera, weapon_world))
                     {
                         commands.push_back(runtime::RenderMeshDrawCommand{
-                            .mesh = weapon.mesh,
+                            .mesh = held_peer.weapon->mesh,
                             .object_to_clip = *weapon_clip,
-                            .color = weapon.texture.valid()
+                            .color = held_peer.weapon->texture.valid()
                                 ? runtime::RenderMeshColorRgba8{196U, 244U, 255U, 255U}
                                 : runtime::RenderMeshColorRgba8{156U, 224U, 242U, 255U},
                             .raster_mode = runtime::RenderMeshRasterMode::Fill,
-                            .texture = weapon.texture,
+                            .texture = held_peer.weapon->texture,
                             .world_origin = ExtractTranslationOrZero(weapon_world),
                             .normal_yaw_radians =
                                 ExtractHorizontalYawFromMat4(weapon_world, peer_yaw),
@@ -27646,14 +27712,46 @@ std::expected<void, std::string> OmegaApp::SaveActiveControlsProfile(
     return {};
 }
 
+std::optional<OmegaApp::CampaignReadOwner> OmegaApp::ResolveCampaignReadOwner(
+    const bool allow_diagnostic_persisted_fallback) const noexcept
+{
+    if (native_persistence_ == nullptr)
+        return std::nullopt;
+    if (ActiveProfileIsConfirmed() && ActiveCharacterIsConfirmed() &&
+        active_profile_id_.has_value() && active_character_id_.has_value())
+    {
+        return CampaignReadOwner{
+            .profile_id = *active_profile_id_,
+            .character_id = *active_character_id_,
+        };
+    }
+    if (!allow_diagnostic_persisted_fallback ||
+        presentation_mode_ != runtime::FrontEndPresentationMode::DeveloperDiagnostics)
+    {
+        return std::nullopt;
+    }
+    const bool preview_active =
+        telemetry_and_panel_state_ != nullptr &&
+        telemetry_and_panel_state_->ipca_preview_mode != IpcaPreviewViewMode::None;
+    if (!project_diagnostic_play_active_ && !preview_active)
+        return std::nullopt;
+    const auto& persisted_profile = native_persistence_->persisted_confirmed_profile_id();
+    const auto& persisted_character = native_persistence_->persisted_confirmed_character_id();
+    if (!persisted_profile.has_value() || !persisted_character.has_value())
+        return std::nullopt;
+    return CampaignReadOwner{
+        .profile_id = *persisted_profile,
+        .character_id = *persisted_character,
+    };
+}
+
 void OmegaApp::TryRefreshBriefingRoomFromPersistence() noexcept
 {
-    if (native_persistence_ == nullptr || telemetry_and_panel_state_ == nullptr ||
-        !ActiveProfileIsConfirmed() || !ActiveCharacterIsConfirmed() ||
-        !active_profile_id_.has_value() || !active_character_id_.has_value())
-    {
+    if (native_persistence_ == nullptr || telemetry_and_panel_state_ == nullptr)
         return;
-    }
+    const auto owner = ResolveCampaignReadOwner(/*allow_diagnostic_persisted_fallback=*/true);
+    if (!owner.has_value())
+        return;
     const persistence::SaveDatabaseConfig* const db_config =
         native_persistence_->database().config();
     if (db_config == nullptr ||
@@ -27666,7 +27764,7 @@ void OmegaApp::TryRefreshBriefingRoomFromPersistence() noexcept
         profiles::CampaignProgressStore store(native_persistence_->database());
         static_cast<void>(
             telemetry_and_panel_state_->briefing_room_session.RefreshFromStore(
-                store, *active_profile_id_, *active_character_id_));
+                store, owner->profile_id, owner->character_id));
     }
     catch (...)
     {
@@ -30049,34 +30147,41 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
         summary.elapsed_ms = rt.session.mission_elapsed_ms;
         summary.best_time_ms = rt.session.mission_elapsed_ms;
         profiles::CampaignSummary camp_summary = briefing_room_session().summary();
-        if (native_persistence_ != nullptr && active_profile_id_ && active_character_id_)
+        if (const auto owner = ResolveCampaignReadOwner(/*allow_diagnostic_persisted_fallback=*/true);
+            owner.has_value() && native_persistence_ != nullptr)
         {
-            std::optional<std::uint16_t> mission_slot;
-            for (const BriefingSceneEntry& scene :
-                 telemetry_and_panel_state_->briefing_room_session.scenes())
+            const persistence::SaveDatabaseConfig* const db_config =
+                native_persistence_->database().config();
+            if (db_config != nullptr &&
+                db_config->limits.max_key_bytes >= profiles::kCampaignProgressKeyBytes)
             {
-                if (AsciiEqualIgnoreCase(scene.scene_id, rt.active_level_code))
+                std::optional<std::uint16_t> mission_slot;
+                for (const BriefingSceneEntry& scene :
+                     telemetry_and_panel_state_->briefing_room_session.scenes())
                 {
-                    mission_slot = scene.mission_slot;
-                    break;
-                }
-            }
-            if (!mission_slot.has_value())
-                mission_slot = MountedDiagnosticSlot(rt.active_level_code);
-            profiles::CampaignProgressStore store(native_persistence_->database());
-            if (auto loaded = store.Load(*active_profile_id_, *active_character_id_);
-                loaded && loaded->has_value())
-            {
-                camp_summary = profiles::ComputeCampaignSummary((*loaded)->progress);
-                if (mission_slot.has_value())
-                {
-                    for (const auto& entry : (*loaded)->progress.missions)
+                    if (AsciiEqualIgnoreCase(scene.scene_id, rt.active_level_code))
                     {
-                        if (entry.mission_slot == *mission_slot &&
-                            entry.best_time_milliseconds > 0U)
+                        mission_slot = scene.mission_slot;
+                        break;
+                    }
+                }
+                if (!mission_slot.has_value())
+                    mission_slot = MountedDiagnosticSlot(rt.active_level_code);
+                profiles::CampaignProgressStore store(native_persistence_->database());
+                if (auto loaded = store.Load(owner->profile_id, owner->character_id);
+                    loaded && loaded->has_value())
+                {
+                    camp_summary = profiles::ComputeCampaignSummary((*loaded)->progress);
+                    if (mission_slot.has_value())
+                    {
+                        for (const auto& entry : (*loaded)->progress.missions)
                         {
-                            summary.best_time_ms = entry.best_time_milliseconds;
-                            break;
+                            if (entry.mission_slot == *mission_slot &&
+                                entry.best_time_milliseconds > 0U)
+                            {
+                                summary.best_time_ms = entry.best_time_milliseconds;
+                                break;
+                            }
                         }
                     }
                 }
@@ -30459,6 +30564,52 @@ namespace
         return *retail_idx;
     return session.selected_index();
 }
+
+[[nodiscard]] std::uint32_t ComputeCommandCenterCompletedMissionMask(
+    const BriefingRoomSession& session) noexcept
+{
+    std::uint32_t mask = 0U;
+    const auto& scenes = session.scenes();
+    for (const profiles::MissionProgressRecord& rec : session.progress().missions)
+    {
+        if (rec.status != profiles::MissionProgressStatus::Completed)
+            continue;
+        bool mapped = false;
+        for (std::size_t i = 0U; i < scenes.size() && i < content::kRetailLevelCount; ++i)
+        {
+            if (scenes[i].mission_slot == rec.mission_slot)
+            {
+                if (const auto retail_idx = content::FindRetailLevelIndex(scenes[i].scene_id);
+                    retail_idx.has_value() && *retail_idx < content::kRetailLevelCount)
+                {
+                    mask |= (std::uint32_t{1U} << static_cast<std::uint32_t>(*retail_idx));
+                }
+                else
+                {
+                    mask |= (std::uint32_t{1U} << static_cast<std::uint32_t>(i));
+                }
+                mapped = true;
+                break;
+            }
+        }
+        if (!mapped)
+        {
+            if (rec.mission_slot >= kMountedDiagnosticSlotBase &&
+                static_cast<std::size_t>(rec.mission_slot - kMountedDiagnosticSlotBase) <
+                    content::kRetailLevelCount)
+            {
+                const std::uint32_t bit =
+                    static_cast<std::uint32_t>(rec.mission_slot - kMountedDiagnosticSlotBase);
+                mask |= (std::uint32_t{1U} << bit);
+            }
+            else if (rec.mission_slot < content::kRetailLevelCount)
+            {
+                mask |= (std::uint32_t{1U} << static_cast<std::uint32_t>(rec.mission_slot));
+            }
+        }
+    }
+    return mask;
+}
 } // namespace
 
 VanillaCommandCenterViewData OmegaApp::BuildVanillaCommandCenterViewData(
@@ -30549,6 +30700,7 @@ VanillaCommandCenterViewData OmegaApp::BuildVanillaCommandCenterViewData(
             profiles::FormatCampaignStatsLine(session.summary(), total_campaign);
         data.campaign_stats_line = *out_stats_storage;
     }
+    data.completed_mission_mask = ComputeCommandCenterCompletedMissionMask(session);
     return data;
 }
 
@@ -30631,6 +30783,7 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
         mix(cc_mission_count);
         mix(data.zones_completed);
         mix(data.zones_total);
+        mix(data.completed_mission_mask);
         for (const char ch : data.agency_rank_label)
             mix(static_cast<std::uint8_t>(ch));
         for (const char ch : data.campaign_stats_line)
@@ -30702,6 +30855,7 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
                 .mission_count = cc_mission_count,
                 .campaign_stats_line = data.campaign_stats_line,
                 .agency_rank_label = data.agency_rank_label,
+                .completed_mission_mask = data.completed_mission_mask,
             };
             if (auto composed = frontend::presentation::ComposeRetailCommandCenterFrame(
                     *ui_cache.command_center, cc_params);
@@ -30803,7 +30957,8 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
     if (mode == IpcaPreviewViewMode::None || mode == IpcaPreviewViewMode::Debrief ||
         mode == IpcaPreviewViewMode::DebriefFailed || mode == IpcaPreviewViewMode::Pause ||
         mode == IpcaPreviewViewMode::Controls || mode == IpcaPreviewViewMode::SaveSlots ||
-        mode == IpcaPreviewViewMode::MpLobby || mode == IpcaPreviewViewMode::HudDynamic)
+        mode == IpcaPreviewViewMode::MpLobby || mode == IpcaPreviewViewMode::HudDynamic ||
+        mode == IpcaPreviewViewMode::HudGadget)
     {
         ReleaseIpcaPreviewPanel();
         return false;
@@ -30859,11 +31014,19 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
         const bool cur_vanilla_font_valid =
             use_vanilla_command_center &&
             (GetVanillaUiFontView().valid() || cur_vanilla_disc_cc_loaded);
+        if (mode == IpcaPreviewViewMode::TacticalBriefing &&
+            briefing_room_session().progress().missions.empty())
+        {
+            TryRefreshBriefingRoomFromPersistence();
+        }
         const std::size_t cur_selected_mission_index =
             ResolveCommandCenterMissionIndex(briefing_room_session(), active_level);
         const profiles::CampaignSummary& cur_camp_summary = briefing_room_session().summary();
+        const std::uint32_t cur_completed_mask =
+            ComputeCommandCenterCompletedMissionMask(briefing_room_session());
         const std::uint64_t cur_campaign_hash =
             (static_cast<std::uint64_t>(cur_camp_summary.completed_missions) << 40U) ^
+            (static_cast<std::uint64_t>(cur_completed_mask) << 20U) ^
             (cur_camp_summary.total_best_score << 16U) ^
             cur_camp_summary.total_play_milliseconds;
 
@@ -30926,6 +31089,7 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
                     .mission_count = cc_mission_count,
                     .campaign_stats_line = cc_data.campaign_stats_line,
                     .agency_rank_label = cc_data.agency_rank_label,
+                    .completed_mission_mask = cc_data.completed_mission_mask,
                 };
                 if (auto composed = frontend::presentation::ComposeRetailCommandCenterFrame(
                         *telemetry_and_panel_state_->vanilla_disc_ui->command_center, cc_params);
@@ -31311,13 +31475,20 @@ bool OmegaApp::OpenPauseMenu() noexcept
             level_codes = CollectAvailableSandboxLevelCodes(*content_->game_data);
 
         std::optional<profiles::CampaignProgress> campaign_progress;
-        if (native_persistence_ != nullptr && active_profile_id_ && active_character_id_)
+        if (const auto owner = ResolveCampaignReadOwner(/*allow_diagnostic_persisted_fallback=*/true);
+            owner.has_value() && native_persistence_ != nullptr)
         {
-            profiles::CampaignProgressStore store(native_persistence_->database());
-            if (auto loaded = store.Load(*active_profile_id_, *active_character_id_);
-                loaded && loaded->has_value())
+            const persistence::SaveDatabaseConfig* const db_config =
+                native_persistence_->database().config();
+            if (db_config != nullptr &&
+                db_config->limits.max_key_bytes >= profiles::kCampaignProgressKeyBytes)
             {
-                campaign_progress = (*loaded)->progress;
+                profiles::CampaignProgressStore store(native_persistence_->database());
+                if (auto loaded = store.Load(owner->profile_id, owner->character_id);
+                    loaded && loaded->has_value())
+                {
+                    campaign_progress = (*loaded)->progress;
+                }
             }
         }
 
@@ -32251,8 +32422,21 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     };
                 }
             }
-            if (rt.hud_dynamic_preview_seeded)
+            if (rt.hud_dynamic_preview_seeded || rt.hud_gadget_preview_seeded)
             {
+                data.aiming = true;
+                if (!data.has_objective_target)
+                {
+                    data.has_objective_target = true;
+                    data.objective_bearing_radians = 0.65F;
+                }
+                if (rt.hud_gadget_preview_seeded)
+                {
+                    data.target_locked = true;
+                    data.target_lock_x = 410U;
+                    data.target_lock_y = 196U;
+                    data.target_health_percent = 68U;
+                }
                 data.danger_level = std::max(data.danger_level, 0.72F);
                 data.awareness_level = std::max<std::uint8_t>(data.awareness_level, 2U);
                 data.objective_banner_active = true;
@@ -32605,6 +32789,9 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                 .active_weapon_mesh = disc_weapon_mesh,
                 .hud_font = hud_font,
                 .hud_font_atlas = hud_font_atlas,
+                .has_target_lock_screen_pos = data.target_locked,
+                .target_lock_screen_x = static_cast<float>(data.target_lock_x),
+                .target_lock_screen_y = static_cast<float>(data.target_lock_y),
             };
             if (auto composed = frontend::presentation::ComposeRetailArcadeHudFrame(
                     *ui_cache.arcade_hud, hparams);

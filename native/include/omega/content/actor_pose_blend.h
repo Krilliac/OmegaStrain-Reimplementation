@@ -61,6 +61,40 @@ enum class ActorWeaponStance : std::uint8_t
     }
 }
 
+// [any thread; reentrant] Returns the archetype-matched reload animation
+// duration (seconds) for the active weapon stance.
+[[nodiscard]] constexpr float ReloadAnimDurationForStance(
+    const ActorWeaponStance stance) noexcept
+{
+    switch (stance)
+    {
+    case ActorWeaponStance::Sidearm:
+        return 1.05F;
+    case ActorWeaponStance::Rifle:
+        return 1.45F;
+    case ActorWeaponStance::Gadget:
+        return 0.95F;
+    case ActorWeaponStance::Unarmed:
+    default:
+        return 1.20F;
+    }
+}
+
+// [any thread; reentrant] Deterministically picks an NPC's held weapon slot
+// index: slot 1 (Sidearm) for close-cover/scout roles when multiple weapons are
+// mounted, otherwise slot 0 (Primary), or 0 when empty.
+[[nodiscard]] constexpr std::size_t SelectNpcHeldWeaponSlotIndex(
+    const std::size_t npc_index,
+    const std::size_t available_weapon_count,
+    const bool in_close_cover = false) noexcept
+{
+    if (available_weapon_count <= 1U)
+        return 0U;
+    if (in_close_cover || (npc_index % 4U) == 3U)
+        return 1U;
+    return 0U;
+}
+
 struct ActorClipQuery final
 {
     bool moving = false;

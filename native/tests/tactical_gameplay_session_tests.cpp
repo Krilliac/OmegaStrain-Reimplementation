@@ -602,7 +602,9 @@ void TestActorPoseClipSelectionAndCrossfadeBlend()
     using omega::gameplay::ActorWeaponStance;
     using omega::gameplay::ComputeActorBlendAlpha;
     using omega::gameplay::EvaluateBlendedLocalMatrices;
+    using omega::gameplay::ReloadAnimDurationForStance;
     using omega::gameplay::SelectActorClipIndex;
+    using omega::gameplay::SelectNpcHeldWeaponSlotIndex;
     using omega::gameplay::SlerpQuaternionXyzw;
     using omega::gameplay::StepActorPoseBlend;
     using omega::gameplay::WeaponStanceFromArchetypeId;
@@ -695,6 +697,23 @@ void TestActorPoseClipSelectionAndCrossfadeBlend()
     StepActorPoseBlend(blend, 1U, 0.10F, 0.14F);
     Check(!blend.has_previous && ComputeActorBlendAlpha(blend) == 1.0F,
         "pose blend settles cleanly once blend_duration_seconds elapses");
+
+    Check(std::fabs(ReloadAnimDurationForStance(ActorWeaponStance::Sidearm) - 1.05F) <= 1.0e-5F &&
+              std::fabs(ReloadAnimDurationForStance(ActorWeaponStance::Rifle) - 1.45F) <= 1.0e-5F &&
+              std::fabs(ReloadAnimDurationForStance(ActorWeaponStance::Gadget) - 0.95F) <= 1.0e-5F &&
+              std::fabs(ReloadAnimDurationForStance(ActorWeaponStance::Unarmed) - 1.20F) <= 1.0e-5F,
+        "ReloadAnimDurationForStance returns expected stance durations");
+
+    Check(SelectNpcHeldWeaponSlotIndex(3U, 0U, false) == 0U &&
+              SelectNpcHeldWeaponSlotIndex(3U, 0U, true) == 0U &&
+              SelectNpcHeldWeaponSlotIndex(3U, 1U, false) == 0U &&
+              SelectNpcHeldWeaponSlotIndex(3U, 1U, true) == 0U &&
+              SelectNpcHeldWeaponSlotIndex(0U, 3U, false) == 0U &&
+              SelectNpcHeldWeaponSlotIndex(0U, 3U, true) == 1U &&
+              SelectNpcHeldWeaponSlotIndex(3U, 3U, false) == 1U &&
+              SelectNpcHeldWeaponSlotIndex(7U, 3U, false) == 1U &&
+              SelectNpcHeldWeaponSlotIndex(4U, 3U, false) == 0U,
+        "SelectNpcHeldWeaponSlotIndex selects Sidearm for close-cover/scout roles when available");
 }
 
 void TestGunRecoilKickAudioCooldownAndDebriefPartition()

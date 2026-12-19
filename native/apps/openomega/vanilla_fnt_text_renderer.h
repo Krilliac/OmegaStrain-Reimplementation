@@ -772,6 +772,7 @@ struct VanillaCommandCenterViewData
     VanillaBitmapFontView vanilla_font{};
     std::string_view agency_rank_label{};
     std::string_view campaign_stats_line{};
+    std::uint32_t completed_mission_mask = 0U;
 };
 
 inline constexpr std::uint32_t kVanillaCommandCenterWidth = 640U;
@@ -797,6 +798,29 @@ inline void RasterizeVanillaCommandCenterRgba8(
 
     const float fw = static_cast<float>(width);
     const float fh = static_cast<float>(height);
+    if ((data.completed_mission_mask & 0x3FFFFU) != 0U && fw >= 420.0F && fh >= 380.0F)
+    {
+        const float orbit_cx = fw * 0.50F;
+        const float orbit_cy = fh * 0.50F;
+        const float orbit_r = std::min(fw, fh) * 0.43F;
+        constexpr float kTwoPi = 6.2831853071795864769F;
+        for (std::uint32_t k = 0U; k < 18U; ++k)
+        {
+            const float angle = (kTwoPi * static_cast<float>(k)) / 18.0F - 1.57079632679F;
+            const float nx = orbit_cx + std::cos(angle) * orbit_r;
+            const float ny = orbit_cy + std::sin(angle) * orbit_r;
+            const bool cleared = (data.completed_mission_mask & (1U << k)) != 0U;
+            if (cleared)
+            {
+                DrawFilledCircleAa(s, nx, ny, 5.2F, Rgba8{32U, 198U, 134U, 88U});
+                DrawFilledCircleAa(s, nx, ny, 2.7F, Rgba8{96U, 246U, 178U, 238U});
+            }
+            else
+            {
+                DrawFilledCircleAa(s, nx, ny, 2.0F, Rgba8{88U, 136U, 170U, 118U});
+            }
+        }
+    }
     const Rgba8 ps2_white{236U, 246U, 255U, 255U};
     const Rgba8 ps2_ice{148U, 214U, 252U, 255U};
     const Rgba8 ps2_silver{186U, 210U, 232U, 244U};

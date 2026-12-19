@@ -175,6 +175,7 @@ struct RetailCommandCenterFrameParams final
     std::size_t mission_count = 18U;
     std::string_view campaign_stats_line{};
     std::string_view agency_rank_label{};
+    std::uint32_t completed_mission_mask = 0U;
 };
 
 // [any thread; stateless/reentrant] Composes the genuine disc Command Center
@@ -257,6 +258,9 @@ struct RetailArcadeHudFrameParams final
     const content::LoadedWeaponMesh* active_weapon_mesh = nullptr;
     const retail::FntV3IR* hud_font = nullptr;
     const content::FrontEndTextureBinding* hud_font_atlas = nullptr;
+    bool has_target_lock_screen_pos = false;
+    float target_lock_screen_x = 320.0F;
+    float target_lock_screen_y = 224.0F;
 };
 
 // [any thread; stateless/reentrant] Composes the genuine disc in-game HUD from

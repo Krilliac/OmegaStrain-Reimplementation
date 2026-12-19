@@ -2319,6 +2319,9 @@ void CheckExtendedDiscUiCompositors()
             .aiming = true,
             .radar_blips = overlap_blips,
             .active_weapon_mesh = &gadget,
+            .has_target_lock_screen_pos = true,
+            .target_lock_screen_x = 420.0F,
+            .target_lock_screen_y = 190.0F,
         });
         Check(hud_calm.has_value() && hud_alert.has_value() &&
                   hud_calm->pixels != hud_alert->pixels,
@@ -2330,12 +2333,15 @@ void CheckExtendedDiscUiCompositors()
             const auto ally_px = Pixel(*hud_calm, 79U, 369U);
             const auto aim_calm = Pixel(*hud_calm, 320U, 224U);
             const auto aim_hot = Pixel(*hud_alert, 320U, 224U);
+            const auto lock_calm = Pixel(*hud_calm, 420U, 190U);
+            const auto lock_hot = Pixel(*hud_alert, 420U, 190U);
             const auto dm_calm = Pixel(*hud_calm, 70U, 364U);
             const auto dm_hot = Pixel(*hud_alert, 70U, 364U);
             Check(ally_px[2U] > 200U && ally_px[1U] > 180U && ally_px[3U] > 220U &&
                       aim_calm[3U] == 0U && aim_hot[1U] > 180U && aim_hot[3U] > 200U &&
+                      lock_calm[3U] == 0U && lock_hot[1U] > 180U && lock_hot[3U] > 200U &&
                       dm_calm[3U] == 0U && dm_hot[0U] > 180U && dm_hot[3U] > 180U,
-                  "allied co-op radar blip, VERTEX-animated crimson dangermeter, and aiming reticle render cleanly");
+                  "allied co-op radar blip, VERTEX-animated crimson dangermeter, center aiming reticle, and off-center world-space target lock render cleanly");
         }
     }
 
@@ -2403,9 +2409,19 @@ void CheckExtendedDiscUiCompositors()
             .selected_mission_index = 17U,
             .mission_count = 18U,
         });
+        const auto cc_m0_cleared = ComposeRetailCommandCenterFrame(cmd_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "4/18 CLEAR  BEST 14:22",
+            .agency_rank_label = "FIELD OFFICER",
+            .completed_mission_mask = (1U << 0U) | (1U << 2U) | (1U << 7U),
+        });
         Check(cc_m0.has_value() && cc_m5.has_value() && cc_m17.has_value() &&
-                  cc_m0->pixels != cc_m5->pixels && cc_m0->pixels != cc_m17->pixels,
-              "ComposeRetailCommandCenterFrame updates ring cursor node & band texture across 18 levels");
+                  cc_m0_cleared.has_value() &&
+                  cc_m0->pixels != cc_m5->pixels && cc_m0->pixels != cc_m17->pixels &&
+                  cc_m0->pixels != cc_m0_cleared->pixels,
+              "ComposeRetailCommandCenterFrame updates ring cursor node, band texture, and cleared-node mask across 18 levels");
     }
 
     // Wave 36: Mission Summary 01 COMPLETED vs 02 FAILED tab switching.
