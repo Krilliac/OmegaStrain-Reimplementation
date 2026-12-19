@@ -11337,6 +11337,188 @@ void TestWave40CoopPeerWeaponSlotSync(
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 40 non-sandbox co-op weapon slot sync tears down with 0 GPU mesh leaks");
 }
+
+void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    // Part A: Cross-lifetime "OOSLOT02" modular (body=1, head=3) persistence across separate OmegaApp instances.
+    {
+        const std::filesystem::path slot_src = work_dir / "wave30_full_parity_root";
+        const std::filesystem::path slot_root = work_dir / "wave41_slot_root";
+        const std::filesystem::path save_dir = work_dir / "wave41_saves";
+        std::error_code slot_copy_ec;
+        std::filesystem::remove_all(slot_root, slot_copy_ec);
+        slot_copy_ec.clear();
+        std::filesystem::copy(slot_src, slot_root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            slot_copy_ec);
+        Check(!slot_copy_ec, "Wave 41 Part A copies modular HERO.SKL MINSK fixture cleanly");
+        if (slot_copy_ec)
+            return;
+
+        const std::uint32_t packed_1_3 = omega::content::PackAgentVariant(1U, 3U);
+        omega::persistence::SaveDatabaseLimits wide_limits{};
+        wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+
+        // Lifetime 1: apply packed (1, 3), persist to Slot 2 ("W41_CROSS"), tear down cleanly.
+        {
+            auto db1 = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+            omega::runtime::LaunchOptions opts{};
+            opts.data_root = slot_root;
+            opts.level_code = "MINSK";
+            auto started = omega::runtime::StartContent(opts);
+            auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+            Check(db1.has_value() && started.has_value() && cfg.has_value(),
+                "Wave 41 Part A lifetime 1 persistence/content/config boot cleanly");
+            if (db1 && started && cfg)
+            {
+                auto created = Access::CreateNonSandbox(
+                    std::move(*cfg), settings, std::move(*started), false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    {}, std::nullopt, std::nullopt,
+                    std::make_unique<omega::app::NativePersistence>(std::move(*db1)));
+                Check(created.has_value(), "Wave 41 Part A lifetime 1 app creates cleanly");
+                if (created)
+                {
+                    auto app1 = std::move(*created);
+                    Check(app1.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay)
+                              .has_value(),
+                        "Wave 41 Part A lifetime 1 enters DiagnosticPlay cleanly");
+                    Check(app1.ApplyPlayerAgentVariantLive(packed_1_3) &&
+                              app1.active_agent_variant_index() == packed_1_3,
+                        "Wave 41 Part A lifetime 1 applies packed modular (body=1, head=3) variant");
+                    Check(app1.SaveToPcSlot(2U, "W41_CROSS").has_value(),
+                        "Wave 41 Part A lifetime 1 persists OOSLOT02 slot 2 cleanly");
+                    Access::ReleaseDiagnosticScene(app1);
+                    Check(Access::HostMeshSnapshot(app1).resident_slots == 0U,
+                        "Wave 41 Part A lifetime 1 tears down with 0 GPU mesh leaks");
+                }
+            }
+        }
+
+        // Lifetime 2: fresh OmegaApp pointing at the same save_dir loads Slot 2 and restores (body=1, head=3).
+        {
+            auto db2 = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+            omega::runtime::LaunchOptions opts{};
+            opts.data_root = slot_root;
+            opts.level_code = "MINSK";
+            auto started = omega::runtime::StartContent(opts);
+            auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+            Check(db2.has_value() && started.has_value() && cfg.has_value(),
+                "Wave 41 Part A lifetime 2 persistence/content/config boot cleanly");
+            if (db2 && started && cfg)
+            {
+                auto created = Access::CreateNonSandbox(
+                    std::move(*cfg), settings, std::move(*started), false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    {}, std::nullopt, std::nullopt,
+                    std::make_unique<omega::app::NativePersistence>(std::move(*db2)));
+                Check(created.has_value(), "Wave 41 Part A lifetime 2 app creates cleanly");
+                if (created)
+                {
+                    auto app2 = std::move(*created);
+                    Check(app2.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay)
+                              .has_value(),
+                        "Wave 41 Part A lifetime 2 enters DiagnosticPlay cleanly");
+                    const std::uint32_t default_tris = app2.NonSandboxIsoActorTriangles();
+                    Check(app2.active_agent_variant_index() == 0U,
+                        "Wave 41 Part A fresh lifetime 2 starts at default (0, 0) variant");
+                    Check(app2.LoadFromPcSlot(2U).has_value() &&
+                              app2.active_agent_variant_index() == packed_1_3 &&
+                              omega::content::UnpackAgentBodyVariant(
+                                  app2.active_agent_variant_index()) == 1U &&
+                              omega::content::UnpackAgentHeadVariant(
+                                  app2.active_agent_variant_index()) == 3U &&
+                              app2.NonSandboxIsoActorTriangles() != default_tris,
+                        "Wave 41 Part A cross-lifetime OOSLOT02 reload restores exact (body=1, head=3) and live GPU actor geometry");
+                    Access::ReleaseDiagnosticScene(app2);
+                    Check(Access::HostMeshSnapshot(app2).resident_slots == 0U,
+                        "Wave 41 Part A lifetime 2 tears down with 0 GPU mesh leaks");
+                }
+            }
+        }
+    }
+
+    // Part B: Live INV: pickup "SUPPLY ACQUIRED" caption + audio cue + enhanced_hud preservation.
+    {
+        const std::filesystem::path src_root = work_dir / "wave27_full_stack_root";
+        const std::filesystem::path pickup_root = work_dir / "wave41_pickup_root";
+        std::error_code copy_ec;
+        std::filesystem::remove_all(pickup_root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, pickup_root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 41 Part B copies isolated wave27_full_stack_root fixture cleanly");
+        if (copy_ec)
+            return;
+
+        omega::runtime::RuntimeSettings p_settings = settings;
+        p_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        p_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        p_settings.accessibility.audio_cue_captions = true;
+
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = pickup_root;
+        opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(),
+            "Wave 41 Part B pickup content + config start cleanly");
+        if (!started || !cfg)
+            return;
+
+        auto created = Access::CreateNonSandbox(
+            std::move(*cfg), p_settings, std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, std::nullopt);
+        Check(created.has_value(), "Wave 41 Part B pickup app creates cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        Access::InstallRetailBundleForTest(app,
+            omega::content::FrontEndScreenKey::Title,
+            MakeSyntheticVanillaFontTitleBundle());
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value() &&
+                  Access::NonSandboxAudioAttached(app) &&
+                  app.NonSandboxPickupCount() >= 1U,
+            "Wave 41 Part B enters DiagnosticPlay with attached audio and INV pickups");
+
+        const auto step_one = [&]() {
+            Access::SetNextRunElapsedOverride(app, p_settings.frame.simulation_step);
+            return app.Run(1).has_value();
+        };
+
+        // Clear fixture .SUB cues so timed dialogue cannot race with the pickup Action caption.
+        Access::SeedNonSandboxLevelSubtitlesForTest(app, {});
+        Check(step_one(), "Wave 41 Part B initial step activates enhanced_hud");
+        Access::AdvanceSubtitlesAndRefresh(app, 3300U);
+        Access::SetObjectiveBannerSeconds(app, 0.0F);
+        Access::RefreshEnhancedHudDirect(app);
+
+        const std::uint64_t audio_before = Access::NonSandboxAudioEnqueued(app);
+        Access::SetNonSandboxPlayerPosition(
+            app, omega::asset::Float3IR{.x = 3.0F, .y = 0.0F, .z = 0.0F});
+        for (int s = 0; s < 6 && Access::NonSandboxCollectedPickups(app) == 0U; ++s)
+            Check(step_one(), "Wave 41 Part B steps onto INV pickup 0");
+
+        Check(Access::NonSandboxCollectedPickups(app) >= 1U &&
+                  Access::CaptionStripLastLine(app).find("SUPPLY ACQUIRED") != std::string::npos &&
+                  Access::NonSandboxAudioEnqueued(app) > audio_before &&
+                  Access::NonSandboxObjectiveBannerRemainingSeconds(app) > 3.0F &&
+                  Access::ActiveOverlayDrawList(app).commands().size() >= 2U,
+            "Wave 41 Part B INV pickup emits SUPPLY ACQUIRED caption, audio cue, objective banner, and preserves enhanced_hud + caption_strip overlays");
+
+        Access::ReleaseDiagnosticScene(app);
+        Check(!Access::HasCaptionStripTexture(app) &&
+                  Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "Wave 41 Part B pickup test tears down with 0 caption or GPU mesh leaks");
+    }
+}
 } // namespace
 
 int main()
@@ -11389,6 +11571,7 @@ int main()
         TestWave38StageSubtitlesAndAudioCueCaptions(settings, work_dir);
         TestWave39ThreeWayThemeAndAccessibilityParity(settings, work_dir);
         TestWave40CoopPeerWeaponSlotSync(settings, work_dir);
+        TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

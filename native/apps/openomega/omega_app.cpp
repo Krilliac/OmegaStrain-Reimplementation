@@ -15107,6 +15107,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     };
                     if (rt.mission_world != nullptr)
                     {
+                        const std::size_t prev_required_objectives =
+                            rt.mission_world->completed_objective_count();
                         const TacticalWorldStepResult world_result =
                             rt.mission_world->StepWorld(rt.session, tactical_input,
                                 rt.aim_forward, toggle_cover_pressed);
@@ -15219,27 +15221,31 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         bool stage_transition_advanced = false;
                         if (world_result.objective_advanced)
                         {
-                            stage_transition_advanced = true;
                             objective_banner_remaining_seconds_ = 3.5F;
-                            const std::size_t total_obj = std::max<std::size_t>(
-                                1U, rt.mission_world->total_objective_count());
-                            const std::size_t stage_num = std::min<std::size_t>(
-                                rt.mission_world->completed_objective_count() + 1U, total_obj);
-                            const std::string_view stage_label =
-                                rt.mission_world->active_objective_stage_label();
-                            std::string stage_caption;
-                            if (!stage_label.empty())
+                            if (rt.mission_world->completed_objective_count() >
+                                prev_required_objectives)
                             {
-                                stage_caption = "STAGE " + std::to_string(stage_num) + "/" +
-                                                std::to_string(total_obj) + ": ";
-                                stage_caption.append(stage_label);
+                                stage_transition_advanced = true;
+                                const std::size_t total_obj = std::max<std::size_t>(
+                                    1U, rt.mission_world->total_objective_count());
+                                const std::size_t stage_num = std::min<std::size_t>(
+                                    rt.mission_world->completed_objective_count() + 1U, total_obj);
+                                const std::string_view stage_label =
+                                    rt.mission_world->active_objective_stage_label();
+                                std::string stage_caption;
+                                if (!stage_label.empty())
+                                {
+                                    stage_caption = "STAGE " + std::to_string(stage_num) + "/" +
+                                                    std::to_string(total_obj) + ": ";
+                                    stage_caption.append(stage_label);
+                                }
+                                else
+                                {
+                                    stage_caption = "OBJECTIVE UPDATED";
+                                }
+                                PushAccessibilityCaption(runtime::SubtitlePriority::Objective,
+                                    "OBJ", stage_caption, 3200U);
                             }
-                            else
-                            {
-                                stage_caption = "OBJECTIVE UPDATED";
-                            }
-                            PushAccessibilityCaption(runtime::SubtitlePriority::Objective,
-                                "OBJ", stage_caption, 3200U);
                         }
                         if (world_result.mission_just_completed)
                         {
