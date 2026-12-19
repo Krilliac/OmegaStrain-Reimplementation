@@ -12380,6 +12380,144 @@ void TestWave47DebriefTabCycleAndReplayTransientStateResetParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 47 debrief replay test tears down with 0 caption or GPU mesh leaks");
 }
+
+void TestWave48InteractivePauseMenuFreezeAndRestartResetParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave48_pause_restart_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 48 copies isolated wave30_full_parity_root fixture cleanly");
+        if (copy_ec)
+            return;
+    }
+
+    omega::runtime::RuntimeSettings w48_settings = settings;
+    w48_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w48_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w48_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(), "Wave 48 MINSK content + config start cleanly");
+    if (!started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w48_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, std::nullopt);
+    Check(created.has_value(), "Wave 48 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 48 enters DiagnosticPlay cleanly");
+
+    const ScopedWindowFocusLossDisabled focus_guard;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, w48_settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto tap_zero_sim = [&](const SDL_Scancode code) {
+        if (!PushKey(code, true) || !PushKey(code, false))
+            return false;
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+        return app.Run(1).has_value();
+    };
+
+    // Snapshot clean frame-0 baseline HUD (objective_banner=3.5s, 0 recoil/hit/muzzle) matching fresh restart state.
+    Access::RefreshEnhancedHudDirect(app);
+    const auto baseline_hud_span = Access::EnhancedHudPixels(app);
+    const std::vector<std::uint8_t> baseline_hud_px(
+        baseline_hud_span.begin(), baseline_hud_span.end());
+    Check(!baseline_hud_px.empty(), "Wave 48 captures non-empty clean frame-0 CustomIpca HUD pixels");
+
+    // Fire (step 1) then release F + press R (step 2) so muzzle flash, hit marker, reload, tracer, recoil & caption are all live.
+    Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+              PushKey(SDL_SCANCODE_F, false) && PushKey(SDL_SCANCODE_R, true) && step_one() &&
+              PushKey(SDL_SCANCODE_R, false),
+        "Wave 48 fires and reloads against AGENT_A");
+    const auto mut_hud_span = Access::EnhancedHudPixels(app);
+    Check(Access::NonSandboxMuzzleFlashRemainingSeconds(app) > 0.0F &&
+              Access::NonSandboxHitMarkerRemainingSeconds(app) > 0.0F &&
+              Access::NonSandboxReloadAnimRemainingSeconds(app) > 1.0F &&
+              Access::NonSandboxActiveTracerCount(app) >= 1U &&
+              Access::NonSandboxRecoilState(app).pitch_radians > 0.0F &&
+              Access::HasCaptionStripTexture(app) &&
+              !Access::CaptionStripLastLine(app).empty() &&
+              mut_hud_span.size() == baseline_hud_px.size() &&
+              !std::equal(mut_hud_span.begin(), mut_hud_span.end(),
+                  baseline_hud_px.begin(), baseline_hud_px.end()),
+        "Wave 48 all 5 transient combat VFX timers, active caption, and mutated HUD are live prior to Pause");
+
+    // Open Pause Menu via P and confirm 6 simulation frames freeze all 5 transient timers identically.
+    Check(tap_zero_sim(SDL_SCANCODE_P) && app.pause_menu_open(),
+        "Wave 48 P opens PcPauseMenu cleanly");
+    const float frozen_muzzle = Access::NonSandboxMuzzleFlashRemainingSeconds(app);
+    const float frozen_hit = Access::NonSandboxHitMarkerRemainingSeconds(app);
+    const float frozen_reload = Access::NonSandboxReloadAnimRemainingSeconds(app);
+    const std::size_t frozen_tracers = Access::NonSandboxActiveTracerCount(app);
+    const float frozen_pitch = Access::NonSandboxRecoilState(app).pitch_radians;
+    for (int i = 0; i < 6; ++i)
+        Check(step_one(), "Wave 48 paused freeze frame advances cleanly");
+    Check(Access::NonSandboxMuzzleFlashRemainingSeconds(app) == frozen_muzzle &&
+              Access::NonSandboxHitMarkerRemainingSeconds(app) == frozen_hit &&
+              Access::NonSandboxReloadAnimRemainingSeconds(app) == frozen_reload &&
+              Access::NonSandboxActiveTracerCount(app) == frozen_tracers &&
+              Access::NonSandboxRecoilState(app).pitch_radians == frozen_pitch,
+        "Wave 48 PcPauseMenu freezes muzzle flash, hit marker, reload, tracer, and recoil timers across 6 frames");
+
+    // Navigate Pause Menu: DOWN (MissionSelect row 1) -> RETURN (enter MissionSelect, MINSK pre-selected) -> RETURN (restart).
+    Check(tap_zero_sim(SDL_SCANCODE_DOWN) &&
+              tap_zero_sim(SDL_SCANCODE_RETURN) &&
+              app.pause_menu_open(),
+        "Wave 48 DOWN + RETURN enters Pause MissionSelect cleanly");
+    Check(tap_zero_sim(SDL_SCANCODE_RETURN) && !app.pause_menu_open(),
+        "Wave 48 second RETURN confirms MINSK restart and closes Pause Menu");
+
+    // Zero post-confirm sim steps and NO manual RefreshEnhancedHudDirect: verify full reset & auto-refreshed HUD!
+    const auto restarted_hud_span = Access::EnhancedHudPixels(app);
+    Check(Access::NonSandboxMuzzleFlashRemainingSeconds(app) == 0.0F &&
+              Access::NonSandboxHitMarkerRemainingSeconds(app) == 0.0F &&
+              Access::NonSandboxReloadAnimRemainingSeconds(app) == 0.0F &&
+              Access::NonSandboxActiveTracerCount(app) == 0U &&
+              Access::NonSandboxRecoilState(app).pitch_radians == 0.0F &&
+              !Access::HasCaptionStripTexture(app) &&
+              Access::CaptionStripLastLine(app).empty(),
+        "Wave 48 Pause MissionSelect restart immediately clears all 5 transient VFX timers and stale caption");
+    Check(!restarted_hud_span.empty() &&
+              restarted_hud_span.size() == baseline_hud_px.size() &&
+              std::equal(restarted_hud_span.begin(), restarted_hud_span.end(),
+                  baseline_hud_px.begin(), baseline_hud_px.end()),
+        "Wave 48 Pause MissionSelect restart auto-refreshes CustomIpca HUD to clean baseline byte-for-byte without manual refresh");
+
+    // Step 1 frame on restarted mission: stale HOSTILE ALERTED never re-surfaces, hit marker stays 0, 3D draws live.
+    Check(step_one() &&
+              Access::CaptionStripLastLine(app).find("HOSTILE ALERTED") == std::string::npos &&
+              Access::NonSandboxHitMarkerRemainingSeconds(app) == 0.0F &&
+              !Access::ActiveMeshDrawList(app).commands().empty(),
+        "Wave 48 restarted mission frame 1 stays free of stale HOSTILE ALERTED / hit marker with live 3D draws");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::HasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 48 interactive Pause MissionSelect test tears down with 0 caption or GPU mesh leaks");
+}
 } // namespace
 
 int main()
@@ -12439,6 +12577,7 @@ int main()
         TestWave45LoadFromPcSlotClearsTransientCombatVfxAndRefreshesHud(settings, work_dir);
         TestWave46InteractiveSaveSlotsModalLoadAndPauseVfxFreezeParity(settings, work_dir);
         TestWave47DebriefTabCycleAndReplayTransientStateResetParity(settings, work_dir);
+        TestWave48InteractivePauseMenuFreezeAndRestartResetParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

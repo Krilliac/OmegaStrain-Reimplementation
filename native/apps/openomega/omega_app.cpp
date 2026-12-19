@@ -32272,10 +32272,17 @@ void OmegaApp::HandlePcPauseMenuInput(
             PlayNonSandboxUiSwitchAudio();
             const std::string target_code = panel.missions[panel.selected_mission_index].code;
             ClosePauseMenu();
-            if (textured_level_scene_active())
-                static_cast<void>(SwitchNonSandboxTexturedLevel(target_code));
+            if (textured_level_scene_active() &&
+                SwitchNonSandboxTexturedLevel(target_code).has_value() &&
+                diagnostic_scene_presentation_ != nullptr)
+            {
+                RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
+                RefreshEnhancedTacticalHud();
+            }
             else if (sandbox_3d_active())
+            {
                 static_cast<void>(SwitchSandboxLevel(target_code, /*require_mounted_view=*/false));
+            }
             return;
         }
     }
