@@ -197,70 +197,618 @@ inline void DrawPauseUiText(const ipca_ui::Rgba8Surface s, const std::string_vie
         s, text, x, y, pixel_height, color, max_width, tracking, drop_shadow, glow_color, min_height);
 }
 
-inline void DrawPs2VanillaHeaderBanner(const ipca_ui::Rgba8Surface s,
-    const float x, const float y, const float width, const float height,
-    const std::string_view title, const std::string_view subtitle,
-    const VanillaBitmapFontView& vanilla_font) noexcept
+[[nodiscard]] constexpr std::string_view VanillaMainOptionLabel(
+    const PcPauseMenuOption option) noexcept
 {
-    using namespace ipca_ui;
-    if (!s.valid() || width <= 0.0F || height <= 0.0F)
-        return;
-    const int x0 = std::max(0, static_cast<int>(x));
-    const int y0 = std::max(0, static_cast<int>(y));
-    const int x1 = std::min(static_cast<int>(s.width), static_cast<int>(x + width));
-    const int y1 = std::min(static_cast<int>(s.height), static_cast<int>(y + height));
-    for (int py = y0; py < y1; ++py)
+    switch (option)
     {
-        const float t = static_cast<float>(py - y0) / std::max(1.0F, height);
-        const Rgba8 row_col = LerpColor(Rgba8{12U, 34U, 84U, 236U}, Rgba8{6U, 15U, 40U, 228U}, t);
-        for (int px = x0; px < x1; ++px)
-            BlendPixelRgba8(s, px, py, row_col, 1.0F);
-    }
-    vanilla_fnt_detail::DrawPs2CobaltRule(s, x, x + width, y + 1.5F, 1.5F, 2.4F);
-    vanilla_fnt_detail::DrawPs2CobaltRule(s, x, x + width, y + height - 1.5F, 1.8F, 2.8F);
-
-    if (!title.empty())
-    {
-        DrawPauseUiText(s, title, x + 16.0F, y + 8.5F, 15.5F, Rgba8{242U, 248U, 255U, 255U},
-            std::max(16.0F, width - 32.0F), 0.14F, true, Rgba8{48U, 126U, 255U, 110U},
-            true, vanilla_font, 10.0F);
-    }
-    if (!subtitle.empty())
-    {
-        DrawPauseUiText(s, subtitle, x + 16.0F, y + 31.0F, 9.5F, Rgba8{146U, 194U, 255U, 255U},
-            std::max(16.0F, width - 32.0F), 0.14F, false, {0U, 0U, 0U, 0U},
-            true, vanilla_font, 7.0F);
+    case PcPauseMenuOption::Resume:
+        return "RESUME";
+    case PcPauseMenuOption::MissionSelect:
+        return "MISSIONS";
+    case PcPauseMenuOption::SaveLoad:
+        return "AGENT / SAVE";
+    case PcPauseMenuOption::ControlsGraphics:
+        return "OPTIONS";
+    case PcPauseMenuOption::Movies:
+        return "MOVIES";
+    case PcPauseMenuOption::Multiplayer:
+        return "LAN CELL";
+    case PcPauseMenuOption::ReturnToTitle:
+        return "TITLE";
+    case PcPauseMenuOption::Quit:
+        return "QUIT";
+    case PcPauseMenuOption::Count:
+    default:
+        return "";
     }
 }
 
-[[nodiscard]] inline float DrawPs2VanillaKeyLegendPill(const ipca_ui::Rgba8Surface s,
-    const float x, const float y, const std::string_view key_text,
-    const std::string_view action_text, const VanillaBitmapFontView& vanilla_font,
-    const float max_right_x = 606.0F) noexcept
+inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
+    const std::uint32_t width, const std::uint32_t height,
+    const PcPauseMenuViewData& data) noexcept
 {
     using namespace ipca_ui;
-    if (!s.valid() || x >= max_right_x - 16.0F)
-        return x;
-    constexpr float kKeyH = 8.5F;
-    const float key_w = MeasurePauseUiTextWidth(key_text, kKeyH, 0.14F, true, vanilla_font);
-    const float pill_w = std::min(key_w + 10.0F, std::max(18.0F, max_right_x - x));
-    constexpr float kPillH = 15.0F;
-    FillRoundedRectAa(s, x, y, pill_w, kPillH, 2.0F, Rgba8{12U, 34U, 82U, 236U},
-        Rgba8{62U, 140U, 255U, 235U}, 1.0F);
-    DrawPauseUiText(s, key_text, x + 5.0F, y + 3.2F, kKeyH, Rgba8{255U, 217U, 51U, 255U},
-        std::max(8.0F, pill_w - 10.0F), 0.14F, false, {0U, 0U, 0U, 0U}, true, vanilla_font, 6.0F);
+    const float fw = static_cast<float>(width);
+    const float fh = static_cast<float>(height);
 
-    float next_x = x + pill_w + 5.0F;
-    if (!action_text.empty() && next_x < max_right_x - 8.0F)
+    // Translucent midnight black-teal IPCA PDA backdrop (manual_n17.jpg).
+    ClearSurface(s, Rgba8{0U, 0U, 0U, 0U});
+    vanilla_fnt_detail::DrawPs2PdaBackdropRgba8(
+        s, 0, 0, static_cast<int>(width), static_cast<int>(height), 232U, false);
+
+    const Rgba8 ps2_white{238U, 246U, 255U, 255U};
+    const Rgba8 ps2_ice{148U, 214U, 252U, 255U};
+    const Rgba8 ps2_silver{184U, 210U, 232U, 242U};
+    const Rgba8 ps2_muted{128U, 162U, 192U, 232U};
+    const Rgba8 ps2_dim{94U, 118U, 140U, 212U};
+    const Rgba8 ps2_gold{248U, 214U, 96U, 255U};
+    const Rgba8 ps2_green{92U, 218U, 148U, 255U};
+    const Rgba8 ps2_glow{54U, 152U, 238U, 108U};
+    const Rgba8 ps2_armor{54U, 154U, 238U, 255U};
+    const Rgba8 ps2_life{206U, 26U, 34U, 255U};
+    const Rgba8 ps2_hairline{122U, 160U, 194U, 118U};
+
+    const auto measure_txt = [&](const std::string_view sv, const float h) noexcept {
+        return MeasureVanillaBitmapTextWidth(data.vanilla_font, sv, h, 1.0F);
+    };
+
+    if (data.mode == PcPauseMenuMode::Main)
     {
-        const float avail = max_right_x - next_x;
-        const float act_w = std::min(
-            avail, MeasurePauseUiTextWidth(action_text, kKeyH, 0.14F, true, vanilla_font));
-        DrawPauseUiText(s, action_text, next_x, y + 3.2F, kKeyH, Rgba8{240U, 246U, 255U, 255U},
-            avail, 0.14F, false, {0U, 0U, 0U, 0U}, true, vanilla_font, 6.0F);
-        next_x += act_w + 11.0F;
+        // 1. Top PDA bar: active level/sector left, "UP/DN NAVIGATE  ESC PREVIOUS" right, above y=37 rule.
+        StackText top_left;
+        if (!data.active_level_code.empty())
+        {
+            const std::string_view loc = MissionLocationLabel(data.active_level_code);
+            top_left.Append(loc.empty() ? std::string_view{data.active_level_code} : loc);
+        }
+        else
+        {
+            top_left.Append("FIELD OPERATION");
+        }
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, top_left.View(), 20.0F, 13.5F, 11.5F,
+            ps2_white, true, ps2_glow, std::max(100.0F, fw * 0.50F));
+
+        const std::string_view top_right = "UP/DN NAVIGATE   ESC PREVIOUS";
+        const float tr_max_w = std::max(80.0F, fw * 0.44F);
+        const float tr_w = std::min(tr_max_w, measure_txt(top_right, 8.6F));
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, top_right,
+            std::max(20.0F, fw - 20.0F - tr_w), 16.0F, 8.6F, ps2_ice, true, {0U, 0U, 0U, 0U}, tr_max_w);
+
+        if (fw > 28.0F && fh > 42.0F)
+            vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, fw - 14.0F, 37.0F);
+
+        // 2. Narrow unboxed left PDA column (x=16..186) + vertical metallic divider at x=188.
+        if (fw > 200.0F && fh > 394.0F)
+            vanilla_fnt_detail::DrawPs2MetallicVerticalRule(s, 188.0F, 42.0F, 392.0F);
+
+        constexpr std::size_t kOptionCount = static_cast<std::size_t>(PcPauseMenuOption::Count);
+        const std::size_t selected =
+            data.selected_main_index < kOptionCount ? data.selected_main_index : (kOptionCount - 1U);
+
+        for (std::size_t i = 0U; i < kOptionCount; ++i)
+        {
+            const auto opt = static_cast<PcPauseMenuOption>(i);
+            const bool is_selected = (i == selected);
+            const bool is_disabled = (opt == PcPauseMenuOption::Movies && !data.movies_available);
+
+            StackText label;
+            label.Append(VanillaMainOptionLabel(opt));
+            if (is_disabled)
+                label.Append(" [N/A]");
+
+            const float row_h = is_selected ? 10.4F : 9.6F;
+            const float row_y = 52.0F + static_cast<float>(i) * 36.5F;
+            constexpr float kColCenter = 101.0F;
+            constexpr float kMaxColTextW = 144.0F;
+            const float raw_w = measure_txt(label.View(), row_h);
+            const float eff_w = std::min(raw_w, kMaxColTextW);
+            const float tx = std::max(26.0F, kColCenter - eff_w * 0.5F);
+
+            if (is_selected)
+                vanilla_fnt_detail::DrawPs2SelectionBrackets(s, tx, row_y, eff_w, row_h);
+
+            const Rgba8 col = is_selected
+                ? Rgba8{248U, 252U, 255U, 255U}
+                : (is_disabled ? ps2_dim : ps2_silver);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label.View(), tx, row_y, row_h,
+                col, true, is_selected ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, kMaxColTextW);
+        }
+
+        // Left column horizontal divider at y=354 with centered "PAUSED" at y=366.
+        if (fw > 190.0F && fh > 384.0F)
+        {
+            vanilla_fnt_detail::DrawPs2MetallicRule(s, 18.0F, 182.0F, 354.0F);
+            const float pw = std::min(156.0F, measure_txt("PAUSED", 11.5F));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "PAUSED",
+                100.0F - pw * 0.5F, 366.0F, 11.5F, ps2_ice, true, ps2_glow, 156.0F);
+        }
+
+        // 3. Open borderless right PDA pane (x=204..616, y=46..392).
+        if (fw >= 440.0F && fh >= 394.0F)
+        {
+            constexpr float kRx = 204.0F;
+            const float rx_end = std::min(616.0F, fw - 20.0F);
+            const float rw = std::max(120.0F, rx_end - kRx);
+            const PcPauseMissionDossier& d = data.dossier;
+
+            // Section A: CURRENT OBJECTIVES
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "CURRENT OBJECTIVES", kRx, 48.0F, 10.0F,
+                ps2_ice, true, {0U, 0U, 0U, 0U}, rw);
+            DrawLineAa(s, kRx, 62.5F, rx_end, 62.5F, 0.9F, ps2_hairline);
+
+            if (d.available)
+            {
+                const std::uint32_t st_total = d.stage_total > 0U
+                    ? static_cast<std::uint32_t>(d.stage_total)
+                    : (d.objectives_total > 0U ? d.objectives_total : 4U);
+                const std::uint32_t st_idx = d.stage_index > 0U
+                    ? std::min<std::uint32_t>(d.stage_index, st_total)
+                    : (d.objectives_total > 0U
+                            ? std::min<std::uint32_t>(d.objectives_completed + 1U, st_total)
+                            : 1U);
+                StackText stage_line;
+                stage_line.Append("- STAGE ");
+                stage_line.AppendU32(st_idx);
+                stage_line.AppendChar('/');
+                stage_line.AppendU32(st_total);
+                if (!d.stage_label.empty())
+                {
+                    stage_line.Append(": ");
+                    stage_line.Append(d.stage_label);
+                }
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, stage_line.View(), kRx + 6.0F, 71.0F,
+                    9.8F, ps2_white, true, {0U, 0U, 0U, 0U}, rw - 8.0F);
+
+                // Compact metallic-framed objective progress bar + fraction.
+                const bool obj_done =
+                    d.objectives_total > 0U && d.objectives_completed >= d.objectives_total;
+                const float obj_frac = d.objectives_total > 0U
+                    ? std::clamp(static_cast<float>(d.objectives_completed) /
+                                     static_cast<float>(d.objectives_total),
+                          0.0F, 1.0F)
+                    : 0.0F;
+                StackText obj_lbl;
+                obj_lbl.Append("PRIMARY OBJECTIVES: ");
+                obj_lbl.AppendU32(d.objectives_completed);
+                obj_lbl.Append(" / ");
+                obj_lbl.AppendU32(d.objectives_total);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, obj_lbl.View(), kRx + 14.0F, 91.0F,
+                    8.6F, obj_done ? ps2_green : ps2_silver, true, {0U, 0U, 0U, 0U}, rw - 16.0F);
+
+                const float bar_w = std::min(220.0F, rw - 24.0F);
+                FillRoundedRectAa(s, kRx + 14.0F, 106.5F, bar_w, 6.5F, 1.0F,
+                    Rgba8{6U, 13U, 24U, 224U}, Rgba8{148U, 174U, 198U, 210U}, 0.9F);
+                if (obj_frac > 0.005F)
+                {
+                    FillRoundedRectAa(s, kRx + 15.5F, 108.0F, (bar_w - 3.0F) * obj_frac, 3.5F, 0.5F,
+                        obj_done ? ps2_green : ps2_armor);
+                }
+
+                StackText bonus_line;
+                bonus_line.Append("BONUS OBJECTIVES: ");
+                Rgba8 bonus_col = ps2_muted;
+                if (d.bonus_total == 0U)
+                {
+                    bonus_line.Append("NONE");
+                }
+                else if (d.bonus_completed >= d.bonus_total)
+                {
+                    bonus_line.Append("COMPLETE (");
+                    bonus_line.AppendU32(d.bonus_completed);
+                    bonus_line.AppendChar('/');
+                    bonus_line.AppendU32(d.bonus_total);
+                    bonus_line.AppendChar(')');
+                    bonus_col = ps2_gold;
+                }
+                else
+                {
+                    bonus_line.AppendU32(d.bonus_completed);
+                    bonus_line.Append(" / ");
+                    bonus_line.AppendU32(d.bonus_total);
+                    bonus_col = ps2_ice;
+                }
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, bonus_line.View(), kRx + 14.0F, 122.0F,
+                    8.6F, bonus_col, true, {0U, 0U, 0U, 0U}, rw - 16.0F);
+
+                if (!data.graphics_preset_label.empty())
+                {
+                    StackText prof;
+                    prof.Append("DISPLAY PROFILE: ");
+                    prof.Append(data.graphics_preset_label);
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, prof.View(), kRx + 14.0F, 141.0F,
+                        8.2F, ps2_muted, true, {0U, 0U, 0U, 0U}, rw - 16.0F);
+                }
+            }
+            else
+            {
+                StackText standby;
+                standby.Append("- SECTOR: ");
+                standby.Append(top_left.View());
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, standby.View(), kRx + 6.0F, 72.0F,
+                    9.4F, ps2_white, true, {0U, 0U, 0U, 0U}, rw - 8.0F);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "- FIELD BRIEFING STANDBY",
+                    kRx + 6.0F, 94.0F, 8.8F, ps2_silver, true, {0U, 0U, 0U, 0U}, rw - 8.0F);
+                if (!data.graphics_preset_label.empty())
+                {
+                    StackText prof;
+                    prof.Append("- DISPLAY PROFILE: ");
+                    prof.Append(data.graphics_preset_label);
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, prof.View(), kRx + 6.0F, 116.0F,
+                        8.5F, ps2_muted, true, {0U, 0U, 0U, 0U}, rw - 8.0F);
+                }
+            }
+
+            // Section B: PARAMETERS
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "PARAMETERS", kRx, 174.0F, 10.0F,
+                ps2_ice, true, {0U, 0U, 0U, 0U}, rw);
+            DrawLineAa(s, kRx, 188.5F, rx_end, 188.5F, 0.9F, ps2_hairline);
+
+            const float val_x = kRx + 106.0F;
+            const float val_w = std::max(80.0F, rx_end - val_x);
+
+            if (d.available)
+            {
+                // Row 1: Weapon + Ammo
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "WEAPON:", kRx + 8.0F, 198.0F, 8.6F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                StackText ammo_txt;
+                ammo_txt.Append("AMMO ");
+                ammo_txt.AppendU32(d.ammo_in_magazine);
+                ammo_txt.AppendChar('/');
+                ammo_txt.AppendU32(d.ammo_reserve);
+                const float ammo_w = std::min(110.0F, measure_txt(ammo_txt.View(), 8.6F));
+                const float ammo_x = std::max(val_x + 90.0F, rx_end - ammo_w);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ammo_txt.View(), ammo_x, 198.0F, 8.6F,
+                    d.ammo_in_magazine == 0U ? Rgba8{236U, 58U, 58U, 255U} : ps2_gold,
+                    true, {0U, 0U, 0U, 0U}, rx_end - ammo_x);
+
+                StackText wpn_txt;
+                wpn_txt.Append(d.active_slot_label.empty()
+                                   ? std::string_view{"PRIMARY"}
+                                   : std::string_view{d.active_slot_label});
+                wpn_txt.Append(" // ");
+                wpn_txt.Append(d.weapon_class_label.empty()
+                                   ? std::string_view{"STANDARD"}
+                                   : std::string_view{d.weapon_class_label});
+                if (d.weapon_curve_from_gun)
+                    wpn_txt.Append(" [GUN]");
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, wpn_txt.View(), val_x, 198.0F, 8.6F,
+                    ps2_white, true, {0U, 0U, 0U, 0U}, std::max(60.0F, ammo_x - val_x - 8.0F));
+
+                // Row 2: Ballistics (RPM / DMG / RNG)
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "BALLISTICS:", kRx + 8.0F, 219.0F, 8.6F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                StackText bal_txt;
+                bal_txt.Append("RPM ");
+                if (d.weapon_rpm > 0U) bal_txt.AppendU32(d.weapon_rpm); else bal_txt.Append("--");
+                bal_txt.Append("   DMG ");
+                if (d.weapon_damage > 0U) bal_txt.AppendU32(d.weapon_damage); else bal_txt.Append("--");
+                bal_txt.Append("   RNG ");
+                if (d.weapon_range_m > 0U)
+                {
+                    bal_txt.AppendU32(d.weapon_range_m);
+                    bal_txt.AppendChar('M');
+                }
+                else
+                {
+                    bal_txt.Append("--");
+                }
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, bal_txt.View(), val_x, 219.0F, 8.6F,
+                    ps2_silver, true, {0U, 0U, 0U, 0U}, val_w);
+
+                // Row 3: Accuracy + Neutralized
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "ACCURACY:", kRx + 8.0F, 240.0F, 8.6F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                StackText combat_txt;
+                if (d.shots_fired == 0U)
+                {
+                    combat_txt.Append("--% (0/0)");
+                }
+                else
+                {
+                    const std::uint64_t f64 = d.shots_fired;
+                    const std::uint64_t h64 = d.shots_hit;
+                    const std::uint64_t p64 = (h64 * 100ULL + f64 / 2ULL) / f64;
+                    const std::uint32_t pct = p64 > 100ULL ? 100U : static_cast<std::uint32_t>(p64);
+                    combat_txt.AppendU32(pct);
+                    combat_txt.Append("% (");
+                    combat_txt.AppendU32(d.shots_hit);
+                    combat_txt.AppendChar('/');
+                    combat_txt.AppendU32(d.shots_fired);
+                    combat_txt.AppendChar(')');
+                }
+                combat_txt.Append("   HOSTILES ");
+                combat_txt.AppendU32(d.npcs_neutralized);
+                combat_txt.AppendChar('/');
+                combat_txt.AppendU32(d.npcs_total);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, combat_txt.View(), val_x, 240.0F, 8.6F,
+                    ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
+
+                // Row 4: Vitals (Armor + Life inline sleek metallic-framed gauges)
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "VITALS:", kRx + 8.0F, 264.0F, 8.6F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                const std::uint32_t armor_pct = std::min(d.armor_percent, 100U);
+                const std::uint32_t health_pct = std::min(d.health_percent, 100U);
+                const float half_w = std::max(72.0F, (val_w - 14.0F) * 0.5F);
+                {
+                    StackText albl;
+                    albl.Append("ARMOR ");
+                    albl.AppendU32(armor_pct);
+                    albl.AppendChar('%');
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, albl.View(), val_x, 261.0F, 8.0F,
+                        ps2_ice, true, {0U, 0U, 0U, 0U}, half_w);
+                    FillRoundedRectAa(s, val_x, 272.5F, half_w, 6.0F, 1.0F,
+                        Rgba8{6U, 13U, 24U, 224U}, Rgba8{152U, 176U, 198U, 215U}, 0.9F);
+                    if (armor_pct > 0U)
+                    {
+                        FillRoundedRectAa(s, val_x + 1.5F, 274.0F,
+                            (half_w - 3.0F) * (static_cast<float>(armor_pct) / 100.0F),
+                            3.0F, 0.5F, ps2_armor);
+                    }
+                }
+                {
+                    const float lx = val_x + half_w + 14.0F;
+                    StackText hlbl;
+                    hlbl.Append("LIFE ");
+                    hlbl.AppendU32(health_pct);
+                    hlbl.AppendChar('%');
+                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, hlbl.View(), lx, 261.0F, 8.0F,
+                        ps2_white, true, {0U, 0U, 0U, 0U}, half_w);
+                    FillRoundedRectAa(s, lx, 272.5F, half_w, 6.0F, 1.0F,
+                        Rgba8{6U, 13U, 24U, 224U}, Rgba8{152U, 176U, 198U, 215U}, 0.9F);
+                    if (health_pct > 0U)
+                    {
+                        FillRoundedRectAa(s, lx + 1.5F, 274.0F,
+                            (half_w - 3.0F) * (static_cast<float>(health_pct) / 100.0F),
+                            3.0F, 0.5F, ps2_life);
+                    }
+                }
+
+                // Row 5: Operative variants (safe clamping)
+                const std::uint32_t var_count = std::max<std::uint32_t>(1U, d.agent_variant_count);
+                const std::uint32_t body_var =
+                    std::clamp<std::uint32_t>(d.agent_body_variant, 1U, var_count);
+                const std::uint32_t head_var =
+                    std::clamp<std::uint32_t>(d.agent_head_variant, 1U, var_count);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "OPERATIVE:", kRx + 8.0F, 293.0F, 8.6F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                StackText op_txt;
+                op_txt.Append("BODY ");
+                op_txt.AppendU32(body_var);
+                op_txt.AppendChar('/');
+                op_txt.AppendU32(var_count);
+                op_txt.Append("   HEAD ");
+                op_txt.AppendU32(head_var);
+                op_txt.AppendChar('/');
+                op_txt.AppendU32(var_count);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, op_txt.View(), val_x, 293.0F, 8.6F,
+                    ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
+
+                // Row 6: Squad Link
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "SQUAD LINK:", kRx + 8.0F, 314.0F, 8.6F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                const bool coop_active = d.coop_is_host || d.coop_peer_count > 0U;
+                StackText coop_txt;
+                if (!coop_active)
+                {
+                    coop_txt.Append("SOLO");
+                }
+                else if (d.coop_is_host)
+                {
+                    coop_txt.Append("CO-OP HOST +");
+                    coop_txt.AppendU32(d.coop_peer_count);
+                }
+                else
+                {
+                    coop_txt.Append("CO-OP PEER +");
+                    coop_txt.AppendU32(d.coop_peer_count);
+                }
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, coop_txt.View(), val_x, 314.0F, 8.6F,
+                    coop_active ? ps2_ice : ps2_silver, true, {0U, 0U, 0U, 0U}, val_w);
+            }
+            else
+            {
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "OPERATIVE:", kRx + 8.0F, 200.0F, 8.8F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "FIELD DEPLOYED", val_x, 200.0F, 8.8F,
+                    ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "SQUAD LINK:", kRx + 8.0F, 222.0F, 8.8F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "SOLO", val_x, 222.0F, 8.8F,
+                    ps2_silver, true, {0U, 0U, 0U, 0U}, val_w);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "TERMINAL:", kRx + 8.0F, 244.0F, 8.8F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "IPCA PDA ONLINE", val_x, 244.0F, 8.8F,
+                    ps2_ice, true, {0U, 0U, 0U, 0U}, val_w);
+            }
+
+            // Bottom summary strip inside right pane at y=378 (manual_n17.jpg).
+            DrawLineAa(s, kRx, 369.0F, rx_end, 369.0F, 0.9F, ps2_hairline);
+            StackText summary;
+            summary.Append("COMPLETED: ");
+            summary.AppendU32(d.available ? d.objectives_completed : 0U);
+            summary.Append(" / ");
+            summary.AppendU32(d.available ? d.objectives_total : 0U);
+            summary.Append("    TIME: ");
+            const std::uint64_t total_sec = d.available ? (d.elapsed_ms / 1000ULL) : 0ULL;
+            const std::uint64_t mins = total_sec / 60ULL;
+            const std::uint32_t secs = static_cast<std::uint32_t>(total_sec % 60ULL);
+            if (mins < 100ULL)
+                summary.AppendTwoDigits(static_cast<std::uint32_t>(mins));
+            else
+                summary.AppendU32(mins > 9999ULL ? 9999U : static_cast<std::uint32_t>(mins));
+            summary.AppendChar(':');
+            summary.AppendTwoDigits(secs);
+            summary.Append("    SOLO PAR: 12:00");
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, summary.View(), kRx, 377.0F, 8.6F,
+                ps2_white, true, {0U, 0U, 0U, 0U}, rw);
+        }
+
+        // 4. Bottom PDA footer bar keeping [TAB] UI: VANILLA / UI: CUSTOM cleanly inside [370..606) x [398..426).
+        if (height >= 428U)
+        {
+            if (fw > 28.0F)
+                vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, fw - 14.0F, 395.0F);
+
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+                "[UP/DN] SELECT   [ENTER] CONFIRM   [P/ESC] RESUME",
+                22.0F, 408.0F, 8.4F, ps2_silver, true, {0U, 0U, 0U, 0U}, 340.0F);
+
+            // Right-side [TAB] UI style indicator strictly inside [370..606) x [398..426).
+            const std::string_view tab_txt =
+                data.vanilla_style ? "[TAB] UI: VANILLA" : "[TAB] UI: CUSTOM";
+            const float tab_w = std::min(198.0F, measure_txt(tab_txt, 8.8F));
+            const float pill_w = std::min(220.0F, tab_w + 18.0F);
+            const float pill_x = std::clamp(604.0F - pill_w, 372.0F, 604.0F - pill_w);
+            FillRoundedRectAa(s, pill_x, 403.5F, pill_w, 17.5F, 1.5F,
+                Rgba8{12U, 34U, 56U, 224U}, Rgba8{104U, 188U, 244U, 232U}, 1.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, tab_txt,
+                pill_x + 9.0F, 407.8F, 8.8F, ps2_gold, false, {0U, 0U, 0U, 0U}, pill_w - 16.0F);
+        }
+        return;
     }
-    return next_x;
+
+    // MissionSelect mode in authentic 2004 PS2 IPCA PDA style.
+    StackText ms_title;
+    ms_title.Append("MISSION SELECT (");
+    ms_title.AppendU32(static_cast<std::uint32_t>(data.missions.size()));
+    ms_title.AppendChar(')');
+    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ms_title.View(), 20.0F, 13.5F, 11.5F,
+        ps2_white, true, ps2_glow, std::max(100.0F, fw * 0.50F));
+
+    StackText ms_right;
+    ms_right.Append("ACTIVE: ");
+    ms_right.Append(data.active_level_code.empty()
+                        ? std::string_view{"NONE"}
+                        : std::string_view{data.active_level_code});
+    const float mr_max_w = std::max(80.0F, fw * 0.44F);
+    const float mr_w = std::min(mr_max_w, measure_txt(ms_right.View(), 8.8F));
+    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ms_right.View(),
+        std::max(20.0F, fw - 20.0F - mr_w), 16.0F, 8.8F, ps2_ice, true, {0U, 0U, 0U, 0U}, mr_max_w);
+
+    if (fw > 28.0F && fh > 42.0F)
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, fw - 14.0F, 37.0F);
+
+    const float list_x = 30.0F;
+    const float list_w = fw > 68.0F ? (fw - 68.0F) : fw;
+    if (data.missions.empty())
+    {
+        const float nw = std::min(list_w, measure_txt("NO MISSIONS AVAILABLE", 12.0F));
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "NO MISSIONS AVAILABLE",
+            (fw - nw) * 0.5F, 198.0F, 12.0F, ps2_muted, true, {0U, 0U, 0U, 0U}, list_w);
+    }
+    else
+    {
+        const std::size_t total = data.missions.size();
+        const std::size_t selected = std::min(data.selected_mission_index, total - 1U);
+        const bool needs_scroll = total > kVisibleMissionRows;
+        std::size_t window_start = 0U;
+        if (needs_scroll)
+        {
+            const std::size_t half = kVisibleMissionRows / 2U;
+            const std::size_t max_start = total - kVisibleMissionRows;
+            window_start = selected > half ? std::min(selected - half, max_start) : 0U;
+        }
+        const std::size_t visible = std::min(kVisibleMissionRows, total - window_start);
+        const float row_w = needs_scroll && list_w > 18.0F ? (list_w - 14.0F) : list_w;
+
+        for (std::size_t row = 0U; row < visible; ++row)
+        {
+            const std::size_t idx = window_start + row;
+            const PcPauseMissionEntry& entry = data.missions[idx];
+            const bool is_selected = (idx == selected);
+            const bool is_active =
+                !data.active_level_code.empty() && entry.code == data.active_level_code;
+            const float row_y = 54.0F + static_cast<float>(row) * 33.0F;
+            const float text_h = is_selected ? 10.8F : 10.0F;
+
+            StackText line;
+            line.AppendTwoDigits(static_cast<std::uint32_t>(idx + 1U));
+            line.Append(". ");
+            const std::string_view code_sv =
+                entry.code.empty() ? std::string_view{"LEVEL"} : std::string_view{entry.code};
+            const std::string_view loc_sv = MissionLocationLabel(code_sv);
+            line.Append(loc_sv.empty() ? code_sv : loc_sv);
+
+            StackText tag;
+            if (is_active)
+                tag.Append("[ACTIVE] ");
+            if (entry.completed)
+            {
+                if (entry.best_time_ms > 0U)
+                {
+                    const std::uint32_t total_sec = entry.best_time_ms / 1000U;
+                    tag.Append("[DONE ");
+                    tag.AppendTwoDigits(total_sec / 60U);
+                    tag.AppendChar(':');
+                    tag.AppendTwoDigits(total_sec % 60U);
+                    tag.AppendChar(']');
+                }
+                else
+                {
+                    tag.Append("[DONE]");
+                }
+            }
+            else if (!is_active)
+            {
+                tag.Append("[OPEN]");
+            }
+
+            if (is_selected)
+            {
+                vanilla_fnt_detail::DrawPs2SelectionBrackets(
+                    s, list_x + 4.0F, row_y, std::max(80.0F, row_w - 8.0F), text_h);
+            }
+            else
+            {
+                DrawLineAa(s, list_x, row_y + 21.0F, list_x + row_w, row_y + 21.0F, 0.7F,
+                    Rgba8{72U, 114U, 152U, 52U});
+            }
+
+            const Rgba8 main_col = is_selected
+                ? Rgba8{248U, 252U, 255U, 255U}
+                : (is_active ? ps2_ice : (entry.completed ? ps2_green : ps2_silver));
+            const Rgba8 tag_col = is_selected
+                ? ps2_gold
+                : (is_active ? ps2_gold : (entry.completed ? ps2_green : ps2_muted));
+            const float tag_w = std::min(165.0F, measure_txt(tag.View(), 9.0F));
+            const float tag_x = std::max(list_x + 140.0F, list_x + row_w - 8.0F - tag_w);
+
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, line.View(), list_x + 10.0F, row_y,
+                text_h, main_col, true, is_selected ? ps2_glow : Rgba8{0U, 0U, 0U, 0U},
+                std::max(60.0F, tag_x - (list_x + 18.0F)));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, tag.View(), tag_x, row_y + 0.8F,
+                9.0F, tag_col, true, {0U, 0U, 0U, 0U}, tag_w + 4.0F);
+        }
+
+        if (needs_scroll && width > 40U)
+        {
+            const float track_x = list_x + row_w + 8.0F;
+            constexpr float kTrackY = 52.0F;
+            constexpr float kTrackH = 326.0F;
+            FillRoundedRectAa(s, track_x, kTrackY, 5.0F, kTrackH, 1.5F,
+                Rgba8{6U, 15U, 28U, 210U}, Rgba8{120U, 158U, 192U, 180U}, 0.9F);
+            const float thumb_h = std::max(24.0F,
+                kTrackH * static_cast<float>(kVisibleMissionRows) / static_cast<float>(total));
+            const std::size_t max_start = total - kVisibleMissionRows;
+            const float thumb_travel = std::max(0.0F, kTrackH - thumb_h);
+            const float thumb_y = kTrackY +
+                thumb_travel * (static_cast<float>(window_start) / static_cast<float>(max_start));
+            FillRoundedRectAa(s, track_x + 1.0F, thumb_y, 3.0F, thumb_h, 1.0F, ps2_ice);
+        }
+    }
+
+    if (height >= 428U)
+    {
+        if (fw > 28.0F)
+            vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, fw - 14.0F, 395.0F);
+        const std::string_view prompt = "[UP/DN] SELECT    [ENTER] DEPLOY    [ESC] BACK";
+        const float pw = std::min(std::max(120.0F, fw - 40.0F), measure_txt(prompt, 8.8F));
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, prompt,
+            (fw - pw) * 0.5F, 408.5F, 8.8F, ps2_ice, true, {0U, 0U, 0U, 0U},
+            std::max(120.0F, fw - 40.0F));
+    }
 }
 
 inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
@@ -269,79 +817,58 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
     const bool vanilla_mode = false,
     const VanillaBitmapFontView& vanilla_font = {}) noexcept
 {
+    (void)vanilla_mode;
+    (void)vanilla_font;
     using namespace ipca_ui;
     const IpcaPalette p = IpcaPalette::Make(high_contrast);
-    const Rgba8 ps2_cobalt{34U, 106U, 236U, 255U};
-    const Rgba8 ps2_cobalt_bright{72U, 148U, 255U, 255U};
-    const Rgba8 ps2_gold{255U, 217U, 51U, 255U};
-    const Rgba8 ps2_white{240U, 246U, 255U, 255U};
-    const Rgba8 ps2_muted{154U, 186U, 230U, 255U};
 
     const Rgba8 dossier_bg = high_contrast
         ? Rgba8{0U, 0U, 0U, 250U}
-        : (vanilla_mode ? Rgba8{6U, 14U, 36U, 228U} : Rgba8{10U, 21U, 38U, 224U});
+        : Rgba8{10U, 21U, 38U, 224U};
     const Rgba8 tile_bg = high_contrast
         ? Rgba8{12U, 12U, 12U, 250U}
-        : (vanilla_mode ? Rgba8{9U, 21U, 52U, 216U} : Rgba8{14U, 29U, 50U, 212U});
+        : Rgba8{14U, 29U, 50U, 212U};
     const Rgba8 track_col = high_contrast
         ? Rgba8{20U, 20U, 20U, 240U}
-        : (vanilla_mode ? Rgba8{5U, 11U, 28U, 220U} : Rgba8{8U, 17U, 31U, 215U});
-    const Rgba8 accent_line = vanilla_mode ? ps2_cobalt_bright : p.electric_blue;
-    const Rgba8 border_col = vanilla_mode ? ps2_cobalt : p.border;
+        : Rgba8{8U, 17U, 31U, 215U};
+    const Rgba8 accent_line = p.electric_blue;
+    const Rgba8 border_col = p.border;
     const Rgba8 div_col = high_contrast ? WithAlpha(p.border, 190U) : WithAlpha(border_col, 145U);
-    const Rgba8 eyebrow_col = high_contrast ? p.gold : (vanilla_mode ? ps2_muted : p.muted);
-    const Rgba8 primary_ink = vanilla_mode ? ps2_white : p.ink;
-    const Rgba8 gold_col = vanilla_mode ? ps2_gold : p.gold;
-    const Rgba8 accent_fg = vanilla_mode ? ps2_cobalt_bright : p.cyan_bright;
-    const Rgba8 armor_col = vanilla_mode ? Rgba8{36U, 118U, 224U, 255U} : p.armor_blue;
-    const Rgba8 health_col = vanilla_mode ? Rgba8{204U, 36U, 32U, 255U} : p.health_crimson;
+    const Rgba8 eyebrow_col = high_contrast ? p.gold : p.muted;
+    const Rgba8 primary_ink = p.ink;
+    const Rgba8 gold_col = p.gold;
+    const Rgba8 accent_fg = p.cyan_bright;
+    const Rgba8 armor_col = p.armor_blue;
+    const Rgba8 health_col = p.health_crimson;
 
-    if (vanilla_mode)
-    {
-        FillRoundedRectAa(s, dx, dy, dw, dh, 2.0F, dossier_bg, WithAlpha(ps2_cobalt, 210U), 1.2F);
-        vanilla_fnt_detail::DrawPs2CobaltMatrixGrid(s, static_cast<int>(dx + 2.0F),
-            static_cast<int>(dy + 2.0F), static_cast<int>(dw - 4.0F), static_cast<int>(dh - 4.0F), 16);
-        vanilla_fnt_detail::DrawPs2CobaltRule(s, dx + 2.0F, dx + dw - 2.0F, dy + 1.5F, 1.4F, 2.0F);
-        vanilla_fnt_detail::DrawPs2CobaltRule(s, dx + 2.0F, dx + dw - 2.0F, dy + dh - 1.5F, 1.4F, 2.0F);
-    }
-    else
-    {
-        FillRoundedRectAa(s, dx, dy, dw, dh, 4.0F, dossier_bg, WithAlpha(p.electric_blue, 190U), 1.2F);
-        DrawIpcaScanlines(s, static_cast<int>(dx + 2.0F), static_cast<int>(dy + 2.0F),
-            static_cast<int>(dw - 4.0F), static_cast<int>(dh - 4.0F), high_contrast, 3, 14U);
-        DrawIpcaCornerBrackets(s, dx + 2.0F, dy + 2.0F, dw - 4.0F, dh - 4.0F, 10.0F,
-            p.cyan_bright, WithAlpha(p.electric_glow, 110U), 1.6F, 1.8F);
-    }
+    FillRoundedRectAa(s, dx, dy, dw, dh, 4.0F, dossier_bg, WithAlpha(p.electric_blue, 190U), 1.2F);
+    DrawIpcaScanlines(s, static_cast<int>(dx + 2.0F), static_cast<int>(dy + 2.0F),
+        static_cast<int>(dw - 4.0F), static_cast<int>(dh - 4.0F), high_contrast, 3, 14U);
+    DrawIpcaCornerBrackets(s, dx + 2.0F, dy + 2.0F, dw - 4.0F, dh - 4.0F, 10.0F,
+        p.cyan_bright, WithAlpha(p.electric_glow, 110U), 1.6F, 1.8F);
 
     const float ix = dx + 14.0F;
     const float ir = dx + dw - 14.0F;
     const float iw = ir - ix;
 
     // Header strip inside dossier card.
-    const Rgba8 hdr_bg = high_contrast
-        ? Rgba8{20U, 20U, 0U, 255U}
-        : (vanilla_mode ? Rgba8{12U, 34U, 82U, 224U} : Rgba8{16U, 40U, 72U, 216U});
-    FillRoundedRectAa(s, dx + 4.0F, dy + 4.0F, dw - 8.0F, 20.0F, vanilla_mode ? 1.5F : 2.5F, hdr_bg);
-    if (!vanilla_mode)
-        DrawLineAa(s, dx + 9.0F, dy + 8.0F, dx + 9.0F, dy + 20.0F, 2.2F, p.cyan_bright);
-    DrawPauseUiText(s, "TACTICAL MISSION DOSSIER", ix + 2.0F, dy + 9.6F, 8.8F,
-        high_contrast ? p.gold : (vanilla_mode ? ps2_gold : p.cyan_bright),
-        iw - 54.0F, 0.14F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 6.2F);
+    const Rgba8 hdr_bg = high_contrast ? Rgba8{20U, 20U, 0U, 255U} : Rgba8{16U, 40U, 72U, 216U};
+    FillRoundedRectAa(s, dx + 4.0F, dy + 4.0F, dw - 8.0F, 20.0F, 2.5F, hdr_bg);
+    DrawLineAa(s, dx + 9.0F, dy + 8.0F, dx + 9.0F, dy + 20.0F, 2.2F, p.cyan_bright);
+    DrawIpcaTextFitted(s, "TACTICAL MISSION DOSSIER", ix + 2.0F, dy + 9.6F, 8.8F,
+        high_contrast ? p.gold : p.cyan_bright, iw - 54.0F, 0.14F, false, {0U, 0U, 0U, 0U}, 6.2F);
 
     // Live indicator on right edge of header strip.
-    const float live_w = MeasurePauseUiTextWidth("LIVE", 7.4F, 0.14F, vanilla_mode, vanilla_font);
+    const float live_w = MeasureIpcaTextWidth("LIVE", 7.4F, 0.14F);
     const float live_x = ir - live_w;
     DrawFilledCircleAa(s, live_x - 6.5F, dy + 14.0F, 2.4F, p.green_ok);
-    DrawPauseUiText(s, "LIVE", live_x, dy + 10.3F, 7.4F, p.green_ok,
-        std::max(24.0F, live_w + 2.0F), 0.14F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 6.0F);
-    if (vanilla_mode)
-        vanilla_fnt_detail::DrawPs2CobaltRule(s, ix, ir, dy + 26.0F, 1.1F, 1.8F);
-    else
-        DrawLineAa(s, ix, dy + 26.0F, ir, dy + 26.0F, 1.0F, WithAlpha(p.electric_blue, 150U));
+    DrawIpcaTextFitted(s, "LIVE", live_x, dy + 10.3F, 7.4F, p.green_ok,
+        std::max(24.0F, live_w + 2.0F), 0.14F, false, {0U, 0U, 0U, 0U}, 6.0F);
+    DrawLineAa(s, ix, dy + 26.0F, ir, dy + 26.0F, 1.0F, WithAlpha(p.electric_blue, 150U));
 
     // Section 1: MISSION STATUS (stage header, objective progress bar, BONUS badge).
-    DrawPauseUiText(s, "01 // MISSION STATUS", ix, dy + 32.0F, 7.2F, eyebrow_col,
-        iw - 120.0F, 0.14F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 5.8F);
+    DrawIpcaTextFitted(s, "01 // MISSION STATUS", ix, dy + 32.0F, 7.2F, eyebrow_col,
+        iw - 120.0F, 0.14F, false, {0U, 0U, 0U, 0U}, 5.8F);
     {
         StackText bonus_txt;
         Rgba8 bonus_fg = eyebrow_col;
@@ -350,16 +877,14 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
         if (dossier.bonus_total == 0U)
         {
             bonus_txt.Append("BONUS NONE");
-            bonus_fg = high_contrast ? p.muted : (vanilla_mode ? ps2_muted : p.dimmed);
+            bonus_fg = high_contrast ? p.muted : p.dimmed;
         }
         else if (dossier.bonus_completed >= dossier.bonus_total)
         {
             bonus_txt.Append("BONUS DONE");
-            bonus_fg = (high_contrast || vanilla_mode) ? gold_col : p.green_ok;
-            bonus_bg = high_contrast ? Rgba8{20U, 20U, 0U, 250U}
-                                     : (vanilla_mode ? Rgba8{14U, 42U, 78U, 230U}
-                                                     : Rgba8{14U, 50U, 40U, 224U});
-            bonus_bd = WithAlpha(vanilla_mode ? gold_col : p.green_ok, 220U);
+            bonus_fg = high_contrast ? gold_col : p.green_ok;
+            bonus_bg = high_contrast ? Rgba8{20U, 20U, 0U, 250U} : Rgba8{14U, 50U, 40U, 224U};
+            bonus_bd = WithAlpha(p.green_ok, 220U);
         }
         else
         {
@@ -368,18 +893,16 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
             bonus_txt.AppendChar('/');
             bonus_txt.AppendU32(dossier.bonus_total);
             bonus_fg = accent_fg;
-            bonus_bg = high_contrast ? Rgba8{20U, 20U, 0U, 250U}
-                                     : (vanilla_mode ? Rgba8{12U, 34U, 78U, 228U}
-                                                     : Rgba8{14U, 34U, 58U, 224U});
+            bonus_bg = high_contrast ? Rgba8{20U, 20U, 0U, 250U} : Rgba8{14U, 34U, 58U, 224U};
             bonus_bd = WithAlpha(accent_fg, 210U);
         }
-        const float bw = MeasurePauseUiTextWidth(bonus_txt.View(), 7.2F, 0.11F, vanilla_mode, vanilla_font);
+        const float bw = MeasureIpcaTextWidth(bonus_txt.View(), 7.2F, 0.11F);
         const float pill_w = std::min(118.0F, bw + 10.0F);
         const float pill_x = ir - pill_w;
         const float pill_y = dy + 29.5F;
         FillRoundedRectAa(s, pill_x, pill_y, pill_w, 14.0F, 2.5F, bonus_bg, bonus_bd, 1.0F);
-        DrawPauseUiText(s, bonus_txt.View(), pill_x + 5.0F, pill_y + 3.4F, 7.2F, bonus_fg,
-            pill_w - 10.0F, 0.11F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 5.6F);
+        DrawIpcaTextFitted(s, bonus_txt.View(), pill_x + 5.0F, pill_y + 3.4F, 7.2F, bonus_fg,
+            pill_w - 10.0F, 0.11F, false, {0U, 0U, 0U, 0U}, 5.6F);
     }
 
     {
@@ -401,8 +924,8 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
             stage_line.Append(": ");
             stage_line.Append(dossier.stage_label);
         }
-        DrawPauseUiText(s, stage_line.View(), ix, dy + 47.0F, 9.2F, gold_col, iw, 0.12F, true,
-            WithAlpha(accent_line, 60U), vanilla_mode, vanilla_font, 6.8F);
+        DrawIpcaTextFitted(s, stage_line.View(), ix, dy + 47.0F, 9.2F, gold_col, iw, 0.12F, true,
+            WithAlpha(accent_line, 60U), 6.8F);
     }
 
     {
@@ -411,7 +934,7 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
         obj_txt.AppendU32(dossier.objectives_completed);
         obj_txt.AppendChar('/');
         obj_txt.AppendU32(dossier.objectives_total);
-        const float obj_w = MeasurePauseUiTextWidth(obj_txt.View(), 8.2F, 0.12F, vanilla_mode, vanilla_font);
+        const float obj_w = MeasureIpcaTextWidth(obj_txt.View(), 8.2F, 0.12F);
         const float reserved_obj_w = std::max(54.0F, obj_w);
         const float bar_w = std::max(40.0F, iw - reserved_obj_w - 10.0F);
         const float bar_y = dy + 64.0F;
@@ -430,15 +953,15 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
             FillRoundedRectAa(s, ix + 1.5F, bar_y + 1.5F, inner_w, 6.0F, 1.5F,
                 obj_done ? p.green_ok : accent_fg);
         }
-        DrawPauseUiText(s, obj_txt.View(), ir - obj_w, bar_y + 0.5F, 8.2F,
+        DrawIpcaTextFitted(s, obj_txt.View(), ir - obj_w, bar_y + 0.5F, 8.2F,
             obj_done ? p.green_ok : primary_ink, reserved_obj_w + 2.0F, 0.12F, false,
-            {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 6.0F);
+            {0U, 0U, 0U, 0U}, 6.0F);
     }
     DrawLineAa(s, ix, dy + 80.0F, ir, dy + 80.0F, 1.0F, div_col);
 
     // Section 2: COMBAT TELEMETRY (Accuracy, Neutralized, Elapsed, mini Armor + Health bars).
-    DrawPauseUiText(s, "02 // COMBAT TELEMETRY", ix, dy + 86.0F, 7.2F, eyebrow_col,
-        iw, 0.14F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 5.8F);
+    DrawIpcaTextFitted(s, "02 // COMBAT TELEMETRY", ix, dy + 86.0F, 7.2F, eyebrow_col,
+        iw, 0.14F, false, {0U, 0U, 0U, 0U}, 5.8F);
     {
         const float card_y = dy + 98.0F;
         constexpr float kCardH = 28.0F;
@@ -452,9 +975,8 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
 
         // Card 0: Accuracy
         FillRoundedRectAa(s, x0, card_y, kW0, kCardH, 3.0F, tile_bg, WithAlpha(border_col, 150U), 1.0F);
-        DrawPauseUiText(s, "ACCURACY", x0 + 6.0F, card_y + 3.5F, 6.5F,
-            vanilla_mode ? ps2_muted : p.muted, kW0 - 12.0F, 0.12F, false, {0U, 0U, 0U, 0U},
-            vanilla_mode, vanilla_font, 5.5F);
+        DrawIpcaTextFitted(s, "ACCURACY", x0 + 6.0F, card_y + 3.5F, 6.5F, p.muted,
+            kW0 - 12.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 5.5F);
         StackText acc_txt;
         if (dossier.shots_fired == 0U)
         {
@@ -473,26 +995,24 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
             acc_txt.AppendU32(dossier.shots_fired);
             acc_txt.AppendChar(')');
         }
-        DrawPauseUiText(s, acc_txt.View(), x0 + 6.0F, card_y + 14.5F, 8.4F, accent_fg,
-            kW0 - 12.0F, 0.10F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 6.2F);
+        DrawIpcaTextFitted(s, acc_txt.View(), x0 + 6.0F, card_y + 14.5F, 8.4F, accent_fg,
+            kW0 - 12.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 6.2F);
 
         // Card 1: Neutralized
         FillRoundedRectAa(s, x1, card_y, kW1, kCardH, 3.0F, tile_bg, WithAlpha(border_col, 150U), 1.0F);
-        DrawPauseUiText(s, "NEUTRALIZED", x1 + 6.0F, card_y + 3.5F, 6.5F,
-            vanilla_mode ? ps2_muted : p.muted, kW1 - 12.0F, 0.10F, false, {0U, 0U, 0U, 0U},
-            vanilla_mode, vanilla_font, 5.8F);
+        DrawIpcaTextFitted(s, "NEUTRALIZED", x1 + 6.0F, card_y + 3.5F, 6.5F, p.muted,
+            kW1 - 12.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 5.8F);
         StackText neut_txt;
         neut_txt.AppendU32(dossier.npcs_neutralized);
         neut_txt.AppendChar('/');
         neut_txt.AppendU32(dossier.npcs_total);
-        DrawPauseUiText(s, neut_txt.View(), x1 + 6.0F, card_y + 14.5F, 8.8F, gold_col,
-            kW1 - 12.0F, 0.10F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 6.2F);
+        DrawIpcaTextFitted(s, neut_txt.View(), x1 + 6.0F, card_y + 14.5F, 8.8F, gold_col,
+            kW1 - 12.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 6.2F);
 
         // Card 2: Elapsed MM:SS
         FillRoundedRectAa(s, x2, card_y, kW2, kCardH, 3.0F, tile_bg, WithAlpha(border_col, 150U), 1.0F);
-        DrawPauseUiText(s, "ELAPSED", x2 + 6.0F, card_y + 3.5F, 6.5F,
-            vanilla_mode ? ps2_muted : p.muted, kW2 - 12.0F, 0.12F, false, {0U, 0U, 0U, 0U},
-            vanilla_mode, vanilla_font, 5.5F);
+        DrawIpcaTextFitted(s, "ELAPSED", x2 + 6.0F, card_y + 3.5F, 6.5F, p.muted,
+            kW2 - 12.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 5.5F);
         StackText time_txt;
         const std::uint64_t total_sec = dossier.elapsed_ms / 1000ULL;
         const std::uint64_t mins = total_sec / 60ULL;
@@ -508,8 +1028,8 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
         }
         time_txt.AppendChar(':');
         time_txt.AppendTwoDigits(secs);
-        DrawPauseUiText(s, time_txt.View(), x2 + 6.0F, card_y + 14.5F, 8.8F, primary_ink,
-            kW2 - 12.0F, 0.10F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 6.2F);
+        DrawIpcaTextFitted(s, time_txt.View(), x2 + 6.0F, card_y + 14.5F, 8.8F, primary_ink,
+            kW2 - 12.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 6.2F);
     }
 
     // Mini Blue Armor + Crimson Health bars with percentages.
@@ -528,43 +1048,41 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
         StackText armor_val;
         armor_val.AppendU32(armor_pct);
         armor_val.AppendChar('%');
-        const float av_w = MeasurePauseUiTextWidth(armor_val.View(), 7.2F, 0.10F, vanilla_mode, vanilla_font);
-        DrawPauseUiText(s, "ARMOR", ax, lbl_y, 7.0F, armor_col, col_w - av_w - 6.0F, 0.12F, false,
-            {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 5.8F);
-        DrawPauseUiText(s, armor_val.View(), ax + col_w - av_w, lbl_y, 7.2F, primary_ink,
-            av_w + 2.0F, 0.10F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 5.8F);
+        const float av_w = MeasureIpcaTextWidth(armor_val.View(), 7.2F, 0.10F);
+        DrawIpcaTextFitted(s, "ARMOR", ax, lbl_y, 7.0F, armor_col, col_w - av_w - 6.0F, 0.12F, false,
+            {0U, 0U, 0U, 0U}, 5.8F);
+        DrawIpcaTextFitted(s, armor_val.View(), ax + col_w - av_w, lbl_y, 7.2F, primary_ink,
+            av_w + 2.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 5.8F);
         DrawAngledParallelogramBarAa(s, ax, bar_y, col_w - 8.0F, 9.0F, 5.0F, armor_frac,
             armor_col, track_col, WithAlpha(accent_line, 195U));
 
         StackText health_val;
         health_val.AppendU32(health_pct);
         health_val.AppendChar('%');
-        const float hv_w = MeasurePauseUiTextWidth(health_val.View(), 7.2F, 0.10F, vanilla_mode, vanilla_font);
-        DrawPauseUiText(s, "HEALTH", hx, lbl_y, 7.0F, health_col, col_w - hv_w - 6.0F, 0.12F, false,
-            {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 5.8F);
-        DrawPauseUiText(s, health_val.View(), hx + col_w - hv_w, lbl_y, 7.2F, primary_ink,
-            hv_w + 2.0F, 0.10F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 5.8F);
+        const float hv_w = MeasureIpcaTextWidth(health_val.View(), 7.2F, 0.10F);
+        DrawIpcaTextFitted(s, "HEALTH", hx, lbl_y, 7.0F, health_col, col_w - hv_w - 6.0F, 0.12F, false,
+            {0U, 0U, 0U, 0U}, 5.8F);
+        DrawIpcaTextFitted(s, health_val.View(), hx + col_w - hv_w, lbl_y, 7.2F, primary_ink,
+            hv_w + 2.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 5.8F);
         DrawAngledParallelogramBarAa(s, hx, bar_y, col_w - 8.0F, 9.0F, 5.0F, health_frac,
             health_col, track_col, WithAlpha(accent_line, 195U));
     }
     DrawLineAa(s, ix, dy + 160.0F, ir, dy + 160.0F, 1.0F, div_col);
 
     // Section 3: WEAPON PROFILE (<slot> // <class>, GUN badge, ammo, RPM / DMG / RNG).
-    DrawPauseUiText(s, "03 // WEAPON PROFILE", ix, dy + 166.0F, 7.2F, eyebrow_col,
-        iw - 46.0F, 0.14F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 5.8F);
+    DrawIpcaTextFitted(s, "03 // WEAPON PROFILE", ix, dy + 166.0F, 7.2F, eyebrow_col,
+        iw - 46.0F, 0.14F, false, {0U, 0U, 0U, 0U}, 5.8F);
     if (dossier.weapon_curve_from_gun)
     {
-        const float gw = MeasurePauseUiTextWidth("GUN", 7.2F, 0.14F, vanilla_mode, vanilla_font);
+        const float gw = MeasureIpcaTextWidth("GUN", 7.2F, 0.14F);
         const float pill_w = gw + 12.0F;
         const float pill_x = ir - pill_w;
         const float pill_y = dy + 164.5F;
         FillRoundedRectAa(s, pill_x, pill_y, pill_w, 14.0F, 2.5F,
-            high_contrast ? Rgba8{20U, 20U, 0U, 250U}
-                          : (vanilla_mode ? Rgba8{12U, 38U, 88U, 232U}
-                                          : Rgba8{14U, 46U, 72U, 228U}),
+            high_contrast ? Rgba8{20U, 20U, 0U, 250U} : Rgba8{14U, 46U, 72U, 228U},
             accent_fg, 1.0F);
-        DrawPauseUiText(s, "GUN", pill_x + 6.0F, pill_y + 3.4F, 7.2F, gold_col,
-            gw + 2.0F, 0.14F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 5.8F);
+        DrawIpcaTextFitted(s, "GUN", pill_x + 6.0F, pill_y + 3.4F, 7.2F, gold_col,
+            gw + 2.0F, 0.14F, false, {0U, 0U, 0U, 0U}, 5.8F);
     }
 
     {
@@ -573,13 +1091,13 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
         ammo_txt.AppendU32(dossier.ammo_in_magazine);
         ammo_txt.AppendChar('/');
         ammo_txt.AppendU32(dossier.ammo_reserve);
-        const float ammo_w = MeasurePauseUiTextWidth(ammo_txt.View(), 8.4F, 0.11F, vanilla_mode, vanilla_font);
+        const float ammo_w = MeasureIpcaTextWidth(ammo_txt.View(), 8.4F, 0.11F);
         const float ammo_x = std::max(ix + 100.0F, ir - ammo_w);
         const Rgba8 ammo_col = dossier.ammo_in_magazine == 0U
             ? p.danger_red
             : (dossier.ammo_in_magazine <= 3U ? p.amber_warn : gold_col);
-        DrawPauseUiText(s, ammo_txt.View(), ammo_x, dy + 183.0F, 8.4F, ammo_col,
-            ir - ammo_x, 0.11F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 6.6F);
+        DrawIpcaTextFitted(s, ammo_txt.View(), ammo_x, dy + 183.0F, 8.4F, ammo_col,
+            ir - ammo_x, 0.11F, false, {0U, 0U, 0U, 0U}, 6.6F);
 
         StackText wpn_txt;
         wpn_txt.Append(dossier.active_slot_label.empty()
@@ -590,8 +1108,8 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
                            ? std::string_view{"STANDARD"}
                            : std::string_view{dossier.weapon_class_label});
         const float wpn_max_w = std::max(60.0F, ammo_x - ix - 10.0F);
-        DrawPauseUiText(s, wpn_txt.View(), ix, dy + 183.0F, 8.6F, primary_ink, wpn_max_w, 0.12F,
-            false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 6.5F);
+        DrawIpcaTextFitted(s, wpn_txt.View(), ix, dy + 183.0F, 8.6F, primary_ink, wpn_max_w, 0.12F,
+            false, {0U, 0U, 0U, 0U}, 6.5F);
     }
 
     {
@@ -603,11 +1121,10 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
                                         const std::string_view value, const Rgba8 val_col) {
             FillRoundedRectAa(s, bx, box_y, kBoxW, kBoxH, 3.0F, tile_bg,
                 WithAlpha(border_col, 150U), 1.0F);
-            DrawPauseUiText(s, label, bx + 6.0F, box_y + 3.0F, 6.5F,
-                vanilla_mode ? ps2_muted : p.muted, kBoxW - 12.0F, 0.12F, false, {0U, 0U, 0U, 0U},
-                vanilla_mode, vanilla_font, 5.5F);
-            DrawPauseUiText(s, value, bx + 6.0F, box_y + 13.5F, 8.6F, val_col,
-                kBoxW - 12.0F, 0.10F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 6.2F);
+            DrawIpcaTextFitted(s, label, bx + 6.0F, box_y + 3.0F, 6.5F, p.muted,
+                kBoxW - 12.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 5.5F);
+            DrawIpcaTextFitted(s, value, bx + 6.0F, box_y + 13.5F, 8.6F, val_col,
+                kBoxW - 12.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 6.2F);
         };
 
         StackText rpm_txt;
@@ -639,8 +1156,8 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
     DrawLineAa(s, ix, dy + 232.0F, ir, dy + 232.0F, 1.0F, div_col);
 
     // Section 4: OPERATIVE (BODY X/12 // HEAD Y/12 + Co-Op LAN status pill).
-    DrawPauseUiText(s, "04 // OPERATIVE", ix, dy + 238.0F, 7.2F, eyebrow_col,
-        iw, 0.14F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 5.8F);
+    DrawIpcaTextFitted(s, "04 // OPERATIVE", ix, dy + 238.0F, 7.2F, eyebrow_col,
+        iw, 0.14F, false, {0U, 0U, 0U, 0U}, 5.8F);
     {
         const std::uint32_t var_count = std::max<std::uint32_t>(1U, dossier.agent_variant_count);
         const std::uint32_t body_var =
@@ -659,15 +1176,14 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
         op_txt.AppendU32(head_var);
         op_txt.AppendChar('/');
         op_txt.AppendU32(var_count);
-        DrawPauseUiText(s, op_txt.View(), ix + 8.0F, strip_y + 7.8F, 8.4F, primary_ink,
-            iw - 16.0F, 0.12F, false, {0U, 0U, 0U, 0U}, vanilla_mode, vanilla_font, 6.4F);
+        DrawIpcaTextFitted(s, op_txt.View(), ix + 8.0F, strip_y + 7.8F, 8.4F, primary_ink,
+            iw - 16.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 6.4F);
     }
 
     {
         const float pill_y = dy + 281.5F;
-        DrawPauseUiText(s, "SQUAD LINK", ix, pill_y + 5.5F, 7.4F,
-            vanilla_mode ? ps2_muted : p.muted, 80.0F, 0.12F, false, {0U, 0U, 0U, 0U},
-            vanilla_mode, vanilla_font, 5.8F);
+        DrawIpcaTextFitted(s, "SQUAD LINK", ix, pill_y + 5.5F, 7.4F, p.muted, 80.0F, 0.12F, false,
+            {0U, 0U, 0U, 0U}, 5.8F);
 
         const bool coop_active = dossier.coop_is_host || dossier.coop_peer_count > 0U;
         StackText coop_txt;
@@ -686,28 +1202,25 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
             coop_txt.AppendU32(dossier.coop_peer_count);
         }
 
-        const float cw = MeasurePauseUiTextWidth(coop_txt.View(), 8.0F, 0.12F, vanilla_mode, vanilla_font);
+        const float cw = MeasureIpcaTextWidth(coop_txt.View(), 8.0F, 0.12F);
         const float dot_pad = coop_active ? 10.0F : 0.0F;
         const float pill_w = std::min(iw - 84.0F, cw + 14.0F + dot_pad);
         const float pill_x = ir - pill_w;
         const Rgba8 pill_bg = coop_active
-            ? (high_contrast ? Rgba8{20U, 20U, 0U, 255U}
-                             : (vanilla_mode ? Rgba8{12U, 38U, 88U, 232U}
-                                             : Rgba8{12U, 46U, 66U, 232U}))
+            ? (high_contrast ? Rgba8{20U, 20U, 0U, 255U} : Rgba8{12U, 46U, 66U, 232U})
             : tile_bg;
         const Rgba8 pill_bd = coop_active ? accent_fg : WithAlpha(border_col, 175U);
         const Rgba8 pill_fg = coop_active
-            ? (high_contrast ? p.gold : (vanilla_mode ? gold_col : p.cyan_bright))
-            : (high_contrast ? p.ink : (vanilla_mode ? ps2_muted : p.muted));
+            ? (high_contrast ? p.gold : p.cyan_bright)
+            : (high_contrast ? p.ink : p.muted);
         FillRoundedRectAa(s, pill_x, pill_y, pill_w, 19.0F, 3.0F, pill_bg, pill_bd, 1.1F);
         if (coop_active)
         {
             const Rgba8 dot_col = dossier.coop_peer_count > 0U ? p.green_ok : accent_fg;
             DrawFilledCircleAa(s, pill_x + 8.5F, pill_y + 9.5F, 2.5F, dot_col);
         }
-        DrawPauseUiText(s, coop_txt.View(), pill_x + 7.0F + dot_pad, pill_y + 5.5F, 8.0F,
-            pill_fg, pill_w - 14.0F - dot_pad, 0.12F, false, {0U, 0U, 0U, 0U},
-            vanilla_mode, vanilla_font, 6.2F);
+        DrawIpcaTextFitted(s, coop_txt.View(), pill_x + 7.0F + dot_pad, pill_y + 5.5F, 8.0F,
+            pill_fg, pill_w - 14.0F - dot_pad, 0.12F, false, {0U, 0U, 0U, 0U}, 6.2F);
     }
 }
 } // namespace pc_pause_menu_detail
@@ -726,14 +1239,14 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
     if (!s.valid())
         return;
 
-    const IpcaPalette p = IpcaPalette::Make(data.high_contrast);
-    const bool vanilla_mode = data.vanilla_style && !data.high_contrast;
-    const Rgba8 ps2_cobalt{34U, 106U, 236U, 255U};
-    const Rgba8 ps2_cobalt_bright{72U, 148U, 255U, 255U};
-    const Rgba8 ps2_gold{255U, 217U, 51U, 255U};
-    const Rgba8 ps2_white{240U, 246U, 255U, 255U};
+    if (data.vanilla_style && !data.high_contrast)
+    {
+        pc_pause_menu_detail::DrawPs2VanillaPauseMenu(s, width, height, data);
+        return;
+    }
 
-    ClearSurface(s, vanilla_mode ? Rgba8{4U, 9U, 24U, 216U} : p.backdrop_glass);
+    const IpcaPalette p = IpcaPalette::Make(data.high_contrast);
+    ClearSurface(s, p.backdrop_glass);
 
     const float fw = static_cast<float>(width);
     const float fh = static_cast<float>(height);
@@ -741,20 +1254,8 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
 
     if (fw > 24.0F && fh > 24.0F)
     {
-        if (vanilla_mode)
-        {
-            FillRoundedRectAa(s, 12.0F, 12.0F, fw - 24.0F, fh - 24.0F, 2.0F,
-                Rgba8{6U, 14U, 34U, 224U}, WithAlpha(ps2_cobalt, 220U), 1.4F);
-            vanilla_fnt_detail::DrawPs2CobaltMatrixGrid(s, 14, 14,
-                static_cast<int>(fw - 28.0F), static_cast<int>(fh - 28.0F), 16);
-            vanilla_fnt_detail::DrawPs2CobaltRule(s, 14.0F, fw - 14.0F, 13.5F, 1.6F, 2.6F);
-            vanilla_fnt_detail::DrawPs2CobaltRule(s, 14.0F, fw - 14.0F, fh - 13.5F, 1.6F, 2.6F);
-        }
-        else
-        {
-            FillRoundedRectAa(s, 12.0F, 12.0F, fw - 24.0F, fh - 24.0F, 5.0F,
-                p.panel_glass, p.electric_blue, 1.5F);
-        }
+        FillRoundedRectAa(s, 12.0F, 12.0F, fw - 24.0F, fh - 24.0F, 5.0F,
+            p.panel_glass, p.electric_blue, 1.5F);
     }
 
     if (data.mode == PcPauseMenuMode::Main)
@@ -773,17 +1274,8 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
         }
         if (fw > 28.0F && fh > 66.0F)
         {
-            if (vanilla_mode)
-            {
-                pc_pause_menu_detail::DrawPs2VanillaHeaderBanner(
-                    s, 14.0F, 14.0F, fw - 28.0F, 50.0F, title.View(), subtitle.View(),
-                    data.vanilla_font);
-            }
-            else
-            {
-                DrawIpcaHeaderBanner(
-                    s, 14.0F, 14.0F, fw - 28.0F, 50.0F, title.View(), subtitle.View(), data.high_contrast);
-            }
+            DrawIpcaHeaderBanner(
+                s, 14.0F, 14.0F, fw - 28.0F, 50.0F, title.View(), subtitle.View(), data.high_contrast);
         }
 
         constexpr std::size_t kOptionCount = static_cast<std::size_t>(PcPauseMenuOption::Count);
@@ -800,26 +1292,7 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
             const bool is_disabled =
                 (opt == PcPauseMenuOption::Movies && !data.movies_available);
 
-            if (vanilla_mode)
-            {
-                if (is_selected)
-                {
-                    // Classic 2004 PS2 cobalt highlight band + glowing royal-blue horizontal rules (no cyan brackets).
-                    FillRoundedRectAa(s, 24.0F, row_y, menu_w, 34.0F, 1.5F,
-                        Rgba8{18U, 52U, 126U, 214U});
-                    vanilla_fnt_detail::DrawPs2CobaltRule(s, 24.0F, 24.0F + menu_w, row_y + 1.0F, 1.3F, 2.2F);
-                    vanilla_fnt_detail::DrawPs2CobaltRule(s, 24.0F, 24.0F + menu_w, row_y + 33.0F, 1.3F, 2.2F);
-                    const float dy_mid = row_y + 17.0F;
-                    DrawFilledTriangleAa(s, 30.0F, dy_mid - 3.5F, 35.0F, dy_mid, 30.0F, dy_mid + 3.5F, ps2_gold);
-                }
-                else
-                {
-                    FillRoundedRectAa(s, 24.0F, row_y, menu_w, 34.0F, 1.5F,
-                        Rgba8{8U, 19U, 46U, 174U},
-                        WithAlpha(is_disabled ? Rgba8{72U, 88U, 120U, 255U} : ps2_cobalt, 115U), 0.9F);
-                }
-            }
-            else if (is_selected)
+            if (is_selected)
             {
                 DrawIpcaSelectionBrackets(s, 24.0F, row_y, menu_w, 34.0F, data.high_contrast);
             }
@@ -834,72 +1307,37 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
             if (is_disabled)
                 line.Append(" [N/A]");
 
-            if (vanilla_mode)
+            const Rgba8 text_col = is_selected ? p.gold : (is_disabled ? p.dimmed : p.ink);
+            const Rgba8 glow_col = is_selected ? WithAlpha(p.electric_blue, 110U) : Rgba8{0U, 0U, 0U, 0U};
+            if (show_dossier)
             {
-                const Rgba8 text_col = is_selected
-                    ? ps2_gold
-                    : (is_disabled ? Rgba8{104U, 122U, 154U, 255U} : ps2_white);
-                const Rgba8 glow_col = is_selected ? Rgba8{48U, 126U, 255U, 95U} : Rgba8{0U, 0U, 0U, 0U};
-                const float text_x = show_dossier ? 40.0F : 42.0F;
-                const float text_h = show_dossier ? 10.0F : 13.0F;
-                const float text_y = row_y + (34.0F - text_h) * 0.5F;
-                pc_pause_menu_detail::DrawPauseUiText(s, line.View(), text_x, text_y, text_h,
-                    text_col, menu_w - (text_x - 24.0F) - 10.0F, 0.13F, true, glow_col,
-                    true, data.vanilla_font, 7.0F);
+                pc_pause_menu_detail::DrawIpcaTextFitted(s, line.View(), 38.0F, row_y + 12.0F,
+                    10.0F, text_col, menu_w - 28.0F, 0.12F, true, glow_col, 7.2F);
             }
             else
             {
-                const Rgba8 text_col = is_selected ? p.gold : (is_disabled ? p.dimmed : p.ink);
-                const Rgba8 glow_col = is_selected ? WithAlpha(p.electric_blue, 110U) : Rgba8{0U, 0U, 0U, 0U};
-                if (show_dossier)
-                {
-                    pc_pause_menu_detail::DrawIpcaTextFitted(s, line.View(), 38.0F, row_y + 12.0F,
-                        10.0F, text_col, menu_w - 28.0F, 0.12F, true, glow_col, 7.2F);
-                }
-                else
-                {
-                    DrawIpcaTextRgba8(s, line.View(), 42.0F, row_y + 10.0F, 13.0F, text_col, 0.16F, true,
-                        glow_col, content_w - 36.0F);
-                }
+                DrawIpcaTextRgba8(s, line.View(), 42.0F, row_y + 10.0F, 13.0F, text_col, 0.16F, true,
+                    glow_col, content_w - 36.0F);
             }
         }
 
         if (show_dossier)
         {
             pc_pause_menu_detail::DrawPauseMissionDossier(
-                s, 292.0F, 74.0F, 324.0F, 314.0F, data.dossier, data.high_contrast,
-                vanilla_mode, data.vanilla_font);
+                s, 292.0F, 74.0F, 324.0F, 314.0F, data.dossier, data.high_contrast);
         }
 
         if (height >= 428U)
         {
             const std::string_view ui_style_label =
                 data.vanilla_style ? "UI: VANILLA" : "UI: CUSTOM";
-            if (vanilla_mode)
-            {
-                FillRoundedRectAa(s, 24.0F, 398.0F, content_w, 28.0F, 1.5F,
-                    Rgba8{8U, 19U, 46U, 218U});
-                vanilla_fnt_detail::DrawPs2CobaltRule(s, 24.0F, 24.0F + content_w, 398.8F, 1.2F, 2.0F);
-                float kx = 34.0F;
-                kx = pc_pause_menu_detail::DrawPs2VanillaKeyLegendPill(
-                    s, kx, 404.5F, "UP/DN", "SELECT", data.vanilla_font);
-                kx = pc_pause_menu_detail::DrawPs2VanillaKeyLegendPill(
-                    s, kx, 404.5F, "ENTER", "CONFIRM", data.vanilla_font);
-                kx = pc_pause_menu_detail::DrawPs2VanillaKeyLegendPill(
-                    s, kx, 404.5F, "P/ESC", "RESUME", data.vanilla_font);
-                (void)pc_pause_menu_detail::DrawPs2VanillaKeyLegendPill(
-                    s, kx, 404.5F, "TAB", ui_style_label, data.vanilla_font, 606.0F);
-            }
-            else
-            {
-                FillRoundedRectAa(s, 24.0F, 398.0F, content_w, 28.0F, 3.0F, p.row_bg,
-                    WithAlpha(p.electric_blue, 175U), 1.0F);
-                float kx = 34.0F;
-                kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "UP/DN", "SELECT", data.high_contrast);
-                kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "ENTER", "CONFIRM", data.high_contrast);
-                kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "P/ESC", "RESUME", data.high_contrast);
-                (void)DrawIpcaKeyLegendPill(s, kx, 404.5F, "TAB", ui_style_label, data.high_contrast);
-            }
+            FillRoundedRectAa(s, 24.0F, 398.0F, content_w, 28.0F, 3.0F, p.row_bg,
+                WithAlpha(p.electric_blue, 175U), 1.0F);
+            float kx = 34.0F;
+            kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "UP/DN", "SELECT", data.high_contrast);
+            kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "ENTER", "CONFIRM", data.high_contrast);
+            kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "P/ESC", "RESUME", data.high_contrast);
+            (void)DrawIpcaKeyLegendPill(s, kx, 404.5F, "TAB", ui_style_label, data.high_contrast);
         }
         return;
     }
@@ -921,27 +1359,14 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
     }
     if (fw > 28.0F && fh > 66.0F)
     {
-        if (vanilla_mode)
-        {
-            pc_pause_menu_detail::DrawPs2VanillaHeaderBanner(
-                s, 14.0F, 14.0F, fw - 28.0F, 50.0F, ms_title.View(), ms_sub.View(),
-                data.vanilla_font);
-        }
-        else
-        {
-            DrawIpcaHeaderBanner(
-                s, 14.0F, 14.0F, fw - 28.0F, 50.0F, ms_title.View(), ms_sub.View(), data.high_contrast);
-        }
+        DrawIpcaHeaderBanner(
+            s, 14.0F, 14.0F, fw - 28.0F, 50.0F, ms_title.View(), ms_sub.View(), data.high_contrast);
     }
 
     if (data.missions.empty())
     {
-        FillRoundedRectAa(s, 24.0F, 180.0F, content_w, 48.0F, vanilla_mode ? 2.0F : 4.0F,
-            vanilla_mode ? Rgba8{8U, 19U, 46U, 200U} : p.row_bg,
-            vanilla_mode ? ps2_cobalt : p.border, 1.2F);
-        pc_pause_menu_detail::DrawPauseUiText(s, "NO MISSIONS AVAILABLE", 48.0F, 197.0F, 13.0F,
-            vanilla_mode ? Rgba8{154U, 186U, 230U, 255U} : p.muted, content_w - 48.0F, 0.16F, true,
-            {0U, 0U, 0U, 0U}, vanilla_mode, data.vanilla_font, 8.0F);
+        FillRoundedRectAa(s, 24.0F, 180.0F, content_w, 48.0F, 4.0F, p.row_bg, p.border, 1.2F);
+        DrawIpcaTextRgba8(s, "NO MISSIONS AVAILABLE", 48.0F, 197.0F, 13.0F, p.muted, 0.16F, true);
     }
     else
     {
@@ -968,26 +1393,7 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
                 !data.active_level_code.empty() && entry.code == data.active_level_code;
             const float row_y = 74.0F + static_cast<float>(row) * 31.0F;
 
-            if (vanilla_mode)
-            {
-                if (is_selected)
-                {
-                    FillRoundedRectAa(s, 24.0F, row_y, row_w, 28.0F, 1.5F,
-                        Rgba8{18U, 52U, 126U, 214U});
-                    vanilla_fnt_detail::DrawPs2CobaltRule(s, 24.0F, 24.0F + row_w, row_y + 1.0F, 1.2F, 2.0F);
-                    vanilla_fnt_detail::DrawPs2CobaltRule(s, 24.0F, 24.0F + row_w, row_y + 27.0F, 1.2F, 2.0F);
-                    const float dy_mid = row_y + 14.0F;
-                    DrawFilledTriangleAa(s, 29.0F, dy_mid - 3.0F, 33.5F, dy_mid, 29.0F, dy_mid + 3.0F, ps2_gold);
-                }
-                else
-                {
-                    FillRoundedRectAa(s, 24.0F, row_y, row_w, 28.0F, 1.5F,
-                        Rgba8{8U, 19U, 46U, 174U},
-                        WithAlpha(is_active ? ps2_gold : (entry.completed ? p.green_ok : ps2_cobalt), 130U),
-                        0.9F);
-                }
-            }
-            else if (is_selected)
+            if (is_selected)
             {
                 DrawIpcaSelectionBrackets(s, 24.0F, row_y, row_w, 28.0F, data.high_contrast);
             }
@@ -1031,34 +1437,17 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
             }
 
             const Rgba8 main_col = is_selected
-                ? (vanilla_mode ? ps2_gold : p.gold)
-                : (is_active ? (vanilla_mode ? ps2_cobalt_bright : p.cyan_bright)
-                             : (entry.completed ? p.green_ok : (vanilla_mode ? ps2_white : p.ink)));
-            const float tag_w = pc_pause_menu_detail::MeasurePauseUiTextWidth(
-                tag.View(), 9.5F, 0.12F, vanilla_mode, data.vanilla_font);
+                ? p.gold
+                : (is_active ? p.cyan_bright : (entry.completed ? p.green_ok : p.ink));
+            const float tag_w = MeasureIpcaTextWidth(tag.View(), 9.5F, 0.12F);
             const Rgba8 tag_col = is_selected
-                ? (vanilla_mode ? ps2_gold : p.gold)
-                : (is_active ? (vanilla_mode ? ps2_gold : p.amber_warn)
-                             : (entry.completed ? p.green_ok
-                                                : (vanilla_mode ? Rgba8{154U, 186U, 230U, 255U} : p.muted)));
-            if (vanilla_mode)
-            {
-                pc_pause_menu_detail::DrawPauseUiText(s, line.View(), 38.0F, row_y + 8.5F, 11.0F,
-                    main_col, std::max(40.0F, row_w - 170.0F), 0.14F, true,
-                    is_selected ? Rgba8{48U, 126U, 255U, 95U} : Rgba8{0U, 0U, 0U, 0U},
-                    true, data.vanilla_font, 7.5F);
-                pc_pause_menu_detail::DrawPauseUiText(s, tag.View(),
-                    std::max(38.0F, 24.0F + row_w - 14.0F - tag_w), row_y + 9.2F, 9.5F, tag_col,
-                    tag_w + 4.0F, 0.12F, false, {0U, 0U, 0U, 0U}, true, data.vanilla_font, 7.0F);
-            }
-            else
-            {
-                DrawIpcaTextRgba8(s, line.View(), 38.0F, row_y + 8.5F, 11.0F, main_col, 0.14F, true,
-                    is_selected ? WithAlpha(p.electric_blue, 95U) : Rgba8{0U, 0U, 0U, 0U},
-                    std::max(40.0F, row_w - 170.0F));
-                DrawIpcaTextRgba8(s, tag.View(), std::max(38.0F, 24.0F + row_w - 14.0F - tag_w),
-                    row_y + 9.2F, 9.5F, tag_col, 0.12F, false);
-            }
+                ? p.gold
+                : (is_active ? p.amber_warn : (entry.completed ? p.green_ok : p.muted));
+            DrawIpcaTextRgba8(s, line.View(), 38.0F, row_y + 8.5F, 11.0F, main_col, 0.14F, true,
+                is_selected ? WithAlpha(p.electric_blue, 95U) : Rgba8{0U, 0U, 0U, 0U},
+                std::max(40.0F, row_w - 170.0F));
+            DrawIpcaTextRgba8(s, tag.View(), std::max(38.0F, 24.0F + row_w - 14.0F - tag_w),
+                row_y + 9.2F, 9.5F, tag_col, 0.12F, false);
         }
 
         if (needs_scroll && width > 40U)
@@ -1066,9 +1455,7 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
             const float track_x = 24.0F + row_w + 6.0F;
             constexpr float kTrackY = 74.0F;
             constexpr float kTrackH = 307.0F;
-            FillRoundedRectAa(s, track_x, kTrackY, 6.0F, kTrackH, 2.0F,
-                vanilla_mode ? Rgba8{8U, 19U, 46U, 210U} : p.row_bg,
-                vanilla_mode ? ps2_cobalt : p.border, 1.0F);
+            FillRoundedRectAa(s, track_x, kTrackY, 6.0F, kTrackH, 2.0F, p.row_bg, p.border, 1.0F);
             const float thumb_h = std::max(24.0F,
                 kTrackH * static_cast<float>(pc_pause_menu_detail::kVisibleMissionRows) /
                     static_cast<float>(total));
@@ -1076,34 +1463,18 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
             const float thumb_travel = std::max(0.0F, kTrackH - thumb_h);
             const float thumb_y = kTrackY +
                 thumb_travel * (static_cast<float>(window_start) / static_cast<float>(max_start));
-            FillRoundedRectAa(s, track_x + 1.0F, thumb_y, 4.0F, thumb_h, 1.5F,
-                vanilla_mode ? ps2_cobalt_bright : p.cyan_bright);
+            FillRoundedRectAa(s, track_x + 1.0F, thumb_y, 4.0F, thumb_h, 1.5F, p.cyan_bright);
         }
     }
 
     if (height >= 428U)
     {
-        if (vanilla_mode)
-        {
-            FillRoundedRectAa(s, 24.0F, 398.0F, content_w, 28.0F, 1.5F, Rgba8{8U, 19U, 46U, 218U});
-            vanilla_fnt_detail::DrawPs2CobaltRule(s, 24.0F, 24.0F + content_w, 398.8F, 1.2F, 2.0F);
-            float kx = 34.0F;
-            kx = pc_pause_menu_detail::DrawPs2VanillaKeyLegendPill(
-                s, kx, 404.5F, "UP/DN", "SELECT", data.vanilla_font);
-            kx = pc_pause_menu_detail::DrawPs2VanillaKeyLegendPill(
-                s, kx, 404.5F, "ENTER", "DEPLOY", data.vanilla_font);
-            (void)pc_pause_menu_detail::DrawPs2VanillaKeyLegendPill(
-                s, kx, 404.5F, "ESC", "BACK", data.vanilla_font);
-        }
-        else
-        {
-            FillRoundedRectAa(s, 24.0F, 398.0F, content_w, 28.0F, 3.0F, p.row_bg,
-                WithAlpha(p.electric_blue, 175U), 1.0F);
-            float kx = 34.0F;
-            kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "UP/DN", "SELECT", data.high_contrast);
-            kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "ENTER", "DEPLOY", data.high_contrast);
-            (void)DrawIpcaKeyLegendPill(s, kx, 404.5F, "ESC", "BACK", data.high_contrast);
-        }
+        FillRoundedRectAa(s, 24.0F, 398.0F, content_w, 28.0F, 3.0F, p.row_bg,
+            WithAlpha(p.electric_blue, 175U), 1.0F);
+        float kx = 34.0F;
+        kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "UP/DN", "SELECT", data.high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "ENTER", "DEPLOY", data.high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx, 404.5F, "ESC", "BACK", data.high_contrast);
     }
 }
 } // namespace omega::app

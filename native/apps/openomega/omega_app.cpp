@@ -11705,6 +11705,7 @@ OmegaApp::~OmegaApp() noexcept
     ClosePauseMenu();
     ReleasePcDebriefPanel();
     ReleaseIpcaPreviewPanel();
+    ReleaseVanillaCommandCenterPanel();
     ReleaseEnhancedTacticalHud();
     diagnostic_asset_topology_draw_list_ = {};
     diagnostic_controls_draw_list_ = {};
@@ -11814,6 +11815,7 @@ void OmegaApp::ReleaseDiagnosticScenePresentation() noexcept
     ClosePauseMenu();
     ReleasePcDebriefPanel();
     ReleaseIpcaPreviewPanel();
+    ReleaseVanillaCommandCenterPanel();
     ReleaseEnhancedTacticalHud();
     if (telemetry_and_panel_state_ != nullptr)
     {
@@ -13564,10 +13566,17 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         if (local_controls && !movie_was_active && !controls_modal && !title_panel_open &&
             !save_slots_consumed_input && !pause_menu_consumed_input &&
             !events.window_focus_lost &&
-            front_end_state_.mode != FrontEndMode::DiagnosticPlay &&
-            input_snapshot.WasPressed(kToggleUiThemeAction))
+            front_end_state_.mode != FrontEndMode::DiagnosticPlay)
         {
-            ToggleUiThemeLive();
+            if (input_snapshot.WasPressed(kToggleUiThemeAction))
+                ToggleUiThemeLive();
+            if (front_end_state_.mode == FrontEndMode::BriefingRoom)
+            {
+                if (input_snapshot.WasPressed(kSandboxBriefingPrevAction))
+                    SelectPreviousBriefingScene();
+                else if (input_snapshot.WasPressed(kSandboxBriefingNextAction))
+                    SelectNextBriefingScene();
+            }
         }
 
         // The project reducer can turn a menu Primary edge into a logical quit
@@ -15909,6 +15918,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         if (!movie_is_active)
         {
             static_cast<void>(RefreshIpcaPreviewPanel());
+            static_cast<void>(RefreshVanillaCommandCenterPanel());
             if (front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
                 non_sandbox_debrief_open() && !pc_debrief_panel_active())
             {
@@ -18010,7 +18020,10 @@ const runtime::RenderDrawList &OmegaApp::CurrentFrontEndDrawList() const noexcep
     {
     case FrontEndMode::Main:
     case FrontEndMode::AgentCreation:
+        return front_end_presentation_.main_draw_lists[selected_main_row];
     case FrontEndMode::BriefingRoom:
+        if (vanilla_command_center_active())
+            return telemetry_and_panel_state_->vanilla_command_center->draw_list;
         return front_end_presentation_.main_draw_lists[selected_main_row];
     case FrontEndMode::Profiles:
     {
@@ -25948,6 +25961,8 @@ void OmegaApp::ApplyAccessibilitySettingsLive(
     {
         RefreshCaptionStrip();
     }
+    static_cast<void>(RefreshIpcaPreviewPanel());
+    static_cast<void>(RefreshVanillaCommandCenterPanel());
 }
 
 bool OmegaApp::EnsureContactShadowResources(
@@ -26188,7 +26203,8 @@ VanillaBitmapFontView OmegaApp::GetVanillaUiFontView() const noexcept
 bool OmegaApp::EnsureRetailFrontEndPreviewActive() noexcept
 {
     if (!IsRetailPreviewMode() ||
-        front_end_state_.mode == FrontEndMode::DiagnosticPlay)
+        front_end_state_.mode == FrontEndMode::DiagnosticPlay ||
+        front_end_state_.mode == FrontEndMode::BriefingRoom)
     {
         return false;
     }
@@ -26258,7 +26274,8 @@ void OmegaApp::ApplyGraphicsSettingsLive(
             {
                 retail_front_end_suppressed_ = false;
                 if (IsRetailPreviewMode() &&
-                    front_end_state_.mode != FrontEndMode::DiagnosticPlay)
+                    front_end_state_.mode != FrontEndMode::DiagnosticPlay &&
+                    front_end_state_.mode != FrontEndMode::BriefingRoom)
                 {
                     static_cast<void>(EnsureRetailFrontEndPreviewActive());
                 }
@@ -26273,7 +26290,9 @@ void OmegaApp::ApplyGraphicsSettingsLive(
                         : std::nullopt;
                 retail_front_end_suppressed_ = true;
                 ReleaseCreateAgentTurntable();
-                if (front_end_state_.mode != FrontEndMode::DiagnosticPlay &&
+                if (was_retail_preview_active &&
+                    front_end_state_.mode != FrontEndMode::DiagnosticPlay &&
+                    front_end_state_.mode != FrontEndMode::BriefingRoom &&
                     prior_retail_screen.has_value())
                 {
                     switch (*prior_retail_screen)
@@ -26353,6 +26372,8 @@ void OmegaApp::ApplyGraphicsSettingsLive(
             {
                 static_cast<void>(RefreshPcDebriefPanel());
             }
+            static_cast<void>(RefreshIpcaPreviewPanel());
+            static_cast<void>(RefreshVanillaCommandCenterPanel());
             PushAccessibilityCaption(runtime::SubtitlePriority::Action, "UI",
                 graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc
                     ? "UI: VANILLA DISC"
@@ -28155,6 +28176,19 @@ bool OmegaApp::ipca_preview_panel_active() const noexcept
         !telemetry_and_panel_state_->ipca_preview->draw_list.empty();
 }
 
+bool OmegaApp::vanilla_command_center_active() const noexcept
+{
+    return presentation_mode_ == runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
+        !IsBootSequenceActive(boot_sequence_state_) &&
+        front_end_state_.mode == FrontEndMode::BriefingRoom &&
+        graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc &&
+        !accessibility_settings_.high_contrast_hud &&
+        telemetry_and_panel_state_ != nullptr &&
+        telemetry_and_panel_state_->vanilla_command_center != nullptr &&
+        telemetry_and_panel_state_->vanilla_command_center->texture.valid() &&
+        !telemetry_and_panel_state_->vanilla_command_center->draw_list.empty();
+}
+
 std::uint32_t OmegaApp::NonSandboxBnkAudioCuesLoaded() const noexcept
 {
     if (!textured_level_scene_active() ||
@@ -29730,6 +29764,227 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
     }
 }
 
+void OmegaApp::ReleaseVanillaCommandCenterPanel() noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr ||
+        telemetry_and_panel_state_->vanilla_command_center == nullptr)
+    {
+        return;
+    }
+    auto panel = std::move(telemetry_and_panel_state_->vanilla_command_center);
+    panel->draw_list = {};
+    const runtime::RenderTextureHandle th = panel->texture;
+    panel->texture = {};
+    if (host_ != nullptr && th.valid())
+    {
+        try
+        {
+            static_cast<void>(host_->ReleaseTexture(th));
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+VanillaCommandCenterViewData OmegaApp::BuildVanillaCommandCenterViewData(
+    const std::string_view fallback_level_code,
+    const std::uint32_t selected_row,
+    std::string& out_code_storage,
+    std::string& out_label_storage) const
+{
+    const BriefingRoomSession& session = briefing_room_session();
+    const BriefingSceneEntry* const selected = session.selected_scene();
+    const std::string_view raw_code =
+        !fallback_level_code.empty()
+            ? fallback_level_code
+            : (selected != nullptr ? std::string_view{selected->scene_id}
+                                   : std::string_view{});
+    out_code_storage.clear();
+    out_code_storage.reserve(raw_code.size());
+    for (const char ch : raw_code)
+    {
+        const auto u = static_cast<unsigned char>(ch);
+        if (u >= 'a' && u <= 'z')
+            out_code_storage.push_back(static_cast<char>(u - ('a' - 'A')));
+        else if (u >= 0x20U && u <= 0x7EU)
+            out_code_storage.push_back(ch);
+    }
+    if (out_code_storage.empty())
+        out_code_storage = "SECTOR 01";
+
+    const std::string_view mapped_loc =
+        pc_pause_menu_detail::MissionLocationLabel(out_code_storage);
+    if (!mapped_loc.empty())
+    {
+        out_label_storage.assign(mapped_loc);
+    }
+    else if (selected != nullptr && !selected->display_label.empty() &&
+             (fallback_level_code.empty() ||
+                 AsciiEqualIgnoreCase(fallback_level_code, selected->scene_id)))
+    {
+        out_label_storage = selected->display_label;
+    }
+    else
+    {
+        out_label_storage = out_code_storage;
+    }
+
+    const std::uint32_t zones_total =
+        static_cast<std::uint32_t>(session.scenes().size());
+    const std::uint32_t raw_completed =
+        static_cast<std::uint32_t>(session.summary().completed_missions);
+    const std::uint32_t zones_completed =
+        zones_total > 0U ? std::min(raw_completed, zones_total) : raw_completed;
+    const bool zone_locked =
+        selected != nullptr && !session.CanDeploySelectedScene();
+
+    const std::uint32_t packed_variant =
+        NormalizePackedAgentVariant(active_agent_variant_index_);
+
+    VanillaCommandCenterViewData data{};
+    data.active_zone_code = out_code_storage;
+    data.active_zone_label = out_label_storage;
+    data.selected_row = selected_row;
+    data.zones_completed = zones_completed;
+    data.zones_total = zones_total;
+    data.agent_body_variant = content::UnpackAgentBodyVariant(packed_variant) + 1U;
+    data.agent_head_variant = content::UnpackAgentHeadVariant(packed_variant) + 1U;
+    data.agent_variant_count = content::kMaxAgentBodyVariants;
+    data.selected_zone_locked = zone_locked;
+    data.vanilla_style = true;
+    data.vanilla_font = GetVanillaUiFontView();
+    return data;
+}
+
+bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr || host_ == nullptr)
+        return false;
+    const bool modal_open =
+        telemetry_and_panel_state_->pc_controls != nullptr ||
+        telemetry_and_panel_state_->pc_save_slots != nullptr ||
+        telemetry_and_panel_state_->pc_mp_lobby != nullptr ||
+        telemetry_and_panel_state_->pc_pause_menu != nullptr ||
+        ipca_preview_panel_active();
+    const bool should_show =
+        presentation_mode_ == runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
+        !IsBootSequenceActive(boot_sequence_state_) &&
+        front_end_state_.mode == FrontEndMode::BriefingRoom &&
+        graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc &&
+        !accessibility_settings_.high_contrast_hud &&
+        !modal_open;
+    if (!should_show)
+    {
+        ReleaseVanillaCommandCenterPanel();
+        return false;
+    }
+
+    try
+    {
+        EnsureVanillaUiFontLoaded();
+        const FrontEndView view = BuildFrontEndView(
+            front_end_state_, content_stage_, front_end_startup_model_,
+            active_profile_id_, front_end_character_startup_model_,
+            active_character_id_);
+        const auto selected_row = static_cast<std::uint32_t>(view.selected_main_row);
+        std::string code_storage;
+        std::string label_storage;
+        const VanillaCommandCenterViewData data = BuildVanillaCommandCenterViewData(
+            {}, selected_row, code_storage, label_storage);
+
+        std::uint64_t hash = 14695981039346656037ULL;
+        auto mix = [&](const std::uint64_t v) noexcept {
+            hash ^= v;
+            hash *= 1099511628211ULL;
+        };
+        for (const char ch : data.active_zone_code)
+            mix(static_cast<std::uint8_t>(ch));
+        mix(0xFFU);
+        for (const char ch : data.active_zone_label)
+            mix(static_cast<std::uint8_t>(ch));
+        mix(data.selected_row);
+        mix(data.zones_completed);
+        mix(data.zones_total);
+        mix(data.agent_body_variant);
+        mix(data.agent_head_variant);
+        mix(data.agent_variant_count);
+        mix(static_cast<std::uint64_t>(data.selected_zone_locked ? 1U : 0U) |
+            (static_cast<std::uint64_t>(data.vanilla_font.valid() ? 1U : 0U) << 1U));
+        if (data.vanilla_font.valid())
+        {
+            mix(data.vanilla_font.glyphs.size());
+            mix(data.vanilla_font.atlas_width);
+            mix(data.vanilla_font.atlas_height);
+        }
+
+        auto& slot = telemetry_and_panel_state_->vanilla_command_center;
+        if (!slot)
+            slot = std::make_unique<AppTelemetryAndPanelState::VanillaCommandCenterPanel>();
+        if (slot->has_hash && slot->last_state_hash == hash &&
+            slot->texture.valid() && !slot->draw_list.empty())
+        {
+            return true;
+        }
+
+        constexpr std::size_t kBytes =
+            static_cast<std::size_t>(kVanillaCommandCenterWidth) *
+            static_cast<std::size_t>(kVanillaCommandCenterHeight) * 4U;
+        if (slot->pixels.size() != kBytes)
+            slot->pixels.assign(kBytes, std::uint8_t{0U});
+        RasterizeVanillaCommandCenterRgba8(std::span<std::uint8_t>{slot->pixels},
+            kVanillaCommandCenterWidth, kVanillaCommandCenterHeight, data);
+
+        const runtime::Rgba8TextureUploadView upload{
+            .width = kVanillaCommandCenterWidth,
+            .height = kVanillaCommandCenterHeight,
+            .pixels = std::as_bytes(std::span<const std::uint8_t>{slot->pixels}),
+        };
+        if (slot->texture.valid())
+        {
+            if (!host_->UpdateRgba8Texture(slot->texture, upload).has_value())
+            {
+                ReleaseVanillaCommandCenterPanel();
+                return false;
+            }
+        }
+        else
+        {
+            auto uploaded = host_->UploadRgba8Texture(upload);
+            if (!uploaded)
+            {
+                ReleaseVanillaCommandCenterPanel();
+                return false;
+            }
+            slot->texture = *uploaded;
+            constexpr auto edge = runtime::kNormalizedRenderExtent;
+            const std::array commands{runtime::RenderTextureBlitCommand{
+                .texture = slot->texture,
+                .source = {0U, 0U, edge, edge},
+                .destination = {0U, 0U, edge, edge},
+                .fit_mode = runtime::RenderTextureFitMode::Contain,
+                .filter_mode = runtime::RenderTextureFilterMode::Linear,
+                .alpha_blend = false,
+            }};
+            auto list = runtime::RenderDrawList::Create(commands);
+            if (!list)
+            {
+                ReleaseVanillaCommandCenterPanel();
+                return false;
+            }
+            slot->draw_list = std::move(*list);
+        }
+        slot->last_state_hash = hash;
+        slot->has_hash = true;
+        return true;
+    }
+    catch (...)
+    {
+        ReleaseVanillaCommandCenterPanel();
+        return false;
+    }
+}
+
 void OmegaApp::ReleaseIpcaPreviewPanel() noexcept
 {
     if (telemetry_and_panel_state_ == nullptr ||
@@ -29787,9 +30042,23 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
             active_level = selected->scene_id;
         }
 
+        const runtime::UiThemeStyle cur_ui_style = graphics_settings_.ui_style;
+        const bool cur_high_contrast = accessibility_settings_.high_contrast_hud;
+        const bool use_vanilla_command_center =
+            mode == IpcaPreviewViewMode::TacticalBriefing &&
+            cur_ui_style == runtime::UiThemeStyle::VanillaDisc &&
+            !cur_high_contrast;
+        if (use_vanilla_command_center)
+            EnsureVanillaUiFontLoaded();
+        const bool cur_vanilla_font_valid =
+            use_vanilla_command_center && GetVanillaUiFontView().valid();
+
         auto& slot = telemetry_and_panel_state_->ipca_preview;
         if (slot != nullptr && slot->texture.valid() && !slot->draw_list.empty() &&
-            slot->built_mode == mode && slot->built_level_code == active_level)
+            slot->built_mode == mode && slot->built_level_code == active_level &&
+            slot->built_ui_style == cur_ui_style &&
+            slot->built_high_contrast == cur_high_contrast &&
+            slot->built_vanilla_font_valid == cur_vanilla_font_valid)
         {
             return true;
         }
@@ -29798,7 +30067,26 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
 
         std::uint32_t target_w = 0U;
         std::uint32_t target_h = 0U;
-        if (mode == IpcaPreviewViewMode::TacticalTitle ||
+        if (use_vanilla_command_center)
+        {
+            target_w = kVanillaCommandCenterWidth;
+            target_h = kVanillaCommandCenterHeight;
+            constexpr std::size_t kCcBytes =
+                static_cast<std::size_t>(kVanillaCommandCenterWidth) *
+                static_cast<std::size_t>(kVanillaCommandCenterHeight) * 4U;
+            std::vector<std::uint8_t> cc_rgba(kCcBytes, std::uint8_t{0U});
+            std::string code_storage;
+            std::string label_storage;
+            const VanillaCommandCenterViewData cc_data =
+                BuildVanillaCommandCenterViewData(
+                    active_level, 0U, code_storage, label_storage);
+            RasterizeVanillaCommandCenterRgba8(
+                std::span<std::uint8_t>{cc_rgba}, target_w, target_h, cc_data);
+            slot->pixels.resize(kCcBytes);
+            for (std::size_t bi = 0U; bi < kCcBytes; ++bi)
+                slot->pixels[bi] = static_cast<std::byte>(cc_rgba[bi]);
+        }
+        else if (mode == IpcaPreviewViewMode::TacticalTitle ||
             mode == IpcaPreviewViewMode::TacticalBriefing)
         {
             runtime::TacticalMenuImageModel model{};
@@ -30061,6 +30349,9 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
         slot->height = target_h;
         slot->built_mode = mode;
         slot->built_level_code = std::move(active_level);
+        slot->built_ui_style = cur_ui_style;
+        slot->built_high_contrast = cur_high_contrast;
+        slot->built_vanilla_font_valid = cur_vanilla_font_valid;
         return true;
     }
     catch (...)

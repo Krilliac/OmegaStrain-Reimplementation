@@ -1031,6 +1031,33 @@ struct OmegaAppTestAccess final
     {
         return app.AuthorizeCurrentFrontEndPresentation();
     }
+
+    static void SetFrontEndModeForTest(OmegaApp& app, const FrontEndMode mode) noexcept
+    {
+        app.front_end_state_.mode = mode;
+    }
+
+    [[nodiscard]] static const runtime::RenderDrawList*
+    VanillaCommandCenterDrawListAddr(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->vanilla_command_center == nullptr)
+        {
+            return nullptr;
+        }
+        return &app.telemetry_and_panel_state_->vanilla_command_center->draw_list;
+    }
+
+    [[nodiscard]] static std::span<const std::byte>
+    IpcaPreviewPixels(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->ipca_preview == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->ipca_preview->pixels;
+    }
 };
 } // namespace omega::app::detail
 
@@ -9586,17 +9613,24 @@ void TestWave33VanillaDiscVsCustomIpcaUiSwitch(
     }
 
     // 2. Front-End Home live bidirectional toggle: VanillaDisc <-> CustomIpca
-    //    (RetailPreviewActive() == true -> false -> true).
+    //    (RetailPreviewActive() == true -> false -> true), plus Wave 34 BriefingRoom Command Center.
     {
         omega::runtime::RuntimeSettings fe_settings = settings;
         fe_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        omega::persistence::SaveDatabaseLimits fe_limits{};
+        fe_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+        auto fe_persistence = omega::app::NativePersistence::Bootstrap(
+            work_dir / "wave33_fe_persistence_db", fe_limits);
         auto cfg_fe = omega::runtime::ParseConfigText("");
-        Check(cfg_fe.has_value(), "Wave 33 Front-End config parses cleanly");
-        if (cfg_fe)
+        Check(fe_persistence.has_value() && cfg_fe.has_value(),
+            "Wave 33 Front-End config and persistence bootstrap cleanly");
+        if (fe_persistence && cfg_fe)
         {
             auto created_fe = Access::CreateNonSandbox(
                 std::move(*cfg_fe), fe_settings, omega::runtime::ContentStartupState{},
-                false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+                false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                {}, std::nullopt, std::nullopt,
+                std::make_unique<omega::app::NativePersistence>(std::move(*fe_persistence)));
             Check(created_fe.has_value(), "Wave 33 Front-End DeveloperDiagnostics app creates cleanly");
             if (created_fe)
             {
@@ -9631,6 +9665,116 @@ void TestWave33VanillaDiscVsCustomIpcaUiSwitch(
                           &Access::ActiveFrontEndDrawList(app_fe) == retail_draw_list_addr &&
                           !Access::ActiveFrontEndDrawList(app_fe).commands().empty(),
                     "Wave 33 Front-End Home switches live back from CustomIpca to VanillaDisc decoded Title preview");
+
+                // Confirm profile + character so ReduceFrontEnd authorizes FrontEndMode::BriefingRoom.
+                const auto mk_fe_profile = Access::ApplyCommand(app_fe, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+                const auto sel_fe_profile = Access::ApplyCommand(app_fe, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::SetActiveProfile,
+                    .profile_slot = omega::app::FrontEndProfileSlot::First});
+                const auto mk_fe_char = Access::ApplyCommand(app_fe, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+                const auto sel_fe_char = Access::ApplyCommand(app_fe, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+                    .character_slot = omega::app::FrontEndCharacterSlot::First});
+                Check(mk_fe_profile.has_value() && sel_fe_profile.has_value() &&
+                          mk_fe_char.has_value() && sel_fe_char.has_value(),
+                    "Wave 34 Front-End confirms profile and character for BriefingRoom authorization");
+
+                // Wave 34: Entering BriefingRoom in VanillaDisc MUST NOT display TITLESCR.HOG (Title);
+                // instead it lazily activates the 640x448 Vanilla Command Center and releases it on Home / exit!
+                const std::size_t title_tex_slots =
+                    Access::HostGpuSnapshot(app_fe).textures.resident_slots;
+                Access::SetFrontEndModeForTest(app_fe, omega::app::FrontEndMode::BriefingRoom);
+                Check(app_fe.Run(1).has_value() &&
+                          !Access::RetailPreviewActive(app_fe) &&
+                          app_fe.vanilla_command_center_active() &&
+                          &Access::ActiveFrontEndDrawList(app_fe) ==
+                              Access::VanillaCommandCenterDrawListAddr(app_fe) &&
+                          &Access::ActiveFrontEndDrawList(app_fe) != retail_draw_list_addr &&
+                          Access::HostGpuSnapshot(app_fe).textures.resident_slots ==
+                              title_tex_slots + 1U,
+                    "Wave 34 BriefingRoom excludes TITLESCR preview and lazily activates Vanilla Command Center");
+
+                Check(PushKey(SDL_SCANCODE_HOME, true) && PushKey(SDL_SCANCODE_HOME, false) &&
+                          app_fe.Run(1).has_value() &&
+                          app_fe.active_ui_theme_style() == omega::runtime::UiThemeStyle::CustomIpca &&
+                          !app_fe.vanilla_command_center_active() &&
+                          Access::HostGpuSnapshot(app_fe).textures.resident_slots == title_tex_slots,
+                    "Wave 34 BriefingRoom Home switches live to CustomIpca and releases Command Center GPU texture with 0 leaks");
+
+                Check(PushKey(SDL_SCANCODE_HOME, true) && PushKey(SDL_SCANCODE_HOME, false) &&
+                          app_fe.Run(1).has_value() &&
+                          app_fe.active_ui_theme_style() == omega::runtime::UiThemeStyle::VanillaDisc &&
+                          !Access::RetailPreviewActive(app_fe) &&
+                          app_fe.vanilla_command_center_active() &&
+                          Access::HostGpuSnapshot(app_fe).textures.resident_slots ==
+                              title_tex_slots + 1U,
+                    "Wave 34 BriefingRoom second Home restores Vanilla Command Center cleanly");
+
+                Access::SetFrontEndModeForTest(app_fe, omega::app::FrontEndMode::Title);
+                Check(app_fe.Run(1).has_value() &&
+                          !app_fe.vanilla_command_center_active() &&
+                          Access::RetailPreviewActive(app_fe) &&
+                          Access::HostGpuSnapshot(app_fe).textures.resident_slots == title_tex_slots,
+                    "Wave 34 leaving BriefingRoom back to Title immediately releases Command Center GPU texture");
+            }
+        }
+    }
+
+    // 2b. Wave 34: OPENOMEGA_PREVIEW_IPCA_VIEW=briefing (TacticalBriefing) switches live
+    //     between 640x448 Vanilla Command Center and Custom IPCA Briefing on Home with 0 GPU leaks.
+    {
+        const ScopedProcessEnvVar briefing_preview_env("OPENOMEGA_PREVIEW_IPCA_VIEW", "briefing");
+        omega::runtime::RuntimeSettings brief_settings = settings;
+        brief_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        auto cfg_brief = omega::runtime::ParseConfigText("");
+        Check(cfg_brief.has_value(), "Wave 34 TacticalBriefing preview config parses cleanly");
+        if (cfg_brief)
+        {
+            auto created_brief = Access::CreateNonSandbox(
+                std::move(*cfg_brief), brief_settings, omega::runtime::ContentStartupState{},
+                false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created_brief.has_value(), "Wave 34 TacticalBriefing preview app creates cleanly");
+            if (created_brief)
+            {
+                auto app_brief = std::move(*created_brief);
+                const ScopedWindowFocusLossDisabled focus_guard;
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+                Access::InstallRetailBundleForTest(app_brief,
+                    omega::content::FrontEndScreenKey::Title,
+                    MakeSyntheticVanillaFontTitleBundle());
+
+                Check(app_brief.Run(1).has_value() &&
+                          app_brief.ipca_preview_panel_active() &&
+                          Access::IpcaPreviewDimensions(app_brief) ==
+                              std::pair<std::uint32_t, std::uint32_t>{640U, 448U},
+                    "Wave 34 TacticalBriefing preview renders 640x448 Vanilla Command Center when graphics.ui_style=vanilla-disc");
+                const auto vanilla_brief_span = Access::IpcaPreviewPixels(app_brief);
+                const std::vector<std::byte> vanilla_brief_pixels(
+                    vanilla_brief_span.begin(), vanilla_brief_span.end());
+                const std::size_t brief_tex_slots =
+                    Access::HostGpuSnapshot(app_brief).textures.resident_slots;
+
+                Check(PushKey(SDL_SCANCODE_HOME, true) && PushKey(SDL_SCANCODE_HOME, false) &&
+                          app_brief.Run(1).has_value() &&
+                          app_brief.active_ui_theme_style() == omega::runtime::UiThemeStyle::CustomIpca &&
+                          app_brief.ipca_preview_panel_active() &&
+                          Access::HostGpuSnapshot(app_brief).textures.resident_slots == brief_tex_slots,
+                    "Wave 34 TacticalBriefing Home switches live to CustomIpca Briefing with 0 leaked GPU textures");
+                const auto custom_brief_span = Access::IpcaPreviewPixels(app_brief);
+                Check(!std::equal(custom_brief_span.begin(), custom_brief_span.end(),
+                          vanilla_brief_pixels.begin(), vanilla_brief_pixels.end()),
+                    "Wave 34 TacticalBriefing Vanilla Command Center and CustomIpca Briefing produce distinct pixels");
+
+                Check(PushKey(SDL_SCANCODE_HOME, true) && PushKey(SDL_SCANCODE_HOME, false) &&
+                          app_brief.Run(1).has_value() &&
+                          app_brief.active_ui_theme_style() == omega::runtime::UiThemeStyle::VanillaDisc &&
+                          Access::IpcaPreviewDimensions(app_brief) ==
+                              std::pair<std::uint32_t, std::uint32_t>{640U, 448U} &&
+                          Access::HostGpuSnapshot(app_brief).textures.resident_slots == brief_tex_slots,
+                    "Wave 34 TacticalBriefing second Home restores 640x448 Vanilla Command Center with 0 leaked GPU textures");
             }
         }
     }

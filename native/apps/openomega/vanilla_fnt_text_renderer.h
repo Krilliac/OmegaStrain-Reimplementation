@@ -322,43 +322,202 @@ inline void RasterizeOneVanillaGlyph(const ipca_ui::Rgba8Surface s,
     }
 }
 
-// Classic 2004 PS2 cobalt matrix-grid backdrop & glowing horizontal rules shared across
-// Vanilla Disc views (Pause Menu & Debrief) without touching ipca_ui_theme.h.
-inline void DrawPs2CobaltMatrixGrid(const ipca_ui::Rgba8Surface s,
+// Authentic 2004 PS2 IPCA PDA backdrop, metallic horizontal/vertical rules, and glowing
+// ice-blue square selection brackets shared across Vanilla Disc views (Command Center,
+// Pause Menu, and Debrief) without touching ipca_ui_theme.h.
+inline void DrawPs2PdaBackdropRgba8(const ipca_ui::Rgba8Surface s,
     const int x, const int y, const int width, const int height,
-    const int step = 16) noexcept
+    const std::uint8_t base_alpha = 232U, const bool draw_globe_rings = false) noexcept
 {
     using namespace ipca_ui;
-    if (!s.valid() || width <= 0 || height <= 0 || step <= 2)
+    if (!s.valid() || width <= 0 || height <= 0 || base_alpha == 0U)
         return;
+
     const int x0 = std::max(0, x);
     const int y0 = std::max(0, y);
     const int x1 = std::min(static_cast<int>(s.width), x + width);
     const int y1 = std::min(static_cast<int>(s.height), y + height);
-    const Rgba8 grid_line{34U, 102U, 224U, 26U};
-    const Rgba8 grid_node{96U, 174U, 255U, 52U};
+    if (x0 >= x1 || y0 >= y1)
+        return;
+
+    const float fw = static_cast<float>(width);
+    const float fh = static_cast<float>(height);
+    const float inv_w = 1.0F / std::max(1.0F, fw);
+    const float inv_h = 1.0F / std::max(1.0F, fh);
+
+    // Soft sonar curve centers off the left margin (subtle holographic depth like 2004 PDA screens).
+    const float sonar_cx = static_cast<float>(x) - fw * 0.10F;
+    const float sonar_cy = static_cast<float>(y) + fh * 0.54F;
+    const float sonar_r1 = fw * 0.34F;
+    const float sonar_r2 = fw * 0.56F;
+    const float sonar_r3 = fw * 0.78F;
+
+    // Optional Command Center wireframe globe centered softly behind the menu list.
+    const float globe_cx = static_cast<float>(x) + fw * 0.50F;
+    const float globe_cy = static_cast<float>(y) + fh * 0.50F;
+    const float globe_r = std::min(fw, fh) * 0.43F;
+    const float inv_globe_r = globe_r > 1.0F ? (1.0F / globe_r) : 0.0F;
 
     for (int py = y0; py < y1; ++py)
     {
-        const bool on_row = ((py - y0) % step) == 0;
+        const float fy = static_cast<float>(py) + 0.5F;
+        const float v = (fy - static_cast<float>(y)) * inv_h;
+        const float v_mid = 1.0F - std::fabs(v - 0.48F) * 1.45F;
+        const float v_env = std::clamp(v_mid, 0.25F, 1.0F);
+        const float dy_s = fy - sonar_cy;
+        const float dy_g = fy - globe_cy;
+
         for (int px = x0; px < x1; ++px)
         {
-            const bool on_col = ((px - x0) % step) == 0;
-            if (on_row && on_col)
-                BlendPixelRgba8(s, px, py, grid_node, 1.0F);
-            else if (on_row || on_col)
-                BlendPixelRgba8(s, px, py, grid_line, 1.0F);
+            const float fx = static_cast<float>(px) + 0.5F;
+            const float u = (fx - static_cast<float>(x)) * inv_w;
+
+            // Midnight black-teal base anchored near Rgba8{3, 10, 18, base_alpha}.
+            const float left_glow = std::max(0.0F, 1.0F - u * 2.25F);
+            float r = 2.4F + left_glow * 2.4F;
+            float g = 8.4F + left_glow * 7.2F * v_env;
+            float b = 15.6F + left_glow * 12.8F * v_env;
+
+            // Subtle vertical blue-cyan light streaks along the left margin.
+            if (u < 0.30F)
+            {
+                const auto streak = [&](const float center, const float inv_sigma,
+                                        const float amp, const float phase) noexcept {
+                    const float d = (u - center) * inv_sigma;
+                    const float falloff = std::exp(-d * d);
+                    const float vert = 0.60F + 0.40F * std::sin(v * kPi * 1.25F + phase);
+                    return falloff * vert * amp;
+                };
+                const float s_val =
+                    streak(0.032F, 44.0F, 0.90F, 0.3F) +
+                    streak(0.082F, 34.0F, 0.62F, 1.1F) +
+                    streak(0.142F, 28.0F, 0.42F, 0.7F) +
+                    streak(0.205F, 26.0F, 0.24F, 1.9F);
+                r += s_val * 8.0F;
+                g += s_val * 26.0F;
+                b += s_val * 42.0F;
+            }
+
+            // Faint curved sonar arcs sweeping across the dark backdrop.
+            const float dx_s = fx - sonar_cx;
+            const float dist_s = std::hypot(dx_s, dy_s);
+            const float d1 = std::fabs(dist_s - sonar_r1);
+            const float d2 = std::fabs(dist_s - sonar_r2);
+            const float d3 = std::fabs(dist_s - sonar_r3);
+            const float sonar_hit =
+                std::clamp(1.25F - d1, 0.0F, 1.0F) * 0.42F +
+                std::clamp(1.25F - d2, 0.0F, 1.0F) * 0.34F +
+                std::clamp(1.25F - d3, 0.0F, 1.0F) * 0.24F;
+            if (sonar_hit > 0.0F)
+            {
+                r += sonar_hit * 10.0F;
+                g += sonar_hit * 28.0F;
+                b += sonar_hit * 44.0F;
+            }
+
+            // Optional Command Center wireframe globe rings (manual_n27.jpg).
+            if (draw_globe_rings && inv_globe_r > 0.0F)
+            {
+                const float dx_g = fx - globe_cx;
+                const float nx = dx_g * inv_globe_r;
+                const float ny = dy_g * inv_globe_r;
+                const float nr = std::hypot(nx, ny);
+                float globe_hit = 0.0F;
+                // Outer horizon circle + soft concentric ring.
+                globe_hit = std::max(globe_hit, std::clamp(1.15F - std::fabs(nr - 1.0F) * globe_r, 0.0F, 1.0F) * 0.52F);
+                globe_hit = std::max(globe_hit, std::clamp(1.10F - std::fabs(nr - 1.24F) * globe_r, 0.0F, 1.0F) * 0.24F);
+                if (nr <= 1.015F)
+                {
+                    // Latitude lines (equator + +/-35 deg + +/-65 deg).
+                    globe_hit = std::max(globe_hit, std::clamp(1.0F - std::fabs(dy_g), 0.0F, 1.0F) * 0.34F);
+                    globe_hit = std::max(globe_hit, std::clamp(1.0F - std::fabs(std::fabs(ny) - 0.42F) * globe_r, 0.0F, 1.0F) * 0.26F);
+                    globe_hit = std::max(globe_hit, std::clamp(1.0F - std::fabs(std::fabs(ny) - 0.76F) * globe_r, 0.0F, 1.0F) * 0.22F);
+                    // Longitude meridian curves (central axis + 2 elliptical meridians).
+                    globe_hit = std::max(globe_hit, std::clamp(1.0F - std::fabs(dx_g), 0.0F, 1.0F) * 0.30F);
+                    const float span_x = std::sqrt(std::max(0.0F, 1.0F - ny * ny));
+                    if (span_x > 0.05F)
+                    {
+                        const float d_m1 = std::fabs(std::fabs(nx) - 0.40F * span_x) * globe_r;
+                        const float d_m2 = std::fabs(std::fabs(nx) - 0.76F * span_x) * globe_r;
+                        globe_hit = std::max(globe_hit, std::clamp(1.0F - d_m1, 0.0F, 1.0F) * 0.28F);
+                        globe_hit = std::max(globe_hit, std::clamp(1.0F - d_m2, 0.0F, 1.0F) * 0.24F);
+                    }
+                }
+                if (globe_hit > 0.0F)
+                {
+                    r += globe_hit * 14.0F;
+                    g += globe_hit * 46.0F;
+                    b += globe_hit * 74.0F;
+                }
+            }
+
+            BlendPixelRgba8(s, px, py,
+                Rgba8{ClampByte(r), ClampByte(g), ClampByte(b), base_alpha}, 1.0F);
         }
     }
 }
 
-inline void DrawPs2CobaltRule(const ipca_ui::Rgba8Surface s,
-    const float x0, const float x1, const float y,
-    const float thickness = 1.5F, const float glow_radius = 2.6F) noexcept
+inline void DrawPs2MetallicRule(const ipca_ui::Rgba8Surface s,
+    const float x0, const float x1, const float y) noexcept
 {
     using namespace ipca_ui;
-    DrawLineAa(s, x0, y, x1, y, thickness,
-        Rgba8{62U, 140U, 255U, 255U}, Rgba8{34U, 106U, 236U, 145U}, glow_radius);
+    if (!s.valid() || x1 <= x0)
+        return;
+    DrawLineAa(s, x0, y + 1.2F, x1, y + 1.2F, 1.0F, Rgba8{2U, 6U, 12U, 175U});
+    DrawLineAa(s, x0, y, x1, y, 1.15F,
+        Rgba8{152U, 184U, 212U, 238U}, Rgba8{62U, 138U, 206U, 115U}, 1.8F);
+    const float inset = std::min(16.0F, (x1 - x0) * 0.08F);
+    if (x1 - x0 > inset * 2.0F + 4.0F)
+    {
+        DrawLineAa(s, x0 + inset, y - 0.45F, x1 - inset, y - 0.45F, 0.85F,
+            Rgba8{210U, 232U, 248U, 145U});
+    }
+}
+
+inline void DrawPs2MetallicVerticalRule(const ipca_ui::Rgba8Surface s,
+    const float x, const float y0, const float y1) noexcept
+{
+    using namespace ipca_ui;
+    if (!s.valid() || y1 <= y0)
+        return;
+    DrawLineAa(s, x + 1.1F, y0, x + 1.1F, y1, 1.0F, Rgba8{2U, 6U, 12U, 165U});
+    DrawLineAa(s, x, y0, x, y1, 1.1F,
+        Rgba8{138U, 172U, 202U, 224U}, Rgba8{54U, 128U, 198U, 95U}, 1.6F);
+}
+
+inline void DrawPs2SelectionBrackets(const ipca_ui::Rgba8Surface s,
+    const float text_x, const float text_y, const float text_w, const float text_h) noexcept
+{
+    using namespace ipca_ui;
+    if (!s.valid() || text_w <= 0.0F || text_h <= 0.0F)
+        return;
+
+    const float pad_x = 8.0F;
+    const float pad_y = 4.0F;
+    const float bx0 = text_x - pad_x;
+    const float bx1 = text_x + text_w + pad_x;
+    const float by0 = text_y - pad_y;
+    const float by1 = text_y + text_h + pad_y;
+    const float leg = std::clamp(text_h * 0.45F, 4.0F, 7.5F);
+
+    // Soft translucent ice-blue wash behind the bracketed selection.
+    FillRoundedRectAa(s, bx0 + 1.0F, by0 + 1.0F, std::max(1.0F, (bx1 - bx0) - 2.0F),
+        std::max(1.0F, (by1 - by0) - 2.0F), 1.0F, Rgba8{32U, 114U, 184U, 52U});
+
+    const Rgba8 core{138U, 220U, 255U, 255U};
+    const Rgba8 glow{46U, 148U, 238U, 165U};
+    constexpr float kStroke = 1.6F;
+    constexpr float kGlow = 2.6F;
+
+    // Left square bracket '['
+    DrawLineAa(s, bx0, by0, bx0, by1, kStroke, core, glow, kGlow);
+    DrawLineAa(s, bx0, by0, bx0 + leg, by0, kStroke, core, glow, kGlow);
+    DrawLineAa(s, bx0, by1, bx0 + leg, by1, kStroke, core, glow, kGlow);
+
+    // Right square bracket ']'
+    DrawLineAa(s, bx1, by0, bx1, by1, kStroke, core, glow, kGlow);
+    DrawLineAa(s, bx1 - leg, by0, bx1, by0, kStroke, core, glow, kGlow);
+    DrawLineAa(s, bx1 - leg, by1, bx1, by1, kStroke, core, glow, kGlow);
 }
 } // namespace vanilla_fnt_detail
 
@@ -524,6 +683,213 @@ inline void DrawVanillaBitmapTextRgba8(const ipca_ui::Rgba8Surface s,
             }
         }
         cursor += adv + eff_track;
+    }
+}
+
+struct VanillaCommandCenterViewData
+{
+    std::string_view active_zone_code;
+    std::string_view active_zone_label;
+    std::uint32_t selected_row = 0U;
+    std::uint32_t zones_completed = 0U;
+    std::uint32_t zones_total = 0U;
+    std::uint32_t agent_body_variant = 1U;
+    std::uint32_t agent_head_variant = 1U;
+    std::uint32_t agent_variant_count = 12U;
+    bool selected_zone_locked = false;
+    bool vanilla_style = true;
+    VanillaBitmapFontView vanilla_font{};
+};
+
+inline constexpr std::uint32_t kVanillaCommandCenterWidth = 640U;
+inline constexpr std::uint32_t kVanillaCommandCenterHeight = 448U;
+
+// [game/main/render thread; pure, allocation-free] Rasterizes the authentic 2004 PS2
+// Command Center hub (dark midnight-teal PDA backdrop, wireframe globe rings, metallic
+// header/footer rules, top-left Agent/Rank/Zones block, and centered glowing ice-blue
+// bracketed menu) into a caller-provided RGBA8 buffer (640x448). Trailing bytes are
+// never modified.
+inline void RasterizeVanillaCommandCenterRgba8(
+    std::span<std::uint8_t> rgba8_out, const std::uint32_t width,
+    const std::uint32_t height, const VanillaCommandCenterViewData& data) noexcept
+{
+    using namespace ipca_ui;
+    const Rgba8Surface s = MakeSurface(rgba8_out, width, height);
+    if (!s.valid())
+        return;
+
+    ClearSurface(s, Rgba8{0U, 0U, 0U, 0U});
+    vanilla_fnt_detail::DrawPs2PdaBackdropRgba8(
+        s, 0, 0, static_cast<int>(width), static_cast<int>(height), 255U, true);
+
+    const float fw = static_cast<float>(width);
+    const float fh = static_cast<float>(height);
+    const Rgba8 ps2_white{236U, 246U, 255U, 255U};
+    const Rgba8 ps2_ice{148U, 214U, 252U, 255U};
+    const Rgba8 ps2_silver{186U, 210U, 232U, 244U};
+    const Rgba8 ps2_muted{128U, 162U, 192U, 235U};
+    const Rgba8 ps2_amber{244U, 206U, 96U, 255U};
+    const Rgba8 ps2_glow{54U, 152U, 238U, 108U};
+
+    const auto measure_txt = [&](const std::string_view sv, const float h) noexcept {
+        return MeasureVanillaBitmapTextWidth(data.vanilla_font, sv, h, 1.0F);
+    };
+
+    // 1. Top Command Center header bar + active zone header above metallic rule (y=37).
+    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "COMMAND CENTER", 22.0F, 13.0F, 13.5F,
+        ps2_white, true, ps2_glow, std::max(80.0F, fw * 0.45F));
+
+    {
+        StackText zone_hdr;
+        if (!data.active_zone_label.empty())
+            zone_hdr.Append(data.active_zone_label);
+        else if (!data.active_zone_code.empty())
+            zone_hdr.Append(data.active_zone_code);
+        else
+            zone_hdr.Append("OPERATIONAL BRIEFING");
+        if (data.selected_zone_locked)
+            zone_hdr.Append(" [LOCKED]");
+
+        const float max_zone_w = std::max(80.0F, fw * 0.48F);
+        const float raw_zw = measure_txt(zone_hdr.View(), 10.5F);
+        const float eff_zw = std::min(raw_zw, max_zone_w);
+        const float zx = std::max(22.0F, fw - 22.0F - eff_zw);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, zone_hdr.View(), zx, 16.0F, 10.5F,
+            data.selected_zone_locked ? ps2_amber : ps2_ice, true, {0U, 0U, 0U, 0U}, max_zone_w);
+    }
+
+    if (fw > 28.0F && fh > 42.0F)
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, fw - 14.0F, 37.0F);
+
+    // 2. Top-left Agent / Rank / Zones dossier block (manual_n27.jpg).
+    {
+        const std::uint32_t var_count = std::max<std::uint32_t>(1U, data.agent_variant_count);
+        const std::uint32_t body_var =
+            std::clamp<std::uint32_t>(data.agent_body_variant, 1U, var_count);
+        const std::uint32_t head_var =
+            std::clamp<std::uint32_t>(data.agent_head_variant, 1U, var_count);
+
+        StackText agent_val;
+        agent_val.Append("BODY ");
+        agent_val.AppendU32(body_var);
+        agent_val.AppendChar('/');
+        agent_val.AppendU32(var_count);
+        agent_val.Append("  HEAD ");
+        agent_val.AppendU32(head_var);
+        agent_val.AppendChar('/');
+        agent_val.AppendU32(var_count);
+
+        std::string_view rank_label = "FIELD AGENT";
+        if (data.zones_completed >= 14U ||
+            (data.zones_total > 0U && data.zones_completed >= data.zones_total))
+        {
+            rank_label = "FIELD SUPERVISOR";
+        }
+        else if (data.zones_completed >= 8U)
+        {
+            rank_label = "INTELLIGENCE OFFICER";
+        }
+        else if (data.zones_completed >= 3U)
+        {
+            rank_label = "FIELD OFFICER";
+        }
+
+        StackText zones_val;
+        zones_val.AppendU32(data.zones_completed);
+        if (data.zones_total > 0U)
+        {
+            zones_val.Append(" / ");
+            zones_val.AppendU32(data.zones_total);
+        }
+        zones_val.Append(" CLEARED");
+
+        constexpr float kLblX = 24.0F;
+        constexpr float kValX = 82.0F;
+        constexpr float kMetaH = 9.0F;
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "AGENT:", kLblX, 49.0F, kMetaH,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 54.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, agent_val.View(), kValX, 49.0F, kMetaH,
+            ps2_white, true, {0U, 0U, 0U, 0U}, 260.0F);
+
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "RANK:", kLblX, 64.0F, kMetaH,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 54.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, rank_label, kValX, 64.0F, kMetaH,
+            ps2_ice, true, {0U, 0U, 0U, 0U}, 260.0F);
+
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "ZONES:", kLblX, 79.0F, kMetaH,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 54.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, zones_val.View(), kValX, 79.0F, kMetaH,
+            ps2_white, true, {0U, 0U, 0U, 0U}, 260.0F);
+
+        if (!data.active_zone_code.empty() && fw >= 420.0F)
+        {
+            StackText sec_txt;
+            sec_txt.Append("SECTOR: ");
+            sec_txt.Append(data.active_zone_code);
+            const float sw = std::min(190.0F, measure_txt(sec_txt.View(), 8.8F));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, sec_txt.View(),
+                fw - 22.0F - sw, 49.0F, 8.8F, ps2_muted, true, {0U, 0U, 0U, 0U}, 190.0F);
+
+            const std::string_view status_txt =
+                data.selected_zone_locked ? "STATUS: LOCKED" : "STATUS: DEPLOY READY";
+            const float stw = std::min(190.0F, measure_txt(status_txt, 8.8F));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, status_txt,
+                fw - 22.0F - stw, 64.0F, 8.8F,
+                data.selected_zone_locked ? ps2_amber : ps2_ice, true, {0U, 0U, 0U, 0U}, 190.0F);
+        }
+    }
+
+    // 3. Centered 6-row bracketed Command Center menu (manual_n27.jpg).
+    {
+        constexpr std::size_t kMenuCount = 6U;
+        const std::array<std::string_view, kMenuCount> labels{{
+            data.selected_zone_locked ? "DEPLOY MISSION [LOCKED]" : "DEPLOY MISSION",
+            "SELECT ZONE",
+            "PERSONNEL & SAVES (F8)",
+            "OPTIONS & GRAPHICS (F2)",
+            "ONLINE / LAN CELL (SHIFT+F2)",
+            "RETURN TO TITLE",
+        }};
+        const std::uint32_t selected =
+            std::min<std::uint32_t>(data.selected_row, static_cast<std::uint32_t>(kMenuCount - 1U));
+        const float cx = fw * 0.5F;
+        const float max_row_w = std::max(120.0F, fw - 96.0F);
+
+        for (std::size_t i = 0U; i < kMenuCount; ++i)
+        {
+            const bool is_sel = (static_cast<std::uint32_t>(i) == selected);
+            const bool is_locked_row = (i == 0U && data.selected_zone_locked);
+            const float row_h = is_sel ? 13.0F : 11.8F;
+            const float row_y = 138.0F + static_cast<float>(i) * 38.0F;
+            const float raw_w = measure_txt(labels[i], row_h);
+            const float eff_w = std::min(raw_w, max_row_w);
+            const float tx = cx - eff_w * 0.5F;
+
+            if (is_sel)
+                vanilla_fnt_detail::DrawPs2SelectionBrackets(s, tx, row_y, eff_w, row_h);
+
+            const Rgba8 text_col = is_sel
+                ? (is_locked_row ? ps2_amber : Rgba8{246U, 252U, 255U, 255U})
+                : (is_locked_row ? Rgba8{176U, 154U, 102U, 235U} : ps2_silver);
+            const Rgba8 glow_col = is_sel ? ps2_glow : Rgba8{0U, 0U, 0U, 0U};
+
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, labels[i], tx, row_y, row_h,
+                text_col, true, glow_col, max_row_w);
+        }
+    }
+
+    // 4. Bottom navigation bar below metallic rule (y=396).
+    if (fh >= 424.0F)
+    {
+        if (fw > 28.0F)
+            vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, fw - 14.0F, 396.0F);
+        const std::string_view prompt = data.vanilla_style
+            ? "[UP/DN] NAVIGATE    [ENTER] SELECT    [HOME] UI: VANILLA"
+            : "[UP/DN] NAVIGATE    [ENTER] SELECT    [HOME] UI: CUSTOM";
+        const float max_pw = std::max(120.0F, fw - 40.0F);
+        const float pw = std::min(max_pw, measure_txt(prompt, 9.0F));
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, prompt,
+            (fw - pw) * 0.5F, 412.0F, 9.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, max_pw);
     }
 }
 } // namespace omega::app

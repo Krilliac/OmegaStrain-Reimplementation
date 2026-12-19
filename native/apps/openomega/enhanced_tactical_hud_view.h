@@ -202,14 +202,42 @@ inline void DrawFlashlightIcon(const ipca_ui::Rgba8Surface s, const float x, con
 {
     using namespace ipca_ui;
     const IpcaPalette p = IpcaPalette::Make(high_contrast);
+    if (vanilla_mode && !high_contrast)
+    {
+        // Authentic chunky 2004 PS2 glowing sky-blue flashlight silhouette below the weapon bars.
+        const Rgba8 body_fill = active
+            ? Rgba8{72U, 168U, 246U, 236U}
+            : Rgba8{36U, 102U, 188U, 188U};
+        const Rgba8 edge = active
+            ? Rgba8{192U, 234U, 255U, 255U}
+            : Rgba8{88U, 174U, 244U, 230U};
+        const Rgba8 glow = active
+            ? Rgba8{56U, 152U, 242U, 180U}
+            : Rgba8{32U, 108U, 208U, 95U};
+        const float glow_r = active ? 3.4F : 1.8F;
+
+        // Chunky flashlight handle + flared head bezel.
+        FillRoundedRectAa(s, x, y + 3.0F, 15.0F, 7.5F, 1.8F, body_fill, edge, 1.2F);
+        DrawFilledTriangleAa(s, x + 14.0F, y + 3.0F, x + 22.0F, y + 0.0F, x + 22.0F, y + 13.5F, body_fill);
+        DrawFilledTriangleAa(s, x + 14.0F, y + 3.0F, x + 14.0F, y + 10.5F, x + 22.0F, y + 13.5F, body_fill);
+        DrawLineAa(s, x + 14.0F, y + 3.0F, x + 22.0F, y + 0.0F, 1.5F, edge, glow, glow_r);
+        DrawLineAa(s, x + 14.0F, y + 10.5F, x + 22.0F, y + 13.5F, 1.5F, edge, glow, glow_r);
+        DrawLineAa(s, x + 22.0F, y + 0.0F, x + 22.0F, y + 13.5F, 1.8F, edge, glow, glow_r);
+        if (active)
+        {
+            DrawLineAa(s, x + 25.0F, y + 6.8F, x + 35.0F, y + 6.8F, 1.8F, edge, glow, 3.2F);
+            DrawLineAa(s, x + 25.0F, y + 3.2F, x + 34.0F, y + 0.2F, 1.5F, edge, glow, 2.6F);
+            DrawLineAa(s, x + 25.0F, y + 10.4F, x + 34.0F, y + 13.4F, 1.5F, edge, glow, 2.6F);
+        }
+        return;
+    }
+
     const Rgba8 outline = active
-        ? (high_contrast ? Rgba8{255U, 255U, 0U, 255U}
-                         : (vanilla_mode ? Rgba8{204U, 232U, 255U, 255U}
-                                         : Rgba8{198U, 246U, 255U, 255U}))
-        : WithAlpha(vanilla_mode ? Rgba8{56U, 134U, 248U, 255U} : p.electric_blue, 175U);
+        ? (high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{198U, 246U, 255U, 255U})
+        : WithAlpha(p.electric_blue, 175U);
     const Rgba8 glow = active
-        ? WithAlpha(vanilla_mode ? Rgba8{72U, 148U, 255U, 255U} : p.cyan_bright, 170U)
-        : WithAlpha(vanilla_mode ? Rgba8{34U, 106U, 236U, 255U} : p.electric_blue, 60U);
+        ? WithAlpha(p.cyan_bright, 170U)
+        : WithAlpha(p.electric_blue, 60U);
     const float glow_r = active ? 3.2F : 1.5F;
 
     // Handle cylinder + flared bezel.
@@ -232,7 +260,7 @@ inline void DrawFlashlightIcon(const ipca_ui::Rgba8Surface s, const float x, con
 
 // [game/main/render thread; pure, allocation-free] Rasterizes the authentic transparent-exterior
 // tactical HUD (circular bottom-left radar, glowing bottom-right C-arc weapon/armor/health/
-// flashlight cluster, optional top-left objective callout, and context-sensitive reticle/target
+// flashlight cluster, optional objective callout, and context-sensitive reticle/target
 // lock) into a caller-provided RGBA8 buffer (640x448). Trailing bytes are never modified.
 template <typename GlyphFn>
 inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
@@ -250,40 +278,33 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
 
     const IpcaPalette p = IpcaPalette::Make(data.high_contrast);
     const bool vanilla_mode = data.vanilla_style && !data.high_contrast;
-    const Rgba8 ps2_cobalt{34U, 106U, 236U, 255U};
-    const Rgba8 ps2_cobalt_bright{72U, 148U, 255U, 255U};
+    const Rgba8 ps2_ring_core{66U, 158U, 238U, 240U};
+    const Rgba8 ps2_ring_glow{32U, 108U, 208U, 135U};
+    const Rgba8 ps2_danger_red{214U, 28U, 28U, 242U};
+    const Rgba8 ps2_danger_glow{236U, 34U, 34U, 148U};
     const Rgba8 ps2_gold{255U, 217U, 51U, 255U};
-    const Rgba8 ps2_white{240U, 246U, 255U, 255U};
+    const Rgba8 ps2_white{244U, 248U, 255U, 255U};
     const float danger = std::isfinite(data.danger_level)
         ? std::clamp(data.danger_level, 0.0F, 1.0F)
         : 0.0F;
 
-    // 1. Bottom-Left Circular Tactical Radar (cx=74, cy=374, r=52) — ZERO rectangular box.
+    // 1. Bottom-Left Circular Tactical Radar — ZERO rectangular box.
     {
-        constexpr float kCx = 74.0F;
-        constexpr float kCy = 374.0F;
-        constexpr float kRadius = 52.0F;
+        const float kCx = vanilla_mode ? 68.0F : 74.0F;
+        const float kCy = vanilla_mode ? 376.0F : 374.0F;
+        const float kRadius = vanilla_mode ? 50.0F : 52.0F;
         constexpr float kRadarRangeMeters = 45.0F;
 
         const Rgba8 radar_fill = data.high_contrast
             ? Rgba8{0U, 0U, 0U, 212U}
-            : (vanilla_mode ? Rgba8{5U, 10U, 24U, 192U} : Rgba8{7U, 15U, 28U, 168U});
+            : (vanilla_mode ? Rgba8{4U, 11U, 22U, 198U} : Rgba8{7U, 15U, 28U, 168U});
         DrawFilledCircleAa(s, kCx, kCy, kRadius, radar_fill);
 
         if (vanilla_mode)
         {
-            // Authentic 2004 PS2 cobalt radar crosshairs & twin concentric range rings.
-            const Rgba8 grid_ring = WithAlpha(ps2_cobalt_bright, 102U);
-            const Rgba8 grid_cross = WithAlpha(ps2_cobalt, 88U);
-            DrawLineAa(s, kCx - kRadius + 4.0F, kCy, kCx + kRadius - 4.0F, kCy, 1.0F, grid_cross);
-            DrawLineAa(s, kCx, kCy - kRadius + 4.0F, kCx, kCy + kRadius - 4.0F, 1.0F, grid_cross);
-            DrawGlowingCircleRingAa(s, kCx, kCy, 19.0F, 1.0F, grid_ring, {0U, 0U, 0U, 0U}, 0.0F);
-            DrawGlowingCircleRingAa(s, kCx, kCy, 35.0F, 1.0F, WithAlpha(ps2_cobalt, 118U), {0U, 0U, 0U, 0U}, 0.0F);
-            const Rgba8 tick_col = WithAlpha(ps2_cobalt_bright, 195U);
-            DrawLineAa(s, kCx, kCy - kRadius + 2.0F, kCx, kCy - kRadius + 9.0F, 1.3F, tick_col);
-            DrawLineAa(s, kCx, kCy + kRadius - 9.0F, kCx, kCy + kRadius - 2.0F, 1.3F, tick_col);
-            DrawLineAa(s, kCx - kRadius + 2.0F, kCy, kCx - kRadius + 9.0F, kCy, 1.3F, tick_col);
-            DrawLineAa(s, kCx + kRadius - 9.0F, kCy, kCx + kRadius - 2.0F, kCy, 1.3F, tick_col);
+            // Authentic 2004 PS2 Radar: clean dark disc with ONLY ONE faint inner circle (r=25).
+            DrawGlowingCircleRingAa(s, kCx, kCy, 25.0F, 1.0F,
+                Rgba8{66U, 158U, 238U, 72U}, {0U, 0U, 0U, 0U}, 0.0F);
         }
         else
         {
@@ -296,33 +317,54 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             DrawLineAa(s, kCx + kRadius - 8.0F, kCy, kCx + kRadius - 2.0F, kCy, 1.2F, inner_ring);
         }
 
-        // Glowing outer ring (royal cobalt in Vanilla Disc, electric blue in Custom IPCA; tints red on alert).
-        const Rgba8 ring_base = vanilla_mode ? ps2_cobalt : p.electric_blue;
-        const Rgba8 ring_core = data.awareness_level >= 2U
-            ? LerpColor(ring_base, p.danger_red, 0.35F + 0.45F * danger)
-            : ring_base;
-        const Rgba8 ring_glow = WithAlpha(vanilla_mode ? ps2_cobalt_bright : ring_core, 130U);
-        DrawGlowingCircleRingAa(s, kCx, kCy, kRadius, vanilla_mode ? 2.6F : 2.3F, ring_core, ring_glow, 4.5F);
+        // Outer ring: pure glowing sky/ice-blue in Vanilla Disc (ZERO magenta/red lerp),
+        // electric blue (red-tinted on alert) in Custom IPCA.
         if (vanilla_mode)
         {
-            DrawGlowingCircleRingAa(s, kCx, kCy, kRadius - 3.0F, 0.9F,
-                WithAlpha(ps2_cobalt_bright, 145U), {0U, 0U, 0U, 0U}, 0.0F);
+            DrawGlowingCircleRingAa(s, kCx, kCy, kRadius, 2.3F, ps2_ring_core, ps2_ring_glow, 4.4F);
+
+            // Dedicated PS2 Danger Meter crescent hugging the RIGHT outer edge of the Radar.
+            constexpr float kDangerTopAng = -0.24F * kPi;
+            constexpr float kDangerBotAng = 0.26F * kPi;
+            constexpr float kDangerSpan = kDangerBotAng - kDangerTopAng;
+            const float danger_r = kRadius + 6.5F;
+            DrawGlowingArcAa(s, kCx, kCy, danger_r, kDangerTopAng, kDangerBotAng, 4.4F,
+                Rgba8{10U, 15U, 26U, 170U}, {0U, 0U, 0U, 0U}, 0.0F);
+            DrawGlowingArcAa(s, kCx, kCy, danger_r + 2.6F, kDangerTopAng, kDangerBotAng, 0.9F,
+                Rgba8{124U, 168U, 206U, 128U}, {0U, 0U, 0U, 0U}, 0.0F);
+
+            const float danger_fill =
+                (data.awareness_level >= 1U && danger < 0.12F) ? 0.12F : danger;
+            if (danger_fill > 0.01F)
+            {
+                const float fill_start = kDangerBotAng - danger_fill * kDangerSpan;
+                DrawGlowingArcAa(s, kCx, kCy, danger_r, fill_start, kDangerBotAng, 3.8F,
+                    ps2_danger_red, ps2_danger_glow, 3.2F);
+            }
+        }
+        else
+        {
+            const Rgba8 ring_core = data.awareness_level >= 2U
+                ? LerpColor(p.electric_blue, p.danger_red, 0.35F + 0.45F * danger)
+                : p.electric_blue;
+            const Rgba8 ring_glow = WithAlpha(ring_core, 130U);
+            DrawGlowingCircleRingAa(s, kCx, kCy, kRadius, 2.3F, ring_core, ring_glow, 4.5F);
         }
 
         // Rotating relative radar blips (capped at 16).
         // Pass 1 renders NPC/pickup blips; Pass 2 renders allied co-op teammates (kind==4) on top.
         const std::size_t blip_count = std::min(data.radar_blip_count, data.radar_blips.size());
-        constexpr float kMaxBlipRadius = 45.0F;
-        constexpr float kMetersToPixels = kMaxBlipRadius / kRadarRangeMeters;
+        const float max_blip_radius = vanilla_mode ? 43.0F : 45.0F;
+        const float meters_to_pixels = max_blip_radius / kRadarRangeMeters;
         const auto project_blip = [&](const EnhancedHudRadarBlip& blip, float& out_x, float& out_y) noexcept -> bool {
             if (!std::isfinite(blip.right_meters) || !std::isfinite(blip.forward_meters))
                 return false;
-            float rx = blip.right_meters * kMetersToPixels;
-            float ry = -blip.forward_meters * kMetersToPixels; // +forward is UP
+            float rx = blip.right_meters * meters_to_pixels;
+            float ry = -blip.forward_meters * meters_to_pixels; // +forward is UP
             const float dist = std::hypot(rx, ry);
-            if (dist > kMaxBlipRadius)
+            if (dist > max_blip_radius)
             {
-                const float inv = kMaxBlipRadius / dist;
+                const float inv = max_blip_radius / dist;
                 rx *= inv;
                 ry *= inv;
             }
@@ -381,16 +423,54 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             DrawFilledCircleAa(s, bx, by, 1.1F, ally_center);
         }
 
-        // Center hollow player chevron (Δ pointing up).
-        const Rgba8 chevron_col = vanilla_mode ? Rgba8{176U, 216U, 255U, 255U} : p.cyan_bright;
-        const Rgba8 chevron_glow = WithAlpha(vanilla_mode ? ps2_cobalt : p.electric_blue, 140U);
-        DrawLineAa(s, kCx, kCy - 7.5F, kCx - 5.5F, kCy + 5.5F, 1.5F, chevron_col, chevron_glow, 1.8F);
-        DrawLineAa(s, kCx, kCy - 7.5F, kCx + 5.5F, kCy + 5.5F, 1.5F, chevron_col, chevron_glow, 1.8F);
-        DrawLineAa(s, kCx - 5.5F, kCy + 5.5F, kCx, kCy + 2.0F, 1.3F, chevron_col);
-        DrawLineAa(s, kCx + 5.5F, kCy + 5.5F, kCx, kCy + 2.0F, 1.3F, chevron_col);
+        // Center hollow player triangle (compact PS2 hollow triangle in Vanilla Disc).
+        if (vanilla_mode)
+        {
+            const Rgba8 tri_col{206U, 236U, 255U, 255U};
+            DrawLineAa(s, kCx, kCy - 6.0F, kCx - 4.5F, kCy + 4.4F, 1.35F, tri_col, ps2_ring_glow, 1.4F);
+            DrawLineAa(s, kCx, kCy - 6.0F, kCx + 4.5F, kCy + 4.4F, 1.35F, tri_col, ps2_ring_glow, 1.4F);
+            DrawLineAa(s, kCx - 4.5F, kCy + 4.4F, kCx + 4.5F, kCy + 4.4F, 1.25F, tri_col);
+        }
+        else
+        {
+            const Rgba8 chevron_glow = WithAlpha(p.electric_blue, 140U);
+            DrawLineAa(s, kCx, kCy - 7.5F, kCx - 5.5F, kCy + 5.5F, 1.5F, p.cyan_bright, chevron_glow, 1.8F);
+            DrawLineAa(s, kCx, kCy - 7.5F, kCx + 5.5F, kCy + 5.5F, 1.5F, p.cyan_bright, chevron_glow, 1.8F);
+            DrawLineAa(s, kCx - 5.5F, kCy + 5.5F, kCx, kCy + 2.0F, 1.3F, p.cyan_bright);
+            DrawLineAa(s, kCx + 5.5F, kCy + 5.5F, kCx, kCy + 2.0F, 1.3F, p.cyan_bright);
+        }
 
-        // Directional objective rim wedge + orange diamond (◆).
-        if (data.has_objective_target && std::isfinite(data.objective_bearing_radians))
+        // Directional compass / objective indicator.
+        if (vanilla_mode)
+        {
+            // Bright white-cyan outward-pointing North/compass triangle sliding ON outer rim (r+1..r+7.5).
+            const float bearing =
+                (data.has_objective_target && std::isfinite(data.objective_bearing_radians))
+                    ? data.objective_bearing_radians
+                    : 0.0F;
+            const float dir_x = std::sin(bearing);
+            const float dir_y = -std::cos(bearing);
+            const float perp_x = -dir_y;
+            const float perp_y = dir_x;
+            const float tip_x = kCx + dir_x * (kRadius + 7.5F);
+            const float tip_y = kCy + dir_y * (kRadius + 7.5F);
+            const float base_x = kCx + dir_x * (kRadius + 1.0F);
+            const float base_y = kCy + dir_y * (kRadius + 1.0F);
+            DrawFilledTriangleAa(s, tip_x, tip_y,
+                base_x + perp_x * 4.2F, base_y + perp_y * 4.2F,
+                base_x - perp_x * 4.2F, base_y - perp_y * 4.2F,
+                Rgba8{216U, 244U, 255U, 255U});
+
+            if (data.has_objective_target && std::isfinite(data.objective_bearing_radians))
+            {
+                // Small objective square nested on inner rim.
+                const float sq_x = kCx + dir_x * (kRadius - 6.8F);
+                const float sq_y = kCy + dir_y * (kRadius - 6.8F);
+                FillRoundedRectAa(s, sq_x - 2.6F, sq_y - 2.6F, 5.2F, 5.2F, 0.5F,
+                    Rgba8{255U, 214U, 72U, 255U}, Rgba8{255U, 244U, 196U, 240U}, 0.7F);
+            }
+        }
+        else if (data.has_objective_target && std::isfinite(data.objective_bearing_radians))
         {
             const float b = data.objective_bearing_radians;
             const float dir_x = std::sin(b);
@@ -408,14 +488,13 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             DrawFilledTriangleAa(s, tip_x, tip_y,
                 base_x + perp_x * 4.5F, base_y + perp_y * 4.5F,
                 base_x - perp_x * 4.5F, base_y - perp_y * 4.5F,
-                vanilla_mode ? ps2_cobalt_bright : p.cyan_bright);
+                p.cyan_bright);
 
             // Orange/gold objective diamond (◆) nested inside the rim.
             const float dx = kCx + dir_x * (kRadius - 8.5F);
             const float dy = kCy + dir_y * (kRadius - 8.5F);
-            const Rgba8 diamond_col = data.high_contrast
-                ? Rgba8{255U, 255U, 0U, 255U}
-                : (vanilla_mode ? ps2_gold : Rgba8{255U, 152U, 36U, 255U});
+            const Rgba8 diamond_col =
+                data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{255U, 152U, 36U, 255U};
             DrawFilledTriangleAa(s, dx, dy - 3.8F, dx - 3.4F, dy, dx + 3.4F, dy, diamond_col);
             DrawFilledTriangleAa(s, dx, dy + 3.8F, dx - 3.4F, dy, dx + 3.4F, dy, diamond_col);
             (void)ox;
@@ -425,60 +504,137 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         // Subtle CVR pill on upper-right radar rim ONLY when in_cover is true.
         if (data.in_cover)
         {
-            FillRoundedRectAa(s, kCx + 34.0F, kCy - 49.0F, 30.0F, 13.0F, 3.0F,
-                data.high_contrast ? Rgba8{0U, 0U, 0U, 240U}
-                                   : (vanilla_mode ? Rgba8{8U, 22U, 54U, 228U}
-                                                   : Rgba8{12U, 36U, 62U, 224U}),
-                vanilla_mode ? ps2_cobalt_bright : p.cyan_bright, 1.1F);
-            if (vanilla_mode && data.vanilla_font.valid())
+            if (vanilla_mode)
             {
-                const float cw = MeasureVanillaBitmapTextWidth(data.vanilla_font, "CVR", 8.0F, 0.6F);
+                const float cvr_x = kCx + 26.0F;
+                const float cvr_y = kCy - 60.0F;
+                FillRoundedRectAa(s, cvr_x, cvr_y, 30.0F, 13.0F, 2.0F,
+                    Rgba8{4U, 13U, 24U, 224U}, ps2_ring_core, 1.0F);
+                const float cw = MeasureVanillaBitmapTextWidth(data.vanilla_font, "CVR", 8.0F, 0.8F);
                 DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "CVR",
-                    kCx + 34.0F + std::max(2.0F, (30.0F - cw) * 0.5F), kCy - 46.5F, 8.0F,
-                    ps2_gold, false, {0U, 0U, 0U, 0U}, 26.0F);
+                    cvr_x + std::max(2.0F, (30.0F - cw) * 0.5F), cvr_y + 2.5F, 8.0F,
+                    ps2_white, false, {0U, 0U, 0U, 0U}, 26.0F);
             }
             else
             {
+                FillRoundedRectAa(s, kCx + 34.0F, kCy - 49.0F, 30.0F, 13.0F, 3.0F,
+                    data.high_contrast ? Rgba8{0U, 0U, 0U, 240U} : Rgba8{12U, 36U, 62U, 224U},
+                    p.cyan_bright, 1.1F);
                 DrawIpcaTextRgba8(s, "CVR", kCx + 39.0F, kCy - 46.2F, 7.5F,
-                    vanilla_mode ? ps2_gold : p.cyan_bright, 0.12F, false);
+                    p.cyan_bright, 0.12F, false);
             }
         }
     }
 
-    // 2. Bottom-Right Glowing Blue Crescent Cluster (arc center (576, 380), r=54).
+    // 2. Bottom-Right Glowing Blue Crescent Cluster.
+    if (vanilla_mode)
+    {
+        // Authentic 2004 PS2 Weapon/Bars/Gadget Cluster (manual_n18.jpg / psxdc_11_ss4.jpg):
+        // Mirrored glowing sky-blue crescent curving along the LEFT side (0.60*pi..1.40*pi, shaped '(').
+        constexpr float kAcx = 584.0F;
+        constexpr float kAcy = 382.0F;
+        constexpr float kArcRadius = 52.0F;
+
+        DrawFilledCircleAa(s, kAcx, kAcy, kArcRadius - 1.0F, Rgba8{4U, 11U, 22U, 194U});
+        DrawGlowingArcAa(s, kAcx, kAcy, kArcRadius, 0.60F * kPi, 1.40F * kPi,
+            3.0F, ps2_ring_core, ps2_ring_glow, 4.6F);
+        DrawGlowingArcAa(s, kAcx, kAcy, kArcRadius - 4.2F, 0.66F * kPi, 1.34F * kPi,
+            0.9F, Rgba8{148U, 214U, 255U, 118U}, {0U, 0U, 0U, 0U}, 0.0F);
+
+        // Shaded gunmetal-silver weapon silhouette in upper crescent.
+        const EnhancedHudWeaponSilhouette resolved_silhouette =
+            enhanced_tactical_hud_detail::ResolveWeaponSilhouette(
+                data.weapon_silhouette, data.weapon_slot);
+        enhanced_tactical_hud_detail::DrawWeaponSilhouette(
+            s, 546.0F, 343.0F, resolved_silhouette,
+            Rgba8{184U, 198U, 214U, 248U}, Rgba8{88U, 108U, 132U, 255U});
+
+        // Right-aligned .FNT mag/reserve numerals (x <= 620, y = 367).
+        StackText ammo_text;
+        ammo_text.AppendU32(data.ammo_in_mag);
+        ammo_text.AppendChar('/');
+        ammo_text.AppendU32(data.ammo_reserve);
+        const Rgba8 ammo_col = data.ammo_in_mag == 0U
+            ? ps2_danger_red
+            : (data.ammo_in_mag <= 3U ? ps2_gold : ps2_white);
+        const float ammo_w =
+            MeasureVanillaBitmapTextWidth(data.vanilla_font, ammo_text.View(), 11.8F, 1.0F);
+        const float ax = std::max(538.0F, 620.0F - ammo_w);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ammo_text.View(), ax, 367.0F, 11.8F,
+            ammo_col, true, Rgba8{48U, 138U, 224U, 72U}, 620.0F - ax);
+
+        // Two sleek thin horizontal bars stacked flush inside ONE shared metallic silver-slate
+        // beveled frame (x=508..622, y=383.5..398.0: ice-blue Armor on top, ruby-red Life below).
+        const float armor_frac =
+            static_cast<float>(std::min(data.armor_percent, 100U)) / 100.0F;
+        const float health_frac =
+            static_cast<float>(std::min(data.health_percent, 100U)) / 100.0F;
+        constexpr float kBarX = 508.0F;
+        constexpr float kBarY = 383.5F;
+        constexpr float kBarW = 114.0F;
+        constexpr float kBarH = 14.5F;
+        FillRoundedRectAa(s, kBarX, kBarY, kBarW, kBarH, 1.5F,
+            Rgba8{6U, 12U, 22U, 228U}, Rgba8{166U, 184U, 202U, 242U}, 1.2F);
+        // Subtle metallic bevel highlight on top inner lip.
+        DrawLineAa(s, kBarX + 1.5F, kBarY + 0.8F, kBarX + kBarW - 1.5F, kBarY + 0.8F, 0.7F,
+            Rgba8{216U, 230U, 244U, 155U});
+
+        constexpr float kInnerX = kBarX + 2.0F;
+        constexpr float kInnerW = kBarW - 4.0F;
+        // Upper bar: Ice-Blue Armor.
+        if (armor_frac > 0.005F)
+        {
+            const float aw = kInnerW * armor_frac;
+            FillRoundedRectAa(s, kInnerX, kBarY + 1.6F, aw, 5.1F, 0.5F,
+                Rgba8{54U, 154U, 238U, 255U});
+            DrawLineAa(s, kInnerX + 0.5F, kBarY + 2.4F, kInnerX + aw - 0.5F, kBarY + 2.4F, 1.0F,
+                Rgba8{138U, 212U, 255U, 175U});
+        }
+        // Flush metallic center divider between Armor and Life.
+        DrawLineAa(s, kInnerX, kBarY + 7.25F, kInnerX + kInnerW, kBarY + 7.25F, 0.85F,
+            Rgba8{112U, 132U, 154U, 210U});
+        // Lower bar: Ruby-Red Life.
+        if (health_frac > 0.005F)
+        {
+            const float hw = kInnerW * health_frac;
+            FillRoundedRectAa(s, kInnerX, kBarY + 7.8F, hw, 5.1F, 0.5F,
+                Rgba8{206U, 26U, 34U, 255U});
+            DrawLineAa(s, kInnerX + 0.5F, kBarY + 8.6F, kInnerX + hw - 0.5F, kBarY + 8.6F, 1.0F,
+                Rgba8{246U, 86U, 92U, 165U});
+        }
+
+        // Chunky glowing blue Flashlight icon below the stacked bars.
+        enhanced_tactical_hud_detail::DrawFlashlightIcon(
+            s, 556.0F, 405.0F, data.flashlight_on, false, true);
+    }
+    else
     {
         constexpr float kAcx = 576.0F;
         constexpr float kAcy = 380.0F;
         constexpr float kArcRadius = 54.0F;
 
         // Translucent circular/crescent backdrop strictly inside the arc silhouette.
-        const Rgba8 arc_fill = data.high_contrast
-            ? Rgba8{0U, 0U, 0U, 212U}
-            : (vanilla_mode ? Rgba8{5U, 10U, 24U, 192U} : Rgba8{7U, 15U, 28U, 168U});
+        const Rgba8 arc_fill =
+            data.high_contrast ? Rgba8{0U, 0U, 0U, 212U} : Rgba8{7U, 15U, 28U, 168U};
         DrawFilledCircleAa(s, kAcx, kAcy, kArcRadius - 1.0F, arc_fill);
 
-        // Left-opening glowing C-arc shifting smoothly from cobalt/electric blue -> danger crimson-orange.
-        const Rgba8 arc_base = vanilla_mode ? ps2_cobalt : p.electric_blue;
-        const Rgba8 arc_core = LerpColor(arc_base, p.danger_red, danger);
-        const Rgba8 arc_glow = WithAlpha(
-            vanilla_mode ? LerpColor(ps2_cobalt_bright, p.danger_red, danger) : arc_core,
-            static_cast<std::uint8_t>(135U + danger * 75.0F));
+        // Left-opening glowing C-arc shifting smoothly from electric blue -> danger crimson-orange.
+        const Rgba8 arc_core = LerpColor(p.electric_blue, p.danger_red, danger);
+        const Rgba8 arc_glow = WithAlpha(arc_core, static_cast<std::uint8_t>(135U + danger * 75.0F));
         const float arc_glow_r = 4.6F + danger * 3.0F;
         DrawGlowingArcAa(s, kAcx, kAcy, kArcRadius, -0.62F * kPi, 0.62F * kPi,
-            vanilla_mode ? 3.1F : 2.8F, arc_core, arc_glow, arc_glow_r);
+            2.8F, arc_core, arc_glow, arc_glow_r);
         DrawGlowingArcAa(s, kAcx, kAcy, kArcRadius - 5.0F, -0.56F * kPi, 0.56F * kPi, 1.0F,
-            WithAlpha(vanilla_mode ? ps2_cobalt_bright : arc_core, 120U), {0U, 0U, 0U, 0U}, 0.0F);
+            WithAlpha(arc_core, 120U), {0U, 0U, 0U, 0U}, 0.0F);
 
         // Anti-aliased weapon silhouette in upper crescent.
-        const Rgba8 wpn_fill = data.high_contrast
-            ? Rgba8{255U, 255U, 255U, 255U}
-            : (vanilla_mode ? Rgba8{204U, 228U, 255U, 246U} : Rgba8{186U, 224U, 248U, 242U});
-        const Rgba8 wpn_edge = vanilla_mode ? ps2_cobalt_bright : p.cyan_bright;
+        const Rgba8 wpn_fill =
+            data.high_contrast ? Rgba8{255U, 255U, 255U, 255U} : Rgba8{186U, 224U, 248U, 242U};
         const EnhancedHudWeaponSilhouette resolved_silhouette =
             enhanced_tactical_hud_detail::ResolveWeaponSilhouette(
                 data.weapon_silhouette, data.weapon_slot);
         enhanced_tactical_hud_detail::DrawWeaponSilhouette(
-            s, 545.0F, 340.0F, resolved_silhouette, wpn_fill, wpn_edge);
+            s, 545.0F, 340.0F, resolved_silhouette, wpn_fill, p.cyan_bright);
 
         // Crisp ammo numerals ("30/220").
         StackText ammo_text;
@@ -487,22 +643,10 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         ammo_text.AppendU32(data.ammo_reserve);
         const Rgba8 ammo_col = data.ammo_in_mag == 0U
             ? p.danger_red
-            : (data.ammo_in_mag <= 3U
-                    ? (vanilla_mode ? ps2_gold : p.amber_warn)
-                    : (vanilla_mode ? ps2_white : p.ink));
-        if (vanilla_mode && data.vanilla_font.valid())
-        {
-            const float ammo_w = MeasureVanillaBitmapTextWidth(data.vanilla_font, ammo_text.View(), 12.5F, 1.0F);
-            const float ax = std::max(536.0F, 616.0F - ammo_w);
-            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ammo_text.View(), ax, 364.0F, 12.5F,
-                ammo_col, true, WithAlpha(ps2_cobalt_bright, 95U), 618.0F - ax);
-        }
-        else
-        {
-            const float ammo_w = MeasureIpcaTextWidth(ammo_text.View(), 12.5F, 0.12F);
-            DrawIpcaTextRgba8(s, ammo_text.View(), std::max(536.0F, 616.0F - ammo_w), 364.0F, 12.5F,
-                ammo_col, 0.12F, true, WithAlpha(vanilla_mode ? ps2_cobalt_bright : p.electric_blue, 70U));
-        }
+            : (data.ammo_in_mag <= 3U ? p.amber_warn : p.ink);
+        const float ammo_w = MeasureIpcaTextWidth(ammo_text.View(), 12.5F, 0.12F);
+        DrawIpcaTextRgba8(s, ammo_text.View(), std::max(536.0F, 616.0F - ammo_w), 364.0F, 12.5F,
+            ammo_col, 0.12F, true, WithAlpha(p.electric_blue, 70U));
 
         // Stacked 45-degree beveled parallelogram gauges:
         // Upper Blue Armor Bar + Lower Crimson Health Bar.
@@ -510,32 +654,26 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             static_cast<float>(std::min(data.armor_percent, 100U)) / 100.0F;
         const float health_frac =
             static_cast<float>(std::min(data.health_percent, 100U)) / 100.0F;
-        const Rgba8 track_col = data.high_contrast
-            ? Rgba8{18U, 18U, 18U, 225U}
-            : (vanilla_mode ? Rgba8{6U, 13U, 30U, 212U} : Rgba8{10U, 19U, 33U, 200U});
-        const Rgba8 bar_border = WithAlpha(vanilla_mode ? ps2_cobalt_bright : arc_core, 210U);
-        const Rgba8 armor_fill = vanilla_mode ? Rgba8{36U, 118U, 224U, 255U} : p.armor_blue;
-        const Rgba8 health_fill = vanilla_mode ? Rgba8{204U, 36U, 32U, 255U} : p.health_crimson;
+        const Rgba8 track_col =
+            data.high_contrast ? Rgba8{18U, 18U, 18U, 225U} : Rgba8{10U, 19U, 33U, 200U};
+        const Rgba8 bar_border = WithAlpha(arc_core, 210U);
         DrawAngledParallelogramBarAa(s, 466.0F, 384.0F, 106.0F, 11.0F, 11.0F, armor_frac,
-            armor_fill, track_col, bar_border);
+            p.armor_blue, track_col, bar_border);
         DrawAngledParallelogramBarAa(s, 456.0F, 399.0F, 116.0F, 11.0F, 11.0F, health_frac,
-            health_fill, track_col, bar_border);
+            p.health_crimson, track_col, bar_border);
 
         // Bottom glowing blue Flashlight outline icon.
         enhanced_tactical_hud_detail::DrawFlashlightIcon(
-            s, 560.0F, 415.0F, data.flashlight_on, data.high_contrast, vanilla_mode);
+            s, 560.0F, 415.0F, data.flashlight_on, data.high_contrast, false);
     }
 
-    // 3. Top-Left Objective Callout ONLY when objective_banner_active == true.
-    // Top of screen remains 100% CLEAR (alpha == 0) during normal gameplay!
+    // 3. Objective Callout ONLY when objective_banner_active == true.
+    // Top of screen (y < 60) remains 100% CLEAR (alpha == 0) in Vanilla Disc ALWAYS
+    // and in Custom IPCA during normal gameplay!
     if (data.objective_banner_active)
     {
-        constexpr float kBx = 18.0F;
-        constexpr float kBy = 14.0F;
-        constexpr float kBh = 28.0F;
         const bool has_stage = !data.objective_stage_label.empty();
         const bool has_bonus = data.bonus_total > 0U;
-        const float kBw = has_bonus ? 386.0F : (has_stage ? 332.0F : 286.0F);
 
         StackText banner;
         if (has_stage)
@@ -574,47 +712,32 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
 
         if (vanilla_mode)
         {
-            // Classic 2004 PS2 floating amber/white top-left objective readout (no modern bordered box).
-            const float text_max_w = has_bonus ? (kBw - 104.0F) : (kBw - 16.0F);
-            const float main_w = data.vanilla_font.valid()
-                ? std::min(text_max_w, MeasureVanillaBitmapTextWidth(data.vanilla_font, banner.View(), 10.5F, 1.0F))
-                : std::min(text_max_w, MeasureIpcaTextWidth(banner.View(), 10.5F, 0.13F));
-            const float rule_end = has_bonus ? (kBx + kBw - 8.0F) : (kBx + 14.0F + main_w + 10.0F);
-            vanilla_fnt_detail::DrawPs2CobaltRule(s, kBx + 4.0F, rule_end, kBy + 22.0F, 1.2F, 2.2F);
-            if (data.vanilla_font.valid())
-            {
-                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, banner.View(), kBx + 6.0F, kBy + 6.5F,
-                    10.5F, ps2_gold, true, WithAlpha(ps2_cobalt, 85U), text_max_w);
-            }
-            else
-            {
-                DrawIpcaTextRgba8(s, banner.View(), kBx + 6.0F, kBy + 6.5F, 10.5F, ps2_gold, 0.13F, true,
-                    WithAlpha(ps2_cobalt, 85U), text_max_w);
-            }
+            // Authentic 2004 PS2 objective subtitle: plain centered white .FNT text with
+            // crisp drop shadow at bottom-center (cx=320, y=398); top viewport y<60 stays 100% clear.
             if (has_bonus)
             {
-                const bool bonus_done = data.bonus_completed >= data.bonus_total;
-                StackText bonus_txt;
-                bonus_txt.Append("BONUS ");
-                bonus_txt.AppendU32(data.bonus_completed);
-                bonus_txt.AppendChar('/');
-                bonus_txt.AppendU32(data.bonus_total);
-                const Rgba8 bonus_col = bonus_done ? ps2_gold : ps2_white;
-                const float bx = kBx + kBw - 94.0F;
-                if (data.vanilla_font.valid())
-                {
-                    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, bonus_txt.View(), bx, kBy + 8.0F,
-                        8.8F, bonus_col, true, WithAlpha(ps2_cobalt_bright, 75U), 86.0F);
-                }
-                else
-                {
-                    DrawIpcaTextRgba8(s, bonus_txt.View(), bx, kBy + 8.0F, 8.8F, bonus_col, 0.11F, true,
-                        WithAlpha(ps2_cobalt_bright, 75U), 86.0F);
-                }
+                banner.Append("  [BONUS ");
+                banner.AppendU32(data.bonus_completed);
+                banner.AppendChar('/');
+                banner.AppendU32(data.bonus_total);
+                banner.AppendChar(']');
             }
+            constexpr float kMaxObjW = 336.0F;
+            constexpr float kObjH = 10.5F;
+            const float raw_w =
+                MeasureVanillaBitmapTextWidth(data.vanilla_font, banner.View(), kObjH, 1.0F);
+            const float draw_w = std::min(raw_w, kMaxObjW);
+            const float cx = static_cast<float>(width) * 0.5F;
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, banner.View(),
+                cx - draw_w * 0.5F, 398.0F, kObjH, ps2_white, true, {0U, 0U, 0U, 0U}, kMaxObjW);
         }
         else
         {
+            constexpr float kBx = 18.0F;
+            constexpr float kBy = 14.0F;
+            constexpr float kBh = 28.0F;
+            const float kBw = has_bonus ? 386.0F : (has_stage ? 332.0F : 286.0F);
+
             FillRoundedRectAa(s, kBx, kBy, kBw, kBh, 3.0F,
                 data.high_contrast ? Rgba8{0U, 0U, 0U, 236U} : Rgba8{8U, 18U, 34U, 204U},
                 WithAlpha(p.electric_blue, 210U), 1.1F);
@@ -668,36 +791,73 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
 
     if (data.target_locked)
     {
-        const float tx = static_cast<float>(
-            std::clamp<std::uint32_t>(data.target_lock_x, 24U, width > 24U ? width - 24U : width));
-        const float ty = static_cast<float>(
-            std::clamp<std::uint32_t>(data.target_lock_y, 24U, height > 24U ? height - 24U : height));
-        constexpr float kHalf = 16.0F;
-        constexpr float kLeg = 6.5F;
-        const Rgba8 lock_col =
-            data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{255U, 96U, 64U, 255U};
-        const Rgba8 lock_glow = WithAlpha(lock_col, 140U);
+        if (vanilla_mode)
+        {
+            // Authentic 2004 PS2 green 4-arc circular target lock + 4 outward ticks (psxdc_19_ss12.jpg).
+            const float tx = static_cast<float>(
+                std::clamp<std::uint32_t>(data.target_lock_x, 28U, width > 28U ? width - 28U : width));
+            const float ty = static_cast<float>(
+                std::clamp<std::uint32_t>(data.target_lock_y, 88U, height > 28U ? height - 28U : height));
+            constexpr float kLockR = 17.5F;
+            const Rgba8 green_core{46U, 214U, 68U, 245U};
+            const Rgba8 green_glow{26U, 168U, 46U, 130U};
 
-        // 4-corner Syphon Filter target-lock brackets.
-        DrawLineAa(s, tx - kHalf, ty - kHalf, tx - kHalf + kLeg, ty - kHalf, 1.8F, lock_col, lock_glow, 2.0F);
-        DrawLineAa(s, tx - kHalf, ty - kHalf, tx - kHalf, ty - kHalf + kLeg, 1.8F, lock_col, lock_glow, 2.0F);
-        DrawLineAa(s, tx + kHalf, ty - kHalf, tx + kHalf - kLeg, ty - kHalf, 1.8F, lock_col, lock_glow, 2.0F);
-        DrawLineAa(s, tx + kHalf, ty - kHalf, tx + kHalf, ty - kHalf + kLeg, 1.8F, lock_col, lock_glow, 2.0F);
-        DrawLineAa(s, tx - kHalf, ty + kHalf, tx - kHalf + kLeg, ty + kHalf, 1.8F, lock_col, lock_glow, 2.0F);
-        DrawLineAa(s, tx - kHalf, ty + kHalf, tx - kHalf, ty + kHalf - kLeg, 1.8F, lock_col, lock_glow, 2.0F);
-        DrawLineAa(s, tx + kHalf, ty + kHalf, tx + kHalf - kLeg, ty + kHalf, 1.8F, lock_col, lock_glow, 2.0F);
-        DrawLineAa(s, tx + kHalf, ty + kHalf, tx + kHalf, ty + kHalf - kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+            // 4 green curved circle arcs (top, bottom, right, left) with diagonal gaps.
+            DrawGlowingArcAa(s, tx, ty, kLockR, -0.68F * kPi, -0.32F * kPi, 2.0F, green_core, green_glow, 2.2F);
+            DrawGlowingArcAa(s, tx, ty, kLockR, 0.32F * kPi, 0.68F * kPi, 2.0F, green_core, green_glow, 2.2F);
+            DrawGlowingArcAa(s, tx, ty, kLockR, -0.18F * kPi, 0.18F * kPi, 2.0F, green_core, green_glow, 2.2F);
+            DrawGlowingArcAa(s, tx, ty, kLockR, 0.82F * kPi, 1.18F * kPi, 2.0F, green_core, green_glow, 2.2F);
 
-        // Inner lock diamond.
-        DrawLineAa(s, tx, ty - 6.0F, tx + 6.0F, ty, 1.2F, p.gold);
-        DrawLineAa(s, tx + 6.0F, ty, tx, ty + 6.0F, 1.2F, p.gold);
-        DrawLineAa(s, tx, ty + 6.0F, tx - 6.0F, ty, 1.2F, p.gold);
-        DrawLineAa(s, tx - 6.0F, ty, tx, ty - 6.0F, 1.2F, p.gold);
+            // 4 outward green cardinal ticks.
+            DrawLineAa(s, tx, ty - kLockR - 1.5F, tx, ty - kLockR - 6.5F, 1.8F, green_core, green_glow, 1.8F);
+            DrawLineAa(s, tx, ty + kLockR + 1.5F, tx, ty + kLockR + 6.5F, 1.8F, green_core, green_glow, 1.8F);
+            DrawLineAa(s, tx - kLockR - 1.5F, ty, tx - kLockR - 6.5F, ty, 1.8F, green_core, green_glow, 1.8F);
+            DrawLineAa(s, tx + kLockR + 1.5F, ty, tx + kLockR + 6.5F, ty, 1.8F, green_core, green_glow, 1.8F);
 
-        // Target HP strip underneath.
-        const float thp = static_cast<float>(std::min(data.target_health_percent, 100U)) / 100.0F;
-        DrawAngledParallelogramBarAa(s, tx - 16.0F, ty + kHalf + 4.0F, 32.0F, 4.5F, 2.0F, thp,
-            p.health_crimson, Rgba8{12U, 18U, 26U, 200U}, WithAlpha(lock_col, 200U));
+            // Compact center pip + subtle target HP bar underneath.
+            DrawFilledCircleAa(s, tx, ty, 1.8F, green_core);
+            const float thp = static_cast<float>(std::min(data.target_health_percent, 100U)) / 100.0F;
+            FillRoundedRectAa(s, tx - 14.0F, ty + kLockR + 9.0F, 28.0F, 4.0F, 0.8F,
+                Rgba8{6U, 14U, 10U, 195U}, WithAlpha(green_core, 190U), 0.8F);
+            if (thp > 0.01F)
+            {
+                FillRoundedRectAa(s, tx - 13.0F, ty + kLockR + 10.0F, 26.0F * thp, 2.0F, 0.5F,
+                    ps2_danger_red);
+            }
+        }
+        else
+        {
+            const float tx = static_cast<float>(
+                std::clamp<std::uint32_t>(data.target_lock_x, 24U, width > 24U ? width - 24U : width));
+            const float ty = static_cast<float>(
+                std::clamp<std::uint32_t>(data.target_lock_y, 24U, height > 24U ? height - 24U : height));
+            constexpr float kHalf = 16.0F;
+            constexpr float kLeg = 6.5F;
+            const Rgba8 lock_col =
+                data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{255U, 96U, 64U, 255U};
+            const Rgba8 lock_glow = WithAlpha(lock_col, 140U);
+
+            // 4-corner Syphon Filter target-lock brackets.
+            DrawLineAa(s, tx - kHalf, ty - kHalf, tx - kHalf + kLeg, ty - kHalf, 1.8F, lock_col, lock_glow, 2.0F);
+            DrawLineAa(s, tx - kHalf, ty - kHalf, tx - kHalf, ty - kHalf + kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+            DrawLineAa(s, tx + kHalf, ty - kHalf, tx + kHalf - kLeg, ty - kHalf, 1.8F, lock_col, lock_glow, 2.0F);
+            DrawLineAa(s, tx + kHalf, ty - kHalf, tx + kHalf, ty - kHalf + kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+            DrawLineAa(s, tx - kHalf, ty + kHalf, tx - kHalf + kLeg, ty + kHalf, 1.8F, lock_col, lock_glow, 2.0F);
+            DrawLineAa(s, tx - kHalf, ty + kHalf, tx - kHalf, ty + kHalf - kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+            DrawLineAa(s, tx + kHalf, ty + kHalf, tx + kHalf - kLeg, ty + kHalf, 1.8F, lock_col, lock_glow, 2.0F);
+            DrawLineAa(s, tx + kHalf, ty + kHalf, tx + kHalf, ty + kHalf - kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+
+            // Inner lock diamond.
+            DrawLineAa(s, tx, ty - 6.0F, tx + 6.0F, ty, 1.2F, p.gold);
+            DrawLineAa(s, tx + 6.0F, ty, tx, ty + 6.0F, 1.2F, p.gold);
+            DrawLineAa(s, tx, ty + 6.0F, tx - 6.0F, ty, 1.2F, p.gold);
+            DrawLineAa(s, tx - 6.0F, ty, tx, ty - 6.0F, 1.2F, p.gold);
+
+            // Target HP strip underneath.
+            const float thp = static_cast<float>(std::min(data.target_health_percent, 100U)) / 100.0F;
+            DrawAngledParallelogramBarAa(s, tx - 16.0F, ty + kHalf + 4.0F, 32.0F, 4.5F, 2.0F, thp,
+                p.health_crimson, Rgba8{12U, 18U, 26U, 200U}, WithAlpha(lock_col, 200U));
+        }
     }
 
     if (data.hit_marker_active)
@@ -713,8 +873,8 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
     }
 
     // 5. Projected 3D / Edge-Clamped IPCA Objective Waypoint Diamond + Distance Pill.
-    // Gated strictly on has_projected_objective so default idle HUD stays 100% clear.
-    if (data.has_projected_objective &&
+    // Custom IPCA / HC only; Vanilla Disc keeps the 3D viewport clean without floating pills.
+    if (!vanilla_mode && data.has_projected_objective &&
         std::isfinite(data.projected_objective_x) &&
         std::isfinite(data.projected_objective_y))
     {
@@ -731,12 +891,10 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
 
         // Glowing outer diamond frame.
         constexpr float kOuterR = 8.5F;
-        const Rgba8 frame_col = vanilla_mode ? ps2_cobalt_bright : p.cyan_bright;
-        const Rgba8 frame_glow = vanilla_mode ? WithAlpha(ps2_cobalt, 145U) : p.electric_glow;
-        DrawLineAa(s, ox, oy - kOuterR, ox + kOuterR, oy, 1.5F, frame_col, frame_glow, 2.0F);
-        DrawLineAa(s, ox + kOuterR, oy, ox, oy + kOuterR, 1.5F, frame_col, frame_glow, 2.0F);
-        DrawLineAa(s, ox, oy + kOuterR, ox - kOuterR, oy, 1.5F, frame_col, frame_glow, 2.0F);
-        DrawLineAa(s, ox - kOuterR, oy, ox, oy - kOuterR, 1.5F, frame_col, frame_glow, 2.0F);
+        DrawLineAa(s, ox, oy - kOuterR, ox + kOuterR, oy, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
+        DrawLineAa(s, ox + kOuterR, oy, ox, oy + kOuterR, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
+        DrawLineAa(s, ox, oy + kOuterR, ox - kOuterR, oy, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
+        DrawLineAa(s, ox - kOuterR, oy, ox, oy - kOuterR, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
 
         // Inner glowing amber/gold objective diamond.
         constexpr float kInnerR = 4.4F;
@@ -778,31 +936,17 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         StackText dist_txt;
         dist_txt.AppendU32(data.objective_distance_meters);
         dist_txt.AppendChar('M');
-        const bool use_vanilla_dist = vanilla_mode && data.vanilla_font.valid();
-        const float dw = use_vanilla_dist
-            ? MeasureVanillaBitmapTextWidth(data.vanilla_font, dist_txt.View(), 7.8F, 0.8F)
-            : MeasureIpcaTextWidth(dist_txt.View(), 7.5F, 0.11F);
+        const float dw = MeasureIpcaTextWidth(dist_txt.View(), 7.5F, 0.11F);
         const float pill_w = std::max(28.0F, dw + 10.0F);
         const float pill_h = 12.5F;
         const float pill_x = std::clamp(ox - pill_w * 0.5F, 8.0F,
             std::max(8.0F, static_cast<float>(width) - pill_w - 8.0F));
         const float pill_y = oy + 11.5F;
         FillRoundedRectAa(s, pill_x, pill_y, pill_w, pill_h, 2.5F,
-            data.high_contrast ? Rgba8{0U, 0U, 0U, 236U}
-                               : (vanilla_mode ? Rgba8{5U, 12U, 28U, 208U}
-                                               : Rgba8{8U, 18U, 34U, 200U}),
-            WithAlpha(vanilla_mode ? ps2_cobalt_bright : amber_core, 210U), 1.0F);
-        if (use_vanilla_dist)
-        {
-            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, dist_txt.View(),
-                pill_x + (pill_w - dw) * 0.5F, pill_y + 2.3F, 7.8F, ps2_gold, false,
-                {0U, 0U, 0U, 0U}, pill_w - 4.0F);
-        }
-        else
-        {
-            DrawIpcaTextRgba8(s, dist_txt.View(), pill_x + (pill_w - dw) * 0.5F, pill_y + 2.5F,
-                7.5F, data.high_contrast ? p.ink : (vanilla_mode ? ps2_gold : p.gold), 0.11F, false);
-        }
+            data.high_contrast ? Rgba8{0U, 0U, 0U, 236U} : Rgba8{8U, 18U, 34U, 200U},
+            WithAlpha(amber_core, 210U), 1.0F);
+        DrawIpcaTextRgba8(s, dist_txt.View(), pill_x + (pill_w - dw) * 0.5F, pill_y + 2.5F,
+            7.5F, data.high_contrast ? p.ink : p.gold, 0.11F, false);
     }
 }
 } // namespace omega::app

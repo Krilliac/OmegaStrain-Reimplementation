@@ -685,6 +685,7 @@ public:
         return graphics_settings_.ui_style;
     }
     [[nodiscard]] bool vanilla_ui_font_loaded() const noexcept;
+    [[nodiscard]] bool vanilla_command_center_active() const noexcept;
     void ToggleUiThemeLive() noexcept;
     [[nodiscard]] bool non_sandbox_debrief_open() const noexcept;
     [[nodiscard]] bool pc_debrief_panel_active() const noexcept;
@@ -996,6 +997,7 @@ private:
         return IsRetailPreviewMode() &&
                !retail_front_end_suppressed_ &&
                front_end_state_.mode != FrontEndMode::DiagnosticPlay &&
+               front_end_state_.mode != FrontEndMode::BriefingRoom &&
                retail_front_end_ready_ &&
                retail_front_end_texture_valid_ &&
                retail_front_end_texture_.valid() &&
@@ -1915,8 +1917,20 @@ private:
             std::uint32_t height = 0U;
             IpcaPreviewViewMode built_mode = IpcaPreviewViewMode::None;
             std::string built_level_code{};
+            runtime::UiThemeStyle built_ui_style = runtime::UiThemeStyle::CustomIpca;
+            bool built_high_contrast = false;
+            bool built_vanilla_font_valid = false;
         };
         std::unique_ptr<IpcaPreviewPanel> ipca_preview;
+        struct VanillaCommandCenterPanel final
+        {
+            std::vector<std::uint8_t> pixels{};
+            runtime::RenderTextureHandle texture{};
+            runtime::RenderDrawList draw_list{};
+            std::uint64_t last_state_hash = 0ULL;
+            bool has_hash = false;
+        };
+        std::unique_ptr<VanillaCommandCenterPanel> vanilla_command_center;
         IpcaPreviewViewMode ipca_preview_mode = IpcaPreviewViewMode::None;
         bool pause_preview_opened = false;
         struct EnhancedHudOverlayState final
@@ -2240,6 +2254,13 @@ private:
     void ReleasePcDebriefPanel() noexcept;
     [[nodiscard]] bool RefreshIpcaPreviewPanel() noexcept;
     void ReleaseIpcaPreviewPanel() noexcept;
+    [[nodiscard]] VanillaCommandCenterViewData BuildVanillaCommandCenterViewData(
+        std::string_view fallback_level_code,
+        std::uint32_t selected_row,
+        std::string& out_code_storage,
+        std::string& out_label_storage) const;
+    [[nodiscard]] bool RefreshVanillaCommandCenterPanel() noexcept;
+    void ReleaseVanillaCommandCenterPanel() noexcept;
     [[nodiscard]] static std::optional<content::OwnedRgba8Texture>
     ExpandSandboxTextureRgba8ForTest(
         const asset::TextureStorageIR& storage, bool mounted_material = false);

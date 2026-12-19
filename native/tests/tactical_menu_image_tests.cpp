@@ -698,6 +698,103 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
         "EnhancedTacticalHudView switches cleanly across Custom IPCA, Vanilla "
         "unmounted fallback, Vanilla FNT bitmap font, and WCAG high-contrast");
 
+  // Wave 34 Vanilla HUD geometry & color authenticity assertions:
+  // (a) Top viewport y<60 stays 100% transparent even with active objective banner & projected waypoint;
+  //     objective text renders at bottom-center.
+  // (b) Mirrored bottom-right weapon crescent curves along LEFT side at (532, 382) in pure sky-blue.
+  // (c) Dedicated radar-right Danger Meter crescent lights up crimson at (124, 376) when danger=0.85.
+  // (d) Green 4-arc circular target lock renders bright green around (320, 224).
+  EnhancedTacticalHudData hud_van_danger = hud_van_fnt_data;
+  hud_van_danger.danger_level = 0.85F;
+  hud_van_danger.awareness_level = 2U;
+  hud_van_danger.target_locked = true;
+  hud_van_danger.target_lock_x = 320U;
+  hud_van_danger.target_lock_y = 224U;
+  const auto hud_van_danger_frame = render_hud(hud_van_danger);
+
+  const auto top_left_px = PixelAtRgba8(hud_van_fnt, kHudW, 120U, 20U);
+  const auto top_left_danger_px = PixelAtRgba8(hud_van_danger_frame, kHudW, 120U, 20U);
+  const auto danger_calm_px = PixelAtRgba8(hud_van_fnt, kHudW, 124U, 376U);
+  const auto danger_hot_px = PixelAtRgba8(hud_van_danger_frame, kHudW, 124U, 376U);
+  const auto left_arc_px = PixelAtRgba8(hud_van_danger_frame, kHudW, 532U, 382U);
+  const auto green_lock_top_px = PixelAtRgba8(hud_van_danger_frame, kHudW, 320U, 206U);
+  const std::size_t bottom_obj_px =
+      CountDistinctPixelsInRegion(hud_van_fnt, kHudW, 152U, 394U, 336U, 20U);
+  Check(top_left_px[3U] == 0U && top_left_danger_px[3U] == 0U &&
+            bottom_obj_px > 20U &&
+            danger_hot_px[0U] > static_cast<std::uint32_t>(danger_hot_px[2U]) + 50U &&
+            danger_hot_px[3U] > 200U &&
+            danger_calm_px[0U] < 60U &&
+            left_arc_px[2U] > static_cast<std::uint32_t>(left_arc_px[0U]) + 80U &&
+            left_arc_px[3U] > 200U &&
+            green_lock_top_px[1U] > static_cast<std::uint32_t>(green_lock_top_px[0U]) + 80U &&
+            green_lock_top_px[1U] > static_cast<std::uint32_t>(green_lock_top_px[2U]) + 80U,
+        "Wave 34 Vanilla HUD keeps top viewport transparent, draws bottom-center "
+        "objective text, mirrors sky-blue weapon crescent left, lights crimson "
+        "radar-right danger arc, and renders green 4-arc target lock");
+
+  // 2b. Wave 34 Vanilla Command Center rasterizer: FNT vs fallback, row selection,
+  //     locked toggle, safe OOB clamping, and trailing sentinel preservation.
+  constexpr std::uint32_t kCcW = kVanillaCommandCenterWidth;
+  constexpr std::uint32_t kCcH = kVanillaCommandCenterHeight;
+  constexpr std::size_t kCcBytes = static_cast<std::size_t>(kCcW) * kCcH * 4U;
+  constexpr std::size_t kTrailBytes = 16U;
+  auto render_cc = [&](const VanillaCommandCenterViewData &d) {
+    std::vector<std::uint8_t> buf(kCcBytes + kTrailBytes, 0xA5U);
+    RasterizeVanillaCommandCenterRgba8(buf, kCcW, kCcH, d);
+    return buf;
+  };
+  VanillaCommandCenterViewData cc_fb_data{};
+  cc_fb_data.active_zone_code = "TORONTO3";
+  cc_fb_data.active_zone_label = "TORONTO SECTOR 3";
+  cc_fb_data.selected_row = 0U;
+  cc_fb_data.zones_completed = 4U;
+  cc_fb_data.zones_total = 17U;
+  cc_fb_data.agent_body_variant = 2U;
+  cc_fb_data.agent_head_variant = 5U;
+  cc_fb_data.agent_variant_count = 12U;
+  cc_fb_data.vanilla_style = true;
+  const auto cc_fb = render_cc(cc_fb_data);
+
+  VanillaCommandCenterViewData cc_fnt_data = cc_fb_data;
+  cc_fnt_data.vanilla_font = font_view;
+  const auto cc_fnt = render_cc(cc_fnt_data);
+
+  VanillaCommandCenterViewData cc_row2_data = cc_fnt_data;
+  cc_row2_data.selected_row = 2U;
+  const auto cc_row2 = render_cc(cc_row2_data);
+
+  VanillaCommandCenterViewData cc_locked_data = cc_fnt_data;
+  cc_locked_data.selected_zone_locked = true;
+  const auto cc_locked = render_cc(cc_locked_data);
+
+  VanillaCommandCenterViewData cc_oob_data = cc_fnt_data;
+  cc_oob_data.selected_row = 99U;
+  cc_oob_data.agent_body_variant = 0U;
+  cc_oob_data.agent_head_variant = 99U;
+  VanillaCommandCenterViewData cc_clamped_data = cc_fnt_data;
+  cc_clamped_data.selected_row = 5U;
+  cc_clamped_data.agent_body_variant = 1U;
+  cc_clamped_data.agent_head_variant = 12U;
+  const auto cc_oob = render_cc(cc_oob_data);
+  const auto cc_clamped = render_cc(cc_clamped_data);
+
+  bool cc_trail_intact = true;
+  for (std::size_t i = kCcBytes; i < kCcBytes + kTrailBytes; ++i) {
+    if (cc_fnt[i] != 0xA5U) {
+      cc_trail_intact = false;
+      break;
+    }
+  }
+  const auto cc_bg_px = PixelAtRgba8(cc_fnt, kCcW, 4U, 4U);
+  Check(cc_fnt != cc_fb && cc_row2 != cc_fnt && cc_locked != cc_fnt &&
+            cc_oob == cc_clamped && cc_trail_intact && cc_bg_px[3U] == 255U &&
+            cc_bg_px[2U] > cc_bg_px[0U] &&
+            CountDistinctPixelsInRegion(cc_fnt, kCcW, 120U, 120U, 400U, 260U) > 120U,
+        "RasterizeVanillaCommandCenterRgba8 renders opaque midnight-teal hub "
+        "with distinct FNT vs fallback, row selection, locked badge, OOB "
+        "clamping, and untouched trailing sentinel bytes");
+
   // 3. PcPauseMenuView: Custom IPCA vs Vanilla (fallback & FNT) vs HC + [TAB] pill.
   constexpr std::uint32_t kPauseW = kPcPauseMenuWidth;
   constexpr std::uint32_t kPauseH = kPcPauseMenuHeight;
