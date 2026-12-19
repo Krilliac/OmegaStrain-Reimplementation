@@ -12100,6 +12100,145 @@ void TestWave45LoadFromPcSlotClearsTransientCombatVfxAndRefreshesHud(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 45 LoadFromPcSlot VFX reset test tears down with 0 caption or GPU mesh leaks");
 }
+
+void TestWave46InteractiveSaveSlotsModalLoadAndPauseVfxFreezeParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave46_modal_vfx_root";
+    const std::filesystem::path save_dir = work_dir / "wave46_saves";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 46 copies isolated wave30_full_parity_root fixture cleanly");
+        if (copy_ec)
+            return;
+    }
+
+    omega::persistence::SaveDatabaseLimits wide_limits{};
+    wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+    auto db = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+
+    omega::runtime::RuntimeSettings w46_settings = settings;
+    w46_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w46_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w46_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(db.has_value() && started.has_value() && cfg.has_value(),
+        "Wave 46 persistence, MINSK content, and config bootstrap cleanly");
+    if (!db || !started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w46_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, std::nullopt,
+        std::make_unique<omega::app::NativePersistence>(std::move(*db)));
+    Check(created.has_value(), "Wave 46 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 46 enters DiagnosticPlay cleanly");
+
+    const ScopedWindowFocusLossDisabled focus_guard;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, w46_settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto tap_zero_sim = [&](const SDL_Scancode code) {
+        if (!PushKey(code, true) || !PushKey(code, false))
+            return false;
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+        return app.Run(1).has_value();
+    };
+
+    Check(step_one(), "Wave 46 initial step activates CustomIpca EnhancedTacticalHud");
+    Access::AdvanceSubtitlesAndRefresh(app, 3300U);
+    Access::SetObjectiveBannerSeconds(app, 0.0F);
+    Access::RefreshEnhancedHudDirect(app);
+    const auto baseline_hud_span = Access::EnhancedHudPixels(app);
+    const std::vector<std::uint8_t> baseline_hud_px(
+        baseline_hud_span.begin(), baseline_hud_span.end());
+    Check(!baseline_hud_px.empty(), "Wave 46 captures non-empty CustomIpca baseline HUD pixels");
+
+    // 1. Live keyboard save into Slot 2 (index 1): F8 -> DOWN -> RETURN -> F8.
+    Check(tap_zero_sim(SDL_SCANCODE_F8) && app.save_slots_panel_open(),
+        "Wave 46 F8 opens PcSaveSlotsPanel");
+    Check(tap_zero_sim(SDL_SCANCODE_DOWN) &&
+              tap_zero_sim(SDL_SCANCODE_RETURN) &&
+              tap_zero_sim(SDL_SCANCODE_F8) &&
+              !app.save_slots_panel_open(),
+        "Wave 46 saves Slot 2 via DOWN + RETURN and closes PcSaveSlotsPanel via F8");
+
+    // 2. Fire + reload with zero extra decay steps to establish live transient combat VFX.
+    Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+              PushKey(SDL_SCANCODE_F, false) && step_one() &&
+              PushKey(SDL_SCANCODE_R, true) && step_one() &&
+              PushKey(SDL_SCANCODE_R, false),
+        "Wave 46 fires and reloads to trigger transient combat VFX");
+    const auto mut_hud_span = Access::EnhancedHudPixels(app);
+    Check(Access::NonSandboxReloadAnimRemainingSeconds(app) > 1.0F &&
+              Access::NonSandboxActiveTracerCount(app) >= 1U &&
+              Access::NonSandboxRecoilState(app).pitch_radians > 0.0F &&
+              mut_hud_span.size() == baseline_hud_px.size() &&
+              !std::equal(mut_hud_span.begin(), mut_hud_span.end(),
+                  baseline_hud_px.begin(), baseline_hud_px.end()),
+        "Wave 46 active reload, tracer, recoil tilt, and mutated HUD are live before modal freeze");
+
+    // 3. Re-open PcSaveSlotsPanel via F8 and verify 6 frames freeze all transient VFX timers!
+    Check(tap_zero_sim(SDL_SCANCODE_F8) && app.save_slots_panel_open(),
+        "Wave 46 F8 re-opens PcSaveSlotsPanel over live combat VFX");
+    const float frozen_reload = Access::NonSandboxReloadAnimRemainingSeconds(app);
+    const std::size_t frozen_tracers = Access::NonSandboxActiveTracerCount(app);
+    const float frozen_pitch = Access::NonSandboxRecoilState(app).pitch_radians;
+    for (int i = 0; i < 6; ++i)
+        Check(step_one(), "Wave 46 modal-open freeze frame advances cleanly");
+    Check(Access::NonSandboxReloadAnimRemainingSeconds(app) == frozen_reload &&
+              Access::NonSandboxActiveTracerCount(app) == frozen_tracers &&
+              Access::NonSandboxRecoilState(app).pitch_radians == frozen_pitch,
+        "Wave 46 PcSaveSlotsPanel freezes reload, tracer, and recoil timers across 6 frames");
+
+    // 4. Inside modal: DOWN (Slot 2) + L (Load) clears VFX and updates caption immediately!
+    Check(tap_zero_sim(SDL_SCANCODE_DOWN) &&
+              tap_zero_sim(SDL_SCANCODE_L) &&
+              app.save_slots_panel_open(),
+        "Wave 46 DOWN + L loads Slot 2 while keeping PcSaveSlotsPanel open");
+    Check(Access::NonSandboxReloadAnimRemainingSeconds(app) == 0.0F &&
+              Access::NonSandboxActiveTracerCount(app) == 0U &&
+              Access::NonSandboxRecoilState(app).pitch_radians == 0.0F &&
+              Access::NonSandboxRecoilState(app).yaw_jitter_radians == 0.0F &&
+              Access::CaptionStripLastLine(app).find("PC SAVE SLOT LOADED") != std::string::npos,
+        "Wave 46 modal L-key load immediately clears transient VFX and updates PC SAVE SLOT LOADED caption");
+
+    // 5. Close modal via F8 with zero post-close simulation steps and NO RefreshEnhancedHudDirect!
+    Check(tap_zero_sim(SDL_SCANCODE_F8) && !app.save_slots_panel_open(),
+        "Wave 46 F8 closes PcSaveSlotsPanel cleanly");
+    const auto restored_hud_span = Access::EnhancedHudPixels(app);
+    Check(restored_hud_span.size() == baseline_hud_px.size() &&
+              std::equal(restored_hud_span.begin(), restored_hud_span.end(),
+                  baseline_hud_px.begin(), baseline_hud_px.end()),
+        "Wave 46 closing PcSaveSlotsPanel restores exact CustomIpca HUD pixels byte-for-byte without manual refresh");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::HasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 46 interactive save-slots modal test tears down with 0 caption or GPU mesh leaks");
+}
 } // namespace
 
 int main()
@@ -12157,6 +12296,7 @@ int main()
         TestWave43CheckpointArmorDangerAndGadgetLoadoutRestoreParity(settings, work_dir);
         TestWave44CheckpointRestoreClearsTransientRecoilTracersAndRefreshesHud(settings, work_dir);
         TestWave45LoadFromPcSlotClearsTransientCombatVfxAndRefreshesHud(settings, work_dir);
+        TestWave46InteractiveSaveSlotsModalLoadAndPauseVfxFreezeParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }
