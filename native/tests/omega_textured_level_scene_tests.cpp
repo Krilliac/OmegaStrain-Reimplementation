@@ -1062,6 +1062,11 @@ struct OmegaAppTestAccess final
         app.front_end_state_.mode = mode;
     }
 
+    [[nodiscard]] static FrontEndMode CurrentFrontEndMode(const OmegaApp& app) noexcept
+    {
+        return app.front_end_state_.mode;
+    }
+
     [[nodiscard]] static const runtime::RenderDrawList*
     VanillaCommandCenterDrawListAddr(const OmegaApp& app) noexcept
     {
@@ -12518,6 +12523,105 @@ void TestWave48InteractivePauseMenuFreezeAndRestartResetParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 48 interactive Pause MissionSelect test tears down with 0 caption or GPU mesh leaks");
 }
+
+void TestWave49PauseReturnToTitleClearsHudAndCaptionsParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave49_return_title_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 49 copies isolated wave30_full_parity_root fixture cleanly");
+        if (copy_ec)
+            return;
+    }
+
+    omega::runtime::RuntimeSettings w49_settings = settings;
+    w49_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w49_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w49_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(), "Wave 49 MINSK content + config start cleanly");
+    if (!started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w49_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, std::nullopt);
+    Check(created.has_value(), "Wave 49 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 49 enters DiagnosticPlay cleanly");
+
+    const ScopedWindowFocusLossDisabled focus_guard;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, w49_settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto tap_zero_sim = [&](const SDL_Scancode code) {
+        if (!PushKey(code, true) || !PushKey(code, false))
+            return false;
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+        return app.Run(1).has_value();
+    };
+
+    // Fire against AGENT_A at (0, 12, 0) so muzzle flash, hit marker, and alert caption are live.
+    Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+              PushKey(SDL_SCANCODE_F, false),
+        "Wave 49 fires against AGENT_A to seed live VFX and caption");
+    Check(Access::NonSandboxMuzzleFlashRemainingSeconds(app) > 0.0F &&
+              Access::NonSandboxHitMarkerRemainingSeconds(app) > 0.0F &&
+              Access::HasCaptionStripTexture(app) &&
+              !Access::CaptionStripLastLine(app).empty(),
+        "Wave 49 muzzle flash, hit marker, and active caption are live prior to Pause");
+
+    // Open Pause (P), wrap UP x2 (0 -> 7 Quit -> 6 ReturnToTitle), confirm with RETURN.
+    Check(tap_zero_sim(SDL_SCANCODE_P) && app.pause_menu_open(),
+        "Wave 49 P opens PcPauseMenu cleanly");
+    Check(tap_zero_sim(SDL_SCANCODE_UP) &&
+              tap_zero_sim(SDL_SCANCODE_UP) &&
+              tap_zero_sim(SDL_SCANCODE_RETURN),
+        "Wave 49 UP x2 + RETURN selects ReturnToTitle cleanly");
+
+    Check(!app.pause_menu_open() &&
+              Access::CurrentFrontEndMode(app) == omega::app::FrontEndMode::Title &&
+              !app.enhanced_hud_active() &&
+              Access::EnhancedHudPixels(app).empty() &&
+              !Access::HasCaptionStripTexture(app) &&
+              Access::CaptionStripLastLine(app).empty() &&
+              Access::NonSandboxMuzzleFlashRemainingSeconds(app) == 0.0F &&
+              Access::NonSandboxHitMarkerRemainingSeconds(app) == 0.0F,
+        "Wave 49 ReturnToTitle switches to Title and clears Enhanced HUD, caption strip, subtitle queue, muzzle flash, and hit marker");
+
+    // Step 1 Title frame: confirm stale HOSTILE ALERTED never re-surfaces and Enhanced HUD stays off.
+    Check(app.Run(1).has_value() &&
+              Access::CaptionStripLastLine(app).find("HOSTILE ALERTED") == std::string::npos &&
+              !app.enhanced_hud_active(),
+        "Wave 49 Title frame 1 stays free of stale HOSTILE ALERTED caption and Enhanced HUD");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::HasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 49 ReturnToTitle parity test tears down with 0 caption or GPU mesh leaks");
+}
 } // namespace
 
 int main()
@@ -12578,6 +12682,7 @@ int main()
         TestWave46InteractiveSaveSlotsModalLoadAndPauseVfxFreezeParity(settings, work_dir);
         TestWave47DebriefTabCycleAndReplayTransientStateResetParity(settings, work_dir);
         TestWave48InteractivePauseMenuFreezeAndRestartResetParity(settings, work_dir);
+        TestWave49PauseReturnToTitleClearsHudAndCaptionsParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

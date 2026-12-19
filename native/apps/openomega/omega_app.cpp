@@ -32232,8 +32232,13 @@ void OmegaApp::HandlePcPauseMenuInput(
                 static_cast<void>(OpenMpLobby());
                 return;
             case PcPauseMenuOption::ReturnToTitle:
-                ClosePauseMenu();
                 front_end_state_.mode = FrontEndMode::Title;
+                muzzle_flash_remaining_seconds_ = 0.0F;
+                hit_marker_remaining_seconds_ = 0.0F;
+                if (telemetry_and_panel_state_ != nullptr)
+                    telemetry_and_panel_state_->subtitle_queue.Clear();
+                ReleaseCaptionStrip();
+                ClosePauseMenu();
                 if (graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc &&
                     !retail_front_end_suppressed_)
                 {
