@@ -39,7 +39,17 @@ struct EnhancedHudRadarBlip
 {
     float right_meters = 0.0F;
     float forward_meters = 0.0F;
-    std::uint8_t kind = 0U; // 0=patrol yellow, 1=search amber, 2=alert red, 3=pickup green
+    std::uint8_t kind = 0U; // 0=patrol yellow, 1=search amber, 2=alert red, 3=pickup green, 4=allied co-op teammate cyan
+};
+
+enum class EnhancedHudWeaponSilhouette : std::uint8_t
+{
+    Auto = 0U,
+    Carbine = 1U,
+    Smg = 2U,
+    Marksman = 3U,
+    Sidearm = 4U,
+    Gadget = 5U,
 };
 
 struct EnhancedTacticalHudData
@@ -52,6 +62,7 @@ struct EnhancedTacticalHudData
     std::uint32_t ammo_reserve = 0U;
     std::uint32_t weapon_slot = 0U;
     std::string_view weapon_label = "PRIMARY";
+    EnhancedHudWeaponSilhouette weapon_silhouette = EnhancedHudWeaponSilhouette::Auto;
     std::uint32_t objectives_completed = 0U;
     std::uint32_t objectives_total = 0U;
     std::uint32_t objective_distance_meters = 0U;
@@ -83,12 +94,36 @@ struct EnhancedTacticalHudData
 
 namespace enhanced_tactical_hud_detail
 {
+[[nodiscard]] constexpr EnhancedHudWeaponSilhouette ResolveWeaponSilhouette(
+    const EnhancedHudWeaponSilhouette requested, const std::uint32_t slot) noexcept
+{
+    switch (requested)
+    {
+    case EnhancedHudWeaponSilhouette::Carbine:
+    case EnhancedHudWeaponSilhouette::Smg:
+    case EnhancedHudWeaponSilhouette::Marksman:
+    case EnhancedHudWeaponSilhouette::Sidearm:
+    case EnhancedHudWeaponSilhouette::Gadget:
+        return requested;
+    case EnhancedHudWeaponSilhouette::Auto:
+    default:
+        break;
+    }
+    if (slot == 0U)
+        return EnhancedHudWeaponSilhouette::Carbine;
+    if (slot == 1U)
+        return EnhancedHudWeaponSilhouette::Sidearm;
+    return EnhancedHudWeaponSilhouette::Gadget;
+}
+
 inline void DrawWeaponSilhouette(const ipca_ui::Rgba8Surface s, const float x, const float y,
-    const std::uint32_t slot, const ipca_ui::Rgba8 fill, const ipca_ui::Rgba8 edge) noexcept
+    const EnhancedHudWeaponSilhouette silhouette, const ipca_ui::Rgba8 fill,
+    const ipca_ui::Rgba8 edge) noexcept
 {
     using namespace ipca_ui;
-    if (slot == 0U)
+    switch (silhouette)
     {
+    case EnhancedHudWeaponSilhouette::Carbine:
         // Compact side-profile tactical carbine silhouette.
         FillRoundedRectAa(s, x + 2.0F, y + 6.0F, 12.0F, 7.0F, 1.5F, fill, edge, 0.8F); // stock
         FillRoundedRectAa(s, x + 13.0F, y + 4.0F, 24.0F, 7.5F, 1.5F, fill, edge, 0.8F); // receiver
@@ -96,22 +131,66 @@ inline void DrawWeaponSilhouette(const ipca_ui::Rgba8Surface s, const float x, c
         FillRoundedRectAa(s, x + 36.0F, y + 5.5F, 18.0F, 3.2F, 1.0F, fill, edge, 0.7F); // barrel
         DrawLineAa(s, x + 16.0F, y + 11.0F, x + 13.5F, y + 17.5F, 3.0F, fill); // grip
         DrawLineAa(s, x + 27.0F, y + 11.0F, x + 29.0F, y + 18.0F, 3.2F, fill); // magazine
-    }
-    else if (slot == 1U)
-    {
-        // Compact side-profile 92F sidearm silhouette.
-        FillRoundedRectAa(s, x + 16.0F, y + 3.0F, 25.0F, 6.0F, 1.4F, fill, edge, 0.8F); // slide
-        FillRoundedRectAa(s, x + 40.0F, y + 4.5F, 5.0F, 2.5F, 0.8F, fill, edge, 0.6F); // muzzle
-        DrawLineAa(s, x + 20.0F, y + 9.0F, x + 16.5F, y + 18.0F, 4.4F, fill); // angled grip
-        DrawLineAa(s, x + 23.0F, y + 12.0F, x + 29.0F, y + 12.0F, 1.3F, edge); // trigger guard
-        DrawLineAa(s, x + 29.0F, y + 9.0F, x + 29.0F, y + 12.0F, 1.3F, edge);
-    }
-    else
-    {
-        // Tactical agency field gadget silhouette (compact housing + emitter lens).
-        FillRoundedRectAa(s, x + 18.0F, y + 4.0F, 20.0F, 12.0F, 2.5F, fill, edge, 0.9F);
-        DrawLineAa(s, x + 22.0F, y + 4.0F, x + 22.0F, y + 0.5F, 1.6F, edge);
-        DrawFilledCircleAa(s, x + 31.0F, y + 10.0F, 3.0F, edge);
+        break;
+
+    case EnhancedHudWeaponSilhouette::Smg:
+        // Compact PDW / SMG silhouette: folding stock, boxy receiver, stick mag, vertical foregrip, stubby muzzle.
+        DrawLineAa(s, x + 9.0F, y + 6.5F, x + 19.0F, y + 6.5F, 1.8F, fill, edge, 0.4F); // upper stock bar
+        DrawLineAa(s, x + 9.0F, y + 6.0F, x + 9.0F, y + 12.5F, 2.2F, fill); // buttpad
+        DrawLineAa(s, x + 9.5F, y + 12.0F, x + 18.5F, y + 9.5F, 1.4F, edge); // lower strut
+        FillRoundedRectAa(s, x + 18.0F, y + 4.0F, 20.0F, 8.0F, 1.4F, fill, edge, 0.8F); // boxy receiver
+        DrawLineAa(s, x + 20.0F, y + 4.0F, x + 20.0F, y + 2.0F, 1.5F, edge); // rear sight
+        DrawLineAa(s, x + 36.5F, y + 4.0F, x + 36.5F, y + 1.8F, 1.5F, edge); // front sight
+        FillRoundedRectAa(s, x + 37.5F, y + 5.5F, 10.5F, 4.0F, 1.2F, fill, edge, 0.7F); // stubby barrel/shroud
+        DrawLineAa(s, x + 21.0F, y + 11.5F, x + 19.0F, y + 18.0F, 3.2F, fill); // rear grip
+        FillRoundedRectAa(s, x + 27.5F, y + 11.0F, 3.6F, 8.5F, 0.8F, fill, edge, 0.7F); // vertical stick mag
+        DrawLineAa(s, x + 35.5F, y + 11.5F, x + 35.5F, y + 17.5F, 2.5F, fill); // vertical foregrip
+        break;
+
+    case EnhancedHudWeaponSilhouette::Marksman:
+        // Long precision sniper / DMR silhouette: cheek-rest stock, top tubular scope, long barrel + brake, bipod.
+        FillRoundedRectAa(s, x + 0.0F, y + 7.0F, 14.0F, 6.5F, 1.4F, fill, edge, 0.8F); // stock
+        FillRoundedRectAa(s, x + 4.0F, y + 5.0F, 7.5F, 2.5F, 0.8F, fill, edge, 0.5F); // cheek riser
+        FillRoundedRectAa(s, x + 13.0F, y + 6.0F, 22.0F, 5.8F, 1.2F, fill, edge, 0.8F); // long receiver
+        DrawLineAa(s, x + 18.0F, y + 6.0F, x + 18.0F, y + 3.2F, 1.6F, edge); // rear scope ring
+        DrawLineAa(s, x + 28.0F, y + 6.0F, x + 28.0F, y + 3.2F, 1.6F, edge); // front scope ring
+        FillRoundedRectAa(s, x + 14.5F, y + 0.8F, 18.5F, 2.8F, 0.9F, fill, edge, 0.6F); // optic tube
+        FillRoundedRectAa(s, x + 31.0F, y + 0.0F, 4.5F, 4.2F, 0.9F, fill, edge, 0.7F); // objective bell
+        FillRoundedRectAa(s, x + 34.5F, y + 7.2F, 23.5F, 2.5F, 0.8F, fill, edge, 0.6F); // long barrel
+        FillRoundedRectAa(s, x + 57.5F, y + 6.5F, 4.5F, 3.8F, 0.8F, fill, edge, 0.7F); // muzzle brake
+        DrawLineAa(s, x + 16.5F, y + 11.5F, x + 14.0F, y + 17.5F, 2.8F, fill); // grip
+        FillRoundedRectAa(s, x + 23.0F, y + 11.5F, 6.5F, 4.2F, 0.8F, fill, edge, 0.6F); // low box mag
+        DrawLineAa(s, x + 46.0F, y + 9.5F, x + 42.0F, y + 18.5F, 1.7F, edge); // bipod left leg
+        DrawLineAa(s, x + 46.0F, y + 9.5F, x + 51.0F, y + 18.5F, 1.7F, edge); // bipod right leg
+        break;
+
+    case EnhancedHudWeaponSilhouette::Sidearm:
+        // Sleek side-profile agency sidearm silhouette: slide, sights, trigger guard, angled grip.
+        FillRoundedRectAa(s, x + 15.0F, y + 3.0F, 26.0F, 6.0F, 1.4F, fill, edge, 0.8F); // slide
+        DrawLineAa(s, x + 17.0F, y + 2.8F, x + 17.0F, y + 1.5F, 1.5F, edge); // rear sight
+        DrawLineAa(s, x + 39.0F, y + 2.8F, x + 39.0F, y + 1.5F, 1.5F, edge); // front sight
+        FillRoundedRectAa(s, x + 40.5F, y + 4.5F, 5.0F, 2.5F, 0.8F, fill, edge, 0.6F); // muzzle
+        DrawLineAa(s, x + 20.0F, y + 9.0F, x + 16.0F, y + 18.2F, 4.6F, fill); // angled grip
+        DrawLineAa(s, x + 22.5F, y + 12.2F, x + 29.5F, y + 12.2F, 1.3F, edge); // trigger guard bottom
+        DrawLineAa(s, x + 29.5F, y + 9.0F, x + 29.5F, y + 12.2F, 1.3F, edge); // trigger guard front
+        DrawLineAa(s, x + 25.0F, y + 9.2F, x + 24.0F, y + 11.4F, 1.1F, fill); // trigger
+        break;
+
+    case EnhancedHudWeaponSilhouette::Gadget:
+    case EnhancedHudWeaponSilhouette::Auto:
+    default:
+        // Tactical agency field canister/scanner silhouette: rugged housing, antenna, latch, emitter lens.
+        FillRoundedRectAa(s, x + 17.0F, y + 4.0F, 22.0F, 13.0F, 2.8F, fill, edge, 0.9F); // chassis
+        DrawLineAa(s, x + 21.0F, y + 4.0F, x + 21.0F, y + 0.5F, 1.6F, edge); // antenna
+        DrawLineAa(s, x + 25.0F, y + 4.0F, x + 25.0F, y + 1.8F, 1.3F, edge); // latch left
+        DrawLineAa(s, x + 25.0F, y + 1.8F, x + 33.0F, y + 1.8F, 1.3F, edge); // latch top
+        DrawLineAa(s, x + 33.0F, y + 1.8F, x + 33.0F, y + 4.0F, 1.3F, edge); // latch right
+        DrawFilledCircleAa(s, x + 31.5F, y + 10.5F, 3.6F, edge); // outer lens
+        DrawFilledCircleAa(s, x + 31.5F, y + 10.5F, 1.7F, fill); // inner core
+        DrawLineAa(s, x + 20.5F, y + 8.0F, x + 24.5F, y + 8.0F, 1.3F, edge); // status bar 1
+        DrawLineAa(s, x + 20.5F, y + 11.0F, x + 24.5F, y + 11.0F, 1.3F, edge); // status bar 2
+        DrawLineAa(s, x + 20.5F, y + 14.0F, x + 23.0F, y + 14.0F, 1.3F, edge); // status bar 3
+        break;
     }
 }
 
@@ -194,14 +273,13 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         DrawGlowingCircleRingAa(s, kCx, kCy, kRadius, 2.3F, ring_core, ring_glow, 4.5F);
 
         // Rotating relative radar blips (capped at 16).
+        // Pass 1 renders NPC/pickup blips; Pass 2 renders allied co-op teammates (kind==4) on top.
         const std::size_t blip_count = std::min(data.radar_blip_count, data.radar_blips.size());
         constexpr float kMaxBlipRadius = 45.0F;
         constexpr float kMetersToPixels = kMaxBlipRadius / kRadarRangeMeters;
-        for (std::size_t i = 0U; i < blip_count; ++i)
-        {
-            const EnhancedHudRadarBlip& blip = data.radar_blips[i];
+        const auto project_blip = [&](const EnhancedHudRadarBlip& blip, float& out_x, float& out_y) noexcept -> bool {
             if (!std::isfinite(blip.right_meters) || !std::isfinite(blip.forward_meters))
-                continue;
+                return false;
             float rx = blip.right_meters * kMetersToPixels;
             float ry = -blip.forward_meters * kMetersToPixels; // +forward is UP
             const float dist = std::hypot(rx, ry);
@@ -211,8 +289,20 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
                 rx *= inv;
                 ry *= inv;
             }
-            const float bx = kCx + rx;
-            const float by = kCy + ry;
+            out_x = kCx + rx;
+            out_y = kCy + ry;
+            return true;
+        };
+
+        for (std::size_t i = 0U; i < blip_count; ++i)
+        {
+            const EnhancedHudRadarBlip& blip = data.radar_blips[i];
+            if (blip.kind == 4U)
+                continue;
+            float bx = 0.0F;
+            float by = 0.0F;
+            if (!project_blip(blip, bx, by))
+                continue;
             if (blip.kind == 3U)
             {
                 // Pickup dot (emerald green).
@@ -227,6 +317,31 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
                 DrawFilledTriangleAa(s, bx, by - 3.6F, bx - 3.2F, by + 2.8F, bx + 3.2F, by + 2.8F,
                     blip_col);
             }
+        }
+
+        const Rgba8 ally_core =
+            data.high_contrast ? Rgba8{0U, 244U, 255U, 255U} : Rgba8{64U, 236U, 255U, 255U};
+        const Rgba8 ally_ring =
+            data.high_contrast ? Rgba8{0U, 244U, 255U, 255U} : Rgba8{56U, 212U, 255U, 215U};
+        const Rgba8 ally_glow =
+            data.high_contrast ? Rgba8{0U, 220U, 255U, 125U} : Rgba8{36U, 186U, 255U, 130U};
+        const Rgba8 ally_center =
+            data.high_contrast ? Rgba8{255U, 255U, 255U, 255U} : Rgba8{224U, 252U, 255U, 255U};
+        for (std::size_t i = 0U; i < blip_count; ++i)
+        {
+            const EnhancedHudRadarBlip& blip = data.radar_blips[i];
+            if (blip.kind != 4U)
+                continue;
+            float bx = 0.0F;
+            float by = 0.0F;
+            if (!project_blip(blip, bx, by))
+                continue;
+            // Allied Co-Op Teammate: glowing cyan halo ring + filled diamond + bright center gleam.
+            DrawGlowingCircleRingAa(s, bx, by, 4.8F, data.high_contrast ? 1.2F : 1.0F,
+                ally_ring, ally_glow, 1.8F);
+            DrawFilledTriangleAa(s, bx, by - 3.6F, bx - 3.2F, by, bx + 3.2F, by, ally_core);
+            DrawFilledTriangleAa(s, bx, by + 3.6F, bx - 3.2F, by, bx + 3.2F, by, ally_core);
+            DrawFilledCircleAa(s, bx, by, 1.1F, ally_center);
         }
 
         // Center hollow electric-blue player chevron (Δ pointing up).
@@ -302,8 +417,11 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         const Rgba8 wpn_fill =
             data.high_contrast ? Rgba8{255U, 255U, 255U, 255U} : Rgba8{186U, 224U, 248U, 242U};
         const Rgba8 wpn_edge = p.cyan_bright;
+        const EnhancedHudWeaponSilhouette resolved_silhouette =
+            enhanced_tactical_hud_detail::ResolveWeaponSilhouette(
+                data.weapon_silhouette, data.weapon_slot);
         enhanced_tactical_hud_detail::DrawWeaponSilhouette(
-            s, 545.0F, 340.0F, data.weapon_slot, wpn_fill, wpn_edge);
+            s, 545.0F, 340.0F, resolved_silhouette, wpn_fill, wpn_edge);
 
         // Crisp anti-aliased ammo numerals ("30/220").
         StackText ammo_text;

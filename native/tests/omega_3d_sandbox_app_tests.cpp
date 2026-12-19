@@ -3374,12 +3374,21 @@ void TestLiveCoopUdpMultiplayerSandbox(
     const auto& synced_draws = Access::ActiveMeshDrawList(host_app);
     const auto peer_mesh = Access::SandboxRemotePeerMeshHandle(host_app, 0U);
     bool found_peer_draw_cmd = false;
+    bool peer_draw_world_origin_ok = false;
     for (std::size_t i = 0U; i < synced_draws.size(); ++i)
     {
         if (synced_draws.commands()[i].mesh == peer_mesh &&
             synced_draws.commands()[i].texture == Access::SandboxHudTexture(host_app))
         {
             found_peer_draw_cmd = true;
+            const auto& cmd = synced_draws.commands()[i];
+            peer_draw_world_origin_ok =
+                std::isfinite(cmd.world_origin.x) &&
+                std::isfinite(cmd.world_origin.y) &&
+                std::isfinite(cmd.world_origin.z) &&
+                std::isfinite(cmd.normal_yaw_radians) &&
+                std::fabs(cmd.world_origin.x - kClientX) < 0.5F &&
+                std::fabs(cmd.world_origin.y - kClientY) < 0.5F;
             break;
         }
     }
@@ -3394,10 +3403,11 @@ void TestLiveCoopUdpMultiplayerSandbox(
               peer_mesh.valid() &&
               synced_draws.size() == draws_before_peer + 1U &&
               found_peer_draw_cmd &&
+              peer_draw_world_origin_ok &&
               Access::HostMeshSnapshot(host_app).resident_slots == 7U &&
               !client_peers.empty() && client_peers[0U].has_pose &&
               client_peers[0U].player_name.view() == "AlphaLead",
-        "live 127.0.0.1 UDP co-op sync renders connected remote peer as Emerald Band-4 humanoid at client world position, propagates AlphaLead host name, and updates HUD to MP H:1");
+        "live 127.0.0.1 UDP co-op sync renders connected remote peer as smooth-shaded Emerald Band-4 humanoid at client world position with world_origin + normal_yaw_radians, propagates AlphaLead host name, and updates HUD to MP H:1");
 
     auto coop_frame = Access::CaptureCurrentFrame(host_app);
     Check(coop_frame.has_value() && !coop_frame->empty() &&

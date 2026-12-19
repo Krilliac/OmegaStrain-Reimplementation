@@ -23,7 +23,9 @@
 namespace
 {
 using omega::app::kMissionPlayerColliderRadius;
+using omega::app::MissionNpcAnimPose;
 using omega::app::MissionNpcAwareness;
+using omega::app::MissionNpcState;
 using omega::app::TacticalGameplaySession;
 using omega::app::TacticalMissionWorld;
 using omega::app::TacticalStepInput;
@@ -150,16 +152,18 @@ void TestCollisionBvhBuildWallBlockingAndHitscanOcclusion()
         {45.0F, 0.0F, kMissionPlayerColliderRadius}, 50.0F);
     Check(world.live_npc_count() == 1U, "AddPatrolNpc registers one live NPC");
 
-    // Push right toward the wall at x = 25 for 2 seconds; wall must block x <= 21.5.
+    // Push right toward the wall at x = 25 for 2 seconds; wall must block at 25 - radius.
     for (int i = 0; i < 40; ++i)
     {
         static_cast<void>(world.StepWorld(
             session, TacticalStepInput{.move_right = 1.0F, .step_ms = 50U}, {1.0F, 0.0F, 0.0F},
             false));
     }
-    Check(session.character.position.x <= 21.5F && session.character.position.x >= 18.0F,
+    const float expected_wall_stop_x = 25.0F - kMissionPlayerColliderRadius;
+    Check(session.character.position.x <= (expected_wall_stop_x + 0.5F) &&
+              session.character.position.x >= (expected_wall_stop_x - 2.5F),
         "BVH wall collision stops player at wall plane without tunnelling");
-    Check(session.character.position.z >= 3.5F && session.character.position.z <= 4.5F &&
+    Check(std::fabs(session.character.position.z - kMissionPlayerColliderRadius) <= 0.35F &&
               session.character.grounded,
         "BVH floor collision keeps player grounded at collider radius height");
 
@@ -218,11 +222,12 @@ void TestStealthCoverSnapReleaseAndAuditoryAlertPropagation()
     world.AddPatrolNpc({15.0F, 220.0F, kMissionPlayerColliderRadius},
         {15.0F, 240.0F, kMissionPlayerColliderRadius}, 100.0F);
 
-    // Toggle cover ON: snaps to wall front face at x = 21.
+    // Toggle cover ON: snaps to wall front face at x = 25 - kMissionPlayerColliderRadius.
     const TacticalWorldStepResult snap_step = world.StepWorld(
         session, TacticalStepInput{.step_ms = 16U}, {0.0F, -1.0F, 0.0F}, true);
     Check(snap_step.cover_snapped && world.in_cover() &&
-              std::fabs(session.character.position.x - 21.0F) <= 0.25F,
+              std::fabs(session.character.position.x - (25.0F - kMissionPlayerColliderRadius)) <=
+                  0.25F,
         "toggle_cover_pressed snaps player to nearest wall cover segment");
     Check(!snap_step.npc_alerted && !world.npcs()[0].was_alerted && !world.npcs()[1].was_alerted,
         "taking cover quietly does not alert distant or facing-away NPCs");
@@ -2117,6 +2122,856 @@ void TestFiringNpcMuzzlePosAndObjectiveStageLabels()
             "RestoreCheckpoint reverts 4-stage .POP active_objective_stage_label() back to INTEL RELAY");
     }
 }
+
+void AppendQuadToSpatialMesh(
+    SpatialMeshIR& mesh,
+    const Float3IR& a,
+    const Float3IR& b,
+    const Float3IR& c,
+    const Float3IR& d)
+{
+    const auto base = static_cast<std::uint32_t>(mesh.vertices.size());
+    mesh.vertices.push_back(a);
+    mesh.vertices.push_back(b);
+    mesh.vertices.push_back(c);
+    mesh.vertices.push_back(d);
+    mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {base, base + 1U, base + 2U}});
+    mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {base, base + 2U, base + 3U}});
+}
+
+void TestWave32ZUpPlrYawExtractionAndWallDeckEdgeAutoOrientation()
+{
+    const std::array<SpatialMeshIR, 1U> open_floor_meshes{MakeArenaSpatialMesh(false, false)};
+
+    // (a) Z-up PLR: yaw extraction from row 1 (basis[3], basis[4]) when |basis[8]| > 0.7.
+    {
+        // Facing -X: row 0 = (0, 1, 0), row 1 = (-1, 0, 0), row 2 = (0, 0, 1) -> yaw = -pi/2.
+        omega::retail::PopGameObjectsIR pop_west{};
+        omega::retail::PopPlayerSpawn plr_west{};
+        plr_west.id = 1U;
+        plr_west.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F};
+        plr_west.basis_3x3 = {0.0F, 1.0F, 0.0F, -1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        pop_west.player_spawns.push_back(plr_west);
+        pop_west.plr_section_count = 1U;
+
+        TacticalMissionWorld world_west;
+        TacticalGameplaySession session_west;
+        world_west.InitializeFromPop(pop_west, open_floor_meshes, Float3IR{}, session_west);
+        Check(std::fabs(world_west.resolved_initial_yaw_radians() - (-1.5707963F)) <= 1.0e-3F,
+            "Z-up PLR: basis extracts -pi/2 yaw from row 1 (-X forward)");
+
+        // Facing -Y (180 degrees): row 0 = (-1, 0, 0), row 1 = (0, -1, 0), row 2 = (0, 0, 1).
+        omega::retail::PopGameObjectsIR pop_south{};
+        omega::retail::PopPlayerSpawn plr_south{};
+        plr_south.id = 2U;
+        plr_south.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F};
+        plr_south.basis_3x3 = {-1.0F, 0.0F, 0.0F, 0.0F, -1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        pop_south.player_spawns.push_back(plr_south);
+        pop_south.plr_section_count = 1U;
+
+        TacticalMissionWorld world_south;
+        TacticalGameplaySession session_south;
+        world_south.InitializeFromPop(pop_south, open_floor_meshes, Float3IR{}, session_south);
+        Check(std::cos(world_south.resolved_initial_yaw_radians()) <= -0.999F,
+            "Z-up PLR: basis extracts 180-degree (-Y) yaw instead of collapsing to 0.0F");
+
+        // Empty BVH preserves exact Z-up yaw extraction and raw PLR:[0] position.
+        TacticalMissionWorld empty_bvh_world;
+        TacticalGameplaySession empty_bvh_session;
+        empty_bvh_world.InitializeFromPop(
+            pop_west, std::span<const SpatialMeshIR>{}, Float3IR{}, empty_bvh_session);
+        Check(empty_bvh_world.collision_bvh().empty() &&
+                  std::fabs(empty_bvh_session.character.position.z - 1.0F) <= 1.0e-5F &&
+                  std::fabs(empty_bvh_world.resolved_initial_yaw_radians() - (-1.5707963F)) <=
+                      1.0e-3F,
+            "empty collision_bvh preserves raw PLR:[0] coordinates and Z-up yaw");
+    }
+
+    // (c1) Wall-facing PLR: yaw (< 10.0F clearance) auto-orients toward open walkable corridor.
+    {
+        SpatialMeshIR wall_corridor = MakeArenaSpatialMesh(false, false);
+        // Blocker wall 3.0m directly ahead (+Y) of spawn, plus side walls forming a corridor south (-Y).
+        AppendQuadToSpatialMesh(
+            wall_corridor,
+            {.x = -18.0F, .y = 3.0F, .z = 0.0F},
+            {.x = 18.0F, .y = 3.0F, .z = 0.0F},
+            {.x = 18.0F, .y = 3.0F, .z = 16.0F},
+            {.x = -18.0F, .y = 3.0F, .z = 16.0F});
+        AppendQuadToSpatialMesh(
+            wall_corridor,
+            {.x = -4.0F, .y = -30.0F, .z = 0.0F},
+            {.x = -4.0F, .y = 3.0F, .z = 0.0F},
+            {.x = -4.0F, .y = 3.0F, .z = 16.0F},
+            {.x = -4.0F, .y = -30.0F, .z = 16.0F});
+        AppendQuadToSpatialMesh(
+            wall_corridor,
+            {.x = 4.0F, .y = -30.0F, .z = 0.0F},
+            {.x = 4.0F, .y = 3.0F, .z = 0.0F},
+            {.x = 4.0F, .y = 3.0F, .z = 16.0F},
+            {.x = 4.0F, .y = -30.0F, .z = 16.0F});
+        const std::array<SpatialMeshIR, 1U> meshes{wall_corridor};
+
+        omega::retail::PopGameObjectsIR pop{};
+        omega::retail::PopPlayerSpawn plr{};
+        plr.id = 10U;
+        plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.5F};
+        // Authored identity Z-up basis facing +Y straight into the y=3.0F wall!
+        plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        pop.player_spawns.push_back(plr);
+        pop.plr_section_count = 1U;
+        pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 1U,
+            .position = Float3IR{.x = 0.0F, .y = -20.0F, .z = 0.0F},
+        });
+        pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 2U,
+            .position = Float3IR{.x = 0.0F, .y = -55.0F, .z = 0.0F},
+        });
+        pop.nav_node_count = 2U;
+
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        world.InitializeFromPop(pop, meshes, Float3IR{}, session);
+        const float yaw = world.resolved_initial_yaw_radians();
+        Check(!world.collision_bvh().empty() && std::cos(yaw) <= -0.95F,
+            "wall-facing PLR: (< 10m wall ahead) auto-orients down open walkable -Y corridor");
+    }
+
+    // (c2) Deck-edge / void-facing PLR: yaw (clear air sightline ahead, but NO walkable floor 5m ahead)
+    //      auto-orients onto the walkable deck toward mission flow.
+    {
+        SpatialMeshIR deck_mesh{};
+        // Ship deck ends at y = +2.5F; y > 2.5F is empty void (no wall, no floor!).
+        AppendQuadToSpatialMesh(
+            deck_mesh,
+            {.x = -60.0F, .y = -40.0F, .z = 0.0F},
+            {.x = 20.0F, .y = -40.0F, .z = 0.0F},
+            {.x = 20.0F, .y = 2.5F, .z = 0.0F},
+            {.x = -60.0F, .y = 2.5F, .z = 0.0F});
+        const std::array<SpatialMeshIR, 1U> meshes{deck_mesh};
+
+        omega::retail::PopGameObjectsIR pop{};
+        omega::retail::PopPlayerSpawn plr{};
+        plr.id = 20U;
+        plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.5F};
+        // Facing +Y off the deck edge into open void!
+        plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        pop.player_spawns.push_back(plr);
+        pop.plr_section_count = 1U;
+        // Mission flow runs along -X down the deck.
+        pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 1U,
+            .position = Float3IR{.x = -18.0F, .y = -4.0F, .z = 0.0F},
+        });
+        pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 2U,
+            .position = Float3IR{.x = -48.0F, .y = -4.0F, .z = 0.0F},
+        });
+        pop.nav_node_count = 2U;
+
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        world.InitializeFromPop(pop, meshes, Float3IR{}, session);
+        const float yaw = world.resolved_initial_yaw_radians();
+        Check(std::sin(yaw) <= -0.85F,
+            "deck-edge PLR: without walkable floor 5m ahead re-orients onto walkable -X deck flow");
+    }
+}
+
+void TestWave32UnflooredPlrFallbackCrateAvoidanceAndCorridorRadius()
+{
+    SpatialMeshIR finite_floor_mesh{};
+    AppendQuadToSpatialMesh(
+        finite_floor_mesh,
+        {.x = -40.0F, .y = -40.0F, .z = 0.0F},
+        {.x = 40.0F, .y = -40.0F, .z = 0.0F},
+        {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+        {.x = -40.0F, .y = 40.0F, .z = 0.0F});
+    const std::array<SpatialMeshIR, 1U> floor_meshes{finite_floor_mesh};
+
+    // (b1) Unfloored PLR:[0] skips cleanly to walkable floored PLR:[1] and holds under gravity.
+    {
+        omega::retail::PopGameObjectsIR pop{};
+        omega::retail::PopPlayerSpawn unfloored_plr{};
+        unfloored_plr.id = 1U;
+        unfloored_plr.position = Float3IR{.x = 240.0F, .y = 240.0F, .z = 8.0F};
+        unfloored_plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        pop.player_spawns.push_back(unfloored_plr);
+
+        omega::retail::PopPlayerSpawn floored_plr{};
+        floored_plr.id = 2U;
+        floored_plr.position = Float3IR{.x = 8.0F, .y = -10.0F, .z = 1.2F};
+        floored_plr.basis_3x3 = {0.0F, -1.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        pop.player_spawns.push_back(floored_plr);
+        pop.plr_section_count = 2U;
+
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        world.InitializeFromPop(pop, floor_meshes, Float3IR{}, session);
+
+        Check(world.used_pop_player_spawn() &&
+                  std::fabs(session.character.position.x - 8.0F) <= 1.0e-3F &&
+                  std::fabs(session.character.position.y - (-10.0F)) <= 1.0e-3F &&
+                  std::fabs(session.character.position.z - kMissionPlayerColliderRadius) <= 0.05F &&
+                  std::fabs(world.resolved_initial_yaw_radians() - 1.5707963F) <= 1.0e-3F,
+            "InitializeFromPop skips unfloored PLR:[0] and adopts floored PLR:[1] + its Z-up yaw");
+
+        for (int step = 0; step < 30; ++step)
+        {
+            static_cast<void>(world.StepWorld(
+                session, TacticalStepInput{.step_ms = 32U}, {1.0F, 0.0F, 0.0F}, false));
+        }
+        Check(session.character.grounded &&
+                  std::fabs(session.character.position.z - kMissionPlayerColliderRadius) <= 0.05F,
+            "player spawned via floored PLR:[1] remains grounded across 30 gravity steps without falling");
+    }
+
+    // (b2) All PLR: unfloored -> falls back to walkable NOD: nav_node, then walkable INV: pickup.
+    {
+        omega::retail::PopGameObjectsIR nod_fallback_pop{};
+        omega::retail::PopPlayerSpawn unfloored_plr{};
+        unfloored_plr.id = 1U;
+        unfloored_plr.position = Float3IR{.x = 300.0F, .y = 300.0F, .z = 5.0F};
+        nod_fallback_pop.player_spawns.push_back(unfloored_plr);
+        nod_fallback_pop.plr_section_count = 1U;
+        nod_fallback_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 1U,
+            .position = Float3IR{.x = 320.0F, .y = 320.0F, .z = 5.0F},
+        });
+        nod_fallback_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 2U,
+            .position = Float3IR{.x = -12.0F, .y = 6.0F, .z = 0.5F},
+        });
+        nod_fallback_pop.nav_node_count = 2U;
+
+        TacticalMissionWorld nod_world;
+        TacticalGameplaySession nod_session;
+        nod_world.InitializeFromPop(nod_fallback_pop, floor_meshes, Float3IR{}, nod_session);
+        Check(nod_world.used_pop_player_spawn() &&
+                  std::fabs(nod_session.character.position.x - (-12.0F)) <= 1.0e-3F &&
+                  std::fabs(nod_session.character.position.y - 6.0F) <= 1.0e-3F &&
+                  std::fabs(nod_session.character.position.z - kMissionPlayerColliderRadius) <=
+                      0.05F,
+            "when no PLR: hits a walkable floor, InitializeFromPop falls back to first walkable NOD:");
+
+        omega::retail::PopGameObjectsIR inv_fallback_pop{};
+        inv_fallback_pop.player_spawns.push_back(unfloored_plr);
+        inv_fallback_pop.plr_section_count = 1U;
+        inv_fallback_pop.inventory_placements.push_back(omega::retail::PopInventoryPlacement{
+            .id = 91U,
+            .position = Float3IR{.x = 14.0F, .y = -6.0F, .z = 0.5F},
+            .category_word = 1U,
+            .subtype_word = 1U,
+        });
+        inv_fallback_pop.inv_section_count = 1U;
+
+        TacticalMissionWorld inv_world;
+        TacticalGameplaySession inv_session;
+        inv_world.InitializeFromPop(inv_fallback_pop, floor_meshes, Float3IR{}, inv_session);
+        Check(inv_world.used_pop_player_spawn() &&
+                  std::fabs(inv_session.character.position.x - 14.0F) <= 1.0e-3F &&
+                  std::fabs(inv_session.character.position.y - (-6.0F)) <= 1.0e-3F &&
+                  std::fabs(inv_session.character.position.z - kMissionPlayerColliderRadius) <=
+                      0.05F,
+            "when no PLR: or NOD: hits a walkable floor, InitializeFromPop falls back to walkable INV:");
+    }
+
+    // (b3) Multi-point crate-top avoidance + human-scale 1.6F collider in narrow shoot-house corridor.
+    {
+        Check(TacticalMissionWorld::PlayerColliderRadius() == kMissionPlayerColliderRadius &&
+                  kMissionPlayerColliderRadius >= 1.5F && kMissionPlayerColliderRadius <= 1.65F,
+            "PlayerColliderRadius is tightened to human-scale [1.5, 1.65]");
+
+        SpatialMeshIR crate_and_corridor = finite_floor_mesh;
+        // Narrow 1.6 x 1.6 elevated crate top at (0, 0, z=2.0) above z=0 room floor.
+        AppendQuadToSpatialMesh(
+            crate_and_corridor,
+            {.x = -0.8F, .y = -0.8F, .z = 2.0F},
+            {.x = 0.8F, .y = -0.8F, .z = 2.0F},
+            {.x = 0.8F, .y = 0.8F, .z = 2.0F},
+            {.x = -0.8F, .y = 0.8F, .z = 2.0F});
+        // Narrow 4.4-unit wide shoot-house corridor centered at x = 20 (walls at x = 17.8 and 22.2).
+        AppendQuadToSpatialMesh(
+            crate_and_corridor,
+            {.x = 17.8F, .y = -30.0F, .z = 0.0F},
+            {.x = 17.8F, .y = 30.0F, .z = 0.0F},
+            {.x = 17.8F, .y = 30.0F, .z = 12.0F},
+            {.x = 17.8F, .y = -30.0F, .z = 12.0F});
+        AppendQuadToSpatialMesh(
+            crate_and_corridor,
+            {.x = 22.2F, .y = -30.0F, .z = 0.0F},
+            {.x = 22.2F, .y = 30.0F, .z = 0.0F},
+            {.x = 22.2F, .y = 30.0F, .z = 12.0F},
+            {.x = 22.2F, .y = -30.0F, .z = 12.0F});
+        const std::array<SpatialMeshIR, 1U> meshes{crate_and_corridor};
+
+        // Single PLR:[0] directly over the narrow crate top steps off onto the z=0 room floor!
+        omega::retail::PopGameObjectsIR single_crate_pop{};
+        omega::retail::PopPlayerSpawn crate_plr{};
+        crate_plr.id = 1U;
+        crate_plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.2F};
+        single_crate_pop.player_spawns.push_back(crate_plr);
+        single_crate_pop.plr_section_count = 1U;
+
+        TacticalMissionWorld single_crate_world;
+        TacticalGameplaySession single_crate_session;
+        single_crate_world.InitializeFromPop(single_crate_pop, meshes, Float3IR{}, single_crate_session);
+        Check(std::fabs(single_crate_session.character.position.z - kMissionPlayerColliderRadius) <=
+                  0.05F &&
+                  std::hypot(single_crate_session.character.position.x,
+                      single_crate_session.character.position.y) >= 1.5F,
+            "single PLR: perched over narrow crate top steps off onto surrounding z=0 room floor");
+
+        // When PLR:[1] is inside the narrow 4.4-unit corridor on continuous floor, it beats crate-top PLR:[0]
+        // and walks cleanly through the narrow corridor without wedging or lifting off the floor!
+        omega::retail::PopGameObjectsIR corridor_pop = single_crate_pop;
+        omega::retail::PopPlayerSpawn corridor_plr{};
+        corridor_plr.id = 2U;
+        corridor_plr.position = Float3IR{.x = 20.0F, .y = -15.0F, .z = 0.2F};
+        corridor_plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        corridor_pop.player_spawns.push_back(corridor_plr);
+        corridor_pop.plr_section_count = 2U;
+
+        TacticalMissionWorld corridor_world;
+        TacticalGameplaySession corridor_session;
+        corridor_world.InitializeFromPop(corridor_pop, meshes, Float3IR{}, corridor_session);
+        Check(std::fabs(corridor_session.character.position.x - 20.0F) <= 1.0e-3F &&
+                  std::fabs(corridor_session.character.position.y - (-15.0F)) <= 1.0e-3F,
+            "continuous-floor corridor PLR:[1] is preferred over crate-top PLR:[0]");
+
+        for (int i = 0; i < 25; ++i)
+        {
+            static_cast<void>(corridor_world.StepWorld(
+                corridor_session,
+                TacticalStepInput{.move_forward = 1.0F, .step_ms = 32U},
+                {0.0F, 1.0F, 0.0F},
+                false));
+        }
+        Check(corridor_session.character.grounded &&
+                  corridor_session.character.position.y > 0.0F &&
+                  std::fabs(corridor_session.character.position.z - kMissionPlayerColliderRadius) <=
+                      0.05F,
+            "human-scale 1.6F collider traverses narrow 4.4-unit corridor grounded without upward wedging");
+
+        // Verify sprinting into a thin zero-thickness .COL wall at large step_ms (50ms & 120ms)
+        // never tunnels past the wall plane thanks to StepCharacterSubstepped!
+        for (int i = 0; i < 20; ++i)
+        {
+            static_cast<void>(corridor_world.StepWorld(
+                corridor_session,
+                TacticalStepInput{
+                    .move_right = 1.0F,
+                    .sprint_held = true,
+                    .step_ms = (i % 2 == 0) ? 50U : 120U,
+                },
+                {1.0F, 0.0F, 0.0F},
+                false));
+        }
+        Check(corridor_session.character.position.x <= (22.2F - kMissionPlayerColliderRadius + 0.25F) &&
+                  corridor_session.character.position.x >= 19.5F,
+            "substepped 1.6F collider stops cleanly against thin .COL wall even under full-speed sprint");
+
+        // Verify indoor duct with low ceiling (z = 3.6F above z = 0.0F floor, PLR at z = 1.6F)
+        // snaps to the interior duct floor (z = 1.6F) rather than snapping onto the duct roof!
+        SpatialMeshIR duct_mesh = finite_floor_mesh;
+        AppendQuadToSpatialMesh(
+            duct_mesh,
+            {.x = -12.0F, .y = -12.0F, .z = 3.6F},
+            {.x = 12.0F, .y = -12.0F, .z = 3.6F},
+            {.x = 12.0F, .y = 12.0F, .z = 3.6F},
+            {.x = -12.0F, .y = 12.0F, .z = 3.6F});
+        const std::array<SpatialMeshIR, 1U> duct_meshes{duct_mesh};
+
+        omega::retail::PopGameObjectsIR duct_pop{};
+        omega::retail::PopPlayerSpawn duct_plr{};
+        duct_plr.id = 77U;
+        duct_plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.6F};
+        duct_plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        duct_pop.player_spawns.push_back(duct_plr);
+        duct_pop.plr_section_count = 1U;
+
+        TacticalMissionWorld duct_world;
+        TacticalGameplaySession duct_session;
+        duct_world.InitializeFromPop(duct_pop, duct_meshes, Float3IR{}, duct_session);
+        Check(std::fabs(duct_session.character.position.z - kMissionPlayerColliderRadius) <= 0.05F,
+            "indoor low-ceiling duct PLR: caps floor probe below ceiling instead of snapping onto roof");
+    }
+}
+
+void TestWave32DeterministicStaggeredNpcCoverPhasesAnimPosesAndReplay()
+{
+    const std::array<SpatialMeshIR, 1U> floor_meshes{MakeArenaSpatialMesh(false, false)};
+
+    omega::retail::PopGameObjectsIR pop{};
+    omega::retail::PopPlayerSpawn plr{};
+    plr.id = 1U;
+    plr.position = Float3IR{.x = 22.0F, .y = 0.0F, .z = 0.5F};
+    plr.basis_3x3 = {0.0F, 1.0F, 0.0F, -1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    pop.player_spawns.push_back(plr);
+    pop.plr_section_count = 1U;
+
+    auto make_inl = [](const std::uint32_t id, const Float3IR bmin, const Float3IR bmax) {
+        omega::retail::PopInstanceLink inl{};
+        inl.id = id;
+        inl.aabb_min = bmin;
+        inl.aabb_max = bmax;
+        inl.position = Float3IR{
+            .x = 0.5F * (bmin.x + bmax.x),
+            .y = 0.5F * (bmin.y + bmax.y),
+            .z = bmin.z,
+        };
+        return inl;
+    };
+    pop.instance_links.push_back(
+        make_inl(10U, {.x = 10.0F, .y = -5.0F, .z = 0.0F}, {.x = 12.0F, .y = -1.0F, .z = 1.6F}));
+    pop.instance_links.push_back(
+        make_inl(11U, {.x = 10.0F, .y = 1.0F, .z = 0.0F}, {.x = 12.0F, .y = 5.0F, .z = 1.6F}));
+    pop.inl_section_count = 2U;
+
+    // 4 POP NPCs -> deterministic staggered phases 0.00s, 0.67s, 1.34s, 2.01s.
+    pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+        .id = 101U,
+        .model = "g0.skl",
+        .position = Float3IR{.x = 7.0F, .y = -3.0F, .z = kMissionPlayerColliderRadius},
+    });
+    pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+        .id = 102U,
+        .model = "g1.skl",
+        .position = Float3IR{.x = 7.0F, .y = 3.0F, .z = kMissionPlayerColliderRadius},
+    });
+    pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+        .id = 103U,
+        .model = "g2.skl",
+        .position = Float3IR{.x = -150.0F, .y = 120.0F, .z = kMissionPlayerColliderRadius},
+    });
+    pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+        .id = 104U,
+        .model = "g3.skl",
+        .position = Float3IR{.x = -150.0F, .y = -120.0F, .z = kMissionPlayerColliderRadius},
+    });
+    pop.npc_section_count = 4U;
+
+    TacticalMissionWorld world;
+    TacticalGameplaySession session;
+    world.InitializeFromPop(pop, floor_meshes, Float3IR{}, session);
+
+    Check(world.npcs().size() == 4U &&
+              std::fabs(world.npcs()[0].cover_cycle_seconds - 0.0F) <= 1.0e-5F &&
+              std::fabs(world.npcs()[1].cover_cycle_seconds - 0.67F) <= 1.0e-5F &&
+              std::fabs(world.npcs()[2].cover_cycle_seconds - 1.34F) <= 1.0e-5F &&
+              std::fabs(world.npcs()[3].cover_cycle_seconds - 2.01F) <= 1.0e-5F,
+        "InitializeFromPop seeds deterministic staggered cover_cycle_seconds by NPC index when INL: cover exists");
+
+    // Initial stationary before first step -> Idle pose.
+    Check(world.npcs()[2].is_alive() && !world.npcs()[2].is_moving() &&
+              !world.npcs()[2].peeking() && !world.npcs()[2].firing() &&
+              world.npcs()[2].awareness() == MissionNpcAwareness::Hidden &&
+              world.npcs()[2].anim_pose() == MissionNpcAnimPose::Idle,
+        "unstepped stationary MissionNpcState reports Hidden awareness and Idle anim_pose");
+
+    // Fire an unsuppressed shot to alert nearby NPCs 0 & 1 so they claim their cover boxes,
+    // while distant NPC 2 continues patrolling (Patrol anim_pose).
+    static_cast<void>(world.StepWorld(
+        session, TacticalStepInput{.fire_pressed = true, .step_ms = 50U}, {-1.0F, 0.0F, 0.0F},
+        false));
+    Check(world.npcs()[2].is_moving() &&
+              world.npcs()[2].anim_pose() == MissionNpcAnimPose::Patrol,
+        "moving patrol NPC reports Patrol anim_pose");
+
+    bool saw_staggered_hide_vs_peek = false;
+    for (int i = 0; i < 30; ++i)
+    {
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false));
+        const MissionNpcState& n0 = world.npcs()[0];
+        const MissionNpcState& n1 = world.npcs()[1];
+        if (n0.in_cover && n1.in_cover && n0.peeking() != n1.peeking())
+        {
+            const MissionNpcState& peeker = n1.peeking() ? n1 : n0;
+            const MissionNpcState& hider = n1.peeking() ? n0 : n1;
+            if (peeker.anim_pose() == MissionNpcAnimPose::PeekAimFire &&
+                hider.anim_pose() == MissionNpcAnimPose::CrouchCover &&
+                peeker.firing() && hider.hiding_in_cover())
+            {
+                saw_staggered_hide_vs_peek = true;
+                break;
+            }
+        }
+    }
+    Check(saw_staggered_hide_vs_peek,
+        "staggered cover_cycle_seconds drives simultaneous CrouchCover vs PeekAimFire across squadmates");
+
+    // Capture mid-combat staggered checkpoint, diverge by defeating NPC 0 (Downed pose), restore, and verify 25-step replay!
+    const TacticalWorldSnapshot staggered_chk = world.CaptureCheckpoint(session);
+
+    for (int s = 0; s < 12 && world.npcs()[0].is_alive(); ++s)
+    {
+        const std::array<float, 3> aim =
+            AimFromTo(session.character.position, world.npcs()[0].character.position);
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.fire_pressed = true, .step_ms = 40U}, aim, false));
+    }
+    Check(!world.npcs()[0].is_alive() &&
+              world.npcs()[0].anim_pose() == MissionNpcAnimPose::Downed,
+        "defeated NPC transitions cleanly to Downed anim_pose");
+
+    Check(world.RestoreCheckpoint(session, staggered_chk) &&
+              world.CaptureCheckpoint(session) == staggered_chk,
+        "RestoreCheckpoint restores staggered NPC cover phases bit-identically");
+
+    auto run_25 = [&](std::vector<TacticalWorldStepResult>& out) -> TacticalWorldSnapshot
+    {
+        out.clear();
+        out.reserve(25U);
+        for (int i = 0; i < 25; ++i)
+        {
+            out.push_back(world.StepWorld(
+                session,
+                TacticalStepInput{
+                    .fire_pressed = (i % 6 == 0),
+                    .move_right = (i < 10) ? 0.3F : -0.3F,
+                    .crouch_held = (i >= 12),
+                    .step_ms = 40U,
+                },
+                {-1.0F, 0.0F, 0.0F},
+                false));
+        }
+        return world.CaptureCheckpoint(session);
+    };
+
+    std::vector<TacticalWorldStepResult> run_a;
+    const TacticalWorldSnapshot snap_a = run_25(run_a);
+    Check(world.RestoreCheckpoint(session, staggered_chk),
+        "second RestoreCheckpoint succeeds before staggered cover replay B");
+    std::vector<TacticalWorldStepResult> run_b;
+    const TacticalWorldSnapshot snap_b = run_25(run_b);
+    Check(run_a == run_b && snap_a == snap_b,
+        "25-step replay with staggered multi-NPC cover phases is 100% bit-exact");
+}
+
+void TestWave32UndersideSlabSubFloorRescueTableStepOffAndDeadEndYawGuard()
+{
+    // 1. Underside-slab & deep below-floor PLR: Z rescue:
+    //    (a) Room floor at z = 0.0F with outer hull sub-floor at z = -12.0F and PLR: authored at
+    //        z = -1.5F (under the slab): upward probe hits underside of z = 0.0F, must NOT clamp
+    //        onto the deep z = -12.0F void and instead snaps onto z = 0.0F room floor.
+    //    (b) Room floor at z = 0.0F with upper roof at z = 12.0F and PLR: authored at z = -6.0F
+    //        (> 3.0m below floor): +18.0F extended peeling probe peels past z = 12.0F roof and
+    //        picks z = 0.0F room floor (smallest |floor_z - raw_pos.z| with clear headroom).
+    {
+        SpatialMeshIR two_shell_mesh{};
+        AppendQuadToSpatialMesh(
+            two_shell_mesh,
+            {.x = -36.0F, .y = -36.0F, .z = -12.0F},
+            {.x = 36.0F, .y = -36.0F, .z = -12.0F},
+            {.x = 36.0F, .y = 36.0F, .z = -12.0F},
+            {.x = -36.0F, .y = 36.0F, .z = -12.0F});
+        AppendQuadToSpatialMesh(
+            two_shell_mesh,
+            {.x = -24.0F, .y = -24.0F, .z = 0.0F},
+            {.x = 24.0F, .y = -24.0F, .z = 0.0F},
+            {.x = 24.0F, .y = 24.0F, .z = 0.0F},
+            {.x = -24.0F, .y = 24.0F, .z = 0.0F});
+        AppendQuadToSpatialMesh(
+            two_shell_mesh,
+            {.x = -24.0F, .y = -24.0F, .z = 12.0F},
+            {.x = 24.0F, .y = -24.0F, .z = 12.0F},
+            {.x = 24.0F, .y = 24.0F, .z = 12.0F},
+            {.x = -24.0F, .y = 24.0F, .z = 12.0F});
+        const std::array<SpatialMeshIR, 1U> shell_meshes{two_shell_mesh};
+
+        omega::retail::PopGameObjectsIR shallow_under_pop{};
+        omega::retail::PopPlayerSpawn shallow_plr{};
+        shallow_plr.id = 1U;
+        shallow_plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = -1.5F};
+        shallow_plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        shallow_under_pop.player_spawns.push_back(shallow_plr);
+        shallow_under_pop.plr_section_count = 1U;
+
+        TacticalMissionWorld shallow_world;
+        TacticalGameplaySession shallow_session;
+        shallow_world.InitializeFromPop(
+            shallow_under_pop, shell_meshes, Float3IR{}, shallow_session);
+        for (int s = 0; s < 30; ++s)
+        {
+            static_cast<void>(shallow_world.StepWorld(
+                shallow_session, TacticalStepInput{.step_ms = 32U}, {0.0F, 1.0F, 0.0F}, false));
+        }
+        Check(shallow_session.character.grounded &&
+                  std::fabs(shallow_session.character.position.z - kMissionPlayerColliderRadius) <=
+                      0.05F,
+            "PLR: authored 1.5m beneath room slab ignores deep -12m outer shell and holds on z=0 floor");
+
+        omega::retail::PopGameObjectsIR mid_under_pop{};
+        omega::retail::PopPlayerSpawn mid_plr{};
+        mid_plr.id = 2U;
+        mid_plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = -4.5F};
+        mid_plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        mid_under_pop.player_spawns.push_back(mid_plr);
+        mid_under_pop.plr_section_count = 1U;
+
+        TacticalMissionWorld mid_world;
+        TacticalGameplaySession mid_session;
+        mid_world.InitializeFromPop(mid_under_pop, shell_meshes, Float3IR{}, mid_session);
+        for (int s = 0; s < 30; ++s)
+        {
+            static_cast<void>(mid_world.StepWorld(
+                mid_session, TacticalStepInput{.step_ms = 32U}, {0.0F, 1.0F, 0.0F}, false));
+        }
+        Check(mid_session.character.grounded &&
+                  std::fabs(mid_session.character.position.z - kMissionPlayerColliderRadius) <=
+                      0.05F,
+            "PLR: authored 4.5m beneath room slab prefers z=0 floor (4.5m) over deep -12m outer hull (7.5m)");
+
+        SpatialMeshIR floor_and_roof_mesh{};
+        AppendQuadToSpatialMesh(
+            floor_and_roof_mesh,
+            {.x = -24.0F, .y = -24.0F, .z = 0.0F},
+            {.x = 24.0F, .y = -24.0F, .z = 0.0F},
+            {.x = 24.0F, .y = 24.0F, .z = 0.0F},
+            {.x = -24.0F, .y = 24.0F, .z = 0.0F});
+        AppendQuadToSpatialMesh(
+            floor_and_roof_mesh,
+            {.x = -24.0F, .y = -24.0F, .z = 12.0F},
+            {.x = 24.0F, .y = -24.0F, .z = 12.0F},
+            {.x = 24.0F, .y = 24.0F, .z = 12.0F},
+            {.x = -24.0F, .y = 24.0F, .z = 12.0F});
+        const std::array<SpatialMeshIR, 1U> floor_and_roof_meshes{floor_and_roof_mesh};
+
+        omega::retail::PopGameObjectsIR deep_under_pop{};
+        omega::retail::PopPlayerSpawn deep_plr{};
+        deep_plr.id = 3U;
+        deep_plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = -6.0F};
+        deep_plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        deep_under_pop.player_spawns.push_back(deep_plr);
+        deep_under_pop.plr_section_count = 1U;
+
+        TacticalMissionWorld deep_world;
+        TacticalGameplaySession deep_session;
+        deep_world.InitializeFromPop(
+            deep_under_pop, floor_and_roof_meshes, Float3IR{}, deep_session);
+        for (int s = 0; s < 30; ++s)
+        {
+            static_cast<void>(deep_world.StepWorld(
+                deep_session, TacticalStepInput{.step_ms = 32U}, {0.0F, 1.0F, 0.0F}, false));
+        }
+        Check(deep_session.character.grounded &&
+                  std::fabs(deep_session.character.position.z - kMissionPlayerColliderRadius) <=
+                      0.05F,
+            "PLR: authored 6.0m beneath room slab with no sub-floor peels past +12m roof onto z=0 floor");
+    }
+
+    // 2. 0.85m-tall banquet/dining table (3.2m x 5.2m at z = 0.85F above z = 0.0F hall floor)
+    //    is detected via tightened 0.55F same-level tolerance + r = 3.4F outer ring and steps off!
+    {
+        SpatialMeshIR hall_table_mesh{};
+        AppendQuadToSpatialMesh(
+            hall_table_mesh,
+            {.x = -30.0F, .y = -30.0F, .z = 0.0F},
+            {.x = 30.0F, .y = -30.0F, .z = 0.0F},
+            {.x = 30.0F, .y = 30.0F, .z = 0.0F},
+            {.x = -30.0F, .y = 30.0F, .z = 0.0F});
+        AppendQuadToSpatialMesh(
+            hall_table_mesh,
+            {.x = -1.6F, .y = -2.6F, .z = 0.85F},
+            {.x = 1.6F, .y = -2.6F, .z = 0.85F},
+            {.x = 1.6F, .y = 2.6F, .z = 0.85F},
+            {.x = -1.6F, .y = 2.6F, .z = 0.85F});
+        const std::array<SpatialMeshIR, 1U> table_meshes{hall_table_mesh};
+
+        omega::retail::PopGameObjectsIR table_pop{};
+        omega::retail::PopPlayerSpawn table_plr{};
+        table_plr.id = 11U;
+        table_plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.1F};
+        table_plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        table_pop.player_spawns.push_back(table_plr);
+        table_pop.plr_section_count = 1U;
+
+        TacticalMissionWorld table_world;
+        TacticalGameplaySession table_session;
+        table_world.InitializeFromPop(table_pop, table_meshes, Float3IR{}, table_session);
+        Check(std::fabs(table_session.character.position.z - kMissionPlayerColliderRadius) <=
+                  0.05F &&
+                  std::hypot(table_session.character.position.x,
+                      table_session.character.position.y) >= 2.0F,
+            "PLR: over 0.85m-tall banquet table steps off onto surrounding z=0 hall floor");
+    }
+
+    // 3. Low-arched 9.5m tunnel (-Y) vs 1.5m dead-end fan/wall (+Y) with distant objective behind
+    //    the dead-end wall: never flips 180 degrees into the < 2m dead end!
+    {
+        SpatialMeshIR tunnel_mesh{};
+        // Tunnel floor spanning y in [-12, +12], plus distant room floor beyond the dead-end wall.
+        AppendQuadToSpatialMesh(
+            tunnel_mesh,
+            {.x = -25.0F, .y = -25.0F, .z = 0.0F},
+            {.x = 25.0F, .y = -25.0F, .z = 0.0F},
+            {.x = 25.0F, .y = 120.0F, .z = 0.0F},
+            {.x = -25.0F, .y = 120.0F, .z = 0.0F});
+        // Low tunnel ceiling at z = 3.3F (below old 3.8F eye / 3.5F floor probe heights).
+        AppendQuadToSpatialMesh(
+            tunnel_mesh,
+            {.x = -3.2F, .y = -12.0F, .z = 3.3F},
+            {.x = 3.2F, .y = -12.0F, .z = 3.3F},
+            {.x = 3.2F, .y = 2.0F, .z = 3.3F},
+            {.x = -3.2F, .y = 2.0F, .z = 3.3F});
+        // Tunnel side walls at x = +-3.2F and a tunnel bend wall 9.5m ahead along -Y (y = -9.5F).
+        AppendQuadToSpatialMesh(
+            tunnel_mesh,
+            {.x = -3.2F, .y = -9.5F, .z = 0.0F},
+            {.x = -3.2F, .y = 1.5F, .z = 0.0F},
+            {.x = -3.2F, .y = 1.5F, .z = 4.0F},
+            {.x = -3.2F, .y = -9.5F, .z = 4.0F});
+        AppendQuadToSpatialMesh(
+            tunnel_mesh,
+            {.x = 3.2F, .y = -9.5F, .z = 0.0F},
+            {.x = 3.2F, .y = 1.5F, .z = 0.0F},
+            {.x = 3.2F, .y = 1.5F, .z = 4.0F},
+            {.x = 3.2F, .y = -9.5F, .z = 4.0F});
+        AppendQuadToSpatialMesh(
+            tunnel_mesh,
+            {.x = -3.2F, .y = -9.5F, .z = 0.0F},
+            {.x = 3.2F, .y = -9.5F, .z = 0.0F},
+            {.x = 3.2F, .y = -9.5F, .z = 4.0F},
+            {.x = -3.2F, .y = -9.5F, .z = 4.0F});
+        // Dead-end exhaust-fan frame at y = +1.5F behind spawn (split with a narrow 0.4m center
+        // gap so a single center ray would slip through while +-0.55m shoulder rays catch it!).
+        AppendQuadToSpatialMesh(
+            tunnel_mesh,
+            {.x = -3.2F, .y = 1.5F, .z = 0.0F},
+            {.x = -0.2F, .y = 1.5F, .z = 0.0F},
+            {.x = -0.2F, .y = 1.5F, .z = 4.0F},
+            {.x = -3.2F, .y = 1.5F, .z = 4.0F});
+        AppendQuadToSpatialMesh(
+            tunnel_mesh,
+            {.x = 0.2F, .y = 1.5F, .z = 0.0F},
+            {.x = 3.2F, .y = 1.5F, .z = 0.0F},
+            {.x = 3.2F, .y = 1.5F, .z = 4.0F},
+            {.x = 0.2F, .y = 1.5F, .z = 4.0F});
+        const std::array<SpatialMeshIR, 1U> tunnel_meshes{tunnel_mesh};
+
+        omega::retail::PopGameObjectsIR tunnel_pop{};
+        omega::retail::PopPlayerSpawn tunnel_plr{};
+        tunnel_plr.id = 31U;
+        tunnel_plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.3F};
+        // Authored Z-up basis facing -Y (180 deg) down the 9.5m tunnel!
+        tunnel_plr.basis_3x3 = {-1.0F, 0.0F, 0.0F, 0.0F, -1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        tunnel_pop.player_spawns.push_back(tunnel_plr);
+        tunnel_pop.plr_section_count = 1U;
+        // Distant mission anchors lie behind the y = +1.5F dead-end wall (+Y direction).
+        tunnel_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 1U,
+            .position = Float3IR{.x = 0.0F, .y = 45.0F, .z = 0.0F},
+        });
+        tunnel_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 2U,
+            .position = Float3IR{.x = 0.0F, .y = 95.0F, .z = 0.0F},
+        });
+        tunnel_pop.nav_node_count = 2U;
+
+        TacticalMissionWorld tunnel_world;
+        TacticalGameplaySession tunnel_session;
+        tunnel_world.InitializeFromPop(tunnel_pop, tunnel_meshes, Float3IR{}, tunnel_session);
+        const float resolved_yaw = tunnel_world.resolved_initial_yaw_radians();
+        Check(std::cos(resolved_yaw) <= -0.95F,
+            "9.5m low-ceiling tunnel PLR: preserves -Y tunnel yaw instead of flipping into 1.5m dead-end fan wall");
+    }
+
+    // 4. Empty-PLR: (PLR: count == 0) .POP with sub-floor fallback_spawn (z = -8.8F) skips
+    //    out-of-bounds NOD:[0], grounds on Tier-0 walkable atrium NOD:[1] (z = 0.0F), and runs
+    //    ResolveSafeSpawnYaw away from a +Y wall down the open -Y atrium!
+    {
+        SpatialMeshIR atrium_mesh{};
+        AppendQuadToSpatialMesh(
+            atrium_mesh,
+            {.x = -40.0F, .y = -40.0F, .z = 0.0F},
+            {.x = 40.0F, .y = -40.0F, .z = 0.0F},
+            {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+            {.x = -40.0F, .y = 40.0F, .z = 0.0F});
+        AppendQuadToSpatialMesh(
+            atrium_mesh,
+            {.x = -18.0F, .y = 3.0F, .z = 0.0F},
+            {.x = 18.0F, .y = 3.0F, .z = 0.0F},
+            {.x = 18.0F, .y = 3.0F, .z = 14.0F},
+            {.x = -18.0F, .y = 3.0F, .z = 14.0F});
+        AppendQuadToSpatialMesh(
+            atrium_mesh,
+            {.x = -4.0F, .y = -30.0F, .z = 0.0F},
+            {.x = -4.0F, .y = 3.0F, .z = 0.0F},
+            {.x = -4.0F, .y = 3.0F, .z = 14.0F},
+            {.x = -4.0F, .y = -30.0F, .z = 14.0F});
+        AppendQuadToSpatialMesh(
+            atrium_mesh,
+            {.x = 4.0F, .y = -30.0F, .z = 0.0F},
+            {.x = 4.0F, .y = 3.0F, .z = 0.0F},
+            {.x = 4.0F, .y = 3.0F, .z = 14.0F},
+            {.x = 4.0F, .y = -30.0F, .z = 14.0F});
+        const std::array<SpatialMeshIR, 1U> atrium_meshes{atrium_mesh};
+        const Float3IR sub_floor_fallback{.x = 0.04F, .y = 0.0F, .z = -8.8F};
+
+        omega::retail::PopGameObjectsIR empty_plr_pop{};
+        empty_plr_pop.plr_section_count = 0U;
+        empty_plr_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 1U,
+            .position = Float3IR{.x = 0.0F, .y = 165.0F, .z = 0.0F},
+        });
+        empty_plr_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 2U,
+            .position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F},
+        });
+        empty_plr_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 3U,
+            .position = Float3IR{.x = 0.0F, .y = -24.0F, .z = 0.0F},
+        });
+        empty_plr_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 4U,
+            .position = Float3IR{.x = 0.0F, .y = -36.0F, .z = 0.0F},
+        });
+        empty_plr_pop.nav_node_count = 4U;
+
+        TacticalMissionWorld empty_plr_world;
+        TacticalGameplaySession empty_plr_session;
+        empty_plr_world.InitializeFromPop(
+            empty_plr_pop, atrium_meshes, sub_floor_fallback, empty_plr_session);
+        Check(std::fabs(empty_plr_session.character.position.x) <= 1.0e-3F &&
+                  std::fabs(empty_plr_session.character.position.y) <= 1.0e-3F &&
+                  std::fabs(empty_plr_session.character.position.z -
+                            kMissionPlayerColliderRadius) <= 0.05F &&
+                  std::cos(empty_plr_world.resolved_initial_yaw_radians()) <= -0.95F,
+            "empty-PLR: .POP skips unfloored NOD:[0], grounds on walkable atrium NOD:[1], and runs ResolveSafeSpawnYaw");
+
+        for (int s = 0; s < 30; ++s)
+        {
+            static_cast<void>(empty_plr_world.StepWorld(
+                empty_plr_session, TacticalStepInput{.step_ms = 32U}, {0.0F, -1.0F, 0.0F}, false));
+        }
+        Check(empty_plr_session.character.grounded &&
+                  std::fabs(empty_plr_session.character.position.z -
+                            kMissionPlayerColliderRadius) <= 0.05F,
+            "empty-PLR: NOD:-grounded spawn holds firm across 30 gravity steps without falling below z=0");
+
+        // Also verify fallback_spawn floor rescue when PLR:, NOD:, and INV: are all empty,
+        // and exact raw fallback_spawn preservation when collision_bvh is empty.
+        const omega::retail::PopGameObjectsIR totally_empty_pop{};
+        TacticalMissionWorld fb_rescue_world;
+        TacticalGameplaySession fb_rescue_session;
+        fb_rescue_world.InitializeFromPop(
+            totally_empty_pop, atrium_meshes, sub_floor_fallback, fb_rescue_session);
+        Check(std::fabs(fb_rescue_session.character.position.x - 0.04F) <= 1.0e-3F &&
+                  std::fabs(fb_rescue_session.character.position.z -
+                            kMissionPlayerColliderRadius) <= 0.05F,
+            "empty-PLR:/NOD:/INV: .POP rescues sub-floor fallback_spawn (-8.8m) onto z=0 atrium floor");
+
+        TacticalMissionWorld empty_bvh_fb_world;
+        TacticalGameplaySession empty_bvh_fb_session;
+        empty_bvh_fb_world.InitializeFromPop(
+            empty_plr_pop, std::span<const SpatialMeshIR>{}, sub_floor_fallback,
+            empty_bvh_fb_session);
+        Check(std::fabs(empty_bvh_fb_session.character.position.x - 0.04F) <= 1.0e-5F &&
+                  std::fabs(empty_bvh_fb_session.character.position.z - (-8.8F)) <= 1.0e-5F,
+            "empty collision_bvh with empty PLR: preserves exact raw fallback_spawn");
+    }
+}
 } // namespace
 
 int main()
@@ -2134,6 +2989,10 @@ int main()
     TestInlNpcCoverClaimHideMitigationPeekBurstAndFlankRelease();
     TestMultiStagePopObjectiveDagOptionalBonusAndTelemetryCheckpoint();
     TestFiringNpcMuzzlePosAndObjectiveStageLabels();
+    TestWave32ZUpPlrYawExtractionAndWallDeckEdgeAutoOrientation();
+    TestWave32UnflooredPlrFallbackCrateAvoidanceAndCorridorRadius();
+    TestWave32DeterministicStaggeredNpcCoverPhasesAnimPosesAndReplay();
+    TestWave32UndersideSlabSubFloorRescueTableStepOffAndDeadEndYawGuard();
 
     if (g_failures != 0)
     {

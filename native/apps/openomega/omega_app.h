@@ -629,6 +629,7 @@ public:
         Debrief,
         LevelDetails,
         Movies,
+        Pause,
     };
     [[nodiscard]] static constexpr IpcaPreviewViewMode ParseIpcaPreviewViewSpec(
         std::string_view spec) noexcept
@@ -662,6 +663,8 @@ public:
             return IpcaPreviewViewMode::LevelDetails;
         if (eq_ci(spec, "movies"))
             return IpcaPreviewViewMode::Movies;
+        if (eq_ci(spec, "pause") || eq_ci(spec, "pause_menu"))
+            return IpcaPreviewViewMode::Pause;
         return IpcaPreviewViewMode::None;
     }
     [[nodiscard]] bool ipca_preview_panel_active() const noexcept;
@@ -771,6 +774,7 @@ public:
     [[nodiscard]] std::uint32_t NonSandboxIsoActorTriangles() const noexcept;
     [[nodiscard]] std::uint32_t NonSandboxVumBlendedBatchCount() const noexcept;
     [[nodiscard]] std::uint32_t NonSandboxVumFogDisabledBatchCount() const noexcept;
+    [[nodiscard]] std::uint32_t NonSandboxVumMicroDetailBatchCount() const noexcept;
     [[nodiscard]] std::uint32_t NonSandboxSpatialEmitterTriggerCount() const noexcept;
     [[nodiscard]] std::size_t NonSandboxNpcVariantCount() const noexcept;
     [[nodiscard]] std::size_t NonSandboxActiveActorClipIndex() const noexcept;
@@ -796,6 +800,7 @@ public:
         runtime::RenderMeshHandle mesh{};
         runtime::RenderTextureHandle texture{};
         bool procedural = false;
+        content::WeaponMeshArchetype archetype = content::WeaponMeshArchetype::Unknown;
 
         [[nodiscard]] bool valid() const noexcept { return mesh.valid(); }
     };
@@ -854,6 +859,7 @@ private:
     static constexpr std::uint32_t kToggleGraphicsPresetAction = 52U;
     static constexpr std::uint32_t kToggleFlashlightAction = 53U;
     static constexpr std::uint32_t kTogglePauseMenuAction = 54U;
+    static constexpr std::uint32_t kSandboxSelectGadgetAction = 55U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -1560,6 +1566,7 @@ private:
         std::uint32_t vum_blended_batch_count = 0U;
         std::uint32_t vum_fog_disabled_batch_count = 0U;
         std::uint32_t vum_reflection_batch_count = 0U;
+        std::uint32_t vum_micro_detail_batch_count = 0U;
         runtime::RenderSceneAtmosphere scene_atmosphere{};
         std::optional<runtime::RenderClearColorRgba8> scene_clear_color{};
         std::vector<retail::PopCameraPlacement> pop_cameras{};
@@ -1594,6 +1601,12 @@ private:
             std::uint32_t mounted_audio_clips_loaded = 0U;
             std::uint32_t bnk_audio_cues_loaded = 0U;
             bool weapon_curves_applied = false;
+            std::array<content::WeaponMeshArchetype, 3U> slot_weapon_archetypes{
+                content::WeaponMeshArchetype::Carbine,
+                content::WeaponMeshArchetype::Sidearm,
+                content::WeaponMeshArchetype::Gadget,
+            };
+            std::array<bool, 3U> slot_weapon_from_gun{false, false, false};
             std::uint32_t checkpoint_captures = 0U;
             std::uint32_t checkpoint_restores = 0U;
             std::array<float, 3> aim_forward{0.0F, 1.0F, 0.0F};
@@ -1623,11 +1636,17 @@ private:
             std::size_t active_actor_clip_index = 0U;
             struct IsoNpcModelVariant final
             {
+                static constexpr std::size_t kMaxExtraPoseSlots = 3U;
                 std::string model_stem{};
                 std::optional<content::LoadedSkinnedActorBundle> bundle{};
                 runtime::RenderMeshHandle mesh_handle{};
                 runtime::RenderTextureHandle texture_handle{};
                 UploadedIsoActorGpu actor_gpu{};
+                std::array<UploadedIsoActorGpu, kMaxExtraPoseSlots> extra_pose_gpus{};
+                std::size_t pose_slot_count = 1U;
+                std::array<std::uint8_t, 5U> bucket_to_slot{0U, 0U, 0U, 0U, 0U};
+                std::array<std::size_t, 4U> slot_clip_indices{0U, 0U, 0U, 0U};
+                std::array<float, 4U> slot_eval_times{-1.0F, -1.0F, -1.0F, -1.0F};
                 float anim_time = 0.0F;
                 std::size_t active_clip_index = 0U;
             };
@@ -1887,6 +1906,7 @@ private:
         };
         std::unique_ptr<IpcaPreviewPanel> ipca_preview;
         IpcaPreviewViewMode ipca_preview_mode = IpcaPreviewViewMode::None;
+        bool pause_preview_opened = false;
         struct EnhancedHudOverlayState final
         {
             std::vector<std::uint8_t> pixels;

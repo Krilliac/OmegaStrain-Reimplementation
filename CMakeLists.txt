@@ -993,6 +993,9 @@ if(BUILD_TESTING)
     add_executable(omega_tactical_menu_image_tests
         native/tests/tactical_menu_image_tests.cpp
     )
+    target_include_directories(omega_tactical_menu_image_tests PRIVATE
+        native/apps/openomega
+    )
     target_link_libraries(omega_tactical_menu_image_tests PRIVATE omega_runtime)
     if(MSVC)
         target_compile_options(omega_tactical_menu_image_tests PRIVATE

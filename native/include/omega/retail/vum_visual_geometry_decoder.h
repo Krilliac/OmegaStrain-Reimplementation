@@ -58,6 +58,10 @@ struct VumVisualMeshIR
     // Provisional Pass-1+ ALPHA_1 (0x42) 0x68U additive reflection detection and clamped FIX byte.
     bool has_additive_reflection_pass = false;
     std::uint8_t reflection_fix_alpha = 0U;
+    // Provisional 3-layer (+0x68/-0x62) micro-detail pass detection and clamped Pass-1/Pass-2 FIX bytes.
+    bool has_micro_detail_pass = false;
+    std::optional<std::uint8_t> micro_detail_add_fix_alpha{};
+    std::optional<std::uint8_t> micro_detail_sub_fix_alpha{};
 
     bool operator==(const VumVisualMeshIR&) const = default;
 };

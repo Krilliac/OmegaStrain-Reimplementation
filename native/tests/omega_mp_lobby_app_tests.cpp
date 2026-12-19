@@ -16,6 +16,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -175,6 +176,118 @@ struct OmegaAppTestAccess final
         return HasNonSandboxTacticalRuntime(app)
                    ? app.diagnostic_scene_presentation_->tactical_runtime->mp_coop_events_received
                    : 0U;
+    }
+
+    [[nodiscard]] static runtime::RenderMeshHandle SandboxRemotePeerMeshHandle(
+        const OmegaApp& app, const std::size_t peer_index) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr ||
+            !app.diagnostic_scene_presentation_->sandbox.has_value())
+        {
+            return {};
+        }
+        const auto& handles =
+            app.diagnostic_scene_presentation_->sandbox->mp_remote_peer_mesh_handles;
+        return peer_index < handles.size() ? handles[peer_index] : runtime::RenderMeshHandle{};
+    }
+
+    [[nodiscard]] static runtime::RenderMeshHandle NonSandboxPlayerActorMesh(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return {};
+        return app.diagnostic_scene_presentation_->tactical_runtime->iso_actor_mesh_handle;
+    }
+
+    [[nodiscard]] static bool MatchesNonSandboxPlayerActorMesh(
+        const OmegaApp& app, const runtime::RenderMeshHandle handle) noexcept
+    {
+        if (!handle.valid() || !HasNonSandboxTacticalRuntime(app))
+            return false;
+        const auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        if (rt.iso_actor_mesh_handle == handle)
+            return true;
+        for (const auto& part : rt.iso_actor_gpu.parts)
+        {
+            if (part.mesh == handle)
+                return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] static asset::Float3IR NonSandboxLocalPlayerPosition(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return {};
+        return app.diagnostic_scene_presentation_->tactical_runtime->session.character.position;
+    }
+
+    [[nodiscard]] static std::optional<multiplayer::SandboxActorPoseFrame>
+    SandboxRemotePeerInterpolatedPose(
+        const OmegaApp& app, const std::size_t peer_index) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr ||
+            !app.diagnostic_scene_presentation_->sandbox.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        if (peer_index >= sb.mp_remote_peer_count || !sb.mp_remote_peers[peer_index].has_pose)
+            return std::nullopt;
+        return sb.mp_remote_peers[peer_index].interpolated_pose;
+    }
+
+    [[nodiscard]] static std::optional<multiplayer::SandboxActorPoseFrame>
+    NonSandboxRemotePeerInterpolatedPose(
+        const OmegaApp& app, const std::size_t peer_index) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return std::nullopt;
+        const auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        if (rt.mp_session == nullptr)
+            return std::nullopt;
+        const auto peers = rt.mp_session->RemotePeerSnapshots();
+        if (peer_index >= peers.size() || !peers[peer_index].has_pose)
+            return std::nullopt;
+        return peers[peer_index].interpolated_pose;
+    }
+
+    [[nodiscard]] static bool SetNonSandboxAimForward(
+        OmegaApp& app, const std::array<float, 3U>& aim_forward) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        app.diagnostic_scene_presentation_->tactical_runtime->aim_forward = aim_forward;
+        return app.RefreshDiagnosticActorDrawList(std::nullopt).has_value();
+    }
+
+    static void RefreshEnhancedHudDirect(OmegaApp& app) noexcept
+    {
+        app.RefreshEnhancedTacticalHud();
+    }
+
+    [[nodiscard]] static std::optional<std::uint64_t> EnhancedHudStateHash(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.enhanced_hud_active() || app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->enhanced_hud == nullptr ||
+            !app.telemetry_and_panel_state_->enhanced_hud->has_hash)
+        {
+            return std::nullopt;
+        }
+        return app.telemetry_and_panel_state_->enhanced_hud->last_state_hash;
+    }
+
+    [[nodiscard]] static std::span<const std::uint8_t> EnhancedHudPixels(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.enhanced_hud_active() || app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->enhanced_hud == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->enhanced_hud->pixels;
     }
 };
 } // namespace omega::app::detail
@@ -1115,6 +1228,668 @@ void TestNonSandboxServerBrowserDiscoveryAndCoopSync()
     Check(!Access::NonSandboxMpActive(app) && Access::HostMeshSnapshot(app).resident_slots == 0U,
         "non-sandbox teardown cleanly stops live UDP session and releases all meshes");
 }
+
+[[nodiscard]] std::size_t CountRadarAnnulusAlliedCyanPixels(
+    const std::span<const std::uint8_t> rgba8_pixels,
+    const float min_radius,
+    const float max_radius) noexcept
+{
+    if (rgba8_pixels.size() < 640U * 448U * 4U)
+        return 0U;
+    constexpr float kRadarCx = 74.0F;
+    constexpr float kRadarCy = 374.0F;
+    std::size_t count = 0U;
+    for (std::uint32_t y = 345U; y <= 403U; ++y)
+    {
+        for (std::uint32_t x = 45U; x <= 103U; ++x)
+        {
+            const float dist =
+                std::hypot(static_cast<float>(x) - kRadarCx, static_cast<float>(y) - kRadarCy);
+            if (dist < min_radius || dist > max_radius)
+                continue;
+            const std::size_t idx = (static_cast<std::size_t>(y) * 640U + x) * 4U;
+            const std::uint8_t r = rgba8_pixels[idx + 0U];
+            const std::uint8_t g = rgba8_pixels[idx + 1U];
+            const std::uint8_t b = rgba8_pixels[idx + 2U];
+            const std::uint8_t a = rgba8_pixels[idx + 3U];
+            if (g >= 175U && b >= 215U && b > r && a >= 175U)
+                ++count;
+        }
+    }
+    return count;
+}
+
+[[nodiscard]] bool WriteSkinnedTexturedCoopLevelRoot(const std::filesystem::path& root)
+{
+    if (!WriteFileText(root / "SYSTEM.CNF",
+            "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n") ||
+        !WriteFileText(root / "SCUS_972.64", "synthetic boot placeholder"))
+    {
+        return false;
+    }
+
+    auto push_u8 = [](std::vector<std::byte>& b, const std::uint8_t v) {
+        b.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& b, const std::uint16_t v) {
+        push_u8(b, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(b, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+
+    std::vector<std::byte> skm_chunk;
+    auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num, const std::uint16_t imm) {
+        AppendU32(skm_chunk, static_cast<std::uint32_t>(imm) |
+                                 (static_cast<std::uint32_t>(num) << 16U) |
+                                 (static_cast<std::uint32_t>(cmd) << 24U));
+    };
+    push_vif(0x6CU, 1U, 117U);
+    AppendF32(skm_chunk, 0.0F);
+    AppendF32(skm_chunk, 1.0F);
+    AppendF32(skm_chunk, -1.0F);
+    AppendF32(skm_chunk, 16.0F);
+    push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
+    push_u16(skm_chunk, 0U);
+    push_u16(skm_chunk, 4U);
+    push_u16(skm_chunk, 140U);
+    push_u16(skm_chunk, 0U);
+    push_u16(skm_chunk, 4U);
+    push_u16(skm_chunk, 4U);
+    push_u16(skm_chunk, 1U);
+    push_u16(skm_chunk, 3U);
+    push_vif(0x05U, 0U, 1U);
+    push_vif(0x6DU, 8U, 0x4004U);
+    const std::array<std::array<std::int16_t, 3U>, 4U> pts{{
+        {0, 0, 0},
+        {256, 0, 0},
+        {0, 0, 256},
+        {256, 0, 256},
+    }};
+    for (const auto& p : pts)
+    {
+        push_u16(skm_chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[0]) + 32768));
+        push_u16(skm_chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[1]) + 32768));
+        push_u16(skm_chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[2]) + 32768));
+        push_u16(skm_chunk, 32768U);
+        push_u16(skm_chunk, 32512U);
+        push_u16(skm_chunk, 32768U);
+        push_u16(skm_chunk, 33024U);
+        push_u16(skm_chunk, 33280U);
+    }
+    push_vif(0x05U, 0U, 0U);
+    push_vif(0x6EU, 1U, 80U);
+    push_u8(skm_chunk, 0x80U);
+    push_u8(skm_chunk, 0x81U);
+    push_u8(skm_chunk, 0x02U);
+    push_u8(skm_chunk, 0x03U);
+    push_vif(0x14U, 0U, 0U);
+    while ((skm_chunk.size() % 16U) != 0U || skm_chunk.size() < 64U)
+        AppendU32(skm_chunk, 0U);
+
+    std::vector<std::byte> skm_file;
+    push_u8(skm_file, 1U);
+    push_u8(skm_file, 3U);
+    push_u8(skm_file, static_cast<std::uint8_t>(skm_chunk.size() / 16U));
+    push_u8(skm_file, 4U);
+    while ((skm_file.size() % 16U) != 0U)
+        push_u8(skm_file, 0U);
+    skm_file.insert(skm_file.end(), skm_chunk.begin(), skm_chunk.end());
+
+    std::vector<std::byte> skel_file;
+    AppendU32(skel_file, 21U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    AppendU32(skel_file, 0U);
+    for (std::uint32_t i = 0U; i < 21U; ++i)
+    {
+        push_u8(skel_file, i == 0U ? static_cast<std::uint8_t>(0xFFU)
+                                   : static_cast<std::uint8_t>(i - 1U));
+        push_u8(skel_file, static_cast<std::uint8_t>(i));
+        push_u8(skel_file, 0U);
+        push_u8(skel_file, 0U);
+        AppendU32(skel_file, 0U);
+        AppendF32(skel_file, i == 20U ? 0.35F : 0.0F);
+        AppendF32(skel_file, i == 20U ? 0.25F : 0.0F);
+        AppendF32(skel_file, i == 0U ? 0.0F : 0.1F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+        AppendF32(skel_file, 0.0F);
+    }
+
+    const std::string skl_txt =
+        "HERO_BON\r\nPRESET0\r\nHERO_BODY\r\nHUMANOID.SKEL\r\n"
+        "HERO_BODY\r\nHERO_TEX\r\nHERO_BODY\r\nHERO_TEX\r\nHERO_BODY\r\nHERO_TEX\r\n";
+    std::vector<std::byte> skl_file;
+    for (const char ch : skl_txt)
+        skl_file.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+
+    std::vector<std::byte> pop;
+    AppendU32(pop, 70U);
+    AppendText(pop, "TER:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t i = 0U; i < 2U; ++i)
+    {
+        AppendU32(pop, 4U);
+        AppendU32(pop, 10U * (i + 1U));
+        const std::string vum_name = (i == 0U) ? "C000.VUM" : "C001.VUM";
+        AppendText(pop, vum_name);
+        pop.push_back(std::byte{0U});
+        while ((pop.size() % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+    }
+    AppendText(pop, "GOB:");
+    AppendText(pop, "SND:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "INL:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "NPC:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "WPN:");
+    AppendU32(pop, 0U);
+    AppendText(pop, "PLR:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t plr_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 7401U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLAYER_START");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - plr_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        constexpr std::array<float, 9U> kId3{
+            1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kId3)
+            AppendF32(pop, v);
+    }
+    for (const std::string_view tag :
+         {"SKY:", "PNT:", "DIR:", "ENV:", "NOD:", "CAM:", "NIS:", "INV:", "BUG:"})
+    {
+        AppendText(pop, tag);
+        AppendU32(pop, 0U);
+    }
+
+    const std::vector<std::byte> col_floor = MakeWalkableFloorCol(48.0F, 0.0F);
+    const std::array<HogMember, 2U> cell0_members{{
+        HogMember{.name = "C000.VUM",
+                  .payload = MakeCellVum("M000.TGA", -22.0F, -18.5F, -22.0F, -18.5F)},
+        HogMember{.name = "F000.COL", .payload = col_floor},
+    }};
+    const std::array<HogMember, 2U> cell1_members{{
+        HogMember{.name = "C001.VUM",
+                  .payload = MakeCellVum("M001.TGA", -18.0F, -14.5F, -22.0F, -18.5F)},
+        HogMember{.name = "F001.COL", .payload = col_floor},
+    }};
+    const std::array<HogMember, 4U> data_members{{
+        HogMember{.name = "C000.HOG", .payload = MakeHog(cell0_members, 11U)},
+        HogMember{.name = "C001.HOG", .payload = MakeHog(cell1_members, 11U)},
+        HogMember{.name = "HERO.SKL", .payload = skl_file},
+        HogMember{.name = "HERO_BODY.SKM", .payload = skm_file},
+    }};
+    const std::array<HogMember, 3U> tex_members{{
+        HogMember{.name = "M000.TDX", .payload = MakeDirect24Tdx8x8(0U)},
+        HogMember{.name = "M001.TDX", .payload = MakeDirect24Tdx8x8(64U)},
+        HogMember{.name = "HERO_TEX.TDX", .payload = MakeDirect24Tdx8x8(96U)},
+    }};
+    const std::array<HogMember, 1U> shared_members{{
+        HogMember{.name = "HUMANOID.SKEL", .payload = skel_file},
+    }};
+    const std::filesystem::path level_dir = root / "GAMEDATA" / "MINSK";
+    const std::filesystem::path shared_dir = root / "GAMEDATA" / "SHARED";
+    return WriteFileBytes(level_dir / "DATA.POP", pop) &&
+           WriteFileBytes(level_dir / "DATA.HOG", MakeHog(data_members)) &&
+           WriteFileBytes(level_dir / "TEX.HOG", MakeHog(tex_members)) &&
+           WriteFileBytes(level_dir / "MAPTEX.HOG", MakeHog({})) &&
+           WriteFileBytes(shared_dir / "COMMON.HOG", MakeHog(shared_members));
+}
+
+void TestTrackDCoopPeerSmoothDrawYawAndAlliedRadarBlips()
+{
+    omega::runtime::RuntimeSettings enhanced_settings{};
+    enhanced_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    const auto stamp_base = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+
+    // 1. --3d-sandbox (mounted level without .SKL/.SKM so procedural smooth-normal peer fallback is
+    //    exercised while HasMountedGeometry() activates EnhancedTacticalHudView): live lobby UDP
+    //    handoff -> smooth peer mesh draw with WorldOriginAndYaw + kind == 4U allied cyan radar blip!
+    {
+        ScopedTempDir sb_dir{
+            std::filesystem::temp_directory_path() /
+            ("openomega_mp_track_d_sandbox_" + std::to_string(stamp_base))};
+        Check(WriteMinimalTexturedLevelRoot(sb_dir.path),
+            "Track D mounted sandbox minimal level root writes cleanly");
+
+        omega::runtime::LaunchOptions sb_opts{};
+        sb_opts.data_root = sb_dir.path;
+        sb_opts.level_code = "MINSK";
+        auto sb_started = omega::runtime::StartContent(sb_opts);
+        auto config = omega::runtime::ParseConfigText("");
+        Check(sb_started.has_value() && config.has_value(),
+            "Track D sandbox co-op mounted content and config start cleanly");
+        if (sb_started && config)
+        {
+            auto created = Access::CreateSandbox(
+                std::move(*config), enhanced_settings, std::move(*sb_started));
+            Check(created.has_value(), "Track D sandbox Enhanced PC app creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Access::SetNextRunElapsedOverride(app, enhanced_settings.frame.simulation_step);
+                Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay)
+                          .has_value() &&
+                          app.enhanced_hud_active(),
+                    "Track D sandbox enters DiagnosticPlay with active EnhancedTacticalHud");
+
+                const auto tap = [&](const SDL_Scancode code) {
+                    Check(PushKey(code, true) && PushKey(code, false),
+                        "Track D sandbox key tap queues");
+                    Access::SetNextRunElapsedOverride(
+                        app, enhanced_settings.frame.simulation_step);
+                    Check(app.Run(1).has_value(), "Track D sandbox frame advances");
+                };
+                const auto tick_app = [&]() {
+                    Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds{20});
+                    return app.Run(1).has_value();
+                };
+
+                {
+                    const ScopedWindowFocusLossDisabled focus_guard;
+                    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+                    Access::RefreshEnhancedHudDirect(app);
+                    const auto hash_before = Access::EnhancedHudStateHash(app);
+                    const std::size_t cyan_before = CountRadarAnnulusAlliedCyanPixels(
+                        Access::EnhancedHudPixels(app), 10.0F, 19.8F);
+
+                    Check(app.OpenMpLobby() && app.mp_lobby_open(),
+                        "Track D sandbox OpenMpLobby opens");
+                    tap(SDL_SCANCODE_RETURN);
+                    tap(SDL_SCANCODE_DOWN);
+                    tap(SDL_SCANCODE_DOWN);
+                    tap(SDL_SCANCODE_RETURN); // StartHost
+
+                    const std::uint16_t host_port = Access::LobbyBoundPort(app);
+                    Check(host_port != 0U, "Track D sandbox lobby binds ephemeral UDP port");
+                    if (host_port != 0U)
+                    {
+                        omega::multiplayer_net::MpSessionRunner client;
+                        const omega::multiplayer_net::MpSessionRunnerClientConfig client_cfg{
+                            .host_endpoint =
+                                omega::multiplayer_net::MpIpv4Endpoint::Loopback(host_port),
+                            .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+                            .player_name = "BravoPeer",
+                            .client_nonce = 3201U,
+                            .auto_ready = true,
+                        };
+                        Check(client.StartClient(client_cfg, 0U).has_value(),
+                            "Track D sandbox external UDP client starts");
+
+                        for (int i = 0; i < 60; ++i)
+                        {
+                            static_cast<void>(client.Step(0.02, {}));
+                            static_cast<void>(tick_app());
+                            const auto vm = Access::LobbyViewModel(app);
+                            if (vm && vm->connected_count == 2U)
+                                break;
+                            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                        }
+                        tap(SDL_SCANCODE_R);
+                        for (int i = 0; i < 60; ++i)
+                        {
+                            static_cast<void>(client.Step(0.02, {}));
+                            static_cast<void>(tick_app());
+                            const auto vm = Access::LobbyViewModel(app);
+                            if (vm && vm->can_start_match)
+                                break;
+                            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                        }
+                        tap(SDL_SCANCODE_F5);
+                        for (int i = 0; i < 60; ++i)
+                        {
+                            static_cast<void>(client.Step(0.02, {}));
+                            static_cast<void>(tick_app());
+                            const auto snap = app.sandbox_3d_snapshot();
+                            if (!app.mp_lobby_open() && snap && snap->mp_session_active &&
+                                client.ViewModel().state ==
+                                    omega::multiplayer::MpSessionState::InMatch)
+                            {
+                                break;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                        }
+
+                        const auto sb_snap = app.sandbox_3d_snapshot();
+                        Check(sb_snap.has_value() && sb_snap->mp_session_active,
+                            "Track D sandbox match starts cleanly");
+                        const float peer_x =
+                            (sb_snap ? sb_snap->player_state.position.x : 0.0F) + 9.0F;
+                        const float peer_y =
+                            (sb_snap ? sb_snap->player_state.position.y : 0.0F) + 12.0F;
+                        constexpr float kPeerZ = 2.0F;
+                        constexpr float kPeerYaw = -0.75F;
+
+                        std::uint32_t peer_tick = 0U;
+                        for (int i = 0; i < 60; ++i)
+                        {
+                            const omega::multiplayer::SandboxActorPoseFrame pose{
+                                .peer_slot = 1U,
+                                .tick = ++peer_tick,
+                                .pos = {peer_x, peer_y, kPeerZ},
+                                .yaw_radians = kPeerYaw,
+                                .anim_phase = 0.30F,
+                                .hp = 100.0F,
+                                .flags = omega::multiplayer::kSandboxPoseFlagMoving,
+                                .objective_mask = 0U,
+                            };
+                            static_cast<void>(client.Step(0.02, pose));
+                            static_cast<void>(tick_app());
+                            const auto peer_mesh = Access::SandboxRemotePeerMeshHandle(app, 0U);
+                            const auto interp_pose =
+                                Access::SandboxRemotePeerInterpolatedPose(app, 0U);
+                            if (i >= 10 && peer_mesh.valid() && interp_pose.has_value() &&
+                                std::fabs(interp_pose->pos[0U] - peer_x) < 0.05F &&
+                                std::fabs(interp_pose->pos[1U] - peer_y) < 0.05F)
+                            {
+                                break;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                        }
+                        // Run one final synchronized tick so draw list & Enhanced HUD reflect converged pose.
+                        static_cast<void>(client.Step(0.02,
+                            omega::multiplayer::SandboxActorPoseFrame{
+                                .peer_slot = 1U,
+                                .tick = ++peer_tick,
+                                .pos = {peer_x, peer_y, kPeerZ},
+                                .yaw_radians = kPeerYaw,
+                                .anim_phase = 0.30F,
+                                .hp = 100.0F,
+                                .flags = omega::multiplayer::kSandboxPoseFlagMoving,
+                                .objective_mask = 0U,
+                            }));
+                        static_cast<void>(tick_app());
+                        Access::RefreshEnhancedHudDirect(app);
+
+                        const auto peer_mesh = Access::SandboxRemotePeerMeshHandle(app, 0U);
+                        constexpr float kPi = 3.14159265358979323846F;
+                        const float expected_proc_yaw = kPeerYaw + kPi;
+                        bool saw_sandbox_peer_draw = false;
+                        for (const auto& cmd : Access::ActiveMeshDrawList(app).commands())
+                        {
+                            const float yaw_align =
+                                std::cos(cmd.normal_yaw_radians) * std::cos(expected_proc_yaw) +
+                                std::sin(cmd.normal_yaw_radians) * std::sin(expected_proc_yaw);
+                            if (peer_mesh.valid() && cmd.mesh == peer_mesh &&
+                                std::fabs(cmd.world_origin.x - peer_x) < 0.35F &&
+                                std::fabs(cmd.world_origin.y - peer_y) < 0.35F &&
+                                std::isfinite(cmd.normal_yaw_radians) && yaw_align > 0.995F)
+                            {
+                                saw_sandbox_peer_draw = true;
+                                break;
+                            }
+                        }
+                        const auto hash_after = Access::EnhancedHudStateHash(app);
+                        const std::size_t cyan_after = CountRadarAnnulusAlliedCyanPixels(
+                            Access::EnhancedHudPixels(app), 10.0F, 19.8F);
+
+                        Check(peer_mesh.valid() && saw_sandbox_peer_draw,
+                            "Track D --3d-sandbox submits smooth-shaded remote peer mesh with populated world_origin and normal_yaw_radians");
+                        Check(hash_before.has_value() && hash_after.has_value() &&
+                                  *hash_before != *hash_after && cyan_after > cyan_before + 10U,
+                            "Track D --3d-sandbox renders kind == 4U allied cyan diamond blip on EnhancedTacticalHud radar");
+
+                        client.Stop(client.current_time_ms());
+                    }
+                }
+                Access::ReleaseDiagnosticScene(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Track D --3d-sandbox co-op teardown releases all GPU meshes with zero leaks");
+            }
+        }
+    }
+
+    // 2. Non-sandbox mounted textured level with .SKEL/.SKL/.SKM actor bundle: live lobby discovery
+    //    handoff -> smooth .SKM peer draw (WorldOriginAndYaw + allied cyan tint), fixed atan2(x, y)
+    //    outbound yaw replication, and EnhancedTacticalHudView kind == 4U allied cyan radar blip!
+    {
+        const auto stamp = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        ScopedTempDir temp_dir{
+            std::filesystem::temp_directory_path() /
+            ("openomega_mp_track_d_nonsandbox_" + std::to_string(stamp))};
+        Check(WriteSkinnedTexturedCoopLevelRoot(temp_dir.path),
+            "Track D non-sandbox skinned textured level root writes cleanly");
+
+        omega::multiplayer_net::MpSessionRunner host;
+        const omega::multiplayer_net::MpSessionRunnerHostConfig host_cfg{
+            .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+            .session_id = 3202U,
+            .lobby_name = "W32ALLY",
+            .host_player_name = "HostAlpha",
+            .match_seed = 17U,
+            .tick_rate_hz = 60U,
+            .auto_start_when_ready = false,
+            .min_players_to_auto_start = 2U,
+        };
+        Check(host.StartHost(host_cfg, 0U).has_value(),
+            "Track D non-sandbox loopback host starts cleanly");
+        const std::uint16_t host_port = host.bound_endpoint().port;
+        Check(host_port != 0U, "Track D non-sandbox loopback host binds ephemeral port");
+        if (host_port == 0U)
+            return;
+
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = temp_dir.path;
+        opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(opts);
+        auto config = omega::runtime::ParseConfigText("");
+        Check(started.has_value() && config.has_value(),
+            "Track D non-sandbox content startup succeeds");
+        if (!started || !config)
+        {
+            host.Stop(host.current_time_ms());
+            return;
+        }
+
+        auto created = Access::CreateSandbox(
+            std::move(*config),
+            enhanced_settings,
+            std::move(*started),
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            /*sandbox_3d=*/false);
+        Check(created.has_value(), "Track D non-sandbox Enhanced PC app creates cleanly");
+        if (!created)
+        {
+            host.Stop(host.current_time_ms());
+            return;
+        }
+
+        auto app = std::move(*created);
+        Access::SetDiscoveryProbeTargets(
+            app, {omega::multiplayer_net::MpIpv4Endpoint::Loopback(host_port)});
+        Access::SetNextRunElapsedOverride(app, enhanced_settings.frame.simulation_step);
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value() &&
+                  app.enhanced_hud_active() &&
+                  Access::NonSandboxPlayerActorMesh(app).valid(),
+            "Track D non-sandbox enters DiagnosticPlay with Enhanced HUD and valid .SKM actor mesh");
+
+        const auto tap = [&](const SDL_Scancode code, const SDL_Keymod mod = SDL_KMOD_NONE) {
+            Check(PushKey(code, true, mod) && PushKey(code, false, mod),
+                "Track D non-sandbox key tap queues");
+            Access::SetNextRunElapsedOverride(app, enhanced_settings.frame.simulation_step);
+            Check(app.Run(1).has_value(), "Track D non-sandbox frame advances");
+        };
+        const auto tick_app = [&]() {
+            Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds{20});
+            return app.Run(1).has_value();
+        };
+
+        {
+            const ScopedWindowFocusLossDisabled focus_guard;
+            SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+            Access::RefreshEnhancedHudDirect(app);
+            const auto hash_before = Access::EnhancedHudStateHash(app);
+            const std::size_t cyan_before = CountRadarAnnulusAlliedCyanPixels(
+                Access::EnhancedHudPixels(app), 10.0F, 19.8F);
+
+            // Connect through live MP Lobby ServerList discovery -> Ready -> InMatch handoff.
+            tap(SDL_SCANCODE_F2, SDL_KMOD_LSHIFT);
+            tap(SDL_SCANCODE_DOWN);
+            tap(SDL_SCANCODE_DOWN);
+            tap(SDL_SCANCODE_RETURN);
+            tap(SDL_SCANCODE_DOWN);
+
+            std::atomic<bool> responder_ready{false};
+            std::atomic<bool> stop_responder{false};
+            std::thread host_responder([&]() {
+                responder_ready.store(true, std::memory_order_release);
+                while (!stop_responder.load(std::memory_order_relaxed))
+                {
+                    static_cast<void>(host.Step(0.01, {}));
+                    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+                }
+            });
+            while (!responder_ready.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            tap(SDL_SCANCODE_RETURN);
+            stop_responder.store(true, std::memory_order_relaxed);
+            host_responder.join();
+
+            tap(SDL_SCANCODE_UP);
+            tap(SDL_SCANCODE_RETURN); // JoinSelectedServer
+            for (int i = 0; i < 60; ++i)
+            {
+                static_cast<void>(host.Step(0.02, {}));
+                static_cast<void>(tick_app());
+                const auto vm = Access::LobbyViewModel(app);
+                if (host.ViewModel().connected_count == 2U && vm &&
+                    vm->state == omega::multiplayer::MpSessionState::Lobby)
+                {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            }
+            tap(SDL_SCANCODE_R);
+            Check(host.SetReady(true, host.current_time_ms()).has_value(),
+                "Track D non-sandbox host marks ready");
+            for (int i = 0; i < 60; ++i)
+            {
+                static_cast<void>(host.Step(0.02, {}));
+                static_cast<void>(tick_app());
+                if (host.ViewModel().can_start_match)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            }
+            Check(host.RequestStartMatch(host.current_time_ms()).has_value(),
+                "Track D non-sandbox host starts match");
+            for (int i = 0; i < 60; ++i)
+            {
+                static_cast<void>(host.Step(0.02, {}));
+                static_cast<void>(tick_app());
+                if (!app.mp_lobby_open() && Access::NonSandboxMpActive(app) &&
+                    host.ViewModel().state == omega::multiplayer::MpSessionState::InMatch)
+                {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            }
+
+            // Aim local player along +X (1, 0, 0) -> fixed atan2(aim[0], aim[1]) replicates +pi/2!
+            Check(Access::SetNonSandboxAimForward(app, {1.0F, 0.0F, 0.0F}),
+                "Track D non-sandbox sets local aim_forward to +X");
+
+            // Host publishes peer pose 15.0m radially offset (+9.0, +12.0) from local player.
+            const auto local_pos = Access::NonSandboxLocalPlayerPosition(app);
+            const float peer_x = local_pos.x + 9.0F;
+            const float peer_y = local_pos.y + 12.0F;
+            constexpr float kPeerZ = 1.6F;
+            constexpr float kPeerYaw = 0.62F;
+            std::uint32_t host_tick = 0U;
+            for (int i = 0; i < 60; ++i)
+            {
+                const omega::multiplayer::SandboxActorPoseFrame host_pose{
+                    .peer_slot = 0U,
+                    .tick = ++host_tick,
+                    .pos = {peer_x, peer_y, kPeerZ},
+                    .yaw_radians = kPeerYaw,
+                    .anim_phase = 0.35F,
+                    .hp = 100.0F,
+                    .flags = omega::multiplayer::kSandboxPoseFlagMoving,
+                    .objective_mask = 0U,
+                };
+                static_cast<void>(host.Step(0.02, host_pose));
+                static_cast<void>(tick_app());
+                const auto interp_pose = Access::NonSandboxRemotePeerInterpolatedPose(app, 0U);
+                if (i >= 10 && Access::NonSandboxMpRemotePeerCount(app) == 1U &&
+                    interp_pose.has_value() &&
+                    std::fabs(interp_pose->pos[0U] - peer_x) < 0.05F &&
+                    std::fabs(interp_pose->pos[1U] - peer_y) < 0.05F &&
+                    !host.RemotePeerSnapshots().empty() &&
+                    host.RemotePeerSnapshots()[0U].has_pose &&
+                    std::fabs(host.RemotePeerSnapshots()[0U].latest_pose.yaw_radians -
+                              1.5707963F) < 0.08F)
+                {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+            }
+            static_cast<void>(host.Step(0.02,
+                omega::multiplayer::SandboxActorPoseFrame{
+                    .peer_slot = 0U,
+                    .tick = ++host_tick,
+                    .pos = {peer_x, peer_y, kPeerZ},
+                    .yaw_radians = kPeerYaw,
+                    .anim_phase = 0.35F,
+                    .hp = 100.0F,
+                    .flags = omega::multiplayer::kSandboxPoseFlagMoving,
+                    .objective_mask = 0U,
+                }));
+            static_cast<void>(tick_app());
+            Access::RefreshEnhancedHudDirect(app);
+
+            const auto host_peers = host.RemotePeerSnapshots();
+            const bool outbound_yaw_ok =
+                !host_peers.empty() && host_peers[0U].has_pose &&
+                std::fabs(host_peers[0U].latest_pose.yaw_radians - 1.5707963F) < 0.08F;
+
+            bool saw_nonsandbox_peer_draw = false;
+            for (const auto& cmd : Access::ActiveMeshDrawList(app).commands())
+            {
+                if (Access::MatchesNonSandboxPlayerActorMesh(app, cmd.mesh) &&
+                    std::fabs(cmd.world_origin.x - peer_x) < 0.35F &&
+                    std::fabs(cmd.world_origin.y - peer_y) < 0.35F &&
+                    std::fabs(cmd.normal_yaw_radians - kPeerYaw) < 0.08F &&
+                    cmd.color.red == 156U && cmd.color.green == 238U && cmd.color.blue == 255U)
+                {
+                    saw_nonsandbox_peer_draw = true;
+                    break;
+                }
+            }
+            const auto hash_after = Access::EnhancedHudStateHash(app);
+            const std::size_t cyan_after = CountRadarAnnulusAlliedCyanPixels(
+                Access::EnhancedHudPixels(app), 10.0F, 19.8F);
+
+            Check(outbound_yaw_ok,
+                "Track D non-sandbox replicates fixed atan2(aim_forward[0], aim_forward[1]) (+pi/2 for +X aim)");
+            Check(Access::NonSandboxMpRemotePeerCount(app) == 1U && saw_nonsandbox_peer_draw,
+                "Track D non-sandbox draws remote co-op peer via smooth .SKM iso_actor_gpu with allied cyan tint and WorldOriginAndYaw");
+            Check(hash_before.has_value() && hash_after.has_value() &&
+                      *hash_before != *hash_after && cyan_after > cyan_before + 10U,
+                "Track D non-sandbox renders kind == 4U allied cyan diamond blip on EnhancedTacticalHud radar");
+
+            host.Stop(host.current_time_ms());
+        }
+
+        Access::ReleaseDiagnosticScene(app);
+        Check(!Access::NonSandboxMpActive(app) &&
+                  Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "Track D non-sandbox co-op teardown stops UDP session and releases all GPU meshes with zero leaks");
+    }
+}
 } // namespace
 
 int main()
@@ -1123,6 +1898,7 @@ int main()
     TestMpLobbyMenuErrorsAndToggle();
     TestMpLobbyLoopbackHostClientReadyStartAndHandoff();
     TestNonSandboxServerBrowserDiscoveryAndCoopSync();
+    TestTrackDCoopPeerSmoothDrawYawAndAlliedRadarBlips();
 
     if (g_failures != 0)
     {

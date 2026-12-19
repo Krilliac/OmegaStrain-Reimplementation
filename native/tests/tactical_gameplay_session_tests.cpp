@@ -371,8 +371,10 @@ void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
               world.collected_pickup_count() == 0U && world.defeated_npc_count() == 0U &&
               world.pop_cover_box_count() == 0U && world.player_armor() == 100U &&
               world.player_armor_percent() == 100U && world.danger_level() == 0.0F &&
+              world.collision_bvh().empty() &&
+              TacticalMissionWorld::PlayerColliderRadius() == kMissionPlayerColliderRadius &&
               !world.active_objective_target().has_value(),
-        "empty TacticalMissionWorld reports Hidden awareness, full armor, zero danger, zero counts, and nullopt target");
+        "empty TacticalMissionWorld reports Hidden awareness, full armor, zero danger, empty collision_bvh, zero counts, and nullopt target");
 
     // Stationary hostile at origin facing +X toward player at x = 16.
     world.AddPatrolNpc({0.0F, 0.0F, kMissionPlayerColliderRadius},

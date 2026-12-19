@@ -4020,18 +4020,282 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                 "modular head swap preserves Suit A (+Y) body normals and merges swapped head (+Z/+X) normals");
         }
 
+        static_assert(static_cast<std::uint8_t>(omega::content::WeaponMeshArchetype::Unknown) == 0U);
+        static_assert(static_cast<std::uint8_t>(omega::content::WeaponMeshArchetype::Carbine) == 1U);
+        static_assert(static_cast<std::uint8_t>(omega::content::WeaponMeshArchetype::Smg) == 2U);
+        static_assert(static_cast<std::uint8_t>(omega::content::WeaponMeshArchetype::Marksman) == 3U);
+        static_assert(static_cast<std::uint8_t>(omega::content::WeaponMeshArchetype::Sidearm) == 4U);
+        static_assert(static_cast<std::uint8_t>(omega::content::WeaponMeshArchetype::Gadget) == 5U);
+        static_assert(omega::content::ClassifyWeaponArchetypeFromBarrelSpan(-0.1F) ==
+                      omega::content::WeaponMeshArchetype::Unknown);
+        static_assert(omega::content::ClassifyWeaponArchetypeFromBarrelSpan(1.50F) ==
+                      omega::content::WeaponMeshArchetype::Sidearm);
+        static_assert(omega::content::ClassifyWeaponArchetypeFromBarrelSpan(2.05F) ==
+                      omega::content::WeaponMeshArchetype::Smg);
+        static_assert(omega::content::ClassifyWeaponArchetypeFromBarrelSpan(2.45F) ==
+                      omega::content::WeaponMeshArchetype::Carbine);
+        static_assert(omega::content::ClassifyWeaponArchetypeFromBarrelSpan(2.90F) ==
+                      omega::content::WeaponMeshArchetype::Marksman);
+
         const auto wpn_meshes = svc->LoadWeaponPreviewMeshes("WPNTEST", 3U);
         Check(wpn_meshes.has_value() && wpn_meshes->size() == 2U &&
                   (*wpn_meshes)[0].stem == "GUNSKL" &&
+                  (*wpn_meshes)[0].archetype == omega::content::WeaponMeshArchetype::Carbine &&
                   (*wpn_meshes)[0].normals.size() == (*wpn_meshes)[0].model.mesh.positions.size() &&
                   (*wpn_meshes)[0].normals.size() == 36U &&
                   std::fabs((*wpn_meshes)[0].normals[0].y - 1.0F) < 1.0e-4F &&
                   std::fabs((*wpn_meshes)[0].normals[28].z - 1.0F) < 1.0e-4F &&
                   (*wpn_meshes)[1].stem == "COMPACT" &&
+                  (*wpn_meshes)[1].archetype == omega::content::WeaponMeshArchetype::Sidearm &&
                   (*wpn_meshes)[1].normals.size() == (*wpn_meshes)[1].model.mesh.positions.size() &&
                   (*wpn_meshes)[1].normals.size() == 8U &&
                   std::fabs((*wpn_meshes)[1].normals[0].z - (-1.0F)) < 1.0e-4F,
-            "LoadWeaponPreviewMeshes populates .SKM smooth normals across multi-part .GUN .SKL and standalone .SKM");
+            "LoadWeaponPreviewMeshes populates .SKM smooth normals and archetypes across multi-part .GUN .SKL and standalone .SKM");
+
+        // 1b. Slot-class sorting ([0]=Primary, [1]=Sidearm, [2]=Gadget), shared-scope .GUN/.TDX
+        //     resolution, .SKL->.TDX material binding, and bulky dumbbell/spool prop rejection.
+        {
+            // Builds a valid 2-chunk .SKM container (each chunk <= 30 verts per SKM version-3
+            // kMaximumSecondaryCount=30). When weld_seam is true, chunk 1 welds at x_mid into a
+            // single 100%-connected mesh; when false, chunk 1 is separated across a gap to model
+            // a disconnected 2-cylinder world prop (50% < 65% primary component).
+            auto build_two_chunk_strip_skm = [&](const std::uint8_t per_chunk_verts, const float x0,
+                                                 const float x1, const float y1, const float z1,
+                                                 const std::int16_t nx_fp, const std::int16_t ny_fp,
+                                                 const std::int16_t nz_fp,
+                                                 const bool weld_seam = true) {
+                const auto to_fp = [](const float v) -> std::int16_t {
+                    return static_cast<std::int16_t>(std::lround(v * 256.0F));
+                };
+                const float span = x1 - x0;
+                const float c0_end = weld_seam ? (x0 + 0.5F * span) : (x0 + 0.25F * span);
+                const float c1_start = weld_seam ? c0_end : (x0 + 0.75F * span);
+                auto build_chunk = [&](const bool with_model_header, const float cx0,
+                                       const float cx1) {
+                    std::vector<std::byte> chunk;
+                    if (with_model_header)
+                    {
+                        push_vif(chunk, 0x6CU, 1U, 117U);
+                        push_f32(chunk, 0.0F);
+                        push_f32(chunk, 1.0F);
+                        push_f32(chunk, -1.0F);
+                        push_f32(chunk, 16.0F);
+                    }
+                    push_vif(
+                        chunk, 0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | (104U - 2U)));
+                    push_u16(chunk, 0U);
+                    push_u16(chunk, per_chunk_verts);
+                    push_u16(chunk, 133U);
+                    push_u16(chunk, 0U);
+                    push_u16(chunk, per_chunk_verts);
+                    push_u16(chunk, per_chunk_verts);
+                    push_u16(chunk, 1U);
+                    push_u16(chunk, 3U);
+                    push_vif(chunk, 0x05U, 0U, 1U);
+                    push_vif(
+                        chunk, 0x6DU, static_cast<std::uint8_t>(per_chunk_verts * 2U), 0x4004U);
+                    for (std::uint8_t i = 0U; i < per_chunk_verts; ++i)
+                    {
+                        const float t =
+                            (weld_seam && !with_model_header && i <= 1U)
+                                ? 0.0F
+                                : (per_chunk_verts > 1U
+                                       ? static_cast<float>(i) /
+                                             static_cast<float>(per_chunk_verts - 1U)
+                                       : 0.0F);
+                        const float px = cx0 + (cx1 - cx0) * t;
+                        const float py = (i & 1U) != 0U ? y1 : 0.0F;
+                        const float pz = (i & 2U) != 0U ? z1 : 0.0F;
+                        push_u16(chunk,
+                            static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(px)) + 32768));
+                        push_u16(chunk,
+                            static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(py)) + 32768));
+                        push_u16(chunk,
+                            static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(pz)) + 32768));
+                        push_u16(chunk,
+                            static_cast<std::uint16_t>(static_cast<std::int32_t>(nz_fp) + 32768));
+                        push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+                        push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+                        push_u16(chunk,
+                            static_cast<std::uint16_t>(static_cast<std::int32_t>(nx_fp) + 32768));
+                        push_u16(chunk,
+                            static_cast<std::uint16_t>(static_cast<std::int32_t>(ny_fp) + 32768));
+                    }
+                    push_vif(chunk, 0x05U, 0U, 0U);
+                    const auto adc_qwords = static_cast<std::uint8_t>((per_chunk_verts + 3U) / 4U);
+                    push_vif(chunk, 0x6EU, adc_qwords, 80U);
+                    for (std::uint8_t vi = 0U; vi < adc_qwords * 4U; ++vi)
+                    {
+                        if (vi < per_chunk_verts)
+                            push_u8(chunk, static_cast<std::uint8_t>((vi < 2U ? 0x80U : 0x00U) | vi));
+                        else
+                            push_u8(chunk, 0x80U);
+                    }
+                    push_vif(chunk, 0x14U, 0U, 0U);
+                    while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+                        push_u32(chunk, 0U);
+                    return chunk;
+                };
+                const std::vector<std::byte> chunk0 = build_chunk(true, x0, c0_end);
+                const std::vector<std::byte> chunk1 = build_chunk(false, c1_start, x1);
+                std::vector<std::byte> skm;
+                push_u8(skm, 2U);
+                push_u8(skm, 3U);
+                push_u8(skm, static_cast<std::uint8_t>(chunk0.size() / 16U));
+                push_u8(skm, per_chunk_verts);
+                push_u8(skm, static_cast<std::uint8_t>(chunk1.size() / 16U));
+                push_u8(skm, per_chunk_verts);
+                while ((skm.size() % 16U) != 0U)
+                    push_u8(skm, 0U);
+                skm.insert(skm.end(), chunk0.begin(), chunk0.end());
+                skm.insert(skm.end(), chunk1.begin(), chunk1.end());
+                return skm;
+            };
+
+            const auto sort_root = std::filesystem::temp_directory_path() /
+                ("openomega-wave32-wpnsort-" + std::to_string(nonce));
+            std::error_code sort_err;
+            std::filesystem::remove_all(sort_root, sort_err);
+            std::filesystem::create_directories(sort_root / "GAMEDATA" / "COMMON", sort_err);
+            std::filesystem::create_directories(sort_root / "GAMEDATA" / "TORONTO1", sort_err);
+            std::filesystem::create_directories(sort_root / "GAMEDATA" / "MINSK", sort_err);
+            std::filesystem::create_directories(sort_root / "GAMEDATA" / "BELARUS2", sort_err);
+
+            // Level archive places bulky spools, an OBJ_-prefixed prop colliding with Z_CARBINE,
+            // a .GUN-stem radial pinwheel/dish (aspect < 1.80), and a .GUN-stem disconnected
+            // 2-cylinder prop FIRST, followed by a compact gadget and a genuine .GUN sidearm;
+            // the primary carbine + its .TDX live in COMMON.
+            const auto level_wpn_hog = MakeHog({
+                HogMember{.name = "A_SPOOL_HEAVY.SKM",
+                    .payload = build_two_chunk_strip_skm(26U, 0.0F, 1.60F, 0.85F, 0.82F, 0, 256, 0)},
+                HogMember{.name = "A_SPOOL_HEAVY.TDX", .payload = MakeDirect24Tdx(0x11U)},
+                HogMember{.name = "A_SPOOL_PROP.SKM",
+                    .payload = build_strip_skm(24U, 0.0F, 1.60F, 0.85F, 0.82F, 0, 256, 0)},
+                HogMember{.name = "A_SPOOL_PROP.TDX", .payload = MakeDirect24Tdx(0x22U)},
+                HogMember{.name = "OBJ_Z_CARBINE_01.SKM",
+                    .payload = build_strip_skm(28U, 0.0F, 2.45F, 0.24F, 0.12F, 0, 256, 0)},
+                HogMember{.name = "OBJ_Z_CARBINE_01.TDX", .payload = MakeDirect24Tdx(0x31U)},
+                HogMember{.name = "Z_CARBINE_02.SKM",
+                    .payload = build_strip_skm(28U, 0.0F, 1.10F, 0.82F, 0.14F, 0, 256, 0)},
+                HogMember{.name = "Z_CARBINE_02.TDX", .payload = MakeDirect24Tdx(0x32U)},
+                HogMember{.name = "B_PISTOL_02.SKM",
+                    .payload = build_two_chunk_strip_skm(
+                        26U, 0.0F, 2.30F, 0.24F, 0.12F, 0, 256, 0, false)},
+                HogMember{.name = "B_PISTOL_02.TDX", .payload = MakeDirect24Tdx(0x33U)},
+                HogMember{.name = "A_GADGET.SKM",
+                    .payload = build_strip_skm(12U, 0.0F, 0.48F, 0.18F, 0.13F, 0, 256, 0)},
+                HogMember{.name = "B_PISTOL.GUN", .payload = build_gun_rig(1.42F)},
+                HogMember{.name = "B_PISTOL.SKM",
+                    .payload = build_strip_skm(26U, 0.0F, 0.44F, 0.20F, 0.06F, 0, 256, 0)},
+                HogMember{.name = "B_PISTOL.TDX", .payload = MakeDirect24Tdx(0x44U)},
+            });
+            const auto common_wpn_hog = MakeHog({
+                HogMember{.name = "Z_CARBINE.GUN", .payload = build_gun_rig(2.48F)},
+                HogMember{.name = "W_Z_CARBINE_01.SKM",
+                    .payload = build_strip_skm(28U, 0.0F, 1.35F, 0.24F, 0.10F, 0, 256, 0)},
+                HogMember{.name = "Z_CARBINE_TEX.TDX", .payload = MakeDirect24Tdx(0x66U)},
+            });
+            // .SKL-bound shared weapon atlas + Marksman > SMG primary priority within same scope.
+            // MARK_RIFLE uses the same 2-chunk 52-vert/48-tri builder with elongated rifle extents,
+            // proving at runtime that build_two_chunk_strip_skm decodes cleanly and A_SPOOL_HEAVY /
+            // B_PISTOL_02 above are rejected purely by geometry/connectivity.
+            const auto skl_tex_hog = MakeHog({
+                HogMember{.name = "SMG_UNIT.GUN", .payload = build_gun_rig(2.08F)},
+                HogMember{.name = "W_SMG_UNIT.SKL",
+                    .payload = build_skl_manifest("WRAPPER.SKEL",
+                        {
+                            {"SMG_PART_A", "SHARED_ATLAS"},
+                            {"SMG_SUB", "SHARED_ATLAS"},
+                            {"SMG_SUB", "SHARED_ATLAS"},
+                        })},
+                HogMember{.name = "SMG_PART_A.SKM",
+                    .payload = build_strip_skm(28U, 0.0F, 0.95F, 0.24F, 0.09F, 0, 256, 0)},
+                HogMember{.name = "SMG_SUB.SKM",
+                    .payload = build_strip_skm(4U, 0.95F, 1.05F, 0.24F, 0.09F, 0, 256, 0)},
+                HogMember{.name = "SHARED_ATLAS.TDX", .payload = MakeDirect24Tdx(0x88U)},
+                HogMember{.name = "MARK_RIFLE.GUN", .payload = build_gun_rig(2.95F)},
+                HogMember{.name = "MARK_RIFLE.SKM",
+                    .payload = build_two_chunk_strip_skm(26U, 0.0F, 1.55F, 0.22F, 0.09F, 0, 256, 0)},
+                HogMember{.name = "MARK_RIFLE.TDX", .payload = MakeDirect24Tdx(0x99U)},
+            });
+            // Non-.GUN level prop with Carbine-like geometry + texture must never displace a
+            // COMMON .GUN rifle (Slot 0) or an untextured .GUN sidearm (Slot 1).
+            const auto prop_priority_hog = MakeHog({
+                HogMember{.name = "LONG_PIPE_PROP.SKM",
+                    .payload = build_two_chunk_strip_skm(26U, 0.0F, 2.10F, 0.24F, 0.18F, 0, 256, 0)},
+                HogMember{.name = "LONG_PIPE_PROP.TDX", .payload = MakeDirect24Tdx(0x55U)},
+                HogMember{.name = "SIDE_HANDGUN.GUN", .payload = build_gun_rig(1.40F)},
+                HogMember{.name = "SIDE_HANDGUN.SKM",
+                    .payload = build_strip_skm(26U, 0.0F, 0.44F, 0.20F, 0.06F, 0, 256, 0)},
+            });
+
+            const bool sort_wrote =
+                !sort_err &&
+                WriteText(sort_root / "SYSTEM.CNF", "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+                WriteText(sort_root / "SCUS_972.64", "placeholder") &&
+                WriteBytes(sort_root / "GAMEDATA" / "COMMON" / "WEAPONS.HOG", common_wpn_hog) &&
+                WriteBytes(sort_root / "GAMEDATA" / "TORONTO1" / "DATA.POP", MakePop()) &&
+                WriteBytes(sort_root / "GAMEDATA" / "TORONTO1" / "LEVEL.HOG", level_wpn_hog) &&
+                WriteBytes(sort_root / "GAMEDATA" / "MINSK" / "DATA.POP", MakePop()) &&
+                WriteBytes(sort_root / "GAMEDATA" / "MINSK" / "LEVEL.HOG", skl_tex_hog) &&
+                WriteBytes(sort_root / "GAMEDATA" / "BELARUS2" / "DATA.POP", MakePop()) &&
+                WriteBytes(sort_root / "GAMEDATA" / "BELARUS2" / "LEVEL.HOG", prop_priority_hog);
+            Check(sort_wrote, "Wave 32 weapon slot-sorting & prop-rejection fixture written");
+            if (sort_wrote)
+            {
+                auto sort_svc = omega::content::GameDataService::Open({.root = sort_root});
+                Check(sort_svc.has_value(), "Wave 32 weapon slot-sorting service opens");
+                if (sort_svc)
+                {
+                    const auto sorted = sort_svc->LoadWeaponPreviewMeshes("TORONTO1", 3U);
+                    Check(sorted.has_value() && sorted->size() == 3U,
+                        "LoadWeaponPreviewMeshes returns 3 slot-sorted weapons while rejecting spool, OBJ_, radial pinwheel, and disconnected props");
+                    if (sorted && sorted->size() == 3U)
+                    {
+                        Check((*sorted)[0].stem == "W_Z_CARBINE_01" &&
+                                  (*sorted)[0].archetype ==
+                                      omega::content::WeaponMeshArchetype::Carbine &&
+                                  (*sorted)[0].texture.has_value() &&
+                                  (*sorted)[1].stem == "B_PISTOL" &&
+                                  (*sorted)[1].archetype ==
+                                      omega::content::WeaponMeshArchetype::Sidearm &&
+                                  (*sorted)[1].texture.has_value() &&
+                                  (*sorted)[2].stem == "A_GADGET" &&
+                                  (*sorted)[2].archetype ==
+                                      omega::content::WeaponMeshArchetype::Gadget,
+                            "LoadWeaponPreviewMeshes assigns [0]=Carbine (with COMMON .TDX), [1]=Sidearm, [2]=Gadget");
+                    }
+
+                    const auto skl_tx = sort_svc->LoadWeaponPreviewMeshes("MINSK", 3U);
+                    Check(skl_tx.has_value() && skl_tx->size() == 3U &&
+                              (*skl_tx)[0].stem == "MARK_RIFLE" &&
+                              (*skl_tx)[0].archetype ==
+                                  omega::content::WeaponMeshArchetype::Marksman &&
+                              (*skl_tx)[0].model.mesh.positions.size() == 52U &&
+                              (*skl_tx)[0].model.mesh.triangle_indices.size() == 48U * 3U &&
+                              (*skl_tx)[0].texture.has_value() &&
+                              (*skl_tx)[1].stem == "W_SMG_UNIT" &&
+                              (*skl_tx)[1].archetype == omega::content::WeaponMeshArchetype::Smg &&
+                              (*skl_tx)[1].texture.has_value() &&
+                              (*skl_tx)[2].stem == "W_Z_CARBINE_01" &&
+                              (*skl_tx)[2].archetype ==
+                                  omega::content::WeaponMeshArchetype::Carbine,
+                        "LoadWeaponPreviewMeshes prioritizes Marksman/Carbine over SMG in Slot 0 and resolves .SKL-bound shared atlas .TDX");
+
+                    const auto gun_over_prop = sort_svc->LoadWeaponPreviewMeshes("BELARUS2", 3U);
+                    Check(gun_over_prop.has_value() && gun_over_prop->size() == 3U &&
+                              (*gun_over_prop)[0].stem == "W_Z_CARBINE_01" &&
+                              (*gun_over_prop)[0].archetype ==
+                                  omega::content::WeaponMeshArchetype::Carbine &&
+                              (*gun_over_prop)[1].stem == "SIDE_HANDGUN" &&
+                              (*gun_over_prop)[1].archetype ==
+                                  omega::content::WeaponMeshArchetype::Sidearm &&
+                              (*gun_over_prop)[2].stem == "LONG_PIPE_PROP",
+                        "LoadWeaponPreviewMeshes ranks COMMON .GUN rifle and untextured .GUN sidearm strictly ahead of textured non-.GUN level Carbine prop in Slots 0/1");
+                }
+            }
+            std::filesystem::remove_all(sort_root, sort_err);
+        }
 
         // 2. .GUN weapon curves tests
         const auto curves = svc->LoadLevelWeaponCurves("MINSK", 8U);
@@ -4040,10 +4304,12 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
         if (curves && curves->size() == 2U)
         {
             Check((*curves)[0].stem == "RIFLE" && !(*curves)[0].is_sidearm &&
+                      (*curves)[0].archetype == omega::content::WeaponMeshArchetype::Carbine &&
                       (*curves)[0].magazine_capacity == 30U &&
                       (*curves)[1].stem == "SIDEARM" && (*curves)[1].is_sidearm &&
+                      (*curves)[1].archetype == omega::content::WeaponMeshArchetype::Sidearm &&
                       (*curves)[1].magazine_capacity == 15U,
-                "LoadLevelWeaponCurves sorts stems deterministically and assigns curve specs");
+                "LoadLevelWeaponCurves sorts stems deterministically and assigns curve specs and archetypes");
         }
         const auto no_curves = svc->LoadLevelWeaponCurves("QUIET", 8U);
         Check(no_curves.has_value() && no_curves->empty(),

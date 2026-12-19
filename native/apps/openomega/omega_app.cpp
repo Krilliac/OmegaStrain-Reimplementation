@@ -3113,12 +3113,71 @@ struct SandboxSurface final
     return camera;
 }
 
+struct NonSandboxShoulderPivot final
+{
+    asset::Float3IR position{};
+    float clamped_right_offset = 0.0F;
+};
+
+[[nodiscard]] NonSandboxShoulderPivot ComputeNonSandboxThirdPersonShoulderPivot(
+    const asset::Float3IR& player_position,
+    const std::array<float, 3>& aim_forward,
+    const gameplay::SpatialBvh* const collision_bvh = nullptr) noexcept
+{
+    float fx = std::isfinite(aim_forward[0U]) ? aim_forward[0U] : 0.0F;
+    float fy = std::isfinite(aim_forward[1U]) ? aim_forward[1U] : 1.0F;
+    const float flen = std::hypot(fx, fy);
+    if (std::isfinite(flen) && flen > 1.0e-4F)
+    {
+        fx /= flen;
+        fy /= flen;
+    }
+    else
+    {
+        fx = 0.0F;
+        fy = 1.0F;
+    }
+    // Screen-right in mounted Z-up coordinates (+X right when facing +Y).
+    const float rx = fy;
+    const float ry = -fx;
+    const float feet_z = player_position.z - kMissionPlayerColliderRadius;
+    const asset::Float3IR chest_anchor{
+        .x = player_position.x,
+        .y = player_position.y,
+        .z = feet_z + 4.2F,
+    };
+    constexpr float kDesiredRightOffset = 1.15F;
+    constexpr float kRightWallClearance = 0.40F;
+    float clamped_right = kDesiredRightOffset;
+    if (collision_bvh != nullptr && !collision_bvh->empty())
+    {
+        const asset::Float3IR right_dir{.x = rx, .y = ry, .z = 0.0F};
+        const float probe_dist = kDesiredRightOffset + kRightWallClearance;
+        if (const auto hit = collision_bvh->Raycast(chest_anchor, right_dir, probe_dist);
+            hit.has_value() && std::isfinite(hit->distance) && hit->distance < probe_dist)
+        {
+            clamped_right =
+                std::clamp(hit->distance - kRightWallClearance, 0.0F, kDesiredRightOffset);
+        }
+    }
+    return NonSandboxShoulderPivot{
+        .position =
+            asset::Float3IR{
+                .x = chest_anchor.x + rx * clamped_right,
+                .y = chest_anchor.y + ry * clamped_right,
+                .z = chest_anchor.z,
+            },
+        .clamped_right_offset = clamped_right,
+    };
+}
+
 [[nodiscard]] std::optional<asset::SceneCameraIR> BuildNonSandboxThirdPersonFollowCamera(
     const asset::Float3IR& player_position,
     const std::array<float, 3>& aim_forward,
     const bool aiming,
     const LevelSceneBounds& level_bounds,
-    const float aspect_ratio = kLevelSceneAspectRatio) noexcept
+    const float aspect_ratio = kLevelSceneAspectRatio,
+    const gameplay::SpatialBvh* const collision_bvh = nullptr) noexcept
 {
     if (!std::isfinite(player_position.x) || !std::isfinite(player_position.y) ||
         !std::isfinite(player_position.z) || !std::isfinite(aspect_ratio) ||
@@ -3146,19 +3205,60 @@ struct SandboxSurface final
         ? std::clamp(aim_forward[2U], -0.6F, 0.6F)
         : 0.0F;
     const float feet_z = player_position.z - kMissionPlayerColliderRadius;
+    const NonSandboxShoulderPivot shoulder = ComputeNonSandboxThirdPersonShoulderPivot(
+        player_position, aim_forward, collision_bvh);
 
     const float back_dist = aiming ? 4.8F : 8.0F;
-    const float eye_right = aiming ? 1.15F : 0.95F;
     const float eye_height = aiming ? 4.4F : 5.0F;
     constexpr float kTargetAhead = 14.0F;
-    const float target_right = aiming ? 0.95F : 0.75F;
+    const float target_right = shoulder.clamped_right_offset * (aiming ? 0.95F : 0.82F);
     const float target_height = 3.7F + pitch * 6.0F;
 
-    const asset::Float3IR eye{
-        .x = player_position.x - fx * back_dist + rx * eye_right,
-        .y = player_position.y - fy * back_dist + ry * eye_right,
+    asset::Float3IR eye{
+        .x = shoulder.position.x - fx * back_dist,
+        .y = shoulder.position.y - fy * back_dist,
         .z = feet_z + eye_height,
     };
+    if (collision_bvh != nullptr && !collision_bvh->empty())
+    {
+        const asset::Float3IR arm_ray{
+            .x = eye.x - shoulder.position.x,
+            .y = eye.y - shoulder.position.y,
+            .z = eye.z - shoulder.position.z,
+        };
+        const float arm_dist =
+            std::sqrt(arm_ray.x * arm_ray.x + arm_ray.y * arm_ray.y + arm_ray.z * arm_ray.z);
+        if (std::isfinite(arm_dist) && arm_dist > 1.0e-3F)
+        {
+            if (const auto hit = collision_bvh->Raycast(shoulder.position, arm_ray, arm_dist);
+                hit.has_value() && std::isfinite(hit->distance) && hit->distance < arm_dist)
+            {
+                const float wall_cap = std::max(0.55F, hit->distance - 0.30F);
+                const float clamped_dist = std::min(
+                    arm_dist, std::min(wall_cap, std::max(2.0F, hit->distance - 0.85F)));
+                const float scale = clamped_dist / arm_dist;
+                eye.x = shoulder.position.x + arm_ray.x * scale;
+                eye.y = shoulder.position.y + arm_ray.y * scale;
+                eye.z = std::max(feet_z + 1.2F, shoulder.position.z + arm_ray.z * scale);
+            }
+        }
+        // Duck camera eye slightly beneath low arched/slanted tunnel ceilings (e.g. sewer vaults)
+        // so the upper near-plane frustum does not slice into overhead ceiling slabs.
+        const asset::Float3IR ceil_origin{
+            .x = eye.x,
+            .y = eye.y,
+            .z = std::max(feet_z + 1.2F, eye.z - 0.50F),
+        };
+        constexpr float kCeilingProbeSpan = 1.05F;
+        if (const auto ceil_hit = collision_bvh->Raycast(
+                ceil_origin, asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F}, kCeilingProbeSpan);
+            ceil_hit.has_value() && std::isfinite(ceil_hit->distance) &&
+            ceil_hit->distance < kCeilingProbeSpan && ceil_hit->normal.z < -0.25F)
+        {
+            const float ceiling_z = ceil_origin.z + ceil_hit->distance;
+            eye.z = std::min(eye.z, std::max(feet_z + 2.2F, ceiling_z - 0.60F));
+        }
+    }
     const asset::Float3IR target{
         .x = player_position.x + fx * kTargetAhead + rx * target_right,
         .y = player_position.y + fy * kTargetAhead + ry * target_right,
@@ -3471,8 +3571,8 @@ void PopulateNearestPopPointLights(runtime::RenderSceneAtmosphere& atmosphere,
         : flen;
     const float near_plane = 0.25F;
     const float far_plane = std::clamp(
-        static_cast<float>(std::max(500.0, 4.0 * scene_radius + dist_to_center)),
-        500.0F, 20000.0F);
+        static_cast<float>(std::max(1500.0, 4.0 * scene_radius + dist_to_center)),
+        1500.0F, 20000.0F);
     const auto view = runtime::LookAtViewMatrix(eye, target, up);
     const auto projection = runtime::PerspectiveProjection(
         kLevelSceneVerticalFov, kLevelSceneAspectRatio, near_plane, far_plane);
@@ -4573,12 +4673,182 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
     }
 }
 
+[[nodiscard]] constexpr content::WeaponMeshArchetype ResolvePrimaryWeaponArchetype(
+    const content::WeaponMeshArchetype candidate) noexcept
+{
+    switch (candidate)
+    {
+    case content::WeaponMeshArchetype::Carbine:
+    case content::WeaponMeshArchetype::Smg:
+    case content::WeaponMeshArchetype::Marksman:
+        return candidate;
+    case content::WeaponMeshArchetype::Unknown:
+    case content::WeaponMeshArchetype::Sidearm:
+    case content::WeaponMeshArchetype::Gadget:
+    default:
+        return content::WeaponMeshArchetype::Carbine;
+    }
+}
+
+[[nodiscard]] constexpr EnhancedHudWeaponSilhouette WeaponArchetypeToHudSilhouette(
+    const content::WeaponMeshArchetype archetype, const std::uint32_t slot) noexcept
+{
+    switch (archetype)
+    {
+    case content::WeaponMeshArchetype::Carbine:
+        return EnhancedHudWeaponSilhouette::Carbine;
+    case content::WeaponMeshArchetype::Smg:
+        return EnhancedHudWeaponSilhouette::Smg;
+    case content::WeaponMeshArchetype::Marksman:
+        return EnhancedHudWeaponSilhouette::Marksman;
+    case content::WeaponMeshArchetype::Sidearm:
+        return EnhancedHudWeaponSilhouette::Sidearm;
+    case content::WeaponMeshArchetype::Gadget:
+        return EnhancedHudWeaponSilhouette::Gadget;
+    case content::WeaponMeshArchetype::Unknown:
+    default:
+        return (slot == 0U)
+            ? EnhancedHudWeaponSilhouette::Carbine
+            : ((slot == 1U) ? EnhancedHudWeaponSilhouette::Sidearm
+                            : EnhancedHudWeaponSilhouette::Gadget);
+    }
+}
+
+[[nodiscard]] constexpr std::string_view WeaponArchetypeClassLabel(
+    const content::WeaponMeshArchetype archetype, const std::uint32_t slot) noexcept
+{
+    switch (archetype)
+    {
+    case content::WeaponMeshArchetype::Carbine:
+        return "CARBINE";
+    case content::WeaponMeshArchetype::Smg:
+        return "SMG";
+    case content::WeaponMeshArchetype::Marksman:
+        return "MARKSMAN";
+    case content::WeaponMeshArchetype::Sidearm:
+        return "SIDEARM";
+    case content::WeaponMeshArchetype::Gadget:
+        return "GADGET";
+    case content::WeaponMeshArchetype::Unknown:
+    default:
+        return (slot == 0U) ? "CARBINE" : ((slot == 1U) ? "SIDEARM" : "GADGET");
+    }
+}
+
+struct HeldWeaponDrawBinding final
+{
+    const OmegaApp::UploadedIsoWeaponGpu* weapon = nullptr;
+    asset::Matrix4x4IR local_slot_transform = asset::kIdentityMatrix4x4IR;
+};
+
+[[nodiscard]] HeldWeaponDrawBinding ResolveActiveHeldWeaponBinding(
+    const std::span<const OmegaApp::UploadedIsoWeaponGpu> weapons,
+    const std::size_t weapon_count,
+    const gameplay::LoadoutSlot active_slot) noexcept
+{
+    const std::size_t avail = std::min(weapon_count, weapons.size());
+    if (avail == 0U)
+        return {};
+    std::size_t slot_ordinal = 0U;
+    switch (active_slot)
+    {
+    case gameplay::LoadoutSlot::Primary:
+        slot_ordinal = 0U;
+        break;
+    case gameplay::LoadoutSlot::Sidearm:
+        slot_ordinal = 1U;
+        break;
+    case gameplay::LoadoutSlot::Gadget:
+    case gameplay::LoadoutSlot::Consumable:
+    default:
+        slot_ordinal = 2U;
+        break;
+    }
+    if (slot_ordinal == 0U)
+    {
+        return HeldWeaponDrawBinding{
+            .weapon = weapons[0U].valid() ? &weapons[0U] : nullptr,
+            .local_slot_transform = asset::kIdentityMatrix4x4IR,
+        };
+    }
+    if (slot_ordinal == 1U)
+    {
+        if (avail >= 2U && weapons[1U].valid())
+        {
+            return HeldWeaponDrawBinding{
+                .weapon = &weapons[1U],
+                .local_slot_transform = asset::kIdentityMatrix4x4IR,
+            };
+        }
+        return HeldWeaponDrawBinding{
+            .weapon = weapons[0U].valid() ? &weapons[0U] : nullptr,
+            .local_slot_transform = asset::Matrix4x4IR{
+                .row_major = {
+                    0.60F, 0.0F,  0.0F,  0.0F,
+                    0.0F,  0.60F, 0.0F,  0.05F,
+                    0.0F,  0.0F,  0.60F, 0.02F,
+                    0.0F,  0.0F,  0.0F,  1.0F,
+                },
+            },
+        };
+    }
+    if (avail >= 3U && weapons[2U].valid())
+    {
+        const bool already_gadget =
+            weapons[2U].archetype == content::WeaponMeshArchetype::Gadget;
+        return HeldWeaponDrawBinding{
+            .weapon = &weapons[2U],
+            .local_slot_transform = already_gadget
+                ? asset::kIdentityMatrix4x4IR
+                : asset::Matrix4x4IR{
+                      .row_major = {
+                          0.0F,  0.0F, -0.58F, 0.02F,
+                          0.0F,  0.58F, 0.0F,  0.06F,
+                          0.58F, 0.0F,  0.0F,  0.02F,
+                          0.0F,  0.0F,  0.0F,  1.0F,
+                      },
+                  },
+        };
+    }
+    const OmegaApp::UploadedIsoWeaponGpu& fallback = weapons[avail - 1U];
+    return HeldWeaponDrawBinding{
+        .weapon = fallback.valid() ? &fallback : nullptr,
+        .local_slot_transform = asset::Matrix4x4IR{
+            .row_major = {
+                0.0F,  0.0F, -0.42F, 0.02F,
+                0.0F,  0.42F, 0.0F,  0.08F,
+                0.42F, 0.0F,  0.0F,  0.03F,
+                0.0F,  0.0F,  0.0F,  1.0F,
+            },
+        },
+    };
+}
+
+[[nodiscard]] std::uint8_t ClassifyMissionNpcAnimBucketIndex(
+    const MissionNpcEntry& npc, const std::size_t npc_index) noexcept
+{
+    switch (npc.anim_pose())
+    {
+    case MissionNpcAnimPose::Downed:
+        return 4U;
+    case MissionNpcAnimPose::PeekAimFire:
+        return 3U;
+    case MissionNpcAnimPose::CrouchCover:
+        return 2U;
+    case MissionNpcAnimPose::Idle:
+    case MissionNpcAnimPose::Patrol:
+    default:
+        return ((npc_index & 1U) != 0U) ? 1U : 0U;
+    }
+}
+
 [[nodiscard]] bool ReuploadIsoActorMeshesTransactional(
     SdlGpuHost& host, OmegaApp::UploadedIsoActorGpu& gpu,
     const content::LoadedSkinnedActorBundle& bundle,
     const asset::CookedAnimationClipIR* const clip, const float time_seconds,
     const float target_height = kIsoActorNativeHeight,
-    asset::Float3IR* const out_sample = nullptr) noexcept
+    asset::Float3IR* const out_sample = nullptr,
+    const std::span<const runtime::RenderTextureHandle> shared_textures = {}) noexcept
 {
     auto evaluated = EvaluateIsoSkinnedActorBundleMesh(
         bundle, clip, time_seconds, target_height);
@@ -4614,12 +4884,16 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
 
     try
     {
+        const std::span<const runtime::RenderTextureHandle> tex_span =
+            shared_textures.empty()
+                ? std::span<const runtime::RenderTextureHandle>{gpu.textures}
+                : shared_textures;
         next_parts.reserve(evaluated->parts.size());
         for (const EvaluatedIsoActorPartMesh& part : evaluated->parts)
         {
             const bool has_tex =
-                part.texture_index < gpu.textures.size() &&
-                gpu.textures[part.texture_index].valid();
+                part.texture_index < tex_span.size() &&
+                tex_span[part.texture_index].valid();
             const bool has_smooth_normals =
                 part.normals.size() == part.positions.size() && !part.normals.empty();
             const auto lighting = (has_tex && !has_smooth_normals)
@@ -5722,6 +5996,7 @@ struct OmegaApp::LoadedLevelSandboxAssets
         bool fog_enabled = true;
         std::uint8_t opacity_alpha = 255U;
         bool spherical_reflection_uv = false;
+        bool is_micro_detail_overlay = false;
     };
 
     std::vector<SandboxSurface> environment_textures;
@@ -5963,21 +6238,36 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             static_cast<std::uint64_t>(mesh.colors.size()) *
                                 static_cast<std::uint64_t>(sizeof(asset::Float3IR)) +
                             i_count * static_cast<std::uint64_t>(sizeof(std::uint32_t)) +
-                            static_cast<std::uint64_t>(mesh.material_name.size());
+                            static_cast<std::uint64_t>(mesh.material_name.size()) +
+                            static_cast<std::uint64_t>(mesh.micro_detail_add_texture_name.size()) +
+                            static_cast<std::uint64_t>(mesh.micro_detail_sub_texture_name.size());
+                        const std::uint64_t tri_weight =
+                            std::max<std::uint64_t>(1ULL, i_count / 3ULL);
                         if (mesh.texture_index.has_value())
                         {
                             ++matched_mesh_count;
-                            const std::uint64_t tri_weight =
-                                std::max<std::uint64_t>(1ULL, i_count / 3ULL);
                             tex_triangle_weights[*mesh.texture_index] += tri_weight;
                         }
                         if (mesh.has_additive_reflection_pass &&
                             mesh.reflection_texture_index.has_value() &&
                             mesh.reflection_fix_alpha > 0U)
                         {
-                            const std::uint64_t tri_weight =
-                                std::max<std::uint64_t>(1ULL, i_count / 3ULL);
                             tex_triangle_weights[*mesh.reflection_texture_index] += tri_weight;
+                        }
+                        if (mesh.has_micro_detail_pass)
+                        {
+                            if (mesh.micro_detail_add_texture_index.has_value() &&
+                                mesh.micro_detail_add_fix_alpha.value_or(0U) > 0U)
+                            {
+                                tex_triangle_weights[*mesh.micro_detail_add_texture_index] +=
+                                    tri_weight;
+                            }
+                            if (mesh.micro_detail_sub_texture_index.has_value() &&
+                                mesh.micro_detail_sub_fix_alpha.value_or(0U) > 0U)
+                            {
+                                tex_triangle_weights[*mesh.micro_detail_sub_texture_index] +=
+                                    tri_weight;
+                            }
                         }
                         collected_vum_meshes.push_back(std::move(mesh));
                         collected_source_cells.push_back(diag->decoded_cell_indices[i]);
@@ -6114,11 +6404,58 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             std::uint8_t opacity_alpha = 0U;
                             std::vector<const content::OwnedTexturedMeshGeometry*> meshes{};
                         };
+                        struct MicroDetailOverlayBucket final
+                        {
+                            std::uint16_t slot = 0U;
+                            std::uint8_t opacity_alpha = 0U;
+                            std::vector<const content::OwnedTexturedMeshGeometry*> meshes{};
+                        };
 
                         std::vector<std::vector<const content::OwnedTexturedMeshGeometry*>>
                             full_buckets(kBlendPassCount * kFogFlagCount * stride);
                         std::vector<FixedAlphaBucket> fixed_alpha_buckets;
                         std::vector<ReflectionOverlayBucket> reflection_buckets;
+                        std::vector<MicroDetailOverlayBucket> micro_detail_add_buckets;
+                        std::vector<MicroDetailOverlayBucket> micro_detail_sub_buckets;
+                        const auto append_micro_detail_overlay =
+                            [&](std::vector<MicroDetailOverlayBucket>& target_buckets,
+                                const std::optional<std::size_t>& store_idx,
+                                const std::optional<std::uint8_t>& fix_alpha,
+                                const content::OwnedTexturedMeshGeometry& src_mesh) {
+                                if (!store_idx.has_value() || !fix_alpha.has_value() ||
+                                    *fix_alpha == 0U)
+                                {
+                                    return;
+                                }
+                                const auto it_md = store_to_slot.find(*store_idx);
+                                if (it_md == store_to_slot.end() || it_md->second >= slot_count)
+                                    return;
+                                const std::uint16_t md_slot = it_md->second;
+                                const std::uint8_t clamped_fix =
+                                    std::min<std::uint8_t>(*fix_alpha, 128U);
+                                const auto md_alpha = static_cast<std::uint8_t>(std::clamp(
+                                    std::lround(
+                                        static_cast<float>(clamped_fix) * 255.0F / 128.0F),
+                                    1L, 255L));
+                                auto it_mb = std::find_if(target_buckets.begin(),
+                                    target_buckets.end(),
+                                    [&](const MicroDetailOverlayBucket& mb) noexcept {
+                                        return mb.slot == md_slot &&
+                                            mb.opacity_alpha == md_alpha;
+                                    });
+                                if (it_mb == target_buckets.end())
+                                {
+                                    target_buckets.push_back(MicroDetailOverlayBucket{
+                                        .slot = md_slot,
+                                        .opacity_alpha = md_alpha,
+                                        .meshes = {&src_mesh},
+                                    });
+                                }
+                                else
+                                {
+                                    it_mb->meshes.push_back(&src_mesh);
+                                }
+                            };
                         std::vector<std::uint8_t> published_source_cells(
                             manifest->terrain_cells.size(), std::uint8_t{0U});
                         for (std::size_t mesh_index = 0U;
@@ -6221,6 +6558,15 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                     }
                                 }
                             }
+                            if (mesh.has_micro_detail_pass)
+                            {
+                                append_micro_detail_overlay(micro_detail_add_buckets,
+                                    mesh.micro_detail_add_texture_index,
+                                    mesh.micro_detail_add_fix_alpha, mesh);
+                                append_micro_detail_overlay(micro_detail_sub_buckets,
+                                    mesh.micro_detail_sub_texture_index,
+                                    mesh.micro_detail_sub_fix_alpha, mesh);
+                            }
                             published_source_cells[collected_source_cells[mesh_index]] = 1U;
                         }
 
@@ -6239,6 +6585,18 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                     return a.slot < b.slot;
                                 return a.opacity_alpha < b.opacity_alpha;
                             });
+                        const auto sort_micro_buckets =
+                            [](std::vector<MicroDetailOverlayBucket>& vec) noexcept {
+                                std::sort(vec.begin(), vec.end(),
+                                    [](const MicroDetailOverlayBucket& a,
+                                       const MicroDetailOverlayBucket& b) noexcept {
+                                        if (a.slot != b.slot)
+                                            return a.slot < b.slot;
+                                        return a.opacity_alpha < b.opacity_alpha;
+                                    });
+                            };
+                        sort_micro_buckets(micro_detail_add_buckets);
+                        sort_micro_buckets(micro_detail_sub_buckets);
 
                         auto count_non_empty = [](const auto& vec) noexcept -> std::size_t {
                             std::size_t n = 0U;
@@ -6335,7 +6693,9 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                         std::vector<LoadedLevelSandboxAssets::BatchedVisualMesh> batches;
                         batches.reserve(std::min<std::size_t>(
                             Sandbox3DState::kMaximumSandboxEnvironmentMeshes,
-                            non_empty_buckets + reflection_buckets.size()));
+                            non_empty_buckets + reflection_buckets.size() +
+                                micro_detail_add_buckets.size() +
+                                micro_detail_sub_buckets.size()));
                         bool batching_ok =
                             non_empty_buckets > 0U &&
                             non_empty_buckets <=
@@ -6376,15 +6736,19 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                 const runtime::RenderMeshBlendMode group_blend_mode,
                                 const bool group_fog_enabled,
                                 const std::uint8_t group_opacity_alpha,
-                                const bool group_spherical_reflection) {
+                                const bool group_spherical_reflection,
+                                const bool is_overlay_pass = false) {
                             if (mesh_group.empty() || !batching_ok)
                                 return;
+                            const bool overlay_pass = group_spherical_reflection || is_overlay_pass;
                             LoadedLevelSandboxAssets::BatchedVisualMesh current{};
                             current.texture_slot = texture_slot;
                             current.blend_mode = group_blend_mode;
                             current.fog_enabled = group_fog_enabled;
                             current.opacity_alpha = group_opacity_alpha;
                             current.spherical_reflection_uv = group_spherical_reflection;
+                            current.is_micro_detail_overlay =
+                                is_overlay_pass && !group_spherical_reflection;
                             bool batch_has_colors = false;
 
                             for (const content::OwnedTexturedMeshGeometry* const mesh_ptr :
@@ -6394,9 +6758,9 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                 const std::size_t mp = mesh.positions.size();
                                 const std::size_t mi = mesh.indices.size();
                                 const std::size_t reserved_pos =
-                                    group_spherical_reflection ? remaining_base_positions : 0U;
+                                    overlay_pass ? remaining_base_positions : 0U;
                                 const std::size_t reserved_idx =
-                                    group_spherical_reflection ? remaining_base_indices : 0U;
+                                    overlay_pass ? remaining_base_indices : 0U;
                                 const std::size_t pos_cap =
                                     reserved_pos < hard_max_positions
                                         ? (hard_max_positions - reserved_pos)
@@ -6409,7 +6773,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                     total_batched_positions > pos_cap - mp ||
                                     total_batched_indices > idx_cap - mi)
                                 {
-                                    if (group_spherical_reflection)
+                                    if (overlay_pass)
                                         break;
                                     batching_ok = false;
                                     break;
@@ -6441,11 +6805,13 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                         current.opacity_alpha = group_opacity_alpha;
                                         current.spherical_reflection_uv =
                                             group_spherical_reflection;
+                                        current.is_micro_detail_overlay =
+                                            is_overlay_pass && !group_spherical_reflection;
                                         batch_has_colors = false;
                                     }
                                     else if (exceeds_hard_pos || exceeds_hard_idx)
                                     {
-                                        if (group_spherical_reflection)
+                                        if (overlay_pass)
                                             break;
                                         batching_ok = false;
                                         break;
@@ -6460,7 +6826,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                 current.uvs.insert(current.uvs.end(),
                                     mesh.uvs.begin(), mesh.uvs.end());
                                 current.vertex_colors.reserve(current.vertex_colors.size() + mp);
-                                if (!group_spherical_reflection && mesh.colors.size() == mp)
+                                if (!overlay_pass && mesh.colors.size() == mp)
                                 {
                                     any_vertex_colors = true;
                                     batch_has_colors = true;
@@ -6489,7 +6855,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                     break;
                                 total_batched_positions += mp;
                                 total_batched_indices += mi;
-                                if (!group_spherical_reflection)
+                                if (!overlay_pass)
                                 {
                                     remaining_base_positions =
                                         remaining_base_positions >= mp
@@ -6520,7 +6886,42 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             };
 
                         bool emitted_fixed_alpha = fixed_alpha_buckets.empty();
-                        bool emitted_reflections = reflection_buckets.empty();
+                        bool emitted_reflections =
+                            reflection_buckets.empty() && micro_detail_add_buckets.empty();
+                        const auto emit_additive_overlays = [&]() {
+                            for (const MicroDetailOverlayBucket& mdb : micro_detail_add_buckets)
+                            {
+                                if (extra_split_budget == 0U ||
+                                    batches.size() >=
+                                        Sandbox3DState::kMaximumSandboxEnvironmentMeshes)
+                                {
+                                    break;
+                                }
+                                --extra_split_budget;
+                                append_mesh_group_to_batches(mdb.meshes, mdb.slot,
+                                    runtime::RenderMeshBlendMode::Additive,
+                                    /*group_fog_enabled=*/true, mdb.opacity_alpha,
+                                    /*group_spherical_reflection=*/false,
+                                    /*is_overlay_pass=*/true);
+                            }
+                            for (const ReflectionOverlayBucket& rb : reflection_buckets)
+                            {
+                                if (extra_split_budget == 0U ||
+                                    batches.size() >=
+                                        Sandbox3DState::kMaximumSandboxEnvironmentMeshes)
+                                {
+                                    break;
+                                }
+                                --extra_split_budget;
+                                const bool refl_fog = std::any_of(
+                                    rb.meshes.begin(), rb.meshes.end(),
+                                    [](const content::OwnedTexturedMeshGeometry* const m)
+                                        noexcept { return m->gs_fog_enabled; });
+                                append_mesh_group_to_batches(rb.meshes, rb.slot,
+                                    runtime::RenderMeshBlendMode::Additive,
+                                    refl_fog, rb.opacity_alpha, true, true);
+                            }
+                        };
                         const std::size_t subtractive_start =
                             (scheme == BucketScheme::BlendAndFog)
                                 ? (3U * kFogFlagCount * stride)
@@ -6550,23 +6951,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             if (!emitted_reflections && b >= subtractive_start)
                             {
                                 emitted_reflections = true;
-                                for (const ReflectionOverlayBucket& rb : reflection_buckets)
-                                {
-                                    if (extra_split_budget == 0U ||
-                                        batches.size() >=
-                                            Sandbox3DState::kMaximumSandboxEnvironmentMeshes)
-                                    {
-                                        break;
-                                    }
-                                    --extra_split_budget;
-                                    const bool refl_fog = std::any_of(
-                                        rb.meshes.begin(), rb.meshes.end(),
-                                        [](const content::OwnedTexturedMeshGeometry* const m)
-                                            noexcept { return m->gs_fog_enabled; });
-                                    append_mesh_group_to_batches(rb.meshes, rb.slot,
-                                        runtime::RenderMeshBlendMode::Additive,
-                                        refl_fog, rb.opacity_alpha, true);
-                                }
+                                emit_additive_overlays();
                             }
                             if (buckets[b].empty())
                                 continue;
@@ -6613,7 +6998,11 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                         }
                         if (batching_ok && !emitted_reflections)
                         {
-                            for (const ReflectionOverlayBucket& rb : reflection_buckets)
+                            emit_additive_overlays();
+                        }
+                        if (batching_ok && !micro_detail_sub_buckets.empty())
+                        {
+                            for (const MicroDetailOverlayBucket& mdb : micro_detail_sub_buckets)
                             {
                                 if (extra_split_budget == 0U ||
                                     batches.size() >=
@@ -6622,13 +7011,11 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                     break;
                                 }
                                 --extra_split_budget;
-                                const bool refl_fog = std::any_of(
-                                    rb.meshes.begin(), rb.meshes.end(),
-                                    [](const content::OwnedTexturedMeshGeometry* const m)
-                                        noexcept { return m->gs_fog_enabled; });
-                                append_mesh_group_to_batches(rb.meshes, rb.slot,
-                                    runtime::RenderMeshBlendMode::Additive,
-                                    refl_fog, rb.opacity_alpha, true);
+                                append_mesh_group_to_batches(mdb.meshes, mdb.slot,
+                                    runtime::RenderMeshBlendMode::Subtractive,
+                                    /*group_fog_enabled=*/true, mdb.opacity_alpha,
+                                    /*group_spherical_reflection=*/false,
+                                    /*is_overlay_pass=*/true);
                             }
                         }
 
@@ -6934,6 +7321,7 @@ OmegaApp::BuildTexturedLevelScenePresentation(
     std::uint32_t blended_batches = 0U;
     std::uint32_t fog_disabled_batches = 0U;
     std::uint32_t reflection_batches = 0U;
+    std::uint32_t micro_detail_batches = 0U;
     for (const LoadedLevelSandboxAssets::BatchedVisualMesh& batch : assets.vum_render_batches)
     {
         const bool mapped = batch.texture_slot < uploaded_tex_count;
@@ -6963,6 +7351,8 @@ OmegaApp::BuildTexturedLevelScenePresentation(
             ++fog_disabled_batches;
         if (batch.spherical_reflection_uv)
             ++reflection_batches;
+        if (batch.is_micro_detail_overlay)
+            ++micro_detail_batches;
         runtime::RenderMeshColorRgba8 batch_color = kSandboxLevelMeshColor;
         batch_color.alpha = batch.opacity_alpha;
         presentation->draw_command_scratch.push_back(runtime::RenderMeshDrawCommand{
@@ -7002,6 +7392,7 @@ OmegaApp::BuildTexturedLevelScenePresentation(
     presentation->vum_blended_batch_count = blended_batches;
     presentation->vum_fog_disabled_batch_count = fog_disabled_batches;
     presentation->vum_reflection_batch_count = reflection_batches;
+    presentation->vum_micro_detail_batch_count = micro_detail_batches;
     presentation->scene_atmosphere.alpha_cutout_threshold = 0.50F;
     presentation->overlay_draw_list = {};
 
@@ -7497,6 +7888,14 @@ OmegaApp::BuildSandbox3DScenePresentation(
             .max_uses = 0U,
             .base_damage = 8.0F,
         };
+        constexpr gameplay::InventoryItemSpec kGadgetSpec{
+            .item_id = 103U,
+            .slot = gameplay::LoadoutSlot::Gadget,
+            .magazine_capacity = 0U,
+            .max_reserve_ammo = 0U,
+            .max_uses = 3U,
+            .base_damage = 0.0F,
+        };
         auto with_primary = gameplay::PickupItem(
             gameplay::InventoryLoadout{},
             gameplay::InventoryItem{
@@ -7523,7 +7922,26 @@ OmegaApp::BuildSandbox3DScenePresentation(
             return std::unexpected(
                 std::string{"3D sandbox sidearm loadout initialization failed"});
         }
-        auto equipped_sidearm = gameplay::EquipItem(*with_sidearm, 102U);
+        auto with_gadget = gameplay::PickupItem(
+            *with_sidearm,
+            gameplay::InventoryItem{
+                .spec = kGadgetSpec,
+                .magazine_ammo = 0U,
+                .reserve_ammo = 0U,
+                .uses_remaining = 3U,
+            });
+        if (!with_gadget)
+        {
+            return std::unexpected(
+                std::string{"3D sandbox gadget loadout initialization failed"});
+        }
+        auto equipped_gadget = gameplay::EquipItem(*with_gadget, 103U);
+        if (!equipped_gadget)
+        {
+            return std::unexpected(
+                std::string{"3D sandbox gadget equip failed"});
+        }
+        auto equipped_sidearm = gameplay::EquipItem(*equipped_gadget, 102U);
         if (!equipped_sidearm)
         {
             return std::unexpected(
@@ -9397,9 +9815,11 @@ OmegaApp::BuildSandbox3DScenePresentation(
     sandbox.hud_draw_list = std::move(*created_hud_draw_list);
 
     // Build initial camera and draw list atomically before committing.
+    const float initial_min_far_plane =
+        sandbox.HasMountedGeometry() ? std::max(sandbox.far_plane, 1500.0F) : sandbox.far_plane;
     const auto view_to_clip = runtime::PerspectiveProjection(
         sandbox.fov_radians, sandbox.aspect_ratio, sandbox.near_plane,
-        sandbox.camera_geometry.FarPlane(follow_eye, sandbox.far_plane));
+        sandbox.camera_geometry.FarPlane(follow_eye, initial_min_far_plane));
     const auto world_to_view = runtime::LookAtViewMatrix(
         follow_eye, follow_target, asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F});
     if (!view_to_clip || !world_to_view)
@@ -10206,6 +10626,11 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
             }
 
             constexpr std::array sandbox_3d_bindings{
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_3),
+                    .action = kSandboxSelectGadgetAction,
+                },
                 runtime::InputBinding{
                     .device = runtime::InputDevice::GamepadButton,
                     .code = static_cast<std::uint16_t>(SDL_GAMEPAD_BUTTON_LEFT_STICK),
@@ -11386,7 +11811,10 @@ void OmegaApp::ReleaseDiagnosticScenePresentation() noexcept
     ReleaseIpcaPreviewPanel();
     ReleaseEnhancedTacticalHud();
     if (telemetry_and_panel_state_ != nullptr)
+    {
         telemetry_and_panel_state_->ps2_classic_enhanced_hud_enabled = false;
+        telemetry_and_panel_state_->pause_preview_opened = false;
+    }
     ReleaseCaptionStrip();
     if (telemetry_and_panel_state_ != nullptr)
         telemetry_and_panel_state_->subtitle_queue.Clear();
@@ -11703,6 +12131,9 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
             }
             for (auto& variant : presentation->tactical_runtime->npc_actor_variants)
             {
+                for (auto& extra_gpu : variant.extra_pose_gpus)
+                    ReleaseIsoActorGpu(host_.get(), extra_gpu);
+                variant.pose_slot_count = 0U;
                 if (variant.actor_gpu.valid())
                 {
                     variant.mesh_handle = {};
@@ -12686,8 +13117,10 @@ std::expected<void, std::string> OmegaApp::PrepareRunStart(
     if (effective_start_mode == OmegaAppStartMode::CurrentFrontEnd &&
         presentation_mode_ == runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
         telemetry_and_panel_state_ != nullptr &&
-        telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::Debrief &&
-        textured_level_scene_active() &&
+        ((telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::Debrief &&
+             textured_level_scene_active()) ||
+         (telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::Pause &&
+             (textured_level_scene_active() || sandbox_3d_active()))) &&
         !project_diagnostic_launch_consumed_ &&
         front_end_state_ == InitialFrontEndState())
     {
@@ -13079,10 +13512,19 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         {
             pause_menu_consumed_input = true;
             controls_modal = true;
-            if (!local_controls || events.window_focus_lost || events.quit_requested)
+            const bool preserve_pause_preview =
+                telemetry_and_panel_state_ != nullptr &&
+                telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::Pause;
+            if (!local_controls ||
+                (events.window_focus_lost && !preserve_pause_preview) ||
+                events.quit_requested)
+            {
                 ClosePauseMenu();
+            }
             else
+            {
                 HandlePcPauseMenuInput(input_snapshot, pause_menu_quit_requested);
+            }
         }
         else if (local_controls && !movie_was_active && !controls_modal &&
                  !save_slots_consumed_input && !fixed_capture_step &&
@@ -13872,6 +14314,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 sandbox_frame_input.select_slot = gameplay::LoadoutSlot::Primary;
             else if (input_snapshot.WasPressed(kSandboxSelectSidearmAction))
                 sandbox_frame_input.select_slot = gameplay::LoadoutSlot::Sidearm;
+            else if (input_snapshot.WasPressed(kSandboxSelectGadgetAction))
+                sandbox_frame_input.select_slot = gameplay::LoadoutSlot::Gadget;
             if (input_snapshot.WasPressed(kSandboxReloadCookedPackageAction) &&
                 cooked_sandbox_path_.has_value())
             {
@@ -14468,6 +14912,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     };
                     const bool toggle_cover_pressed = (step == 0U) &&
                         input_snapshot.WasPressed(kSandboxToggleCoverAction);
+                    const bool select_gadget_pressed = (step == 0U) &&
+                        input_snapshot.WasPressed(kSandboxSelectGadgetAction);
                     auto enqueue_ns_cue = [&](const runtime::AudioClipHandle clip,
                                               const float gain,
                                               const float pan = 0.0F) noexcept {
@@ -14480,8 +14926,19 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             }
                         }
                     };
+                    if (select_gadget_pressed &&
+                        !tactical_input.select_primary && !tactical_input.select_sidearm &&
+                        rt.session.loadout.active_slot != gameplay::LoadoutSlot::Gadget)
+                    {
+                        if (const auto selected = gameplay::SelectActiveSlot(
+                                rt.session.loadout, gameplay::LoadoutSlot::Gadget))
+                        {
+                            rt.session.loadout = *selected;
+                            rt.session.fire_cooldown_seconds = 0.0F;
+                        }
+                    }
                     if (tactical_input.select_primary || tactical_input.select_sidearm ||
-                        tactical_input.use_gadget_pressed)
+                        select_gadget_pressed || tactical_input.use_gadget_pressed)
                     {
                         enqueue_ns_cue(rt.ui_switch_clip, 0.45F);
                     }
@@ -14786,11 +15243,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             variant.anim_time += dt_seconds;
                             if (variant.bundle->clips.empty())
                                 continue;
-                            bool any_moving = false;
-                            bool any_crouching = false;
-                            bool any_peeking_or_alert = false;
-                            bool any_assigned = false;
-                            bool any_alive = false;
+
+                            std::array<bool, 5U> bucket_used{false, false, false, false, false};
+                            std::array<bool, 5U> bucket_moving{false, false, false, false, false};
                             if (rt.mission_world != nullptr)
                             {
                                 const auto& npcs = rt.mission_world->npcs();
@@ -14799,39 +15254,150 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 {
                                     if (rt.npc_variant_indices[ni] != v)
                                         continue;
-                                    any_assigned = true;
-                                    if (!npcs[ni].health.alive)
-                                        continue;
-                                    any_alive = true;
-                                    if (std::hypot(npcs[ni].character.velocity.x,
-                                            npcs[ni].character.velocity.y) > 0.25F)
-                                    {
-                                        any_moving = true;
-                                    }
-                                    if ((npcs[ni].in_cover && !npcs[ni].peeking_from_cover) ||
-                                        npcs[ni].ai.state == gameplay::NpcState::Searching)
-                                    {
-                                        any_crouching = true;
-                                    }
-                                    if (npcs[ni].peeking_from_cover ||
-                                        (!npcs[ni].in_cover &&
-                                            (npcs[ni].ai.state == gameplay::NpcState::Alerted ||
-                                             npcs[ni].ai.state == gameplay::NpcState::Chasing)))
-                                    {
-                                        any_peeking_or_alert = true;
-                                    }
+                                    const std::uint8_t b =
+                                        ClassifyMissionNpcAnimBucketIndex(npcs[ni], ni);
+                                    bucket_used[b] = true;
+                                    if (npcs[ni].is_alive() && npcs[ni].is_moving())
+                                        bucket_moving[b] = true;
                                 }
                             }
-                            const bool all_downed = any_assigned && !any_alive;
-                            variant.active_clip_index = SelectIsoActorClipIndex(
-                                variant.bundle->clips, any_moving, any_crouching,
-                                any_peeking_or_alert, all_downed);
-                            if (ReuploadIsoActorMeshesTransactional(
-                                    *host_, variant.actor_gpu, *variant.bundle,
-                                    &variant.bundle->clips[variant.active_clip_index],
-                                    variant.anim_time, kIsoActorNativeHeight))
+                            if (!bucket_used[0U] && !bucket_used[1U] && !bucket_used[2U] &&
+                                !bucket_used[3U] && !bucket_used[4U])
                             {
-                                variant.mesh_handle = variant.actor_gpu.parts.front().mesh;
+                                bucket_used[0U] = true;
+                            }
+
+                            const std::size_t max_slots = std::clamp<std::size_t>(
+                                variant.pose_slot_count, 1U,
+                                1U + DiagnosticScenePresentation::NonSandboxTacticalRuntime::
+                                         IsoNpcModelVariant::kMaxExtraPoseSlots);
+                            const bool any_alive_bucket =
+                                bucket_used[0U] || bucket_used[1U] || bucket_used[2U] ||
+                                bucket_used[3U];
+                            const bool reserve_downed_slot =
+                                bucket_used[4U] && any_alive_bucket && (max_slots >= 2U);
+                            const std::size_t alive_slot_cap =
+                                reserve_downed_slot ? (max_slots - 1U) : max_slots;
+
+                            std::array<std::uint8_t, 4U> slot_primary_bucket{0U, 0U, 0U, 0U};
+                            std::size_t slots_allocated = 0U;
+                            variant.bucket_to_slot = {0U, 0U, 0U, 0U, 0U};
+
+                            // Allocate dedicated pose slots to active alive buckets first
+                            // (PeekAim, CrouchCover, PatrolPhaseA, PatrolPhaseB) so alive NPCs
+                            // never share or freeze onto the Downed pose slot.
+                            constexpr std::array<std::uint8_t, 4U> kAlivePriority{3U, 2U, 0U, 1U};
+                            for (const std::uint8_t b : kAlivePriority)
+                            {
+                                if (!bucket_used[b])
+                                    continue;
+                                if (slots_allocated < alive_slot_cap)
+                                {
+                                    const auto s = static_cast<std::uint8_t>(slots_allocated++);
+                                    slot_primary_bucket[s] = b;
+                                    variant.bucket_to_slot[b] = s;
+                                }
+                            }
+                            // Map any overflow alive buckets to the closest active alive slot.
+                            for (const std::uint8_t b : kAlivePriority)
+                            {
+                                if (!bucket_used[b])
+                                    continue;
+                                const std::uint8_t assigned = variant.bucket_to_slot[b];
+                                if (assigned < slots_allocated &&
+                                    slot_primary_bucket[assigned] == b)
+                                {
+                                    continue;
+                                }
+                                std::uint8_t fallback_slot = 0U;
+                                if (b == 1U && bucket_used[0U])
+                                    fallback_slot = variant.bucket_to_slot[0U];
+                                else if (b == 2U && bucket_used[3U])
+                                    fallback_slot = variant.bucket_to_slot[3U];
+                                variant.bucket_to_slot[b] = fallback_slot;
+                            }
+                            if (bucket_used[4U])
+                            {
+                                if (!any_alive_bucket)
+                                {
+                                    slot_primary_bucket[0U] = 4U;
+                                    variant.bucket_to_slot[4U] = 0U;
+                                    slots_allocated = std::max<std::size_t>(1U, slots_allocated);
+                                }
+                                else if (slots_allocated < max_slots)
+                                {
+                                    const auto s = static_cast<std::uint8_t>(slots_allocated++);
+                                    slot_primary_bucket[s] = 4U;
+                                    variant.bucket_to_slot[4U] = s;
+                                }
+                                else
+                                {
+                                    variant.bucket_to_slot[4U] = 0U;
+                                }
+                            }
+                            if (slots_allocated == 0U)
+                            {
+                                slot_primary_bucket[0U] = 0U;
+                                slots_allocated = 1U;
+                            }
+
+                            for (std::size_t s = 0U; s < slots_allocated; ++s)
+                            {
+                                const std::uint8_t b = slot_primary_bucket[s];
+                                const bool b_downed = (b == 4U);
+                                const bool b_aiming = (b == 3U);
+                                const bool b_crouching = (b == 2U);
+                                const bool b_moving = bucket_moving[b];
+                                const std::size_t clip_idx = SelectIsoActorClipIndex(
+                                    variant.bundle->clips, b_moving, b_crouching,
+                                    b_aiming, b_downed);
+                                const asset::CookedAnimationClipIR& clip =
+                                    variant.bundle->clips[clip_idx];
+                                const float period =
+                                    (std::isfinite(clip.duration_seconds) &&
+                                     clip.duration_seconds > 1.0e-3F)
+                                        ? clip.duration_seconds
+                                        : 1.30F;
+                                float eval_time = variant.anim_time;
+                                if (b_downed)
+                                {
+                                    eval_time = (std::isfinite(clip.duration_seconds) &&
+                                                 clip.duration_seconds > 1.0e-3F)
+                                        ? (clip.duration_seconds * 0.98F)
+                                        : 0.0F;
+                                }
+                                else if (b == 1U)
+                                {
+                                    eval_time = variant.anim_time + 0.5F * period;
+                                }
+                                else if (b == 2U)
+                                {
+                                    eval_time = variant.anim_time + 0.25F * period;
+                                }
+
+                                UploadedIsoActorGpu& dst_gpu = (s == 0U)
+                                    ? variant.actor_gpu
+                                    : variant.extra_pose_gpus[s - 1U];
+                                if (dst_gpu.valid() &&
+                                    variant.slot_clip_indices[s] == clip_idx &&
+                                    variant.slot_eval_times[s] >= 0.0F &&
+                                    std::fabs(variant.slot_eval_times[s] - eval_time) < 1.0e-5F)
+                                {
+                                    continue;
+                                }
+                                if (ReuploadIsoActorMeshesTransactional(
+                                        *host_, dst_gpu, *variant.bundle, &clip, eval_time,
+                                        kIsoActorNativeHeight, nullptr,
+                                        variant.actor_gpu.textures))
+                                {
+                                    variant.slot_clip_indices[s] = clip_idx;
+                                    variant.slot_eval_times[s] = eval_time;
+                                    if (s == 0U)
+                                    {
+                                        variant.active_clip_index = clip_idx;
+                                        variant.mesh_handle = variant.actor_gpu.parts.front().mesh;
+                                    }
+                                }
                             }
                         }
                     }
@@ -14978,8 +15544,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         if (!rt.session.health.alive)
                             pose_flags |= multiplayer::kSandboxPoseFlagNeutralized;
                         const float aim_yaw = std::atan2(
-                            SanitizeFiniteOrZero(rt.aim_forward[1U]),
-                            SanitizeFiniteOrZero(rt.aim_forward[0U]));
+                            SanitizeFiniteOrZero(rt.aim_forward[0U]),
+                            SanitizeFiniteOrZero(rt.aim_forward[1U]));
                         const multiplayer::SandboxActorPoseFrame local_pose{
                             .peer_slot = local_slot,
                             .tick = ++rt.mp_local_pose_tick,
@@ -14998,6 +15564,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             .flags = pose_flags,
                             .objective_mask = current_objective_mask,
                         };
+                        const std::size_t prior_peer_count = rt.mp_remote_peer_count;
                         if (rt.mp_session->Step(static_cast<double>(step_ms) * 0.001, local_pose))
                         {
                             rt.mp_remote_peer_count =
@@ -15012,6 +15579,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 else if (ev.kind == multiplayer::CoopEventKind::NpcDamaged)
                                     enqueue_ns_cue(rt.hit_clip, 0.65F);
                             }
+                            if (rt.mp_remote_peer_count > 0U || prior_peer_count > 0U)
+                                RefreshEnhancedTacticalHud();
                         }
                     }
                 }
@@ -15316,6 +15885,22 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 non_sandbox_debrief_open() && !pc_debrief_panel_active())
             {
                 static_cast<void>(RefreshPcDebriefPanel());
+            }
+            if (front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
+                telemetry_and_panel_state_ != nullptr &&
+                telemetry_and_panel_state_->ipca_preview_mode == IpcaPreviewViewMode::Pause &&
+                !non_sandbox_debrief_open() &&
+                (textured_level_scene_active() || sandbox_3d_active()))
+            {
+                if (!telemetry_and_panel_state_->pause_preview_opened)
+                {
+                    telemetry_and_panel_state_->pause_preview_opened = true;
+                    static_cast<void>(OpenPauseMenu());
+                }
+                else if (pause_menu_open())
+                {
+                    static_cast<void>(RefreshPcPauseMenuPanel());
+                }
             }
         }
         RefreshCaptionStrip();
@@ -17193,6 +17778,9 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
               diagnostic_scene_presentation_->tactical_runtime->npc_actor_variant_count > 0U ||
               diagnostic_scene_presentation_->tactical_runtime->tracer_count > 0U ||
               diagnostic_scene_presentation_->tactical_runtime->tracer_mesh_handle.valid() ||
+              diagnostic_scene_presentation_->tactical_runtime->mp_remote_peer_count > 0U ||
+              (diagnostic_scene_presentation_->tactical_runtime->mp_session != nullptr &&
+                  diagnostic_scene_presentation_->tactical_runtime->mp_session->IsRunning()) ||
               (diagnostic_scene_presentation_->tactical_runtime->mission_world != nullptr &&
                   !diagnostic_scene_presentation_->tactical_runtime->mission_world->pickups().empty()))) ||
             muzzle_flash_remaining_seconds_ > 0.0F ||
@@ -17203,7 +17791,9 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
             const auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
             const auto follow_camera = BuildNonSandboxThirdPersonFollowCamera(
                 rt.session.character.position, rt.aim_forward, rt.player_aiming,
-                diagnostic_scene_presentation_->level_scene_bounds);
+                diagnostic_scene_presentation_->level_scene_bounds,
+                kLevelSceneAspectRatio,
+                rt.mission_world != nullptr ? &rt.mission_world->collision_bvh() : nullptr);
             if (follow_camera)
             {
                 auto applied = ApplyTexturedLevelSceneCamera(*follow_camera);
@@ -17571,12 +18161,18 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
          presentation.tactical_runtime->npc_actor_variant_count > 0U))
     {
         const auto& rt = *presentation.tactical_runtime;
-        const auto emit_actor_gpu_parts = [&](const UploadedIsoActorGpu& actor_gpu,
-                                              const asset::Matrix4x4IR& clip,
-                                              const runtime::RenderMeshColorRgba8 textured_tint,
-                                              const runtime::RenderMeshColorRgba8 untextured_tint,
-                                              const asset::Float3IR& origin,
-                                              const float yaw_rad) {
+        const auto emit_actor_gpu_parts =
+            [&](const UploadedIsoActorGpu& actor_gpu,
+                const asset::Matrix4x4IR& clip,
+                const runtime::RenderMeshColorRgba8 textured_tint,
+                const runtime::RenderMeshColorRgba8 untextured_tint,
+                const asset::Float3IR& origin,
+                const float yaw_rad,
+                const std::span<const runtime::RenderTextureHandle> shared_textures = {}) {
+            const std::span<const runtime::RenderTextureHandle> tex_span =
+                shared_textures.empty()
+                    ? std::span<const runtime::RenderTextureHandle>{actor_gpu.textures}
+                    : shared_textures;
             for (const UploadedIsoActorPart& part : actor_gpu.parts)
             {
                 if (!part.mesh.valid() ||
@@ -17585,10 +18181,10 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     continue;
                 }
                 const bool has_tex =
-                    part.texture_index < actor_gpu.textures.size() &&
-                    actor_gpu.textures[part.texture_index].valid();
+                    part.texture_index < tex_span.size() &&
+                    tex_span[part.texture_index].valid();
                 const runtime::RenderTextureHandle tex_handle =
-                    has_tex ? actor_gpu.textures[part.texture_index]
+                    has_tex ? tex_span[part.texture_index]
                             : runtime::RenderTextureHandle{};
                 mesh_commands.push_back(runtime::RenderMeshDrawCommand{
                     .mesh = part.mesh,
@@ -17602,7 +18198,31 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             }
         };
         const float foot_offset = kMissionPlayerColliderRadius;
-        if (rt.iso_actor_gpu.valid() &&
+        const bool active_follow_camera =
+            !presentation.active_pop_camera_index.has_value() &&
+            rt.mission_world != nullptr &&
+            (rt.mission_world->used_pop_player_spawn() ||
+             rt.iso_actor_mesh_handle.valid());
+        bool suppress_close_local_player = false;
+        if (active_follow_camera)
+        {
+            const asset::Float3IR cam_eye = ExtractCameraWorldPosition(updated_camera);
+            const NonSandboxShoulderPivot shoulder = ComputeNonSandboxThirdPersonShoulderPivot(
+                rt.session.character.position, rt.aim_forward,
+                &rt.mission_world->collision_bvh());
+            const float dx = cam_eye.x - shoulder.position.x;
+            const float dy = cam_eye.y - shoulder.position.y;
+            const float dz = cam_eye.z - shoulder.position.z;
+            const float dist_horiz = std::hypot(dx, dy);
+            const float dist_3d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if ((std::isfinite(dist_horiz) && dist_horiz < 3.4F) ||
+                (std::isfinite(dist_3d) && dist_3d < 3.4F))
+            {
+                suppress_close_local_player = true;
+            }
+        }
+        if (!suppress_close_local_player &&
+            rt.iso_actor_gpu.valid() &&
             mesh_commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
         {
             const float player_yaw = std::atan2(rt.aim_forward[0U], rt.aim_forward[1U]);
@@ -17624,25 +18244,26 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     rt.iso_actor_gpu.hand_grip_transform.has_value() &&
                     mesh_commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
                 {
-                    const std::size_t slot_idx =
-                        static_cast<std::size_t>(rt.session.loadout.active_slot) %
-                        presentation.player_weapon_count;
-                    const UploadedIsoWeaponGpu& weapon = presentation.player_weapons[slot_idx];
-                    if (weapon.valid())
+                    const HeldWeaponDrawBinding held = ResolveActiveHeldWeaponBinding(
+                        presentation.player_weapons, presentation.player_weapon_count,
+                        rt.session.loadout.active_slot);
+                    if (held.weapon != nullptr && held.weapon->valid())
                     {
-                        const asset::Matrix4x4IR weapon_world =
-                            MultiplyMat4(player_world, *rt.iso_actor_gpu.hand_grip_transform);
+                        const asset::Matrix4x4IR weapon_world = MultiplyMat4(
+                            player_world,
+                            MultiplyMat4(*rt.iso_actor_gpu.hand_grip_transform,
+                                held.local_slot_transform));
                         if (const auto weapon_clip = runtime::ComposeObjectToClip(
                                 oriented_camera, weapon_world))
                         {
                             mesh_commands.push_back(runtime::RenderMeshDrawCommand{
-                                .mesh = weapon.mesh,
+                                .mesh = held.weapon->mesh,
                                 .object_to_clip = *weapon_clip,
-                                .color = weapon.texture.valid()
+                                .color = held.weapon->texture.valid()
                                     ? runtime::RenderMeshColorRgba8{255U, 255U, 255U, 255U}
                                     : runtime::RenderMeshColorRgba8{180U, 196U, 212U, 255U},
                                 .raster_mode = runtime::RenderMeshRasterMode::Fill,
-                                .texture = weapon.texture,
+                                .texture = held.weapon->texture,
                                 .world_origin = ExtractTranslationOrZero(weapon_world),
                                 .normal_yaw_radians =
                                     ExtractHorizontalYawFromMat4(weapon_world, player_yaw),
@@ -17664,20 +18285,32 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 {
                     break;
                 }
+                const MissionNpcEntry& npc = npcs[npc_idx];
                 const UploadedIsoActorGpu* npc_gpu =
                     rt.iso_actor_gpu.valid() ? &rt.iso_actor_gpu : nullptr;
+                std::span<const runtime::RenderTextureHandle> npc_textures{};
                 if (npc_idx < rt.npc_variant_indices.size())
                 {
                     const std::uint8_t v = rt.npc_variant_indices[npc_idx];
                     if (v < rt.npc_actor_variant_count &&
                         rt.npc_actor_variants[v].actor_gpu.valid())
                     {
-                        npc_gpu = &rt.npc_actor_variants[v].actor_gpu;
+                        const auto& variant = rt.npc_actor_variants[v];
+                        npc_textures = variant.actor_gpu.textures;
+                        npc_gpu = &variant.actor_gpu;
+                        const std::uint8_t b = ClassifyMissionNpcAnimBucketIndex(npc, npc_idx);
+                        const std::uint8_t pose_slot = variant.bucket_to_slot[b];
+                        if (pose_slot > 0U &&
+                            static_cast<std::size_t>(pose_slot - 1U) <
+                                variant.extra_pose_gpus.size() &&
+                            variant.extra_pose_gpus[pose_slot - 1U].valid())
+                        {
+                            npc_gpu = &variant.extra_pose_gpus[pose_slot - 1U];
+                        }
                     }
                 }
                 if (npc_gpu == nullptr || !npc_gpu->valid())
                     continue;
-                const MissionNpcEntry& npc = npcs[npc_idx];
                 const float npc_yaw = std::atan2(npc.facing.x, npc.facing.y);
                 const float z_scale = !npc.health.alive
                     ? 0.35F
@@ -17708,7 +18341,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 {
                     emit_actor_gpu_parts(
                         *npc_gpu, *npc_clip, textured_tint, untextured_tint,
-                        npc_feet, npc_yaw);
+                        npc_feet, npc_yaw, npc_textures);
                     if (npc.health.alive &&
                         presentation.player_weapon_count > 0U &&
                         npc_gpu->hand_grip_transform.has_value() &&
@@ -17743,6 +18376,89 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                         }
                     }
                     ++npc_drawn;
+                }
+            }
+        }
+        if (rt.mp_session != nullptr && rt.iso_actor_gpu.valid())
+        {
+            const auto& remote_peers = rt.mp_session->RemotePeerSnapshots();
+            const std::size_t peer_limit = std::min<std::size_t>(
+                remote_peers.size(), Sandbox3DState::kMaximumSandboxRemotePeers);
+            for (std::size_t pi = 0U; pi < peer_limit; ++pi)
+            {
+                if (mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+                    break;
+                const multiplayer_net::RemotePeerPoseSnapshot& peer = remote_peers[pi];
+                if (!peer.has_pose)
+                    continue;
+                const multiplayer::SandboxActorPoseFrame& peer_pose = peer.interpolated_pose;
+                const bool peer_down =
+                    (peer_pose.flags & multiplayer::kSandboxPoseFlagNeutralized) != 0U;
+                const bool peer_crouch =
+                    !peer_down &&
+                    ((peer_pose.flags & multiplayer::kSandboxPoseFlagCrouching) != 0U);
+                const float peer_z_scale =
+                    peer_down ? 0.35F : (peer_crouch ? 0.68F : 1.0F);
+                const float peer_yaw = SanitizeFiniteOrZero(peer_pose.yaw_radians);
+                const asset::Float3IR peer_feet{
+                    .x = SanitizeFiniteOrZero(peer_pose.pos[0U]),
+                    .y = SanitizeFiniteOrZero(peer_pose.pos[1U]),
+                    .z = SanitizeFiniteOrZero(peer_pose.pos[2U]) - foot_offset,
+                };
+                const runtime::RenderMeshColorRgba8 peer_textured_tint = peer_down
+                    ? runtime::RenderMeshColorRgba8{
+                          .red = 132U, .green = 152U, .blue = 168U, .alpha = 255U}
+                    : runtime::RenderMeshColorRgba8{
+                          .red = 156U, .green = 238U, .blue = 255U, .alpha = 255U};
+                const runtime::RenderMeshColorRgba8 peer_untextured_tint = peer_down
+                    ? kSandboxNpcNeutralizedColor
+                    : runtime::RenderMeshColorRgba8{
+                          .red = 64U, .green = 224U, .blue = 248U, .alpha = 255U};
+                const asset::Matrix4x4IR peer_world =
+                    MakeIsoActorYawScaleTransform(peer_feet, peer_yaw, 1.0F, peer_z_scale);
+                if (const auto peer_clip = runtime::ComposeObjectToClip(
+                        oriented_camera, peer_world))
+                {
+                    emit_actor_gpu_parts(rt.iso_actor_gpu, *peer_clip,
+                        peer_textured_tint, peer_untextured_tint, peer_feet, peer_yaw);
+                    if (!peer_down &&
+                        presentation.player_weapon_count > 0U &&
+                        rt.iso_actor_gpu.hand_grip_transform.has_value() &&
+                        mesh_commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
+                    {
+                        const UploadedIsoWeaponGpu& peer_weapon =
+                            presentation.player_weapons[0U];
+                        if (peer_weapon.valid())
+                        {
+                            const float inv_z =
+                                (peer_z_scale > 0.1F) ? (1.0F / peer_z_scale) : 1.0F;
+                            const asset::Matrix4x4IR local_z_unscale =
+                                MakeSandboxTranslationScale({}, 1.0F, 1.0F, inv_z);
+                            const asset::Matrix4x4IR peer_weapon_world = MultiplyMat4(
+                                peer_world,
+                                MultiplyMat4(*rt.iso_actor_gpu.hand_grip_transform,
+                                    local_z_unscale));
+                            if (const auto peer_weapon_clip = runtime::ComposeObjectToClip(
+                                    oriented_camera, peer_weapon_world))
+                            {
+                                mesh_commands.push_back(runtime::RenderMeshDrawCommand{
+                                    .mesh = peer_weapon.mesh,
+                                    .object_to_clip = *peer_weapon_clip,
+                                    .color = peer_weapon.texture.valid()
+                                        ? runtime::RenderMeshColorRgba8{
+                                              196U, 244U, 255U, 255U}
+                                        : runtime::RenderMeshColorRgba8{
+                                              156U, 224U, 242U, 255U},
+                                    .raster_mode = runtime::RenderMeshRasterMode::Fill,
+                                    .texture = peer_weapon.texture,
+                                    .world_origin =
+                                        ExtractTranslationOrZero(peer_weapon_world),
+                                    .normal_yaw_radians = ExtractHorizontalYawFromMat4(
+                                        peer_weapon_world, peer_yaw),
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -17848,8 +18564,18 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         EnsureSkyDomeMesh(presentation))
     {
         const asset::Float3IR cam_eye = ExtractCameraWorldPosition(updated_camera);
+        float sky_radius = 900.0F;
+        const float m22 = updated_camera.view_to_clip.row_major[10U];
+        const float m23 = updated_camera.view_to_clip.row_major[11U];
+        if (std::isfinite(m22) && std::isfinite(m23) && m22 > 1.00001F && m23 < 0.0F)
+        {
+            const float cam_far = -m23 / (m22 - 1.0F);
+            if (std::isfinite(cam_far) && cam_far > 10.0F && cam_far < 1000.0F)
+                sky_radius = std::max(8.0F, cam_far * 0.85F);
+        }
         if (const auto sky_clip = runtime::ComposeObjectToClip(
-                oriented_camera, MakeSandboxTranslationScale(cam_eye, 260.0F, 260.0F, 260.0F)))
+                oriented_camera,
+                MakeSandboxTranslationScale(cam_eye, sky_radius, sky_radius, sky_radius)))
         {
             mesh_commands.push_back(runtime::RenderMeshDrawCommand{
                 .mesh = presentation.sky_dome_mesh,
@@ -17916,6 +18642,29 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 ++npc_shadows;
             }
         }
+        if (rt.mp_session != nullptr)
+        {
+            const auto& remote_peers = rt.mp_session->RemotePeerSnapshots();
+            const std::size_t peer_limit = std::min<std::size_t>(
+                remote_peers.size(), Sandbox3DState::kMaximumSandboxRemotePeers);
+            for (std::size_t pi = 0U; pi < peer_limit; ++pi)
+            {
+                if (mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+                    break;
+                const multiplayer_net::RemotePeerPoseSnapshot& peer = remote_peers[pi];
+                if (!peer.has_pose ||
+                    (peer.interpolated_pose.flags &
+                        multiplayer::kSandboxPoseFlagNeutralized) != 0U)
+                {
+                    continue;
+                }
+                emit_contact_shadow(asset::Float3IR{
+                    .x = SanitizeFiniteOrZero(peer.interpolated_pose.pos[0U]),
+                    .y = SanitizeFiniteOrZero(peer.interpolated_pose.pos[1U]),
+                    .z = SanitizeFiniteOrZero(peer.interpolated_pose.pos[2U]) - foot_offset,
+                });
+            }
+        }
     }
 
     auto updated_draw_list = AssignValidatedRenderMeshDrawList(
@@ -17964,7 +18713,9 @@ bool OmegaApp::CycleNonSandboxPopCameraPreset() noexcept
             const auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
             next_camera = BuildNonSandboxThirdPersonFollowCamera(
                 rt.session.character.position, rt.aim_forward, rt.player_aiming,
-                diagnostic_scene_presentation_->level_scene_bounds);
+                diagnostic_scene_presentation_->level_scene_bounds,
+                kLevelSceneAspectRatio,
+                rt.mission_world != nullptr ? &rt.mission_world->collision_bvh() : nullptr);
         }
         if (!next_camera.has_value())
         {
@@ -18214,6 +18965,13 @@ std::uint32_t OmegaApp::NonSandboxVumFogDisabledBatchCount() const noexcept
 {
     return diagnostic_scene_presentation_ != nullptr
                ? diagnostic_scene_presentation_->vum_fog_disabled_batch_count
+               : 0U;
+}
+
+std::uint32_t OmegaApp::NonSandboxVumMicroDetailBatchCount() const noexcept
+{
+    return diagnostic_scene_presentation_ != nullptr
+               ? diagnostic_scene_presentation_->vum_micro_detail_batch_count
                : 0U;
 }
 
@@ -18476,17 +19234,15 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                 {
                     world->InitializeFromPop(*pop, spatial_meshes, fallback_spawn,
                         runtime_state->session);
-                    if (world->used_pop_player_spawn())
+                    const float yaw = world->resolved_initial_yaw_radians();
+                    if (std::isfinite(yaw) &&
+                        (world->used_pop_player_spawn() || std::fabs(yaw) > 1.0e-5F))
                     {
-                        const float yaw = world->resolved_initial_yaw_radians();
-                        if (std::isfinite(yaw))
-                        {
-                            runtime_state->aim_forward = {
-                                std::sin(yaw),
-                                std::cos(yaw),
-                                0.0F,
-                            };
-                        }
+                        runtime_state->aim_forward = {
+                            std::sin(yaw),
+                            std::cos(yaw),
+                            0.0F,
+                        };
                     }
                     initialized_from_pop = true;
                 }
@@ -18614,9 +19370,17 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                         }
                     }
 
+                    content::WeaponMeshArchetype primary_curve_arch =
+                        content::WeaponMeshArchetype::Carbine;
                     if (best_primary_idx.has_value())
                     {
-                        primary_spec = curve_to_spec((*curves)[*best_primary_idx],
+                        const auto& pcurve = (*curves)[*best_primary_idx];
+                        primary_curve_arch = ResolvePrimaryWeaponArchetype(
+                            pcurve.archetype != content::WeaponMeshArchetype::Unknown
+                                ? pcurve.archetype
+                                : content::ClassifyWeaponArchetypeFromBarrelSpan(
+                                      pcurve.barrel_span));
+                        primary_spec = curve_to_spec(pcurve,
                             kTacticalPrimaryItemId, gameplay::LoadoutSlot::Primary);
                     }
                     if (best_sidearm_idx.has_value())
@@ -18629,6 +19393,20 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                         runtime_state->weapon_curves_applied =
                             world->ApplyWeaponSpecs(
                                 runtime_state->session, primary_spec, sidearm_spec);
+                        if (runtime_state->weapon_curves_applied)
+                        {
+                            if (best_primary_idx.has_value())
+                            {
+                                runtime_state->slot_weapon_archetypes[0U] = primary_curve_arch;
+                                runtime_state->slot_weapon_from_gun[0U] = true;
+                            }
+                            if (best_sidearm_idx.has_value())
+                            {
+                                runtime_state->slot_weapon_archetypes[1U] =
+                                    content::WeaponMeshArchetype::Sidearm;
+                                runtime_state->slot_weapon_from_gun[1U] = true;
+                            }
+                        }
                     }
                 }
             }
@@ -18829,6 +19607,8 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                     auto& variant = runtime_ptr->npc_actor_variants[v - 1U];
                     variant.mesh_handle = {};
                     variant.texture_handle = {};
+                    for (auto& extra_gpu : variant.extra_pose_gpus)
+                        ReleaseIsoActorGpu(host, extra_gpu);
                     ReleaseIsoActorGpu(host, variant.actor_gpu);
                 }
                 runtime_ptr->iso_actor_mesh_handle = {};
@@ -18929,6 +19709,59 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                     ++runtime_state->npc_actor_variant_count;
                     runtime_state->npc_variant_indices[npc_i] = static_cast<std::uint8_t>(slot);
                 }
+
+                // Pre-allocate bounded staggered pose slots (up to 4 total per variant,
+                // sharing variant.actor_gpu.textures with 0 extra texture slots) so squad
+                // patrol phases and combat/downed clips never march in lockstep and GPU
+                // mesh slot residency stays constant across simulation steps.
+                for (std::size_t v = 0U; v < runtime_state->npc_actor_variant_count; ++v)
+                {
+                    auto& var = runtime_state->npc_actor_variants[v];
+                    var.slot_clip_indices[0U] = var.active_clip_index;
+                    var.slot_eval_times[0U] = 0.0F;
+                    var.pose_slot_count = 1U;
+                    var.bucket_to_slot = {0U, 0U, 0U, 0U, 0U};
+                    if (!var.bundle.has_value() || !var.actor_gpu.valid() ||
+                        var.bundle->clips.empty())
+                    {
+                        continue;
+                    }
+                    std::size_t assigned_npcs = 0U;
+                    for (const std::uint8_t assigned_v : runtime_state->npc_variant_indices)
+                    {
+                        if (assigned_v == v)
+                            ++assigned_npcs;
+                    }
+                    const std::size_t desired_slots = std::clamp<std::size_t>(
+                        assigned_npcs, 1U,
+                        1U + DiagnosticScenePresentation::NonSandboxTacticalRuntime::
+                                 IsoNpcModelVariant::kMaxExtraPoseSlots);
+                    const asset::CookedAnimationClipIR& init_clip =
+                        var.bundle->clips[var.active_clip_index];
+                    const float init_period =
+                        (std::isfinite(init_clip.duration_seconds) &&
+                         init_clip.duration_seconds > 1.0e-3F)
+                            ? init_clip.duration_seconds
+                            : 1.30F;
+                    for (std::size_t s = 1U; s < desired_slots; ++s)
+                    {
+                        const float init_time = (s == 1U)
+                            ? (0.5F * init_period)
+                            : ((s == 2U) ? (0.25F * init_period) : (0.75F * init_period));
+                        if (!ReuploadIsoActorMeshesTransactional(
+                                *host_, var.extra_pose_gpus[s - 1U], *var.bundle,
+                                &init_clip, init_time, kIsoActorNativeHeight, nullptr,
+                                var.actor_gpu.textures))
+                        {
+                            break;
+                        }
+                        var.slot_clip_indices[s] = var.active_clip_index;
+                        var.slot_eval_times[s] = init_time;
+                        var.pose_slot_count = s + 1U;
+                    }
+                    if (var.pose_slot_count >= 2U)
+                        var.bucket_to_slot[1U] = 1U;
+                }
             }
         }
 
@@ -18972,7 +19805,8 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
             const auto& rt = *presentation.tactical_runtime;
             if (const auto follow_camera = BuildNonSandboxThirdPersonFollowCamera(
                     rt.session.character.position, rt.aim_forward, rt.player_aiming,
-                    presentation.level_scene_bounds))
+                    presentation.level_scene_bounds, kLevelSceneAspectRatio,
+                    rt.mission_world != nullptr ? &rt.mission_world->collision_bvh() : nullptr))
             {
                 presentation.camera = *follow_camera;
             }
@@ -19324,6 +20158,11 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
                 append_unique(*secondary);
         }
         constexpr std::array kExtraBindings{
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_3),
+                .action = kSandboxSelectGadgetAction,
+            },
             runtime::InputBinding{
                 .device = runtime::InputDevice::Keyboard,
                 .code = static_cast<std::uint16_t>(SDL_SCANCODE_F),
@@ -21814,9 +22653,11 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         resolved_clipped = false;
         world_to_view = SandboxFreeFlyViewMatrix(sandbox.free_fly_pose);
     }
+    const float sandbox_min_far_plane =
+        sandbox.HasMountedGeometry() ? std::max(sandbox.far_plane, 1500.0F) : sandbox.far_plane;
     const auto view_to_clip = runtime::PerspectiveProjection(
         sandbox.fov_radians, sandbox.aspect_ratio, sandbox.near_plane,
-        sandbox.camera_geometry.FarPlane(resolved_eye, sandbox.far_plane));
+        sandbox.camera_geometry.FarPlane(resolved_eye, sandbox_min_far_plane));
     if (!view_to_clip || !world_to_view)
     {
         return std::unexpected(
@@ -22272,7 +23113,9 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         for (std::size_t p = 0U; p < Sandbox3DState::kMaximumSandboxRemotePeers; ++p)
         {
             const bool peer_renderable =
-                (p < sandbox.mp_remote_peer_count) && sandbox.mp_remote_peers[p].has_pose;
+                !sandbox.iso_player_gpu.valid() &&
+                (p < sandbox.mp_remote_peer_count) &&
+                sandbox.mp_remote_peers[p].has_pose;
             if (!peer_renderable)
             {
                 if (sandbox.mp_remote_peer_mesh_handles[p].valid())
@@ -22320,11 +23163,15 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             auto peer_shaded = BuildShadedHumanoidGeometry(*peer_frame, peer_band, sandbox.humanoid_actor);
             if (!peer_shaded)
                 continue;
+            const std::vector<asset::Float3IR> peer_smooth_normals =
+                ComputePositionWeldedSmoothNormals(
+                    peer_shaded->positions, peer_shaded->indices);
             auto uploaded_peer = host_->UploadRenderMesh(runtime::RenderMeshUploadView{
                 .positions = peer_shaded->positions,
                 .triangle_indices = peer_shaded->indices,
                 .uvs = peer_shaded->uvs,
-            });
+                .normals = std::span<const asset::Float3IR>{peer_smooth_normals},
+            }, TexturedMeshLighting::Directional);
             if (!uploaded_peer)
                 continue;
             const runtime::RenderMeshHandle prior = sandbox.mp_remote_peer_mesh_handles[p];
@@ -22396,16 +23243,16 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             sandbox.iso_player_gpu.hand_grip_transform.has_value() &&
             commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
         {
-            const std::size_t slot_idx =
-                static_cast<std::size_t>(sandbox.loadout.active_slot) %
-                diagnostic_scene_presentation_->player_weapon_count;
-            const UploadedIsoWeaponGpu& weapon =
-                diagnostic_scene_presentation_->player_weapons[slot_idx];
-            if (weapon.valid())
+            const HeldWeaponDrawBinding held = ResolveActiveHeldWeaponBinding(
+                diagnostic_scene_presentation_->player_weapons,
+                diagnostic_scene_presentation_->player_weapon_count,
+                sandbox.loadout.active_slot);
+            if (held.weapon != nullptr && held.weapon->valid())
             {
                 const float inv_sb = 1.0F / kSandboxHumanoidScale;
-                const asset::Matrix4x4IR local_scale = MakeSandboxTranslationScale(
-                    {}, inv_sb, inv_sb, inv_sb);
+                const asset::Matrix4x4IR local_scale = MultiplyMat4(
+                    MakeSandboxTranslationScale({}, inv_sb, inv_sb, inv_sb),
+                    held.local_slot_transform);
                 const asset::Matrix4x4IR weapon_world = MultiplyMat4(
                     player_world,
                     MultiplyMat4(*sandbox.iso_player_gpu.hand_grip_transform, local_scale));
@@ -22413,13 +23260,13 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                         next_camera, weapon_world))
                 {
                     commands.push_back(runtime::RenderMeshDrawCommand{
-                        .mesh = weapon.mesh,
+                        .mesh = held.weapon->mesh,
                         .object_to_clip = *weapon_clip,
-                        .color = weapon.texture.valid()
+                        .color = held.weapon->texture.valid()
                             ? runtime::RenderMeshColorRgba8{255U, 255U, 255U, 255U}
                             : runtime::RenderMeshColorRgba8{180U, 196U, 212U, 255U},
                         .raster_mode = runtime::RenderMeshRasterMode::Fill,
-                        .texture = weapon.texture,
+                        .texture = held.weapon->texture,
                         .world_origin = ExtractTranslationOrZero(weapon_world),
                         .normal_yaw_radians =
                             ExtractHorizontalYawFromMat4(weapon_world, sandbox.player_yaw),
@@ -22550,7 +23397,9 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
     {
         if (commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
             break;
-        if (!sandbox.mp_remote_peers[p].has_pose ||
+        if (!sandbox.mp_remote_peers[p].has_pose)
+            continue;
+        if (!sandbox.iso_player_gpu.valid() &&
             !sandbox.mp_remote_peer_mesh_handles[p].valid())
         {
             continue;
@@ -22559,27 +23408,87 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             sandbox.mp_remote_peers[p].interpolated_pose;
         const bool peer_down =
             (peer_pose.flags & multiplayer::kSandboxPoseFlagNeutralized) != 0U;
+        const bool peer_crouch =
+            !peer_down &&
+            ((peer_pose.flags & multiplayer::kSandboxPoseFlagCrouching) != 0U);
         const float peer_z_scale = peer_down
             ? (kSandboxHumanoidScale * 0.35F)
-            : kSandboxHumanoidScale;
+            : (peer_crouch ? (kSandboxHumanoidScale * 0.68F) : kSandboxHumanoidScale);
+        const float peer_yaw = SanitizeFiniteOrZero(peer_pose.yaw_radians);
         const asset::Float3IR peer_feet{
             .x = SanitizeFiniteOrZero(peer_pose.pos[0U]),
             .y = SanitizeFiniteOrZero(peer_pose.pos[1U]),
             .z = SanitizeFiniteOrZero(peer_pose.pos[2U]) - sandbox.player_params.radius,
         };
-        const auto peer_clip = runtime::ComposeObjectToClip(next_camera,
-            MakeSandboxYawScaleTransform(
-                peer_feet, SanitizeFiniteOrZero(peer_pose.yaw_radians),
-                kSandboxHumanoidScale, peer_z_scale));
-        if (!peer_clip)
-            continue;
-        commands.push_back(runtime::RenderMeshDrawCommand{
-            .mesh = sandbox.mp_remote_peer_mesh_handles[p],
-            .object_to_clip = *peer_clip,
-            .color = peer_down ? kSandboxNpcNeutralizedColor : kSandboxRemotePeerMeshColor,
-            .raster_mode = runtime::RenderMeshRasterMode::Fill,
-            .texture = sandbox.hud_texture_handle,
-        });
+        if (sandbox.iso_player_gpu.valid())
+        {
+            const asset::Matrix4x4IR peer_world = MakeIsoActorYawScaleTransform(
+                peer_feet, peer_yaw, kSandboxHumanoidScale, peer_z_scale);
+            const auto peer_clip = runtime::ComposeObjectToClip(next_camera, peer_world);
+            if (!peer_clip)
+                continue;
+            const runtime::RenderMeshColorRgba8 peer_textured_tint = peer_down
+                ? runtime::RenderMeshColorRgba8{
+                      .red = 132U, .green = 152U, .blue = 168U, .alpha = 255U}
+                : runtime::RenderMeshColorRgba8{
+                      .red = 156U, .green = 238U, .blue = 255U, .alpha = 255U};
+            const runtime::RenderMeshColorRgba8 peer_untextured_tint =
+                peer_down ? kSandboxNpcNeutralizedColor : kSandboxRemotePeerMeshColor;
+            emit_sandbox_iso_parts(sandbox.iso_player_gpu, *peer_clip,
+                peer_textured_tint, peer_untextured_tint, peer_feet, peer_yaw);
+            if (!peer_down &&
+                diagnostic_scene_presentation_->player_weapon_count > 0U &&
+                sandbox.iso_player_gpu.hand_grip_transform.has_value() &&
+                commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
+            {
+                const UploadedIsoWeaponGpu& weapon =
+                    diagnostic_scene_presentation_->player_weapons[0U];
+                if (weapon.valid())
+                {
+                    const float inv_xy = 1.0F / kSandboxHumanoidScale;
+                    const float inv_z = (peer_z_scale > 0.1F) ? (1.0F / peer_z_scale) : inv_xy;
+                    const asset::Matrix4x4IR local_scale = MakeSandboxTranslationScale(
+                        {}, inv_xy, inv_xy, inv_z);
+                    const asset::Matrix4x4IR weapon_world = MultiplyMat4(
+                        peer_world,
+                        MultiplyMat4(*sandbox.iso_player_gpu.hand_grip_transform, local_scale));
+                    if (const auto weapon_clip =
+                            runtime::ComposeObjectToClip(next_camera, weapon_world))
+                    {
+                        commands.push_back(runtime::RenderMeshDrawCommand{
+                            .mesh = weapon.mesh,
+                            .object_to_clip = *weapon_clip,
+                            .color = weapon.texture.valid()
+                                ? runtime::RenderMeshColorRgba8{196U, 244U, 255U, 255U}
+                                : runtime::RenderMeshColorRgba8{156U, 224U, 242U, 255U},
+                            .raster_mode = runtime::RenderMeshRasterMode::Fill,
+                            .texture = weapon.texture,
+                            .world_origin = ExtractTranslationOrZero(weapon_world),
+                            .normal_yaw_radians =
+                                ExtractHorizontalYawFromMat4(weapon_world, peer_yaw),
+                        });
+                    }
+                }
+            }
+        }
+        else
+        {
+            const auto peer_clip = runtime::ComposeObjectToClip(next_camera,
+                MakeSandboxYawScaleTransform(
+                    peer_feet, peer_yaw, kSandboxHumanoidScale, peer_z_scale));
+            if (!peer_clip)
+                continue;
+            commands.push_back(runtime::RenderMeshDrawCommand{
+                .mesh = sandbox.mp_remote_peer_mesh_handles[p],
+                .object_to_clip = *peer_clip,
+                .color = peer_down ? kSandboxNpcNeutralizedColor : kSandboxRemotePeerMeshColor,
+                .raster_mode = runtime::RenderMeshRasterMode::Fill,
+                .texture = sandbox.hud_texture_handle,
+                .world_origin = SanitizeFloat3OrZero(peer_feet),
+                .normal_yaw_radians = multiplayer::WrapSandboxYawRadians(
+                    peer_yaw + 3.14159265358979323846F),
+            });
+        }
     }
 
     if (!sandbox.HasMountedGeometry())
@@ -22690,8 +23599,18 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         EnsureSkyDomeMesh(*diagnostic_scene_presentation_))
     {
         const asset::Float3IR cam_eye = ExtractCameraWorldPosition(next_camera);
+        float sky_radius = 900.0F;
+        const float m22 = next_camera.view_to_clip.row_major[10U];
+        const float m23 = next_camera.view_to_clip.row_major[11U];
+        if (std::isfinite(m22) && std::isfinite(m23) && m22 > 1.00001F && m23 < 0.0F)
+        {
+            const float cam_far = -m23 / (m22 - 1.0F);
+            if (std::isfinite(cam_far) && cam_far > 10.0F && cam_far < 1000.0F)
+                sky_radius = std::max(8.0F, cam_far * 0.85F);
+        }
         if (const auto sky_clip = runtime::ComposeObjectToClip(
-                next_camera, MakeSandboxTranslationScale(cam_eye, 260.0F, 260.0F, 260.0F)))
+                next_camera,
+                MakeSandboxTranslationScale(cam_eye, sky_radius, sky_radius, sky_radius)))
         {
             commands.push_back(runtime::RenderMeshDrawCommand{
                 .mesh = diagnostic_scene_presentation_->sky_dome_mesh,
@@ -22742,6 +23661,24 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 .x = npc.character.position.x,
                 .y = npc.character.position.y,
                 .z = npc.character.position.z - sandbox.player_params.radius,
+            });
+        }
+        for (std::size_t p = 0U; p < sandbox.mp_remote_peer_count &&
+                                 p < Sandbox3DState::kMaximumSandboxRemotePeers;
+             ++p)
+        {
+            if (commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+                break;
+            if (!sandbox.mp_remote_peers[p].has_pose)
+                continue;
+            const multiplayer::SandboxActorPoseFrame& peer_pose =
+                sandbox.mp_remote_peers[p].interpolated_pose;
+            if ((peer_pose.flags & multiplayer::kSandboxPoseFlagNeutralized) != 0U)
+                continue;
+            emit_contact_shadow(asset::Float3IR{
+                .x = SanitizeFiniteOrZero(peer_pose.pos[0U]),
+                .y = SanitizeFiniteOrZero(peer_pose.pos[1U]),
+                .z = SanitizeFiniteOrZero(peer_pose.pos[2U]) - sandbox.player_params.radius,
             });
         }
     }
@@ -27039,18 +27976,29 @@ bool OmegaApp::EnsureSkyDomeMesh(DiagnosticScenePresentation& presentation) noex
         return false;
     try
     {
-        // Build a lightweight 12x4 pure upper hemisphere (z >= 0) tinted smoothly
-        // within moody atmospheric bounds from ENV: fog horizon up to SKY: zenith.
-        // Uses a 1x1 white RGBA8 texture + VertexOnly so the textured pipeline binds
-        // vertex_colors (slot 3) cleanly instead of falling back to flat-white fill.
+        // Build a lightweight 12x5 atmospheric dome (including a -39 deg lower horizon
+        // skirt ring so elevated bridges/decks never expose a sharp clear-color seam)
+        // calibrated dynamically from moody night/twilight up to luminous daylight
+        // based on .POP ENV: fog_color luminance and SKY: clear tint.
         constexpr std::size_t kSectors = 12U;
-        constexpr std::size_t kRings = 4U;
+        constexpr std::size_t kUpperRings = 4U;
+        constexpr std::size_t kTotalQuadBands = kUpperRings + 1U; // 1 lower skirt + 4 upper bands
         constexpr float kPi = 3.14159265358979323846F;
-        const asset::Float3IR fog_col = presentation.scene_atmosphere.fog_color;
+        const asset::Float3IR raw_fog = presentation.scene_atmosphere.fog_color;
+        const asset::Float3IR fog_col{
+            .x = std::isfinite(raw_fog.x) ? std::clamp(raw_fog.x, 0.0F, 1.0F) : 0.05F,
+            .y = std::isfinite(raw_fog.y) ? std::clamp(raw_fog.y, 0.0F, 1.0F) : 0.07F,
+            .z = std::isfinite(raw_fog.z) ? std::clamp(raw_fog.z, 0.0F, 1.0F) : 0.11F,
+        };
+        const float fog_luma =
+            0.2126F * fog_col.x + 0.7152F * fog_col.y + 0.0722F * fog_col.z;
+        const float daylight_t = std::clamp((fog_luma - 0.18F) / 0.38F, 0.0F, 1.0F);
+        const float horizon_cap = 0.22F + 0.70F * daylight_t;
+        const float horizon_gain = 0.85F + 0.13F * daylight_t;
         const asset::Float3IR horizon{
-            .x = std::clamp(fog_col.x * 0.85F, 0.03F, 0.22F),
-            .y = std::clamp(fog_col.y * 0.85F, 0.03F, 0.22F),
-            .z = std::clamp(fog_col.z * 0.85F, 0.03F, 0.22F),
+            .x = std::clamp(fog_col.x * horizon_gain, 0.03F, horizon_cap),
+            .y = std::clamp(fog_col.y * horizon_gain, 0.03F, horizon_cap),
+            .z = std::clamp(fog_col.z * horizon_gain, 0.03F, horizon_cap),
         };
         asset::Float3IR sky_tint = fog_col;
         if (presentation.scene_clear_color.has_value())
@@ -27062,26 +28010,41 @@ bool OmegaApp::EnsureSkyDomeMesh(DiagnosticScenePresentation& presentation) noex
                 .z = static_cast<float>(cc.blue) / 255.0F,
             };
         }
-        const asset::Float3IR zenith{
+        const asset::Float3IR night_zenith{
             .x = std::clamp(sky_tint.x * 0.35F + 0.02F, 0.02F, 0.18F),
             .y = std::clamp(sky_tint.y * 0.35F + 0.04F, 0.02F, 0.18F),
             .z = std::clamp(sky_tint.z * 0.35F + 0.08F, 0.02F, 0.18F),
+        };
+        const asset::Float3IR day_zenith{
+            .x = std::clamp(horizon.x * 0.66F + sky_tint.x * 0.10F, 0.08F, 0.74F),
+            .y = std::clamp(horizon.y * 0.78F + sky_tint.y * 0.12F + 0.03F, 0.10F, 0.82F),
+            .z = std::clamp(
+                std::max(horizon.z * 0.88F + sky_tint.z * 0.14F, fog_luma * 0.76F) + 0.08F,
+                0.14F, 0.92F),
+        };
+        const asset::Float3IR zenith{
+            .x = night_zenith.x + (day_zenith.x - night_zenith.x) * daylight_t,
+            .y = night_zenith.y + (day_zenith.y - night_zenith.y) * daylight_t,
+            .z = night_zenith.z + (day_zenith.z - night_zenith.z) * daylight_t,
         };
 
         std::vector<asset::Float3IR> positions;
         std::vector<std::array<float, 2U>> uvs;
         std::vector<asset::Float3IR> colors;
         std::vector<std::uint32_t> indices;
-        const std::size_t total_verts = (kRings + 1U) * kSectors + 1U;
+        const std::size_t total_verts = (kTotalQuadBands + 1U) * kSectors + 1U;
         positions.reserve(total_verts);
         uvs.reserve(total_verts);
         colors.reserve(total_verts);
-        indices.reserve(kRings * kSectors * 6U + kSectors * 3U);
+        indices.reserve(kTotalQuadBands * kSectors * 6U + kSectors * 3U);
 
-        for (std::size_t r = 0U; r <= kRings; ++r)
+        // Ring 0: lower horizon skirt (-0.22 * pi), Ring 1..5: elev 0 .. 0.49 * pi.
+        for (std::size_t band = 0U; band <= kTotalQuadBands; ++band)
         {
-            const float t = static_cast<float>(r) / static_cast<float>(kRings);
-            const float elev = t * (0.49F * kPi);
+            const float t = (band == 0U)
+                ? 0.0F
+                : (static_cast<float>(band - 1U) / static_cast<float>(kUpperRings));
+            const float elev = (band == 0U) ? (-0.22F * kPi) : (t * (0.49F * kPi));
             const float cos_e = std::cos(elev);
             const float sin_e = std::sin(elev);
             const asset::Float3IR ring_col{
@@ -27106,7 +28069,7 @@ bool OmegaApp::EnsureSkyDomeMesh(DiagnosticScenePresentation& presentation) noex
         uvs.push_back({0.5F, 0.5F});
         colors.push_back(zenith);
 
-        for (std::size_t r = 0U; r < kRings; ++r)
+        for (std::size_t r = 0U; r < kTotalQuadBands; ++r)
         {
             for (std::size_t s = 0U; s < kSectors; ++s)
             {
@@ -27123,7 +28086,7 @@ bool OmegaApp::EnsureSkyDomeMesh(DiagnosticScenePresentation& presentation) noex
                 indices.push_back(d);
             }
         }
-        const std::uint32_t top_ring = static_cast<std::uint32_t>(kRings * kSectors);
+        const std::uint32_t top_ring = static_cast<std::uint32_t>(kTotalQuadBands * kSectors);
         for (std::size_t s = 0U; s < kSectors; ++s)
         {
             const std::uint32_t a = top_ring + static_cast<std::uint32_t>(s);
@@ -27431,6 +28394,7 @@ void OmegaApp::LoadPlayerWeaponsForPresentation(
                             .mesh = *uploaded_mesh,
                             .texture = tex_handle,
                             .procedural = false,
+                            .archetype = wm.archetype,
                         };
                 }
             }
@@ -27449,7 +28413,32 @@ void OmegaApp::LoadPlayerWeaponsForPresentation(
                         .mesh = *uploaded,
                         .texture = {},
                         .procedural = true,
+                        .archetype = content::WeaponMeshArchetype::Carbine,
                     };
+            }
+        }
+
+        if (presentation.tactical_runtime != nullptr)
+        {
+            auto& rt = *presentation.tactical_runtime;
+            if (!rt.slot_weapon_from_gun[0U] && presentation.player_weapon_count >= 1U &&
+                presentation.player_weapons[0U].archetype !=
+                    content::WeaponMeshArchetype::Unknown)
+            {
+                rt.slot_weapon_archetypes[0U] =
+                    ResolvePrimaryWeaponArchetype(presentation.player_weapons[0U].archetype);
+            }
+            if (!rt.slot_weapon_from_gun[1U] && presentation.player_weapon_count >= 2U &&
+                presentation.player_weapons[1U].archetype !=
+                    content::WeaponMeshArchetype::Unknown)
+            {
+                rt.slot_weapon_archetypes[1U] = presentation.player_weapons[1U].archetype;
+            }
+            if (presentation.player_weapon_count >= 3U &&
+                presentation.player_weapons[2U].archetype !=
+                    content::WeaponMeshArchetype::Unknown)
+            {
+                rt.slot_weapon_archetypes[2U] = presentation.player_weapons[2U].archetype;
             }
         }
     }
@@ -28452,7 +29441,8 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
         return false;
     }
     const IpcaPreviewViewMode mode = telemetry_and_panel_state_->ipca_preview_mode;
-    if (mode == IpcaPreviewViewMode::None || mode == IpcaPreviewViewMode::Debrief)
+    if (mode == IpcaPreviewViewMode::None || mode == IpcaPreviewViewMode::Debrief ||
+        mode == IpcaPreviewViewMode::Pause)
     {
         ReleaseIpcaPreviewPanel();
         return false;
@@ -28935,6 +29925,121 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             presentation_mode_ == runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
             content_ != nullptr && content_->game_data.has_value() &&
             !mp_host_port_.has_value() && !mp_join_target_.has_value();
+
+        PcPauseMissionDossier dossier{};
+        if (textured_level_scene_active() &&
+            diagnostic_scene_presentation_->tactical_runtime != nullptr)
+        {
+            const auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
+            dossier.available = true;
+            dossier.stage_index = 1U;
+            dossier.stage_total = 1U;
+            const float hp_clamped = std::isfinite(rt.session.health.hitpoints)
+                ? std::clamp(rt.session.health.hitpoints, 0.0F, 100.0F)
+                : 0.0F;
+            dossier.health_percent = static_cast<std::uint32_t>(hp_clamped + 0.5F);
+            dossier.elapsed_ms = rt.session.mission_elapsed_ms;
+            dossier.shots_fired = rt.session.shots_fired;
+            if (rt.mission_world != nullptr)
+            {
+                dossier.shots_hit = rt.mission_world->shots_hit();
+                dossier.npcs_neutralized = std::max<std::uint32_t>(
+                    rt.mission_world->npcs_neutralized(),
+                    rt.mission_world->defeated_npc_count());
+                const std::size_t raw_total = rt.mission_world->total_objective_count();
+                const std::size_t raw_done = rt.mission_world->completed_objective_count();
+                const std::uint8_t st_total = static_cast<std::uint8_t>(
+                    std::clamp<std::size_t>(raw_total > 0U ? raw_total : 1U, 1U, 255U));
+                dossier.stage_total = st_total;
+                dossier.stage_index = static_cast<std::uint8_t>(
+                    std::clamp<std::size_t>(raw_done + 1U, 1U, st_total));
+                dossier.stage_label.assign(rt.mission_world->active_objective_stage_label());
+                dossier.objectives_completed = static_cast<std::uint32_t>(raw_done);
+                dossier.objectives_total = static_cast<std::uint32_t>(raw_total);
+                dossier.bonus_completed = static_cast<std::uint32_t>(
+                    rt.mission_world->completed_bonus_objective_count());
+                dossier.bonus_total =
+                    static_cast<std::uint32_t>(rt.mission_world->total_bonus_objective_count());
+                dossier.armor_percent = rt.mission_world->player_armor_percent();
+                dossier.npcs_total =
+                    static_cast<std::uint32_t>(rt.mission_world->npcs().size());
+                std::uint32_t world_downed = 0U;
+                for (const MissionNpcEntry& n : rt.mission_world->npcs())
+                {
+                    if (!n.health.alive)
+                        ++world_downed;
+                }
+                dossier.npcs_neutralized = std::max(dossier.npcs_neutralized, world_downed);
+            }
+            std::uint32_t slot_idx = 0U;
+            switch (rt.session.loadout.active_slot)
+            {
+            case gameplay::LoadoutSlot::Primary:
+                slot_idx = 0U;
+                dossier.active_slot_label = "PRIMARY";
+                break;
+            case gameplay::LoadoutSlot::Sidearm:
+                slot_idx = 1U;
+                dossier.active_slot_label = "SIDEARM";
+                break;
+            case gameplay::LoadoutSlot::Gadget:
+            case gameplay::LoadoutSlot::Consumable:
+            default:
+                slot_idx = 2U;
+                dossier.active_slot_label = "GADGET";
+                break;
+            }
+            dossier.weapon_class_label.assign(
+                WeaponArchetypeClassLabel(rt.slot_weapon_archetypes[slot_idx], slot_idx));
+            dossier.weapon_curve_from_gun = rt.slot_weapon_from_gun[slot_idx];
+            if (const auto item = gameplay::GetActiveItem(rt.session.loadout))
+            {
+                if (item->spec.magazine_capacity == 0U && item->spec.max_uses > 0U)
+                {
+                    dossier.ammo_in_magazine = item->uses_remaining;
+                    dossier.ammo_reserve = item->spec.max_uses;
+                    dossier.weapon_rpm = 0U;
+                }
+                else
+                {
+                    dossier.ammo_in_magazine = item->magazine_ammo;
+                    dossier.ammo_reserve = item->reserve_ammo;
+                    if (std::isfinite(item->spec.fire_interval_seconds) &&
+                        item->spec.fire_interval_seconds > 1.0e-3F)
+                    {
+                        const long rounded_rpm = std::lround(
+                            60.0 / static_cast<double>(item->spec.fire_interval_seconds));
+                        dossier.weapon_rpm = static_cast<std::uint32_t>(
+                            std::clamp(rounded_rpm, 1L, 9999L));
+                    }
+                    else
+                    {
+                        dossier.weapon_rpm = (slot_idx == 0U) ? 600U : 300U;
+                    }
+                }
+                const float dmg = std::isfinite(item->spec.base_damage)
+                    ? std::clamp(item->spec.base_damage, 0.0F, 9999.0F)
+                    : 0.0F;
+                dossier.weapon_damage = static_cast<std::uint32_t>(dmg + 0.5F);
+                const float rng = std::isfinite(item->spec.effective_range)
+                    ? std::clamp(item->spec.effective_range, 0.0F, 9999.0F)
+                    : 0.0F;
+                dossier.weapon_range_m = static_cast<std::uint32_t>(rng + 0.5F);
+            }
+            const std::uint32_t packed_variant =
+                NormalizePackedAgentVariant(active_agent_variant_index_);
+            dossier.agent_body_variant = content::UnpackAgentBodyVariant(packed_variant) + 1U;
+            dossier.agent_head_variant = content::UnpackAgentHeadVariant(packed_variant) + 1U;
+            dossier.agent_variant_count = content::kMaxAgentBodyVariants;
+            const std::size_t live_peers =
+                (rt.mp_session != nullptr && rt.mp_session->IsRunning())
+                    ? rt.mp_session->RemotePeerSnapshots().size()
+                    : rt.mp_remote_peer_count;
+            dossier.coop_peer_count =
+                static_cast<std::uint32_t>(std::min<std::size_t>(live_peers, 99U));
+            dossier.coop_is_host = rt.mp_is_host;
+        }
+
         const PcPauseMenuViewData view_data{
             .mode = static_cast<PcPauseMenuMode>(panel.mode),
             .selected_main_index = panel.selected_main_index,
@@ -28947,6 +30052,7 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             .movies_available = movies_avail,
             .high_contrast = accessibility_settings_.high_contrast_hud,
             .missions = view_missions,
+            .dossier = std::move(dossier),
         };
         RasterizePcPauseMenuRgba8(
             std::span<std::uint8_t>{panel.pixels},
@@ -29260,10 +30366,21 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             data.health_percent = static_cast<std::uint32_t>(hp_clamped + 0.5F);
             data.aiming = rt.player_aiming;
             slot_to_index_and_label(rt.session.loadout.active_slot, data.weapon_slot, data.weapon_label);
+            data.weapon_silhouette = WeaponArchetypeToHudSilhouette(
+                rt.slot_weapon_archetypes[std::min<std::size_t>(data.weapon_slot, 2U)],
+                data.weapon_slot);
             if (const auto item = gameplay::GetActiveItem(rt.session.loadout))
             {
-                data.ammo_in_mag = item->magazine_ammo;
-                data.ammo_reserve = item->reserve_ammo;
+                if (item->spec.magazine_capacity == 0U && item->spec.max_uses > 0U)
+                {
+                    data.ammo_in_mag = item->uses_remaining;
+                    data.ammo_reserve = item->spec.max_uses;
+                }
+                else
+                {
+                    data.ammo_in_mag = item->magazine_ammo;
+                    data.ammo_reserve = item->reserve_ammo;
+                }
             }
             const float aim_len = std::hypot(rt.aim_forward[0U], rt.aim_forward[1U]);
             const float sin_y = (std::isfinite(aim_len) && aim_len > 1.0e-4F)
@@ -29330,10 +30447,26 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     }
                 }
 
-                // Populate up to 16 rotating tactical radar blips (live NPCs then pickups).
+                // Populate up to 16 rotating tactical radar blips (live NPCs, pickups,
+                // plus reserved headroom for allied co-op squadmates).
+                std::size_t active_coop_blips = 0U;
+                if (rt.mp_session != nullptr)
+                {
+                    for (const auto& peer : rt.mp_session->RemotePeerSnapshots())
+                    {
+                        if (peer.has_pose &&
+                            active_coop_blips < Sandbox3DState::kMaximumSandboxRemotePeers)
+                        {
+                            ++active_coop_blips;
+                        }
+                    }
+                }
+                const std::size_t world_blip_cap =
+                    data.radar_blips.size() -
+                    std::min<std::size_t>(active_coop_blips, data.radar_blips.size());
                 for (const MissionNpcEntry& n : rt.mission_world->npcs())
                 {
-                    if (data.radar_blip_count >= data.radar_blips.size())
+                    if (data.radar_blip_count >= world_blip_cap)
                         break;
                     if (!n.health.alive)
                         continue;
@@ -29359,7 +30492,7 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                 }
                 for (const MissionPickupState& p : rt.mission_world->pickups())
                 {
-                    if (data.radar_blip_count >= data.radar_blips.size())
+                    if (data.radar_blip_count >= world_blip_cap)
                         break;
                     if (p.collected)
                         continue;
@@ -29405,6 +30538,30 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     }
                 }
             }
+            if (rt.mp_session != nullptr)
+            {
+                const auto& peers = rt.mp_session->RemotePeerSnapshots();
+                const std::size_t peer_limit = std::min<std::size_t>(
+                    peers.size(), Sandbox3DState::kMaximumSandboxRemotePeers);
+                for (std::size_t pi = 0U; pi < peer_limit; ++pi)
+                {
+                    if (data.radar_blip_count >= data.radar_blips.size())
+                        break;
+                    if (!peers[pi].has_pose)
+                        continue;
+                    const float dx =
+                        SanitizeFiniteOrZero(peers[pi].interpolated_pose.pos[0U]) - px;
+                    const float dy =
+                        SanitizeFiniteOrZero(peers[pi].interpolated_pose.pos[1U]) - py;
+                    if (!std::isfinite(dx) || !std::isfinite(dy))
+                        continue;
+                    data.radar_blips[data.radar_blip_count++] = EnhancedHudRadarBlip{
+                        .right_meters = dx * cos_y - dy * sin_y,
+                        .forward_meters = dx * sin_y + dy * cos_y,
+                        .kind = 4U,
+                    };
+                }
+            }
         }
         else
         {
@@ -29417,10 +30574,24 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             data.health_percent = static_cast<std::uint32_t>(hp_clamped + 0.5F);
             data.armor_percent = 100U;
             slot_to_index_and_label(sb.loadout.active_slot, data.weapon_slot, data.weapon_label);
+            const content::WeaponMeshArchetype sb_arch =
+                (data.weapon_slot < diagnostic_scene_presentation_->player_weapon_count)
+                    ? diagnostic_scene_presentation_->player_weapons[data.weapon_slot].archetype
+                    : content::WeaponMeshArchetype::Unknown;
+            data.weapon_silhouette =
+                WeaponArchetypeToHudSilhouette(sb_arch, data.weapon_slot);
             if (const auto item = gameplay::GetActiveItem(sb.loadout))
             {
-                data.ammo_in_mag = item->magazine_ammo;
-                data.ammo_reserve = item->reserve_ammo;
+                if (item->spec.magazine_capacity == 0U && item->spec.max_uses > 0U)
+                {
+                    data.ammo_in_mag = item->uses_remaining;
+                    data.ammo_reserve = item->spec.max_uses;
+                }
+                else
+                {
+                    data.ammo_in_mag = item->magazine_ammo;
+                    data.ammo_reserve = item->reserve_ammo;
+                }
             }
             data.in_cover = sb.player_in_cover;
             data.aiming = sb.player_aiming;
@@ -29429,6 +30600,17 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             const float cos_y = fwd.y;
             const float px = sb.player_state.position.x;
             const float py = sb.player_state.position.y;
+            std::size_t sb_coop_blips = 0U;
+            for (std::size_t p = 0U; p < sb.mp_remote_peer_count &&
+                                     p < Sandbox3DState::kMaximumSandboxRemotePeers;
+                 ++p)
+            {
+                if (sb.mp_remote_peers[p].has_pose)
+                    ++sb_coop_blips;
+            }
+            const std::size_t sb_npc_blip_cap =
+                data.radar_blips.size() -
+                std::min<std::size_t>(sb_coop_blips, data.radar_blips.size());
             std::optional<std::size_t> best_lock_idx;
             float best_lock_dist_sq = 45.0F * 45.0F;
             for (std::uint32_t i = 0U; i < sb.npc_count; ++i)
@@ -29453,7 +30635,7 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                 {
                     const float right_m = dx * cos_y - dy * sin_y;
                     const float fwd_m = dx * sin_y + dy * cos_y;
-                    if (data.radar_blip_count < data.radar_blips.size())
+                    if (data.radar_blip_count < sb_npc_blip_cap)
                     {
                         data.radar_blips[data.radar_blip_count++] = EnhancedHudRadarBlip{
                             .right_meters = right_m,
@@ -29468,6 +30650,26 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                         best_lock_idx = i;
                     }
                 }
+            }
+            for (std::size_t p = 0U; p < sb.mp_remote_peer_count &&
+                                     p < Sandbox3DState::kMaximumSandboxRemotePeers;
+                 ++p)
+            {
+                if (data.radar_blip_count >= data.radar_blips.size())
+                    break;
+                if (!sb.mp_remote_peers[p].has_pose)
+                    continue;
+                const float dx =
+                    SanitizeFiniteOrZero(sb.mp_remote_peers[p].interpolated_pose.pos[0U]) - px;
+                const float dy =
+                    SanitizeFiniteOrZero(sb.mp_remote_peers[p].interpolated_pose.pos[1U]) - py;
+                if (!std::isfinite(dx) || !std::isfinite(dy))
+                    continue;
+                data.radar_blips[data.radar_blip_count++] = EnhancedHudRadarBlip{
+                    .right_meters = dx * cos_y - dy * sin_y,
+                    .forward_meters = dx * sin_y + dy * cos_y,
+                    .kind = 4U,
+                };
             }
             data.danger_level = (data.awareness_level == 2U)
                 ? 0.85F
@@ -29521,6 +30723,7 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
         mix(data.ammo_in_mag);
         mix(data.ammo_reserve);
         mix(data.weapon_slot);
+        mix(static_cast<std::uint8_t>(data.weapon_silhouette));
         mix(data.objectives_completed);
         mix(data.objectives_total);
         for (const char ch : data.objective_stage_label)

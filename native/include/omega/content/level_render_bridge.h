@@ -127,6 +127,15 @@ struct OwnedTexturedMeshGeometry final
     // Optional resolved LevelTextureStore index for catalog->materials[idx].name_indices[1] when
     // has_additive_reflection_pass is true; std::nullopt when unmatched or unavailable.
     std::optional<std::size_t> reflection_texture_index{};
+    // Provisional 3-layer [2,12,14] (+0x68/-0x62) micro-detail metadata resolved only when
+    // src.has_micro_detail_pass is true and catalog->materials[idx].name_count == 3U.
+    bool has_micro_detail_pass = false;
+    std::string micro_detail_add_texture_name{};
+    std::optional<std::uint8_t> micro_detail_add_fix_alpha{};
+    std::optional<std::size_t> micro_detail_add_texture_index{};
+    std::string micro_detail_sub_texture_name{};
+    std::optional<std::uint8_t> micro_detail_sub_fix_alpha{};
+    std::optional<std::size_t> micro_detail_sub_texture_index{};
 
     [[nodiscard]] bool operator==(const OwnedTexturedMeshGeometry&) const = default;
 };

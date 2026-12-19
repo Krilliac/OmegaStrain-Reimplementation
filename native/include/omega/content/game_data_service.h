@@ -180,9 +180,34 @@ struct LoadedSkinnedActorBundle
     std::vector<asset::Float3IR> part_normals;
 };
 
+enum class WeaponMeshArchetype : std::uint8_t
+{
+    Unknown = 0U,
+    Carbine = 1U,
+    Smg = 2U,
+    Marksman = 3U,
+    Sidearm = 4U,
+    Gadget = 5U,
+};
+
+[[nodiscard]] constexpr WeaponMeshArchetype ClassifyWeaponArchetypeFromBarrelSpan(
+    const float barrel_span) noexcept
+{
+    if (!(barrel_span >= 0.0F) || barrel_span > 1.0e6F)
+        return WeaponMeshArchetype::Unknown;
+    if (barrel_span < 1.85F)
+        return WeaponMeshArchetype::Sidearm;
+    if (barrel_span < 2.28F)
+        return WeaponMeshArchetype::Smg;
+    if (barrel_span <= 2.65F)
+        return WeaponMeshArchetype::Carbine;
+    return WeaponMeshArchetype::Marksman;
+}
+
 // Owned compact handheld weapon/equipment visual mesh decoded from a non-humanoid standalone .SKM
-// (with optional matching .TDX texture) in mounted level or shared archives. Provisional
-// diagnostic reconstruction; makes zero retail gameplay or rendering parity claims.
+// or .GUN-referenced .SKL (with optional matching .TDX texture) in mounted level or shared
+// archives. Provisional diagnostic reconstruction; makes zero retail gameplay or rendering parity
+// claims.
 struct LoadedWeaponMesh
 {
     asset::ModelIR model;
@@ -190,6 +215,7 @@ struct LoadedWeaponMesh
     std::optional<OwnedRgba8Texture> texture;
     std::string stem;
     std::vector<asset::Float3IR> normals;
+    WeaponMeshArchetype archetype = WeaponMeshArchetype::Unknown;
 };
 
 inline constexpr std::uint32_t kMaxAgentBodyVariants = 12U;
@@ -224,6 +250,7 @@ struct LoadedWeaponCurve
     float spread_radians = 0.014F;
     float effective_range = 360.0F;
     bool is_sidearm = false;
+    WeaponMeshArchetype archetype = WeaponMeshArchetype::Unknown;
 
     [[nodiscard]] bool operator==(const LoadedWeaponCurve&) const = default;
 };

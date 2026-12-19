@@ -164,6 +164,9 @@ struct MiddlePayloadAlphaScan
     std::optional<std::uint8_t> gs_fixed_alpha{};
     bool has_additive_reflection_pass = false;
     std::uint8_t reflection_fix_alpha = 0U;
+    bool has_micro_detail_pass = false;
+    std::optional<std::uint8_t> micro_detail_add_fix_alpha{};
+    std::optional<std::uint8_t> micro_detail_sub_fix_alpha{};
 };
 
 struct MaterialSpan
@@ -192,8 +195,9 @@ struct QRecordSpan
 // Scans a Q-record middle-payload span for 16-byte-aligned PS2 GS A+D pairs targeting ALPHA_1
 // (register 0x42). Preserves Pass-0 (first recognized ALPHA_1 selector) as `alpha_blend_hint`,
 // records `gs_fixed_alpha = min((val >> 32) & 0xFF, 128)` when Pass-0 low byte is 0x64U, and
-// continues scanning subsequent ALPHA_1 writes to detect a 2-layer Pass-1+ 0x68U additive
-// reflection coat (clearing it if a subsequent 0x62U subtractive detail/emboss pass follows).
+// continues scanning subsequent ALPHA_1 writes to detect either a 2-layer Pass-1+ 0x68U additive
+// reflection coat or a 3-layer (+0x68U / -0x62U) micro-detail emboss pair (clearing the 2-layer
+// reflection flag while capturing both clamped FIX bytes when 0x62U follows Pass-1 0x68U).
 [[nodiscard]] MiddlePayloadAlphaScan ScanMiddlePayloadAlphaBlendHint(
     const std::span<const std::byte> vum_bytes, const std::uint32_t mid_begin,
     const std::uint32_t mid_end) noexcept
@@ -235,11 +239,18 @@ struct QRecordSpan
 
         if (low_byte == 0x62U)
         {
+            if (out.has_additive_reflection_pass)
+            {
+                const std::uint8_t add_fix = out.reflection_fix_alpha;
+                out.has_micro_detail_pass = true;
+                out.micro_detail_add_fix_alpha = add_fix;
+                out.micro_detail_sub_fix_alpha = fix_alpha;
+            }
             out.has_additive_reflection_pass = false;
             out.reflection_fix_alpha = 0U;
             break;
         }
-        if (low_byte == 0x68U && !out.has_additive_reflection_pass)
+        if (low_byte == 0x68U && !out.has_additive_reflection_pass && !out.has_micro_detail_pass)
         {
             out.has_additive_reflection_pass = true;
             out.reflection_fix_alpha = fix_alpha;
@@ -680,6 +691,12 @@ struct RetainedBudget
     {
         mesh.has_additive_reflection_pass = true;
         mesh.reflection_fix_alpha = covering_span->alpha.reflection_fix_alpha;
+    }
+    if (covering_span != nullptr && covering_span->alpha.has_micro_detail_pass)
+    {
+        mesh.has_micro_detail_pass = true;
+        mesh.micro_detail_add_fix_alpha = covering_span->alpha.micro_detail_add_fix_alpha;
+        mesh.micro_detail_sub_fix_alpha = covering_span->alpha.micro_detail_sub_fix_alpha;
     }
 
     return mesh;

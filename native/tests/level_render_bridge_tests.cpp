@@ -1117,12 +1117,117 @@ void TestMaterialIndexResolutionAndCache()
                 Check(refl_batch.has_value() && refl_batch->meshes.size() == 4U &&
                           refl_batch->meshes[0].texture_index == beta_idx &&
                           refl_batch->meshes[0].reflection_texture_index == alpha_idx &&
+                          !refl_batch->meshes[0].has_micro_detail_pass &&
+                          refl_batch->meshes[0].micro_detail_add_texture_name.empty() &&
+                          !refl_batch->meshes[0].micro_detail_add_fix_alpha.has_value() &&
+                          refl_batch->meshes[0].micro_detail_sub_texture_name.empty() &&
+                          !refl_batch->meshes[0].micro_detail_sub_fix_alpha.has_value() &&
                           refl_batch->meshes[0].gs_fixed_alpha ==
                               std::optional<std::uint8_t>{std::uint8_t{64U}} &&
                           !refl_batch->meshes[1].reflection_texture_index.has_value() &&
                           !refl_batch->meshes[2].reflection_texture_index.has_value() &&
                           !refl_batch->meshes[3].reflection_texture_index.has_value(),
                       "BuildLevelVisualPreviewBatch propagates fixed-alpha and 2-name reflection_texture_index");
+
+                // 3-layer [2, 12, 14] (+0x68 / -0x62) road micro-detail texture & FIX-alpha resolution
+                // strictly when src.has_micro_detail_pass && mat.name_count == 3U.
+                MaterialCatalogIR micro_catalog = catalog;
+                // materials[5]: 3-layer {1 ("BETA"), 2 ("ALPHA.TDX"), 1 ("BETA")}
+                micro_catalog.materials.push_back(
+                    MaterialCatalogEntryIR{.name_indices = {1U, 2U, 1U}, .name_count = 3U});
+
+                VumVisualGeometryIR micro_geom;
+                auto mm0 = MakeValidTriangleMesh(0.0F);
+                mm0.material_index = 5U; // name_count == 3U
+                mm0.has_micro_detail_pass = true;
+                mm0.micro_detail_add_fix_alpha = static_cast<std::uint8_t>(48U);
+                mm0.micro_detail_sub_fix_alpha = static_cast<std::uint8_t>(72U);
+
+                auto mm1 = MakeValidTriangleMesh(1.0F);
+                mm1.material_index = 1U; // name_count == 2U -> must NOT resolve micro-detail
+                mm1.has_micro_detail_pass = true;
+                mm1.micro_detail_add_fix_alpha = static_cast<std::uint8_t>(48U);
+                mm1.micro_detail_sub_fix_alpha = static_cast<std::uint8_t>(72U);
+
+                auto mm2 = MakeValidTriangleMesh(2.0F);
+                mm2.material_index = 5U; // name_count == 3U, but has_micro_detail_pass == false
+                mm2.has_micro_detail_pass = false;
+
+                micro_geom.meshes = {mm0, mm1, mm2};
+                const auto micro_built =
+                    BuildLevelRenderMeshes(micro_geom, &micro_catalog, &*store, kPolicy);
+                Check(micro_built.has_value() && micro_built->size() == 3U,
+                      "BuildLevelRenderMeshes builds 3-layer micro-detail and non-interfering meshes");
+                if (micro_built && micro_built->size() == 3U)
+                {
+                    Check((*micro_built)[0].texture_index == beta_idx &&
+                              !(*micro_built)[0].has_additive_reflection_pass &&
+                              !(*micro_built)[0].reflection_texture_index.has_value() &&
+                              (*micro_built)[0].has_micro_detail_pass &&
+                              (*micro_built)[0].micro_detail_add_texture_name == "ALPHA.TDX" &&
+                              (*micro_built)[0].micro_detail_add_fix_alpha ==
+                                  std::optional<std::uint8_t>{static_cast<std::uint8_t>(48U)} &&
+                              (*micro_built)[0].micro_detail_add_texture_index == alpha_idx &&
+                              (*micro_built)[0].micro_detail_sub_texture_name == "BETA" &&
+                              (*micro_built)[0].micro_detail_sub_fix_alpha ==
+                                  std::optional<std::uint8_t>{static_cast<std::uint8_t>(72U)} &&
+                              (*micro_built)[0].micro_detail_sub_texture_index == beta_idx,
+                          "3-layer [2,12,14] mesh resolves +0x68/-0x62 names, store indices, and FIX alphas");
+                    Check(!(*micro_built)[1].has_micro_detail_pass &&
+                              (*micro_built)[1].micro_detail_add_texture_name.empty() &&
+                              !(*micro_built)[1].micro_detail_add_fix_alpha.has_value() &&
+                              !(*micro_built)[1].micro_detail_add_texture_index.has_value() &&
+                              (*micro_built)[1].micro_detail_sub_texture_name.empty() &&
+                              !(*micro_built)[1].micro_detail_sub_fix_alpha.has_value() &&
+                              !(*micro_built)[1].micro_detail_sub_texture_index.has_value(),
+                          "2-name material with micro-detail flag leaves micro-detail fields empty");
+                    Check(!(*micro_built)[2].has_micro_detail_pass &&
+                              (*micro_built)[2].micro_detail_add_texture_name.empty() &&
+                              !(*micro_built)[2].micro_detail_add_fix_alpha.has_value() &&
+                              (*micro_built)[2].micro_detail_sub_texture_name.empty() &&
+                              !(*micro_built)[2].micro_detail_sub_fix_alpha.has_value(),
+                          "3-name material without has_micro_detail_pass leaves micro-detail fields empty");
+                }
+
+                // Also verify catalog-only (no texture store) and BuildLevelVisualPreviewBatch + byte budget.
+                const auto micro_no_store = BuildLevelRenderMeshes(micro_geom, &micro_catalog);
+                Check(micro_no_store.has_value() && micro_no_store->size() == 3U &&
+                          (*micro_no_store)[0].has_micro_detail_pass &&
+                          (*micro_no_store)[0].micro_detail_add_texture_name == "ALPHA.TDX" &&
+                          (*micro_no_store)[0].micro_detail_sub_texture_name == "BETA" &&
+                          !(*micro_no_store)[0].micro_detail_add_texture_index.has_value() &&
+                          !(*micro_no_store)[0].micro_detail_sub_texture_index.has_value(),
+                      "catalog-only BuildLevelRenderMeshes retains micro-detail names and alphas without store");
+
+                VumVisualGeometryIR one_micro_cell;
+                one_micro_cell.meshes = {mm0};
+                const std::uint64_t exact_micro_bytes =
+                    sizeof(OwnedTexturedMeshGeometry) +
+                    3U * sizeof(Float3IR) +
+                    3U * sizeof(std::array<float, 2>) +
+                    3U * sizeof(Float3IR) +
+                    3U * sizeof(std::uint32_t) +
+                    std::string_view("BETA").size() +
+                    std::string_view("ALPHA.TDX").size() +
+                    std::string_view("BETA").size();
+                LevelRenderBridgeLimits micro_exact_limits{};
+                micro_exact_limits.max_output_bytes = exact_micro_bytes;
+                const std::array<VumVisualGeometryIR, 1U> micro_cells{one_micro_cell};
+                const std::array<MaterialCatalogIR, 1U> micro_cats{micro_catalog};
+                const auto micro_batch_ok = BuildLevelVisualPreviewBatch(
+                    micro_cells, micro_cats, &*store, kPolicy, micro_exact_limits);
+                Check(micro_batch_ok.has_value() && micro_batch_ok->meshes.size() == 1U &&
+                          micro_batch_ok->meshes[0].micro_detail_add_texture_index == alpha_idx &&
+                          micro_batch_ok->meshes[0].micro_detail_sub_texture_index == beta_idx,
+                      "BuildLevelVisualPreviewBatch resolves micro-detail textures under exact byte budget");
+
+                LevelRenderBridgeLimits micro_below = micro_exact_limits;
+                micro_below.max_output_bytes = exact_micro_bytes - 1U;
+                const auto micro_batch_fail = BuildLevelVisualPreviewBatch(
+                    micro_cells, micro_cats, &*store, kPolicy, micro_below);
+                Check(!micro_batch_fail &&
+                          micro_batch_fail.error().code == LevelRenderBridgeErrorCode::LimitExceeded,
+                      "BuildLevelVisualPreviewBatch preflight accounts micro-detail string bytes");
             }
 
             // Preflight max_output_bytes in BuildLevelVisualPreviewBatch accounts the resolved

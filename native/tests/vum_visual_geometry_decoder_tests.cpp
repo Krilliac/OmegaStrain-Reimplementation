@@ -1560,39 +1560,87 @@ int main()
                       !res_2layer->meshes[0].gs_fixed_alpha.has_value() &&
                       !res_2layer->meshes[0].has_additive_reflection_pass &&
                       res_2layer->meshes[0].reflection_fix_alpha == 0U &&
+                      !res_2layer->meshes[0].has_micro_detail_pass &&
+                      !res_2layer->meshes[0].micro_detail_add_fix_alpha.has_value() &&
+                      !res_2layer->meshes[0].micro_detail_sub_fix_alpha.has_value() &&
                       res_2layer->meshes[1].blend_hint ==
                           omega::retail::VumBlendHint::AlphaBlend &&
                       !res_2layer->meshes[1].gs_fixed_alpha.has_value() &&
                       res_2layer->meshes[1].has_additive_reflection_pass &&
                       res_2layer->meshes[1].reflection_fix_alpha == 0x20U &&
+                      !res_2layer->meshes[1].has_micro_detail_pass &&
+                      !res_2layer->meshes[1].micro_detail_add_fix_alpha.has_value() &&
+                      !res_2layer->meshes[1].micro_detail_sub_fix_alpha.has_value() &&
                       res_2layer->meshes[2].blend_hint ==
                           omega::retail::VumBlendHint::AlphaBlend &&
                       res_2layer->meshes[2].has_additive_reflection_pass &&
-                      res_2layer->meshes[2].reflection_fix_alpha == 0x20U,
-                  "2-layer ALPHA_1 (0x44 -> 0x68) retains Pass 0 AlphaBlend and records Pass 1 reflection FIX");
+                      res_2layer->meshes[2].reflection_fix_alpha == 0x20U &&
+                      !res_2layer->meshes[2].has_micro_detail_pass,
+                  "2-layer ALPHA_1 (0x44 -> 0x68) retains Pass 0 AlphaBlend and records Pass 1 reflection FIX without micro-detail");
         }
 
         // 3-layer: Pass 0 0x44 (AlphaBlend) -> Pass 1 0x68 (Additive) -> Pass 2 0x62 (Subtractive).
-        // Balanced +0x68/-0x62 3-layer road detail/emboss pairs must NOT flag an uncancelled
-        // 2-layer [2, 11] additive reflection pass.
+        // Balanced +0x68/-0x62 3-layer road detail/emboss pairs must clear the 2-layer [2, 11]
+        // additive reflection pass while populating has_micro_detail_pass and both clamped FIX bytes.
         {
             auto vum_3layer = vum_default;
             write_alpha_ad(vum_3layer, 576U, 0x44U, 0U);
-            write_alpha_ad(vum_3layer, 592U, 0x68U, 0x40U);
-            write_alpha_ad(vum_3layer, 608U, 0x62U, 0x40U);
+            write_alpha_ad(vum_3layer, 592U, 0x68U, 0x34U);
+            write_alpha_ad(vum_3layer, 608U, 0x62U, 0x58U);
             const auto res_3layer = omega::retail::DecodeVumVisualGeometry(vum_3layer);
             Check(res_3layer.has_value() && res_3layer->meshes.size() == 3U &&
                       res_3layer->meshes[0].blend_hint ==
                           omega::retail::VumBlendHint::OpaqueCutout &&
+                      !res_3layer->meshes[0].has_micro_detail_pass &&
+                      !res_3layer->meshes[0].micro_detail_add_fix_alpha.has_value() &&
+                      !res_3layer->meshes[0].micro_detail_sub_fix_alpha.has_value() &&
                       res_3layer->meshes[1].blend_hint ==
                           omega::retail::VumBlendHint::AlphaBlend &&
                       !res_3layer->meshes[1].has_additive_reflection_pass &&
                       res_3layer->meshes[1].reflection_fix_alpha == 0U &&
+                      res_3layer->meshes[1].has_micro_detail_pass &&
+                      res_3layer->meshes[1].micro_detail_add_fix_alpha ==
+                          std::optional<std::uint8_t>{static_cast<std::uint8_t>(0x34U)} &&
+                      res_3layer->meshes[1].micro_detail_sub_fix_alpha ==
+                          std::optional<std::uint8_t>{static_cast<std::uint8_t>(0x58U)} &&
                       res_3layer->meshes[2].blend_hint ==
                           omega::retail::VumBlendHint::AlphaBlend &&
                       !res_3layer->meshes[2].has_additive_reflection_pass &&
-                      res_3layer->meshes[2].reflection_fix_alpha == 0U,
-                  "3-layer ALPHA_1 (0x44 -> 0x68 -> 0x62) retains Pass 0 AlphaBlend and clears reflection pass");
+                      res_3layer->meshes[2].reflection_fix_alpha == 0U &&
+                      res_3layer->meshes[2].has_micro_detail_pass &&
+                      res_3layer->meshes[2].micro_detail_add_fix_alpha ==
+                          std::optional<std::uint8_t>{static_cast<std::uint8_t>(0x34U)} &&
+                      res_3layer->meshes[2].micro_detail_sub_fix_alpha ==
+                          std::optional<std::uint8_t>{static_cast<std::uint8_t>(0x58U)},
+                  "3-layer ALPHA_1 (0x44 -> 0x68 -> 0x62) clears reflection pass and captures +0x68/-0x62 micro-detail FIX alphas");
+
+            // Clamping >128 FIX values on both +0x68 and -0x62 passes to 128U.
+            auto vum_3layer_clamp = vum_default;
+            write_alpha_ad(vum_3layer_clamp, 576U, 0x44U, 0U);
+            write_alpha_ad(vum_3layer_clamp, 592U, 0x68U, 0xE0U);
+            write_alpha_ad(vum_3layer_clamp, 608U, 0x62U, 0xFFU);
+            const auto res_3layer_clamp = omega::retail::DecodeVumVisualGeometry(vum_3layer_clamp);
+            Check(res_3layer_clamp.has_value() && res_3layer_clamp->meshes.size() == 3U &&
+                      !res_3layer_clamp->meshes[1].has_additive_reflection_pass &&
+                      res_3layer_clamp->meshes[1].has_micro_detail_pass &&
+                      res_3layer_clamp->meshes[1].micro_detail_add_fix_alpha ==
+                          std::optional<std::uint8_t>{static_cast<std::uint8_t>(128U)} &&
+                      res_3layer_clamp->meshes[1].micro_detail_sub_fix_alpha ==
+                          std::optional<std::uint8_t>{static_cast<std::uint8_t>(128U)},
+                  "3-layer ALPHA_1 (+0x68/-0x62) clamps both Pass-1 and Pass-2 FIX bytes to 128");
+
+            // Pass 0 0x44 followed directly by 0x62 without an intermediate 0x68 does NOT set
+            // has_micro_detail_pass or has_additive_reflection_pass.
+            auto vum_no_add = vum_default;
+            write_alpha_ad(vum_no_add, 576U, 0x44U, 0U);
+            write_alpha_ad(vum_no_add, 592U, 0x62U, 0x40U);
+            const auto res_no_add = omega::retail::DecodeVumVisualGeometry(vum_no_add);
+            Check(res_no_add.has_value() && res_no_add->meshes.size() == 3U &&
+                      !res_no_add->meshes[1].has_additive_reflection_pass &&
+                      !res_no_add->meshes[1].has_micro_detail_pass &&
+                      !res_no_add->meshes[1].micro_detail_add_fix_alpha.has_value() &&
+                      !res_no_add->meshes[1].micro_detail_sub_fix_alpha.has_value(),
+                  "ALPHA_1 (0x44 -> 0x62) without preceding Pass-1 0x68 leaves micro-detail unset");
         }
 
         // Pass 0 0x64 fixed-alpha glass/lanterns: extracts clamped FIX (0..128) on ABE=1 spans,

@@ -103,6 +103,37 @@ namespace
     return {};
 }
 
+struct MicroDetailCandidateNames final
+{
+    std::string_view add_name{};
+    std::string_view sub_name{};
+};
+
+[[nodiscard]] MicroDetailCandidateNames ResolveCatalogMicroDetailCandidateNames(
+    const asset::MaterialCatalogIR* const catalog,
+    const retail::VumVisualMeshIR& src) noexcept
+{
+    if (catalog == nullptr || !src.has_micro_detail_pass ||
+        !src.material_index.has_value())
+    {
+        return {};
+    }
+    if (*src.material_index < catalog->materials.size())
+    {
+        const asset::MaterialCatalogEntryIR& mat = catalog->materials[*src.material_index];
+        if (mat.name_count == 3U)
+        {
+            MicroDetailCandidateNames out{};
+            if (mat.name_indices[1] < catalog->names.size())
+                out.add_name = catalog->names[mat.name_indices[1]];
+            if (mat.name_indices[2] < catalog->names.size())
+                out.sub_name = catalog->names[mat.name_indices[2]];
+            return out;
+        }
+    }
+    return {};
+}
+
 [[nodiscard]] constexpr bool IsValidRgbOrder(const DiagnosticRgbOrder value) noexcept
 {
     switch (value)
@@ -629,6 +660,28 @@ BuildLevelRenderMeshes(
                 });
             }
         }
+        const MicroDetailCandidateNames micro_names =
+            ResolveCatalogMicroDetailCandidateNames(optional_material_catalog, src);
+        if (!micro_names.add_name.empty() &&
+            !CheckedAddU64(mesh_bytes,
+                           static_cast<std::uint64_t>(micro_names.add_name.size()),
+                           mesh_bytes))
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "mesh micro-detail additive name byte overflow",
+            });
+        }
+        if (!micro_names.sub_name.empty() &&
+            !CheckedAddU64(mesh_bytes,
+                           static_cast<std::uint64_t>(micro_names.sub_name.size()),
+                           mesh_bytes))
+        {
+            return std::unexpected(LevelRenderBridgeError{
+                .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                .message = "mesh micro-detail subtractive name byte overflow",
+            });
+        }
         if (!CheckedAddU64(total_output_bytes, mesh_bytes, total_output_bytes) ||
             total_output_bytes > limits.max_output_bytes)
         {
@@ -742,6 +795,36 @@ BuildLevelRenderMeshes(
                 if (!resolved_refl.has_value())
                     return std::unexpected(resolved_refl.error());
                 mesh.reflection_texture_index = *resolved_refl;
+            }
+            const MicroDetailCandidateNames micro_names =
+                ResolveCatalogMicroDetailCandidateNames(optional_material_catalog, src);
+            if (!micro_names.add_name.empty())
+            {
+                mesh.has_micro_detail_pass = true;
+                mesh.micro_detail_add_texture_name.assign(micro_names.add_name);
+                mesh.micro_detail_add_fix_alpha = src.micro_detail_add_fix_alpha;
+                if (texture_lookup.has_value())
+                {
+                    const auto resolved_add =
+                        texture_lookup->Resolve(mesh.micro_detail_add_texture_name);
+                    if (!resolved_add.has_value())
+                        return std::unexpected(resolved_add.error());
+                    mesh.micro_detail_add_texture_index = *resolved_add;
+                }
+            }
+            if (!micro_names.sub_name.empty())
+            {
+                mesh.has_micro_detail_pass = true;
+                mesh.micro_detail_sub_texture_name.assign(micro_names.sub_name);
+                mesh.micro_detail_sub_fix_alpha = src.micro_detail_sub_fix_alpha;
+                if (texture_lookup.has_value())
+                {
+                    const auto resolved_sub =
+                        texture_lookup->Resolve(mesh.micro_detail_sub_texture_name);
+                    if (!resolved_sub.has_value())
+                        return std::unexpected(resolved_sub.error());
+                    mesh.micro_detail_sub_texture_index = *resolved_sub;
+                }
             }
 
             result.push_back(std::move(mesh));
@@ -899,6 +982,28 @@ std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualP
                     });
                 }
             }
+            const MicroDetailCandidateNames micro_names =
+                ResolveCatalogMicroDetailCandidateNames(catalog, src);
+            if (!micro_names.add_name.empty() &&
+                !CheckedAddU64(mesh_bytes,
+                               static_cast<std::uint64_t>(micro_names.add_name.size()),
+                               mesh_bytes))
+            {
+                return std::unexpected(LevelRenderBridgeError{
+                    .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                    .message = "cumulative micro-detail additive name byte overflow",
+                });
+            }
+            if (!micro_names.sub_name.empty() &&
+                !CheckedAddU64(mesh_bytes,
+                               static_cast<std::uint64_t>(micro_names.sub_name.size()),
+                               mesh_bytes))
+            {
+                return std::unexpected(LevelRenderBridgeError{
+                    .code = LevelRenderBridgeErrorCode::LimitExceeded,
+                    .message = "cumulative micro-detail subtractive name byte overflow",
+                });
+            }
             if (!CheckedAddU64(total_output_bytes, mesh_bytes, total_output_bytes) ||
                 total_output_bytes > limits.max_output_bytes)
             {
@@ -1023,6 +1128,36 @@ std::expected<LevelVisualPreviewBatch, LevelRenderBridgeError> BuildLevelVisualP
                     if (!resolved_refl.has_value())
                         return std::unexpected(resolved_refl.error());
                     mesh.reflection_texture_index = *resolved_refl;
+                }
+                const MicroDetailCandidateNames micro_names =
+                    ResolveCatalogMicroDetailCandidateNames(catalog, src);
+                if (!micro_names.add_name.empty())
+                {
+                    mesh.has_micro_detail_pass = true;
+                    mesh.micro_detail_add_texture_name.assign(micro_names.add_name);
+                    mesh.micro_detail_add_fix_alpha = src.micro_detail_add_fix_alpha;
+                    if (texture_lookup.has_value())
+                    {
+                        const auto resolved_add =
+                            texture_lookup->Resolve(mesh.micro_detail_add_texture_name);
+                        if (!resolved_add.has_value())
+                            return std::unexpected(resolved_add.error());
+                        mesh.micro_detail_add_texture_index = *resolved_add;
+                    }
+                }
+                if (!micro_names.sub_name.empty())
+                {
+                    mesh.has_micro_detail_pass = true;
+                    mesh.micro_detail_sub_texture_name.assign(micro_names.sub_name);
+                    mesh.micro_detail_sub_fix_alpha = src.micro_detail_sub_fix_alpha;
+                    if (texture_lookup.has_value())
+                    {
+                        const auto resolved_sub =
+                            texture_lookup->Resolve(mesh.micro_detail_sub_texture_name);
+                        if (!resolved_sub.has_value())
+                            return std::unexpected(resolved_sub.error());
+                        mesh.micro_detail_sub_texture_index = *resolved_sub;
+                    }
                 }
 
                 if (mesh.texture_index.has_value())
