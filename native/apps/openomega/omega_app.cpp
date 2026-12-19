@@ -20543,13 +20543,23 @@ OmegaApp::TryReloadCookedNonSandboxPackage()
     }
     (*candidate)->tactical_runtime->cooked_cache_generation = *published;
 
-    std::unique_ptr<DiagnosticScenePresentation> prior_presentation =
-        std::move(diagnostic_scene_presentation_);
-    diagnostic_scene_presentation_ = std::move(*candidate);
-    ReleaseDiagnosticScenePresentation(prior_presentation);
-    AttachNonSandboxRealtimeAudio();
+    CommitSwappedNonSandboxPresentation(std::move(*candidate));
     static_cast<void>(cooked_asset_cache_->RetireOldGenerations());
     return *published;
+}
+
+void OmegaApp::CommitSwappedNonSandboxPresentation(
+    std::unique_ptr<DiagnosticScenePresentation> candidate) noexcept
+{
+    std::unique_ptr<DiagnosticScenePresentation> prior_presentation =
+        std::move(diagnostic_scene_presentation_);
+    diagnostic_scene_presentation_ = std::move(candidate);
+    ReleaseDiagnosticScenePresentation(prior_presentation);
+    muzzle_flash_remaining_seconds_ = 0.0F;
+    hit_marker_remaining_seconds_ = 0.0F;
+    if (telemetry_and_panel_state_ != nullptr)
+        telemetry_and_panel_state_->subtitle_queue.Clear();
+    AttachNonSandboxRealtimeAudio();
 }
 
 void OmegaApp::AttachNonSandboxRealtimeAudio() noexcept
@@ -20878,11 +20888,7 @@ std::expected<std::string, std::string> OmegaApp::SwitchNonSandboxTexturedLevel(
     content_->level_content.emplace(std::move(*level_content));
     content_stage_ = runtime::ContentStartupStage::LevelContent;
 
-    std::unique_ptr<DiagnosticScenePresentation> prior_presentation =
-        std::move(diagnostic_scene_presentation_);
-    diagnostic_scene_presentation_ = std::move(*candidate);
-    ReleaseDiagnosticScenePresentation(prior_presentation);
-    AttachNonSandboxRealtimeAudio();
+    CommitSwappedNonSandboxPresentation(std::move(*candidate));
     SyncBriefingRoomSelectionToLevelCode(resolved_code);
     return return_code;
 }
@@ -33123,12 +33129,8 @@ bool OmegaApp::BootTexturedLevelSceneIfNeeded(const std::string_view level_code)
         content_->level_content.emplace(std::move(*level_content));
         content_stage_ = runtime::ContentStartupStage::LevelContent;
 
-        std::unique_ptr<DiagnosticScenePresentation> prior_presentation =
-            std::move(diagnostic_scene_presentation_);
-        diagnostic_scene_presentation_ = std::move(*candidate);
-        ReleaseDiagnosticScenePresentation(prior_presentation);
+        CommitSwappedNonSandboxPresentation(std::move(*candidate));
         UpgradeInputBindingsForTexturedLevelScene();
-        AttachNonSandboxRealtimeAudio();
         SyncBriefingRoomSelectionToLevelCode(resolved_code);
         return true;
     }

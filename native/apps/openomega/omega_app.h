@@ -2317,6 +2317,8 @@ private:
     void FinalizeNonSandboxCheckpointRestore(
         DiagnosticScenePresentation& presentation,
         std::string_view caption_text) noexcept;
+    void CommitSwappedNonSandboxPresentation(
+        std::unique_ptr<DiagnosticScenePresentation> candidate) noexcept;
     void ReleaseNonSandboxHudStrip(
         DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt) noexcept;
     void UpdateCreateAgentTurntable(

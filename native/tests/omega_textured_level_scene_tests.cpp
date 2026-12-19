@@ -1203,6 +1203,18 @@ struct OmegaAppTestAccess final
             : 0U;
     }
 
+    [[nodiscard]] static float NonSandboxMuzzleFlashRemainingSeconds(
+        const OmegaApp& app) noexcept
+    {
+        return app.muzzle_flash_remaining_seconds_;
+    }
+
+    [[nodiscard]] static float NonSandboxHitMarkerRemainingSeconds(
+        const OmegaApp& app) noexcept
+    {
+        return app.hit_marker_remaining_seconds_;
+    }
+
     [[nodiscard]] static gameplay::LoadoutSlot NonSandboxActiveLoadoutSlot(
         const OmegaApp& app) noexcept
     {
@@ -12239,6 +12251,135 @@ void TestWave46InteractiveSaveSlotsModalLoadAndPauseVfxFreezeParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 46 interactive save-slots modal test tears down with 0 caption or GPU mesh leaks");
 }
+
+void TestWave47DebriefTabCycleAndReplayTransientStateResetParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave47_debrief_replay_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 47 copies isolated wave30_full_parity_root fixture cleanly");
+        if (copy_ec)
+            return;
+    }
+
+    omega::runtime::RuntimeSettings w47_settings = settings;
+    w47_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w47_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w47_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(), "Wave 47 MINSK content + config start cleanly");
+    if (!started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w47_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, std::nullopt);
+    Check(created.has_value(), "Wave 47 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 47 enters DiagnosticPlay cleanly");
+
+    const ScopedWindowFocusLossDisabled focus_guard;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, w47_settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto tap_zero_sim = [&](const SDL_Scancode code) {
+        if (!PushKey(code, true) || !PushKey(code, false))
+            return false;
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+        return app.Run(1).has_value();
+    };
+
+    // Fire at AGENT_A ahead at (0, 12, 0) -> live muzzle flash, hit marker, recoil, and HOSTILE ALERTED caption.
+    Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+              PushKey(SDL_SCANCODE_F, false),
+        "Wave 47 fires at NPC to seed live muzzle flash, hit marker, recoil, and alert caption");
+    Check(Access::NonSandboxMuzzleFlashRemainingSeconds(app) > 0.0F &&
+              Access::NonSandboxHitMarkerRemainingSeconds(app) > 0.0F &&
+              Access::NonSandboxRecoilState(app).pitch_radians > 0.0F &&
+              Access::HasCaptionStripTexture(app) &&
+              !Access::CaptionStripLastLine(app).empty(),
+        "Wave 47 muzzle flash, hit marker, recoil, and active caption are live prior to debrief");
+
+    // Open debrief with zero extra sim steps so transient VFX timers remain live.
+    Access::TriggerNonSandboxDebrief(app);
+    Check(Access::RefreshDebriefDirect(app) &&
+              app.non_sandbox_debrief_open() &&
+              app.pc_debrief_panel_active() &&
+              Access::NonSandboxDebriefTab(app) == omega::gameplay::DebriefTab::Completed,
+        "Wave 47 debrief opens on COMPLETED tab with live transient timers");
+    const auto deb_completed_span = Access::PcDebriefPixels(app);
+    const std::vector<std::uint8_t> deb_completed(
+        deb_completed_span.begin(), deb_completed_span.end());
+
+    // ] (RIGHTBRACKET) -> Failed, [ (LEFTBRACKET) -> Completed (exact pixels), TAB (ToggleCamera) -> Failed.
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+              Access::NonSandboxDebriefTab(app) == omega::gameplay::DebriefTab::Failed,
+        "Wave 47 RIGHTBRACKET switches debrief tab to FAILED");
+    const auto deb_failed_span = Access::PcDebriefPixels(app);
+    Check(!deb_completed.empty() &&
+              deb_failed_span.size() == deb_completed.size() &&
+              !std::equal(deb_failed_span.begin(), deb_failed_span.end(),
+                  deb_completed.begin(), deb_completed.end()),
+        "Wave 47 debrief FAILED tab renders distinct pixels from COMPLETED");
+
+    Check(tap_zero_sim(SDL_SCANCODE_LEFTBRACKET) &&
+              Access::NonSandboxDebriefTab(app) == omega::gameplay::DebriefTab::Completed,
+        "Wave 47 LEFTBRACKET switches debrief tab back to COMPLETED");
+    const auto deb_back_span = Access::PcDebriefPixels(app);
+    Check(std::equal(deb_back_span.begin(), deb_back_span.end(),
+              deb_completed.begin(), deb_completed.end()),
+        "Wave 47 LEFTBRACKET back to COMPLETED reproduces exact pixels");
+
+    Check(tap_zero_sim(SDL_SCANCODE_TAB) &&
+              Access::NonSandboxDebriefTab(app) == omega::gameplay::DebriefTab::Failed,
+        "Wave 47 TAB (kSandboxToggleCameraAction) toggles debrief tab to FAILED");
+
+    // Press R to replay MINSK while muzzle flash / hit marker / alert caption are still live.
+    Check(tap_zero_sim(SDL_SCANCODE_R) &&
+              !app.non_sandbox_debrief_open() &&
+              !app.pc_debrief_panel_active(),
+        "Wave 47 R replays MINSK cleanly and closes debrief panel");
+    Check(Access::NonSandboxMuzzleFlashRemainingSeconds(app) == 0.0F &&
+              Access::NonSandboxHitMarkerRemainingSeconds(app) == 0.0F &&
+              Access::NonSandboxRecoilState(app).pitch_radians == 0.0F &&
+              !Access::HasCaptionStripTexture(app) &&
+              Access::CaptionStripLastLine(app).empty(),
+        "Wave 47 R-replay via CommitSwappedNonSandboxPresentation clears muzzle flash, hit marker, recoil, and stale subtitle_queue");
+
+    // Advance 1 step on replayed level and confirm stale HOSTILE ALERTED never re-surfaces!
+    Check(step_one() &&
+              Access::CaptionStripLastLine(app).find("HOSTILE ALERTED") == std::string::npos &&
+              Access::NonSandboxHitMarkerRemainingSeconds(app) == 0.0F &&
+              !Access::ActiveMeshDrawList(app).commands().empty(),
+        "Wave 47 replayed level frame 1 stays free of stale HOSTILE ALERTED / hit marker with live 3D draws");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::HasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 47 debrief replay test tears down with 0 caption or GPU mesh leaks");
+}
 } // namespace
 
 int main()
@@ -12297,6 +12438,7 @@ int main()
         TestWave44CheckpointRestoreClearsTransientRecoilTracersAndRefreshesHud(settings, work_dir);
         TestWave45LoadFromPcSlotClearsTransientCombatVfxAndRefreshesHud(settings, work_dir);
         TestWave46InteractiveSaveSlotsModalLoadAndPauseVfxFreezeParity(settings, work_dir);
+        TestWave47DebriefTabCycleAndReplayTransientStateResetParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }
