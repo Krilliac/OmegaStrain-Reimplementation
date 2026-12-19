@@ -47,7 +47,36 @@ inline constexpr std::uint8_t kSandboxPoseFlagMoving = 0x01U;
 inline constexpr std::uint8_t kSandboxPoseFlagCrouching = 0x02U;
 inline constexpr std::uint8_t kSandboxPoseFlagFiring = 0x04U;
 inline constexpr std::uint8_t kSandboxPoseFlagNeutralized = 0x08U;
-inline constexpr std::uint8_t kSandboxPoseFlagValidMask = 0x0FU;
+inline constexpr std::uint8_t kSandboxPoseFlagWeaponSlotMask = 0x30U;
+inline constexpr std::uint8_t kSandboxPoseWeaponSlotShift = 4U;
+inline constexpr std::uint8_t kSandboxPoseWeaponSlotPrimary = 0U;
+inline constexpr std::uint8_t kSandboxPoseWeaponSlotSidearm = 1U;
+inline constexpr std::uint8_t kSandboxPoseWeaponSlotGadget = 2U;
+inline constexpr std::uint8_t kSandboxPoseFlagValidMask = 0x3FU;
+
+[[nodiscard]] constexpr std::uint8_t PackSandboxPoseWeaponSlotFlag(
+    const std::uint8_t weapon_slot) noexcept
+{
+    switch (weapon_slot)
+    {
+    case kSandboxPoseWeaponSlotSidearm:
+        return static_cast<std::uint8_t>(
+            kSandboxPoseWeaponSlotSidearm << kSandboxPoseWeaponSlotShift);
+    case kSandboxPoseWeaponSlotGadget:
+        return static_cast<std::uint8_t>(
+            kSandboxPoseWeaponSlotGadget << kSandboxPoseWeaponSlotShift);
+    default:
+        return 0U;
+    }
+}
+
+[[nodiscard]] constexpr std::uint8_t UnpackSandboxPoseWeaponSlot(
+    const std::uint8_t flags) noexcept
+{
+    const std::uint8_t slot = static_cast<std::uint8_t>(
+        (flags & kSandboxPoseFlagWeaponSlotMask) >> kSandboxPoseWeaponSlotShift);
+    return (slot < 3U) ? slot : kSandboxPoseWeaponSlotPrimary;
+}
 
 enum class MpPosePacketKind : std::uint8_t
 {

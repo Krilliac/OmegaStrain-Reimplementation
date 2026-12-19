@@ -4748,6 +4748,37 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
     }
 }
 
+[[nodiscard]] constexpr std::uint8_t LoadoutSlotToPoseWeaponSlot(
+    const gameplay::LoadoutSlot slot) noexcept
+{
+    switch (slot)
+    {
+    case gameplay::LoadoutSlot::Sidearm:
+        return multiplayer::kSandboxPoseWeaponSlotSidearm;
+    case gameplay::LoadoutSlot::Gadget:
+    case gameplay::LoadoutSlot::Consumable:
+        return multiplayer::kSandboxPoseWeaponSlotGadget;
+    case gameplay::LoadoutSlot::Primary:
+    default:
+        return multiplayer::kSandboxPoseWeaponSlotPrimary;
+    }
+}
+
+[[nodiscard]] constexpr gameplay::LoadoutSlot PoseFlagsToLoadoutSlot(
+    const std::uint8_t flags) noexcept
+{
+    switch (multiplayer::UnpackSandboxPoseWeaponSlot(flags))
+    {
+    case multiplayer::kSandboxPoseWeaponSlotSidearm:
+        return gameplay::LoadoutSlot::Sidearm;
+    case multiplayer::kSandboxPoseWeaponSlotGadget:
+        return gameplay::LoadoutSlot::Gadget;
+    case multiplayer::kSandboxPoseWeaponSlotPrimary:
+    default:
+        return gameplay::LoadoutSlot::Primary;
+    }
+}
+
 struct HeldWeaponDrawBinding final
 {
     const OmegaApp::UploadedIsoWeaponGpu* weapon = nullptr;
@@ -15791,6 +15822,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             pose_flags |= multiplayer::kSandboxPoseFlagFiring;
                         if (!rt.session.health.alive)
                             pose_flags |= multiplayer::kSandboxPoseFlagNeutralized;
+                        pose_flags |= multiplayer::PackSandboxPoseWeaponSlotFlag(
+                            LoadoutSlotToPoseWeaponSlot(rt.session.loadout.active_slot));
                         const float aim_yaw = std::atan2(
                             SanitizeFiniteOrZero(rt.aim_forward[0U]),
                             SanitizeFiniteOrZero(rt.aim_forward[1U]));
@@ -18827,7 +18860,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     {
                         const HeldWeaponDrawBinding held_peer = ResolveActiveHeldWeaponBinding(
                             presentation.player_weapons, presentation.player_weapon_count,
-                            gameplay::LoadoutSlot::Primary);
+                            PoseFlagsToLoadoutSlot(peer_pose.flags));
                         if (held_peer.weapon != nullptr && held_peer.weapon->valid())
                         {
                             const float inv_z =
@@ -22789,6 +22822,8 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             pose_flags |= multiplayer::kSandboxPoseFlagFiring;
         if (!sandbox.player_health.alive)
             pose_flags |= multiplayer::kSandboxPoseFlagNeutralized;
+        pose_flags |= multiplayer::PackSandboxPoseWeaponSlotFlag(
+            LoadoutSlotToPoseWeaponSlot(sandbox.loadout.active_slot));
         const multiplayer::SandboxActorPoseFrame local_pose{
             .peer_slot = local_slot,
             .tick = ++sandbox.mp_local_pose_tick,
@@ -23884,7 +23919,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 const HeldWeaponDrawBinding held_peer = ResolveActiveHeldWeaponBinding(
                     diagnostic_scene_presentation_->player_weapons,
                     diagnostic_scene_presentation_->player_weapon_count,
-                    gameplay::LoadoutSlot::Primary);
+                    PoseFlagsToLoadoutSlot(peer_pose.flags));
                 if (held_peer.weapon != nullptr && held_peer.weapon->valid())
                 {
                     const float inv_xy = 1.0F / kSandboxHumanoidScale;

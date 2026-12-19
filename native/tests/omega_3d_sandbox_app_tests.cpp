@@ -376,6 +376,95 @@ struct OmegaAppTestAccess final
             ->mp_remote_peer_mesh_handles[index];
     }
 
+    [[nodiscard]] static bool InstallSyntheticSandboxPeerWeaponsForTest(
+        OmegaApp& app,
+        runtime::RenderMeshHandle& out_wpn0,
+        runtime::RenderMeshHandle& out_wpn1) noexcept
+    {
+        if (app.host_ == nullptr || !app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return false;
+        }
+        static constexpr std::array<asset::Float3IR, 3U> kTriA{{
+            {.x = 0.0F, .y = 0.0F, .z = 0.0F},
+            {.x = 0.35F, .y = 0.0F, .z = 0.0F},
+            {.x = 0.0F, .y = 0.85F, .z = 0.15F},
+        }};
+        static constexpr std::array<asset::Float3IR, 3U> kTriB{{
+            {.x = 0.0F, .y = 0.0F, .z = 0.0F},
+            {.x = 0.22F, .y = 0.0F, .z = 0.0F},
+            {.x = 0.0F, .y = 0.42F, .z = 0.12F},
+        }};
+        static constexpr std::array<std::uint32_t, 3U> kIdx{0U, 1U, 2U};
+        try
+        {
+            auto actor_m = app.host_->UploadRenderMesh(runtime::RenderMeshUploadView{
+                .positions = kTriA, .triangle_indices = kIdx});
+            auto w0 = app.host_->UploadRenderMesh(runtime::RenderMeshUploadView{
+                .positions = kTriA, .triangle_indices = kIdx});
+            auto w1 = app.host_->UploadRenderMesh(runtime::RenderMeshUploadView{
+                .positions = kTriB, .triangle_indices = kIdx});
+            if (!actor_m || !w0 || !w1)
+                return false;
+            auto& pres = *app.diagnostic_scene_presentation_;
+            auto& sb = *pres.sandbox;
+            sb.iso_player_gpu.parts.push_back(OmegaApp::UploadedIsoActorPart{
+                .mesh = *actor_m,
+            });
+            sb.iso_player_gpu.total_triangles = 1U;
+            sb.iso_player_gpu.hand_grip_transform = asset::kIdentityMatrix4x4IR;
+            pres.player_weapons[0U] = OmegaApp::UploadedIsoWeaponGpu{
+                .mesh = *w0,
+                .archetype = content::WeaponMeshArchetype::Carbine,
+            };
+            pres.player_weapons[1U] = OmegaApp::UploadedIsoWeaponGpu{
+                .mesh = *w1,
+                .archetype = content::WeaponMeshArchetype::Sidearm,
+            };
+            pres.player_weapon_count = 2U;
+            out_wpn0 = *w0;
+            out_wpn1 = *w1;
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    [[nodiscard]] static bool SetSandboxActiveLoadoutSlotForTest(
+        OmegaApp& app, const gameplay::LoadoutSlot slot) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return false;
+        }
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        const auto selected = gameplay::SelectActiveSlot(sb.loadout, slot);
+        if (!selected)
+            return false;
+        sb.loadout = *selected;
+        return true;
+    }
+
+    [[nodiscard]] static std::optional<std::uint8_t> SandboxRemotePeerFlags(
+        const OmegaApp& app, const std::size_t index) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox ||
+            index >= OmegaApp::Sandbox3DState::kMaximumSandboxRemotePeers)
+        {
+            return std::nullopt;
+        }
+        const auto& peer =
+            app.diagnostic_scene_presentation_->sandbox->mp_remote_peers[index];
+        if (!peer.has_pose)
+            return std::nullopt;
+        return peer.interpolated_pose.flags;
+    }
+
     static bool AddSecondLivingNpcAndNeutralizeFirst(OmegaApp& app) noexcept
     {
         if (!app.diagnostic_scene_presentation_ ||
@@ -13355,6 +13444,148 @@ void TestLevelAudioPreview()
               audio.scratch_ordinal == audio.kNone,
         "a new list is bounded and forgets the old scratch clip");
 }
+
+void TestWave40SandboxCoopWeaponSlotSync(const omega::runtime::RuntimeSettings& settings)
+{
+    auto cfg = omega::runtime::ParseConfigText("");
+    Check(cfg.has_value(), "Wave 40 sandbox config parses");
+    if (!cfg)
+        return;
+
+    auto created = Access::CreateSandbox(std::move(*cfg), settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+        std::uint16_t{0U}, std::nullopt, std::nullopt, std::string{"AlphaHost"});
+    Check(created.has_value(), "Wave 40 sandbox co-op host app creates cleanly");
+    if (!created)
+        return;
+
+    auto host_app = std::move(*created);
+    Access::SetFrontEndMode(host_app, omega::app::FrontEndMode::DiagnosticPlay);
+    const auto snap0 = host_app.sandbox_3d_snapshot();
+    Check(snap0.has_value() && snap0->mp_bound_port != 0U,
+        "Wave 40 sandbox co-op host binds ephemeral UDP port");
+    if (!snap0 || snap0->mp_bound_port == 0U)
+        return;
+
+    omega::runtime::RenderMeshHandle wpn0{};
+    omega::runtime::RenderMeshHandle wpn1{};
+    Check(Access::InstallSyntheticSandboxPeerWeaponsForTest(host_app, wpn0, wpn1) &&
+              wpn0.valid() && wpn1.valid() && wpn0 != wpn1,
+        "Wave 40 installs synthetic sandbox ISO actor + 2 weapon meshes cleanly");
+
+    omega::multiplayer_net::MpSessionRunner client;
+    const omega::multiplayer_net::MpSessionRunnerClientConfig client_cfg{
+        .host_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(snap0->mp_bound_port),
+        .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+        .player_name = "BravoPeer",
+        .client_nonce = 4099U,
+        .auto_ready = true,
+        .interpolation_delay_ms = 0U,
+    };
+    Check(client.StartClient(client_cfg, 0U).has_value() && client.IsRunning(),
+        "Wave 40 sandbox loopback client starts cleanly");
+
+    constexpr float kDt = 1.0F / 60.0F;
+    constexpr float kClientX = 4.0F;
+    constexpr float kClientY = 10.0F;
+    constexpr float kClientZ = 2.0F;
+    std::uint32_t client_tick = 0U;
+
+    const auto pump_sandbox_slot = [&](const std::uint8_t peer_slot_code,
+                                       const std::uint8_t expected_local_slot_code) {
+        const std::uint8_t flags = static_cast<std::uint8_t>(
+            omega::multiplayer::kSandboxPoseFlagMoving |
+            omega::multiplayer::PackSandboxPoseWeaponSlotFlag(peer_slot_code));
+        for (int step = 0; step < 30; ++step)
+        {
+            const omega::multiplayer::SandboxActorPoseFrame client_pose{
+                .peer_slot = 1U,
+                .tick = ++client_tick,
+                .pos = {kClientX, kClientY, kClientZ},
+                .yaw_radians = 0.0F,
+                .anim_phase = static_cast<float>(step) * kDt,
+                .hp = 100.0F,
+                .flags = flags,
+                .objective_mask = 0U,
+            };
+            static_cast<void>(client.Step(static_cast<double>(kDt), client_pose));
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            static_cast<void>(host_app.StepSandbox3D({.move_forward = 0.05F}, kDt));
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            const auto inbound_flags = Access::SandboxRemotePeerFlags(host_app, 0U);
+            const auto outbound_peers = client.RemotePeerSnapshots();
+            if (step >= 4 && inbound_flags.has_value() &&
+                omega::multiplayer::UnpackSandboxPoseWeaponSlot(*inbound_flags) ==
+                    peer_slot_code &&
+                !outbound_peers.empty() && outbound_peers[0U].has_pose &&
+                omega::multiplayer::UnpackSandboxPoseWeaponSlot(
+                    outbound_peers[0U].interpolated_pose.flags) == expected_local_slot_code)
+            {
+                break;
+            }
+        }
+        static_cast<void>(host_app.StepSandbox3D({}, kDt));
+    };
+
+    const auto find_sandbox_peer_weapon =
+        [&]() -> std::optional<omega::runtime::RenderMeshDrawCommand> {
+        for (const auto& c : Access::ActiveMeshDrawList(host_app).commands())
+        {
+            const bool is_peer_tint =
+                (c.color.red == 196U && c.color.green == 244U && c.color.blue == 255U) ||
+                (c.color.red == 156U && c.color.green == 224U && c.color.blue == 242U);
+            if (is_peer_tint && (c.mesh == wpn0 || c.mesh == wpn1) &&
+                std::fabs(c.world_origin.x - kClientX) < 2.0F &&
+                std::fabs(c.world_origin.y - kClientY) < 2.0F)
+            {
+                return c;
+            }
+        }
+        return std::nullopt;
+    };
+
+    pump_sandbox_slot(omega::multiplayer::kSandboxPoseWeaponSlotPrimary,
+        omega::multiplayer::kSandboxPoseWeaponSlotPrimary);
+    const auto draw_p = find_sandbox_peer_weapon();
+    Check(draw_p.has_value() && draw_p->mesh == wpn0,
+        "Wave 40 sandbox inbound Primary peer pose binds Primary weapon mesh");
+
+    Check(Access::SetSandboxActiveLoadoutSlotForTest(host_app, omega::gameplay::LoadoutSlot::Sidearm),
+        "Wave 40 sandbox host selects Sidearm loadout");
+    pump_sandbox_slot(omega::multiplayer::kSandboxPoseWeaponSlotSidearm,
+        omega::multiplayer::kSandboxPoseWeaponSlotSidearm);
+    const auto draw_s = find_sandbox_peer_weapon();
+    const auto client_peers_s = client.RemotePeerSnapshots();
+    Check(!client_peers_s.empty() && client_peers_s[0U].has_pose &&
+              omega::multiplayer::UnpackSandboxPoseWeaponSlot(
+                  client_peers_s[0U].interpolated_pose.flags) ==
+                  omega::multiplayer::kSandboxPoseWeaponSlotSidearm,
+        "Wave 40 sandbox outbound OOPOSE01 flags replicate local Sidearm slot");
+    Check(draw_s.has_value() && draw_s->mesh == wpn1,
+        "Wave 40 sandbox inbound Sidearm peer pose binds Sidearm weapon mesh");
+
+    Check(Access::SetSandboxActiveLoadoutSlotForTest(host_app, omega::gameplay::LoadoutSlot::Gadget),
+        "Wave 40 sandbox host selects Gadget loadout");
+    pump_sandbox_slot(omega::multiplayer::kSandboxPoseWeaponSlotGadget,
+        omega::multiplayer::kSandboxPoseWeaponSlotGadget);
+    const auto draw_g = find_sandbox_peer_weapon();
+    const auto client_peers_g = client.RemotePeerSnapshots();
+    Check(!client_peers_g.empty() && client_peers_g[0U].has_pose &&
+              omega::multiplayer::UnpackSandboxPoseWeaponSlot(
+                  client_peers_g[0U].interpolated_pose.flags) ==
+                  omega::multiplayer::kSandboxPoseWeaponSlotGadget,
+        "Wave 40 sandbox outbound OOPOSE01 flags replicate local Gadget slot");
+    Check(draw_g.has_value() && draw_p.has_value() && draw_s.has_value() &&
+              draw_g->object_to_clip != draw_p->object_to_clip &&
+              draw_g->object_to_clip != draw_s->object_to_clip,
+        "Wave 40 sandbox inbound Gadget peer pose applies compact Gadget transform");
+
+    Access::ReleaseDiagnosticScene(host_app);
+    Check(Access::HostMeshSnapshot(host_app).resident_slots == 0U,
+        "Wave 40 sandbox co-op weapon slot sync tears down with 0 GPU mesh leaks");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -13425,6 +13656,7 @@ int main(int argc, char** argv)
     TestWave16MouseLookPopNpcsAndGsAlpha(settings);
     TestWave17LevelSwitcherAudioAndStancePolish(settings);
     TestWave18AtmosphereBriefingAndCombatFeel(settings);
+    TestWave40SandboxCoopWeaponSlotSync(settings);
 
     if (failures != 0)
     {

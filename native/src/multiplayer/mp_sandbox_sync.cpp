@@ -197,8 +197,11 @@ std::expected<void, MpSandboxSyncError> ValidateSandboxActorPoseFrame(
 {
     if (frame.peer_slot >= kMpMaxSquadSlots)
         return std::unexpected(MpSandboxSyncError::InvalidSlotIndex);
-    if ((frame.flags & ~kSandboxPoseFlagValidMask) != 0U)
+    if ((frame.flags & ~kSandboxPoseFlagValidMask) != 0U ||
+        (frame.flags & kSandboxPoseFlagWeaponSlotMask) == kSandboxPoseFlagWeaponSlotMask)
+    {
         return std::unexpected(MpSandboxSyncError::InvalidFlags);
+    }
 
     for (const float coord : frame.pos)
     {

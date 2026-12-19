@@ -188,13 +188,51 @@ int main()
                       MpSandboxSyncError::NonZeroReserved,
                   "non-zero reserved field rejected with NonZeroReserved");
 
-            // Invalid flags bit (0x10) with recomputed CRC -> InvalidFlags.
-            auto bad_flags = *valid;
-            bad_flags[kMpPoseHeaderBytes + 1U] = std::byte{0x10U};
-            RecomputePoseCrc(bad_flags);
-            Check(DecodeSandboxActorPoseBatchPacket(bad_flags).error() ==
-                      MpSandboxSyncError::InvalidFlags,
-                  "invalid flag bit rejected with InvalidFlags");
+            // Invalid flags bits (0x40, 0x80) and reserved weapon slot 3 (0x30) with recomputed CRC -> InvalidFlags.
+            for (const std::uint8_t bad_flag_byte :
+                 {std::uint8_t{0x40U}, std::uint8_t{0x80U}, std::uint8_t{0x30U},
+                  static_cast<std::uint8_t>(kSandboxPoseFlagMoving | 0x30U)})
+            {
+                auto bad_flags = *valid;
+                bad_flags[kMpPoseHeaderBytes + 1U] = static_cast<std::byte>(bad_flag_byte);
+                RecomputePoseCrc(bad_flags);
+                Check(DecodeSandboxActorPoseBatchPacket(bad_flags).error() ==
+                          MpSandboxSyncError::InvalidFlags,
+                      "invalid or reserved weapon-slot flag rejected with InvalidFlags");
+            }
+
+            // Weapon slot pack/unpack + round-trip (Primary, Sidearm, Gadget) and clamp on >= 3.
+            Check(PackSandboxPoseWeaponSlotFlag(kSandboxPoseWeaponSlotPrimary) == 0x00U &&
+                      PackSandboxPoseWeaponSlotFlag(kSandboxPoseWeaponSlotSidearm) == 0x10U &&
+                      PackSandboxPoseWeaponSlotFlag(kSandboxPoseWeaponSlotGadget) == 0x20U &&
+                      PackSandboxPoseWeaponSlotFlag(3U) == 0x00U &&
+                      PackSandboxPoseWeaponSlotFlag(99U) == 0x00U &&
+                      UnpackSandboxPoseWeaponSlot(0x0FU) == kSandboxPoseWeaponSlotPrimary &&
+                      UnpackSandboxPoseWeaponSlot(0x15U) == kSandboxPoseWeaponSlotSidearm &&
+                      UnpackSandboxPoseWeaponSlot(0x2AU) == kSandboxPoseWeaponSlotGadget &&
+                      UnpackSandboxPoseWeaponSlot(0x30U) == kSandboxPoseWeaponSlotPrimary,
+                  "Pack/UnpackSandboxPoseWeaponSlot helpers round-trip and clamp safely");
+
+            for (const std::uint8_t wslot : {kSandboxPoseWeaponSlotPrimary,
+                                             kSandboxPoseWeaponSlotSidearm,
+                                             kSandboxPoseWeaponSlotGadget})
+            {
+                const auto slotted_pose = MakePose(
+                    2U, 55U, 4.0F, -2.0F, 1.0F, 0.5F, 0.35F, 90.0F,
+                    static_cast<std::uint8_t>(
+                        kSandboxPoseFlagMoving | PackSandboxPoseWeaponSlotFlag(wslot)),
+                    0x07U);
+                const auto slotted_wire = EncodeSandboxActorPosePacket(0x55AA1122U, slotted_pose);
+                Check(slotted_wire.has_value(), "slotted pose encodes cleanly");
+                if (slotted_wire)
+                {
+                    const auto decoded_slotted = DecodeSandboxActorPosePacket(*slotted_wire);
+                    Check(decoded_slotted.has_value() &&
+                              decoded_slotted->frame == slotted_pose &&
+                              UnpackSandboxPoseWeaponSlot(decoded_slotted->frame.flags) == wslot,
+                          "weapon slot flags round-trip identically over OOPOSE01");
+                }
+            }
 
             // Wire-injected NaN coordinate with recomputed CRC -> NonFiniteValue.
             auto wire_nan = *valid;
@@ -234,10 +272,23 @@ int main()
 
     // 4. Shortest-arc yaw interpolation across +-pi and linear pos/hp/phase blend.
     {
-        const auto a = MakePose(1U, 10U, 0.0F, 10.0F, 2.0F, 3.0F, 0.2F, 100.0F, kSandboxPoseFlagMoving, 0x01U);
-        const auto b = MakePose(1U, 20U, 4.0F, 14.0F, 6.0F, -3.0F, 0.6F, 60.0F, kSandboxPoseFlagCrouching, 0x03U);
+        const auto a = MakePose(1U, 10U, 0.0F, 10.0F, 2.0F, 3.0F, 0.2F, 100.0F,
+            static_cast<std::uint8_t>(
+                kSandboxPoseFlagMoving |
+                PackSandboxPoseWeaponSlotFlag(kSandboxPoseWeaponSlotSidearm)),
+            0x01U);
+        const auto b = MakePose(1U, 20U, 4.0F, 14.0F, 6.0F, -3.0F, 0.6F, 60.0F,
+            static_cast<std::uint8_t>(
+                kSandboxPoseFlagCrouching |
+                PackSandboxPoseWeaponSlotFlag(kSandboxPoseWeaponSlotGadget)),
+            0x03U);
+        const auto mid_a = InterpolateSandboxActorPose(a, b, 0.25F);
         const auto mid = InterpolateSandboxActorPose(a, b, 0.5F);
-        Check(mid.has_value(), "interpolation across +-pi succeeds");
+        Check(mid_a.has_value() &&
+                  UnpackSandboxPoseWeaponSlot(mid_a->flags) == kSandboxPoseWeaponSlotSidearm &&
+                  mid.has_value() &&
+                  UnpackSandboxPoseWeaponSlot(mid->flags) == kSandboxPoseWeaponSlotGadget,
+              "interpolation preserves discrete weapon slot across midpoint");
         if (mid)
         {
             Check(NearlyEqual(mid->pos[0U], 2.0F) &&
