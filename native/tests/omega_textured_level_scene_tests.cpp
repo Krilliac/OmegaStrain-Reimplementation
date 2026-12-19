@@ -1195,6 +1195,14 @@ struct OmegaAppTestAccess final
             ->player_reload_anim_remaining_seconds;
     }
 
+    [[nodiscard]] static std::size_t NonSandboxActiveTracerCount(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+            ? app.diagnostic_scene_presentation_->tactical_runtime->tracer_count
+            : 0U;
+    }
+
     [[nodiscard]] static gameplay::LoadoutSlot NonSandboxActiveLoadoutSlot(
         const OmegaApp& app) noexcept
     {
@@ -11876,6 +11884,111 @@ void TestWave43CheckpointArmorDangerAndGadgetLoadoutRestoreParity(
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 43 checkpoint parity test tears down with 0 GPU mesh leaks");
 }
+
+void TestWave44CheckpointRestoreClearsTransientRecoilTracersAndRefreshesHud(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave44_vfx_chk_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 44 copies isolated wave30_full_parity_root fixture cleanly");
+        if (copy_ec)
+            return;
+    }
+
+    omega::runtime::RuntimeSettings w44_settings = settings;
+    w44_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w44_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(), "Wave 44 MINSK content + config start cleanly");
+    if (!started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w44_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, std::nullopt);
+    Check(created.has_value(), "Wave 44 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 44 enters DiagnosticPlay cleanly");
+
+    const ScopedWindowFocusLossDisabled focus_guard;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, w44_settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto tap_zero_sim = [&](const SDL_Scancode code) {
+        if (!PushKey(code, true) || !PushKey(code, false))
+            return false;
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+        return app.Run(1).has_value();
+    };
+
+    Check(step_one(), "Wave 44 initial step activates CustomIpca EnhancedTacticalHud");
+    Access::SetObjectiveBannerSeconds(app, 0.0F);
+    Access::RefreshEnhancedHudDirect(app);
+    const auto chk_hud_span = Access::EnhancedHudPixels(app);
+    const std::vector<std::uint8_t> chk_hud_px(chk_hud_span.begin(), chk_hud_span.end());
+    Check(!chk_hud_px.empty(), "Wave 44 captures non-empty CustomIpca baseline HUD pixels");
+
+    // Capture live checkpoint via F6 with zero simulation steps.
+    Check(tap_zero_sim(SDL_SCANCODE_F6) &&
+              Access::NonSandboxCheckpointCaptures(app) == 1U,
+        "Wave 44 F6 captures live non-sandbox checkpoint cleanly");
+
+    // Fire + reload in rapid succession (ZERO extra decay steps!) so recoil, reload anim, and tracer are all active.
+    Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+              PushKey(SDL_SCANCODE_F, false) && step_one() &&
+              PushKey(SDL_SCANCODE_R, true) && step_one() &&
+              PushKey(SDL_SCANCODE_R, false),
+        "Wave 44 fires and reloads immediately after F6 checkpoint");
+    const auto mut_hud_span = Access::EnhancedHudPixels(app);
+    Check(Access::NonSandboxReloadAnimRemainingSeconds(app) > 1.0F &&
+              Access::NonSandboxActiveTracerCount(app) >= 1U &&
+              Access::NonSandboxRecoilState(app).pitch_radians > 0.0F &&
+              mut_hud_span.size() == chk_hud_px.size() &&
+              !std::equal(mut_hud_span.begin(), mut_hud_span.end(),
+                  chk_hud_px.begin(), chk_hud_px.end()),
+        "Wave 44 active reload, tracer, recoil tilt, and mutated CustomIpca HUD pixels are live before F7");
+
+    // Immediately restore via F7 with zero extra decay steps and WITHOUT calling RefreshEnhancedHudDirect!
+    Check(tap_zero_sim(SDL_SCANCODE_F7) &&
+              Access::NonSandboxCheckpointRestores(app) == 1U,
+        "Wave 44 F7 restores live checkpoint immediately with zero decay steps");
+    const auto restored_hud_span = Access::EnhancedHudPixels(app);
+    Check(Access::NonSandboxReloadAnimRemainingSeconds(app) == 0.0F &&
+              Access::NonSandboxActiveTracerCount(app) == 0U &&
+              Access::NonSandboxRecoilState(app).pitch_radians == 0.0F &&
+              Access::NonSandboxRecoilState(app).yaw_jitter_radians == 0.0F,
+        "Wave 44 F7 restore immediately clears transient reload, tracer, and recoil camera tilt state");
+    Check(restored_hud_span.size() == chk_hud_px.size() &&
+              std::equal(restored_hud_span.begin(), restored_hud_span.end(),
+                  chk_hud_px.begin(), chk_hud_px.end()),
+        "Wave 44 F7 auto-refreshes CustomIpca HUD to match checkpoint pixels byte-for-byte without manual refresh");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 44 zero-decay F7 restore test tears down with 0 GPU mesh leaks");
+}
 } // namespace
 
 int main()
@@ -11931,6 +12044,7 @@ int main()
         TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(settings, work_dir);
         TestWave42CoopCombatEventAudioAndCooldownParity(settings, work_dir);
         TestWave43CheckpointArmorDangerAndGadgetLoadoutRestoreParity(settings, work_dir);
+        TestWave44CheckpointRestoreClearsTransientRecoilTracersAndRefreshesHud(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

@@ -15893,6 +15893,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             telemetry_and_panel_state_->subtitle_queue.Advance(
                 static_cast<std::uint32_t>(total_ms));
         }
+        bool checkpoint_restored_this_frame = false;
         if (!sandbox_play_active && simulation_allowed && diagnostic_play_input_context &&
             textured_level_scene_active() &&
             diagnostic_scene_presentation_->tactical_runtime != nullptr)
@@ -15907,7 +15908,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             if (input_snapshot.WasPressed(kSandboxCaptureCheckpointAction))
                 static_cast<void>(CaptureNonSandboxCheckpoint());
             if (input_snapshot.WasPressed(kSandboxRestoreCheckpointAction))
-                static_cast<void>(RestoreNonSandboxCheckpoint());
+                checkpoint_restored_this_frame = RestoreNonSandboxCheckpoint().has_value();
             if (diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open)
             {
                 auto& rt_tab = *diagnostic_scene_presentation_->tactical_runtime;
@@ -16191,6 +16192,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     .capture_error = std::nullopt,
                 };
             }
+            if (checkpoint_restored_this_frame)
+                RefreshEnhancedTacticalHud();
         }
         if (!movie_is_active)
         {
@@ -25601,6 +25604,11 @@ std::expected<void, std::string> OmegaApp::RestoreNonSandboxCheckpoint()
             std::string{"non-sandbox checkpoint snapshot failed validation"});
     }
     ++rt.checkpoint_restores;
+    rt.recoil_kick_state = {};
+    rt.player_reload_anim_remaining_seconds = 0.0F;
+    rt.tracer_count = 0U;
+    muzzle_flash_remaining_seconds_ = 0.0F;
+    hit_marker_remaining_seconds_ = 0.0F;
     rt.mission_debrief_open = rt.session.mission_completed;
     rt.next_subtitle_index = 0U;
     while (rt.next_subtitle_index < rt.level_subtitles.size() &&
@@ -25610,6 +25618,7 @@ std::expected<void, std::string> OmegaApp::RestoreNonSandboxCheckpoint()
         ++rt.next_subtitle_index;
     }
     RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
+    RefreshEnhancedTacticalHud();
     PushAccessibilityCaption(runtime::SubtitlePriority::Action,
         "SYSTEM", "CHECKPOINT LOADED");
     return {};
