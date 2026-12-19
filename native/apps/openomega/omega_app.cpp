@@ -14138,6 +14138,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     .capture_error = std::nullopt,
                 };
             }
+            const bool was_diagnostic_play =
+                (front_end_state_.mode == FrontEndMode::DiagnosticPlay);
             front_end_state_ = front_end.state;
             ConsumeProjectDiagnosticLaunchIfInactive();
             if (front_end_state_.mode != FrontEndMode::DiagnosticPlay)
@@ -14150,6 +14152,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
                 }
                 ReleasePcDebriefPanel();
+                if (was_diagnostic_play)
+                    ResetTransientGameplayUiOnFrontEndExit();
             }
         }
         const bool diagnostic_mission_aborted_now =
@@ -16000,6 +16004,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             front_end_state_ = InitialFrontEndState();
                         }
                         ConsumeProjectDiagnosticLaunchIfInactive();
+                        ResetTransientGameplayUiOnFrontEndExit();
                     }
                 }
                 else
@@ -31596,7 +31601,17 @@ std::vector<asset::Float3IR> OmegaApp::EvaluateSkinnedActorNormalsForTest(
     return flat;
 }
 
-void OmegaApp::ClosePauseMenu() noexcept
+void OmegaApp::ResetTransientGameplayUiOnFrontEndExit() noexcept
+{
+    muzzle_flash_remaining_seconds_ = 0.0F;
+    hit_marker_remaining_seconds_ = 0.0F;
+    if (telemetry_and_panel_state_ != nullptr)
+        telemetry_and_panel_state_->subtitle_queue.Clear();
+    ReleaseCaptionStrip();
+    ReleaseEnhancedTacticalHud();
+}
+
+void OmegaApp::ClosePauseMenu(const bool refresh_hud) noexcept
 {
     if (telemetry_and_panel_state_ == nullptr ||
         telemetry_and_panel_state_->pc_pause_menu == nullptr)
@@ -31617,7 +31632,8 @@ void OmegaApp::ClosePauseMenu() noexcept
         {
         }
     }
-    RefreshEnhancedTacticalHud();
+    if (refresh_hud)
+        RefreshEnhancedTacticalHud();
 }
 
 bool OmegaApp::OpenPauseMenu() noexcept
@@ -32216,29 +32232,25 @@ void OmegaApp::HandlePcPauseMenuInput(
                 }
                 break;
             case PcPauseMenuOption::SaveLoad:
-                ClosePauseMenu();
+                ClosePauseMenu(false);
                 static_cast<void>(OpenSaveSlotsPanel());
                 return;
             case PcPauseMenuOption::ControlsGraphics:
-                ClosePauseMenu();
+                ClosePauseMenu(false);
                 OpenPcControlsDirect(3U, false);
                 return;
             case PcPauseMenuOption::Movies:
-                ClosePauseMenu();
+                ClosePauseMenu(false);
                 OpenPcControlsDirect(0U, true);
                 return;
             case PcPauseMenuOption::Multiplayer:
-                ClosePauseMenu();
+                ClosePauseMenu(false);
                 static_cast<void>(OpenMpLobby());
                 return;
             case PcPauseMenuOption::ReturnToTitle:
                 front_end_state_.mode = FrontEndMode::Title;
-                muzzle_flash_remaining_seconds_ = 0.0F;
-                hit_marker_remaining_seconds_ = 0.0F;
-                if (telemetry_and_panel_state_ != nullptr)
-                    telemetry_and_panel_state_->subtitle_queue.Clear();
-                ReleaseCaptionStrip();
-                ClosePauseMenu();
+                ResetTransientGameplayUiOnFrontEndExit();
+                ClosePauseMenu(false);
                 if (graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc &&
                     !retail_front_end_suppressed_)
                 {
@@ -32246,7 +32258,7 @@ void OmegaApp::HandlePcPauseMenuInput(
                 }
                 return;
             case PcPauseMenuOption::Quit:
-                ClosePauseMenu();
+                ClosePauseMenu(false);
                 quit_requested_out = true;
                 return;
             case PcPauseMenuOption::Count:

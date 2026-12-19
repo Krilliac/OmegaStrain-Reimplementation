@@ -2319,6 +2319,7 @@ private:
         std::string_view caption_text) noexcept;
     void CommitSwappedNonSandboxPresentation(
         std::unique_ptr<DiagnosticScenePresentation> candidate) noexcept;
+    void ResetTransientGameplayUiOnFrontEndExit() noexcept;
     void ReleaseNonSandboxHudStrip(
         DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt) noexcept;
     void UpdateCreateAgentTurntable(
@@ -2330,7 +2331,7 @@ private:
     [[nodiscard]] bool BootTexturedLevelSceneIfNeeded(
         std::string_view level_code) noexcept;
     [[nodiscard]] bool OpenPauseMenu() noexcept;
-    void ClosePauseMenu() noexcept;
+    void ClosePauseMenu(bool refresh_hud = true) noexcept;
     [[nodiscard]] bool RefreshPcPauseMenuPanel() noexcept;
     void HandlePcPauseMenuInput(const runtime::InputSnapshot& input_snapshot,
         bool& quit_requested_out);

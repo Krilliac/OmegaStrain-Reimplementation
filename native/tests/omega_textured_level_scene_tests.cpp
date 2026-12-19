@@ -12622,6 +12622,178 @@ void TestWave49PauseReturnToTitleClearsHudAndCaptionsParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 49 ReturnToTitle parity test tears down with 0 caption or GPU mesh leaks");
 }
+
+void TestWave50DebriefExitAndPauseSubmenuCleanupParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave50_exit_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        // Remove ITALY so MINSK is the sole mounted level (available_level_codes.size() == 1U).
+        std::error_code rm_ec;
+        std::filesystem::remove_all(root / "GAMEDATA" / "ITALY", rm_ec);
+        Check(!copy_ec && !rm_ec,
+            "Wave 50 creates isolated single-level MINSK fixture cleanly");
+        if (copy_ec || rm_ec)
+            return;
+    }
+
+    omega::runtime::RuntimeSettings w50_settings = settings;
+    w50_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w50_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w50_settings.accessibility.audio_cue_captions = true;
+
+    const auto make_app = [&]() -> std::optional<omega::app::OmegaApp> {
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        if (!started || !cfg)
+            return std::nullopt;
+        auto created = Access::CreateNonSandbox(
+            std::move(*cfg), w50_settings, std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, std::nullopt);
+        if (!created)
+            return std::nullopt;
+        return std::move(*created);
+    };
+
+    // Part A: Single-level Debrief ENTER exit clears HUD, captions, and transient VFX timers.
+    {
+        auto opt_app = make_app();
+        Check(opt_app.has_value(), "Wave 50 Part A app creates cleanly");
+        if (opt_app)
+        {
+            auto app = std::move(*opt_app);
+            Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+                "Wave 50 Part A enters DiagnosticPlay cleanly");
+
+            const ScopedWindowFocusLossDisabled focus_guard;
+            SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+            const auto step_one = [&]() {
+                Access::SetNextRunElapsedOverride(app, w50_settings.frame.simulation_step);
+                return app.Run(1).has_value();
+            };
+            const auto tap_zero_sim = [&](const SDL_Scancode code) {
+                if (!PushKey(code, true) || !PushKey(code, false))
+                    return false;
+                Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+                return app.Run(1).has_value();
+            };
+
+            Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_F, false),
+                "Wave 50 Part A fires at AGENT_A to seed live VFX and caption");
+            Check(Access::NonSandboxMuzzleFlashRemainingSeconds(app) > 0.0F &&
+                      Access::NonSandboxHitMarkerRemainingSeconds(app) > 0.0F &&
+                      Access::HasCaptionStripTexture(app) &&
+                      !Access::CaptionStripLastLine(app).empty(),
+                "Wave 50 Part A muzzle flash, hit marker, and active caption are live prior to Debrief");
+
+            Access::TriggerNonSandboxDebrief(app);
+            Check(Access::RefreshDebriefDirect(app) &&
+                      app.non_sandbox_debrief_open() &&
+                      app.pc_debrief_panel_active(),
+                "Wave 50 Part A Debrief opens cleanly");
+
+            Check(tap_zero_sim(SDL_SCANCODE_RETURN),
+                "Wave 50 Part A RETURN exits single-level Debrief cleanly");
+            Check(!app.non_sandbox_debrief_open() &&
+                      !app.pc_debrief_panel_active() &&
+                      Access::CurrentFrontEndMode(app) != omega::app::FrontEndMode::DiagnosticPlay &&
+                      !app.enhanced_hud_active() &&
+                      Access::EnhancedHudPixels(app).empty() &&
+                      !Access::HasCaptionStripTexture(app) &&
+                      Access::CaptionStripLastLine(app).empty() &&
+                      Access::NonSandboxMuzzleFlashRemainingSeconds(app) == 0.0F &&
+                      Access::NonSandboxHitMarkerRemainingSeconds(app) == 0.0F,
+                "Wave 50 Part A single-level Debrief ENTER exit clears HUD, captions, and transient VFX timers");
+
+            Access::ReleaseDiagnosticScene(app);
+            Check(!Access::HasCaptionStripTexture(app) &&
+                      Access::HostMeshSnapshot(app).resident_slots == 0U,
+                "Wave 50 Part A tears down with 0 caption or GPU mesh leaks");
+        }
+    }
+
+    // Part B: Live Pause -> SaveLoad transition (zero redundant HUD) + ESC exit from Debrief.
+    {
+        auto opt_app = make_app();
+        Check(opt_app.has_value(), "Wave 50 Part B app creates cleanly");
+        if (opt_app)
+        {
+            auto app = std::move(*opt_app);
+            Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+                "Wave 50 Part B enters DiagnosticPlay cleanly");
+
+            const ScopedWindowFocusLossDisabled focus_guard;
+            SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+            const auto step_one = [&]() {
+                Access::SetNextRunElapsedOverride(app, w50_settings.frame.simulation_step);
+                return app.Run(1).has_value();
+            };
+            const auto tap_zero_sim = [&](const SDL_Scancode code) {
+                if (!PushKey(code, true) || !PushKey(code, false))
+                    return false;
+                Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+                return app.Run(1).has_value();
+            };
+
+            Check(PushKey(SDL_SCANCODE_F, true) && step_one() &&
+                      PushKey(SDL_SCANCODE_F, false),
+                "Wave 50 Part B fires at AGENT_A to seed live VFX and caption");
+            Check(Access::NonSandboxMuzzleFlashRemainingSeconds(app) > 0.0F &&
+                      Access::NonSandboxHitMarkerRemainingSeconds(app) > 0.0F &&
+                      Access::HasCaptionStripTexture(app),
+                "Wave 50 Part B VFX and caption are live before opening Pause");
+
+            // Pause (P) -> DOWN x2 (SaveLoad row 2) -> RETURN transitions cleanly with Enhanced HUD off.
+            Check(tap_zero_sim(SDL_SCANCODE_P) && app.pause_menu_open() &&
+                      tap_zero_sim(SDL_SCANCODE_DOWN) &&
+                      tap_zero_sim(SDL_SCANCODE_DOWN) &&
+                      tap_zero_sim(SDL_SCANCODE_RETURN),
+                "Wave 50 Part B navigates Pause -> SaveLoad via DOWN x2 + RETURN");
+            Check(!app.pause_menu_open() &&
+                      app.save_slots_panel_open() &&
+                      !app.enhanced_hud_active(),
+                "Wave 50 Part B Pause -> SaveLoad keeps Enhanced HUD inactive without throwaway upload");
+
+            Check(tap_zero_sim(SDL_SCANCODE_F8) && !app.save_slots_panel_open(),
+                "Wave 50 Part B F8 closes SaveSlots panel cleanly");
+
+            // Open Debrief while VFX/caption are still live, then press ESC to exit DiagnosticPlay.
+            Access::TriggerNonSandboxDebrief(app);
+            Check(Access::RefreshDebriefDirect(app) && app.non_sandbox_debrief_open(),
+                "Wave 50 Part B opens Debrief cleanly");
+            Check(tap_zero_sim(SDL_SCANCODE_ESCAPE),
+                "Wave 50 Part B ESC exits DiagnosticPlay from Debrief cleanly");
+            Check(Access::CurrentFrontEndMode(app) != omega::app::FrontEndMode::DiagnosticPlay &&
+                      !app.non_sandbox_debrief_open() &&
+                      !app.pc_debrief_panel_active() &&
+                      !app.enhanced_hud_active() &&
+                      !Access::HasCaptionStripTexture(app) &&
+                      Access::CaptionStripLastLine(app).empty() &&
+                      Access::NonSandboxMuzzleFlashRemainingSeconds(app) == 0.0F &&
+                      Access::NonSandboxHitMarkerRemainingSeconds(app) == 0.0F,
+                "Wave 50 Part B ESC exit from Debrief clears HUD, captions, and transient VFX timers");
+
+            Access::ReleaseDiagnosticScene(app);
+            Check(!Access::HasCaptionStripTexture(app) &&
+                      Access::HostMeshSnapshot(app).resident_slots == 0U,
+                "Wave 50 Part B tears down with 0 caption or GPU mesh leaks");
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -12683,6 +12855,7 @@ int main()
         TestWave47DebriefTabCycleAndReplayTransientStateResetParity(settings, work_dir);
         TestWave48InteractivePauseMenuFreezeAndRestartResetParity(settings, work_dir);
         TestWave49PauseReturnToTitleClearsHudAndCaptionsParity(settings, work_dir);
+        TestWave50DebriefExitAndPauseSubmenuCleanupParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }
