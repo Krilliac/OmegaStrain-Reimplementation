@@ -11,7 +11,15 @@
 namespace omega::content
 {
 class FrontEndScreenBundle;
-}
+class FrontEndTextureBinding;
+struct LoadedWeaponMesh;
+struct RetailArcadeHudBundle;
+} // namespace omega::content
+
+namespace omega::retail
+{
+struct FntV3IR;
+} // namespace omega::retail
 
 namespace omega::frontend::presentation
 {
@@ -153,4 +161,102 @@ struct RetailFrontEndFrameDiagnostics final
     RetailFrontEndRasterExecutor executor = {},
     std::span<const std::string_view> pc_profile_labels = {},
     bool adapt_ps2_text_for_pc = false) noexcept;
+
+struct RetailCommandCenterFrameParams final
+{
+    std::string_view level_code;
+    std::string_view agent_callsign;
+    std::string_view rank_label;
+    std::string_view primary_title;
+    std::string_view secondary_title;
+    std::uint32_t animation_tick = 0U;
+    bool adapt_ps2_text_for_pc = false;
+};
+
+// [any thread; stateless/reentrant] Composes the genuine disc Command Center
+// hub from CMDCENTR.GUI / CMDCENTR.IE / SHELL.IE / CMDCENTR .TDX textures and
+// measured MISSION-RING geometry into a canonical 640x448 RGBA8 frame.
+[[nodiscard]] RetailFrontEndFrameResult ComposeRetailCommandCenterFrame(
+    const content::FrontEndScreenBundle& command_center_bundle,
+    const RetailCommandCenterFrameParams& params = {},
+    RetailFrontEndRasterLimits limits = {}) noexcept;
+
+struct RetailInGamePauseFrameParams final
+{
+    std::size_t selected_item_index = 0U;
+    std::array<std::string_view, 7U> menu_labels_override{};
+    std::string_view header_callsign;
+    std::string_view panel_heading_primary;
+    std::string_view panel_heading_secondary;
+    std::span<const std::string_view> primary_list_lines{};
+    std::span<const std::string_view> secondary_list_lines{};
+    std::string_view completed_value;
+    std::string_view time_value;
+    std::string_view par_value;
+    std::string_view footer_prompt;
+    bool adapt_ps2_text_for_pc = false;
+};
+
+// [any thread; stateless/reentrant] Composes the genuine disc In-Game PDA
+// Pause screen from INGAMENU + GAME (.GUI/.IE/.TDX + DEFAULT.FNT + STRINGS.DAT).
+[[nodiscard]] RetailFrontEndFrameResult ComposeRetailInGamePauseFrame(
+    const content::FrontEndScreenBundle& pause_bundle,
+    const content::FrontEndScreenBundle& base_shell_bundle,
+    const RetailInGamePauseFrameParams& params = {},
+    RetailFrontEndRasterLimits limits = {}) noexcept;
+
+struct RetailMissionSummaryFrameParams final
+{
+    bool show_failed_tab = false;
+    std::string_view heading_override;
+    std::span<const std::string_view> summary_lines{};
+    std::string_view completed_value;
+    std::string_view time_value;
+    std::string_view par_value;
+    std::string_view missed_notice;
+    std::string_view continue_prompt;
+    bool adapt_ps2_text_for_pc = false;
+};
+
+// [any thread; stateless/reentrant] Composes the genuine disc Post-Mission
+// Summary screen from SUMMARY + GAME (.GUI/.IE/.TDX + DEFAULT.FNT + STRINGS.DAT).
+[[nodiscard]] RetailFrontEndFrameResult ComposeRetailMissionSummaryFrame(
+    const content::FrontEndScreenBundle& summary_bundle,
+    const content::FrontEndScreenBundle& base_shell_bundle,
+    const RetailMissionSummaryFrameParams& params = {},
+    RetailFrontEndRasterLimits limits = {}) noexcept;
+
+struct RetailHudRadarBlip final
+{
+    float right_meters = 0.0F;
+    float forward_meters = 0.0F;
+    std::uint8_t kind = 0U; // 0=patrol, 1=search, 2=alert, 3=pickup, 4=ally
+};
+
+struct RetailArcadeHudFrameParams final
+{
+    std::uint32_t health_percent = 100U;
+    std::uint32_t armor_percent = 100U;
+    float danger_level = 0.0F;
+    std::uint32_t ammo_in_mag = 0U;
+    std::uint32_t ammo_reserve = 0U;
+    float player_yaw_radians = 0.0F;
+    bool flashlight_on = false;
+    bool aiming = false;
+    std::span<const RetailHudRadarBlip> radar_blips{};
+    bool has_objective = false;
+    float objective_bearing_radians = 0.0F;
+    std::string_view banner_text;
+    const content::LoadedWeaponMesh* active_weapon_mesh = nullptr;
+    const retail::FntV3IR* hud_font = nullptr;
+    const content::FrontEndTextureBinding* hud_font_atlas = nullptr;
+};
+
+// [any thread; stateless/reentrant] Composes the genuine disc in-game HUD from
+// GAMEDATA/COMMON/IARCADEN.HOG + active 3D weapon .SKM/.TDX + DEFAULT.FNT with
+// straight-alpha Porter-Duff compositing onto a transparent 640x448 surface.
+[[nodiscard]] RetailFrontEndFrameResult ComposeRetailArcadeHudFrame(
+    const content::RetailArcadeHudBundle& hud_bundle,
+    const RetailArcadeHudFrameParams& params = {},
+    RetailFrontEndRasterLimits limits = {}) noexcept;
 } // namespace omega::frontend::presentation

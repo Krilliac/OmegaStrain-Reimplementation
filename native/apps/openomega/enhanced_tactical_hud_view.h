@@ -93,6 +93,7 @@ struct EnhancedTacticalHudData
     float projected_objective_y = 0.0F;
     bool vanilla_style = false;
     VanillaBitmapFontView vanilla_font{};
+    std::span<const std::uint8_t> disc_composed_rgba8{};
 };
 
 namespace enhanced_tactical_hud_detail
@@ -276,8 +277,16 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
     // 100% transparent exterior so the 3D scene stays completely unobscured.
     ClearSurface(s, Rgba8{0U, 0U, 0U, 0U});
 
-    const IpcaPalette p = IpcaPalette::Make(data.high_contrast);
     const bool vanilla_mode = data.vanilla_style && !data.high_contrast;
+    if (vanilla_mode && width > 0U && height > 0U &&
+        data.disc_composed_rgba8.size() ==
+            static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U)
+    {
+        std::copy(data.disc_composed_rgba8.begin(), data.disc_composed_rgba8.end(), rgba8_out.begin());
+        return;
+    }
+
+    const IpcaPalette p = IpcaPalette::Make(data.high_contrast);
     const Rgba8 ps2_ring_core{66U, 158U, 238U, 240U};
     const Rgba8 ps2_ring_glow{32U, 108U, 208U, 135U};
     const Rgba8 ps2_danger_red{214U, 28U, 28U, 242U};

@@ -204,6 +204,39 @@ enum class WeaponMeshArchetype : std::uint8_t
     return WeaponMeshArchetype::Marksman;
 }
 
+enum class RetailUiScreenKey : std::uint8_t
+{
+    CommandCenter,
+    InGameBaseShell,
+    InGamePauseMenu,
+    MissionSummary,
+};
+
+struct RetailArcadeHudBundle
+{
+    asset::FrontendWidgetDocumentIR widgets;
+    asset::FrontendVisualDocumentIR visuals;
+    FrontEndScreenBundle::TextureMap textures;
+
+    [[nodiscard]] const FrontEndTextureBinding* FindTexture(
+        const std::string_view member) const noexcept
+    {
+        for (const auto& [normalized_member, texture] : textures)
+        {
+            if (detail::FrontEndAsciiCaseEqual(normalized_member, member))
+                return &texture;
+            const std::size_t dot = normalized_member.rfind('.');
+            if (dot != std::string::npos &&
+                detail::FrontEndAsciiCaseEqual(
+                    std::string_view(normalized_member).substr(0U, dot), member))
+            {
+                return &texture;
+            }
+        }
+        return nullptr;
+    }
+};
+
 // Owned compact handheld weapon/equipment visual mesh decoded from a non-humanoid standalone .SKM
 // or .GUN-referenced .SKL (with optional matching .TDX texture) in mounted level or shared
 // archives. Provisional diagnostic reconstruction; makes zero retail gameplay or rendering parity
@@ -383,6 +416,17 @@ public:
     [[nodiscard]] std::expected<FrontEndScreenBundle, GameDataError>
     LoadFrontEndScreen(FrontEndScreenKey key) const;
 
+    // [any worker thread after Open(); thread-safe] Resolves extended UI
+    // screen bundles from GAMEDATA/FRONTEND/NTSC.HOG (CMDCENTR, GAME, INGAMENU,
+    // SUMMARY), retaining all decodable primary .TDX assets plus bound scopes.
+    [[nodiscard]] std::expected<FrontEndScreenBundle, GameDataError>
+    LoadRetailUiScreen(RetailUiScreenKey key) const;
+
+    // [any worker thread after Open(); thread-safe] Decodes the genuine
+    // retail in-game HUD bundle from GAMEDATA/COMMON/IARCADEN.HOG.
+    [[nodiscard]] std::expected<RetailArcadeHudBundle, GameDataError>
+    LoadRetailArcadeHudBundle() const;
+
     // [any worker thread after Open(); thread-safe] Returns canonical owned data only. The caller
     // never receives archive views or retail-format storage.
     [[nodiscard]] std::expected<asset::LevelManifestIR, GameDataError> LoadLevelManifest(
@@ -501,6 +545,11 @@ public:
 
 private:
     struct CueSearch;
+    [[nodiscard]] std::expected<FrontEndScreenBundle, GameDataError>
+    LoadFrontEndScreenRoute(FrontEndScreenKey nominal_key, std::string_view scope,
+        std::string_view archive_member, std::string_view gui_member,
+        std::string_view visual_member, bool allow_extended_ui_records,
+        bool retain_all_primary_tdx) const;
     [[nodiscard]] std::expected<LevelAudioCues, GameDataError> DiscoverLevelAudio(
         std::string_view level_code, bool previews) const;
     [[nodiscard]] std::expected<LevelAudioCatalogIR, GameDataError> ScanLevelAudio(

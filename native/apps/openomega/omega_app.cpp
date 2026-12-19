@@ -26200,6 +26200,28 @@ VanillaBitmapFontView OmegaApp::GetVanillaUiFontView() const noexcept
     return view.valid() ? view : VanillaBitmapFontView{};
 }
 
+namespace
+{
+[[nodiscard]] const content::LoadedWeaponMesh* FindCpuWeaponMeshForHud(
+    const std::vector<content::LoadedWeaponMesh>& meshes,
+    const content::WeaponMeshArchetype archetype,
+    const std::size_t slot_index) noexcept
+{
+    if (meshes.empty())
+        return nullptr;
+    if (archetype != content::WeaponMeshArchetype::Unknown)
+    {
+        for (const auto& wm : meshes)
+        {
+            if (wm.archetype == archetype && !wm.model.mesh.positions.empty())
+                return &wm;
+        }
+    }
+    const std::size_t idx = std::min(slot_index, meshes.size() - 1U);
+    return !meshes[idx].model.mesh.positions.empty() ? &meshes[idx] : &meshes.front();
+}
+} // namespace
+
 bool OmegaApp::EnsureRetailFrontEndPreviewActive() noexcept
 {
     if (!IsRetailPreviewMode() ||
@@ -26252,6 +26274,8 @@ void OmegaApp::ApplyGraphicsSettingsLive(
     const bool was_retail_preview_active = RetailPreviewActive();
     const bool pc_text_changed =
         graphics_settings_.pc_adapted_text != next.pc_adapted_text;
+    const bool preset_changed =
+        graphics_settings_.preset != next.preset;
     const bool ui_style_changed =
         (graphics_settings_.ui_style != next.ui_style) ||
         (next.ui_style == runtime::UiThemeStyle::CustomIpca && was_retail_preview_active) ||
@@ -26261,7 +26285,7 @@ void OmegaApp::ApplyGraphicsSettingsLive(
     const bool sky_disabled =
         graphics_settings_.enhanced_lighting && !next.enhanced_lighting;
     graphics_settings_ = next;
-    if (next.preset != runtime::RenderingPreset::EnhancedPc &&
+    if (preset_changed && next.preset != runtime::RenderingPreset::EnhancedPc &&
         telemetry_and_panel_state_ != nullptr)
     {
         telemetry_and_panel_state_->ps2_classic_enhanced_hud_enabled = false;
@@ -26396,6 +26420,11 @@ void OmegaApp::ToggleUiThemeLive() noexcept
     next.ui_style = currently_vanilla
         ? runtime::UiThemeStyle::CustomIpca
         : runtime::UiThemeStyle::VanillaDisc;
+    if (currently_vanilla && next.preset != runtime::RenderingPreset::EnhancedPc &&
+        telemetry_and_panel_state_ != nullptr)
+    {
+        telemetry_and_panel_state_->ps2_classic_enhanced_hud_enabled = true;
+    }
     ApplyGraphicsSettingsLive(next);
     if (telemetry_and_panel_state_ != nullptr &&
         telemetry_and_panel_state_->resolved_runtime_config_path.has_value())
@@ -28555,11 +28584,13 @@ void OmegaApp::LoadPlayerWeaponsForPresentation(
 
     try
     {
+        presentation.weapon_cpu_meshes.clear();
         if (content_ != nullptr && content_->game_data.has_value() && !level_code.empty())
         {
             if (auto loaded = content_->game_data->LoadWeaponPreviewMeshes(
                     level_code, presentation.player_weapons.size()))
             {
+                presentation.weapon_cpu_meshes = *loaded;
                 for (const content::LoadedWeaponMesh& wm : *loaded)
                 {
                     if (presentation.player_weapon_count >= presentation.player_weapons.size())
@@ -29640,13 +29671,6 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
         summary.has_next_mission = rt.available_level_codes.size() > 1U;
         summary.high_contrast = accessibility_settings_.high_contrast_hud;
         summary.gamepad_mode = sdl_input_ != nullptr && sdl_input_->GamepadEnabled();
-        summary.vanilla_style =
-            graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc;
-        if (summary.vanilla_style)
-        {
-            EnsureVanillaUiFontLoaded();
-            summary.vanilla_font = GetVanillaUiFontView();
-        }
         if (rt.debrief_preview_seeded && summary.elapsed_ms == 0U && summary.shots_fired == 0U)
         {
             summary.elapsed_ms = 254'000U;
@@ -29663,6 +29687,100 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
             summary.shots_fired =
                 summary.shots_hit + std::max<std::uint32_t>(1U, summary.shots_hit / 5U);
             summary.damage_taken = 14U;
+        }
+        summary.vanilla_style =
+            graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc;
+        std::vector<std::uint8_t> disc_debrief_pixels;
+        if (summary.vanilla_style)
+        {
+            EnsureVanillaUiFontLoaded();
+            summary.vanilla_font = GetVanillaUiFontView();
+            if (!summary.high_contrast && content_ != nullptr &&
+                content_->game_data.has_value())
+            {
+                if (!telemetry_and_panel_state_->vanilla_disc_ui)
+                {
+                    telemetry_and_panel_state_->vanilla_disc_ui =
+                        std::make_unique<AppTelemetryAndPanelState::CachedVanillaDiscUiBundles>();
+                }
+                auto& ui_cache = *telemetry_and_panel_state_->vanilla_disc_ui;
+                if (!ui_cache.in_game_base)
+                {
+                    if (auto b = content_->game_data->LoadRetailUiScreen(
+                            content::RetailUiScreenKey::InGameBaseShell))
+                        ui_cache.in_game_base.emplace(std::move(*b));
+                }
+                if (!ui_cache.mission_summary)
+                {
+                    if (auto s = content_->game_data->LoadRetailUiScreen(
+                            content::RetailUiScreenKey::MissionSummary))
+                        ui_cache.mission_summary.emplace(std::move(*s));
+                }
+                if (ui_cache.mission_summary && ui_cache.in_game_base)
+                {
+                    const auto rating = pc_debrief_detail::EvaluateDebriefRating(summary);
+                    std::array<char, 32U> comp_buf{};
+                    std::snprintf(comp_buf.data(), comp_buf.size(), "%u / %u",
+                        summary.objectives_completed, summary.objectives_total);
+                    std::array<char, 16U> time_buf{};
+                    const std::uint32_t t_sec =
+                        static_cast<std::uint32_t>(summary.elapsed_ms / 1000U);
+                    std::snprintf(time_buf.data(), time_buf.size(), "%02u:%02u",
+                        t_sec / 60U, t_sec % 60U);
+                    std::array<char, 16U> par_buf{};
+                    const std::uint32_t p_ms =
+                        summary.best_time_ms > 0U ? summary.best_time_ms : 248'000U;
+                    const std::uint32_t p_sec = static_cast<std::uint32_t>(p_ms / 1000U);
+                    std::snprintf(par_buf.data(), par_buf.size(), "%02u:%02u",
+                        p_sec / 60U, p_sec % 60U);
+
+                    std::string line_loc = "OPERATION: ";
+                    line_loc += summary.location_label.empty() ? summary.level_code : summary.location_label;
+                    std::array<char, 64U> line_acc{};
+                    std::snprintf(line_acc.data(), line_acc.size(), "ACCURACY: %u / %u (%u%%)",
+                        summary.shots_hit, summary.shots_fired, rating.accuracy_percent);
+                    std::array<char, 64U> line_npc{};
+                    std::snprintf(line_npc.data(), line_npc.size(), "HOSTILES NEUTRALIZED: %u / %u",
+                        summary.npcs_neutralized, summary.total_npcs);
+                    std::array<char, 64U> line_dmg{};
+                    std::snprintf(line_dmg.data(), line_dmg.size(), "DAMAGE TAKEN: %u%%",
+                        summary.damage_taken);
+                    std::array<char, 64U> line_rank{};
+                    std::snprintf(line_rank.data(), line_rank.size(), "RATING: %c (%u / 100)",
+                        rating.rank_letter, rating.score);
+                    const std::array<std::string_view, 5U> sum_lines{
+                        line_loc,
+                        line_acc.data(),
+                        line_npc.data(),
+                        line_dmg.data(),
+                        line_rank.data(),
+                    };
+                    const std::string_view missed_txt =
+                        (summary.objectives_completed < summary.objectives_total)
+                            ? std::string_view{"OBJECTIVES MISSED"}
+                            : std::string_view{};
+                    const std::string_view cont_txt = summary.has_next_mission
+                        ? std::string_view{"NEXT MISSION  (ESC: HUB)"}
+                        : std::string_view{"CONTINUE  (R: REPLAY)"};
+                    const frontend::presentation::RetailMissionSummaryFrameParams sparams{
+                        .show_failed_tab = false,
+                        .heading_override = {},
+                        .summary_lines = sum_lines,
+                        .completed_value = comp_buf.data(),
+                        .time_value = time_buf.data(),
+                        .par_value = par_buf.data(),
+                        .missed_notice = missed_txt,
+                        .continue_prompt = cont_txt,
+                        .adapt_ps2_text_for_pc = true,
+                    };
+                    if (auto composed = frontend::presentation::ComposeRetailMissionSummaryFrame(
+                            *ui_cache.mission_summary, *ui_cache.in_game_base, sparams))
+                    {
+                        disc_debrief_pixels = std::move(composed->pixels);
+                        summary.disc_composed_rgba8 = disc_debrief_pixels;
+                    }
+                }
+            }
         }
 
         std::uint64_t hash = 14695981039346656037ULL;
@@ -29689,7 +29807,8 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
             (static_cast<std::uint64_t>(summary.high_contrast ? 1U : 0U) << 1U) |
             (static_cast<std::uint64_t>(summary.gamepad_mode ? 1U : 0U) << 2U) |
             (static_cast<std::uint64_t>(summary.vanilla_style ? 1U : 0U) << 3U) |
-            (static_cast<std::uint64_t>(summary.vanilla_font.valid() ? 1U : 0U) << 4U));
+            (static_cast<std::uint64_t>(summary.vanilla_font.valid() ? 1U : 0U) << 4U) |
+            (static_cast<std::uint64_t>(!summary.disc_composed_rgba8.empty() ? 1U : 0U) << 5U));
         if (summary.vanilla_font.valid())
         {
             mix(summary.vanilla_font.glyphs.size());
@@ -29883,6 +30002,22 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
     try
     {
         EnsureVanillaUiFontLoaded();
+        if (!telemetry_and_panel_state_->vanilla_disc_ui)
+        {
+            telemetry_and_panel_state_->vanilla_disc_ui =
+                std::make_unique<AppTelemetryAndPanelState::CachedVanillaDiscUiBundles>();
+        }
+        auto& ui_cache = *telemetry_and_panel_state_->vanilla_disc_ui;
+        if (!ui_cache.command_center && !ui_cache.disk_load_attempted &&
+            content_ != nullptr && content_->game_data.has_value())
+        {
+            ui_cache.disk_load_attempted = true;
+            if (auto loaded = content_->game_data->LoadRetailUiScreen(
+                    content::RetailUiScreenKey::CommandCenter))
+            {
+                ui_cache.command_center.emplace(std::move(*loaded));
+            }
+        }
         const FrontEndView view = BuildFrontEndView(
             front_end_state_, content_stage_, front_end_startup_model_,
             active_profile_id_, front_end_character_startup_model_,
@@ -29910,7 +30045,8 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
         mix(data.agent_head_variant);
         mix(data.agent_variant_count);
         mix(static_cast<std::uint64_t>(data.selected_zone_locked ? 1U : 0U) |
-            (static_cast<std::uint64_t>(data.vanilla_font.valid() ? 1U : 0U) << 1U));
+            (static_cast<std::uint64_t>(data.vanilla_font.valid() ? 1U : 0U) << 1U) |
+            (static_cast<std::uint64_t>(ui_cache.command_center.has_value() ? 1U : 0U) << 2U));
         if (data.vanilla_font.valid())
         {
             mix(data.vanilla_font.glyphs.size());
@@ -29932,8 +30068,59 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
             static_cast<std::size_t>(kVanillaCommandCenterHeight) * 4U;
         if (slot->pixels.size() != kBytes)
             slot->pixels.assign(kBytes, std::uint8_t{0U});
-        RasterizeVanillaCommandCenterRgba8(std::span<std::uint8_t>{slot->pixels},
-            kVanillaCommandCenterWidth, kVanillaCommandCenterHeight, data);
+
+        bool used_disc_bundle = false;
+        if (ui_cache.command_center.has_value())
+        {
+            std::array<char, 64U> stage_sub{};
+            std::snprintf(stage_sub.data(), stage_sub.size(), "%.*s  (%u/%u CLEARED)%s",
+                static_cast<int>(data.active_zone_code.size()), data.active_zone_code.data(),
+                data.zones_completed, data.zones_total,
+                data.selected_zone_locked ? " [LOCKED]" : "");
+            std::array<char, 24U> rank_buf{};
+            std::snprintf(rank_buf.data(), rank_buf.size(), "R%u",
+                std::min<std::uint32_t>(99U, data.zones_completed + 1U));
+            std::string callsign{"OPERATIVE"};
+            if (view.active_character_slot.has_value() &&
+                static_cast<std::size_t>(*view.active_character_slot) <
+                    view.characters.characters.size())
+            {
+                const auto& lbl = view.characters
+                    .characters[static_cast<std::size_t>(*view.active_character_slot)].label;
+                if (lbl.length > 0U && lbl.length <= lbl.cells.size())
+                    callsign.assign(lbl.cells.data(), lbl.length);
+            }
+            else if (view.active_profile_slot.has_value() &&
+                static_cast<std::size_t>(*view.active_profile_slot) <
+                    view.profiles.profiles.size())
+            {
+                const auto& lbl = view.profiles
+                    .profiles[static_cast<std::size_t>(*view.active_profile_slot)].label;
+                if (lbl.length > 0U && lbl.length <= lbl.cells.size())
+                    callsign.assign(lbl.cells.data(), lbl.length);
+            }
+            const frontend::presentation::RetailCommandCenterFrameParams cc_params{
+                .level_code = data.active_zone_code,
+                .agent_callsign = callsign,
+                .rank_label = rank_buf.data(),
+                .primary_title = data.active_zone_label,
+                .secondary_title = stage_sub.data(),
+                .animation_tick = 0U,
+                .adapt_ps2_text_for_pc = true,
+            };
+            if (auto composed = frontend::presentation::ComposeRetailCommandCenterFrame(
+                    *ui_cache.command_center, cc_params);
+                composed && composed->pixels.size() == kBytes)
+            {
+                slot->pixels = std::move(composed->pixels);
+                used_disc_bundle = true;
+            }
+        }
+        if (!used_disc_bundle)
+        {
+            RasterizeVanillaCommandCenterRgba8(std::span<std::uint8_t>{slot->pixels},
+                kVanillaCommandCenterWidth, kVanillaCommandCenterHeight, data);
+        }
 
         const runtime::Rgba8TextureUploadView upload{
             .width = kVanillaCommandCenterWidth,
@@ -30049,9 +30236,32 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
             cur_ui_style == runtime::UiThemeStyle::VanillaDisc &&
             !cur_high_contrast;
         if (use_vanilla_command_center)
+        {
             EnsureVanillaUiFontLoaded();
+            if (!telemetry_and_panel_state_->vanilla_disc_ui)
+            {
+                telemetry_and_panel_state_->vanilla_disc_ui =
+                    std::make_unique<AppTelemetryAndPanelState::CachedVanillaDiscUiBundles>();
+            }
+            auto& ui_cache = *telemetry_and_panel_state_->vanilla_disc_ui;
+            if (!ui_cache.command_center && !ui_cache.disk_load_attempted &&
+                content_ != nullptr && content_->game_data.has_value())
+            {
+                ui_cache.disk_load_attempted = true;
+                if (auto loaded = content_->game_data->LoadRetailUiScreen(
+                        content::RetailUiScreenKey::CommandCenter))
+                {
+                    ui_cache.command_center.emplace(std::move(*loaded));
+                }
+            }
+        }
+        const bool cur_vanilla_disc_cc_loaded =
+            use_vanilla_command_center &&
+            telemetry_and_panel_state_->vanilla_disc_ui != nullptr &&
+            telemetry_and_panel_state_->vanilla_disc_ui->command_center.has_value();
         const bool cur_vanilla_font_valid =
-            use_vanilla_command_center && GetVanillaUiFontView().valid();
+            use_vanilla_command_center &&
+            (GetVanillaUiFontView().valid() || cur_vanilla_disc_cc_loaded);
 
         auto& slot = telemetry_and_panel_state_->ipca_preview;
         if (slot != nullptr && slot->texture.valid() && !slot->draw_list.empty() &&
@@ -30080,8 +30290,39 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
             const VanillaCommandCenterViewData cc_data =
                 BuildVanillaCommandCenterViewData(
                     active_level, 0U, code_storage, label_storage);
-            RasterizeVanillaCommandCenterRgba8(
-                std::span<std::uint8_t>{cc_rgba}, target_w, target_h, cc_data);
+            bool used_disc_cc = false;
+            if (cur_vanilla_disc_cc_loaded)
+            {
+                std::array<char, 64U> stage_sub{};
+                std::snprintf(stage_sub.data(), stage_sub.size(), "%.*s  (%u/%u CLEARED)",
+                    static_cast<int>(cc_data.active_zone_code.size()),
+                    cc_data.active_zone_code.data(),
+                    cc_data.zones_completed, cc_data.zones_total);
+                std::array<char, 24U> rank_buf{};
+                std::snprintf(rank_buf.data(), rank_buf.size(), "R%u",
+                    std::min<std::uint32_t>(99U, cc_data.zones_completed + 1U));
+                const frontend::presentation::RetailCommandCenterFrameParams cc_params{
+                    .level_code = cc_data.active_zone_code,
+                    .agent_callsign = "OPERATIVE",
+                    .rank_label = rank_buf.data(),
+                    .primary_title = cc_data.active_zone_label,
+                    .secondary_title = stage_sub.data(),
+                    .animation_tick = 0U,
+                    .adapt_ps2_text_for_pc = true,
+                };
+                if (auto composed = frontend::presentation::ComposeRetailCommandCenterFrame(
+                        *telemetry_and_panel_state_->vanilla_disc_ui->command_center, cc_params);
+                    composed && composed->pixels.size() == kCcBytes)
+                {
+                    cc_rgba = std::move(composed->pixels);
+                    used_disc_cc = true;
+                }
+            }
+            if (!used_disc_cc)
+            {
+                RasterizeVanillaCommandCenterRgba8(
+                    std::span<std::uint8_t>{cc_rgba}, target_w, target_h, cc_data);
+            }
             slot->pixels.resize(kCcBytes);
             for (std::size_t bi = 0U; bi < kCcBytes; ++bi)
                 slot->pixels[bi] = static_cast<std::byte>(cc_rgba[bi]);
@@ -30655,8 +30896,127 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
 
         const bool vanilla_pause_style =
             graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc;
+        std::vector<std::uint8_t> disc_pause_pixels;
         if (vanilla_pause_style)
+        {
             EnsureVanillaUiFontLoaded();
+            if (!accessibility_settings_.high_contrast_hud && content_ != nullptr &&
+                content_->game_data.has_value())
+            {
+                if (!telemetry_and_panel_state_->vanilla_disc_ui)
+                {
+                    telemetry_and_panel_state_->vanilla_disc_ui =
+                        std::make_unique<AppTelemetryAndPanelState::CachedVanillaDiscUiBundles>();
+                }
+                auto& ui_cache = *telemetry_and_panel_state_->vanilla_disc_ui;
+                if (!ui_cache.in_game_base)
+                {
+                    if (auto b = content_->game_data->LoadRetailUiScreen(
+                            content::RetailUiScreenKey::InGameBaseShell))
+                        ui_cache.in_game_base.emplace(std::move(*b));
+                }
+                if (!ui_cache.in_game_pause)
+                {
+                    if (auto p = content_->game_data->LoadRetailUiScreen(
+                            content::RetailUiScreenKey::InGamePauseMenu))
+                        ui_cache.in_game_pause.emplace(std::move(*p));
+                }
+                if (ui_cache.in_game_pause && ui_cache.in_game_base)
+                {
+                    std::vector<std::string> owned_primary;
+                    std::vector<std::string> owned_secondary;
+                    std::array<std::string_view, 7U> menu_overrides{
+                        "RESUME", "MISSIONS", "SAVE / LOAD",
+                        "SETTINGS", "MOVIES", "CO-OP LAN",
+                        panel.selected_main_index >= 7U ? "QUIT GAME" : "TITLE MENU",
+                    };
+                    if (static_cast<PcPauseMenuMode>(panel.mode) == PcPauseMenuMode::MissionSelect)
+                    {
+                        for (std::size_t mi = 0U; mi < view_missions.size() && mi < 10U; ++mi)
+                        {
+                            std::string row = (mi == panel.selected_mission_index) ? "> " : "  ";
+                            row += view_missions[mi].code;
+                            if (AsciiEqualIgnoreCase(view_missions[mi].code, active_code))
+                                row += "  [ACTIVE]";
+                            else if (view_missions[mi].completed)
+                                row += "  [DONE]";
+                            owned_primary.push_back(std::move(row));
+                        }
+                        owned_secondary.push_back("ARROWS: SELECT   ENTER: DEPLOY");
+                    }
+                    else if (dossier.available)
+                    {
+                        if (!dossier.stage_label.empty())
+                            owned_primary.push_back(dossier.stage_label);
+                        std::array<char, 64U> b1{};
+                        std::snprintf(b1.data(), b1.size(), "OBJECTIVES: %u / %u   BONUS: %u / %u",
+                            dossier.objectives_completed, dossier.objectives_total,
+                            dossier.bonus_completed, dossier.bonus_total);
+                        owned_primary.emplace_back(b1.data());
+                        std::array<char, 64U> b2{};
+                        std::snprintf(b2.data(), b2.size(), "VITALS: HP %u%%   ARMOR %u%%",
+                            dossier.health_percent, dossier.armor_percent);
+                        owned_primary.emplace_back(b2.data());
+                        std::array<char, 64U> b3{};
+                        std::snprintf(b3.data(), b3.size(), "HOSTILES: %u / %u NEUTRALIZED",
+                            dossier.npcs_neutralized, dossier.npcs_total);
+                        owned_primary.emplace_back(b3.data());
+
+                        std::array<char, 64U> s1{};
+                        std::snprintf(s1.data(), s1.size(), "WPN: %s (%s)  %u/%u",
+                            dossier.active_slot_label.c_str(), dossier.weapon_class_label.c_str(),
+                            dossier.ammo_in_magazine, dossier.ammo_reserve);
+                        owned_secondary.emplace_back(s1.data());
+                        std::array<char, 64U> s2{};
+                        std::snprintf(s2.data(), s2.size(), "VARIANT B%u/H%u   CO-OP PEERS: %u",
+                            dossier.agent_body_variant, dossier.agent_head_variant,
+                            dossier.coop_peer_count);
+                        owned_secondary.emplace_back(s2.data());
+                    }
+
+                    std::vector<std::string_view> p_views;
+                    p_views.reserve(owned_primary.size());
+                    for (const auto& s : owned_primary) p_views.push_back(s);
+                    std::vector<std::string_view> s_views;
+                    s_views.reserve(owned_secondary.size());
+                    for (const auto& s : owned_secondary) s_views.push_back(s);
+
+                    std::array<char, 32U> comp_buf{};
+                    std::snprintf(comp_buf.data(), comp_buf.size(), "%u / %u",
+                        dossier.objectives_completed, dossier.objectives_total);
+                    std::array<char, 32U> time_buf{};
+                    const std::uint32_t secs = static_cast<std::uint32_t>(dossier.elapsed_ms / 1000ULL);
+                    std::snprintf(time_buf.data(), time_buf.size(), "%02u:%02u",
+                        secs / 60U, secs % 60U);
+
+                    const frontend::presentation::RetailInGamePauseFrameParams pparams{
+                        .selected_item_index = std::min<std::size_t>(panel.selected_main_index, 6U),
+                        .menu_labels_override = menu_overrides,
+                        .header_callsign = active_code.empty()
+                            ? std::string_view{"OPERATION"}
+                            : std::string_view{active_code},
+                        .panel_heading_primary = static_cast<PcPauseMenuMode>(panel.mode) == PcPauseMenuMode::MissionSelect
+                            ? std::string_view{"MISSION SELECT"}
+                            : std::string_view{},
+                        .panel_heading_secondary = static_cast<PcPauseMenuMode>(panel.mode) == PcPauseMenuMode::MissionSelect
+                            ? std::string_view{"CONTROLS"}
+                            : std::string_view{},
+                        .primary_list_lines = p_views,
+                        .secondary_list_lines = s_views,
+                        .completed_value = comp_buf.data(),
+                        .time_value = time_buf.data(),
+                        .par_value = "12:00",
+                        .footer_prompt = "SELECT  (ESC: RESUME)",
+                        .adapt_ps2_text_for_pc = true,
+                    };
+                    if (auto composed = frontend::presentation::ComposeRetailInGamePauseFrame(
+                            *ui_cache.in_game_pause, *ui_cache.in_game_base, pparams))
+                    {
+                        disc_pause_pixels = std::move(composed->pixels);
+                    }
+                }
+            }
+        }
         const PcPauseMenuViewData view_data{
             .mode = static_cast<PcPauseMenuMode>(panel.mode),
             .selected_main_index = panel.selected_main_index,
@@ -30672,6 +31032,7 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             .dossier = std::move(dossier),
             .vanilla_style = vanilla_pause_style,
             .vanilla_font = vanilla_pause_style ? GetVanillaUiFontView() : VanillaBitmapFontView{},
+            .disc_composed_rgba8 = disc_pause_pixels,
         };
         RasterizePcPauseMenuRgba8(
             std::span<std::uint8_t>{panel.pixels},
@@ -30954,6 +31315,9 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             graphics_settings_.preset == runtime::RenderingPreset::EnhancedPc;
         data.vanilla_style =
             graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc;
+        float hud_player_yaw = 0.0F;
+        content::WeaponMeshArchetype hud_weapon_archetype = content::WeaponMeshArchetype::Unknown;
+        std::vector<std::uint8_t> disc_hud_pixels;
         if (data.vanilla_style)
         {
             EnsureVanillaUiFontLoaded();
@@ -31004,8 +31368,10 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             data.health_percent = static_cast<std::uint32_t>(hp_clamped + 0.5F);
             data.aiming = rt.player_aiming;
             slot_to_index_and_label(rt.session.loadout.active_slot, data.weapon_slot, data.weapon_label);
+            hud_weapon_archetype =
+                rt.slot_weapon_archetypes[std::min<std::size_t>(data.weapon_slot, 2U)];
             data.weapon_silhouette = WeaponArchetypeToHudSilhouette(
-                rt.slot_weapon_archetypes[std::min<std::size_t>(data.weapon_slot, 2U)],
+                hud_weapon_archetype,
                 data.weapon_slot);
             if (const auto item = gameplay::GetActiveItem(rt.session.loadout))
             {
@@ -31028,6 +31394,7 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                 ? (rt.aim_forward[1U] / aim_len)
                 : 1.0F;
             const float player_yaw = std::atan2(sin_y, cos_y);
+            hud_player_yaw = player_yaw;
             const float px = rt.session.character.position.x;
             const float py = rt.session.character.position.y;
             if (rt.mission_world != nullptr)
@@ -31216,6 +31583,7 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                 (data.weapon_slot < diagnostic_scene_presentation_->player_weapon_count)
                     ? diagnostic_scene_presentation_->player_weapons[data.weapon_slot].archetype
                     : content::WeaponMeshArchetype::Unknown;
+            hud_weapon_archetype = sb_arch;
             data.weapon_silhouette =
                 WeaponArchetypeToHudSilhouette(sb_arch, data.weapon_slot);
             if (const auto item = gameplay::GetActiveItem(sb.loadout))
@@ -31233,6 +31601,7 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             }
             data.in_cover = sb.player_in_cover;
             data.aiming = sb.player_aiming;
+            hud_player_yaw = sb.player_yaw;
             const asset::Float3IR fwd = SandboxPlayerForward(sb.player_yaw);
             const float sin_y = fwd.x;
             const float cos_y = fwd.y;
@@ -31344,6 +31713,37 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             }
         }
 
+        const content::LoadedWeaponMesh* disc_weapon_mesh = nullptr;
+        bool has_disc_hud_bundle = false;
+        if (data.vanilla_style && !data.high_contrast &&
+            content_ != nullptr && content_->game_data.has_value())
+        {
+            if (!telemetry_and_panel_state_->vanilla_disc_ui)
+            {
+                telemetry_and_panel_state_->vanilla_disc_ui =
+                    std::make_unique<AppTelemetryAndPanelState::CachedVanillaDiscUiBundles>();
+            }
+            auto& ui_cache = *telemetry_and_panel_state_->vanilla_disc_ui;
+            if (!ui_cache.arcade_hud)
+            {
+                if (auto loaded_hud = content_->game_data->LoadRetailArcadeHudBundle())
+                    ui_cache.arcade_hud.emplace(std::move(*loaded_hud));
+            }
+            if (!ui_cache.in_game_pause)
+            {
+                if (auto p = content_->game_data->LoadRetailUiScreen(
+                        content::RetailUiScreenKey::InGamePauseMenu))
+                    ui_cache.in_game_pause.emplace(std::move(*p));
+            }
+            has_disc_hud_bundle = ui_cache.arcade_hud.has_value();
+            if (diagnostic_scene_presentation_ != nullptr)
+            {
+                disc_weapon_mesh = FindCpuWeaponMeshForHud(
+                    diagnostic_scene_presentation_->weapon_cpu_meshes,
+                    hud_weapon_archetype, data.weapon_slot);
+            }
+        }
+
         // Hash HUD data so unchanged frames do zero rasterize/GPU upload churn.
         std::uint64_t hash = 14695981039346656037ULL;
         auto mix = [&](const std::uint64_t v) noexcept {
@@ -31362,6 +31762,12 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
         mix(data.ammo_reserve);
         mix(data.weapon_slot);
         mix(static_cast<std::uint8_t>(data.weapon_silhouette));
+        if (has_disc_hud_bundle)
+        {
+            mix(static_cast<std::uint64_t>(
+                static_cast<std::int64_t>(hud_player_yaw * 32.0F) + 4096));
+            mix(disc_weapon_mesh != nullptr ? disc_weapon_mesh->model.mesh.positions.size() : 0U);
+        }
         mix(data.objectives_completed);
         mix(data.objectives_total);
         for (const char ch : data.objective_stage_label)
@@ -31438,6 +31844,56 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             static_cast<std::size_t>(kEnhancedHudWidth) * kEnhancedHudHeight * 4U;
         if (slot->pixels.size() != kBytes)
             slot->pixels.assign(kBytes, std::uint8_t{0U});
+
+        if (has_disc_hud_bundle && telemetry_and_panel_state_->vanilla_disc_ui &&
+            telemetry_and_panel_state_->vanilla_disc_ui->arcade_hud)
+        {
+            const auto& ui_cache = *telemetry_and_panel_state_->vanilla_disc_ui;
+            const retail::FntV3IR* hud_font = nullptr;
+            const content::FrontEndTextureBinding* hud_font_atlas = nullptr;
+            if (ui_cache.in_game_pause)
+            {
+                hud_font = ui_cache.in_game_pause->ResolveFont("");
+                if (hud_font != nullptr)
+                    hud_font_atlas = ui_cache.in_game_pause->ResolveFontAtlas(*hud_font);
+            }
+            std::vector<frontend::presentation::RetailHudRadarBlip> blips;
+            blips.reserve(data.radar_blip_count);
+            for (std::size_t bi = 0U; bi < data.radar_blip_count; ++bi)
+            {
+                blips.push_back(frontend::presentation::RetailHudRadarBlip{
+                    .right_meters = data.radar_blips[bi].right_meters,
+                    .forward_meters = data.radar_blips[bi].forward_meters,
+                    .kind = data.radar_blips[bi].kind,
+                });
+            }
+            const frontend::presentation::RetailArcadeHudFrameParams hparams{
+                .health_percent = data.health_percent,
+                .armor_percent = data.armor_percent,
+                .danger_level = clamped_danger,
+                .ammo_in_mag = data.ammo_in_mag,
+                .ammo_reserve = data.ammo_reserve,
+                .player_yaw_radians = hud_player_yaw,
+                .flashlight_on = data.flashlight_on,
+                .aiming = data.aiming,
+                .radar_blips = blips,
+                .has_objective = data.has_objective_target,
+                .objective_bearing_radians = data.objective_bearing_radians,
+                .banner_text = data.objective_banner_active
+                    ? std::string_view{data.objective_stage_label}
+                    : std::string_view{},
+                .active_weapon_mesh = disc_weapon_mesh,
+                .hud_font = hud_font,
+                .hud_font_atlas = hud_font_atlas,
+            };
+            if (auto composed = frontend::presentation::ComposeRetailArcadeHudFrame(
+                    *ui_cache.arcade_hud, hparams);
+                composed && composed->pixels.size() == kBytes)
+            {
+                disc_hud_pixels = std::move(composed->pixels);
+                data.disc_composed_rgba8 = disc_hud_pixels;
+            }
+        }
         RasterizeEnhancedHudPanelRgba8(
             std::span<std::uint8_t>{slot->pixels},
             kEnhancedHudWidth, kEnhancedHudHeight, data, SandboxHudGlyph5x7);

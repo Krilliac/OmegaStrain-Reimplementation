@@ -48,6 +48,7 @@ constexpr std::string_view kOpeningMovieArchiveMountRoot = "OPENING_MOVIE_ARCHIV
 constexpr std::size_t kMaximumLevelCodeBytes = 32;
 constexpr std::string_view kFrontEndArchiveGamePath = "GAMEDATA/FRONTEND/NTSC.HOG";
 constexpr std::string_view kFontArchiveGamePath = "GAMEDATA/COMMON/FONTS.HOG";
+constexpr std::string_view kArcadeHudArchiveGamePath = "GAMEDATA/COMMON/IARCADEN.HOG";
 constexpr std::string_view kDefaultFrontEndFontMember = "DEFAULT.FNT";
 constexpr std::string_view kStringTableGamePath = "GAMEDATA/COMMON/STRINGS.DAT";
 constexpr std::uint64_t kFrontEndMaximumAggregateInputBytes = 64ULL * 1024ULL * 1024ULL;
@@ -92,6 +93,43 @@ struct FrontEndRoute final
             .archive_member = "AGENTOPN.HOG",
             .gui_member = "AGENTOPN.GUI",
             .visual_member = "AGENTOPN.IE",
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<FrontEndRoute> RouteForUi(
+    const RetailUiScreenKey key) noexcept
+{
+    switch (key)
+    {
+    case RetailUiScreenKey::CommandCenter:
+        return FrontEndRoute{
+            .scope = "CMDCENTR",
+            .archive_member = "CMDCENTR.HOG",
+            .gui_member = "CMDCENTR.GUI",
+            .visual_member = "CMDCENTR.IE",
+        };
+    case RetailUiScreenKey::InGameBaseShell:
+        return FrontEndRoute{
+            .scope = "GAME",
+            .archive_member = "GAME.HOG",
+            .gui_member = "GAME.GUI",
+            .visual_member = "GAME.IE",
+        };
+    case RetailUiScreenKey::InGamePauseMenu:
+        return FrontEndRoute{
+            .scope = "INGAMENU",
+            .archive_member = "INGAMENU.HOG",
+            .gui_member = "INGAMENU.GUI",
+            .visual_member = "INGAMENU.IE",
+        };
+    case RetailUiScreenKey::MissionSummary:
+        return FrontEndRoute{
+            .scope = "SUMMARY",
+            .archive_member = "SUMMARY.HOG",
+            .gui_member = "SUMMARY.GUI",
+            .visual_member = "SUMMARY.IE",
         };
     }
     return std::nullopt;
@@ -1701,6 +1739,30 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
         return std::unexpected(Error(GameDataErrorCode::InvalidConfiguration,
             "unknown front-end screen key"));
     }
+    return LoadFrontEndScreenRoute(key, route->scope, route->archive_member,
+        route->gui_member, route->visual_member, false, false);
+}
+
+std::expected<FrontEndScreenBundle, GameDataError>
+GameDataService::LoadRetailUiScreen(const RetailUiScreenKey key) const
+{
+    const auto route = RouteForUi(key);
+    if (!route)
+    {
+        return std::unexpected(Error(GameDataErrorCode::InvalidConfiguration,
+            "unknown retail UI screen key"));
+    }
+    return LoadFrontEndScreenRoute(FrontEndScreenKey::Title, route->scope,
+        route->archive_member, route->gui_member, route->visual_member,
+        true, true);
+}
+
+std::expected<FrontEndScreenBundle, GameDataError>
+GameDataService::LoadFrontEndScreenRoute(const FrontEndScreenKey nominal_key,
+    const std::string_view route_scope, const std::string_view route_archive_member,
+    const std::string_view route_gui_member, const std::string_view route_visual_member,
+    const bool allow_extended_ui_records, const bool retain_all_primary_tdx) const
+{
     if (!impl_)
     {
         return std::unexpected(Error(GameDataErrorCode::ForeignService,
@@ -1818,7 +1880,7 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
     }
 
     auto screen_entry = FindArchiveEntry(
-        *front_end_directory, route->archive_member, *archive_limits);
+        *front_end_directory, route_archive_member, *archive_limits);
     if (!screen_entry)
     {
         return std::unexpected(DecodeFailure(
@@ -1873,9 +1935,9 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
             "unable to decode canonical front-end GUI", screen_limits.error()));
     }
 
-    auto gui_entry = FindArchiveEntry(*screen_directory, route->gui_member, *screen_limits);
+    auto gui_entry = FindArchiveEntry(*screen_directory, route_gui_member, *screen_limits);
     auto visual_entry = FindArchiveEntry(
-        *screen_directory, route->visual_member, *screen_limits);
+        *screen_directory, route_visual_member, *screen_limits);
     if (!gui_entry || !visual_entry)
     {
         const asset::DecodeError error = !gui_entry ? gui_entry.error() : visual_entry.error();
@@ -1884,7 +1946,8 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
     }
 
     const auto gui_bytes = screen_archive->payload(**gui_entry);
-    auto gui = retail::DecodeGuiFrontendMeasured(gui_bytes, *screen_limits);
+    auto gui = retail::DecodeGuiFrontendMeasured(
+        gui_bytes, *screen_limits, allow_extended_ui_records);
     if (!gui)
     {
         return std::unexpected(DecodeFailure(
@@ -1905,7 +1968,8 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
             "unable to decode canonical front-end visual document", screen_limits.error()));
     }
     const auto visual_bytes = screen_archive->payload(**visual_entry);
-    auto visual = retail::DecodeIeFrontendMeasured(visual_bytes, *screen_limits);
+    auto visual = retail::DecodeIeFrontendMeasured(
+        visual_bytes, *screen_limits, allow_extended_ui_records);
     if (!visual)
     {
         return std::unexpected(DecodeFailure(
@@ -1929,7 +1993,7 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
         return std::unexpected(DecodeFailure(
             "unable to collect front-end dependencies", reference_limits.error()));
     }
-    auto primary_scope = NormalizeFrontEndScope(route->scope, *reference_limits);
+    auto primary_scope = NormalizeFrontEndScope(route_scope, *reference_limits);
     if (!primary_scope)
     {
         return std::unexpected(DecodeFailure(
@@ -1940,8 +2004,23 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
         visual->document.root, texture_references, *reference_limits);
     auto fonts_collected = CollectFrontEndFontReferences(
         gui->document.root, font_references, *reference_limits);
+    if (allow_extended_ui_records && font_references.empty())
+        font_references.emplace(kDefaultFrontEndFontMember);
     auto scopes_collected = CollectFrontEndScopedResources(
         gui->document.root, *primary_scope, true, scoped_resources, *reference_limits);
+    if (retain_all_primary_tdx)
+    {
+        std::vector<std::string> sorted_primary_tdx;
+        for (const auto& [member_name, entry_ptr] : *screen_directory)
+        {
+            (void)entry_ptr;
+            if (std::string_view(member_name).ends_with(".TDX"))
+                sorted_primary_tdx.push_back(member_name);
+        }
+        std::ranges::sort(sorted_primary_tdx);
+        for (auto& tdx_name : sorted_primary_tdx)
+            texture_references.insert(std::move(tdx_name));
+    }
     if (!textures_collected || !fonts_collected || !scopes_collected)
     {
         const asset::DecodeError error = !textures_collected
@@ -2143,7 +2222,7 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
         }
         const auto scope_visual_bytes = scope_archive->payload(**scope_visual_entry);
         auto scope_visual = retail::DecodeIeFrontendMeasured(
-            scope_visual_bytes, *scope_limits);
+            scope_visual_bytes, *scope_limits, allow_extended_ui_records);
         if (!scope_visual)
         {
             return std::unexpected(DecodeFailure(
@@ -2463,9 +2542,220 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
 
     RetailFrontEndPresentationCapability capability{
         RetailFrontEndPresentationCapability::ConstructionKey{}};
-    return FrontEndScreenBundle(key, std::move(gui->document),
+    return FrontEndScreenBundle(nominal_key, std::move(gui->document),
         std::move(*primary_scope), std::move(visual_scopes), std::move(fonts),
         std::move(font_atlases), std::move(*strings), std::move(capability));
+}
+
+std::expected<RetailArcadeHudBundle, GameDataError>
+GameDataService::LoadRetailArcadeHudBundle() const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+
+    auto created_budget = FrontEndLoadBudget::Create(impl_->config.front_end_decode_limits);
+    if (!created_budget)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to create arcade HUD operation", created_budget.error()));
+    }
+    FrontEndLoadBudget budget = std::move(*created_budget);
+
+    auto limits = budget.ChildLimits(0U);
+    if (!limits)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to read canonical arcade HUD data", limits.error()));
+    }
+    if (!impl_->files.Contains(kArcadeHudArchiveGamePath))
+    {
+        return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+            "canonical arcade HUD archive is unavailable"));
+    }
+    auto file_size = impl_->files.FileSize(kArcadeHudArchiveGamePath);
+    if (!file_size)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "unable to read canonical arcade HUD archive"));
+    }
+    const std::uint64_t maximum_bytes = std::min({
+        kFrontEndMaximumAggregateInputBytes,
+        impl_->config.maximum_data_hog_bytes,
+        limits->maximum_input_bytes,
+    });
+    if (*file_size > maximum_bytes)
+    {
+        return std::unexpected(DecodeFailure("unable to read canonical arcade HUD archive",
+            AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "canonical arcade HUD archive exceeds the operation input limit")));
+    }
+
+    auto resolved = ResolveSourceLocator(source_binding(), asset::SourceLocator{
+        .game_path = std::string(kArcadeHudArchiveGamePath),
+    }, *limits);
+    if (!resolved)
+        return std::unexpected(resolved.error());
+
+    auto archive_input = CommitFrontEndArchiveInput(
+        resolved->terminal_bytes, budget, "arcade HUD archive");
+    if (!archive_input)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to load arcade HUD archive", archive_input.error()));
+    }
+    auto hud_archive = archive::HogArchive::FromBytes(std::move(resolved->terminal_bytes));
+    if (!hud_archive)
+    {
+        return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+            "canonical arcade HUD archive is malformed"));
+    }
+    auto hud_limits = budget.ChildLimits(0U);
+    if (!hud_limits)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to index arcade HUD archive", hud_limits.error()));
+    }
+    auto hud_entries = BuildSortedHogEntries(hud_archive->entries(), *hud_limits);
+    if (!hud_entries)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to index arcade HUD archive", hud_entries.error()));
+    }
+
+    const archive::HogEntry* gui_entry = nullptr;
+    const archive::HogEntry* visual_entry = nullptr;
+    for (const auto& [name, entry] : *hud_entries)
+    {
+        if (name == "IARCADEN.GUI")
+            gui_entry = entry;
+        else if (name == "IARCADEN.IE")
+            visual_entry = entry;
+    }
+    if (gui_entry == nullptr || visual_entry == nullptr)
+    {
+        return std::unexpected(DecodeFailure("arcade HUD document is unavailable",
+            AssetError(asset::DecodeErrorCode::InvalidReference,
+                "arcade HUD archive is missing GUI or IE document")));
+    }
+
+    hud_limits = budget.ChildLimits(0U);
+    if (!hud_limits)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode canonical arcade HUD GUI", hud_limits.error()));
+    }
+    const auto gui_bytes = hud_archive->payload(*gui_entry);
+    auto gui = retail::DecodeGuiFrontendMeasured(gui_bytes, *hud_limits, true);
+    if (!gui)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode canonical arcade HUD GUI", gui.error()));
+    }
+    auto gui_commit = budget.Commit(gui_bytes.size(), gui->decoded_items,
+        gui->logical_output_bytes, gui->peak_scratch_bytes, "arcade HUD GUI");
+    if (!gui_commit)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode canonical arcade HUD GUI", gui_commit.error()));
+    }
+
+    hud_limits = budget.ChildLimits(0U);
+    if (!hud_limits)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode canonical arcade HUD IE", hud_limits.error()));
+    }
+    const auto visual_bytes = hud_archive->payload(*visual_entry);
+    auto visual = retail::DecodeIeFrontendMeasured(visual_bytes, *hud_limits, true);
+    if (!visual)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode canonical arcade HUD IE", visual.error()));
+    }
+    auto visual_commit = budget.Commit(visual_bytes.size(), visual->decoded_items,
+        visual->logical_output_bytes, visual->peak_scratch_bytes, "arcade HUD IE");
+    if (!visual_commit)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode canonical arcade HUD IE", visual_commit.error()));
+    }
+
+    RetailArcadeHudBundle result{
+        .widgets = std::move(gui->document),
+        .visuals = std::move(visual->document),
+        .textures = {},
+    };
+    for (const auto& [name, entry] : *hud_entries)
+    {
+        if (!std::string_view(name).ends_with(".TDX"))
+            continue;
+        auto tex_limits = budget.ChildLimits(0U);
+        if (!tex_limits)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to decode arcade HUD texture", tex_limits.error()));
+        }
+        const auto bytes = hud_archive->payload(*entry);
+        auto decoded = retail::DecodeTdxFrontEnd(bytes, *tex_limits);
+        if (!decoded)
+        {
+            if (decoded.error().code == asset::DecodeErrorCode::UnsupportedVariant)
+                continue;
+            return std::unexpected(DecodeFailure(
+                "unable to decode arcade HUD texture", decoded.error()));
+        }
+        asset::IndexedImageEncoding sampling_encoding{};
+        switch (decoded->upload_plan.sampling_format)
+        {
+        case retail::TdxGsPixelStorageFormat::Psmt4:
+            sampling_encoding = asset::IndexedImageEncoding::Indexed4;
+            break;
+        case retail::TdxGsPixelStorageFormat::Psmt8:
+            sampling_encoding = asset::IndexedImageEncoding::Indexed8;
+            break;
+        case retail::TdxGsPixelStorageFormat::Psmct32:
+        default:
+            continue;
+        }
+        if (decoded->image.source_encoding != sampling_encoding)
+        {
+            return std::unexpected(DecodeFailure("unable to retain arcade HUD texture",
+                AssetError(asset::DecodeErrorCode::Malformed,
+                    "arcade HUD texture sampling metadata is inconsistent")));
+        }
+        auto entry_output = FrontEndMapEntryOutputBytes<
+            FrontEndScreenBundle::TextureMap>(name);
+        if (!entry_output)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to retain arcade HUD texture", entry_output.error()));
+        }
+        std::uint64_t combined_output = 0U;
+        if (!Add(decoded->logical_output_bytes, *entry_output, combined_output))
+        {
+            return std::unexpected(DecodeFailure("unable to retain arcade HUD texture",
+                AssetError(asset::DecodeErrorCode::Overflow,
+                    "arcade HUD texture output size overflows")));
+        }
+        auto tex_commit = budget.Commit(bytes.size(), decoded->decoded_items,
+            combined_output, decoded->peak_scratch_bytes, "arcade HUD texture");
+        if (!tex_commit)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to retain arcade HUD texture", tex_commit.error()));
+        }
+        const FrontEndTextureAlphaMode alpha_mode =
+            decoded->upload_plan.texture_alpha_enabled
+                ? FrontEndTextureAlphaMode::UsesPaletteAlpha
+                : FrontEndTextureAlphaMode::IgnoresTextureAlpha;
+        result.textures.emplace(name,
+            FrontEndTextureBinding(std::move(decoded->image),
+                sampling_encoding, alpha_mode));
+    }
+    return result;
 }
 
 GameDataService::SourceBinding GameDataService::source_binding() const noexcept

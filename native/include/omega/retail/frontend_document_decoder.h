@@ -38,11 +38,13 @@ struct DecodedIeFrontend {
 // decorator grammar proven for those bundles.
 [[nodiscard]] asset::DecodeResult<asset::FrontendWidgetDocumentIR>
 DecodeGuiFrontend(std::span<const std::byte> bytes,
-                  asset::DecodeLimits limits = {});
+                  asset::DecodeLimits limits = {},
+                  bool allow_extended_ui_records = false);
 
 [[nodiscard]] asset::DecodeResult<DecodedGuiFrontend>
 DecodeGuiFrontendMeasured(std::span<const std::byte> bytes,
-                          asset::DecodeLimits limits = {});
+                          asset::DecodeLimits limits = {},
+                          bool allow_extended_ui_records = false);
 
 // [any worker thread; reentrant] Converts the paired retail IE hierarchy into
 // canonical owned visual-resource data. Proven affine transforms, positions,
@@ -50,9 +52,11 @@ DecodeGuiFrontendMeasured(std::span<const std::byte> bytes,
 // VERTEX/OPACITY/UVOFF_U/UVOFF_V animation-track families are retained.
 [[nodiscard]] asset::DecodeResult<asset::FrontendVisualDocumentIR>
 DecodeIeFrontend(std::span<const std::byte> bytes,
-                 asset::DecodeLimits limits = {});
+                 asset::DecodeLimits limits = {},
+                 bool allow_extended_ui_records = false);
 
 [[nodiscard]] asset::DecodeResult<DecodedIeFrontend>
 DecodeIeFrontendMeasured(std::span<const std::byte> bytes,
-                         asset::DecodeLimits limits = {});
+                         asset::DecodeLimits limits = {},
+                         bool allow_extended_ui_records = false);
 } // namespace omega::retail

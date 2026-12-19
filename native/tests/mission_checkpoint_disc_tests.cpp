@@ -10,6 +10,7 @@
 #include "tactical_mission_world.h"
 
 #include "omega/content/game_data_service.h"
+#include "omega/frontend_presentation/retail_front_end_frame.h"
 #include "omega/retail/pop_game_objects_decoder.h"
 
 #include <array>
@@ -318,6 +319,44 @@ int main()
               << " replay_matches=" << replay_matches
               << " mismatches=" << mismatches
               << " errors=" << errors << "\n";
+
+    // Verify genuine disc vanilla UI screens & arcade HUD load and compose cleanly on mounted data.
+    std::uint32_t ui_screens_ok = 0U;
+    if (const auto cmd = service->LoadRetailUiScreen(content::RetailUiScreenKey::CommandCenter);
+        cmd.has_value())
+    {
+        if (const auto frame = frontend::presentation::ComposeRetailCommandCenterFrame(*cmd);
+            frame && frame->width == 640U && frame->height == 448U)
+            ++ui_screens_ok;
+    }
+    const auto base = service->LoadRetailUiScreen(content::RetailUiScreenKey::InGameBaseShell);
+    const auto pause = service->LoadRetailUiScreen(content::RetailUiScreenKey::InGamePauseMenu);
+    const auto sum = service->LoadRetailUiScreen(content::RetailUiScreenKey::MissionSummary);
+    if (base && pause && sum)
+    {
+        ++ui_screens_ok; // InGameBaseShell
+        if (const auto f_pause = frontend::presentation::ComposeRetailInGamePauseFrame(*pause, *base);
+            f_pause && f_pause->width == 640U && f_pause->height == 448U)
+            ++ui_screens_ok;
+        if (const auto f_sum = frontend::presentation::ComposeRetailMissionSummaryFrame(*sum, *base);
+            f_sum && f_sum->width == 640U && f_sum->height == 448U)
+            ++ui_screens_ok;
+    }
+    if (const auto hud = service->LoadRetailArcadeHudBundle(); hud.has_value())
+    {
+        const auto* fnt = pause ? pause->ResolveFont("") : nullptr;
+        const auto* atlas = (pause && fnt != nullptr) ? pause->ResolveFontAtlas(*fnt) : nullptr;
+        if (const auto f_hud = frontend::presentation::ComposeRetailArcadeHudFrame(
+                *hud, {.ammo_in_mag = 12U, .ammo_reserve = 120U, .hud_font = fnt, .hud_font_atlas = atlas});
+            f_hud && f_hud->width == 640U && f_hud->height == 448U)
+            ++ui_screens_ok;
+    }
+    std::cout << "  disc_ui_screens=" << ui_screens_ok << "/5\n";
+    if (ui_screens_ok != 5U)
+    {
+        std::cout << "ERROR retail UI disc composition failed\n";
+        return 1;
+    }
 
     if (levels_checked == 0U || total_collision_tris == 0U || total_pop_npcs == 0U ||
         replay_matches != levels_checked)

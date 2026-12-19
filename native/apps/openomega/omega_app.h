@@ -1717,6 +1717,8 @@ private:
         // Up to 3 ISO weapon meshes (Primary/Sidearm/Gadget) attached to the player hand bone.
         std::array<UploadedIsoWeaponGpu, 3U> player_weapons{};
         std::size_t player_weapon_count = 0U;
+        // CPU-retained weapon meshes + textures from the mounted disc for genuine HUD 3D preview.
+        std::vector<content::LoadedWeaponMesh> weapon_cpu_meshes{};
     };
 
     using OpeningMovieAudioScratch = std::array<std::int16_t,
@@ -1954,6 +1956,16 @@ private:
             bool disk_load_attempted = false;
         };
         std::unique_ptr<CachedVanillaUiFont> vanilla_ui_font;
+        struct CachedVanillaDiscUiBundles final
+        {
+            std::optional<content::FrontEndScreenBundle> command_center{};
+            std::optional<content::FrontEndScreenBundle> in_game_base{};
+            std::optional<content::FrontEndScreenBundle> in_game_pause{};
+            std::optional<content::FrontEndScreenBundle> mission_summary{};
+            std::optional<content::RetailArcadeHudBundle> arcade_hud{};
+            bool disk_load_attempted = false;
+        };
+        std::unique_ptr<CachedVanillaDiscUiBundles> vanilla_disc_ui;
         std::unique_ptr<CreateAgentTurntableState> create_agent_turntable;
         std::vector<multiplayer_net::MpIpv4Endpoint> mp_discovery_probe_targets{};
         std::uint16_t mp_discovery_broadcast_port = 0U;

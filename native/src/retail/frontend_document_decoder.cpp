@@ -21,11 +21,21 @@ constexpr std::string_view kGuiWidget = "GuiWidget";
 constexpr std::string_view kGuiTextWidget = "GuiTextWidget";
 constexpr std::string_view kGuiButtonWidget = "GuiButtonWidget";
 constexpr std::string_view kGuiCharacterDisplay = "GuiCharacterDisplay";
+constexpr std::string_view kGuiTextListWidget = "GuiTextListWidget";
+constexpr std::string_view kGuiMissionStatList = "GuiMissionStatList";
+constexpr std::string_view kGuiSliderWidget = "GuiSliderWidget";
+constexpr std::string_view kGuiTextEditWidget = "GuiTextEditWidget";
 constexpr std::string_view kGuiInterfaceDecorator = "GuiInterfaceDecorator";
 constexpr std::string_view kVertexTrack = "VERTEX";
 constexpr std::string_view kOpacityTrack = "OPACITY";
 constexpr std::string_view kUvOffsetUTrack = "UVOFF_U";
 constexpr std::string_view kUvOffsetVTrack = "UVOFF_V";
+constexpr std::string_view kRotXTrack = "ROT_X";
+constexpr std::string_view kRotYTrack = "ROT_Y";
+constexpr std::string_view kRotZTrack = "ROT_Z";
+constexpr std::string_view kDiffuseTrack = "DIFFUSE";
+constexpr std::string_view kSecondaryTextTag = "TEXT";
+constexpr std::string_view kSecondaryNextTag = "NEXT";
 
 [[nodiscard]] asset::DecodeError
 Error(const asset::DecodeErrorCode code, std::string message,
@@ -362,7 +372,7 @@ QuantizeColorChannel(const float value, const std::uint64_t value_offset) {
 
 [[nodiscard]] asset::DecodeResult<asset::FrontendWidgetIR>
 ParseGuiNode(Reader &reader, const std::uint64_t depth,
-             const bool embedded_root) {
+             const bool embedded_root, const bool allow_extended_ui_records) {
   const std::uint64_t node_offset = reader.offset();
   if (depth > reader.limits().maximum_nesting_depth)
     return std::unexpected(Error(
@@ -399,7 +409,14 @@ ParseGuiNode(Reader &reader, const std::uint64_t depth,
     has_text_record = true;
   } else if (*factory == kGuiCharacterDisplay)
     node.kind = asset::FrontendWidgetKind::CharacterDisplay;
-  else
+  else if (allow_extended_ui_records &&
+           (*factory == kGuiTextListWidget || *factory == kGuiMissionStatList ||
+            *factory == kGuiSliderWidget))
+    node.kind = asset::FrontendWidgetKind::Container;
+  else if (allow_extended_ui_records && *factory == kGuiTextEditWidget) {
+    node.kind = asset::FrontendWidgetKind::Text;
+    has_text_record = true;
+  } else
     return std::unexpected(Error(asset::DecodeErrorCode::UnsupportedVariant,
                                  "GUI node uses an unsupported factory",
                                  factory_offset));
@@ -485,6 +502,11 @@ ParseGuiNode(Reader &reader, const std::uint64_t depth,
       return std::unexpected(Error(
           asset::DecodeErrorCode::UnsupportedVariant,
           "GUI text alignment is outside the supported family", style_offset));
+    }
+    if (allow_extended_ui_records && *factory == kGuiTextEditWidget) {
+      auto max_length = reader.ReadU32();
+      if (!max_length)
+        return std::unexpected(max_length.error());
     }
   }
 
@@ -588,7 +610,8 @@ ParseGuiNode(Reader &reader, const std::uint64_t depth,
     return std::unexpected(capacity.error());
   node.children.reserve(*child_count);
   for (std::uint16_t index = 0; index < *child_count; ++index) {
-    auto child = ParseGuiNode(reader, depth + 1U, false);
+    auto child =
+        ParseGuiNode(reader, depth + 1U, false, allow_extended_ui_records);
     if (!child)
       return std::unexpected(child.error());
     node.children.push_back(std::move(*child));
@@ -598,7 +621,7 @@ ParseGuiNode(Reader &reader, const std::uint64_t depth,
 
 [[nodiscard]] asset::DecodeResult<asset::FrontendVisualNodeIR>
 ParseIeNode(Reader &reader, const std::uint64_t depth,
-            const bool embedded_root) {
+            const bool embedded_root, const bool allow_extended_ui_records) {
   const std::uint64_t node_offset = reader.offset();
   if (depth > reader.limits().maximum_nesting_depth)
     return std::unexpected(Error(
@@ -825,10 +848,14 @@ ParseIeNode(Reader &reader, const std::uint64_t depth,
         auto key_count = reader.ReadU32();
         if (!key_count)
           return std::unexpected(key_count.error());
-        if (*key_count == 0U)
-          return std::unexpected(Error(
-              asset::DecodeErrorCode::Malformed,
-              "IE vertex animation subtrack has no keys", key_count_offset));
+        if (*key_count == 0U) {
+          if (!allow_extended_ui_records)
+            return std::unexpected(Error(
+                asset::DecodeErrorCode::Malformed,
+                "IE vertex animation subtrack has no keys", key_count_offset));
+          track.position_subtracks.emplace_back();
+          continue;
+        }
         auto keys = PrepareOwnedVector<asset::FrontendVertexAnimationKeyIR>(
             reader, *key_count, 16, key_count_offset);
         if (!keys)
@@ -905,6 +932,82 @@ ParseIeNode(Reader &reader, const std::uint64_t depth,
         previous_time = *time;
       }
       node.animation_tracks.emplace_back(std::move(track));
+    } else if (allow_extended_ui_records &&
+               (*kind == kRotXTrack || *kind == kRotYTrack ||
+                *kind == kRotZTrack)) {
+      if (*entry_count == 0U)
+        return std::unexpected(Error(asset::DecodeErrorCode::Malformed,
+                                     "IE rotation animation track has no keys",
+                                     entry_count_offset));
+      auto items = reader.ConsumeItems(*entry_count, entry_count_offset);
+      if (!items)
+        return std::unexpected(items.error());
+      std::uint64_t source_bytes = 0;
+      if (!Multiply(*entry_count, 8ULL, source_bytes))
+        return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                     "IE rotation animation size overflows",
+                                     entry_count_offset));
+      auto avail = reader.CheckAvailable(source_bytes, entry_count_offset);
+      if (!avail)
+        return std::unexpected(avail.error());
+      float previous_time = 0.0F;
+      for (std::uint32_t key_index = 0; key_index < *entry_count;
+           ++key_index) {
+        const std::uint64_t time_offset = reader.offset();
+        auto time = ReadFiniteF32(reader, "IE rotation-animation key time");
+        if (!time)
+          return std::unexpected(time.error());
+        if (key_index != 0U && *time <= previous_time)
+          return std::unexpected(Error(
+              asset::DecodeErrorCode::Malformed,
+              "IE rotation-animation key times are not strictly increasing",
+              time_offset));
+        auto value = ReadFiniteF32(reader, "IE rotation-animation key value");
+        if (!value)
+          return std::unexpected(value.error());
+        previous_time = *time;
+      }
+    } else if (allow_extended_ui_records && *kind == kDiffuseTrack) {
+      if (*entry_count == 0U)
+        return std::unexpected(Error(asset::DecodeErrorCode::Malformed,
+                                     "IE diffuse animation track has no keys",
+                                     entry_count_offset));
+      auto items = reader.ConsumeItems(*entry_count, entry_count_offset);
+      if (!items)
+        return std::unexpected(items.error());
+      std::uint64_t source_bytes = 0;
+      if (!Multiply(*entry_count, 16ULL, source_bytes))
+        return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                     "IE diffuse animation size overflows",
+                                     entry_count_offset));
+      auto avail = reader.CheckAvailable(source_bytes, entry_count_offset);
+      if (!avail)
+        return std::unexpected(avail.error());
+      float previous_time = 0.0F;
+      for (std::uint32_t key_index = 0; key_index < *entry_count;
+           ++key_index) {
+        const std::uint64_t time_offset = reader.offset();
+        auto time = ReadFiniteF32(reader, "IE diffuse-animation key time");
+        if (!time)
+          return std::unexpected(time.error());
+        if (key_index != 0U && *time <= previous_time)
+          return std::unexpected(Error(
+              asset::DecodeErrorCode::Malformed,
+              "IE diffuse-animation key times are not strictly increasing",
+              time_offset));
+        for (int channel = 0; channel < 3; ++channel) {
+          const std::uint64_t ch_offset = reader.offset();
+          auto ch = ReadFiniteF32(reader, "IE diffuse-animation color channel");
+          if (!ch)
+            return std::unexpected(ch.error());
+          if (*ch < 0.0F)
+            return std::unexpected(
+                Error(asset::DecodeErrorCode::Malformed,
+                      "IE diffuse-animation color channel is negative",
+                      ch_offset));
+        }
+        previous_time = *time;
+      }
     } else
       return std::unexpected(Error(
           asset::DecodeErrorCode::UnsupportedVariant,
@@ -915,11 +1018,66 @@ ParseIeNode(Reader &reader, const std::uint64_t depth,
   auto secondary_count = reader.ReadU32();
   if (!secondary_count)
     return std::unexpected(secondary_count.error());
-  if (*secondary_count != 0)
-    return std::unexpected(
-        Error(asset::DecodeErrorCode::UnsupportedVariant,
-              "IE node uses an unsupported secondary-entry family",
-              secondary_count_offset));
+  if (*secondary_count != 0) {
+    if (!allow_extended_ui_records)
+      return std::unexpected(
+          Error(asset::DecodeErrorCode::UnsupportedVariant,
+                "IE node uses an unsupported secondary-entry family",
+                secondary_count_offset));
+    auto sec_items =
+        reader.ConsumeItems(*secondary_count, secondary_count_offset);
+    if (!sec_items)
+      return std::unexpected(sec_items.error());
+    for (std::uint32_t sec_index = 0; sec_index < *secondary_count;
+         ++sec_index) {
+      const std::uint64_t tag_offset = reader.offset();
+      auto tag = reader.ReadStringView();
+      if (!tag)
+        return std::unexpected(tag.error());
+      aligned = reader.Align4();
+      if (!aligned)
+        return std::unexpected(aligned.error());
+      if (*tag == kSecondaryTextTag) {
+        const std::uint64_t point_count_offset = reader.offset();
+        auto point_count = reader.ReadU32();
+        if (!point_count)
+          return std::unexpected(point_count.error());
+        auto pt_items =
+            reader.ConsumeItems(*point_count, point_count_offset);
+        if (!pt_items)
+          return std::unexpected(pt_items.error());
+        std::uint64_t point_bytes = 0;
+        if (!Multiply(*point_count, 12ULL, point_bytes))
+          return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                       "IE TEXT secondary-entry overflows",
+                                       point_count_offset));
+        auto avail = reader.CheckAvailable(point_bytes, point_count_offset);
+        if (!avail)
+          return std::unexpected(avail.error());
+        for (std::uint32_t pt_index = 0; pt_index < *point_count; ++pt_index) {
+          for (int axis = 0; axis < 3; ++axis) {
+            auto coord = ReadFiniteF32(reader, "IE TEXT point component");
+            if (!coord)
+              return std::unexpected(coord.error());
+          }
+        }
+      } else if (*tag == kSecondaryNextTag) {
+        auto avail = reader.CheckAvailable(12ULL, tag_offset);
+        if (!avail)
+          return std::unexpected(avail.error());
+        for (int axis = 0; axis < 3; ++axis) {
+          auto coord = ReadFiniteF32(reader, "IE NEXT vector component");
+          if (!coord)
+            return std::unexpected(coord.error());
+        }
+      } else {
+        return std::unexpected(
+            Error(asset::DecodeErrorCode::UnsupportedVariant,
+                  "IE node uses an unsupported secondary-entry family",
+                  tag_offset));
+      }
+    }
+  }
 
   const std::uint64_t child_count_offset = reader.offset();
   auto child_count = reader.ReadU32();
@@ -931,7 +1089,8 @@ ParseIeNode(Reader &reader, const std::uint64_t depth,
     return std::unexpected(capacity.error());
   node.children.reserve(*child_count);
   for (std::uint32_t index = 0; index < *child_count; ++index) {
-    auto child = ParseIeNode(reader, depth + 1U, false);
+    auto child =
+        ParseIeNode(reader, depth + 1U, false, allow_extended_ui_records);
     if (!child)
       return std::unexpected(child.error());
     node.children.push_back(std::move(*child));
@@ -957,7 +1116,8 @@ CheckInput(const std::span<const std::byte> bytes,
 
 asset::DecodeResult<DecodedGuiFrontend>
 DecodeGuiFrontendMeasured(const std::span<const std::byte> bytes,
-                          const asset::DecodeLimits limits) {
+                          const asset::DecodeLimits limits,
+                          const bool allow_extended_ui_records) {
   auto input = CheckInput(bytes, limits, kGuiMaximumInputBytes, "GUI");
   if (!input)
     return std::unexpected(input.error());
@@ -981,7 +1141,7 @@ DecodeGuiFrontendMeasured(const std::span<const std::byte> bytes,
       reader.ConsumeOutput(sizeof(asset::FrontendWidgetDocumentIR), 0);
   if (!root_output)
     return std::unexpected(root_output.error());
-  auto root = ParseGuiNode(reader, 0, true);
+  auto root = ParseGuiNode(reader, 0, true, allow_extended_ui_records);
   if (!root)
     return std::unexpected(root.error());
   auto padding = reader.ValidateTrailingAlignment();
@@ -999,8 +1159,10 @@ DecodeGuiFrontendMeasured(const std::span<const std::byte> bytes,
 
 asset::DecodeResult<asset::FrontendWidgetDocumentIR>
 DecodeGuiFrontend(const std::span<const std::byte> bytes,
-                  const asset::DecodeLimits limits) {
-  auto decoded = DecodeGuiFrontendMeasured(bytes, limits);
+                  const asset::DecodeLimits limits,
+                  const bool allow_extended_ui_records) {
+  auto decoded =
+      DecodeGuiFrontendMeasured(bytes, limits, allow_extended_ui_records);
   if (!decoded)
     return std::unexpected(decoded.error());
   return std::move(decoded->document);
@@ -1008,7 +1170,8 @@ DecodeGuiFrontend(const std::span<const std::byte> bytes,
 
 asset::DecodeResult<DecodedIeFrontend>
 DecodeIeFrontendMeasured(const std::span<const std::byte> bytes,
-                         const asset::DecodeLimits limits) {
+                         const asset::DecodeLimits limits,
+                         const bool allow_extended_ui_records) {
   auto input = CheckInput(bytes, limits, kIeMaximumInputBytes, "IE");
   if (!input)
     return std::unexpected(input.error());
@@ -1024,7 +1187,7 @@ DecodeIeFrontendMeasured(const std::span<const std::byte> bytes,
       reader.ConsumeOutput(sizeof(asset::FrontendVisualDocumentIR), 0);
   if (!root_output)
     return std::unexpected(root_output.error());
-  auto root = ParseIeNode(reader, 0, true);
+  auto root = ParseIeNode(reader, 0, true, allow_extended_ui_records);
   if (!root)
     return std::unexpected(root.error());
   auto padding = reader.ValidateTrailingAlignment();
@@ -1042,8 +1205,10 @@ DecodeIeFrontendMeasured(const std::span<const std::byte> bytes,
 
 asset::DecodeResult<asset::FrontendVisualDocumentIR>
 DecodeIeFrontend(const std::span<const std::byte> bytes,
-                 const asset::DecodeLimits limits) {
-  auto decoded = DecodeIeFrontendMeasured(bytes, limits);
+                 const asset::DecodeLimits limits,
+                 const bool allow_extended_ui_records) {
+  auto decoded =
+      DecodeIeFrontendMeasured(bytes, limits, allow_extended_ui_records);
   if (!decoded)
     return std::unexpected(decoded.error());
   return std::move(decoded->document);

@@ -5125,6 +5125,7 @@ if(BUILD_TESTING)
     target_link_libraries(mission_checkpoint_disc_tests PRIVATE
         omega_content
         omega_core
+        omega_frontend_presentation
         omega_gameplay
         omega_profiles
         omega_persistence

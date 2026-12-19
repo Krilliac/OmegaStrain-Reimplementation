@@ -87,6 +87,7 @@ struct PcPauseMenuViewData
     PcPauseMissionDossier dossier{};
     bool vanilla_style = false;
     VanillaBitmapFontView vanilla_font{};
+    std::span<const std::uint8_t> disc_composed_rgba8{};
 };
 
 namespace pc_pause_menu_detail
@@ -1241,6 +1242,14 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
 
     if (data.vanilla_style && !data.high_contrast)
     {
+        if (width > 0U && height > 0U &&
+            data.disc_composed_rgba8.size() ==
+                static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U)
+        {
+            std::copy(data.disc_composed_rgba8.begin(), data.disc_composed_rgba8.end(),
+                rgba8_out.begin());
+            return;
+        }
         pc_pause_menu_detail::DrawPs2VanillaPauseMenu(s, width, height, data);
         return;
     }

@@ -5,6 +5,7 @@
 #include "omega/asset/frontend_ir.h"
 #include "omega/asset/indexed_image_ir.h"
 #include "omega/content/front_end_screen_bundle.h"
+#include "omega/content/game_data_service.h"
 #include "omega/content/retail_front_end_presentation_capability.h"
 #include "omega/frontend/compositor_math.h"
 #include "omega/retail/fnt_v3_decoder.h"
@@ -2118,6 +2119,97 @@ void CheckFrames()
             "an excessive visual depth fails closed before rendering");
     }
 }
+void CheckExtendedDiscUiCompositors()
+{
+    using omega::content::RetailArcadeHudBundle;
+    using omega::frontend::presentation::ComposeRetailArcadeHudFrame;
+    using omega::frontend::presentation::RetailArcadeHudFrameParams;
+    using omega::frontend::presentation::RetailHudRadarBlip;
+
+    RetailArcadeHudBundle hud{};
+    hud.visuals.root.identifier = "iarcaden_root";
+
+    omega::asset::FrontendVisualNodeIR weapon_panel{};
+    weapon_panel.identifier = "weaponselectpanel";
+    weapon_panel.transform_values = {
+        1.0F, 0.0F, 0.0F,
+        0.0F, 0.0F, 1.0F,
+        0.0F, 1.0F, 0.0F,
+        240.0F, 0.0F, -150.0F,
+    };
+    weapon_panel.positions = {
+        {-20.0F, -20.0F, 0.0F},
+        {20.0F, -20.0F, 0.0F},
+        {20.0F, 20.0F, 0.0F},
+        {-20.0F, 20.0F, 0.0F},
+    };
+    weapon_panel.uvs = {{0.0F, 0.0F}, {1.0F, 0.0F}, {1.0F, 1.0F}, {0.0F, 1.0F}};
+    weapon_panel.colors = {{255U, 255U, 255U, 255U}};
+    weapon_panel.triangles = {
+        {{0U, 1U, 2U}, {0U, 1U, 2U}, {0U, 0U, 0U}},
+        {{0U, 2U, 3U}, {0U, 2U, 3U}, {0U, 0U, 0U}},
+    };
+
+    omega::asset::FrontendVisualNodeIR swoosh{};
+    swoosh.identifier = "pannel6";
+    swoosh.transform_values = {
+        1.0F, 0.0F, 0.0F,
+        0.0F, 1.0F, 0.0F,
+        0.0F, 0.0F, 1.0F,
+        0.0F, 0.0F, 0.0F,
+    };
+    swoosh.positions = weapon_panel.positions;
+    swoosh.uvs = weapon_panel.uvs;
+    swoosh.colors = {{30U, 140U, 255U, 64U}};
+    swoosh.triangles = weapon_panel.triangles;
+    weapon_panel.children.push_back(std::move(swoosh));
+    hud.visuals.root.children.push_back(std::move(weapon_panel));
+
+    omega::content::LoadedWeaponMesh weapon{};
+    weapon.stem = "M4_TEST";
+    weapon.model.mesh.positions = {
+        {-1.0F, -0.3F, -0.1F},
+        {1.0F, -0.3F, -0.1F},
+        {1.0F, 0.3F, 0.1F},
+        {-1.0F, 0.3F, 0.1F},
+    };
+    weapon.model.mesh.triangle_indices = {0U, 1U, 2U, 0U, 2U, 3U};
+
+    const std::array<RetailHudRadarBlip, 1U> blips{{
+        {.right_meters = 8.0F, .forward_meters = 12.0F, .kind = 2U},
+    }};
+    const auto composed = ComposeRetailArcadeHudFrame(hud, RetailArcadeHudFrameParams{
+        .health_percent = 80U,
+        .armor_percent = 50U,
+        .danger_level = 0.25F,
+        .ammo_in_mag = 12U,
+        .ammo_reserve = 120U,
+        .player_yaw_radians = 0.5F,
+        .flashlight_on = true,
+        .aiming = false,
+        .radar_blips = blips,
+        .has_objective = true,
+        .objective_bearing_radians = 0.3F,
+        .active_weapon_mesh = &weapon,
+    });
+    Check(composed.has_value() && composed->width == 640U && composed->height == 448U &&
+              composed->pixels.size() == 640U * 448U * 4U,
+          "ComposeRetailArcadeHudFrame produces a valid 640x448 transparent-exterior frame");
+    if (composed)
+    {
+        // Corner (0,0) remains transparent; Porter-Duff overlay on weaponselectpanel preserves opaque alpha=255.
+        Check(composed->pixels[3U] == 0U,
+              "HUD corner pixel stays transparent");
+        const std::size_t panel_off =
+            (static_cast<std::size_t>(364U) * 640U + 560U) * 4U;
+        Check(composed->pixels[panel_off + 3U] == 255U,
+              "Porter-Duff source-over preserves opaque underlying alpha under semi-transparent swoosh");
+        const std::size_t wpn_off =
+            (static_cast<std::size_t>(356U) * 640U + 568U) * 4U;
+        Check(composed->pixels[wpn_off + 3U] >= 240U,
+              "3D weapon software rasterizer draws solid silhouette into PCSX2 weapon slot");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -2130,7 +2222,10 @@ int main(int argc, char** argv)
         return 2;
     }
     if (group.empty() || group == "--frames")
+    {
         CheckFrames();
+        CheckExtendedDiscUiCompositors();
+    }
     if (group.empty() || group == "--backdrops")
         CheckSharedBackdrops();
     if (group.empty() || group == "--pc-labels")

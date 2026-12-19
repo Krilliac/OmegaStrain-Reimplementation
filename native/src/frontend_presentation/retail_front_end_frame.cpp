@@ -3,8 +3,11 @@
 
 #include "omega/asset/frontend_ir.h"
 #include "omega/content/front_end_screen_bundle.h"
+#include "omega/content/game_data_service.h"
 #include "omega/frontend/compositor_math.h"
+#include "omega/frontend_presentation/retail_frontend_texture_sampler.h"
 #include "omega/frontend_presentation/retail_frontend_timeline.h"
+#include "omega/frontend_presentation/retail_mission_ring.h"
 #include "omega/frontend_text/text_layout.h"
 
 #include <algorithm>
@@ -12,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <new>
 #include <optional>
@@ -1125,5 +1129,1680 @@ RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
         diagnostics->frame_height = rasterized->height;
     }
     return std::move(*rasterized);
+}
+
+namespace
+{
+[[nodiscard]] bool AsciiEqualIgnoreCase(
+    const std::string_view a, const std::string_view b) noexcept
+{
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0U; i < a.size(); ++i)
+    {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const unsigned char ua = (ca >= 'a' && ca <= 'z') ? static_cast<unsigned char>(ca - 32U) : ca;
+        const unsigned char ub = (cb >= 'a' && cb <= 'z') ? static_cast<unsigned char>(cb - 32U) : cb;
+        if (ua != ub)
+            return false;
+    }
+    return true;
+}
+
+[[nodiscard]] const asset::FrontendVisualNodeIR* FindVisualNodeByExactId(
+    const asset::FrontendVisualNodeIR& root,
+    const std::string_view identifier) noexcept
+{
+    if (root.identifier == identifier)
+        return &root;
+    for (const auto& child : root.children)
+    {
+        if (const auto* match = FindVisualNodeByExactId(child, identifier); match != nullptr)
+            return match;
+    }
+    return nullptr;
+}
+
+[[nodiscard]] const asset::FrontendVisualNodeIR* FindVisualNodeCaseInsensitive(
+    const asset::FrontendVisualNodeIR& root,
+    const std::string_view identifier) noexcept
+{
+    if (AsciiEqualIgnoreCase(root.identifier, identifier))
+        return &root;
+    for (const auto& child : root.children)
+    {
+        if (const auto* match = FindVisualNodeCaseInsensitive(child, identifier); match != nullptr)
+            return match;
+    }
+    return nullptr;
+}
+
+[[nodiscard]] const asset::FrontendWidgetIR* FindWidgetConst(
+    const asset::FrontendWidgetIR& root,
+    const std::string_view identifier) noexcept
+{
+    if (root.identifier == identifier)
+        return &root;
+    for (const auto& child : root.children)
+    {
+        if (const auto* match = FindWidgetConst(child, identifier); match != nullptr)
+            return match;
+    }
+    return nullptr;
+}
+
+[[nodiscard]] asset::FrontendWidgetIR* FindWidgetMutable(
+    asset::FrontendWidgetIR& root,
+    const std::string_view identifier) noexcept
+{
+    if (root.identifier == identifier)
+        return &root;
+    for (auto& child : root.children)
+    {
+        if (auto* match = FindWidgetMutable(child, identifier); match != nullptr)
+            return match;
+    }
+    return nullptr;
+}
+
+[[nodiscard]] const content::FrontEndTextureBinding* FindTextureInScope(
+    const content::FrontEndVisualScope& scope,
+    const std::string_view member) noexcept
+{
+    if (const auto* exact = scope.FindTexture(member); exact != nullptr)
+        return exact;
+    for (const auto& [name, tex] : scope.textures())
+    {
+        const std::size_t dot = name.rfind('.');
+        if (dot != std::string::npos &&
+            AsciiEqualIgnoreCase(std::string_view(name).substr(0U, dot), member))
+        {
+            return &tex;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] std::uint8_t FloatChannelToByte(const float value) noexcept
+{
+    const float clamped = std::clamp(value, 0.0F, 1.0F);
+    return static_cast<std::uint8_t>(std::clamp(std::lround(clamped * 255.0F), 0L, 255L));
+}
+
+[[nodiscard]] RetailFrontEndFrameResult RasterizeOrderedTrianglesPorterDuff(
+    const std::span<const RetailFrontEndRasterTriangle> triangles,
+    const RgbaF clear_color) noexcept
+{
+    constexpr std::uint32_t kW = kCanonicalRasterWidth;
+    constexpr std::uint32_t kH = kCanonicalRasterHeight;
+    constexpr std::size_t kPixelCount = static_cast<std::size_t>(kW) * kH;
+
+    std::vector<RgbaF> fb;
+    std::vector<std::uint8_t> rgba8;
+    try
+    {
+        fb.assign(kPixelCount, clear_color);
+        rgba8.resize(kPixelCount * 4U);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(RetailFrontEndFrameError::AllocationFailure);
+    }
+
+    std::map<const content::FrontEndTextureBinding*, RetailFrontEndValidatedTexture> tex_cache;
+    const auto resolve_tex =
+        [&tex_cache](const content::FrontEndTextureBinding* binding)
+        -> const RetailFrontEndValidatedTexture* {
+        if (binding == nullptr)
+            return nullptr;
+        if (const auto it = tex_cache.find(binding); it != tex_cache.end())
+            return &it->second;
+        auto validated = ValidateRetailFrontEndTexture(*binding);
+        if (!validated)
+            return nullptr;
+        const auto [inserted, ok] = tex_cache.emplace(binding, std::move(*validated));
+        (void)ok;
+        return &inserted->second;
+    };
+
+    for (const auto& tri : triangles)
+    {
+        if (!IsRasterizableTriangle(tri))
+            continue;
+        const auto& v0 = tri.vertices[0U];
+        const auto& v1 = tri.vertices[1U];
+        const auto& v2 = tri.vertices[2U];
+        const double area2 =
+            (static_cast<double>(v1.x) - v0.x) * (static_cast<double>(v2.y) - v0.y) -
+            (static_cast<double>(v1.y) - v0.y) * (static_cast<double>(v2.x) - v0.x);
+        if (!std::isfinite(area2) || area2 == 0.0)
+            continue;
+        const double inv_area2 = 1.0 / area2;
+
+        const float min_xf = std::floor(std::min({v0.x, v1.x, v2.x}));
+        const float max_xf = std::ceil(std::max({v0.x, v1.x, v2.x}));
+        const float min_yf = std::floor(std::min({v0.y, v1.y, v2.y}));
+        const float max_yf = std::ceil(std::max({v0.y, v1.y, v2.y}));
+        const std::int32_t x0 = std::max<std::int32_t>(0, static_cast<std::int32_t>(min_xf));
+        const std::int32_t x1 = std::min<std::int32_t>(
+            static_cast<std::int32_t>(kW) - 1, static_cast<std::int32_t>(max_xf));
+        const std::int32_t y0 = std::max<std::int32_t>(0, static_cast<std::int32_t>(min_yf));
+        const std::int32_t y1 = std::min<std::int32_t>(
+            static_cast<std::int32_t>(kH) - 1, static_cast<std::int32_t>(max_yf));
+        if (x0 > x1 || y0 > y1)
+            continue;
+
+        const RetailFrontEndValidatedTexture* const tex = resolve_tex(tri.texture);
+        const bool positive = area2 > 0.0;
+
+        for (std::int32_t py = y0; py <= y1; ++py)
+        {
+            const double sy = static_cast<double>(py) + 0.5;
+            for (std::int32_t px = x0; px <= x1; ++px)
+            {
+                const double sx = static_cast<double>(px) + 0.5;
+                const double e0 =
+                    (static_cast<double>(v2.x) - v1.x) * (sy - v1.y) -
+                    (static_cast<double>(v2.y) - v1.y) * (sx - v1.x);
+                const double e1 =
+                    (static_cast<double>(v0.x) - v2.x) * (sy - v2.y) -
+                    (static_cast<double>(v0.y) - v2.y) * (sx - v2.x);
+                const double e2 =
+                    (static_cast<double>(v1.x) - v0.x) * (sy - v0.y) -
+                    (static_cast<double>(v1.y) - v0.y) * (sx - v0.x);
+                const bool inside = positive
+                    ? (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0)
+                    : (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0);
+                if (!inside)
+                    continue;
+
+                const float w0 = static_cast<float>(e0 * inv_area2);
+                const float w1 = static_cast<float>(e1 * inv_area2);
+                const float w2 = static_cast<float>(e2 * inv_area2);
+
+                RgbaF src{
+                    .red = std::clamp(w0 * v0.modulation.red + w1 * v1.modulation.red +
+                                          w2 * v2.modulation.red,
+                                      0.0F, 1.0F),
+                    .green = std::clamp(w0 * v0.modulation.green + w1 * v1.modulation.green +
+                                            w2 * v2.modulation.green,
+                                        0.0F, 1.0F),
+                    .blue = std::clamp(w0 * v0.modulation.blue + w1 * v1.modulation.blue +
+                                           w2 * v2.modulation.blue,
+                                       0.0F, 1.0F),
+                    .alpha = std::clamp(w0 * v0.modulation.alpha + w1 * v1.modulation.alpha +
+                                            w2 * v2.modulation.alpha,
+                                        0.0F, 1.0F),
+                };
+                if (tex != nullptr)
+                {
+                    const asset::FrontendUvIR st{
+                        .u = w0 * v0.normalized_st.u + w1 * v1.normalized_st.u +
+                             w2 * v2.normalized_st.u,
+                        .v = w0 * v0.normalized_st.v + w1 * v1.normalized_st.v +
+                             w2 * v2.normalized_st.v,
+                    };
+                    const auto sample = SampleRetailFrontEndTextureBilinearRepeat(*tex, st);
+                    if (!sample)
+                        continue;
+                    src.red = std::clamp(src.red * sample->modulation.red, 0.0F, 1.0F);
+                    src.green = std::clamp(src.green * sample->modulation.green, 0.0F, 1.0F);
+                    src.blue = std::clamp(src.blue * sample->modulation.blue, 0.0F, 1.0F);
+                    if (sample->alpha_contribution ==
+                        RetailFrontEndTextureAlphaContribution::Palette)
+                    {
+                        src.alpha = std::clamp(src.alpha * sample->modulation.alpha, 0.0F, 1.0F);
+                    }
+                }
+                if (src.alpha <= 0.002F)
+                    continue;
+
+                RgbaF& dst = fb[static_cast<std::size_t>(py) * kW + static_cast<std::size_t>(px)];
+                const float one_minus_src = 1.0F - src.alpha;
+                const float out_a = src.alpha + dst.alpha * one_minus_src;
+                if (out_a > 1.0e-6F)
+                {
+                    const float dst_weight = dst.alpha * one_minus_src;
+                    dst.red = (src.red * src.alpha + dst.red * dst_weight) / out_a;
+                    dst.green = (src.green * src.alpha + dst.green * dst_weight) / out_a;
+                    dst.blue = (src.blue * src.alpha + dst.blue * dst_weight) / out_a;
+                    dst.alpha = out_a;
+                }
+            }
+        }
+    }
+
+    for (std::size_t i = 0U; i < kPixelCount; ++i)
+    {
+        rgba8[i * 4U + 0U] = FloatChannelToByte(fb[i].red);
+        rgba8[i * 4U + 1U] = FloatChannelToByte(fb[i].green);
+        rgba8[i * 4U + 2U] = FloatChannelToByte(fb[i].blue);
+        rgba8[i * 4U + 3U] = FloatChannelToByte(fb[i].alpha);
+    }
+    return OwnedRgba8Frame{
+        .width = kW,
+        .height = kH,
+        .pixels = std::move(rgba8),
+    };
+}
+
+void BlendStraightRgbaOverPixel(
+    std::vector<std::uint8_t>& rgba8, const std::uint32_t width, const std::uint32_t height,
+    const std::int32_t px, const std::int32_t py,
+    const float sr, const float sg, const float sb, const float sa) noexcept
+{
+    if (px < 0 || py < 0 ||
+        px >= static_cast<std::int32_t>(width) || py >= static_cast<std::int32_t>(height) ||
+        sa <= 0.002F)
+    {
+        return;
+    }
+    const std::size_t off =
+        (static_cast<std::size_t>(py) * width + static_cast<std::size_t>(px)) * 4U;
+    const float dr = static_cast<float>(rgba8[off + 0U]) / 255.0F;
+    const float dg = static_cast<float>(rgba8[off + 1U]) / 255.0F;
+    const float db = static_cast<float>(rgba8[off + 2U]) / 255.0F;
+    const float da = static_cast<float>(rgba8[off + 3U]) / 255.0F;
+    const float inv_sa = 1.0F - std::clamp(sa, 0.0F, 1.0F);
+    const float out_a = std::clamp(sa + da * inv_sa, 0.0F, 1.0F);
+    if (out_a <= 1.0e-6F)
+        return;
+    const float dw = da * inv_sa;
+    rgba8[off + 0U] = FloatChannelToByte((sr * sa + dr * dw) / out_a);
+    rgba8[off + 1U] = FloatChannelToByte((sg * sa + dg * dw) / out_a);
+    rgba8[off + 2U] = FloatChannelToByte((sb * sa + db * dw) / out_a);
+    rgba8[off + 3U] = FloatChannelToByte(out_a);
+}
+
+void BlendFillBox(
+    std::vector<std::uint8_t>& rgba8, const std::uint32_t width, const std::uint32_t height,
+    const float cx, const float cy, const float radius,
+    const float r, const float g, const float b, const float a) noexcept
+{
+    const std::int32_t x0 = static_cast<std::int32_t>(std::floor(cx - radius));
+    const std::int32_t x1 = static_cast<std::int32_t>(std::ceil(cx + radius));
+    const std::int32_t y0 = static_cast<std::int32_t>(std::floor(cy - radius));
+    const std::int32_t y1 = static_cast<std::int32_t>(std::ceil(cy + radius));
+    const float r2 = radius * radius;
+    for (std::int32_t y = y0; y <= y1; ++y)
+    {
+        for (std::int32_t x = x0; x <= x1; ++x)
+        {
+            const float dx = (static_cast<float>(x) + 0.5F) - cx;
+            const float dy = (static_cast<float>(y) + 0.5F) - cy;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 <= r2)
+            {
+                const float falloff =
+                    radius > 1.0F ? std::clamp((radius - std::sqrt(d2)) * 1.35F, 0.0F, 1.0F) : 1.0F;
+                BlendStraightRgbaOverPixel(rgba8, width, height, x, y, r, g, b, a * falloff);
+            }
+        }
+    }
+}
+
+void BlendExteriorBackdrop(
+    OwnedRgba8Frame& frame,
+    const std::uint8_t r, const std::uint8_t g, const std::uint8_t b, const std::uint8_t a) noexcept
+{
+    const std::size_t pixels = static_cast<std::size_t>(frame.width) * frame.height;
+    const float br = static_cast<float>(r) / 255.0F;
+    const float bg = static_cast<float>(g) / 255.0F;
+    const float bb = static_cast<float>(b) / 255.0F;
+    const float ba = static_cast<float>(a) / 255.0F;
+    for (std::size_t i = 0U; i < pixels; ++i)
+    {
+        const std::size_t off = i * 4U;
+        const float fa = static_cast<float>(frame.pixels[off + 3U]) / 255.0F;
+        if (fa >= 0.996F)
+            continue;
+        const float fr = static_cast<float>(frame.pixels[off + 0U]) / 255.0F;
+        const float fg = static_cast<float>(frame.pixels[off + 1U]) / 255.0F;
+        const float fb = static_cast<float>(frame.pixels[off + 2U]) / 255.0F;
+        const float inv_fa = 1.0F - fa;
+        const float out_a = fa + ba * inv_fa;
+        if (out_a > 1.0e-6F)
+        {
+            const float bw = ba * inv_fa;
+            frame.pixels[off + 0U] = FloatChannelToByte((fr * fa + br * bw) / out_a);
+            frame.pixels[off + 1U] = FloatChannelToByte((fg * fa + bg * bw) / out_a);
+            frame.pixels[off + 2U] = FloatChannelToByte((fb * fa + bb * bw) / out_a);
+            frame.pixels[off + 3U] = FloatChannelToByte(out_a);
+        }
+    }
+}
+
+void EmitUnclaimedSubtreeTriangles(
+    const content::FrontEndVisualScope& scope,
+    const asset::FrontendVisualNodeIR& node,
+    const AffineTransform12& parent_world,
+    const std::uint32_t depth,
+    const std::uint32_t animation_tick,
+    const bool mirror_x_around_center,
+    const bool force_visible_colors,
+    TriangleAppendBudget& budget,
+    std::vector<RetailFrontEndRasterTriangle>& out,
+    const RgbaF* override_tint = nullptr)
+{
+    VisualNodeClaimMap empty_claims;
+    const std::size_t start_tri = out.size();
+    AppendVisualNodeTriangles(scope, node, parent_world, depth, nullptr,
+        animation_tick, empty_claims, budget, nullptr, out);
+    if (mirror_x_around_center || override_tint != nullptr || force_visible_colors)
+    {
+        for (std::size_t idx = start_tri; idx < out.size(); ++idx)
+        {
+            for (auto& v : out[idx].vertices)
+            {
+                if (mirror_x_around_center)
+                    v.x = static_cast<float>(kCanonicalRasterWidth) - v.x;
+                if (override_tint != nullptr)
+                {
+                    v.modulation = *override_tint;
+                }
+                else if (force_visible_colors && v.modulation.alpha < 0.05F)
+                {
+                    v.modulation.alpha = 1.0F;
+                }
+            }
+        }
+    }
+}
+
+[[nodiscard]] bool AppendFontTextInRect(
+    const retail::FntV3IR* const font,
+    const content::FrontEndTextureBinding* const atlas,
+    const std::string_view text,
+    const asset::FrontendWidgetRectangleIR& gui_rect,
+    const frontend::HorizontalTextAlignment halign,
+    const frontend::VerticalTextAlignment valign,
+    const frontend::TextWrapMode wrap_mode,
+    const RgbaF color,
+    TriangleAppendBudget& budget,
+    std::vector<RetailFrontEndRasterTriangle>& out)
+{
+    if (font == nullptr || atlas == nullptr || text.empty())
+        return true;
+    std::u32string codepoints;
+    try
+    {
+        codepoints.reserve(text.size());
+        for (const unsigned char b : text)
+            codepoints.push_back(static_cast<char32_t>(b));
+    }
+    catch (const std::bad_alloc&)
+    {
+        return false;
+    }
+
+    const float line_step =
+        font->LineCellHeight(static_cast<float>(atlas->image().height))
+            .value_or(gui_rect.height > 0.0F ? gui_rect.height : 16.0F);
+    auto clamped_rect = gui_rect;
+    const float max_gui_right = static_cast<float>(kCanonicalRasterWidth) * 0.5F - 6.0F;
+    if (clamped_rect.left + clamped_rect.width > max_gui_right &&
+        clamped_rect.left < max_gui_right)
+    {
+        clamped_rect.width = std::max(32.0F, max_gui_right - clamped_rect.left);
+    }
+
+    const frontend::TextLayoutOptions options{
+        .rectangle = {.left = clamped_rect.left,
+            .top = clamped_rect.top,
+            .width = clamped_rect.width,
+            .height = clamped_rect.height},
+        .atlas_extent = {.width = static_cast<float>(atlas->image().width),
+            .height = static_cast<float>(atlas->image().height)},
+        .line_origin_step = line_step,
+        .horizontal_alignment = halign,
+        .vertical_alignment = valign,
+        .wrap_mode = wrap_mode,
+        .ellipsis_mode = wrap_mode == frontend::TextWrapMode::SpacesAndExplicitNewlines
+            ? frontend::TextEllipsisMode::Disabled
+            : frontend::TextEllipsisMode::LiteralThreeDots,
+        .pair_adjustments = {},
+        .limits = {.maximum_codepoints = frontend::kMaximumTextLayoutCodepoints,
+            .maximum_lines = frontend::kMaximumTextLayoutLines,
+            .maximum_glyphs = frontend::kMaximumTextLayoutGlyphs,
+            .maximum_pair_adjustments = frontend::kMaximumTextLayoutPairAdjustments,
+            .maximum_output_bytes = frontend::kMaximumTextLayoutOutputBytes},
+        .glyph_tracking = kRetailGlyphTracking,
+        .vertical_origin = frontend::GlyphVerticalOrigin::LineOrigin,
+    };
+    const auto layout = frontend::LayoutRetailText(*font, std::u32string_view(codepoints), options);
+    if (!layout)
+        return true;
+    for (const auto& glyph : layout->glyphs)
+    {
+        if (!AppendGlyphQuad(glyph, atlas, color, budget, out))
+            return false;
+    }
+    return true;
+}
+
+void EmitWidgetSubtreeBoundVisuals(
+    const content::FrontEndScreenBundle& bundle,
+    const asset::FrontendWidgetIR& widget,
+    const AffineTransform12& parent_world,
+    const std::uint32_t animation_tick,
+    VisualNodeClaimMap& claims,
+    TriangleAppendBudget& budget,
+    std::vector<RetailFrontEndRasterTriangle>& out)
+{
+    if (!widget.visible || budget.exceeded)
+        return;
+    AffineTransform12 node_world = parent_world;
+    if (widget.binding)
+    {
+        if (const auto composed = ComposeAffineTransforms(
+                parent_world, AffineTransform12{.column_vectors = widget.binding->transform_values});
+            composed)
+        {
+            node_world = *composed;
+        }
+        else
+        {
+            return;
+        }
+        if (const auto* const scope = bundle.FindVisualScope(widget.binding->scope_reference);
+            scope != nullptr)
+        {
+            const std::string_view res = widget.binding->resource_reference.empty()
+                ? std::string_view(widget.identifier)
+                : std::string_view(widget.binding->resource_reference);
+            const auto* visual = scope->FindResource(res);
+            if (visual == nullptr)
+                visual = FindVisualNodeByExactId(scope->document().root, res);
+            if (visual != nullptr)
+            {
+                const auto parent_tx = FindVisualParentTransform(
+                    scope->document().root, *visual, kIdentityAffineTransform12, true, 0U);
+                AffineTransform12 node_parent = node_world;
+                if (parent_tx && parent_tx->valid)
+                {
+                    if (const auto merged = ComposeAffineTransforms(node_world, parent_tx->world); merged)
+                        node_parent = *merged;
+                }
+                AppendVisualNodeTriangles(*scope, *visual, node_parent, 0U, &widget,
+                    animation_tick, claims, budget, nullptr, out);
+            }
+        }
+    }
+    for (const auto& child : widget.children)
+    {
+        EmitWidgetSubtreeBoundVisuals(
+            bundle, child, parent_world, animation_tick, claims, budget, out);
+    }
+}
+
+void EmitWidgetSubtreeText(
+    const content::FrontEndScreenBundle& bundle,
+    const asset::FrontendWidgetIR& widget,
+    const std::string_view selected_identifier,
+    const std::map<std::string_view, std::string_view>& text_overrides,
+    const bool adapt_ps2_text_for_pc,
+    TriangleAppendBudget& budget,
+    std::vector<RetailFrontEndRasterTriangle>& out)
+{
+    if (!widget.visible || budget.exceeded)
+        return;
+
+    const bool has_text_kind = widget.kind == asset::FrontendWidgetKind::Text ||
+        widget.kind == asset::FrontendWidgetKind::Button;
+    if (has_text_kind)
+    {
+        std::string_view resolved_text;
+        std::string adapted;
+        if (const auto ov = text_overrides.find(widget.identifier); ov != text_overrides.end())
+        {
+            resolved_text = ov->second;
+        }
+        else if (widget.text_reference && !widget.text_reference->empty())
+        {
+            if (widget.text_reference->front() != '$')
+            {
+                resolved_text = *widget.text_reference;
+            }
+            else if (const auto* entry =
+                         bundle.strings().Find(std::string_view(*widget.text_reference).substr(1U));
+                     entry != nullptr)
+            {
+                if (adapt_ps2_text_for_pc)
+                {
+                    adapted = AdaptPs2TextForPc(entry->value);
+                    resolved_text = adapted;
+                }
+                else
+                {
+                    resolved_text = entry->value;
+                }
+            }
+        }
+
+        if (!resolved_text.empty())
+        {
+            const retail::FntV3IR* font = bundle.ResolveFontReference(widget.font_reference);
+            if (font == nullptr)
+                font = bundle.ResolveFont("");
+            const content::FrontEndTextureBinding* atlas =
+                font != nullptr ? bundle.ResolveFontAtlas(*font) : nullptr;
+            const bool selected =
+                !selected_identifier.empty() && widget.identifier == selected_identifier;
+            const RgbaF color = selected
+                ? kRetailSelectionHighlightColor
+                : (widget.text_color
+                          ? RgbaF{widget.text_color->red, widget.text_color->green,
+                                widget.text_color->blue, widget.text_color->alpha}
+                          : RgbaF{1.0F, 1.0F, 1.0F, 1.0F});
+            if (!AppendFontTextInRect(font, atlas, resolved_text, widget.rectangle,
+                    MapHorizontalAlignment(widget.text_alignment),
+                    frontend::VerticalTextAlignment::Center,
+                    frontend::TextWrapMode::ExplicitNewlinesOnly, color, budget, out))
+            {
+                return;
+            }
+        }
+    }
+
+    for (const auto& child : widget.children)
+    {
+        EmitWidgetSubtreeText(bundle, child, selected_identifier, text_overrides,
+            adapt_ps2_text_for_pc, budget, out);
+    }
+}
+
+[[nodiscard]] std::string_view CommandCenterBandTextureMember(
+    const std::string_view level_code) noexcept
+{
+    struct Mapping { std::string_view code; std::string_view tdx; };
+    static constexpr std::array<Mapping, 18U> kTable{{
+        {"BELARUS1", "BELARUS1.TDX"},
+        {"BELARUS2", "BELARUS2.TDX"},
+        {"CHECHNYA", "CHENYA.TDX"},
+        {"ITALY", "ITALY.TDX"},
+        {"KYRGSTAN", "KRYGYSTAN.TDX"},
+        {"LORELEI", "LORELEI.TDX"},
+        {"MINSK", "MINSK.TDX"},
+        {"MNTNEGR1", "MONTENEGRO.TDX"},
+        {"MYANMAR", "MYANMAR.TDX"},
+        {"TOKYO", "TOKYO.TDX"},
+        {"TORONTO1", "TORONTO1.TDX"},
+        {"TORONTO2", "TORONTO2.TDX"},
+        {"TORONTO3", "TORONTO3.TDX"},
+        {"TRAINING", "TRAINING.TDX"},
+        {"UKRAINE", "UKRAINE.TDX"},
+        {"YEMEN1", "YEMEN1.TDX"},
+        {"YEMEN2", "YEMEN2.TDX"},
+        {"ZURICH", "ZURICH.TDX"},
+    }};
+    for (const auto& m : kTable)
+    {
+        if (AsciiEqualIgnoreCase(level_code, m.code))
+            return m.tdx;
+    }
+    return "IPCACENTER1_UNLOCKED.TDX";
+}
+
+[[nodiscard]] std::optional<Point2F> ProjectArcadeWorldPoint(const asset::Float3IR& pt) noexcept
+{
+    const float sx = 320.0F + pt.x;
+    const float sy = (240.0F - pt.z) * (static_cast<float>(kCanonicalRasterHeight) / 480.0F);
+    if (!std::isfinite(sx) || !std::isfinite(sy))
+        return std::nullopt;
+    return Point2F{sx, sy};
+}
+
+void AppendArcadeVisualNode(
+    const content::RetailArcadeHudBundle& bundle,
+    const asset::FrontendVisualNodeIR& node,
+    const AffineTransform12& parent_world,
+    const bool recurse_children,
+    const std::optional<RgbaF>& color_override,
+    const float clip_right_fraction,
+    TriangleAppendBudget& budget,
+    std::vector<RetailFrontEndRasterTriangle>& out)
+{
+    if (budget.exceeded)
+        return;
+    const auto world_opt = ComposeAffineTransforms(
+        parent_world, AffineTransform12{.column_vectors = node.transform_values});
+    if (!world_opt)
+        return;
+    const AffineTransform12& world = *world_opt;
+
+    const content::FrontEndTextureBinding* texture = nullptr;
+    if (node.texture_member)
+        texture = bundle.FindTexture(*node.texture_member);
+    const bool missing_required_texture =
+        node.texture_member.has_value() && !node.texture_member->empty() &&
+        texture == nullptr && !color_override.has_value();
+
+    if (!node.triangles.empty() && !missing_required_texture)
+    {
+        float min_wx = 0.0F;
+        float max_wx = 0.0F;
+        bool have_bounds = false;
+        std::vector<Point2F> transformed_screen(node.positions.size());
+        std::vector<bool> transformed_valid(node.positions.size(), false);
+        for (std::size_t i = 0U; i < node.positions.size(); ++i)
+        {
+            if (const auto wpt = TransformPoint(world, node.positions[i]); wpt)
+            {
+                if (const auto spt = ProjectArcadeWorldPoint(*wpt); spt)
+                {
+                    transformed_screen[i] = *spt;
+                    transformed_valid[i] = true;
+                    if (!have_bounds)
+                    {
+                        min_wx = spt->x;
+                        max_wx = spt->x;
+                        have_bounds = true;
+                    }
+                    else
+                    {
+                        min_wx = std::min(min_wx, spt->x);
+                        max_wx = std::max(max_wx, spt->x);
+                    }
+                }
+            }
+        }
+
+        const float frac = std::clamp(clip_right_fraction, 0.0F, 1.0F);
+        const float clip_x = min_wx + (max_wx - min_wx) * frac;
+        const bool do_clip = frac < 0.999F && have_bounds && (max_wx > min_wx);
+
+        if (!(do_clip && frac <= 0.005F))
+        {
+            for (const auto& src_tri : node.triangles)
+            {
+                RetailFrontEndRasterTriangle tri{.texture = texture};
+                bool ok = true;
+                for (std::size_t vi = 0U; vi < 3U; ++vi)
+                {
+                    const auto pi = src_tri.position_indices[vi];
+                    const auto ui = src_tri.uv_indices[vi];
+                    const auto ci = src_tri.color_indices[vi];
+                    if (pi >= node.positions.size() || !transformed_valid[pi] ||
+                        ui >= node.uvs.size() || ci >= node.colors.size())
+                    {
+                        ok = false;
+                        break;
+                    }
+                    Point2F pt = transformed_screen[pi];
+                    if (do_clip && pt.x > clip_x)
+                        pt.x = clip_x;
+
+                    RgbaF mod = color_override
+                        ? *color_override
+                        : RgbaF{
+                              static_cast<float>(node.colors[ci].red) / 255.0F,
+                              static_cast<float>(node.colors[ci].green) / 255.0F,
+                              static_cast<float>(node.colors[ci].blue) / 255.0F,
+                              static_cast<float>(node.colors[ci].alpha) / 255.0F,
+                          };
+                    tri.vertices[vi] = RetailFrontEndRasterVertex{
+                        .x = pt.x,
+                        .y = pt.y,
+                        .depth_rank = 0.0F,
+                        .normalized_st = node.uvs[ui],
+                        .modulation = mod,
+                    };
+                }
+                if (ok && IsRasterizableTriangle(tri) && !budget.TryAppend(out, std::move(tri)))
+                    return;
+            }
+        }
+    }
+
+    if (recurse_children)
+    {
+        for (const auto& child : node.children)
+        {
+            AppendArcadeVisualNode(bundle, child, world, true, color_override,
+                clip_right_fraction, budget, out);
+        }
+    }
+}
+
+void RasterizeHudWeaponPreview3D(
+    OwnedRgba8Frame& frame,
+    const content::LoadedWeaponMesh& weapon) noexcept
+{
+    const auto& positions = weapon.model.mesh.positions;
+    const auto& indices = weapon.model.mesh.triangle_indices;
+    if (positions.empty() || indices.size() < 3U)
+        return;
+
+    float min_x = positions[0].x, max_x = positions[0].x;
+    float min_y = positions[0].y, max_y = positions[0].y;
+    float min_z = positions[0].z, max_z = positions[0].z;
+    for (const auto& p : positions)
+    {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+            return;
+        min_x = std::min(min_x, p.x); max_x = std::max(max_x, p.x);
+        min_y = std::min(min_y, p.y); max_y = std::max(max_y, p.y);
+        min_z = std::min(min_z, p.z); max_z = std::max(max_z, p.z);
+    }
+    const float cx = 0.5F * (min_x + max_x);
+    const float cy = 0.5F * (min_y + max_y);
+    const float cz = 0.5F * (min_z + max_z);
+    const float sx = std::max(1.0e-4F, max_x - min_x);
+    const float sy = std::max(1.0e-4F, max_y - min_y);
+    const float sz = std::max(1.0e-4F, max_z - min_z);
+
+    // Choose longest horizontal axis as gun barrel length -> screen X,
+    // tallest vertical axis (typically Y) -> screen -Y, thinnest -> Z.
+    enum Axis { AxX = 0, AxY = 1, AxZ = 2 };
+    Axis ax_long = AxZ;
+    Axis ax_tall = AxY;
+    Axis ax_thin = AxX;
+    if (sx >= sy && sx >= sz)
+    {
+        ax_long = AxX;
+        ax_tall = (sy >= sz) ? AxY : AxZ;
+        ax_thin = (sy >= sz) ? AxZ : AxY;
+    }
+    else if (sz >= sx && sz >= sy)
+    {
+        ax_long = AxZ;
+        ax_tall = (sy >= sx) ? AxY : AxX;
+        ax_thin = (sy >= sx) ? AxX : AxY;
+    }
+    else
+    {
+        ax_long = AxY;
+        ax_tall = (sz >= sx) ? AxZ : AxX;
+        ax_thin = (sz >= sx) ? AxX : AxZ;
+    }
+    const auto comp = [](const asset::Float3IR& v, const Axis a) noexcept -> float {
+        return a == AxX ? v.x : (a == AxY ? v.y : v.z);
+    };
+
+    // Apply slight 3/4 view angle matching PCSX2 weapon icon tilt inside
+    // (532.8, 337.8)-(607.4, 380.3).
+    constexpr float kYaw = 0.24F;
+    constexpr float kPitch = -0.14F;
+    const float cyaw = std::cos(kYaw), syaw = std::sin(kYaw);
+    const float cpch = std::cos(kPitch), spch = std::sin(kPitch);
+
+    std::vector<asset::Float3IR> view_pts(positions.size());
+    float vx_min = 1e9F, vx_max = -1e9F, vy_min = 1e9F, vy_max = -1e9F;
+    for (std::size_t i = 0U; i < positions.size(); ++i)
+    {
+        const asset::Float3IR d{positions[i].x - cx, positions[i].y - cy, positions[i].z - cz};
+        const float lx = comp(d, ax_long);
+        const float ly = comp(d, ax_tall);
+        const float lz = comp(d, ax_thin);
+        const float x1 = lx * cyaw + lz * syaw;
+        const float z1 = -lx * syaw + lz * cyaw;
+        const float y2 = ly * cpch - z1 * spch;
+        const float z2 = ly * spch + z1 * cpch;
+        view_pts[i] = {x1, y2, z2};
+        vx_min = std::min(vx_min, x1); vx_max = std::max(vx_max, x1);
+        vy_min = std::min(vy_min, y2); vy_max = std::max(vy_max, y2);
+    }
+
+    constexpr float kBoxLeft = 533.0F;
+    constexpr float kBoxTop = 337.5F;
+    constexpr float kBoxW = 73.0F;
+    constexpr float kBoxH = 38.0F;
+    const float scale = std::min(
+        kBoxW / std::max(1.0e-4F, vx_max - vx_min),
+        kBoxH / std::max(1.0e-4F, vy_max - vy_min));
+    const float mid_vx = 0.5F * (vx_min + vx_max);
+    const float mid_vy = 0.5F * (vy_min + vy_max);
+    const float box_cx = kBoxLeft + kBoxW * 0.5F;
+    const float box_cy = kBoxTop + kBoxH * 0.5F;
+
+    constexpr std::int32_t kRx0 = 524, kRx1 = 618, kRy0 = 330, kRy1 = 386;
+    constexpr std::size_t kRw = static_cast<std::size_t>(kRx1 - kRx0 + 1);
+    constexpr std::size_t kRh = static_cast<std::size_t>(kRy1 - kRy0 + 1);
+    std::vector<float> zbuf(kRw * kRh, -1.0e9F);
+    std::vector<std::array<float, 4U>> colbuf(kRw * kRh, {0.0F, 0.0F, 0.0F, 0.0F});
+
+    const bool has_uvs = weapon.uvs.size() == positions.size();
+    const bool has_normals = weapon.normals.size() == positions.size();
+    const bool has_tex = weapon.texture && !weapon.texture->rgba8_pixels.empty() &&
+        weapon.texture->width > 0U && weapon.texture->height > 0U &&
+        weapon.texture->rgba8_pixels.size() >=
+            static_cast<std::size_t>(weapon.texture->width) * weapon.texture->height * 4U;
+
+    const std::size_t tri_count = indices.size() / 3U;
+    for (std::size_t t = 0U; t < tri_count; ++t)
+    {
+        const std::uint32_t i0 = indices[t * 3U + 0U];
+        const std::uint32_t i1 = indices[t * 3U + 1U];
+        const std::uint32_t i2 = indices[t * 3U + 2U];
+        if (i0 >= positions.size() || i1 >= positions.size() || i2 >= positions.size())
+            continue;
+
+        const auto proj = [&](const asset::Float3IR& vp) {
+            return Point2F{box_cx + (vp.x - mid_vx) * scale, box_cy - (vp.y - mid_vy) * scale};
+        };
+        const Point2F p0 = proj(view_pts[i0]);
+        const Point2F p1 = proj(view_pts[i1]);
+        const Point2F p2 = proj(view_pts[i2]);
+        const double area2 =
+            (static_cast<double>(p1.x) - p0.x) * (static_cast<double>(p2.y) - p0.y) -
+            (static_cast<double>(p1.y) - p0.y) * (static_cast<double>(p2.x) - p0.x);
+        if (!std::isfinite(area2) || std::abs(area2) < 1.0e-5)
+            continue;
+        const double inv_a = 1.0 / area2;
+        const bool pos = area2 > 0.0;
+
+        // Compute light shading per triangle/vertex.
+        float nl = 0.72F;
+        if (has_normals)
+        {
+            const auto& n0 = weapon.normals[i0];
+            const auto& n1 = weapon.normals[i1];
+            const auto& n2 = weapon.normals[i2];
+            const float ax = n0.x + n1.x + n2.x;
+            const float ay = n0.y + n1.y + n2.y;
+            const float az = n0.z + n1.z + n2.z;
+            const float len = std::sqrt(ax * ax + ay * ay + az * az);
+            if (len > 1.0e-4F)
+            {
+                const float nx = ax / len, ny = ay / len, nz = az / len;
+                nl = std::abs(nx * 0.42F + ny * 0.74F + nz * 0.52F);
+            }
+        }
+        else
+        {
+            const float ux = view_pts[i1].x - view_pts[i0].x;
+            const float uy = view_pts[i1].y - view_pts[i0].y;
+            const float uz = view_pts[i1].z - view_pts[i0].z;
+            const float wx = view_pts[i2].x - view_pts[i0].x;
+            const float wy = view_pts[i2].y - view_pts[i0].y;
+            const float wz = view_pts[i2].z - view_pts[i0].z;
+            const float nx = uy * wz - uz * wy;
+            const float ny = uz * wx - ux * wz;
+            const float nz = ux * wy - uy * wx;
+            const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (len > 1.0e-5F)
+                nl = std::abs((nx / len) * 0.35F + (ny / len) * 0.72F + (nz / len) * 0.59F);
+        }
+        const float shade = std::clamp(0.46F + 0.62F * nl, 0.38F, 1.08F);
+
+        const std::int32_t tx0 = std::max(kRx0, static_cast<std::int32_t>(std::floor(std::min({p0.x, p1.x, p2.x}))));
+        const std::int32_t tx1 = std::min(kRx1, static_cast<std::int32_t>(std::ceil(std::max({p0.x, p1.x, p2.x}))));
+        const std::int32_t ty0 = std::max(kRy0, static_cast<std::int32_t>(std::floor(std::min({p0.y, p1.y, p2.y}))));
+        const std::int32_t ty1 = std::min(kRy1, static_cast<std::int32_t>(std::ceil(std::max({p0.y, p1.y, p2.y}))));
+
+        for (std::int32_t py = ty0; py <= ty1; ++py)
+        {
+            const double sy_px = static_cast<double>(py) + 0.5;
+            for (std::int32_t px = tx0; px <= tx1; ++px)
+            {
+                const double sx_px = static_cast<double>(px) + 0.5;
+                const double e0 =
+                    (static_cast<double>(p2.x) - p1.x) * (sy_px - p1.y) -
+                    (static_cast<double>(p2.y) - p1.y) * (sx_px - p1.x);
+                const double e1 =
+                    (static_cast<double>(p0.x) - p2.x) * (sy_px - p2.y) -
+                    (static_cast<double>(p0.y) - p2.y) * (sx_px - p2.x);
+                const double e2 =
+                    (static_cast<double>(p1.x) - p0.x) * (sy_px - p0.y) -
+                    (static_cast<double>(p1.y) - p0.y) * (sx_px - p0.x);
+                if (pos ? (e0 < 0.0 || e1 < 0.0 || e2 < 0.0) : (e0 > 0.0 || e1 > 0.0 || e2 > 0.0))
+                    continue;
+                const float w0 = static_cast<float>(e0 * inv_a);
+                const float w1 = static_cast<float>(e1 * inv_a);
+                const float w2 = static_cast<float>(e2 * inv_a);
+                const float z = w0 * view_pts[i0].z + w1 * view_pts[i1].z + w2 * view_pts[i2].z;
+                const std::size_t cell =
+                    static_cast<std::size_t>(py - kRy0) * kRw + static_cast<std::size_t>(px - kRx0);
+                if (z < zbuf[cell])
+                    continue;
+                zbuf[cell] = z;
+
+                float r = 0.62F * shade;
+                float g = 0.68F * shade;
+                float b = 0.74F * shade;
+                if (has_tex && has_uvs)
+                {
+                    float u = w0 * weapon.uvs[i0][0U] + w1 * weapon.uvs[i1][0U] + w2 * weapon.uvs[i2][0U];
+                    float v = w0 * weapon.uvs[i0][1U] + w1 * weapon.uvs[i1][1U] + w2 * weapon.uvs[i2][1U];
+                    u = u - std::floor(u);
+                    v = v - std::floor(v);
+                    const std::uint32_t tx = std::min(weapon.texture->width - 1U,
+                        static_cast<std::uint32_t>(u * static_cast<float>(weapon.texture->width)));
+                    const std::uint32_t ty = std::min(weapon.texture->height - 1U,
+                        static_cast<std::uint32_t>(v * static_cast<float>(weapon.texture->height)));
+                    const std::size_t toff =
+                        (static_cast<std::size_t>(ty) * weapon.texture->width + tx) * 4U;
+                    // Lift dark metal albedo slightly so dark guns remain readable like PCSX2.
+                    r = (0.16F + 0.84F * (static_cast<float>(weapon.texture->rgba8_pixels[toff + 0U]) / 255.0F)) * shade;
+                    g = (0.18F + 0.82F * (static_cast<float>(weapon.texture->rgba8_pixels[toff + 1U]) / 255.0F)) * shade;
+                    b = (0.20F + 0.80F * (static_cast<float>(weapon.texture->rgba8_pixels[toff + 2U]) / 255.0F)) * shade;
+                }
+                colbuf[cell] = {std::clamp(r, 0.0F, 1.0F), std::clamp(g, 0.0F, 1.0F),
+                    std::clamp(b, 0.0F, 1.0F), 0.96F};
+            }
+        }
+    }
+
+    for (std::int32_t py = kRy0; py <= kRy1; ++py)
+    {
+        for (std::int32_t px = kRx0; px <= kRx1; ++px)
+        {
+            const std::size_t cell =
+                static_cast<std::size_t>(py - kRy0) * kRw + static_cast<std::size_t>(px - kRx0);
+            const auto& c = colbuf[cell];
+            if (c[3U] > 0.01F)
+                BlendStraightRgbaOverPixel(frame.pixels, frame.width, frame.height, px, py,
+                    c[0U], c[1U], c[2U], c[3U]);
+        }
+    }
+}
+} // namespace
+
+RetailFrontEndFrameResult ComposeRetailCommandCenterFrame(
+    const content::FrontEndScreenBundle& command_center_bundle,
+    const RetailCommandCenterFrameParams& params,
+    const RetailFrontEndRasterLimits limits) noexcept
+{
+    if (!command_center_bundle.presentation_capability().valid())
+        return std::unexpected(RetailFrontEndFrameError::InvalidRetailCapability);
+    if (limits.maximum_triangles == 0U ||
+        limits.maximum_triangles > kRetailFrontEndRasterMaximumTriangles)
+    {
+        return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+    }
+
+    asset::FrontendWidgetIR root_widget = command_center_bundle.widget_document().root;
+    constexpr std::array<std::string_view, 12U> kHiddenHubWidgets{
+        "buttons_grp", "bonusmissions", "label_region", "value_region",
+        "online_grp", "mission_grp", "personnel_grp", "zeus_grp",
+        "media_files_grp", "movie_grp", "onlinebutton_grp", "personnel_online_unlocked",
+    };
+    for (const std::string_view id : kHiddenHubWidgets)
+    {
+        if (auto* w = FindWidgetMutable(root_widget, id); w != nullptr)
+            w->visible = false;
+    }
+    if (auto* offline_grp = FindWidgetMutable(root_widget, "offlinebutton_grp");
+        offline_grp != nullptr)
+    {
+        offline_grp->visible = true;
+        if (auto* nav = FindWidgetMutable(*offline_grp, "navigatea"); nav != nullptr)
+            nav->visible = false;
+    }
+
+    std::vector<RetailFrontEndRasterTriangle> triangles;
+    TriangleAppendBudget budget{.remaining = limits.maximum_triangles, .exceeded = false};
+    try
+    {
+        VisualNodeClaimMap claims;
+        if (!CollectVisualNodeClaims(command_center_bundle, root_widget, 0U, true,
+                kInterfaceElementAxisBridge, true, true, nullptr, claims))
+        {
+            return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+        }
+        EmitWidgetSubtreeBoundVisuals(command_center_bundle, root_widget,
+            kInterfaceElementAxisBridge, params.animation_tick, claims, budget, triangles);
+
+        if (const auto* cmd_scope = command_center_bundle.FindVisualScope("CMDCENTR");
+            cmd_scope != nullptr)
+        {
+            if (const auto* bg_circle =
+                    FindVisualNodeByExactId(cmd_scope->document().root, "backgroundcircle");
+                bg_circle != nullptr)
+            {
+                EmitUnclaimedSubtreeTriangles(*cmd_scope, *bg_circle, kInterfaceElementAxisBridge,
+                    0U, params.animation_tick, false, false, budget, triangles);
+            }
+            if (const auto* arrows_node =
+                    FindVisualNodeByExactId(cmd_scope->document().root, "arrows");
+                arrows_node != nullptr)
+            {
+                AffineTransform12 arrows_xf = kIdentityAffineTransform12;
+                if (const auto* arrows_w = FindWidgetConst(root_widget, "arrows");
+                    arrows_w != nullptr)
+                {
+                    arrows_xf.column_vectors[9U] =
+                        arrows_w->rectangle.left + arrows_w->rectangle.width * 0.5F;
+                    arrows_xf.column_vectors[10U] =
+                        arrows_w->rectangle.top - arrows_w->rectangle.height * 0.5F;
+                }
+                if (const auto bridged = ComposeAffineTransforms(kInterfaceElementAxisBridge, arrows_xf);
+                    bridged)
+                {
+                    if (const auto arrows_base = ComposeAffineTransforms(
+                            *bridged, AffineTransform12{.column_vectors = arrows_node->transform_values});
+                        arrows_base)
+                    {
+                        for (const auto& ch : arrows_node->children)
+                        {
+                            AffineTransform12 ch_base = *arrows_base;
+                            if (AsciiEqualIgnoreCase(ch.identifier, "l02"))
+                                ch_base.column_vectors[9U] -= 6.0F;
+                            else if (AsciiEqualIgnoreCase(ch.identifier, "l03"))
+                                ch_base.column_vectors[9U] += 6.0F;
+                            EmitUnclaimedSubtreeTriangles(*cmd_scope, ch, ch_base,
+                                0U, params.animation_tick, false, false, budget, triangles);
+                        }
+                    }
+                }
+            }
+
+            const std::string_view band_name = CommandCenterBandTextureMember(params.level_code);
+            const RetailMissionRingTextures ring_tex{
+                .band = FindTextureInScope(*cmd_scope, band_name)
+                    ? FindTextureInScope(*cmd_scope, band_name)
+                    : FindTextureInScope(*cmd_scope, "IPCACENTER1_UNLOCKED.TDX"),
+                .plain_dot = cmd_scope->FindTexture(kRetailMissionRingPlainDotMember),
+                .highlighted_dot = cmd_scope->FindTexture(kRetailMissionRingHighlightedDotMember),
+                .selected_halo = cmd_scope->FindTexture(kRetailMissionRingSelectedHaloMember),
+                .selected_icon = cmd_scope->FindTexture(kRetailMissionRingSelectedIconMember),
+                .unlocked_icon = cmd_scope->FindTexture(kRetailMissionRingUnlockedIconMember),
+                .online_icon = cmd_scope->FindTexture(kRetailMissionRingOnlineIconMember),
+                .personnel_icon = cmd_scope->FindTexture(kRetailMissionRingPersonnelIconMember),
+                .personnel_selected_observed_draw = nullptr,
+            };
+            AppendRetailMissionRingTriangles(
+                ring_tex, triangles, RetailMissionRingObservedForm::MissionSelect);
+            budget.remaining = triangles.size() < limits.maximum_triangles
+                ? (limits.maximum_triangles - static_cast<std::uint32_t>(triangles.size()))
+                : 0U;
+        }
+
+        const std::map<std::string_view, std::string_view> overrides{
+            {"value_agent", params.agent_callsign},
+            {"value_rank", params.rank_label},
+            {"levelname1", params.primary_title},
+            {"levelname2", params.secondary_title},
+        };
+        EmitWidgetSubtreeText(command_center_bundle, root_widget, {}, overrides,
+            params.adapt_ps2_text_for_pc, budget, triangles);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(RetailFrontEndFrameError::AllocationFailure);
+    }
+    if (triangles.empty())
+        return std::unexpected(RetailFrontEndFrameError::MissingRootVisualBinding);
+    return RasterizeOrderedTrianglesPorterDuff(triangles, RgbaF{0.02F, 0.05F, 0.11F, 1.0F});
+}
+
+RetailFrontEndFrameResult ComposeRetailInGamePauseFrame(
+    const content::FrontEndScreenBundle& pause_bundle,
+    const content::FrontEndScreenBundle& base_shell_bundle,
+    const RetailInGamePauseFrameParams& params,
+    const RetailFrontEndRasterLimits limits) noexcept
+{
+    if (!pause_bundle.presentation_capability().valid() ||
+        !base_shell_bundle.presentation_capability().valid())
+    {
+        return std::unexpected(RetailFrontEndFrameError::InvalidRetailCapability);
+    }
+    if (limits.maximum_triangles == 0U ||
+        limits.maximum_triangles > kRetailFrontEndRasterMaximumTriangles)
+    {
+        return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+    }
+
+    asset::FrontendWidgetIR root_widget = pause_bundle.widget_document().root;
+    constexpr std::array<std::string_view, 7U> kMenuIds{
+        "01", "02", "03", "04", "05", "06", "07"};
+    std::map<std::string_view, std::string_view> overrides{
+        {"value_completed", params.completed_value},
+        {"value_time", params.time_value},
+        {"value_par", params.par_value},
+        {"label_to_map", params.footer_prompt},
+    };
+    if (!params.panel_heading_primary.empty())
+        overrides.emplace("label_current_obj", params.panel_heading_primary);
+    if (!params.panel_heading_secondary.empty())
+        overrides.emplace("label_parameters", params.panel_heading_secondary);
+
+    const std::size_t active_row = params.selected_item_index % kMenuIds.size();
+    for (std::size_t i = 0U; i < kMenuIds.size(); ++i)
+    {
+        if (auto* btn = FindWidgetMutable(root_widget, kMenuIds[i]); btn != nullptr)
+        {
+            if (i != active_row)
+                btn->binding.reset();
+            if (!params.menu_labels_override[i].empty())
+                overrides.emplace(kMenuIds[i], params.menu_labels_override[i]);
+        }
+    }
+    if (auto* scs = FindWidgetMutable(root_widget, "select_config_select"); scs != nullptr)
+        scs->visible = false;
+    if (auto* ltm = FindWidgetMutable(root_widget, "label_to_map"); ltm != nullptr)
+        ltm->rectangle.width = 295.0F;
+
+    std::vector<RetailFrontEndRasterTriangle> triangles;
+    TriangleAppendBudget budget{.remaining = limits.maximum_triangles, .exceeded = false};
+    try
+    {
+        if (const auto* game_scope = base_shell_bundle.FindVisualScope("GAME");
+            game_scope != nullptr)
+        {
+            if (const auto* bg_node =
+                    FindVisualNodeByExactId(game_scope->document().root, "background1");
+                bg_node != nullptr)
+            {
+                if (const auto* bg_left = FindVisualNodeByExactId(*bg_node, "backgroundleft");
+                    bg_left != nullptr)
+                {
+                    EmitUnclaimedSubtreeTriangles(*game_scope, *bg_left, kInterfaceElementAxisBridge,
+                        0U, 0U, false, false, budget, triangles);
+                    EmitUnclaimedSubtreeTriangles(*game_scope, *bg_left, kInterfaceElementAxisBridge,
+                        0U, 0U, true, false, budget, triangles);
+                }
+                if (const auto* topbar = FindVisualNodeByExactId(*bg_node, "topbar");
+                    topbar != nullptr)
+                {
+                    EmitUnclaimedSubtreeTriangles(*game_scope, *topbar, kInterfaceElementAxisBridge,
+                        0U, 0U, false, false, budget, triangles);
+                }
+            }
+        }
+
+        VisualNodeClaimMap claims;
+        if (!CollectVisualNodeClaims(pause_bundle, root_widget, 0U, true,
+                kInterfaceElementAxisBridge, true, true, nullptr, claims))
+        {
+            return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+        }
+        EmitWidgetSubtreeBoundVisuals(
+            pause_bundle, root_widget, kInterfaceElementAxisBridge, 5U, claims, budget, triangles);
+
+        if (const auto* ing_scope = pause_bundle.FindVisualScope("INGAMENU");
+            ing_scope != nullptr)
+        {
+            if (const auto* paused_node =
+                    FindVisualNodeByExactId(ing_scope->document().root, "label_paused");
+                paused_node != nullptr)
+            {
+                if (const auto* paused_w = FindWidgetConst(root_widget, "label_paused");
+                    paused_w != nullptr)
+                {
+                    AffineTransform12 xf = kIdentityAffineTransform12;
+                    xf.column_vectors[9U] =
+                        paused_w->rectangle.left + paused_w->rectangle.width * 0.5F;
+                    xf.column_vectors[10U] =
+                        paused_w->rectangle.top - paused_w->rectangle.height * 0.5F;
+                    if (const auto bridged = ComposeAffineTransforms(kInterfaceElementAxisBridge, xf);
+                        bridged)
+                    {
+                        EmitUnclaimedSubtreeTriangles(*ing_scope, *paused_node, *bridged,
+                            0U, 0U, false, false, budget, triangles);
+                    }
+                }
+            }
+        }
+
+        EmitWidgetSubtreeText(pause_bundle, root_widget, kMenuIds[active_row], overrides,
+            params.adapt_ps2_text_for_pc, budget, triangles);
+
+        const retail::FntV3IR* const font = pause_bundle.ResolveFont("");
+        const content::FrontEndTextureBinding* const atlas =
+            font != nullptr ? pause_bundle.ResolveFontAtlas(*font) : nullptr;
+        if (!params.header_callsign.empty())
+        {
+            (void)AppendFontTextInRect(font, atlas, params.header_callsign,
+                {.left = -296.0F, .top = 205.0F, .width = 240.0F, .height = 20.0F},
+                frontend::HorizontalTextAlignment::Left, frontend::VerticalTextAlignment::Center,
+                frontend::TextWrapMode::ExplicitNewlinesOnly,
+                RgbaF{0.78F, 0.90F, 1.0F, 1.0F}, budget, triangles);
+        }
+
+        if (const auto* list0 = FindWidgetConst(root_widget, "objective_list0");
+            list0 != nullptr && !params.primary_list_lines.empty())
+        {
+            float y = list0->rectangle.top;
+            const float step = 17.5F;
+            const float bottom = list0->rectangle.top - list0->rectangle.height;
+            for (const std::string_view line : params.primary_list_lines)
+            {
+                if (y - step < bottom)
+                    break;
+                const bool hilite = line.starts_with("> ");
+                const RgbaF col = hilite
+                    ? kRetailSelectionHighlightColor
+                    : RgbaF{0.82F, 0.93F, 1.0F, 1.0F};
+                (void)AppendFontTextInRect(font, atlas, line,
+                    {.left = list0->rectangle.left, .top = y, .width = list0->rectangle.width,
+                        .height = step},
+                    frontend::HorizontalTextAlignment::Left,
+                    frontend::VerticalTextAlignment::Top,
+                    frontend::TextWrapMode::ExplicitNewlinesOnly, col, budget, triangles);
+                y -= step;
+            }
+        }
+        if (const auto* list1 = FindWidgetConst(root_widget, "objective_list1");
+            list1 != nullptr && !params.secondary_list_lines.empty())
+        {
+            float y = list1->rectangle.top;
+            const float step = 16.0F;
+            const float bottom = list1->rectangle.top - list1->rectangle.height;
+            for (const std::string_view line : params.secondary_list_lines)
+            {
+                if (y - step < bottom)
+                    break;
+                (void)AppendFontTextInRect(font, atlas, line,
+                    {.left = list1->rectangle.left, .top = y, .width = list1->rectangle.width,
+                        .height = step},
+                    frontend::HorizontalTextAlignment::Left,
+                    frontend::VerticalTextAlignment::Top,
+                    frontend::TextWrapMode::ExplicitNewlinesOnly,
+                    RgbaF{0.76F, 0.88F, 0.96F, 1.0F}, budget, triangles);
+                y -= step;
+            }
+        }
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(RetailFrontEndFrameError::AllocationFailure);
+    }
+
+    auto frame = RasterizeOrderedTrianglesPorterDuff(triangles, RgbaF{0.0F, 0.0F, 0.0F, 0.0F});
+    if (!frame)
+        return frame;
+    BlendExteriorBackdrop(*frame, 3U, 9U, 16U, 172U);
+    return frame;
+}
+
+RetailFrontEndFrameResult ComposeRetailMissionSummaryFrame(
+    const content::FrontEndScreenBundle& summary_bundle,
+    const content::FrontEndScreenBundle& base_shell_bundle,
+    const RetailMissionSummaryFrameParams& params,
+    const RetailFrontEndRasterLimits limits) noexcept
+{
+    if (!summary_bundle.presentation_capability().valid() ||
+        !base_shell_bundle.presentation_capability().valid())
+    {
+        return std::unexpected(RetailFrontEndFrameError::InvalidRetailCapability);
+    }
+    if (limits.maximum_triangles == 0U ||
+        limits.maximum_triangles > kRetailFrontEndRasterMaximumTriangles)
+    {
+        return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+    }
+
+    asset::FrontendWidgetIR root_widget = summary_bundle.widget_document().root;
+    if (auto* tab1 = FindWidgetMutable(root_widget, "01"); tab1 != nullptr && params.show_failed_tab)
+        tab1->binding.reset();
+    if (auto* tab2 = FindWidgetMutable(root_widget, "02"); tab2 != nullptr && !params.show_failed_tab)
+        tab2->binding.reset();
+    if (auto* grp_fail = FindWidgetMutable(root_widget, "complete_failed_grp"); grp_fail != nullptr)
+        grp_fail->visible = params.show_failed_tab;
+    if (auto* grp_comp = FindWidgetMutable(root_widget, "current_parameters_grp");
+        grp_comp != nullptr)
+        grp_comp->visible = !params.show_failed_tab;
+    if (auto* missed = FindWidgetMutable(root_widget, "label_objectives_missed");
+        missed != nullptr)
+    {
+        if (params.missed_notice.empty())
+        {
+            missed->visible = false;
+        }
+        else
+        {
+            missed->rectangle.left = -140.0F;
+            missed->rectangle.width = 280.0F;
+        }
+    }
+    if (auto* sel = FindWidgetMutable(root_widget, "select"); sel != nullptr)
+    {
+        sel->binding.reset();
+        sel->rectangle.width = 290.0F;
+    }
+
+    std::map<std::string_view, std::string_view> overrides{
+        {"value_completed", params.completed_value},
+        {"value_time", params.time_value},
+        {"value_par", params.par_value},
+    };
+    if (!params.heading_override.empty())
+        overrides.emplace("menutitle", params.heading_override);
+    if (!params.missed_notice.empty())
+        overrides.emplace("label_objectives_missed", params.missed_notice);
+    if (!params.continue_prompt.empty())
+        overrides.emplace("select", params.continue_prompt);
+
+    std::vector<RetailFrontEndRasterTriangle> triangles;
+    TriangleAppendBudget budget{.remaining = limits.maximum_triangles, .exceeded = false};
+    try
+    {
+        // Symmetric mirrored backdrop + topbar from GAME.HOG.
+        if (const auto* game_scope = base_shell_bundle.FindVisualScope("GAME");
+            game_scope != nullptr)
+        {
+            if (const auto* bg_node =
+                    FindVisualNodeByExactId(game_scope->document().root, "background1");
+                bg_node != nullptr)
+            {
+                if (const auto* bg_left = FindVisualNodeByExactId(*bg_node, "backgroundleft");
+                    bg_left != nullptr)
+                {
+                    EmitUnclaimedSubtreeTriangles(*game_scope, *bg_left, kInterfaceElementAxisBridge,
+                        0U, 0U, false, false, budget, triangles);
+                    EmitUnclaimedSubtreeTriangles(*game_scope, *bg_left, kInterfaceElementAxisBridge,
+                        0U, 0U, true, false, budget, triangles);
+                }
+                if (const auto* topbar = FindVisualNodeByExactId(*bg_node, "topbar");
+                    topbar != nullptr)
+                {
+                    EmitUnclaimedSubtreeTriangles(*game_scope, *topbar, kInterfaceElementAxisBridge,
+                        0U, 0U, false, false, budget, triangles);
+                }
+            }
+        }
+
+        // Hide GUI background1 duplicate single-half after symmetric emit above.
+        if (auto* sum_bg = FindWidgetMutable(root_widget, "background1"); sum_bg != nullptr)
+            sum_bg->visible = false;
+
+        VisualNodeClaimMap claims;
+        if (!CollectVisualNodeClaims(summary_bundle, root_widget, 0U, true,
+                kInterfaceElementAxisBridge, true, true, nullptr, claims))
+        {
+            return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+        }
+        EmitWidgetSubtreeBoundVisuals(summary_bundle, root_widget,
+            kInterfaceElementAxisBridge, 5U, claims, budget, triangles);
+
+        const std::string_view active_tab = params.show_failed_tab ? "02" : "01";
+        EmitWidgetSubtreeText(summary_bundle, root_widget, active_tab, overrides,
+            params.adapt_ps2_text_for_pc, budget, triangles);
+
+        const retail::FntV3IR* const font = summary_bundle.ResolveFont("");
+        const content::FrontEndTextureBinding* const atlas =
+            font != nullptr ? summary_bundle.ResolveFontAtlas(*font) : nullptr;
+        const auto* list = FindWidgetConst(
+            root_widget, params.show_failed_tab ? "objective_list3" : "objective_list2");
+        if (list != nullptr && !params.summary_lines.empty())
+        {
+            float y = list->rectangle.top;
+            const float step = 18.0F;
+            const float bottom = list->rectangle.top - list->rectangle.height;
+            for (const std::string_view line : params.summary_lines)
+            {
+                if (y - step < bottom)
+                    break;
+                (void)AppendFontTextInRect(font, atlas, line,
+                    {.left = list->rectangle.left, .top = y, .width = list->rectangle.width,
+                        .height = step},
+                    frontend::HorizontalTextAlignment::Left,
+                    frontend::VerticalTextAlignment::Top,
+                    frontend::TextWrapMode::ExplicitNewlinesOnly,
+                    RgbaF{0.85F, 0.94F, 1.0F, 1.0F}, budget, triangles);
+                y -= step;
+            }
+        }
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(RetailFrontEndFrameError::AllocationFailure);
+    }
+
+    auto frame = RasterizeOrderedTrianglesPorterDuff(triangles, RgbaF{0.0F, 0.0F, 0.0F, 0.0F});
+    if (!frame)
+        return frame;
+    BlendExteriorBackdrop(*frame, 3U, 9U, 16U, 180U);
+    return frame;
+}
+
+RetailFrontEndFrameResult ComposeRetailArcadeHudFrame(
+    const content::RetailArcadeHudBundle& hud_bundle,
+    const RetailArcadeHudFrameParams& params,
+    const RetailFrontEndRasterLimits limits) noexcept
+{
+    if (limits.maximum_triangles == 0U ||
+        limits.maximum_triangles > kRetailFrontEndRasterMaximumTriangles)
+    {
+        return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+    }
+
+    std::vector<RetailFrontEndRasterTriangle> pre_weapon_tris;
+    std::vector<RetailFrontEndRasterTriangle> post_weapon_tris;
+    TriangleAppendBudget budget{.remaining = limits.maximum_triangles, .exceeded = false};
+    const auto& root = hud_bundle.visuals.root;
+
+    try
+    {
+        // 1. Bottom-Left Radar Cluster.
+        if (const auto* rg = FindVisualNodeCaseInsensitive(root, "radargroup"); rg != nullptr)
+        {
+            const auto rg_world = AffineTransform12{.column_vectors = rg->transform_values};
+            if (const auto* radar_n = FindVisualNodeCaseInsensitive(*rg, "radar");
+                radar_n != nullptr)
+            {
+                if (const auto* p07 = FindVisualNodeCaseInsensitive(*radar_n, "panel07");
+                    p07 != nullptr)
+                {
+                    if (const auto rw = ComposeAffineTransforms(
+                            rg_world, AffineTransform12{.column_vectors = radar_n->transform_values});
+                        rw)
+                    {
+                        AppendArcadeVisualNode(hud_bundle, *p07, *rw, false, std::nullopt,
+                            1.0F, budget, pre_weapon_tris);
+                    }
+                }
+                AppendArcadeVisualNode(hud_bundle, *radar_n, rg_world, false, std::nullopt,
+                    1.0F, budget, pre_weapon_tris);
+            }
+            if (const auto* pm = FindVisualNodeCaseInsensitive(*rg, "playermarker");
+                pm != nullptr)
+            {
+                AppendArcadeVisualNode(hud_bundle, *pm, rg_world, false, std::nullopt,
+                    1.0F, budget, pre_weapon_tris);
+            }
+            if (params.danger_level > 0.02F)
+            {
+                if (const auto* dm = FindVisualNodeCaseInsensitive(*rg, "dangermeter");
+                    dm != nullptr)
+                {
+                    const RgbaF danger_col{0.88F, 0.14F, 0.14F,
+                        std::clamp(0.45F + 0.50F * params.danger_level, 0.45F, 0.95F)};
+                    AppendArcadeVisualNode(hud_bundle, *dm, rg_world, false, danger_col,
+                        1.0F, budget, pre_weapon_tris);
+                }
+            }
+            if (const auto* ni = FindVisualNodeCaseInsensitive(*rg, "northindicator");
+                ni != nullptr)
+            {
+                const float cy = std::cos(-params.player_yaw_radians);
+                const float sy = std::sin(-params.player_yaw_radians);
+                AffineTransform12 ni_rot{.column_vectors = ni->transform_values};
+                ni_rot.column_vectors[0U] = cy;
+                ni_rot.column_vectors[2U] = sy;
+                ni_rot.column_vectors[6U] = -sy;
+                ni_rot.column_vectors[8U] = cy;
+                if (const auto ni_world = ComposeAffineTransforms(rg_world, ni_rot); ni_world)
+                {
+                    for (const auto& ch : ni->children)
+                    {
+                        AppendArcadeVisualNode(hud_bundle, ch, *ni_world, false, std::nullopt,
+                            1.0F, budget, pre_weapon_tris);
+                    }
+                }
+            }
+        }
+
+        // 2. Bottom-Right Weapon Panel + Flashlight + Skewed Vitals Bars.
+        if (const auto* wp = FindVisualNodeCaseInsensitive(root, "weaponselectpanel");
+            wp != nullptr)
+        {
+            AppendArcadeVisualNode(hud_bundle, *wp, kIdentityAffineTransform12, false,
+                std::nullopt, 1.0F, budget, pre_weapon_tris);
+            if (const auto wp_world = AffineTransform12{.column_vectors = wp->transform_values};
+                true)
+            {
+                if (const auto* sw = FindVisualNodeCaseInsensitive(*wp, "pannel6");
+                    sw != nullptr)
+                {
+                    AppendArcadeVisualNode(hud_bundle, *sw, wp_world, false, std::nullopt,
+                        1.0F, budget, pre_weapon_tris);
+                }
+            }
+        }
+        if (const auto* gi = FindVisualNodeCaseInsensitive(root, "gadgeticon"); gi != nullptr)
+        {
+            const AffineTransform12 gi_world{.column_vectors = gi->transform_values};
+            if (const auto* fl = FindVisualNodeCaseInsensitive(
+                    *gi, params.flashlight_on ? "fl_on" : "fl_off");
+                fl != nullptr)
+            {
+                AppendArcadeVisualNode(hud_bundle, *fl, gi_world, false, std::nullopt,
+                    1.0F, budget, pre_weapon_tris);
+            }
+        }
+        if (const auto* ah = FindVisualNodeCaseInsensitive(root, "armorhealthmeter");
+            ah != nullptr)
+        {
+            const AffineTransform12 ah_world{.column_vectors = ah->transform_values};
+            if (const auto* panel = FindVisualNodeCaseInsensitive(*ah, "armorhealthpanel");
+                panel != nullptr)
+            {
+                const std::optional<RgbaF> panel_fallback =
+                    (panel->texture_member && hud_bundle.FindTexture(*panel->texture_member) == nullptr)
+                        ? std::optional<RgbaF>{RgbaF{0.03F, 0.15F, 0.28F, 0.40F}}
+                        : std::nullopt;
+                AppendArcadeVisualNode(hud_bundle, *panel, ah_world, false, panel_fallback,
+                    1.0F, budget, pre_weapon_tris);
+            }
+            if (const auto* armor = FindVisualNodeCaseInsensitive(*ah, "armormeter");
+                armor != nullptr)
+            {
+                const float af =
+                    std::clamp(static_cast<float>(params.armor_percent) / 100.0F, 0.0F, 1.0F);
+                AppendArcadeVisualNode(hud_bundle, *armor, ah_world, false, std::nullopt,
+                    af, budget, pre_weapon_tris);
+            }
+            if (const auto* hp = FindVisualNodeCaseInsensitive(*ah, "healthmeter");
+                hp != nullptr)
+            {
+                const float hf =
+                    std::clamp(static_cast<float>(params.health_percent) / 100.0F, 0.0F, 1.0F);
+                AppendArcadeVisualNode(hud_bundle, *hp, ah_world, false, std::nullopt,
+                    hf, budget, pre_weapon_tris);
+            }
+            if (const auto* outline = FindVisualNodeCaseInsensitive(*ah, "white_outline");
+                outline != nullptr)
+            {
+                AppendArcadeVisualNode(hud_bundle, *outline, ah_world, false, std::nullopt,
+                    1.0F, budget, pre_weapon_tris);
+            }
+        }
+
+        // 3. Optional Aiming Reticle.
+        if (params.aiming)
+        {
+            if (const auto* tl = FindVisualNodeCaseInsensitive(root, "target_lock"); tl != nullptr)
+            {
+                const AffineTransform12 tl_world{.column_vectors = tl->transform_values};
+                if (const auto* ret = FindVisualNodeCaseInsensitive(*tl, "straight_reticle");
+                    ret != nullptr)
+                {
+                    AppendArcadeVisualNode(hud_bundle, *ret, tl_world, false, std::nullopt,
+                        1.0F, budget, post_weapon_tris);
+                }
+            }
+        }
+
+        // 4. Text after weapon (ammo counter + optional banner).
+        if (params.hud_font != nullptr && params.hud_font_atlas != nullptr)
+        {
+            std::array<char, 32U> ammo_buf{};
+            const int ammo_len = std::snprintf(ammo_buf.data(), ammo_buf.size(), "%u/%u",
+                params.ammo_in_mag, params.ammo_reserve);
+            if (ammo_len > 0)
+            {
+                (void)AppendFontTextInRect(params.hud_font, params.hud_font_atlas,
+                    std::string_view(ammo_buf.data(), static_cast<std::size_t>(ammo_len)),
+                    {.left = 222.0F, .top = -134.0F, .width = 68.0F, .height = 16.0F},
+                    frontend::HorizontalTextAlignment::Right,
+                    frontend::VerticalTextAlignment::Center,
+                    frontend::TextWrapMode::ExplicitNewlinesOnly,
+                    RgbaF{0.96F, 0.98F, 1.0F, 1.0F}, budget, post_weapon_tris);
+            }
+            if (!params.banner_text.empty())
+            {
+                (void)AppendFontTextInRect(params.hud_font, params.hud_font_atlas,
+                    params.banner_text,
+                    {.left = -210.0F, .top = 212.0F, .width = 420.0F, .height = 18.0F},
+                    frontend::HorizontalTextAlignment::Center,
+                    frontend::VerticalTextAlignment::Center,
+                    frontend::TextWrapMode::ExplicitNewlinesOnly,
+                    RgbaF{0.92F, 0.97F, 1.0F, 1.0F}, budget, post_weapon_tris);
+            }
+        }
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(RetailFrontEndFrameError::AllocationFailure);
+    }
+
+    auto frame = RasterizeOrderedTrianglesPorterDuff(
+        pre_weapon_tris, RgbaF{0.0F, 0.0F, 0.0F, 0.0F});
+    if (!frame)
+        return frame;
+
+    // Plot radar blips + rim objective marker around measured radar center (69.8, 378.5).
+    constexpr float kRadarCx = 69.8F;
+    constexpr float kRadarCy = 378.5F;
+    constexpr float kRadarR = 48.5F;
+    constexpr float kRadarRange = 45.0F;
+    if (params.has_objective)
+    {
+        const float ox = kRadarCx + std::sin(params.objective_bearing_radians) * (kRadarR + 2.0F);
+        const float oy = kRadarCy - std::cos(params.objective_bearing_radians) * (kRadarR + 2.0F);
+        BlendFillBox(frame->pixels, frame->width, frame->height, ox, oy, 3.3F,
+            0.96F, 0.56F, 0.14F, 0.96F);
+    }
+    for (const auto& blip : params.radar_blips)
+    {
+        float dx = (blip.right_meters / kRadarRange) * (kRadarR - 5.0F);
+        float dy = (-blip.forward_meters / kRadarRange) * (kRadarR - 5.0F);
+        const float dist = std::hypot(dx, dy);
+        if (dist > kRadarR - 5.0F && dist > 1.0e-3F)
+        {
+            const float s = (kRadarR - 5.0F) / dist;
+            dx *= s;
+            dy *= s;
+        }
+        float br = 0.95F, bg = 0.85F, bb = 0.22F;
+        if (blip.kind == 1U) { br = 0.96F; bg = 0.58F; bb = 0.14F; }
+        else if (blip.kind == 2U) { br = 0.96F; bg = 0.18F; bb = 0.18F; }
+        else if (blip.kind == 3U) { br = 0.22F; bg = 0.88F; bb = 0.36F; }
+        else if (blip.kind == 4U) { br = 0.26F; bg = 0.84F; bb = 0.98F; }
+        BlendFillBox(frame->pixels, frame->width, frame->height, kRadarCx + dx, kRadarCy + dy,
+            2.4F, br, bg, bb, 0.94F);
+    }
+
+    if (params.active_weapon_mesh != nullptr)
+        RasterizeHudWeaponPreview3D(*frame, *params.active_weapon_mesh);
+
+    if (!post_weapon_tris.empty())
+    {
+        auto overlay = RasterizeOrderedTrianglesPorterDuff(
+            post_weapon_tris, RgbaF{0.0F, 0.0F, 0.0F, 0.0F});
+        if (overlay)
+        {
+            const std::size_t pixels = static_cast<std::size_t>(frame->width) * frame->height;
+            for (std::size_t i = 0U; i < pixels; ++i)
+            {
+                const std::size_t off = i * 4U;
+                const float sa = static_cast<float>(overlay->pixels[off + 3U]) / 255.0F;
+                if (sa > 0.002F)
+                {
+                    const std::int32_t py = static_cast<std::int32_t>(i / frame->width);
+                    const std::int32_t px = static_cast<std::int32_t>(i % frame->width);
+                    BlendStraightRgbaOverPixel(frame->pixels, frame->width, frame->height, px, py,
+                        static_cast<float>(overlay->pixels[off + 0U]) / 255.0F,
+                        static_cast<float>(overlay->pixels[off + 1U]) / 255.0F,
+                        static_cast<float>(overlay->pixels[off + 2U]) / 255.0F, sa);
+                }
+            }
+        }
+    }
+
+    return frame;
 }
 } // namespace omega::frontend::presentation
