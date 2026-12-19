@@ -1223,6 +1223,28 @@ struct OmegaAppTestAccess final
         next.audio_cue_captions = enabled;
         app.ApplyAccessibilitySettingsLive(next);
     }
+
+    static void ApplyAccessibilityLiveForTest(
+        OmegaApp& app, const omega::runtime::AccessibilitySettings& next) noexcept
+    {
+        app.ApplyAccessibilitySettingsLive(next);
+    }
+
+    static void ReleaseEnhancedHudForTest(OmegaApp& app) noexcept
+    {
+        app.ReleaseEnhancedTacticalHud();
+    }
+
+    [[nodiscard]] static omega::runtime::RenderTextureHandle EnhancedHudTextureHandle(
+        const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->enhanced_hud == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->enhanced_hud->texture;
+    }
 };
 } // namespace omega::app::detail
 
@@ -10041,6 +10063,7 @@ void TestWave36CommandCenterModalsDebriefAndCombatWiring(
                     return step_one();
                 };
 
+                Access::RefreshEnhancedHudDirect(app);
                 const std::size_t tex_baseline =
                     Access::HostGpuSnapshot(app).textures.resident_slots;
 
@@ -10915,6 +10938,218 @@ void TestWave38StageSubtitlesAndAudioCueCaptions(
         }
     }
 }
+
+void TestWave39ThreeWayThemeAndAccessibilityParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "wave37_yemen1_root";
+
+    // 1. 3-way distinct output (VanillaDisc vs CustomIpca vs VanillaDisc+high_contrast_hud) across
+    //    HudCaptions (+ ui_scale_percent 150 & 200 bounds + ReleaseEnhancedTacticalHud stale-handle safety),
+    //    Pause, Debrief, Controls, SaveSlots, Movies, and MpLobby with 0 GPU leaks.
+    {
+        omega::runtime::RuntimeSettings w39_settings = settings;
+        w39_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        w39_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        w39_settings.accessibility.audio_cue_captions = true;
+        w39_settings.accessibility.ui_scale_percent = 150U;
+
+        const ScopedProcessEnvVar env_guard("OPENOMEGA_PREVIEW_IPCA_VIEW", "hud_captions");
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "YEMEN1";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(), "Wave 39 YEMEN1 content starts cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateNonSandbox(
+                std::move(*cfg), w39_settings, std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                {}, std::nullopt, std::nullopt);
+            Check(created.has_value(), "Wave 39 app creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Access::InstallRetailBundleForTest(app,
+                    omega::content::FrontEndScreenKey::Title,
+                    MakeSyntheticVanillaFontTitleBundle());
+                Check(app.Run(3).has_value() &&
+                          Access::HasCaptionStripTexture(app),
+                    "Wave 39 HudCaptions boots at VanillaDisc + ui_scale=150%");
+
+                const ScopedWindowFocusLossDisabled focus_guard;
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                const auto step_one = [&]() {
+                    Access::SetNextRunElapsedOverride(app, w39_settings.frame.simulation_step);
+                    return app.Run(1).has_value();
+                };
+                const auto tap = [&](const SDL_Scancode code) {
+                    if (!PushKey(code, true) || !PushKey(code, false))
+                        return false;
+                    return step_one();
+                };
+
+                // Caption strip Q16 bounds check at ui_scale_percent = 150 and 200.
+                const auto check_caption_rect = [&](const std::uint32_t expected_height,
+                                                    const std::string_view label) {
+                    const auto& cmds = Access::ActiveOverlayDrawList(app).commands();
+                    const bool ok = cmds.size() == 2U &&
+                                    cmds[1U].destination.left == 15360U &&
+                                    cmds[1U].destination.right == 50176U &&
+                                    cmds[1U].destination.bottom == 63488U &&
+                                    cmds[1U].destination.top < cmds[1U].destination.bottom &&
+                                    (cmds[1U].destination.bottom - cmds[1U].destination.top) ==
+                                        expected_height;
+                    Check(ok, label);
+                };
+                check_caption_rect(5376U,
+                    "Wave 39 ui_scale_percent=150 keeps caption strip clamped inside [15360..50176] x [0..63488]");
+
+                auto a11y = w39_settings.accessibility;
+                a11y.ui_scale_percent = 200U;
+                Access::ApplyAccessibilityLiveForTest(app, a11y);
+                check_caption_rect(7168U,
+                    "Wave 39 ui_scale_percent=200 keeps caption strip clamped inside [15360..50176] x [0..63488]");
+                a11y.ui_scale_percent = 150U;
+                Access::ApplyAccessibilityLiveForTest(app, a11y);
+
+                // 3-way check on Enhanced HUD + CaptionStrip (VanillaDisc vs CustomIpca vs VanillaDisc+HC).
+                const auto hud_v_span = Access::EnhancedHudPixels(app);
+                const std::vector<std::uint8_t> hud_v(hud_v_span.begin(), hud_v_span.end());
+                const auto cap_v_span = Access::CaptionStripPixels(app);
+                const std::vector<std::byte> cap_v(cap_v_span.begin(), cap_v_span.end());
+
+                app.ToggleUiThemeLive(); // CustomIpca
+                const auto hud_c_span = Access::EnhancedHudPixels(app);
+                const std::vector<std::uint8_t> hud_c(hud_c_span.begin(), hud_c_span.end());
+                app.ToggleUiThemeLive(); // VanillaDisc
+
+                a11y.high_contrast_hud = true;
+                Access::ApplyAccessibilityLiveForTest(app, a11y);
+                const auto hud_hc_span = Access::EnhancedHudPixels(app);
+                const std::vector<std::uint8_t> hud_hc(hud_hc_span.begin(), hud_hc_span.end());
+                const auto cap_hc_span = Access::CaptionStripPixels(app);
+                Check(!hud_v.empty() && hud_v != hud_c && hud_v != hud_hc && hud_c != hud_hc &&
+                          !cap_v.empty() &&
+                          !std::equal(cap_hc_span.begin(), cap_hc_span.end(),
+                              cap_v.begin(), cap_v.end()),
+                    "Wave 39 Enhanced HUD & CaptionStrip render 3-way distinct output (VanillaDisc / CustomIpca / HighContrast)");
+                a11y.high_contrast_hud = false;
+                Access::ApplyAccessibilityLiveForTest(app, a11y);
+
+                // ReleaseEnhancedTacticalHud while caption_strip is active must drop the freed HUD texture handle!
+                const auto old_hud_tex = Access::EnhancedHudTextureHandle(app);
+                const std::size_t tex_before_hud_release =
+                    Access::HostGpuSnapshot(app).textures.resident_slots;
+                Access::ReleaseEnhancedHudForTest(app);
+                bool stale_hud_ref = false;
+                for (const auto& cmd : Access::ActiveOverlayDrawList(app).commands())
+                {
+                    if (cmd.texture == old_hud_tex)
+                        stale_hud_ref = true;
+                }
+                Check(old_hud_tex.valid() && !stale_hud_ref &&
+                          Access::HasCaptionStripTexture(app) &&
+                          Access::HostGpuSnapshot(app).textures.resident_slots + 1U ==
+                              tex_before_hud_release,
+                    "Wave 39 ReleaseEnhancedTacticalHud refreshes caption_overlay_draw_list with zero stale texture handle or leak");
+                Access::RefreshEnhancedHudDirect(app);
+
+                // Helper to verify 3-way distinct byte/u8 spans on any open modal/overlay.
+                auto check_three_way_bytes = [&](auto get_span, const std::string_view label) {
+                    const auto s_v = get_span();
+                    const std::vector<std::byte> v(s_v.begin(), s_v.end());
+                    app.ToggleUiThemeLive();
+                    const auto s_c = get_span();
+                    const std::vector<std::byte> c(s_c.begin(), s_c.end());
+                    app.ToggleUiThemeLive();
+                    auto hc_a11y = a11y;
+                    hc_a11y.high_contrast_hud = true;
+                    Access::ApplyAccessibilityLiveForTest(app, hc_a11y);
+                    const auto s_hc = get_span();
+                    const std::vector<std::byte> hc(s_hc.begin(), s_hc.end());
+                    Access::ApplyAccessibilityLiveForTest(app, a11y);
+                    Check(!v.empty() && v.size() == c.size() && v.size() == hc.size() &&
+                              v != c && v != hc && c != hc,
+                        label);
+                };
+                auto check_three_way_u8 = [&](auto get_span, const std::string_view label) {
+                    const auto s_v = get_span();
+                    const std::vector<std::uint8_t> v(s_v.begin(), s_v.end());
+                    app.ToggleUiThemeLive();
+                    const auto s_c = get_span();
+                    const std::vector<std::uint8_t> c(s_c.begin(), s_c.end());
+                    app.ToggleUiThemeLive();
+                    auto hc_a11y = a11y;
+                    hc_a11y.high_contrast_hud = true;
+                    Access::ApplyAccessibilityLiveForTest(app, hc_a11y);
+                    const auto s_hc = get_span();
+                    const std::vector<std::uint8_t> hc(s_hc.begin(), s_hc.end());
+                    Access::ApplyAccessibilityLiveForTest(app, a11y);
+                    Check(!v.empty() && v.size() == c.size() && v.size() == hc.size() &&
+                              v != c && v != hc && c != hc,
+                        label);
+                };
+
+                Check(step_one(), "Wave 39 steps once before sampling modal texture baseline");
+                const std::size_t tex_modals_base =
+                    Access::HostGpuSnapshot(app).textures.resident_slots;
+
+                // PcPauseMenuView
+                Check(tap(SDL_SCANCODE_P) && app.pause_menu_open(),
+                    "Wave 39 Pause Menu opens cleanly");
+                check_three_way_u8([&]() { return Access::PcPauseMenuPixels(app); },
+                    "Wave 39 PcPauseMenuView renders 3-way distinct VanillaDisc / CustomIpca / HighContrast");
+                Check(tap(SDL_SCANCODE_P) && !app.pause_menu_open(),
+                    "Wave 39 Pause Menu closes cleanly");
+
+                // PcControlsView
+                Check(tap(SDL_SCANCODE_F2) && Access::PcControlsOpen(app),
+                    "Wave 39 Controls modal opens cleanly");
+                check_three_way_bytes([&]() { return Access::PcControlsPixels(app); },
+                    "Wave 39 PcControlsView renders 3-way distinct VanillaDisc / CustomIpca / HighContrast");
+                Access::ClosePcControlsForTest(app);
+
+                // PcMovieBrowser
+                Access::OpenPcControlsWithMoviesForTest(app);
+                Check(Access::PcControlsOpen(app), "Wave 39 Movies modal opens cleanly");
+                check_three_way_bytes([&]() { return Access::PcControlsPixels(app); },
+                    "Wave 39 PcMovieBrowser renders 3-way distinct VanillaDisc / CustomIpca / HighContrast");
+                Access::ClosePcControlsForTest(app);
+
+                // PcSaveSlotsPanel
+                Check(Access::OpenSaveSlotsForTest(app) && app.save_slots_panel_open(),
+                    "Wave 39 SaveSlots modal opens cleanly");
+                check_three_way_bytes([&]() { return Access::PcSaveSlotsPixels(app); },
+                    "Wave 39 PcSaveSlotsPanel renders 3-way distinct VanillaDisc / CustomIpca / HighContrast");
+                Access::CloseSaveSlotsForTest(app);
+
+                // PcMpLobbyPanel
+                Check(Access::OpenMpLobbyForTest(app) && !Access::PcMpLobbyPixels(app).empty(),
+                    "Wave 39 MpLobby modal opens cleanly");
+                check_three_way_bytes([&]() { return Access::PcMpLobbyPixels(app); },
+                    "Wave 39 PcMpLobbyPanel renders 3-way distinct VanillaDisc / CustomIpca / HighContrast");
+                Access::CloseMpLobbyForTest(app);
+
+                Check(Access::HostGpuSnapshot(app).textures.resident_slots == tex_modals_base,
+                    "Wave 39 closing all 5 modals restores exact GPU texture slot baseline (0 leaks)");
+
+                // PcDebriefView
+                Access::TriggerNonSandboxDebrief(app);
+                Check(Access::RefreshDebriefDirect(app), "Wave 39 Debrief opens cleanly");
+                check_three_way_u8([&]() { return Access::PcDebriefPixels(app); },
+                    "Wave 39 PcDebriefView renders 3-way distinct VanillaDisc / CustomIpca / HighContrast");
+
+                Access::ReleaseDiagnosticScene(app);
+                Check(!Access::HasCaptionStripTexture(app) &&
+                          Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Wave 39 teardown releases caption & mesh GPU slots with 0 leaks");
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -10965,6 +11200,7 @@ int main()
         TestWave36CommandCenterModalsDebriefAndCombatWiring(settings, work_dir);
         TestWave37HudTargetLockGadgetClearedRingAndNpcWeapons(settings, work_dir);
         TestWave38StageSubtitlesAndAudioCueCaptions(settings, work_dir);
+        TestWave39ThreeWayThemeAndAccessibilityParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

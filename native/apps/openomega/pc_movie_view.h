@@ -88,7 +88,8 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
     const std::span<const PcMovieRow> rows, const std::size_t total,
     const std::size_t selected, const std::string_view status, Glyph glyph,
     const bool pad_enabled, const PcMovieHit hover = {}, const bool truncated = false,
-    const VanillaDiscPanelStyle& vanilla_style = {}) noexcept
+    const VanillaDiscPanelStyle& vanilla_style = {},
+    const bool high_contrast = false) noexcept
 {
     using namespace pc_controls_detail;
     using namespace pc_movie_detail;
@@ -105,7 +106,7 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
     const auto visible = std::min({rows.size(), kPcMoviePageSize,
         count - page * kPcMoviePageSize});
 
-    if (vanilla_style.vanilla_disc_style)
+    if (vanilla_style.vanilla_disc_style && !high_contrast)
     {
         vanilla_fnt_detail::DrawPs2DiscModalBackdropRgba8(s, vanilla_style.disc_backdrop_rgba8,
             vanilla_style.disc_backdrop_width, vanilla_style.disc_backdrop_height, 255U, false);
@@ -315,15 +316,18 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
         return;
     }
 
-    const IpcaPalette p = IpcaPalette::Make(false);
+    const IpcaPalette p = IpcaPalette::Make(high_contrast);
 
     const auto draw_button = [&](const Rect rect, const PcMovieRegion region,
                                  const bool enabled, const bool primary = false) noexcept {
         const bool is_hovered = enabled && hover.region == region;
         const Rgba8 fill = is_hovered
             ? p.row_hover
-            : (enabled ? (primary ? Rgba8{20U, 54U, 88U, 255U} : Rgba8{16U, 36U, 58U, 255U})
-                       : Rgba8{11U, 21U, 35U, 255U});
+            : (high_contrast
+                   ? (enabled ? (primary ? Rgba8{20U, 20U, 20U, 255U} : Rgba8{14U, 14U, 14U, 255U})
+                              : Rgba8{8U, 8U, 8U, 255U})
+                   : (enabled ? (primary ? Rgba8{20U, 54U, 88U, 255U} : Rgba8{16U, 36U, 58U, 255U})
+                              : Rgba8{11U, 21U, 35U, 255U}));
         const Rgba8 border = is_hovered
             ? p.cyan_bright
             : (enabled ? p.electric_blue : WithAlpha(p.dimmed, 165U));
@@ -340,7 +344,7 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
 
     // Opaque deep-navy IPCA backdrop with subtle outer corner brackets.
     ClearSurface(s, p.backdrop_opaque);
-    DrawIpcaScanlines(s, 0, 72, static_cast<int>(kWidth), static_cast<int>(kHeight) - 72, false, 4, 14U);
+    DrawIpcaScanlines(s, 0, 72, static_cast<int>(kWidth), static_cast<int>(kHeight) - 72, high_contrast, 4, 14U);
     DrawIpcaCornerBrackets(s, 10.0F, 8.0F, 620.0F, 432.0F, 12.0F,
         WithAlpha(p.cyan_bright, 200U), p.electric_glow, 1.4F, 1.8F);
 
@@ -348,7 +352,9 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
     for (int py = 0; py < 72; ++py)
     {
         const float v = static_cast<float>(py) / 72.0F;
-        const Rgba8 band = LerpColor(Rgba8{16U, 42U, 76U, 255U}, Rgba8{9U, 20U, 36U, 255U}, v);
+        const Rgba8 band = high_contrast
+            ? Rgba8{0U, 0U, 0U, 255U}
+            : LerpColor(Rgba8{16U, 42U, 76U, 255U}, Rgba8{9U, 20U, 36U, 255U}, v);
         FillRectBlend(s, 0, py, static_cast<int>(kWidth), 1, band);
     }
     DrawLineAa(s, 24.0F, 4.5F, 616.0F, 4.5F, 1.4F, p.electric_blue, p.electric_glow, 2.0F);
@@ -390,7 +396,7 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
         if (focused)
         {
             DrawIpcaSelectionBrackets(s, static_cast<float>(rect.x), static_cast<float>(rect.y),
-                static_cast<float>(rect.width), static_cast<float>(rect.height), false);
+                static_cast<float>(rect.width), static_cast<float>(rect.height), high_contrast);
         }
         else
         {
@@ -549,9 +555,9 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
         TraceGlyphText("D-PAD SELECT / PAGE  SOUTH PLAY  EAST BACK", 98U, glyph);
         TraceGlyphText("SKIP WITH SOUTH / ENTER / SPACE", 98U, glyph);
         float kx = 24.0F;
-        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "D-PAD", "SELECT/PAGE", false);
-        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "SOUTH", "PLAY", false);
-        (void)DrawIpcaKeyLegendPill(s, kx, 408.0F, "EAST", "BACK", false);
+        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "D-PAD", "SELECT/PAGE", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "SOUTH", "PLAY", high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx, 408.0F, "EAST", "BACK", high_contrast);
         DrawIpcaTextRgba8(s, "SKIP WITH SOUTH / ENTER / SPACE", 24.0F, 429.0F, 8.0F,
             p.muted, 0.12F, false);
     }
@@ -561,10 +567,10 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
         TraceGlyphText("CLICK ROW TO SELECT  CLICK PLAY TO WATCH", 98U, glyph);
         TraceGlyphText("SKIP WITH ENTER / ESC / SPACE", 98U, glyph);
         float kx = 24.0F;
-        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "UP/DN", "SELECT", false);
-        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "L/R", "PAGE", false);
-        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "ENTER", "PLAY", false);
-        (void)DrawIpcaKeyLegendPill(s, kx, 408.0F, "ESC", "BACK", false);
+        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "UP/DN", "SELECT", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "L/R", "PAGE", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "ENTER", "PLAY", high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx, 408.0F, "ESC", "BACK", high_contrast);
         DrawIpcaTextRgba8(s, "CLICK ROW TO SELECT  //  SKIP WITH ENTER / ESC / SPACE",
             24.0F, 429.0F, 8.0F, p.muted, 0.12F, false);
     }

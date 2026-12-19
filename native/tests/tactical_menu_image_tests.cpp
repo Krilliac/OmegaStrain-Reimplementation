@@ -1039,15 +1039,23 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
     std::vector<std::byte> mv_custom(kMovBytes, std::byte{0U});
     std::vector<std::byte> mv_van(kMovBytes, std::byte{0U});
     std::vector<std::byte> mv_van_disc(kMovBytes, std::byte{0U});
+    std::vector<std::byte> mv_hc(kMovBytes, std::byte{0U});
+    std::vector<std::byte> mv_van_hc(kMovBytes, std::byte{0U});
     RasterizePcMovies(mv_custom, mov_rows, mov_rows.size(), 0U, "READY",
                       TestBitmapGlyph, false);
     RasterizePcMovies(mv_van, mov_rows, mov_rows.size(), 0U, "READY",
                       TestBitmapGlyph, false, {}, false, van_modal_fb);
     RasterizePcMovies(mv_van_disc, mov_rows, mov_rows.size(), 0U, "READY",
                       TestBitmapGlyph, false, {}, false, van_modal_disc);
+    RasterizePcMovies(mv_hc, mov_rows, mov_rows.size(), 0U, "READY",
+                      TestBitmapGlyph, false, {}, false, {}, true);
+    RasterizePcMovies(mv_van_hc, mov_rows, mov_rows.size(), 0U, "READY",
+                      TestBitmapGlyph, false, {}, false, van_modal_disc, true);
     Check(mv_van != mv_custom && mv_van_disc != mv_van &&
-              mv_van_disc[3U] == std::byte{255U},
-          "PcMovieBrowser renders distinct opaque VanillaDisc (PDA & disc-backed)");
+              mv_hc != mv_custom && mv_hc != mv_van && mv_van_hc == mv_hc &&
+              mv_van_disc[3U] == std::byte{255U} &&
+              mv_hc[3U] == std::byte{255U},
+          "PcMovieBrowser renders 3-way distinct opaque VanillaDisc / CustomIpca / WCAG high_contrast");
   }
 
   // 6d. PcDebriefView 01 COMPLETED vs 02 FAILED tab toggle & persistent campaign stats.

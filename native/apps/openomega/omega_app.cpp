@@ -25905,7 +25905,8 @@ bool OmegaApp::RefreshPcControls()
             accessibility_settings_.high_contrast_hud);
         RasterizePcMovies(panel.pixels, std::span{rows}.first(count), browser.entries.size(),
             browser.selected, browser.status, movie_glyph, sdl_input_->GamepadEnabled(),
-            browser.hover, browser.truncated, vanilla_style);
+            browser.hover, browser.truncated, vanilla_style,
+            accessibility_settings_.high_contrast_hud);
     }
     else
     {
@@ -26465,6 +26466,8 @@ void OmegaApp::ApplyAccessibilitySettingsLive(
     {
         // Fail-soft: preserve updated scalar settings even if HUD list allocation fails.
     }
+    if (enhanced_hud_active())
+        RefreshEnhancedTacticalHud();
     if (!next.audio_cue_captions)
     {
         ReleaseCaptionStrip();
@@ -26475,6 +26478,27 @@ void OmegaApp::ApplyAccessibilitySettingsLive(
     {
         RefreshCaptionStrip();
     }
+    try
+    {
+        if (telemetry_and_panel_state_ != nullptr &&
+            telemetry_and_panel_state_->pc_controls != nullptr)
+        {
+            telemetry_and_panel_state_->pc_controls->a11y_draft = next;
+            static_cast<void>(RefreshPcControls());
+        }
+        if (save_slots_panel_open())
+            static_cast<void>(RefreshPcSaveSlotsPanel());
+        if (mp_lobby_open())
+            static_cast<void>(RefreshPcMpLobby());
+    }
+    catch (...)
+    {
+        // Fail-soft: preserve updated scalar accessibility settings if modal refresh throws.
+    }
+    if (pause_menu_open())
+        static_cast<void>(RefreshPcPauseMenuPanel());
+    if (pc_debrief_panel_active())
+        static_cast<void>(RefreshPcDebriefPanel());
     static_cast<void>(RefreshIpcaPreviewPanel());
     static_cast<void>(RefreshVanillaCommandCenterPanel());
 }
@@ -27209,6 +27233,7 @@ void OmegaApp::CloseMpLobby(const bool stop_runner) noexcept
             // The GPU host retains and releases any surviving slot at shutdown.
         }
     }
+    RefreshEnhancedTacticalHud();
 }
 
 bool OmegaApp::RefreshPcMpLobby()
@@ -28036,6 +28061,7 @@ void OmegaApp::CloseSaveSlotsPanel() noexcept
         {
         }
     }
+    RefreshEnhancedTacticalHud();
 }
 
 bool OmegaApp::RefreshPcSaveSlotsPanel()
@@ -30406,7 +30432,8 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
         summary.completed_objectives = completed_obj_views;
         summary.failed_objectives = failed_obj_views;
         summary.vanilla_style =
-            graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc;
+            graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc &&
+            !summary.high_contrast;
         std::vector<std::uint8_t> disc_debrief_pixels;
         if (summary.vanilla_style)
         {
@@ -31408,7 +31435,8 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
                 std::span{rows}.first(count), browser.entries.size(),
                 browser.selected, browser.status, movie_glyph,
                 sdl_input_ != nullptr && sdl_input_->GamepadEnabled(),
-                browser.hover, browser.truncated, movies_vanilla_style);
+                browser.hover, browser.truncated, movies_vanilla_style,
+                cur_high_contrast);
         }
         else
         {
@@ -32214,6 +32242,8 @@ void OmegaApp::ReleaseEnhancedTacticalHud() noexcept
         {
         }
     }
+    if (telemetry_and_panel_state_->caption_strip != nullptr)
+        RefreshCaptionStrip();
 }
 
 void OmegaApp::RefreshEnhancedTacticalHud() noexcept
@@ -32262,7 +32292,8 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
         data.enhanced_preset =
             graphics_settings_.preset == runtime::RenderingPreset::EnhancedPc;
         data.vanilla_style =
-            graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc;
+            graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc &&
+            !data.high_contrast;
         float hud_player_yaw = 0.0F;
         content::WeaponMeshArchetype hud_weapon_archetype = content::WeaponMeshArchetype::Unknown;
         std::vector<std::uint8_t> disc_hud_pixels;
