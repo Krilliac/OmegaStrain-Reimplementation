@@ -1006,6 +1006,14 @@ struct OmegaAppTestAccess final
             : 0U;
     }
 
+    [[nodiscard]] static std::uint64_t NonSandboxMpCoopEventsReceived(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+            ? app.diagnostic_scene_presentation_->tactical_runtime->mp_coop_events_received
+            : 0U;
+    }
+
     [[nodiscard]] static runtime::RenderSceneAtmosphere CurrentRenderAtmosphere(
         const OmegaApp& app) noexcept
     {
@@ -11519,6 +11527,210 @@ void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
             "Wave 41 Part B pickup test tears down with 0 caption or GPU mesh leaks");
     }
 }
+
+void TestWave42CoopCombatEventAudioAndCooldownParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave42_coop_audio_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 42 copies isolated wave30_full_parity_root fixture cleanly");
+        if (copy_ec)
+            return;
+    }
+
+    omega::runtime::RuntimeSettings w42_settings = settings;
+    w42_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w42_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+    w42_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(), "Wave 42 MINSK content + config start cleanly");
+    if (!started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w42_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, std::nullopt);
+    Check(created.has_value(), "Wave 42 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value() &&
+              Access::NonSandboxAudioAttached(app),
+        "Wave 42 enters DiagnosticPlay with attached AudioMixStream");
+
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, w42_settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+
+    omega::multiplayer_net::MpSessionRunner ext_host;
+    const omega::multiplayer_net::MpSessionRunnerHostConfig host_cfg{
+        .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+        .session_id = 4201U,
+        .lobby_name = "W42COOP",
+        .host_player_name = "BravoHost",
+        .match_seed = 42U,
+        .tick_rate_hz = 60U,
+        .auto_start_when_ready = true,
+        .min_players_to_auto_start = 2U,
+    };
+    Check(ext_host.StartHost(host_cfg, 0U).has_value() &&
+              ext_host.SetReady(true, ext_host.current_time_ms()).has_value(),
+        "Wave 42 loopback co-op host starts cleanly");
+    const std::uint16_t host_port = ext_host.bound_endpoint().port;
+
+    auto app_client = std::make_unique<omega::multiplayer_net::MpSessionRunner>();
+    const omega::multiplayer_net::MpSessionRunnerClientConfig client_cfg{
+        .host_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(host_port),
+        .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+        .player_name = "AlphaClient",
+        .client_nonce = 4277U,
+        .auto_ready = true,
+        .interpolation_delay_ms = 0U,
+    };
+    Check(app_client->StartClient(client_cfg, 0U).has_value(),
+        "Wave 42 loopback co-op client starts cleanly");
+
+    bool in_match = false;
+    for (int i = 0; i < 80 && !in_match; ++i)
+    {
+        static_cast<void>(ext_host.Step(0.02, {}));
+        static_cast<void>(app_client->Step(0.02, {}));
+        if (ext_host.ViewModel().state == omega::multiplayer::MpSessionState::InMatch &&
+            app_client->ViewModel().state == omega::multiplayer::MpSessionState::InMatch)
+        {
+            in_match = true;
+        }
+    }
+    Check(in_match && Access::AttachNonSandboxMpSessionForTest(app, std::move(app_client), false),
+        "Wave 42 loopback host and client enter InMatch cleanly");
+
+    Access::SetNonSandboxPlayerPosition(
+        app, omega::asset::Float3IR{.x = 0.0F, .y = -8.0F, .z = 0.0F});
+    for (int i = 0; i < 3; ++i)
+        Check(step_one(), "Wave 42 initial burst clear step advances cleanly");
+
+    const std::uint64_t ev_base = Access::NonSandboxMpCoopEventsReceived(app);
+    const std::uint64_t audio_base = Access::NonSandboxAudioEnqueued(app);
+    std::uint32_t host_tick = 10U;
+    std::uint32_t ev_seq = 0U;
+
+    const auto make_host_pose = [&]() {
+        return omega::multiplayer::SandboxActorPoseFrame{
+            .peer_slot = 0U,
+            .tick = ++host_tick,
+            .pos = {2.0F, 4.0F, 0.0F},
+            .yaw_radians = 0.0F,
+            .anim_phase = 0.1F,
+            .hp = 100.0F,
+            .flags = omega::multiplayer::kSandboxPoseFlagMoving,
+            .objective_mask = 0U,
+        };
+    };
+
+    const auto pump_until_events = [&](const std::uint64_t target_events) {
+        for (int i = 0; i < 24 && Access::NonSandboxMpCoopEventsReceived(app) < target_events; ++i)
+        {
+            static_cast<void>(ext_host.Step(0.02, make_host_pose()));
+            Check(step_one(), "Wave 42 co-op event delivery step succeeds");
+        }
+    };
+
+    // Test 1: Same-step WeaponShot burst (3 events) rate-limited to 1 Fire enqueue (< 0.045s).
+    for (int i = 0; i < 3; ++i)
+    {
+        const omega::multiplayer::CoopGameplayEvent shot_ev{
+            .peer_slot = 0U,
+            .event_seq = ++ev_seq,
+            .tick = host_tick + 1U,
+            .kind = omega::multiplayer::CoopEventKind::WeaponShot,
+            .flags = 0U,
+            .weapon_item_id = 1U,
+            .target_index = 0U,
+            .mask = 0U,
+            .vec_a = {2.0F, 4.0F, 1.5F},
+            .vec_b = {0.0F, 1.0F, 0.0F},
+            .scalar_a = 0.0F,
+            .scalar_b = 0.0F,
+        };
+        Check(ext_host.QueueLocalCoopEvent(shot_ev).has_value(),
+            "Wave 42 Test 1 queues WeaponShot co-op event cleanly");
+    }
+    pump_until_events(ev_base + 3U);
+    Check(Access::NonSandboxMpCoopEventsReceived(app) == ev_base + 3U &&
+              Access::NonSandboxAudioEnqueued(app) == audio_base + 1U,
+        "Wave 42 Test 1 rate-limits 3 back-to-back WeaponShot OOCOOP01 events to 1 Fire enqueue");
+
+    // Test 2: Independent NpcDamaged channel (Hit != Fire cooldown) fires immediately.
+    {
+        const omega::multiplayer::CoopGameplayEvent hit_ev{
+            .peer_slot = 0U,
+            .event_seq = ++ev_seq,
+            .tick = host_tick + 1U,
+            .kind = omega::multiplayer::CoopEventKind::NpcDamaged,
+            .flags = 0U,
+            .weapon_item_id = 0U,
+            .target_index = 0U,
+            .mask = 0U,
+            .vec_a = {0.0F, 0.0F, 0.0F},
+            .vec_b = {0.0F, 0.0F, 0.0F},
+            .scalar_a = 25.0F,
+            .scalar_b = 75.0F,
+        };
+        Check(ext_host.QueueLocalCoopEvent(hit_ev).has_value(),
+            "Wave 42 Test 2 queues NpcDamaged co-op event cleanly");
+    }
+    pump_until_events(ev_base + 4U);
+    Check(Access::NonSandboxMpCoopEventsReceived(app) == ev_base + 4U &&
+              Access::NonSandboxAudioEnqueued(app) == audio_base + 2U,
+        "Wave 42 Test 2 NpcDamaged Hit audio triggers on independent cooldown channel");
+
+    // Test 3: After >= 0.060s (4 steps ~68ms > 0.045s), Fire cooldown recovers cleanly.
+    for (int i = 0; i < 4; ++i)
+        Check(step_one(), "Wave 42 Test 3 cooldown recovery step advances cleanly");
+    {
+        const omega::multiplayer::CoopGameplayEvent shot2_ev{
+            .peer_slot = 0U,
+            .event_seq = ++ev_seq,
+            .tick = host_tick + 1U,
+            .kind = omega::multiplayer::CoopEventKind::WeaponShot,
+            .flags = 0U,
+            .weapon_item_id = 1U,
+            .target_index = 0U,
+            .mask = 0U,
+            .vec_a = {2.0F, 4.0F, 1.5F},
+            .vec_b = {0.0F, 1.0F, 0.0F},
+            .scalar_a = 0.0F,
+            .scalar_b = 0.0F,
+        };
+        Check(ext_host.QueueLocalCoopEvent(shot2_ev).has_value(),
+            "Wave 42 Test 3 queues post-cooldown WeaponShot co-op event cleanly");
+    }
+    pump_until_events(ev_base + 5U);
+    Check(Access::NonSandboxMpCoopEventsReceived(app) == ev_base + 5U &&
+              Access::NonSandboxAudioEnqueued(app) >= audio_base + 3U,
+        "Wave 42 Test 3 Fire audio cooldown recovers cleanly after >= 60ms");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 42 co-op combat audio test tears down with 0 GPU mesh leaks");
+}
 } // namespace
 
 int main()
@@ -11572,6 +11784,7 @@ int main()
         TestWave39ThreeWayThemeAndAccessibilityParity(settings, work_dir);
         TestWave40CoopPeerWeaponSlotSync(settings, work_dir);
         TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(settings, work_dir);
+        TestWave42CoopCombatEventAudioAndCooldownParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }
